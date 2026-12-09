@@ -332,11 +332,11 @@ export class HansonAdminClient {
     profileId: string,
     options?: LaunchProfileOptions
   ): Promise<BrowserRuntimeState> {
-    // Allow extra budget beyond the launcher's 15s CDP cold-start window on busy hosts/CI.
+    // Allow extra budget beyond the launcher's 25s CDP cold-start window on busy hosts/CI.
     const data = await this.request<unknown>(
       "POST",
       `/api/profiles/${encodeURIComponent(profileId)}/launch`,
-      { body: options ?? {}, timeoutMs: Math.max(this.timeoutMs, 25_000) }
+      { body: options ?? {}, timeoutMs: Math.max(this.timeoutMs, 35_000) }
     );
     return unwrapEnvelope<BrowserRuntimeState>(data, "runtime");
   }
