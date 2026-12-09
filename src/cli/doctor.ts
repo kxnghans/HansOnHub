@@ -1,8 +1,9 @@
 import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import net from "node:net";
-import os from "node:os";
 import path from "node:path";
+import { discoverBrowser as discoverBrowserFromRuntime } from "../browser/discovery";
+import { isProcessAlive } from "../browser/launcher";
 import {
   HANSON_DEFAULT_HOST,
   getAdminTokenPath,
@@ -19,6 +20,8 @@ import type {
 } from "../contracts/types";
 import { assertLoopbackBaseUrl } from "./client";
 
+export { isProcessAlive };
+
 const HEALTH_PROBE_TIMEOUT_MS = 600;
 const CHROMIUM_LOCK_FILENAMES = [
   "SingletonLock",
@@ -33,161 +36,22 @@ export interface RunDoctorOptions {
   fixStale?: boolean;
 }
 
-interface BrowserCandidate {
-  readonly kind: BrowserKind;
-  readonly executablePath: string;
-}
-
-/**
- * Determine whether an OS process ID currently exists.
- * Signal 0 probes existence without terminating or disturbing the target process.
- */
-export function isProcessAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) {
-    return false;
-  }
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    const code =
-      typeof err === "object" && err !== null && "code" in err
-        ? String((err as { code?: unknown }).code)
-        : "";
-    return code === "EPERM";
-  }
-}
-
-/**
- * Collect candidate Playwright Chromium executables from standard cache roots,
- * ordered newest revision first so doctor reports the preferred runtime binary.
- */
-function findPlaywrightChromiumCandidates(env: NodeJS.ProcessEnv): BrowserCandidate[] {
-  const roots: string[] = [];
-  const customCache = env.PLAYWRIGHT_BROWSERS_PATH?.trim();
-  if (customCache && customCache !== "0") {
-    roots.push(path.resolve(customCache));
-  }
-
-  if (process.platform === "win32") {
-    const localAppData = env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local");
-    roots.push(path.join(localAppData, "ms-playwright"));
-  } else if (process.platform === "darwin") {
-    roots.push(path.join(os.homedir(), "Library", "Caches", "ms-playwright"));
-  } else {
-    roots.push(path.join(os.homedir(), ".cache", "ms-playwright"));
-  }
-
-  const relativeExecutables =
-    process.platform === "win32"
-      ? [path.join("chrome-win", "chrome.exe"), path.join("chrome-win64", "chrome.exe")]
-      : process.platform === "darwin"
-        ? [
-            path.join("chrome-mac", "Chromium.app", "Contents", "MacOS", "Chromium"),
-            path.join("chrome-mac-arm64", "Chromium.app", "Contents", "MacOS", "Chromium"),
-            path.join("chrome-mac-x64", "Chromium.app", "Contents", "MacOS", "Chromium"),
-          ]
-        : [path.join("chrome-linux", "chrome"), path.join("chrome-linux64", "chrome")];
-
-  const found: BrowserCandidate[] = [];
-  for (const root of roots) {
-    if (!fs.existsSync(root)) {
-      continue;
-    }
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(root, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-
-    const chromiumDirs = entries
-      .filter((entry) => entry.isDirectory() && entry.name.startsWith("chromium-"))
-      .map((entry) => entry.name)
-      .sort()
-      .reverse();
-
-    for (const dirName of chromiumDirs) {
-      for (const rel of relativeExecutables) {
-        const candidatePath = path.join(root, dirName, rel);
-        if (fs.existsSync(candidatePath)) {
-          found.push({ kind: "playwright-chromium", executablePath: candidatePath });
-        }
-      }
-    }
-  }
-  return found;
-}
-
-/** Build OS-specific install paths for Chrome, Edge, and Chromium without importing src/browser. */
-function getSystemBrowserCandidates(env: NodeJS.ProcessEnv): BrowserCandidate[] {
-  const candidates: BrowserCandidate[] = [];
-
-  if (process.platform === "win32") {
-    const roots = [
-      env.PROGRAMFILES ?? "C:\\Program Files",
-      env["PROGRAMFILES(X86)"] ?? "C:\\Program Files (x86)",
-      env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local"),
-    ];
-    for (const root of roots) {
-      candidates.push(
-        { kind: "chrome", executablePath: path.join(root, "Google", "Chrome", "Application", "chrome.exe") },
-        { kind: "edge", executablePath: path.join(root, "Microsoft", "Edge", "Application", "msedge.exe") },
-        { kind: "chromium", executablePath: path.join(root, "Chromium", "Application", "chrome.exe") }
-      );
-    }
-    return candidates;
-  }
-
-  if (process.platform === "darwin") {
-    candidates.push(
-      { kind: "chrome", executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" },
-      { kind: "edge", executablePath: "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge" },
-      { kind: "chromium", executablePath: "/Applications/Chromium.app/Contents/MacOS/Chromium" }
-    );
-    return candidates;
-  }
-
-  candidates.push(
-    { kind: "chrome", executablePath: "/usr/bin/google-chrome" },
-    { kind: "chrome", executablePath: "/usr/bin/google-chrome-stable" },
-    { kind: "chromium", executablePath: "/usr/bin/chromium" },
-    { kind: "chromium", executablePath: "/usr/bin/chromium-browser" },
-    { kind: "edge", executablePath: "/usr/bin/microsoft-edge" },
-    { kind: "chromium", executablePath: "/snap/bin/chromium" }
-  );
-  return candidates;
-}
-
 /**
  * Discover a supported local Chromium-family executable across Windows, macOS, and Linux.
- * Checks explicit env overrides, Playwright cache, standard OS install paths, and PATH.
+ * Reuses the shared browser runtime discovery logic, adding CHROME_PATH and PATH fallbacks.
  */
 export function discoverLocalBrowser(
   env: NodeJS.ProcessEnv = process.env
 ): DiscoveredBrowser | null {
-  const explicitOverride = env.HANSON_BROWSER_PATH?.trim() || env.CHROME_PATH?.trim();
-  if (explicitOverride && fs.existsSync(explicitOverride)) {
-    return {
-      executablePath: explicitOverride,
-      kind: "custom",
-      version: null,
-    };
-  }
+  const chromePathOverride = env.CHROME_PATH?.trim();
+  const effectiveEnv: NodeJS.ProcessEnv =
+    !env.HANSON_BROWSER_PATH && chromePathOverride
+      ? { ...env, HANSON_BROWSER_PATH: chromePathOverride }
+      : env;
 
-  const orderedCandidates: BrowserCandidate[] = [
-    ...findPlaywrightChromiumCandidates(env),
-    ...getSystemBrowserCandidates(env),
-  ];
-
-  for (const candidate of orderedCandidates) {
-    if (fs.existsSync(candidate.executablePath)) {
-      return {
-        executablePath: candidate.executablePath,
-        kind: candidate.kind,
-        version: null,
-      };
-    }
+  const discovered = discoverBrowserFromRuntime(effectiveEnv);
+  if (discovered) {
+    return discovered;
   }
 
   const pathLookups: Array<{ bin: string; kind: BrowserKind }> = [

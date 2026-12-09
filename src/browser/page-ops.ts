@@ -210,12 +210,39 @@ export async function navigatePage(params: {
     httpStatus = response ? response.status() : tab.lastHttpStatus;
     tab.lastHttpStatus = httpStatus;
   } catch (err) {
-    const blocked = interceptor.getLastBlocked();
     const message = err instanceof Error ? err.message : "";
-    if (blocked || message.includes("ERR_BLOCKED_BY_CLIENT")) {
+    let blocked = interceptor.getLastBlocked();
+
+    // Synchronous JS redirects can interrupt page.goto milliseconds before CDP reports the blocked hop.
+    if (
+      !blocked &&
+      (message.includes("interrupted by another navigation") ||
+        message.includes("ERR_ABORTED") ||
+        message.includes("ERR_FAILED"))
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      blocked = interceptor.getLastBlocked();
+    }
+
+    // Also inspect an interrupted navigation's target URL directly against live policy.
+    const interruptedMatch = /interrupted by another navigation to "([^"]+)"/.exec(message);
+    const interruptedUrl = interruptedMatch?.[1];
+    const interruptedDecision = interruptedUrl
+      ? policy.evaluateNavigation(clientId, profileId, interruptedUrl)
+      : null;
+
+    if (
+      blocked ||
+      message.includes("ERR_BLOCKED_BY_CLIENT") ||
+      (interruptedDecision !== null && !interruptedDecision.allowed)
+    ) {
+      // Drain the aborted navigation back to about:blank so follow-up navigations never race with it.
+      await page.goto("about:blank", { waitUntil: "commit" }).catch(() => {});
+      tab.lastHttpStatus = null;
+      interceptor.clearLastBlocked();
       throw new HansonError("ORIGIN_NOT_ALLOWED", "Navigation or redirect blocked by origin policy", {
-        origin: blocked?.origin ?? null,
-        reasonCode: blocked?.reasonCode ?? "REDIRECT_BLOCKED",
+        origin: blocked?.origin ?? interruptedDecision?.origin ?? null,
+        reasonCode: blocked?.reasonCode ?? interruptedDecision?.reasonCode ?? "REDIRECT_BLOCKED",
       });
     }
     if (isHansonError(err)) {
@@ -223,6 +250,18 @@ export async function navigatePage(params: {
     }
     throw new HansonError("INTERNAL_ERROR", "Browser navigation failed", {
       origin: requestedOrigin,
+    });
+  }
+
+  // Catch immediate client-side redirects blocked right as domcontentloaded settled.
+  const blockedDocument = interceptor.getLastBlocked();
+  if (blockedDocument && blockedDocument.resourceType === "document") {
+    await page.goto("about:blank", { waitUntil: "commit" }).catch(() => {});
+    tab.lastHttpStatus = null;
+    interceptor.clearLastBlocked();
+    throw new HansonError("ORIGIN_NOT_ALLOWED", "Client-side redirect blocked by origin policy", {
+      origin: blockedDocument.origin,
+      reasonCode: blockedDocument.reasonCode,
     });
   }
 

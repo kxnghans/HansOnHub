@@ -106,10 +106,23 @@ function handleToolError(params: {
     });
 
     const isError = err.code !== "APPROVAL_REQUIRED";
+    const approvalExtras =
+      err.code === "APPROVAL_REQUIRED"
+        ? {
+            executed: false,
+            status: "approval_required" as const,
+            approvalId:
+              typeof err.details?.approvalId === "string" ? err.details.approvalId : null,
+            dashboardUrl:
+              typeof err.details?.dashboardUrl === "string" ? err.details.dashboardUrl : null,
+          }
+        : {};
+
     return jsonTextResult(
       {
         code: err.code,
         message: err.message,
+        ...approvalExtras,
         ...(err.details ? { details: err.details } : {}),
       },
       isError

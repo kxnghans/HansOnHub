@@ -445,7 +445,14 @@ export class ContextPolicyCoordinator {
   private async handleContextRoute(route: Route): Promise<void> {
     const request = route.request();
     const requestUrl = request.url();
-    const resourceType = mapPlaywrightResourceType(request.resourceType());
+    let isSubFrame = false;
+    try {
+      isSubFrame = request.frame().parentFrame() !== null;
+    } catch {
+      isSubFrame = false;
+    }
+    const rawResourceType = mapPlaywrightResourceType(request.resourceType());
+    const resourceType = isSubFrame && rawResourceType === "document" ? "sub_frame" : rawResourceType;
     const reqPage = safeRoutePage(route);
 
     // Operator's own manual tabs are unrestricted so interactive login works normally.

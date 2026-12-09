@@ -15,7 +15,7 @@ export type ParsedCliCommand =
   | { command: "up"; port?: number; openDashboard: boolean }
   | { command: "start"; port?: number; foreground: boolean }
   | { command: "status"; port?: number; json: boolean }
-  | { command: "stop"; port?: number }
+  | { command: "stop"; port?: number; withBrowsers?: boolean }
   | { command: "profile"; subcommand: "list"; port?: number; json: boolean }
   | {
       command: "profile";
@@ -491,12 +491,13 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
     case "stop": {
       const { positionals, flags } = extractArgs(rest, {
         valueFlags: new Set(["--port"]),
-        booleanFlags: new Set(),
+        booleanFlags: new Set(["--with-browsers"]),
       });
-      requireExactPositionals(positionals, 0, "hanson stop [--port <n>]");
+      requireExactPositionals(positionals, 0, "hanson stop [--port <n>] [--with-browsers]");
       return {
         command: "stop",
         port: parseOptionalPort(flags),
+        ...(getBooleanFlag(flags, "--with-browsers") ? { withBrowsers: true } : {}),
       };
     }
 
@@ -578,7 +579,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
     case "mcp": {
       const { positionals, flags } = extractArgs(rest, {
         valueFlags: new Set(["--client"]),
-        booleanFlags: new Set(),
+        booleanFlags: new Set(["--stdio"]),
       });
       requireExactPositionals(positionals, 0, "hanson mcp --client <id>");
       const rawClient = getStringFlag(flags, "--client");

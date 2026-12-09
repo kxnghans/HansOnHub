@@ -46,7 +46,7 @@ export interface AdminApiOptions {
   getAdminToken: () => string;
   store: IStateStore;
   browser: IBrowserRuntime;
-  onRequestStop: () => Promise<void>;
+  onRequestStop: (options?: { stopBrowsers?: boolean }) => Promise<void>;
 }
 
 export interface AdminApiHandler {
@@ -84,7 +84,7 @@ function deriveProfileId(name: string): string {
 function buildOnboardingConfig(host: string, port: number): OnboardingConfigResponse {
   const baseUrl = formatLoopbackBaseUrl(host, port);
   const mcpHttpUrl = `${baseUrl}/mcp`;
-  const stdioCommand = "hanson mcp --stdio --client <client-id>";
+  const stdioCommand = "hanson mcp --client <client-id>";
 
   const streamableHttpJson = JSON.stringify(
     {
@@ -107,7 +107,7 @@ function buildOnboardingConfig(host: string, port: number): OnboardingConfigResp
       mcpServers: {
         hansonhub: {
           command: "hanson",
-          args: ["mcp", "--stdio", "--client", "<YOUR_CLIENT_ID>"],
+          args: ["mcp", "--client", "<YOUR_CLIENT_ID>"],
         },
       },
     },
@@ -618,23 +618,33 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const rawBody = await readJsonBody(request);
         parseInput(ResetGuestDataInputSchema, rawBody);
         store.resetGuestData();
-        return jsonResponse({ reset: true });
+        return jsonResponse({ ok: true, reset: true });
       }
 
-      // --- Graceful Daemon Stop (preserves detached Chromium sessions) ---
+      // --- Graceful Daemon Stop (preserves detached Chromium sessions by default) ---
       if (pathname === "/api/daemon/stop" && method === "POST") {
+        const rawBody = await readJsonBody(request, { allowEmpty: true });
+        const stopBrowsers =
+          typeof rawBody === "object" &&
+          rawBody !== null &&
+          "stopBrowsers" in rawBody &&
+          (rawBody as { stopBrowsers?: unknown }).stopBrowsers === true;
+
         store.appendAudit({
           action: "admin.daemon.stop",
           decision: "allow",
-          reasonCode: "GRACEFUL_STOP",
+          reasonCode: stopBrowsers ? "STOP_WITH_BROWSERS" : "GRACEFUL_STOP",
         });
 
         // Flush the HTTP response before shutting down the Bun server so callers receive 200 OK.
         setTimeout(() => {
-          void onRequestStop();
+          void onRequestStop({ stopBrowsers });
         }, 25);
 
-        return jsonResponse({ stopping: true, browsersPreserved: true });
+        return jsonResponse({
+          stopping: true,
+          browsersPreserved: !stopBrowsers,
+        });
       }
 
       return jsonResponse(

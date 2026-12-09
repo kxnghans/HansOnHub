@@ -2,6 +2,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { HansonError, isHansonError } from "../contracts/index.ts";
+import embeddedIndexHtml from "../dashboard/index.html" with { type: "text" };
+import embeddedStylesCss from "../dashboard/styles.css" with { type: "text" };
+import embeddedAppJs from "../dashboard/app.js" with { type: "text" };
 
 export const ADMIN_COOKIE_NAME = "hanson_admin";
 export const ADMIN_TOKEN_HEADER = "x-hanson-admin-token";
@@ -13,11 +16,37 @@ const DEFAULT_MAX_JSON_BODY_BYTES = 256 * 1024;
 export const DASHBOARD_CSP =
   "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'";
 
-const STATIC_DASHBOARD_FILES: Record<string, { fileName: string; contentType: string }> = {
-  "/": { fileName: "index.html", contentType: "text/html; charset=utf-8" },
-  "/index.html": { fileName: "index.html", contentType: "text/html; charset=utf-8" },
-  "/styles.css": { fileName: "styles.css", contentType: "text/css; charset=utf-8" },
-  "/app.js": { fileName: "app.js", contentType: "application/javascript; charset=utf-8" },
+/**
+ * Extract raw text from a Bun text-asset import while satisfying @types/bun's HTMLBundle typing.
+ */
+function coerceEmbeddedAssetText(asset: unknown): string {
+  return typeof asset === "string" ? asset : "";
+}
+
+const STATIC_DASHBOARD_FILES: Record<
+  string,
+  { fileName: string; contentType: string; embedded: string }
+> = {
+  "/": {
+    fileName: "index.html",
+    contentType: "text/html; charset=utf-8",
+    embedded: coerceEmbeddedAssetText(embeddedIndexHtml),
+  },
+  "/index.html": {
+    fileName: "index.html",
+    contentType: "text/html; charset=utf-8",
+    embedded: coerceEmbeddedAssetText(embeddedIndexHtml),
+  },
+  "/styles.css": {
+    fileName: "styles.css",
+    contentType: "text/css; charset=utf-8",
+    embedded: coerceEmbeddedAssetText(embeddedStylesCss),
+  },
+  "/app.js": {
+    fileName: "app.js",
+    contentType: "application/javascript; charset=utf-8",
+    embedded: coerceEmbeddedAssetText(embeddedAppJs),
+  },
 };
 
 /**
@@ -249,22 +278,20 @@ export function getDashboardDir(): string {
 
 /**
  * Serve allowlisted static dashboard assets with strict CSP and anti-framing headers.
+ * Reads from disk when available during source execution, and falls back to Bun-embedded
+ * text assets so standalone compiled binaries serve the dashboard without external files.
  */
-export function serveDashboardStatic(pathname: string, dashboardDir = getDashboardDir()): Response | null {
+export function serveDashboardStatic(
+  pathname: string,
+  dashboardDir = getDashboardDir()
+): Response | null {
   const entry = STATIC_DASHBOARD_FILES[pathname];
   if (!entry) {
     return null;
   }
 
   const fullPath = path.join(dashboardDir, entry.fileName);
-  if (!fs.existsSync(fullPath)) {
-    return jsonResponse(
-      { error: { code: "INTERNAL_ERROR", message: "Dashboard asset not found" } },
-      500
-    );
-  }
-
-  const content = fs.readFileSync(fullPath, "utf8");
+  const content = fs.existsSync(fullPath) ? fs.readFileSync(fullPath, "utf8") : entry.embedded;
   const headers = baseSecurityHeaders({
     "Content-Type": entry.contentType,
     "Content-Security-Policy": DASHBOARD_CSP,

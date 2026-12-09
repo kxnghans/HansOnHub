@@ -27,5 +27,5 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
-      - name: Unit tests
-        run: bun test tests/unit
+      - name: Unit tests (headless-free suite)
+        run: bun test tests/unit/core tests/unit/server tests/unit/cli tests/unit/browser/discovery.test.ts

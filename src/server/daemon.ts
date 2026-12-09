@@ -158,7 +158,8 @@ export class DaemonServer implements IDaemonServer {
       getAdminToken: () => this.adminToken,
       store: this.store,
       browser: this.browser,
-      onRequestStop: () => this.stop({ stopBrowsers: false }),
+      onRequestStop: (stopOpts) =>
+        this.stop({ stopBrowsers: stopOpts?.stopBrowsers ?? false }),
     });
 
     writeDaemonState(this.homeDir, {

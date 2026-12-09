@@ -297,8 +297,13 @@ export class HansonAdminClient {
 
   public async stopDaemon(options?: {
     stopBrowsers?: boolean;
-  }): Promise<{ ok: boolean; stopped?: boolean }> {
-    return this.request<{ ok: boolean; stopped?: boolean }>("POST", "/api/daemon/stop", {
+  }): Promise<{ ok?: boolean; stopped?: boolean; stopping?: boolean; browsersPreserved?: boolean }> {
+    return this.request<{
+      ok?: boolean;
+      stopped?: boolean;
+      stopping?: boolean;
+      browsersPreserved?: boolean;
+    }>("POST", "/api/daemon/stop", {
       body: options ?? {},
     });
   }
