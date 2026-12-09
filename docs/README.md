@@ -7,5 +7,6 @@ HansOnHub implements the Phase 1 local TypeScript/Bun CLI, loopback daemon, MCP 
 - [Delivery checklist](checklist.md) tracks completed milestones and remaining work by phase.
 - [Open questions](review.md) records verified findings and assumptions that still need evidence.
 - [Linting and type-checking](lint.md) covers local code quality checks (`bun run lint`, `bun run typecheck`, `bun test`).
+- [Public website source](../site/index.html) is deployed to Cloudflare Pages at `https://hansonhub.pages.dev` with strict CSP headers in [site/_headers](../site/_headers).
 
 For operator setup and release status, see the [user guide](../guides/README.md).
