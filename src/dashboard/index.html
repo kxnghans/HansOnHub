@@ -1,480 +1,670 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="signal-room">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>HansOnHub — Local Guest Console</title>
+    <title>Overview | HansOnHub Local Console</title>
     <link
       rel="icon"
       type="image/svg+xml"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f766e'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='sans-serif' font-size='18' font-weight='700' fill='%23ffffff'%3EH%3C/text%3E%3C/svg%3E"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='1' y='1' width='30' height='30' rx='7' fill='%230d1112' stroke='%2394ebd3' stroke-width='2'/%3E%3Ctext x='16' y='21.5' text-anchor='middle' font-family='monospace' font-size='17' font-weight='700' fill='%2394ebd3'%3EH%3C/text%3E%3C/svg%3E"
     />
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
     <a class="skip-link" href="#main-content">Skip to content</a>
 
-    <header class="topbar">
-      <div class="topbar-inner">
-        <div class="brand-group">
-          <div class="brand-mark" aria-hidden="true">H</div>
-          <div>
-            <h1 class="brand-title">HansOnHub</h1>
-            <p class="brand-subtitle">Local Browser MCP Gateway</p>
-          </div>
-        </div>
+    <header class="console-head">
+      <div class="console-head-inner">
+        <a class="brand" href="#overview" data-nav-target="overview">
+          <span class="brand-mark" aria-hidden="true">H</span>
+          <span class="brand-name">HansOnHub</span>
+        </a>
 
-        <div class="topbar-controls">
-          <span id="loopback-badge" class="badge badge-teal" title="Bound strictly to loopback">
-            Loopback Only
+        <div class="console-controls">
+          <span id="loopback-badge" class="badge good" title="Bound strictly to local loopback">
+            Local loopback
           </span>
-          <span id="daemon-health-badge" class="badge badge-neutral">Connecting…</span>
-          <button id="theme-toggle-btn" class="btn btn-ghost btn-sm" type="button" aria-label="Toggle color theme">
-            Theme
-          </button>
-          <button id="refresh-all-btn" class="btn btn-secondary btn-sm" type="button">
+
+          <div class="direction-control">
+            <label class="sr-only" for="direction-select">Visual direction</label>
+            <select id="direction-select" class="direction-select" aria-label="Visual direction">
+              <option value="signal-room">Signal Room</option>
+              <option value="permission-atlas">Permission Atlas</option>
+              <option value="session-lab">Session Lab</option>
+            </select>
+          </div>
+
+          <button id="refresh-all-btn" class="button small" type="button">
             Refresh
+          </button>
+
+          <button id="stop-daemon-btn" class="button small danger" type="button">
+            Stop daemon
           </button>
         </div>
       </div>
-
-      <nav class="tabbar" role="tablist" aria-label="Dashboard sections">
-        <button
-          id="tab-overview"
-          class="tab-btn is-active"
-          type="button"
-          role="tab"
-          tabindex="0"
-          aria-selected="true"
-          aria-controls="panel-overview"
-          data-tab="overview"
-        >
-          Overview
-        </button>
-        <button
-          id="tab-profiles"
-          class="tab-btn"
-          type="button"
-          role="tab"
-          tabindex="-1"
-          aria-selected="false"
-          aria-controls="panel-profiles"
-          data-tab="profiles"
-        >
-          Profiles
-        </button>
-        <button
-          id="tab-clients"
-          class="tab-btn"
-          type="button"
-          role="tab"
-          tabindex="-1"
-          aria-selected="false"
-          aria-controls="panel-clients"
-          data-tab="clients"
-        >
-          Clients &amp; Policies
-        </button>
-        <button
-          id="tab-approvals"
-          class="tab-btn"
-          type="button"
-          role="tab"
-          tabindex="-1"
-          aria-selected="false"
-          aria-controls="panel-approvals"
-          data-tab="approvals"
-        >
-          Approvals
-          <span id="pending-count-pill" class="count-pill is-hidden">0</span>
-        </button>
-        <button
-          id="tab-privacy"
-          class="tab-btn"
-          type="button"
-          role="tab"
-          tabindex="-1"
-          aria-selected="false"
-          aria-controls="panel-privacy"
-          data-tab="privacy"
-        >
-          Data &amp; Privacy
-        </button>
-      </nav>
     </header>
 
-    <div id="toast-region" class="toast-region" role="status" aria-live="polite"></div>
+    <div class="frame console-wrap">
+      <aside class="console-sidebar" aria-label="Console navigation">
+        <nav
+          class="console-nav"
+          role="tablist"
+          aria-label="Local console sections"
+          aria-orientation="vertical"
+        >
+          <button
+            id="tab-overview"
+            class="tab-btn is-active"
+            type="button"
+            role="tab"
+            tabindex="0"
+            aria-selected="true"
+            aria-controls="panel-overview"
+            data-tab="overview"
+          >
+            <span>Overview</span>
+          </button>
+          <button
+            id="tab-profiles"
+            class="tab-btn"
+            type="button"
+            role="tab"
+            tabindex="-1"
+            aria-selected="false"
+            aria-controls="panel-profiles"
+            data-tab="profiles"
+          >
+            <span>Profiles</span>
+          </button>
+          <button
+            id="tab-clients"
+            class="tab-btn"
+            type="button"
+            role="tab"
+            tabindex="-1"
+            aria-selected="false"
+            aria-controls="panel-clients"
+            data-tab="clients"
+          >
+            <span>Clients &amp; Policies</span>
+          </button>
+          <button
+            id="tab-approvals"
+            class="tab-btn"
+            type="button"
+            role="tab"
+            tabindex="-1"
+            aria-selected="false"
+            aria-controls="panel-approvals"
+            data-tab="approvals"
+          >
+            <span>Approvals</span>
+            <span id="pending-count-pill" class="badge warn count-badge is-hidden">0</span>
+          </button>
+          <button
+            id="tab-privacy"
+            class="tab-btn"
+            type="button"
+            role="tab"
+            tabindex="-1"
+            aria-selected="false"
+            aria-controls="panel-privacy"
+            data-tab="privacy"
+          >
+            <span>Data &amp; Privacy</span>
+          </button>
+        </nav>
 
-    <main id="main-content" class="container">
-      <!-- View 1: Overview & Onboarding -->
-      <section id="panel-overview" class="tab-panel" role="tabpanel" aria-labelledby="tab-overview">
-        <div class="kpi-grid">
-          <article class="card kpi-card">
-            <h2 class="kpi-label">Daemon</h2>
-            <p id="kpi-daemon" class="kpi-value">—</p>
-            <p id="kpi-daemon-meta" class="kpi-meta">Waiting for status</p>
-          </article>
-          <article class="card kpi-card">
-            <h2 class="kpi-label">Active Browsers</h2>
-            <p id="kpi-browsers" class="kpi-value">0</p>
-            <p id="kpi-profiles-meta" class="kpi-meta">0 profiles configured</p>
-          </article>
-          <article class="card kpi-card">
-            <h2 class="kpi-label">Clients &amp; Grants</h2>
-            <p id="kpi-policies" class="kpi-value">0</p>
-            <p id="kpi-clients-meta" class="kpi-meta">0 active MCP clients</p>
-          </article>
-          <article class="card kpi-card">
-            <h2 class="kpi-label">Pending Approvals</h2>
-            <p id="kpi-approvals" class="kpi-value">0</p>
-            <p class="kpi-meta">Single-use write requests</p>
-          </article>
+        <div class="sidebar-status" aria-label="Daemon status">
+          <div class="sidebar-status-row">
+            <span id="daemon-health-badge" class="badge">Connecting</span>
+          </div>
+          <p id="sidebar-loopback-meta" class="sidebar-meta mono">127.0.0.1</p>
         </div>
+      </aside>
 
-        <div class="two-col-grid">
-          <article class="card">
-            <div class="card-header">
-              <h2>MCP Client Config</h2>
-              <span id="mcp-endpoint-pill" class="mono-pill">http://127.0.0.1:4321/mcp</span>
+      <main id="main-content" class="console-main" tabindex="-1">
+        <!-- View 1: Overview -->
+        <section id="panel-overview" class="tab-panel" role="tabpanel" aria-labelledby="tab-overview">
+          <div class="page-intro">
+            <h1>Overview</h1>
+            <p class="lede">Connect a client and get to the first read from your local browser.</p>
+          </div>
+
+          <section class="panel status-strip" aria-label="Runtime summary">
+            <div class="status-cell">
+              <p class="muted">Gateway</p>
+              <strong id="kpi-daemon">Connecting</strong>
+              <span id="kpi-daemon-meta" class="status-sub">Checking local daemon</span>
             </div>
-            <p class="muted-text">
-              Connect Codex, Claude, Gemini, or Executor over local Streamable HTTP using a client bearer token.
+            <div class="status-cell">
+              <p class="muted">Profiles</p>
+              <strong id="kpi-profiles">0</strong>
+              <span id="kpi-browsers-meta" class="status-sub">0 browsers running</span>
+            </div>
+            <div class="status-cell">
+              <p class="muted">Clients</p>
+              <strong id="kpi-clients">0</strong>
+              <span class="status-sub">Active MCP clients</span>
+            </div>
+            <div class="status-cell">
+              <p class="muted">Active policies</p>
+              <strong id="kpi-policies">0</strong>
+              <span class="status-sub">Exact origin grants</span>
+            </div>
+            <div class="status-cell">
+              <p class="muted">Pending approvals</p>
+              <strong id="kpi-approvals">0</strong>
+              <span class="status-sub">Single-use writes</span>
+            </div>
+          </section>
+
+          <div class="page-columns">
+            <section class="stack">
+              <article class="panel">
+                <div class="heading-row">
+                  <h2>Set up a read</h2>
+                  <span id="checklist-progress-badge" class="badge">0 of 4 ready</span>
+                </div>
+                <div id="first-read-checklist" class="items"></div>
+              </article>
+
+              <article class="panel">
+                <div class="heading-row">
+                  <h2>Runtime</h2>
+                  <span id="browser-kind-badge" class="badge">Checking</span>
+                </div>
+                <dl class="key-values">
+                  <div>
+                    <dt>Mode</dt>
+                    <dd>Local guest mode on loopback (no cloud relay)</dd>
+                  </div>
+                  <div>
+                    <dt>Endpoint</dt>
+                    <dd><code id="runtime-endpoint-text">http://127.0.0.1:4321</code></dd>
+                  </div>
+                  <div>
+                    <dt>Process</dt>
+                    <dd id="runtime-process-text">Waiting for daemon status</dd>
+                  </div>
+                  <div>
+                    <dt>Browser</dt>
+                    <dd><code id="browser-path-text">Detecting local Chromium binary</code></dd>
+                  </div>
+                </dl>
+              </article>
+            </section>
+
+            <section class="stack">
+              <article class="panel">
+                <h2>MCP client config</h2>
+                <p class="muted">
+                  Connect an MCP client over local Streamable HTTP with a bearer token or over stdio.
+                </p>
+
+                <div class="segmented" role="group" aria-label="MCP transport">
+                  <button
+                    id="transport-http-btn"
+                    type="button"
+                    data-transport="http"
+                    aria-pressed="true"
+                  >
+                    Streamable HTTP
+                  </button>
+                  <button
+                    id="transport-stdio-btn"
+                    type="button"
+                    data-transport="stdio"
+                    aria-pressed="false"
+                  >
+                    Stdio
+                  </button>
+                </div>
+
+                <div class="panel terminal">
+                  <div class="terminal-bar">
+                    <span id="mcp-config-label" class="mono">http://127.0.0.1:4321/mcp</span>
+                    <button id="copy-snippet-btn" class="button small" type="button">
+                      Copy JSON
+                    </button>
+                  </div>
+                  <pre><code id="active-mcp-snippet">Loading configuration</code></pre>
+                </div>
+              </article>
+            </section>
+          </div>
+        </section>
+
+        <!-- View 2: Profiles -->
+        <section
+          id="panel-profiles"
+          class="tab-panel is-hidden"
+          role="tabpanel"
+          aria-labelledby="tab-profiles"
+        >
+          <div class="page-intro">
+            <h1>Profiles</h1>
+            <p class="lede">
+              Each profile has its own browser data directory and keeps its local sign-in session.
             </p>
-            <div class="code-block-wrap">
-              <div class="code-toolbar">
-                <span class="code-label">Streamable HTTP (JSON)</span>
-                <button id="copy-http-snippet-btn" class="btn btn-secondary btn-sm" type="button">
-                  Copy JSON
-                </button>
+          </div>
+
+          <div class="page-columns">
+            <section class="stack">
+              <article class="panel">
+                <div class="heading-row">
+                  <h2>Browser profiles</h2>
+                  <span id="profiles-summary-count" class="badge">0 profiles</span>
+                </div>
+                <div id="profiles-list" class="items"></div>
+                <div class="panel-footer">
+                  <button class="text-link" type="button" data-nav-target="clients">
+                    Review origin grants
+                  </button>
+                </div>
+              </article>
+            </section>
+
+            <section class="stack">
+              <article class="panel">
+                <h2>Open a dedicated profile</h2>
+                <p class="muted">
+                  Create a profile with a clear name, launch its browser window, and sign in directly there.
+                </p>
+                <form id="create-profile-form" class="stacked-form">
+                  <label class="field">
+                    <span class="field-label">Display name</span>
+                    <input
+                      id="profile-name-input"
+                      name="name"
+                      type="text"
+                      placeholder="Vendor Portal"
+                      maxlength="80"
+                      required
+                    />
+                  </label>
+                  <label class="field">
+                    <span class="field-label">Profile ID (optional)</span>
+                    <input
+                      id="profile-id-input"
+                      name="id"
+                      type="text"
+                      placeholder="vendor-portal"
+                      pattern="[a-zA-Z0-9][a-zA-Z0-9_\-]{0,63}"
+                      maxlength="64"
+                    />
+                  </label>
+                  <div class="actions">
+                    <button class="button primary" type="submit">Create profile</button>
+                  </div>
+                </form>
+              </article>
+
+              <article class="panel">
+                <h2>When a site signs you out</h2>
+                <p class="muted">
+                  Launch or reopen the same profile and complete sign-in inside its browser window.
+                  Once signed in, retry the agent request without changing your origin policy.
+                </p>
+              </article>
+            </section>
+          </div>
+        </section>
+
+        <!-- View 3: Clients & Policies -->
+        <section
+          id="panel-clients"
+          class="tab-panel is-hidden"
+          role="tabpanel"
+          aria-labelledby="tab-clients"
+        >
+          <div class="page-intro">
+            <h1>Clients &amp; Policies</h1>
+            <p class="lede">
+              See who can use each profile, which origins they can reach, and which writes need review.
+            </p>
+          </div>
+
+          <div id="token-banner" class="panel token-banner is-hidden" role="alert">
+            <div class="token-banner-body">
+              <div class="heading-row">
+                <h2>One-time client bearer token</h2>
+                <span class="badge good">Shown once</span>
               </div>
-              <pre id="snippet-http" class="code-block">Loading…</pre>
+              <p class="muted">
+                Store this token now. HansOnHub saves only a salted hash and cannot display it again.
+              </p>
+              <code id="created-token-value" class="token-box"></code>
             </div>
-            <div class="code-block-wrap">
-              <div class="code-toolbar">
-                <span class="code-label">Stdio Transport (JSON)</span>
-                <button id="copy-stdio-snippet-btn" class="btn btn-secondary btn-sm" type="button">
-                  Copy JSON
-                </button>
-              </div>
-              <pre id="snippet-stdio" class="code-block">Loading…</pre>
-            </div>
-          </article>
-
-          <article class="card">
-            <div class="card-header">
-              <h2>Quick Start</h2>
-              <span class="badge badge-teal">Guest Mode</span>
-            </div>
-            <ol class="checklist">
-              <li>Create a dedicated browser profile and launch Chromium.</li>
-              <li>Sign in manually to your target site inside that browser window.</li>
-              <li>Create an MCP client and copy its one-time bearer token.</li>
-              <li>Grant an explicit origin policy (read-only or approval-gated writes).</li>
-              <li>Paste the MCP JSON snippet into your agent client and verify a read.</li>
-            </ol>
-
-            <div class="divider"></div>
-
-            <div class="card-header compact">
-              <h3>Browser Runtime</h3>
-              <span id="browser-kind-badge" class="badge badge-neutral">Checking…</span>
-            </div>
-            <p id="browser-path-text" class="mono-meta">Detecting local Chromium binary…</p>
-
-            <div class="action-row">
-              <button id="stop-daemon-btn" class="btn btn-danger-outline btn-sm" type="button">
-                Stop Daemon (Keep Browsers)
+            <div class="actions">
+              <button id="copy-created-token-btn" class="button primary small" type="button">
+                Copy token
+              </button>
+              <button id="dismiss-token-banner-btn" class="button small" type="button">
+                Dismiss
               </button>
             </div>
-          </article>
-        </div>
-      </section>
-
-      <!-- View 2: Profiles -->
-      <section id="panel-profiles" class="tab-panel is-hidden" role="tabpanel" aria-labelledby="tab-profiles">
-        <article class="card">
-          <div class="card-header">
-            <h2>Create Profile</h2>
-            <span class="muted-text">Dedicated Chromium user-data directory</span>
           </div>
-          <form id="create-profile-form" class="inline-form">
-            <label class="field">
-              <span class="field-label">Display Name</span>
-              <input
-                id="profile-name-input"
-                name="name"
-                type="text"
-                placeholder="e.g. Work Portal"
-                maxlength="80"
-                required
-              />
-            </label>
-            <label class="field">
-              <span class="field-label">Profile ID (optional)</span>
-              <input
-                id="profile-id-input"
-                name="id"
-                type="text"
-                placeholder="e.g. work-portal"
-                pattern="[a-zA-Z0-9][a-zA-Z0-9_\-]{0,63}"
-                maxlength="64"
-              />
-            </label>
-            <div class="form-actions">
-              <button class="btn btn-primary" type="submit">Create Profile</button>
-            </div>
-          </form>
-        </article>
 
-        <article class="card">
-          <div class="card-header">
-            <h2>Browser Profiles</h2>
-            <span id="profiles-summary-count" class="muted-text">0 profiles</span>
+          <div class="page-columns">
+            <section class="stack">
+              <article class="panel">
+                <div class="heading-row">
+                  <h2>Active origin policies</h2>
+                  <span id="policies-summary-count" class="badge">0 active</span>
+                </div>
+                <div class="table-wrap" tabindex="0" aria-label="Active origin policies table">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th scope="col">Client</th>
+                        <th scope="col">Profile</th>
+                        <th scope="col">Origin</th>
+                        <th scope="col">Access</th>
+                        <th scope="col">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody id="policies-table-body"></tbody>
+                  </table>
+                </div>
+              </article>
+
+              <article class="panel">
+                <div class="heading-row">
+                  <h2>MCP clients</h2>
+                  <span id="clients-summary-count" class="badge">0 active</span>
+                </div>
+                <form id="create-client-form" class="inline-form">
+                  <label class="field field-grow">
+                    <span class="field-label">New client name</span>
+                    <input
+                      id="client-name-input"
+                      name="name"
+                      type="text"
+                      placeholder="Codex workstation"
+                      maxlength="80"
+                      required
+                    />
+                  </label>
+                  <div class="form-actions">
+                    <button class="button primary" type="submit">Create client</button>
+                  </div>
+                </form>
+                <div id="clients-list" class="items"></div>
+              </article>
+            </section>
+
+            <section class="stack">
+              <article class="panel">
+                <div class="heading-row">
+                  <h2>Grant origin scope</h2>
+                  <span class="badge">Default deny</span>
+                </div>
+
+                <form id="grant-policy-form" class="stacked-form">
+                  <label class="field">
+                    <span class="field-label">MCP client</span>
+                    <select id="policy-client-select" name="clientId" required></select>
+                  </label>
+                  <label class="field">
+                    <span class="field-label">Browser profile</span>
+                    <select id="policy-profile-select" name="profileId" required></select>
+                  </label>
+
+                  <label class="field">
+                    <span class="field-label">Allowed origin (scheme, host, optional port)</span>
+                    <input
+                      id="policy-origin-input"
+                      name="origin"
+                      type="url"
+                      placeholder="https://portal.example.com"
+                      required
+                    />
+                  </label>
+
+                  <label class="field">
+                    <span class="field-label">Write interaction mode</span>
+                    <select id="policy-interact-select" name="interactMode">
+                      <option value="deny">Deny writes (read only)</option>
+                      <option value="approve" selected>Require operator approval</option>
+                      <option value="allow">Allow unattended writes</option>
+                    </select>
+                  </label>
+
+                  <label class="checkbox-field">
+                    <input id="policy-read-checkbox" name="readAllowed" type="checkbox" checked />
+                    <span>Allow page reads and screenshots</span>
+                  </label>
+
+                  <div class="preview-well" aria-live="polite">
+                    <p class="preview-heading">Preview a grant</p>
+                    <div class="flow">
+                      <b id="preview-client-chip">Select client</b>
+                      <span aria-hidden="true">-&gt;</span>
+                      <b id="preview-profile-chip">Select profile</b>
+                    </div>
+                    <dl class="key-values compact">
+                      <div>
+                        <dt>Origin</dt>
+                        <dd><code id="preview-origin-text">Enter an origin URL</code></dd>
+                      </div>
+                      <div>
+                        <dt>Enforcement</dt>
+                        <dd><span id="preview-access-badge" class="badge warn">Read &amp; review</span></dd>
+                      </div>
+                    </dl>
+                    <p id="preview-enforcement-copy" class="muted">
+                      Page reads are allowed. Each write waits for a matching one-time approval.
+                    </p>
+                  </div>
+
+                  <div class="actions">
+                    <button class="button primary" type="submit">Grant policy</button>
+                  </div>
+                </form>
+              </article>
+            </section>
           </div>
-          <div id="profiles-list" class="stack-list"></div>
-        </article>
-      </section>
+        </section>
 
-      <!-- View 3: Clients & Policies -->
-      <section id="panel-clients" class="tab-panel is-hidden" role="tabpanel" aria-labelledby="tab-clients">
-        <div id="token-banner" class="alert-banner is-hidden" role="alert">
-          <div class="alert-banner-body">
-            <strong>One-time client bearer token</strong>
-            <p class="muted-text">
-              Store this token now. HansOnHub stores only its hash and will never display it again.
+        <!-- View 4: Approvals -->
+        <section
+          id="panel-approvals"
+          class="tab-panel is-hidden"
+          role="tabpanel"
+          aria-labelledby="tab-approvals"
+        >
+          <div class="page-intro">
+            <h1>Approvals</h1>
+            <p class="lede">
+              Review one requested write at a time. A decision applies to the shown request.
             </p>
-            <code id="created-token-value" class="token-box"></code>
           </div>
-          <div class="alert-banner-actions">
-            <button id="copy-created-token-btn" class="btn btn-primary btn-sm" type="button">
-              Copy Token
-            </button>
-            <button id="dismiss-token-banner-btn" class="btn btn-ghost btn-sm" type="button">
-              Dismiss
-            </button>
-          </div>
-        </div>
 
-        <div class="two-col-grid">
-          <article class="card">
-            <div class="card-header">
-              <h2>MCP Clients</h2>
-              <span id="clients-summary-count" class="muted-text">0 active</span>
+          <div class="page-columns">
+            <section class="stack">
+              <article id="approval-receipt-card" class="panel decision-card">
+                <div id="approval-receipt-content"></div>
+              </article>
+            </section>
+
+            <section class="stack">
+              <article class="panel">
+                <div class="heading-row">
+                  <h2>Queue</h2>
+                  <div class="inline-controls">
+                    <label class="sr-only" for="approval-status-filter">Filter approvals</label>
+                    <select id="approval-status-filter" class="compact-select">
+                      <option value="pending" selected>Pending only</option>
+                      <option value="">All statuses</option>
+                    </select>
+                    <button id="refresh-approvals-btn" class="button small" type="button">
+                      Refresh
+                    </button>
+                  </div>
+                </div>
+                <div id="approvals-list" class="items"></div>
+              </article>
+
+              <article class="panel">
+                <h2>Bound to the request</h2>
+                <p class="muted">
+                  The client, profile, origin, action, and target must match when the client retries.
+                  Each approval is consumed after one matching execution.
+                </p>
+                <div class="panel-footer">
+                  <button class="text-link" type="button" data-nav-target="clients">
+                    Inspect origin policies
+                  </button>
+                </div>
+              </article>
+            </section>
+          </div>
+        </section>
+
+        <!-- View 5: Data & Privacy -->
+        <section
+          id="panel-privacy"
+          class="tab-panel is-hidden"
+          role="tabpanel"
+          aria-labelledby="tab-privacy"
+        >
+          <div class="page-intro">
+            <h1>Data &amp; Privacy</h1>
+            <p class="lede">
+              Review local storage boundaries, telemetry preferences, and the minimal decision history.
+            </p>
+          </div>
+
+          <div class="page-columns">
+            <section class="stack">
+              <article class="panel">
+                <div class="heading-row">
+                  <h2>Where data lives</h2>
+                  <span class="badge good">Local only</span>
+                </div>
+                <dl class="key-values">
+                  <div>
+                    <dt>Browser profile disk</dt>
+                    <dd>
+                      Site cookies and local storage stay in each dedicated profile directory on this
+                      machine. Never copied to SQLite or exported.
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Local SQLite</dt>
+                    <dd>
+                      Profile metadata, salted client token hashes, origin grants, single-use approvals,
+                      and local settings. Plaintext tokens, URL paths, page text, and form secrets are
+                      excluded.
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Cloud control plane</dt>
+                    <dd>
+                      Not active in local guest mode. Zero browser sessions, page reads, or audit rows
+                      leave loopback.
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Minimal audit</dt>
+                    <dd>
+                      Canonical origin (scheme, host, port), action name, decision, and reason code only.
+                    </dd>
+                  </div>
+                </dl>
+              </article>
+            </section>
+
+            <section class="stack">
+              <article class="panel">
+                <div class="heading-row">
+                  <h2>Privacy controls</h2>
+                  <span id="telemetry-badge" class="badge good">Telemetry off</span>
+                </div>
+
+                <div class="setting-row">
+                  <div>
+                    <h3 class="setting-title">Anonymous diagnostics telemetry</h3>
+                    <p class="muted">
+                      Off by default. Never includes URLs, client tokens, cookies, or page content.
+                    </p>
+                  </div>
+                  <label class="switch">
+                    <input id="telemetry-toggle" type="checkbox" />
+                    <span id="telemetry-state-label" class="switch-label">OFF</span>
+                  </label>
+                </div>
+
+                <div class="actions">
+                  <button id="export-privacy-btn" class="button" type="button">
+                    Export privacy JSON
+                  </button>
+                </div>
+              </article>
+
+              <article class="panel danger-panel">
+                <h2>Reset guest data</h2>
+                <p class="muted">
+                  Stops active browsers and clears all local profiles, MCP clients, origin policies,
+                  approvals, and audit records. Confirmation is required before clearing data.
+                </p>
+                <div class="actions">
+                  <button id="open-reset-modal-btn" class="button danger-solid" type="button">
+                    Reset guest data
+                  </button>
+                </div>
+              </article>
+            </section>
+          </div>
+
+          <article class="panel">
+            <div class="heading-row">
+              <h2>Minimal audit log</h2>
+              <span class="muted mono">Origin + action + decision only</span>
             </div>
-            <form id="create-client-form" class="inline-form">
-              <label class="field field-grow">
-                <span class="field-label">Client Name</span>
-                <input
-                  id="client-name-input"
-                  name="name"
-                  type="text"
-                  placeholder="e.g. Codex Workstation"
-                  maxlength="80"
-                  required
-                />
-              </label>
-              <div class="form-actions">
-                <button class="btn btn-primary" type="submit">Create Client</button>
-              </div>
-            </form>
-            <div id="clients-list" class="stack-list"></div>
-          </article>
-
-          <article class="card">
-            <div class="card-header">
-              <h2>Grant Origin Policy</h2>
-              <span class="badge badge-neutral">Default Deny</span>
-            </div>
-            <form id="grant-policy-form" class="stacked-form">
-              <div class="form-row-2">
-                <label class="field">
-                  <span class="field-label">MCP Client</span>
-                  <select id="policy-client-select" name="clientId" required></select>
-                </label>
-                <label class="field">
-                  <span class="field-label">Browser Profile</span>
-                  <select id="policy-profile-select" name="profileId" required></select>
-                </label>
-              </div>
-              <label class="field">
-                <span class="field-label">Allowed Origin (scheme + host + optional port)</span>
-                <input
-                  id="policy-origin-input"
-                  name="origin"
-                  type="url"
-                  placeholder="https://portal.example.com"
-                  required
-                />
-              </label>
-              <div class="form-row-2">
-                <label class="field">
-                  <span class="field-label">Write Interaction Mode</span>
-                  <select id="policy-interact-select" name="interactMode">
-                    <option value="deny">Deny writes (Read-only)</option>
-                    <option value="approve" selected>Require operator approval</option>
-                    <option value="allow">Allow unattended writes</option>
-                  </select>
-                </label>
-                <label class="checkbox-field">
-                  <input id="policy-read-checkbox" name="readAllowed" type="checkbox" checked />
-                  <span>Allow page read &amp; screenshots</span>
-                </label>
-              </div>
-              <div class="form-actions">
-                <button class="btn btn-primary" type="submit">Grant Policy</button>
-              </div>
-            </form>
-          </article>
-        </div>
-
-        <article class="card">
-          <div class="card-header">
-            <h2>Active Origin Policies</h2>
-            <span id="policies-summary-count" class="muted-text">0 policies</span>
-          </div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Client</th>
-                  <th>Profile</th>
-                  <th>Origin</th>
-                  <th>Read</th>
-                  <th>Writes</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody id="policies-table-body"></tbody>
-            </table>
-          </div>
-        </article>
-      </section>
-
-      <!-- View 4: Pending Approvals -->
-      <section id="panel-approvals" class="tab-panel is-hidden" role="tabpanel" aria-labelledby="tab-approvals">
-        <article class="card">
-          <div class="card-header">
-            <h2>Write Approval Queue</h2>
-            <div class="inline-controls">
-              <label class="sr-only" for="approval-status-filter">Filter approvals</label>
-              <select id="approval-status-filter" class="compact-select">
-                <option value="pending" selected>Pending only</option>
-                <option value="">All statuses</option>
-              </select>
-              <button id="refresh-approvals-btn" class="btn btn-secondary btn-sm" type="button">
-                Refresh Queue
-              </button>
-            </div>
-          </div>
-          <p class="muted-text">
-            Each approval is single-use and cryptographically bound to one client, profile, origin, action, and target.
-          </p>
-          <div id="approvals-list" class="stack-list"></div>
-        </article>
-      </section>
-
-      <!-- View 5: Data & Privacy -->
-      <section id="panel-privacy" class="tab-panel is-hidden" role="tabpanel" aria-labelledby="tab-privacy">
-        <div class="two-col-grid">
-          <article class="card">
-            <div class="card-header">
-              <h2>Local Data Boundary</h2>
-              <span class="badge badge-teal">Zero Cloud Storage</span>
-            </div>
-            <div class="table-wrap">
-              <table class="data-table">
+            <div class="table-wrap" tabindex="0" aria-label="Minimal audit log table">
+              <table class="audit-table">
                 <thead>
                   <tr>
-                    <th>Boundary</th>
-                    <th>Stored Locally</th>
-                    <th>Never Stored in DB/Audit</th>
+                    <th scope="col">Time</th>
+                    <th scope="col">Action</th>
+                    <th scope="col">Client</th>
+                    <th scope="col">Profile</th>
+                    <th scope="col">Origin</th>
+                    <th scope="col">Decision</th>
+                    <th scope="col">Reason</th>
                   </tr>
                 </thead>
-                <tbody>
-                  <tr>
-                    <td>Chromium Profile</td>
-                    <td>Session cookies &amp; site storage on host disk</td>
-                    <td>Not copied to SQLite or exported</td>
-                  </tr>
-                  <tr>
-                    <td>Control SQLite</td>
-                    <td>Profiles, hashed client tokens, origin policies, minimal audit</td>
-                    <td>Plaintext tokens, URL paths/queries, page text, form secrets</td>
-                  </tr>
-                  <tr>
-                    <td>Telemetry</td>
-                    <td>Opt-in setting (OFF by default)</td>
-                    <td>URLs, page payloads, credentials, PII</td>
-                  </tr>
-                </tbody>
+                <tbody id="audit-table-body"></tbody>
               </table>
             </div>
           </article>
+        </section>
+      </main>
+    </div>
 
-          <article class="card">
-            <div class="card-header">
-              <h2>Privacy Controls</h2>
-            </div>
-
-            <div class="setting-row">
-              <div>
-                <strong>Anonymous Diagnostics Telemetry</strong>
-                <p class="muted-text">Disabled by default. Never includes URLs, tokens, or page content.</p>
-              </div>
-              <label class="switch">
-                <input id="telemetry-toggle" type="checkbox" />
-                <span class="switch-label" id="telemetry-state-label">OFF</span>
-              </label>
-            </div>
-
-            <div class="divider"></div>
-
-            <div class="action-row wrap">
-              <button id="export-privacy-btn" class="btn btn-secondary" type="button">
-                Export Privacy JSON
-              </button>
-              <button id="open-reset-modal-btn" class="btn btn-danger" type="button">
-                Reset Guest Data
-              </button>
-            </div>
-          </article>
-        </div>
-
-        <article class="card">
-          <div class="card-header">
-            <h2>Minimal Audit Log</h2>
-            <span class="muted-text">Origin + action + decision only (zero paths or payloads)</span>
-          </div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Time</th>
-                  <th>Action</th>
-                  <th>Client</th>
-                  <th>Profile</th>
-                  <th>Origin</th>
-                  <th>Decision</th>
-                  <th>Reason</th>
-                </tr>
-              </thead>
-              <tbody id="audit-table-body"></tbody>
-            </table>
-          </div>
-        </article>
-      </section>
-    </main>
+    <div id="toast-region" class="toast-region" role="status" aria-live="polite"></div>
 
     <!-- Admin Token Sign-In Modal -->
-    <div id="auth-modal" class="modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
-      <div class="modal-card">
-        <h2 id="auth-modal-title">Connect to Local Daemon</h2>
-        <p class="muted-text">
-          Enter the local admin token from your CLI output or <code>admin.token</code> file to open an HttpOnly session cookie.
+    <div
+      id="auth-modal"
+      class="modal-backdrop is-hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="auth-modal-title"
+    >
+      <div class="modal-card panel">
+        <h2 id="auth-modal-title">Connect to local daemon</h2>
+        <p class="muted">
+          Enter the local admin token from your CLI output or <code>admin.token</code> file to open
+          an HttpOnly session cookie.
         </p>
         <form id="auth-form" class="stacked-form">
           <label class="field">
-            <span class="field-label">Admin Bootstrap Token</span>
+            <span class="field-label">Admin bootstrap token</span>
             <input
               id="admin-token-input"
               type="password"
@@ -483,25 +673,32 @@
               required
             />
           </label>
-          <p id="auth-error-text" class="error-text is-hidden"></p>
+          <p id="auth-error-text" class="error-text is-hidden" role="alert"></p>
           <div class="modal-actions">
-            <button class="btn btn-primary" type="submit">Authenticate</button>
+            <button id="cancel-auth-btn" class="button" type="button">Close</button>
+            <button class="button primary" type="submit">Authenticate</button>
           </div>
         </form>
       </div>
     </div>
 
     <!-- Reset Guest Data Confirmation Modal -->
-    <div id="reset-modal" class="modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="reset-modal-title">
-      <div class="modal-card">
-        <h2 id="reset-modal-title">Reset Local Guest Data</h2>
-        <p class="muted-text">
-          This clears all local profiles metadata, MCP clients, origin policies, approvals, and audit records from SQLite.
-          Type <code>RESET_LOCAL_DATA</code> to confirm.
+    <div
+      id="reset-modal"
+      class="modal-backdrop is-hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="reset-modal-title"
+    >
+      <div class="modal-card panel danger-panel">
+        <h2 id="reset-modal-title">Reset local guest data</h2>
+        <p class="muted">
+          This clears all local profile directories, profile metadata, MCP clients, origin policies,
+          approvals, and audit records. Type <code>RESET_LOCAL_DATA</code> to confirm.
         </p>
         <form id="reset-form" class="stacked-form">
           <label class="field">
-            <span class="field-label">Confirmation Phrase</span>
+            <span class="field-label">Confirmation phrase</span>
             <input
               id="reset-confirm-input"
               type="text"
@@ -511,8 +708,8 @@
             />
           </label>
           <div class="modal-actions">
-            <button id="cancel-reset-btn" class="btn btn-secondary" type="button">Cancel</button>
-            <button class="btn btn-danger" type="submit">Confirm Reset</button>
+            <button id="cancel-reset-btn" class="button" type="button">Cancel</button>
+            <button class="button danger-solid" type="submit">Confirm reset</button>
           </div>
         </form>
       </div>
