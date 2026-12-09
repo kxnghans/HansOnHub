@@ -1,6 +1,6 @@
 # Architecture
 
-HansOnHub currently ships the Phase 1 local node runtime implemented in TypeScript on Bun (`src/`). Remote control-plane components remain design targets for later milestones in the [delivery checklist](checklist.md).
+HansOnHub implements the Phase 1 local node runtime (`src/`) and the opt-in Phase 2 Supabase control-plane foundation ([0001_control_plane.sql](../supabase/migrations/0001_control_plane.sql) and `src/cloud/`). Guest mode runs offline by default with zero outbound cloud calls unless `HANSON_SUPABASE_URL` and `HANSON_SUPABASE_ANON_KEY` are configured. Remote relay routing, the signed-in web dashboard UI, and billing remain planned in the [delivery checklist](checklist.md).
 
 ## Local node (implemented)
 
@@ -26,27 +26,35 @@ flowchart LR
 
 ### Runtime boundaries and modules
 
-- **Contracts (`src/contracts/`)**: UI-independent domain types, Zod boundary schemas, canonical origin normalizers (HTTP/HTTPS and WebSocket), path traversal guards (`paths.ts`), and shared MCP onboarding snippet generation (`onboarding.ts`).
-- **Core persistence and policy (`src/core/`)**: `bun:sqlite` WAL database (`db.ts`, `store.ts`) storing profiles, SHA-256 hashed client bearer tokens, canonical origin grants, single-use write approvals, minimal audit logs, and telemetry settings (default `false`). `policy.ts` enforces default-deny exact origin matching across navigations, network requests, WebSocket upgrades, and interactions. `redaction.ts` strips secrets, cookies, credentials, and URL query strings from errors and diagnostics.
-- **Detached browser runtime (`src/browser/`)**: Discovers Playwright Chromium, Chrome, or Edge (`discovery.ts`) and launches Chromium detached with a dedicated `--user-data-dir` and loopback `--remote-debugging-port` persisted to `<profileId>.runtime.json` (`launcher.ts`). Connecting via `playwright-core` `connectOverCDP` lets daemon restarts detach and reattach to the same Chromium process without dropping authenticated cookies. `tab-manager.ts` isolates each `(profileId, clientId)` into an owned tab and serializes concurrent tab operations. `interceptor.ts` enforces live policy via CDP `Fetch.enable`, Playwright `context.route`, `page.routeWebSocket`, Service Worker bypass, a non-configurable init script that blocks `Worker`, `SharedWorker`, and `ServiceWorker` registration across redirects and iframes, per-page CDP Fetch response filtering for download headers (without blocking operator manual downloads), and fail-closed `rel="noopener"` popup attribution (arming popup guards before releasing the popup's first request). Releasing a profile (or closing an agent tab) closes its agent pages and popups before dropping their guards. `page-ops.ts` bounds page text, accessibility snapshots, and screenshots, detects `needs_reauth` states, authorizes interactions against the target element's own frame, and gates writes on single-use operator approvals.
-- **Local server and guest dashboard (`src/server/`, `src/dashboard/`)**: `Bun.serve` binds strictly to loopback (`127.0.0.1` by default) and validates `Host`, exact `Origin`, and `Sec-Fetch-Site` headers against DNS rebinding and cross-port CSRF. Exposes Streamable HTTP MCP at `/mcp` (plus stdio via `hanson mcp --client <id>`), Admin REST routes at `/api/*`, and an offline, zero-CDN Guest Dashboard at `/` with strict CSP and an `HttpOnly; SameSite=Strict` session cookie that holds a per-daemon secret, never the persistent admin token. Dashboard assets are read from disk during development and embedded via Bun text imports for compiled executables.
-- **CLI and diagnostics (`src/cli/`, `src/bootstrap.ts`)**: `hanson up` starts the loopback daemon, creates a default guest profile and initial client when absent, and prints the dashboard bootstrap URL and MCP config snippets. `hanson doctor --json` checks Bun/SQLite, local browsers, loopback port conflicts, stale daemon or browser lock files (`--fix-stale`), and MCP config state without leaking tokens, cookies, or page content.
+- `src/contracts/`: UI-independent domain types, Zod boundary schemas (`schemas.ts`, `cloud.ts`), canonical origin normalizers for HTTP/HTTPS and WebSocket URLs, path traversal guards (`paths.ts`), and MCP onboarding snippet generation (`onboarding.ts`).
+- `src/core/`: `bun:sqlite` WAL database (`db.ts`, `store.ts`) holding profiles, SHA-256 hashed client bearer tokens, canonical origin grants, single-use write approvals, minimal audit logs, and telemetry settings (default `false`). `policy.ts` enforces default-deny exact origin matching across navigations, network requests, WebSocket upgrades, and interactions. `redaction.ts` strips secrets, cookies, credentials, and URL query strings from errors and diagnostics.
+- `src/browser/`: Finds Playwright Chromium, Chrome, or Edge (`discovery.ts`) and launches Chromium detached with a dedicated `--user-data-dir` and loopback `--remote-debugging-port` saved in `<profileId>.runtime.json` (`launcher.ts`). Connecting through `playwright-core` `connectOverCDP` lets daemon restarts detach and reattach to the same Chromium process without dropping authenticated cookies. `tab-manager.ts` isolates each `(profileId, clientId)` into an owned tab and serializes concurrent tab operations. `interceptor.ts` enforces live policy via CDP `Fetch.enable`, Playwright `context.route`, `page.routeWebSocket`, Service Worker bypass, a non-configurable init script that blocks `Worker`, `SharedWorker`, and `ServiceWorker` registration across redirects and iframes, per-page CDP Fetch response filtering for download headers (leaving operator manual downloads intact), and fail-closed `rel="noopener"` popup attribution that arms popup guards before releasing the popup's first request. Releasing a profile or closing an agent tab closes its agent pages and popups before dropping their guards. `page-ops.ts` bounds page text, accessibility snapshots, and screenshots, detects `needs_reauth` states, authorizes interactions against the target element's own frame, and gates writes on single-use operator approvals.
+- `src/server/` and `src/dashboard/`: `Bun.serve` binds to loopback (`127.0.0.1` by default) and validates `Host`, exact `Origin`, and `Sec-Fetch-Site` headers against DNS rebinding and cross-port CSRF. The server exposes Streamable HTTP MCP at `/mcp` (alongside stdio via `hanson mcp --client <id>`), Admin REST routes at `/api/*`, and an offline, zero-CDN Guest Dashboard at `/` with strict CSP and an `HttpOnly; SameSite=Strict` session cookie carrying a per-daemon secret rather than the persistent admin token. Dashboard assets load from disk during development and compile into the standalone binary via Bun text imports.
+- `src/cloud/`: Opt-in configuration inspector (`config.ts`), outbound data-boundary firewall (`sanitizer.ts`), and native-fetch Supabase PostgREST client (`sync.ts`). Makes zero network calls in Guest Mode.
+- `src/cli/` and `src/bootstrap.ts`: `hanson up` starts the loopback daemon, creates a default guest profile and initial client when absent, and prints the dashboard bootstrap URL and MCP config snippets. `hanson cloud status [--json] [--check]` reports Guest vs Connected status without exposing keys. `hanson doctor --json` checks Bun/SQLite, local browsers, loopback port conflicts, stale daemon or browser lock files (`--fix-stale`), MCP config state, and `cloud_sync` config validity without making outbound network calls or leaking tokens, cookies, or page content.
 
-## Connected control plane (planned)
+## Connected control plane (foundation implemented, relay planned)
 
 ```mermaid
 flowchart LR
-    Client(["Remote MCP Client"]) --> Relay(["Cloudflare Workers<br/>and Durable Objects"])
-    Relay --> NodeAuth{{"Paired Node &<br/>Client Identity"}}
-    NodeAuth --> Daemon(["Local Bun Daemon"])
-    Daemon --> Browser(["Dedicated Chromium"])
-    User(["Operator"]) --> Dashboard(["Web Dashboard / PWA"])
-    Dashboard --> Auth{{"Supabase Auth<br/>and Authorization"}}
-    Auth --> DB[("Supabase Postgres<br/>Control Metadata")]
-    Dashboard --> Relay
+    Daemon(["Local Bun Daemon<br/>Guest Mode Default"]) --> Sanitizer{{"Outbound Boundary Firewall<br/>src/cloud/sanitizer.ts"}}
+    Sanitizer --> SyncClient[["Opt-In PostgREST Client<br/>src/cloud/sync.ts"]]
+    SyncClient --> RLS{{"Supabase Auth &<br/>Forced RLS Policies"}}
+    RLS --> DB[("Supabase Postgres<br/>6 Control-Plane Tables")]
+    DB --> PrivacyRPC[["Privacy Export &<br/>Purge RPCs"]]
+    RemoteClient(["Remote MCP Client<br/>Planned"]) -.-> Relay(["Cloudflare Workers &<br/>Durable Objects (Planned)"])
+    Relay -.-> Daemon
+    Operator(["Operator"]) -.-> WebUI(["Hosted Web Dashboard<br/>Planned"])
+    WebUI -.-> RLS
+    WebUI -.-> Relay
 ```
 
-Remote routing comes after local dogfooding proves daily reliability. The planned relay forwards authorized MCP traffic over WebSocket connections while the local daemon remains the enforcement point for profile, origin, and write policies. Hosted browser custody stays deferred until the open questions in [review.md](review.md#hosted-profile-custody) are resolved.
+The control-plane schema and local sync client are built behind an opt-in configuration boundary documented in [.env.example](../.env.example):
+
+- [0001_control_plane.sql](../supabase/migrations/0001_control_plane.sql) defines 6 tables (`operator_accounts`, `nodes`, `node_profiles`, `node_policies`, `approval_requests`, `audit_events`), enables and forces Row-Level Security on all 6 tables with cross-table ownership checks on writes, enforces canonical origin `CHECK` constraints that reject URL paths, queries, fragments, and embedded credentials, provisions `operator_accounts` via `handle_new_auth_user()`, and exposes `SECURITY INVOKER` privacy RPCs (`export_operator_privacy_data()`, which omits `pairing_token_hash`, and `purge_operator_control_data()`).
+- `src/cloud/` (`SupabaseControlPlaneClient` and `sanitizeControlPlaneSnapshot()`) stays inactive in Guest Mode with zero outbound requests. When `HANSON_SUPABASE_URL` and `HANSON_SUPABASE_ANON_KEY` are set, the client enforces bounded timeouts, `redirect: "error"`, redacted error messages, and a whitelist sanitizer that strips URL paths, query strings, fragments, and unwhitelisted fields before pushing node heartbeats, profile health, canonical origin policies, bounded redacted approval summaries (up to 200 characters), and minimal audit rows, or pulling decided approvals.
+
+The Cloudflare Workers and Durable Objects remote MCP relay, node pairing flow, signed-in hosted web dashboard UI, approval notifications, and billing remain planned. Once built, the relay will forward authorized MCP traffic over WebSocket connections while the local daemon stays the enforcement point for profile, origin, and write policies. Hosted browser custody remains deferred until the open questions in [review.md](review.md#hosted-profile-custody) are resolved.
 
 ## Data and permissions
 
@@ -55,7 +63,7 @@ Remote routing comes after local dogfooding proves daily reliability. The planne
 | Browser host (`HANSON_HOME`) | Chromium keeps session cookies and storage inside `profiles/<id>/`. Local SQLite (`hanson.db`) holds profiles, hashed bearer tokens, origin policies, write approvals, settings, and minimal audit logs. Deleting a profile removes its on-disk profile directory. |
 | Agent client (`/mcp` and stdio) | Authenticated via Bearer token (HTTP) or active client ID (stdio), re-checked on every tool call. Limited to 6 tools (`list_profiles`, `session_status`, `navigate`, `read_page`, `screenshot`, `interact`). Page text carries an untrusted-content marker; raw CDP and admin config stay outside the agent surface. |
 | Audit and diagnostics | Audit rows store only timestamps, IDs, action names, canonical origins (scheme, host, port), decisions, and reason codes. Full URLs, query parameters, cookies, tokens, passwords, and page bodies are excluded. |
-| Connected control plane (planned) | Will store account, device/profile metadata, scoped policies, and minimal audit records only. Cookies, session tokens, vault credentials, page payloads, screenshots, and private form inputs stay out of cloud storage and telemetry. |
+| Connected control plane (opt-in) | Enforced by [0001_control_plane.sql](../supabase/migrations/0001_control_plane.sql) and `src/cloud/sanitizer.ts`. Stores operator account metadata, paired node and profile health metadata, canonical origin policies, bounded redacted approval requests, and minimal audit rows only. Cookies, session tokens, vault credentials, pairing token hashes (excluded from privacy exports), full URLs, page payloads, screenshots, and private form inputs never leave the local host. Guest Mode makes zero outbound cloud calls by default. |
 
 ## Stack status
 
@@ -65,4 +73,5 @@ Remote routing comes after local dogfooding proves daily reliability. The planne
 | Browser engine | Dedicated Chromium via `playwright-core` `connectOverCDP` plus CDP `Fetch.enable` and `routeWebSocket`. Verified on Windows with Playwright Chromium. |
 | MCP transport | Official `@modelcontextprotocol/sdk` (`WebStandardStreamableHTTPServerTransport` at `/mcp` and `StdioServerTransport` via `hanson mcp`). Verified with the SDK client. |
 | Local guest dashboard | Static HTML, CSS, and vanilla ES module JS served offline over loopback with strict CSP and zero external CDN calls. |
-| Public site, relay, and billing | Planned for Phase 2+ (Cloudflare Pages/Workers, Supabase, Stripe, optional PostHog with opt-out). Local `telemetryEnabled` defaults to `false` with zero outbound network telemetry in Phase 1. |
+| Control-plane database and sync | Supabase Postgres ([0001_control_plane.sql](../supabase/migrations/0001_control_plane.sql)) with forced RLS, canonical origin `CHECK` constraints, and privacy RPCs; opt-in native-fetch adapter in `src/cloud/` plus `hanson cloud status` and `doctor` `cloud_sync`. Guest Mode stays offline by default. |
+| Public site, relay, hosted UI, and billing | Planned for Phase 2+ (Cloudflare Pages/Workers and Durable Objects relay, signed-in hosted web dashboard UI, Stripe billing, optional opt-in telemetry). Local `telemetryEnabled` defaults to `false`. |
