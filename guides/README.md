@@ -1,29 +1,34 @@
 # HansOnHub user guide
 
-## What you can do today
+## Current status
 
-HansOnHub is in the planning stage. The public repository contains documentation. You can follow [GitHub Releases](https://github.com/kxnghans/HansOnHub/releases) for the first download and setup instructions, or [share a workflow](#share-a-workflow) to help shape it.
+The Phase 1 local gateway is implemented and tested from source on Windows (with Bun and a local Chromium, Chrome, or Edge installation). Prebuilt installers for macOS, Linux, and Windows are not published yet; follow [GitHub Releases](https://github.com/kxnghans/HansOnHub/releases) for packaged downloads or run from source using the commands below.
 
-## How the first version is meant to work
+## How local guest mode works
 
-The first milestone is a read-only workflow for one approved site on your computer. The plan includes guest setup without a HansOnHub account.
+Guest mode runs entirely on your computer with no HansOnHub account required:
 
-1. You sign in to a site you’re authorized to use in a dedicated browser profile on your computer.
-2. You connect your AI assistant through a compatible Model Context Protocol (MCP) client and choose which site it can read. MCP is how the assistant asks HansOnHub for page information.
-3. You ask a question about the page, such as whether an export has finished. The assistant receives the page information you’ve allowed it to read. HansOnHub should block requests to other sites.
+1. Start the local gateway with `bun run cli up`. This launches the loopback daemon (`127.0.0.1:4321`), sets up a default browser profile and MCP client token, and prints the local Guest Dashboard link.
+2. Launch your dedicated browser profile from the dashboard (or `bun run cli profile launch default`) and sign in to the website directly in Chromium.
+3. Grant your MCP client access to that exact site origin (read-only by default, or approval-gated writes).
+4. Connect your AI assistant using the printed Streamable HTTP (`http://127.0.0.1:4321/mcp`) or stdio (`hanson mcp --client <id>`) configuration.
 
-The first milestone will test whether a session can still serve a read after HansOnHub restarts. If the website itself signs you out, the planned flow asks you to sign back in. The computer running the browser needs to be awake for local access.
+HansOnHub blocks navigations, redirects, iframes, popups, and WebSockets to any origin you have not explicitly granted. Agent tabs cannot start web workers or downloads. Detached Chromium sessions stay alive if the local daemon restarts and reattach automatically; the assistant's own tabs close when the daemon stops. If the website signs you out, `session_status` reports `needs_reauth` so you can sign back in directly in the browser.
+
+Read-only access limits what the assistant can click or type, not what a site does when a page loads. A site that changes data on a plain link visit can still do so when the assistant navigates there, so grant read access only to sites you trust with that.
 
 ## Who sees your data
 
-In the local design, the dedicated browser profile stays on your computer. Your assistant receives the approved page data, so choose a site and an assistant you’re comfortable sharing that information with. You enter passwords or complete sign-in prompts directly in the browser.
+- Your dedicated browser profile and session cookies stay on your local disk under `HANSON_HOME` (default `%LOCALAPPDATA%\HansOnHub` on Windows). Because the detached browser exposes an unauthenticated loopback debugging port so HansOnHub can reattach after restarts, any local process on the machine that can reach `127.0.0.1` (including other OS users on a shared computer) can control that browser. Run Phase 1 on a single-user workstation.
+- Your assistant receives only the bounded page text, accessibility snapshot, or screenshot from approved origins. Choose a site and assistant you trust with that page data.
+- Local SQLite stores only profile metadata, hashed client tokens, origin policies, write approvals, settings (telemetry defaults to off), and minimal audit logs without URL paths, query strings, cookies, or page bodies. You can inspect, export as JSON, or wipe all local guest data from the dashboard's Data and Privacy tab.
 
 ## What comes later
 
-Supported operating systems and clients will be listed with setup instructions once they’ve been tested. Connecting from another machine, approving changes to a site, and using a hosted browser are later milestones. [Delivery checklist](../docs/checklist.md)
+Packaged cross-platform releases, Tailscale dogfooding, remote relay routing, and hosted team workflows are tracked in the [delivery checklist](../docs/checklist.md).
 
 ## Share a workflow
 
-Tell us what you want your assistant to read, how you get that information today, and where the current process breaks down. Give a generic example, such as “I check a vendor portal every morning to see whether a report is ready,” and keep account details out of the report. [Open a GitHub issue](https://github.com/kxnghans/HansOnHub/issues/new)
+Tell us what site workflow you want your assistant to check and where manual steps slow you down. Use a generic example and keep account details out of your report: [Open a GitHub issue](https://github.com/kxnghans/HansOnHub/issues/new).
 
 [Back to HansOnHub](../README.md)
