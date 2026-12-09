@@ -32,7 +32,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ["src/dashboard/**/*.js"],
+    files: ["src/dashboard/**/*.js", "site/**/*.js"],
     languageOptions: {
       globals: {
         ...globals.browser,
