@@ -712,15 +712,15 @@ export class ProfileBrowserLauncher {
     let cdpStatus: OwnedCdpProbeResult["status"] = "unreachable";
 
     // Attempt graceful shutdown over CDP first so Chromium flushes cookies/storage cleanly.
+    // Do not mark `stopped = true` until process exit is actually observed below.
     if (cached && cached.browser.isConnected()) {
       verifiedLive = true;
       cdpStatus = "owned";
       try {
         const browserCdp = await cached.browser.newBrowserCDPSession();
         await browserCdp.send("Browser.close");
-        stopped = true;
       } catch {
-        // Fall through to PID termination below.
+        // Fall through to PID verification/termination below.
       }
       await cached.browser.close().catch(() => {});
     } else if (persisted) {
@@ -733,25 +733,25 @@ export class ProfileBrowserLauncher {
           const browserCdp = await tempBrowser.newBrowserCDPSession();
           await browserCdp.send("Browser.close");
           await tempBrowser.close().catch(() => {});
-          stopped = true;
         } catch {
-          // Fall through to PID termination below.
+          // Fall through to PID verification/termination below.
         }
       }
     }
 
     if (verifiedLive && persisted?.pid) {
       const exited = await waitForProcessExit(persisted.pid, SHUTDOWN_WAIT_MS);
-      if (!exited) {
+      if (exited) {
+        stopped = true;
+      } else {
         // Re-verify CDP ownership right before force-killing so a quickly recycled PID is never signaled.
         const stillOwned = (await probeOwnedCdpEndpoint(persisted, 400)) !== null;
         if (stillOwned) {
           await forceKillProcessTree(persisted.pid);
-          await waitForProcessExit(persisted.pid, 2_000);
-          stopped = true;
+          stopped = await waitForProcessExit(persisted.pid, 2_000);
+        } else {
+          stopped = !isProcessAlive(persisted.pid);
         }
-      } else {
-        stopped = true;
       }
     }
 

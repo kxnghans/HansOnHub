@@ -243,16 +243,28 @@ export class SqliteStateStore implements IStateStore {
   }
 
   public getProfile(profileId: string): ProfileRecord | null {
-    // Match case-insensitively so a new lowercase ID can never alias a legacy mixed-case row
-    // on case-insensitive filesystems (Windows, default macOS).
-    const row = this.db
+    // Prefer exact primary-key match; fall back to case-insensitive lookup for legacy mixed-case rows.
+    const exact = this.db
       .query<ProfileRow, [string]>(
         `SELECT id, name, user_data_dir, created_at, updated_at
          FROM profiles
-         WHERE lower(id) = lower(?)`
+         WHERE id = ?`
       )
       .get(profileId);
-    return row ? mapProfileRow(row) : null;
+    if (exact) {
+      return mapProfileRow(exact);
+    }
+
+    const caseFolded = this.db
+      .query<ProfileRow, [string]>(
+        `SELECT id, name, user_data_dir, created_at, updated_at
+         FROM profiles
+         WHERE lower(id) = lower(?)
+         ORDER BY id ASC
+         LIMIT 1`
+      )
+      .get(profileId);
+    return caseFolded ? mapProfileRow(caseFolded) : null;
   }
 
   public createProfile(params: { id?: string; name: string; userDataDir: string }): ProfileRecord {
@@ -314,9 +326,12 @@ export class SqliteStateStore implements IStateStore {
   }
 
   public deleteProfile(profileId: string): boolean {
-    const result = this.db
-      .query(`DELETE FROM profiles WHERE lower(id) = lower(?)`)
-      .run(profileId);
+    const existing = this.getProfile(profileId);
+    if (!existing) {
+      return false;
+    }
+    // Always delete by exact primary key so legacy case-colliding rows are never bulk-deleted.
+    const result = this.db.query(`DELETE FROM profiles WHERE id = ?`).run(existing.id);
     return result.changes > 0;
   }
 
@@ -570,7 +585,7 @@ export class SqliteStateStore implements IStateStore {
       .get(
         candidateId,
         params.clientId,
-        params.profileId,
+        profile.id,
         canonicalOrigin,
         readInt,
         parsedMode.data,
@@ -743,7 +758,7 @@ export class SqliteStateStore implements IStateStore {
       .run(
         id,
         params.clientId,
-        params.profileId,
+        profile.id,
         canonicalOrigin,
         parsedAction.data,
         sanitizedSummary,
@@ -755,7 +770,7 @@ export class SqliteStateStore implements IStateStore {
     return {
       id,
       clientId: params.clientId,
-      profileId: params.profileId,
+      profileId: profile.id,
       origin: canonicalOrigin,
       actionType: parsedAction.data,
       targetSummary: sanitizedSummary,

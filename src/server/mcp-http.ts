@@ -15,6 +15,7 @@ interface BoundMcpSession {
   server: McpServer;
   transport: WebStandardStreamableHTTPServerTransport;
   lastActivityAt: number;
+  inFlightCount: number;
 }
 
 export interface McpHttpHandlerOptions {
@@ -59,7 +60,8 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
   const evictIdleSessions = async (now: number): Promise<void> => {
     const toClose: BoundMcpSession[] = [];
     for (const [id, session] of sessions.entries()) {
-      if (now - session.lastActivityAt > SESSION_IDLE_TTL_MS) {
+      // Never evict a session that currently has an in-flight tool/request response pending.
+      if (session.inFlightCount === 0 && now - session.lastActivityAt > SESSION_IDLE_TTL_MS) {
         sessions.delete(id);
         toClose.push(session);
       }
@@ -71,20 +73,20 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
   };
 
   /**
-   * Synchronously evict the least recently used session(s) right as a validated new session is
-   * inserted so invalid requests never evict active sessions and concurrent initializations
-   * cannot overshoot MAX_ACTIVE_SESSIONS.
+   * Synchronously evict the least recently used idle session(s) right as a validated new session
+   * is inserted. Skips sessions with in-flight requests so pending POST responses are never
+   * stranded; returns false when all MAX_ACTIVE_SESSIONS slots are actively busy.
    */
-  const evictOldestForCapacity = (): void => {
+  const evictOldestForCapacity = (): boolean => {
     if (sessions.size < MAX_ACTIVE_SESSIONS) {
-      return;
+      return true;
     }
-    const oldest = Array.from(sessions.entries()).sort(
-      (a, b) => a[1].lastActivityAt - b[1].lastActivityAt
-    );
+    const candidates = Array.from(sessions.entries())
+      .filter(([, session]) => session.inFlightCount === 0)
+      .sort((a, b) => a[1].lastActivityAt - b[1].lastActivityAt);
     const evicted: BoundMcpSession[] = [];
-    while (sessions.size >= MAX_ACTIVE_SESSIONS && oldest.length > 0) {
-      const next = oldest.shift();
+    while (sessions.size >= MAX_ACTIVE_SESSIONS && candidates.length > 0) {
+      const next = candidates.shift();
       if (!next) {
         break;
       }
@@ -94,6 +96,7 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
     for (const session of evicted) {
       void closeSessionResources(session);
     }
+    return sessions.size < MAX_ACTIVE_SESSIONS;
   };
 
   const handleRequest = async (request: Request): Promise<Response> => {
@@ -157,11 +160,17 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       }
 
       existing.lastActivityAt = Date.now();
-      const response = await existing.transport.handleRequest(request);
-      if (method === "DELETE") {
-        cleanupSession(sessionId);
+      existing.inFlightCount += 1;
+      try {
+        const response = await existing.transport.handleRequest(request);
+        if (method === "DELETE") {
+          cleanupSession(sessionId);
+        }
+        return response;
+      } finally {
+        existing.inFlightCount = Math.max(0, existing.inFlightCount - 1);
+        existing.lastActivityAt = Date.now();
       }
-      return response;
     }
 
     // Without a session ID, only POST initialization requests can establish a new session.
@@ -184,16 +193,21 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       dashboardBaseUrl,
     });
 
+    let capacityRejected = false;
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: () => crypto.randomUUID(),
       enableJsonResponse: true,
       onsessioninitialized: (newSessionId) => {
-        evictOldestForCapacity();
+        if (!evictOldestForCapacity()) {
+          capacityRejected = true;
+          return;
+        }
         sessions.set(newSessionId, {
           clientId: client.id,
           server,
           transport,
           lastActivityAt: Date.now(),
+          inFlightCount: 0,
         });
       },
       onsessionclosed: (closedSessionId) => {
@@ -209,6 +223,20 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
 
     await server.connect(transport);
     const response = await transport.handleRequest(request);
+
+    if (capacityRejected) {
+      await transport.close().catch(() => undefined);
+      await server.close().catch(() => undefined);
+      return jsonResponse(
+        {
+          error: {
+            code: "INTERNAL_ERROR",
+            message: "MCP session capacity reached while all existing sessions are busy",
+          },
+        },
+        503
+      );
+    }
 
     // Avoid retaining an uninitialized server/transport if the POST was rejected.
     if (!transport.sessionId || !sessions.has(transport.sessionId)) {

@@ -366,6 +366,7 @@ beforeAll(() => {
         return new Response(
           `<!doctype html><html><head><title>Popup Host</title></head><body>
             <button id="open-popup-btn" onclick="window.open('${originB}/from-popup', '_blank')">Open Popup</button>
+            <button id="open-redir-popup-btn" onclick="window.open('${originA}/302-to-b', '_blank')">Open Redirect Popup</button>
             <a id="open-link-btn" href="${originB}/from-link" target="_blank" rel="noopener">Open External Link</a>
           </body></html>`,
           { headers: { "content-type": "text/html; charset=utf-8" } }
@@ -624,6 +625,13 @@ describe("Default-deny network, redirect, iframe, and popup enforcement", () => 
 
       await runtime.interact(clientId, profileId, {
         type: "click",
+        selector: "#open-redir-popup-btn",
+      });
+      await Bun.sleep(300);
+      expect(siteBHits.length).toBe(0);
+
+      await runtime.interact(clientId, profileId, {
+        type: "click",
         selector: "#open-link-btn",
       });
       await Bun.sleep(300);
@@ -815,7 +823,7 @@ describe("Per-client tab isolation and page operations", () => {
   );
 
   test(
-    "cancels downloads started from an agent tab",
+    "blocks downloads on agent tabs without affecting operator tabs and blocks redirected workers",
     async () => {
       const homeDir = createTestHomeDir();
       const policy = new MockPolicyEvaluator();
@@ -829,17 +837,27 @@ describe("Per-client tab isolation and page operations", () => {
       const tab = runtime.getClientTabManager().getExistingTab(profileId, clientId);
       expect(tab).not.toBeNull();
 
-      // Attachment responses are failed before any bytes reach disk; anything that still
-      // surfaces as a download (for example a non-attachment binary) is canceled.
+      // Attachment and octet-stream responses are failed per-page at CDP Fetch Response stage
+      // before Chromium's download manager starts (zero downloads, zero context-wide side effects).
       const downloads: Download[] = [];
       tab!.page.on("download", (item) => downloads.push(item));
-      await runtime.navigate(clientId, profileId, `${originA}/download`).catch(() => null);
-      await runtime.navigate(clientId, profileId, `${originA}/download-binary`).catch(() => null);
-      await Bun.sleep(300);
-      expect(downloads.length).toBeGreaterThanOrEqual(2);
-      for (const item of downloads) {
-        expect(await item.failure()).toBe("canceled");
+      let dlErr: unknown = null;
+      try {
+        await runtime.navigate(clientId, profileId, `${originA}/download`);
+      } catch (err) {
+        dlErr = err;
       }
+      expect(dlErr).toBeInstanceOf(HansonError);
+
+      let binErr: unknown = null;
+      try {
+        await runtime.navigate(clientId, profileId, `${originA}/download-binary`);
+      } catch (err) {
+        binErr = err;
+      }
+      expect(binErr).toBeInstanceOf(HansonError);
+      await Bun.sleep(200);
+      expect(downloads).toHaveLength(0);
 
       // Redirected documents on an allowed origin still block Worker creation.
       await runtime.navigate(clientId, profileId, `${originA}/redir-to-worker`);

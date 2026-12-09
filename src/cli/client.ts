@@ -211,7 +211,7 @@ export class HansonAdminClient {
   private async request<T>(
     method: "GET" | "POST" | "PATCH" | "DELETE",
     path: string,
-    options: { body?: unknown; auth?: boolean } = {}
+    options: { body?: unknown; auth?: boolean; timeoutMs?: number } = {}
   ): Promise<T> {
     const headers: Record<string, string> = {
       Accept: "application/json",
@@ -227,8 +227,9 @@ export class HansonAdminClient {
       serializedBody = JSON.stringify(options.body);
     }
 
+    const effectiveTimeoutMs = options.timeoutMs ?? this.timeoutMs;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
 
     let response: Response;
     try {
@@ -243,7 +244,7 @@ export class HansonAdminClient {
     } catch (err) {
       const reason =
         err instanceof Error && err.name === "AbortError"
-          ? `Daemon request timed out after ${this.timeoutMs}ms`
+          ? `Daemon request timed out after ${effectiveTimeoutMs}ms`
           : `Failed to reach local HansOn daemon at ${this.baseUrl}`;
       throw new HansonError("INTERNAL_ERROR", reason);
     } finally {
@@ -331,10 +332,11 @@ export class HansonAdminClient {
     profileId: string,
     options?: LaunchProfileOptions
   ): Promise<BrowserRuntimeState> {
+    // Allow extra budget beyond the launcher's 15s CDP cold-start window on busy hosts/CI.
     const data = await this.request<unknown>(
       "POST",
       `/api/profiles/${encodeURIComponent(profileId)}/launch`,
-      { body: options ?? {} }
+      { body: options ?? {}, timeoutMs: Math.max(this.timeoutMs, 25_000) }
     );
     return unwrapEnvelope<BrowserRuntimeState>(data, "runtime");
   }
@@ -342,7 +344,8 @@ export class HansonAdminClient {
   public async stopProfile(profileId: string): Promise<{ stopped: boolean }> {
     return this.request<{ stopped: boolean }>(
       "POST",
-      `/api/profiles/${encodeURIComponent(profileId)}/stop`
+      `/api/profiles/${encodeURIComponent(profileId)}/stop`,
+      { timeoutMs: Math.max(this.timeoutMs, 20_000) }
     );
   }
 

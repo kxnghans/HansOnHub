@@ -165,6 +165,43 @@ async function closePagesPreservingBrowser(context: BrowserContext, pages: Page[
 }
 
 /**
+ * CDP Fetch patterns for agent pages and popups: pause every request for default-deny origin
+ * checks, and pause document responses solely to fail attachment/binary downloads per-page
+ * (without setting context-wide download denial that would block operator downloads).
+ */
+const AGENT_FETCH_PATTERNS = [
+  { urlPattern: "*", requestStage: "Request" as const },
+  { urlPattern: "*", resourceType: "Document" as const, requestStage: "Response" as const },
+];
+
+interface PausedCdpFetchEvent {
+  requestId: string;
+  request: { url: string };
+  resourceType?: string;
+  frameId?: string;
+  responseStatusCode?: number;
+  responseErrorReason?: string;
+  responseHeaders?: Array<{ name: string; value: string }>;
+}
+
+/** Return true when a document response carries download headers rather than a renderable page. */
+function isDownloadDocumentResponse(headers: Array<{ name: string; value: string }> | undefined): boolean {
+  if (!headers) {
+    return false;
+  }
+  for (const item of headers) {
+    const name = item.name.toLowerCase();
+    if (name === "content-disposition" && /^\s*attachment\b/i.test(item.value)) {
+      return true;
+    }
+    if (name === "content-type" && /^application\/octet-stream\b/i.test(item.value.trim())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Per-page default-deny policy interceptor backed by Chromium CDP `Fetch.enable`.
  * Intercepting at the CDP Fetch layer catches HTTP 302/307 redirects, JS redirects,
  * subframes, and subresources BEFORE a single byte reaches an unapproved origin.
@@ -183,6 +220,8 @@ export class PagePolicyInterceptor {
   private lastBlockedDocument: BlockedRequestRecord | null = null;
   private readonly popupSessions = new Set<CDPSession>();
   private readonly popupPages = new Set<Page>();
+  private readonly guardedPopups = new WeakSet<Page>();
+  private readonly inFlightPopups = new Map<Page, Promise<void>>();
   private popupListener: ((popup: Page) => void) | null = null;
   private closeListener: (() => void) | null = null;
 
@@ -249,9 +288,7 @@ export class PagePolicyInterceptor {
       void this.handleCdpRequestPaused(session, event, this.mainFrameId);
     });
 
-    await session.send("Fetch.enable", {
-      patterns: [{ urlPattern: "*", requestStage: "Request" }],
-    });
+    await session.send("Fetch.enable", { patterns: AGENT_FETCH_PATTERNS });
 
     // Bypass Service Workers already registered by operator browsing so they cannot answer
     // agent-tab fetches, and lock out new Worker/SharedWorker/ServiceWorker creation across
@@ -259,10 +296,8 @@ export class PagePolicyInterceptor {
     await session.send("Network.setBypassServiceWorker", { bypass: true });
     await installWorkerBlockInitScript(this.page);
 
-    // Deny downloads synchronously inside Chromium before bytes hit disk (prevents fast-loopback races).
-    await session.send("Page.setDownloadBehavior", { behavior: "deny" });
-
-    // Agent tabs never write files to disk; cancel any download event as a second layer.
+    // Cancel any remaining browser download triggered from this agent tab (e.g. `<a download>`)
+    // without touching Chromium's context-wide download setting used by operator tabs.
     this.page.on("download", cancelDownload);
 
     // Enforce default-deny origin policy on WebSocket upgrades before connecting upstream.
@@ -329,10 +364,42 @@ export class PagePolicyInterceptor {
 
   /**
    * Enforce policy on a popup page opened by this client's tab.
-   * Denied popups are closed immediately; allowed popups receive their own CDP Fetch guard.
+   * Deduplicated so `context.route` can await guard attachment before releasing the popup's
+   * very first HTTP request (ensuring 302 hops, workers, and WebSockets are armed from byte 0).
    */
   public async enforcePopupPage(popup: Page): Promise<void> {
     if (popup.isClosed()) {
+      return;
+    }
+
+    // Track immediately (before any await) so closing the opener also closes pending popups.
+    this.popupPages.add(popup);
+    if (!this.attached || this.page.isClosed()) {
+      this.popupPages.delete(popup);
+      await popup.close().catch(() => {});
+      return;
+    }
+
+    if (this.guardedPopups.has(popup)) {
+      return;
+    }
+    const pending = this.inFlightPopups.get(popup);
+    if (pending) {
+      return pending;
+    }
+
+    const guardPromise = this.enforcePopupPageInternal(popup).finally(() => {
+      if (this.inFlightPopups.get(popup) === guardPromise) {
+        this.inFlightPopups.delete(popup);
+      }
+    });
+    this.inFlightPopups.set(popup, guardPromise);
+    return guardPromise;
+  }
+
+  private async enforcePopupPageInternal(popup: Page): Promise<void> {
+    if (popup.isClosed()) {
+      this.popupPages.delete(popup);
       return;
     }
 
@@ -340,13 +407,13 @@ export class PagePolicyInterceptor {
     if (!isBlankUrl(popupUrl)) {
       const check = this.evaluateRequest(popupUrl, "document");
       if (!check.allowed) {
+        this.popupPages.delete(popup);
         await popup.close().catch(() => {});
         return;
       }
     }
 
     try {
-      this.popupPages.add(popup);
       popup.on("download", cancelDownload);
       const popupSession = await this.context.newCDPSession(popup);
       this.popupSessions.add(popupSession);
@@ -362,11 +429,8 @@ export class PagePolicyInterceptor {
         void this.handleCdpRequestPaused(popupSession, event, popupMainFrameId, popup);
       });
 
-      await popupSession.send("Fetch.enable", {
-        patterns: [{ urlPattern: "*", requestStage: "Request" }],
-      });
+      await popupSession.send("Fetch.enable", { patterns: AGENT_FETCH_PATTERNS });
       await popupSession.send("Network.setBypassServiceWorker", { bypass: true });
-      await popupSession.send("Page.setDownloadBehavior", { behavior: "deny" });
       await installWorkerBlockInitScript(popup);
 
       await popup.routeWebSocket("**/*", (ws) => {
@@ -378,11 +442,21 @@ export class PagePolicyInterceptor {
         ws.connectToServer();
       });
 
+      this.guardedPopups.add(popup);
+
       popup.once("close", () => {
         this.popupPages.delete(popup);
         this.popupSessions.delete(popupSession);
         void popupSession.detach().catch(() => {});
       });
+
+      // Re-check opener liveness after awaits so popups cannot outlive an opener that closed mid-attach.
+      if (!this.attached || this.page.isClosed()) {
+        this.popupPages.delete(popup);
+        if (!popup.isClosed()) {
+          await popup.close().catch(() => {});
+        }
+      }
     } catch {
       // Fail closed if any popup guard cannot attach while the popup is still open.
       this.popupPages.delete(popup);
@@ -441,15 +515,31 @@ export class PagePolicyInterceptor {
 
   private async handleCdpRequestPaused(
     session: CDPSession,
-    event: {
-      requestId: string;
-      request: { url: string };
-      resourceType?: string;
-      frameId?: string;
-    },
+    event: PausedCdpFetchEvent,
     mainFrameId: string | null,
     closeOnBlockPage?: Page
   ): Promise<void> {
+    // Response-stage pauses check document responses for download headers strictly on this page
+    // and otherwise pass through untouched via Fetch.continueResponse (preserving OOPIFs & cookies).
+    if (event.responseStatusCode !== undefined || event.responseErrorReason !== undefined) {
+      try {
+        if (
+          event.responseErrorReason === undefined &&
+          isDownloadDocumentResponse(event.responseHeaders)
+        ) {
+          await session.send("Fetch.failRequest", {
+            requestId: event.requestId,
+            errorReason: "BlockedByClient",
+          });
+        } else {
+          await session.send("Fetch.continueResponse", { requestId: event.requestId });
+        }
+      } catch {
+        // Request or target already terminated while handling interception.
+      }
+      return;
+    }
+
     const isSubFrame = Boolean(mainFrameId && event.frameId && event.frameId !== mainFrameId);
     const resourceType = mapCdpResourceType(event.resourceType, isSubFrame);
     const check = this.evaluateRequest(event.request.url, resourceType);
@@ -638,6 +728,16 @@ export class ContextPolicyCoordinator {
         await reqPage.close().catch(() => {});
       }
       return;
+    }
+
+    // Arm popup CDP Fetch, worker initScript, and WebSocket guards BEFORE releasing the popup's
+    // first HTTP request so 302 hops and page scripts never outrace guard attachment.
+    if (reqPage && !this.ownedPages.has(reqPage)) {
+      await owner.enforcePopupPage(reqPage);
+      if (reqPage.isClosed()) {
+        await route.abort("blockedbyclient").catch(() => {});
+        return;
+      }
     }
 
     await route.continue().catch(() => {});

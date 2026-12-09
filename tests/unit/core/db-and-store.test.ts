@@ -529,6 +529,33 @@ describe("SqliteStateStore", () => {
       expect(() =>
         store.createProfile({ id: "legacymix", name: "Alias", userDataDir: "/tmp/legacymix" })
       ).toThrow("already exists");
+
+      // Granting a policy to a legacy mixed-case profile using a lowercased ID resolves the exact FK.
+      const { client } = store.createClient("Legacy Agent");
+      const granted = store.upsertPolicy({
+        clientId: client.id,
+        profileId: "legacymix",
+        origin: "https://portal.example.com",
+        readAllowed: true,
+        interactMode: "deny",
+      });
+      expect(granted.profileId).toBe("LegacyMix");
+
+      // If two legacy case-colliding rows already exist, deleting by exact ID removes only that row.
+      rawDb
+        .query(
+          `INSERT INTO profiles (id, name, user_data_dir, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?)`
+        )
+        .run("LegacyDup", "Legacy Dup 1", "/tmp/LegacyDup1", now, now);
+      rawDb
+        .query(
+          `INSERT INTO profiles (id, name, user_data_dir, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?)`
+        )
+        .run("legacydup", "Legacy Dup 2", "/tmp/LegacyDup2", now, now);
+      expect(store.deleteProfile("LegacyDup")).toBe(true);
+      expect(store.getProfile("legacydup")?.id).toBe("legacydup");
       expect(store.deleteProfile("LegacyMix")).toBe(true);
     } finally {
       rawDb.close();
