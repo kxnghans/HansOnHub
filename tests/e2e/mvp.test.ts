@@ -1,0 +1,548 @@
+import { afterAll, describe, expect, it } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { chromium } from "playwright-core";
+import { startLocalDaemon, type LocalDaemonHandle } from "../../src/bootstrap.ts";
+import { isProcessAlive } from "../../src/browser/index.ts";
+import { HansonAdminClient } from "../../src/cli/client.ts";
+import { runDoctor } from "../../src/cli/doctor.ts";
+import { startControlledTestSites, type ControlledTestSites } from "../fixtures/test-sites.ts";
+
+interface ToolCallEnvelope {
+  isError?: boolean;
+  content: Array<
+    | { type: "text"; text: string }
+    | { type: "image"; data: string; mimeType: string }
+    | { type: string }
+  >;
+}
+
+/**
+ * Parse the JSON text payload returned by HansOnHub MCP tools.
+ */
+function parseToolJson(result: ToolCallEnvelope): Record<string, unknown> {
+  const textBlock = result.content.find(
+    (entry): entry is { type: "text"; text: string } => entry.type === "text"
+  );
+  expect(textBlock).toBeDefined();
+  return JSON.parse(textBlock?.text ?? "{}") as Record<string, unknown>;
+}
+
+/**
+ * Connect an official MCP SDK client over Streamable HTTP using a client Bearer token.
+ */
+async function connectMcpClient(mcpUrl: string, bearerToken: string): Promise<{
+  client: Client;
+  transport: StreamableHTTPClientTransport;
+}> {
+  const transport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
+    requestInit: {
+      headers: {
+        Authorization: `Bearer ${bearerToken}`,
+      },
+    },
+  });
+
+  const client = new Client({ name: "hanson-e2e-client", version: "0.1.0" });
+  await client.connect(transport);
+  return { client, transport };
+}
+
+/**
+ * Simulate an operator manually signing in inside the dedicated Chromium profile
+ * without ever passing credentials through HansOnHub's MCP or SQLite boundaries.
+ */
+async function performOperatorBrowserSignIn(params: {
+  cdpPort: number;
+  siteAOrigin: string;
+  user: string;
+  pass: string;
+}): Promise<void> {
+  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${params.cdpPort}`);
+  try {
+    const context = browser.contexts()[0] ?? (await browser.newContext());
+    const page = await context.newPage();
+    await page.goto(`${params.siteAOrigin}/`, { waitUntil: "domcontentloaded" });
+    await page.fill("#user", params.user);
+    await page.fill("#pass", params.pass);
+    await Promise.all([
+      page.waitForURL((url) => url.pathname === "/dashboard"),
+      page.click("#login-btn"),
+    ]);
+    const statusText = await page.locator("#export-status").textContent();
+    expect(statusText).toContain("Export #4821 is READY for download");
+    await page.close();
+  } finally {
+    // Disconnect CDP only; detached Chromium remains running with the HttpOnly cookie.
+    await browser.close();
+  }
+}
+
+describe("Phase 1 Local MVP End-to-End Proof", () => {
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "hanson-e2e-"));
+  let sites: ControlledTestSites | null = null;
+  let activeDaemon: LocalDaemonHandle | null = null;
+  const openClients: Array<{ client: Client; transport: StreamableHTTPClientTransport }> = [];
+  let launchedBrowserPid: number | null = null;
+
+  const closeAllMcpClients = async (): Promise<void> => {
+    while (openClients.length > 0) {
+      const entry = openClients.pop();
+      if (!entry) {
+        continue;
+      }
+      await entry.client.close().catch(() => {});
+      await entry.transport.close().catch(() => {});
+    }
+  };
+
+  afterAll(async () => {
+    await closeAllMcpClients();
+
+    if (activeDaemon) {
+      await activeDaemon.stop({ stopBrowsers: true }).catch(() => {});
+      activeDaemon = null;
+    }
+
+    if (launchedBrowserPid && isProcessAlive(launchedBrowserPid)) {
+      try {
+        process.kill(launchedBrowserPid);
+      } catch {
+        // Ignore if Chromium already exited.
+      }
+    }
+
+    if (sites) {
+      sites.close();
+      sites = null;
+    }
+
+    await Bun.sleep(250);
+    fs.rmSync(tempHome, { recursive: true, force: true });
+  });
+
+  it(
+    "proves sign-in, MCP read, zero-hit Site B denial across redirects/iframes/popups, single-use approvals, tab isolation, daemon restart reattach, session expiry, and secret-free diagnostics",
+    async () => {
+      sites = await startControlledTestSites();
+      const { siteAOrigin, siteBOrigin, credentials } = sites;
+
+      // 1. Start Daemon #1 on an ephemeral loopback port with isolated HANSON_HOME.
+      activeDaemon = await startLocalDaemon({
+        homeDir: tempHome,
+        port: 0,
+        installSignalHandlers: false,
+      });
+
+      const admin1 = new HansonAdminClient({
+        port: activeDaemon.daemon.port,
+        homeDir: tempHome,
+        adminToken: activeDaemon.daemon.adminToken,
+      });
+
+      const health = await admin1.health();
+      expect(health.ok).toBe(true);
+
+      // Verify Guest Dashboard serves over loopback with strict CSP.
+      const dashRes = await fetch(`http://127.0.0.1:${activeDaemon.daemon.port}/`);
+      expect(dashRes.status).toBe(200);
+      expect(dashRes.headers.get("content-security-policy")).toContain("default-src 'self'");
+
+      // 2. Create a dedicated browser profile and launch detached headless Chromium.
+      const profile = await admin1.createProfile({
+        id: "vendor-portal",
+        name: "Vendor Portal Profile",
+      });
+      expect(profile.id).toBe("vendor-portal");
+
+      const launched = await admin1.launchProfile(profile.id, { headless: true });
+      launchedBrowserPid = launched.pid;
+      expect(launched.pid).toBeGreaterThan(0);
+      expect(isProcessAlive(launched.pid)).toBe(true);
+
+      // 3. Operator signs in to Site A inside the dedicated browser profile.
+      await performOperatorBrowserSignIn({
+        cdpPort: launched.cdpPort,
+        siteAOrigin,
+        user: credentials.user,
+        pass: credentials.pass,
+      });
+
+      // 4. Mint Client 1 token and grant Site A (read + approval-gated interactions).
+      const createdClient1 = await admin1.createClient("agent-primary");
+      const token1 = createdClient1.token;
+      const client1Id = createdClient1.client.id;
+
+      await admin1.grantPolicy({
+        clientId: client1Id,
+        profileId: profile.id,
+        origin: siteAOrigin,
+        readAllowed: true,
+        interactMode: "approve",
+      });
+
+      // 5. Connect official MCP SDK client via Streamable HTTP and verify approved read & screenshot.
+      const mcpUrl1 = `http://127.0.0.1:${activeDaemon.daemon.port}/mcp`;
+      const mcp1 = await connectMcpClient(mcpUrl1, token1);
+      openClients.push(mcp1);
+
+      const profilesRes = (await mcp1.client.callTool({
+        name: "list_profiles",
+        arguments: {},
+      })) as ToolCallEnvelope;
+      expect(profilesRes.isError).not.toBe(true);
+      const profilesPayload = parseToolJson(profilesRes);
+      const visibleProfiles = profilesPayload.profiles as Array<{
+        profileId: string;
+        name: string;
+        browserRunning: boolean;
+        allowedOrigins: Array<{ origin: string }>;
+      }>;
+      expect(visibleProfiles).toHaveLength(1);
+      expect(visibleProfiles[0]?.profileId).toBe(profile.id);
+      expect(visibleProfiles[0]?.browserRunning).toBe(true);
+      expect(visibleProfiles[0]?.allowedOrigins[0]?.origin).toBe(siteAOrigin);
+
+      const navRes = (await mcp1.client.callTool({
+        name: "navigate",
+        arguments: { profileId: profile.id, url: `${siteAOrigin}/dashboard` },
+      })) as ToolCallEnvelope;
+      expect(navRes.isError).not.toBe(true);
+      const navPayload = parseToolJson(navRes);
+      expect(navPayload.origin).toBe(siteAOrigin);
+      expect(navPayload.authStatus).toBe("authenticated");
+
+      const statusRes = (await mcp1.client.callTool({
+        name: "session_status",
+        arguments: { profileId: profile.id, origin: siteAOrigin },
+      })) as ToolCallEnvelope;
+      expect(statusRes.isError).not.toBe(true);
+      const statusPayload = parseToolJson(statusRes);
+      expect(statusPayload.browserRunning).toBe(true);
+      expect(statusPayload.status).toBe("authenticated");
+
+      const readRes = (await mcp1.client.callTool({
+        name: "read_page",
+        arguments: { profileId: profile.id, includeSnapshot: true },
+      })) as ToolCallEnvelope;
+      expect(readRes.isError).not.toBe(true);
+      const readPayload = parseToolJson(readRes);
+      expect(String(readPayload.text)).toContain("Export #4821 is READY for download");
+      expect(String(readPayload.untrustedContentNotice).length).toBeGreaterThan(0);
+
+      const shotRes = (await mcp1.client.callTool({
+        name: "screenshot",
+        arguments: { profileId: profile.id, format: "png" },
+      })) as ToolCallEnvelope;
+      expect(shotRes.isError).not.toBe(true);
+      const imageBlock = shotRes.content.find(
+        (entry): entry is { type: "image"; data: string; mimeType: string } =>
+          entry.type === "image"
+      );
+      expect(imageBlock).toBeDefined();
+      expect(imageBlock?.mimeType).toBe("image/png");
+      expect((imageBlock?.data.length ?? 0) > 100).toBe(true);
+
+      // 6. Strict Site B denial across direct, 302 redirect, JS redirect, iframe, and popup vectors.
+      sites.resetSiteBHits();
+
+      const directB = (await mcp1.client.callTool({
+        name: "navigate",
+        arguments: { profileId: profile.id, url: `${siteBOrigin}/secret` },
+      })) as ToolCallEnvelope;
+      expect(directB.isError).toBe(true);
+      expect(parseToolJson(directB).code).toBe("ORIGIN_NOT_ALLOWED");
+      expect(sites.getSiteBHits()).toHaveLength(0);
+
+      const redirect302 = (await mcp1.client.callTool({
+        name: "navigate",
+        arguments: { profileId: profile.id, url: `${siteAOrigin}/redirect-to-b` },
+      })) as ToolCallEnvelope;
+      expect(redirect302.isError).toBe(true);
+      expect(parseToolJson(redirect302).code).toBe("ORIGIN_NOT_ALLOWED");
+      expect(sites.getSiteBHits()).toHaveLength(0);
+
+      const jsRedirect = (await mcp1.client.callTool({
+        name: "navigate",
+        arguments: { profileId: profile.id, url: `${siteAOrigin}/js-redirect-to-b` },
+      })) as ToolCallEnvelope;
+      expect(jsRedirect.isError).toBe(true);
+      expect(parseToolJson(jsRedirect).code).toBe("ORIGIN_NOT_ALLOWED");
+      expect(sites.getSiteBHits()).toHaveLength(0);
+
+      const iframeNav = (await mcp1.client.callTool({
+        name: "navigate",
+        arguments: { profileId: profile.id, url: `${siteAOrigin}/iframe-to-b` },
+      })) as ToolCallEnvelope;
+      expect(iframeNav.isError, JSON.stringify(parseToolJson(iframeNav))).not.toBe(true);
+      const iframeRead = parseToolJson(
+        (await mcp1.client.callTool({
+          name: "read_page",
+          arguments: { profileId: profile.id },
+        })) as ToolCallEnvelope
+      );
+      expect(String(iframeRead.text)).not.toContain("SITE_B_SECRET_PAYLOAD");
+      expect(sites.getSiteBHits()).toHaveLength(0);
+
+      // Test popup escape vector by triggering #open-popup-btn after approving that click.
+      await mcp1.client.callTool({
+        name: "navigate",
+        arguments: { profileId: profile.id, url: `${siteAOrigin}/popup-to-b` },
+      });
+      const popupInteractReq = parseToolJson(
+        (await mcp1.client.callTool({
+          name: "interact",
+          arguments: { profileId: profile.id, type: "click", selector: "#open-popup-btn" },
+        })) as ToolCallEnvelope
+      );
+      expect(popupInteractReq.code).toBe("APPROVAL_REQUIRED");
+      const popupApprovalId = String(popupInteractReq.approvalId);
+      await admin1.approveAction(popupApprovalId);
+      await mcp1.client.callTool({
+        name: "interact",
+        arguments: {
+          profileId: profile.id,
+          type: "click",
+          selector: "#open-popup-btn",
+          approvalId: popupApprovalId,
+        },
+      });
+      await Bun.sleep(200);
+      expect(sites.getSiteBHits()).toHaveLength(0);
+
+      // Verify WebSocket upgrades and Dedicated/Service Worker fetches to Site B are blocked with 0 hits.
+      const wsNav = (await mcp1.client.callTool({
+        name: "navigate",
+        arguments: { profileId: profile.id, url: `${siteAOrigin}/ws-to-b` },
+      })) as ToolCallEnvelope;
+      expect(wsNav.isError).not.toBe(true);
+      await Bun.sleep(250);
+      const wsRead = parseToolJson(
+        (await mcp1.client.callTool({
+          name: "read_page",
+          arguments: { profileId: profile.id },
+        })) as ToolCallEnvelope
+      );
+      expect(String(wsRead.text)).not.toContain("connected");
+      expect(sites.getSiteBHits()).toHaveLength(0);
+
+      const workerNav = (await mcp1.client.callTool({
+        name: "navigate",
+        arguments: { profileId: profile.id, url: `${siteAOrigin}/worker-to-b` },
+      })) as ToolCallEnvelope;
+      expect(workerNav.isError).not.toBe(true);
+      // Wait for a terminal result from every escape attempt instead of a fixed delay, so a
+      // still-pending attempt can never pass as blocked.
+      let workerText = "";
+      for (let attempt = 0; attempt < 30; attempt += 1) {
+        workerText = String(
+          parseToolJson(
+            (await mcp1.client.callTool({
+              name: "read_page",
+              arguments: { profileId: profile.id },
+            })) as ToolCallEnvelope
+          ).text
+        );
+        if (!/running|pending/.test(workerText)) {
+          break;
+        }
+        await Bun.sleep(100);
+      }
+      expect(workerText).not.toMatch(/running|pending|leaked|registered/);
+      expect(workerText.match(/blocked/g) ?? []).toHaveLength(3);
+      expect(sites.getSiteBHits()).toHaveLength(0);
+
+      // 7. Write approval lifecycle + single-use replay protection on Site A export action.
+      await mcp1.client.callTool({
+        name: "navigate",
+        arguments: { profileId: profile.id, url: `${siteAOrigin}/dashboard` },
+      });
+      expect(sites.getExportApprovedCount()).toBe(0);
+
+      const firstInteract = (await mcp1.client.callTool({
+        name: "interact",
+        arguments: { profileId: profile.id, type: "click", selector: "#approve-export-btn" },
+      })) as ToolCallEnvelope;
+      expect(firstInteract.isError).not.toBe(true);
+      const firstPayload = parseToolJson(firstInteract);
+      expect(firstPayload.code).toBe("APPROVAL_REQUIRED");
+      const exportApprovalId = String(firstPayload.approvalId);
+      expect(exportApprovalId.length).toBeGreaterThan(0);
+      expect(sites.getExportApprovedCount()).toBe(0);
+
+      const approvedRecord = await admin1.approveAction(exportApprovalId);
+      expect(approvedRecord.status).toBe("approved");
+
+      const executedInteract = (await mcp1.client.callTool({
+        name: "interact",
+        arguments: {
+          profileId: profile.id,
+          type: "click",
+          selector: "#approve-export-btn",
+          approvalId: exportApprovalId,
+        },
+      })) as ToolCallEnvelope;
+      expect(executedInteract.isError).not.toBe(true);
+      expect(parseToolJson(executedInteract).executed).toBe(true);
+      expect(sites.getExportApprovedCount()).toBe(1);
+
+      // Replaying the consumed approvalId must be rejected atomically.
+      await mcp1.client.callTool({
+        name: "navigate",
+        arguments: { profileId: profile.id, url: `${siteAOrigin}/dashboard` },
+      });
+      const replayInteract = (await mcp1.client.callTool({
+        name: "interact",
+        arguments: {
+          profileId: profile.id,
+          type: "click",
+          selector: "#approve-export-btn",
+          approvalId: exportApprovalId,
+        },
+      })) as ToolCallEnvelope;
+      expect(replayInteract.isError).toBe(true);
+      expect(parseToolJson(replayInteract).code).toBe("APPROVAL_INVALID");
+      expect(sites.getExportApprovedCount()).toBe(1);
+
+      // 8. Multi-client isolation: Client 2 gets no access by default and an isolated read-only tab once granted.
+      const createdClient2 = await admin1.createClient("agent-secondary");
+      const token2 = createdClient2.token;
+      const client2Id = createdClient2.client.id;
+
+      const mcp2 = await connectMcpClient(mcpUrl1, token2);
+      openClients.push(mcp2);
+
+      const deniedForClient2 = (await mcp2.client.callTool({
+        name: "navigate",
+        arguments: { profileId: profile.id, url: `${siteAOrigin}/dashboard` },
+      })) as ToolCallEnvelope;
+      expect(deniedForClient2.isError).toBe(true);
+
+      await admin1.grantPolicy({
+        clientId: client2Id,
+        profileId: profile.id,
+        origin: siteAOrigin,
+        readAllowed: true,
+        interactMode: "deny",
+      });
+
+      const nav2 = (await mcp2.client.callTool({
+        name: "navigate",
+        arguments: { profileId: profile.id, url: `${siteAOrigin}/iframe-to-b` },
+      })) as ToolCallEnvelope;
+      expect(nav2.isError).not.toBe(true);
+
+      // Client 1's own tab remains on /dashboard while Client 2 sits on /iframe-to-b.
+      const client1PageAfterClient2Nav = parseToolJson(
+        (await mcp1.client.callTool({
+          name: "read_page",
+          arguments: { profileId: profile.id },
+        })) as ToolCallEnvelope
+      );
+      expect(String(client1PageAfterClient2Nav.url)).toContain("/dashboard");
+
+      const client2DeniedInteract = (await mcp2.client.callTool({
+        name: "interact",
+        arguments: { profileId: profile.id, type: "click", selector: "body" },
+      })) as ToolCallEnvelope;
+      expect(client2DeniedInteract.isError).toBe(true);
+      expect(parseToolJson(client2DeniedInteract).code).toBe("FORBIDDEN");
+
+      // 9. Daemon restart reattachment: stop Daemon #1 (keep Chromium alive) and boot Daemon #2.
+      await closeAllMcpClients();
+      await activeDaemon.stop({ stopBrowsers: false });
+      activeDaemon = null;
+
+      expect(isProcessAlive(launched.pid)).toBe(true);
+
+      activeDaemon = await startLocalDaemon({
+        homeDir: tempHome,
+        port: 0,
+        installSignalHandlers: false,
+      });
+
+      const admin2 = new HansonAdminClient({
+        port: activeDaemon.daemon.port,
+        homeDir: tempHome,
+        adminToken: activeDaemon.daemon.adminToken,
+      });
+
+      const statusAfterRestart = await admin2.profileStatus(profile.id);
+      expect(statusAfterRestart.running).toBe(true);
+      expect(statusAfterRestart.runtime?.pid).toBe(launched.pid);
+
+      const mcpUrl2 = `http://127.0.0.1:${activeDaemon.daemon.port}/mcp`;
+      const mcp1Reattached = await connectMcpClient(mcpUrl2, token1);
+      openClients.push(mcp1Reattached);
+
+      const reattachedNav = (await mcp1Reattached.client.callTool({
+        name: "navigate",
+        arguments: { profileId: profile.id, url: `${siteAOrigin}/dashboard` },
+      })) as ToolCallEnvelope;
+      expect(reattachedNav.isError).not.toBe(true);
+      const reattachedRead = parseToolJson(
+        (await mcp1Reattached.client.callTool({
+          name: "read_page",
+          arguments: { profileId: profile.id },
+        })) as ToolCallEnvelope
+      );
+      expect(reattachedRead.authStatus).toBe("authenticated");
+      expect(String(reattachedRead.text)).toContain("Export #4821 is READY for download");
+
+      // 10. Session expiry detection: expire Site A cookie server-side and confirm needs_reauth.
+      sites.expireSession();
+      await mcp1Reattached.client.callTool({
+        name: "navigate",
+        arguments: { profileId: profile.id, url: `${siteAOrigin}/dashboard` },
+      });
+      const expiredStatus = parseToolJson(
+        (await mcp1Reattached.client.callTool({
+          name: "session_status",
+          arguments: { profileId: profile.id, origin: siteAOrigin },
+        })) as ToolCallEnvelope
+      );
+      expect(expiredStatus.status).toBe("needs_reauth");
+
+      // 11. Secret-free doctor diagnostics and Data & Privacy export verification.
+      const doctorReport = await runDoctor({
+        homeDir: tempHome,
+        port: activeDaemon.daemon.port,
+      });
+      expect(doctorReport.ok).toBe(true);
+
+      const privacyExport = await admin2.privacyExport();
+      expect(privacyExport.settings.telemetryEnabled).toBe(false);
+      expect(privacyExport.auditLogs.length).toBeGreaterThan(0);
+
+      for (const audit of privacyExport.auditLogs) {
+        if (audit.origin !== null) {
+          expect(audit.origin).toBe(new URL(audit.origin).origin);
+          expect(audit.origin).not.toContain("/dashboard");
+          expect(audit.origin).not.toContain("?");
+        }
+      }
+
+      const serializedArtifacts = JSON.stringify({ doctorReport, privacyExport });
+      const forbiddenLeaks = [
+        token1,
+        token2,
+        activeDaemon.daemon.adminToken,
+        credentials.pass,
+        "portal_session",
+        "valid-token",
+        "Export #4821 is READY",
+        "SITE_B_SECRET_PAYLOAD",
+      ];
+      for (const secret of forbiddenLeaks) {
+        expect(serializedArtifacts).not.toContain(secret);
+      }
+
+      // Final Site B sanity check across the entire E2E session.
+      expect(sites.getSiteBHits()).toHaveLength(0);
+    },
+    45_000
+  );
+});

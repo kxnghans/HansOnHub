@@ -1,10 +1,11 @@
 # Developer documentation
 
-The first engineering milestone is a local TypeScript/Bun CLI and daemon. Start with the [local MVP checklist](checklist.md#phase-1--local-mvp-and-dogfood) if you’re planning or implementing that work.
+HansOnHub's Phase 1 local TypeScript/Bun CLI, loopback daemon, MCP server, and local Guest Dashboard are implemented and verified on Windows. Start with the [delivery checklist](checklist.md) for verified milestones and remaining tasks.
 
-- [Product requirements](PRD.md) describes the target users, workflows, and product scope.
-- [Architecture](architecture.md) describes the local runtime, permission boundaries, and proposed services.
-- [Delivery checklist](checklist.md) tracks the implementation order and the checks for each milestone.
-- [Open questions](review.md) records assumptions and decisions that need evidence.
+- [Product requirements](PRD.md) describes target users, workflows, and product scope.
+- [Architecture](architecture.md) maps the implemented local node runtime, permission boundaries, and planned remote services.
+- [Delivery checklist](checklist.md) tracks completed milestones and remaining work by phase.
+- [Open questions](review.md) records verified findings and assumptions that still need evidence.
+- [Linting and type-checking](lint.md) covers local code quality checks (`bun run lint`, `bun run typecheck`, `bun test`).
 
-For release status and the experience a first-time user can expect, see the [user guide](../guides/README.md).
+For operator setup and current release status, see the [user guide](../guides/README.md).
