@@ -1,0 +1,531 @@
+import type { BrowserContext, CDPSession, Page, Route } from "playwright-core";
+import type { IPolicyEvaluator, NetworkResourceType } from "../contracts";
+
+export interface BlockedRequestRecord {
+  origin: string | null;
+  reasonCode: string;
+  resourceType: NetworkResourceType;
+  timestamp: number;
+}
+
+/**
+ * Normalize Playwright `Request.resourceType()` strings into our canonical
+ * `NetworkResourceType` domain union.
+ */
+export function mapPlaywrightResourceType(rawType: string): NetworkResourceType {
+  switch (rawType.toLowerCase()) {
+    case "document":
+      return "document";
+    case "iframe":
+    case "frame":
+    case "sub_frame":
+      return "sub_frame";
+    case "stylesheet":
+      return "stylesheet";
+    case "script":
+      return "script";
+    case "image":
+    case "imageset":
+      return "image";
+    case "font":
+      return "font";
+    case "xhr":
+      return "xhr";
+    case "fetch":
+      return "fetch";
+    case "websocket":
+      return "websocket";
+    case "eventsource":
+      return "eventsource";
+    case "media":
+      return "media";
+    case "ping":
+    case "beacon":
+      return "ping";
+    default:
+      return "other";
+  }
+}
+
+/**
+ * Normalize Chromium CDP `Network.ResourceType` strings into `NetworkResourceType`.
+ * Subframe document navigations are identified via `frameId` when available.
+ */
+export function mapCdpResourceType(
+  rawType: string | undefined,
+  isSubFrame: boolean
+): NetworkResourceType {
+  if (!rawType) {
+    return isSubFrame ? "sub_frame" : "other";
+  }
+  switch (rawType) {
+    case "Document":
+      return isSubFrame ? "sub_frame" : "document";
+    case "Stylesheet":
+      return "stylesheet";
+    case "Script":
+      return "script";
+    case "Image":
+      return "image";
+    case "Font":
+      return "font";
+    case "XHR":
+      return "xhr";
+    case "Fetch":
+      return "fetch";
+    case "WebSocket":
+      return "websocket";
+    case "EventSource":
+      return "eventsource";
+    case "Media":
+      return "media";
+    case "Ping":
+      return "ping";
+    default:
+      return "other";
+  }
+}
+
+/**
+ * Safely extract the `Page` associated with a Playwright `Route`, returning `null`
+ * if the frame or page has already been detached.
+ */
+function safeRoutePage(route: Route): Page | null {
+  try {
+    return route.request().frame().page();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Return `true` when a URL is an internal blank page that carries no external network origin.
+ */
+function isBlankUrl(url: string): boolean {
+  return url === "" || url === "about:blank";
+}
+
+/**
+ * Per-page default-deny policy interceptor backed by Chromium CDP `Fetch.enable`.
+ * Intercepting at the CDP Fetch layer catches HTTP 302/307 redirects, JS redirects,
+ * subframes, and subresources BEFORE a single byte reaches an unapproved origin.
+ */
+export class PagePolicyInterceptor {
+  public readonly profileId: string;
+  public readonly clientId: string;
+  public readonly page: Page;
+  private readonly context: BrowserContext;
+  private readonly policy: IPolicyEvaluator;
+  private readonly coordinator: ContextPolicyCoordinator;
+  private cdpSession: CDPSession | null = null;
+  private mainFrameId: string | null = null;
+  private attached = false;
+  private lastBlocked: BlockedRequestRecord | null = null;
+  private readonly popupSessions = new Set<CDPSession>();
+
+  constructor(params: {
+    profileId: string;
+    clientId: string;
+    page: Page;
+    context: BrowserContext;
+    policy: IPolicyEvaluator;
+    coordinator: ContextPolicyCoordinator;
+  }) {
+    this.profileId = params.profileId;
+    this.clientId = params.clientId;
+    this.page = params.page;
+    this.context = params.context;
+    this.policy = params.policy;
+    this.coordinator = params.coordinator;
+  }
+
+  public recordBlocked(record: BlockedRequestRecord): void {
+    this.lastBlocked = record;
+  }
+
+  public getLastBlocked(): BlockedRequestRecord | null {
+    return this.lastBlocked;
+  }
+
+  public clearLastBlocked(): void {
+    this.lastBlocked = null;
+  }
+
+  /**
+   * Ensure both context-level route interception (for newly created popups) and
+   * page-level CDP `Fetch.enable` (for 302 redirects and frames) are active.
+   */
+  public async ensureAttached(): Promise<void> {
+    if (this.attached && this.cdpSession) {
+      return;
+    }
+
+    await this.coordinator.ensureInstalled();
+    this.coordinator.registerOwnedPage(this.page, this);
+
+    const session = await this.context.newCDPSession(this.page);
+    this.cdpSession = session;
+
+    // Identify the main frame ID so subframe Document fetches report `sub_frame`.
+    try {
+      const frameTree = await session.send("Page.getFrameTree");
+      this.mainFrameId = frameTree.frameTree.frame.id;
+    } catch {
+      this.mainFrameId = null;
+    }
+
+    session.on("Fetch.requestPaused", (event) => {
+      void this.handleCdpRequestPaused(session, event, this.mainFrameId);
+    });
+
+    await session.send("Fetch.enable", {
+      patterns: [{ urlPattern: "*", requestStage: "Request" }],
+    });
+
+    // Guard popups spawned by this page immediately upon creation.
+    this.page.on("popup", (popup) => {
+      this.coordinator.registerPopupOwner(popup, this);
+      void this.enforcePopupPage(popup);
+    });
+
+    this.page.once("close", () => {
+      this.coordinator.unregisterOwnedPage(this.page);
+      void this.detach();
+    });
+
+    this.attached = true;
+  }
+
+  /**
+   * Evaluate a request against this client's live policy and record any denial.
+   */
+  public evaluateRequest(
+    requestUrl: string,
+    resourceType: NetworkResourceType
+  ): { allowed: boolean; origin: string | null; reasonCode: string } {
+    if (isBlankUrl(requestUrl)) {
+      return { allowed: true, origin: null, reasonCode: "BLANK_ALLOWED" };
+    }
+
+    const decision = this.policy.evaluateNetworkRequest(
+      this.clientId,
+      this.profileId,
+      requestUrl,
+      resourceType
+    );
+
+    if (!decision.allowed) {
+      this.recordBlocked({
+        origin: decision.origin,
+        reasonCode: decision.reasonCode,
+        resourceType,
+        timestamp: Date.now(),
+      });
+    }
+
+    return {
+      allowed: decision.allowed,
+      origin: decision.origin,
+      reasonCode: decision.reasonCode,
+    };
+  }
+
+  /**
+   * Enforce policy on a popup page opened by this client's tab.
+   * Denied popups are closed immediately; allowed popups receive their own CDP Fetch guard.
+   */
+  public async enforcePopupPage(popup: Page): Promise<void> {
+    if (popup.isClosed()) {
+      return;
+    }
+
+    const popupUrl = popup.url();
+    if (!isBlankUrl(popupUrl)) {
+      const check = this.evaluateRequest(popupUrl, "document");
+      if (!check.allowed) {
+        await popup.close().catch(() => {});
+        return;
+      }
+    }
+
+    try {
+      const popupSession = await this.context.newCDPSession(popup);
+      this.popupSessions.add(popupSession);
+      let popupMainFrameId: string | null = null;
+      try {
+        const tree = await popupSession.send("Page.getFrameTree");
+        popupMainFrameId = tree.frameTree.frame.id;
+      } catch {
+        popupMainFrameId = null;
+      }
+
+      popupSession.on("Fetch.requestPaused", (event) => {
+        void this.handleCdpRequestPaused(popupSession, event, popupMainFrameId, popup);
+      });
+
+      await popupSession.send("Fetch.enable", {
+        patterns: [{ urlPattern: "*", requestStage: "Request" }],
+      });
+
+      popup.once("close", () => {
+        this.popupSessions.delete(popupSession);
+        void popupSession.detach().catch(() => {});
+      });
+    } catch {
+      // Popup closed while attaching CDP session; nothing left to guard.
+    }
+  }
+
+  /**
+   * Detach CDP Fetch handlers cleanly without closing the underlying page or browser.
+   */
+  public async detach(): Promise<void> {
+    this.attached = false;
+    const session = this.cdpSession;
+    this.cdpSession = null;
+
+    if (session) {
+      await session.send("Fetch.disable").catch(() => {});
+      await session.detach().catch(() => {});
+    }
+
+    const popups = Array.from(this.popupSessions);
+    this.popupSessions.clear();
+    await Promise.all(
+      popups.map(async (popupSession) => {
+        await popupSession.send("Fetch.disable").catch(() => {});
+        await popupSession.detach().catch(() => {});
+      })
+    );
+  }
+
+  private async handleCdpRequestPaused(
+    session: CDPSession,
+    event: {
+      requestId: string;
+      request: { url: string };
+      resourceType?: string;
+      frameId?: string;
+    },
+    mainFrameId: string | null,
+    closeOnBlockPage?: Page
+  ): Promise<void> {
+    const isSubFrame = Boolean(mainFrameId && event.frameId && event.frameId !== mainFrameId);
+    const resourceType = mapCdpResourceType(event.resourceType, isSubFrame);
+    const check = this.evaluateRequest(event.request.url, resourceType);
+
+    try {
+      if (check.allowed) {
+        await session.send("Fetch.continueRequest", { requestId: event.requestId });
+      } else {
+        await session.send("Fetch.failRequest", {
+          requestId: event.requestId,
+          errorReason: "BlockedByClient",
+        });
+        if (closeOnBlockPage && !closeOnBlockPage.isClosed()) {
+          await closeOnBlockPage.close().catch(() => {});
+        }
+      }
+    } catch {
+      // Request or target already terminated while handling interception.
+    }
+  }
+}
+
+/**
+ * Coordinates Playwright catch-all context routing and `context.on("page")` across all
+ * client-owned tabs in a single Chromium `BrowserContext`.
+ *
+ * Why both `context.route` AND page-level CDP `Fetch.enable` are required:
+ * - `context.route` pauses newly created popup targets (`window.open` / `target="_blank"`)
+ *   BEFORE their very first HTTP request leaves Chromium, preventing popup hit leaks.
+ * - Page-level CDP `Fetch.enable` pauses HTTP 302/307 redirect follow-up targets BEFORE
+ *   Chromium connects to the redirect destination, preventing redirect hit leaks.
+ */
+export class ContextPolicyCoordinator {
+  private readonly context: BrowserContext;
+  private readonly policy: IPolicyEvaluator;
+  private readonly operatorPages = new WeakSet<Page>();
+  private readonly ownedPages = new Map<Page, PagePolicyInterceptor>();
+  private readonly popupOwners = new WeakMap<Page, PagePolicyInterceptor>();
+  private installed = false;
+  private installPromise: Promise<void> | null = null;
+  private routeHandler: ((route: Route) => Promise<void>) | null = null;
+  private pageListener: ((page: Page) => void) | null = null;
+
+  constructor(context: BrowserContext, policy: IPolicyEvaluator) {
+    this.context = context;
+    this.policy = policy;
+
+    // Preserve pre-existing operator tabs so human sign-in flows remain unobstructed.
+    for (const existingPage of context.pages()) {
+      this.operatorPages.add(existingPage);
+    }
+  }
+
+  public registerOwnedPage(page: Page, interceptor: PagePolicyInterceptor): void {
+    this.operatorPages.delete(page);
+    this.ownedPages.set(page, interceptor);
+  }
+
+  public unregisterOwnedPage(page: Page): void {
+    this.ownedPages.delete(page);
+  }
+
+  public registerPopupOwner(popup: Page, owner: PagePolicyInterceptor): void {
+    this.operatorPages.delete(popup);
+    this.popupOwners.set(popup, owner);
+  }
+
+  public async ensureInstalled(): Promise<void> {
+    if (this.installed) {
+      return;
+    }
+    if (this.installPromise) {
+      return this.installPromise;
+    }
+
+    this.installPromise = this.installInternal();
+    try {
+      await this.installPromise;
+    } finally {
+      this.installPromise = null;
+    }
+  }
+
+  public async uninstall(): Promise<void> {
+    if (!this.installed) {
+      return;
+    }
+    this.installed = false;
+
+    if (this.routeHandler) {
+      await this.context.unroute("**/*", this.routeHandler).catch(() => {});
+      this.routeHandler = null;
+    }
+    if (this.pageListener) {
+      this.context.off("page", this.pageListener);
+      this.pageListener = null;
+    }
+    this.ownedPages.clear();
+  }
+
+  private async installInternal(): Promise<void> {
+    this.routeHandler = async (route: Route) => {
+      await this.handleContextRoute(route);
+    };
+    await this.context.route("**/*", this.routeHandler);
+
+    this.pageListener = (newPage: Page) => {
+      void this.handleNewContextPage(newPage);
+    };
+    this.context.on("page", this.pageListener);
+    this.installed = true;
+  }
+
+  private async handleNewContextPage(newPage: Page): Promise<void> {
+    if (this.ownedPages.has(newPage) || this.operatorPages.has(newPage)) {
+      return;
+    }
+
+    const owner = await this.resolveOwnerForPage(newPage, null);
+    if (owner) {
+      this.popupOwners.set(newPage, owner);
+      await owner.enforcePopupPage(newPage);
+      return;
+    }
+
+    // If client tabs are active and a non-operator popup opens to an external URL,
+    // fail closed by closing it so `noopener` popups cannot escape policy.
+    if (this.ownedPages.size > 0 && !isBlankUrl(newPage.url())) {
+      await newPage.close().catch(() => {});
+    }
+  }
+
+  private async handleContextRoute(route: Route): Promise<void> {
+    const request = route.request();
+    const requestUrl = request.url();
+    const resourceType = mapPlaywrightResourceType(request.resourceType());
+    const reqPage = safeRoutePage(route);
+
+    // Operator's own manual tabs are unrestricted so interactive login works normally.
+    if (reqPage && this.operatorPages.has(reqPage)) {
+      await route.continue().catch(() => {});
+      return;
+    }
+
+    const refererHeader = request.headers()["referer"] ?? null;
+    const owner = reqPage ? await this.resolveOwnerForPage(reqPage, refererHeader) : null;
+
+    if (!owner) {
+      // No active client tabs at all -> allow operator-initiated browsing.
+      if (this.ownedPages.size === 0) {
+        await route.continue().catch(() => {});
+        return;
+      }
+
+      // Default-deny unattributed popups/subrequests while client tabs are active.
+      await route.abort("blockedbyclient").catch(() => {});
+      if (reqPage && !this.ownedPages.has(reqPage) && !reqPage.isClosed()) {
+        await reqPage.close().catch(() => {});
+      }
+      return;
+    }
+
+    const check = owner.evaluateRequest(requestUrl, resourceType);
+    if (!check.allowed) {
+      await route.abort("blockedbyclient").catch(() => {});
+      if (reqPage && !this.ownedPages.has(reqPage) && !reqPage.isClosed()) {
+        await reqPage.close().catch(() => {});
+      }
+      return;
+    }
+
+    await route.continue().catch(() => {});
+  }
+
+  /**
+   * Resolve which client interceptor owns a page (direct tab, recorded popup,
+   * DOM opener, or `Referer`-matched client tab for `rel="noopener"` popups).
+   */
+  private async resolveOwnerForPage(
+    page: Page,
+    referer: string | null
+  ): Promise<PagePolicyInterceptor | null> {
+    const direct = this.ownedPages.get(page);
+    if (direct) {
+      return direct;
+    }
+
+    const popupOwner = this.popupOwners.get(page);
+    if (popupOwner) {
+      return popupOwner;
+    }
+
+    const opener = await page.opener().catch(() => null);
+    if (opener) {
+      const openerOwner = this.ownedPages.get(opener) ?? this.popupOwners.get(opener);
+      if (openerOwner) {
+        this.popupOwners.set(page, openerOwner);
+        return openerOwner;
+      }
+    }
+
+    if (referer) {
+      const refererOrigin = this.policy.normalizeOrigin(referer);
+      for (const [ownedPage, interceptor] of this.ownedPages.entries()) {
+        const ownedUrl = ownedPage.url();
+        if (ownedUrl === referer) {
+          this.popupOwners.set(page, interceptor);
+          return interceptor;
+        }
+        if (refererOrigin && this.policy.normalizeOrigin(ownedUrl) === refererOrigin) {
+          this.popupOwners.set(page, interceptor);
+          return interceptor;
+        }
+      }
+    }
+
+    return null;
+  }
+}
