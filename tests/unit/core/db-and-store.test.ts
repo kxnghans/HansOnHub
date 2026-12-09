@@ -503,8 +503,10 @@ describe("SqliteStateStore", () => {
     }
   });
 
-  it("canonicalizes profile IDs to lowercase so case-insensitive filesystems cannot alias profiles", () => {
-    const store = new SqliteStateStore(":memory:");
+  it("canonicalizes profile IDs to lowercase and rejects collisions with legacy mixed-case rows", () => {
+    const dbPath = createTempDbPath();
+    const store = new SqliteStateStore(dbPath);
+    const rawDb = openDatabase(dbPath);
     try {
       const created = store.createProfile({ id: "Vendor-Portal", name: "Vendor", userDataDir: "/tmp/v" });
       expect(created.id).toBe("vendor-portal");
@@ -512,8 +514,24 @@ describe("SqliteStateStore", () => {
         store.createProfile({ id: "VENDOR-portal", name: "Dup", userDataDir: "/tmp/v2" })
       ).toThrow("already exists");
       expect(SafeIdentifierSchema.parse(" Vendor-Portal ")).toBe("vendor-portal");
-      expect(() => assertSafeProfileId("Vendor-Portal")).toThrow();
+
+      // Simulate a legacy mixed-case profile row written before lowercase canonicalization.
+      const now = new Date().toISOString();
+      rawDb
+        .query(
+          `INSERT INTO profiles (id, name, user_data_dir, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?)`
+        )
+        .run("LegacyMix", "Legacy Mixed", "/tmp/LegacyMix", now, now);
+
+      expect(assertSafeProfileId("LegacyMix")).toBe("LegacyMix");
+      expect(store.getProfile("legacymix")?.id).toBe("LegacyMix");
+      expect(() =>
+        store.createProfile({ id: "legacymix", name: "Alias", userDataDir: "/tmp/legacymix" })
+      ).toThrow("already exists");
+      expect(store.deleteProfile("LegacyMix")).toBe(true);
     } finally {
+      rawDb.close();
       store.close();
     }
   });

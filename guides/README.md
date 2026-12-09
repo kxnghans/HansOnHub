@@ -19,7 +19,7 @@ Read-only access limits what the assistant can click or type, not what a site do
 
 ## Who sees your data
 
-- Your dedicated browser profile and session cookies stay on your local disk under `HANSON_HOME` (default `%LOCALAPPDATA%\HansOnHub` on Windows). Programs running under your user account can reach that browser through its loopback debugging port, the same as they can read its profile files.
+- Your dedicated browser profile and session cookies stay on your local disk under `HANSON_HOME` (default `%LOCALAPPDATA%\HansOnHub` on Windows). Because the detached browser exposes an unauthenticated loopback debugging port so HansOnHub can reattach after restarts, any local process on the machine that can reach `127.0.0.1` (including other OS users on a shared computer) can control that browser. Run Phase 1 on a single-user workstation.
 - Your assistant receives only the bounded page text, accessibility snapshot, or screenshot from approved origins. Choose a site and assistant you trust with that page data.
 - Local SQLite stores only profile metadata, hashed client tokens, origin policies, write approvals, settings (telemetry defaults to off), and minimal audit logs without URL paths, query strings, cookies, or page bodies. You can inspect, export as JSON, or wipe all local guest data from the dashboard's Data and Privacy tab.
 

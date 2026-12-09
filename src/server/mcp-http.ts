@@ -54,11 +54,9 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
 
   /**
    * Evict sessions idle longer than SESSION_IDLE_TTL_MS so disconnected clients that skip
-   * `DELETE /mcp` cannot leak McpServer instances. When `reserveSlot` is set (authenticated
-   * initialization only), also evict the least recently used sessions to make room under
-   * MAX_ACTIVE_SESSIONS. Unauthenticated callers never reach this, so they cannot evict anyone.
+   * `DELETE /mcp` cannot leak McpServer instances. Unauthenticated callers never reach this.
    */
-  const evictStaleSessions = async (now: number, reserveSlot: boolean): Promise<void> => {
+  const evictIdleSessions = async (now: number): Promise<void> => {
     const toClose: BoundMcpSession[] = [];
     for (const [id, session] of sessions.entries()) {
       if (now - session.lastActivityAt > SESSION_IDLE_TTL_MS) {
@@ -67,22 +65,34 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       }
     }
 
-    if (reserveSlot && sessions.size >= MAX_ACTIVE_SESSIONS) {
-      const oldest = Array.from(sessions.entries()).sort(
-        (a, b) => a[1].lastActivityAt - b[1].lastActivityAt
-      );
-      while (sessions.size >= MAX_ACTIVE_SESSIONS && oldest.length > 0) {
-        const next = oldest.shift();
-        if (!next) {
-          break;
-        }
-        sessions.delete(next[0]);
-        toClose.push(next[1]);
-      }
-    }
-
     if (toClose.length > 0) {
       await Promise.all(toClose.map((session) => closeSessionResources(session)));
+    }
+  };
+
+  /**
+   * Synchronously evict the least recently used session(s) right as a validated new session is
+   * inserted so invalid requests never evict active sessions and concurrent initializations
+   * cannot overshoot MAX_ACTIVE_SESSIONS.
+   */
+  const evictOldestForCapacity = (): void => {
+    if (sessions.size < MAX_ACTIVE_SESSIONS) {
+      return;
+    }
+    const oldest = Array.from(sessions.entries()).sort(
+      (a, b) => a[1].lastActivityAt - b[1].lastActivityAt
+    );
+    const evicted: BoundMcpSession[] = [];
+    while (sessions.size >= MAX_ACTIVE_SESSIONS && oldest.length > 0) {
+      const next = oldest.shift();
+      if (!next) {
+        break;
+      }
+      sessions.delete(next[0]);
+      evicted.push(next[1]);
+    }
+    for (const session of evicted) {
+      void closeSessionResources(session);
     }
   };
 
@@ -115,7 +125,7 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
     }
 
     const sessionId = request.headers.get(MCP_SESSION_HEADER)?.trim() || null;
-    await evictStaleSessions(Date.now(), sessionId === null);
+    await evictIdleSessions(Date.now());
 
     if (sessionId) {
       const existing = sessions.get(sessionId);
@@ -178,10 +188,7 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       sessionIdGenerator: () => crypto.randomUUID(),
       enableJsonResponse: true,
       onsessioninitialized: (newSessionId) => {
-        // Concurrent initializations can each pass the pre-check, so cap again on insert.
-        if (sessions.size >= MAX_ACTIVE_SESSIONS) {
-          void evictStaleSessions(Date.now(), true);
-        }
+        evictOldestForCapacity();
         sessions.set(newSessionId, {
           clientId: client.id,
           server,

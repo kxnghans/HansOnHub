@@ -125,18 +125,37 @@ export async function probeCdpEndpoint(
   }
 }
 
+type OwnedCdpProbeResult =
+  | { status: "owned"; wsEndpoint: string }
+  | { status: "different_browser" }
+  | { status: "unreachable" };
+
 /**
- * Probe a persisted runtime record and return its WebSocket URL only when the live endpoint
- * is the same browser process. The URL embeds a per-process browser GUID, so a mismatch
- * means the port now belongs to another browser (a different profile or an unrelated Chrome)
- * and must never be adopted, controlled, or killed as this profile's browser.
+ * Probe a persisted runtime record and distinguish our browser (matching per-process GUID),
+ * a different browser now occupying the port, and an unreachable endpoint (dead or busy).
+ */
+async function probeOwnedCdpStatus(
+  state: BrowserRuntimeState,
+  timeoutMs?: number
+): Promise<OwnedCdpProbeResult> {
+  const ws = await probeCdpEndpoint(state.cdpPort, timeoutMs);
+  if (ws === null) {
+    return { status: "unreachable" };
+  }
+  return ws === state.wsEndpoint
+    ? { status: "owned", wsEndpoint: ws }
+    : { status: "different_browser" };
+}
+
+/**
+ * Return the live WebSocket URL only when the endpoint belongs to this exact browser process.
  */
 async function probeOwnedCdpEndpoint(
   state: BrowserRuntimeState,
   timeoutMs?: number
 ): Promise<string | null> {
-  const ws = await probeCdpEndpoint(state.cdpPort, timeoutMs);
-  return ws !== null && ws === state.wsEndpoint ? ws : null;
+  const result = await probeOwnedCdpStatus(state, timeoutMs);
+  return result.status === "owned" ? result.wsEndpoint : null;
 }
 
 /**
@@ -688,13 +707,14 @@ export class ProfileBrowserLauncher {
     this.handles.delete(safeId);
 
     let stopped = false;
-    // Only a PID whose CDP endpoint answered is known to be our browser; a stale runtime
-    // record may point at a PID the OS has since recycled for an unrelated process.
+    // Only a PID whose CDP endpoint answered with our exact browser GUID is known to be ours.
     let verifiedLive = false;
+    let cdpStatus: OwnedCdpProbeResult["status"] = "unreachable";
 
     // Attempt graceful shutdown over CDP first so Chromium flushes cookies/storage cleanly.
     if (cached && cached.browser.isConnected()) {
       verifiedLive = true;
+      cdpStatus = "owned";
       try {
         const browserCdp = await cached.browser.newBrowserCDPSession();
         await browserCdp.send("Browser.close");
@@ -704,11 +724,12 @@ export class ProfileBrowserLauncher {
       }
       await cached.browser.close().catch(() => {});
     } else if (persisted) {
-      const ws = await probeOwnedCdpEndpoint(persisted, 800);
-      if (ws) {
+      const probe = await probeOwnedCdpStatus(persisted, 800);
+      cdpStatus = probe.status;
+      if (probe.status === "owned") {
         verifiedLive = true;
         try {
-          const tempBrowser = await chromium.connectOverCDP(ws, { timeout: 3_000 });
+          const tempBrowser = await chromium.connectOverCDP(probe.wsEndpoint, { timeout: 3_000 });
           const browserCdp = await tempBrowser.newBrowserCDPSession();
           await browserCdp.send("Browser.close");
           await tempBrowser.close().catch(() => {});
@@ -722,15 +743,26 @@ export class ProfileBrowserLauncher {
     if (verifiedLive && persisted?.pid) {
       const exited = await waitForProcessExit(persisted.pid, SHUTDOWN_WAIT_MS);
       if (!exited) {
-        await forceKillProcessTree(persisted.pid);
-        await waitForProcessExit(persisted.pid, 2_000);
-        stopped = true;
+        // Re-verify CDP ownership right before force-killing so a quickly recycled PID is never signaled.
+        const stillOwned = (await probeOwnedCdpEndpoint(persisted, 400)) !== null;
+        if (stillOwned) {
+          await forceKillProcessTree(persisted.pid);
+          await waitForProcessExit(persisted.pid, 2_000);
+          stopped = true;
+        }
       } else {
         stopped = true;
       }
     }
 
-    if (fs.existsSync(runtimePath)) {
+    // Keep `.runtime.json` if CDP was transiently unreachable while the PID is still alive so we
+    // don't lose track of a live browser; remove it once stopped, dead, or replaced on that port.
+    const safeToRemoveRuntime =
+      stopped ||
+      !persisted ||
+      cdpStatus === "different_browser" ||
+      !isProcessAlive(persisted.pid);
+    if (safeToRemoveRuntime && fs.existsSync(runtimePath)) {
       fs.rmSync(runtimePath, { force: true });
     }
 

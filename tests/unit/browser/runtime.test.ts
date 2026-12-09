@@ -379,6 +379,17 @@ beforeAll(() => {
         );
       }
 
+      if (url.pathname === "/redir-to-worker") {
+        return new Response(null, { status: 302, headers: { location: `${originA}/worker-check` } });
+      }
+
+      if (url.pathname === "/worker-check") {
+        return new Response(
+          `<!doctype html><html><head><title>Worker Check</title></head><body><p id="w">running</p><script>try{new Worker(URL.createObjectURL(new Blob(['postMessage("leaked")'],{type:"application/javascript"})));document.getElementById("w").textContent="leaked";}catch{document.getElementById("w").textContent="blocked";}</script></body></html>`,
+          { headers: { "content-type": "text/html; charset=utf-8" } }
+        );
+      }
+
       if (url.pathname === "/download-binary") {
         return new Response("raw-export-bytes", {
           headers: { "content-type": "application/octet-stream" },
@@ -824,11 +835,17 @@ describe("Per-client tab isolation and page operations", () => {
       tab!.page.on("download", (item) => downloads.push(item));
       await runtime.navigate(clientId, profileId, `${originA}/download`).catch(() => null);
       await runtime.navigate(clientId, profileId, `${originA}/download-binary`).catch(() => null);
-      await Bun.sleep(500);
-      expect(downloads.length).toBeGreaterThan(0);
+      await Bun.sleep(300);
+      expect(downloads.length).toBeGreaterThanOrEqual(2);
       for (const item of downloads) {
         expect(await item.failure()).toBe("canceled");
       }
+
+      // Redirected documents on an allowed origin still block Worker creation.
+      await runtime.navigate(clientId, profileId, `${originA}/redir-to-worker`);
+      const redirPage = await runtime.readPage(clientId, profileId);
+      expect(redirPage.text).toContain("blocked");
+      expect(redirPage.text).not.toContain("leaked");
     },
     30_000
   );

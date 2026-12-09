@@ -5,8 +5,9 @@ import path from "node:path";
 export const HANSON_DEFAULT_HOST = "127.0.0.1";
 export const HANSON_DEFAULT_PORT = 4321;
 
-// Lowercase only: schema ingress canonicalizes IDs, so mixed case here means a bypassed parse.
-const SAFE_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+// Path-traversal guard. New IDs are lowercased at schema ingress (SafeIdentifierSchema), while
+// uppercase remains permitted here so existing legacy DB rows remain readable and deletable.
+const SAFE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 
 /**
  * Resolve the local HansOnHub state directory.

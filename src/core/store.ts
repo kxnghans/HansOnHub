@@ -243,11 +243,13 @@ export class SqliteStateStore implements IStateStore {
   }
 
   public getProfile(profileId: string): ProfileRecord | null {
+    // Match case-insensitively so a new lowercase ID can never alias a legacy mixed-case row
+    // on case-insensitive filesystems (Windows, default macOS).
     const row = this.db
       .query<ProfileRow, [string]>(
         `SELECT id, name, user_data_dir, created_at, updated_at
          FROM profiles
-         WHERE id = ?`
+         WHERE lower(id) = lower(?)`
       )
       .get(profileId);
     return row ? mapProfileRow(row) : null;
@@ -272,6 +274,18 @@ export class SqliteStateStore implements IStateStore {
 
     if (this.getProfile(parsedId.data)) {
       throw new HansonError("PROFILE_ALREADY_EXISTS", `Profile '${parsedId.data}' already exists`);
+    }
+
+    const dirCollision = this.db
+      .query<{ id: string }, [string]>(
+        `SELECT id FROM profiles WHERE lower(user_data_dir) = lower(?) LIMIT 1`
+      )
+      .get(userDataDir);
+    if (dirCollision) {
+      throw new HansonError(
+        "PROFILE_ALREADY_EXISTS",
+        `Profile directory already belongs to '${dirCollision.id}'`
+      );
     }
 
     const now = nowIso();
@@ -300,7 +314,9 @@ export class SqliteStateStore implements IStateStore {
   }
 
   public deleteProfile(profileId: string): boolean {
-    const result = this.db.query(`DELETE FROM profiles WHERE id = ?`).run(profileId);
+    const result = this.db
+      .query(`DELETE FROM profiles WHERE lower(id) = lower(?)`)
+      .run(profileId);
     return result.changes > 0;
   }
 

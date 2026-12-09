@@ -423,6 +423,30 @@ describe("MCP HTTP session capacity", () => {
       expect(unauth.status).toBe(401);
       expect(handler.activeSessionCount()).toBe(64);
 
+      // Authenticated invalid requests (wrong method or non-init body) also never evict sessions.
+      const badMethod = await handler.handleRequest(
+        new Request("http://127.0.0.1/mcp", {
+          method: "GET",
+          headers: { Authorization: `Bearer ${token}` },
+        })
+      );
+      expect(badMethod.status).toBe(400);
+      expect(handler.activeSessionCount()).toBe(64);
+
+      const badInit = await handler.handleRequest(
+        new Request("http://127.0.0.1/mcp", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+        })
+      );
+      expect(badInit.status).toBe(400);
+      expect(handler.activeSessionCount()).toBe(64);
+
       // An authenticated initialization evicts the least recently used session to stay at the cap.
       const extra = await handler.handleRequest(initializeRequest(token));
       expect(extra.status).toBe(200);

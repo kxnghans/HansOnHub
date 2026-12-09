@@ -111,19 +111,57 @@ function isBlankUrl(url: string): boolean {
 }
 
 /**
- * CSP appended to every document response in agent-owned tabs. Worker, SharedWorker, and
- * ServiceWorker scopes sit outside page-level WebSocket routing, so agent tabs never run them.
- * Comma-appending to any site-provided CSP creates a CSP list where Chromium enforces every policy.
+ * Init script installed on every agent page and allowed popup. Runs before page scripts across
+ * initial loads, redirects, cross-origin iframes, and `about:blank` iframes to lock out
+ * Worker, SharedWorker, and ServiceWorker registration (whose scopes sit outside page WS guards)
+ * with non-configurable, non-writable descriptors so page JS cannot restore them.
  */
-export const AGENT_DOCUMENT_CSP = "worker-src 'none'";
+async function installWorkerBlockInitScript(targetPage: Page): Promise<void> {
+  await targetPage.addInitScript(() => {
+    const deny = (name: string) =>
+      function blockedWorker() {
+        throw new DOMException(`${name} is blocked by HansOn policy`, "SecurityError");
+      };
+    for (const ctor of ["Worker", "SharedWorker"] as const) {
+      if (ctor in globalThis) {
+        Object.defineProperty(globalThis, ctor, {
+          value: deny(ctor),
+          writable: false,
+          configurable: false,
+        });
+      }
+    }
+    const swProto = globalThis.ServiceWorkerContainer?.prototype;
+    if (swProto) {
+      Object.defineProperty(swProto, "register", {
+        value: () =>
+          Promise.reject(
+            new DOMException("Service Worker registration blocked by HansOn policy", "SecurityError")
+          ),
+        writable: false,
+        configurable: false,
+      });
+    }
+  });
+}
 
 /**
- * Append `AGENT_DOCUMENT_CSP` to an existing CSP header value (if any) as an independent policy
- * in a CSP list (CSP3 §3.1) so the site's own directives are preserved and only tightened.
+ * Close a set of agent pages while keeping at least one tab open in the context so detached
+ * Chromium processes (and their signed-in operator cookies) survive daemon restarts.
  */
-function tightenCspHeader(existingCsp: string | undefined): string {
-  const trimmed = existingCsp?.trim();
-  return trimmed ? `${trimmed}, ${AGENT_DOCUMENT_CSP}` : AGENT_DOCUMENT_CSP;
+async function closePagesPreservingBrowser(context: BrowserContext, pages: Page[]): Promise<void> {
+  const openPages = pages.filter((item) => !item.isClosed());
+  if (openPages.length === 0) {
+    return;
+  }
+
+  const closingSet = new Set(openPages);
+  const hasOtherPage = context.pages().some((item) => !closingSet.has(item));
+  if (!hasOtherPage) {
+    await context.newPage().catch(() => null);
+  }
+
+  await Promise.all(openPages.map((item) => item.close().catch(() => {})));
 }
 
 /**
@@ -216,23 +254,26 @@ export class PagePolicyInterceptor {
     });
 
     // Bypass Service Workers already registered by operator browsing so they cannot answer
-    // agent-tab fetches; new registrations are blocked by AGENT_DOCUMENT_CSP.
-    await session.send("Network.setBypassServiceWorker", { bypass: true }).catch(() => {});
+    // agent-tab fetches, and lock out new Worker/SharedWorker/ServiceWorker creation across
+    // redirects, cross-origin iframes, and about:blank iframes (fails closed if attach fails).
+    await session.send("Network.setBypassServiceWorker", { bypass: true });
+    await installWorkerBlockInitScript(this.page);
 
-    // Agent tabs never write files to disk; downloads are canceled as soon as they start.
+    // Deny downloads synchronously inside Chromium before bytes hit disk (prevents fast-loopback races).
+    await session.send("Page.setDownloadBehavior", { behavior: "deny" });
+
+    // Agent tabs never write files to disk; cancel any download event as a second layer.
     this.page.on("download", cancelDownload);
 
     // Enforce default-deny origin policy on WebSocket upgrades before connecting upstream.
-    await this.page
-      .routeWebSocket("**/*", (ws) => {
-        const check = this.evaluateRequest(ws.url(), "websocket");
-        if (!check.allowed) {
-          void ws.close({ code: 1008, reason: "Origin not allowed" }).catch(() => {});
-          return;
-        }
-        ws.connectToServer();
-      })
-      .catch(() => {});
+    await this.page.routeWebSocket("**/*", (ws) => {
+      const check = this.evaluateRequest(ws.url(), "websocket");
+      if (!check.allowed) {
+        void ws.close({ code: 1008, reason: "Origin not allowed" }).catch(() => {});
+        return;
+      }
+      ws.connectToServer();
+    });
 
     // Guard popups spawned by this page immediately upon creation.
     this.popupListener = (popup: Page) => {
@@ -241,9 +282,11 @@ export class PagePolicyInterceptor {
     };
     this.page.on("popup", this.popupListener);
 
+    // Closing an agent tab must also close its popups before detaching their CDP guards so
+    // popups cannot outlive their opener as unguarded pages.
     this.closeListener = () => {
       this.coordinator.unregisterOwnedPage(this.page);
-      void this.detach();
+      void this.closeAgentPages().finally(() => this.detach());
     };
     this.page.once("close", this.closeListener);
 
@@ -322,18 +365,18 @@ export class PagePolicyInterceptor {
       await popupSession.send("Fetch.enable", {
         patterns: [{ urlPattern: "*", requestStage: "Request" }],
       });
-      await popupSession.send("Network.setBypassServiceWorker", { bypass: true }).catch(() => {});
+      await popupSession.send("Network.setBypassServiceWorker", { bypass: true });
+      await popupSession.send("Page.setDownloadBehavior", { behavior: "deny" });
+      await installWorkerBlockInitScript(popup);
 
-      await popup
-        .routeWebSocket("**/*", (ws) => {
-          const check = this.evaluateRequest(ws.url(), "websocket");
-          if (!check.allowed) {
-            void ws.close({ code: 1008, reason: "Origin not allowed" }).catch(() => {});
-            return;
-          }
-          ws.connectToServer();
-        })
-        .catch(() => {});
+      await popup.routeWebSocket("**/*", (ws) => {
+        const check = this.evaluateRequest(ws.url(), "websocket");
+        if (!check.allowed) {
+          void ws.close({ code: 1008, reason: "Origin not allowed" }).catch(() => {});
+          return;
+        }
+        ws.connectToServer();
+      });
 
       popup.once("close", () => {
         this.popupPages.delete(popup);
@@ -341,7 +384,11 @@ export class PagePolicyInterceptor {
         void popupSession.detach().catch(() => {});
       });
     } catch {
-      // Popup closed while attaching CDP session; nothing left to guard.
+      // Fail closed if any popup guard cannot attach while the popup is still open.
+      this.popupPages.delete(popup);
+      if (!popup.isClosed()) {
+        await popup.close().catch(() => {});
+      }
     }
   }
 
@@ -353,19 +400,9 @@ export class PagePolicyInterceptor {
    * not end the detached browser process and its signed-in session.
    */
   public async closeAgentPages(): Promise<void> {
-    const agentPages = [this.page, ...this.popupPages].filter((item) => !item.isClosed());
-    if (agentPages.length === 0) {
-      return;
-    }
-
-    const agentSet = new Set(agentPages);
-    const hasOtherPage = this.context.pages().some((item) => !agentSet.has(item));
-    if (!hasOtherPage) {
-      await this.context.newPage().catch(() => null);
-    }
-
-    await Promise.all(agentPages.map((item) => item.close().catch(() => {})));
+    const pagesToClose = [this.page, ...this.popupPages];
     this.popupPages.clear();
+    await closePagesPreservingBrowser(this.context, pagesToClose);
   }
 
   /**
@@ -451,6 +488,7 @@ export class ContextPolicyCoordinator {
   private readonly operatorPages = new WeakSet<Page>();
   private readonly ownedPages = new Map<Page, PagePolicyInterceptor>();
   private readonly popupOwners = new WeakMap<Page, PagePolicyInterceptor>();
+  private readonly trackedPopups = new Set<Page>();
   private installed = false;
   private installPromise: Promise<void> | null = null;
   private routeHandler: ((route: Route) => Promise<void>) | null = null;
@@ -478,6 +516,12 @@ export class ContextPolicyCoordinator {
   public registerPopupOwner(popup: Page, owner: PagePolicyInterceptor): void {
     this.operatorPages.delete(popup);
     this.popupOwners.set(popup, owner);
+    if (!this.trackedPopups.has(popup)) {
+      this.trackedPopups.add(popup);
+      popup.once("close", () => {
+        this.trackedPopups.delete(popup);
+      });
+    }
   }
 
   public async ensureInstalled(): Promise<void> {
@@ -501,6 +545,11 @@ export class ContextPolicyCoordinator {
       return;
     }
     this.installed = false;
+
+    // Close any agent popups still open (even if their opener closed earlier) before removing routes.
+    const survivingPopups = Array.from(this.trackedPopups);
+    this.trackedPopups.clear();
+    await closePagesPreservingBrowser(this.context, survivingPopups);
 
     if (this.routeHandler) {
       await this.context.unroute("**/*", this.routeHandler).catch(() => {});
@@ -533,7 +582,7 @@ export class ContextPolicyCoordinator {
 
     const owner = await this.resolveOwnerForPage(newPage, null);
     if (owner) {
-      this.popupOwners.set(newPage, owner);
+      this.registerPopupOwner(newPage, owner);
       await owner.enforcePopupPage(newPage);
       return;
     }
@@ -591,45 +640,7 @@ export class ContextPolicyCoordinator {
       return;
     }
 
-    if (resourceType === "document" || resourceType === "sub_frame") {
-      await this.fulfillAgentDocumentWithCsp(route);
-      return;
-    }
-
     await route.continue().catch(() => {});
-  }
-
-  /**
-   * Fetch an authorized agent document (main frame or iframe) without following redirects,
-   * block attachment downloads, and enforce `AGENT_DOCUMENT_CSP` on rendered HTML/documents.
-   * Fails closed on fetch errors so a document never renders in an agent tab without the CSP.
-   */
-  private async fulfillAgentDocumentWithCsp(route: Route): Promise<void> {
-    try {
-      const response = await route.fetch({ maxRedirects: 0 });
-      const status = response.status();
-      const rawHeaders = response.headers();
-
-      // Redirects are passed straight to Chromium so the next hop goes through policy checks.
-      if (status >= 300 && status < 400) {
-        await route.fulfill({ response });
-        return;
-      }
-
-      // Reject explicit attachment downloads before bytes are handed to Chromium's download manager.
-      if (/^\s*attachment/i.test(rawHeaders["content-disposition"] ?? "")) {
-        await route.abort("blockedbyclient");
-        return;
-      }
-
-      const headers: Record<string, string> = {
-        ...rawHeaders,
-        "content-security-policy": tightenCspHeader(rawHeaders["content-security-policy"]),
-      };
-      await route.fulfill({ response, headers });
-    } catch {
-      await route.abort("blockedbyclient").catch(() => {});
-    }
   }
 
   /**
@@ -654,7 +665,7 @@ export class ContextPolicyCoordinator {
     if (opener) {
       const openerOwner = this.ownedPages.get(opener) ?? this.popupOwners.get(opener);
       if (openerOwner) {
-        this.popupOwners.set(page, openerOwner);
+        this.registerPopupOwner(page, openerOwner);
         return openerOwner;
       }
     }
@@ -682,7 +693,7 @@ export class ContextPolicyCoordinator {
         }
         const singleOwner = candidates[0] ?? null;
         if (singleOwner) {
-          this.popupOwners.set(page, singleOwner);
+          this.registerPopupOwner(page, singleOwner);
         }
         return singleOwner;
       }
