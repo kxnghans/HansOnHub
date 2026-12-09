@@ -1,0 +1,12 @@
+# Minimal Supabase CLI configuration for HansOnHub Phase 2 control plane.
+project_id = "hansonhub"
+
+[api]
+enabled = true
+schemas = ["public"]
+
+[db]
+major_version = 15
+
+[auth]
+enabled = true

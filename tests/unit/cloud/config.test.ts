@@ -1,0 +1,179 @@
+import { describe, expect, test } from "bun:test";
+import { formatCloudStatus } from "../../../src/cli/format";
+import {
+  buildCloudStatus,
+  inspectCloudEnv,
+  resolveCloudConfig,
+} from "../../../src/cloud/config";
+import { HansonError } from "../../../src/contracts/schemas";
+
+function buildFakeJwt(payload: Record<string, unknown>): string {
+  const encode = (obj: Record<string, unknown>): string =>
+    Buffer.from(JSON.stringify(obj), "utf8").toString("base64url");
+  return `${encode({ alg: "HS256", typ: "JWT" })}.${encode(payload)}.signature_segment_123456`;
+}
+
+describe("cloud config resolution", () => {
+  test("returns null in Guest Mode when cloud env vars are unset or blank", () => {
+    expect(resolveCloudConfig({})).toBeNull();
+    expect(
+      resolveCloudConfig({
+        HANSON_SUPABASE_URL: "   ",
+        HANSON_SUPABASE_ANON_KEY: "",
+      })
+    ).toBeNull();
+    expect(inspectCloudEnv({})).toEqual({ state: "guest" });
+  });
+
+  test("resolves valid publishable keys and legacy anon JWTs without colliding default node IDs", () => {
+    const httpsConfig = resolveCloudConfig({
+      HANSON_SUPABASE_URL: "https://hansonhub.supabase.co/",
+      HANSON_SUPABASE_ANON_KEY: "sb_publishable_test_key_12345",
+      HANSON_CLOUD_NODE_ID: "Workstation-01",
+      HANSON_CLOUD_ENV: "production",
+    });
+
+    expect(httpsConfig).toEqual({
+      supabaseUrl: "https://hansonhub.supabase.co",
+      supabaseAnonKey: "sb_publishable_test_key_12345",
+      nodeId: "workstation-01",
+      environment: "production",
+    });
+
+    const legacyAnonJwt = buildFakeJwt({ iss: "supabase", role: "anon", ref: "local" });
+    const localConfig = resolveCloudConfig({
+      HANSON_SUPABASE_URL: "http://127.0.0.1:54321",
+      HANSON_SUPABASE_ANON_KEY: legacyAnonJwt,
+    });
+    expect(localConfig).toEqual({
+      supabaseUrl: "http://127.0.0.1:54321",
+      supabaseAnonKey: legacyAnonJwt,
+      nodeId: null,
+      environment: "development",
+    });
+  });
+
+  test("rejects privileged Supabase keys, invalid URLs, partial configs, and invalid identifiers without leaking secrets", () => {
+    const secretKey = "sb_secret_PRIVILEGED_DO_NOT_USE_998877";
+    const serviceRoleJwt = buildFakeJwt({ iss: "supabase", role: "service_role", ref: "prod" });
+    const adminJwt = buildFakeJwt({ iss: "supabase", role: "supabase_admin", ref: "prod" });
+    const personalAccessToken = "sbp_1234567890abcdef1234567890";
+
+    const invalidEnvs: Array<{ env: NodeJS.ProcessEnv; secretToNeverLeak?: string }> = [
+      { env: { HANSON_SUPABASE_URL: "https://hansonhub.supabase.co" } },
+      { env: { HANSON_SUPABASE_ANON_KEY: "sb_publishable_only_without_url" } },
+      {
+        env: {
+          HANSON_SUPABASE_URL: "https://hansonhub.supabase.co",
+          HANSON_SUPABASE_ANON_KEY: secretKey,
+        },
+        secretToNeverLeak: secretKey,
+      },
+      {
+        env: {
+          HANSON_SUPABASE_URL: "https://hansonhub.supabase.co",
+          HANSON_SUPABASE_ANON_KEY: serviceRoleJwt,
+        },
+        secretToNeverLeak: serviceRoleJwt,
+      },
+      {
+        env: {
+          HANSON_SUPABASE_URL: "https://hansonhub.supabase.co",
+          HANSON_SUPABASE_ANON_KEY: adminJwt,
+        },
+        secretToNeverLeak: adminJwt,
+      },
+      {
+        env: {
+          HANSON_SUPABASE_URL: "https://hansonhub.supabase.co",
+          HANSON_SUPABASE_ANON_KEY: personalAccessToken,
+        },
+        secretToNeverLeak: personalAccessToken,
+      },
+      {
+        env: {
+          HANSON_SUPABASE_URL: "https://hansonhub.supabase.co",
+          HANSON_SUPABASE_ANON_KEY: "arbitrary_non_publishable_key",
+        },
+      },
+      {
+        env: {
+          HANSON_SUPABASE_URL: "http://remote.example.com",
+          HANSON_SUPABASE_ANON_KEY: "sb_publishable_valid_1",
+        },
+      },
+      {
+        env: {
+          HANSON_SUPABASE_URL: "https://user:pass@hansonhub.supabase.co",
+          HANSON_SUPABASE_ANON_KEY: "sb_publishable_valid_2",
+        },
+      },
+      {
+        env: {
+          HANSON_SUPABASE_URL: "https://hansonhub.supabase.co/rest/v1?secret=1",
+          HANSON_SUPABASE_ANON_KEY: "sb_publishable_valid_3",
+        },
+      },
+      {
+        env: {
+          HANSON_SUPABASE_URL: "https://hansonhub.supabase.co",
+          HANSON_SUPABASE_ANON_KEY: "sb_publishable_invalid key with spaces",
+        },
+      },
+      {
+        env: {
+          HANSON_SUPABASE_URL: "https://hansonhub.supabase.co",
+          HANSON_SUPABASE_ANON_KEY: "sb_publishable_valid_4",
+          HANSON_CLOUD_NODE_ID: "../bad-node",
+        },
+      },
+      {
+        env: {
+          HANSON_SUPABASE_URL: "https://hansonhub.supabase.co",
+          HANSON_SUPABASE_ANON_KEY: "sb_publishable_valid_5",
+          HANSON_CLOUD_ENV: "invalid-env",
+        },
+      },
+    ];
+
+    for (const item of invalidEnvs) {
+      let caught: unknown = null;
+      try {
+        resolveCloudConfig(item.env);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(HansonError);
+      expect((caught as HansonError).code).toBe("VALIDATION_ERROR");
+      if (item.secretToNeverLeak) {
+        expect((caught as Error).message).not.toContain(item.secretToNeverLeak);
+      }
+    }
+  });
+
+  test("never leaks supabaseAnonKey in buildCloudStatus or formatted CLI output and avoids em dashes", () => {
+    const anonKeySentinel = "sb_publishable_SUPER_SECRET_ANON_KEY_987654";
+    const config = resolveCloudConfig({
+      HANSON_SUPABASE_URL: "https://hansonhub.supabase.co",
+      HANSON_SUPABASE_ANON_KEY: anonKeySentinel,
+      HANSON_CLOUD_NODE_ID: "node-alpha",
+    });
+
+    const status = buildCloudStatus(config, {
+      reachable: false,
+      latencyMs: 42,
+      lastError: `Authorization: Bearer ${anonKeySentinel}`,
+    });
+
+    const jsonOutput = formatCloudStatus(status, true);
+    const humanOutput = formatCloudStatus(status, false);
+    const guestHuman = formatCloudStatus(buildCloudStatus(null), false);
+
+    expect(status.mode).toBe("connected");
+    expect(status.anonKeyConfigured).toBe(true);
+    expect(jsonOutput).not.toContain(anonKeySentinel);
+    expect(humanOutput).not.toContain(anonKeySentinel);
+    expect(humanOutput).not.toContain("\u2014");
+    expect(guestHuman).not.toContain("\u2014");
+  });
+});

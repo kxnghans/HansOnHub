@@ -68,6 +68,7 @@ export type ParsedCliCommand =
     }
   | { command: "approvals"; subcommand: "deny"; approvalId: string; port?: number; json: boolean }
   | { command: "mcp"; clientId: string; port?: number }
+  | { command: "cloud"; subcommand: "status"; json: boolean; check: boolean }
   | { command: "doctor"; port?: number; json: boolean; fixStale: boolean }
   | { command: "help" }
   | { command: "version" };
@@ -445,6 +446,37 @@ function parseApprovalsCommand(rest: readonly string[]): ParsedCliCommand {
   }
 }
 
+/** Parse `hanson cloud ...` subcommands for optional Phase 2 control-plane diagnostics. */
+function parseCloudCommand(rest: readonly string[]): ParsedCliCommand {
+  const subcommand = rest[0];
+  if (!subcommand || subcommand === "--help" || subcommand === "-h") {
+    return { command: "help" };
+  }
+  const subRest = rest.slice(1);
+
+  switch (subcommand) {
+    case "status": {
+      const { positionals, flags } = extractArgs(subRest, {
+        valueFlags: new Set(),
+        booleanFlags: new Set(["--json", "--check"]),
+      });
+      requireExactPositionals(positionals, 0, "hanson cloud status [--json] [--check]");
+      return {
+        command: "cloud",
+        subcommand: "status",
+        json: getBooleanFlag(flags, "--json"),
+        check: getBooleanFlag(flags, "--check"),
+      };
+    }
+
+    default:
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        `Unknown cloud subcommand "${subcommand}". Expected: status`
+      );
+  }
+}
+
 /**
  * Parse raw CLI arguments (excluding binary/script path) into a strictly-typed command union.
  * Throws `HansonError("VALIDATION_ERROR", ...)` on invalid subcommands, flags, or values.
@@ -610,6 +642,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
       };
     }
 
+    case "cloud":
+      return parseCloudCommand(rest);
+
     case "doctor": {
       const { positionals, flags } = extractArgs(rest, {
         valueFlags: new Set(["--port"]),
@@ -668,6 +703,9 @@ export function formatHelp(): string {
     "  hanson approvals approve <id>                 Approve a pending single-use write action",
     "  hanson approvals deny <id>                    Deny a pending write action",
     "  hanson mcp --client <id>                      Start the stdio MCP bridge for a client",
+    "",
+    "Cloud Control Plane (Optional):",
+    "  hanson cloud status [--json] [--check]        Show Guest vs Connected cloud sync status (zero network calls by default)",
     "",
     "General:",
     "  hanson help | --help | -h                     Show this help message",
