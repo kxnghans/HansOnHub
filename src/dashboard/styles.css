@@ -906,12 +906,6 @@ th {
   gap: 10px;
 }
 
-.form-row-2 {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-}
-
 .field {
   display: grid;
   gap: 5px;
@@ -945,7 +939,7 @@ select {
 
 input::placeholder {
   color: var(--muted);
-  opacity: 0.78;
+  opacity: 1;
 }
 
 .compact-select {
@@ -1154,6 +1148,10 @@ input::placeholder {
   z-index: 80;
 }
 
+#auth-modal {
+  z-index: 90;
+}
+
 .modal-card {
   width: 100%;
   max-width: 460px;
@@ -1213,6 +1211,7 @@ input::placeholder {
   .button,
   .button.small,
   .compact-select,
+  .checkbox-field,
   input[type="text"],
   input[type="url"],
   input[type="password"],
@@ -1264,7 +1263,7 @@ input::placeholder {
 
   .brand {
     font-size: 17px;
-    min-height: 40px;
+    min-height: 44px;
   }
 
   .brand-mark {
@@ -1315,10 +1314,6 @@ input::placeholder {
 
   .status-cell:last-child {
     grid-column: 1 / -1;
-  }
-
-  .form-row-2 {
-    grid-template-columns: minmax(0, 1fr);
   }
 
   .key-values > div {

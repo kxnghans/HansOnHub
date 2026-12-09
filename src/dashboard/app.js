@@ -28,6 +28,8 @@ const state = {
   auditLogs: [],
   settings: { telemetryEnabled: false, updatedAt: "" },
   pollTimer: null,
+  approvalsRequestSeq: 0,
+  approvalDecisionInFlight: false,
 };
 
 const els = {
@@ -40,7 +42,6 @@ const els = {
   stopDaemonBtn: document.getElementById("stop-daemon-btn"),
   pendingCountPill: document.getElementById("pending-count-pill"),
   toastRegion: document.getElementById("toast-region"),
-  mainContent: document.getElementById("main-content"),
   consoleNav: document.querySelector(".console-nav"),
 
   // Overview
@@ -210,8 +211,11 @@ async function apiRequest(path, options = {}) {
 
   if (response.status === 401) {
     state.authenticated = false;
+    clearTokenBanner();
     openAuthModal();
-    throw new Error("Admin authentication required");
+    const err = new Error("Admin authentication required");
+    err.authRequired = true;
+    throw err;
   }
 
   const text = await response.text();
@@ -251,12 +255,21 @@ function applyDirection(direction, persist = true) {
     els.directionSelect.value = normalized;
   }
   if (persist) {
-    window.localStorage.setItem("hanson-theme", normalized);
+    try {
+      window.localStorage.setItem("hanson-theme", normalized);
+    } catch {
+      // Ignore storage errors in restricted browser contexts.
+    }
   }
 }
 
 function initDirection() {
-  const saved = window.localStorage.getItem("hanson-theme");
+  let saved = null;
+  try {
+    saved = window.localStorage.getItem("hanson-theme");
+  } catch {
+    saved = null;
+  }
   applyDirection(saved || "signal-room", Boolean(saved));
 }
 
@@ -292,6 +305,11 @@ function trapModalTabKey(event, modalEl) {
   }
   const first = focusables[0];
   const last = focusables[focusables.length - 1];
+  if (!modalEl.contains(document.activeElement)) {
+    event.preventDefault();
+    (event.shiftKey ? last : first).focus();
+    return;
+  }
   if (event.shiftKey && document.activeElement === first) {
     event.preventDefault();
     last.focus();
@@ -308,8 +326,18 @@ function restoreModalFocus() {
   lastFocusedBeforeModal = null;
 }
 
+function clearTokenBanner() {
+  els.createdTokenValue.textContent = "";
+  els.tokenBanner.classList.add("is-hidden");
+}
+
 function openAuthModal(errorMessage = "") {
-  if (els.authModal.classList.contains("is-hidden")) {
+  const resetWasOpen = !els.resetModal.classList.contains("is-hidden");
+  if (resetWasOpen) {
+    els.resetModal.classList.add("is-hidden");
+  }
+  // Preserve the pre-modal focus target if another modal was already open.
+  if (els.authModal.classList.contains("is-hidden") && !resetWasOpen) {
     lastFocusedBeforeModal = document.activeElement;
   }
   els.authModal.classList.remove("is-hidden");
@@ -343,10 +371,36 @@ function closeResetModal() {
   restoreModalFocus();
 }
 
+function startPolling() {
+  if (state.pollTimer !== null) {
+    return;
+  }
+  state.pollTimer = window.setInterval(() => {
+    void pollPendingApprovalsBadge();
+  }, 8000);
+}
+
 function stopPolling() {
   if (state.pollTimer !== null) {
     window.clearInterval(state.pollTimer);
     state.pollTimer = null;
+  }
+}
+
+async function withSubmitLock(formEl, action) {
+  const submitBtn = formEl.querySelector('button[type="submit"]');
+  if (submitBtn && submitBtn.disabled) {
+    return;
+  }
+  if (submitBtn) {
+    submitBtn.disabled = true;
+  }
+  try {
+    await action();
+  } finally {
+    if (submitBtn) {
+      submitBtn.disabled = false;
+    }
   }
 }
 
@@ -433,16 +487,19 @@ function describePolicyAccess(readAllowed, interactMode) {
 function normalizeOriginPreview(rawValue) {
   const trimmed = rawValue.trim();
   if (!trimmed) {
-    return { text: "Enter an origin URL", valid: false };
+    return "Enter an origin URL";
   }
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return { text: "Use http:// or https:// origin", valid: false };
+      return "Use http:// or https:// origin";
     }
-    return { text: parsed.origin, valid: true };
+    if (parsed.username || parsed.password) {
+      return "Remove credentials from origin URL";
+    }
+    return parsed.origin;
   } catch {
-    return { text: trimmed, valid: false };
+    return trimmed;
   }
 }
 
@@ -498,6 +555,12 @@ function setActiveTab(tabName, options = {}) {
       target.focus();
     }
   }
+
+  if (safeTab === "approvals" && state.authenticated && options.refreshApprovals !== false) {
+    void loadApprovals().catch(() => {
+      // Errors surface through auth modal or explicit Refresh click.
+    });
+  }
 }
 
 /* Auth Exchange */
@@ -515,6 +578,7 @@ async function exchangeAdminToken(token) {
 
   state.authenticated = true;
   closeAuthModal();
+  startPolling();
   return true;
 }
 
@@ -815,7 +879,7 @@ function updatePolicyGrantPreview() {
 
   els.previewClientChip.textContent = clientId ? formatClientName(clientId) : "Select client";
   els.previewProfileChip.textContent = profileId ? formatProfileName(profileId) : "Select profile";
-  els.previewOriginText.textContent = originPreview.text;
+  els.previewOriginText.textContent = originPreview;
 
   const access = describePolicyAccess(readAllowed, interactMode);
   els.previewAccessBadge.textContent = access.label;
@@ -1126,6 +1190,7 @@ function renderApprovalReceipt(approval) {
     approveBtn.className = "button primary";
     approveBtn.textContent = "Approve once";
     approveBtn.addEventListener("click", async () => {
+      state.approvalDecisionInFlight = true;
       approveBtn.disabled = true;
       denyBtn.disabled = true;
       try {
@@ -1138,6 +1203,8 @@ function renderApprovalReceipt(approval) {
         approveBtn.disabled = false;
         denyBtn.disabled = false;
         showToast(err.message, true);
+      } finally {
+        state.approvalDecisionInFlight = false;
       }
     });
 
@@ -1146,6 +1213,7 @@ function renderApprovalReceipt(approval) {
     denyBtn.className = "button danger";
     denyBtn.textContent = "Deny";
     denyBtn.addEventListener("click", async () => {
+      state.approvalDecisionInFlight = true;
       approveBtn.disabled = true;
       denyBtn.disabled = true;
       try {
@@ -1158,6 +1226,8 @@ function renderApprovalReceipt(approval) {
         approveBtn.disabled = false;
         denyBtn.disabled = false;
         showToast(err.message, true);
+      } finally {
+        state.approvalDecisionInFlight = false;
       }
     });
 
@@ -1187,7 +1257,7 @@ function renderApprovalReceipt(approval) {
   els.approvalReceiptContent.appendChild(body);
 }
 
-function renderApprovals() {
+function renderApprovals(options = {}) {
   clearElement(els.approvalsList);
 
   if (state.approvals.length === 0) {
@@ -1208,13 +1278,16 @@ function renderApprovals() {
 
   renderApprovalReceipt(selected);
 
+  let selectedBtn = null;
   for (const approval of state.approvals) {
     const isSelected = approval.id === state.selectedApprovalId;
     const btn = document.createElement("button");
     btn.type = "button";
+    btn.dataset.approvalId = approval.id;
     btn.className = isSelected ? "queue-item-btn is-selected" : "queue-item-btn";
     if (isSelected) {
       btn.setAttribute("aria-current", "true");
+      selectedBtn = btn;
     }
 
     const main = document.createElement("div");
@@ -1238,10 +1311,14 @@ function renderApprovals() {
 
     btn.addEventListener("click", () => {
       state.selectedApprovalId = approval.id;
-      renderApprovals();
+      renderApprovals({ focusSelected: true });
     });
 
     els.approvalsList.appendChild(btn);
+  }
+
+  if (options.focusSelected && selectedBtn) {
+    selectedBtn.focus();
   }
 }
 
@@ -1320,6 +1397,7 @@ function renderPrivacy() {
 
 /* Data Loading */
 async function loadApprovals() {
+  const reqSeq = ++state.approvalsRequestSeq;
   const filter = els.approvalStatusFilter.value;
   const query = filter ? `?status=${encodeURIComponent(filter)}` : "";
   const [filteredRes, pendingRes] = await Promise.all([
@@ -1328,6 +1406,9 @@ async function loadApprovals() {
       ? Promise.resolve(null)
       : apiRequest("/api/approvals?status=pending"),
   ]);
+  if (reqSeq !== state.approvalsRequestSeq) {
+    return;
+  }
   state.approvals = filteredRes.approvals || [];
   const pendingList =
     filter === "pending" ? state.approvals : (pendingRes && pendingRes.approvals) || [];
@@ -1341,6 +1422,9 @@ async function pollPendingApprovalsBadge() {
   }
   try {
     if (state.activeTab === "approvals") {
+      if (state.approvalDecisionInFlight) {
+        return;
+      }
       await loadApprovals();
       return;
     }
@@ -1379,9 +1463,15 @@ async function refreshAll() {
     renderPrivacy();
     await loadApprovals();
   } catch (err) {
-    if (state.authenticated) {
-      showToast(err.message || "Failed to refresh dashboard", true);
+    if (err && err.authRequired) {
+      return;
     }
+    if (!state.status) {
+      els.daemonHealthBadge.textContent = "Unreachable";
+      els.daemonHealthBadge.className = "badge danger";
+      els.kpiDaemon.textContent = "Unreachable";
+    }
+    showToast((err && err.message) || "Failed to refresh dashboard", true);
   }
 }
 
@@ -1433,20 +1523,25 @@ function bindEvents() {
   window.addEventListener("resize", syncNavOrientation);
 
   document.addEventListener("keydown", (event) => {
+    const authOpen = !els.authModal.classList.contains("is-hidden");
+    const resetOpen = !els.resetModal.classList.contains("is-hidden");
     if (event.key === "Escape") {
-      if (!els.resetModal.classList.contains("is-hidden")) {
-        event.preventDefault();
-        closeResetModal();
-        return;
-      }
-      if (!els.authModal.classList.contains("is-hidden")) {
+      if (authOpen) {
         event.preventDefault();
         closeAuthModal();
         return;
       }
+      if (resetOpen) {
+        event.preventDefault();
+        closeResetModal();
+        return;
+      }
     }
-    trapModalTabKey(event, els.resetModal);
-    trapModalTabKey(event, els.authModal);
+    if (authOpen) {
+      trapModalTabKey(event, els.authModal);
+    } else if (resetOpen) {
+      trapModalTabKey(event, els.resetModal);
+    }
   });
 
   els.directionSelect.addEventListener("change", () => {
@@ -1484,10 +1579,7 @@ function bindEvents() {
     );
   });
 
-  els.dismissTokenBannerBtn.addEventListener("click", () => {
-    els.createdTokenValue.textContent = "";
-    els.tokenBanner.classList.add("is-hidden");
-  });
+  els.dismissTokenBannerBtn.addEventListener("click", clearTokenBanner);
 
   els.stopDaemonBtn.addEventListener("click", async () => {
     if (!window.confirm("Stop the local HansOn daemon? Running Chromium sessions will stay alive.")) {
@@ -1517,19 +1609,21 @@ function bindEvents() {
       return;
     }
 
-    const payload = id ? { name, id } : { name };
-    try {
-      await apiRequest("/api/profiles", {
-        method: "POST",
-        body: JSON.stringify(payload),
-      });
-      els.profileNameInput.value = "";
-      els.profileIdInput.value = "";
-      showToast(`Profile "${name}" created`);
-      await refreshAll();
-    } catch (err) {
-      showToast(err.message, true);
-    }
+    await withSubmitLock(els.createProfileForm, async () => {
+      const payload = id ? { name, id } : { name };
+      try {
+        await apiRequest("/api/profiles", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        els.profileNameInput.value = "";
+        els.profileIdInput.value = "";
+        showToast(`Profile "${name}" created`);
+        await refreshAll();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
   });
 
   els.createClientForm.addEventListener("submit", async (event) => {
@@ -1539,19 +1633,21 @@ function bindEvents() {
       return;
     }
 
-    try {
-      const created = await apiRequest("/api/clients", {
-        method: "POST",
-        body: JSON.stringify({ name }),
-      });
-      els.clientNameInput.value = "";
-      els.createdTokenValue.textContent = created.token;
-      els.tokenBanner.classList.remove("is-hidden");
-      showToast(`Client "${name}" created`);
-      await refreshAll();
-    } catch (err) {
-      showToast(err.message, true);
-    }
+    await withSubmitLock(els.createClientForm, async () => {
+      try {
+        const created = await apiRequest("/api/clients", {
+          method: "POST",
+          body: JSON.stringify({ name }),
+        });
+        els.clientNameInput.value = "";
+        els.createdTokenValue.textContent = created.token;
+        els.tokenBanner.classList.remove("is-hidden");
+        showToast(`Client "${name}" created`);
+        await refreshAll();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
   });
 
   els.policyClientSelect.addEventListener("change", updatePolicyGrantPreview);
@@ -1573,26 +1669,36 @@ function bindEvents() {
       return;
     }
 
-    try {
-      await apiRequest("/api/policies", {
-        method: "POST",
-        body: JSON.stringify({ clientId, profileId, origin, readAllowed, interactMode }),
-      });
-      els.policyOriginInput.value = "";
-      updatePolicyGrantPreview();
-      showToast("Origin policy saved");
-      await refreshAll();
-    } catch (err) {
-      showToast(err.message, true);
-    }
+    await withSubmitLock(els.grantPolicyForm, async () => {
+      try {
+        await apiRequest("/api/policies", {
+          method: "POST",
+          body: JSON.stringify({ clientId, profileId, origin, readAllowed, interactMode }),
+        });
+        els.policyOriginInput.value = "";
+        updatePolicyGrantPreview();
+        showToast("Origin policy saved");
+        await refreshAll();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
   });
 
   els.approvalStatusFilter.addEventListener("change", () => {
-    void loadApprovals();
+    void loadApprovals().catch((err) => {
+      if (!err || !err.authRequired) {
+        showToast((err && err.message) || "Failed to load approvals", true);
+      }
+    });
   });
 
   els.refreshApprovalsBtn.addEventListener("click", () => {
-    void loadApprovals();
+    void loadApprovals().catch((err) => {
+      if (!err || !err.authRequired) {
+        showToast((err && err.message) || "Failed to load approvals", true);
+      }
+    });
   });
 
   els.telemetryToggle.addEventListener("change", async () => {
@@ -1617,6 +1723,7 @@ function bindEvents() {
       const response = await fetch("/api/privacy/export", { credentials: "same-origin" });
       if (response.status === 401) {
         state.authenticated = false;
+        clearTokenBanner();
         openAuthModal("Session expired. Enter your admin token to export privacy metadata.");
         return;
       }
@@ -1650,17 +1757,20 @@ function bindEvents() {
       return;
     }
 
-    try {
-      await apiRequest("/api/privacy/reset", {
-        method: "POST",
-        body: JSON.stringify({ confirm }),
-      });
-      closeResetModal();
-      showToast("Local guest data reset");
-      await refreshAll();
-    } catch (err) {
-      showToast(err.message, true);
-    }
+    await withSubmitLock(els.resetForm, async () => {
+      try {
+        await apiRequest("/api/privacy/reset", {
+          method: "POST",
+          body: JSON.stringify({ confirm }),
+        });
+        clearTokenBanner();
+        closeResetModal();
+        showToast("Local guest data reset");
+        await refreshAll();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
   });
 
   els.authForm.addEventListener("submit", async (event) => {
@@ -1670,13 +1780,21 @@ function bindEvents() {
       return;
     }
 
-    const ok = await exchangeAdminToken(token);
-    if (!ok) {
-      openAuthModal("Invalid admin token. Check admin.token and try again.");
-      return;
-    }
-    showToast("Authenticated to local daemon");
-    await refreshAll();
+    await withSubmitLock(els.authForm, async () => {
+      try {
+        const ok = await exchangeAdminToken(token);
+        if (!ok) {
+          openAuthModal("Invalid admin token. Check admin.token and try again.");
+          return;
+        }
+        showToast("Authenticated to local daemon");
+        await refreshAll();
+      } catch (err) {
+        openAuthModal(
+          (err && err.message) || "Unable to reach local daemon. Check that HansOnHub is running."
+        );
+      }
+    });
   });
 }
 
@@ -1688,6 +1806,7 @@ async function bootstrap() {
   renderFirstReadChecklist();
   renderMcpConfig();
   updatePolicyGrantPreview();
+  startPolling();
 
   // If opened with ?token= directly, exchange into HttpOnly cookie and strip token from URL bar.
   const params = new URLSearchParams(window.location.search);
@@ -1695,18 +1814,19 @@ async function bootstrap() {
   if (queryToken) {
     const cleanUrl = `${window.location.pathname}${window.location.hash}`;
     window.history.replaceState({}, "", cleanUrl);
-    const ok = await exchangeAdminToken(queryToken.trim());
-    if (!ok) {
-      openAuthModal("Bootstrap token was rejected.");
+    try {
+      const ok = await exchangeAdminToken(queryToken.trim());
+      if (!ok) {
+        openAuthModal("Bootstrap token was rejected.");
+        return;
+      }
+    } catch {
+      openAuthModal("Unable to reach local daemon with bootstrap token.");
       return;
     }
   }
 
   await refreshAll();
-
-  state.pollTimer = window.setInterval(() => {
-    void pollPendingApprovalsBadge();
-  }, 8000);
 }
 
 void bootstrap();
