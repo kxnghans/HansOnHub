@@ -126,6 +126,20 @@ export async function probeCdpEndpoint(
 }
 
 /**
+ * Probe a persisted runtime record and return its WebSocket URL only when the live endpoint
+ * is the same browser process. The URL embeds a per-process browser GUID, so a mismatch
+ * means the port now belongs to another browser (a different profile or an unrelated Chrome)
+ * and must never be adopted, controlled, or killed as this profile's browser.
+ */
+async function probeOwnedCdpEndpoint(
+  state: BrowserRuntimeState,
+  timeoutMs?: number
+): Promise<string | null> {
+  const ws = await probeCdpEndpoint(state.cdpPort, timeoutMs);
+  return ws !== null && ws === state.wsEndpoint ? ws : null;
+}
+
+/**
  * Atomically persist a profile's `.runtime.json` using a sibling temp file + rename
  * so a crash or concurrent reader never observes partial JSON.
  */
@@ -233,27 +247,48 @@ async function isDevToolsPortLive(profileDir: string): Promise<boolean> {
   }
 }
 
+export interface StaleProfileLocksReport {
+  profileCount: number;
+  activeProfileIds: string[];
+  staleRuntimeProfileIds: string[];
+  staleLockPaths: string[];
+  cleanedProfileIds: string[];
+  cleanedLockPaths: string[];
+}
+
 /**
- * Detect and clean stale `.runtime.json` files and Chromium profile lock indicators
- * strictly when no live browser owns that profile.
+ * Inspect profile `.runtime.json` files and Chromium lock indicators with conservative
+ * ownership checks, optionally removing confirmed stale files when `options.remove` is true.
+ * Shared by `cleanupStaleLocks` and `hanson doctor` so both make identical ownership decisions.
  */
-export async function cleanupStaleLocks(
-  homeDir: string
-): Promise<{ cleanedProfileIds: string[]; staleLockPaths: string[] }> {
+export async function inspectStaleProfileLocks(
+  homeDir: string,
+  options?: { remove?: boolean }
+): Promise<StaleProfileLocksReport> {
+  const remove = options?.remove === true;
   const profilesRoot = getProfilesRootDir(homeDir);
-  const cleanedProfileIds: string[] = [];
+  const activeProfileIds = new Set<string>();
+  const staleRuntimeProfileIds: string[] = [];
   const staleLockPaths: string[] = [];
+  const cleanedProfileIds: string[] = [];
+  const cleanedLockPaths: string[] = [];
+  let profileCount = 0;
 
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(profilesRoot, { withFileTypes: true });
   } catch {
-    return { cleanedProfileIds, staleLockPaths };
+    return {
+      profileCount: 0,
+      activeProfileIds: [],
+      staleRuntimeProfileIds,
+      staleLockPaths,
+      cleanedProfileIds,
+      cleanedLockPaths,
+    };
   }
 
-  const liveProfileIds = new Set<string>();
-
-  // Step 1: Validate every persisted `.runtime.json` file against live CDP/PID liveness.
+  // Step 1: Validate every persisted `.runtime.json` file against live CDP/PID ownership.
   for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith(".runtime.json")) {
       continue;
@@ -262,30 +297,44 @@ export async function cleanupStaleLocks(
     const profileId = entry.name.slice(0, -".runtime.json".length);
     const runtimePath = path.join(profilesRoot, entry.name);
     let state: BrowserRuntimeState | null = null;
+    let salvagedPid: number | null = null;
+
     try {
-      const parsed = BrowserRuntimeStateSchema.safeParse(
-        JSON.parse(fs.readFileSync(runtimePath, "utf8"))
-      );
-      state = parsed.success ? parsed.data : null;
+      const raw = JSON.parse(fs.readFileSync(runtimePath, "utf8")) as unknown;
+      const parsed = BrowserRuntimeStateSchema.safeParse(raw);
+      if (parsed.success) {
+        state = parsed.data;
+      } else if (typeof raw === "object" && raw !== null) {
+        const maybePid = (raw as Record<string, unknown>).pid;
+        if (typeof maybePid === "number" && Number.isInteger(maybePid) && maybePid > 0) {
+          salvagedPid = maybePid;
+        }
+      }
     } catch {
       state = null;
     }
 
     if (state) {
-      const ws = await probeCdpEndpoint(state.cdpPort, 800);
-      if (ws !== null) {
-        liveProfileIds.add(profileId);
+      const ws = await probeOwnedCdpEndpoint(state, 600);
+      if (ws !== null || isProcessAlive(state.pid)) {
+        activeProfileIds.add(profileId);
         continue;
       }
-      // If the PID is still alive even though CDP isn't answering yet, leave locks untouched.
-      if (isProcessAlive(state.pid)) {
-        liveProfileIds.add(profileId);
-        continue;
-      }
+    } else if (salvagedPid !== null && isProcessAlive(salvagedPid)) {
+      // Ambiguous/partially malformed runtime file with a live PID: treat conservatively.
+      activeProfileIds.add(profileId);
+      continue;
     }
 
-    fs.rmSync(runtimePath, { force: true });
-    cleanedProfileIds.push(profileId);
+    staleRuntimeProfileIds.push(profileId);
+    if (remove) {
+      try {
+        fs.rmSync(runtimePath, { force: true });
+        cleanedProfileIds.push(profileId);
+      } catch {
+        // Leave intact if the OS holds an active handle.
+      }
+    }
   }
 
   // Step 2: Inspect profile directories for orphaned Chromium lock files when no live browser owns them.
@@ -293,13 +342,15 @@ export async function cleanupStaleLocks(
     if (!entry.isDirectory()) {
       continue;
     }
+    profileCount += 1;
     const profileId = entry.name;
-    if (liveProfileIds.has(profileId)) {
+    if (activeProfileIds.has(profileId)) {
       continue;
     }
 
     const profileDir = path.join(profilesRoot, profileId);
     if (await isDevToolsPortLive(profileDir)) {
+      activeProfileIds.add(profileId);
       continue;
     }
 
@@ -308,16 +359,40 @@ export async function cleanupStaleLocks(
       if (!fs.existsSync(lockPath)) {
         continue;
       }
-      try {
-        fs.rmSync(lockPath, { force: true });
-        staleLockPaths.push(lockPath);
-      } catch {
-        // File is actively locked by an OS process; leave it untouched.
+      staleLockPaths.push(lockPath);
+      if (remove) {
+        try {
+          fs.rmSync(lockPath, { force: true });
+          cleanedLockPaths.push(lockPath);
+        } catch {
+          // File is actively locked by an OS process; leave it untouched.
+        }
       }
     }
   }
 
-  return { cleanedProfileIds, staleLockPaths };
+  return {
+    profileCount,
+    activeProfileIds: Array.from(activeProfileIds).sort(),
+    staleRuntimeProfileIds,
+    staleLockPaths,
+    cleanedProfileIds,
+    cleanedLockPaths,
+  };
+}
+
+/**
+ * Detect and clean stale `.runtime.json` files and Chromium profile lock indicators
+ * strictly when no live browser owns that profile.
+ */
+export async function cleanupStaleLocks(
+  homeDir: string
+): Promise<{ cleanedProfileIds: string[]; staleLockPaths: string[] }> {
+  const report = await inspectStaleProfileLocks(homeDir, { remove: true });
+  return {
+    cleanedProfileIds: report.cleanedProfileIds,
+    staleLockPaths: report.cleanedLockPaths,
+  };
 }
 
 /**
@@ -503,22 +578,13 @@ export class ProfileBrowserLauncher {
       return null;
     }
 
-    const liveWsEndpoint = await probeCdpEndpoint(persisted.cdpPort);
+    const liveWsEndpoint = await probeOwnedCdpEndpoint(persisted);
     if (!liveWsEndpoint) {
       return null;
     }
 
-    const updatedState: BrowserRuntimeState =
-      liveWsEndpoint !== persisted.wsEndpoint
-        ? { ...persisted, wsEndpoint: liveWsEndpoint }
-        : persisted;
-
-    if (updatedState !== persisted) {
-      writeRuntimeStateAtomic(getBrowserRuntimePath(safeId, this.homeDir), updatedState);
-    }
-
-    await this.connectAndCache(safeId, updatedState);
-    return updatedState;
+    await this.connectAndCache(safeId, persisted);
+    return persisted;
   }
 
   /**
@@ -544,7 +610,7 @@ export class ProfileBrowserLauncher {
       return { running: false, attached: false, runtime: null };
     }
 
-    const ws = await probeCdpEndpoint(persisted.cdpPort, 800);
+    const ws = await probeOwnedCdpEndpoint(persisted, 800);
     if (!ws) {
       return { running: false, attached: false, runtime: null };
     }
@@ -552,7 +618,7 @@ export class ProfileBrowserLauncher {
     return {
       running: true,
       attached: false,
-      runtime: { ...persisted, wsEndpoint: ws },
+      runtime: persisted,
     };
   }
 
@@ -608,15 +674,27 @@ export class ProfileBrowserLauncher {
    */
   public async stopProfileBrowser(profileId: string): Promise<boolean> {
     const safeId = assertSafeProfileId(profileId);
+
+    // Let any in-flight launch or attach settle first so it cannot publish a runtime record
+    // or cache a handle after this stop returns.
+    await Promise.allSettled([
+      this.inFlightLaunches.get(safeId),
+      this.inFlightAttaches.get(safeId),
+    ]);
+
     const runtimePath = getBrowserRuntimePath(safeId, this.homeDir);
     const cached = this.handles.get(safeId);
     const persisted = cached?.state ?? readRuntimeState(safeId, this.homeDir);
     this.handles.delete(safeId);
 
     let stopped = false;
+    // Only a PID whose CDP endpoint answered is known to be our browser; a stale runtime
+    // record may point at a PID the OS has since recycled for an unrelated process.
+    let verifiedLive = false;
 
     // Attempt graceful shutdown over CDP first so Chromium flushes cookies/storage cleanly.
     if (cached && cached.browser.isConnected()) {
+      verifiedLive = true;
       try {
         const browserCdp = await cached.browser.newBrowserCDPSession();
         await browserCdp.send("Browser.close");
@@ -626,8 +704,9 @@ export class ProfileBrowserLauncher {
       }
       await cached.browser.close().catch(() => {});
     } else if (persisted) {
-      const ws = await probeCdpEndpoint(persisted.cdpPort, 800);
+      const ws = await probeOwnedCdpEndpoint(persisted, 800);
       if (ws) {
+        verifiedLive = true;
         try {
           const tempBrowser = await chromium.connectOverCDP(ws, { timeout: 3_000 });
           const browserCdp = await tempBrowser.newBrowserCDPSession();
@@ -640,7 +719,7 @@ export class ProfileBrowserLauncher {
       }
     }
 
-    if (persisted?.pid) {
+    if (verifiedLive && persisted?.pid) {
       const exited = await waitForProcessExit(persisted.pid, SHUTDOWN_WAIT_MS);
       if (!exited) {
         await forceKillProcessTree(persisted.pid);

@@ -129,9 +129,12 @@ export function parseWebSocketCanonicalOrigin(input: string): string {
   );
 }
 
+// Profile IDs map to directories, so they are lowercased to keep case-insensitive
+// filesystems (Windows, default macOS) from aliasing two IDs onto one profile dir.
 export const SafeIdentifierSchema = z
   .string()
   .trim()
+  .toLowerCase()
   .regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/, "Must be 1-64 alphanumeric, hyphen, or underscore characters");
 
 export const DisplayNameSchema = z.string().trim().min(1).max(80);

@@ -871,9 +871,19 @@ select {
     font-size: 0.84rem;
   }
 
+  /* Every tappable control meets the 44px touch-target minimum on small screens. */
+  .btn,
+  .btn-sm,
+  .compact-select,
+  input[type="text"],
+  input[type="url"],
+  input[type="password"],
+  select {
+    min-height: 44px;
+  }
+
   .btn-sm,
   .compact-select {
-    min-height: 44px;
     padding: 0.5rem 0.75rem;
   }
 

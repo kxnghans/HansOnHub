@@ -163,8 +163,8 @@ export class ClientTabManager {
   }
 
   /**
-   * Release all in-memory tab bindings and CDP interceptors for a single profile
-   * when detaching or stopping its browser (does not close browser tabs on detach).
+   * Close all agent tabs for a single profile, then release their in-memory bindings and
+   * CDP interceptors. Operator tabs and the browser process itself are left running.
    */
   public async releaseProfile(profileId: string): Promise<void> {
     const matching: OwnedClientTab[] = [];
@@ -176,7 +176,7 @@ export class ClientTabManager {
       }
     }
 
-    await Promise.all(matching.map((tab) => tab.interceptor.detach().catch(() => {})));
+    await ClientTabManager.closeAndDetach(matching);
 
     const coordinator = this.coordinatorsByProfile.get(profileId);
     if (coordinator) {
@@ -186,18 +186,29 @@ export class ClientTabManager {
   }
 
   /**
-   * Release all in-memory tab bindings across all profiles during `detachAll()`.
+   * Close every agent tab and release all bindings across profiles during `detachAll()`.
    */
   public async releaseAll(): Promise<void> {
     const tabs = Array.from(this.tabsByKey.values());
     this.tabsByKey.clear();
     this.ownerByPage.clear();
 
-    await Promise.all(tabs.map((tab) => tab.interceptor.detach().catch(() => {})));
+    await ClientTabManager.closeAndDetach(tabs);
 
     const coordinators = Array.from(this.coordinatorsByProfile.values());
     this.coordinatorsByProfile.clear();
     await Promise.all(coordinators.map((coord) => coord.uninstall().catch(() => {})));
+  }
+
+  /**
+   * Close agent pages one at a time (closing in parallel could race the keep-alive check that
+   * protects the browser's last window), then detach every interceptor.
+   */
+  private static async closeAndDetach(tabs: OwnedClientTab[]): Promise<void> {
+    for (const tab of tabs) {
+      await tab.interceptor.closeAgentPages().catch(() => {});
+    }
+    await Promise.all(tabs.map((tab) => tab.interceptor.detach().catch(() => {})));
   }
 
   private getOrCreateCoordinator(

@@ -49,6 +49,8 @@ export interface AdminApiOptions {
   getPort: () => number;
   getStartedAt: () => string;
   getAdminToken: () => string;
+  /** In-memory per-daemon secret carried by the dashboard cookie instead of the persistent admin token. */
+  getDashboardSessionSecret: () => string;
   store: IStateStore;
   browser: IBrowserRuntime;
   onRequestStop: (options?: { stopBrowsers?: boolean }) => Promise<void>;
@@ -132,22 +134,56 @@ function removeProfileUserDataDirSafe(userDataDir: string, homeDir: string): voi
  * Create the loopback-only Admin REST API router for the local Guest Dashboard and CLI.
  */
 export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler {
-  const { homeDir, version, getHost, getPort, getStartedAt, getAdminToken, store, browser, onRequestStop } =
-    options;
+  const {
+    homeDir,
+    version,
+    getHost,
+    getPort,
+    getStartedAt,
+    getAdminToken,
+    getDashboardSessionSecret,
+    store,
+    browser,
+    onRequestStop,
+  } = options;
 
+  // The CLI header carries the persistent admin token; the browser cookie carries only the
+  // per-daemon session secret, so another service on a loopback port that receives the
+  // host-scoped cookie never learns the reusable token.
   const isAdminAuthorized = (request: Request): boolean => {
-    const expected = getAdminToken();
     const headerToken = request.headers.get(ADMIN_TOKEN_HEADER)?.trim() ?? "";
-    if (headerToken && constantTimeTokenEquals(headerToken, expected)) {
+    if (headerToken && constantTimeTokenEquals(headerToken, getAdminToken())) {
       return true;
     }
 
     const cookieToken = parseCookieValue(request.headers.get("cookie"), ADMIN_COOKIE_NAME) ?? "";
-    if (cookieToken && constantTimeTokenEquals(cookieToken, expected)) {
+    if (cookieToken && constantTimeTokenEquals(cookieToken, getDashboardSessionSecret())) {
       return true;
     }
 
     return false;
+  };
+
+  /** Revoke a policy by ID and audit it; shared by the path-param and query-param routes. */
+  const revokePolicyByIdAudited = (policyId: string): Response => {
+    const existingPolicy = store
+      .listPolicies({ activeOnly: false })
+      .find((item) => item.id === policyId);
+
+    if (!store.revokePolicyById(policyId)) {
+      throw new HansonError("POLICY_NOT_FOUND", `Policy "${policyId}" not found`);
+    }
+
+    store.appendAudit({
+      clientId: existingPolicy?.clientId ?? null,
+      profileId: existingPolicy?.profileId ?? null,
+      origin: existingPolicy?.origin ?? null,
+      action: "admin.policy.revoke",
+      decision: "allow",
+      reasonCode: "OK",
+    });
+
+    return jsonResponse({ revoked: true, policyId });
   };
 
   const handleRequest = async (request: Request, url: URL): Promise<Response> => {
@@ -233,7 +269,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         return jsonResponse(
           { ok: true, authenticated: true },
           200,
-          { "Set-Cookie": buildAdminSessionCookie(getAdminToken()) }
+          { "Set-Cookie": buildAdminSessionCookie(getDashboardSessionSecret()) }
         );
       }
 
@@ -507,47 +543,13 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         if (!policyId) {
           throw new HansonError("VALIDATION_ERROR", "Policy ID is required");
         }
-
-        const existingPolicy = store
-          .listPolicies({ activeOnly: false })
-          .find((item) => item.id === policyId);
-
-        const revoked = store.revokePolicyById(policyId);
-        if (!revoked) {
-          throw new HansonError("POLICY_NOT_FOUND", `Policy "${policyId}" not found`);
-        }
-
-        store.appendAudit({
-          clientId: existingPolicy?.clientId ?? null,
-          profileId: existingPolicy?.profileId ?? null,
-          origin: existingPolicy?.origin ?? null,
-          action: "admin.policy.revoke",
-          decision: "allow",
-          reasonCode: "OK",
-        });
-
-        return jsonResponse({ revoked: true, policyId });
+        return revokePolicyByIdAudited(policyId);
       }
 
       if (pathname === "/api/policies" && method === "DELETE") {
         const policyIdParam = url.searchParams.get("id")?.trim();
         if (policyIdParam) {
-          const existingPolicy = store
-            .listPolicies({ activeOnly: false })
-            .find((item) => item.id === policyIdParam);
-          const revoked = store.revokePolicyById(policyIdParam);
-          if (!revoked) {
-            throw new HansonError("POLICY_NOT_FOUND", `Policy "${policyIdParam}" not found`);
-          }
-          store.appendAudit({
-            clientId: existingPolicy?.clientId ?? null,
-            profileId: existingPolicy?.profileId ?? null,
-            origin: existingPolicy?.origin ?? null,
-            action: "admin.policy.revoke",
-            decision: "allow",
-            reasonCode: "OK",
-          });
-          return jsonResponse({ revoked: true, policyId: policyIdParam });
+          return revokePolicyByIdAudited(policyIdParam);
         }
 
         const rawBody = await readJsonBody(request, { allowEmpty: true });

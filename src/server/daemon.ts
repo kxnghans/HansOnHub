@@ -96,6 +96,8 @@ export class DaemonServer implements IDaemonServer {
   public readonly host: string;
   public readonly homeDir: string;
   public readonly adminToken: string;
+  // Regenerated per daemon process so a leaked dashboard cookie dies with the daemon.
+  private readonly dashboardSessionSecret = crypto.randomBytes(32).toString("hex");
 
   private readonly configuredPort: number;
   private readonly store: IStateStore;
@@ -159,6 +161,7 @@ export class DaemonServer implements IDaemonServer {
       getPort: () => this.boundPort,
       getStartedAt: () => this.startedAt ?? new Date().toISOString(),
       getAdminToken: () => this.adminToken,
+      getDashboardSessionSecret: () => this.dashboardSessionSecret,
       store: this.store,
       browser: this.browser,
       onRequestStop: (stopOpts) =>
@@ -257,7 +260,7 @@ export class DaemonServer implements IDaemonServer {
         });
 
         if (constantTimeTokenEquals(bootstrapToken.trim(), this.adminToken)) {
-          headers.set("Set-Cookie", buildAdminSessionCookie(this.adminToken));
+          headers.set("Set-Cookie", buildAdminSessionCookie(this.dashboardSessionSecret));
           this.store.appendAudit({
             action: "admin.auth.bootstrap",
             decision: "allow",

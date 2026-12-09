@@ -237,6 +237,8 @@ export class HansonAdminClient {
         headers,
         body: serializedBody,
         signal: controller.signal,
+        // Never follow redirects: the admin header must not be replayed to another host.
+        redirect: "error",
       });
     } catch (err) {
       const reason =

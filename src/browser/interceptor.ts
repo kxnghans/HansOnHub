@@ -1,5 +1,10 @@
-import type { BrowserContext, CDPSession, Page, Route } from "playwright-core";
+import type { BrowserContext, CDPSession, Download, Page, Route } from "playwright-core";
 import type { IPolicyEvaluator, NetworkResourceType } from "../contracts";
+
+/** Download listener for agent tabs: cancel immediately so nothing is written to disk. */
+function cancelDownload(download: Download): void {
+  void download.cancel().catch(() => {});
+}
 
 export interface BlockedRequestRecord {
   origin: string | null;
@@ -106,6 +111,22 @@ function isBlankUrl(url: string): boolean {
 }
 
 /**
+ * CSP appended to every document response in agent-owned tabs. Worker, SharedWorker, and
+ * ServiceWorker scopes sit outside page-level WebSocket routing, so agent tabs never run them.
+ * Comma-appending to any site-provided CSP creates a CSP list where Chromium enforces every policy.
+ */
+export const AGENT_DOCUMENT_CSP = "worker-src 'none'";
+
+/**
+ * Append `AGENT_DOCUMENT_CSP` to an existing CSP header value (if any) as an independent policy
+ * in a CSP list (CSP3 §3.1) so the site's own directives are preserved and only tightened.
+ */
+function tightenCspHeader(existingCsp: string | undefined): string {
+  const trimmed = existingCsp?.trim();
+  return trimmed ? `${trimmed}, ${AGENT_DOCUMENT_CSP}` : AGENT_DOCUMENT_CSP;
+}
+
+/**
  * Per-page default-deny policy interceptor backed by Chromium CDP `Fetch.enable`.
  * Intercepting at the CDP Fetch layer catches HTTP 302/307 redirects, JS redirects,
  * subframes, and subresources BEFORE a single byte reaches an unapproved origin.
@@ -123,6 +144,7 @@ export class PagePolicyInterceptor {
   private lastBlocked: BlockedRequestRecord | null = null;
   private lastBlockedDocument: BlockedRequestRecord | null = null;
   private readonly popupSessions = new Set<CDPSession>();
+  private readonly popupPages = new Set<Page>();
   private popupListener: ((popup: Page) => void) | null = null;
   private closeListener: (() => void) | null = null;
 
@@ -193,23 +215,12 @@ export class PagePolicyInterceptor {
       patterns: [{ urlPattern: "*", requestStage: "Request" }],
     });
 
-    // Bypass Service Workers on agent-owned tabs so background SW fetches cannot evade policy.
+    // Bypass Service Workers already registered by operator browsing so they cannot answer
+    // agent-tab fetches; new registrations are blocked by AGENT_DOCUMENT_CSP.
     await session.send("Network.setBypassServiceWorker", { bypass: true }).catch(() => {});
 
-    // Prevent untrusted pages from registering new Service Workers inside an agent tab.
-    await this.page
-      .addInitScript(() => {
-        if ("serviceWorker" in navigator && navigator.serviceWorker) {
-          Object.defineProperty(navigator.serviceWorker, "register", {
-            configurable: true,
-            value: () =>
-              Promise.reject(
-                new DOMException("Service Worker registration blocked by HansOn policy", "SecurityError")
-              ),
-          });
-        }
-      })
-      .catch(() => {});
+    // Agent tabs never write files to disk; downloads are canceled as soon as they start.
+    this.page.on("download", cancelDownload);
 
     // Enforce default-deny origin policy on WebSocket upgrades before connecting upstream.
     await this.page
@@ -292,6 +303,8 @@ export class PagePolicyInterceptor {
     }
 
     try {
+      this.popupPages.add(popup);
+      popup.on("download", cancelDownload);
       const popupSession = await this.context.newCDPSession(popup);
       this.popupSessions.add(popupSession);
       let popupMainFrameId: string | null = null;
@@ -323,6 +336,7 @@ export class PagePolicyInterceptor {
         .catch(() => {});
 
       popup.once("close", () => {
+        this.popupPages.delete(popup);
         this.popupSessions.delete(popupSession);
         void popupSession.detach().catch(() => {});
       });
@@ -332,10 +346,34 @@ export class PagePolicyInterceptor {
   }
 
   /**
+   * Close this client's tab and its popups while their guards are still armed. Used when the
+   * daemon releases a profile: once interception is gone, a surviving agent tab would keep
+   * running unguarded scripts and be adopted as an unrestricted operator tab on reattach.
+   * Opens a blank tab first when agent pages are the only ones left, so closing them does
+   * not end the detached browser process and its signed-in session.
+   */
+  public async closeAgentPages(): Promise<void> {
+    const agentPages = [this.page, ...this.popupPages].filter((item) => !item.isClosed());
+    if (agentPages.length === 0) {
+      return;
+    }
+
+    const agentSet = new Set(agentPages);
+    const hasOtherPage = this.context.pages().some((item) => !agentSet.has(item));
+    if (!hasOtherPage) {
+      await this.context.newPage().catch(() => null);
+    }
+
+    await Promise.all(agentPages.map((item) => item.close().catch(() => {})));
+    this.popupPages.clear();
+  }
+
+  /**
    * Detach CDP Fetch handlers cleanly without closing the underlying page or browser.
    */
   public async detach(): Promise<void> {
     this.attached = false;
+    this.page.off("download", cancelDownload);
 
     if (this.popupListener) {
       this.page.off("popup", this.popupListener);
@@ -553,7 +591,45 @@ export class ContextPolicyCoordinator {
       return;
     }
 
+    if (resourceType === "document" || resourceType === "sub_frame") {
+      await this.fulfillAgentDocumentWithCsp(route);
+      return;
+    }
+
     await route.continue().catch(() => {});
+  }
+
+  /**
+   * Fetch an authorized agent document (main frame or iframe) without following redirects,
+   * block attachment downloads, and enforce `AGENT_DOCUMENT_CSP` on rendered HTML/documents.
+   * Fails closed on fetch errors so a document never renders in an agent tab without the CSP.
+   */
+  private async fulfillAgentDocumentWithCsp(route: Route): Promise<void> {
+    try {
+      const response = await route.fetch({ maxRedirects: 0 });
+      const status = response.status();
+      const rawHeaders = response.headers();
+
+      // Redirects are passed straight to Chromium so the next hop goes through policy checks.
+      if (status >= 300 && status < 400) {
+        await route.fulfill({ response });
+        return;
+      }
+
+      // Reject explicit attachment downloads before bytes are handed to Chromium's download manager.
+      if (/^\s*attachment/i.test(rawHeaders["content-disposition"] ?? "")) {
+        await route.abort("blockedbyclient");
+        return;
+      }
+
+      const headers: Record<string, string> = {
+        ...rawHeaders,
+        "content-security-policy": tightenCspHeader(rawHeaders["content-security-policy"]),
+      };
+      await route.fulfill({ response, headers });
+    } catch {
+      await route.abort("blockedbyclient").catch(() => {});
+    }
   }
 
   /**

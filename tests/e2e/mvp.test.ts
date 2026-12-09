@@ -334,15 +334,25 @@ describe("Phase 1 Local MVP End-to-End Proof", () => {
         arguments: { profileId: profile.id, url: `${siteAOrigin}/worker-to-b` },
       })) as ToolCallEnvelope;
       expect(workerNav.isError).not.toBe(true);
-      await Bun.sleep(250);
-      const workerRead = parseToolJson(
-        (await mcp1.client.callTool({
-          name: "read_page",
-          arguments: { profileId: profile.id },
-        })) as ToolCallEnvelope
-      );
-      expect(String(workerRead.text)).not.toContain("leaked");
-      expect(String(workerRead.text)).not.toContain("registered");
+      // Wait for a terminal result from every escape attempt instead of a fixed delay, so a
+      // still-pending attempt can never pass as blocked.
+      let workerText = "";
+      for (let attempt = 0; attempt < 30; attempt += 1) {
+        workerText = String(
+          parseToolJson(
+            (await mcp1.client.callTool({
+              name: "read_page",
+              arguments: { profileId: profile.id },
+            })) as ToolCallEnvelope
+          ).text
+        );
+        if (!/running|pending/.test(workerText)) {
+          break;
+        }
+        await Bun.sleep(100);
+      }
+      expect(workerText).not.toMatch(/running|pending|leaked|registered/);
+      expect(workerText.match(/blocked/g) ?? []).toHaveLength(3);
       expect(sites.getSiteBHits()).toHaveLength(0);
 
       // 7. Write approval lifecycle + single-use replay protection on Site A export action.

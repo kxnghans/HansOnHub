@@ -1,11 +1,13 @@
 export { discoverBrowser, discoverInstalledBrowsers } from "./discovery";
 export {
   cleanupStaleLocks,
+  inspectStaleProfileLocks,
   isProcessAlive,
   probeCdpEndpoint,
   ProfileBrowserLauncher,
   readRuntimeState,
   type AttachedBrowserHandle,
+  type StaleProfileLocksReport,
 } from "./launcher";
 export {
   ContextPolicyCoordinator,

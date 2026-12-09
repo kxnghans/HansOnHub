@@ -123,25 +123,6 @@ export function isAllowedSecFetchSiteHeader(secFetchSite: string | null): boolea
 }
 
 /**
- * Legacy helper retained for compatibility; checks loopback origin syntax.
- */
-export function isAllowedLoopbackOriginHeader(originHeader: string | null): boolean {
-  if (!originHeader) {
-    return true;
-  }
-
-  try {
-    const parsed = new URL(originHeader.trim());
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return false;
-    }
-    return isAllowedLoopbackHostHeader(parsed.host);
-  } catch {
-    return false;
-  }
-}
-
-/**
  * Constant-time token comparison over fixed-length SHA-256 digests to avoid length/timing leaks.
  */
 export function constantTimeTokenEquals(candidate: string, expected: string): boolean {
@@ -205,7 +186,8 @@ export function extractBearerToken(authorizationHeader: string | null): string |
 }
 
 /**
- * Build a Set-Cookie header string for the HttpOnly loopback admin session cookie.
+ * Build a Set-Cookie header string for the HttpOnly loopback dashboard session cookie.
+ * The value is the daemon's in-memory session secret, never the persistent admin token.
  */
 export function buildAdminSessionCookie(token: string): string {
   return `${ADMIN_COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/`;

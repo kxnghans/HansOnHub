@@ -27,5 +27,8 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
-      - name: Unit tests (headless-free suite)
-        run: bun test tests/unit/core tests/unit/server tests/unit/cli tests/unit/browser/discovery.test.ts
+      - name: Tests (unit and real-Chromium E2E)
+        env:
+          # ubuntu-latest ships Google Chrome; the browser suites run it headless.
+          CHROME_PATH: /usr/bin/google-chrome
+        run: bun test

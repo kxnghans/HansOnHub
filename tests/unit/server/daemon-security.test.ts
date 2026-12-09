@@ -174,6 +174,21 @@ describe("DaemonServer security, loopback enforcement, and lifecycle", () => {
     });
     expect(authedStatus.status).toBe(200);
 
+    // The cookie carries a per-daemon session secret, never the persistent admin token, so a
+    // different loopback service that receives the host-scoped cookie cannot reuse the token.
+    expect(cookiePair).not.toContain(daemon.adminToken);
+    const tokenAsCookie = await fetch(`${baseUrl}/api/status`, {
+      headers: { Cookie: `hanson_admin=${daemon.adminToken}` },
+    });
+    expect(tokenAsCookie.status).toBe(401);
+    const sessionExchange = await fetch(`${baseUrl}/api/auth/session`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: baseUrl },
+      body: JSON.stringify({ token: daemon.adminToken }),
+    });
+    expect(sessionExchange.status).toBe(200);
+    expect(sessionExchange.headers.get("set-cookie") ?? "").not.toContain(daemon.adminToken);
+
     // Invalid bootstrap token redirects to / without setting a cookie
     const badBootstrap = await fetch(`${baseUrl}/?token=wrong-token`, { redirect: "manual" });
     expect(badBootstrap.status).toBe(302);

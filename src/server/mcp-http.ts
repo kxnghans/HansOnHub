@@ -53,10 +53,12 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
   };
 
   /**
-   * Evict idle sessions exceeding SESSION_IDLE_TTL_MS and enforce MAX_ACTIVE_SESSIONS
-   * so disconnected clients that skip `DELETE /mcp` cannot leak McpServer instances.
+   * Evict sessions idle longer than SESSION_IDLE_TTL_MS so disconnected clients that skip
+   * `DELETE /mcp` cannot leak McpServer instances. When `reserveSlot` is set (authenticated
+   * initialization only), also evict the least recently used sessions to make room under
+   * MAX_ACTIVE_SESSIONS. Unauthenticated callers never reach this, so they cannot evict anyone.
    */
-  const evictStaleSessions = async (now: number): Promise<void> => {
+  const evictStaleSessions = async (now: number, reserveSlot: boolean): Promise<void> => {
     const toClose: BoundMcpSession[] = [];
     for (const [id, session] of sessions.entries()) {
       if (now - session.lastActivityAt > SESSION_IDLE_TTL_MS) {
@@ -65,7 +67,7 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       }
     }
 
-    if (sessions.size >= MAX_ACTIVE_SESSIONS) {
+    if (reserveSlot && sessions.size >= MAX_ACTIVE_SESSIONS) {
       const oldest = Array.from(sessions.entries()).sort(
         (a, b) => a[1].lastActivityAt - b[1].lastActivityAt
       );
@@ -85,8 +87,6 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
   };
 
   const handleRequest = async (request: Request): Promise<Response> => {
-    await evictStaleSessions(Date.now());
-
     const method = request.method.toUpperCase();
     if (!ALLOWED_MCP_METHODS.has(method)) {
       return jsonResponse(
@@ -115,6 +115,7 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
     }
 
     const sessionId = request.headers.get(MCP_SESSION_HEADER)?.trim() || null;
+    await evictStaleSessions(Date.now(), sessionId === null);
 
     if (sessionId) {
       const existing = sessions.get(sessionId);
@@ -177,6 +178,10 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       sessionIdGenerator: () => crypto.randomUUID(),
       enableJsonResponse: true,
       onsessioninitialized: (newSessionId) => {
+        // Concurrent initializations can each pass the pre-check, so cap again on insert.
+        if (sessions.size >= MAX_ACTIVE_SESSIONS) {
+          void evictStaleSessions(Date.now(), true);
+        }
         sessions.set(newSessionId, {
           clientId: client.id,
           server,

@@ -5,6 +5,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { DaemonServer, startStdioMcpServer } from "../../../src/server/index.ts";
+import { createMcpHttpHandler } from "../../../src/server/mcp-http.ts";
 import { FakeBrowserRuntime, FakePolicyEvaluator, FakeStateStore } from "./fakes.ts";
 
 function extractFirstTextJson(result: unknown): Record<string, unknown> {
@@ -377,6 +378,57 @@ describe("Live MCP Streamable HTTP roundtrip against DaemonServer", () => {
       ).rejects.toThrow();
     } finally {
       await client.close().catch(() => {});
+    }
+  });
+});
+
+describe("MCP HTTP session capacity", () => {
+  /** Build a raw Streamable HTTP initialize request for the handler under test. */
+  const initializeRequest = (token: string | null): Request =>
+    new Request("http://127.0.0.1/mcp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "capacity-test", version: "1.0.0" },
+        },
+      }),
+    });
+
+  it("never lets unauthenticated requests evict sessions and caps authenticated growth", async () => {
+    const store = new FakeStateStore();
+    const policy = new FakePolicyEvaluator(store);
+    const browser = new FakeBrowserRuntime(store, policy);
+    const handler = createMcpHttpHandler({ store, policy, browser });
+    const { token } = store.createClient("Capacity Agent");
+
+    try {
+      for (let i = 0; i < 64; i += 1) {
+        const res = await handler.handleRequest(initializeRequest(token));
+        expect(res.status).toBe(200);
+      }
+      expect(handler.activeSessionCount()).toBe(64);
+
+      // A request without a valid bearer token is rejected before any eviction runs.
+      const unauth = await handler.handleRequest(initializeRequest(null));
+      expect(unauth.status).toBe(401);
+      expect(handler.activeSessionCount()).toBe(64);
+
+      // An authenticated initialization evicts the least recently used session to stay at the cap.
+      const extra = await handler.handleRequest(initializeRequest(token));
+      expect(extra.status).toBe(200);
+      expect(handler.activeSessionCount()).toBe(64);
+    } finally {
+      await handler.closeAll();
     }
   });
 });

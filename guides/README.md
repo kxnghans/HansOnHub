@@ -13,11 +13,13 @@ Guest mode runs entirely on your computer with no HansOnHub account required:
 3. Grant your MCP client access to that exact site origin (read-only by default, or approval-gated writes).
 4. Connect your AI assistant using the printed Streamable HTTP (`http://127.0.0.1:4321/mcp`) or stdio (`hanson mcp --client <id>`) configuration.
 
-HansOnHub blocks navigations, redirects, iframes, popups, WebSockets, and worker requests to any origin you have not explicitly granted. Detached Chromium sessions stay alive if the local daemon restarts and reattach automatically. If the website signs you out, `session_status` reports `needs_reauth` so you can sign back in directly in the browser.
+HansOnHub blocks navigations, redirects, iframes, popups, and WebSockets to any origin you have not explicitly granted. Agent tabs cannot start web workers or downloads. Detached Chromium sessions stay alive if the local daemon restarts and reattach automatically; the assistant's own tabs close when the daemon stops. If the website signs you out, `session_status` reports `needs_reauth` so you can sign back in directly in the browser.
+
+Read-only access limits what the assistant can click or type, not what a site does when a page loads. A site that changes data on a plain link visit can still do so when the assistant navigates there, so grant read access only to sites you trust with that.
 
 ## Who sees your data
 
-- Your dedicated browser profile and session cookies stay on your local disk under `HANSON_HOME` (default `%LOCALAPPDATA%\HansOnHub` on Windows).
+- Your dedicated browser profile and session cookies stay on your local disk under `HANSON_HOME` (default `%LOCALAPPDATA%\HansOnHub` on Windows). Programs running under your user account can reach that browser through its loopback debugging port, the same as they can read its profile files.
 - Your assistant receives only the bounded page text, accessibility snapshot, or screenshot from approved origins. Choose a site and assistant you trust with that page data.
 - Local SQLite stores only profile metadata, hashed client tokens, origin policies, write approvals, settings (telemetry defaults to off), and minimal audit logs without URL paths, query strings, cookies, or page bodies. You can inspect, export as JSON, or wipe all local guest data from the dashboard's Data and Privacy tab.
 

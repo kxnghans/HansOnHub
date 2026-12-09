@@ -1,9 +1,8 @@
 import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import net from "node:net";
-import path from "node:path";
 import { discoverBrowser as discoverBrowserFromRuntime } from "../browser/discovery";
-import { isProcessAlive, probeCdpEndpoint, readRuntimeState } from "../browser/launcher";
+import { inspectStaleProfileLocks, isProcessAlive } from "../browser/launcher";
 import {
   HANSON_DEFAULT_HOST,
   getAdminTokenPath,
@@ -22,13 +21,6 @@ import { assertLoopbackBaseUrl } from "./client";
 export { isProcessAlive };
 
 const HEALTH_PROBE_TIMEOUT_MS = 600;
-const CHROMIUM_LOCK_FILENAMES = [
-  "SingletonLock",
-  "SingletonSocket",
-  "SingletonCookie",
-  "DevToolsActivePort",
-  "lockfile",
-] as const;
 
 export interface RunDoctorOptions {
   homeDir: string;
@@ -319,90 +311,16 @@ async function checkBrowserProfiles(homeDir: string, fixStale: boolean): Promise
     };
   }
 
-  const entries = fs.readdirSync(profilesDir, { withFileTypes: true });
-  const activeProfileIds = new Set<string>();
-  let staleRuntimeFiles = 0;
-  let staleLockFiles = 0;
-  let cleanedCount = 0;
-  let profileCount = 0;
-
-  for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.endsWith(".runtime.json")) {
-      continue;
-    }
-
-    const profileId = entry.name.slice(0, -".runtime.json".length);
-    const runtimePath = path.join(profilesDir, entry.name);
-    let pid: number | null = null;
-    let cdpPort: number | null = null;
-
-    const validated = readRuntimeState(profileId, homeDir);
-    if (validated) {
-      pid = validated.pid;
-      cdpPort = validated.cdpPort;
-    } else {
-      try {
-        const parsed = JSON.parse(fs.readFileSync(runtimePath, "utf8")) as unknown;
-        if (typeof parsed === "object" && parsed !== null) {
-          const maybePid = (parsed as Record<string, unknown>).pid;
-          if (typeof maybePid === "number" && Number.isInteger(maybePid)) {
-            pid = maybePid;
-          }
-        }
-      } catch {
-        pid = null;
-      }
-    }
-
-    const cdpLive = cdpPort !== null ? (await probeCdpEndpoint(cdpPort, 400)) !== null : false;
-    if (cdpLive || (pid !== null && isProcessAlive(pid))) {
-      activeProfileIds.add(profileId);
-    } else {
-      staleRuntimeFiles += 1;
-      if (fixStale && safeUnlink(runtimePath)) {
-        cleanedCount += 1;
-      }
-    }
-  }
-
-  for (const entry of entries) {
-    if (!entry.isDirectory()) {
-      continue;
-    }
-    profileCount += 1;
-    if (activeProfileIds.has(entry.name)) {
-      continue;
-    }
-
-    const profileDir = path.join(profilesDir, entry.name);
-    // Avoid touching locks if DevToolsActivePort still points to a live CDP instance.
-    const devToolsPortPath = path.join(profileDir, "DevToolsActivePort");
-    if (fs.existsSync(devToolsPortPath)) {
-      try {
-        const firstLine = fs.readFileSync(devToolsPortPath, "utf8").split(/\r?\n/)[0]?.trim();
-        const portNum = Number(firstLine);
-        if (Number.isInteger(portNum) && portNum > 0 && portNum <= 65535) {
-          const ws = await probeCdpEndpoint(portNum, 400);
-          if (ws) {
-            activeProfileIds.add(entry.name);
-            continue;
-          }
-        }
-      } catch {
-        // Proceed with stale lock inspection.
-      }
-    }
-
-    for (const lockName of CHROMIUM_LOCK_FILENAMES) {
-      const lockPath = path.join(profileDir, lockName);
-      if (fs.existsSync(lockPath)) {
-        staleLockFiles += 1;
-        if (fixStale && safeUnlink(lockPath)) {
-          cleanedCount += 1;
-        }
-      }
-    }
-  }
+  // Delegate directly to the shared browser runtime inspection/cleanup helper so doctor and
+  // launcher apply identical conservative ownership decisions.
+  const report = await inspectStaleProfileLocks(homeDir, { remove: fixStale });
+  const profileCount = report.profileCount;
+  const activeCount = report.activeProfileIds.length;
+  const staleRuntimeFiles = report.staleRuntimeProfileIds.length;
+  const staleLockFiles = report.staleLockPaths.length;
+  const cleanedCount = report.cleanedProfileIds.length + report.cleanedLockPaths.length;
+  const remainingRuntime = staleRuntimeFiles - report.cleanedProfileIds.length;
+  const remainingLocks = staleLockFiles - report.cleanedLockPaths.length;
 
   const totalStale = staleRuntimeFiles + staleLockFiles;
   if (totalStale > 0 && !fixStale) {
@@ -412,7 +330,7 @@ async function checkBrowserProfiles(homeDir: string, fixStale: boolean): Promise
       summary: `Found ${staleRuntimeFiles} stale runtime file(s) and ${staleLockFiles} stale browser lock(s); re-run with --fix-stale`,
       details: {
         profileCount,
-        activeProfiles: activeProfileIds.size,
+        activeProfiles: activeCount,
         staleRuntimeFiles,
         staleLockFiles,
         cleanedCount: 0,
@@ -422,8 +340,8 @@ async function checkBrowserProfiles(homeDir: string, fixStale: boolean): Promise
 
   const summary =
     cleanedCount > 0
-      ? `Cleaned ${cleanedCount} stale browser runtime/lock file(s); ${activeProfileIds.size} active profile(s)`
-      : `${profileCount} profile(s) inspected, ${activeProfileIds.size} active, no stale locks`;
+      ? `Cleaned ${cleanedCount} stale browser runtime/lock file(s); ${activeCount} active profile(s)`
+      : `${profileCount} profile(s) inspected, ${activeCount} active, no stale locks`;
 
   return {
     name: "browser_profiles",
@@ -431,9 +349,9 @@ async function checkBrowserProfiles(homeDir: string, fixStale: boolean): Promise
     summary,
     details: {
       profileCount,
-      activeProfiles: activeProfileIds.size,
-      staleRuntimeFiles: fixStale ? 0 : staleRuntimeFiles,
-      staleLockFiles: fixStale ? 0 : staleLockFiles,
+      activeProfiles: activeCount,
+      staleRuntimeFiles: remainingRuntime,
+      staleLockFiles: remainingLocks,
       cleanedCount,
     },
   };

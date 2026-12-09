@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { openDatabase, SqliteStateStore } from "../../../src/core";
+import { assertSafeProfileId, SafeIdentifierSchema } from "../../../src/contracts";
 
 const tempDirs: string[] = [];
 
@@ -442,6 +443,76 @@ describe("SqliteStateStore", () => {
 
       // Non-finite audit limits fall back cleanly without throwing SQLite errors.
       expect(Array.isArray(store.listAudit(Number.NaN))).toBe(true);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("denies outstanding approvals when a grant is revoked so a re-grant cannot replay them", () => {
+    const store = new SqliteStateStore(":memory:");
+    try {
+      const profile = store.createProfile({ id: "regrant", name: "Regrant", userDataDir: "/tmp/regrant" });
+      const { client } = store.createClient("Regrant Agent");
+      const origin = "https://portal.example.com";
+      const grant = () =>
+        store.upsertPolicy({
+          clientId: client.id,
+          profileId: profile.id,
+          origin,
+          readAllowed: true,
+          interactMode: "approve",
+        });
+      const approve = (targetHash: string) => {
+        const created = store.createApproval({
+          clientId: client.id,
+          profileId: profile.id,
+          origin,
+          actionType: "click",
+          targetSummary: "click(#submit)",
+          targetHash,
+        });
+        return store.decideApproval(created.id, "approved");
+      };
+      const consume = (approvalId: string, targetHash: string) =>
+        store.consumeApproval({
+          approvalId,
+          clientId: client.id,
+          profileId: profile.id,
+          origin,
+          actionType: "click",
+          targetHash,
+        });
+
+      // Revoke by client/profile/origin, then re-grant: the earlier approval stays dead.
+      grant();
+      const first = approve("hash-one");
+      expect(store.revokePolicy(client.id, profile.id, origin)).toBe(true);
+      expect(store.getApproval(first.id)?.status).toBe("denied");
+      grant();
+      expect(consume(first.id, "hash-one")).toBeNull();
+
+      // Same guarantee through revoke-by-id.
+      const policy = grant();
+      const second = approve("hash-two");
+      expect(store.revokePolicyById(policy.id)).toBe(true);
+      expect(store.revokePolicyById(policy.id)).toBe(false);
+      grant();
+      expect(consume(second.id, "hash-two")).toBeNull();
+    } finally {
+      store.close();
+    }
+  });
+
+  it("canonicalizes profile IDs to lowercase so case-insensitive filesystems cannot alias profiles", () => {
+    const store = new SqliteStateStore(":memory:");
+    try {
+      const created = store.createProfile({ id: "Vendor-Portal", name: "Vendor", userDataDir: "/tmp/v" });
+      expect(created.id).toBe("vendor-portal");
+      expect(() =>
+        store.createProfile({ id: "VENDOR-portal", name: "Dup", userDataDir: "/tmp/v2" })
+      ).toThrow("already exists");
+      expect(SafeIdentifierSchema.parse(" Vendor-Portal ")).toBe("vendor-portal");
+      expect(() => assertSafeProfileId("Vendor-Portal")).toThrow();
     } finally {
       store.close();
     }

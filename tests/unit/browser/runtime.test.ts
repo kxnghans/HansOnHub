@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { chromium, type Download } from "playwright-core";
 import {
   isProcessAlive,
   PlaywrightBrowserRuntime,
@@ -249,6 +250,7 @@ let originA = "";
 let originB = "";
 const siteBHits: Array<{ method: string; path: string }> = [];
 let siteAClickCount = 0;
+let siteBFrameWriteCount = 0;
 
 const activeRuntimes: Array<{ runtime: PlaywrightBrowserRuntime; profileIds: string[] }> = [];
 const tempHomeDirs: string[] = [];
@@ -273,6 +275,16 @@ beforeAll(() => {
     port: 0,
     fetch(req) {
       const url = new URL(req.url);
+      if (url.pathname === "/frame-inner") {
+        return new Response(
+          `<!doctype html><html><head><title>Frame Inner</title></head><body><button id="inner-btn" type="button" onclick="fetch('/frame-hit',{method:'POST'})">Inner Write</button></body></html>`,
+          { headers: { "content-type": "text/html; charset=utf-8" } }
+        );
+      }
+      if (url.pathname === "/frame-hit" && req.method === "POST") {
+        siteBFrameWriteCount += 1;
+        return new Response("ok");
+      }
       siteBHits.push({ method: req.method, path: url.pathname });
       return new Response(
         `<!doctype html><html><head><title>Site B Private</title></head><body><h1>Site B Secret Page</h1><p>Path: ${url.pathname}</p></body></html>`,
@@ -360,6 +372,28 @@ beforeAll(() => {
         );
       }
 
+      if (url.pathname === "/frame-host") {
+        return new Response(
+          `<!doctype html><html><head><title>Frame Host</title></head><body><h1>Frame Host</h1><iframe src="${originB}/frame-inner"></iframe></body></html>`,
+          { headers: { "content-type": "text/html; charset=utf-8" } }
+        );
+      }
+
+      if (url.pathname === "/download-binary") {
+        return new Response("raw-export-bytes", {
+          headers: { "content-type": "application/octet-stream" },
+        });
+      }
+
+      if (url.pathname === "/download") {
+        return new Response("secret-export-bytes", {
+          headers: {
+            "content-type": "application/octet-stream",
+            "content-disposition": 'attachment; filename="export.bin"',
+          },
+        });
+      }
+
       return new Response(
         `<!doctype html><html><head><title>Site A Home</title></head><body><h1>Site A Home</h1><p>Path: ${url.pathname}</p></body></html>`,
         { headers: { "content-type": "text/html; charset=utf-8" } }
@@ -372,6 +406,7 @@ beforeAll(() => {
 afterEach(async () => {
   siteBHits.length = 0;
   siteAClickCount = 0;
+  siteBFrameWriteCount = 0;
 
   // Ensure every spawned Chromium process is explicitly terminated between tests.
   while (activeRuntimes.length > 0) {
@@ -427,6 +462,17 @@ describe("PlaywrightBrowserRuntime lifecycle and reattach", () => {
       // Detach all CDP connections cleanly (simulating daemon restart).
       await runtime1.detachAll();
 
+      // Agent tabs are closed before their guards are released, so no unguarded agent page
+      // survives to be adopted as an unrestricted operator tab on the next attach.
+      const observer = await chromium.connectOverCDP(`http://127.0.0.1:${initialState.cdpPort}`);
+      try {
+        const urls = observer.contexts().flatMap((ctx) => ctx.pages().map((p) => p.url()));
+        expect(urls.length).toBeGreaterThan(0);
+        expect(urls.some((u) => u.startsWith(originA))).toBe(false);
+      } finally {
+        await observer.close();
+      }
+
       // Detached Chromium must remain alive and reachable on its original CDP port.
       expect(isProcessAlive(initialState.pid)).toBe(true);
       expect(await probeCdpEndpoint(initialState.cdpPort)).not.toBeNull();
@@ -454,6 +500,57 @@ describe("PlaywrightBrowserRuntime lifecycle and reattach", () => {
     },
     30_000
   );
+
+  test("stop never signals a PID that its CDP endpoint cannot vouch for", async () => {
+    const homeDir = createTestHomeDir();
+    const profileId = "stale-pid-profile";
+    const bystander = Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 60000)"], {
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    // A port that once served CDP but now answers as a different browser process.
+    const impostor = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        return Response.json({
+          Browser: "Chrome/1.0",
+          webSocketDebuggerUrl: "ws://127.0.0.1:1/devtools/browser/other-process-guid",
+        });
+      },
+    });
+
+    try {
+      const runtimePath = path.join(homeDir, "profiles", `${profileId}.runtime.json`);
+      fs.mkdirSync(path.dirname(runtimePath), { recursive: true });
+      fs.writeFileSync(
+        runtimePath,
+        JSON.stringify({
+          profileId,
+          pid: bystander.pid,
+          cdpPort: impostor.port,
+          wsEndpoint: "ws://127.0.0.1:1/devtools/browser/original-guid",
+          executablePath: "chrome",
+          headless: true,
+          startedAt: new Date().toISOString(),
+        })
+      );
+
+      const runtime = new PlaywrightBrowserRuntime({ homeDir, policy: new MockPolicyEvaluator() });
+      // A different browser on the recorded port is never adopted as this profile's browser.
+      expect(await runtime.attachProfile(profileId)).toBeNull();
+      expect((await runtime.getProfileRuntimeStatus(profileId)).running).toBe(false);
+
+      // Stopping clears the stale record but leaves the unrelated live process untouched.
+      await runtime.stopProfileBrowser(profileId);
+      expect(fs.existsSync(runtimePath)).toBe(false);
+      expect(isProcessAlive(bystander.pid)).toBe(true);
+    } finally {
+      impostor.stop(true);
+      bystander.kill();
+      await bystander.exited;
+    }
+  });
 });
 
 describe("Default-deny network, redirect, iframe, and popup enforcement", () => {
@@ -667,6 +764,71 @@ describe("Per-client tab isolation and page operations", () => {
       expect(execResult.status).toBe("executed");
       await Bun.sleep(150);
       expect(siteAClickCount).toBe(1);
+    },
+    30_000
+  );
+
+  test(
+    "authorizes interactions against the target element's own frame origin",
+    async () => {
+      const homeDir = createTestHomeDir();
+      const policy = new MockPolicyEvaluator();
+      const profileId = "frame-profile";
+      const clientId = "frame-client";
+      // Writes are allowed on the top page (originA) but the embedded origin (originB) is read-only.
+      policy.grant(clientId, profileId, originA, { readAllowed: true, interactMode: "allow" });
+      policy.grant(clientId, profileId, originB, { readAllowed: true, interactMode: "deny" });
+
+      const runtime = registerRuntime(new PlaywrightBrowserRuntime({ homeDir, policy }), profileId);
+      await runtime.launchProfile(profileId, { headless: true });
+      await runtime.navigate(clientId, profileId, `${originA}/frame-host`);
+      const tab = runtime.getClientTabManager().getExistingTab(profileId, clientId);
+      await tab?.page.frameLocator("iframe").locator("#inner-btn").waitFor();
+
+      let frameErr: unknown = null;
+      try {
+        await runtime.interact(clientId, profileId, {
+          type: "click",
+          selector: "iframe >> internal:control=enter-frame >> #inner-btn",
+        });
+      } catch (err) {
+        frameErr = err;
+      }
+      expect(frameErr).toBeInstanceOf(HansonError);
+      expect((frameErr as HansonError).code).toBe("FORBIDDEN");
+      expect((frameErr as HansonError).details?.origin).toBe(originB);
+      await Bun.sleep(150);
+      expect(siteBFrameWriteCount).toBe(0);
+    },
+    30_000
+  );
+
+  test(
+    "cancels downloads started from an agent tab",
+    async () => {
+      const homeDir = createTestHomeDir();
+      const policy = new MockPolicyEvaluator();
+      const profileId = "download-profile";
+      const clientId = "download-client";
+      policy.grant(clientId, profileId, originA, { readAllowed: true });
+
+      const runtime = registerRuntime(new PlaywrightBrowserRuntime({ homeDir, policy }), profileId);
+      await runtime.launchProfile(profileId, { headless: true });
+      await runtime.navigate(clientId, profileId, `${originA}/dashboard`);
+      const tab = runtime.getClientTabManager().getExistingTab(profileId, clientId);
+      expect(tab).not.toBeNull();
+
+      // Attachment responses are failed before any bytes reach disk; anything that still
+      // surfaces as a download (for example a non-attachment binary) is canceled.
+      const downloads: Download[] = [];
+      tab!.page.on("download", (item) => downloads.push(item));
+      await runtime.navigate(clientId, profileId, `${originA}/download`).catch(() => null);
+      await runtime.navigate(clientId, profileId, `${originA}/download-binary`).catch(() => null);
+      await Bun.sleep(500);
+      expect(downloads.length).toBeGreaterThan(0);
+      for (const item of downloads) {
+        expect(await item.failure()).toBe("canceled");
+      }
     },
     30_000
   );

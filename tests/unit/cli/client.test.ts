@@ -427,3 +427,42 @@ describe("HansonAdminClient", () => {
     }
   });
 });
+
+describe("HansonAdminClient redirect handling", () => {
+  test("refuses to follow redirects so the admin header never reaches another host", async () => {
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "hanson-client-redirect-"));
+    fs.writeFileSync(getAdminTokenPath(tempHome), `${MOCK_ADMIN_TOKEN}\n`, "utf8");
+    const leakedTokens: Array<string | null> = [];
+    const sink = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        leakedTokens.push(request.headers.get("x-hanson-admin-token"));
+        return Response.json({ ok: true });
+      },
+    });
+    const squatter = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        return new Response(null, {
+          status: 307,
+          headers: { Location: `http://127.0.0.1:${sink.port}/api/status` },
+        });
+      },
+    });
+
+    try {
+      const client = new HansonAdminClient({
+        baseUrl: `http://127.0.0.1:${squatter.port}`,
+        homeDir: tempHome,
+      });
+      await expect(client.status()).rejects.toThrow();
+      expect(leakedTokens).toHaveLength(0);
+    } finally {
+      squatter.stop(true);
+      sink.stop(true);
+      fs.rmSync(tempHome, { recursive: true, force: true });
+    }
+  });
+});

@@ -575,28 +575,49 @@ export class SqliteStateStore implements IStateStore {
     if (!canonicalOrigin) {
       return false;
     }
-
-    const now = nowIso();
-    const result = this.db
-      .query(
-        `UPDATE origin_policies
-         SET revoked_at = ?, updated_at = ?
-         WHERE client_id = ? AND profile_id = ? AND origin = ? AND revoked_at IS NULL`
-      )
-      .run(now, now, clientId, profileId, canonicalOrigin);
-    return result.changes > 0;
+    return this.revokePolicyWhere(
+      "client_id = ? AND profile_id = ? AND origin = ?",
+      [clientId, profileId, canonicalOrigin]
+    );
   }
 
   public revokePolicyById(policyId: string): boolean {
-    const now = nowIso();
-    const result = this.db
-      .query(
-        `UPDATE origin_policies
-         SET revoked_at = ?, updated_at = ?
-         WHERE id = ? AND revoked_at IS NULL`
-      )
-      .run(now, now, policyId);
-    return result.changes > 0;
+    return this.revokePolicyWhere("id = ?", [policyId]);
+  }
+
+  /**
+   * Revoke one active grant and, in the same transaction, deny its outstanding pending or
+   * approved write approvals so a later re-grant of the same origin cannot replay them.
+   */
+  private revokePolicyWhere(condition: string, params: string[]): boolean {
+    const revokeTx = this.db.transaction((): boolean => {
+      const now = nowIso();
+      const revoked = this.db
+        .query<{ client_id: string; profile_id: string; origin: string }, string[]>(
+          `UPDATE origin_policies
+           SET revoked_at = ?, updated_at = ?
+           WHERE ${condition} AND revoked_at IS NULL
+           RETURNING client_id, profile_id, origin`
+        )
+        .get(now, now, ...params);
+
+      if (!revoked) {
+        return false;
+      }
+
+      this.db
+        .query(
+          `UPDATE write_approvals
+           SET status = 'denied', decided_at = ?
+           WHERE client_id = ? AND profile_id = ? AND origin = ?
+             AND status IN ('pending', 'approved')`
+        )
+        .run(now, revoked.client_id, revoked.profile_id, revoked.origin);
+
+      return true;
+    });
+
+    return revokeTx();
   }
 
   // --- Single-use Write Approvals ---
