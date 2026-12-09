@@ -3,6 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import { discoverBrowser as discoverBrowserFromRuntime } from "../browser/discovery";
 import { inspectStaleProfileLocks, isProcessAlive } from "../browser/launcher";
+import { inspectCloudEnv } from "../cloud/config";
 import {
   HANSON_DEFAULT_HOST,
   getAdminTokenPath,
@@ -26,6 +27,7 @@ export interface RunDoctorOptions {
   homeDir: string;
   port?: number;
   fixStale?: boolean;
+  env?: NodeJS.ProcessEnv;
 }
 
 /**
@@ -426,11 +428,64 @@ function checkMcpConfig(homeDir: string, port: number): DoctorCheck {
 }
 
 /**
+ * Check 7: Validate optional Phase 2 cloud control-plane configuration without making
+ * outbound network calls or exposing any key material.
+ */
+function checkCloudSync(env: NodeJS.ProcessEnv): DoctorCheck {
+  const inspection = inspectCloudEnv(env);
+
+  if (inspection.state === "guest") {
+    return {
+      name: "cloud_sync",
+      status: "ok",
+      summary: "Guest mode active (local-only, zero outbound cloud calls)",
+      details: {
+        mode: "guest",
+        state: "guest_mode",
+        configured: false,
+        anonKeyConfigured: false,
+      },
+    };
+  }
+
+  if (inspection.state === "configured") {
+    const { config } = inspection;
+    return {
+      name: "cloud_sync",
+      status: "ok",
+      summary: `Cloud control plane configured for ${config.supabaseUrl} (node ${config.nodeId})`,
+      details: {
+        mode: "connected",
+        state: "configured",
+        configured: true,
+        supabaseOrigin: config.supabaseUrl,
+        anonKeyConfigured: true,
+        nodeId: config.nodeId,
+        environment: config.environment,
+      },
+    };
+  }
+
+  return {
+    name: "cloud_sync",
+    status: "fail",
+    summary: `Invalid cloud configuration: ${inspection.reason}`,
+    details: {
+      mode: "invalid",
+      state: "invalid_config",
+      configured: false,
+      anonKeyConfigured: inspection.anonKeyPresent,
+    },
+  };
+}
+
+/**
  * Execute all local secret-free diagnostics and return a structured report suitable
  * for both `--json` automation and human-readable CLI output.
  */
 export async function runDoctor(options: RunDoctorOptions): Promise<DoctorReport> {
-  const port = options.port ?? resolveHansonPort();
+  const env = options.env ?? process.env;
+  const port = options.port ?? resolveHansonPort(env);
   const fixStale = options.fixStale === true;
 
   const checks: DoctorCheck[] = [
@@ -440,6 +495,7 @@ export async function runDoctor(options: RunDoctorOptions): Promise<DoctorReport
     checkDaemonState(options.homeDir, fixStale),
     await checkBrowserProfiles(options.homeDir, fixStale),
     checkMcpConfig(options.homeDir, port),
+    checkCloudSync(env),
   ];
 
   return {

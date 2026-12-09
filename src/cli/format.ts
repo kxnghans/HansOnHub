@@ -2,6 +2,7 @@ import {
   REDACTED_TOKEN_PLACEHOLDER,
   buildOnboardingConfig,
 } from "../contracts/onboarding";
+import type { CloudSyncStatus } from "../contracts/cloud";
 import type {
   ClientRecord,
   CreatedClientResult,
@@ -198,6 +199,44 @@ export function formatUpSummary(params: {
 
   lines.push("", "Streamable HTTP MCP config:", onboarding.snippets.streamableHttpJson);
   lines.push("", `Stdio MCP command: ${onboarding.stdioCommand}`);
+
+  return lines.join("\n");
+}
+
+/**
+ * Format Phase 2 opt-in cloud control-plane status without ever printing API keys or tokens.
+ * Guest Mode renders cleanly offline with zero network assumptions.
+ */
+export function formatCloudStatus(status: CloudSyncStatus, json = false): string {
+  if (json) {
+    return formatJson(status);
+  }
+
+  if (status.mode === "guest") {
+    return [
+      "HansOn Cloud Control Plane — GUEST MODE (local-only)",
+      "Configured:  no (zero outbound cloud calls)",
+      "Tip:         Set HANSON_SUPABASE_URL and HANSON_SUPABASE_ANON_KEY to opt into cloud sync.",
+    ].join("\n");
+  }
+
+  const lines = [
+    "HansOn Cloud Control Plane — CONNECTED",
+    `Supabase:    ${status.supabaseOrigin ?? "unconfigured"}`,
+    `Anon key:    ${status.anonKeyConfigured ? "configured" : "missing"}`,
+    `Node ID:     ${status.nodeId ?? "unknown"}`,
+    `Environment: ${status.environment ?? "development"}`,
+  ];
+
+  if (status.reachable === true) {
+    const latency = status.latencyMs !== null ? ` (${status.latencyMs}ms)` : "";
+    lines.push(`Reachable:   yes${latency}`);
+  } else if (status.reachable === false) {
+    const detail = status.lastError ? ` (${status.lastError})` : "";
+    lines.push(`Reachable:   no${detail}`);
+  } else {
+    lines.push("Reachable:   not checked (run with --check to probe endpoint)");
+  }
 
   return lines.join("\n");
 }
