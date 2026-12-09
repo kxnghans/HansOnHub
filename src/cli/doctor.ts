@@ -450,10 +450,11 @@ function checkCloudSync(env: NodeJS.ProcessEnv): DoctorCheck {
 
   if (inspection.state === "configured") {
     const { config } = inspection;
+    const nodeSummary = config.nodeId ? `node ${config.nodeId}` : "unpaired node";
     return {
       name: "cloud_sync",
       status: "ok",
-      summary: `Cloud control plane configured for ${config.supabaseUrl} (node ${config.nodeId})`,
+      summary: `Cloud control plane configured for ${config.supabaseUrl} (${nodeSummary})`,
       details: {
         mode: "connected",
         state: "configured",

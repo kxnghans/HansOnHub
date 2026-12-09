@@ -2,6 +2,7 @@ import { z } from "zod";
 import {
   CLOUD_TARGET_SUMMARY_MAX_CHARS,
   CloudApprovalDecisionSchema,
+  validateSupabaseAnonKey,
   type CloudApprovalDecision,
   type CloudConfig,
   type CloudMetadataSnapshot,
@@ -11,6 +12,7 @@ import { HansonError, SafeIdentifierSchema, parseCanonicalOrigin } from "../cont
 import { redactSensitiveValue } from "../core/redaction";
 import { buildCloudStatus } from "./config";
 import {
+  buildCloudApprovalSummary,
   sanitizeBoundedText,
   sanitizeControlPlaneSnapshot,
   type RawControlPlaneSnapshotInput,
@@ -36,7 +38,15 @@ export interface PushSnapshotResult {
   };
 }
 
-/** Raw PostgREST row shape returned by `approval_requests` queries. */
+/** Minimal returned row shape verifying a heartbeat PATCH matched an active node. */
+const PostgrestNodeHeartbeatRowListSchema = z.array(
+  z.object({
+    id: z.string(),
+    status: z.enum(["online", "offline"]),
+  })
+);
+
+/** Raw PostgREST row shape returned by `approval_requests` queries (no local `target_hash`). */
 const PostgrestApprovalRowSchema = z.object({
   id: z.string(),
   node_id: z.string(),
@@ -44,10 +54,9 @@ const PostgrestApprovalRowSchema = z.object({
   profile_id: z.string(),
   origin: z.string(),
   action_type: z.enum(["click", "fill", "type", "press", "select"]),
-  target_hash: z.string(),
   target_summary: z.string(),
   status: z.enum(["approved", "denied"]),
-  decided_at: z.string().nullable(),
+  decided_at: z.string(),
   expires_at: z.string(),
 });
 
@@ -71,7 +80,8 @@ function formatRedactedError(err: unknown, secretsToScrub: readonly string[]): s
 /**
  * Lean native-fetch adapter for the opt-in Phase 2 Supabase control plane.
  * Makes ZERO network calls when `config` is `null` (Guest Mode default) and
- * enforces bounded timeouts, `redirect: "error"`, and outbound boundary sanitization.
+ * enforces end-to-end timeouts, `redirect: "error"`, publishable-only keys,
+ * and outbound boundary sanitization.
  */
 export class SupabaseControlPlaneClient {
   private readonly config: CloudConfig | null;
@@ -79,12 +89,36 @@ export class SupabaseControlPlaneClient {
   private readonly fetchImpl: typeof fetch;
 
   constructor(config: CloudConfig | null, options: SupabaseControlPlaneClientOptions = {}) {
+    if (config !== null) {
+      const keyError = validateSupabaseAnonKey(config.supabaseAnonKey);
+      if (keyError !== null) {
+        throw new HansonError("VALIDATION_ERROR", keyError);
+      }
+    }
     this.config = config;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_CLOUD_TIMEOUT_MS;
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
-  /** Execute a single bounded-timeout HTTP request with redirect following strictly disabled. */
+  /** Require a unique pairing-issued node ID before pushing snapshots or pulling approvals. */
+  private requireConfiguredNodeId(): string {
+    if (this.config === null) {
+      throw new HansonError("VALIDATION_ERROR", "Cloud control plane is not configured (Guest Mode)");
+    }
+    if (this.config.nodeId === null) {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "HANSON_CLOUD_NODE_ID must be set to a unique pairing-issued node ID before syncing"
+      );
+    }
+    return this.config.nodeId;
+  }
+
+  /**
+   * Execute a single bounded-timeout HTTP request with redirect following disabled.
+   * Keeps the abort deadline active through body consumption (or cancellation) so
+   * stalled response streams cannot hang callers indefinitely.
+   */
   private async request(
     pathAndQuery: string,
     init: {
@@ -92,8 +126,9 @@ export class SupabaseControlPlaneClient {
       accessToken?: string;
       body?: unknown;
       prefer?: string;
+      expectJson?: boolean;
     }
-  ): Promise<Response> {
+  ): Promise<{ response: Response; json?: unknown }> {
     if (this.config === null) {
       throw new HansonError("VALIDATION_ERROR", "Cloud control plane is not configured (Guest Mode)");
     }
@@ -133,15 +168,37 @@ export class SupabaseControlPlaneClient {
 
       // Guard against custom fetch mocks returning manual 3xx responses.
       if (response.status >= 300 && response.status < 400) {
+        await response.body?.cancel().catch(() => undefined);
         throw new HansonError("FORBIDDEN", "Unexpected HTTP redirect from cloud endpoint");
       }
 
-      return response;
+      if (init.expectJson && response.ok) {
+        let parsedJson: unknown;
+        try {
+          parsedJson = await this.readJsonWithinDeadline(response, controller.signal);
+        } catch (parseErr) {
+          if (controller.signal.aborted) {
+            throw new HansonError(
+              "INTERNAL_ERROR",
+              `Cloud request timed out after ${this.timeoutMs}ms`
+            );
+          }
+          if (parseErr instanceof HansonError) {
+            throw parseErr;
+          }
+          throw new HansonError("INTERNAL_ERROR", "Invalid JSON returned from cloud endpoint");
+        }
+        return { response, json: parsedJson };
+      }
+
+      await response.body?.cancel().catch(() => undefined);
+      return { response };
     } catch (err) {
       if (err instanceof HansonError) {
         throw err;
       }
-      const isTimeout = err instanceof Error && err.name === "AbortError";
+      const isTimeout =
+        controller.signal.aborted || (err instanceof Error && err.name === "AbortError");
       const safeDetail = isTimeout
         ? `Cloud request timed out after ${this.timeoutMs}ms`
         : formatRedactedError(err, secrets);
@@ -152,7 +209,35 @@ export class SupabaseControlPlaneClient {
   }
 
   /**
-   * Check connectivity to the configured Supabase PostgREST endpoint.
+   * Consume a JSON response body while racing against `signal` abort so stalled
+   * bodies still respect `timeoutMs` even when a fetch runtime ignores abort after headers.
+   */
+  private async readJsonWithinDeadline(response: Response, signal: AbortSignal): Promise<unknown> {
+    if (signal.aborted) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new HansonError("INTERNAL_ERROR", `Cloud request timed out after ${this.timeoutMs}ms`);
+    }
+
+    let onAbort: (() => void) | null = null;
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      onAbort = () => {
+        void response.body?.cancel().catch(() => undefined);
+        reject(new HansonError("INTERNAL_ERROR", `Cloud request timed out after ${this.timeoutMs}ms`));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+
+    try {
+      return await Promise.race([response.json(), abortPromise]);
+    } finally {
+      if (onAbort) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    }
+  }
+
+  /**
+   * Check reachability of the configured Supabase PostgREST endpoint.
    * Returns Guest Mode status immediately with ZERO network calls when unconfigured.
    */
   async healthCheck(): Promise<CloudSyncStatus> {
@@ -162,7 +247,7 @@ export class SupabaseControlPlaneClient {
 
     const startedAt = Date.now();
     try {
-      const response = await this.request("/rest/v1/", { method: "GET" });
+      const { response } = await this.request("/rest/v1/", { method: "GET" });
       const latencyMs = Math.max(0, Date.now() - startedAt);
       if (response.ok) {
         return buildCloudStatus(this.config, {
@@ -205,6 +290,8 @@ export class SupabaseControlPlaneClient {
       };
     }
 
+    const configuredNodeId = this.requireConfiguredNodeId();
+
     const trimmedToken = accessToken.trim();
     if (trimmedToken.length === 0) {
       throw new HansonError("UNAUTHORIZED", "Operator access token is required for cloud sync");
@@ -212,8 +299,14 @@ export class SupabaseControlPlaneClient {
 
     // Always sanitize through the strict data-boundary firewall before any outbound call.
     const snapshot: CloudMetadataSnapshot = sanitizeControlPlaneSnapshot(rawSnapshot);
+    if (snapshot.nodeId !== configuredNodeId) {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "Snapshot nodeId does not match configured HANSON_CLOUD_NODE_ID"
+      );
+    }
 
-    const assertOk = async (response: Response, resourceLabel: string): Promise<void> => {
+    const assertOk = (response: Response, resourceLabel: string): void => {
       if (!response.ok) {
         throw new HansonError(
           response.status === 401 || response.status === 403 ? "UNAUTHORIZED" : "INTERNAL_ERROR",
@@ -222,23 +315,34 @@ export class SupabaseControlPlaneClient {
       }
     };
 
-    // 1. Update node heartbeat metadata (never touches pairing_token_hash).
-    const nodeRes = await this.request(
-      `/rest/v1/nodes?id=eq.${encodeURIComponent(snapshot.nodeId)}`,
+    // 1. Heartbeat active node only (never reactivates a revoked node or touches pairing_token_hash).
+    const heartbeatStatus = snapshot.status === "offline" ? "offline" : "online";
+    const { response: nodeRes, json: nodeJson } = await this.request(
+      `/rest/v1/nodes?id=eq.${encodeURIComponent(snapshot.nodeId)}&status=neq.revoked&select=id,status`,
       {
         method: "PATCH",
         accessToken: trimmedToken,
-        prefer: "return=minimal",
+        prefer: "return=representation",
+        expectJson: true,
         body: {
           name: snapshot.nodeName,
           platform: snapshot.platform,
           daemon_version: snapshot.daemonVersion,
-          status: snapshot.status,
+          status: heartbeatStatus,
           last_seen_at: snapshot.syncedAt,
         },
       }
     );
-    await assertOk(nodeRes, "nodes");
+    assertOk(nodeRes, "nodes");
+
+    const updatedNodes = PostgrestNodeHeartbeatRowListSchema.safeParse(nodeJson);
+    if (
+      !updatedNodes.success ||
+      updatedNodes.data.length !== 1 ||
+      updatedNodes.data[0]?.id !== snapshot.nodeId
+    ) {
+      throw new HansonError("FORBIDDEN", "Paired node not found or has been revoked");
+    }
 
     // 2. Upsert profile metadata & health states.
     if (snapshot.profiles.length > 0) {
@@ -250,7 +354,7 @@ export class SupabaseControlPlaneClient {
         last_health_check_at: profile.lastHealthCheckAt,
         updated_at: snapshot.syncedAt,
       }));
-      const profilesRes = await this.request(
+      const { response: profilesRes } = await this.request(
         "/rest/v1/node_profiles?on_conflict=node_id,profile_id",
         {
           method: "POST",
@@ -259,10 +363,10 @@ export class SupabaseControlPlaneClient {
           body: profileRows,
         }
       );
-      await assertOk(profilesRes, "node_profiles");
+      assertOk(profilesRes, "node_profiles");
     }
 
-    // 3. Upsert canonical origin policies.
+    // 3. Upsert canonical origin policies (preserving expiry metadata).
     if (snapshot.policies.length > 0) {
       const policyRows = snapshot.policies.map((policy) => ({
         id: policy.id,
@@ -272,18 +376,22 @@ export class SupabaseControlPlaneClient {
         origin: policy.origin,
         read_allowed: policy.readAllowed,
         interact_mode: policy.interactMode,
+        expires_at: policy.expiresAt,
         revoked_at: policy.revokedAt,
       }));
-      const policiesRes = await this.request("/rest/v1/node_policies?on_conflict=id", {
-        method: "POST",
-        accessToken: trimmedToken,
-        prefer: "resolution=merge-duplicates,return=minimal",
-        body: policyRows,
-      });
-      await assertOk(policiesRes, "node_policies");
+      const { response: policiesRes } = await this.request(
+        "/rest/v1/node_policies?on_conflict=id",
+        {
+          method: "POST",
+          accessToken: trimmedToken,
+          prefer: "resolution=merge-duplicates,return=minimal",
+          body: policyRows,
+        }
+      );
+      assertOk(policiesRes, "node_policies");
     }
 
-    // 4. Upsert bounded approval request metadata.
+    // 4. Insert new approval requests without overwriting existing cloud decisions or consumed state.
     if (snapshot.approvals.length > 0) {
       const approvalRows = snapshot.approvals.map((approval) => ({
         id: approval.id,
@@ -292,24 +400,27 @@ export class SupabaseControlPlaneClient {
         profile_id: approval.profileId,
         origin: approval.origin,
         action_type: approval.actionType,
-        target_hash: approval.targetHash,
         target_summary: approval.targetSummary,
         status: approval.status,
         expires_at: approval.expiresAt,
         decided_at: approval.decidedAt,
       }));
-      const approvalsRes = await this.request("/rest/v1/approval_requests?on_conflict=id", {
-        method: "POST",
-        accessToken: trimmedToken,
-        prefer: "resolution=merge-duplicates,return=minimal",
-        body: approvalRows,
-      });
-      await assertOk(approvalsRes, "approval_requests");
+      const { response: approvalsRes } = await this.request(
+        "/rest/v1/approval_requests?on_conflict=id",
+        {
+          method: "POST",
+          accessToken: trimmedToken,
+          prefer: "resolution=ignore-duplicates,return=minimal",
+          body: approvalRows,
+        }
+      );
+      assertOk(approvalsRes, "approval_requests");
     }
 
-    // 5. Append minimal audit events.
+    // 5. Append minimal audit events idempotently via (node_id, local_event_id).
     if (snapshot.auditEvents.length > 0) {
       const auditRows = snapshot.auditEvents.map((event) => ({
+        local_event_id: event.localEventId,
         ts: event.ts,
         node_id: snapshot.nodeId,
         client_id: event.clientId,
@@ -319,13 +430,16 @@ export class SupabaseControlPlaneClient {
         decision: event.decision,
         reason_code: event.reasonCode,
       }));
-      const auditRes = await this.request("/rest/v1/audit_events", {
-        method: "POST",
-        accessToken: trimmedToken,
-        prefer: "return=minimal",
-        body: auditRows,
-      });
-      await assertOk(auditRes, "audit_events");
+      const { response: auditRes } = await this.request(
+        "/rest/v1/audit_events?on_conflict=node_id,local_event_id",
+        {
+          method: "POST",
+          accessToken: trimmedToken,
+          prefer: "resolution=ignore-duplicates,return=minimal",
+          body: auditRows,
+        }
+      );
+      assertOk(auditRes, "audit_events");
     }
 
     return {
@@ -343,34 +457,49 @@ export class SupabaseControlPlaneClient {
   }
 
   /**
-   * Pull decided (`approved` or `denied`) write approvals for a paired node.
+   * Pull unexpired, timestamped (`approved` or `denied`) write approvals for the configured node.
    * Returns an empty list with ZERO network calls in Guest Mode.
    */
   async pullApprovalDecisions(
     accessToken: string,
-    nodeId: string
+    nodeId?: string
   ): Promise<CloudApprovalDecision[]> {
     if (this.config === null) {
       return [];
     }
+
+    const configuredNodeId = this.requireConfiguredNodeId();
 
     const trimmedToken = accessToken.trim();
     if (trimmedToken.length === 0) {
       throw new HansonError("UNAUTHORIZED", "Operator access token is required for cloud sync");
     }
 
-    const parsedNodeId = SafeIdentifierSchema.safeParse(nodeId);
-    if (!parsedNodeId.success) {
-      throw new HansonError("VALIDATION_ERROR", "Invalid nodeId for approval decision pull");
+    let targetNodeId = configuredNodeId;
+    if (nodeId !== undefined) {
+      const parsedNodeId = SafeIdentifierSchema.safeParse(nodeId);
+      if (!parsedNodeId.success) {
+        throw new HansonError("VALIDATION_ERROR", "Invalid nodeId for approval decision pull");
+      }
+      targetNodeId = parsedNodeId.data;
+    }
+    if (targetNodeId !== configuredNodeId) {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "Requested nodeId does not match configured HANSON_CLOUD_NODE_ID"
+      );
     }
 
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
     const selectColumns =
-      "id,node_id,client_id,profile_id,origin,action_type,target_hash,target_summary,status,decided_at,expires_at";
-    const response = await this.request(
-      `/rest/v1/approval_requests?node_id=eq.${encodeURIComponent(parsedNodeId.data)}&status=in.(approved,denied)&select=${selectColumns}&order=decided_at.desc`,
+      "id,node_id,client_id,profile_id,origin,action_type,target_summary,status,decided_at,expires_at";
+    const { response, json: rawJson } = await this.request(
+      `/rest/v1/approval_requests?node_id=eq.${encodeURIComponent(targetNodeId)}&status=in.(approved,denied)&decided_at=not.is.null&expires_at=gt.${encodeURIComponent(nowIso)}&select=${selectColumns}&order=decided_at.desc`,
       {
         method: "GET",
         accessToken: trimmedToken,
+        expectJson: true,
       }
     );
 
@@ -381,36 +510,39 @@ export class SupabaseControlPlaneClient {
       );
     }
 
-    let rawJson: unknown;
-    try {
-      rawJson = await response.json();
-    } catch {
-      throw new HansonError("INTERNAL_ERROR", "Invalid JSON returned from cloud approval endpoint");
-    }
-
     const parsedRows = PostgrestApprovalRowListSchema.safeParse(rawJson);
     if (!parsedRows.success) {
       throw new HansonError("VALIDATION_ERROR", "Unexpected approval decision payload from cloud");
     }
 
-    return parsedRows.data.map((row) =>
-      CloudApprovalDecisionSchema.parse({
+    const decisions: CloudApprovalDecision[] = [];
+    for (const row of parsedRows.data) {
+      if (row.node_id !== configuredNodeId) {
+        continue;
+      }
+      const parsedDecision = CloudApprovalDecisionSchema.parse({
         id: row.id,
         nodeId: row.node_id,
         clientId: row.client_id,
         profileId: row.profile_id,
         origin: parseCanonicalOrigin(row.origin),
         actionType: row.action_type,
-        targetHash: row.target_hash,
         targetSummary: sanitizeBoundedText(
           row.target_summary,
           CLOUD_TARGET_SUMMARY_MAX_CHARS,
-          "Redacted interaction target"
+          buildCloudApprovalSummary(row.action_type)
         ),
         status: row.status,
         decidedAt: row.decided_at,
         expiresAt: row.expires_at,
-      })
-    );
+      });
+
+      // Enforce expiry check locally as well in case of server/mock clock drift.
+      if (Date.parse(parsedDecision.expiresAt) > Date.now()) {
+        decisions.push(parsedDecision);
+      }
+    }
+
+    return decisions;
   }
 }

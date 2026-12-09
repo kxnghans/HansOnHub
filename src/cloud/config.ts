@@ -1,6 +1,5 @@
 import {
   CLOUD_DEFAULT_ENV,
-  CLOUD_DEFAULT_NODE_ID,
   CloudConfigSchema,
   type CloudConfig,
   type CloudSyncStatus,
@@ -51,7 +50,7 @@ export function inspectCloudEnv(env: NodeJS.ProcessEnv = process.env): CloudEnvI
   const parsed = CloudConfigSchema.safeParse({
     supabaseUrl: rawUrl,
     supabaseAnonKey: rawAnonKey,
-    nodeId: rawNodeId.length > 0 ? rawNodeId : CLOUD_DEFAULT_NODE_ID,
+    nodeId: rawNodeId.length > 0 ? rawNodeId : null,
     environment: rawCloudEnv.length > 0 ? rawCloudEnv : CLOUD_DEFAULT_ENV,
   });
 

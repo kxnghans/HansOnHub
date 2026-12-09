@@ -1,7 +1,7 @@
 import {
+  CLOUD_APPROVAL_ACTION_SUMMARIES,
   CLOUD_DISPLAY_NAME_MAX_CHARS,
   CLOUD_NODE_NAME_MAX_CHARS,
-  CLOUD_TARGET_SUMMARY_MAX_CHARS,
   CloudMetadataSnapshotSchema,
   type CloudActionType,
   type CloudApprovalSnapshot,
@@ -50,6 +50,7 @@ export interface RawCloudPolicyInput {
   origin: string;
   readAllowed: boolean;
   interactMode: InteractMode;
+  expiresAt?: string | null;
   revokedAt?: string | null;
 }
 
@@ -59,14 +60,18 @@ export interface RawCloudApprovalInput {
   profileId: string;
   origin: string;
   actionType: CloudActionType | InteractActionType;
-  targetHash: string;
-  targetSummary: string;
+  /** Accepted for local compatibility but strictly dropped before cloud upload. */
+  targetHash?: string;
+  /** Accepted for local compatibility; replaced with a fixed action label before cloud upload. */
+  targetSummary?: string;
   status: ApprovalStatus;
   expiresAt: string;
   decidedAt?: string | null;
 }
 
 export interface RawCloudAuditEventInput {
+  id?: string;
+  localEventId?: string;
   ts: string;
   clientId?: string | null;
   profileId?: string | null;
@@ -146,6 +151,11 @@ function normalizeCloudActionType(actionType: CloudActionType | InteractActionTy
   return actionType;
 }
 
+/** Build a fixed, non-PII cloud approval summary from the normalized action type alone. */
+export function buildCloudApprovalSummary(actionType: CloudActionType): string {
+  return CLOUD_APPROVAL_ACTION_SUMMARIES[actionType];
+}
+
 /** Normalize local `AuditDecision` (`pending_approval`) onto the cloud audit enum. */
 function normalizeCloudAuditDecision(decision: CloudAuditDecision | AuditDecision): CloudAuditDecision {
   if (decision === "pending_approval") {
@@ -206,29 +216,30 @@ export function sanitizeControlPlaneSnapshot(
     origin: parseCanonicalOrigin(policy.origin),
     readAllowed: Boolean(policy.readAllowed),
     interactMode: policy.interactMode,
+    expiresAt: normalizeOptionalIsoTimestamp(policy.expiresAt),
     revokedAt: normalizeOptionalIsoTimestamp(policy.revokedAt),
   }));
 
-  const approvals: CloudApprovalSnapshot[] = (input.approvals ?? []).slice(0, 200).map((approval) => ({
-    id: approval.id.trim(),
-    clientId: approval.clientId.trim(),
-    profileId: approval.profileId.trim(),
-    origin: parseCanonicalOrigin(approval.origin),
-    actionType: normalizeCloudActionType(approval.actionType),
-    targetHash: approval.targetHash.trim(),
-    targetSummary: sanitizeBoundedText(
-      approval.targetSummary,
-      CLOUD_TARGET_SUMMARY_MAX_CHARS,
-      "Redacted interaction target"
-    ),
-    status: approval.status,
-    expiresAt: normalizeRequiredIsoTimestamp(approval.expiresAt),
-    decidedAt: normalizeOptionalIsoTimestamp(approval.decidedAt),
-  }));
+  const approvals: CloudApprovalSnapshot[] = (input.approvals ?? []).slice(0, 200).map((approval) => {
+    const normalizedAction = normalizeCloudActionType(approval.actionType);
+    return {
+      id: approval.id.trim(),
+      clientId: approval.clientId.trim(),
+      profileId: approval.profileId.trim(),
+      origin: parseCanonicalOrigin(approval.origin),
+      actionType: normalizedAction,
+      // Never forward raw CSS selectors, form values, or unkeyed action hashes to cloud storage.
+      targetSummary: buildCloudApprovalSummary(normalizedAction),
+      status: approval.status,
+      expiresAt: normalizeRequiredIsoTimestamp(approval.expiresAt),
+      decidedAt: normalizeOptionalIsoTimestamp(approval.decidedAt),
+    };
+  });
 
   const auditEvents: CloudAuditEventSnapshot[] = (input.auditEvents ?? [])
     .slice(0, 500)
     .map((event) => ({
+      localEventId: (event.localEventId ?? event.id ?? "").trim(),
       ts: normalizeRequiredIsoTimestamp(event.ts),
       clientId: event.clientId ? event.clientId.trim() : null,
       profileId: event.profileId ? event.profileId.trim() : null,

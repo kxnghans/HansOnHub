@@ -3,11 +3,11 @@ import {
   sanitizeControlPlaneSnapshot,
   type RawControlPlaneSnapshotInput,
 } from "../../../src/cloud/sanitizer";
-import { CLOUD_TARGET_SUMMARY_MAX_CHARS } from "../../../src/contracts/cloud";
+import { CLOUD_APPROVAL_ACTION_SUMMARIES, CLOUD_TARGET_SUMMARY_MAX_CHARS } from "../../../src/contracts/cloud";
 import { HansonError } from "../../../src/contracts/schemas";
 
 describe("sanitizeControlPlaneSnapshot", () => {
-  test("strips URL paths/queries, redacts secrets, drops forbidden fields, and enforces bounds", () => {
+  test("strips URL paths/queries, replaces raw approval selectors/hashes with fixed labels, preserves expiry and audit IDs", () => {
     const bearerSecret = "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signature1234567890";
     const cookieSecret = "session_id=SUPER_SECRET_COOKIE_VALUE";
     const hsnToken = "hsn_live_secret_token_99887766";
@@ -19,7 +19,7 @@ describe("sanitizeControlPlaneSnapshot", () => {
       userDataDir: "C:\\Users\\kobby\\.hanson\\profiles\\default",
       cookies: cookieSecret,
       healthStatus: "authenticated" as const,
-      lastHealthCheckAt: "2026-06-01T12:00:00Z",
+      lastHealthCheckAt: "2026-06-01T12:00:00+00:00",
     };
 
     const dirtyPolicy = {
@@ -29,11 +29,12 @@ describe("sanitizeControlPlaneSnapshot", () => {
       origin: "https://portal.example.com:8443/billing/invoices?token=abc123#section",
       readAllowed: true,
       interactMode: "approve" as const,
+      expiresAt: "2026-06-02T12:00:00+00:00",
       tokenHash: "deadbeefdeadbeefdeadbeefdeadbeef",
     };
 
-    const longSummary =
-      `Click Submit on https://portal.example.com/secret/checkout?card=4242 ` +
+    const sensitiveSummary =
+      `click a[href="/accounts/alice@example.com/transfer"] ` +
       `with ${bearerSecret} and ${hsnToken} ` +
       "x".repeat(260);
 
@@ -43,16 +44,17 @@ describe("sanitizeControlPlaneSnapshot", () => {
       profileId: "default",
       origin: "https://portal.example.com/forms/order?id=42",
       actionType: "submit" as const,
-      targetHash: "hash_target_01",
-      targetSummary: longSummary,
+      targetHash: "unkeyed_sha256_of_pin_1234",
+      targetSummary: sensitiveSummary,
       status: "pending" as const,
-      expiresAt: "2026-06-01T12:15:00Z",
+      expiresAt: "2026-06-01T12:15:00+00:00",
       pageHtml: "<html><body>PRIVATE PAGE CONTENT</body></html>",
       screenshot: "data:image/png;base64,AAAA",
     };
 
     const dirtyAudit = {
-      ts: "2026-06-01T12:05:00Z",
+      id: "aud_local_001",
+      ts: "2026-06-01T12:05:00+00:00",
       clientId: "cli_1",
       profileId: "default",
       action: "interact",
@@ -78,19 +80,27 @@ describe("sanitizeControlPlaneSnapshot", () => {
     const serialized = JSON.stringify(clean);
 
     expect(clean.nodeId).toBe("node-workstation");
+    expect(clean.profiles[0]?.lastHealthCheckAt).toBe("2026-06-01T12:00:00.000Z");
     expect(clean.policies[0]?.origin).toBe("https://portal.example.com:8443");
+    expect(clean.policies[0]?.expiresAt).toBe("2026-06-02T12:00:00.000Z");
     expect(clean.approvals[0]?.origin).toBe("https://portal.example.com");
     expect(clean.approvals[0]?.actionType).toBe("click");
+    expect(clean.approvals[0]?.targetSummary).toBe(CLOUD_APPROVAL_ACTION_SUMMARIES.click);
     expect(clean.approvals[0]?.targetSummary.length).toBeLessThanOrEqual(
       CLOUD_TARGET_SUMMARY_MAX_CHARS
     );
+    expect(clean.auditEvents[0]?.localEventId).toBe("aud_local_001");
     expect(clean.auditEvents[0]?.origin).toBe("https://portal.example.com");
     expect(clean.auditEvents[0]?.decision).toBe("deny");
 
-    // Verify zero forbidden keys or secret payloads survive sanitization.
+    // Verify zero forbidden keys, action hashes, raw selectors, or secret payloads survive sanitization.
     for (const forbidden of [
       "pairingTokenHash",
       "tokenHash",
+      "targetHash",
+      "unkeyed_sha256_of_pin_1234",
+      "alice@example.com",
+      "/accounts/",
       "userDataDir",
       "pageHtml",
       "PRIVATE PAGE CONTENT",
@@ -100,8 +110,6 @@ describe("sanitizeControlPlaneSnapshot", () => {
       "eyJhbGciOiJIUzI1NiJ9",
       hsnToken,
       "/billing/invoices",
-      "/secret/checkout",
-      "card=4242",
       "token=abc123",
     ]) {
       expect(serialized).not.toContain(forbidden);

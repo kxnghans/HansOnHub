@@ -74,16 +74,36 @@ describe("hanson cloud CLI and doctor cloud_sync integration", () => {
     }
   });
 
-  test("executes hanson cloud status in Guest Mode and Connected Mode without leaking keys", async () => {
+  test("enforces zero-network boundaries for Guest Mode (--check) and non-check Connected Mode, and reports probe exit codes", async () => {
     const homeDir = createTempHome();
-    const guestLines: string[] = [];
 
-    const guestExit = await runCliCommand(parseCliArgs(["cloud", "status", "--json"]), {
+    let serverHits = 0;
+    let respondHealthy = true;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        serverHits += 1;
+        if (new URL(request.url).pathname === "/rest/v1/") {
+          if (respondHealthy) {
+            return Response.json({ openapi: "3.0.0" });
+          }
+          return new Response("Service Unavailable", { status: 503 });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+    activeServers.push(server);
+
+    // 1. Guest Mode even with --check must make zero outbound requests and exit 0.
+    const guestLines: string[] = [];
+    const guestExit = await runCliCommand(parseCliArgs(["cloud", "status", "--json", "--check"]), {
       homeDir,
       env: {},
       stdout: (line) => guestLines.push(line),
     });
     expect(guestExit).toBe(0);
+    expect(serverHits).toBe(0);
     const guestPayload = JSON.parse(guestLines.join("\n")) as {
       mode: string;
       configured: boolean;
@@ -95,34 +115,42 @@ describe("hanson cloud CLI and doctor cloud_sync integration", () => {
     expect(guestPayload.anonKeyConfigured).toBe(false);
     expect(guestPayload.reachable).toBeNull();
 
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch(request) {
-        if (new URL(request.url).pathname === "/rest/v1/") {
-          return Response.json({ openapi: "3.0.0" });
-        }
-        return new Response("Not Found", { status: 404 });
-      },
-    });
-    activeServers.push(server);
-
     const anonKeySentinel = "sb_publishable_CLI_SECRET_SENTINEL_112233";
+    const connectedEnv: NodeJS.ProcessEnv = {
+      HANSON_SUPABASE_URL: `http://127.0.0.1:${server.port}`,
+      HANSON_SUPABASE_ANON_KEY: anonKeySentinel,
+      HANSON_CLOUD_NODE_ID: "node-cli-test",
+    };
+
+    // 2. Connected Mode WITHOUT --check must make zero outbound requests and report reachable: null.
+    const noCheckLines: string[] = [];
+    const noCheckExit = await runCliCommand(parseCliArgs(["cloud", "status", "--json"]), {
+      homeDir,
+      env: connectedEnv,
+      stdout: (line) => noCheckLines.push(line),
+    });
+    expect(noCheckExit).toBe(0);
+    expect(serverHits).toBe(0);
+    const noCheckPayload = JSON.parse(noCheckLines.join("\n")) as {
+      mode: string;
+      reachable: boolean | null;
+    };
+    expect(noCheckPayload.mode).toBe("connected");
+    expect(noCheckPayload.reachable).toBeNull();
+
+    // 3. Connected Mode WITH --check probes endpoint once, exits 0, and never leaks anon key.
     const connectedLines: string[] = [];
     const connectedExit = await runCliCommand(
       parseCliArgs(["cloud", "status", "--json", "--check"]),
       {
         homeDir,
-        env: {
-          HANSON_SUPABASE_URL: `http://127.0.0.1:${server.port}`,
-          HANSON_SUPABASE_ANON_KEY: anonKeySentinel,
-          HANSON_CLOUD_NODE_ID: "node-cli-test",
-        },
+        env: connectedEnv,
         stdout: (line) => connectedLines.push(line),
       }
     );
 
     expect(connectedExit).toBe(0);
+    expect(serverHits).toBe(1);
     const connectedRaw = connectedLines.join("\n");
     expect(connectedRaw).not.toContain(anonKeySentinel);
 
@@ -138,11 +166,45 @@ describe("hanson cloud CLI and doctor cloud_sync integration", () => {
     expect(connectedPayload.anonKeyConfigured).toBe(true);
     expect(connectedPayload.reachable).toBe(true);
     expect(connectedPayload.nodeId).toBe("node-cli-test");
+
+    // 4. Failed connected probe must exit 1 with reachable: false and zero key leakage.
+    respondHealthy = false;
+    const failedLines: string[] = [];
+    const failedExit = await runCliCommand(
+      parseCliArgs(["cloud", "status", "--json", "--check"]),
+      {
+        homeDir,
+        env: connectedEnv,
+        stdout: (line) => failedLines.push(line),
+      }
+    );
+
+    expect(failedExit).toBe(1);
+    expect(serverHits).toBe(2);
+    const failedRaw = failedLines.join("\n");
+    expect(failedRaw).not.toContain(anonKeySentinel);
+    const failedPayload = JSON.parse(failedRaw) as {
+      reachable: boolean;
+      lastError: string | null;
+    };
+    expect(failedPayload.reachable).toBe(false);
+    expect(failedPayload.lastError).toContain("HTTP 503");
   });
 
-  test("doctor cloud_sync check reports guest_mode, configured, and invalid_config without leaking keys", async () => {
+  test("doctor cloud_sync check makes zero network calls and rejects invalid or privileged keys without leaks", async () => {
     const homeDir = createTempHome();
     const freePort = await getFreeLoopbackPort();
+
+    let doctorHits = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        doctorHits += 1;
+        return Response.json({ openapi: "3.0.0" });
+      },
+    });
+    activeServers.push(server);
 
     // 1. Guest mode default
     const guestReport = await runDoctor({ homeDir, port: freePort, env: {} });
@@ -151,26 +213,45 @@ describe("hanson cloud CLI and doctor cloud_sync integration", () => {
     expect(guestCheck?.details?.state).toBe("guest_mode");
     expect(guestCheck?.details?.mode).toBe("guest");
 
-    // 2. Valid configured cloud env (no network calls, zero key leakage)
+    // 2. Valid configured cloud env pointing at local mock (strictly zero network calls, zero key leakage)
     const anonSecret = "sb_publishable_DOCTOR_SECRET_445566";
     const configuredReport = await runDoctor({
       homeDir,
       port: freePort,
       env: {
-        HANSON_SUPABASE_URL: "https://hansonhub.supabase.co",
+        HANSON_SUPABASE_URL: `http://127.0.0.1:${server.port}`,
         HANSON_SUPABASE_ANON_KEY: anonSecret,
         HANSON_CLOUD_NODE_ID: "node-doctor",
       },
     });
+    expect(doctorHits).toBe(0);
     const configuredCheck = configuredReport.checks.find((c) => c.name === "cloud_sync");
     expect(configuredCheck?.status).toBe("ok");
     expect(configuredCheck?.details?.state).toBe("configured");
-    expect(configuredCheck?.details?.supabaseOrigin).toBe("https://hansonhub.supabase.co");
+    expect(configuredCheck?.details?.supabaseOrigin).toBe(`http://127.0.0.1:${server.port}`);
     expect(configuredCheck?.details?.anonKeyConfigured).toBe(true);
     expect(JSON.stringify(configuredReport)).not.toContain(anonSecret);
     expect(formatDoctorHuman(configuredReport)).not.toContain(anonSecret);
 
-    // 3. Invalid cloud env (fails check without leaking key)
+    // 3. Privileged secret key fails doctor without leaking key or hitting network
+    const privilegedSecret = "sb_secret_DOCTOR_PRIVILEGED_LEAK_GUARD_999";
+    const privilegedReport = await runDoctor({
+      homeDir,
+      port: freePort,
+      env: {
+        HANSON_SUPABASE_URL: `http://127.0.0.1:${server.port}`,
+        HANSON_SUPABASE_ANON_KEY: privilegedSecret,
+      },
+    });
+    expect(doctorHits).toBe(0);
+    const privilegedCheck = privilegedReport.checks.find((c) => c.name === "cloud_sync");
+    expect(privilegedCheck?.status).toBe("fail");
+    expect(privilegedCheck?.details?.state).toBe("invalid_config");
+    expect(privilegedReport.ok).toBe(false);
+    expect(JSON.stringify(privilegedReport)).not.toContain(privilegedSecret);
+    expect(formatDoctorHuman(privilegedReport)).not.toContain(privilegedSecret);
+
+    // 4. Invalid cloud URL fails check without leaking key
     const badSecret = "sb_publishable_BAD_KEY_SECRET_778899";
     const invalidReport = await runDoctor({
       homeDir,

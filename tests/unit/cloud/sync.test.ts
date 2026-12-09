@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { SupabaseControlPlaneClient } from "../../../src/cloud/sync";
-import type { CloudConfig } from "../../../src/contracts/cloud";
+import { CLOUD_APPROVAL_ACTION_SUMMARIES, type CloudConfig } from "../../../src/contracts/cloud";
 import { HansonError } from "../../../src/contracts/schemas";
 
 interface RecordedRequest {
@@ -37,7 +37,7 @@ describe("SupabaseControlPlaneClient", () => {
     expect(health.reachable).toBeNull();
 
     const pushResult = await client.pushMetadataSnapshot("token-unused", {
-      nodeId: "local-node",
+      nodeId: "node-guest",
       nodeName: "Local",
       platform: "win32",
       daemonVersion: "0.1.0",
@@ -46,15 +46,83 @@ describe("SupabaseControlPlaneClient", () => {
     expect(pushResult.skipped).toBe(true);
     expect(pushResult.mode).toBe("guest");
 
-    const approvals = await client.pullApprovalDecisions("token-unused", "local-node");
+    const approvals = await client.pullApprovalDecisions("token-unused", "node-guest");
     expect(approvals).toEqual([]);
     expect(fetchCallCount).toBe(0);
   });
 
-  test("pushes strictly sanitized snapshots and pulls approval decisions against mock PostgREST", async () => {
+  test("rejects privileged keys in constructor and enforces configured nodeId binding", async () => {
+    const privilegedConfig: CloudConfig = {
+      supabaseUrl: "https://hansonhub.supabase.co",
+      supabaseAnonKey: "sb_secret_NEVER_ALLOWED_ON_CLIENT",
+      nodeId: "node-alpha",
+      environment: "production",
+    };
+
+    expect(() => new SupabaseControlPlaneClient(privilegedConfig)).toThrow(HansonError);
+
+    let fetchCount = 0;
+    const countingFetch = (async () => {
+      fetchCount += 1;
+      return new Response("unexpected", { status: 500 });
+    }) as unknown as typeof fetch;
+
+    // Unpaired config (nodeId: null) cannot push or pull.
+    const unpairedClient = new SupabaseControlPlaneClient(
+      {
+        supabaseUrl: "https://hansonhub.supabase.co",
+        supabaseAnonKey: "sb_publishable_valid_client_key",
+        nodeId: null,
+        environment: "development",
+      },
+      { fetchImpl: countingFetch }
+    );
+
+    await expect(
+      unpairedClient.pushMetadataSnapshot("jwt_token", {
+        nodeId: "node-alpha",
+        nodeName: "Box",
+        platform: "win32",
+        daemonVersion: "0.1.0",
+      })
+    ).rejects.toThrow(HansonError);
+
+    await expect(unpairedClient.pullApprovalDecisions("jwt_token")).rejects.toThrow(HansonError);
+
+    // Paired config rejects mismatched nodeId on both push and pull.
+    const pairedClient = new SupabaseControlPlaneClient(
+      {
+        supabaseUrl: "https://hansonhub.supabase.co",
+        supabaseAnonKey: "sb_publishable_valid_client_key",
+        nodeId: "node-alpha",
+        environment: "development",
+      },
+      { fetchImpl: countingFetch }
+    );
+
+    await expect(
+      pairedClient.pushMetadataSnapshot("jwt_token", {
+        nodeId: "node-other",
+        nodeName: "Box",
+        platform: "win32",
+        daemonVersion: "0.1.0",
+      })
+    ).rejects.toThrow(HansonError);
+
+    await expect(pairedClient.pullApprovalDecisions("jwt_token", "node-other")).rejects.toThrow(
+      HansonError
+    );
+    expect(fetchCount).toBe(0);
+  });
+
+  test("pushes strictly sanitized snapshots and pulls PostgREST offset-timestamped approvals", async () => {
     const recorded: RecordedRequest[] = [];
     const anonKey = "sb_publishable_mock_anon_key_1234";
     const accessToken = "jwt_operator_access_token_5678";
+    const futureExpiry = new Date(Date.now() + 30 * 60_000)
+      .toISOString()
+      .replace("Z", "+00:00");
+    const pastExpiry = new Date(Date.now() - 60_000).toISOString().replace("Z", "+00:00");
 
     const server = Bun.serve({
       hostname: "127.0.0.1",
@@ -81,7 +149,12 @@ describe("SupabaseControlPlaneClient", () => {
           return Response.json({ openapi: "3.0.0" });
         }
 
+        if (request.method === "PATCH" && url.pathname === "/rest/v1/nodes") {
+          return Response.json([{ id: "node-alpha", status: "online" }]);
+        }
+
         if (request.method === "GET" && url.pathname === "/rest/v1/approval_requests") {
+          // Return real PostgreSQL/PostgREST `+00:00` timestamps plus one expired row to verify filtering.
           return Response.json([
             {
               id: "apr_cloud_1",
@@ -90,11 +163,22 @@ describe("SupabaseControlPlaneClient", () => {
               profile_id: "default",
               origin: "https://portal.example.com/extra/path?leak=1",
               action_type: "click",
-              target_hash: "hash_abc",
-              target_summary: "Click Approve Bearer SECRET_TOKEN_SHOULD_REDACT",
+              target_summary: "Click action on approved origin",
               status: "approved",
-              decided_at: "2026-06-01T12:10:00.000Z",
-              expires_at: "2026-06-01T12:30:00.000Z",
+              decided_at: "2026-06-01T12:10:00.123456+00:00",
+              expires_at: futureExpiry,
+            },
+            {
+              id: "apr_expired_ignored",
+              node_id: "node-alpha",
+              client_id: "cli_1",
+              profile_id: "default",
+              origin: "https://portal.example.com",
+              action_type: "click",
+              target_summary: "Click action on approved origin",
+              status: "approved",
+              decided_at: "2026-06-01T12:00:00+00:00",
+              expires_at: pastExpiry,
             },
           ]);
         }
@@ -143,6 +227,7 @@ describe("SupabaseControlPlaneClient", () => {
           origin: "https://portal.example.com/secret?x=1",
           readAllowed: true,
           interactMode: "approve",
+          expiresAt: "2026-06-02T12:00:00+00:00",
         },
       ],
       approvals: [
@@ -152,14 +237,15 @@ describe("SupabaseControlPlaneClient", () => {
           profileId: "default",
           origin: "https://portal.example.com/submit",
           actionType: "submit",
-          targetHash: "hash_1",
-          targetSummary: "Submit hsn_secret_token_99999999",
+          targetHash: "private_local_hash_must_not_upload",
+          targetSummary: "Submit input[name=ssn] hsn_secret_token_99999999",
           status: "pending",
           expiresAt: "2026-06-01T12:15:00.000Z",
         },
       ],
       auditEvents: [
         {
+          id: "aud_local_42",
           ts: "2026-06-01T11:58:00.000Z",
           clientId: "cli_1",
           profileId: "default",
@@ -179,29 +265,101 @@ describe("SupabaseControlPlaneClient", () => {
       auditEvents: 1,
     });
 
+    // Heartbeat must filter out revoked nodes and request representation to confirm a match.
     const nodePatch = recorded.find((r) => r.method === "PATCH" && r.pathname === "/rest/v1/nodes");
     expect(nodePatch?.apikey).toBe(anonKey);
     expect(nodePatch?.authorization).toBe(`Bearer ${accessToken}`);
+    expect(nodePatch?.search).toContain("status=neq.revoked");
+    expect(nodePatch?.search).toContain("select=id,status");
+    expect(nodePatch?.prefer).toBe("return=representation");
     expect(JSON.stringify(nodePatch?.body)).not.toContain("pairing_token_hash");
 
+    // Policy upload carries canonical origin and normalized expires_at.
     const policyPost = recorded.find((r) => r.pathname === "/rest/v1/node_policies");
     expect(JSON.stringify(policyPost?.body)).toContain('"origin":"https://portal.example.com"');
+    expect(JSON.stringify(policyPost?.body)).toContain('"expires_at":"2026-06-02T12:00:00.000Z"');
     expect(JSON.stringify(policyPost?.body)).not.toContain("/secret");
 
+    // Approval upload omits target_hash, uses fixed action summary, and ignores duplicates on retry.
     const approvalPost = recorded.find((r) => r.pathname === "/rest/v1/approval_requests");
+    expect(approvalPost?.prefer).toBe("resolution=ignore-duplicates,return=minimal");
     expect(JSON.stringify(approvalPost?.body)).toContain('"action_type":"click"');
+    expect(JSON.stringify(approvalPost?.body)).toContain(
+      `"target_summary":"${CLOUD_APPROVAL_ACTION_SUMMARIES.click}"`
+    );
+    expect(JSON.stringify(approvalPost?.body)).not.toContain("target_hash");
+    expect(JSON.stringify(approvalPost?.body)).not.toContain("private_local_hash");
+    expect(JSON.stringify(approvalPost?.body)).not.toContain("ssn");
     expect(JSON.stringify(approvalPost?.body)).not.toContain("hsn_secret_token_99999999");
 
-    // 3. Pull approval decisions
-    const decisions = await client.pullApprovalDecisions(accessToken, "node-alpha");
+    // Audit upload deduplicates on (node_id, local_event_id).
+    const auditPost = recorded.find((r) => r.pathname === "/rest/v1/audit_events");
+    expect(auditPost?.search).toContain("on_conflict=node_id,local_event_id");
+    expect(auditPost?.prefer).toBe("resolution=ignore-duplicates,return=minimal");
+    expect(JSON.stringify(auditPost?.body)).toContain('"local_event_id":"aud_local_42"');
+
+    // 3. Pull approval decisions (validates PostgREST query filters, +00:00 normalization, and expiry filter)
+    const decisions = await client.pullApprovalDecisions(accessToken);
+    const pullGet = recorded.find(
+      (r) => r.method === "GET" && r.pathname === "/rest/v1/approval_requests"
+    );
+    expect(pullGet?.search).toContain("decided_at=not.is.null");
+    expect(pullGet?.search).toContain("expires_at=gt.");
+    expect(pullGet?.search).not.toContain("target_hash");
+
     expect(decisions).toHaveLength(1);
     expect(decisions[0]?.id).toBe("apr_cloud_1");
     expect(decisions[0]?.origin).toBe("https://portal.example.com");
     expect(decisions[0]?.status).toBe("approved");
-    expect(decisions[0]?.targetSummary).not.toContain("SECRET_TOKEN_SHOULD_REDACT");
+    expect(decisions[0]?.decidedAt).toBe("2026-06-01T12:10:00.123Z");
+    expect(decisions[0]?.expiresAt.endsWith("Z")).toBe(true);
   });
 
-  test("rejects HTTP redirects and enforces timeout with secret-redacted errors", async () => {
+  test("fails closed before writing child data when node heartbeat matches zero rows (missing or revoked)", async () => {
+    const visitedPaths: string[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        visitedPaths.push(`${request.method} ${new URL(request.url).pathname}`);
+        // Simulate revoked or missing node: PostgREST returns empty representation array.
+        return Response.json([]);
+      },
+    });
+    activeServers.push(server);
+
+    const client = new SupabaseControlPlaneClient({
+      supabaseUrl: `http://127.0.0.1:${server.port}`,
+      supabaseAnonKey: "sb_publishable_revoked_node_test",
+      nodeId: "node-revoked",
+      environment: "development",
+    });
+
+    let caught: unknown = null;
+    try {
+      await client.pushMetadataSnapshot("jwt_token", {
+        nodeId: "node-revoked",
+        nodeName: "Revoked Box",
+        platform: "win32",
+        daemonVersion: "0.1.0",
+        profiles: [
+          {
+            profileId: "default",
+            displayName: "Default",
+            healthStatus: "authenticated",
+          },
+        ],
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(HansonError);
+    expect((caught as HansonError).code).toBe("FORBIDDEN");
+    expect(visitedPaths).toEqual(["PATCH /rest/v1/nodes"]);
+  });
+
+  test("rejects HTTP redirects and enforces timeout through stalled response body consumption", async () => {
     const anonKey = "sb_publishable_REDIRECT_SECRET_9999";
     const accessToken = "jwt_REDIRECT_TOKEN_8888";
 
@@ -245,10 +403,40 @@ describe("SupabaseControlPlaneClient", () => {
     expect((redirectErr as Error).message).not.toContain(anonKey);
     expect((redirectErr as Error).message).not.toContain(accessToken);
 
-    // Timeout must abort cleanly and report redacted error in healthCheck.
+    // Header timeout must abort cleanly and report redacted error in healthCheck.
     const health = await client.healthCheck();
     expect(health.reachable).toBe(false);
     expect(health.lastError).toContain("timed out");
     expect(health.lastError).not.toContain(anonKey);
+
+    // Stalled body after immediate 200 OK headers must still hit the abort deadline.
+    const stalledBodyFetch = (async () => {
+      const stalledStream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("["));
+          // Intentionally never enqueue the rest or close.
+        },
+      });
+      return new Response(stalledStream, {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+
+    const stalledClient = new SupabaseControlPlaneClient(config, {
+      timeoutMs: 60,
+      fetchImpl: stalledBodyFetch,
+    });
+
+    let stalledErr: unknown = null;
+    try {
+      await stalledClient.pullApprovalDecisions(accessToken, "node-alpha");
+    } catch (err) {
+      stalledErr = err;
+    }
+    expect(stalledErr).toBeInstanceOf(HansonError);
+    expect((stalledErr as Error).message).toContain("timed out");
+    expect((stalledErr as Error).message).not.toContain(anonKey);
+    expect((stalledErr as Error).message).not.toContain(accessToken);
   });
 });

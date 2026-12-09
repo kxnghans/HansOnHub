@@ -214,17 +214,17 @@ export function formatCloudStatus(status: CloudSyncStatus, json = false): string
 
   if (status.mode === "guest") {
     return [
-      "HansOn Cloud Control Plane — GUEST MODE (local-only)",
+      "HansOn Cloud Control Plane: GUEST MODE (local-only)",
       "Configured:  no (zero outbound cloud calls)",
       "Tip:         Set HANSON_SUPABASE_URL and HANSON_SUPABASE_ANON_KEY to opt into cloud sync.",
     ].join("\n");
   }
 
   const lines = [
-    "HansOn Cloud Control Plane — CONNECTED",
+    "HansOn Cloud Control Plane: CONNECTED",
     `Supabase:    ${status.supabaseOrigin ?? "unconfigured"}`,
     `Anon key:    ${status.anonKeyConfigured ? "configured" : "missing"}`,
-    `Node ID:     ${status.nodeId ?? "unknown"}`,
+    `Node ID:     ${status.nodeId ?? "unpaired (set HANSON_CLOUD_NODE_ID)"}`,
     `Environment: ${status.environment ?? "development"}`,
   ];
 

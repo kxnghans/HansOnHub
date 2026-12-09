@@ -14,7 +14,7 @@ Phase targets and commercial thresholds come from the [product requirements](PRD
 - Phase 2 Supabase control-plane foundation:
   - Authored [0001_control_plane.sql](../supabase/migrations/0001_control_plane.sql) (6 control-plane tables, forced RLS with cross-table ownership checks, canonical origin `CHECK` constraints, `handle_new_auth_user()` trigger, and `SECURITY INVOKER` `export_operator_privacy_data()` / `purge_operator_control_data()` RPCs) and applied it to both `hansonhub-qa` and `hansonhub-prod`.
   - Implemented the opt-in sanitized sync adapter (`src/contracts/cloud.ts`, `src/cloud/`), [.env.example](../.env.example), `hanson cloud status [--json] [--check]`, and the secret-free `cloud_sync` check in `hanson doctor` while keeping Guest Mode 100% offline by default.
-  - Verified with 15 cloud unit tests (`tests/unit/cloud/`), full unit and E2E test runs, lint, typecheck, and `dist/hanson.exe cloud status --json`.
+  - Verified with 17 cloud unit tests (`tests/unit/cloud/`), full unit and E2E test runs, lint, typecheck, and `dist/hanson.exe cloud status --json`.
 
 ---
 

@@ -9,17 +9,37 @@ import {
 
 /**
  * Phase 2 opt-in cloud control-plane contracts.
- * Strictly honors the HansOnHub data boundary: canonical origins, bounded redacted
- * summaries, profile health metadata, and minimal audit rows only.
+ * Strictly honors the HansOnHub data boundary: canonical origins, fixed-label
+ * approval summaries, profile health metadata, and minimal audit rows only.
  */
 
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const PUBLISHABLE_KEY_PATTERN = /^sb_publishable_[A-Za-z0-9._-]+$/;
+const PRIVILEGED_KEY_PREFIX_PATTERN = /^(?:sb_secret_|sbp_)/i;
+const JWT_THREE_PART_PATTERN = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 
 export const CLOUD_TARGET_SUMMARY_MAX_CHARS = 200;
 export const CLOUD_NODE_NAME_MAX_CHARS = 80;
 export const CLOUD_DISPLAY_NAME_MAX_CHARS = 80;
-export const CLOUD_DEFAULT_NODE_ID = "local-node";
 export const CLOUD_DEFAULT_ENV = "development" as const;
+
+/** Fixed, non-PII approval summaries derived solely from action type. */
+export const CLOUD_APPROVAL_ACTION_SUMMARIES = {
+  click: "Click action on approved origin",
+  fill: "Fill input action on approved origin",
+  type: "Type text action on approved origin",
+  press: "Key press action on approved origin",
+  select: "Select option action on approved origin",
+} as const;
+
+/**
+ * Accept both UTC `Z` and offset-bearing ISO timestamps (e.g. PostgREST `+00:00`)
+ * and normalize every timestamp to canonical UTC ISO-8601 format.
+ */
+export const UtcIsoTimestampSchema = z
+  .string()
+  .datetime({ offset: true })
+  .transform((value) => new Date(value).toISOString());
 
 /**
  * Validate and normalize a Supabase project base URL to its canonical origin.
@@ -61,6 +81,65 @@ export function parseSupabaseOrigin(input: string): string {
   return parsed.origin;
 }
 
+/**
+ * Decode a legacy Supabase JWT payload segment (base64url JSON) without logging or
+ * verifying signatures locally, strictly to reject privileged `service_role` tokens.
+ */
+function decodeJwtPayloadRole(token: string): string | null {
+  const parts = token.split(".");
+  if (parts.length !== 3 || !parts[1]) {
+    return null;
+  }
+
+  try {
+    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), "=");
+    const decoded = Buffer.from(padded, "base64").toString("utf8");
+    const payload = JSON.parse(decoded) as unknown;
+    if (typeof payload !== "object" || payload === null) {
+      return null;
+    }
+    const role = (payload as Record<string, unknown>).role;
+    return typeof role === "string" ? role : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Validate that `HANSON_SUPABASE_ANON_KEY` is a public client key (`sb_publishable_*`
+ * or a legacy JWT with `role: "anon"`), rejecting privileged secret/service_role keys.
+ */
+export function validateSupabaseAnonKey(rawKey: string): string | null {
+  const key = rawKey.trim();
+  if (key.length === 0) {
+    return "HANSON_SUPABASE_ANON_KEY must not be empty";
+  }
+  if (key.length > 2048) {
+    return "HANSON_SUPABASE_ANON_KEY exceeds maximum length";
+  }
+  if (/\s/.test(key)) {
+    return "HANSON_SUPABASE_ANON_KEY must not contain whitespace";
+  }
+  if (PRIVILEGED_KEY_PREFIX_PATTERN.test(key)) {
+    return "HANSON_SUPABASE_ANON_KEY must be a publishable or anon key, never a secret key";
+  }
+  if (PUBLISHABLE_KEY_PATTERN.test(key)) {
+    return null;
+  }
+  if (JWT_THREE_PART_PATTERN.test(key)) {
+    const role = decodeJwtPayloadRole(key);
+    if (role === "anon") {
+      return null;
+    }
+    if (role !== null) {
+      return "HANSON_SUPABASE_ANON_KEY must have JWT role 'anon', never a privileged role";
+    }
+    return "HANSON_SUPABASE_ANON_KEY JWT payload is invalid or missing role 'anon'";
+  }
+  return "HANSON_SUPABASE_ANON_KEY must be a Supabase publishable key (sb_publishable_*) or legacy anon JWT";
+}
+
 export const SupabaseUrlSchema = z
   .string()
   .trim()
@@ -74,6 +153,19 @@ export const SupabaseUrlSchema = z
         message: err instanceof Error ? err.message : "Invalid Supabase URL",
       });
       return z.NEVER;
+    }
+  });
+
+export const SupabaseAnonKeySchema = z
+  .string()
+  .trim()
+  .superRefine((value, ctx) => {
+    const errorMessage = validateSupabaseAnonKey(value);
+    if (errorMessage !== null) {
+      ctx.addIssue({
+        code: "custom",
+        message: errorMessage,
+      });
     }
   });
 
@@ -112,13 +204,8 @@ export type CloudAuditDecision = z.infer<typeof CloudAuditDecisionSchema>;
 /** Validated in-memory cloud control-plane configuration; never serialize `supabaseAnonKey` to output. */
 export const CloudConfigSchema = z.object({
   supabaseUrl: SupabaseUrlSchema,
-  supabaseAnonKey: z
-    .string()
-    .trim()
-    .min(1, "HANSON_SUPABASE_ANON_KEY must not be empty")
-    .max(2048, "HANSON_SUPABASE_ANON_KEY exceeds maximum length")
-    .refine((value) => !/\s/.test(value), "HANSON_SUPABASE_ANON_KEY must not contain whitespace"),
-  nodeId: SafeIdentifierSchema,
+  supabaseAnonKey: SupabaseAnonKeySchema,
+  nodeId: SafeIdentifierSchema.nullable(),
   environment: CloudEnvNameSchema,
 });
 export type CloudConfig = z.infer<typeof CloudConfigSchema>;
@@ -141,7 +228,7 @@ export const CloudNodeProfileSnapshotSchema = z.object({
   profileId: SafeIdentifierSchema,
   displayName: DisplayNameSchema,
   healthStatus: CloudProfileHealthStatusSchema,
-  lastHealthCheckAt: z.string().datetime().nullable(),
+  lastHealthCheckAt: UtcIsoTimestampSchema.nullable(),
 });
 export type CloudNodeProfileSnapshot = z.infer<typeof CloudNodeProfileSnapshotSchema>;
 
@@ -152,7 +239,8 @@ export const CloudNodePolicySnapshotSchema = z.object({
   origin: OriginInputSchema,
   readAllowed: z.boolean(),
   interactMode: InteractModeSchema,
-  revokedAt: z.string().datetime().nullable(),
+  expiresAt: UtcIsoTimestampSchema.nullable(),
+  revokedAt: UtcIsoTimestampSchema.nullable(),
 });
 export type CloudNodePolicySnapshot = z.infer<typeof CloudNodePolicySnapshotSchema>;
 
@@ -162,16 +250,16 @@ export const CloudApprovalSnapshotSchema = z.object({
   profileId: SafeIdentifierSchema,
   origin: OriginInputSchema,
   actionType: CloudActionTypeSchema,
-  targetHash: z.string().trim().min(1).max(128),
   targetSummary: z.string().trim().min(1).max(CLOUD_TARGET_SUMMARY_MAX_CHARS),
   status: CloudApprovalStatusSchema,
-  expiresAt: z.string().datetime(),
-  decidedAt: z.string().datetime().nullable(),
+  expiresAt: UtcIsoTimestampSchema,
+  decidedAt: UtcIsoTimestampSchema.nullable(),
 });
 export type CloudApprovalSnapshot = z.infer<typeof CloudApprovalSnapshotSchema>;
 
 export const CloudAuditEventSnapshotSchema = z.object({
-  ts: z.string().datetime(),
+  localEventId: z.string().trim().min(1).max(128),
+  ts: UtcIsoTimestampSchema,
   clientId: z.string().trim().min(1).max(128).nullable(),
   profileId: SafeIdentifierSchema.nullable(),
   action: z.string().trim().min(1).max(64),
@@ -188,7 +276,7 @@ export const CloudMetadataSnapshotSchema = z.object({
   platform: z.string().trim().min(1).max(32),
   daemonVersion: z.string().trim().min(1).max(32),
   status: CloudNodeStatusSchema,
-  syncedAt: z.string().datetime(),
+  syncedAt: UtcIsoTimestampSchema,
   profiles: z.array(CloudNodeProfileSnapshotSchema).max(100),
   policies: z.array(CloudNodePolicySnapshotSchema).max(500),
   approvals: z.array(CloudApprovalSnapshotSchema).max(200),
@@ -196,7 +284,7 @@ export const CloudMetadataSnapshotSchema = z.object({
 });
 export type CloudMetadataSnapshot = z.infer<typeof CloudMetadataSnapshotSchema>;
 
-/** Inbound operator decision pulled from the cloud approval queue. */
+/** Inbound operator decision pulled from the cloud approval queue (correlated by opaque `id`). */
 export const CloudApprovalDecisionSchema = z.object({
   id: z.string().trim().min(1).max(128),
   nodeId: SafeIdentifierSchema,
@@ -204,10 +292,9 @@ export const CloudApprovalDecisionSchema = z.object({
   profileId: SafeIdentifierSchema,
   origin: OriginInputSchema,
   actionType: CloudActionTypeSchema,
-  targetHash: z.string().trim().min(1).max(128),
   targetSummary: z.string().trim().min(1).max(CLOUD_TARGET_SUMMARY_MAX_CHARS),
   status: z.enum(["approved", "denied"]),
-  decidedAt: z.string().datetime().nullable(),
-  expiresAt: z.string().datetime(),
+  decidedAt: UtcIsoTimestampSchema,
+  expiresAt: UtcIsoTimestampSchema,
 });
 export type CloudApprovalDecision = z.infer<typeof CloudApprovalDecisionSchema>;

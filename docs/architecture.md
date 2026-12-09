@@ -33,12 +33,13 @@ flowchart LR
 - `src/cloud/`: Opt-in configuration inspector (`config.ts`), outbound data-boundary firewall (`sanitizer.ts`), and native-fetch Supabase PostgREST client (`sync.ts`). Makes zero network calls in Guest Mode.
 - `src/cli/` and `src/bootstrap.ts`: `hanson up` starts the loopback daemon, creates a default guest profile and initial client when absent, and prints the dashboard bootstrap URL and MCP config snippets. `hanson cloud status [--json] [--check]` reports Guest vs Connected status without exposing keys. `hanson doctor --json` checks Bun/SQLite, local browsers, loopback port conflicts, stale daemon or browser lock files (`--fix-stale`), MCP config state, and `cloud_sync` config validity without making outbound network calls or leaking tokens, cookies, or page content.
 
-## Connected control plane (foundation implemented, relay planned)
+## Connected control plane (foundation implemented, daemon sync and relay planned)
 
 ```mermaid
 flowchart LR
-    Daemon(["Local Bun Daemon<br/>Guest Mode Default"]) --> Sanitizer{{"Outbound Boundary Firewall<br/>src/cloud/sanitizer.ts"}}
-    Sanitizer --> SyncClient[["Opt-In PostgREST Client<br/>src/cloud/sync.ts"]]
+    CLI(["hanson cloud status --check<br/>src/cli/commands.ts"]) --> SyncClient[["Opt-In PostgREST Client<br/>src/cloud/sync.ts"]]
+    Daemon(["Local Bun Daemon<br/>Guest Mode Default"]) -.-> Sanitizer{{"Outbound Boundary Firewall<br/>src/cloud/sanitizer.ts"}}
+    Sanitizer -.-> SyncClient
     SyncClient --> RLS{{"Supabase Auth &<br/>Forced RLS Policies"}}
     RLS --> DB[("Supabase Postgres<br/>6 Control-Plane Tables")]
     DB --> PrivacyRPC[["Privacy Export &<br/>Purge RPCs"]]
@@ -49,10 +50,10 @@ flowchart LR
     WebUI -.-> Relay
 ```
 
-The control-plane schema and local sync client are built behind an opt-in configuration boundary documented in [.env.example](../.env.example):
+The control-plane schema, sanitizer, and PostgREST client are built behind an opt-in configuration boundary documented in [.env.example](../.env.example). Today `hanson cloud status --check` invokes the client for endpoint reachability probes, while automatic daemon background sync remains planned:
 
-- [0001_control_plane.sql](../supabase/migrations/0001_control_plane.sql) defines 6 tables (`operator_accounts`, `nodes`, `node_profiles`, `node_policies`, `approval_requests`, `audit_events`), enables and forces Row-Level Security on all 6 tables with cross-table ownership checks on writes, enforces canonical origin `CHECK` constraints that reject URL paths, queries, fragments, and embedded credentials, provisions `operator_accounts` via `handle_new_auth_user()`, and exposes `SECURITY INVOKER` privacy RPCs (`export_operator_privacy_data()`, which omits `pairing_token_hash`, and `purge_operator_control_data()`).
-- `src/cloud/` (`SupabaseControlPlaneClient` and `sanitizeControlPlaneSnapshot()`) stays inactive in Guest Mode with zero outbound requests. When `HANSON_SUPABASE_URL` and `HANSON_SUPABASE_ANON_KEY` are set, the client enforces bounded timeouts, `redirect: "error"`, redacted error messages, and a whitelist sanitizer that strips URL paths, query strings, fragments, and unwhitelisted fields before pushing node heartbeats, profile health, canonical origin policies, bounded redacted approval summaries (up to 200 characters), and minimal audit rows, or pulling decided approvals.
+- [0001_control_plane.sql](../supabase/migrations/0001_control_plane.sql) defines 6 tables (`operator_accounts`, `nodes`, `node_profiles`, `node_policies`, `approval_requests`, `audit_events`), enables and forces Row-Level Security on all 6 tables with qualified cross-table ownership checks on writes, sets explicit least-privilege grants (excluding `nodes.pairing_token_hash` from `authenticated` `SELECT` and revoking `anon` access), enforces strict canonical-origin `CHECK` constraints, preserves policy expiry (`expires_at`) and audit deduplication (`node_id, local_event_id`), enforces monotonic revocation and approval state transition triggers, provisions `operator_accounts` via `handle_new_auth_user()`, and exposes `SECURITY INVOKER` privacy RPCs (`export_operator_privacy_data()` and `purge_operator_control_data()`).
+- `src/cloud/` (`SupabaseControlPlaneClient` and `sanitizeControlPlaneSnapshot()`) stays inactive in Guest Mode with zero outbound requests. When `HANSON_SUPABASE_URL` and a publishable or legacy `anon`-role `HANSON_SUPABASE_ANON_KEY` are set (secret and `service_role` keys are rejected), the client enforces end-to-end request timeouts across headers and body reads, `redirect: "error"`, redacted error messages, pairing-issued `nodeId` binding, and a whitelist sanitizer that strips URL paths, query strings, fragments, unkeyed action hashes, raw selectors, and unwhitelisted fields before pushing metadata snapshots or pulling unexpired, timestamped approval decisions.
 
 The Cloudflare Workers and Durable Objects remote MCP relay, node pairing flow, signed-in hosted web dashboard UI, approval notifications, and billing remain planned. Once built, the relay will forward authorized MCP traffic over WebSocket connections while the local daemon stays the enforcement point for profile, origin, and write policies. Hosted browser custody remains deferred until the open questions in [review.md](review.md#hosted-profile-custody) are resolved.
 
