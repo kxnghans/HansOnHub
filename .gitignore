@@ -1,0 +1,12 @@
+node_modules/
+dist/
+coverage/
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+.hanson-test-*
+*.log
+.DS_Store
+Thumbs.db
