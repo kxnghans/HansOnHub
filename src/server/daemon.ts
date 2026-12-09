@@ -1,0 +1,285 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import {
+  HANSON_DEFAULT_HOST,
+  HANSON_DEFAULT_PORT,
+  getAdminTokenPath,
+  getDaemonStatePath,
+  type DaemonState,
+  type IBrowserRuntime,
+  type IDaemonServer,
+  type IPolicyEvaluator,
+  type IStateStore,
+} from "../contracts/index.ts";
+import { createAdminApiHandler, type AdminApiHandler } from "./admin-api.ts";
+import {
+  assertLoopbackHost,
+  baseSecurityHeaders,
+  buildAdminSessionCookie,
+  constantTimeTokenEquals,
+  formatLoopbackBaseUrl,
+  isAllowedLoopbackHostHeader,
+  jsonResponse,
+  serveDashboardStatic,
+} from "./http.ts";
+import { createMcpHttpHandler, type McpHttpHandler } from "./mcp-http.ts";
+
+const DAEMON_VERSION = "0.1.0";
+
+export interface DaemonServerOptions {
+  homeDir: string;
+  host?: string;
+  port?: number;
+  store: IStateStore;
+  policy: IPolicyEvaluator;
+  browser: IBrowserRuntime;
+  adminToken?: string;
+  version?: string;
+}
+
+/**
+ * Load an existing admin bootstrap token or create and persist a new random token with 0600 mode.
+ */
+function ensureAdminToken(homeDir: string, explicitToken?: string): string {
+  const provided = explicitToken?.trim();
+  if (provided) {
+    return provided;
+  }
+
+  fs.mkdirSync(homeDir, { recursive: true });
+  const tokenPath = getAdminTokenPath(homeDir);
+
+  if (fs.existsSync(tokenPath)) {
+    const existing = fs.readFileSync(tokenPath, "utf8").trim();
+    if (existing.length > 0) {
+      return existing;
+    }
+  }
+
+  const generated = crypto.randomBytes(32).toString("hex");
+  fs.writeFileSync(tokenPath, `${generated}\n`, { encoding: "utf8", mode: 0o600 });
+  return generated;
+}
+
+/**
+ * Atomically write daemon runtime state so CLI commands can discover the running loopback daemon.
+ */
+function writeDaemonState(homeDir: string, state: DaemonState): void {
+  fs.mkdirSync(homeDir, { recursive: true });
+  const statePath = getDaemonStatePath(homeDir);
+  const tempPath = path.join(homeDir, `.daemon.${process.pid}.${Date.now()}.tmp`);
+  fs.writeFileSync(tempPath, `${JSON.stringify(state, null, 2)}\n`, {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+  fs.renameSync(tempPath, statePath);
+}
+
+function removeDaemonState(homeDir: string): void {
+  const statePath = getDaemonStatePath(homeDir);
+  if (fs.existsSync(statePath)) {
+    try {
+      fs.unlinkSync(statePath);
+    } catch {
+      // Ignore race if state file was already removed.
+    }
+  }
+}
+
+/**
+ * Local loopback HTTP daemon hosting the Streamable HTTP MCP endpoint (/mcp),
+ * Admin REST API (/api/*), and static local Guest Dashboard (/).
+ */
+export class DaemonServer implements IDaemonServer {
+  public readonly host: string;
+  public readonly homeDir: string;
+  public readonly adminToken: string;
+
+  private readonly configuredPort: number;
+  private readonly store: IStateStore;
+  private readonly policy: IPolicyEvaluator;
+  private readonly browser: IBrowserRuntime;
+  private readonly version: string;
+
+  private boundPort: number;
+  private startedAt: string | null = null;
+  private bunServer: ReturnType<typeof Bun.serve> | null = null;
+  private mcpHandler: McpHttpHandler | null = null;
+  private adminHandler: AdminApiHandler | null = null;
+  private stoppingPromise: Promise<void> | null = null;
+
+  constructor(options: DaemonServerOptions) {
+    // Reject non-loopback hosts immediately before allocating any server resources.
+    this.host = assertLoopbackHost(options.host ?? HANSON_DEFAULT_HOST);
+    this.configuredPort = options.port ?? HANSON_DEFAULT_PORT;
+    this.boundPort = this.configuredPort;
+    this.homeDir = path.resolve(options.homeDir);
+    this.store = options.store;
+    this.policy = options.policy;
+    this.browser = options.browser;
+    this.version = options.version ?? DAEMON_VERSION;
+    this.adminToken = ensureAdminToken(this.homeDir, options.adminToken);
+  }
+
+  public get port(): number {
+    return this.boundPort;
+  }
+
+  public async start(): Promise<void> {
+    if (this.bunServer) {
+      return;
+    }
+
+    this.startedAt = new Date().toISOString();
+
+    this.bunServer = Bun.serve({
+      hostname: this.host,
+      port: this.configuredPort,
+      fetch: (request) => this.handleFetch(request),
+    });
+
+    this.boundPort = this.bunServer.port ?? this.configuredPort;
+    const dashboardBaseUrl = formatLoopbackBaseUrl(this.host, this.boundPort);
+
+    this.mcpHandler = createMcpHttpHandler({
+      store: this.store,
+      policy: this.policy,
+      browser: this.browser,
+      dashboardBaseUrl,
+    });
+
+    this.adminHandler = createAdminApiHandler({
+      homeDir: this.homeDir,
+      version: this.version,
+      getHost: () => this.host,
+      getPort: () => this.boundPort,
+      getStartedAt: () => this.startedAt ?? new Date().toISOString(),
+      getAdminToken: () => this.adminToken,
+      store: this.store,
+      browser: this.browser,
+      onRequestStop: () => this.stop({ stopBrowsers: false }),
+    });
+
+    writeDaemonState(this.homeDir, {
+      pid: process.pid,
+      host: this.host,
+      port: this.boundPort,
+      startedAt: this.startedAt,
+      version: this.version,
+      homeDir: this.homeDir,
+    });
+  }
+
+  public async stop(options?: { stopBrowsers?: boolean }): Promise<void> {
+    if (this.stoppingPromise) {
+      return this.stoppingPromise;
+    }
+
+    this.stoppingPromise = (async () => {
+      try {
+        if (this.mcpHandler) {
+          await this.mcpHandler.closeAll();
+          this.mcpHandler = null;
+        }
+
+        if (this.bunServer) {
+          this.bunServer.stop(true);
+          this.bunServer = null;
+        }
+
+        this.adminHandler = null;
+        removeDaemonState(this.homeDir);
+
+        if (options?.stopBrowsers) {
+          const activeIds = await this.browser.listActiveProfileIds();
+          await Promise.all(activeIds.map((profileId) => this.browser.stopProfileBrowser(profileId)));
+        } else {
+          // Default shutdown detaches CDP clients cleanly while keeping Chromium browsers alive.
+          await this.browser.detachAll();
+        }
+      } finally {
+        this.stoppingPromise = null;
+      }
+    })();
+
+    return this.stoppingPromise;
+  }
+
+  private async handleFetch(request: Request): Promise<Response> {
+    // Reject non-loopback Host headers on every route to defend against DNS rebinding.
+    const hostHeader = request.headers.get("host");
+    if (!isAllowedLoopbackHostHeader(hostHeader)) {
+      return jsonResponse(
+        { error: { code: "FORBIDDEN", message: "Forbidden Host header" } },
+        403
+      );
+    }
+
+    const url = new URL(request.url);
+    const pathname = url.pathname;
+
+    // Streamable HTTP MCP endpoint
+    if (pathname === "/mcp") {
+      if (!this.mcpHandler) {
+        return jsonResponse(
+          { error: { code: "INTERNAL_ERROR", message: "MCP handler unavailable" } },
+          503
+        );
+      }
+      return this.mcpHandler.handleRequest(request);
+    }
+
+    // Loopback Admin REST API
+    if (pathname.startsWith("/api/")) {
+      if (!this.adminHandler) {
+        return jsonResponse(
+          { error: { code: "INTERNAL_ERROR", message: "Admin API unavailable" } },
+          503
+        );
+      }
+      return this.adminHandler.handleRequest(request, url);
+    }
+
+    // Bootstrap ?token=... redirect: exchange token into an HttpOnly cookie and strip from URL bar.
+    if ((pathname === "/" || pathname === "/index.html") && request.method.toUpperCase() === "GET") {
+      const bootstrapToken = url.searchParams.get("token");
+      if (bootstrapToken !== null) {
+        const headers = baseSecurityHeaders({
+          Location: "/",
+          "Cache-Control": "no-store",
+        });
+
+        if (constantTimeTokenEquals(bootstrapToken.trim(), this.adminToken)) {
+          headers.set("Set-Cookie", buildAdminSessionCookie(this.adminToken));
+          this.store.appendAudit({
+            action: "admin.auth.bootstrap",
+            decision: "allow",
+            reasonCode: "OK",
+          });
+        } else {
+          this.store.appendAudit({
+            action: "admin.auth.bootstrap",
+            decision: "deny",
+            reasonCode: "UNAUTHORIZED",
+          });
+        }
+
+        return new Response(null, { status: 302, headers });
+      }
+    }
+
+    // Static local Guest Dashboard assets
+    if (request.method.toUpperCase() === "GET") {
+      const staticResponse = serveDashboardStatic(pathname);
+      if (staticResponse) {
+        return staticResponse;
+      }
+    }
+
+    return jsonResponse(
+      { error: { code: "VALIDATION_ERROR", message: "Not found" } },
+      404
+    );
+  }
+}

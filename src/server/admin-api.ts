@@ -1,0 +1,653 @@
+import crypto from "node:crypto";
+import { z } from "zod";
+import {
+  CreateClientInputSchema,
+  CreateProfileInputSchema,
+  GrantPolicyInputSchema,
+  HansonError,
+  LaunchProfileInputSchema,
+  ResetGuestDataInputSchema,
+  RevokePolicyInputSchema,
+  SafeIdentifierSchema,
+  TelemetryUpdateInputSchema,
+  getProfileDir,
+  type ApprovalStatus,
+  type DaemonStatusResponse,
+  type IBrowserRuntime,
+  type IStateStore,
+  type OnboardingConfigResponse,
+} from "../contracts/index.ts";
+import {
+  ADMIN_COOKIE_NAME,
+  ADMIN_TOKEN_HEADER,
+  baseSecurityHeaders,
+  buildAdminSessionCookie,
+  buildClearedAdminSessionCookie,
+  constantTimeTokenEquals,
+  errorResponse,
+  formatLoopbackBaseUrl,
+  isAllowedLoopbackOriginHeader,
+  jsonResponse,
+  parseCookieValue,
+  readJsonBody,
+} from "./http.ts";
+
+const ApprovalStatusQuerySchema = z.enum(["pending", "approved", "denied", "consumed", "expired"]);
+const AuthSessionInputSchema = z.object({
+  token: z.string().trim().min(1).optional(),
+});
+
+export interface AdminApiOptions {
+  homeDir: string;
+  version: string;
+  getHost: () => string;
+  getPort: () => number;
+  getStartedAt: () => string;
+  getAdminToken: () => string;
+  store: IStateStore;
+  browser: IBrowserRuntime;
+  onRequestStop: () => Promise<void>;
+}
+
+export interface AdminApiHandler {
+  handleRequest(request: Request, url: URL): Promise<Response>;
+  isAdminAuthorized(request: Request): boolean;
+}
+
+function parseInput<T>(schema: z.ZodType<T>, raw: unknown): T {
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) {
+    const firstIssue = parsed.error.issues[0];
+    const field = firstIssue?.path.length ? `${firstIssue.path.join(".")}: ` : "";
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      `${field}${firstIssue?.message ?? "Invalid request input"}`
+    );
+  }
+  return parsed.data;
+}
+
+/**
+ * Derive a filesystem-safe profile identifier from a user-supplied display name when id is omitted.
+ */
+function deriveProfileId(name: string): string {
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40);
+  const suffix = crypto.randomBytes(3).toString("hex");
+  const candidate = slug ? `${slug}-${suffix}` : `profile-${suffix}`;
+  return SafeIdentifierSchema.parse(candidate);
+}
+
+function buildOnboardingConfig(host: string, port: number): OnboardingConfigResponse {
+  const baseUrl = formatLoopbackBaseUrl(host, port);
+  const mcpHttpUrl = `${baseUrl}/mcp`;
+  const stdioCommand = "hanson mcp --stdio --client <client-id>";
+
+  const streamableHttpJson = JSON.stringify(
+    {
+      mcpServers: {
+        hansonhub: {
+          type: "http",
+          url: mcpHttpUrl,
+          headers: {
+            Authorization: "Bearer <YOUR_HANSON_CLIENT_TOKEN>",
+          },
+        },
+      },
+    },
+    null,
+    2
+  );
+
+  const stdioJson = JSON.stringify(
+    {
+      mcpServers: {
+        hansonhub: {
+          command: "hanson",
+          args: ["mcp", "--stdio", "--client", "<YOUR_CLIENT_ID>"],
+        },
+      },
+    },
+    null,
+    2
+  );
+
+  return {
+    mcpHttpUrl,
+    dashboardUrl: `${baseUrl}/`,
+    stdioCommand,
+    snippets: {
+      streamableHttpJson,
+      stdioJson,
+    },
+  };
+}
+
+/**
+ * Create the loopback-only Admin REST API router for the local Guest Dashboard and CLI.
+ */
+export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler {
+  const { homeDir, version, getHost, getPort, getStartedAt, getAdminToken, store, browser, onRequestStop } =
+    options;
+
+  const isAdminAuthorized = (request: Request): boolean => {
+    const expected = getAdminToken();
+    const headerToken = request.headers.get(ADMIN_TOKEN_HEADER)?.trim() ?? "";
+    if (headerToken && constantTimeTokenEquals(headerToken, expected)) {
+      return true;
+    }
+
+    const cookieToken = parseCookieValue(request.headers.get("cookie"), ADMIN_COOKIE_NAME) ?? "";
+    if (cookieToken && constantTimeTokenEquals(cookieToken, expected)) {
+      return true;
+    }
+
+    return false;
+  };
+
+  const handleRequest = async (request: Request, url: URL): Promise<Response> => {
+    const method = request.method.toUpperCase();
+    const pathname = url.pathname;
+
+    try {
+      // Minimal unauthenticated liveness check for CLI startup probing.
+      if (pathname === "/api/health" && method === "GET") {
+        return jsonResponse({ ok: true, service: "hansonhub" });
+      }
+
+      // Guard all mutating requests against cross-origin browser requests.
+      if (method !== "GET" && method !== "HEAD") {
+        if (!isAllowedLoopbackOriginHeader(request.headers.get("origin"))) {
+          return jsonResponse(
+            { error: { code: "FORBIDDEN", message: "Cross-origin admin requests are not permitted" } },
+            403
+          );
+        }
+      }
+
+      // Exchange admin bootstrap token for an HttpOnly SameSite=Strict cookie.
+      if (pathname === "/api/auth/session" && method === "POST") {
+        const rawBody = await readJsonBody(request, { allowEmpty: true });
+        const parsed = parseInput(AuthSessionInputSchema, rawBody);
+        const candidate = parsed.token ?? request.headers.get(ADMIN_TOKEN_HEADER)?.trim() ?? "";
+
+        if (!constantTimeTokenEquals(candidate, getAdminToken())) {
+          store.appendAudit({
+            action: "admin.auth.session",
+            decision: "deny",
+            reasonCode: "UNAUTHORIZED",
+          });
+          return jsonResponse(
+            { error: { code: "UNAUTHORIZED", message: "Invalid admin token" } },
+            401
+          );
+        }
+
+        store.appendAudit({
+          action: "admin.auth.session",
+          decision: "allow",
+          reasonCode: "OK",
+        });
+
+        return jsonResponse(
+          { ok: true, authenticated: true },
+          200,
+          { "Set-Cookie": buildAdminSessionCookie(getAdminToken()) }
+        );
+      }
+
+      if (pathname === "/api/auth/logout" && method === "POST") {
+        return jsonResponse(
+          { ok: true, authenticated: false },
+          200,
+          { "Set-Cookie": buildClearedAdminSessionCookie() }
+        );
+      }
+
+      // All remaining /api/* endpoints require valid admin header or HttpOnly session cookie.
+      if (!isAdminAuthorized(request)) {
+        return jsonResponse(
+          { error: { code: "UNAUTHORIZED", message: "Admin authentication required" } },
+          401
+        );
+      }
+
+      // --- Daemon Status & Onboarding ---
+      if (pathname === "/api/status" && method === "GET") {
+        const [browserDiscovery, activeProfileIds] = await Promise.all([
+          browser.discoverBrowser(),
+          browser.listActiveProfileIds(),
+        ]);
+
+        const profiles = store.listProfiles();
+        const clients = store.listClients().filter((c) => c.revokedAt === null);
+        const activePolicies = store.listPolicies({ activeOnly: true });
+        const pendingApprovals = store.listApprovals({ status: "pending" });
+        const startedAt = getStartedAt();
+        const uptimeSeconds = Math.max(
+          0,
+          Math.floor((Date.now() - Date.parse(startedAt)) / 1000)
+        );
+        const host = getHost();
+        const port = getPort();
+
+        const status: DaemonStatusResponse & { onboarding: OnboardingConfigResponse } = {
+          ok: true,
+          version,
+          pid: process.pid,
+          host,
+          port,
+          startedAt,
+          uptimeSeconds,
+          browserDiscovery,
+          profilesCount: profiles.length,
+          activeBrowsersCount: activeProfileIds.length,
+          clientsCount: clients.length,
+          activePoliciesCount: activePolicies.length,
+          pendingApprovalsCount: pendingApprovals.length,
+          onboarding: buildOnboardingConfig(host, port),
+        };
+
+        return jsonResponse(status);
+      }
+
+      // --- Profiles ---
+      if (pathname === "/api/profiles" && method === "GET") {
+        const profiles = store.listProfiles();
+        const enriched = await Promise.all(
+          profiles.map(async (profile) => {
+            const runtimeStatus = await browser.getProfileRuntimeStatus(profile.id);
+            return {
+              ...profile,
+              browserRunning: runtimeStatus.running,
+              attached: runtimeStatus.attached,
+              cdpPort: runtimeStatus.runtime?.cdpPort ?? null,
+              headless: runtimeStatus.runtime?.headless ?? null,
+            };
+          })
+        );
+        return jsonResponse({ profiles: enriched });
+      }
+
+      if (pathname === "/api/profiles" && method === "POST") {
+        const rawBody = await readJsonBody(request);
+        const parsed = parseInput(CreateProfileInputSchema, rawBody);
+        const profileId = parsed.id ?? deriveProfileId(parsed.name);
+
+        if (store.getProfile(profileId)) {
+          throw new HansonError(
+            "PROFILE_ALREADY_EXISTS",
+            `Profile "${profileId}" already exists`
+          );
+        }
+
+        const userDataDir = getProfileDir(profileId, homeDir);
+        const profile = store.createProfile({
+          id: profileId,
+          name: parsed.name,
+          userDataDir,
+        });
+
+        store.appendAudit({
+          profileId: profile.id,
+          action: "admin.profile.create",
+          decision: "allow",
+          reasonCode: "OK",
+        });
+
+        return jsonResponse({ profile }, 201);
+      }
+
+      const profileActionMatch = /^\/api\/profiles\/([^/]+)\/(launch|stop|status)$/.exec(pathname);
+      if (profileActionMatch) {
+        const rawProfileId = decodeURIComponent(profileActionMatch[1] ?? "");
+        const actionName = profileActionMatch[2];
+        const profileId = parseInput(SafeIdentifierSchema, rawProfileId);
+
+        const profile = store.getProfile(profileId);
+        if (!profile) {
+          throw new HansonError("PROFILE_NOT_FOUND", `Profile "${profileId}" not found`);
+        }
+
+        if (actionName === "launch" && method === "POST") {
+          const rawBody = await readJsonBody(request, { allowEmpty: true });
+          const parsed = parseInput(LaunchProfileInputSchema, rawBody);
+          const runtime = await browser.launchProfile(profileId, parsed);
+
+          store.appendAudit({
+            profileId,
+            action: "admin.profile.launch",
+            decision: "allow",
+            reasonCode: "OK",
+          });
+
+          return jsonResponse({ runtime });
+        }
+
+        if (actionName === "stop" && method === "POST") {
+          const stopped = await browser.stopProfileBrowser(profileId);
+          store.appendAudit({
+            profileId,
+            action: "admin.profile.stop",
+            decision: "allow",
+            reasonCode: stopped ? "STOPPED" : "ALREADY_STOPPED",
+          });
+          return jsonResponse({ profileId, stopped });
+        }
+
+        if (actionName === "status" && method === "GET") {
+          const runtimeStatus = await browser.getProfileRuntimeStatus(profileId);
+          return jsonResponse({
+            profileId,
+            running: runtimeStatus.running,
+            attached: runtimeStatus.attached,
+            runtime: runtimeStatus.runtime,
+          });
+        }
+      }
+
+      const profileIdMatch = /^\/api\/profiles\/([^/]+)$/.exec(pathname);
+      if (profileIdMatch && method === "DELETE") {
+        const profileId = parseInput(
+          SafeIdentifierSchema,
+          decodeURIComponent(profileIdMatch[1] ?? "")
+        );
+        const profile = store.getProfile(profileId);
+        if (!profile) {
+          throw new HansonError("PROFILE_NOT_FOUND", `Profile "${profileId}" not found`);
+        }
+
+        await browser.stopProfileBrowser(profileId);
+        const deleted = store.deleteProfile(profileId);
+
+        store.appendAudit({
+          profileId,
+          action: "admin.profile.delete",
+          decision: "allow",
+          reasonCode: "OK",
+        });
+
+        return jsonResponse({ deleted, profileId });
+      }
+
+      // --- Clients ---
+      if (pathname === "/api/clients" && method === "GET") {
+        return jsonResponse({ clients: store.listClients() });
+      }
+
+      if (pathname === "/api/clients" && method === "POST") {
+        const rawBody = await readJsonBody(request);
+        const parsed = parseInput(CreateClientInputSchema, rawBody);
+        const created = store.createClient(parsed.name);
+
+        store.appendAudit({
+          clientId: created.client.id,
+          action: "admin.client.create",
+          decision: "allow",
+          reasonCode: "OK",
+        });
+
+        // Plaintext bearer token is returned ONCE here and never stored or retrievable again.
+        return jsonResponse(created, 201);
+      }
+
+      const clientIdMatch = /^\/api\/clients\/([^/]+)$/.exec(pathname);
+      if (clientIdMatch && method === "DELETE") {
+        const clientId = decodeURIComponent(clientIdMatch[1] ?? "").trim();
+        if (!clientId) {
+          throw new HansonError("VALIDATION_ERROR", "Client ID is required");
+        }
+
+        const revoked = store.revokeClient(clientId);
+        if (!revoked) {
+          throw new HansonError("CLIENT_NOT_FOUND", `Client "${clientId}" not found`);
+        }
+
+        store.appendAudit({
+          clientId,
+          action: "admin.client.revoke",
+          decision: "allow",
+          reasonCode: "OK",
+        });
+
+        return jsonResponse({ revoked: true, clientId });
+      }
+
+      // --- Policies ---
+      if (pathname === "/api/policies" && method === "GET") {
+        const clientId = url.searchParams.get("clientId")?.trim() || undefined;
+        const profileId = url.searchParams.get("profileId")?.trim() || undefined;
+        const activeOnlyParam = url.searchParams.get("activeOnly");
+        const activeOnly = activeOnlyParam === null ? true : activeOnlyParam !== "false";
+
+        const policies = store.listPolicies({ clientId, profileId, activeOnly });
+        return jsonResponse({ policies });
+      }
+
+      if (pathname === "/api/policies" && method === "POST") {
+        const rawBody = await readJsonBody(request);
+        const parsed = parseInput(GrantPolicyInputSchema, rawBody);
+
+        const client = store.getClient(parsed.clientId);
+        if (!client || client.revokedAt !== null) {
+          throw new HansonError("CLIENT_NOT_FOUND", `Active client "${parsed.clientId}" not found`);
+        }
+
+        const profile = store.getProfile(parsed.profileId);
+        if (!profile) {
+          throw new HansonError("PROFILE_NOT_FOUND", `Profile "${parsed.profileId}" not found`);
+        }
+
+        const policy = store.upsertPolicy({
+          clientId: parsed.clientId,
+          profileId: parsed.profileId,
+          origin: parsed.origin,
+          readAllowed: parsed.readAllowed,
+          interactMode: parsed.interactMode,
+          expiresAt: parsed.expiresAt ?? null,
+        });
+
+        store.appendAudit({
+          clientId: parsed.clientId,
+          profileId: parsed.profileId,
+          action: "admin.policy.grant",
+          origin: parsed.origin,
+          decision: "allow",
+          reasonCode: "OK",
+        });
+
+        return jsonResponse({ policy }, 201);
+      }
+
+      const policyIdMatch = /^\/api\/policies\/([^/]+)$/.exec(pathname);
+      if (policyIdMatch && method === "DELETE") {
+        const policyId = decodeURIComponent(policyIdMatch[1] ?? "").trim();
+        if (!policyId) {
+          throw new HansonError("VALIDATION_ERROR", "Policy ID is required");
+        }
+
+        const revoked = store.revokePolicyById(policyId);
+        if (!revoked) {
+          throw new HansonError("POLICY_NOT_FOUND", `Policy "${policyId}" not found`);
+        }
+
+        store.appendAudit({
+          action: "admin.policy.revoke",
+          decision: "allow",
+          reasonCode: "OK",
+        });
+
+        return jsonResponse({ revoked: true, policyId });
+      }
+
+      if (pathname === "/api/policies" && method === "DELETE") {
+        const policyIdParam = url.searchParams.get("id")?.trim();
+        if (policyIdParam) {
+          const revoked = store.revokePolicyById(policyIdParam);
+          if (!revoked) {
+            throw new HansonError("POLICY_NOT_FOUND", `Policy "${policyIdParam}" not found`);
+          }
+          store.appendAudit({
+            action: "admin.policy.revoke",
+            decision: "allow",
+            reasonCode: "OK",
+          });
+          return jsonResponse({ revoked: true, policyId: policyIdParam });
+        }
+
+        const rawBody = await readJsonBody(request, { allowEmpty: true });
+        const inputCandidate =
+          typeof rawBody === "object" && rawBody !== null && Object.keys(rawBody).length > 0
+            ? rawBody
+            : {
+                clientId: url.searchParams.get("clientId") ?? "",
+                profileId: url.searchParams.get("profileId") ?? "",
+                origin: url.searchParams.get("origin") ?? "",
+              };
+
+        const parsed = parseInput(RevokePolicyInputSchema, inputCandidate);
+        const revoked = store.revokePolicy(parsed.clientId, parsed.profileId, parsed.origin);
+        if (!revoked) {
+          throw new HansonError("POLICY_NOT_FOUND", "Matching active policy not found");
+        }
+
+        store.appendAudit({
+          clientId: parsed.clientId,
+          profileId: parsed.profileId,
+          action: "admin.policy.revoke",
+          origin: parsed.origin,
+          decision: "allow",
+          reasonCode: "OK",
+        });
+
+        return jsonResponse({ revoked: true });
+      }
+
+      // --- Approvals ---
+      if (pathname === "/api/approvals" && method === "GET") {
+        const statusParam = url.searchParams.get("status")?.trim();
+        let status: ApprovalStatus | undefined;
+        if (statusParam) {
+          status = parseInput(ApprovalStatusQuerySchema, statusParam);
+        }
+        const clientId = url.searchParams.get("clientId")?.trim() || undefined;
+        const approvals = store.listApprovals({ status, clientId });
+        return jsonResponse({ approvals });
+      }
+
+      const approvalDecisionMatch = /^\/api\/approvals\/([^/]+)\/(approve|deny)$/.exec(pathname);
+      if (approvalDecisionMatch && method === "POST") {
+        const approvalId = decodeURIComponent(approvalDecisionMatch[1] ?? "").trim();
+        const decisionAction = approvalDecisionMatch[2];
+        if (!approvalId) {
+          throw new HansonError("VALIDATION_ERROR", "Approval ID is required");
+        }
+
+        const existing = store.getApproval(approvalId);
+        if (!existing) {
+          throw new HansonError("APPROVAL_INVALID", `Approval "${approvalId}" not found`);
+        }
+
+        const nextStatus = decisionAction === "approve" ? "approved" : "denied";
+        const updated = store.decideApproval(approvalId, nextStatus);
+
+        store.appendAudit({
+          clientId: updated.clientId,
+          profileId: updated.profileId,
+          action: `admin.approval.${decisionAction}`,
+          origin: updated.origin,
+          decision: nextStatus === "approved" ? "allow" : "deny",
+          reasonCode: nextStatus.toUpperCase(),
+        });
+
+        return jsonResponse({ approval: updated });
+      }
+
+      // --- Data & Privacy ---
+      if (pathname === "/api/privacy/audit" && method === "GET") {
+        const limitRaw = url.searchParams.get("limit");
+        let limit = 100;
+        if (limitRaw !== null && limitRaw.trim().length > 0) {
+          const parsedLimit = Number(limitRaw);
+          if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 500) {
+            throw new HansonError("VALIDATION_ERROR", "limit must be an integer between 1 and 500");
+          }
+          limit = parsedLimit;
+        }
+        return jsonResponse({ auditLogs: store.listAudit(limit) });
+      }
+
+      if (pathname === "/api/privacy/settings" && method === "GET") {
+        return jsonResponse({ settings: store.getSettings() });
+      }
+
+      if (pathname === "/api/privacy/settings" && method === "PATCH") {
+        const rawBody = await readJsonBody(request);
+        const parsed = parseInput(TelemetryUpdateInputSchema, rawBody);
+        const settings = store.setTelemetryEnabled(parsed.telemetryEnabled);
+
+        store.appendAudit({
+          action: "admin.privacy.telemetry_update",
+          decision: "allow",
+          reasonCode: settings.telemetryEnabled ? "TELEMETRY_ENABLED" : "TELEMETRY_DISABLED",
+        });
+
+        return jsonResponse({ settings });
+      }
+
+      if (pathname === "/api/privacy/export" && method === "GET") {
+        const exportData = store.exportPrivacyData(homeDir);
+        store.appendAudit({
+          action: "admin.privacy.export",
+          decision: "allow",
+          reasonCode: "OK",
+        });
+
+        const headers = baseSecurityHeaders({
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Disposition": 'attachment; filename="hansonhub-privacy-export.json"',
+          "Cache-Control": "no-store",
+        });
+        return new Response(JSON.stringify(exportData, null, 2), { status: 200, headers });
+      }
+
+      if (pathname === "/api/privacy/reset" && method === "POST") {
+        const rawBody = await readJsonBody(request);
+        parseInput(ResetGuestDataInputSchema, rawBody);
+        store.resetGuestData();
+        return jsonResponse({ reset: true });
+      }
+
+      // --- Graceful Daemon Stop (preserves detached Chromium sessions) ---
+      if (pathname === "/api/daemon/stop" && method === "POST") {
+        store.appendAudit({
+          action: "admin.daemon.stop",
+          decision: "allow",
+          reasonCode: "GRACEFUL_STOP",
+        });
+
+        // Flush the HTTP response before shutting down the Bun server so callers receive 200 OK.
+        setTimeout(() => {
+          void onRequestStop();
+        }, 25);
+
+        return jsonResponse({ stopping: true, browsersPreserved: true });
+      }
+
+      return jsonResponse(
+        { error: { code: "VALIDATION_ERROR", message: `Unknown API route: ${method} ${pathname}` } },
+        404
+      );
+    } catch (err) {
+      return errorResponse(err);
+    }
+  };
+
+  return {
+    handleRequest,
+    isAdminAuthorized,
+  };
+}
