@@ -416,6 +416,18 @@ select:focus-visible {
   background: var(--danger-hover);
 }
 
+/* Preserve WCAG AA (>= 4.5:1) contrast on filled danger surfaces in dark mode. */
+:root[data-theme="dark"] .btn-danger,
+:root[data-theme="dark"] .count-pill,
+:root[data-theme="dark"] .toast.is-error {
+  background: #b91c1c;
+  color: #ffffff;
+}
+
+:root[data-theme="dark"] .btn-danger:hover {
+  background: #991b1b;
+}
+
 .btn-danger-outline {
   background: transparent;
   color: var(--danger);
@@ -456,7 +468,14 @@ select:focus-visible {
   flex-direction: column;
   gap: 0.3rem;
   min-width: 0;
+}
+
+.inline-form .field {
   flex: 1 1 180px;
+}
+
+.stacked-form > .field {
+  flex: 0 0 auto;
 }
 
 .field-grow {
@@ -627,6 +646,26 @@ select {
   font-size: 0.86rem;
 }
 
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  background:
+    linear-gradient(to right, var(--surface) 25%, rgba(255, 255, 255, 0)),
+    linear-gradient(to left, var(--surface) 25%, rgba(255, 255, 255, 0)) 100% 0,
+    radial-gradient(farthest-side at 0 50%, rgba(16, 32, 43, 0.14), rgba(0, 0, 0, 0)),
+    radial-gradient(farthest-side at 100% 50%, rgba(16, 32, 43, 0.14), rgba(0, 0, 0, 0)) 100% 0;
+  background-repeat: no-repeat;
+  background-size: 28px 100%, 28px 100%, 10px 100%, 10px 100%;
+  background-attachment: local, local, scroll, scroll;
+}
+
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.86rem;
+}
+
 .data-table th,
 .data-table td {
   text-align: left;
@@ -647,7 +686,8 @@ select {
 .mono-cell {
   font-family: var(--font-mono);
   font-size: 0.8rem;
-  word-break: break-all;
+  white-space: nowrap;
+  overflow-wrap: break-word;
 }
 
 /* Alert Banner */
@@ -792,7 +832,11 @@ select {
   }
 }
 
-@media (max-width: 600px) {
+@media (max-width: 640px) {
+  .topbar {
+    position: static;
+  }
+
   .kpi-grid {
     grid-template-columns: 1fr;
   }
@@ -806,11 +850,31 @@ select {
   }
 
   .topbar-inner {
-    padding: 0.7rem 0.75rem;
+    padding: 0.55rem 0.75rem;
+    gap: 0.5rem;
+  }
+
+  .brand-subtitle {
+    display: none;
   }
 
   .tabbar {
-    padding: 0 0.5rem;
+    padding: 0 0.5rem 0.25rem;
+    flex-wrap: wrap;
+    overflow-x: visible;
+    gap: 0.15rem;
+  }
+
+  .tab-btn {
+    padding: 0.55rem 0.65rem;
+    min-height: 44px;
+    font-size: 0.84rem;
+  }
+
+  .btn-sm,
+  .compact-select {
+    min-height: 44px;
+    padding: 0.5rem 0.75rem;
   }
 
   .container {

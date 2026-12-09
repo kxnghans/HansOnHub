@@ -3,7 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { discoverBrowser as discoverBrowserFromRuntime } from "../browser/discovery";
-import { isProcessAlive } from "../browser/launcher";
+import { isProcessAlive, probeCdpEndpoint, readRuntimeState } from "../browser/launcher";
 import {
   HANSON_DEFAULT_HOST,
   getAdminTokenPath,
@@ -13,7 +13,6 @@ import {
   resolveHansonPort,
 } from "../contracts/paths";
 import type {
-  BrowserKind,
   DiscoveredBrowser,
   DoctorCheck,
   DoctorReport,
@@ -27,6 +26,7 @@ const CHROMIUM_LOCK_FILENAMES = [
   "SingletonLock",
   "SingletonSocket",
   "SingletonCookie",
+  "DevToolsActivePort",
   "lockfile",
 ] as const;
 
@@ -38,50 +38,30 @@ export interface RunDoctorOptions {
 
 /**
  * Discover a supported local Chromium-family executable across Windows, macOS, and Linux.
- * Reuses the shared browser runtime discovery logic, adding CHROME_PATH and PATH fallbacks.
+ * Delegates directly to the shared browser runtime discovery logic (DRY).
  */
 export function discoverLocalBrowser(
   env: NodeJS.ProcessEnv = process.env
 ): DiscoveredBrowser | null {
-  const chromePathOverride = env.CHROME_PATH?.trim();
-  const effectiveEnv: NodeJS.ProcessEnv =
-    !env.HANSON_BROWSER_PATH && chromePathOverride
-      ? { ...env, HANSON_BROWSER_PATH: chromePathOverride }
-      : env;
+  return discoverBrowserFromRuntime(env);
+}
 
-  const discovered = discoverBrowserFromRuntime(effectiveEnv);
-  if (discovered) {
-    return discovered;
+/** Best-effort file removal that tolerates transient Windows EBUSY/EPERM locks. */
+function safeUnlink(filePath: string): boolean {
+  try {
+    fs.rmSync(filePath, { force: true });
+    return true;
+  } catch {
+    return false;
   }
-
-  const pathLookups: Array<{ bin: string; kind: BrowserKind }> = [
-    { bin: "google-chrome", kind: "chrome" },
-    { bin: "chromium", kind: "chromium" },
-    { bin: "chromium-browser", kind: "chromium" },
-    { bin: "msedge", kind: "edge" },
-    { bin: "chrome", kind: "chrome" },
-  ];
-
-  for (const lookup of pathLookups) {
-    const resolved = Bun.which(lookup.bin);
-    if (resolved) {
-      return {
-        executablePath: resolved,
-        kind: lookup.kind,
-        version: null,
-      };
-    }
-  }
-
-  return null;
 }
 
 /** Check 1: Verify Bun runtime and embedded SQLite availability. */
 function checkRuntime(): DoctorCheck {
+  let db: Database | null = null;
   try {
-    const db = new Database(":memory:");
+    db = new Database(":memory:");
     const row = db.query("SELECT sqlite_version() AS version").get() as { version?: string } | null;
-    db.close();
     const sqliteVersion = row?.version ?? "unknown";
     return {
       name: "runtime",
@@ -105,6 +85,8 @@ function checkRuntime(): DoctorCheck {
         platform: process.platform,
       },
     };
+  } finally {
+    db?.close();
   }
 }
 
@@ -286,7 +268,7 @@ function checkDaemonState(homeDir: string, fixStale: boolean): DoctorCheck {
   }
 
   if (fixStale) {
-    fs.rmSync(statePath, { force: true });
+    safeUnlink(statePath);
     return {
       name: "daemon_state",
       status: "ok",
@@ -320,7 +302,7 @@ function checkDaemonState(homeDir: string, fixStale: boolean): DoctorCheck {
 }
 
 /** Check 5: Scan profile runtime files and Chromium lock files for dead/orphaned state. */
-function checkBrowserProfiles(homeDir: string, fixStale: boolean): DoctorCheck {
+async function checkBrowserProfiles(homeDir: string, fixStale: boolean): Promise<DoctorCheck> {
   const profilesDir = getProfilesRootDir(homeDir);
   if (!fs.existsSync(profilesDir)) {
     return {
@@ -352,24 +334,32 @@ function checkBrowserProfiles(homeDir: string, fixStale: boolean): DoctorCheck {
     const profileId = entry.name.slice(0, -".runtime.json".length);
     const runtimePath = path.join(profilesDir, entry.name);
     let pid: number | null = null;
-    try {
-      const parsed = JSON.parse(fs.readFileSync(runtimePath, "utf8")) as unknown;
-      if (typeof parsed === "object" && parsed !== null) {
-        const maybePid = (parsed as Record<string, unknown>).pid;
-        if (typeof maybePid === "number" && Number.isInteger(maybePid)) {
-          pid = maybePid;
+    let cdpPort: number | null = null;
+
+    const validated = readRuntimeState(profileId, homeDir);
+    if (validated) {
+      pid = validated.pid;
+      cdpPort = validated.cdpPort;
+    } else {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(runtimePath, "utf8")) as unknown;
+        if (typeof parsed === "object" && parsed !== null) {
+          const maybePid = (parsed as Record<string, unknown>).pid;
+          if (typeof maybePid === "number" && Number.isInteger(maybePid)) {
+            pid = maybePid;
+          }
         }
+      } catch {
+        pid = null;
       }
-    } catch {
-      pid = null;
     }
 
-    if (pid !== null && isProcessAlive(pid)) {
+    const cdpLive = cdpPort !== null ? (await probeCdpEndpoint(cdpPort, 400)) !== null : false;
+    if (cdpLive || (pid !== null && isProcessAlive(pid))) {
       activeProfileIds.add(profileId);
     } else {
       staleRuntimeFiles += 1;
-      if (fixStale) {
-        fs.rmSync(runtimePath, { force: true });
+      if (fixStale && safeUnlink(runtimePath)) {
         cleanedCount += 1;
       }
     }
@@ -385,12 +375,29 @@ function checkBrowserProfiles(homeDir: string, fixStale: boolean): DoctorCheck {
     }
 
     const profileDir = path.join(profilesDir, entry.name);
+    // Avoid touching locks if DevToolsActivePort still points to a live CDP instance.
+    const devToolsPortPath = path.join(profileDir, "DevToolsActivePort");
+    if (fs.existsSync(devToolsPortPath)) {
+      try {
+        const firstLine = fs.readFileSync(devToolsPortPath, "utf8").split(/\r?\n/)[0]?.trim();
+        const portNum = Number(firstLine);
+        if (Number.isInteger(portNum) && portNum > 0 && portNum <= 65535) {
+          const ws = await probeCdpEndpoint(portNum, 400);
+          if (ws) {
+            activeProfileIds.add(entry.name);
+            continue;
+          }
+        }
+      } catch {
+        // Proceed with stale lock inspection.
+      }
+    }
+
     for (const lockName of CHROMIUM_LOCK_FILENAMES) {
       const lockPath = path.join(profileDir, lockName);
       if (fs.existsSync(lockPath)) {
         staleLockFiles += 1;
-        if (fixStale) {
-          fs.rmSync(lockPath, { force: true });
+        if (fixStale && safeUnlink(lockPath)) {
           cleanedCount += 1;
         }
       }
@@ -457,15 +464,17 @@ function checkMcpConfig(homeDir: string, port: number): DoctorCheck {
 
   let activeClientsCount: number | null = null;
   if (dbPresent) {
+    let db: Database | null = null;
     try {
-      const db = new Database(dbPath, { readonly: true });
+      db = new Database(dbPath, { readonly: true });
       const row = db
         .query("SELECT COUNT(*) AS count FROM clients WHERE revoked_at IS NULL")
         .get() as { count?: number } | null;
-      db.close();
       activeClientsCount = typeof row?.count === "number" ? row.count : 0;
     } catch {
       activeClientsCount = null;
+    } finally {
+      db?.close();
     }
   }
 
@@ -511,7 +520,7 @@ export async function runDoctor(options: RunDoctorOptions): Promise<DoctorReport
     checkBrowser(),
     await checkPort(port),
     checkDaemonState(options.homeDir, fixStale),
-    checkBrowserProfiles(options.homeDir, fixStale),
+    await checkBrowserProfiles(options.homeDir, fixStale),
     checkMcpConfig(options.homeDir, port),
   ];
 

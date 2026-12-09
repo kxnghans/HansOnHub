@@ -22,6 +22,7 @@ export class ClientTabManager {
   private readonly ownerByPage = new Map<Page, { profileId: string; clientId: string }>();
   private readonly coordinators = new WeakMap<BrowserContext, ContextPolicyCoordinator>();
   private readonly coordinatorsByProfile = new Map<string, ContextPolicyCoordinator>();
+  private readonly inFlightTabs = new Map<string, Promise<OwnedClientTab>>();
 
   constructor(policy: IPolicyEvaluator) {
     this.policy = policy;
@@ -76,6 +77,7 @@ export class ClientTabManager {
   /**
    * Return the client's dedicated tab for `profileId`, creating and arming its
    * default-deny policy interceptor before any navigation occurs.
+   * Deduplicates concurrent creation per (profileId, clientId) to prevent duplicate pages.
    */
   public async getOrCreateTab(
     profileId: string,
@@ -89,6 +91,29 @@ export class ClientTabManager {
       return existing;
     }
 
+    const key = ClientTabManager.makeKey(profileId, clientId);
+    const pending = this.inFlightTabs.get(key);
+    if (pending) {
+      return pending;
+    }
+
+    const creationPromise = this.createTabInternal(profileId, clientId, key, context).finally(
+      () => {
+        if (this.inFlightTabs.get(key) === creationPromise) {
+          this.inFlightTabs.delete(key);
+        }
+      }
+    );
+    this.inFlightTabs.set(key, creationPromise);
+    return creationPromise;
+  }
+
+  private async createTabInternal(
+    profileId: string,
+    clientId: string,
+    key: string,
+    context: BrowserContext
+  ): Promise<OwnedClientTab> {
     const coordinator = this.getOrCreateCoordinator(profileId, context);
     await coordinator.ensureInstalled();
 
@@ -110,11 +135,10 @@ export class ClientTabManager {
       lastHttpStatus: null,
     };
 
-    const key = ClientTabManager.makeKey(profileId, clientId);
     this.tabsByKey.set(key, ownedTab);
     this.ownerByPage.set(page, { profileId, clientId });
 
-    // Arm both context routing and page CDP Fetch interception before returning the tab.
+    // Arm both context routing and page CDP Fetch/WebSocket interception before returning the tab.
     await interceptor.ensureAttached();
 
     // Track main-frame HTTP response status for accurate auth health detection (401/403).

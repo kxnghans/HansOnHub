@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { z } from "zod";
 import {
   CreateClientInputSchema,
@@ -10,7 +12,9 @@ import {
   RevokePolicyInputSchema,
   SafeIdentifierSchema,
   TelemetryUpdateInputSchema,
+  buildOnboardingConfig,
   getProfileDir,
+  getProfilesRootDir,
   type ApprovalStatus,
   type DaemonStatusResponse,
   type IBrowserRuntime,
@@ -26,7 +30,8 @@ import {
   constantTimeTokenEquals,
   errorResponse,
   formatLoopbackBaseUrl,
-  isAllowedLoopbackOriginHeader,
+  isAllowedExactOriginHeader,
+  isAllowedSecFetchSiteHeader,
   jsonResponse,
   parseCookieValue,
   readJsonBody,
@@ -81,49 +86,46 @@ function deriveProfileId(name: string): string {
   return SafeIdentifierSchema.parse(candidate);
 }
 
-function buildOnboardingConfig(host: string, port: number): OnboardingConfigResponse {
-  const baseUrl = formatLoopbackBaseUrl(host, port);
-  const mcpHttpUrl = `${baseUrl}/mcp`;
-  const stdioCommand = "hanson mcp --client <client-id>";
+const JSON_MUTATION_ROUTES = new Set([
+  "POST /api/profiles",
+  "POST /api/clients",
+  "POST /api/policies",
+  "PATCH /api/privacy/settings",
+  "POST /api/privacy/reset",
+]);
 
-  const streamableHttpJson = JSON.stringify(
-    {
-      mcpServers: {
-        hansonhub: {
-          type: "http",
-          url: mcpHttpUrl,
-          headers: {
-            Authorization: "Bearer <YOUR_HANSON_CLIENT_TOKEN>",
-          },
-        },
-      },
-    },
-    null,
-    2
-  );
+/**
+ * Decode a URL path parameter safely, converting malformed `%` escape sequences into 400 errors.
+ */
+function safeDecodePathParam(raw: string | undefined, label: string): string {
+  const value = raw ?? "";
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    throw new HansonError("VALIDATION_ERROR", `Malformed ${label} path parameter`);
+  }
+}
 
-  const stdioJson = JSON.stringify(
-    {
-      mcpServers: {
-        hansonhub: {
-          command: "hanson",
-          args: ["mcp", "--client", "<YOUR_CLIENT_ID>"],
-        },
-      },
-    },
-    null,
-    2
-  );
+/**
+ * Remove a deleted profile's Chromium userDataDir only when it resolves strictly under
+ * the configured profiles root directory (prevents deleting arbitrary host paths).
+ */
+function removeProfileUserDataDirSafe(userDataDir: string, homeDir: string): void {
+  const profilesRoot = path.resolve(getProfilesRootDir(homeDir));
+  const targetDir = path.resolve(userDataDir);
+  const relative = path.relative(profilesRoot, targetDir);
 
-  return {
-    mcpHttpUrl,
-    dashboardUrl: `${baseUrl}/`,
-    stdioCommand,
-    snippets: {
-      streamableHttpJson,
-      stdioJson,
-    },
-  };
+  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
+    return;
+  }
+
+  try {
+    if (fs.existsSync(targetDir)) {
+      fs.rmSync(targetDir, { recursive: true, force: true });
+    }
+  } catch {
+    // Best-effort cleanup if the OS briefly holds a file lock after Chromium exit.
+  }
 }
 
 /**
@@ -158,13 +160,49 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         return jsonResponse({ ok: true, service: "hansonhub" });
       }
 
-      // Guard all mutating requests against cross-origin browser requests.
+      // Guard all mutating requests against cross-origin and cross-port loopback CSRF.
       if (method !== "GET" && method !== "HEAD") {
-        if (!isAllowedLoopbackOriginHeader(request.headers.get("origin"))) {
+        const expectedHost = request.headers.get("host")?.trim();
+        const expectedOrigin = expectedHost
+          ? `http://${expectedHost}`
+          : formatLoopbackBaseUrl(getHost(), getPort());
+        const headerToken = request.headers.get(ADMIN_TOKEN_HEADER)?.trim() ?? "";
+        const hasValidHeaderToken =
+          headerToken.length > 0 && constantTimeTokenEquals(headerToken, getAdminToken());
+        const requireExactOrigin = !hasValidHeaderToken && pathname !== "/api/auth/session";
+
+        if (
+          !isAllowedSecFetchSiteHeader(request.headers.get("sec-fetch-site")) ||
+          !isAllowedExactOriginHeader(
+            request.headers.get("origin"),
+            expectedOrigin,
+            requireExactOrigin
+          )
+        ) {
           return jsonResponse(
-            { error: { code: "FORBIDDEN", message: "Cross-origin admin requests are not permitted" } },
+            {
+              error: {
+                code: "FORBIDDEN",
+                message: "Cross-origin or cross-port admin requests are not permitted",
+              },
+            },
             403
           );
+        }
+
+        if (requireExactOrigin && JSON_MUTATION_ROUTES.has(`${method} ${pathname}`)) {
+          const contentType = request.headers.get("content-type")?.toLowerCase() ?? "";
+          if (!contentType.includes("application/json")) {
+            return jsonResponse(
+              {
+                error: {
+                  code: "FORBIDDEN",
+                  message: "Cookie-authenticated JSON mutations require application/json Content-Type",
+                },
+              },
+              403
+            );
+          }
         }
       }
 
@@ -248,7 +286,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           clientsCount: clients.length,
           activePoliciesCount: activePolicies.length,
           pendingApprovalsCount: pendingApprovals.length,
-          onboarding: buildOnboardingConfig(host, port),
+          onboarding: buildOnboardingConfig({ host, port }),
         };
 
         return jsonResponse(status);
@@ -303,7 +341,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
 
       const profileActionMatch = /^\/api\/profiles\/([^/]+)\/(launch|stop|status)$/.exec(pathname);
       if (profileActionMatch) {
-        const rawProfileId = decodeURIComponent(profileActionMatch[1] ?? "");
+        const rawProfileId = safeDecodePathParam(profileActionMatch[1], "profileId");
         const actionName = profileActionMatch[2];
         const profileId = parseInput(SafeIdentifierSchema, rawProfileId);
 
@@ -353,7 +391,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
       if (profileIdMatch && method === "DELETE") {
         const profileId = parseInput(
           SafeIdentifierSchema,
-          decodeURIComponent(profileIdMatch[1] ?? "")
+          safeDecodePathParam(profileIdMatch[1], "profileId")
         );
         const profile = store.getProfile(profileId);
         if (!profile) {
@@ -362,6 +400,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
 
         await browser.stopProfileBrowser(profileId);
         const deleted = store.deleteProfile(profileId);
+        removeProfileUserDataDirSafe(profile.userDataDir, homeDir);
 
         store.appendAudit({
           profileId,
@@ -396,7 +435,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
 
       const clientIdMatch = /^\/api\/clients\/([^/]+)$/.exec(pathname);
       if (clientIdMatch && method === "DELETE") {
-        const clientId = decodeURIComponent(clientIdMatch[1] ?? "").trim();
+        const clientId = safeDecodePathParam(clientIdMatch[1], "clientId").trim();
         if (!clientId) {
           throw new HansonError("VALIDATION_ERROR", "Client ID is required");
         }
@@ -464,10 +503,14 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
 
       const policyIdMatch = /^\/api\/policies\/([^/]+)$/.exec(pathname);
       if (policyIdMatch && method === "DELETE") {
-        const policyId = decodeURIComponent(policyIdMatch[1] ?? "").trim();
+        const policyId = safeDecodePathParam(policyIdMatch[1], "policyId").trim();
         if (!policyId) {
           throw new HansonError("VALIDATION_ERROR", "Policy ID is required");
         }
+
+        const existingPolicy = store
+          .listPolicies({ activeOnly: false })
+          .find((item) => item.id === policyId);
 
         const revoked = store.revokePolicyById(policyId);
         if (!revoked) {
@@ -475,6 +518,9 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         }
 
         store.appendAudit({
+          clientId: existingPolicy?.clientId ?? null,
+          profileId: existingPolicy?.profileId ?? null,
+          origin: existingPolicy?.origin ?? null,
           action: "admin.policy.revoke",
           decision: "allow",
           reasonCode: "OK",
@@ -486,11 +532,17 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
       if (pathname === "/api/policies" && method === "DELETE") {
         const policyIdParam = url.searchParams.get("id")?.trim();
         if (policyIdParam) {
+          const existingPolicy = store
+            .listPolicies({ activeOnly: false })
+            .find((item) => item.id === policyIdParam);
           const revoked = store.revokePolicyById(policyIdParam);
           if (!revoked) {
             throw new HansonError("POLICY_NOT_FOUND", `Policy "${policyIdParam}" not found`);
           }
           store.appendAudit({
+            clientId: existingPolicy?.clientId ?? null,
+            profileId: existingPolicy?.profileId ?? null,
+            origin: existingPolicy?.origin ?? null,
             action: "admin.policy.revoke",
             decision: "allow",
             reasonCode: "OK",
@@ -540,7 +592,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
 
       const approvalDecisionMatch = /^\/api\/approvals\/([^/]+)\/(approve|deny)$/.exec(pathname);
       if (approvalDecisionMatch && method === "POST") {
-        const approvalId = decodeURIComponent(approvalDecisionMatch[1] ?? "").trim();
+        const approvalId = safeDecodePathParam(approvalDecisionMatch[1], "approvalId").trim();
         const decisionAction = approvalDecisionMatch[2];
         if (!approvalId) {
           throw new HansonError("VALIDATION_ERROR", "Approval ID is required");
@@ -617,6 +669,16 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
       if (pathname === "/api/privacy/reset" && method === "POST") {
         const rawBody = await readJsonBody(request);
         parseInput(ResetGuestDataInputSchema, rawBody);
+
+        // Detach/stop active browsers and wipe local profile dirs before resetting SQLite state.
+        const existingProfiles = store.listProfiles();
+        const activeIds = await browser.listActiveProfileIds();
+        await Promise.all(activeIds.map((id) => browser.stopProfileBrowser(id).catch(() => false)));
+        await browser.detachAll().catch(() => {});
+        for (const profile of existingProfiles) {
+          removeProfileUserDataDirSafe(profile.userDataDir, homeDir);
+        }
+
         store.resetGuestData();
         return jsonResponse({ ok: true, reset: true });
       }

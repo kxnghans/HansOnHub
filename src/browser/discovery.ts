@@ -227,13 +227,28 @@ export function discoverInstalledBrowsers(
 ): DiscoveredBrowser[] {
   const candidates: BrowserCandidate[] = [];
 
-  const envOverride = env.HANSON_BROWSER_PATH?.trim();
+  const envOverride = env.HANSON_BROWSER_PATH?.trim() || env.CHROME_PATH?.trim();
   if (envOverride) {
     candidates.push({ executablePath: path.resolve(envOverride), kind: "custom" });
   }
 
   candidates.push(...collectPlaywrightCandidates(env));
   candidates.push(...collectSystemCandidates(env));
+
+  // Fall back to binaries available on PATH for custom Linux/macOS/Windows setups.
+  const pathLookups: Array<{ bin: string; kind: BrowserKind }> = [
+    { bin: "google-chrome", kind: "chrome" },
+    { bin: "chromium", kind: "chromium" },
+    { bin: "chromium-browser", kind: "chromium" },
+    { bin: "msedge", kind: "edge" },
+    { bin: "chrome", kind: "chrome" },
+  ];
+  for (const lookup of pathLookups) {
+    const resolvedBin = Bun.which(lookup.bin);
+    if (resolvedBin) {
+      candidates.push({ executablePath: resolvedBin, kind: lookup.kind });
+    }
+  }
 
   const seen = new Set<string>();
   const discovered: DiscoveredBrowser[] = [];

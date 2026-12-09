@@ -45,6 +45,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   private readonly store?: IStateStore;
   private readonly launcher: ProfileBrowserLauncher;
   private readonly tabs: ClientTabManager;
+  private readonly opQueues = new Map<string, Promise<unknown>>();
 
   constructor(options: PlaywrightBrowserRuntimeOptions) {
     this.homeDir = path.resolve(options.homeDir);
@@ -112,8 +113,19 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     url: string
   ): Promise<NavigateResult> {
     const safeId = assertSafeProfileId(profileId);
-    const tab = await this.requireClientTab(clientId, safeId);
-    return navigatePage({ tab, policy: this.policy, url });
+    return this.enqueueClientOp(safeId, clientId, async () => {
+      // Check navigation policy before spawning or touching a browser tab.
+      const preflight = this.policy.evaluateNavigation(clientId, safeId, url);
+      if (!preflight.allowed) {
+        throw new HansonError("ORIGIN_NOT_ALLOWED", "Navigation blocked by origin policy", {
+          origin: preflight.origin,
+          reasonCode: preflight.reasonCode,
+        });
+      }
+
+      const tab = await this.requireClientTab(clientId, safeId);
+      return navigatePage({ tab, policy: this.policy, url });
+    });
   }
 
   public async readPage(
@@ -122,8 +134,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     options?: ReadPageOptions
   ): Promise<ReadPageResult> {
     const safeId = assertSafeProfileId(profileId);
-    const tab = await this.requireClientTab(clientId, safeId);
-    return readPage({ tab, policy: this.policy, options });
+    return this.enqueueClientOp(safeId, clientId, async () => {
+      const tab = await this.requireExistingClientTab(clientId, safeId);
+      return readPage({ tab, policy: this.policy, options });
+    });
   }
 
   public async screenshot(
@@ -132,8 +146,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     options?: ScreenshotOptions
   ): Promise<ScreenshotResult> {
     const safeId = assertSafeProfileId(profileId);
-    const tab = await this.requireClientTab(clientId, safeId);
-    return takeScreenshot({ tab, policy: this.policy, options });
+    return this.enqueueClientOp(safeId, clientId, async () => {
+      const tab = await this.requireExistingClientTab(clientId, safeId);
+      return takeScreenshot({ tab, policy: this.policy, options });
+    });
   }
 
   public async sessionStatus(
@@ -167,13 +183,15 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     dashboardBaseUrl?: string
   ): Promise<InteractResult> {
     const safeId = assertSafeProfileId(profileId);
-    const tab = await this.requireClientTab(clientId, safeId);
-    return executeInteraction({
-      tab,
-      policy: this.policy,
-      store: this.store,
-      action,
-      dashboardBaseUrl,
+    return this.enqueueClientOp(safeId, clientId, async () => {
+      const tab = await this.requireExistingClientTab(clientId, safeId);
+      return executeInteraction({
+        tab,
+        policy: this.policy,
+        store: this.store,
+        action,
+        dashboardBaseUrl,
+      });
     });
   }
 
@@ -213,8 +231,55 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return handle;
   }
 
+  /**
+   * Serialize concurrent page operations for a single `(profileId, clientId)` tab
+   * so overlapping navigate/read/interact calls never race on page state or interceptors.
+   */
+  private enqueueClientOp<T>(
+    profileId: string,
+    clientId: string,
+    operation: () => Promise<T>
+  ): Promise<T> {
+    const key = `${profileId}:${clientId}`;
+    const prior = this.opQueues.get(key) ?? Promise.resolve();
+    const next = prior.catch(() => {}).then(operation);
+    const tail = next.then(
+      () => undefined,
+      () => undefined
+    );
+    this.opQueues.set(key, tail);
+    void tail.finally(() => {
+      if (this.opQueues.get(key) === tail) {
+        this.opQueues.delete(key);
+      }
+    });
+    return next;
+  }
+
   private async requireClientTab(clientId: string, profileId: string): Promise<OwnedClientTab> {
     const handle = await this.requireAttachedHandle(profileId);
     return this.tabs.getOrCreateTab(profileId, clientId, handle.context);
+  }
+
+  /**
+   * Require an existing navigated tab for read/screenshot/interact so denied or
+   * pre-navigation calls never allocate stray blank tabs.
+   */
+  private async requireExistingClientTab(
+    clientId: string,
+    profileId: string
+  ): Promise<OwnedClientTab> {
+    await this.requireAttachedHandle(profileId);
+    const existing = this.tabs.getExistingTab(profileId, clientId);
+    if (!existing) {
+      throw new HansonError(
+        "ORIGIN_NOT_ALLOWED",
+        "No active approved page for this client. Call navigate to an allowed origin first.",
+        { profileId, reasonCode: "NO_ACTIVE_TAB" }
+      );
+    }
+    this.tabs.assertTabOwnership(existing.page, profileId, clientId);
+    await existing.interceptor.ensureAttached();
+    return existing;
   }
 }

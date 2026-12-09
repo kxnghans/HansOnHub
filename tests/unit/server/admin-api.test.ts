@@ -294,4 +294,36 @@ describe("Admin REST API CRUD, approvals, privacy export, and telemetry toggle",
     expect(browser.detachAllCalls).toBeGreaterThanOrEqual(1);
     expect(browser.stoppedProfiles).toEqual([]);
   });
+
+  it("wipes profile disk directory on DELETE /api/profiles/:id and maps malformed % paths to 400", async () => {
+    const createRes = await fetch(`${baseUrl}/api/profiles`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ id: "ephemeral-prof", name: "Ephemeral" }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as { profile: { id: string; userDataDir: string } };
+
+    // Simulate Chromium session cookies stored inside the profile directory.
+    fs.mkdirSync(created.profile.userDataDir, { recursive: true });
+    const cookieFile = path.join(created.profile.userDataDir, "Cookies");
+    fs.writeFileSync(cookieFile, "fake-session-cookie", "utf8");
+    expect(fs.existsSync(cookieFile)).toBe(true);
+
+    const delRes = await fetch(`${baseUrl}/api/profiles/ephemeral-prof`, {
+      method: "DELETE",
+      headers: adminHeaders(),
+    });
+    expect(delRes.status).toBe(200);
+    expect(fs.existsSync(created.profile.userDataDir)).toBe(false);
+
+    // Malformed percent-encoding must return 400 VALIDATION_ERROR instead of 500 URIError.
+    const malformedRes = await fetch(`${baseUrl}/api/profiles/%E0%A4%A`, {
+      method: "DELETE",
+      headers: adminHeaders(),
+    });
+    expect(malformedRes.status).toBe(400);
+    const malformedBody = (await malformedRes.json()) as { error: { code: string } };
+    expect(malformedBody.error.code).toBe("VALIDATION_ERROR");
+  });
 });

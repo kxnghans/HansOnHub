@@ -164,7 +164,7 @@ export function readRuntimeState(
  * Force-terminate a detached Chromium process tree as a fallback when graceful
  * CDP `Browser.close` does not exit promptly.
  */
-function forceKillProcessTree(pid: number): void {
+async function forceKillProcessTree(pid: number): Promise<void> {
   if (!isProcessAlive(pid)) {
     return;
   }
@@ -176,17 +176,28 @@ function forceKillProcessTree(pid: number): void {
     return;
   }
 
-  try {
-    process.kill(pid, "SIGTERM");
-  } catch {
+  // On POSIX, detached children lead their own process group (-pid).
+  const sendPosixSignal = (signal: NodeJS.Signals): boolean => {
+    try {
+      process.kill(-pid, signal);
+      return true;
+    } catch {
+      try {
+        process.kill(pid, signal);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  };
+
+  if (!sendPosixSignal("SIGTERM")) {
     return;
   }
-  if (isProcessAlive(pid)) {
-    try {
-      process.kill(pid, "SIGKILL");
-    } catch {
-      // Process exited between liveness check and SIGKILL.
-    }
+
+  const exitedGracefully = await waitForProcessExit(pid, 400);
+  if (!exitedGracefully) {
+    sendPosixSignal("SIGKILL");
   }
 }
 
@@ -318,6 +329,8 @@ export class ProfileBrowserLauncher {
   private readonly homeDir: string;
   private readonly handles = new Map<string, AttachedBrowserHandle>();
   private readonly onDisconnectCallbacks = new Set<(profileId: string) => void>();
+  private readonly inFlightLaunches = new Map<string, Promise<BrowserRuntimeState>>();
+  private readonly inFlightAttaches = new Map<string, Promise<BrowserRuntimeState | null>>();
 
   constructor(homeDir: string) {
     this.homeDir = path.resolve(homeDir);
@@ -346,6 +359,7 @@ export class ProfileBrowserLauncher {
   /**
    * Launch a detached Chromium process dedicated to `profileId`, or seamlessly
    * reattach if a live browser is already serving that profile.
+   * Deduplicates concurrent launches per profileId to avoid duplicate processes on one userDataDir.
    */
   public async launchProfile(
     profileId: string,
@@ -353,7 +367,27 @@ export class ProfileBrowserLauncher {
     profileDirOverride?: string
   ): Promise<BrowserRuntimeState> {
     const safeId = assertSafeProfileId(profileId);
+    const pendingLaunch = this.inFlightLaunches.get(safeId);
+    if (pendingLaunch) {
+      return pendingLaunch;
+    }
 
+    const launchPromise = this.launchProfileInternal(safeId, options, profileDirOverride).finally(
+      () => {
+        if (this.inFlightLaunches.get(safeId) === launchPromise) {
+          this.inFlightLaunches.delete(safeId);
+        }
+      }
+    );
+    this.inFlightLaunches.set(safeId, launchPromise);
+    return launchPromise;
+  }
+
+  private async launchProfileInternal(
+    safeId: string,
+    options?: LaunchProfileOptions,
+    profileDirOverride?: string
+  ): Promise<BrowserRuntimeState> {
     // Reuse an already-running browser for this profile instead of spawning duplicates.
     const existing = await this.attachProfile(safeId);
     if (existing) {
@@ -413,7 +447,7 @@ export class ProfileBrowserLauncher {
 
     const wsEndpoint = await this.waitForCdpReady(cdpPort, () => exitedEarly);
     if (!wsEndpoint) {
-      forceKillProcessTree(pid);
+      await forceKillProcessTree(pid);
       throw new HansonError(
         "BROWSER_UNAVAILABLE",
         "Timed out waiting for Chromium CDP endpoint to become ready"
@@ -440,6 +474,7 @@ export class ProfileBrowserLauncher {
   /**
    * Reattach to a running detached Chromium instance by reading `.runtime.json`,
    * probing its loopback CDP endpoint, and connecting via `chromium.connectOverCDP`.
+   * Deduplicates concurrent attach calls per profileId to prevent leaking CDP handles.
    */
   public async attachProfile(profileId: string): Promise<BrowserRuntimeState | null> {
     const safeId = assertSafeProfileId(profileId);
@@ -448,6 +483,21 @@ export class ProfileBrowserLauncher {
       return cached.state;
     }
 
+    const pendingAttach = this.inFlightAttaches.get(safeId);
+    if (pendingAttach) {
+      return pendingAttach;
+    }
+
+    const attachPromise = this.attachProfileInternal(safeId).finally(() => {
+      if (this.inFlightAttaches.get(safeId) === attachPromise) {
+        this.inFlightAttaches.delete(safeId);
+      }
+    });
+    this.inFlightAttaches.set(safeId, attachPromise);
+    return attachPromise;
+  }
+
+  private async attachProfileInternal(safeId: string): Promise<BrowserRuntimeState | null> {
     const persisted = readRuntimeState(safeId, this.homeDir);
     if (!persisted) {
       return null;
@@ -593,7 +643,7 @@ export class ProfileBrowserLauncher {
     if (persisted?.pid) {
       const exited = await waitForProcessExit(persisted.pid, SHUTDOWN_WAIT_MS);
       if (!exited) {
-        forceKillProcessTree(persisted.pid);
+        await forceKillProcessTree(persisted.pid);
         await waitForProcessExit(persisted.pid, 2_000);
         stopped = true;
       } else {

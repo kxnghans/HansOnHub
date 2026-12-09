@@ -191,6 +191,54 @@ describe("DaemonServer security, loopback enforcement, and lifecycle", () => {
     });
     expect(csrfAttempt.status).toBe(403);
 
+    // Cross-port loopback CSRF on cookie-authenticated mutation must be rejected with 403
+    const crossPortCsrf = await fetch(`${baseUrl}/api/clients`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: cookiePair,
+        Origin: "http://127.0.0.1:3000",
+      },
+      body: JSON.stringify({ name: "CrossPortCSRF" }),
+    });
+    expect(crossPortCsrf.status).toBe(403);
+
+    // Cookie-authenticated mutation missing Origin header must be rejected with 403
+    const missingOriginCsrf = await fetch(`${baseUrl}/api/clients`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: cookiePair,
+      },
+      body: JSON.stringify({ name: "MissingOriginCSRF" }),
+    });
+    expect(missingOriginCsrf.status).toBe(403);
+
+    // Cookie-authenticated JSON mutation with non-JSON Content-Type must be rejected with 403
+    const plainTextCsrf = await fetch(`${baseUrl}/api/clients`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "text/plain",
+        Cookie: cookiePair,
+        Origin: baseUrl,
+      },
+      body: JSON.stringify({ name: "PlainTextCSRF" }),
+    });
+    expect(plainTextCsrf.status).toBe(403);
+
+    // Exact bound-origin cookie-authenticated JSON mutation succeeds
+    const validCookieMutation = await fetch(`${baseUrl}/api/clients`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: cookiePair,
+        Origin: baseUrl,
+        "Sec-Fetch-Site": "same-origin",
+      },
+      body: JSON.stringify({ name: "LegitBrowserClient" }),
+    });
+    expect(validCookieMutation.status).toBe(201);
+
     // Static dashboard HTML, CSS, JS served with strict CSP & security headers
     for (const assetPath of ["/", "/styles.css", "/app.js"]) {
       const assetRes = await fetch(`${baseUrl}${assetPath}`);

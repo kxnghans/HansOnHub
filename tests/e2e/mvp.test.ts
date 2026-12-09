@@ -277,7 +277,7 @@ describe("Phase 1 Local MVP End-to-End Proof", () => {
         name: "navigate",
         arguments: { profileId: profile.id, url: `${siteAOrigin}/iframe-to-b` },
       })) as ToolCallEnvelope;
-      expect(iframeNav.isError).not.toBe(true);
+      expect(iframeNav.isError, JSON.stringify(parseToolJson(iframeNav))).not.toBe(true);
       const iframeRead = parseToolJson(
         (await mcp1.client.callTool({
           name: "read_page",
@@ -311,6 +311,38 @@ describe("Phase 1 Local MVP End-to-End Proof", () => {
         },
       });
       await Bun.sleep(200);
+      expect(sites.getSiteBHits()).toHaveLength(0);
+
+      // Verify WebSocket upgrades and Dedicated/Service Worker fetches to Site B are blocked with 0 hits.
+      const wsNav = (await mcp1.client.callTool({
+        name: "navigate",
+        arguments: { profileId: profile.id, url: `${siteAOrigin}/ws-to-b` },
+      })) as ToolCallEnvelope;
+      expect(wsNav.isError).not.toBe(true);
+      await Bun.sleep(250);
+      const wsRead = parseToolJson(
+        (await mcp1.client.callTool({
+          name: "read_page",
+          arguments: { profileId: profile.id },
+        })) as ToolCallEnvelope
+      );
+      expect(String(wsRead.text)).not.toContain("connected");
+      expect(sites.getSiteBHits()).toHaveLength(0);
+
+      const workerNav = (await mcp1.client.callTool({
+        name: "navigate",
+        arguments: { profileId: profile.id, url: `${siteAOrigin}/worker-to-b` },
+      })) as ToolCallEnvelope;
+      expect(workerNav.isError).not.toBe(true);
+      await Bun.sleep(250);
+      const workerRead = parseToolJson(
+        (await mcp1.client.callTool({
+          name: "read_page",
+          arguments: { profileId: profile.id },
+        })) as ToolCallEnvelope
+      );
+      expect(String(workerRead.text)).not.toContain("leaked");
+      expect(String(workerRead.text)).not.toContain("registered");
       expect(sites.getSiteBHits()).toHaveLength(0);
 
       // 7. Write approval lifecycle + single-use replay protection on Site A export action.

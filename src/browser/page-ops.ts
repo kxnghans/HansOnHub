@@ -131,8 +131,8 @@ export async function detectPageAuthStatus(
     return "unknown";
   }
 
-  if (lastHttpStatus !== null && lastHttpStatus >= 200 && lastHttpStatus < 400) {
-    return "authenticated";
+  if (lastHttpStatus !== null && lastHttpStatus >= 400) {
+    return "unknown";
   }
 
   return "authenticated";
@@ -177,6 +177,23 @@ async function extractFallbackLandmarks(page: Page): Promise<string> {
 }
 
 /**
+ * Deterministically reset a tab to `about:blank` after a blocked navigation or JS redirect.
+ * Retries briefly if Chromium is still tearing down an in-flight aborted redirect under CPU load.
+ */
+async function resetPageToBlank(page: Page): Promise<void> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await page.goto("about:blank", { waitUntil: "load", timeout: 5_000 });
+      if (page.url() === "about:blank") {
+        return;
+      }
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    }
+  }
+}
+
+/**
  * Navigate a client's isolated tab to `url` with pre-flight policy verification,
  * live CDP redirect/frame interception, and post-load final-origin verification.
  */
@@ -211,7 +228,7 @@ export async function navigatePage(params: {
     tab.lastHttpStatus = httpStatus;
   } catch (err) {
     const message = err instanceof Error ? err.message : "";
-    let blocked = interceptor.getLastBlocked();
+    let blocked = interceptor.getLastBlockedDocument();
 
     // Synchronous JS redirects can interrupt page.goto milliseconds before CDP reports the blocked hop.
     if (
@@ -220,8 +237,8 @@ export async function navigatePage(params: {
         message.includes("ERR_ABORTED") ||
         message.includes("ERR_FAILED"))
     ) {
-      await new Promise((resolve) => setTimeout(resolve, 60));
-      blocked = interceptor.getLastBlocked();
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      blocked = interceptor.getLastBlockedDocument();
     }
 
     // Also inspect an interrupted navigation's target URL directly against live policy.
@@ -236,8 +253,8 @@ export async function navigatePage(params: {
       message.includes("ERR_BLOCKED_BY_CLIENT") ||
       (interruptedDecision !== null && !interruptedDecision.allowed)
     ) {
-      // Drain the aborted navigation back to about:blank so follow-up navigations never race with it.
-      await page.goto("about:blank", { waitUntil: "commit" }).catch(() => {});
+      // Drain the aborted navigation back to about:blank so prior page scripts fully tear down.
+      await resetPageToBlank(page);
       tab.lastHttpStatus = null;
       interceptor.clearLastBlocked();
       throw new HansonError("ORIGIN_NOT_ALLOWED", "Navigation or redirect blocked by origin policy", {
@@ -254,9 +271,9 @@ export async function navigatePage(params: {
   }
 
   // Catch immediate client-side redirects blocked right as domcontentloaded settled.
-  const blockedDocument = interceptor.getLastBlocked();
-  if (blockedDocument && blockedDocument.resourceType === "document") {
-    await page.goto("about:blank", { waitUntil: "commit" }).catch(() => {});
+  const blockedDocument = interceptor.getLastBlockedDocument();
+  if (blockedDocument) {
+    await resetPageToBlank(page);
     tab.lastHttpStatus = null;
     interceptor.clearLastBlocked();
     throw new HansonError("ORIGIN_NOT_ALLOWED", "Client-side redirect blocked by origin policy", {
@@ -270,8 +287,9 @@ export async function navigatePage(params: {
   const finalOrigin = safeCanonicalOrigin(finalUrl);
   const postCheck = policy.evaluateNavigation(clientId, profileId, finalUrl);
   if (!finalOrigin || !postCheck.allowed) {
-    await page.goto("about:blank").catch(() => {});
+    await resetPageToBlank(page);
     tab.lastHttpStatus = null;
+    interceptor.clearLastBlocked();
     throw new HansonError("ORIGIN_NOT_ALLOWED", "Final navigation origin is not allowed by policy", {
       origin: postCheck.origin ?? finalOrigin,
       reasonCode: postCheck.reasonCode,
@@ -325,8 +343,9 @@ export async function readPage(params: {
   const rawTitle = await page.title().catch(() => "");
   const { value: title } = truncateText(rawTitle.trim(), MAX_TITLE_CHARS);
 
+  // Bound innerText transfer inside the browser context to avoid serializing huge DOM trees over CDP.
   const rawText = await page
-    .evaluate(() => (document.body?.innerText ?? "").trim())
+    .evaluate((limit: number) => (document.body?.innerText ?? "").trim().slice(0, limit + 1), maxTextChars)
     .catch(() => "");
   const textSlice = truncateText(rawText, maxTextChars);
 
@@ -659,7 +678,7 @@ export async function executeInteraction(params: {
 
   if (!decision.allowed) {
     const reasonUpper = decision.reasonCode.toUpperCase();
-    if (action.approvalId || reasonUpper.includes("APPROVAL")) {
+    if (reasonUpper.includes("APPROVAL")) {
       throw new HansonError(
         "APPROVAL_INVALID",
         "Write approval is invalid, expired, mismatched, or already consumed",

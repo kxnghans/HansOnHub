@@ -7,11 +7,14 @@ import { createMcpServerForClient } from "./mcp-tools.ts";
 
 const MCP_SESSION_HEADER = "mcp-session-id";
 const ALLOWED_MCP_METHODS = new Set(["POST", "GET", "DELETE"]);
+const MAX_ACTIVE_SESSIONS = 64;
+const SESSION_IDLE_TTL_MS = 30 * 60 * 1000;
 
 interface BoundMcpSession {
   clientId: string;
   server: McpServer;
   transport: WebStandardStreamableHTTPServerTransport;
+  lastActivityAt: number;
 }
 
 export interface McpHttpHandlerOptions {
@@ -35,11 +38,55 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
   const { store, policy, browser, dashboardBaseUrl } = options;
   const sessions = new Map<string, BoundMcpSession>();
 
+  const closeSessionResources = async (session: BoundMcpSession): Promise<void> => {
+    await session.transport.close().catch(() => undefined);
+    await session.server.close().catch(() => undefined);
+  };
+
   const cleanupSession = (sessionId: string): void => {
+    const existing = sessions.get(sessionId);
+    if (!existing) {
+      return;
+    }
     sessions.delete(sessionId);
+    void existing.server.close().catch(() => undefined);
+  };
+
+  /**
+   * Evict idle sessions exceeding SESSION_IDLE_TTL_MS and enforce MAX_ACTIVE_SESSIONS
+   * so disconnected clients that skip `DELETE /mcp` cannot leak McpServer instances.
+   */
+  const evictStaleSessions = async (now: number): Promise<void> => {
+    const toClose: BoundMcpSession[] = [];
+    for (const [id, session] of sessions.entries()) {
+      if (now - session.lastActivityAt > SESSION_IDLE_TTL_MS) {
+        sessions.delete(id);
+        toClose.push(session);
+      }
+    }
+
+    if (sessions.size >= MAX_ACTIVE_SESSIONS) {
+      const oldest = Array.from(sessions.entries()).sort(
+        (a, b) => a[1].lastActivityAt - b[1].lastActivityAt
+      );
+      while (sessions.size >= MAX_ACTIVE_SESSIONS && oldest.length > 0) {
+        const next = oldest.shift();
+        if (!next) {
+          break;
+        }
+        sessions.delete(next[0]);
+        toClose.push(next[1]);
+      }
+    }
+
+    if (toClose.length > 0) {
+      await Promise.all(toClose.map((session) => closeSessionResources(session)));
+    }
   };
 
   const handleRequest = async (request: Request): Promise<Response> => {
+    await evictStaleSessions(Date.now());
+
     const method = request.method.toUpperCase();
     if (!ALLOWED_MCP_METHODS.has(method)) {
       return jsonResponse(
@@ -98,10 +145,10 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
         );
       }
 
+      existing.lastActivityAt = Date.now();
       const response = await existing.transport.handleRequest(request);
       if (method === "DELETE") {
         cleanupSession(sessionId);
-        await existing.server.close().catch(() => undefined);
       }
       return response;
     }
@@ -130,7 +177,12 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       sessionIdGenerator: () => crypto.randomUUID(),
       enableJsonResponse: true,
       onsessioninitialized: (newSessionId) => {
-        sessions.set(newSessionId, { clientId: client.id, server, transport });
+        sessions.set(newSessionId, {
+          clientId: client.id,
+          server,
+          transport,
+          lastActivityAt: Date.now(),
+        });
       },
       onsessionclosed: (closedSessionId) => {
         cleanupSession(closedSessionId);

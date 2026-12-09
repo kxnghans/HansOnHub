@@ -36,6 +36,7 @@ export interface DaemonServerOptions {
   browser: IBrowserRuntime;
   adminToken?: string;
   version?: string;
+  onRequestStop?: (options?: { stopBrowsers?: boolean }) => Promise<void>;
 }
 
 /**
@@ -101,6 +102,7 @@ export class DaemonServer implements IDaemonServer {
   private readonly policy: IPolicyEvaluator;
   private readonly browser: IBrowserRuntime;
   private readonly version: string;
+  private readonly onRequestStopHook?: (options?: { stopBrowsers?: boolean }) => Promise<void>;
 
   private boundPort: number;
   private startedAt: string | null = null;
@@ -119,6 +121,7 @@ export class DaemonServer implements IDaemonServer {
     this.policy = options.policy;
     this.browser = options.browser;
     this.version = options.version ?? DAEMON_VERSION;
+    this.onRequestStopHook = options.onRequestStop;
     this.adminToken = ensureAdminToken(this.homeDir, options.adminToken);
   }
 
@@ -159,7 +162,9 @@ export class DaemonServer implements IDaemonServer {
       store: this.store,
       browser: this.browser,
       onRequestStop: (stopOpts) =>
-        this.stop({ stopBrowsers: stopOpts?.stopBrowsers ?? false }),
+        this.onRequestStopHook
+          ? this.onRequestStopHook(stopOpts)
+          : this.stop({ stopBrowsers: stopOpts?.stopBrowsers ?? false }),
     });
 
     writeDaemonState(this.homeDir, {

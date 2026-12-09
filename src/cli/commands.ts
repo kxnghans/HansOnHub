@@ -6,6 +6,7 @@ import {
   HANSON_DEFAULT_HOST,
   HansonError,
   getAdminTokenPath,
+  getDaemonStatePath,
   resolveHansonHome,
   resolveHansonPort,
   type ClientRecord,
@@ -141,6 +142,29 @@ function readAdminTokenSafe(homeDir: string): string | null {
 }
 
 /**
+ * Read the bound loopback port from daemon.json when a daemon is active so `hanson mcp`
+ * generates accurate dashboard approval URLs without requiring `--port`.
+ */
+function readRunningDaemonPortSafe(homeDir: string): number | null {
+  const statePath = getDaemonStatePath(homeDir);
+  if (!fs.existsSync(statePath)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(statePath, "utf8")) as unknown;
+    if (typeof parsed === "object" && parsed !== null && "port" in parsed) {
+      const port = (parsed as { port?: unknown }).port;
+      if (typeof port === "number" && Number.isInteger(port) && port >= 1 && port <= 65535) {
+        return port;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
  * Execute a parsed CLI command against either the local loopback daemon API
  * or the in-process daemon/stdio MCP runtime.
  */
@@ -171,11 +195,17 @@ export async function runCliCommand(
 
     case "start": {
       const port = resolvePort(parsed.port);
+      let resolveStopped: (() => void) | null = null;
+      const stoppedPromise = new Promise<void>((resolve) => {
+        resolveStopped = resolve;
+      });
+
       const handle = await startLocalDaemon({
         homeDir,
         host: HANSON_DEFAULT_HOST,
         port,
         installSignalHandlers: true,
+        onStopped: () => resolveStopped?.(),
       });
 
       writeOut(
@@ -185,7 +215,7 @@ export async function runCliCommand(
       writeOut(`Home dir:     ${handle.runtime.homeDir}`);
 
       // Keep foreground daemon process alive until interrupted or stopped via API.
-      await new Promise<void>(() => {});
+      await stoppedPromise;
       return 0;
     }
 
@@ -304,6 +334,15 @@ export async function runCliCommand(
           writeOut(formatProfileStatus(parsed.profileId, status, parsed.json));
           return 0;
         }
+        case "delete": {
+          const result = await client.deleteProfile(parsed.profileId);
+          writeOut(
+            parsed.json
+              ? formatJson({ profileId: parsed.profileId, ...result })
+              : `Deleted profile "${parsed.profileId}".`
+          );
+          return 0;
+        }
       }
       break;
     }
@@ -403,29 +442,70 @@ export async function runCliCommand(
 
     case "mcp": {
       const runtime = createLocalRuntime({ homeDir });
-      const port = resolvePort();
+      const port = parsed.port ?? readRunningDaemonPortSafe(homeDir) ?? resolvePort();
       const dashboardBaseUrl = `http://${HANSON_DEFAULT_HOST}:${port}`;
 
+      let resolveClosed: (() => void) | null = null;
+      const closedPromise = new Promise<void>((resolve) => {
+        resolveClosed = resolve;
+      });
+
+      let shuttingDown = false;
+      let stdioHandle: { close(): Promise<void> } | null = null;
+
       const shutdown = () => {
-        void runtime.dispose({ stopBrowsers: false }).finally(() => {
-          process.exit(0);
-        });
+        if (shuttingDown) {
+          return;
+        }
+        shuttingDown = true;
+        process.off("SIGINT", shutdown);
+        process.off("SIGTERM", shutdown);
+        process.stdin.off("end", shutdown);
+        process.stdin.off("close", shutdown);
+        process.stdin.off("error", shutdown);
+        process.stdout.off("error", handleStdoutError);
+
+        void (async () => {
+          try {
+            await stdioHandle?.close();
+          } finally {
+            await runtime.dispose({ stopBrowsers: false });
+            resolveClosed?.();
+          }
+        })();
+      };
+
+      const handleStdoutError = (err: NodeJS.ErrnoException) => {
+        if (err.code === "EPIPE") {
+          shutdown();
+        }
       };
 
       process.once("SIGINT", shutdown);
       process.once("SIGTERM", shutdown);
       process.stdin.once("end", shutdown);
+      process.stdin.once("close", shutdown);
+      process.stdin.once("error", shutdown);
+      process.stdout.on("error", handleStdoutError);
 
-      await startStdioMcpServer({
-        clientId: parsed.clientId,
-        store: runtime.store,
-        policy: runtime.policy,
-        browser: runtime.browser,
-        dashboardBaseUrl,
-      });
+      try {
+        stdioHandle = await startStdioMcpServer({
+          clientId: parsed.clientId,
+          store: runtime.store,
+          policy: runtime.policy,
+          browser: runtime.browser,
+          dashboardBaseUrl,
+          onClose: shutdown,
+          onError: shutdown,
+        });
+      } catch (err) {
+        shutdown();
+        await closedPromise;
+        throw err;
+      }
 
-      // Keep stdio MCP server running until stdin closes or signal arrives.
-      await new Promise<void>(() => {});
+      // Keep stdio MCP server running until stdin closes, transport closes, or a signal arrives.
+      await closedPromise;
       return 0;
     }
 

@@ -93,6 +93,42 @@ export function parseCanonicalOrigin(input: string): string {
   return parsed.origin;
 }
 
+/**
+ * Normalize a WebSocket URL (`ws://` or `wss://`) onto its corresponding HTTP(S) origin
+ * so WebSocket connections follow the exact same canonical origin allowlist as HTTP requests.
+ */
+export function parseWebSocketCanonicalOrigin(input: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(input.trim());
+  } catch {
+    throw new HansonError("VALIDATION_ERROR", "Invalid WebSocket URL format");
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new HansonError("VALIDATION_ERROR", "Credentials in URLs are not permitted");
+  }
+
+  if (parsed.protocol === "ws:") {
+    parsed.protocol = "http:";
+    return parsed.origin;
+  }
+
+  if (parsed.protocol === "wss:") {
+    parsed.protocol = "https:";
+    return parsed.origin;
+  }
+
+  if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+    return parsed.origin;
+  }
+
+  throw new HansonError(
+    "VALIDATION_ERROR",
+    "Only ws://, wss://, http://, and https:// origins are permitted for WebSocket checks"
+  );
+}
+
 export const SafeIdentifierSchema = z
   .string()
   .trim()
@@ -194,11 +230,16 @@ export const ScreenshotInputSchema = z.object({
   maxBytes: z.number().int().min(4096).max(4 * 1024 * 1024).optional(),
 });
 
-export const InteractInputSchema = z.object({
+/**
+ * Shared Zod field shape for the MCP `interact` tool (accepts ergonomic `"type"` alias for `"fill"`).
+ */
+export const InteractToolInputShape = {
   profileId: SafeIdentifierSchema,
-  type: InteractActionTypeSchema,
+  type: z.enum(["click", "fill", "type", "select", "press", "submit"]),
   selector: z.string().trim().min(1).max(512),
   value: z.string().max(4096).optional(),
   key: z.string().max(64).optional(),
   approvalId: z.string().trim().min(1).max(128).optional(),
-});
+};
+
+export const InteractInputSchema = z.object(InteractToolInputShape);

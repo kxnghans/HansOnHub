@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { IPolicyEvaluator, IStateStore } from "../contracts/interfaces";
-import { parseCanonicalOrigin } from "../contracts/schemas";
+import { parseCanonicalOrigin, parseWebSocketCanonicalOrigin } from "../contracts/schemas";
 import type {
   InteractActionType,
   NetworkResourceType,
@@ -18,7 +18,7 @@ type PolicyLookupResult =
  * Classify why an input URL failed canonical origin normalization so callers and
  * audit logs receive a precise machine-readable reason code without leaking the URL.
  */
-function classifyOriginRejection(urlOrOrigin: string): string {
+function classifyOriginRejection(urlOrOrigin: string, allowWebSocket = false): string {
   const trimmed = urlOrOrigin.trim();
   if (!trimmed) {
     return "INVALID_URL";
@@ -26,7 +26,11 @@ function classifyOriginRejection(urlOrOrigin: string): string {
 
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    const validScheme =
+      parsed.protocol === "http:" ||
+      parsed.protocol === "https:" ||
+      (allowWebSocket && (parsed.protocol === "ws:" || parsed.protocol === "wss:"));
+    if (!validScheme) {
       return "UNSUPPORTED_SCHEME";
     }
     if (parsed.username || parsed.password) {
@@ -90,16 +94,28 @@ export class PolicyEvaluator implements IPolicyEvaluator {
   private resolveAuthorizedReadPolicy(
     clientId: string,
     profileId: string,
-    targetUrl: string
+    targetUrl: string,
+    options?: { allowWebSocket?: boolean }
   ): PolicyLookupResult {
-    const origin = this.normalizeOrigin(targetUrl);
+    const allowWebSocket = options?.allowWebSocket === true;
+    let origin: string | null = null;
+    if (allowWebSocket) {
+      try {
+        origin = parseWebSocketCanonicalOrigin(targetUrl);
+      } catch {
+        origin = null;
+      }
+    } else {
+      origin = this.normalizeOrigin(targetUrl);
+    }
+
     if (!origin) {
       return {
         ok: false,
         decision: {
           allowed: false,
           requiresApproval: false,
-          reasonCode: classifyOriginRejection(targetUrl),
+          reasonCode: classifyOriginRejection(targetUrl, allowWebSocket),
           policyId: null,
           origin: null,
         },
@@ -200,9 +216,11 @@ export class PolicyEvaluator implements IPolicyEvaluator {
     clientId: string,
     profileId: string,
     requestUrl: string,
-    _resourceType: NetworkResourceType
+    resourceType: NetworkResourceType
   ): PolicyDecision {
-    const lookup = this.resolveAuthorizedReadPolicy(clientId, profileId, requestUrl);
+    const lookup = this.resolveAuthorizedReadPolicy(clientId, profileId, requestUrl, {
+      allowWebSocket: resourceType === "websocket",
+    });
     if (!lookup.ok) {
       return lookup.decision;
     }

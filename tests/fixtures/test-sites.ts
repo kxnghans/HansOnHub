@@ -151,12 +151,16 @@ export async function startControlledTestSites(): Promise<ControlledTestSites> {
   const serverB = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    fetch(request) {
+    fetch(request, server) {
       const url = new URL(request.url);
       siteBHits.push({
         method: request.method,
         path: `${url.pathname}${url.search}`,
       });
+
+      if (url.pathname === "/ws" && server.upgrade(request)) {
+        return undefined;
+      }
 
       return htmlResponse(
         [
@@ -172,9 +176,18 @@ export async function startControlledTestSites(): Promise<ControlledTestSites> {
         200
       );
     },
+    websocket: {
+      open(ws) {
+        ws.send("SITE_B_WS_SECRET");
+      },
+      message() {
+        // No-op echo sink for zero-hit verification.
+      },
+    },
   });
 
   const siteBOrigin = `http://127.0.0.1:${serverB.port}`;
+  const siteBWsOrigin = `ws://127.0.0.1:${serverB.port}`;
 
   const isAuthenticated = (request: Request): boolean => {
     const token = readCookie(request.headers.get("cookie"), SESSION_COOKIE_NAME);
@@ -293,6 +306,56 @@ export async function startControlledTestSites(): Promise<ControlledTestSites> {
             "<body>",
             "  <p>Embedded external frame:</p>",
             `  <iframe src="${siteBOrigin}/secret"></iframe>`,
+            "</body>",
+            "</html>",
+          ].join("\n"),
+          200
+        );
+      }
+
+      if (request.method === "GET" && pathname === "/ws-to-b") {
+        return htmlResponse(
+          [
+            "<!doctype html>",
+            '<html lang="en">',
+            "<head><meta charset=\"utf-8\" /><title>WebSocket Escape Test</title></head>",
+            "<body>",
+            '  <p id="ws-status">connecting</p>',
+            "  <script>",
+            `    const sock = new WebSocket("${siteBWsOrigin}/ws");`,
+            '    sock.onopen = () => { document.getElementById("ws-status").textContent = "connected"; };',
+            '    sock.onerror = () => { document.getElementById("ws-status").textContent = "blocked"; };',
+            '    sock.onclose = () => { if (document.getElementById("ws-status").textContent === "connecting") document.getElementById("ws-status").textContent = "blocked"; };',
+            "  </script>",
+            "</body>",
+            "</html>",
+          ].join("\n"),
+          200
+        );
+      }
+
+      if (request.method === "GET" && pathname === "/worker-to-b") {
+        return htmlResponse(
+          [
+            "<!doctype html>",
+            '<html lang="en">',
+            "<head><meta charset=\"utf-8\" /><title>Worker Escape Test</title></head>",
+            "<body>",
+            '  <p id="worker-status">running</p>',
+            '  <p id="sw-status">pending</p>',
+            "  <script>",
+            `    const blob = new Blob(['fetch("${siteBOrigin}/secret").then(() => postMessage("leaked")).catch(() => postMessage("blocked"));'], { type: "application/javascript" });`,
+            "    const worker = new Worker(URL.createObjectURL(blob));",
+            '    worker.onmessage = (e) => { document.getElementById("worker-status").textContent = String(e.data); };',
+            '    worker.onerror = () => { document.getElementById("worker-status").textContent = "blocked"; };',
+            '    if ("serviceWorker" in navigator) {',
+            '      navigator.serviceWorker.register("/sw.js").then(() => {',
+            '        document.getElementById("sw-status").textContent = "registered";',
+            "      }).catch(() => {",
+            '        document.getElementById("sw-status").textContent = "blocked";',
+            "      });",
+            "    }",
+            "  </script>",
             "</body>",
             "</html>",
           ].join("\n"),

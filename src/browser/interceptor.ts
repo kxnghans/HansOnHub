@@ -121,7 +121,10 @@ export class PagePolicyInterceptor {
   private mainFrameId: string | null = null;
   private attached = false;
   private lastBlocked: BlockedRequestRecord | null = null;
+  private lastBlockedDocument: BlockedRequestRecord | null = null;
   private readonly popupSessions = new Set<CDPSession>();
+  private popupListener: ((popup: Page) => void) | null = null;
+  private closeListener: (() => void) | null = null;
 
   constructor(params: {
     profileId: string;
@@ -141,14 +144,22 @@ export class PagePolicyInterceptor {
 
   public recordBlocked(record: BlockedRequestRecord): void {
     this.lastBlocked = record;
+    if (record.resourceType === "document") {
+      this.lastBlockedDocument = record;
+    }
   }
 
   public getLastBlocked(): BlockedRequestRecord | null {
     return this.lastBlocked;
   }
 
+  public getLastBlockedDocument(): BlockedRequestRecord | null {
+    return this.lastBlockedDocument;
+  }
+
   public clearLastBlocked(): void {
     this.lastBlocked = null;
+    this.lastBlockedDocument = null;
   }
 
   /**
@@ -182,16 +193,48 @@ export class PagePolicyInterceptor {
       patterns: [{ urlPattern: "*", requestStage: "Request" }],
     });
 
+    // Bypass Service Workers on agent-owned tabs so background SW fetches cannot evade policy.
+    await session.send("Network.setBypassServiceWorker", { bypass: true }).catch(() => {});
+
+    // Prevent untrusted pages from registering new Service Workers inside an agent tab.
+    await this.page
+      .addInitScript(() => {
+        if ("serviceWorker" in navigator && navigator.serviceWorker) {
+          Object.defineProperty(navigator.serviceWorker, "register", {
+            configurable: true,
+            value: () =>
+              Promise.reject(
+                new DOMException("Service Worker registration blocked by HansOn policy", "SecurityError")
+              ),
+          });
+        }
+      })
+      .catch(() => {});
+
+    // Enforce default-deny origin policy on WebSocket upgrades before connecting upstream.
+    await this.page
+      .routeWebSocket("**/*", (ws) => {
+        const check = this.evaluateRequest(ws.url(), "websocket");
+        if (!check.allowed) {
+          void ws.close({ code: 1008, reason: "Origin not allowed" }).catch(() => {});
+          return;
+        }
+        ws.connectToServer();
+      })
+      .catch(() => {});
+
     // Guard popups spawned by this page immediately upon creation.
-    this.page.on("popup", (popup) => {
+    this.popupListener = (popup: Page) => {
       this.coordinator.registerPopupOwner(popup, this);
       void this.enforcePopupPage(popup);
-    });
+    };
+    this.page.on("popup", this.popupListener);
 
-    this.page.once("close", () => {
+    this.closeListener = () => {
       this.coordinator.unregisterOwnedPage(this.page);
       void this.detach();
-    });
+    };
+    this.page.once("close", this.closeListener);
 
     this.attached = true;
   }
@@ -266,6 +309,18 @@ export class PagePolicyInterceptor {
       await popupSession.send("Fetch.enable", {
         patterns: [{ urlPattern: "*", requestStage: "Request" }],
       });
+      await popupSession.send("Network.setBypassServiceWorker", { bypass: true }).catch(() => {});
+
+      await popup
+        .routeWebSocket("**/*", (ws) => {
+          const check = this.evaluateRequest(ws.url(), "websocket");
+          if (!check.allowed) {
+            void ws.close({ code: 1008, reason: "Origin not allowed" }).catch(() => {});
+            return;
+          }
+          ws.connectToServer();
+        })
+        .catch(() => {});
 
       popup.once("close", () => {
         this.popupSessions.delete(popupSession);
@@ -281,6 +336,16 @@ export class PagePolicyInterceptor {
    */
   public async detach(): Promise<void> {
     this.attached = false;
+
+    if (this.popupListener) {
+      this.page.off("popup", this.popupListener);
+      this.popupListener = null;
+    }
+    if (this.closeListener) {
+      this.page.off("close", this.closeListener);
+      this.closeListener = null;
+    }
+
     const session = this.cdpSession;
     this.cdpSession = null;
 
@@ -520,16 +585,30 @@ export class ContextPolicyCoordinator {
 
     if (referer) {
       const refererOrigin = this.policy.normalizeOrigin(referer);
+      const exactMatches: PagePolicyInterceptor[] = [];
+      const originMatches: PagePolicyInterceptor[] = [];
+
       for (const [ownedPage, interceptor] of this.ownedPages.entries()) {
         const ownedUrl = ownedPage.url();
         if (ownedUrl === referer) {
-          this.popupOwners.set(page, interceptor);
-          return interceptor;
+          exactMatches.push(interceptor);
+        } else if (refererOrigin && this.policy.normalizeOrigin(ownedUrl) === refererOrigin) {
+          originMatches.push(interceptor);
         }
-        if (refererOrigin && this.policy.normalizeOrigin(ownedUrl) === refererOrigin) {
-          this.popupOwners.set(page, interceptor);
-          return interceptor;
+      }
+
+      const candidates = exactMatches.length > 0 ? exactMatches : originMatches;
+      if (candidates.length > 0) {
+        const distinctClientIds = new Set(candidates.map((item) => item.clientId));
+        // Fail closed when multiple distinct clients share the same Referer origin/URL.
+        if (distinctClientIds.size > 1) {
+          return null;
         }
+        const singleOwner = candidates[0] ?? null;
+        if (singleOwner) {
+          this.popupOwners.set(page, singleOwner);
+        }
+        return singleOwner;
       }
     }
 

@@ -200,25 +200,117 @@ function toggleTheme() {
   els.themeToggleBtn.textContent = next === "dark" ? "Light Mode" : "Dark Mode";
 }
 
+const VALID_TABS = new Set(["overview", "profiles", "clients", "approvals", "privacy"]);
+
+let lastFocusedBeforeModal = null;
+
+function resolveTabFromHash() {
+  const hash = window.location.hash.replace(/^#/, "").trim().toLowerCase();
+  return VALID_TABS.has(hash) ? hash : "overview";
+}
+
+function getFocusableElements(container) {
+  return Array.from(
+    container.querySelectorAll(
+      'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+    )
+  ).filter((el) => el.offsetParent !== null);
+}
+
+function trapModalTabKey(event, modalEl) {
+  if (event.key !== "Tab" || modalEl.classList.contains("is-hidden")) {
+    return;
+  }
+  const focusables = getFocusableElements(modalEl);
+  if (focusables.length === 0) {
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
+function stopPolling() {
+  if (state.pollTimer !== null) {
+    window.clearInterval(state.pollTimer);
+    state.pollTimer = null;
+  }
+}
+
+function formatClientDisplay(clientId) {
+  if (!clientId) {
+    return "—";
+  }
+  const match = state.clients.find((c) => c.id === clientId);
+  if (!match) {
+    return clientId;
+  }
+  const shortId = clientId.length > 10 ? `${clientId.slice(0, 10)}…` : clientId;
+  return `${match.name} (${shortId})`;
+}
+
+function formatProfileDisplay(profileId) {
+  if (!profileId) {
+    return "—";
+  }
+  const match = state.profiles.find((p) => p.id === profileId);
+  return match ? `${match.name} (${profileId})` : profileId;
+}
+
+function updatePendingCountBadge(count) {
+  const safeCount = Math.max(0, Number(count) || 0);
+  if (els.kpiApprovals) {
+    els.kpiApprovals.textContent = String(safeCount);
+  }
+  if (safeCount > 0) {
+    els.pendingCountPill.textContent = String(safeCount);
+    els.pendingCountPill.classList.remove("is-hidden");
+  } else {
+    els.pendingCountPill.textContent = "0";
+    els.pendingCountPill.classList.add("is-hidden");
+  }
+}
+
 /* Tab Navigation */
-function setActiveTab(tabName) {
-  state.activeTab = tabName;
+function setActiveTab(tabName, options = {}) {
+  const safeTab = VALID_TABS.has(tabName) ? tabName : "overview";
+  state.activeTab = safeTab;
   const tabButtons = document.querySelectorAll(".tab-btn");
   const panels = document.querySelectorAll(".tab-panel");
 
   tabButtons.forEach((btn) => {
-    const isMatch = btn.dataset.tab === tabName;
+    const isMatch = btn.dataset.tab === safeTab;
     btn.classList.toggle("is-active", isMatch);
     btn.setAttribute("aria-selected", isMatch ? "true" : "false");
+    btn.setAttribute("tabindex", isMatch ? "0" : "-1");
+    if (isMatch && options.focus) {
+      btn.focus();
+    }
   });
 
   panels.forEach((panel) => {
-    panel.classList.toggle("is-hidden", panel.id !== `panel-${tabName}`);
+    panel.classList.toggle("is-hidden", panel.id !== `panel-${safeTab}`);
   });
+
+  if (options.updateHash !== false) {
+    const desiredHash = `#${safeTab}`;
+    if (window.location.hash !== desiredHash) {
+      window.history.replaceState(null, "", desiredHash);
+    }
+  }
 }
 
 /* Auth Modal */
 function openAuthModal(errorMessage = "") {
+  if (els.authModal.classList.contains("is-hidden")) {
+    lastFocusedBeforeModal = document.activeElement;
+  }
   els.authModal.classList.remove("is-hidden");
   if (errorMessage) {
     els.authErrorText.textContent = errorMessage;
@@ -233,6 +325,18 @@ function closeAuthModal() {
   els.authModal.classList.add("is-hidden");
   els.adminTokenInput.value = "";
   els.authErrorText.classList.add("is-hidden");
+  if (lastFocusedBeforeModal && typeof lastFocusedBeforeModal.focus === "function") {
+    lastFocusedBeforeModal.focus();
+  }
+  lastFocusedBeforeModal = null;
+}
+
+function closeResetModal() {
+  els.resetModal.classList.add("is-hidden");
+  if (lastFocusedBeforeModal && typeof lastFocusedBeforeModal.focus === "function") {
+    lastFocusedBeforeModal.focus();
+  }
+  lastFocusedBeforeModal = null;
 }
 
 async function exchangeAdminToken(token) {
@@ -376,6 +480,10 @@ function renderProfiles() {
     deleteBtn.className = "btn btn-danger-outline btn-sm";
     deleteBtn.textContent = "Delete";
     deleteBtn.addEventListener("click", async () => {
+      if (!window.confirm(`Delete profile "${profile.name}" and its local browser session data?`)) {
+        return;
+      }
+      deleteBtn.disabled = true;
       try {
         await apiRequest(`/api/profiles/${encodeURIComponent(profile.id)}`, {
           method: "DELETE",
@@ -383,6 +491,7 @@ function renderProfiles() {
         showToast(`Profile "${profile.name}" deleted`);
         await refreshAll();
       } catch (err) {
+        deleteBtn.disabled = false;
         showToast(err.message, true);
       }
     });
@@ -438,6 +547,10 @@ function renderClientsAndSelectors() {
         revokeBtn.className = "btn btn-danger-outline btn-sm";
         revokeBtn.textContent = "Revoke";
         revokeBtn.addEventListener("click", async () => {
+          if (!window.confirm(`Revoke MCP client "${client.name}" and all of its active origin policies?`)) {
+            return;
+          }
+          revokeBtn.disabled = true;
           try {
             await apiRequest(`/api/clients/${encodeURIComponent(client.id)}`, {
               method: "DELETE",
@@ -445,6 +558,7 @@ function renderClientsAndSelectors() {
             showToast(`Client "${client.name}" revoked`);
             await refreshAll();
           } catch (err) {
+            revokeBtn.disabled = false;
             showToast(err.message, true);
           }
         });
@@ -548,6 +662,10 @@ function renderPolicies() {
     revokeBtn.className = "btn btn-danger-outline btn-sm";
     revokeBtn.textContent = "Revoke";
     revokeBtn.addEventListener("click", async () => {
+      if (!window.confirm(`Revoke policy granting access to ${policy.origin}?`)) {
+        return;
+      }
+      revokeBtn.disabled = true;
       try {
         await apiRequest(`/api/policies/${encodeURIComponent(policy.id)}`, {
           method: "DELETE",
@@ -555,6 +673,7 @@ function renderPolicies() {
         showToast(`Revoked policy for ${policy.origin}`);
         await refreshAll();
       } catch (err) {
+        revokeBtn.disabled = false;
         showToast(err.message, true);
       }
     });
@@ -602,7 +721,7 @@ function renderApprovals() {
 
     const meta = document.createElement("p");
     meta.className = "list-item-meta";
-    meta.textContent = `Target: ${approval.targetSummary} · Client: ${approval.clientId} · Profile: ${approval.profileId} · Expires: ${formatTimestamp(approval.expiresAt)}`;
+    meta.textContent = `Target: ${approval.targetSummary} · Client: ${formatClientDisplay(approval.clientId)} · Profile: ${formatProfileDisplay(approval.profileId)} · Expires: ${formatTimestamp(approval.expiresAt)}`;
 
     main.appendChild(title);
     main.appendChild(meta);
@@ -682,10 +801,10 @@ function renderPrivacy() {
     tdAction.textContent = row.action;
 
     const tdClient = document.createElement("td");
-    tdClient.textContent = row.clientId || "—";
+    tdClient.textContent = formatClientDisplay(row.clientId);
 
     const tdProfile = document.createElement("td");
-    tdProfile.textContent = row.profileId || "—";
+    tdProfile.textContent = formatProfileDisplay(row.profileId);
 
     const tdOrigin = document.createElement("td");
     tdOrigin.className = "mono-cell";
@@ -719,9 +838,33 @@ function renderPrivacy() {
 async function loadApprovals() {
   const filter = els.approvalStatusFilter.value;
   const query = filter ? `?status=${encodeURIComponent(filter)}` : "";
-  const data = await apiRequest(`/api/approvals${query}`);
-  state.approvals = data.approvals || [];
+  const [filteredRes, pendingRes] = await Promise.all([
+    apiRequest(`/api/approvals${query}`),
+    filter === "pending"
+      ? Promise.resolve(null)
+      : apiRequest("/api/approvals?status=pending"),
+  ]);
+  state.approvals = filteredRes.approvals || [];
+  const pendingList = filter === "pending" ? state.approvals : (pendingRes && pendingRes.approvals) || [];
+  updatePendingCountBadge(pendingList.length);
   renderApprovals();
+}
+
+async function pollPendingApprovalsBadge() {
+  if (!state.authenticated || document.hidden) {
+    return;
+  }
+  try {
+    if (state.activeTab === "approvals") {
+      await loadApprovals();
+      return;
+    }
+    const res = await apiRequest("/api/approvals?status=pending");
+    const pendingList = res.approvals || [];
+    updatePendingCountBadge(pendingList.length);
+  } catch {
+    // Polling errors are handled silently until explicit operator interaction.
+  }
 }
 
 async function refreshAll() {
@@ -759,10 +902,47 @@ async function refreshAll() {
 
 /* Event Wiring */
 function bindEvents() {
-  document.querySelectorAll(".tab-btn").forEach((btn) => {
+  const tabButtons = Array.from(document.querySelectorAll(".tab-btn"));
+  tabButtons.forEach((btn, idx) => {
     btn.addEventListener("click", () => {
       setActiveTab(btn.dataset.tab || "overview");
     });
+
+    btn.addEventListener("keydown", (event) => {
+      if (tabButtons.length === 0) {
+        return;
+      }
+      let nextIdx = -1;
+      if (event.key === "ArrowRight") {
+        nextIdx = (idx + 1) % tabButtons.length;
+      } else if (event.key === "ArrowLeft") {
+        nextIdx = (idx - 1 + tabButtons.length) % tabButtons.length;
+      } else if (event.key === "Home") {
+        nextIdx = 0;
+      } else if (event.key === "End") {
+        nextIdx = tabButtons.length - 1;
+      }
+
+      if (nextIdx >= 0) {
+        event.preventDefault();
+        const nextTab = tabButtons[nextIdx];
+        setActiveTab(nextTab.dataset.tab || "overview", { focus: true });
+      }
+    });
+  });
+
+  window.addEventListener("hashchange", () => {
+    setActiveTab(resolveTabFromHash(), { updateHash: false });
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !els.resetModal.classList.contains("is-hidden")) {
+      event.preventDefault();
+      closeResetModal();
+      return;
+    }
+    trapModalTabKey(event, els.resetModal);
+    trapModalTabKey(event, els.authModal);
   });
 
   els.themeToggleBtn.addEventListener("click", toggleTheme);
@@ -788,12 +968,18 @@ function bindEvents() {
   });
 
   els.stopDaemonBtn.addEventListener("click", async () => {
+    if (!window.confirm("Stop the local HansOn daemon? Running Chromium sessions will stay alive.")) {
+      return;
+    }
+    els.stopDaemonBtn.disabled = true;
     try {
       await apiRequest("/api/daemon/stop", { method: "POST" });
+      stopPolling();
       showToast("Daemon stopping; running Chromium sessions remain alive");
       els.daemonHealthBadge.textContent = "Stopped";
       els.daemonHealthBadge.className = "badge badge-neutral";
     } catch (err) {
+      els.stopDaemonBtn.disabled = false;
       showToast(err.message, true);
     }
   });
@@ -896,6 +1082,11 @@ function bindEvents() {
   els.exportPrivacyBtn.addEventListener("click", async () => {
     try {
       const response = await fetch("/api/privacy/export", { credentials: "same-origin" });
+      if (response.status === 401) {
+        state.authenticated = false;
+        openAuthModal("Session expired. Enter your admin token to export privacy metadata.");
+        return;
+      }
       if (!response.ok) {
         throw new Error(`Export failed (${response.status})`);
       }
@@ -915,13 +1106,14 @@ function bindEvents() {
   });
 
   els.openResetModalBtn.addEventListener("click", () => {
+    lastFocusedBeforeModal = document.activeElement;
     els.resetConfirmInput.value = "";
     els.resetModal.classList.remove("is-hidden");
     els.resetConfirmInput.focus();
   });
 
   els.cancelResetBtn.addEventListener("click", () => {
-    els.resetModal.classList.add("is-hidden");
+    closeResetModal();
   });
 
   els.resetForm.addEventListener("submit", async (event) => {
@@ -937,7 +1129,7 @@ function bindEvents() {
         method: "POST",
         body: JSON.stringify({ confirm }),
       });
-      els.resetModal.classList.add("is-hidden");
+      closeResetModal();
       showToast("Local guest data reset");
       await refreshAll();
     } catch (err) {
@@ -965,12 +1157,14 @@ function bindEvents() {
 async function bootstrap() {
   initTheme();
   bindEvents();
+  setActiveTab(resolveTabFromHash(), { updateHash: false });
 
   // If opened with ?token= directly, exchange into HttpOnly cookie and strip token from URL bar.
   const params = new URLSearchParams(window.location.search);
   const queryToken = params.get("token");
   if (queryToken) {
-    window.history.replaceState({}, "", window.location.pathname);
+    const cleanUrl = `${window.location.pathname}${window.location.hash}`;
+    window.history.replaceState({}, "", cleanUrl);
     const ok = await exchangeAdminToken(queryToken.trim());
     if (!ok) {
       openAuthModal("Bootstrap token was rejected.");
@@ -981,10 +1175,8 @@ async function bootstrap() {
   await refreshAll();
 
   state.pollTimer = window.setInterval(() => {
-    if (state.authenticated && state.activeTab === "approvals") {
-      void loadApprovals();
-    }
-  }, 5000);
+    void pollPendingApprovalsBadge();
+  }, 8000);
 }
 
 void bootstrap();

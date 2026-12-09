@@ -36,6 +36,7 @@ export type ParsedCliCommand =
     }
   | { command: "profile"; subcommand: "stop"; profileId: string; port?: number; json: boolean }
   | { command: "profile"; subcommand: "status"; profileId: string; port?: number; json: boolean }
+  | { command: "profile"; subcommand: "delete"; profileId: string; port?: number; json: boolean }
   | { command: "token"; subcommand: "create"; name: string; port?: number; json: boolean }
   | { command: "token"; subcommand: "list"; port?: number; json: boolean }
   | { command: "token"; subcommand: "revoke"; clientId: string; port?: number; json: boolean }
@@ -66,7 +67,7 @@ export type ParsedCliCommand =
       json: boolean;
     }
   | { command: "approvals"; subcommand: "deny"; approvalId: string; port?: number; json: boolean }
-  | { command: "mcp"; clientId: string }
+  | { command: "mcp"; clientId: string; port?: number }
   | { command: "doctor"; port?: number; json: boolean; fixStale: boolean }
   | { command: "help" }
   | { command: "version" };
@@ -299,10 +300,25 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
       };
     }
 
+    case "delete": {
+      const { positionals, flags } = extractArgs(subRest, {
+        valueFlags: new Set(["--port"]),
+        booleanFlags: new Set(["--json"]),
+      });
+      requireExactPositionals(positionals, 1, "hanson profile delete <id> [--json]");
+      return {
+        command: "profile",
+        subcommand: "delete",
+        profileId: parseProfileId(positionals[0] ?? ""),
+        port: parseOptionalPort(flags),
+        json: getBooleanFlag(flags, "--json"),
+      };
+    }
+
     default:
       throw new HansonError(
         "VALIDATION_ERROR",
-        `Unknown profile subcommand "${subcommand}". Expected: list, create, launch, stop, status`
+        `Unknown profile subcommand "${subcommand}". Expected: list, create, launch, stop, status, delete`
       );
   }
 }
@@ -578,17 +594,19 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
 
     case "mcp": {
       const { positionals, flags } = extractArgs(rest, {
-        valueFlags: new Set(["--client"]),
+        valueFlags: new Set(["--client", "--port"]),
         booleanFlags: new Set(["--stdio"]),
       });
-      requireExactPositionals(positionals, 0, "hanson mcp --client <id>");
+      requireExactPositionals(positionals, 0, "hanson mcp --client <id> [--port <n>]");
       const rawClient = getStringFlag(flags, "--client");
       if (rawClient === undefined) {
         throw new HansonError("VALIDATION_ERROR", "Missing required flag --client <id>");
       }
+      const port = parseOptionalPort(flags);
       return {
         command: "mcp",
         clientId: parseNonEmptyId(rawClient, "clientId"),
+        ...(port !== undefined ? { port } : {}),
       };
     }
 
@@ -626,15 +644,16 @@ export function formatHelp(): string {
     "  hanson up [--port <n>] [--no-open]            Start daemon, ensure guest profile & client, print MCP config",
     "  hanson start [--port <n>]                     Start daemon in the foreground",
     "  hanson status [--json]                        Show local daemon and profile status",
-    "  hanson stop                                   Stop the local daemon (keeps detached browsers running)",
+    "  hanson stop [--with-browsers]                 Stop the local daemon (keeps detached browsers by default)",
     "  hanson doctor [--json] [--fix-stale]          Run secret-free local environment diagnostics",
     "",
     "Profiles:",
     "  hanson profile list [--json]                  List browser profiles",
     "  hanson profile create <id> [--name <name>]    Create a dedicated browser profile",
-    "  hanson profile launch <id> [--headless]       Launch or reattach a profile's browser",
+    "  hanson profile launch <id> [--headless] [--url <url>]  Launch or reattach a profile's browser",
     "  hanson profile stop <id>                      Stop a profile's Chromium process",
     "  hanson profile status <id> [--json]           Inspect runtime status for a profile",
+    "  hanson profile delete <id> [--json]           Stop browser and remove a profile and its disk data",
     "",
     "Clients & Policies:",
     "  hanson token create <name>                    Create an MCP client and display its one-time bearer token",

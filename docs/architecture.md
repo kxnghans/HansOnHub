@@ -1,66 +1,68 @@
 # Architecture
 
-The repository is at the documentation stage. There are no application entry points, manifests, database schemas, or deployed services to diagram. The components below are design targets for the [delivery checklist](checklist.md).
+HansOnHub currently ships the Phase 1 local node runtime implemented in TypeScript on Bun (`src/`). Remote control-plane components remain design targets for later milestones in the [delivery checklist](checklist.md).
 
-## Local node
+## Local node (implemented)
 
 ```mermaid
 flowchart LR
-    Operator(["Operator"]) --> CLI(["hanson CLI"])
-    CLI --> Host(["Bun daemon"])
-    Client(["MCP client"]) --> MCP(["Local MCP endpoint"])
-    MCP --> Policy{{"Client and profile<br/>policy checks"}}
-    Policy --> Host
-    Host --> DB[("Local SQLite")]
-    Host --> Browser(["Dedicated Chromium<br/>via Playwright"])
-    Browser --> Profile[("Browser profile<br/>on host disk")]
-    Browser --> Site["Authorized website"]
-    Operator --> Browser
+    Operator(["Operator<br/>Browser & Terminal"]) --> CLI(["hanson CLI<br/>src/cli/index.ts"])
+    Operator --> Dashboard(["Guest Dashboard UI<br/>src/dashboard/"])
+    CLI --> Loopback{{"Loopback Host & CSRF Gate<br/>src/server/http.ts"}}
+    Dashboard --> Loopback
+    Client(["MCP Client<br/>HTTP or Stdio"]) --> McpGate{{"Bearer Auth & Policy Gate<br/>src/server/mcp-http.ts"}}
+    McpGate --> Tools(["6 Lean MCP Tools<br/>src/server/mcp-tools.ts"])
+    Loopback --> AdminAPI(["Admin REST API<br/>src/server/admin-api.ts"])
+    AdminAPI --> Store[("Local SQLite Store<br/>src/core/store.ts")]
+    Tools --> Policy{{"Default-Deny Policy Engine<br/>src/core/policy.ts"}}
+    Policy --> Store
+    Tools --> Runtime[["Browser Runtime & Op Queue<br/>src/browser/runtime.ts"]]
+    Runtime --> Interceptor{{"CDP Fetch & WS Interceptor<br/>src/browser/interceptor.ts"}}
+    Interceptor --> Chromium(["Detached Chromium<br/>src/browser/launcher.ts"])
+    Chromium --> Profile[("Dedicated Browser Profile<br/>profiles/<id>/")]
+    Chromium --> Site["Approved Website"]
+    Operator --> Chromium
 ```
 
-The TypeScript/Bun daemon owns browser lifecycle, policy checks, and local configuration. Chromium owns its persistent profile. Starting the browser independently lets the daemon reconnect after a restart. The blueprint proposes platform service supervision for later releases. The browser continues running during a daemon restart only if both process lifetime and profile reattachment hold on the target OS. See [runtime and distribution checks](review.md#runtime-and-distribution).
+### Runtime boundaries and modules
 
-The blueprint picks Chromium with `playwright-core` for page and accessibility operations and CDP request interception as a candidate for network policy enforcement. Keep browser control confined to the node. Safari profile import and movement of sessions across browsers or hosts are outside the supported runtime design. Browser storage access, device-bound sessions, and changes in browser environment can all affect portability.
+- **Contracts (`src/contracts/`)**: UI-independent domain types, Zod boundary schemas, canonical origin normalizers (HTTP/HTTPS and WebSocket), path traversal guards (`paths.ts`), and shared MCP onboarding snippet generation (`onboarding.ts`).
+- **Core persistence and policy (`src/core/`)**: `bun:sqlite` WAL database (`db.ts`, `store.ts`) storing profiles, SHA-256 hashed client bearer tokens, canonical origin grants, single-use write approvals, minimal audit logs, and telemetry settings (default `false`). `policy.ts` enforces default-deny exact origin matching across navigations, network requests, WebSocket upgrades, and interactions. `redaction.ts` strips secrets, cookies, credentials, and URL query strings from errors and diagnostics.
+- **Detached browser runtime (`src/browser/`)**: Discovers Playwright Chromium, Chrome, or Edge (`discovery.ts`) and launches Chromium detached with a dedicated `--user-data-dir` and loopback `--remote-debugging-port` persisted to `<profileId>.runtime.json` (`launcher.ts`). Connecting via `playwright-core` `connectOverCDP` lets daemon restarts detach and reattach to the same Chromium process without dropping authenticated cookies. `tab-manager.ts` isolates each `(profileId, clientId)` into an owned tab and serializes concurrent tab operations. `interceptor.ts` enforces live policy via CDP `Fetch.enable`, Playwright `context.route`, `page.routeWebSocket`, Service Worker bypass, and fail-closed `rel="noopener"` popup attribution. `page-ops.ts` bounds page text, accessibility snapshots, and screenshots, detects `needs_reauth` states, and gates writes on single-use operator approvals.
+- **Local server and guest dashboard (`src/server/`, `src/dashboard/`)**: `Bun.serve` binds strictly to loopback (`127.0.0.1` by default) and validates `Host`, exact `Origin`, and `Sec-Fetch-Site` headers against DNS rebinding and cross-port CSRF. Exposes Streamable HTTP MCP at `/mcp` (plus stdio via `hanson mcp --client <id>`), Admin REST routes at `/api/*`, and an offline, zero-CDN Guest Dashboard at `/` with strict CSP and `HttpOnly; SameSite=Strict` admin session cookies. Dashboard assets are read from disk during development and embedded via Bun text imports for compiled executables.
+- **CLI and diagnostics (`src/cli/`, `src/bootstrap.ts`)**: `hanson up` starts the loopback daemon, creates a default guest profile and initial client when absent, and prints the dashboard bootstrap URL and MCP config snippets. `hanson doctor --json` checks Bun/SQLite, local browsers, loopback port conflicts, stale daemon or browser lock files (`--fix-stale`), and MCP config state without leaking tokens, cookies, or page content.
 
-Keep the MCP interface to profile discovery, navigation, bounded page reads and screenshots, interaction, and auth status. The blueprint proposes stdio and Streamable HTTP via the official MCP SDK. The first slice can prove one local transport. Put start, onboarding, allowlist editing, diagnostics, service management, configuration, and updates in the CLI or dashboard. Machine-readable diagnostics should describe the failure without printing secrets or page content.
-
-## Connected control plane
+## Connected control plane (planned)
 
 ```mermaid
 flowchart LR
-    Client(["Remote MCP client"]) --> Relay(["Cloudflare Workers<br/>and Durable Objects"])
-    Relay --> NodeAuth{{"Paired node<br/>and client identity"}}
-    NodeAuth --> Daemon(["Bun daemon<br/>on browser host"])
+    Client(["Remote MCP Client"]) --> Relay(["Cloudflare Workers<br/>and Durable Objects"])
+    Relay --> NodeAuth{{"Paired Node &<br/>Client Identity"}}
+    NodeAuth --> Daemon(["Local Bun Daemon"])
     Daemon --> Browser(["Dedicated Chromium"])
-    User(["Operator"]) --> Dashboard(["Web dashboard / PWA"])
-    Dashboard --> Auth{{"Supabase Auth<br/>and authorization"}}
-    Auth --> DB[("Supabase Postgres<br/>control metadata")]
+    User(["Operator"]) --> Dashboard(["Web Dashboard / PWA"])
+    Dashboard --> Auth{{"Supabase Auth<br/>and Authorization"}}
+    Auth --> DB[("Supabase Postgres<br/>Control Metadata")]
     Dashboard --> Relay
 ```
 
-Remote routing comes after a local workflow works. The proposed relay forwards authorized MCP traffic over hibernatable WebSocket connections. Supabase Auth and Postgres hold the control plane, with GitHub, Google, and passkey sign-in as candidates. The daemon still enforces node, profile, and action policy. A hosted browser introduces an independent profile-custody decision. See [hosted profile custody](review.md#hosted-profile-custody).
+Remote routing comes after local dogfooding proves daily reliability. The planned relay forwards authorized MCP traffic over WebSocket connections while the local daemon remains the enforcement point for profile, origin, and write policies. Hosted browser custody stays deferred until the open questions in [review.md](review.md#hosted-profile-custody) are resolved.
 
 ## Data and permissions
 
 | Boundary | Data and access |
 | --- | --- |
-| Browser host | Chromium keeps session material in its dedicated profile. Local SQLite holds node configuration and policy. Use OS-backed secret storage where needed, with restricted filesystem permissions. |
-| Agent client | Authorized tools return only requested, policy-scoped page data. Treat page text as untrusted input. Keep raw browser control and config administration outside the agent interface. |
-| Connected control plane | Persist account, device/profile metadata, scoped policy, and minimal audit records. Cookies, session tokens, vault credentials, page payloads, screenshots, and private form inputs stay out of cloud control-plane storage, logs, and telemetry. |
-| Relay | Route authorized requests in transit. Treat page payloads passing through the relay as sensitive and prevent durable retention. Keep node pairing, grants, revocation, and approval decisions attributable to the requesting client. |
+| Browser host (`HANSON_HOME`) | Chromium keeps session cookies and storage inside `profiles/<id>/`. Local SQLite (`hanson.db`) holds profiles, hashed bearer tokens, origin policies, write approvals, settings, and minimal audit logs. Deleting a profile removes its on-disk profile directory. |
+| Agent client (`/mcp` and stdio) | Authenticated via Bearer token (HTTP) or active client ID (stdio), re-checked on every tool call. Limited to 6 tools (`list_profiles`, `session_status`, `navigate`, `read_page`, `screenshot`, `interact`). Page text carries an untrusted-content marker; raw CDP and admin config stay outside the agent surface. |
+| Audit and diagnostics | Audit rows store only timestamps, IDs, action names, canonical origins (scheme, host, port), decisions, and reason codes. Full URLs, query parameters, cookies, tokens, passwords, and page bodies are excluded. |
+| Connected control plane (planned) | Will store account, device/profile metadata, scoped policies, and minimal audit records only. Cookies, session tokens, vault credentials, page payloads, screenshots, and private form inputs stay out of cloud storage and telemetry. |
 
-Restrict local HTTP to loopback and require a trustworthy client identity before exposing session capabilities. Enforce scope at the node for navigations and relevant browser requests, including redirects, embedded content, and popups. Bind a write approval to the client, profile, target, and specific action. If the policy cannot establish that an action is allowed, deny it or ask for operator review. The [policy questions](review.md#policy-and-approval) cover what the implementation must prove before making broader enforcement claims.
+## Stack status
 
-## Stack decisions
-
-| Area | Proposed choice and reason |
+| Area | Choice and current status |
 | --- | --- |
-| Local executable | TypeScript and Bun first. Sharing a language with the planned web and relay reduces handoffs, and the browser integration motivates Playwright over a new Go or Rust CDP layer. Prove the runtime from source, then test Bun's standalone build on target systems. [Bun executable docs](https://bun.sh/docs/compiler/executables) |
-| Local persistence and browser | `bun:sqlite` for local control data and a separate, browser-managed Chromium profile for session persistence. Test browser discovery, restart, and supported OS behavior before expanding distribution. |
-| Public landing page | Recommend Next.js and Tailwind as a static export on Cloudflare Pages for public product copy, the demo, and onboarding. This is a proposal from the current discussion. The blueprint suggests TanStack Start or Astro + React. Revisit the authenticated dashboard hosting when it needs server features. [Cloudflare Pages static Next.js guide](https://developers.cloudflare.com/pages/framework-guides/nextjs/deploy-a-static-nextjs-site/) |
-| Web dashboard | Start with a responsive dashboard that can become a PWA. Distinguish local guest setup from the later signed-in, cross-node control plane. |
-| Native mobile | Expo / React Native is a candidate for a later iOS and Android companion for session health and approvals. Validate the need against the responsive dashboard before creating an app. Native phones would act as controllers in this design. [Expo project docs](https://docs.expo.dev/get-started/create-a-project/) |
-| Relay and cloud data | Cloudflare Workers and Durable Objects for the relay. Supabase for identity and metadata. Evaluate relay costs, audit storage, and isolation during the connected milestone. |
-| Billing and telemetry | Stripe is the candidate for paid tiers. PostHog is the candidate for disclosed telemetry with an opt-out control. Keep URLs, page content, and personal identifiers out of analytics events. |
-
-Add a workspace and Turborepo when multiple maintained packages need shared tasks. Keep TypeScript contracts independent of any UI when the daemon and a second client need them. The blueprint reserves Go with `tsnet` or a small Rust sidecar for later needs demonstrated by networking, performance, or isolation measurements.
+| Local runtime and CLI | TypeScript on Bun (`bun:sqlite`, `Bun.serve`, `bun build --compile`). Verified from source and as a compiled Windows executable (`dist/hanson.exe`). |
+| Browser engine | Dedicated Chromium via `playwright-core` `connectOverCDP` plus CDP `Fetch.enable` and `routeWebSocket`. Verified on Windows with Playwright Chromium. |
+| MCP transport | Official `@modelcontextprotocol/sdk` (`WebStandardStreamableHTTPServerTransport` at `/mcp` and `StdioServerTransport` via `hanson mcp`). Verified with the SDK client. |
+| Local guest dashboard | Static HTML, CSS, and vanilla ES module JS served offline over loopback with strict CSP and zero external CDN calls. |
+| Public site, relay, and billing | Planned for Phase 2+ (Cloudflare Pages/Workers, Supabase, Stripe, optional PostHog with opt-out). Local `telemetryEnabled` defaults to `false` with zero outbound network telemetry in Phase 1. |

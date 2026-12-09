@@ -90,18 +90,6 @@ export async function startLocalDaemon(
   const host = options.host ?? HANSON_DEFAULT_HOST;
   const port = options.port ?? resolveHansonPort();
 
-  const daemon = new DaemonServer({
-    homeDir: runtime.homeDir,
-    host,
-    port,
-    store: runtime.store,
-    policy: runtime.policy,
-    browser: runtime.browser,
-    adminToken: options.adminToken,
-  });
-
-  await daemon.start();
-
   let stopPromise: Promise<void> | null = null;
   const cleanupSignals: Array<() => void> = [];
 
@@ -125,6 +113,24 @@ export async function startLocalDaemon(
 
     return stopPromise;
   };
+
+  const daemon = new DaemonServer({
+    homeDir: runtime.homeDir,
+    host,
+    port,
+    store: runtime.store,
+    policy: runtime.policy,
+    browser: runtime.browser,
+    adminToken: options.adminToken,
+    onRequestStop: (stopOpts) => stop(stopOpts),
+  });
+
+  try {
+    await daemon.start();
+  } catch (err) {
+    await runtime.dispose({ stopBrowsers: false }).catch(() => {});
+    throw err;
+  }
 
   if (options.installSignalHandlers) {
     const signals: NodeJS.Signals[] = ["SIGINT", "SIGTERM"];

@@ -1,17 +1,18 @@
-import { HANSON_DEFAULT_HOST } from "../contracts/paths";
+import {
+  REDACTED_TOKEN_PLACEHOLDER,
+  buildOnboardingConfig,
+} from "../contracts/onboarding";
 import type {
   ClientRecord,
   CreatedClientResult,
   DaemonStatusResponse,
-  OnboardingConfigResponse,
   OriginPolicyRecord,
   ProfileRecord,
   WriteApprovalRecord,
 } from "../contracts/types";
 import type { ProfileRuntimeStatusResponse } from "./client";
 
-/** Placeholder used in MCP snippets whenever a one-time token is not being newly minted. */
-export const REDACTED_TOKEN_PLACEHOLDER = "<YOUR_HANSON_TOKEN>";
+export { REDACTED_TOKEN_PLACEHOLDER, buildOnboardingConfig };
 
 /** Serialize any CLI result consistently as pretty-printed JSON. */
 export function formatJson(value: unknown): string {
@@ -31,62 +32,6 @@ function formatUptime(seconds: number): string {
     return `${minutes}m ${secs}s`;
   }
   return `${secs}s`;
-}
-
-/**
- * Build loopback MCP onboarding configuration snippets for Streamable HTTP and stdio clients.
- * Uses a safe placeholder unless the caller explicitly provides a one-time token during creation.
- */
-export function buildOnboardingConfig(options: {
-  port: number;
-  host?: string;
-  clientId?: string;
-  oneTimeToken?: string;
-}): OnboardingConfigResponse {
-  const host = options.host ?? HANSON_DEFAULT_HOST;
-  const dashboardUrl = `http://${host}:${options.port}/`;
-  const mcpHttpUrl = `http://${host}:${options.port}/mcp`;
-  const clientId = options.clientId ?? "<CLIENT_ID>";
-  const bearerValue = options.oneTimeToken ?? REDACTED_TOKEN_PLACEHOLDER;
-  const stdioCommand = `hanson mcp --client ${clientId}`;
-
-  const streamableHttpJson = JSON.stringify(
-    {
-      mcpServers: {
-        hanson: {
-          url: mcpHttpUrl,
-          headers: {
-            Authorization: `Bearer ${bearerValue}`,
-          },
-        },
-      },
-    },
-    null,
-    2
-  );
-
-  const stdioJson = JSON.stringify(
-    {
-      mcpServers: {
-        hanson: {
-          command: "hanson",
-          args: ["mcp", "--client", clientId],
-        },
-      },
-    },
-    null,
-    2
-  );
-
-  return {
-    mcpHttpUrl,
-    dashboardUrl,
-    stdioCommand,
-    snippets: {
-      streamableHttpJson,
-      stdioJson,
-    },
-  };
 }
 
 /** Format daemon status cleanly for terminal display or `--json` output. */

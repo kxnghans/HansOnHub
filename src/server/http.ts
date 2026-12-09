@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { HansonError, isHansonError } from "../contracts/index.ts";
+import { HansonError, formatLoopbackUrl, isHansonError } from "../contracts/index.ts";
 import embeddedIndexHtml from "../dashboard/index.html" with { type: "text" };
 import embeddedStylesCss from "../dashboard/styles.css" with { type: "text" };
 import embeddedAppJs from "../dashboard/app.js" with { type: "text" };
@@ -88,7 +88,42 @@ export function isAllowedLoopbackHostHeader(hostHeader: string | null): boolean 
 }
 
 /**
- * Validate an Origin header when present on mutating API calls to block cross-site requests.
+ * Validate an Origin header against the exact bound loopback origin (scheme + host + port)
+ * to block cross-port loopback CSRF attacks against host-scoped SameSite=Strict cookies.
+ */
+export function isAllowedExactOriginHeader(
+  originHeader: string | null,
+  expectedOrigin: string,
+  requirePresent: boolean
+): boolean {
+  if (!originHeader) {
+    return !requirePresent;
+  }
+
+  try {
+    const parsed = new URL(originHeader.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    return parsed.origin.toLowerCase() === expectedOrigin.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Reject cross-site or same-site (cross-port) browser fetch metadata headers on admin mutations.
+ */
+export function isAllowedSecFetchSiteHeader(secFetchSite: string | null): boolean {
+  if (!secFetchSite) {
+    return true;
+  }
+  const normalized = secFetchSite.trim().toLowerCase();
+  return normalized === "same-origin" || normalized === "none";
+}
+
+/**
+ * Legacy helper retained for compatibility; checks loopback origin syntax.
  */
 export function isAllowedLoopbackOriginHeader(originHeader: string | null): boolean {
   if (!originHeader) {
@@ -305,6 +340,5 @@ export function serveDashboardStatic(
  * Format a loopback URL safely, wrapping IPv6 ::1 in brackets.
  */
 export function formatLoopbackBaseUrl(host: string, port: number): string {
-  const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
-  return `http://${formattedHost}:${port}`;
+  return formatLoopbackUrl(host, port);
 }

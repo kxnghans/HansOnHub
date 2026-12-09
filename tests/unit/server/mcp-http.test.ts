@@ -341,4 +341,42 @@ describe("Live MCP Streamable HTTP roundtrip against DaemonServer", () => {
       })
     ).rejects.toThrow(/missing or revoked/i);
   });
+
+  it("blocks tool calls mid-session as soon as a client is revoked", async () => {
+    const profile = store.createProfile({
+      id: "revoke-mid",
+      name: "Revoke Mid",
+      userDataDir: path.join(homeDir, "profiles", "revoke-mid"),
+    });
+    const createdClient = store.createClient("Mid Session Agent");
+    store.upsertPolicy({
+      clientId: createdClient.client.id,
+      profileId: profile.id,
+      origin: "https://portal.example.test",
+      readAllowed: true,
+      interactMode: "deny",
+    });
+
+    const transport = new StreamableHTTPClientTransport(mcpUrl, {
+      requestInit: {
+        headers: { Authorization: `Bearer ${createdClient.token}` },
+      },
+    });
+    const client = new Client({ name: "mid-revoke", version: "1.0.0" });
+    await client.connect(transport);
+
+    try {
+      const okBefore = await client.callTool({ name: "list_profiles", arguments: {} });
+      expect(okBefore.isError).not.toBe(true);
+
+      store.revokeClient(createdClient.client.id);
+
+      // HTTP transport immediately rejects revoked bearer tokens with 401.
+      await expect(
+        client.callTool({ name: "list_profiles", arguments: {} })
+      ).rejects.toThrow();
+    } finally {
+      await client.close().catch(() => {});
+    }
+  });
 });

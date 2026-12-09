@@ -275,12 +275,20 @@ export class SqliteStateStore implements IStateStore {
     }
 
     const now = nowIso();
-    this.db
-      .query(
-        `INSERT INTO profiles (id, name, user_data_dir, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?)`
-      )
-      .run(parsedId.data, parsedName.data, userDataDir, now, now);
+    try {
+      this.db
+        .query(
+          `INSERT INTO profiles (id, name, user_data_dir, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?)`
+        )
+        .run(parsedId.data, parsedName.data, userDataDir, now, now);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      if (msg.includes("UNIQUE") || msg.includes("PRIMARY KEY")) {
+        throw new HansonError("PROFILE_ALREADY_EXISTS", `Profile '${parsedId.data}' already exists`);
+      }
+      throw err;
+    }
 
     return {
       id: parsedId.data,
@@ -388,15 +396,45 @@ export class SqliteStateStore implements IStateStore {
     return null;
   }
 
+  /**
+   * Transactionally revoke a client along with its active origin policies and pending approvals
+   * so mid-session tokens/stdio connections immediately lose all capabilities.
+   */
   public revokeClient(clientId: string): boolean {
-    const result = this.db
-      .query(
-        `UPDATE clients
-         SET revoked_at = ?
-         WHERE id = ? AND revoked_at IS NULL`
-      )
-      .run(nowIso(), clientId);
-    return result.changes > 0;
+    const revokeTx = this.db.transaction((targetClientId: string): boolean => {
+      const now = nowIso();
+      const result = this.db
+        .query(
+          `UPDATE clients
+           SET revoked_at = ?
+           WHERE id = ? AND revoked_at IS NULL`
+        )
+        .run(now, targetClientId);
+
+      if (result.changes === 0) {
+        return false;
+      }
+
+      this.db
+        .query(
+          `UPDATE origin_policies
+           SET revoked_at = ?, updated_at = ?
+           WHERE client_id = ? AND revoked_at IS NULL`
+        )
+        .run(now, now, targetClientId);
+
+      this.db
+        .query(
+          `UPDATE write_approvals
+           SET status = 'denied', decided_at = ?
+           WHERE client_id = ? AND status = 'pending'`
+        )
+        .run(now, targetClientId);
+
+      return true;
+    });
+
+    return revokeTx(clientId);
   }
 
   // --- Origin Policies ---
@@ -410,27 +448,29 @@ export class SqliteStateStore implements IStateStore {
     const params: string[] = [];
 
     if (filter?.clientId) {
-      conditions.push("client_id = ?");
+      conditions.push("p.client_id = ?");
       params.push(filter.clientId);
     }
     if (filter?.profileId) {
-      conditions.push("profile_id = ?");
+      conditions.push("p.profile_id = ?");
       params.push(filter.profileId);
     }
     if (filter?.activeOnly) {
-      conditions.push("revoked_at IS NULL");
-      conditions.push("(expires_at IS NULL OR expires_at > ?)");
+      conditions.push("p.revoked_at IS NULL");
+      conditions.push("c.revoked_at IS NULL");
+      conditions.push("(p.expires_at IS NULL OR p.expires_at > ?)");
       params.push(nowIso());
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
     const rows = this.db
       .query<OriginPolicyRow, string[]>(
-        `SELECT id, client_id, profile_id, origin, read_allowed, interact_mode,
-                created_at, updated_at, expires_at, revoked_at
-         FROM origin_policies
+        `SELECT p.id, p.client_id, p.profile_id, p.origin, p.read_allowed, p.interact_mode,
+                p.created_at, p.updated_at, p.expires_at, p.revoked_at
+         FROM origin_policies p
+         INNER JOIN clients c ON c.id = p.client_id
          ${whereClause}
-         ORDER BY created_at ASC`
+         ORDER BY p.created_at ASC`
       )
       .all(...params);
 
@@ -491,61 +531,43 @@ export class SqliteStateStore implements IStateStore {
 
     const now = nowIso();
     const readInt = params.readAllowed ? 1 : 0;
+    const candidateId = `pol_${randomHex(8)}`;
 
-    // Re-granting a previously revoked origin clears revoked_at in place to preserve uniqueness.
-    const existing = this.db
-      .query<OriginPolicyRow, [string, string, string]>(
-        `SELECT id, client_id, profile_id, origin, read_allowed, interact_mode,
-                created_at, updated_at, expires_at, revoked_at
-         FROM origin_policies
-         WHERE client_id = ? AND profile_id = ? AND origin = ?`
-      )
-      .get(params.clientId, params.profileId, canonicalOrigin);
-
-    if (existing) {
-      this.db
-        .query(
-          `UPDATE origin_policies
-           SET read_allowed = ?, interact_mode = ?, updated_at = ?, expires_at = ?, revoked_at = NULL
-           WHERE id = ?`
-        )
-        .run(readInt, parsedMode.data, now, expiresAt, existing.id);
-
-      return {
-        id: existing.id,
-        clientId: existing.client_id,
-        profileId: existing.profile_id,
-        origin: existing.origin,
-        readAllowed: params.readAllowed,
-        interactMode: parsedMode.data,
-        createdAt: existing.created_at,
-        updatedAt: now,
-        expiresAt,
-        revokedAt: null,
-      };
-    }
-
-    const id = `pol_${randomHex(8)}`;
-    this.db
-      .query(
+    // Atomic upsert avoids check-then-insert races and clears revoked_at when re-granting an origin.
+    const row = this.db
+      .query<
+        OriginPolicyRow,
+        [string, string, string, string, number, string, string, string, string | null]
+      >(
         `INSERT INTO origin_policies
           (id, client_id, profile_id, origin, read_allowed, interact_mode, created_at, updated_at, expires_at, revoked_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+         ON CONFLICT(client_id, profile_id, origin) DO UPDATE SET
+           read_allowed = excluded.read_allowed,
+           interact_mode = excluded.interact_mode,
+           updated_at = excluded.updated_at,
+           expires_at = excluded.expires_at,
+           revoked_at = NULL
+         RETURNING id, client_id, profile_id, origin, read_allowed, interact_mode,
+                   created_at, updated_at, expires_at, revoked_at`
       )
-      .run(id, params.clientId, params.profileId, canonicalOrigin, readInt, parsedMode.data, now, now, expiresAt);
+      .get(
+        candidateId,
+        params.clientId,
+        params.profileId,
+        canonicalOrigin,
+        readInt,
+        parsedMode.data,
+        now,
+        now,
+        expiresAt
+      );
 
-    return {
-      id,
-      clientId: params.clientId,
-      profileId: params.profileId,
-      origin: canonicalOrigin,
-      readAllowed: params.readAllowed,
-      interactMode: parsedMode.data,
-      createdAt: now,
-      updatedAt: now,
-      expiresAt,
-      revokedAt: null,
-    };
+    if (!row) {
+      throw new HansonError("INTERNAL_ERROR", "Failed to persist origin policy");
+    }
+
+    return mapPolicyRow(row);
   }
 
   public revokePolicy(clientId: string, profileId: string, origin: string): boolean {
@@ -824,7 +846,8 @@ export class SqliteStateStore implements IStateStore {
   }
 
   public listAudit(limit = 100): AuditLogRecord[] {
-    const boundedLimit = Math.max(1, Math.min(1000, Math.floor(limit)));
+    const safeLimit = Number.isFinite(limit) ? limit : 100;
+    const boundedLimit = Math.max(1, Math.min(1000, Math.floor(safeLimit)));
     const rows = this.db
       .query<AuditLogRow, [number]>(
         `SELECT id, ts, client_id, profile_id, action, origin, decision, reason_code

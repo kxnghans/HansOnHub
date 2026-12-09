@@ -1,11 +1,10 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { z } from "zod";
 import {
   HansonError,
+  InteractToolInputShape,
   NavigateInputSchema,
   ReadPageInputSchema,
-  SafeIdentifierSchema,
   ScreenshotInputSchema,
   SessionStatusInputSchema,
   isHansonError,
@@ -20,15 +19,6 @@ import {
 
 const DEFAULT_MAX_TEXT_CHARS = 16_384;
 const DEFAULT_MAX_SNAPSHOT_CHARS = 16_384;
-
-const McpInteractInputShape = {
-  profileId: SafeIdentifierSchema,
-  type: z.enum(["click", "fill", "type", "select", "press", "submit"]),
-  selector: z.string().trim().min(1).max(512),
-  value: z.string().max(4096).optional(),
-  key: z.string().max(64).optional(),
-  approvalId: z.string().trim().min(1).max(128).optional(),
-};
 
 export interface McpToolsOptions {
   clientId: string;
@@ -96,11 +86,15 @@ function handleToolError(params: {
           ? "deny"
           : "error";
 
+    const resolvedOrigin =
+      origin ??
+      safeOriginFromUrl(typeof err.details?.origin === "string" ? err.details.origin : null);
+
     store.appendAudit({
       clientId,
       profileId,
       action,
-      origin,
+      origin: resolvedOrigin,
       decision,
       reasonCode: err.code,
     });
@@ -158,7 +152,19 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     version: "0.1.0",
   });
 
+  /**
+   * Verify on every tool invocation that the client still exists and has not been revoked
+   * (critical for long-lived stdio MCP sessions where auth is not re-checked per HTTP request).
+   */
+  const assertActiveClient = (): void => {
+    const client = store.getClient(clientId);
+    if (!client || client.revokedAt !== null) {
+      throw new HansonError("UNAUTHORIZED", "MCP client has been revoked or removed");
+    }
+  };
+
   const assertProfileVisible = (profileId: string, requireRead = false) => {
+    assertActiveClient();
     const profile = store.getProfile(profileId);
     if (!profile) {
       throw new HansonError("PROFILE_NOT_FOUND", `Profile "${profileId}" does not exist`);
@@ -195,6 +201,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     },
     async () => {
       try {
+        assertActiveClient();
         const policies = store.listPolicies({ clientId, activeOnly: true });
         const activeIds = new Set(await browser.listActiveProfileIds());
 
@@ -322,6 +329,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     async (args) => {
       const targetOrigin = safeOriginFromUrl(args.url);
       try {
+        assertActiveClient();
         const profile = store.getProfile(args.profileId);
         if (!profile) {
           throw new HansonError("PROFILE_NOT_FOUND", `Profile "${args.profileId}" does not exist`);
@@ -522,14 +530,15 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       title: "Interact",
       description:
         "Perform a policy-gated interaction on this client's current approved page. Returns APPROVAL_REQUIRED with an approvalId when operator approval is needed.",
-      inputSchema: McpInteractInputShape,
+      inputSchema: InteractToolInputShape,
     },
     async (args) => {
+      const normalizedType = normalizeInteractType(args.type);
       try {
         assertProfileVisible(args.profileId, false);
 
         const action: InteractAction = {
-          type: normalizeInteractType(args.type),
+          type: normalizedType,
           selector: args.selector,
           value: args.value,
           key: args.key,
@@ -616,7 +625,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           store,
           clientId,
           profileId: args.profileId,
-          action: `mcp.interact.${args.type}`,
+          action: `mcp.interact.${normalizedType}`,
           origin: null,
         });
       }

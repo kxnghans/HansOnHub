@@ -408,4 +408,42 @@ describe("SqliteStateStore", () => {
       store.close();
     }
   });
+
+  it("transactionally revokes policies and denies pending approvals when revoking a client, and guards listAudit(NaN)", () => {
+    const store = new SqliteStateStore(createTempDbPath());
+    try {
+      const profile = store.createProfile({
+        id: "tx-prof",
+        name: "TX Profile",
+        userDataDir: "/tmp/tx-prof",
+      });
+      const { client } = store.createClient("Revocable Agent");
+
+      store.upsertPolicy({
+        clientId: client.id,
+        profileId: profile.id,
+        origin: "https://portal.example.com",
+        readAllowed: true,
+        interactMode: "approve",
+      });
+      const pending = store.createApproval({
+        clientId: client.id,
+        profileId: profile.id,
+        origin: "https://portal.example.com",
+        actionType: "click",
+        targetSummary: "click #submit",
+        targetHash: "deadbeef",
+      });
+
+      expect(store.listPolicies({ activeOnly: true })).toHaveLength(1);
+      expect(store.revokeClient(client.id)).toBe(true);
+      expect(store.listPolicies({ activeOnly: true })).toHaveLength(0);
+      expect(store.getApproval(pending.id)?.status).toBe("denied");
+
+      // Non-finite audit limits fall back cleanly without throwing SQLite errors.
+      expect(Array.isArray(store.listAudit(Number.NaN))).toBe(true);
+    } finally {
+      store.close();
+    }
+  });
 });
