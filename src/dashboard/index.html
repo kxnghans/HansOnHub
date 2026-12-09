@@ -16,16 +16,17 @@
 
     <header class="console-head">
       <div class="console-head-inner">
-        <a class="brand" href="#overview" data-nav-target="overview">
-          <span class="brand-mark" aria-hidden="true">H</span>
-          <span class="brand-name">HansOnHub</span>
-        </a>
-
-        <div class="console-controls">
+        <div class="console-head-primary">
+          <a class="brand" href="#overview" data-nav-target="overview">
+            <span class="brand-mark" aria-hidden="true">H</span>
+            <span class="brand-name">HansOnHub</span>
+          </a>
           <span id="loopback-badge" class="badge good" title="Bound strictly to local loopback">
             Local loopback
           </span>
+        </div>
 
+        <div class="console-controls">
           <div class="direction-control">
             <label class="sr-only" for="direction-select">Visual direction</label>
             <select id="direction-select" class="direction-select" aria-label="Visual direction">
@@ -39,7 +40,7 @@
             Refresh
           </button>
 
-          <button id="stop-daemon-btn" class="button small danger" type="button">
+          <button id="stop-daemon-btn" class="button small danger stop-btn" type="button">
             Stop daemon
           </button>
         </div>
@@ -261,7 +262,8 @@
                 <div id="profiles-list" class="items"></div>
                 <div class="panel-footer">
                   <button class="text-link" type="button" data-nav-target="clients">
-                    Review origin grants
+                    <span>Review origin grants</span>
+                    <span class="link-arrow" aria-hidden="true">&#x2197;</span>
                   </button>
                 </div>
               </article>
@@ -356,7 +358,7 @@
                   <span id="policies-summary-count" class="badge">0 active</span>
                 </div>
                 <div class="table-wrap" tabindex="0" aria-label="Active origin policies table">
-                  <table>
+                  <table class="policies-table">
                     <thead>
                       <tr>
                         <th scope="col">Client</th>
@@ -516,7 +518,8 @@
                 </p>
                 <div class="panel-footer">
                   <button class="text-link" type="button" data-nav-target="clients">
-                    Inspect origin policies
+                    <span>Inspect origin policies</span>
+                    <span class="link-arrow" aria-hidden="true">&#x2197;</span>
                   </button>
                 </div>
               </article>

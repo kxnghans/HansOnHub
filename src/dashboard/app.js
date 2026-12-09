@@ -405,7 +405,7 @@ function describePolicyAccess(readAllowed, interactMode) {
   if (readAllowed && interactMode === "allow") {
     return {
       label: "Read & writes",
-      tone: "warn",
+      tone: "danger",
       copy: "Page reads and unattended writes are both allowed on this exact origin.",
     };
   }
@@ -419,7 +419,7 @@ function describePolicyAccess(readAllowed, interactMode) {
   if (!readAllowed && interactMode === "allow") {
     return {
       label: "Writes only",
-      tone: "warn",
+      tone: "danger",
       copy: "Page reads are blocked. Unattended writes are allowed on this exact origin.",
     };
   }
@@ -619,7 +619,14 @@ function renderFirstReadChecklist() {
     const jumpBtn = document.createElement("button");
     jumpBtn.type = "button";
     jumpBtn.className = "text-link";
-    jumpBtn.textContent = step.actionLabel;
+    const jumpLabel = document.createElement("span");
+    jumpLabel.textContent = step.actionLabel;
+    const jumpArrow = document.createElement("span");
+    jumpArrow.className = "link-arrow";
+    jumpArrow.setAttribute("aria-hidden", "true");
+    jumpArrow.textContent = "\u2197";
+    jumpBtn.appendChild(jumpLabel);
+    jumpBtn.appendChild(jumpArrow);
     jumpBtn.addEventListener("click", () => {
       setActiveTab(step.targetTab, { focusTargetId: step.focusTargetId });
     });
@@ -639,7 +646,7 @@ function renderOverview() {
   }
 
   const loopbackAddress = `${status.host}:${status.port}`;
-  els.loopbackBadge.textContent = `Local loopback (${loopbackAddress})`;
+  els.loopbackBadge.textContent = `Loopback ${loopbackAddress}`;
   els.loopbackBadge.className = status.ok ? "badge good" : "badge danger";
 
   els.daemonHealthBadge.textContent = status.ok ? "Running" : "Degraded";
@@ -654,8 +661,9 @@ function renderOverview() {
   els.kpiPolicies.textContent = String(status.activePoliciesCount);
   updatePendingCountBadge(status.pendingApprovalsCount);
 
-  els.runtimeEndpointText.textContent =
+  const rawEndpoint =
     (status.onboarding && status.onboarding.dashboardUrl) || `http://${loopbackAddress}`;
+  els.runtimeEndpointText.textContent = rawEndpoint.replace(/\/+$/, "");
   els.runtimeProcessText.textContent = `PID ${status.pid}, version ${status.version}, uptime ${formatUptime(status.uptimeSeconds)}`;
 
   if (status.browserDiscovery) {
@@ -937,6 +945,7 @@ function renderPolicies() {
 
   if (state.policies.length === 0) {
     const tr = document.createElement("tr");
+    tr.className = "empty-row";
     const td = document.createElement("td");
     td.colSpan = 5;
     td.className = "muted";
@@ -950,20 +959,25 @@ function renderPolicies() {
     const tr = document.createElement("tr");
 
     const tdClient = document.createElement("td");
+    tdClient.setAttribute("data-label", "Client");
     tdClient.textContent = formatClientName(policy.clientId);
 
     const tdProfile = document.createElement("td");
+    tdProfile.setAttribute("data-label", "Profile");
     tdProfile.textContent = formatProfileName(policy.profileId);
 
     const tdOrigin = document.createElement("td");
+    tdOrigin.setAttribute("data-label", "Origin");
     tdOrigin.className = "mono-cell";
     tdOrigin.textContent = policy.origin;
 
     const tdAccess = document.createElement("td");
+    tdAccess.setAttribute("data-label", "Access");
     const access = describePolicyAccess(policy.readAllowed, policy.interactMode);
     tdAccess.appendChild(createBadge(access.label, access.tone));
 
     const tdActions = document.createElement("td");
+    tdActions.setAttribute("data-label", "Actions");
     const revokeBtn = document.createElement("button");
     revokeBtn.type = "button";
     revokeBtn.className = "button danger small";
@@ -1065,9 +1079,10 @@ function renderApprovalReceipt(approval) {
 
   const actionLabel =
     approval.actionType.charAt(0).toUpperCase() + approval.actionType.slice(1);
+  const summaryText = (approval.targetSummary || "").trim();
   const title = document.createElement("h2");
   title.className = "receipt-title";
-  title.textContent = `${actionLabel} request`;
+  title.textContent = summaryText || `${actionLabel} request`;
   body.appendChild(title);
 
   const dl = document.createElement("dl");
@@ -1080,9 +1095,15 @@ function renderApprovalReceipt(approval) {
   originCode.textContent = approval.origin;
   dl.appendChild(createKeyValueRow("Origin", originCode));
 
-  dl.appendChild(
-    createKeyValueRow("Interaction", `${actionLabel}: ${approval.targetSummary}`)
-  );
+  const startsWithVerb =
+    summaryText.length > 0 &&
+    new RegExp(`^${approval.actionType}\\b`, "i").test(summaryText);
+  const interactionText = summaryText
+    ? startsWithVerb
+      ? summaryText
+      : `${actionLabel} ${summaryText}`
+    : actionLabel;
+  dl.appendChild(createKeyValueRow("Interaction", interactionText));
 
   const timingLabel =
     approval.status === "pending"
