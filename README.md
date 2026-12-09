@@ -29,6 +29,7 @@ Optional Phase 2 Supabase variables are documented in [.env.example](.env.exampl
 
 ## Learn more
 
+- [Public website](https://hansonhub.pages.dev) (source in [site/](site/index.html)) showcases the interactive request flow, quick start, recipes, security model, releases, and roadmap.
 - [User guide](guides/README.md) covers local setup, sign-in and privacy boundaries, and sharing a workflow.
 - [Developer docs](docs/README.md) covers product requirements, architecture, linting rules, and the delivery checklist.
 
