@@ -15,9 +15,13 @@ const CONTROL_PLANE_TABLES = [
   "audit_events",
 ] as const;
 
+function readMigrationSql(): string {
+  return fs.readFileSync(MIGRATION_PATH, "utf8").replace(/\r\n/g, "\n");
+}
+
 describe("Supabase Phase 2 migration static verification", () => {
   test("creates all 6 tables idempotently with forced RLS and qualified cross-table policies", () => {
-    const sql = fs.readFileSync(MIGRATION_PATH, "utf8");
+    const sql = readMigrationSql();
 
     for (const table of CONTROL_PLANE_TABLES) {
       expect(sql).toMatch(new RegExp(`CREATE TABLE IF NOT EXISTS public\\.${table}\\b`, "i"));
@@ -44,7 +48,7 @@ describe("Supabase Phase 2 migration static verification", () => {
   });
 
   test("enforces strict canonical origin CHECK constraints, policy expiry, audit dedup, and excludes forbidden columns", () => {
-    const sql = fs.readFileSync(MIGRATION_PATH, "utf8");
+    const sql = readMigrationSql();
 
     const originRegexMatch = sql.match(/origin ~ '(\^https\?:\/\/[^']+)'/);
     expect(originRegexMatch?.[1]).toBeDefined();
@@ -126,7 +130,7 @@ describe("Supabase Phase 2 migration static verification", () => {
   });
 
   test("defines monotonic transition triggers, least-privilege grants, privacy RPCs, and config.toml", () => {
-    const sql = fs.readFileSync(MIGRATION_PATH, "utf8");
+    const sql = readMigrationSql();
 
     expect(sql).toMatch(/CREATE OR REPLACE FUNCTION public\.handle_new_auth_user\(\)/i);
     expect(sql).toContain("SECURITY DEFINER");
