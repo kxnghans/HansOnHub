@@ -3,6 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { createLocalRuntime, startLocalDaemon } from "../bootstrap.ts";
 import {
+  SupabaseControlPlaneClient,
+  buildCloudStatus,
+  resolveCloudConfig,
+} from "../cloud/index.ts";
+import {
   HANSON_DEFAULT_HOST,
   HansonError,
   getAdminTokenPath,
@@ -19,6 +24,7 @@ import {
   formatApproval,
   formatApprovals,
   formatClients,
+  formatCloudStatus,
   formatCreatedClient,
   formatJson,
   formatPolicies,
@@ -509,11 +515,29 @@ export async function runCliCommand(
       return 0;
     }
 
+    case "cloud": {
+      if (parsed.subcommand === "status") {
+        const config = resolveCloudConfig(env);
+        if (config === null) {
+          // Guest Mode default: never perform outbound network calls.
+          writeOut(formatCloudStatus(buildCloudStatus(null), parsed.json));
+          return 0;
+        }
+        const status = parsed.check
+          ? await new SupabaseControlPlaneClient(config).healthCheck()
+          : buildCloudStatus(config);
+        writeOut(formatCloudStatus(status, parsed.json));
+        return parsed.check && status.reachable === false ? 1 : 0;
+      }
+      break;
+    }
+
     case "doctor": {
       const report = await runDoctor({
         homeDir,
         port: resolvePort(parsed.port),
         fixStale: parsed.fixStale,
+        env,
       });
       writeOut(parsed.json ? formatJson(report) : formatDoctorHuman(report));
       return report.ok ? 0 : 1;
