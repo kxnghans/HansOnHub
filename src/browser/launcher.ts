@@ -18,7 +18,7 @@ import { discoverBrowser } from "./discovery";
 
 const CDP_HOST = "127.0.0.1";
 const CDP_PROBE_TIMEOUT_MS = 1_500;
-const CDP_LAUNCH_TIMEOUT_MS = 15_000;
+const CDP_LAUNCH_TIMEOUT_MS = 25_000;
 const CDP_POLL_INTERVAL_MS = 120;
 const SHUTDOWN_WAIT_MS = 3_000;
 
@@ -520,6 +520,10 @@ export class ProfileBrowserLauncher {
 
     if (headless) {
       args.push("--headless=new", "--disable-gpu");
+      // Avoid /dev/shm exhaustion and D-Bus/keyring cold-start stalls on headless Linux hosts/CI.
+      if (process.platform === "linux") {
+        args.push("--disable-dev-shm-usage", "--password-store=basic");
+      }
     }
     args.push(options?.initialUrl ?? "about:blank");
 
