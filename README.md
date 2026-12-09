@@ -1,36 +1,36 @@
 # HansOnHub
 
-Let your AI assistant check a site you have signed in to.
-
-Say you are waiting for an export in a vendor portal. With HansOnHub, you sign in on your computer inside a dedicated browser profile, allow your assistant to access that specific origin, and ask whether the export is ready. You choose which sites and actions are permitted. Your passwords and session cookies stay with your local browser.
+Let your AI assistant check sites you sign in to on your computer. Sign in inside a dedicated browser profile, grant read access to that origin, and ask whether your export is ready. Your passwords and cookies stay in your local browser.
 
 > [!NOTE]
-> The Phase 1 local MVP is verified on Windows (source and compiled executable), and the opt-in Phase 2 Supabase control-plane schema and sanitized sync client are implemented. Guest Mode stays offline by default with zero outbound cloud calls. Cross-platform packaging (macOS and Linux), Executor dogfooding, the Cloudflare remote relay, and the hosted web dashboard are tracked in the [delivery checklist](docs/checklist.md).
+> `v0.1.0` is verified on Windows from source, with the optional Supabase control-plane schema and status client in place. Guest mode stays offline by default. See [release status](docs/checklist.md).
 
-## Quick start (local source)
+## Quick start
 
-Requires [Bun](https://bun.sh) and a locally installed Chromium, Google Chrome, or Microsoft Edge browser.
+Requires [Bun](https://bun.sh) and a local copy of Chromium, Google Chrome, or Microsoft Edge.
 
 ```bash
 bun install
-bun run cli up
+bun run cli -- up
 ```
 
-`hanson up` starts the loopback daemon on `127.0.0.1:4321`, creates a default guest browser profile and MCP client token if missing, and prints the local Guest Dashboard URL alongside Streamable HTTP (`http://127.0.0.1:4321/mcp`) and stdio (`hanson mcp --client <id>`) MCP config snippets.
+This starts the loopback daemon at `127.0.0.1:4321`, creates a default guest profile and MCP client if missing, and prints the Guest Console link along with Streamable HTTP and stdio MCP config.
 
-Run secret-free local diagnostics and check Guest vs Connected cloud status:
+Check local setup and cloud configuration:
 
 ```bash
-bun run cli doctor --json
-bun run cli cloud status --json
+bun run cli -- doctor --json
+bun run cli -- cloud status --json
 ```
 
-Optional Phase 2 Supabase variables are documented in [.env.example](.env.example). Leave them unset to stay strictly in local Guest Mode.
+When using the compiled binary (`dist/hanson.exe`) or `hanson` on PATH, run `hanson up`, `hanson doctor --json`, and `hanson cloud status`.
 
-## Learn more
+Guest mode is the default. Optional Supabase settings live in [.env.example](.env.example).
 
-- [Public website](https://hansonhub.pages.dev) (source in [site/](site/index.html)) showcases the interactive request flow, quick start, recipes, security model, releases, and roadmap.
-- [User guide](guides/README.md) covers local setup, sign-in and privacy boundaries, and sharing a workflow.
-- [Developer docs](docs/README.md) covers product requirements, architecture, linting rules, and the delivery checklist.
+## Links
 
-HansOnHub is available under the [MIT License](LICENSE).
+- [Public site](https://hansonhub.pages.dev)
+- [User guide](guides/README.md)
+- [Developer docs](docs/README.md)
+
+MIT License: [LICENSE](LICENSE).

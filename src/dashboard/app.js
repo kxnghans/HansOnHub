@@ -190,7 +190,7 @@ async function copyTextWithFallback(text, label, fallbackCodeEl = null) {
         selection.removeAllRanges();
         selection.addRange(range);
       }
-      showToast(`${label} selected. Press Ctrl+C to copy.`);
+      showToast("Selected. Press Ctrl+C to copy.");
       return;
     }
     showToast(`Could not copy ${label}`, true);
@@ -213,7 +213,7 @@ async function apiRequest(path, options = {}) {
     state.authenticated = false;
     clearTokenBanner();
     openAuthModal();
-    const err = new Error("Admin authentication required");
+    const err = new Error("Admin token required");
     err.authRequired = true;
     throw err;
   }
@@ -446,56 +446,56 @@ function describePolicyAccess(readAllowed, interactMode) {
     return {
       label: "Read only",
       tone: "good",
-      copy: "Page reads and screenshots are allowed. Write interactions are blocked.",
+      copy: "Reads and screenshots allowed. Writes blocked.",
     };
   }
   if (readAllowed && interactMode === "approve") {
     return {
       label: "Read & review",
       tone: "warn",
-      copy: "Page reads are allowed. Each write waits for a matching one-time operator approval.",
+      copy: "Reads and screenshots allowed. Writes need approval.",
     };
   }
   if (readAllowed && interactMode === "allow") {
     return {
       label: "Read & writes",
       tone: "danger",
-      copy: "Page reads and unattended writes are both allowed on this exact origin.",
+      copy: "Reads, screenshots, and unattended writes allowed.",
     };
   }
   if (!readAllowed && interactMode === "approve") {
     return {
       label: "Review writes",
       tone: "warn",
-      copy: "Page reads are blocked. Each write waits for a matching one-time approval.",
+      copy: "Writes need approval. Reads and screenshots blocked.",
     };
   }
   if (!readAllowed && interactMode === "allow") {
     return {
       label: "Writes only",
       tone: "danger",
-      copy: "Page reads are blocked. Unattended writes are allowed on this exact origin.",
+      copy: "Unattended writes allowed. Reads and screenshots blocked.",
     };
   }
   return {
     label: "Blocked",
     tone: "danger",
-    copy: "Both page reads and write interactions are blocked for this scope.",
+    copy: "Reads, screenshots, and writes blocked.",
   };
 }
 
 function normalizeOriginPreview(rawValue) {
   const trimmed = rawValue.trim();
   if (!trimmed) {
-    return "Enter an origin URL";
+    return "Enter an origin";
   }
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return "Use http:// or https:// origin";
+      return "Use http:// or https://";
     }
     if (parsed.username || parsed.password) {
-      return "Remove credentials from origin URL";
+      return "Remove username and password from URL";
     }
     return parsed.origin;
   } catch {
@@ -523,7 +523,7 @@ function updatePendingCountBadge(count) {
 function setActiveTab(tabName, options = {}) {
   const safeTab = VALID_TABS.has(tabName) ? tabName : "overview";
   state.activeTab = safeTab;
-  document.title = `${TAB_TITLES[safeTab]} | HansOnHub Local Console`;
+  document.title = `${TAB_TITLES[safeTab]} | HansOnHub Guest Console`;
 
   const tabButtons = document.querySelectorAll(".tab-btn");
   const panels = document.querySelectorAll(".tab-panel");
@@ -591,7 +591,7 @@ function renderMcpConfig() {
   const onboarding = state.status && state.status.onboarding;
   if (!onboarding) {
     els.mcpConfigLabel.textContent = isHttp ? "http://127.0.0.1:4321/mcp" : "Stdio transport";
-    els.activeMcpSnippet.textContent = "Waiting for daemon configuration";
+    els.activeMcpSnippet.textContent = "Waiting for MCP config";
     return;
   }
 
@@ -614,20 +614,20 @@ function renderFirstReadChecklist() {
 
   const steps = [
     {
-      title: "Create a dedicated browser profile",
+      title: "Create a profile",
       detail: hasProfile
-        ? `${formatCountLabel(state.profiles.length, "profile", "profiles")} configured with isolated browser storage.`
-        : "Keep site cookies and sessions in a dedicated Chromium directory.",
+        ? `${formatCountLabel(state.profiles.length, "profile", "profiles")} configured.`
+        : "Create a browser profile.",
       done: hasProfile,
       actionLabel: "Profiles",
       targetTab: "profiles",
       focusTargetId: "profile-name-input",
     },
     {
-      title: "Launch a profile and sign in",
+      title: "Launch a browser",
       detail: hasRunningBrowser
-        ? `${formatCountLabel(state.profiles.filter((p) => p.browserRunning).length, "browser", "browsers")} currently running.`
-        : "Launch Chromium from Profiles and sign in manually to your target site.",
+        ? `${formatCountLabel(state.profiles.filter((p) => p.browserRunning).length, "browser", "browsers")} running. Sign in from the profile window.`
+        : "Launch a profile and sign in from its browser window.",
       done: hasRunningBrowser,
       actionLabel: "Profiles",
       targetTab: "profiles",
@@ -635,18 +635,18 @@ function renderFirstReadChecklist() {
     {
       title: "Create an MCP client",
       detail: hasActiveClient
-        ? `${formatCountLabel(state.clients.filter((c) => !c.revokedAt).length, "active client", "active clients")} registered.`
-        : "Mint a one-time bearer token for your AI assistant.",
+        ? `${formatCountLabel(state.clients.filter((c) => !c.revokedAt).length, "client", "clients")} active.`
+        : "Create a client to get a token.",
       done: hasActiveClient,
       actionLabel: "Clients",
       targetTab: "clients",
       focusTargetId: "client-name-input",
     },
     {
-      title: "Grant an exact origin policy",
+      title: "Grant site access",
       detail: hasPolicy
-        ? `${formatCountLabel(state.policies.length, "origin grant", "origin grants")} active.`
-        : "Choose the client, profile, and exact site origin before your first read.",
+        ? `${formatCountLabel(state.policies.length, "grant", "grants")} active.`
+        : "Grant read access for a client and profile.",
       done: hasPolicy,
       actionLabel: "Policies",
       targetTab: "clients",
@@ -728,7 +728,7 @@ function renderOverview() {
   const rawEndpoint =
     (status.onboarding && status.onboarding.dashboardUrl) || `http://${loopbackAddress}`;
   els.runtimeEndpointText.textContent = rawEndpoint.replace(/\/+$/, "");
-  els.runtimeProcessText.textContent = `PID ${status.pid}, version ${status.version}, uptime ${formatUptime(status.uptimeSeconds)}`;
+  els.runtimeProcessText.textContent = `PID ${status.pid}`;
 
   if (status.browserDiscovery) {
     els.browserKindBadge.textContent = status.browserDiscovery.kind;
@@ -740,7 +740,7 @@ function renderOverview() {
   } else {
     els.browserKindBadge.textContent = "Not found";
     els.browserKindBadge.className = "badge warn";
-    els.browserPathText.textContent = "No Chromium-family binary detected on host.";
+    els.browserPathText.textContent = "No supported browser found.";
   }
 
   renderMcpConfig();
@@ -759,8 +759,7 @@ function renderProfiles() {
   if (state.profiles.length === 0) {
     const empty = document.createElement("div");
     empty.className = "empty-state";
-    empty.textContent =
-      "No browser profiles yet. Create a dedicated profile on the right to launch a signed-in Chromium window.";
+    empty.textContent = "No profiles yet. Create one to get started.";
     els.profilesList.appendChild(empty);
     return;
   }
@@ -782,15 +781,15 @@ function renderProfiles() {
     titleRow.appendChild(heading);
 
     const statusBadge = profile.browserRunning
-      ? createBadge(profile.attached ? "Browser running, attached" : "Browser running", "good")
-      : createBadge("Browser stopped");
+      ? createBadge(profile.attached ? "Running, attached" : "Running", "good")
+      : createBadge("Stopped");
     titleRow.appendChild(statusBadge);
 
     const meta = document.createElement("p");
     meta.className = "item-meta";
-    const metaParts = [profile.id, formatCountLabel(grantCount, "origin grant", "origin grants")];
+    const metaParts = [profile.id, formatCountLabel(grantCount, "grant", "grants")];
     if (profile.cdpPort) {
-      metaParts.push(`CDP :${profile.cdpPort}`);
+      metaParts.push(`CDP port ${profile.cdpPort}`);
     }
     meta.textContent = metaParts.join(", ");
 
@@ -811,7 +810,7 @@ function renderProfiles() {
           method: "POST",
           body: JSON.stringify({}),
         });
-        showToast(`Profile "${profile.name}" launched`);
+        showToast(`Opened "${profile.name}"`);
         await refreshAll();
       } catch (err) {
         launchBtn.disabled = false;
@@ -830,7 +829,7 @@ function renderProfiles() {
         await apiRequest(`/api/profiles/${encodeURIComponent(profile.id)}/stop`, {
           method: "POST",
         });
-        showToast(`Profile "${profile.name}" stopped`);
+        showToast(`Stopped "${profile.name}"`);
         await refreshAll();
       } catch (err) {
         stopBtn.disabled = false;
@@ -843,7 +842,7 @@ function renderProfiles() {
     deleteBtn.className = "button danger small";
     deleteBtn.textContent = "Delete";
     deleteBtn.addEventListener("click", async () => {
-      if (!window.confirm(`Delete profile "${profile.name}" and its local browser session data?`)) {
+      if (!window.confirm(`Delete "${profile.name}" and its browser data?`)) {
         return;
       }
       deleteBtn.disabled = true;
@@ -851,7 +850,7 @@ function renderProfiles() {
         await apiRequest(`/api/profiles/${encodeURIComponent(profile.id)}`, {
           method: "DELETE",
         });
-        showToast(`Profile "${profile.name}" deleted`);
+        showToast(`Deleted "${profile.name}"`);
         await refreshAll();
       } catch (err) {
         deleteBtn.disabled = false;
@@ -895,7 +894,7 @@ function renderClientsAndSelectors() {
   if (state.clients.length === 0) {
     const empty = document.createElement("div");
     empty.className = "empty-state";
-    empty.textContent = "No MCP clients registered yet. Create one above to mint a bearer token.";
+    empty.textContent = "No MCP clients yet. Create one to get a token.";
     els.clientsList.appendChild(empty);
   } else {
     for (const client of state.clients) {
@@ -919,7 +918,7 @@ function renderClientsAndSelectors() {
 
       const meta = document.createElement("p");
       meta.className = "item-meta";
-      meta.textContent = `${formatCountLabel(grantCount, "active grant", "active grants")}, ID ${client.id}, prefix ${client.tokenPrefix}...`;
+      meta.textContent = `${formatCountLabel(grantCount, "grant", "grants")}, ID ${client.id}, prefix ${client.tokenPrefix}...`;
 
       main.appendChild(titleRow);
       main.appendChild(meta);
@@ -933,11 +932,7 @@ function renderClientsAndSelectors() {
         revokeBtn.className = "button danger small";
         revokeBtn.textContent = "Revoke";
         revokeBtn.addEventListener("click", async () => {
-          if (
-            !window.confirm(
-              `Revoke MCP client "${client.name}" and all of its active origin policies?`
-            )
-          ) {
+          if (!window.confirm(`Revoke "${client.name}" and its site access?`)) {
             return;
           }
           revokeBtn.disabled = true;
@@ -1013,7 +1008,7 @@ function renderPolicies() {
     const td = document.createElement("td");
     td.colSpan = 5;
     td.className = "muted";
-    td.textContent = "No active origin policies. All origins are denied by default.";
+    td.textContent = "No grants. Access is denied by default.";
     tr.appendChild(td);
     els.policiesTableBody.appendChild(tr);
     return;
@@ -1047,7 +1042,7 @@ function renderPolicies() {
     revokeBtn.className = "button danger small";
     revokeBtn.textContent = "Revoke";
     revokeBtn.addEventListener("click", async () => {
-      if (!window.confirm(`Revoke policy granting access to ${policy.origin}?`)) {
+      if (!window.confirm(`Revoke access to ${policy.origin}?`)) {
         return;
       }
       revokeBtn.disabled = true;
@@ -1055,7 +1050,7 @@ function renderPolicies() {
         await apiRequest(`/api/policies/${encodeURIComponent(policy.id)}`, {
           method: "DELETE",
         });
-        showToast(`Revoked policy for ${policy.origin}`);
+        showToast(`Access revoked for ${policy.origin}`);
         await refreshAll();
       } catch (err) {
         revokeBtn.disabled = false;
@@ -1076,10 +1071,10 @@ function renderPolicies() {
 /* Rendering: Approvals Receipt + Queue */
 function describeApprovalStatus(status) {
   if (status === "pending") {
-    return { label: "Pending, single use", tone: "warn", cardClass: "" };
+    return { label: "Pending", tone: "warn", cardClass: "" };
   }
   if (status === "approved") {
-    return { label: "Approved once", tone: "good", cardClass: "is-approved" };
+    return { label: "Approved", tone: "good", cardClass: "is-approved" };
   }
   if (status === "consumed") {
     return { label: "Consumed", tone: "good", cardClass: "is-approved" };
@@ -1114,18 +1109,10 @@ function renderApprovalReceipt(approval) {
     const body = document.createElement("div");
     body.className = "receipt-body";
 
-    body.appendChild(createBadge("Queue clear", "good"));
-
     const title = document.createElement("h2");
     title.className = "receipt-title";
     title.textContent = "No write requests waiting";
     body.appendChild(title);
-
-    const copy = document.createElement("p");
-    copy.className = "muted";
-    copy.textContent =
-      "When an MCP client attempts a write on an origin set to require operator approval, the exact request appears here for a single-use decision.";
-    body.appendChild(copy);
 
     els.approvalReceiptContent.appendChild(body);
     return;
@@ -1171,7 +1158,7 @@ function renderApprovalReceipt(approval) {
 
   const timingLabel =
     approval.status === "pending"
-      ? `Single use, expires ${formatTimestamp(approval.expiresAt)}`
+      ? `Expires ${formatTimestamp(approval.expiresAt)}`
       : approval.consumedAt
         ? `Consumed ${formatTimestamp(approval.consumedAt)}`
         : approval.decidedAt
@@ -1197,7 +1184,7 @@ function renderApprovalReceipt(approval) {
         await apiRequest(`/api/approvals/${encodeURIComponent(approval.id)}/approve`, {
           method: "POST",
         });
-        showToast("Approval granted for one matching retry");
+        showToast("Approved for one matching retry");
         await refreshAll();
       } catch (err) {
         approveBtn.disabled = false;
@@ -1237,20 +1224,12 @@ function renderApprovalReceipt(approval) {
 
     const note = document.createElement("p");
     note.className = "decision-note";
-    note.textContent =
-      "Approving allows the client to retry this exact action once before expiry.";
+    note.textContent = "Retry this action before the approval expires.";
     body.appendChild(note);
-  } else {
+  } else if (approval.status === "approved") {
     const note = document.createElement("p");
     note.className = "muted";
-    note.textContent =
-      approval.status === "approved"
-        ? "Approved for one matching retry by this client."
-        : approval.status === "consumed"
-          ? "This single-use approval has been consumed."
-          : approval.status === "denied"
-            ? "This write request was denied."
-            : "This approval request expired before a decision.";
+    note.textContent = "One matching retry is allowed before expiry.";
     body.appendChild(note);
   }
 
@@ -1265,7 +1244,8 @@ function renderApprovals(options = {}) {
     renderApprovalReceipt(null);
     const empty = document.createElement("div");
     empty.className = "empty-state";
-    empty.textContent = "No approval requests match the current filter.";
+    empty.textContent =
+      els.approvalStatusFilter.value === "pending" ? "No pending approvals" : "No approvals";
     els.approvalsList.appendChild(empty);
     return;
   }
@@ -1337,7 +1317,7 @@ function renderPrivacy() {
     const td = document.createElement("td");
     td.colSpan = 7;
     td.className = "muted";
-    td.textContent = "No audit records recorded yet.";
+    td.textContent = "No audit entries yet";
     tr.appendChild(td);
     els.auditTableBody.appendChild(tr);
     return;
@@ -1471,7 +1451,7 @@ async function refreshAll() {
       els.daemonHealthBadge.className = "badge danger";
       els.kpiDaemon.textContent = "Unreachable";
     }
-    showToast((err && err.message) || "Failed to refresh dashboard", true);
+    showToast((err && err.message) || "Could not refresh the console", true);
   }
 }
 
@@ -1563,7 +1543,7 @@ function bindEvents() {
   });
 
   els.copySnippetBtn.addEventListener("click", () => {
-    const label = state.activeTransport === "http" ? "HTTP MCP config" : "Stdio MCP config";
+    const label = state.activeTransport === "http" ? "HTTP config" : "Stdio config";
     void copyTextWithFallback(
       els.activeMcpSnippet.textContent || "",
       label,
@@ -1574,7 +1554,7 @@ function bindEvents() {
   els.copyCreatedTokenBtn.addEventListener("click", () => {
     void copyTextWithFallback(
       els.createdTokenValue.textContent || "",
-      "Client bearer token",
+      "Client token",
       els.createdTokenValue
     );
   });
@@ -1582,14 +1562,14 @@ function bindEvents() {
   els.dismissTokenBannerBtn.addEventListener("click", clearTokenBanner);
 
   els.stopDaemonBtn.addEventListener("click", async () => {
-    if (!window.confirm("Stop the local HansOn daemon? Running Chromium sessions will stay alive.")) {
+    if (!window.confirm("Stop the daemon? Browser windows stay open.")) {
       return;
     }
     els.stopDaemonBtn.disabled = true;
     try {
       await apiRequest("/api/daemon/stop", { method: "POST" });
       stopPolling();
-      showToast("Daemon stopping. Running Chromium sessions remain alive.");
+      showToast("Stopping daemon. Browser windows stay open.");
       els.daemonHealthBadge.textContent = "Stopped";
       els.daemonHealthBadge.className = "badge";
       els.loopbackBadge.textContent = "Daemon stopped";
@@ -1665,7 +1645,7 @@ function bindEvents() {
     const readAllowed = els.policyReadCheckbox.checked;
 
     if (!clientId || !profileId || !origin) {
-      showToast("Select a client, profile, and valid origin URL", true);
+      showToast("Choose a client and profile, then enter an origin.", true);
       return;
     }
 
@@ -1677,7 +1657,7 @@ function bindEvents() {
         });
         els.policyOriginInput.value = "";
         updatePolicyGrantPreview();
-        showToast("Origin policy saved");
+        showToast("Grant saved");
         await refreshAll();
       } catch (err) {
         showToast(err.message, true);
@@ -1688,7 +1668,7 @@ function bindEvents() {
   els.approvalStatusFilter.addEventListener("change", () => {
     void loadApprovals().catch((err) => {
       if (!err || !err.authRequired) {
-        showToast((err && err.message) || "Failed to load approvals", true);
+        showToast((err && err.message) || "Could not load approvals", true);
       }
     });
   });
@@ -1696,7 +1676,7 @@ function bindEvents() {
   els.refreshApprovalsBtn.addEventListener("click", () => {
     void loadApprovals().catch((err) => {
       if (!err || !err.authRequired) {
-        showToast((err && err.message) || "Failed to load approvals", true);
+        showToast((err && err.message) || "Could not load approvals", true);
       }
     });
   });
@@ -1710,7 +1690,7 @@ function bindEvents() {
       });
       state.settings = res.settings;
       renderPrivacy();
-      showToast(`Telemetry ${telemetryEnabled ? "enabled" : "disabled"}`);
+      showToast("Diagnostics preference saved");
     } catch (err) {
       els.telemetryToggle.checked = !telemetryEnabled;
       renderPrivacy();
@@ -1724,7 +1704,7 @@ function bindEvents() {
       if (response.status === 401) {
         state.authenticated = false;
         clearTokenBanner();
-        openAuthModal("Session expired. Enter your admin token to export privacy metadata.");
+        openAuthModal("Session expired. Paste the admin token to export privacy data.");
         return;
       }
       if (!response.ok) {
@@ -1753,7 +1733,7 @@ function bindEvents() {
     event.preventDefault();
     const confirm = els.resetConfirmInput.value.trim();
     if (confirm !== "RESET_LOCAL_DATA") {
-      showToast("Type RESET_LOCAL_DATA exactly to confirm", true);
+      showToast("Type RESET_LOCAL_DATA to confirm", true);
       return;
     }
 
@@ -1765,7 +1745,7 @@ function bindEvents() {
         });
         clearTokenBanner();
         closeResetModal();
-        showToast("Local guest data reset");
+        showToast("Guest data reset");
         await refreshAll();
       } catch (err) {
         showToast(err.message, true);
@@ -1784,14 +1764,14 @@ function bindEvents() {
       try {
         const ok = await exchangeAdminToken(token);
         if (!ok) {
-          openAuthModal("Invalid admin token. Check admin.token and try again.");
+          openAuthModal("Check the admin token and try again.");
           return;
         }
-        showToast("Authenticated to local daemon");
+        showToast("Signed in");
         await refreshAll();
       } catch (err) {
         openAuthModal(
-          (err && err.message) || "Unable to reach local daemon. Check that HansOnHub is running."
+          (err && err.message) || "Can't reach the daemon. Check that HansOnHub is running."
         );
       }
     });
@@ -1817,11 +1797,11 @@ async function bootstrap() {
     try {
       const ok = await exchangeAdminToken(queryToken.trim());
       if (!ok) {
-        openAuthModal("Bootstrap token was rejected.");
+        openAuthModal("Check the admin token and try again.");
         return;
       }
     } catch {
-      openAuthModal("Unable to reach local daemon with bootstrap token.");
+      openAuthModal("Can't reach the daemon. Check that HansOnHub is running.");
       return;
     }
   }

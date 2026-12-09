@@ -172,7 +172,7 @@ function parseOptionalPort(flags: Map<string, string | boolean>): number | undef
 
 function requireExactPositionals(positionals: readonly string[], count: number, usage: string): void {
   if (positionals.length !== count) {
-    throw new HansonError("VALIDATION_ERROR", `Invalid arguments. Usage: ${usage}`);
+    throw new HansonError("VALIDATION_ERROR", `Usage: ${usage}`);
   }
 }
 
@@ -181,7 +181,7 @@ function parseProfileId(raw: string): string {
   if (!parsed.success) {
     throw new HansonError(
       "VALIDATION_ERROR",
-      `Invalid profileId "${raw}": must be 1-64 alphanumeric, hyphen, or underscore characters`
+      `Invalid profileId "${raw}": use 1 to 64 characters starting with a letter or digit (letters, digits, "-", or "_")`
     );
   }
   return parsed.data;
@@ -190,7 +190,7 @@ function parseProfileId(raw: string): string {
 function parseDisplayName(raw: string, label: string): string {
   const parsed = DisplayNameSchema.safeParse(raw);
   if (!parsed.success) {
-    throw new HansonError("VALIDATION_ERROR", `Invalid ${label}: must be 1-80 non-empty characters`);
+    throw new HansonError("VALIDATION_ERROR", `${label} must be 1 to 80 characters`);
   }
   return parsed.data;
 }
@@ -198,7 +198,7 @@ function parseDisplayName(raw: string, label: string): string {
 function parseNonEmptyId(raw: string, label: string): string {
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
-    throw new HansonError("VALIDATION_ERROR", `${label} must not be empty`);
+    throw new HansonError("VALIDATION_ERROR", `${label} is required`);
   }
   return trimmed;
 }
@@ -319,7 +319,7 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
     default:
       throw new HansonError(
         "VALIDATION_ERROR",
-        `Unknown profile subcommand "${subcommand}". Expected: list, create, launch, stop, status, delete`
+        `Unknown profile subcommand "${subcommand}". Run hanson profile --help.`
       );
   }
 }
@@ -380,7 +380,7 @@ function parseTokenCommand(rest: readonly string[]): ParsedCliCommand {
     default:
       throw new HansonError(
         "VALIDATION_ERROR",
-        `Unknown token subcommand "${subcommand}". Expected: create, list, revoke`
+        `Unknown token subcommand "${subcommand}". Run hanson token --help.`
       );
   }
 }
@@ -441,7 +441,7 @@ function parseApprovalsCommand(rest: readonly string[]): ParsedCliCommand {
     default:
       throw new HansonError(
         "VALIDATION_ERROR",
-        `Unknown approvals subcommand "${subcommand}". Expected: list, approve, deny`
+        `Unknown approvals subcommand "${subcommand}". Run hanson approvals --help.`
       );
   }
 }
@@ -472,7 +472,7 @@ function parseCloudCommand(rest: readonly string[]): ParsedCliCommand {
     default:
       throw new HansonError(
         "VALIDATION_ERROR",
-        `Unknown cloud subcommand "${subcommand}". Expected: status`
+        `Unknown cloud subcommand "${subcommand}". Run hanson cloud status.`
       );
   }
 }
@@ -570,7 +570,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
       if (!parsedInteract.success) {
         throw new HansonError(
           "VALIDATION_ERROR",
-          `Invalid --interact mode "${rawInteract}". Expected: deny, approve, or allow`
+          `Invalid --interact "${rawInteract}". Use deny, approve, or allow.`
         );
       }
       return {
@@ -660,55 +660,51 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
     }
 
     default:
-      throw new HansonError(
-        "VALIDATION_ERROR",
-        `Unknown command "${first}". Run "hanson help" to see available commands.`
-      );
+      throw new HansonError("VALIDATION_ERROR", `Unknown command "${first}". Run hanson help.`);
   }
 }
 
-/** Return concise, operator-facing usage instructions for the HansOn CLI. */
 export function formatHelp(): string {
   return [
-    `HansOnHub CLI v${CLI_VERSION} — Local browser MCP gateway`,
+    `HansOnHub v${CLI_VERSION}`,
     "",
     "Usage:",
     "  hanson <command> [options]",
     "",
-    "Daemon & Onboarding:",
-    "  hanson up [--port <n>] [--no-open]            Start daemon, ensure guest profile & client, print MCP config",
-    "  hanson start [--port <n>]                     Start daemon in the foreground",
-    "  hanson status [--json]                        Show local daemon and profile status",
-    "  hanson stop [--with-browsers]                 Stop the local daemon (keeps detached browsers by default)",
-    "  hanson doctor [--json] [--fix-stale]          Run secret-free local environment diagnostics",
+    "Daemon:",
+    "  hanson up [--port <n>] [--no-open]            Start daemon and print console and MCP setup",
+    "  hanson start [--port <n>]                     Run daemon in the foreground",
+    "  hanson status [--json]                        Show daemon status and profile counts",
+    "  hanson stop [--with-browsers]                 Stop daemon (browsers stay open by default)",
+    "  hanson doctor [--json] [--fix-stale]          Check local setup",
     "",
     "Profiles:",
-    "  hanson profile list [--json]                  List browser profiles",
-    "  hanson profile create <id> [--name <name>]    Create a dedicated browser profile",
-    "  hanson profile launch <id> [--headless] [--url <url>]  Launch or reattach a profile's browser",
-    "  hanson profile stop <id>                      Stop a profile's Chromium process",
-    "  hanson profile status <id> [--json]           Inspect runtime status for a profile",
-    "  hanson profile delete <id> [--json]           Stop browser and remove a profile and its disk data",
+    "  hanson profile list [--json]                  List profiles",
+    "  hanson profile create <id> [--name <name>]    Create a browser profile",
+    "  hanson profile launch <id> [--headless] [--url <url>]  Launch or reattach a browser",
+    "  hanson profile stop <id>                      Stop the profile's browser",
+    "  hanson profile status <id> [--json]           Show profile status",
+    "  hanson profile delete <id> [--json]           Delete profile and browser data",
     "",
-    "Clients & Policies:",
-    "  hanson token create <name>                    Create an MCP client and display its one-time bearer token",
-    "  hanson token list [--json]                    List configured MCP clients",
-    "  hanson token revoke <id>                      Revoke an MCP client token",
+    "Clients and grants:",
+    "  hanson token create <name>                    Create a client and print its token once",
+    "  hanson token list [--json]                    List clients",
+    "  hanson token revoke <id>                      Revoke a client",
     "  hanson allow <client> <profile> <origin> [--interact deny|approve|allow]",
-    "  hanson deny <client> <profile> <origin>       Revoke an origin policy grant",
+    "  hanson deny <client> <profile> <origin>       Revoke site access",
     "  hanson policies [--client <id>] [--profile <id>] [--json]",
     "",
-    "Approvals & Stdio Bridge:",
-    "  hanson approvals list [--json]                List pending/recent write approvals",
-    "  hanson approvals approve <id>                 Approve a pending single-use write action",
-    "  hanson approvals deny <id>                    Deny a pending write action",
-    "  hanson mcp --client <id>                      Start the stdio MCP bridge for a client",
+    "Approvals and MCP:",
+    "  hanson approvals list [--json]                List approval records",
+    "  hanson approvals approve <id>                 Approve one matching write",
+    "  hanson approvals deny <id>                    Deny a pending write",
+    "  hanson mcp --client <id>                      Start MCP over stdio",
     "",
-    "Cloud Control Plane (Optional):",
-    "  hanson cloud status [--json] [--check]        Show Guest vs Connected cloud sync status (zero network calls by default)",
+    "Cloud setup:",
+    "  hanson cloud status [--json] [--check]        Show Supabase setup (add --check to probe endpoint)",
     "",
     "General:",
-    "  hanson help | --help | -h                     Show this help message",
-    "  hanson --version | -v                         Print CLI version",
+    "  hanson help | --help | -h                     Show help",
+    "  hanson --version | -v                         Print version",
   ].join("\n");
 }
