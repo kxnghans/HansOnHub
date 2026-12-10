@@ -1,5 +1,202 @@
 import type { BrowserContext, CDPSession, Download, Page, Route } from "playwright-core";
-import type { IPolicyEvaluator, NetworkResourceType } from "../contracts";
+import {
+  parseWebSocketCanonicalOrigin,
+  type BlockedOriginSummary,
+  type IPolicyEvaluator,
+  type IStateStore,
+  type NetworkResourceType,
+} from "../contracts";
+
+const DEFAULT_MAX_BLOCKED_ORIGINS = 200;
+const DEFAULT_SUBRESOURCE_AUDIT_COOLDOWN_MS = 30_000;
+
+interface TrackedBlockedOrigin {
+  clientId: string;
+  profileId: string;
+  origin: string;
+  resourceTypes: Set<NetworkResourceType>;
+  count: number;
+  lastSeenAt: string;
+}
+
+/**
+ * Canonicalize an http/https/ws/wss URL to its `http://` or `https://` origin.
+ * Returns null for non-HTTP/WS schemes (data:, blob:, about:, javascript:, etc.) or credentials.
+ */
+export function canonicalizeCompanionOrigin(rawUrl: string): string | null {
+  try {
+    return parseWebSocketCanonicalOrigin(rawUrl);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Bounded in-memory tracker of denied subresource/companion origins with rate-limited
+ * minimal audit logging so chatty SPAs remain visible without flooding SQLite.
+ */
+export class BlockedOriginTracker {
+  private readonly store?: IStateStore;
+  private readonly maxEntries: number;
+  private readonly auditCooldownMs: number;
+  private readonly entries = new Map<string, TrackedBlockedOrigin>();
+  private readonly lastAuditAtByKey = new Map<string, number>();
+
+  constructor(options: {
+    store?: IStateStore;
+    maxEntries?: number;
+    auditCooldownMs?: number;
+  } = {}) {
+    this.store = options.store;
+    this.maxEntries = Math.max(1, options.maxEntries ?? DEFAULT_MAX_BLOCKED_ORIGINS);
+    this.auditCooldownMs = Math.max(
+      0,
+      options.auditCooldownMs ?? DEFAULT_SUBRESOURCE_AUDIT_COOLDOWN_MS
+    );
+  }
+
+  public record(params: {
+    clientId: string;
+    profileId: string;
+    requestUrl: string;
+    resourceType: NetworkResourceType;
+    nowMs?: number;
+  }): BlockedOriginSummary | null {
+    const origin = canonicalizeCompanionOrigin(params.requestUrl);
+    if (!origin) {
+      return null;
+    }
+
+    const nowMs = params.nowMs ?? Date.now();
+    const lastSeenAt = new Date(nowMs).toISOString();
+    const key = `${params.clientId}:${params.profileId}:${origin}`;
+    const existing = this.entries.get(key);
+
+    let entry: TrackedBlockedOrigin;
+    if (existing) {
+      // Refresh LRU position so recently hit companion origins stay at the front.
+      this.entries.delete(key);
+      existing.resourceTypes.add(params.resourceType);
+      existing.count += 1;
+      existing.lastSeenAt = lastSeenAt;
+      entry = existing;
+    } else {
+      while (this.entries.size >= this.maxEntries) {
+        const oldestKey = this.entries.keys().next().value;
+        if (oldestKey === undefined) {
+          break;
+        }
+        this.entries.delete(oldestKey);
+        this.lastAuditAtByKey.delete(oldestKey);
+      }
+      entry = {
+        clientId: params.clientId,
+        profileId: params.profileId,
+        origin,
+        resourceTypes: new Set([params.resourceType]),
+        count: 1,
+        lastSeenAt,
+      };
+    }
+
+    this.entries.set(key, entry);
+    this.maybeAppendAudit(key, params.clientId, params.profileId, origin, nowMs);
+
+    return {
+      clientId: entry.clientId,
+      profileId: entry.profileId,
+      origin: entry.origin,
+      resourceTypes: Array.from(entry.resourceTypes),
+      count: entry.count,
+      lastSeenAt: entry.lastSeenAt,
+    };
+  }
+
+  public list(filter?: { clientId?: string; profileId?: string }): BlockedOriginSummary[] {
+    const results: BlockedOriginSummary[] = [];
+    for (const entry of this.entries.values()) {
+      if (filter?.clientId && entry.clientId !== filter.clientId) {
+        continue;
+      }
+      if (filter?.profileId && entry.profileId !== filter.profileId) {
+        continue;
+      }
+      results.push({
+        clientId: entry.clientId,
+        profileId: entry.profileId,
+        origin: entry.origin,
+        resourceTypes: Array.from(entry.resourceTypes),
+        count: entry.count,
+        lastSeenAt: entry.lastSeenAt,
+      });
+    }
+    // Most recently observed blocked origins appear first.
+    return results.reverse();
+  }
+
+  public clear(filter?: { clientId?: string; profileId?: string; origin?: string }): void {
+    const hasFilter = Boolean(filter?.clientId || filter?.profileId || filter?.origin);
+    if (!hasFilter) {
+      this.entries.clear();
+      this.lastAuditAtByKey.clear();
+      return;
+    }
+
+    const normalizedOrigin = filter?.origin
+      ? (canonicalizeCompanionOrigin(filter.origin) ?? filter.origin)
+      : undefined;
+
+    for (const [key, entry] of this.entries.entries()) {
+      if (filter?.clientId && entry.clientId !== filter.clientId) {
+        continue;
+      }
+      if (filter?.profileId && entry.profileId !== filter.profileId) {
+        continue;
+      }
+      if (normalizedOrigin && entry.origin !== normalizedOrigin) {
+        continue;
+      }
+      this.entries.delete(key);
+      this.lastAuditAtByKey.delete(key);
+    }
+  }
+
+  private maybeAppendAudit(
+    key: string,
+    clientId: string,
+    profileId: string,
+    origin: string,
+    nowMs: number
+  ): void {
+    const lastAuditAt = this.lastAuditAtByKey.get(key);
+    if (lastAuditAt !== undefined && nowMs - lastAuditAt < this.auditCooldownMs) {
+      return;
+    }
+
+    if (this.lastAuditAtByKey.size >= this.maxEntries * 2 && !this.lastAuditAtByKey.has(key)) {
+      const oldestAuditKey = this.lastAuditAtByKey.keys().next().value;
+      if (oldestAuditKey !== undefined) {
+        this.lastAuditAtByKey.delete(oldestAuditKey);
+      }
+    }
+    this.lastAuditAtByKey.set(key, nowMs);
+
+    if (this.store && typeof this.store.appendAudit === "function") {
+      try {
+        this.store.appendAudit({
+          clientId,
+          profileId,
+          action: "network.subresource",
+          origin,
+          decision: "deny",
+          reasonCode: "ORIGIN_NOT_ALLOWED",
+        });
+      } catch {
+        // Keep network interception resilient if the audit sink is unavailable.
+      }
+    }
+  }
+}
 
 /** Download listener for agent tabs: cancel immediately so nothing is written to disk. */
 function cancelDownload(download: Download): void {
@@ -213,6 +410,7 @@ export class PagePolicyInterceptor {
   private readonly context: BrowserContext;
   private readonly policy: IPolicyEvaluator;
   private readonly coordinator: ContextPolicyCoordinator;
+  private readonly blockedOrigins?: BlockedOriginTracker;
   private cdpSession: CDPSession | null = null;
   private mainFrameId: string | null = null;
   private attached = false;
@@ -232,6 +430,7 @@ export class PagePolicyInterceptor {
     context: BrowserContext;
     policy: IPolicyEvaluator;
     coordinator: ContextPolicyCoordinator;
+    blockedOrigins?: BlockedOriginTracker;
   }) {
     this.profileId = params.profileId;
     this.clientId = params.clientId;
@@ -239,6 +438,7 @@ export class PagePolicyInterceptor {
     this.context = params.context;
     this.policy = params.policy;
     this.coordinator = params.coordinator;
+    this.blockedOrigins = params.blockedOrigins;
   }
 
   public recordBlocked(record: BlockedRequestRecord): void {
@@ -353,6 +553,14 @@ export class PagePolicyInterceptor {
         resourceType,
         timestamp: Date.now(),
       });
+      if (resourceType !== "document") {
+        this.blockedOrigins?.record({
+          clientId: this.clientId,
+          profileId: this.profileId,
+          requestUrl,
+          resourceType,
+        });
+      }
     }
 
     return {

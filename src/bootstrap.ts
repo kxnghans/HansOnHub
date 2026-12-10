@@ -4,9 +4,11 @@ import { PlaywrightBrowserRuntime } from "./browser/index.ts";
 import {
   HANSON_DEFAULT_HOST,
   getDbPath,
+  parseRelayConfig,
   resolveHansonHome,
   resolveHansonPort,
   type IDaemonServer,
+  type RelayConfig,
 } from "./contracts/index.ts";
 import { PolicyEvaluator, SqliteStateStore } from "./core/index.ts";
 import { DaemonServer } from "./server/index.ts";
@@ -16,6 +18,7 @@ export interface LocalRuntimeBundle {
   readonly store: SqliteStateStore;
   readonly policy: PolicyEvaluator;
   readonly browser: PlaywrightBrowserRuntime;
+  readonly relayConfig: RelayConfig | null;
   dispose(options?: { stopBrowsers?: boolean }): Promise<void>;
 }
 
@@ -27,6 +30,7 @@ export interface LocalDaemonHandle {
 
 export interface CreateLocalRuntimeOptions {
   homeDir?: string;
+  relayConfig?: RelayConfig | null;
 }
 
 export interface StartLocalDaemonOptions {
@@ -34,6 +38,7 @@ export interface StartLocalDaemonOptions {
   host?: string;
   port?: number;
   adminToken?: string;
+  relayConfig?: RelayConfig | null;
   installSignalHandlers?: boolean;
   onStopped?: () => void;
 }
@@ -46,6 +51,8 @@ export function createLocalRuntime(options: CreateLocalRuntimeOptions = {}): Loc
   const homeDir = path.resolve(options.homeDir ?? resolveHansonHome());
   fs.mkdirSync(homeDir, { recursive: true });
 
+  const relayConfig =
+    options.relayConfig !== undefined ? options.relayConfig : parseRelayConfig(process.env);
   const store = new SqliteStateStore(getDbPath(homeDir));
   const policy = new PolicyEvaluator(store);
   const browser = new PlaywrightBrowserRuntime({ homeDir, policy, store });
@@ -75,6 +82,7 @@ export function createLocalRuntime(options: CreateLocalRuntimeOptions = {}): Loc
     store,
     policy,
     browser,
+    relayConfig,
     dispose,
   };
 }
@@ -86,7 +94,10 @@ export function createLocalRuntime(options: CreateLocalRuntimeOptions = {}): Loc
 export async function startLocalDaemon(
   options: StartLocalDaemonOptions = {}
 ): Promise<LocalDaemonHandle> {
-  const runtime = createLocalRuntime({ homeDir: options.homeDir });
+  const runtime = createLocalRuntime({
+    homeDir: options.homeDir,
+    relayConfig: options.relayConfig,
+  });
   const host = options.host ?? HANSON_DEFAULT_HOST;
   const port = options.port ?? resolveHansonPort();
 
@@ -122,6 +133,7 @@ export async function startLocalDaemon(
     policy: runtime.policy,
     browser: runtime.browser,
     adminToken: options.adminToken,
+    relayConfig: runtime.relayConfig,
     onRequestStop: (stopOpts) => stop(stopOpts),
   });
 

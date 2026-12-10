@@ -1,21 +1,18 @@
 # Delivery checklist
 
-Open technical assumptions and evidence gaps are tracked in [open questions](review.md).
+See the [project review](review.md) for resolved findings and open questions.
 
-## Verified milestones
+## Summary of all completed milestones
 
-- **Phase 1 local runtime (Windows)**:
-  - Windows source passed the real-Chromium [local E2E suite](../tests/e2e/mvp.test.ts), covering sign-in, approved MCP reads and screenshots, zero-hit out-of-scope denial across loads, redirects, iframes, popups, WebSockets, and workers, single-use write approvals and replay denial, tab isolation, daemon restart reattachment, `needs_reauth` detection, and secret-free `hanson doctor --json`.
-  - Built `dist/hanson.exe` (`bun run build:exe`) and verified `--version`, `doctor --json`, and `cloud status --json` on Windows.
-- **Phase 2 control-plane foundation and public site**:
-  - Implemented the [Supabase schema and status/probe client](architecture.md#supabase-control-plane), applied `0001_control_plane.sql` to `hansonhub-qa` and `hansonhub-prod`, and verified with [cloud unit tests](../tests/unit/cloud/) while keeping Guest Mode offline.
-  - Built the static [public site](../site/index.html) with strict CSP and deployed it to Cloudflare Pages (`https://hansonhub.pages.dev`).
+- The Windows local runtime passed the real-Chromium [E2E suite](../tests/e2e/mvp.test.ts), including sign-in, scoped MCP reads, screenshots, single-use write approvals, tab isolation, daemon reattachment, SPA sign-in recovery, direct local `GET /mcp` SSE, and official MCP SDK `POST`/`DELETE` forwarding over the relay. The compiled Windows CLI and live Guest Console companion grants were exercised.
+- Local reliability and accessibility hardening landed and passed unit tests and live Playwright Chromium keyboard checks: [HH-01](review.md#hh-01-profile-deletion-and-guest-reset-disk-cleanup-resolved) stops browsers, removes profile directories before SQLite deletion on profile delete and Guest Reset, and serializes concurrent launches against removal; [HH-05](review.md#hh-05-approval-refresh-keyboard-focus-preservation-resolved) preserves approval keyboard focus across background refreshes without moving focus onto another request's decision button.
+- The [Supabase control-plane foundation](architecture.md#remote-relay-and-supabase-control-plane) was applied to QA and production while Guest Mode stayed offline. The [Cloudflare relay](../relay/wrangler.toml) and [public site](../site/index.html) deployed, and a live Hosted Executor Cloud request reached local Chromium through the relay and Windows binary.
+- Relay protocol and resilience fixes landed, passed unit/E2E tests, and redeployed live to Cloudflare Workers (`https://hansonhub-relay.hansoncreation.workers.dev`): [HH-02](review.md#hh-02-relay-admission-cap-and-upload-deadline-resolved) caps per-node in-flight forwards before reading bodies with upload timeouts, [HH-03](review.md#hh-03-buffered-relay-get-contract-resolved) returns prompt `405` (`Allow: POST, DELETE`) for standalone relay `GET` while keeping direct local SSE intact, and [HH-04](review.md#hh-04-relay-heartbeat-timeout-and-automatic-reconnect-resolved) detects unanswered heartbeats and reconnects automatically.
 
-## Remaining work
+## Active roadmap
 
 ### Phase 1: Local verification
 
-- [ ] Test Executor with an authorized local profile.
 - [ ] Verify clean macOS, Linux, and fresh Windows installs, browser discovery, and npm distribution. See [runtime and distribution](review.md#runtime-and-distribution).
 - [ ] Test password-manager handoff (1Password/Bitwarden) before automating sign-in recovery.
 - [ ] Test private Tailscale access and log setup and recovery gaps during 14 days of daily use.
@@ -24,9 +21,10 @@ Open technical assumptions and evidence gaps are tracked in [open questions](rev
 
 Target: weeks 5 to 10 and 50+ weekly active nodes.
 
+- [ ] Measure relay peak memory, per-node admission capacity under concurrent production traffic, and reconnect latency across a live Worker restart. See [runtime and distribution](review.md#runtime-and-distribution).
 - [ ] Interview 10 to 15 multi-machine or VPS builders on willingness to pay and setup time versus DIY browser MCP setups.
 - [ ] Publish MIT release packages and the onboarding prompt after daily-use testing. Measure time to first read against one minute.
-- [ ] Build the hosted web console, Cloudflare Workers + Durable Objects relay, paired-node sync, approval notifications, hybrid hosting guide, and disclosed telemetry controls under the [data boundary](architecture.md#data-and-permissions).
+- [ ] Build the hosted web console, paired-node Supabase sync, approval notifications, hybrid hosting guide, and disclosed telemetry controls under the [data boundary](architecture.md#data-and-permissions).
 - [ ] Record a 60-second demo against a controlled test portal showing MCP setup, an approved read, a blocked origin, and expired-session recovery.
 - [ ] Recruit design partners in T3 Code, Executor, Claude Code, and OpenBot communities, then launch on Show HN, X, and Reddit.
 - [ ] Enable Pro Connect billing only after managed routing and approvals run reliably.

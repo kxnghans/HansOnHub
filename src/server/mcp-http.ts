@@ -35,6 +35,48 @@ export interface McpHttpHandler {
  * Create a Streamable HTTP MCP endpoint handler with per-request bearer authentication
  * and strict session-to-client ownership binding to prevent cross-client session hijacking.
  */
+/**
+ * Ensure Bun.serve flushes HTTP 200 SSE headers immediately by emitting a standard
+ * SSE comment frame before forwarding upstream events, while propagating cancellation.
+ */
+function withImmediateSseFlush(response: Response): Response {
+  const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+  if (response.status !== 200 || !contentType.includes("text/event-stream") || !response.body) {
+    return response;
+  }
+
+  const upstreamReader = response.body.getReader();
+  const encoder = new TextEncoder();
+  const flushedStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode(": connected\n\n"));
+    },
+    async pull(controller) {
+      try {
+        const { done, value } = await upstreamReader.read();
+        if (done) {
+          controller.close();
+          return;
+        }
+        if (value) {
+          controller.enqueue(value);
+        }
+      } catch (err) {
+        controller.error(err);
+      }
+    },
+    async cancel(reason) {
+      await upstreamReader.cancel(reason).catch(() => undefined);
+    },
+  });
+
+  return new Response(flushedStream, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+}
+
 export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHandler {
   const { store, policy, browser, dashboardBaseUrl } = options;
   const sessions = new Map<string, BoundMcpSession>();
@@ -166,7 +208,7 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
         if (method === "DELETE") {
           cleanupSession(sessionId);
         }
-        return response;
+        return method === "GET" ? withImmediateSseFlush(response) : response;
       } finally {
         existing.inFlightCount = Math.max(0, existing.inFlightCount - 1);
         existing.lastActivityAt = Date.now();

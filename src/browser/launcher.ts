@@ -774,6 +774,13 @@ export class ProfileBrowserLauncher {
       cb(safeId);
     }
 
+    if (!safeToRemoveRuntime) {
+      throw new HansonError(
+        "INTERNAL_ERROR",
+        `Unable to confirm Chromium shutdown for profile "${safeId}"`
+      );
+    }
+
     return stopped;
   }
 

@@ -1,6 +1,7 @@
 import type {
   AuditDecision,
   AuditLogRecord,
+  BlockedOriginSummary,
   BrowserRuntimeState,
   ClientRecord,
   CreatedClientResult,
@@ -167,6 +168,11 @@ export interface IBrowserRuntime {
     action: InteractAction,
     dashboardBaseUrl?: string
   ): Promise<InteractResult>;
+
+  /** Return recently blocked subresource/companion origins for operator visibility. */
+  listBlockedOrigins?(filter?: { clientId?: string; profileId?: string }): BlockedOriginSummary[];
+  /** Clear tracked blocked subresource/companion origins matching optional scope filters. */
+  clearBlockedOrigins?(filter?: { clientId?: string; profileId?: string; origin?: string }): void;
 }
 
 /**

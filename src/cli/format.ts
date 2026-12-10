@@ -3,7 +3,9 @@ import {
   buildOnboardingConfig,
 } from "../contracts/onboarding";
 import type { CloudSyncStatus } from "../contracts/cloud";
+import type { RelayStatusSummary } from "../contracts/relay";
 import type {
+  BlockedOriginSummary,
   ClientRecord,
   CreatedClientResult,
   DaemonStatusResponse,
@@ -231,5 +233,53 @@ export function formatCloudStatus(status: CloudSyncStatus, json = false): string
     lines.push("Reachable:   run with --check");
   }
 
+  return lines.join("\n");
+}
+
+/** Format blocked companion origins recorded by the browser network interceptor. */
+export function formatBlockedOrigins(
+  entries: readonly BlockedOriginSummary[],
+  json = false
+): string {
+  if (json) {
+    return formatJson(entries);
+  }
+  if (entries.length === 0) {
+    return "No blocked companion origins.";
+  }
+  const lines = ["Blocked Companion Origins:"];
+  for (const entry of entries) {
+    const types = entry.resourceTypes.join(", ") || "other";
+    lines.push(
+      `  - ${entry.clientId} -> ${entry.profileId} @ ${entry.origin} [${types}, blocked ${entry.count}x, last seen ${entry.lastSeenAt}]`
+    );
+  }
+  return lines.join("\n");
+}
+
+/** Format secret-free relay status and remote MCP endpoint details. */
+export function formatRelayStatus(status: RelayStatusSummary, json = false): string {
+  if (json) {
+    return formatJson(status);
+  }
+  if (!status.enabled) {
+    return [
+      "Relay:      Off (local loopback)",
+      "Config:     Set HANSON_RELAY_URL, HANSON_RELAY_NODE_ID (or HANSON_CLOUD_NODE_ID), and HANSON_RELAY_SECRET to opt in.",
+    ].join("\n");
+  }
+
+  const lines = [
+    `Relay:      ${status.state}`,
+    `Origin:     ${status.relayOrigin ?? "unconfigured"}`,
+    `Node ID:    ${status.nodeId ?? "unconfigured"}`,
+    `Remote MCP: ${status.remoteMcpUrl ?? "unconfigured"}`,
+  ];
+  if (status.lastConnectedAt) {
+    lines.push(`Connected:  ${status.lastConnectedAt}`);
+  }
+  if (status.lastError) {
+    lines.push(`Last error: ${status.lastError}`);
+  }
   return lines.join("\n");
 }

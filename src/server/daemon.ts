@@ -1,16 +1,21 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { NodeRelayClient } from "../cloud/index.ts";
 import {
   HANSON_DEFAULT_HOST,
   HANSON_DEFAULT_PORT,
+  createDisabledRelayStatus,
   getAdminTokenPath,
   getDaemonStatePath,
+  parseRelayConfig,
   type DaemonState,
   type IBrowserRuntime,
   type IDaemonServer,
   type IPolicyEvaluator,
   type IStateStore,
+  type RelayConfig,
+  type RelayStatusSummary,
 } from "../contracts/index.ts";
 import { createAdminApiHandler, type AdminApiHandler } from "./admin-api.ts";
 import {
@@ -36,6 +41,7 @@ export interface DaemonServerOptions {
   browser: IBrowserRuntime;
   adminToken?: string;
   version?: string;
+  relayConfig?: RelayConfig | null;
   onRequestStop?: (options?: { stopBrowsers?: boolean }) => Promise<void>;
 }
 
@@ -104,6 +110,7 @@ export class DaemonServer implements IDaemonServer {
   private readonly policy: IPolicyEvaluator;
   private readonly browser: IBrowserRuntime;
   private readonly version: string;
+  private readonly relayConfig: RelayConfig | null;
   private readonly onRequestStopHook?: (options?: { stopBrowsers?: boolean }) => Promise<void>;
 
   private boundPort: number;
@@ -111,6 +118,7 @@ export class DaemonServer implements IDaemonServer {
   private bunServer: ReturnType<typeof Bun.serve> | null = null;
   private mcpHandler: McpHttpHandler | null = null;
   private adminHandler: AdminApiHandler | null = null;
+  private relayClient: NodeRelayClient | null = null;
   private stoppingPromise: Promise<void> | null = null;
 
   constructor(options: DaemonServerOptions) {
@@ -123,12 +131,20 @@ export class DaemonServer implements IDaemonServer {
     this.policy = options.policy;
     this.browser = options.browser;
     this.version = options.version ?? DAEMON_VERSION;
+    // Stay 100% offline in Guest Mode when relayConfig is unset and HANSON_RELAY_URL is absent.
+    this.relayConfig =
+      options.relayConfig !== undefined ? options.relayConfig : parseRelayConfig(process.env);
     this.onRequestStopHook = options.onRequestStop;
     this.adminToken = ensureAdminToken(this.homeDir, options.adminToken);
   }
 
   public get port(): number {
     return this.boundPort;
+  }
+
+  /** Return a secret-free relay status summary for diagnostics and /api/status. */
+  public getRelayStatus(): RelayStatusSummary {
+    return this.relayClient ? this.relayClient.getStatus() : createDisabledRelayStatus();
   }
 
   public async start(): Promise<void> {
@@ -154,6 +170,24 @@ export class DaemonServer implements IDaemonServer {
       dashboardBaseUrl,
     });
 
+    if (this.relayConfig) {
+      // Forward tunneled MCP frames straight into the local MCP handler so bearer auth,
+      // origin policies, tab ownership, and write approvals remain strictly local.
+      this.relayClient = new NodeRelayClient({
+        config: this.relayConfig,
+        dispatchLocalMcp: async (request) => {
+          if (!this.mcpHandler) {
+            return jsonResponse(
+              { error: { code: "INTERNAL_ERROR", message: "MCP handler unavailable" } },
+              503
+            );
+          }
+          return this.mcpHandler.handleRequest(request);
+        },
+      });
+      this.relayClient.start();
+    }
+
     this.adminHandler = createAdminApiHandler({
       homeDir: this.homeDir,
       version: this.version,
@@ -164,6 +198,7 @@ export class DaemonServer implements IDaemonServer {
       getDashboardSessionSecret: () => this.dashboardSessionSecret,
       store: this.store,
       browser: this.browser,
+      getRelayStatus: () => this.getRelayStatus(),
       onRequestStop: (stopOpts) =>
         this.onRequestStopHook
           ? this.onRequestStopHook(stopOpts)
@@ -187,6 +222,11 @@ export class DaemonServer implements IDaemonServer {
 
     this.stoppingPromise = (async () => {
       try {
+        if (this.relayClient) {
+          this.relayClient.stop();
+          this.relayClient = null;
+        }
+
         if (this.mcpHandler) {
           await this.mcpHandler.closeAll();
           this.mcpHandler = null;
@@ -202,7 +242,9 @@ export class DaemonServer implements IDaemonServer {
 
         if (options?.stopBrowsers) {
           const activeIds = await this.browser.listActiveProfileIds();
-          await Promise.all(activeIds.map((profileId) => this.browser.stopProfileBrowser(profileId)));
+          await Promise.allSettled(
+            activeIds.map((profileId) => this.browser.stopProfileBrowser(profileId))
+          );
         } else {
           // Default shutdown detaches CDP clients cleanly while keeping Chromium browsers alive.
           await this.browser.detachAll();

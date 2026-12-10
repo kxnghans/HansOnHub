@@ -190,6 +190,10 @@
                     <dt>Browser</dt>
                     <dd><code id="browser-path-text">Finding browser</code></dd>
                   </div>
+                  <div>
+                    <dt>Relay</dt>
+                    <dd id="runtime-relay-text">Off (local loopback)</dd>
+                  </div>
                 </dl>
               </article>
             </section>
@@ -353,6 +357,19 @@
                     <tbody id="policies-table-body"></tbody>
                   </table>
                 </div>
+              </article>
+
+              <article id="blocked-origins-panel" class="panel blocked-origins-panel">
+                <div class="heading-row">
+                  <h2>Blocked companion origins</h2>
+                  <div class="inline-controls">
+                    <span id="blocked-origins-count" class="badge">0 blocked</span>
+                    <button id="clear-blocked-origins-btn" class="button small" type="button" disabled>
+                      Clear
+                    </button>
+                  </div>
+                </div>
+                <div id="blocked-origins-list" class="items"></div>
               </article>
 
               <article class="panel">

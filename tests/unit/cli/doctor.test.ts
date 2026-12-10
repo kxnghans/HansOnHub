@@ -224,4 +224,48 @@ describe("runDoctor", () => {
       expect(human).not.toContain(secret);
     }
   });
+
+  test("validates optional relay configuration in doctor without leaking HANSON_RELAY_SECRET", async () => {
+    const homeDir = createTempHome();
+    const freePort = await getFreeLoopbackPort();
+
+    const localReport = await runDoctor({ homeDir, port: freePort, env: {} });
+    const localRelay = localReport.checks.find((c) => c.name === "relay");
+    expect(localRelay?.status).toBe("ok");
+    expect(localRelay?.details?.state).toBe("local_only");
+
+    const relaySecret = "relay_SUPER_SECRET_SENTINEL_1234567890";
+    const configuredReport = await runDoctor({
+      homeDir,
+      port: freePort,
+      env: {
+        HANSON_RELAY_URL: "https://hansonhub-relay.example.workers.dev",
+        HANSON_RELAY_NODE_ID: "workstation-01",
+        HANSON_RELAY_SECRET: relaySecret,
+      },
+    });
+    const configuredRelay = configuredReport.checks.find((c) => c.name === "relay");
+    expect(configuredRelay?.status).toBe("ok");
+    expect(configuredRelay?.details?.state).toBe("configured");
+    expect(configuredRelay?.details?.remoteMcpUrl).toBe(
+      "https://hansonhub-relay.example.workers.dev/nodes/workstation-01/mcp"
+    );
+    expect(JSON.stringify(configuredReport)).not.toContain(relaySecret);
+    expect(formatDoctorHuman(configuredReport)).not.toContain(relaySecret);
+
+    const invalidReport = await runDoctor({
+      homeDir,
+      port: freePort,
+      env: {
+        HANSON_RELAY_URL: "http://insecure.example.com",
+        HANSON_RELAY_NODE_ID: "workstation-01",
+        HANSON_RELAY_SECRET: relaySecret,
+      },
+    });
+    const invalidRelay = invalidReport.checks.find((c) => c.name === "relay");
+    expect(invalidRelay?.status).toBe("fail");
+    expect(invalidRelay?.details?.state).toBe("invalid_config");
+    expect(JSON.stringify(invalidReport)).not.toContain(relaySecret);
+    expect(formatDoctorHuman(invalidReport)).not.toContain(relaySecret);
+  });
 });

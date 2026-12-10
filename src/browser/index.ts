@@ -10,6 +10,8 @@ export {
   type StaleProfileLocksReport,
 } from "./launcher";
 export {
+  BlockedOriginTracker,
+  canonicalizeCompanionOrigin,
   ContextPolicyCoordinator,
   mapCdpResourceType,
   mapPlaywrightResourceType,

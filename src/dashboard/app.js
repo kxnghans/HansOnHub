@@ -24,6 +24,7 @@ const state = {
   profiles: [],
   clients: [],
   policies: [],
+  blockedOrigins: [],
   approvals: [],
   auditLogs: [],
   settings: { telemetryEnabled: false, updatedAt: "" },
@@ -58,6 +59,7 @@ const els = {
   runtimeEndpointText: document.getElementById("runtime-endpoint-text"),
   runtimeProcessText: document.getElementById("runtime-process-text"),
   browserPathText: document.getElementById("browser-path-text"),
+  runtimeRelayText: document.getElementById("runtime-relay-text"),
   transportHttpBtn: document.getElementById("transport-http-btn"),
   transportStdioBtn: document.getElementById("transport-stdio-btn"),
   mcpConfigLabel: document.getElementById("mcp-config-label"),
@@ -93,6 +95,10 @@ const els = {
   previewEnforcementCopy: document.getElementById("preview-enforcement-copy"),
   policiesSummaryCount: document.getElementById("policies-summary-count"),
   policiesTableBody: document.getElementById("policies-table-body"),
+  blockedOriginsPanel: document.getElementById("blocked-origins-panel"),
+  blockedOriginsCount: document.getElementById("blocked-origins-count"),
+  clearBlockedOriginsBtn: document.getElementById("clear-blocked-origins-btn"),
+  blockedOriginsList: document.getElementById("blocked-origins-list"),
 
   // Approvals
   approvalReceiptCard: document.getElementById("approval-receipt-card"),
@@ -561,6 +567,12 @@ function setActiveTab(tabName, options = {}) {
       // Errors surface through auth modal or explicit Refresh click.
     });
   }
+
+  if (safeTab === "clients" && state.authenticated) {
+    void loadBlockedOrigins().catch(() => {
+      // Errors surface through auth modal or explicit Refresh click.
+    });
+  }
 }
 
 /* Auth Exchange */
@@ -741,6 +753,28 @@ function renderOverview() {
     els.browserKindBadge.textContent = "Not found";
     els.browserKindBadge.className = "badge warn";
     els.browserPathText.textContent = "No supported browser found.";
+  }
+
+  if (els.runtimeRelayText) {
+    clearElement(els.runtimeRelayText);
+    const relay = status.relay;
+    if (!relay || !relay.enabled) {
+      els.runtimeRelayText.textContent = "Off (local loopback)";
+    } else {
+      const stateLabels = {
+        connected: "Connected",
+        connecting: "Connecting",
+        disconnected: "Disconnected",
+        error: "Error",
+      };
+      const label = stateLabels[relay.state] || "Enabled";
+      els.runtimeRelayText.appendChild(document.createTextNode(`${label} `));
+      if (relay.remoteMcpUrl) {
+        const code = document.createElement("code");
+        code.textContent = relay.remoteMcpUrl;
+        els.runtimeRelayText.appendChild(code);
+      }
+    }
   }
 
   renderMcpConfig();
@@ -1068,6 +1102,84 @@ function renderPolicies() {
   }
 }
 
+function renderBlockedOrigins() {
+  clearElement(els.blockedOriginsList);
+  const count = state.blockedOrigins.length;
+  els.blockedOriginsCount.textContent = `${count} blocked`;
+  els.blockedOriginsCount.className = count > 0 ? "badge warn" : "badge";
+  els.blockedOriginsPanel.classList.toggle("has-blocked", count > 0);
+  els.clearBlockedOriginsBtn.disabled = count === 0;
+
+  if (count === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty-state";
+    empty.textContent = "No blocked companion origins recorded.";
+    els.blockedOriginsList.appendChild(empty);
+    return;
+  }
+
+  for (const entry of state.blockedOrigins) {
+    const item = document.createElement("div");
+    item.className = "item";
+
+    const main = document.createElement("div");
+    main.className = "item-main";
+
+    const titleRow = document.createElement("div");
+    titleRow.className = "item-title-row";
+
+    const originCode = document.createElement("code");
+    originCode.className = "blocked-origin-code";
+    originCode.textContent = entry.origin;
+    titleRow.appendChild(originCode);
+    titleRow.appendChild(createBadge(formatCountLabel(entry.count, "hit", "hits"), "warn"));
+
+    const typesText =
+      Array.isArray(entry.resourceTypes) && entry.resourceTypes.length > 0
+        ? entry.resourceTypes.join(", ")
+        : "subresource";
+    const meta = document.createElement("p");
+    meta.className = "item-meta";
+    meta.textContent = `${formatClientName(entry.clientId)}, ${formatProfileName(entry.profileId)} | ${typesText}`;
+
+    main.appendChild(titleRow);
+    main.appendChild(meta);
+
+    const actions = document.createElement("div");
+    actions.className = "item-actions";
+
+    const allowBtn = document.createElement("button");
+    allowBtn.type = "button";
+    allowBtn.className = "button primary small";
+    allowBtn.textContent = "Allow read-only";
+    allowBtn.addEventListener("click", async () => {
+      allowBtn.disabled = true;
+      try {
+        await apiRequest("/api/policies", {
+          method: "POST",
+          body: JSON.stringify({
+            clientId: entry.clientId,
+            profileId: entry.profileId,
+            origin: entry.origin,
+            readAllowed: true,
+            interactMode: "deny",
+          }),
+        });
+        showToast(`Allowed read-only access for ${entry.origin}`);
+        await refreshAll();
+      } catch (err) {
+        allowBtn.disabled = false;
+        showToast(err.message, true);
+      }
+    });
+
+    actions.appendChild(allowBtn);
+    item.appendChild(main);
+    item.appendChild(actions);
+    els.blockedOriginsList.appendChild(item);
+  }
+}
+
 /* Rendering: Approvals Receipt + Queue */
 function describeApprovalStatus(status) {
   if (status === "pending") {
@@ -1176,7 +1288,12 @@ function renderApprovalReceipt(approval) {
     approveBtn.type = "button";
     approveBtn.className = "button primary";
     approveBtn.textContent = "Approve once";
+    approveBtn.dataset.decision = "approve";
+    approveBtn.disabled = state.approvalDecisionInFlight;
     approveBtn.addEventListener("click", async () => {
+      if (state.approvalDecisionInFlight) {
+        return;
+      }
       state.approvalDecisionInFlight = true;
       approveBtn.disabled = true;
       denyBtn.disabled = true;
@@ -1199,7 +1316,12 @@ function renderApprovalReceipt(approval) {
     denyBtn.type = "button";
     denyBtn.className = "button danger";
     denyBtn.textContent = "Deny";
+    denyBtn.dataset.decision = "deny";
+    denyBtn.disabled = state.approvalDecisionInFlight;
     denyBtn.addEventListener("click", async () => {
+      if (state.approvalDecisionInFlight) {
+        return;
+      }
       state.approvalDecisionInFlight = true;
       approveBtn.disabled = true;
       denyBtn.disabled = true;
@@ -1237,6 +1359,17 @@ function renderApprovalReceipt(approval) {
 }
 
 function renderApprovals(options = {}) {
+  const focused = document.activeElement;
+  const previousSelection = state.selectedApprovalId;
+  const focusedApprovalId =
+    focused instanceof HTMLButtonElement && els.approvalsList.contains(focused)
+      ? focused.dataset.approvalId
+      : undefined;
+  const focusedDecision =
+    focused instanceof HTMLButtonElement && els.approvalReceiptContent.contains(focused)
+      ? focused.dataset.decision
+      : undefined;
+
   clearElement(els.approvalsList);
 
   if (state.approvals.length === 0) {
@@ -1247,6 +1380,9 @@ function renderApprovals(options = {}) {
     empty.textContent =
       els.approvalStatusFilter.value === "pending" ? "No pending approvals" : "No approvals";
     els.approvalsList.appendChild(empty);
+    if (focusedApprovalId || focusedDecision) {
+      els.approvalStatusFilter.focus();
+    }
     return;
   }
 
@@ -1259,11 +1395,15 @@ function renderApprovals(options = {}) {
   renderApprovalReceipt(selected);
 
   let selectedBtn = null;
+  let focusedQueueButton = null;
   for (const approval of state.approvals) {
     const isSelected = approval.id === state.selectedApprovalId;
     const btn = document.createElement("button");
     btn.type = "button";
     btn.dataset.approvalId = approval.id;
+    if (approval.id === focusedApprovalId) {
+      focusedQueueButton = btn;
+    }
     btn.className = isSelected ? "queue-item-btn is-selected" : "queue-item-btn";
     if (isSelected) {
       btn.setAttribute("aria-current", "true");
@@ -1297,8 +1437,14 @@ function renderApprovals(options = {}) {
     els.approvalsList.appendChild(btn);
   }
 
-  if (options.focusSelected && selectedBtn) {
-    selectedBtn.focus();
+  if (options.focusSelected || focusedApprovalId || focusedDecision) {
+    // A refreshed receipt can show a different request. Never transfer focus to its decision.
+    const decisionButton =
+      focusedDecision && previousSelection === selected.id
+        ? els.approvalReceiptContent.querySelector(`button[data-decision="${focusedDecision}"]`)
+        : null;
+    const nextFocus = decisionButton || focusedQueueButton || selectedBtn || els.approvalStatusFilter;
+    nextFocus.focus();
   }
 }
 
@@ -1376,7 +1522,13 @@ function renderPrivacy() {
 }
 
 /* Data Loading */
-async function loadApprovals() {
+async function loadBlockedOrigins() {
+  const res = await apiRequest("/api/blocked-origins");
+  state.blockedOrigins = res.blockedOrigins || [];
+  renderBlockedOrigins();
+}
+
+async function loadApprovals(options = {}) {
   const reqSeq = ++state.approvalsRequestSeq;
   const filter = els.approvalStatusFilter.value;
   const query = filter ? `?status=${encodeURIComponent(filter)}` : "";
@@ -1386,7 +1538,7 @@ async function loadApprovals() {
       ? Promise.resolve(null)
       : apiRequest("/api/approvals?status=pending"),
   ]);
-  if (reqSeq !== state.approvalsRequestSeq) {
+  if (reqSeq !== state.approvalsRequestSeq || (options.fromPoll && state.approvalDecisionInFlight)) {
     return;
   }
   state.approvals = filteredRes.approvals || [];
@@ -1405,7 +1557,7 @@ async function pollPendingApprovalsBadge() {
       if (state.approvalDecisionInFlight) {
         return;
       }
-      await loadApprovals();
+      await loadApprovals({ fromPoll: true });
       return;
     }
     const res = await apiRequest("/api/approvals?status=pending");
@@ -1422,17 +1574,20 @@ async function refreshAll() {
     state.authenticated = true;
     state.status = statusData;
 
-    const [profilesRes, clientsRes, policiesRes, settingsRes, auditRes] = await Promise.all([
-      apiRequest("/api/profiles"),
-      apiRequest("/api/clients"),
-      apiRequest("/api/policies?activeOnly=true"),
-      apiRequest("/api/privacy/settings"),
-      apiRequest("/api/privacy/audit?limit=50"),
-    ]);
+    const [profilesRes, clientsRes, policiesRes, blockedRes, settingsRes, auditRes] =
+      await Promise.all([
+        apiRequest("/api/profiles"),
+        apiRequest("/api/clients"),
+        apiRequest("/api/policies?activeOnly=true"),
+        apiRequest("/api/blocked-origins"),
+        apiRequest("/api/privacy/settings"),
+        apiRequest("/api/privacy/audit?limit=50"),
+      ]);
 
     state.profiles = profilesRes.profiles || [];
     state.clients = clientsRes.clients || [];
     state.policies = policiesRes.policies || [];
+    state.blockedOrigins = blockedRes.blockedOrigins || [];
     state.settings = settingsRes.settings || { telemetryEnabled: false };
     state.auditLogs = auditRes.auditLogs || [];
 
@@ -1440,6 +1595,7 @@ async function refreshAll() {
     renderProfiles();
     renderClientsAndSelectors();
     renderPolicies();
+    renderBlockedOrigins();
     renderPrivacy();
     await loadApprovals();
   } catch (err) {
@@ -1665,6 +1821,18 @@ function bindEvents() {
     });
   });
 
+  els.clearBlockedOriginsBtn.addEventListener("click", async () => {
+    els.clearBlockedOriginsBtn.disabled = true;
+    try {
+      await apiRequest("/api/blocked-origins", { method: "DELETE" });
+      showToast("Cleared blocked companion origins");
+      await refreshAll();
+    } catch (err) {
+      els.clearBlockedOriginsBtn.disabled = false;
+      showToast(err.message, true);
+    }
+  });
+
   els.approvalStatusFilter.addEventListener("change", () => {
     void loadApprovals().catch((err) => {
       if (!err || !err.authRequired) {
@@ -1785,6 +1953,7 @@ async function bootstrap() {
   setActiveTab(resolveTabFromHash(), { updateHash: false });
   renderFirstReadChecklist();
   renderMcpConfig();
+  renderBlockedOrigins();
   updatePolicyGrantPreview();
   startPolling();
 

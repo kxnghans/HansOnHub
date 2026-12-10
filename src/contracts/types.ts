@@ -1,3 +1,5 @@
+import type { RelayStatusSummary } from "./relay";
+
 /**
  * Shared domain contracts for HansOnHub Phase 1 local MVP.
  * Keep all types strictly UI-independent and free of sensitive browser payloads
@@ -229,6 +231,16 @@ export interface ProfileVisibilitySummary {
   }>;
 }
 
+/** Bounded summary of a denied subresource or companion origin for operator review. */
+export interface BlockedOriginSummary {
+  clientId: string;
+  profileId: string;
+  origin: string;
+  resourceTypes: NetworkResourceType[];
+  count: number;
+  lastSeenAt: string;
+}
+
 export type DoctorCheckStatus = "ok" | "warn" | "fail";
 
 export type ScalarDetailValue = string | number | boolean | null;
@@ -277,6 +289,7 @@ export interface DaemonStatusResponse {
   clientsCount: number;
   activePoliciesCount: number;
   pendingApprovalsCount: number;
+  relay?: RelayStatusSummary;
 }
 
 export interface OnboardingConfigResponse {
