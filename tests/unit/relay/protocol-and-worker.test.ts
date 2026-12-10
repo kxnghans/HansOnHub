@@ -58,6 +58,7 @@ class FakeDurableObjectState implements RelayDurableObjectState {
 
 function createWorkerHarness(options?: {
   secret?: string;
+  allowedNodeId?: string;
   timeoutMs?: number;
   maxInFlightForwards?: number;
 }): {
@@ -71,6 +72,7 @@ function createWorkerHarness(options?: {
 
   const env: RelayWorkerEnv = {
     RELAY_AUTH_SECRET: options?.secret ?? "worker_shared_relay_secret_123456",
+    RELAY_ALLOWED_NODE_ID: options?.allowedNodeId,
     NODE_RELAY: {
       idFromName(name: string) {
         return name;
@@ -391,22 +393,76 @@ describe("Cloudflare relay Worker and NodeRelayDO", () => {
     const timeoutRes = await relayWorker.fetch(
       new Request("https://relay.example/nodes/node-alpha/mcp", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          Authorization: "Bearer hsn_local_token_abc",
+          "Content-Type": "application/json",
+        },
         body: JSON.stringify({ jsonrpc: "2.0", id: 8, method: "tools/list" }),
       }),
       env
     );
     expect(timeoutRes.status).toBe(504);
 
-    // Mid-request disconnect produces 502 Bad Gateway.
+    // Mid-request disconnect produces 502 Bad Gateway and acknowledges the peer close frame.
     const dropPromise = relayWorker.fetch(
-      new Request("https://relay.example/nodes/node-alpha/mcp", { method: "DELETE" }),
+      new Request("https://relay.example/nodes/node-alpha/mcp", {
+        method: "DELETE",
+        headers: { Authorization: "Bearer hsn_local_token_abc" },
+      }),
       env
     );
     await Bun.sleep(10);
-    doInstance.webSocketClose(activeSocket);
+    doInstance.webSocketClose(activeSocket, 1000, "Normal closure");
     const dropRes = await dropPromise;
     expect(dropRes.status).toBe(502);
+    expect(activeSocket.closedCode).toBe(1000);
+    expect(activeSocket.closedReason).toBe("Normal closure");
+  });
+
+  test("rejects missing Bearer headers before body read and enforces optional RELAY_ALLOWED_NODE_ID", async () => {
+    const secret = "worker_shared_relay_secret_123456";
+    const { env } = createWorkerHarness({ secret, allowedNodeId: "pinned-node" });
+
+    // Wrong nodeId is rejected with 403 even with a valid relay secret when pinned.
+    const otherConnect = await relayWorker.fetch(
+      new Request("https://relay.example/nodes/other-node/connect", {
+        headers: { Upgrade: "websocket", "X-Hanson-Relay-Secret": secret },
+      }),
+      env
+    );
+    expect(otherConnect.status).toBe(403);
+
+    const pinnedConnect = await relayWorker.fetch(
+      new Request("https://relay.example/nodes/pinned-node/connect", {
+        headers: { Upgrade: "websocket", "X-Hanson-Relay-Secret": secret },
+      }),
+      env
+    );
+    expect(pinnedConnect.status).toBe(200);
+
+    // Missing Bearer token is rejected with 401 at the Worker edge before pulling the body.
+    let unauthBodyPulled = false;
+    const unauthStream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          unauthBodyPulled = true;
+          controller.enqueue(new TextEncoder().encode("{}"));
+          controller.close();
+        },
+      },
+      { highWaterMark: 0 }
+    );
+    const unauthRes = await relayWorker.fetch(
+      new Request("https://relay.example/nodes/pinned-node/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: unauthStream,
+      }),
+      env
+    );
+    expect(unauthRes.status).toBe(401);
+    expect(unauthRes.headers.get("cache-control")).toBe("no-store");
+    expect(unauthBodyPulled).toBe(false);
   });
 
   test("caps concurrent in-flight forwards before reading body and recovers after completion, disconnect, timeout, and stalled uploads", async () => {
@@ -428,7 +484,10 @@ describe("Cloudflare relay Worker and NodeRelayDO", () => {
       relayWorker.fetch(
         new Request("https://relay.example/nodes/node-cap/mcp", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            Authorization: "Bearer hsn_local_token_cap",
+            "Content-Type": "application/json",
+          },
           body: JSON.stringify({ jsonrpc: "2.0", id: n, method: "tools/list" }),
         }),
         env
@@ -451,7 +510,10 @@ describe("Cloudflare relay Worker and NodeRelayDO", () => {
     );
     const fifthRequest = new Request("https://relay.example/nodes/node-cap/mcp", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        Authorization: "Bearer hsn_local_token_cap",
+        "Content-Type": "application/json",
+      },
       body: fifthBodyStream,
     });
     const busyRes = await relayWorker.fetch(fifthRequest, env);
@@ -483,7 +545,10 @@ describe("Cloudflare relay Worker and NodeRelayDO", () => {
     const recoveredPromise = relayWorker.fetch(
       new Request("https://relay.example/nodes/node-cap/mcp", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          Authorization: "Bearer hsn_local_token_cap",
+          "Content-Type": "application/json",
+        },
         body: JSON.stringify({ jsonrpc: "2.0", id: 6, method: "tools/list" }),
       }),
       env
@@ -509,7 +574,10 @@ describe("Cloudflare relay Worker and NodeRelayDO", () => {
 
     // Disconnect mid-flight (502) releases slots too.
     const dropPromise = relayWorker.fetch(
-      new Request("https://relay.example/nodes/node-cap/mcp", { method: "DELETE" }),
+      new Request("https://relay.example/nodes/node-cap/mcp", {
+        method: "DELETE",
+        headers: { Authorization: "Bearer hsn_local_token_cap" },
+      }),
       env
     );
     await Bun.sleep(10);
@@ -534,7 +602,10 @@ describe("Cloudflare relay Worker and NodeRelayDO", () => {
     const stalledRes = await relayWorker.fetch(
       new Request("https://relay.example/nodes/node-cap/mcp", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          Authorization: "Bearer hsn_local_token_cap",
+          "Content-Type": "application/json",
+        },
         body: stalledStream,
       }),
       env
@@ -549,7 +620,10 @@ describe("Cloudflare relay Worker and NodeRelayDO", () => {
     const finalPromise = relayWorker.fetch(
       new Request("https://relay.example/nodes/node-cap/mcp", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          Authorization: "Bearer hsn_local_token_cap",
+          "Content-Type": "application/json",
+        },
         body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/list" }),
       }),
       env

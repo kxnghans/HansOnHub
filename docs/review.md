@@ -13,7 +13,7 @@ No P0 defects were confirmed. All five P1 and P2 findings from the initial branc
 Previously, `DELETE /api/profiles/:id` dropped the SQLite row before removing the Chromium directory, and `removeProfileUserDataDirSafe` swallowed filesystem errors. A locked directory could leave signed-in browser data on disk while reporting success.
 
 - `removeProfileUserDataDirSafe` in [admin-api.ts](../src/server/admin-api.ts) now throws `HansonError("INTERNAL_ERROR", ...)` on path escapes or `fs.rmSync` failures.
-- `DELETE /api/profiles/:id` stops the profile browser and removes `profile.userDataDir` before deleting the SQLite row. `POST /api/privacy/reset` snapshots all profiles, stops all profile browsers, and removes every profile directory before calling `store.resetGuestData()`.
+- `DELETE /api/profiles/:id` confirms browser shutdown (failing with `500` if Chromium cannot be confirmed stopped) and removes `profile.userDataDir` before deleting the SQLite row. `POST /api/privacy/reset` snapshots all profiles, confirms all profile browsers are stopped, and removes every profile directory before calling `store.resetGuestData()`.
 - `ProfileLifecycleGate` in [admin-api.ts](../src/server/admin-api.ts) serializes per-profile create, launch, stop, and delete operations against one another and against global Guest Reset so a concurrent launch cannot recreate files during removal.
 - Verified by unit tests in [admin-api.test.ts](../tests/unit/server/admin-api.test.ts) covering injected file-lock failures with retry on both `DELETE` and Guest Reset plus concurrent launch/delete races.
 
@@ -21,7 +21,7 @@ Previously, `DELETE /api/profiles/:id` dropped the SQLite row before removing th
 
 Previously, `NodeRelayDO` buffered and base64-encoded every incoming request body before registering it in its pending map, leaving concurrent uploads and in-flight work uncapped.
 
-- `NodeRelayDO` in [node-relay-do.ts](../relay/src/node-relay-do.ts) enforces `MAX_IN_FLIGHT_FORWARDS = 4` per node before reading the HTTP request body, returning `429` (`RELAY_BUSY`, `Retry-After: 1`) with no-store security headers when full and always releasing slots in `finally`.
+- `relay/src/index.ts` requires a syntactic `Authorization: Bearer` header on `/nodes/:nodeId/mcp` before acquiring a DO slot (keeping token validation strictly on the local daemon) and supports optional `RELAY_ALLOWED_NODE_ID` pinning on `/connect` and `/status`. `NodeRelayDO` in [node-relay-do.ts](../relay/src/node-relay-do.ts) enforces `MAX_IN_FLIGHT_FORWARDS = 4` per node before reading the HTTP request body (`429 RELAY_BUSY`, `Retry-After: 1`), acknowledges peer WebSocket close frames in `webSocketClose`, and always releases slots in `finally`. `NodeRelayClient` in [relay-client.ts](../src/cloud/relay-client.ts) enforces an independent 4-request local dispatch cap.
 - `readBoundedBodyBytes` in [protocol.ts](../relay/src/protocol.ts) enforces a bounded upload-read timeout (`408 REQUEST_TIMEOUT`) so stalled uploads cannot pin an admission slot. Bearer validation remains on the local daemon.
 - Verified by unit tests in [protocol-and-worker.test.ts](../tests/unit/relay/protocol-and-worker.test.ts) confirming `429` before stream pull on the 5th concurrent request and immediate slot recovery after completion, timeout (`504`), disconnect (`502`), and stalled upload (`408`). Tuning the production concurrency cap from live workload measurements remains open in [Phase 2](checklist.md#phase-2-public-core-and-pro-connect).
 

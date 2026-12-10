@@ -14,10 +14,15 @@ export type { RelayWorkerEnv };
 const NODE_ROUTE_PATTERN = /^\/nodes\/([^/]+)\/(connect|status|mcp)$/;
 
 /**
- * Verify `X-Hanson-Relay-Secret` in constant time against the configured Worker secret.
+ * Verify `X-Hanson-Relay-Secret` in constant time against the configured Worker secret
+ * and optionally enforce single-node pinning when `RELAY_ALLOWED_NODE_ID` is configured.
  * Returns a rejection Response on failure or `null` when authorized.
  */
-function authenticateRelayAdminRequest(request: Request, env: RelayWorkerEnv): Response | null {
+function authenticateRelayAdminRequest(
+  request: Request,
+  env: RelayWorkerEnv,
+  nodeId: string
+): Response | null {
   const configuredSecret =
     typeof env.RELAY_AUTH_SECRET === "string" ? env.RELAY_AUTH_SECRET.trim() : "";
 
@@ -37,8 +42,19 @@ function authenticateRelayAdminRequest(request: Request, env: RelayWorkerEnv): R
     );
   }
 
+  const allowedNodeId =
+    typeof env.RELAY_ALLOWED_NODE_ID === "string" ? env.RELAY_ALLOWED_NODE_ID.trim() : "";
+  if (allowedNodeId.length > 0 && nodeId !== allowedNodeId) {
+    return jsonSecurityResponse(
+      { error: { code: "FORBIDDEN", message: "Relay secret is not authorized for this node" } },
+      403
+    );
+  }
+
   return null;
 }
+
+const BEARER_HEADER_PATTERN = /^Bearer\s+\S+$/i;
 
 /**
  * Cloudflare Worker entrypoint for the zero-retention HansOnHub relay.
@@ -85,7 +101,7 @@ const relayWorker = {
         );
       }
 
-      const authFailure = authenticateRelayAdminRequest(request, env);
+      const authFailure = authenticateRelayAdminRequest(request, env, nodeId);
       if (authFailure) {
         return authFailure;
       }
@@ -103,6 +119,16 @@ const relayWorker = {
           { error: { code: "METHOD_NOT_ALLOWED", message: "Relay supports MCP POST and DELETE" } },
           405,
           { Allow: "POST, DELETE" }
+        );
+      }
+
+      // Require a syntactically present Bearer header at the edge before acquiring a DO slot
+      // or buffering request bodies, while keeping token validation strictly on the local daemon.
+      const authHeader = request.headers.get("authorization")?.trim() ?? "";
+      if (!BEARER_HEADER_PATTERN.test(authHeader)) {
+        return jsonSecurityResponse(
+          { error: { code: "UNAUTHORIZED", message: "Missing or invalid Bearer token" } },
+          401
         );
       }
 

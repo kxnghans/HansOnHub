@@ -242,7 +242,9 @@ export class DaemonServer implements IDaemonServer {
 
         if (options?.stopBrowsers) {
           const activeIds = await this.browser.listActiveProfileIds();
-          await Promise.all(activeIds.map((profileId) => this.browser.stopProfileBrowser(profileId)));
+          await Promise.allSettled(
+            activeIds.map((profileId) => this.browser.stopProfileBrowser(profileId))
+          );
         } else {
           // Default shutdown detaches CDP clients cleanly while keeping Chromium browsers alive.
           await this.browser.detachAll();

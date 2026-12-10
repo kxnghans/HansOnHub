@@ -660,4 +660,51 @@ describe("Admin REST API CRUD, approvals, privacy export, and telemetry toggle",
     expect(launchAfterDeleteRes.status).toBe(404);
     expect(fs.existsSync(created2.userDataDir)).toBe(false);
   });
+
+  it("DELETE /api/profiles/:id and Guest Reset abort with 500 if browser shutdown is unconfirmed", async () => {
+    const createRes = await fetch(`${baseUrl}/api/profiles`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ id: "stubborn-prof", name: "Stubborn Profile" }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = ((await createRes.json()) as { profile: { id: string; userDataDir: string } })
+      .profile;
+    fs.mkdirSync(created.userDataDir, { recursive: true });
+    fs.writeFileSync(path.join(created.userDataDir, "Cookies"), "live-session", "utf8");
+
+    await browser.launchProfile("stubborn-prof", { headless: true });
+
+    // Simulate a browser that remains running after stopProfileBrowser returns false.
+    const originalStop = browser.stopProfileBrowser.bind(browser);
+    browser.stopProfileBrowser = async () => false;
+
+    const failedDelete = await fetch(`${baseUrl}/api/profiles/stubborn-prof`, {
+      method: "DELETE",
+      headers: adminHeaders(),
+    });
+    expect(failedDelete.status).toBe(500);
+    expect(store.getProfile("stubborn-prof")).not.toBeNull();
+    expect(fs.existsSync(created.userDataDir)).toBe(true);
+
+    const failedReset = await fetch(`${baseUrl}/api/privacy/reset`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ confirm: "RESET_LOCAL_DATA" }),
+    });
+    expect(failedReset.status).toBe(500);
+    expect(store.getProfile("stubborn-prof")).not.toBeNull();
+    expect(fs.existsSync(created.userDataDir)).toBe(true);
+
+    // Once shutdown succeeds, Guest Reset completes cleanly.
+    browser.stopProfileBrowser = originalStop;
+    const retryReset = await fetch(`${baseUrl}/api/privacy/reset`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ confirm: "RESET_LOCAL_DATA" }),
+    });
+    expect(retryReset.status).toBe(200);
+    expect(store.listProfiles()).toHaveLength(0);
+    expect(fs.existsSync(created.userDataDir)).toBe(false);
+  });
 });

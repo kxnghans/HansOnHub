@@ -402,4 +402,81 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
       body: { jsonrpc: "2.0", id: 10, method: "tools/list" },
     });
   });
+
+  test("caps concurrent local MCP dispatches independently and recovers when slots free", async () => {
+    const relaySecret = "relay_secret_cap_test_99887766";
+    const harness = startMockRelayServer(relaySecret);
+    activeServers.push(harness.server);
+
+    const gates: Array<() => void> = [];
+    let dispatchCount = 0;
+    const client = new NodeRelayClient({
+      config: {
+        relayUrl: harness.origin,
+        nodeId: "node-local-cap",
+        relaySecret,
+      },
+      maxInFlightRequests: 2,
+      dispatchLocalMcp: async () => {
+        dispatchCount += 1;
+        await new Promise<void>((resolve) => {
+          gates.push(resolve);
+        });
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+        });
+      },
+    });
+    activeClients.push(client);
+    client.start();
+
+    await harness.waitForConnections(1);
+    await waitUntil(() => client.getStatus().state === "connected");
+
+    const req1 = harness.sendMcpRequest({
+      type: "mcp_request",
+      id: "cap-1",
+      method: "POST",
+      headers: { authorization: "Bearer hsn_valid_token", "content-type": "application/json" },
+      bodyBase64: Buffer.from("{}").toString("base64"),
+    });
+    const req2 = harness.sendMcpRequest({
+      type: "mcp_request",
+      id: "cap-2",
+      method: "POST",
+      headers: { authorization: "Bearer hsn_valid_token", "content-type": "application/json" },
+      bodyBase64: Buffer.from("{}").toString("base64"),
+    });
+    await waitUntil(() => dispatchCount === 2);
+
+    // 3rd concurrent request is rejected locally with 429 without invoking dispatchLocalMcp.
+    const busyRes = await harness.sendMcpRequest({
+      type: "mcp_request",
+      id: "cap-3",
+      method: "POST",
+      headers: { authorization: "Bearer hsn_valid_token", "content-type": "application/json" },
+      bodyBase64: Buffer.from("{}").toString("base64"),
+    });
+    expect(busyRes.status).toBe(429);
+    expect(busyRes.headers["retry-after"]).toBe("1");
+    expect(dispatchCount).toBe(2);
+
+    // Completing the two in-flight dispatches frees capacity for a subsequent request.
+    gates.shift()?.();
+    gates.shift()?.();
+    expect((await req1).status).toBe(200);
+    expect((await req2).status).toBe(200);
+
+    const req4 = harness.sendMcpRequest({
+      type: "mcp_request",
+      id: "cap-4",
+      method: "POST",
+      headers: { authorization: "Bearer hsn_valid_token", "content-type": "application/json" },
+      bodyBase64: Buffer.from("{}").toString("base64"),
+    });
+    await waitUntil(() => dispatchCount === 3);
+    gates.shift()?.();
+    expect((await req4).status).toBe(200);
+  });
 });

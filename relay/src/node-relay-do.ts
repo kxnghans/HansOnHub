@@ -47,6 +47,7 @@ export interface RelayDurableObjectNamespace {
 export interface RelayWorkerEnv {
   NODE_RELAY: RelayDurableObjectNamespace;
   RELAY_AUTH_SECRET: string;
+  RELAY_ALLOWED_NODE_ID?: string;
 }
 
 export interface RelayWebSocketPair {
@@ -215,11 +216,18 @@ export class NodeRelayDO {
 
   /**
    * Invoked by Cloudflare WebSocket Hibernation when the daemon socket closes
-   * (runtime passes `(ws, code, reason, wasClean)`).
+   * (runtime passes `(ws, code, reason, wasClean)`). Acknowledges the peer close
+   * frame so clean disconnects do not surface as abnormal 1006 closures.
    */
-  public webSocketClose(ws: RelayDurableSocket): void {
+  public webSocketClose(ws: RelayDurableSocket, code = 1000, reason = ""): void {
     this.closingSockets.add(ws);
     this.failPendingForSocket(ws, "Local HansOnHub node disconnected mid-request");
+    const safeCode = code === 1000 || (code >= 3000 && code <= 4999) ? code : 1000;
+    try {
+      ws.close(safeCode, reason);
+    } catch {
+      // Ignore close errors if the socket is already terminated.
+    }
   }
 
   /**

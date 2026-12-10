@@ -136,6 +136,23 @@ function removeProfileUserDataDirSafe(userDataDir: string, homeDir: string): voi
 }
 
 /**
+ * Stop a profile browser and confirm it is no longer running before deleting disk or SQLite data.
+ */
+async function ensureProfileBrowserStopped(
+  browser: IBrowserRuntime,
+  profileId: string
+): Promise<void> {
+  await browser.stopProfileBrowser(profileId);
+  const runtimeStatus = await browser.getProfileRuntimeStatus(profileId);
+  if (runtimeStatus.running) {
+    throw new HansonError(
+      "INTERNAL_ERROR",
+      `Could not confirm browser shutdown for profile "${profileId}". Close Chromium and retry.`
+    );
+  }
+}
+
+/**
  * Serializes per-profile lifecycle mutations (create, launch, stop, delete) against
  * one another and against global Guest Reset so concurrent launches cannot recreate
  * files while profile directories are being removed.
@@ -512,9 +529,9 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             throw new HansonError("PROFILE_NOT_FOUND", `Profile "${profileId}" not found`);
           }
 
-          // Stop Chromium and wipe disk state before deleting the SQLite row so a locked
-          // directory fails cleanly with 500 and preserves the profile record for retry.
-          await browser.stopProfileBrowser(profileId);
+          // Confirm Chromium is stopped and wipe disk state before deleting the SQLite row so an
+          // unconfirmed shutdown or locked directory fails cleanly with 500 for safe retry.
+          await ensureProfileBrowserStopped(browser, profileId);
           removeProfileUserDataDirSafe(profile.userDataDir, homeDir);
           browser.clearBlockedOrigins?.({ profileId });
           const deleted = store.deleteProfile(profileId);
@@ -781,16 +798,14 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         parseInput(ResetGuestDataInputSchema, rawBody);
 
         return await lifecycleGate.runGlobal(async () => {
-          // Stop all profile browsers and wipe every profile directory before resetting SQLite
-          // so any locked directory fails with 500 and preserves state for safe retry.
+          // Confirm all profile browsers are stopped and wipe every profile directory before
+          // resetting SQLite so an unconfirmed shutdown or locked directory fails with 500.
           const existingProfiles = store.listProfiles();
           const activeIds = await browser.listActiveProfileIds();
           const idsToStop = Array.from(
             new Set([...activeIds, ...existingProfiles.map((profile) => profile.id)])
           );
-          await Promise.all(
-            idsToStop.map((id) => browser.stopProfileBrowser(id).catch(() => false))
-          );
+          await Promise.all(idsToStop.map((id) => ensureProfileBrowserStopped(browser, id)));
           await browser.detachAll().catch(() => {});
 
           for (const profile of existingProfiles) {

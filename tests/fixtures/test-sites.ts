@@ -362,6 +362,37 @@ export async function startControlledTestSites(): Promise<ControlledTestSites> {
         return htmlResponse(renderSpaPage(siteApiOrigin), 200);
       }
 
+      if (request.method === "GET" && pathname === "/spa-redirect-401") {
+        return htmlResponse(
+          [
+            "<!doctype html>",
+            '<html lang="en">',
+            '<head><meta charset="utf-8" /><title>SPA Shell</title></head>',
+            "<body>",
+            '  <main id="app">Loading...</main>',
+            "  <script>",
+            '    setTimeout(() => { window.location.assign("/restricted-401"); }, 40);',
+            "  </script>",
+            "</body>",
+            "</html>",
+          ].join("\n"),
+          200
+        );
+      }
+
+      if (request.method === "GET" && pathname === "/restricted-401") {
+        return htmlResponse(
+          [
+            "<!doctype html>",
+            '<html lang="en">',
+            '<head><meta charset="utf-8" /><title>Restricted Workspace</title></head>',
+            "<body><main><h1>Session Required</h1><p>Access denied.</p></main></body>",
+            "</html>",
+          ].join("\n"),
+          401
+        );
+      }
+
       if (request.method === "GET" && pathname === "/spa-redirect-to-b") {
         return htmlResponse(
           [

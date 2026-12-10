@@ -223,151 +223,175 @@ export async function navigatePage(params: {
   interceptor.clearLastBlocked();
 
   let httpStatus: number | null = null;
-  try {
-    const response = await page.goto(url, {
-      waitUntil: "domcontentloaded",
-      timeout: NAVIGATE_TIMEOUT_MS,
-    });
-    httpStatus = response ? response.status() : tab.lastHttpStatus;
-    tab.lastHttpStatus = httpStatus;
-  } catch (err) {
-    const message = err instanceof Error ? err.message : "";
-    let blocked = interceptor.getLastBlockedDocument();
+  let latestMainFrameStatus: number | null = null;
+  const onMainFrameResponse = (res: {
+    frame(): unknown;
+    request(): { isNavigationRequest(): boolean };
+    status(): number;
+  }): void => {
+    try {
+      if (res.frame() === page.mainFrame() && res.request().isNavigationRequest()) {
+        latestMainFrameStatus = res.status();
+      }
+    } catch {
+      // Ignore responses from frames detached mid-navigation.
+    }
+  };
+  page.on("response", onMainFrameResponse);
 
-    // Synchronous JS redirects can interrupt page.goto milliseconds before CDP reports the blocked hop.
-    if (
-      !blocked &&
-      (message.includes("interrupted by another navigation") ||
-        message.includes("ERR_ABORTED") ||
-        message.includes("ERR_FAILED"))
-    ) {
-      await new Promise((resolve) => setTimeout(resolve, 80));
-      blocked = interceptor.getLastBlockedDocument();
+  try {
+    try {
+      const response = await page.goto(url, {
+        waitUntil: "domcontentloaded",
+        timeout: NAVIGATE_TIMEOUT_MS,
+      });
+      httpStatus = response ? response.status() : (latestMainFrameStatus ?? tab.lastHttpStatus);
+      tab.lastHttpStatus = httpStatus;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "";
+      let blocked = interceptor.getLastBlockedDocument();
+
+      // Synchronous JS redirects can interrupt page.goto milliseconds before CDP reports the blocked hop.
+      if (
+        !blocked &&
+        (message.includes("interrupted by another navigation") ||
+          message.includes("ERR_ABORTED") ||
+          message.includes("ERR_FAILED"))
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        blocked = interceptor.getLastBlockedDocument();
+      }
+
+      // Also inspect an interrupted navigation's target URL directly against live policy.
+      const interruptedMatch = /interrupted by another navigation to "([^"]+)"/.exec(message);
+      const interruptedUrl = interruptedMatch?.[1];
+      const interruptedDecision = interruptedUrl
+        ? policy.evaluateNavigation(clientId, profileId, interruptedUrl)
+        : null;
+
+      if (
+        blocked ||
+        message.includes("ERR_BLOCKED_BY_CLIENT") ||
+        (interruptedDecision !== null && !interruptedDecision.allowed)
+      ) {
+        // Drain the aborted navigation back to about:blank so prior page scripts fully tear down.
+        await resetPageToBlank(page);
+        tab.lastHttpStatus = null;
+        interceptor.clearLastBlocked();
+        throw new HansonError("ORIGIN_NOT_ALLOWED", "Navigation or redirect blocked by origin policy", {
+          origin: blocked?.origin ?? interruptedDecision?.origin ?? null,
+          reasonCode: blocked?.reasonCode ?? interruptedDecision?.reasonCode ?? "REDIRECT_BLOCKED",
+        });
+      }
+      if (isHansonError(err)) {
+        throw err;
+      }
+      throw new HansonError("INTERNAL_ERROR", "Browser navigation failed", {
+        origin: requestedOrigin,
+      });
     }
 
-    // Also inspect an interrupted navigation's target URL directly against live policy.
-    const interruptedMatch = /interrupted by another navigation to "([^"]+)"/.exec(message);
-    const interruptedUrl = interruptedMatch?.[1];
-    const interruptedDecision = interruptedUrl
-      ? policy.evaluateNavigation(clientId, profileId, interruptedUrl)
-      : null;
-
-    if (
-      blocked ||
-      message.includes("ERR_BLOCKED_BY_CLIENT") ||
-      (interruptedDecision !== null && !interruptedDecision.allowed)
-    ) {
-      // Drain the aborted navigation back to about:blank so prior page scripts fully tear down.
+    // Catch immediate client-side redirects blocked right as domcontentloaded settled.
+    const blockedDocument = interceptor.getLastBlockedDocument();
+    if (blockedDocument) {
       await resetPageToBlank(page);
       tab.lastHttpStatus = null;
       interceptor.clearLastBlocked();
-      throw new HansonError("ORIGIN_NOT_ALLOWED", "Navigation or redirect blocked by origin policy", {
-        origin: blocked?.origin ?? interruptedDecision?.origin ?? null,
-        reasonCode: blocked?.reasonCode ?? interruptedDecision?.reasonCode ?? "REDIRECT_BLOCKED",
+      throw new HansonError("ORIGIN_NOT_ALLOWED", "Client-side redirect blocked by origin policy", {
+        origin: blockedDocument.origin,
+        reasonCode: blockedDocument.reasonCode,
       });
     }
-    if (isHansonError(err)) {
-      throw err;
+
+    // Double-check the settled page URL in case a client-side redirect started immediately.
+    const finalUrl = page.url();
+    const finalOrigin = safeCanonicalOrigin(finalUrl);
+    const postCheck = policy.evaluateNavigation(clientId, profileId, finalUrl);
+    if (!finalOrigin || !postCheck.allowed) {
+      await resetPageToBlank(page);
+      tab.lastHttpStatus = null;
+      interceptor.clearLastBlocked();
+      throw new HansonError("ORIGIN_NOT_ALLOWED", "Final navigation origin is not allowed by policy", {
+        origin: postCheck.origin ?? finalOrigin,
+        reasonCode: postCheck.reasonCode,
+      });
     }
-    throw new HansonError("INTERNAL_ERROR", "Browser navigation failed", {
-      origin: requestedOrigin,
-    });
-  }
 
-  // Catch immediate client-side redirects blocked right as domcontentloaded settled.
-  const blockedDocument = interceptor.getLastBlockedDocument();
-  if (blockedDocument) {
-    await resetPageToBlank(page);
-    tab.lastHttpStatus = null;
-    interceptor.clearLastBlocked();
-    throw new HansonError("ORIGIN_NOT_ALLOWED", "Client-side redirect blocked by origin policy", {
-      origin: blockedDocument.origin,
-      reasonCode: blockedDocument.reasonCode,
-    });
-  }
+    let settledUrl = finalUrl;
+    let settledOrigin = finalOrigin;
+    let authStatus = await detectPageAuthStatus(page, httpStatus);
 
-  // Double-check the settled page URL in case a client-side redirect started immediately.
-  const finalUrl = page.url();
-  const finalOrigin = safeCanonicalOrigin(finalUrl);
-  const postCheck = policy.evaluateNavigation(clientId, profileId, finalUrl);
-  if (!finalOrigin || !postCheck.allowed) {
-    await resetPageToBlank(page);
-    tab.lastHttpStatus = null;
-    interceptor.clearLastBlocked();
-    throw new HansonError("ORIGIN_NOT_ALLOWED", "Final navigation origin is not allowed by policy", {
-      origin: postCheck.origin ?? finalOrigin,
-      reasonCode: postCheck.reasonCode,
-    });
-  }
+    // For HTTP 200 shells that have not yet shown a login wall, allow brief SPA hydration
+    // so client-side route transitions or mounted password forms are caught on navigate().
+    if (httpStatus === 200 && authStatus !== "needs_reauth") {
+      const mayHydrate = await page
+        .evaluate(
+          () =>
+            document.scripts.length > 0 ||
+            document.querySelector('meta[http-equiv="refresh" i]') !== null
+        )
+        .catch(() => false);
 
-  let settledUrl = finalUrl;
-  let settledOrigin = finalOrigin;
-  let authStatus = await detectPageAuthStatus(page, httpStatus);
+      if (mayHydrate) {
+        await page
+          .waitForLoadState("networkidle", { timeout: SPA_SETTLE_TIMEOUT_MS })
+          .catch(() => {});
 
-  // For HTTP 200 shells that have not yet shown a login wall, allow brief SPA hydration
-  // so client-side route transitions or mounted password forms are caught on navigate().
-  if (httpStatus === 200 && authStatus !== "needs_reauth") {
-    const mayHydrate = await page
-      .evaluate(
-        () =>
-          document.scripts.length > 0 ||
-          document.querySelector('meta[http-equiv="refresh" i]') !== null
-      )
-      .catch(() => false);
+        const lateBlockedDoc = interceptor.getLastBlockedDocument();
+        if (lateBlockedDoc) {
+          await resetPageToBlank(page);
+          tab.lastHttpStatus = null;
+          interceptor.clearLastBlocked();
+          throw new HansonError(
+            "ORIGIN_NOT_ALLOWED",
+            "Client-side redirect blocked by origin policy",
+            {
+              origin: lateBlockedDoc.origin,
+              reasonCode: lateBlockedDoc.reasonCode,
+            }
+          );
+        }
 
-    if (mayHydrate) {
-      await page
-        .waitForLoadState("networkidle", { timeout: SPA_SETTLE_TIMEOUT_MS })
-        .catch(() => {});
+        const postSettleUrl = page.url();
+        const postSettleOrigin = safeCanonicalOrigin(postSettleUrl);
+        const postSettleCheck = policy.evaluateNavigation(clientId, profileId, postSettleUrl);
+        if (!postSettleOrigin || !postSettleCheck.allowed) {
+          await resetPageToBlank(page);
+          tab.lastHttpStatus = null;
+          interceptor.clearLastBlocked();
+          throw new HansonError(
+            "ORIGIN_NOT_ALLOWED",
+            "Final navigation origin is not allowed by policy",
+            {
+              origin: postSettleCheck.origin ?? postSettleOrigin,
+              reasonCode: postSettleCheck.reasonCode,
+            }
+          );
+        }
 
-      const lateBlockedDoc = interceptor.getLastBlockedDocument();
-      if (lateBlockedDoc) {
-        await resetPageToBlank(page);
-        tab.lastHttpStatus = null;
-        interceptor.clearLastBlocked();
-        throw new HansonError(
-          "ORIGIN_NOT_ALLOWED",
-          "Client-side redirect blocked by origin policy",
-          {
-            origin: lateBlockedDoc.origin,
-            reasonCode: lateBlockedDoc.reasonCode,
-          }
-        );
+        if (latestMainFrameStatus !== null) {
+          httpStatus = latestMainFrameStatus;
+          tab.lastHttpStatus = httpStatus;
+        }
+        settledUrl = postSettleUrl;
+        settledOrigin = postSettleOrigin;
+        authStatus = await detectPageAuthStatus(page, httpStatus);
       }
-
-      const postSettleUrl = page.url();
-      const postSettleOrigin = safeCanonicalOrigin(postSettleUrl);
-      const postSettleCheck = policy.evaluateNavigation(clientId, profileId, postSettleUrl);
-      if (!postSettleOrigin || !postSettleCheck.allowed) {
-        await resetPageToBlank(page);
-        tab.lastHttpStatus = null;
-        interceptor.clearLastBlocked();
-        throw new HansonError(
-          "ORIGIN_NOT_ALLOWED",
-          "Final navigation origin is not allowed by policy",
-          {
-            origin: postSettleCheck.origin ?? postSettleOrigin,
-            reasonCode: postSettleCheck.reasonCode,
-          }
-        );
-      }
-
-      settledUrl = postSettleUrl;
-      settledOrigin = postSettleOrigin;
-      authStatus = await detectPageAuthStatus(page, httpStatus);
     }
+
+    const rawTitle = await page.title().catch(() => "");
+    const { value: title } = truncateText(rawTitle.trim(), MAX_TITLE_CHARS);
+
+    return {
+      url: settledUrl,
+      origin: settledOrigin,
+      title,
+      httpStatus,
+      authStatus,
+    };
+  } finally {
+    page.off("response", onMainFrameResponse);
   }
-
-  const rawTitle = await page.title().catch(() => "");
-  const { value: title } = truncateText(rawTitle.trim(), MAX_TITLE_CHARS);
-
-  return {
-    url: settledUrl,
-    origin: settledOrigin,
-    title,
-    httpStatus,
-    authStatus,
-  };
 }
 
 /**

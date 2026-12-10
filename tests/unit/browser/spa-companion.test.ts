@@ -369,4 +369,29 @@ describe("Multi-origin SPA auth detection and companion origin tracking (real Ch
     },
     30_000
   );
+
+  test(
+    "updates httpStatus and authStatus when a 200 SPA shell redirects to an allowed 401 document",
+    async () => {
+      const profileId = "spa-redirect-401-prof";
+      const { store, runtime, clientId } = createRealStack(profileId);
+      store.upsertPolicy({
+        clientId,
+        profileId,
+        origin: sites.siteAOrigin,
+        readAllowed: true,
+        interactMode: "deny",
+      });
+
+      await runtime.launchProfile(profileId, { headless: true });
+      const nav = await runtime.navigate(clientId, profileId, `${sites.siteAOrigin}/spa-redirect-401`);
+      expect(nav.url).toBe(`${sites.siteAOrigin}/restricted-401`);
+      expect(nav.httpStatus).toBe(401);
+      expect(nav.authStatus).toBe("needs_reauth");
+
+      const status = await runtime.sessionStatus(clientId, profileId);
+      expect(status.status).toBe("needs_reauth");
+    },
+    30_000
+  );
 });

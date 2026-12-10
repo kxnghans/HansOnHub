@@ -1289,7 +1289,11 @@ function renderApprovalReceipt(approval) {
     approveBtn.className = "button primary";
     approveBtn.textContent = "Approve once";
     approveBtn.dataset.decision = "approve";
+    approveBtn.disabled = state.approvalDecisionInFlight;
     approveBtn.addEventListener("click", async () => {
+      if (state.approvalDecisionInFlight) {
+        return;
+      }
       state.approvalDecisionInFlight = true;
       approveBtn.disabled = true;
       denyBtn.disabled = true;
@@ -1313,7 +1317,11 @@ function renderApprovalReceipt(approval) {
     denyBtn.className = "button danger";
     denyBtn.textContent = "Deny";
     denyBtn.dataset.decision = "deny";
+    denyBtn.disabled = state.approvalDecisionInFlight;
     denyBtn.addEventListener("click", async () => {
+      if (state.approvalDecisionInFlight) {
+        return;
+      }
       state.approvalDecisionInFlight = true;
       approveBtn.disabled = true;
       denyBtn.disabled = true;
@@ -1520,7 +1528,7 @@ async function loadBlockedOrigins() {
   renderBlockedOrigins();
 }
 
-async function loadApprovals() {
+async function loadApprovals(options = {}) {
   const reqSeq = ++state.approvalsRequestSeq;
   const filter = els.approvalStatusFilter.value;
   const query = filter ? `?status=${encodeURIComponent(filter)}` : "";
@@ -1530,7 +1538,7 @@ async function loadApprovals() {
       ? Promise.resolve(null)
       : apiRequest("/api/approvals?status=pending"),
   ]);
-  if (reqSeq !== state.approvalsRequestSeq) {
+  if (reqSeq !== state.approvalsRequestSeq || (options.fromPoll && state.approvalDecisionInFlight)) {
     return;
   }
   state.approvals = filteredRes.approvals || [];
@@ -1549,7 +1557,7 @@ async function pollPendingApprovalsBadge() {
       if (state.approvalDecisionInFlight) {
         return;
       }
-      await loadApprovals();
+      await loadApprovals({ fromPoll: true });
       return;
     }
     const res = await apiRequest("/api/approvals?status=pending");

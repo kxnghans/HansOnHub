@@ -18,6 +18,7 @@ import { redactSensitiveValue } from "../core/redaction";
 const DEFAULT_PING_INTERVAL_MS = 25_000;
 const DEFAULT_RECONNECT_BASE_MS = 1_000;
 const DEFAULT_RECONNECT_MAX_MS = 30_000;
+const DEFAULT_MAX_IN_FLIGHT_REQUESTS = 4;
 const LOCAL_LOOPBACK_MCP_URL = "http://127.0.0.1/mcp";
 const HEADER_CONTROL_CHAR_PATTERN = /[\r\n\0]/;
 const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
@@ -37,6 +38,7 @@ export interface NodeRelayClientOptions {
   pingIntervalMs?: number;
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
+  maxInFlightRequests?: number;
 }
 
 class RelayBodyLimitError extends Error {
@@ -163,13 +165,19 @@ async function messageDataToText(data: unknown): Promise<string | null> {
   return null;
 }
 
-function buildJsonErrorFrame(id: string, status: number, code: string, message: string): RelayMcpResponseFrame {
+function buildJsonErrorFrame(
+  id: string,
+  status: number,
+  code: string,
+  message: string,
+  extraHeaders?: Record<string, string>
+): RelayMcpResponseFrame {
   const payload = JSON.stringify({ error: { code, message } });
   return {
     type: "mcp_response",
     id,
     status,
-    headers: { "content-type": "application/json; charset=utf-8" },
+    headers: { "content-type": "application/json; charset=utf-8", ...extraHeaders },
     bodyBase64: Buffer.from(payload, "utf8").toString("base64"),
   };
 }
@@ -187,6 +195,7 @@ export class NodeRelayClient {
   private readonly pingIntervalMs: number;
   private readonly reconnectBaseMs: number;
   private readonly reconnectMaxMs: number;
+  private readonly maxInFlightRequests: number;
   private readonly wsUrl: string;
   private readonly remoteMcpUrl: string;
 
@@ -198,6 +207,7 @@ export class NodeRelayClient {
   private pendingPingTs: number | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
+  private inFlightMcpRequests = 0;
   private stopped = true;
 
   constructor(options: NodeRelayClientOptions) {
@@ -209,6 +219,10 @@ export class NodeRelayClient {
     this.reconnectMaxMs = Math.max(
       this.reconnectBaseMs,
       options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS
+    );
+    this.maxInFlightRequests = Math.max(
+      1,
+      Math.floor(options.maxInFlightRequests ?? DEFAULT_MAX_IN_FLIGHT_REQUESTS)
     );
     this.wsUrl = buildRelayWebSocketUrl(this.config.relayUrl, this.config.nodeId);
     this.remoteMcpUrl = buildRemoteMcpUrl(this.config.relayUrl, this.config.nodeId);
@@ -448,57 +462,72 @@ export class NodeRelayClient {
    * and frame the allowlisted HTTP response back over the relay WebSocket.
    */
   private async handleMcpRequest(ws: WebSocket, frame: RelayMcpRequestFrame): Promise<void> {
-    const filteredRequestHeaders = filterAllowedHeaders(frame.headers, REQUEST_HEADER_ALLOWLIST);
-
-    let decodedBody: Uint8Array<ArrayBuffer> | undefined;
-    if (frame.method === "POST" && frame.bodyBase64 !== null) {
-      try {
-        decodedBody = decodeBase64Payload(frame.bodyBase64);
-      } catch (err) {
-        if (err instanceof RelayBodyLimitError) {
-          this.safeSend(ws, buildJsonErrorFrame(frame.id, 413, "PAYLOAD_TOO_LARGE", err.message));
-          return;
-        }
-        this.safeSend(
-          ws,
-          buildJsonErrorFrame(frame.id, 400, "BAD_REQUEST", "Invalid relay request body encoding")
-        );
-        return;
-      }
-    }
-
-    const requestInit: RequestInit = {
-      method: frame.method,
-      headers: filteredRequestHeaders,
-    };
-    if (decodedBody !== undefined && decodedBody.byteLength > 0) {
-      requestInit.body = decodedBody;
-    }
-
-    const syntheticRequest = new Request(LOCAL_LOOPBACK_MCP_URL, requestInit);
-
-    try {
-      const localResponse = await this.dispatchLocalMcp(syntheticRequest);
-      const responseBytes = await readBoundedResponseBytes(localResponse);
-      const responseHeaders = filterAllowedHeaders(localResponse.headers, RESPONSE_HEADER_ALLOWLIST);
-      const responseFrame: RelayMcpResponseFrame = {
-        type: "mcp_response",
-        id: frame.id,
-        status: localResponse.status,
-        headers: responseHeaders,
-        bodyBase64: Buffer.from(responseBytes).toString("base64"),
-      };
-      this.safeSend(ws, responseFrame);
-    } catch (err) {
-      if (err instanceof RelayBodyLimitError) {
-        this.safeSend(ws, buildJsonErrorFrame(frame.id, 502, "PAYLOAD_TOO_LARGE", err.message));
-        return;
-      }
-      // Return a static error message so internal paths, tokens, or stack details never leak.
+    if (this.inFlightMcpRequests >= this.maxInFlightRequests) {
       this.safeSend(
         ws,
-        buildJsonErrorFrame(frame.id, 500, "INTERNAL_ERROR", "Local MCP dispatch failed")
+        buildJsonErrorFrame(frame.id, 429, "RELAY_BUSY", "Too many in-flight local MCP requests", {
+          "retry-after": "1",
+        })
       );
+      return;
+    }
+
+    this.inFlightMcpRequests += 1;
+    try {
+      const filteredRequestHeaders = filterAllowedHeaders(frame.headers, REQUEST_HEADER_ALLOWLIST);
+
+      let decodedBody: Uint8Array<ArrayBuffer> | undefined;
+      if (frame.method === "POST" && frame.bodyBase64 !== null) {
+        try {
+          decodedBody = decodeBase64Payload(frame.bodyBase64);
+        } catch (err) {
+          if (err instanceof RelayBodyLimitError) {
+            this.safeSend(ws, buildJsonErrorFrame(frame.id, 413, "PAYLOAD_TOO_LARGE", err.message));
+            return;
+          }
+          this.safeSend(
+            ws,
+            buildJsonErrorFrame(frame.id, 400, "BAD_REQUEST", "Invalid relay request body encoding")
+          );
+          return;
+        }
+      }
+
+      const requestInit: RequestInit = {
+        method: frame.method,
+        headers: filteredRequestHeaders,
+      };
+      if (decodedBody !== undefined && decodedBody.byteLength > 0) {
+        requestInit.body = decodedBody;
+      }
+
+      const syntheticRequest = new Request(LOCAL_LOOPBACK_MCP_URL, requestInit);
+
+      try {
+        const localResponse = await this.dispatchLocalMcp(syntheticRequest);
+        const responseBytes = await readBoundedResponseBytes(localResponse);
+        const responseHeaders = filterAllowedHeaders(localResponse.headers, RESPONSE_HEADER_ALLOWLIST);
+        const responseFrame: RelayMcpResponseFrame = {
+          type: "mcp_response",
+          id: frame.id,
+          status: localResponse.status,
+          headers: responseHeaders,
+          bodyBase64: Buffer.from(responseBytes).toString("base64"),
+        };
+        this.safeSend(ws, responseFrame);
+      } catch (err) {
+        if (err instanceof RelayBodyLimitError) {
+          this.safeSend(ws, buildJsonErrorFrame(frame.id, 502, "PAYLOAD_TOO_LARGE", err.message));
+          return;
+        }
+        // Return a static error message so internal paths, tokens, or stack details never leak.
+        this.safeSend(
+          ws,
+          buildJsonErrorFrame(frame.id, 500, "INTERNAL_ERROR", "Local MCP dispatch failed")
+        );
+      }
+    } finally {
+      this.inFlightMcpRequests -= 1;
     }
   }
 }
