@@ -72,7 +72,8 @@ body {
 }
 
 button,
-select {
+select,
+input {
   font: inherit;
 }
 
@@ -288,6 +289,20 @@ li + li {
   padding: 6px 12px;
   min-height: 40px;
   font-size: 13px;
+}
+
+.button.danger {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 48%, var(--line));
+}
+
+.button.danger:hover {
+  border-color: var(--danger);
+}
+
+.button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .actions {
@@ -1128,6 +1143,261 @@ body[data-direction="lab"] .hero h1 {
   color: var(--accent);
 }
 
+.terminal-wrap pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* 1-click agent setup prompt card and static no-JS fallback helpers. */
+.agent-prompt-card {
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--line));
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--accent-wash) 45%, var(--surface)) 0%,
+    var(--surface) 100%
+  );
+}
+
+.agent-prompt-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px 18px;
+}
+
+.agent-prompt-head > div {
+  display: grid;
+  gap: 6px;
+  max-width: 68ch;
+}
+
+.agent-prompt-code {
+  margin: 14px 0 0;
+  padding: 14px 16px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--accent);
+  font-size: 13px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.static-noscript {
+  border-color: color-mix(in srgb, var(--warm) 55%, var(--line));
+  background: var(--surface-alt);
+}
+
+.static-grid-gap {
+  margin-top: 14px;
+}
+
+/* Pricing cards across desktop, tablet, and mobile. */
+.pricing-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.pricing-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pricing-card > * + * {
+  margin-top: 0;
+}
+
+.pricing-card.featured {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent-wash) 32%, var(--surface));
+}
+
+.pricing-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pricing-card-head h2,
+.pricing-card h3 {
+  font-size: 20px;
+}
+
+.pricing-price {
+  font: 700 clamp(26px, 2.6vw, 34px)/1.05 var(--title);
+  letter-spacing: -0.04em;
+  color: var(--ink);
+}
+
+.pricing-card ul {
+  margin-block: 4px 8px;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.pricing-cta {
+  margin-top: auto;
+  padding-top: 8px;
+}
+
+/* Hosted Beta Console controls, forms, node cards, and token reveal. */
+.console-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 18px;
+}
+
+.console-toolbar > * + * {
+  margin-top: 0;
+}
+
+.console-toolbar-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+}
+
+.console-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+  align-items: start;
+}
+
+.console-form {
+  display: grid;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.field {
+  display: grid;
+  gap: 6px;
+}
+
+.field label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.field input,
+.field select {
+  width: 100%;
+  min-height: 42px;
+  padding: 8px 12px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 14px;
+}
+
+.field input:focus-visible,
+.field select:focus-visible {
+  border-color: var(--accent);
+}
+
+.field-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.field-hint {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.console-notice {
+  padding: 10px 14px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface-alt);
+  font-size: 14px;
+  color: var(--ink);
+}
+
+.console-notice.good {
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--line));
+  background: var(--accent-wash);
+  color: var(--ink);
+}
+
+.console-notice.warn {
+  border-color: color-mix(in srgb, var(--warm) 55%, var(--line));
+  color: var(--warm);
+}
+
+.console-notice.danger {
+  border-color: color-mix(in srgb, var(--danger) 55%, var(--line));
+  color: var(--danger);
+}
+
+.token-reveal {
+  border-color: color-mix(in srgb, var(--warm) 65%, var(--line));
+  background: color-mix(in srgb, var(--surface-alt) 85%, var(--surface));
+}
+
+.node-list,
+.approval-list {
+  display: grid;
+  gap: 12px;
+}
+
+.node-card,
+.approval-card {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-alt);
+}
+
+.node-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 14px;
+}
+
+.node-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  color: var(--muted);
+  font: 12px/1.45 var(--mono);
+}
+
+.profile-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.profile-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 13px;
+}
+
 .page-columns {
   display: grid;
   grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
@@ -1242,6 +1512,14 @@ body[data-direction="lab"] .hero h1 {
   .tool-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+
+  .pricing-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .console-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 /* Mobile breakpoint. */
@@ -1290,7 +1568,10 @@ body[data-direction="lab"] .hero h1 {
   .page-columns,
   .cards,
   .cards.two,
-  .tool-grid {
+  .tool-grid,
+  .pricing-grid,
+  .console-grid,
+  .field-row {
     grid-template-columns: minmax(0, 1fr);
   }
 
