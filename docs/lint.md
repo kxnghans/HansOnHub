@@ -6,7 +6,9 @@ From the repository root:
 - `bun run typecheck` runs strict `tsc --noEmit` on the root TypeScript project.
 - `bunx tsc -p relay/tsconfig.json --noEmit` typechecks the Cloudflare Workers relay package.
 - `bun run test:unit` runs unit tests.
-- `bun test` runs the full unit and E2E suite.
+- `bun test` runs the full unit and real-Chromium E2E suite.
+- `bun run build:exe` compiles the standalone Windows executable to `dist/hansonhub.exe`.
+- `npm pack --dry-run` inspects the npm tarball manifest before publishing.
 
 ## Project rules
 

@@ -3,7 +3,7 @@
 Hands-off browser sessions for AI agents. Let any local or remote MCP client check websites you sign in to on your computer without handing over passwords or cookies. 1Password holds your credentials, Executor connects your APIs, and Tailscale connects your machines; HansOnHub is the missing browser layer for logged-in sites that have no usable API.
 
 > [!NOTE]
-> **Local alpha.** HansOnHub is verified on Windows from source and the compiled binary (`dist/hansonhub.exe`). macOS, Linux, and fresh Windows installs are unverified, no npm package or tagged GitHub release exists yet, and the remote cloud beta is not ready for external testers. See [delivery status](docs/checklist.md).
+> **Self-hosted beta.** HansOnHub is verified locally on Windows from source and the compiled binary (`dist/hansonhub.exe`), with automated CI checks across Ubuntu, macOS, and Windows ([ci.yml](.github/workflows/ci.yml)). Real macOS and Linux hardware runs, public npm publication, tagged GitHub releases, and hosted Always-On Cloud browsers are still open. See [delivery status](docs/checklist.md).
 
 CLI command: `hansonhub` (package `hansonhub`; target domain `HansOn.Hub`).
 
@@ -11,32 +11,40 @@ CLI command: `hansonhub` (package `hansonhub`; target domain `HansOn.Hub`).
 
 Requires [Bun](https://bun.sh) and a local copy of Chromium, Google Chrome, or Microsoft Edge.
 
+From a source checkout:
+
 ```bash
 git clone https://github.com/kxnghans/HansOnHub.git
 cd HansOnHub
 bun install
-bun run cli -- up
+bun run cli -- init --auto
 ```
 
-`bun run cli -- up` starts the loopback daemon at `127.0.0.1:4321`, creates a `default` guest profile and an MCP client if none exist, and prints the Guest Console link along with Streamable HTTP and stdio MCP config (including a one-time `hsn_` bearer token on first client creation).
+Or launch directly with `bun run cli -- up` (and once published to npm, `npx hansonhub up` or `npx hansonhub init --auto`).
 
-Check local setup, blocked companion origins, cloud config, or optional relay status:
+`hansonhub init --auto` starts the loopback daemon at `127.0.0.1:4321`, creates a `default` guest profile and an MCP client if none exist, detects local Claude Code, Cursor, and Codex configs, and prints the Guest Console link along with working Streamable HTTP and stdio MCP config (including a one-time `hsn_` bearer token on first client creation).
+
+Check local setup, manage config, pair a remote node, or inspect daemon and service status:
 
 ```bash
-bun run cli -- doctor --json
+bun run cli -- doctor --fix
+bun run cli -- config list --json
 bun run cli -- blocked --json
+bun run cli -- service install --dry-run --json
+bun run cli -- update --check
+bun run cli -- pair --json
 bun run cli -- cloud status --json
 bun run cli -- relay status --json
 ```
 
 To build the standalone Windows executable instead of running from source, run `bun run build:exe`, then invoke `.\dist\hansonhub.exe up` or `.\dist\hansonhub.exe doctor --json`.
 
-Guest mode is the default and makes zero outbound network calls. Optional Supabase and Cloudflare Workers relay settings live in [.env.example](.env.example).
+Guest mode is the default, makes zero outbound network calls, and triggers zero OS keychain prompts. Optional Supabase and Cloudflare Workers relay settings live in `HANSONHUB_HOME/config.json` plus your OS keychain (managed via `hansonhub config` or `hansonhub pair`) or via `HANSONHUB_*` environment variables in [.env.example](.env.example).
 
 ## Links
 
 - [User guide](guides/README.md)
 - [Developer docs](docs/README.md)
-- [Preview site](https://hansonhub.pages.dev) (target brand domain: `HansOn.Hub`)
+- [Public site and Hosted Beta Console](https://hansonhub.pages.dev) (target brand domain: `HansOn.Hub`)
 
 Built by HansOnHub. MIT License: [LICENSE](LICENSE).
