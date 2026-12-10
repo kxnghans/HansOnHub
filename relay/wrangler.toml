@@ -1,6 +1,7 @@
 name = "hansonhub-relay"
 main = "src/index.ts"
 compatibility_date = "2026-01-01"
+compatibility_flags = ["fetch_redirect_error"]
 
 # Provision production Worker secrets with `wrangler secret put` (never commit values):
 # - SUPABASE_URL: Supabase project origin for per-node `verify_node_relay_token` RPC auth
