@@ -4,11 +4,20 @@ on:
   push:
     branches: [main, qa]
   pull_request:
-    branches: [main, qa]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -24,14 +33,33 @@ jobs:
       - name: Lint
         run: bun run lint
 
-      - name: Typecheck
+      - name: Typecheck root project
         run: bun run typecheck
 
       - name: Typecheck Cloudflare relay
         run: bunx tsc -p relay/tsconfig.json --noEmit
 
-      - name: Tests (unit and real-Chromium E2E)
-        env:
-          # ubuntu-latest ships Google Chrome; the browser suites run it headless.
-          CHROME_PATH: /usr/bin/google-chrome
-        run: bun test
+      - name: Install Playwright Chromium (Linux)
+        if: runner.os == 'Linux'
+        run: bunx playwright-core install --with-deps chromium
+
+      - name: Install Playwright Chromium (macOS & Windows)
+        if: runner.os != 'Linux'
+        run: bunx playwright-core install chromium
+
+      - name: Unit tests
+        run: bun run test:unit
+
+      - name: End-to-end tests (Linux)
+        if: runner.os == 'Linux'
+        run: bun run test:e2e
+
+      - name: Windows standalone executable smoke check
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          bun run build:exe
+          if (-not (Test-Path "dist/hansonhub.exe")) {
+            throw "Expected dist/hansonhub.exe to exist after build:exe"
+          }
+          ./dist/hansonhub.exe --help | Out-Null

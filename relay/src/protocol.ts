@@ -1,14 +1,49 @@
 /**
  * Zero-dependency protocol helpers for the HansOnHub Cloudflare relay.
- * Enforces strict node ID syntax, header allowlists, 8 MiB payload caps,
- * constant-time secret comparison, and mandatory no-store security headers.
+ * Enforces strict node ID syntax, header allowlists, tier-aware payload caps
+ * up to the 16 MiB protocol ceiling, constant-time secret comparison, SHA-256
+ * token hashing, and mandatory no-store security headers.
  */
 
-export const RELAY_MAX_BODY_BYTES = 8 * 1024 * 1024;
+export const RELAY_FREE_MAX_BODY_BYTES = 8 * 1024 * 1024;
+export const RELAY_MAX_BODY_BYTES = 16 * 1024 * 1024;
 export const RELAY_MAX_BASE64_CHARS = Math.ceil(RELAY_MAX_BODY_BYTES / 3) * 4;
 export const RELAY_REQUEST_TIMEOUT_MS = 30_000;
 export const RELAY_SECRET_HEADER = "x-hansonhub-relay-secret";
+export const RELAY_INTERNAL_TIER_HEADER = "x-hansonhub-relay-tier";
 export const RELAY_MIN_SECRET_LENGTH = 16;
+
+export type RelayTier = "free" | "pro" | "cloud" | "team";
+
+export interface RelayTierLimits {
+  readonly maxRequestsPerMinute: number;
+  readonly maxInFlight: number;
+  readonly maxBodyBytes: number;
+}
+
+/** Fair-use per-node in-memory quotas keyed by verified Supabase relay tier. */
+export const RELAY_TIER_LIMITS: Readonly<Record<RelayTier, RelayTierLimits>> = {
+  free: {
+    maxRequestsPerMinute: 60,
+    maxInFlight: 4,
+    maxBodyBytes: RELAY_FREE_MAX_BODY_BYTES,
+  },
+  pro: {
+    maxRequestsPerMinute: 240,
+    maxInFlight: 8,
+    maxBodyBytes: RELAY_MAX_BODY_BYTES,
+  },
+  cloud: {
+    maxRequestsPerMinute: 240,
+    maxInFlight: 8,
+    maxBodyBytes: RELAY_MAX_BODY_BYTES,
+  },
+  team: {
+    maxRequestsPerMinute: 240,
+    maxInFlight: 8,
+    maxBodyBytes: RELAY_MAX_BODY_BYTES,
+  },
+};
 
 const NODE_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const HEADER_CONTROL_CHAR_PATTERN = /[\r\n\0]/;
@@ -74,7 +109,7 @@ export type RelayFrame =
   | RelayPongFrame;
 
 export class RelayPayloadTooLargeError extends Error {
-  constructor(message = "Payload exceeds maximum 8 MiB relay body limit") {
+  constructor(message = "Payload exceeds maximum relay body limit") {
     super(message);
     this.name = "RelayPayloadTooLargeError";
   }
@@ -102,6 +137,35 @@ export function isValidNodeId(value: string): boolean {
 /** Narrow an HTTP method string to the MCP Streamable HTTP method allowlist. */
 export function isAllowedMcpMethod(method: string): method is RelayMcpMethod {
   return ALLOWED_MCP_METHODS.has(method);
+}
+
+/** Normalize an untrusted tier string into a valid RelayTier, defaulting safely to `free`. */
+export function normalizeRelayTier(value: unknown): RelayTier {
+  if (typeof value !== "string") {
+    return "free";
+  }
+  const normalized = value.trim().toLowerCase();
+  if (
+    normalized === "free" ||
+    normalized === "pro" ||
+    normalized === "cloud" ||
+    normalized === "team"
+  ) {
+    return normalized;
+  }
+  return "free";
+}
+
+/** Compute a lowercase SHA-256 hex digest using Web Crypto for per-node pairing token auth. */
+export async function sha256Hex(value: string): Promise<string> {
+  const bytes = new TextEncoder().encode(value);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  const digestBytes = new Uint8Array(digest);
+  let hex = "";
+  for (let i = 0; i < digestBytes.length; i += 1) {
+    hex += (digestBytes[i] ?? 0).toString(16).padStart(2, "0");
+  }
+  return hex;
 }
 
 /**
@@ -152,7 +216,7 @@ function filterHeaderEntries(
   return filtered;
 }
 
-/** Keep only allowlisted MCP request headers and drop cookies, Host, Origin, and relay secrets. */
+/** Keep only allowlisted MCP request headers and drop cookies, Host, Origin, tier, and relay secrets. */
 export function filterRequestHeaders(
   headers: Headers | Record<string, string>
 ): Record<string, string> {
@@ -187,8 +251,8 @@ export function jsonSecurityResponse(
 }
 
 /**
- * Encode binary bytes to standard base64 in bounded chunks so large payloads up to 8 MiB
- * never overflow the JS argument stack.
+ * Encode binary bytes to standard base64 in bounded chunks so large payloads up to the
+ * protocol ceiling never overflow the JS argument stack.
  */
 export function encodeBytesToBase64(
   bytes: Uint8Array,
@@ -254,7 +318,7 @@ export function decodeBase64ToBytes(
 
 /**
  * Stream a Request or Response body into a single Uint8Array while strictly enforcing
- * the 8 MiB relay cap (via Content-Length fast-fail and incremental byte accounting)
+ * the supplied byte cap (via Content-Length fast-fail and incremental byte accounting)
  * and an optional upload-read deadline so stalled clients cannot pin admission slots.
  */
 export async function readBoundedBodyBytes(

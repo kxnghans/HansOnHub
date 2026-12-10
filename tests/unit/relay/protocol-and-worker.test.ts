@@ -150,6 +150,7 @@ describe("relay protocol helpers", () => {
       Host: "relay.example.com",
       Origin: "https://evil.example",
       "X-HansonHub-Relay-Secret": "must-strip",
+      "X-HansonHub-Relay-Tier": "pro",
     });
 
     expect(filterRequestHeaders(reqHeaders)).toEqual({

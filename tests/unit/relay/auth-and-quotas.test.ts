@@ -1,0 +1,716 @@
+import { describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import path from "node:path";
+import { createRelayWorker } from "../../../relay/src/index";
+import {
+  NodeRelayDO,
+  type RelayDurableObjectNamespace,
+  type RelayDurableObjectState,
+  type RelayDurableSocket,
+  type RelayWebSocketPair,
+  type RelayWorkerEnv,
+} from "../../../relay/src/node-relay-do";
+import {
+  RELAY_FREE_MAX_BODY_BYTES,
+  RELAY_INTERNAL_TIER_HEADER,
+  RELAY_MAX_BODY_BYTES,
+  RELAY_SECRET_HEADER,
+  sha256Hex,
+} from "../../../relay/src/protocol";
+
+class FakeDurableSocket implements RelayDurableSocket {
+  public readyState = 1;
+  public readonly sent: string[] = [];
+  public closedCode: number | null = null;
+  public closedReason: string | null = null;
+
+  public send(message: string | ArrayBuffer): void {
+    if (this.readyState !== 1) {
+      throw new Error("Socket is closed");
+    }
+    const text =
+      typeof message === "string" ? message : new TextDecoder().decode(new Uint8Array(message));
+    this.sent.push(text);
+  }
+
+  public close(code?: number, reason?: string): void {
+    this.readyState = 3;
+    this.closedCode = code ?? 1000;
+    this.closedReason = reason ?? "";
+  }
+}
+
+class FakeDurableObjectState implements RelayDurableObjectState {
+  public readonly sockets: FakeDurableSocket[] = [];
+
+  public acceptWebSocket(ws: RelayDurableSocket): void {
+    this.sockets.push(ws as FakeDurableSocket);
+  }
+
+  public getWebSockets(): RelayDurableSocket[] {
+    return this.sockets.filter((ws) => ws.readyState === 1);
+  }
+}
+
+interface NodeHarnessEntry {
+  state: FakeDurableObjectState;
+  doInstance: NodeRelayDO;
+  serverSockets: FakeDurableSocket[];
+  observedConnectHeaders: Headers[];
+}
+
+function createMultiTenantHarness(options?: {
+  supabaseUrl?: string;
+  serviceRoleKey?: string;
+  relayAuthSecret?: string;
+  now?: () => number;
+  timeoutMs?: number;
+  rateLimitWindowMs?: number;
+}): {
+  env: RelayWorkerEnv;
+  getDO: (nodeId: string) => NodeHarnessEntry;
+} {
+  const nodes = new Map<string, NodeHarnessEntry>();
+
+  const env: RelayWorkerEnv = {
+    SUPABASE_URL: options?.supabaseUrl,
+    SUPABASE_SERVICE_ROLE_KEY: options?.serviceRoleKey,
+    RELAY_AUTH_SECRET: options?.relayAuthSecret,
+    NODE_RELAY: {
+      idFromName(name: string) {
+        return name;
+      },
+      get(id: unknown) {
+        const key = String(id);
+        let entry = nodes.get(key);
+        if (!entry) {
+          const state = new FakeDurableObjectState();
+          const serverSockets: FakeDurableSocket[] = [];
+          const observedConnectHeaders: Headers[] = [];
+          const doInstance = new NodeRelayDO(state, env, {
+            requestTimeoutMs: options?.timeoutMs ?? 500,
+            rateLimitWindowMs: options?.rateLimitWindowMs ?? 60_000,
+            now: options?.now,
+            createWebSocketPair(): RelayWebSocketPair {
+              const client = new FakeDurableSocket();
+              const server = new FakeDurableSocket();
+              serverSockets.push(server);
+              return { 0: client, 1: server };
+            },
+            createUpgradeResponse(): Response {
+              return new Response(null, { status: 200, headers: { "x-test-upgraded": "true" } });
+            },
+          });
+          entry = { state, doInstance, serverSockets, observedConnectHeaders };
+          nodes.set(key, entry);
+        }
+        return {
+          fetch(input: Request | string, init?: RequestInit): Promise<Response> {
+            const req = typeof input === "string" ? new Request(input, init) : input;
+            if (new URL(req.url).pathname === "/connect") {
+              entry!.observedConnectHeaders.push(new Headers(req.headers));
+            }
+            return entry!.doInstance.fetch(req);
+          },
+        };
+      },
+    } satisfies RelayDurableObjectNamespace,
+  };
+
+  return {
+    env,
+    getDO(nodeId: string) {
+      const entry = nodes.get(nodeId);
+      if (!entry) {
+        throw new Error(`No DO created for ${nodeId}`);
+      }
+      return entry;
+    },
+  };
+}
+
+/** Auto-respond to newly dispatched MCP request frames on a fake daemon socket. */
+function respondToLatestMcpFrame(
+  doInstance: NodeRelayDO,
+  socket: FakeDurableSocket,
+  status = 200
+): { id: string; headers: Record<string, string>; bodyBase64: string | null } {
+  const raw = socket.sent[socket.sent.length - 1];
+  if (!raw) {
+    throw new Error("Expected an outbound MCP request frame");
+  }
+  const frame = JSON.parse(raw) as {
+    id: string;
+    headers: Record<string, string>;
+    bodyBase64: string | null;
+  };
+  doInstance.webSocketMessage(
+    socket,
+    JSON.stringify({
+      type: "mcp_response",
+      id: frame.id,
+      status,
+      headers: { "content-type": "application/json" },
+      bodyBase64: Buffer.from('{"ok":true}').toString("base64"),
+    })
+  );
+  return frame;
+}
+
+describe("multi-tenant Supabase per-node relay authentication", () => {
+  test("verifies SHA-256 token hash via Supabase RPC, caches hits for 60s, and strips internal tier header before daemon dispatch", async () => {
+    let clockMs = 1_700_000_000_000;
+    const nodeToken = "hsn_node_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const expectedHash = await sha256Hex(nodeToken);
+    const rpcCalls: Array<{
+      url: string;
+      apikey: string | null;
+      authorization: string | null;
+      redirect: string | undefined;
+      body: Record<string, unknown>;
+    }> = [];
+
+    const worker = createRelayWorker({
+      now: () => clockMs,
+      fetchImpl: async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const headers = new Headers(init?.headers);
+        rpcCalls.push({
+          url: String(input),
+          apikey: headers.get("apikey"),
+          authorization: headers.get("authorization"),
+          redirect: init?.redirect,
+          body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+        });
+        return new Response(JSON.stringify({ authorized: true, relay_tier: "pro" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    });
+
+    const { env, getDO } = createMultiTenantHarness({
+      supabaseUrl: "https://control.hansonhub.supabase.co",
+      serviceRoleKey: "sb_secret_service_role_test_key_123456",
+      now: () => clockMs,
+    });
+
+    // First /connect calls Supabase RPC and passes verified tier internally to NodeRelayDO.
+    const connectRes1 = await worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-pro-1/connect", {
+        headers: {
+          Upgrade: "websocket",
+          [RELAY_SECRET_HEADER]: nodeToken,
+          [RELAY_INTERNAL_TIER_HEADER]: "team", // Must be overwritten by server-verified tier.
+        },
+      }),
+      env
+    );
+    expect(connectRes1.status).toBe(200);
+    expect(rpcCalls).toHaveLength(1);
+    expect(rpcCalls[0]).toEqual({
+      url: "https://control.hansonhub.supabase.co/rest/v1/rpc/verify_node_relay_token",
+      apikey: "sb_secret_service_role_test_key_123456",
+      authorization: "Bearer sb_secret_service_role_test_key_123456",
+      redirect: "error",
+      body: {
+        p_node_id: "node-pro-1",
+        p_token_hash: expectedHash,
+      },
+    });
+
+    const doEntry = getDO("node-pro-1");
+    expect(doEntry.observedConnectHeaders[0]?.get(RELAY_SECRET_HEADER)).toBeNull();
+    expect(doEntry.observedConnectHeaders[0]?.get(RELAY_INTERNAL_TIER_HEADER)).toBe("pro");
+
+    // Second request within 60s TTL hits the isolate cache without calling Supabase again.
+    clockMs += 30_000;
+    const statusRes = await worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-pro-1/status", {
+        headers: { [RELAY_SECRET_HEADER]: nodeToken },
+      }),
+      env
+    );
+    expect(statusRes.status).toBe(200);
+    expect(rpcCalls).toHaveLength(1);
+
+    // After 60s TTL expires, the next auth check re-queries Supabase.
+    clockMs += 31_000;
+    const statusAfterTtl = await worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-pro-1/status", {
+        headers: { [RELAY_SECRET_HEADER]: nodeToken },
+      }),
+      env
+    );
+    expect(statusAfterTtl.status).toBe(200);
+    expect(rpcCalls).toHaveLength(2);
+
+    // Ensure X-HansonHub-Relay-Tier and X-HansonHub-Relay-Secret are stripped from forwarded MCP frames.
+    const activeSocket = doEntry.serverSockets[0]!;
+    const mcpPromise = worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-pro-1/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer hsn_client_token",
+          "Content-Type": "application/json",
+          [RELAY_SECRET_HEADER]: nodeToken,
+          [RELAY_INTERNAL_TIER_HEADER]: "team",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      }),
+      env
+    );
+    await Bun.sleep(10);
+    const forwarded = respondToLatestMcpFrame(doEntry.doInstance, activeSocket);
+    const mcpRes = await mcpPromise;
+    expect(mcpRes.status).toBe(200);
+    expect(forwarded.headers[RELAY_SECRET_HEADER]).toBeUndefined();
+    expect(forwarded.headers[RELAY_INTERNAL_TIER_HEADER]).toBeUndefined();
+  });
+
+  test("rejects unauthorized, revoked, and expired tokens with 401 without caching failures", async () => {
+    let clockMs = 1_700_000_000_000;
+    let callCount = 0;
+    let allowNode = true;
+
+    const worker = createRelayWorker({
+      now: () => clockMs,
+      fetchImpl: async (): Promise<Response> => {
+        callCount += 1;
+        return new Response(
+          JSON.stringify(
+            allowNode ? { authorized: true, relay_tier: "free" } : { authorized: false, relay_tier: null }
+          ),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      },
+    });
+
+    const { env } = createMultiTenantHarness({
+      supabaseUrl: "https://control.hansonhub.supabase.co",
+      serviceRoleKey: "sb_secret_service_role_test_key_123456",
+      now: () => clockMs,
+    });
+
+    // Missing header returns 401 without calling Supabase.
+    const missingRes = await worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-revoked/status"),
+      env
+    );
+    expect(missingRes.status).toBe(401);
+    expect(callCount).toBe(0);
+
+    // Denied token returns 401 and is never cached.
+    allowNode = false;
+    const denied1 = await worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-revoked/status", {
+        headers: { [RELAY_SECRET_HEADER]: "hsn_node_invalid_token_1234567890" },
+      }),
+      env
+    );
+    expect(denied1.status).toBe(401);
+    expect(callCount).toBe(1);
+
+    const denied2 = await worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-revoked/status", {
+        headers: { [RELAY_SECRET_HEADER]: "hsn_node_invalid_token_1234567890" },
+      }),
+      env
+    );
+    expect(denied2.status).toBe(401);
+    expect(callCount).toBe(2);
+
+    // Valid token succeeds, then once revoked/expired after cache TTL it is rejected with 401.
+    allowNode = true;
+    const validRes = await worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-expiring/status", {
+        headers: { [RELAY_SECRET_HEADER]: "hsn_node_expiring_token_1234567890" },
+      }),
+      env
+    );
+    expect(validRes.status).toBe(200);
+    expect(callCount).toBe(3);
+
+    allowNode = false;
+    clockMs += 61_000;
+    const afterRevokeRes = await worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-expiring/status", {
+        headers: { [RELAY_SECRET_HEADER]: "hsn_node_expiring_token_1234567890" },
+      }),
+      env
+    );
+    expect(afterRevokeRes.status).toBe(401);
+    expect(callCount).toBe(4);
+  });
+
+  test("fails closed with 503 on Supabase timeout, HTTP errors, or missing relay credentials", async () => {
+    let callCount = 0;
+
+    // 1. Timeout fails closed with 503 and does not cache.
+    const timeoutWorker = createRelayWorker({
+      supabaseAuthTimeoutMs: 25,
+      fetchImpl: async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        callCount += 1;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      },
+    });
+
+    const { env: supabaseEnv } = createMultiTenantHarness({
+      supabaseUrl: "https://control.hansonhub.supabase.co",
+      serviceRoleKey: "sb_secret_service_role_test_key_123456",
+    });
+
+    const timeoutRes = await timeoutWorker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-timeout/status", {
+        headers: { [RELAY_SECRET_HEADER]: "hsn_node_timeout_token_1234567890" },
+      }),
+      supabaseEnv
+    );
+    expect(timeoutRes.status).toBe(503);
+    expect(timeoutRes.headers.get("cache-control")).toBe("no-store");
+    expect(await timeoutRes.json()).toEqual({
+      error: {
+        code: "RELAY_AUTH_UNAVAILABLE",
+        message: "Relay credential verification timed out or failed",
+      },
+    });
+    expect(callCount).toBe(1);
+
+    // 2. Upstream 500 fails closed with 503.
+    const errorWorker = createRelayWorker({
+      fetchImpl: async (): Promise<Response> =>
+        new Response("internal error", { status: 500 }),
+    });
+    const upstreamErrRes = await errorWorker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-err/status", {
+        headers: { [RELAY_SECRET_HEADER]: "hsn_node_error_token_1234567890" },
+      }),
+      supabaseEnv
+    );
+    expect(upstreamErrRes.status).toBe(503);
+    expect((await upstreamErrRes.json()).error.code).toBe("RELAY_AUTH_UNAVAILABLE");
+
+    // 3. Neither Supabase nor RELAY_AUTH_SECRET configured fails closed with 503 RELAY_MISCONFIGURED.
+    const { env: unconfiguredEnv } = createMultiTenantHarness({});
+    const unconfiguredRes = await errorWorker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-unconfigured/status", {
+        headers: { [RELAY_SECRET_HEADER]: "hsn_node_any_token_1234567890" },
+      }),
+      unconfiguredEnv
+    );
+    expect(unconfiguredRes.status).toBe(503);
+    expect((await unconfiguredRes.json()).error.code).toBe("RELAY_MISCONFIGURED");
+
+    // 4. Partial Supabase config fails closed with 503 RELAY_MISCONFIGURED.
+    const { env: partialEnv } = createMultiTenantHarness({
+      supabaseUrl: "https://control.hansonhub.supabase.co",
+    });
+    const partialRes = await errorWorker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-partial/status", {
+        headers: { [RELAY_SECRET_HEADER]: "hsn_node_any_token_1234567890" },
+      }),
+      partialEnv
+    );
+    expect(partialRes.status).toBe(503);
+    expect((await partialRes.json()).error.code).toBe("RELAY_MISCONFIGURED");
+  });
+});
+
+describe("tier-aware fair-use quotas in NodeRelayDO", () => {
+  test("enforces 60 req/min sliding window on free tier with 429 RELAY_RATE_LIMITED and Retry-After before reading body", async () => {
+    let clockMs = 1_700_000_000_000;
+    const secret = "fallback_shared_secret_1234567890";
+    const worker = createRelayWorker({ now: () => clockMs });
+    const { env, getDO } = createMultiTenantHarness({
+      relayAuthSecret: secret,
+      now: () => clockMs,
+      timeoutMs: 500,
+    });
+
+    const connectRes = await worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-rate/connect", {
+        headers: { Upgrade: "websocket", [RELAY_SECRET_HEADER]: secret },
+      }),
+      env
+    );
+    expect(connectRes.status).toBe(200);
+    const { doInstance, serverSockets } = getDO("node-rate");
+    const socket = serverSockets[0]!;
+
+    // Execute 60 sequential requests within the 60s window (free tier limit = 60/min).
+    for (let i = 0; i < 60; i += 1) {
+      const reqPromise = worker.fetch(
+        new Request("https://relay.hansonhub.dev/nodes/node-rate/mcp", {
+          method: "DELETE",
+          headers: { Authorization: "Bearer hsn_client_token" },
+        }),
+        env
+      );
+      await Bun.sleep(1);
+      respondToLatestMcpFrame(doInstance, socket);
+      const res = await reqPromise;
+      expect(res.status).toBe(200);
+      clockMs += 500; // 60 requests spread over 30s
+    }
+
+    // 61st request must be rejected with 429 RELAY_RATE_LIMITED BEFORE reading the request body.
+    let bodyPulled = false;
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          bodyPulled = true;
+          controller.enqueue(new TextEncoder().encode("{}"));
+          controller.close();
+        },
+      },
+      { highWaterMark: 0 }
+    );
+    const rateLimitedRes = await worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-rate/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer hsn_client_token",
+          "Content-Type": "application/json",
+        },
+        body: stream,
+      }),
+      env
+    );
+    expect(rateLimitedRes.status).toBe(429);
+    expect(rateLimitedRes.headers.get("cache-control")).toBe("no-store");
+    const retryAfter = Number(rateLimitedRes.headers.get("retry-after"));
+    expect(Number.isInteger(retryAfter)).toBe(true);
+    expect(retryAfter).toBeGreaterThanOrEqual(1);
+    expect(retryAfter).toBeLessThanOrEqual(60);
+    expect(await rateLimitedRes.json()).toEqual({
+      error: {
+        code: "RELAY_RATE_LIMITED",
+        message: "Per-node fair-use rate limit exceeded",
+      },
+    });
+    expect(bodyPulled).toBe(false);
+
+    // Advance past the oldest timestamp's 60s expiry and verify capacity recovers cleanly.
+    clockMs += 31_000;
+    const recoveredPromise = worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-rate/mcp", {
+        method: "DELETE",
+        headers: { Authorization: "Bearer hsn_client_token" },
+      }),
+      env
+    );
+    await Bun.sleep(5);
+    respondToLatestMcpFrame(doInstance, socket);
+    expect((await recoveredPromise).status).toBe(200);
+  });
+
+  test("applies distinct concurrency (4 vs 8) and payload (8 MiB vs 16 MiB) caps for free vs pro tiers", async () => {
+    const tierByNode: Record<string, string> = {
+      "node-free-tier": "free",
+      "node-pro-tier": "pro",
+    };
+
+    const worker = createRelayWorker({
+      fetchImpl: async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { p_node_id?: string };
+        const tier = tierByNode[body.p_node_id ?? ""] ?? "free";
+        return new Response(JSON.stringify({ authorized: true, relay_tier: tier }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    });
+
+    const { env, getDO } = createMultiTenantHarness({
+      supabaseUrl: "https://control.hansonhub.supabase.co",
+      serviceRoleKey: "sb_secret_service_role_test_key_123456",
+      timeoutMs: 400,
+    });
+
+    // Connect both free and pro nodes.
+    expect(
+      (
+        await worker.fetch(
+          new Request("https://relay.hansonhub.dev/nodes/node-free-tier/connect", {
+            headers: { Upgrade: "websocket", [RELAY_SECRET_HEADER]: "hsn_node_free_secret_1234567890" },
+          }),
+          env
+        )
+      ).status
+    ).toBe(200);
+
+    expect(
+      (
+        await worker.fetch(
+          new Request("https://relay.hansonhub.dev/nodes/node-pro-tier/connect", {
+            headers: { Upgrade: "websocket", [RELAY_SECRET_HEADER]: "hsn_node_pro_secret_1234567890" },
+          }),
+          env
+        )
+      ).status
+    ).toBe(200);
+
+    // Payload cap: 9 MiB (between 8 MiB and 16 MiB) is rejected on free (413) but accepted on pro.
+    const freeOversizedRes = await worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-free-tier/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer hsn_client_token",
+          "Content-Type": "application/json",
+          "Content-Length": String(RELAY_FREE_MAX_BODY_BYTES + 1),
+        },
+        body: "small",
+      }),
+      env
+    );
+    expect(freeOversizedRes.status).toBe(413);
+    expect((await freeOversizedRes.json()).error.code).toBe("PAYLOAD_TOO_LARGE");
+
+    // Pro node rejects > 16 MiB with 413.
+    const proOversizedRes = await worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-pro-tier/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer hsn_client_token",
+          "Content-Type": "application/json",
+          "Content-Length": String(RELAY_MAX_BODY_BYTES + 1),
+        },
+        body: "small",
+      }),
+      env
+    );
+    expect(proOversizedRes.status).toBe(413);
+    expect((await proOversizedRes.json()).error.code).toBe("PAYLOAD_TOO_LARGE");
+
+    // Pro node accepts a 9 MiB body cleanly.
+    const proEntry = getDO("node-pro-tier");
+    const proSocket = proEntry.serverSockets[0]!;
+    const nineMiB = new Uint8Array(9 * 1024 * 1024);
+    nineMiB.fill(65);
+    const proLargePromise = worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-pro-tier/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer hsn_client_token",
+          "Content-Type": "application/octet-stream",
+        },
+        body: nineMiB,
+      }),
+      env
+    );
+    await Bun.sleep(40);
+    expect(proSocket.sent).toHaveLength(1);
+    respondToLatestMcpFrame(proEntry.doInstance, proSocket);
+    expect((await proLargePromise).status).toBe(200);
+
+    // Concurrency cap: pro allows 8 simultaneous in-flight forwards, rejects 9th with 429 RELAY_BUSY.
+    const proConcurrent = Array.from({ length: 8 }, (_, idx) =>
+      worker.fetch(
+        new Request("https://relay.hansonhub.dev/nodes/node-pro-tier/mcp", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer hsn_client_token",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: idx + 1, method: "tools/list" }),
+        }),
+        env
+      )
+    );
+    await Bun.sleep(20);
+    expect(proSocket.sent).toHaveLength(9); // 1 previous + 8 in-flight
+
+    const ninthRes = await worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-pro-tier/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer hsn_client_token",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/list" }),
+      }),
+      env
+    );
+    expect(ninthRes.status).toBe(429);
+    expect(ninthRes.headers.get("retry-after")).toBe("1");
+    expect((await ninthRes.json()).error.code).toBe("RELAY_BUSY");
+
+    // Resolve the 8 in-flight pro requests.
+    for (const raw of proSocket.sent.slice(1)) {
+      const frame = JSON.parse(raw) as { id: string };
+      proEntry.doInstance.webSocketMessage(
+        proSocket,
+        JSON.stringify({
+          type: "mcp_response",
+          id: frame.id,
+          status: 200,
+          headers: { "content-type": "application/json" },
+          bodyBase64: Buffer.from('{"ok":true}').toString("base64"),
+        })
+      );
+    }
+    const proResults = await Promise.all(proConcurrent);
+    expect(proResults.every((res) => res.status === 200)).toBe(true);
+  });
+});
+
+describe("Supabase 0002 beta hardening & pairing migration static checks", () => {
+  test("locks down default privileges, scopes RLS TO authenticated, protects audit_events, and defines all pairing/relay RPCs", () => {
+    const repoRoot = path.resolve(import.meta.dir, "../../..");
+    const migrationPath = path.join(
+      repoRoot,
+      "supabase",
+      "migrations",
+      "0002_beta_hardening_and_pairing.sql"
+    );
+    const sql = fs.readFileSync(migrationPath, "utf8").replace(/\r\n/g, "\n");
+
+    expect(sql).toContain("ALTER DEFAULT PRIVILEGES IN SCHEMA public");
+    expect(sql).toContain("REVOKE ALL ON TABLES FROM PUBLIC, anon, authenticated");
+    expect(sql).toContain("REVOKE ALL ON SEQUENCES FROM PUBLIC, anon, authenticated");
+    expect(sql).toContain("REVOKE ALL ON FUNCTIONS FROM PUBLIC, anon, authenticated");
+
+    // Every CREATE POLICY in 0002 must explicitly target authenticated.
+    const createPolicies = sql.match(/CREATE POLICY\s+\w+\s+ON\s+public\.\w+\s+FOR\s+\w+\s+TO\s+\w+/gi) ?? [];
+    expect(createPolicies.length).toBe(22);
+    for (const clause of createPolicies) {
+      expect(clause.toLowerCase()).toContain("to authenticated");
+    }
+
+    // audit_events must be append-only over PostgREST.
+    expect(sql).toContain("DROP POLICY IF EXISTS audit_events_update_own ON public.audit_events;");
+    expect(sql).toContain("DROP POLICY IF EXISTS audit_events_delete_own ON public.audit_events;");
+    expect(sql).toContain("REVOKE UPDATE, DELETE ON TABLE public.audit_events FROM PUBLIC, anon, authenticated;");
+
+    // Nodes column extensions and SELECT grant still excluding pairing_token_hash.
+    expect(sql).toContain("ADD COLUMN IF NOT EXISTS pairing_token_expires_at timestamptz;");
+    expect(sql).toContain("ADD COLUMN IF NOT EXISTS pairing_token_rotated_at timestamptz;");
+    expect(sql).toContain("ADD COLUMN IF NOT EXISTS relay_tier text NOT NULL DEFAULT 'free';");
+    const selectGrantMatch = sql.match(/GRANT SELECT \(([\s\S]*?)\) ON TABLE public\.nodes TO authenticated;/);
+    expect(selectGrantMatch?.[1]).toBeDefined();
+    expect(selectGrantMatch![1]).toContain("pairing_token_expires_at");
+    expect(selectGrantMatch![1]).toContain("pairing_token_rotated_at");
+    expect(selectGrantMatch![1]).toContain("relay_tier");
+    expect(selectGrantMatch![1]).not.toContain("pairing_token_hash");
+
+    // Required RPCs and strict execution grants.
+    expect(sql).toContain("CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;");
+    expect(sql).toContain("extensions.gen_random_bytes(32)");
+    expect(sql).toContain("extensions.digest(");
+    expect(sql).toContain("CREATE OR REPLACE FUNCTION public.purge_operator_control_data()");
+    expect(sql).toContain("CREATE OR REPLACE FUNCTION public.issue_node_pairing_token(");
+    expect(sql).toContain("CREATE OR REPLACE FUNCTION public.rotate_node_pairing_token(");
+    expect(sql).toContain("CREATE OR REPLACE FUNCTION public.verify_node_relay_token(");
+    expect(sql).toContain("CREATE OR REPLACE FUNCTION public.check_control_plane_health()");
+    expect(sql).toContain(
+      "REVOKE ALL ON FUNCTION public.verify_node_relay_token(text, text) FROM PUBLIC, anon, authenticated;"
+    );
+    expect(sql).toContain(
+      "GRANT EXECUTE ON FUNCTION public.verify_node_relay_token(text, text) TO service_role;"
+    );
+    expect(sql).not.toMatch(/GRANT EXECUTE ON FUNCTION public\.verify_node_relay_token\(text, text\) TO (anon|authenticated|PUBLIC)/i);
+  });
+});
