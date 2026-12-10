@@ -11,10 +11,10 @@ const SAFE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 
 /**
  * Resolve the local HansOnHub state directory.
- * Honors HANSON_HOME first so E2E tests and multi-instance runs stay fully isolated.
+ * Honors HANSONHUB_HOME first so E2E tests and multi-instance runs stay fully isolated.
  */
 export function resolveHansonHome(env: NodeJS.ProcessEnv = process.env): string {
-  const override = env.HANSON_HOME?.trim();
+  const override = env.HANSONHUB_HOME?.trim();
   if (override) {
     return path.resolve(override);
   }
@@ -37,14 +37,14 @@ export function resolveHansonHome(env: NodeJS.ProcessEnv = process.env): string 
  * Falls back to HANSON_DEFAULT_PORT when unset; rejects out-of-range values early.
  */
 export function resolveHansonPort(env: NodeJS.ProcessEnv = process.env): number {
-  const raw = env.HANSON_PORT?.trim();
+  const raw = env.HANSONHUB_PORT?.trim();
   if (!raw) {
     return HANSON_DEFAULT_PORT;
   }
 
   const parsed = Number(raw);
   if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
-    throw new Error(`Invalid HANSON_PORT value: expected integer 1-65535`);
+    throw new Error(`Invalid HANSONHUB_PORT value: expected integer 1-65535`);
   }
   return parsed;
 }
@@ -60,7 +60,7 @@ export function assertSafeProfileId(profileId: string): string {
 }
 
 export function getDbPath(homeDir: string = resolveHansonHome()): string {
-  return path.join(homeDir, "hanson.db");
+  return path.join(homeDir, "hansonhub.db");
 }
 
 export function getProfilesRootDir(homeDir: string = resolveHansonHome()): string {

@@ -375,22 +375,87 @@ describe("Multi-origin SPA auth detection and companion origin tracking (real Ch
     async () => {
       const profileId = "spa-redirect-401-prof";
       const { store, runtime, clientId } = createRealStack(profileId);
-      store.upsertPolicy({
-        clientId,
-        profileId,
-        origin: sites.siteAOrigin,
-        readAllowed: true,
-        interactMode: "deny",
+
+      // Host a deterministic SPA shell that hydrates via an in-flight /api/session check before
+      // redirecting to /restricted-401. This avoids the 40ms blind setTimeout race where cold
+      // Chromium startup can fire window.location.assign during page-ops.ts mayHydrate evaluation.
+      const spaServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const pathname = new URL(request.url).pathname;
+          if (pathname === "/ready") {
+            return new Response(
+              '<!doctype html><html lang="en"><head><meta charset="utf-8" /><title>Warmup</title></head><body><main>Ready</main></body></html>',
+              { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }
+            );
+          }
+          if (pathname === "/api/session") {
+            await Bun.sleep(150);
+            return Response.json(
+              { authenticated: false },
+              { status: 401, headers: { "Cache-Control": "no-store" } }
+            );
+          }
+          if (pathname === "/spa-redirect-401") {
+            return new Response(
+              [
+                "<!doctype html>",
+                '<html lang="en">',
+                '<head><meta charset="utf-8" /><title>SPA Shell</title></head>',
+                "<body>",
+                '  <main id="app">Loading...</main>',
+                "  <script>",
+                '    fetch("/api/session", { credentials: "same-origin" }).finally(() => {',
+                '      window.location.assign("/restricted-401");',
+                "    });",
+                "  </script>",
+                "</body>",
+                "</html>",
+              ].join("\n"),
+              { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }
+            );
+          }
+          if (pathname === "/restricted-401") {
+            return new Response(
+              [
+                "<!doctype html>",
+                '<html lang="en">',
+                '<head><meta charset="utf-8" /><title>Restricted Workspace</title></head>',
+                "<body><main><h1>Session Required</h1><p>Access denied.</p></main></body>",
+                "</html>",
+              ].join("\n"),
+              { status: 401, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }
+            );
+          }
+          return new Response("Not Found", { status: 404 });
+        },
       });
 
-      await runtime.launchProfile(profileId, { headless: true });
-      const nav = await runtime.navigate(clientId, profileId, `${sites.siteAOrigin}/spa-redirect-401`);
-      expect(nav.url).toBe(`${sites.siteAOrigin}/restricted-401`);
-      expect(nav.httpStatus).toBe(401);
-      expect(nav.authStatus).toBe("needs_reauth");
+      const spaOrigin = `http://127.0.0.1:${spaServer.port}`;
+      try {
+        store.upsertPolicy({
+          clientId,
+          profileId,
+          origin: spaOrigin,
+          readAllowed: true,
+          interactMode: "deny",
+        });
 
-      const status = await runtime.sessionStatus(clientId, profileId);
-      expect(status.status).toBe("needs_reauth");
+        await runtime.launchProfile(profileId, { headless: true });
+        // Warm the tab renderer once so initial CDP/V8 startup cannot skew hydration timing.
+        await runtime.navigate(clientId, profileId, `${spaOrigin}/ready`);
+
+        const nav = await runtime.navigate(clientId, profileId, `${spaOrigin}/spa-redirect-401`);
+        expect(nav.url).toBe(`${spaOrigin}/restricted-401`);
+        expect(nav.httpStatus).toBe(401);
+        expect(nav.authStatus).toBe("needs_reauth");
+
+        const status = await runtime.sessionStatus(clientId, profileId);
+        expect(status.status).toBe("needs_reauth");
+      } finally {
+        spaServer.stop(true);
+      }
     },
     30_000
   );

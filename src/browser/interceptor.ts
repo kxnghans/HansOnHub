@@ -9,6 +9,24 @@ import {
 
 const DEFAULT_MAX_BLOCKED_ORIGINS = 200;
 const DEFAULT_SUBRESOURCE_AUDIT_COOLDOWN_MS = 30_000;
+const MAX_TRACKED_CDP_TARGETS = 2_000;
+const MAX_OPENER_CHAIN_DEPTH = 16;
+const CDP_TARGET_LOOKUP_TIMEOUT_MS = 5_000;
+
+interface CdpTargetMetadata {
+  targetId: string;
+  openerId?: string;
+  openerFrameId?: string;
+}
+
+interface CdpTargetInfoEvent {
+  targetInfo?: CdpTargetMetadata;
+}
+
+type PageClassification =
+  | { kind: "agent"; owner: PagePolicyInterceptor }
+  | { kind: "operator" }
+  | { kind: "unknown" };
 
 interface TrackedBlockedOrigin {
   clientId: string;
@@ -317,7 +335,7 @@ async function installWorkerBlockInitScript(targetPage: Page): Promise<void> {
   await targetPage.addInitScript(() => {
     const deny = (name: string) =>
       function blockedWorker() {
-        throw new DOMException(`${name} is blocked by HansOn policy`, "SecurityError");
+        throw new DOMException(`${name} is blocked by HansOnHub policy`, "SecurityError");
       };
     for (const ctor of ["Worker", "SharedWorker"] as const) {
       if (ctor in globalThis) {
@@ -333,7 +351,7 @@ async function installWorkerBlockInitScript(targetPage: Page): Promise<void> {
       Object.defineProperty(swProto, "register", {
         value: () =>
           Promise.reject(
-            new DOMException("Service Worker registration blocked by HansOn policy", "SecurityError")
+            new DOMException("Service Worker registration blocked by HansOnHub policy", "SecurityError")
           ),
         writable: false,
         configurable: false,
@@ -476,12 +494,15 @@ export class PagePolicyInterceptor {
     const session = await this.context.newCDPSession(this.page);
     this.cdpSession = session;
 
-    // Identify the main frame ID so subframe Document fetches report `sub_frame`.
-    try {
-      const frameTree = await session.send("Page.getFrameTree");
-      this.mainFrameId = frameTree.frameTree.frame.id;
-    } catch {
-      this.mainFrameId = null;
+    // Identify the main frame ID and CDP target ID in parallel to avoid extra attach round-trips.
+    const [frameTreeRes, targetInfoRes] = await Promise.all([
+      session.send("Page.getFrameTree").catch(() => null),
+      session.send("Target.getTargetInfo").catch(() => null),
+    ]);
+    this.mainFrameId = frameTreeRes?.frameTree.frame.id ?? null;
+    const targetId = targetInfoRes?.targetInfo?.targetId;
+    if (targetId) {
+      this.coordinator.registerOwnedPageTarget(this.page, this, targetId, this.mainFrameId);
     }
 
     session.on("Fetch.requestPaused", (event) => {
@@ -576,7 +597,7 @@ export class PagePolicyInterceptor {
    * very first HTTP request (ensuring 302 hops, workers, and WebSockets are armed from byte 0).
    */
   public async enforcePopupPage(popup: Page): Promise<void> {
-    if (popup.isClosed()) {
+    if (popup === this.page || popup.isClosed()) {
       return;
     }
 
@@ -625,12 +646,14 @@ export class PagePolicyInterceptor {
       popup.on("download", cancelDownload);
       const popupSession = await this.context.newCDPSession(popup);
       this.popupSessions.add(popupSession);
-      let popupMainFrameId: string | null = null;
-      try {
-        const tree = await popupSession.send("Page.getFrameTree");
-        popupMainFrameId = tree.frameTree.frame.id;
-      } catch {
-        popupMainFrameId = null;
+      const [popupTreeRes, popupTargetRes] = await Promise.all([
+        popupSession.send("Page.getFrameTree").catch(() => null),
+        popupSession.send("Target.getTargetInfo").catch(() => null),
+      ]);
+      const popupMainFrameId = popupTreeRes?.frameTree.frame.id ?? null;
+      const popupTargetId = popupTargetRes?.targetInfo?.targetId;
+      if (popupTargetId) {
+        this.coordinator.registerPopupTarget(popup, this, popupTargetId, popupMainFrameId);
       }
 
       popupSession.on("Fetch.requestPaused", (event) => {
@@ -787,10 +810,24 @@ export class ContextPolicyCoordinator {
   private readonly ownedPages = new Map<Page, PagePolicyInterceptor>();
   private readonly popupOwners = new WeakMap<Page, PagePolicyInterceptor>();
   private readonly trackedPopups = new Set<Page>();
+  private readonly pageTargetIds = new WeakMap<Page, string>();
+  private readonly ownedTargetIds = new Map<string, PagePolicyInterceptor>();
+  private readonly ownedFrameOwners = new Map<string, PagePolicyInterceptor>();
+  private readonly popupTargetOwners = new Map<string, PagePolicyInterceptor>();
+  private readonly operatorTargetIds = new Set<string>();
+  private readonly targetMetaById = new Map<string, CdpTargetMetadata>();
+  private readonly pendingTargetLookups = new WeakMap<Page, Promise<CdpTargetMetadata | null>>();
+  private browserCdpSession: CDPSession | null = null;
+  private cdpDiscoveryAvailable = false;
+  private discoverTargetsEnabled = false;
+  private targetCreatedListener: ((event: CdpTargetInfoEvent) => void) | null = null;
+  private targetInfoChangedListener: ((event: CdpTargetInfoEvent) => void) | null = null;
   private installed = false;
   private installPromise: Promise<void> | null = null;
   private routeHandler: ((route: Route) => Promise<void>) | null = null;
   private pageListener: ((page: Page) => void) | null = null;
+  private pendingAgentCreations = 0;
+  private readonly deferredNewPages: Page[] = [];
 
   constructor(context: BrowserContext, policy: IPolicyEvaluator) {
     this.context = context;
@@ -802,23 +839,105 @@ export class ContextPolicyCoordinator {
     }
   }
 
+  /**
+   * Create a new agent-owned tab and register it before `context.on("page")` runs CDP target
+   * classification, avoiding a redundant concurrent CDP session attach/detach on agent tabs.
+   */
+  public async createOwnedPage(
+    createInterceptor: (page: Page) => PagePolicyInterceptor
+  ): Promise<{ page: Page; interceptor: PagePolicyInterceptor }> {
+    this.pendingAgentCreations += 1;
+    try {
+      const page = await this.context.newPage();
+      const interceptor = createInterceptor(page);
+      this.registerOwnedPage(page, interceptor);
+      return { page, interceptor };
+    } finally {
+      this.pendingAgentCreations -= 1;
+      if (this.pendingAgentCreations === 0 && this.deferredNewPages.length > 0) {
+        const queued = this.deferredNewPages.splice(0, this.deferredNewPages.length);
+        for (const candidate of queued) {
+          if (!this.ownedPages.has(candidate) && !this.operatorPages.has(candidate)) {
+            void this.handleNewContextPage(candidate);
+          }
+        }
+      }
+    }
+  }
+
   public registerOwnedPage(page: Page, interceptor: PagePolicyInterceptor): void {
     this.operatorPages.delete(page);
+    const knownTargetId = this.pageTargetIds.get(page);
+    if (knownTargetId) {
+      this.operatorTargetIds.delete(knownTargetId);
+      this.ownedTargetIds.set(knownTargetId, interceptor);
+    }
     this.ownedPages.set(page, interceptor);
   }
 
+  public registerOwnedPageTarget(
+    page: Page,
+    interceptor: PagePolicyInterceptor,
+    targetId: string,
+    mainFrameId?: string | null
+  ): void {
+    this.operatorPages.delete(page);
+    this.operatorTargetIds.delete(targetId);
+    this.pageTargetIds.set(page, targetId);
+    this.ownedTargetIds.set(targetId, interceptor);
+    if (mainFrameId) {
+      this.ownedFrameOwners.set(mainFrameId, interceptor);
+    }
+  }
+
   public unregisterOwnedPage(page: Page): void {
+    const interceptor = this.ownedPages.get(page);
     this.ownedPages.delete(page);
+    const targetId = this.pageTargetIds.get(page);
+    if (targetId) {
+      this.ownedTargetIds.delete(targetId);
+    }
+    if (interceptor) {
+      for (const [frameId, owner] of this.ownedFrameOwners.entries()) {
+        if (owner === interceptor) {
+          this.ownedFrameOwners.delete(frameId);
+        }
+      }
+    }
   }
 
   public registerPopupOwner(popup: Page, owner: PagePolicyInterceptor): void {
     this.operatorPages.delete(popup);
+    const knownTargetId = this.pageTargetIds.get(popup);
+    if (knownTargetId) {
+      this.operatorTargetIds.delete(knownTargetId);
+      this.popupTargetOwners.set(knownTargetId, owner);
+    }
     this.popupOwners.set(popup, owner);
     if (!this.trackedPopups.has(popup)) {
       this.trackedPopups.add(popup);
       popup.once("close", () => {
         this.trackedPopups.delete(popup);
+        const closedTargetId = this.pageTargetIds.get(popup);
+        if (closedTargetId) {
+          this.popupTargetOwners.delete(closedTargetId);
+        }
       });
+    }
+  }
+
+  public registerPopupTarget(
+    popup: Page,
+    owner: PagePolicyInterceptor,
+    targetId: string,
+    mainFrameId?: string | null
+  ): void {
+    this.operatorPages.delete(popup);
+    this.operatorTargetIds.delete(targetId);
+    this.pageTargetIds.set(popup, targetId);
+    this.popupTargetOwners.set(targetId, owner);
+    if (mainFrameId) {
+      this.ownedFrameOwners.set(mainFrameId, owner);
     }
   }
 
@@ -857,20 +976,273 @@ export class ContextPolicyCoordinator {
       this.context.off("page", this.pageListener);
       this.pageListener = null;
     }
+
+    await this.uninstallBrowserCdpDiscovery();
+
+    this.deferredNewPages.length = 0;
     this.ownedPages.clear();
+    this.ownedTargetIds.clear();
+    this.ownedFrameOwners.clear();
+    this.popupTargetOwners.clear();
+    this.operatorTargetIds.clear();
+    this.targetMetaById.clear();
   }
 
   private async installInternal(): Promise<void> {
+    await this.installBrowserCdpDiscovery();
+
     this.routeHandler = async (route: Route) => {
       await this.handleContextRoute(route);
     };
     await this.context.route("**/*", this.routeHandler);
 
     this.pageListener = (newPage: Page) => {
+      if (this.pendingAgentCreations > 0 && isBlankUrl(newPage.url())) {
+        this.deferredNewPages.push(newPage);
+        return;
+      }
       void this.handleNewContextPage(newPage);
     };
     this.context.on("page", this.pageListener);
     this.installed = true;
+  }
+
+  /**
+   * Attach a browser-level CDP session for `Target.targetCreated` discovery so manually opened
+   * operator tabs (no `openerId`/`openerFrameId`) can be distinguished from agent popups
+   * (including `rel="noopener"` links). Falls back cleanly on mock contexts without CDP.
+   */
+  private async installBrowserCdpDiscovery(): Promise<void> {
+    const browser = typeof this.context.browser === "function" ? this.context.browser() : null;
+    if (!browser || typeof browser.newBrowserCDPSession !== "function") {
+      this.cdpDiscoveryAvailable = false;
+      return;
+    }
+
+    let session: CDPSession;
+    try {
+      session = await browser.newBrowserCDPSession();
+    } catch {
+      this.cdpDiscoveryAvailable = false;
+      return;
+    }
+
+    this.browserCdpSession = session;
+    this.targetCreatedListener = (event: CdpTargetInfoEvent) => {
+      if (event.targetInfo?.targetId) {
+        this.recordTargetMetadata(event.targetInfo);
+      }
+    };
+    this.targetInfoChangedListener = (event: CdpTargetInfoEvent) => {
+      if (event.targetInfo?.targetId) {
+        this.recordTargetMetadata(event.targetInfo);
+      }
+    };
+
+    session.on("Target.targetCreated", this.targetCreatedListener);
+    session.on("Target.targetInfoChanged", this.targetInfoChangedListener);
+
+    try {
+      await session.send("Target.setDiscoverTargets", { discover: true });
+      this.discoverTargetsEnabled = true;
+      this.cdpDiscoveryAvailable = true;
+    } catch {
+      // Fallback to one-shot Target.getTargets when continuous target discovery is unavailable.
+      try {
+        const snapshot = await session.send("Target.getTargets");
+        for (const info of snapshot.targetInfos) {
+          if (info.targetId) {
+            this.recordTargetMetadata(info);
+          }
+        }
+        this.discoverTargetsEnabled = false;
+        this.cdpDiscoveryAvailable = true;
+      } catch {
+        await this.uninstallBrowserCdpDiscovery();
+        return;
+      }
+    }
+
+    // Seed target IDs for pre-existing operator tabs so operator OAuth popups stay unrestricted.
+    for (const existingPage of this.context.pages()) {
+      if (this.operatorPages.has(existingPage) && !this.ownedPages.has(existingPage)) {
+        const meta = await this.getPageTargetMetadata(existingPage);
+        if (meta && !this.ownedPages.has(existingPage) && !this.ownedTargetIds.has(meta.targetId)) {
+          this.operatorTargetIds.add(meta.targetId);
+        }
+      }
+    }
+  }
+
+  private async uninstallBrowserCdpDiscovery(): Promise<void> {
+    const session = this.browserCdpSession;
+    const wasDiscovering = this.discoverTargetsEnabled;
+    this.browserCdpSession = null;
+    this.cdpDiscoveryAvailable = false;
+    this.discoverTargetsEnabled = false;
+
+    if (!session) {
+      return;
+    }
+
+    if (this.targetCreatedListener) {
+      session.off("Target.targetCreated", this.targetCreatedListener);
+      this.targetCreatedListener = null;
+    }
+    if (this.targetInfoChangedListener) {
+      session.off("Target.targetInfoChanged", this.targetInfoChangedListener);
+      this.targetInfoChangedListener = null;
+    }
+
+    if (wasDiscovering) {
+      await session.send("Target.setDiscoverTargets", { discover: false }).catch(() => {});
+    }
+    await session.detach().catch(() => {});
+  }
+
+  /**
+   * Merge and store CDP target opener metadata while preserving any creation-time opener fields.
+   */
+  private recordTargetMetadata(info: CdpTargetMetadata): CdpTargetMetadata {
+    const existing = this.targetMetaById.get(info.targetId);
+    const merged: CdpTargetMetadata = {
+      targetId: info.targetId,
+      openerId: info.openerId ?? existing?.openerId,
+      openerFrameId: info.openerFrameId ?? existing?.openerFrameId,
+    };
+
+    if (!existing && this.targetMetaById.size >= MAX_TRACKED_CDP_TARGETS) {
+      const oldestKey = this.targetMetaById.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.targetMetaById.delete(oldestKey);
+      }
+    }
+
+    this.targetMetaById.set(info.targetId, merged);
+    return merged;
+  }
+
+  /**
+   * Look up and cache a page's CDP target metadata (`targetId`, `openerId`, `openerFrameId`).
+   * Deduplicates concurrent lookups between `context.on("page")` and `context.route`.
+   */
+  private async getPageTargetMetadata(page: Page): Promise<CdpTargetMetadata | null> {
+    const cachedTargetId = this.pageTargetIds.get(page);
+    if (cachedTargetId) {
+      const cachedMeta = this.targetMetaById.get(cachedTargetId);
+      if (cachedMeta) {
+        return cachedMeta;
+      }
+    }
+
+    const pending = this.pendingTargetLookups.get(page);
+    if (pending) {
+      return pending;
+    }
+
+    const lookupPromise = this.fetchPageTargetMetadata(page).finally(() => {
+      if (this.pendingTargetLookups.get(page) === lookupPromise) {
+        this.pendingTargetLookups.delete(page);
+      }
+    });
+    this.pendingTargetLookups.set(page, lookupPromise);
+    return lookupPromise;
+  }
+
+  private async fetchPageTargetMetadata(page: Page): Promise<CdpTargetMetadata | null> {
+    if (page.isClosed() || typeof this.context.newCDPSession !== "function") {
+      return null;
+    }
+
+    let timedOut = false;
+    let tempSession: CDPSession | null = null;
+    const lookup = (async (): Promise<CdpTargetMetadata | null> => {
+      try {
+        const session = await this.context.newCDPSession(page);
+        if (timedOut) {
+          await session.detach().catch(() => {});
+          return null;
+        }
+        tempSession = session;
+        const response = await session.send("Target.getTargetInfo");
+        const targetInfo = response?.targetInfo;
+        if (!targetInfo?.targetId) {
+          return null;
+        }
+
+        this.pageTargetIds.set(page, targetInfo.targetId);
+        let merged = this.recordTargetMetadata({
+          targetId: targetInfo.targetId,
+          openerId: targetInfo.openerId,
+          openerFrameId: targetInfo.openerFrameId,
+        });
+
+        // When continuous target discovery is off, refresh via Target.getTargets if opener info is absent.
+        if (
+          !merged.openerId &&
+          !merged.openerFrameId &&
+          !this.discoverTargetsEnabled &&
+          this.browserCdpSession
+        ) {
+          try {
+            const snapshot = await this.browserCdpSession.send("Target.getTargets");
+            for (const item of snapshot.targetInfos) {
+              if (item.targetId) {
+                this.recordTargetMetadata(item);
+              }
+            }
+            merged = this.targetMetaById.get(targetInfo.targetId) ?? merged;
+          } catch {
+            // Keep Target.getTargetInfo result if Target.getTargets fails.
+          }
+        }
+
+        return merged;
+      } catch {
+        return null;
+      } finally {
+        if (tempSession) {
+          const toDetach = tempSession;
+          tempSession = null;
+          await toDetach.detach().catch(() => {});
+        }
+      }
+    })();
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        lookup,
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            resolve(null);
+          }, CDP_TARGET_LOOKUP_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  /**
+   * Mark a page as operator-owned only if it has not been claimed as an agent page or popup
+   * while an async CDP target lookup was in flight.
+   */
+  private markOperatorPage(page: Page, targetId?: string): boolean {
+    if (this.ownedPages.has(page) || this.popupOwners.has(page)) {
+      return false;
+    }
+    if (targetId && (this.ownedTargetIds.has(targetId) || this.popupTargetOwners.has(targetId))) {
+      return false;
+    }
+    this.operatorPages.add(page);
+    if (targetId) {
+      this.operatorTargetIds.add(targetId);
+    }
+    return true;
   }
 
   private async handleNewContextPage(newPage: Page): Promise<void> {
@@ -878,14 +1250,25 @@ export class ContextPolicyCoordinator {
       return;
     }
 
-    const owner = await this.resolveOwnerForPage(newPage, null);
-    if (owner) {
-      this.registerPopupOwner(newPage, owner);
-      await owner.enforcePopupPage(newPage);
+    const classification = await this.classifyPage(newPage, null);
+    // If `newPage` was registered as a directly owned agent tab while async classification ran,
+    // never treat it as a popup of itself.
+    if (this.ownedPages.has(newPage)) {
+      return;
+    }
+    if (classification.kind === "operator") {
+      return;
+    }
+    if (classification.kind === "agent") {
+      if (classification.owner.page === newPage) {
+        return;
+      }
+      this.registerPopupOwner(newPage, classification.owner);
+      await classification.owner.enforcePopupPage(newPage);
       return;
     }
 
-    // If client tabs are active and a non-operator popup opens to an external URL,
+    // If client tabs are active and an unattributed non-operator popup opens to an external URL,
     // fail closed by closing it so `noopener` popups cannot escape policy.
     if (this.ownedPages.size > 0 && !isBlankUrl(newPage.url())) {
       await newPage.close().catch(() => {});
@@ -906,13 +1289,27 @@ export class ContextPolicyCoordinator {
     const reqPage = safeRoutePage(route);
 
     // Operator's own manual tabs are unrestricted so interactive login works normally.
-    if (reqPage && this.operatorPages.has(reqPage)) {
+    if (
+      reqPage &&
+      !this.ownedPages.has(reqPage) &&
+      !this.popupOwners.has(reqPage) &&
+      this.operatorPages.has(reqPage)
+    ) {
       await route.continue().catch(() => {});
       return;
     }
 
     const refererHeader = request.headers()["referer"] ?? null;
-    const owner = reqPage ? await this.resolveOwnerForPage(reqPage, refererHeader) : null;
+    const classification = reqPage
+      ? await this.classifyPage(reqPage, refererHeader)
+      : ({ kind: "unknown" } as const);
+
+    if (classification.kind === "operator") {
+      await route.continue().catch(() => {});
+      return;
+    }
+
+    const owner = classification.kind === "agent" ? classification.owner : null;
 
     if (!owner) {
       // No active client tabs at all -> allow operator-initiated browsing.
@@ -952,61 +1349,209 @@ export class ContextPolicyCoordinator {
   }
 
   /**
-   * Resolve which client interceptor owns a page (direct tab, recorded popup,
-   * DOM opener, or `Referer`-matched client tab for `rel="noopener"` popups).
+   * Classify a page as an agent-owned tab/popup, a genuinely user-initiated operator tab,
+   * or unknown (fail-closed) by combining direct ownership, DOM opener chains, browser-level
+   * CDP `openerId`/`openerFrameId` chains, and `Referer` fallback matching.
    */
-  private async resolveOwnerForPage(
-    page: Page,
-    referer: string | null
-  ): Promise<PagePolicyInterceptor | null> {
+  private async classifyPage(page: Page, referer: string | null): Promise<PageClassification> {
     const direct = this.ownedPages.get(page);
     if (direct) {
-      return direct;
+      return { kind: "agent", owner: direct };
     }
 
     const popupOwner = this.popupOwners.get(page);
     if (popupOwner) {
-      return popupOwner;
+      return { kind: "agent", owner: popupOwner };
     }
 
-    const opener = await page.opener().catch(() => null);
-    if (opener) {
-      const openerOwner = this.ownedPages.get(opener) ?? this.popupOwners.get(opener);
+    if (this.operatorPages.has(page)) {
+      return { kind: "operator" };
+    }
+
+    // 1. Walk Playwright DOM opener chain when `window.opener` is intact.
+    let hasDomOpener = false;
+    let domOpenerIsOperator = false;
+    const visitedPages = new Set<Page>([page]);
+    let domCursor = await page.opener().catch(() => null);
+    for (let depth = 0; domCursor && depth < MAX_OPENER_CHAIN_DEPTH; depth += 1) {
+      hasDomOpener = true;
+      const openerOwner = this.ownedPages.get(domCursor) ?? this.popupOwners.get(domCursor);
       if (openerOwner) {
         this.registerPopupOwner(page, openerOwner);
-        return openerOwner;
+        return { kind: "agent", owner: openerOwner };
+      }
+      if (this.operatorPages.has(domCursor)) {
+        domOpenerIsOperator = true;
+        break;
+      }
+      if (visitedPages.has(domCursor)) {
+        break;
+      }
+      visitedPages.add(domCursor);
+      domCursor = await domCursor.opener().catch(() => null);
+    }
+
+    // Re-check direct ownership in case an agent tab was registered during `page.opener()`.
+    const postDomOwner = this.ownedPages.get(page) ?? this.popupOwners.get(page);
+    if (postDomOwner) {
+      return { kind: "agent", owner: postDomOwner };
+    }
+
+    // 2. Inspect browser-level CDP target metadata (`openerId` / `openerFrameId`).
+    let meta: CdpTargetMetadata | null = null;
+    let hasCdpOpener = false;
+    let cdpOpenerIsOperator = false;
+
+    if (this.cdpDiscoveryAvailable) {
+      meta = await this.getPageTargetMetadata(page);
+
+      // Re-check direct ownership after async CDP lookup so newly created agent tabs cannot leak.
+      const postCdpOwner = this.ownedPages.get(page) ?? this.popupOwners.get(page);
+      if (postCdpOwner) {
+        return { kind: "agent", owner: postCdpOwner };
+      }
+
+      if (meta) {
+        const directTargetOwner =
+          this.ownedTargetIds.get(meta.targetId) ?? this.popupTargetOwners.get(meta.targetId);
+        if (directTargetOwner) {
+          this.registerPopupOwner(page, directTargetOwner);
+          return { kind: "agent", owner: directTargetOwner };
+        }
+
+        hasCdpOpener = Boolean(meta.openerId || meta.openerFrameId);
+        const visitedTargets = new Set<string>([meta.targetId]);
+        let currentOpenerId = meta.openerId;
+        let currentOpenerFrameId = meta.openerFrameId;
+
+        for (let depth = 0; depth < MAX_OPENER_CHAIN_DEPTH; depth += 1) {
+          if (!currentOpenerId && !currentOpenerFrameId) {
+            break;
+          }
+
+          if (currentOpenerId) {
+            const targetOwner =
+              this.ownedTargetIds.get(currentOpenerId) ??
+              this.popupTargetOwners.get(currentOpenerId);
+            if (targetOwner) {
+              this.registerPopupOwner(page, targetOwner);
+              this.registerPopupTarget(page, targetOwner, meta.targetId);
+              return { kind: "agent", owner: targetOwner };
+            }
+            if (this.operatorTargetIds.has(currentOpenerId)) {
+              cdpOpenerIsOperator = true;
+              break;
+            }
+          }
+
+          if (currentOpenerFrameId) {
+            const frameOwner = this.ownedFrameOwners.get(currentOpenerFrameId);
+            if (frameOwner) {
+              this.registerPopupOwner(page, frameOwner);
+              this.registerPopupTarget(page, frameOwner, meta.targetId);
+              return { kind: "agent", owner: frameOwner };
+            }
+          }
+
+          if (!currentOpenerId || visitedTargets.has(currentOpenerId)) {
+            break;
+          }
+          visitedTargets.add(currentOpenerId);
+          const parentMeta = this.targetMetaById.get(currentOpenerId);
+          currentOpenerId = parentMeta?.openerId;
+          currentOpenerFrameId = parentMeta?.openerFrameId;
+        }
+
+        if (cdpOpenerIsOperator) {
+          if (this.markOperatorPage(page, meta.targetId)) {
+            return { kind: "operator" };
+          }
+          const racedOwner = this.ownedPages.get(page) ?? this.popupOwners.get(page);
+          return racedOwner ? { kind: "agent", owner: racedOwner } : { kind: "unknown" };
+        }
       }
     }
 
+    // 3. Fallback `Referer` matching for `rel="noopener"` popups when CDP did not match an owner.
     if (referer) {
-      const refererOrigin = this.policy.normalizeOrigin(referer);
-      const exactMatches: PagePolicyInterceptor[] = [];
-      const originMatches: PagePolicyInterceptor[] = [];
-
-      for (const [ownedPage, interceptor] of this.ownedPages.entries()) {
-        const ownedUrl = ownedPage.url();
-        if (ownedUrl === referer) {
-          exactMatches.push(interceptor);
-        } else if (refererOrigin && this.policy.normalizeOrigin(ownedUrl) === refererOrigin) {
-          originMatches.push(interceptor);
-        }
-      }
-
-      const candidates = exactMatches.length > 0 ? exactMatches : originMatches;
-      if (candidates.length > 0) {
-        const distinctClientIds = new Set(candidates.map((item) => item.clientId));
+      const refererMatch = this.matchRefererOwner(referer);
+      if (refererMatch.kind === "ambiguous") {
         // Fail closed when multiple distinct clients share the same Referer origin/URL.
-        if (distinctClientIds.size > 1) {
-          return null;
+        return { kind: "unknown" };
+      }
+      if (refererMatch.kind === "matched") {
+        this.registerPopupOwner(page, refererMatch.owner);
+        if (meta?.targetId) {
+          this.registerPopupTarget(page, refererMatch.owner, meta.targetId);
         }
-        const singleOwner = candidates[0] ?? null;
-        if (singleOwner) {
-          this.registerPopupOwner(page, singleOwner);
-        }
-        return singleOwner;
+        return { kind: "agent", owner: refererMatch.owner };
       }
     }
 
-    return null;
+    // 4. Promote genuinely user-initiated manual tabs (verified via CDP to have no opener
+    //    and no agent-matching Referer) or popups opened by known operator tabs.
+    if (domOpenerIsOperator) {
+      if (this.markOperatorPage(page, meta?.targetId)) {
+        return { kind: "operator" };
+      }
+      const racedOwner = this.ownedPages.get(page) ?? this.popupOwners.get(page);
+      return racedOwner ? { kind: "agent", owner: racedOwner } : { kind: "unknown" };
+    }
+
+    if (this.cdpDiscoveryAvailable && meta !== null && !hasCdpOpener && !hasDomOpener) {
+      if (this.markOperatorPage(page, meta.targetId)) {
+        return { kind: "operator" };
+      }
+      const racedOwner = this.ownedPages.get(page) ?? this.popupOwners.get(page);
+      return racedOwner ? { kind: "agent", owner: racedOwner } : { kind: "unknown" };
+    }
+
+    return { kind: "unknown" };
+  }
+
+  /**
+   * Match an HTTP `Referer` header against active agent tabs (and tracked agent popups).
+   * Returns `"ambiguous"` if multiple distinct clients share the same origin/URL.
+   */
+  private matchRefererOwner(
+    referer: string
+  ):
+    | { kind: "matched"; owner: PagePolicyInterceptor }
+    | { kind: "ambiguous" }
+    | { kind: "none" } {
+    const refererOrigin = this.policy.normalizeOrigin(referer);
+    const exactMatches: PagePolicyInterceptor[] = [];
+    const originMatches: PagePolicyInterceptor[] = [];
+
+    const checkCandidate = (candidatePage: Page, interceptor: PagePolicyInterceptor): void => {
+      const candidateUrl = candidatePage.url();
+      if (candidateUrl === referer) {
+        exactMatches.push(interceptor);
+      } else if (refererOrigin && this.policy.normalizeOrigin(candidateUrl) === refererOrigin) {
+        originMatches.push(interceptor);
+      }
+    };
+
+    for (const [ownedPage, interceptor] of this.ownedPages.entries()) {
+      checkCandidate(ownedPage, interceptor);
+    }
+    for (const popupPage of this.trackedPopups) {
+      const popupInterceptor = this.popupOwners.get(popupPage);
+      if (popupInterceptor) {
+        checkCandidate(popupPage, popupInterceptor);
+      }
+    }
+
+    const candidates = exactMatches.length > 0 ? exactMatches : originMatches;
+    if (candidates.length === 0) {
+      return { kind: "none" };
+    }
+
+    const distinctClientIds = new Set(candidates.map((item) => item.clientId));
+    if (distinctClientIds.size > 1) {
+      return { kind: "ambiguous" };
+    }
+    const singleOwner = candidates[0];
+    return singleOwner ? { kind: "matched", owner: singleOwner } : { kind: "none" };
   }
 }

@@ -163,7 +163,7 @@ function unwrapEnvelope<T>(payload: unknown, key: string): T {
 }
 
 /**
- * Typed loopback HTTP client for the local HansOn daemon `/api/*` admin surface.
+ * Typed loopback HTTP client for the local HansOnHub daemon `/api/*` admin surface.
  * Reads the bootstrap admin token from disk lazily unless explicitly supplied.
  */
 export class HansonAdminClient {
@@ -194,7 +194,7 @@ export class HansonAdminClient {
     if (!fs.existsSync(tokenPath)) {
       throw new HansonError(
         "UNAUTHORIZED",
-        "Admin token file not found; start the local HansOn daemon first"
+        "Admin token file not found; start the local HansOnHub daemon first"
       );
     }
 
@@ -202,7 +202,7 @@ export class HansonAdminClient {
     if (token.length === 0) {
       throw new HansonError(
         "UNAUTHORIZED",
-        "Admin token file is empty; restart the local HansOn daemon"
+        "Admin token file is empty; restart the local HansOnHub daemon"
       );
     }
     return token;
@@ -219,7 +219,7 @@ export class HansonAdminClient {
     };
 
     if (options.auth !== false) {
-      headers["X-Hanson-Admin-Token"] = this.resolveAdminToken();
+      headers["X-HansonHub-Admin-Token"] = this.resolveAdminToken();
     }
 
     let serializedBody: string | undefined;
@@ -246,7 +246,7 @@ export class HansonAdminClient {
       const reason =
         err instanceof Error && err.name === "AbortError"
           ? `Daemon request timed out after ${effectiveTimeoutMs}ms`
-          : `Failed to reach local HansOn daemon at ${this.baseUrl}`;
+          : `Failed to reach local HansOnHub daemon at ${this.baseUrl}`;
       throw new HansonError("INTERNAL_ERROR", reason);
     } finally {
       clearTimeout(timer);

@@ -12,7 +12,7 @@ const RELAY_NODE_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 export const RELAY_MAX_BODY_BYTES = 8 * 1024 * 1024;
 export const RELAY_MAX_BASE64_CHARS = Math.ceil(RELAY_MAX_BODY_BYTES / 3) * 4;
-export const RELAY_SECRET_HEADER = "X-Hanson-Relay-Secret";
+export const RELAY_SECRET_HEADER = "X-HansonHub-Relay-Secret";
 
 /** Strictly allowlisted MCP request headers forwarded across the relay tunnel. */
 export const RELAY_REQUEST_HEADER_ALLOWLIST = [
@@ -51,13 +51,13 @@ export function parseRelayOrigin(input: string): string {
   try {
     parsed = new URL(input.trim());
   } catch {
-    throw new HansonError("VALIDATION_ERROR", "Invalid HANSON_RELAY_URL format");
+    throw new HansonError("VALIDATION_ERROR", "Invalid HANSONHUB_RELAY_URL format");
   }
 
   if (parsed.username || parsed.password) {
     throw new HansonError(
       "VALIDATION_ERROR",
-      "HANSON_RELAY_URL must not contain embedded credentials"
+      "HANSONHUB_RELAY_URL must not contain embedded credentials"
     );
   }
 
@@ -68,14 +68,14 @@ export function parseRelayOrigin(input: string): string {
   if (!isHttps && !isLoopbackHttp) {
     throw new HansonError(
       "VALIDATION_ERROR",
-      "HANSON_RELAY_URL must use https:// (or http://127.0.0.1 / http://localhost for local tests)"
+      "HANSONHUB_RELAY_URL must use https:// (or http://127.0.0.1 / http://localhost for local tests)"
     );
   }
 
   if ((parsed.pathname && parsed.pathname !== "/") || parsed.search || parsed.hash) {
     throw new HansonError(
       "VALIDATION_ERROR",
-      "HANSON_RELAY_URL must be an origin without path, query string, or fragment"
+      "HANSONHUB_RELAY_URL must be an origin without path, query string, or fragment"
     );
   }
 
@@ -102,7 +102,7 @@ export function buildRemoteMcpUrl(relayOrigin: string, nodeId: string): string {
 export const RelayOriginSchema = z
   .string()
   .trim()
-  .min(1, "HANSON_RELAY_URL must not be empty")
+  .min(1, "HANSONHUB_RELAY_URL must not be empty")
   .transform((raw, ctx) => {
     try {
       return parseRelayOrigin(raw);
@@ -118,9 +118,9 @@ export const RelayOriginSchema = z
 export const RelaySecretSchema = z
   .string()
   .trim()
-  .min(16, "HANSON_RELAY_SECRET must be at least 16 characters")
-  .max(512, "HANSON_RELAY_SECRET exceeds maximum length")
-  .refine((value) => !/\s/.test(value), "HANSON_RELAY_SECRET must not contain whitespace");
+  .min(16, "HANSONHUB_RELAY_SECRET must be at least 16 characters")
+  .max(512, "HANSONHUB_RELAY_SECRET exceeds maximum length")
+  .refine((value) => !/\s/.test(value), "HANSONHUB_RELAY_SECRET must not contain whitespace");
 
 /** Validated in-memory relay configuration; never serialize `relaySecret` to output or logs. */
 export const RelayConfigSchema = z.object({
@@ -214,30 +214,30 @@ function readTrimmedEnv(env: NodeJS.ProcessEnv, key: string): string {
 
 /**
  * Parse opt-in relay configuration from environment variables.
- * Returns `null` when `HANSON_RELAY_URL` is unset so Guest Mode makes zero outbound calls.
- * Never embeds `HANSON_RELAY_SECRET` in thrown validation errors.
+ * Returns `null` when `HANSONHUB_RELAY_URL` is unset so Guest Mode makes zero outbound calls.
+ * Never embeds `HANSONHUB_RELAY_SECRET` in thrown validation errors.
  */
 export function parseRelayConfig(env: NodeJS.ProcessEnv = process.env): RelayConfig | null {
-  const rawUrl = readTrimmedEnv(env, "HANSON_RELAY_URL");
+  const rawUrl = readTrimmedEnv(env, "HANSONHUB_RELAY_URL");
   if (rawUrl.length === 0) {
     return null;
   }
 
   const rawNodeId =
-    readTrimmedEnv(env, "HANSON_RELAY_NODE_ID") || readTrimmedEnv(env, "HANSON_CLOUD_NODE_ID");
-  const rawSecret = readTrimmedEnv(env, "HANSON_RELAY_SECRET");
+    readTrimmedEnv(env, "HANSONHUB_RELAY_NODE_ID") || readTrimmedEnv(env, "HANSONHUB_CLOUD_NODE_ID");
+  const rawSecret = readTrimmedEnv(env, "HANSONHUB_RELAY_SECRET");
 
   if (rawNodeId.length === 0) {
     throw new HansonError(
       "VALIDATION_ERROR",
-      "HANSON_RELAY_NODE_ID (or HANSON_CLOUD_NODE_ID) is required when HANSON_RELAY_URL is set"
+      "HANSONHUB_RELAY_NODE_ID (or HANSONHUB_CLOUD_NODE_ID) is required when HANSONHUB_RELAY_URL is set"
     );
   }
 
   if (rawSecret.length === 0) {
     throw new HansonError(
       "VALIDATION_ERROR",
-      "HANSON_RELAY_SECRET is required when HANSON_RELAY_URL is set"
+      "HANSONHUB_RELAY_SECRET is required when HANSONHUB_RELAY_URL is set"
     );
   }
 

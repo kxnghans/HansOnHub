@@ -1,6 +1,13 @@
 name = "hansonhub-relay"
 main = "src/index.ts"
 compatibility_date = "2026-01-01"
+compatibility_flags = ["fetch_redirect_error"]
+
+# Provision production Worker secrets with `wrangler secret put` (never commit values):
+# - SUPABASE_URL: Supabase project origin for per-node `verify_node_relay_token` RPC auth
+# - SUPABASE_SERVICE_ROLE_KEY: Service role key scoped exclusively to server-side relay verification
+# - RELAY_AUTH_SECRET (optional fallback): Shared secret for single-tenant/local deployments when Supabase is unset
+# - RELAY_ALLOWED_NODE_ID (optional): Pin single-secret fallback mode to a specific node ID
 
 [[durable_objects.bindings]]
 name = "NODE_RELAY"

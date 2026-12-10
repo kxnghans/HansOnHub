@@ -10,7 +10,7 @@ const tempDirs: string[] = [];
 function createTempDbPath(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hanson-core-test-"));
   tempDirs.push(dir);
-  return path.join(dir, "nested", "state", "hanson.db");
+  return path.join(dir, "nested", "state", "hansonhub.db");
 }
 
 afterEach(() => {

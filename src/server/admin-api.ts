@@ -391,6 +391,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           port,
           startedAt,
           uptimeSeconds,
+          rssBytes: process.memoryUsage().rss,
           browserDiscovery,
           profilesCount: profiles.length,
           activeBrowsersCount: activeProfileIds.length,

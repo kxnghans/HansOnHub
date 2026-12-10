@@ -12,6 +12,7 @@ import {
   formatStatus,
   formatUpSummary,
 } from "../../../src/cli/format";
+import { CLIENT_ID_PLACEHOLDER, resolveCliInvocation } from "../../../src/contracts/onboarding";
 import type {
   ClientRecord,
   DaemonStatusResponse,
@@ -29,6 +30,7 @@ describe("CLI formatters", () => {
     port: 4321,
     startedAt: "2026-01-01T00:00:00.000Z",
     uptimeSeconds: 3665,
+    rssBytes: 64 * 1024 * 1024,
     browserDiscovery: {
       executablePath: "C:\\Chrome\\chrome.exe",
       kind: "chrome",
@@ -90,6 +92,7 @@ describe("CLI formatters", () => {
     expect(humanStatus).toContain("RUNNING");
     expect(humanStatus).toContain("127.0.0.1:4321");
     expect(humanStatus).toContain("1h 1m 5s");
+    expect(humanStatus).toContain("64.0 MB RSS");
     expect(JSON.parse(formatStatus(sampleStatus, true))).toEqual(sampleStatus);
 
     expect(formatProfiles([], false)).toContain("No profiles configured");
@@ -136,6 +139,47 @@ describe("CLI formatters", () => {
       client: sampleClient,
     });
     expect(upWithoutToken).toContain(REDACTED_TOKEN_PLACEHOLDER);
+    expect(upWithoutToken).toContain(CLIENT_ID_PLACEHOLDER);
     expect(upWithoutToken).not.toContain(oneTimeSecret);
+  });
+
+  test("resolves source checkout, compiled binary, and installed CLI onboarding invocations", () => {
+    const sourceInv = resolveCliInvocation({
+      execPath: "C:\\Users\\dev\\.bun\\bin\\bun.exe",
+      argv1: "C:\\repo\\HansOnHub\\src\\cli\\index.ts",
+      fileExists: () => true,
+    });
+    expect(sourceInv.mode).toBe("source_checkout");
+    expect(sourceInv.command).toBe("bun");
+    expect(sourceInv.baseArgs[0]).toBe("run");
+
+    const compiledInv = resolveCliInvocation({
+      execPath: "/usr/local/bin/hansonhub",
+      argv1: "/usr/local/bin/hansonhub",
+      fileExists: () => true,
+    });
+    expect(compiledInv.mode).toBe("compiled_binary");
+    expect(compiledInv.command).toBe("/usr/local/bin/hansonhub");
+    expect(compiledInv.baseArgs).toEqual([]);
+
+    const installedInv = resolveCliInvocation({
+      execPath: "/usr/bin/bun",
+      argv1: null,
+      fileExists: () => false,
+    });
+    expect(installedInv.mode).toBe("installed_cli");
+    expect(installedInv.command).toBe("hansonhub");
+
+    const onboarding = buildOnboardingConfig({
+      port: 4321,
+      clientId: "cli_abc",
+      cliInvocation: sourceInv,
+    });
+    expect(onboarding.stdioConfig.mode).toBe("source_checkout");
+    expect(onboarding.stdioConfig.command).toBe("bun");
+    expect(onboarding.stdioConfig.args).toContain("mcp");
+    expect(onboarding.stdioConfig.args).toContain("cli_abc");
+    expect(onboarding.guidance.token).toContain(REDACTED_TOKEN_PLACEHOLDER);
+    expect(onboarding.guidance.clientId).toContain(CLIENT_ID_PLACEHOLDER);
   });
 });

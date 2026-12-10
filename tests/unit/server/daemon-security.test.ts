@@ -163,7 +163,7 @@ describe("DaemonServer security, loopback enforcement, and lifecycle", () => {
     expect(bootstrapRes.status).toBe(302);
     expect(bootstrapRes.headers.get("location")).toBe("/");
     const setCookie = bootstrapRes.headers.get("set-cookie") ?? "";
-    expect(setCookie).toContain("hanson_admin=");
+    expect(setCookie).toContain("hansonhub_admin=");
     expect(setCookie).toContain("HttpOnly");
     expect(setCookie).toContain("SameSite=Strict");
 
@@ -178,7 +178,7 @@ describe("DaemonServer security, loopback enforcement, and lifecycle", () => {
     // different loopback service that receives the host-scoped cookie cannot reuse the token.
     expect(cookiePair).not.toContain(daemon.adminToken);
     const tokenAsCookie = await fetch(`${baseUrl}/api/status`, {
-      headers: { Cookie: `hanson_admin=${daemon.adminToken}` },
+      headers: { Cookie: `hansonhub_admin=${daemon.adminToken}` },
     });
     expect(tokenAsCookie.status).toBe(401);
     const sessionExchange = await fetch(`${baseUrl}/api/auth/session`, {
@@ -199,7 +199,7 @@ describe("DaemonServer security, loopback enforcement, and lifecycle", () => {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-Hanson-Admin-Token": daemon.adminToken,
+        "X-HansonHub-Admin-Token": daemon.adminToken,
         Origin: "https://evil.example",
       },
       body: JSON.stringify({ name: "Hijacked" }),

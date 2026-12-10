@@ -147,7 +147,7 @@ describe("Phase 1 Local MVP End-to-End Proof", () => {
       sites = await startControlledTestSites();
       const { siteAOrigin, siteBOrigin, credentials } = sites;
 
-      // 1. Start Daemon #1 on an ephemeral loopback port with isolated HANSON_HOME.
+      // 1. Start Daemon #1 on an ephemeral loopback port with isolated HANSONHUB_HOME.
       activeDaemon = await startLocalDaemon({
         homeDir: tempHome,
         port: 0,

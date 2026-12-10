@@ -21,10 +21,10 @@ function readTrimmedEnv(env: NodeJS.ProcessEnv, key: string): string {
  * in error diagnostics. Unconfigured environments stay strictly in local Guest Mode.
  */
 export function inspectCloudEnv(env: NodeJS.ProcessEnv = process.env): CloudEnvInspection {
-  const rawUrl = readTrimmedEnv(env, "HANSON_SUPABASE_URL");
-  const rawAnonKey = readTrimmedEnv(env, "HANSON_SUPABASE_ANON_KEY");
-  const rawNodeId = readTrimmedEnv(env, "HANSON_CLOUD_NODE_ID");
-  const rawCloudEnv = readTrimmedEnv(env, "HANSON_CLOUD_ENV");
+  const rawUrl = readTrimmedEnv(env, "HANSONHUB_SUPABASE_URL");
+  const rawAnonKey = readTrimmedEnv(env, "HANSONHUB_SUPABASE_ANON_KEY");
+  const rawNodeId = readTrimmedEnv(env, "HANSONHUB_CLOUD_NODE_ID");
+  const rawCloudEnv = readTrimmedEnv(env, "HANSONHUB_CLOUD_ENV");
 
   // Guest Mode default: neither primary Supabase variable is configured.
   if (rawUrl.length === 0 && rawAnonKey.length === 0) {
@@ -34,7 +34,7 @@ export function inspectCloudEnv(env: NodeJS.ProcessEnv = process.env): CloudEnvI
   if (rawUrl.length === 0) {
     return {
       state: "invalid",
-      reason: "HANSON_SUPABASE_URL is required when HANSON_SUPABASE_ANON_KEY is set",
+      reason: "HANSONHUB_SUPABASE_URL is required when HANSONHUB_SUPABASE_ANON_KEY is set",
       anonKeyPresent: true,
     };
   }
@@ -42,7 +42,7 @@ export function inspectCloudEnv(env: NodeJS.ProcessEnv = process.env): CloudEnvI
   if (rawAnonKey.length === 0) {
     return {
       state: "invalid",
-      reason: "HANSON_SUPABASE_ANON_KEY is required when HANSON_SUPABASE_URL is set",
+      reason: "HANSONHUB_SUPABASE_ANON_KEY is required when HANSONHUB_SUPABASE_URL is set",
       anonKeyPresent: false,
     };
   }

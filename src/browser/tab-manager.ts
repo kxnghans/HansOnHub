@@ -123,16 +123,18 @@ export class ClientTabManager {
     const coordinator = this.getOrCreateCoordinator(profileId, context);
     await coordinator.ensureInstalled();
 
-    const page = await context.newPage();
-    const interceptor = new PagePolicyInterceptor({
-      profileId,
-      clientId,
-      page,
-      context,
-      policy: this.policy,
-      coordinator,
-      blockedOrigins: this.blockedOrigins,
-    });
+    const { page, interceptor } = await coordinator.createOwnedPage(
+      (createdPage) =>
+        new PagePolicyInterceptor({
+          profileId,
+          clientId,
+          page: createdPage,
+          context,
+          policy: this.policy,
+          coordinator,
+          blockedOrigins: this.blockedOrigins,
+        })
+    );
 
     const ownedTab: OwnedClientTab = {
       profileId,

@@ -13,22 +13,22 @@ import {
 import { HansonError } from "../../../src/contracts/schemas";
 
 describe("relay contracts and config parsing", () => {
-  test("returns null in Guest Mode when HANSON_RELAY_URL is unset or blank", () => {
+  test("returns null in Guest Mode when HANSONHUB_RELAY_URL is unset or blank", () => {
     expect(parseRelayConfig({})).toBeNull();
-    expect(parseRelayConfig({ HANSON_RELAY_URL: "   " })).toBeNull();
+    expect(parseRelayConfig({ HANSONHUB_RELAY_URL: "   " })).toBeNull();
     expect(
       parseRelayConfig({
-        HANSON_RELAY_NODE_ID: "workstation-1",
-        HANSON_RELAY_SECRET: "super-secret-relay-key-123456",
+        HANSONHUB_RELAY_NODE_ID: "workstation-1",
+        HANSONHUB_RELAY_SECRET: "super-secret-relay-key-123456",
       })
     ).toBeNull();
   });
 
   test("parses valid HTTPS and loopback HTTP relay configurations and builds tunnel URLs", () => {
     const httpsConfig = parseRelayConfig({
-      HANSON_RELAY_URL: "https://relay.hansonhub.dev/",
-      HANSON_RELAY_NODE_ID: "workstation_01",
-      HANSON_RELAY_SECRET: "relay_secret_token_1234567890",
+      HANSONHUB_RELAY_URL: "https://relay.hansonhub.dev/",
+      HANSONHUB_RELAY_NODE_ID: "workstation_01",
+      HANSONHUB_RELAY_SECRET: "relay_secret_token_1234567890",
     });
 
     expect(httpsConfig).toEqual({
@@ -45,9 +45,9 @@ describe("relay contracts and config parsing", () => {
     );
 
     const loopbackConfig = parseRelayConfig({
-      HANSON_RELAY_URL: "http://127.0.0.1:8787",
-      HANSON_CLOUD_NODE_ID: "local-node-1",
-      HANSON_RELAY_SECRET: "local_test_secret_1234567890",
+      HANSONHUB_RELAY_URL: "http://127.0.0.1:8787",
+      HANSONHUB_CLOUD_NODE_ID: "local-node-1",
+      HANSONHUB_RELAY_SECRET: "local_test_secret_1234567890",
     });
     expect(loopbackConfig).toEqual({
       relayUrl: "http://127.0.0.1:8787",
@@ -63,64 +63,64 @@ describe("relay contracts and config parsing", () => {
     const invalidCases: Array<{ env: NodeJS.ProcessEnv; secretSentinel?: string }> = [
       {
         env: {
-          HANSON_RELAY_URL: "http://remote.example.com",
-          HANSON_RELAY_NODE_ID: "node-1",
-          HANSON_RELAY_SECRET: "valid_secret_value_123456",
+          HANSONHUB_RELAY_URL: "http://remote.example.com",
+          HANSONHUB_RELAY_NODE_ID: "node-1",
+          HANSONHUB_RELAY_SECRET: "valid_secret_value_123456",
         },
       },
       {
         env: {
-          HANSON_RELAY_URL: "https://user:pass@relay.example.com",
-          HANSON_RELAY_NODE_ID: "node-1",
-          HANSON_RELAY_SECRET: "valid_secret_value_123456",
+          HANSONHUB_RELAY_URL: "https://user:pass@relay.example.com",
+          HANSONHUB_RELAY_NODE_ID: "node-1",
+          HANSONHUB_RELAY_SECRET: "valid_secret_value_123456",
         },
       },
       {
         env: {
-          HANSON_RELAY_URL: "https://relay.example.com/extra/path",
-          HANSON_RELAY_NODE_ID: "node-1",
-          HANSON_RELAY_SECRET: "valid_secret_value_123456",
+          HANSONHUB_RELAY_URL: "https://relay.example.com/extra/path",
+          HANSONHUB_RELAY_NODE_ID: "node-1",
+          HANSONHUB_RELAY_SECRET: "valid_secret_value_123456",
         },
       },
       {
         env: {
-          HANSON_RELAY_URL: "https://relay.example.com",
-          HANSON_RELAY_SECRET: "valid_secret_value_123456",
+          HANSONHUB_RELAY_URL: "https://relay.example.com",
+          HANSONHUB_RELAY_SECRET: "valid_secret_value_123456",
         },
       },
       {
         env: {
-          HANSON_RELAY_URL: "https://relay.example.com",
-          HANSON_RELAY_NODE_ID: "node-1",
+          HANSONHUB_RELAY_URL: "https://relay.example.com",
+          HANSONHUB_RELAY_NODE_ID: "node-1",
         },
       },
       {
         env: {
-          HANSON_RELAY_URL: "https://relay.example.com",
-          HANSON_RELAY_NODE_ID: "UpperCaseNode",
-          HANSON_RELAY_SECRET: "valid_secret_value_123456",
+          HANSONHUB_RELAY_URL: "https://relay.example.com",
+          HANSONHUB_RELAY_NODE_ID: "UpperCaseNode",
+          HANSONHUB_RELAY_SECRET: "valid_secret_value_123456",
         },
       },
       {
         env: {
-          HANSON_RELAY_URL: "https://relay.example.com",
-          HANSON_RELAY_NODE_ID: "../traversal",
-          HANSON_RELAY_SECRET: "valid_secret_value_123456",
+          HANSONHUB_RELAY_URL: "https://relay.example.com",
+          HANSONHUB_RELAY_NODE_ID: "../traversal",
+          HANSONHUB_RELAY_SECRET: "valid_secret_value_123456",
         },
       },
       {
         env: {
-          HANSON_RELAY_URL: "https://relay.example.com",
-          HANSON_RELAY_NODE_ID: "node-1",
-          HANSON_RELAY_SECRET: "short_secret",
+          HANSONHUB_RELAY_URL: "https://relay.example.com",
+          HANSONHUB_RELAY_NODE_ID: "node-1",
+          HANSONHUB_RELAY_SECRET: "short_secret",
         },
         secretSentinel: "short_secret",
       },
       {
         env: {
-          HANSON_RELAY_URL: "https://relay.example.com",
-          HANSON_RELAY_NODE_ID: "node-1",
-          HANSON_RELAY_SECRET: "secret with spaces 1234567890",
+          HANSONHUB_RELAY_URL: "https://relay.example.com",
+          HANSONHUB_RELAY_NODE_ID: "node-1",
+          HANSONHUB_RELAY_SECRET: "secret with spaces 1234567890",
         },
         secretSentinel: "secret with spaces 1234567890",
       },

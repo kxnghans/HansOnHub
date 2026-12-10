@@ -4,11 +4,20 @@ on:
   push:
     branches: [main, qa]
   pull_request:
-    branches: [main, qa]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -24,14 +33,62 @@ jobs:
       - name: Lint
         run: bun run lint
 
-      - name: Typecheck
+      - name: Typecheck root project
         run: bun run typecheck
 
       - name: Typecheck Cloudflare relay
         run: bunx tsc -p relay/tsconfig.json --noEmit
 
-      - name: Tests (unit and real-Chromium E2E)
-        env:
-          # ubuntu-latest ships Google Chrome; the browser suites run it headless.
-          CHROME_PATH: /usr/bin/google-chrome
-        run: bun test
+      - name: Configure browser binary (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          if [ -x /usr/bin/google-chrome ]; then
+            echo "HANSONHUB_BROWSER_PATH=/usr/bin/google-chrome" >> "$GITHUB_ENV"
+          elif [ -x /usr/bin/chromium ]; then
+            echo "HANSONHUB_BROWSER_PATH=/usr/bin/chromium" >> "$GITHUB_ENV"
+          else
+            bunx playwright-core install chromium
+          fi
+
+      - name: Configure browser binary (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          if [ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]; then
+            echo "HANSONHUB_BROWSER_PATH=/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" >> "$GITHUB_ENV"
+          else
+            bunx playwright-core install chromium
+          fi
+
+      - name: Configure browser binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "C:\Program Files\Google\Chrome\Application\chrome.exe",
+            "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            "C:\Program Files\Microsoft\Edge\Application\msedge.exe"
+          )
+          $found = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if ($found) {
+            "HANSONHUB_BROWSER_PATH=$found" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } else {
+            bunx playwright-core install chromium
+          }
+
+      - name: Unit tests
+        run: bun run test:unit
+
+      - name: End-to-end tests (Linux)
+        if: runner.os == 'Linux'
+        run: bun run test:e2e
+
+      - name: Windows standalone executable smoke check
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          bun run build:exe
+          if (-not (Test-Path "dist/hansonhub.exe")) {
+            throw "Expected dist/hansonhub.exe to exist after build:exe"
+          }
+          ./dist/hansonhub.exe --help | Out-Null

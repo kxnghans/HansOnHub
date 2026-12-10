@@ -50,13 +50,13 @@ export function parseSupabaseOrigin(input: string): string {
   try {
     parsed = new URL(input.trim());
   } catch {
-    throw new HansonError("VALIDATION_ERROR", "Invalid HANSON_SUPABASE_URL format");
+    throw new HansonError("VALIDATION_ERROR", "Invalid HANSONHUB_SUPABASE_URL format");
   }
 
   if (parsed.username || parsed.password) {
     throw new HansonError(
       "VALIDATION_ERROR",
-      "HANSON_SUPABASE_URL must not contain embedded credentials"
+      "HANSONHUB_SUPABASE_URL must not contain embedded credentials"
     );
   }
 
@@ -67,14 +67,14 @@ export function parseSupabaseOrigin(input: string): string {
   if (!isHttps && !isLoopbackHttp) {
     throw new HansonError(
       "VALIDATION_ERROR",
-      "HANSON_SUPABASE_URL must use https:// (or http://127.0.0.1 / http://localhost for local tests)"
+      "HANSONHUB_SUPABASE_URL must use https:// (or http://127.0.0.1 / http://localhost for local tests)"
     );
   }
 
   if ((parsed.pathname && parsed.pathname !== "/") || parsed.search || parsed.hash) {
     throw new HansonError(
       "VALIDATION_ERROR",
-      "HANSON_SUPABASE_URL must be an origin without path, query string, or fragment"
+      "HANSONHUB_SUPABASE_URL must be an origin without path, query string, or fragment"
     );
   }
 
@@ -107,22 +107,22 @@ function decodeJwtPayloadRole(token: string): string | null {
 }
 
 /**
- * Validate that `HANSON_SUPABASE_ANON_KEY` is a public client key (`sb_publishable_*`
+ * Validate that `HANSONHUB_SUPABASE_ANON_KEY` is a public client key (`sb_publishable_*`
  * or a legacy JWT with `role: "anon"`), rejecting privileged secret/service_role keys.
  */
 export function validateSupabaseAnonKey(rawKey: string): string | null {
   const key = rawKey.trim();
   if (key.length === 0) {
-    return "HANSON_SUPABASE_ANON_KEY must not be empty";
+    return "HANSONHUB_SUPABASE_ANON_KEY must not be empty";
   }
   if (key.length > 2048) {
-    return "HANSON_SUPABASE_ANON_KEY exceeds maximum length";
+    return "HANSONHUB_SUPABASE_ANON_KEY exceeds maximum length";
   }
   if (/\s/.test(key)) {
-    return "HANSON_SUPABASE_ANON_KEY must not contain whitespace";
+    return "HANSONHUB_SUPABASE_ANON_KEY must not contain whitespace";
   }
   if (PRIVILEGED_KEY_PREFIX_PATTERN.test(key)) {
-    return "HANSON_SUPABASE_ANON_KEY must be a publishable or anon key, never a secret key";
+    return "HANSONHUB_SUPABASE_ANON_KEY must be a publishable or anon key, never a secret key";
   }
   if (PUBLISHABLE_KEY_PATTERN.test(key)) {
     return null;
@@ -133,17 +133,17 @@ export function validateSupabaseAnonKey(rawKey: string): string | null {
       return null;
     }
     if (role !== null) {
-      return "HANSON_SUPABASE_ANON_KEY must have JWT role 'anon', never a privileged role";
+      return "HANSONHUB_SUPABASE_ANON_KEY must have JWT role 'anon', never a privileged role";
     }
-    return "HANSON_SUPABASE_ANON_KEY JWT payload is invalid or missing role 'anon'";
+    return "HANSONHUB_SUPABASE_ANON_KEY JWT payload is invalid or missing role 'anon'";
   }
-  return "HANSON_SUPABASE_ANON_KEY must be a Supabase publishable key (sb_publishable_*) or legacy anon JWT";
+  return "HANSONHUB_SUPABASE_ANON_KEY must be a Supabase publishable key (sb_publishable_*) or legacy anon JWT";
 }
 
 export const SupabaseUrlSchema = z
   .string()
   .trim()
-  .min(1, "HANSON_SUPABASE_URL must not be empty")
+  .min(1, "HANSONHUB_SUPABASE_URL must not be empty")
   .transform((raw, ctx) => {
     try {
       return parseSupabaseOrigin(raw);
@@ -210,7 +210,7 @@ export const CloudConfigSchema = z.object({
 });
 export type CloudConfig = z.infer<typeof CloudConfigSchema>;
 
-/** Secret-free status DTO safe for CLI output, `--json`, and `hanson doctor`. */
+/** Secret-free status DTO safe for CLI output, `--json`, and `hansonhub doctor`. */
 export const CloudSyncStatusSchema = z.object({
   mode: CloudModeSchema,
   configured: z.boolean(),
