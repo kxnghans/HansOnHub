@@ -1,0 +1,383 @@
+import {
+  RELAY_MAX_BASE64_CHARS,
+  RELAY_MAX_BODY_BYTES,
+  RELAY_REQUEST_TIMEOUT_MS,
+  RelayPayloadTooLargeError,
+  RelayProtocolError,
+  applySecurityHeaders,
+  decodeBase64ToBytes,
+  encodeBytesToBase64,
+  filterRequestHeaders,
+  filterResponseHeaders,
+  isAllowedMcpMethod,
+  jsonSecurityResponse,
+  parseRelayFrame,
+  readBoundedBodyBytes,
+  type RelayMcpRequestFrame,
+  type RelayMcpResponseFrame,
+} from "./protocol";
+
+/**
+ * Minimal typed interfaces for the Cloudflare Workers Durable Object runtime and
+ * WebSocket Hibernation API so the relay compiles cleanly both with Wrangler and
+ * under the workspace root TypeScript project without any `any` escapes.
+ */
+export interface RelayDurableSocket {
+  send(message: string | ArrayBuffer): void;
+  close(code?: number, reason?: string): void;
+  readonly readyState?: number;
+}
+
+export interface RelayDurableObjectState {
+  acceptWebSocket(ws: RelayDurableSocket, tags?: string[]): void;
+  getWebSockets(tag?: string): RelayDurableSocket[];
+}
+
+export interface RelayDurableObjectStub {
+  fetch(input: Request | string, init?: RequestInit): Promise<Response>;
+}
+
+export interface RelayDurableObjectNamespace {
+  idFromName(name: string): unknown;
+  get(id: unknown): RelayDurableObjectStub;
+}
+
+export interface RelayWorkerEnv {
+  NODE_RELAY: RelayDurableObjectNamespace;
+  RELAY_AUTH_SECRET: string;
+}
+
+export interface RelayWebSocketPair {
+  readonly 0: RelayDurableSocket;
+  readonly 1: RelayDurableSocket;
+}
+
+export interface NodeRelayDODeps {
+  createWebSocketPair?: () => RelayWebSocketPair;
+  createUpgradeResponse?: (clientSocket: RelayDurableSocket) => Response;
+  requestTimeoutMs?: number;
+}
+
+interface CloudflareUpgradeResponseInit extends ResponseInit {
+  webSocket: RelayDurableSocket;
+}
+
+interface PendingRelayRequest {
+  socket: RelayDurableSocket;
+  resolve: (frame: RelayMcpResponseFrame) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+const MAX_INBOUND_WS_FRAME_CHARS = RELAY_MAX_BASE64_CHARS + 64 * 1024;
+const WEBSOCKET_OPEN_READY_STATE = 1;
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+
+class GatewayTimeoutError extends Error {
+  constructor() {
+    super("Local HansOnHub node did not respond within the relay timeout");
+    this.name = "GatewayTimeoutError";
+  }
+}
+
+class BadGatewayError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "BadGatewayError";
+  }
+}
+
+type GlobalWebSocketPairConstructor = new () => RelayWebSocketPair;
+
+function defaultCreateWebSocketPair(): RelayWebSocketPair {
+  const ctor = (globalThis as { WebSocketPair?: GlobalWebSocketPairConstructor }).WebSocketPair;
+  if (typeof ctor !== "function") {
+    throw new Error("WebSocketPair is not available in this runtime");
+  }
+  return new ctor();
+}
+
+function defaultCreateUpgradeResponse(clientSocket: RelayDurableSocket): Response {
+  const init: CloudflareUpgradeResponseInit = {
+    status: 101,
+    webSocket: clientSocket,
+  };
+  return new Response(null, init as ResponseInit);
+}
+
+/**
+ * Per-node zero-retention Durable Object using Cloudflare WebSocket Hibernation.
+ * Never persists tokens, cookies, request bodies, or page payloads to `ctx.storage`
+ * and never logs request or response contents.
+ */
+export class NodeRelayDO {
+  private readonly ctx: RelayDurableObjectState;
+  private readonly createWebSocketPair: () => RelayWebSocketPair;
+  private readonly createUpgradeResponse: (clientSocket: RelayDurableSocket) => Response;
+  private readonly requestTimeoutMs: number;
+  private readonly pending = new Map<string, PendingRelayRequest>();
+  private readonly closingSockets = new WeakSet<RelayDurableSocket>();
+
+  constructor(ctx: RelayDurableObjectState, _env: RelayWorkerEnv, deps?: NodeRelayDODeps) {
+    this.ctx = ctx;
+    this.createWebSocketPair = deps?.createWebSocketPair ?? defaultCreateWebSocketPair;
+    this.createUpgradeResponse = deps?.createUpgradeResponse ?? defaultCreateUpgradeResponse;
+    this.requestTimeoutMs = deps?.requestTimeoutMs ?? RELAY_REQUEST_TIMEOUT_MS;
+  }
+
+  public async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const method = request.method.toUpperCase();
+
+    if (url.pathname === "/connect") {
+      if (method !== "GET") {
+        return jsonSecurityResponse(
+          { error: { code: "METHOD_NOT_ALLOWED", message: "GET required for /connect" } },
+          405,
+          { Allow: "GET" }
+        );
+      }
+      return this.handleConnect(request);
+    }
+
+    if (url.pathname === "/status") {
+      if (method !== "GET") {
+        return jsonSecurityResponse(
+          { error: { code: "METHOD_NOT_ALLOWED", message: "GET required for /status" } },
+          405,
+          { Allow: "GET" }
+        );
+      }
+      const liveSockets = this.getLiveDaemonSockets();
+      return jsonSecurityResponse({ online: liveSockets.length > 0, sockets: liveSockets.length }, 200);
+    }
+
+    if (url.pathname === "/mcp") {
+      if (!isAllowedMcpMethod(method)) {
+        return jsonSecurityResponse(
+          { error: { code: "METHOD_NOT_ALLOWED", message: "Method not allowed on /mcp" } },
+          405,
+          { Allow: "GET, POST, DELETE" }
+        );
+      }
+      return this.handleMcpForward(request, method);
+    }
+
+    return jsonSecurityResponse({ error: { code: "NOT_FOUND", message: "Route not found" } }, 404);
+  }
+
+  /**
+   * Handle inbound WebSocket messages from the hibernatable local daemon socket.
+   * Replies to keepalive pings and resolves matching in-flight MCP request promises.
+   */
+  public webSocketMessage(ws: RelayDurableSocket, message: string | ArrayBuffer): void {
+    const raw =
+      typeof message === "string" ? message : new TextDecoder().decode(new Uint8Array(message));
+    if (raw.length > MAX_INBOUND_WS_FRAME_CHARS) {
+      return;
+    }
+
+    const frame = parseRelayFrame(raw);
+    if (!frame) {
+      return;
+    }
+
+    if (frame.type === "ping") {
+      try {
+        ws.send(JSON.stringify({ type: "pong", ts: frame.ts }));
+      } catch {
+        this.failPendingForSocket(ws, "Failed to write pong to local HansOnHub node");
+      }
+      return;
+    }
+
+    if (frame.type === "pong") {
+      return;
+    }
+
+    if (frame.type === "mcp_response") {
+      const pendingEntry = this.pending.get(frame.id);
+      if (!pendingEntry || pendingEntry.socket !== ws) {
+        return;
+      }
+      clearTimeout(pendingEntry.timer);
+      this.pending.delete(frame.id);
+      pendingEntry.resolve(frame);
+    }
+  }
+
+  /**
+   * Invoked by Cloudflare WebSocket Hibernation when the daemon socket closes
+   * (runtime passes `(ws, code, reason, wasClean)`).
+   */
+  public webSocketClose(ws: RelayDurableSocket): void {
+    this.closingSockets.add(ws);
+    this.failPendingForSocket(ws, "Local HansOnHub node disconnected mid-request");
+  }
+
+  /**
+   * Invoked by Cloudflare WebSocket Hibernation on socket error
+   * (runtime passes `(ws, error)`).
+   */
+  public webSocketError(ws: RelayDurableSocket): void {
+    this.closingSockets.add(ws);
+    this.failPendingForSocket(ws, "Local HansOnHub node socket error mid-request");
+  }
+
+  private getLiveDaemonSockets(): RelayDurableSocket[] {
+    return this.ctx.getWebSockets().filter((ws) => {
+      if (this.closingSockets.has(ws)) {
+        return false;
+      }
+      return ws.readyState === undefined || ws.readyState === WEBSOCKET_OPEN_READY_STATE;
+    });
+  }
+
+  private handleConnect(request: Request): Response {
+    const upgradeHeader = request.headers.get("upgrade");
+    if (!upgradeHeader || upgradeHeader.toLowerCase() !== "websocket") {
+      return jsonSecurityResponse(
+        { error: { code: "UPGRADE_REQUIRED", message: "WebSocket upgrade required" } },
+        426,
+        { Upgrade: "websocket" }
+      );
+    }
+
+    // Close any superseded daemon connection cleanly before registering the new tunnel.
+    for (const existing of this.ctx.getWebSockets()) {
+      this.closingSockets.add(existing);
+      this.failPendingForSocket(existing, "Local HansOnHub node connection replaced");
+      try {
+        existing.close(1000, "Replaced by new daemon connection");
+      } catch {
+        // Ignore close errors on already-terminated sockets.
+      }
+    }
+
+    const pair = this.createWebSocketPair();
+    const clientSocket = pair[0];
+    const serverSocket = pair[1];
+    this.ctx.acceptWebSocket(serverSocket);
+
+    return this.createUpgradeResponse(clientSocket);
+  }
+
+  private async handleMcpForward(
+    request: Request,
+    method: "POST" | "GET" | "DELETE"
+  ): Promise<Response> {
+    const liveSockets = this.getLiveDaemonSockets();
+    const daemonSocket = liveSockets[liveSockets.length - 1];
+    if (!daemonSocket) {
+      return jsonSecurityResponse(
+        { error: { code: "NODE_OFFLINE", message: "HansOnHub local node is offline" } },
+        503
+      );
+    }
+
+    let bodyBase64: string | null = null;
+    if (method === "POST") {
+      try {
+        const bodyBytes = await readBoundedBodyBytes(request, RELAY_MAX_BODY_BYTES);
+        bodyBase64 = bodyBytes.byteLength > 0 ? encodeBytesToBase64(bodyBytes) : null;
+      } catch (err) {
+        if (err instanceof RelayPayloadTooLargeError) {
+          return jsonSecurityResponse(
+            {
+              error: {
+                code: "PAYLOAD_TOO_LARGE",
+                message: "MCP request body exceeds 8 MiB relay limit",
+              },
+            },
+            413
+          );
+        }
+        return jsonSecurityResponse(
+          { error: { code: "BAD_REQUEST", message: "Unable to read MCP request body" } },
+          400
+        );
+      }
+    }
+
+    const correlationId = crypto.randomUUID();
+    const requestFrame: RelayMcpRequestFrame = {
+      type: "mcp_request",
+      id: correlationId,
+      method,
+      headers: filterRequestHeaders(request.headers),
+      bodyBase64,
+    };
+
+    try {
+      const responseFrame = await this.sendAndAwaitResponse(daemonSocket, requestFrame);
+      const decodedBody = decodeBase64ToBytes(responseFrame.bodyBase64, RELAY_MAX_BODY_BYTES);
+      const responseHeaders = new Headers(filterResponseHeaders(responseFrame.headers));
+      applySecurityHeaders(responseHeaders);
+
+      if (NULL_BODY_STATUSES.has(responseFrame.status)) {
+        return new Response(null, { status: responseFrame.status, headers: responseHeaders });
+      }
+
+      return new Response(decodedBody, {
+        status: responseFrame.status,
+        headers: responseHeaders,
+      });
+    } catch (err) {
+      if (err instanceof GatewayTimeoutError) {
+        return jsonSecurityResponse(
+          { error: { code: "GATEWAY_TIMEOUT", message: err.message } },
+          504
+        );
+      }
+      if (err instanceof RelayPayloadTooLargeError || err instanceof RelayProtocolError) {
+        return jsonSecurityResponse(
+          { error: { code: "BAD_GATEWAY", message: "Invalid response payload from local node" } },
+          502
+        );
+      }
+      if (err instanceof BadGatewayError) {
+        return jsonSecurityResponse(
+          { error: { code: "BAD_GATEWAY", message: err.message } },
+          502
+        );
+      }
+      return jsonSecurityResponse(
+        { error: { code: "BAD_GATEWAY", message: "Relay failed to forward MCP request" } },
+        502
+      );
+    }
+  }
+
+  private sendAndAwaitResponse(
+    socket: RelayDurableSocket,
+    frame: RelayMcpRequestFrame
+  ): Promise<RelayMcpResponseFrame> {
+    return new Promise<RelayMcpResponseFrame>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(frame.id);
+        reject(new GatewayTimeoutError());
+      }, this.requestTimeoutMs);
+
+      this.pending.set(frame.id, { socket, resolve, reject, timer });
+
+      try {
+        socket.send(JSON.stringify(frame));
+      } catch {
+        clearTimeout(timer);
+        this.pending.delete(frame.id);
+        reject(new BadGatewayError("Failed to deliver MCP request to local HansOnHub node"));
+      }
+    });
+  }
+
+  private failPendingForSocket(socket: RelayDurableSocket, message: string): void {
+    for (const [id, entry] of this.pending.entries()) {
+      if (entry.socket !== socket) {
+        continue;
+      }
+      clearTimeout(entry.timer);
+      this.pending.delete(id);
+      entry.reject(new BadGatewayError(message));
+    }
+  }
+}
