@@ -145,8 +145,8 @@ describe("SupabaseControlPlaneClient", () => {
           body: parsedBody,
         });
 
-        if (request.method === "GET" && url.pathname === "/rest/v1/") {
-          return Response.json({ openapi: "3.0.0" });
+        if (request.method === "GET" && url.pathname === "/auth/v1/health") {
+          return Response.json({ name: "GoTrue", version: "v2.199.0" });
         }
 
         if (request.method === "PATCH" && url.pathname === "/rest/v1/nodes") {
@@ -374,7 +374,7 @@ describe("SupabaseControlPlaneClient", () => {
             headers: { Location: "https://attacker.example.com/steal" },
           });
         }
-        if (url.pathname === "/rest/v1/") {
+        if (url.pathname === "/auth/v1/health") {
           await Bun.sleep(250);
           return Response.json({ ok: true });
         }

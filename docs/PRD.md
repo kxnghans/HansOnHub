@@ -2,36 +2,36 @@
 
 ## Users and problem
 
-Start with developers running agents from more than one environment, especially people who use a workstation alongside a cloud agent or VPS. Their password managers keep credentials, their MCP gateways connect to APIs, and their private networks connect machines. They still need a reliable way to use a website that lacks an adequate API and requires an authenticated browser session.
+HansOnHub is for developers who run agents across a workstation and a remote environment, and need to work with websites that require browser sign-in and lack a usable API.
 
-HansOn provides a single browser MCP entry point for clients such as Codex, Claude, Gemini, T3 Code, and Executor. One dedicated session can handle approved work across clients while the operator chooses which sites and actions are permitted. The agent acts through the session without receiving the user's sign-in credentials. The initial workload is personal or small-team work, with roughly one to five concurrent sessions as a sizing assumption.
+Multiple MCP clients can share a dedicated signed-in browser profile under separate origin grants, without handing sign-in credentials to the agent. The initial workload targets individuals and small teams running one to five concurrent sessions.
 
 ## Core experience
 
-- Start a local guest session without creating an account or supplying a credit card. Onboarding should move quickly from install to a verified first MCP read, backed by a local dashboard, a loopback endpoint, and an npm entry point. See the [first milestone](checklist.md#phase-1-remaining-local-mvp-and-dogfood-checks).
-- Sign in to a selected site in a dedicated browser profile and explicitly authorize the scope. An agent can list its allowed profiles, check session health, read an approved page, and request interaction within policy. Setup, administration, and diagnostics stay in the CLI or dashboard.
-- Keep the browser session available across daemon restarts. When authorization expires, return a clear status and resume after the operator restores it. The plan includes local password-manager assistance through 1Password or Bitwarden, while passkeys, push MFA, and interactive challenges surface to the operator.
-- Give the user domain-level policies for read access, approval for writes, and explicitly enabled unattended access for permitted actions. Show enough context to approve or deny a consequential action. Later delivery can reach the web or mobile dashboard, MCP clients with elicitation support, or opted-in notification channels.
-- Keep agents' work isolated when they share a node. A tab belongs to its assigned agent, and queued operations preserve that ownership. Proactive session health tells the operator which profiles need re-authentication before a scheduled task runs.
-- Let users inspect which account, node, policy, and audit metadata the service holds in the Data and Privacy view, including telemetry controls, JSON export, and data deletion. See the [data boundary](architecture.md#data-and-permissions).
+- Get from a local install to an approved MCP read without a HansOnHub account. See [local verification](checklist.md#phase-1-local-verification).
+- Sign in inside a dedicated browser profile and choose which origins a client can read or change. Administration and diagnostics stay in the CLI and Guest Console.
+- Keep sign-in alive across daemon restarts and report clearly when a site requires re-authentication.
+- Support read-only grants, per-write approvals, and explicitly enabled unattended writes by exact origin.
+- Isolate each client in its own tab, with planned proactive sign-in checks for scheduled tasks.
+- Let operators inspect, export, and delete stored data from **Data & Privacy**. See the [data boundary](architecture.md#data-and-permissions).
 
 ## Where sessions run
 
-| Mode | Product intent | Availability trade-off |
+| Mode | Intent | Trade-off |
 | --- | --- | --- |
-| Local node | A free browser on the user's Mac or PC, with private network access when configured. | Remote agents lose access when the host sleeps or goes offline. |
-| Hybrid always-on | A user-managed VPS runs the browser. An existing home Tailscale exit node, such as an Apple TV or Raspberry Pi, is an optional routing choice for approved workflows. | Depends on the VPS and any home infrastructure the operator uses. Assumes no separate proxy bill. |
-| Managed always-on | HansOn runs a dedicated browser instance with a stable network identity. | Managed profile custody, isolation, outbound network policy, and operating costs require review before launch. |
+| Local node (Windows verified) | Free browser on the operator's computer, with private network access when configured. | Remote agents lose access when the host sleeps or goes offline. |
+| Hybrid VPS (hypothesis) | A user-managed VPS runs the browser, with optional home Tailscale exit routing. | Depends on the VPS and home network; assumes no separate proxy bill. |
+| Managed browser (hypothesis) | Hosted headed browser with a stable network identity. | Requires custody, isolation, deletion, and unit-economics review before launch. |
 
-## Business and positioning
+## Business and pricing hypotheses
 
-Build and dogfood a bootstrapped open core on a zero-spend MVP budget. The proposed public brand is HansOn, with "Built by HansOn" as the founder-led signature. Domain candidates are `hanson.sh` and `gethanson.dev` (`hanson.dev` was taken at the time of the initial Dynadot check); verify availability and renewal pricing before purchase.
+Dogfood the MIT core on a zero-spend MVP budget. Validate paid remote access only after managed routing and approvals work reliably.
 
-| Proposed tier | Price hypothesis | Included value |
+| Tier | Price hypothesis | Scope |
 | --- | --- | --- |
-| Free / MIT core | Free | Local and self-hosted daemon, lean MCP tools, guest mode, domain policy, local sign-in recovery, diagnostics, and private-network access. |
-| Pro Connect | $15/month | Managed relay, one dashboard across nodes, approval notifications, hybrid routing support, and a proposed 30-day audit history. |
-| Always-On Cloud | $29/month | Hosted headed browser and one dedicated static ISP IP. |
-| Team Governance | $25/seat/month | SSO, per-employee vaults, authorized service-account profiles, organization policies, and offboarding. Employees retain the SaaS seats their vendors require. |
+| Free / MIT core | Free | Local and self-hosted daemon, MCP tools, guest mode, origin policies, and diagnostics. |
+| Pro Connect | $15/month | Managed relay, cross-node dashboard, approval notifications, and proposed 30-day audit history. |
+| Always-On Cloud | $29/month | Hosted headed browser with one dedicated static ISP IP. |
+| Team Governance | $25/seat/month | SSO, per-employee and service-account profiles, org policies, and offboarding (employees keep vendor SaaS seats). |
 
-Browser MCPs provide automation primitives, profile managers organize local sessions, and hosted browser providers sell managed capacity. HansOn differentiates through vendor-neutral routing, local session recovery, a diagnostic CLI, visible data handling, and community-maintained policy and sign-in recipes. The [launch and fundraising gates](checklist.md#phase-4-teams-and-scale) track what evidence would support an expansion.
+See [Phase 4 delivery gates](checklist.md#phase-4-teams-and-scale) for expansion criteria.

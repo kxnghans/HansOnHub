@@ -51,6 +51,18 @@ describe("cloud config resolution", () => {
       nodeId: null,
       environment: "development",
     });
+
+    const qaConfig = resolveCloudConfig({
+      HANSON_SUPABASE_URL: "https://hansonhub.supabase.co",
+      HANSON_SUPABASE_ANON_KEY: "sb_publishable_qa_key_12345",
+      HANSON_CLOUD_ENV: "qa",
+    });
+    expect(qaConfig).toEqual({
+      supabaseUrl: "https://hansonhub.supabase.co",
+      supabaseAnonKey: "sb_publishable_qa_key_12345",
+      nodeId: null,
+      environment: "qa",
+    });
   });
 
   test("rejects privileged Supabase keys, invalid URLs, partial configs, and invalid identifiers without leaking secrets", () => {

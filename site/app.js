@@ -15,28 +15,20 @@
 
   const DIRECTIONS = {
     signal: {
-      title: "A signed-in browser for your AI tools.",
-      description:
-        "Connect over MCP. Let your agent read a site you choose and ask before it changes anything under an approval policy.",
       image: "artwork/signal-room.png",
       alt: "A teal beam enters a dark optical switch and stops at an inset gate.",
-      caption: "Origin policy decides where every agent request can go.",
     },
     atlas: {
-      title: "Give your AI access to the sites you choose.",
-      description:
-        "Connect an MCP client to a dedicated signed-in browser profile. You choose the exact origin, read access, and which writes wait for approval.",
+      title: "Choose which sites your assistant can access.",
+      description: "Grant an MCP client access to a site in your local browser profile.",
       image: "artwork/permission-atlas.png",
       alt: "A cream cardstock architectural model with a green path through a brick-red gate.",
-      caption: "Each browser profile keeps its own isolated sign-in session.",
     },
     lab: {
-      title: "See what your AI can do in a signed-in browser.",
-      description:
-        "Connect over MCP to local Chromium. Read an approved page, block an outside origin, or hold a write for operator review.",
+      title: "Try a browser request.",
+      description: "Try a read, a blocked request, or a write that needs approval.",
       image: "artwork/session-lab.png",
       alt: "Blue light passes through two translucent acrylic apertures and stops at a closed third plate.",
-      caption: "An ungranted origin stops cleanly at the policy boundary.",
     },
   };
 
@@ -59,7 +51,7 @@
       tool: "read_page",
       result: "Export ready",
       time: "10:42 AM",
-      detail: "The MCP client reads the approved page inside the dedicated Vendor Portal profile.",
+      detail: "The client read the export page in the Vendor Portal profile.",
       response: {
         url: "https://vendor.example/exports",
         status: "ok",
@@ -73,10 +65,9 @@
       prompt: "Open the linked billing console.",
       origin: "https://billing.example",
       tool: "navigate",
-      result: "Navigation blocked",
+      result: "Billing console blocked",
       time: "",
-      detail:
-        "The active grant covers https://vendor.example only. Direct loads, redirects, iframes, popups, and WebSockets to billing.example are denied.",
+      detail: "This client has access to https://vendor.example only.",
       response: {
         code: "ORIGIN_NOT_ALLOWED",
         origin: "https://billing.example",
@@ -89,10 +80,9 @@
       prompt: "Confirm the export in the vendor portal.",
       origin: "https://vendor.example",
       tool: "interact",
-      result: "Waiting for operator review",
+      result: "Waiting for approval",
       time: "",
-      detail:
-        "Writes pause for a single-use decision bound to the exact client, profile, origin, action, and target.",
+      detail: "Approve this specific write once before it runs.",
       response: {
         code: "APPROVAL_REQUIRED",
         approvalId: "apr_example_01",
@@ -105,10 +95,9 @@
       prompt: "Check whether the vendor session is still signed in.",
       origin: "https://vendor.example",
       tool: "session_status",
-      result: "Reopen the browser profile",
+      result: "Sign in again",
       time: "",
-      detail:
-        "Complete login directly in the dedicated local Chromium window, then retry the agent task without changing policy.",
+      detail: "Reopen the same browser profile, sign in, and retry.",
       response: {
         status: "needs_reauth",
         profileId: "vendor-portal",
@@ -119,35 +108,34 @@
   const MCP_TOOLS = [
     {
       name: "list_profiles",
-      summary: "Lists configured browser profiles and runtime availability for the authenticated client.",
+      summary: "Lists profiles this client can use.",
     },
     {
       name: "session_status",
-      summary: "Checks whether the profile session is active or reports needs_reauth when a site expires login.",
+      summary: "Checks sign-in and reports needs_reauth when a session expires.",
     },
     {
       name: "navigate",
-      summary: "Loads a URL in the client's isolated tab only when the canonical scheme, host, and port are granted.",
+      summary: "Opens a granted URL in the client's tab.",
     },
     {
       name: "read_page",
-      summary: "Returns bounded page text or an accessibility snapshot tagged as untrusted page content.",
+      summary: "Returns bounded page text and an optional accessibility snapshot.",
     },
     {
       name: "screenshot",
-      summary: "Captures a bounded visual screenshot of an approved origin inside the client's owned tab.",
+      summary: "Captures a screenshot of an approved page.",
     },
     {
       name: "interact",
-      summary: "Executes clicks or form input only against authorized frames, gated by policy or single-use approval.",
+      summary: "Performs a permitted action or requests approval.",
     },
   ];
 
   const COMMANDS = {
-    setup: "bun install\nbun run cli up",
-    cliUp: "hanson up",
-    doctor: "bun run cli doctor --json",
-    cloudStatus: "bun run cli cloud status --json",
+    setup: "bun install\nbun run cli -- up",
+    doctor: "hanson doctor --json",
+    cloudStatus: "hanson cloud status",
     http: JSON.stringify(
       {
         mcpServers: {
@@ -355,7 +343,7 @@
       { className: "page-intro" },
       category ? el("p", { className: "eyebrow", text: category }) : null,
       el("h1", { text: title }),
-      el("p", { className: "lede", text: description })
+      description ? el("p", { className: "lede", text: description }) : null
     );
   }
 
@@ -371,8 +359,7 @@
           width: 1536,
           height: 1024,
         },
-      }),
-      el("figcaption", { text: art.caption })
+      })
     );
   }
 
@@ -537,8 +524,7 @@
       el(
         "header",
         { className: "proof-bar" },
-        el("h2", { id: "access-heading", text: "Inside a browser request" }),
-        el("span", { text: "Interactive sample" })
+        el("h2", { id: "access-heading", text: "Example request" })
       ),
       el(
         "div",
@@ -580,7 +566,7 @@
               el("strong", { text: outcomeText })
             ),
             el("p", { text: sample.detail }),
-            scenarioKey === "approve" ? textLink("security", "Inspect single-use approval rules") : null
+            scenarioKey === "approve" ? textLink("security", "Approval rules") : null
           )
         ),
         el(
@@ -595,7 +581,7 @@
           el(
             "details",
             { className: "proof-payload" },
-            el("summary", { text: "Example MCP response" }),
+            el("summary", { text: "Abbreviated MCP response" }),
             el("pre", null, el("code", { text: JSON.stringify(sample.response, null, 2) }))
           )
         )
@@ -611,16 +597,12 @@
       el(
         "div",
         { className: "boundary-copy" },
-        el("h2", { className: "section-title", id: "boundary-heading", text: "The session stays with your browser." }),
-        el("p", {
-          className: "lede",
-          text: "Use a dedicated Chromium profile on your computer. HansOnHub enforces the client, profile, and exact canonical origin before any page read or write runs.",
-        }),
+        el("h2", { className: "section-title", id: "boundary-heading", text: "Your sign-in stays in your browser." }),
         el(
           "div",
           { className: "actions" },
-          textLink("security", "See the data boundary"),
-          textLink("how", "Trace all 6 MCP tools")
+          textLink("security", "Security and privacy"),
+          textLink("how", "MCP tools")
         )
       )
     );
@@ -629,7 +611,7 @@
   /* Page builders for the 7 public routes. */
   function buildHomeView() {
     if (direction === "signal") {
-      const heading = el("h1", null, "A browser ", el("br"), "for your agent.");
+      const heading = el("h1", null, "Use your signed-in ", el("br"), "browser with AI.");
       return [
         el(
           "div",
@@ -643,13 +625,13 @@
               { className: "signal-intro-copy" },
               el("p", {
                 className: "lede",
-                text: "Give your AI access to sites you have signed in to locally. You choose the exact origin it can read and which writes wait for approval.",
+                text: "Sign in on your computer. Choose the sites your assistant can read and which writes need approval.",
               }),
               el(
                 "div",
                 { className: "actions" },
-                actionLink("docs", "Get started", "primary"),
-                textLink("how", "See how it works")
+                actionLink("docs", "Quick start", "primary"),
+                textLink("how", "How it works")
               )
             )
           ),
@@ -667,19 +649,14 @@
         el(
           "div",
           { className: "hero-copy" },
-          el("p", { className: "eyebrow", text: "Open-source local browser gateway for MCP" }),
           el("h1", { text: art.title }),
           el("p", { className: "lede", text: art.description }),
           el(
             "div",
             { className: "actions" },
-            actionLink("docs", "Connect an MCP client", "primary"),
-            textLink("how", "See the request path")
-          ),
-          el("p", {
-            className: "hero-support",
-            text: "Streamable HTTP or stdio | v0.1.0 | Windows verified | Offline guest mode by default",
-          })
+            actionLink("docs", "Quick start", "primary"),
+            textLink("how", "How it works")
+          )
         ),
         buildAccessProof()
       ),
@@ -689,11 +666,7 @@
 
   function buildHowView() {
     return [
-      introEl(
-        "Follow an agent request.",
-        "Try a permitted read, a blocked outside origin, a gated write approval, or expired sign-in recovery.",
-        "How it works"
-      ),
+      introEl("How it works"),
       el(
         "div",
         { className: "page-stack" },
@@ -701,38 +674,16 @@
           "div",
           { className: "request-layout" },
           buildAccessProof(),
-          panelEl("The request path", [
-            flowEl(["MCP client", "Loopback gateway", "Dedicated Chromium profile", "Approved origin"]),
-            el(
-              "ol",
-              { className: "request-steps" },
-              el(
-                "li",
-                null,
-                el("strong", { text: "Connect locally. " }),
-                "Clients use Streamable HTTP (http://127.0.0.1:4321/mcp) with a bearer token or local stdio via hanson mcp."
-              ),
-              el(
-                "li",
-                null,
-                el("strong", { text: "Check the grant. " }),
-                "The default-deny policy engine validates the client, profile, and exact canonical origin (scheme, host, and port) on every tool call and network request."
-              ),
-              el(
-                "li",
-                null,
-                el("strong", { text: "Isolate execution. " }),
-                "Each client runs inside its own agent tab with Workers and downloads blocked. Gated writes wait for a single-use operator approval."
-              )
-            ),
-            textLink("security", "See where browser and audit data live"),
+          panelEl("Request path", [
+            flowEl(["MCP client", "Loopback gateway", "Chromium profile", "Approved origin"]),
+            el("p", {
+              className: "muted",
+              text: "Clients connect over Streamable HTTP (127.0.0.1:4321/mcp) or stdio (hanson mcp). Each client uses its own tab. Grants match the scheme, host, and port. Writes set to require approval wait for one decision.",
+            }),
+            textLink("security", "Security and privacy"),
           ])
         ),
-        panelEl("Six lean MCP tools", [
-          el("p", {
-            className: "muted",
-            text: "Agents never receive raw CDP access or admin endpoints. Every tool call is re-checked against active origin grants.",
-          }),
+        panelEl("MCP tools", [
           el(
             "div",
             { className: "tool-grid" },
@@ -749,8 +700,8 @@
         el(
           "div",
           { className: "actions" },
-          actionLink("docs", "Set up a local session", "primary"),
-          textLink("recipes", "Browse sample recipes")
+          actionLink("docs", "Quick start", "primary"),
+          textLink("recipes", "Recipes")
         )
       ),
     ];
@@ -759,9 +710,8 @@
   function buildDocsView() {
     return [
       introEl(
-        "Run HansOnHub locally.",
-        "Start from the repository with Bun and a locally installed Chromium, Google Chrome, or Microsoft Edge browser. Guest Mode runs offline by default.",
-        "Docs / Quick start"
+        "Quick start",
+        "Install Bun and a local copy of Chromium, Chrome, or Edge."
       ),
       el(
         "div",
@@ -773,20 +723,15 @@
             "section",
             { className: "stack" },
             terminalEl("setup", "Install and start from source"),
-            panelEl("Make your first approved read", [
+            panelEl("First approved read", [
               listEl("ol", [
-                "Run bun run cli up (or hanson up when using the compiled binary) to start the loopback daemon on 127.0.0.1:4321.",
-                "Open the printed local Guest Dashboard URL and authenticate with the bootstrap token.",
-                "Launch a dedicated browser profile and sign in to your target site directly in Chromium.",
-                "Grant read-only or approval-gated access to that exact origin for your MCP client.",
-                "Copy the Streamable HTTP or stdio config snippet into your AI client and run a read_page check.",
+                "Open the Guest Console link printed by the CLI.",
+                "Launch a profile and sign in to the site.",
+                "Grant your MCP client read access to that site.",
+                "Add the MCP config to your assistant, then run navigate and read_page.",
               ]),
             ]),
-            panelEl("MCP client configuration", [
-              el("p", {
-                className: "muted",
-                text: "Choose Streamable HTTP for a loopback endpoint with bearer authentication or stdio for a local subprocess integration.",
-              }),
+            panelEl("MCP client config", [
               segmentedEl(
                 "MCP transport",
                 [
@@ -807,16 +752,15 @@
           el(
             "section",
             { className: "stack" },
-            terminalEl("doctor", "Secret-free local diagnostics"),
-            terminalEl("cloudStatus", "Check Guest vs opt-in Connected status"),
+            terminalEl("doctor", "Local diagnostics"),
+            terminalEl("cloudStatus", "Cloud configuration"),
             cardEl(
-              "Compiled CLI command",
-              "When running the compiled Windows executable (dist/hanson.exe) or linked bin, use hanson up, hanson doctor --json, and hanson cloud status directly."
+              "Windows executable",
+              "Build with bun run build:exe. Run dist/hanson.exe up, or use hanson on PATH. From source, replace hanson with bun run cli --."
             ),
             cardEl(
-              "Recover an expired session",
-              "If a website signs you out, session_status returns needs_reauth. Reopen the same dedicated profile in Chromium, sign back in, and retry without changing policies.",
-              textLink("security", "Review data boundaries")
+              "Expired sign-in",
+              "If session_status reports needs_reauth, sign in again using the same profile and retry."
             )
           )
         )
@@ -826,11 +770,7 @@
 
   function buildRecipesView() {
     return [
-      introEl(
-        "Start with a small browser task.",
-        "Permission-first workflow examples using fictional domains. Every recipe spells out the minimum origin grant it needs.",
-        "Recipes"
-      ),
+      introEl("Recipes", "These examples use fictional domains."),
       el(
         "div",
         { className: "page-stack" },
@@ -840,7 +780,7 @@
           panelEl("Check a vendor export", [
             el("p", {
               className: "muted",
-              text: "Ask whether a scheduled export is ready and return its status and timestamp from the portal.",
+              text: "Return the export status and timestamp.",
             }),
             factsEl([
               ["Site", el("code", { text: "https://vendor.example" })],
@@ -850,33 +790,29 @@
             textLink("how", "Trace a read"),
           ]),
           panelEl("Read a monthly report total", [
-            el("p", {
-              className: "muted",
-              text: "Pull a summary total from an authenticated reporting view inside a dedicated workspace profile.",
-            }),
             factsEl([
               ["Site", el("code", { text: "https://reports.example" })],
               ["Tools", el("code", { text: "read_page, screenshot" })],
               ["Policy", badgeEl("Read only", "good")],
             ]),
-            textLink("docs", "Set up a profile"),
+            textLink("docs", "Quick start"),
           ]),
           panelEl("Confirm an export", [
             el("p", {
               className: "muted",
-              text: "Hold the click action in the local Guest Dashboard queue until you approve the exact target once.",
+              text: "Approve the requested click once in the Guest Console.",
             }),
             factsEl([
               ["Site", el("code", { text: "https://vendor.example" })],
               ["Tools", el("code", { text: "interact" })],
               ["Policy", badgeEl("Approval for writes", "warn")],
             ]),
-            textLink("security", "See approval binding"),
+            textLink("security", "Approval rules"),
           ])
         ),
         cardEl(
-          "Use exact origins you control",
-          "All example domains here (vendor.example, billing.example, reports.example) are fictional. Grant access only to the exact scheme, host, and port your workflow requires. Remember that even read-only navigation can trigger side effects if a target site mutates state on GET requests."
+          "Read-only access",
+          "Loading a page can still change data on sites that write on GET requests."
         )
       ),
     ];
@@ -884,11 +820,7 @@
 
   function buildSecurityView() {
     return [
-      introEl(
-        "See where the session stays.",
-        "Your local Chromium profile holds the signed-in session. HansOnHub stays on loopback by default and stores only the metadata needed to enforce policy.",
-        "Security & Privacy"
-      ),
+      introEl("Security and privacy"),
       el(
         "div",
         { className: "page-stack" },
@@ -898,35 +830,34 @@
           el(
             "section",
             { className: "stack" },
-            panelEl("Where data lives locally", [
-              flowEl(["MCP client", "Loopback gateway (127.0.0.1)", "Dedicated Chromium profile"]),
+            panelEl("Where data lives", [
               factsEl([
                 [
-                  "Browser profile disk",
-                  "Site cookies and local storage stay inside HANSON_HOME/profiles/<id>/. Never copied into SQLite or exported.",
+                  "Browser profile",
+                  "Cookies and site storage stay in the local profile under HANSON_HOME/profiles/<id>/.",
                 ],
                 [
-                  "Local SQLite (hanson.db)",
-                  "Profile metadata, SHA-256 hashed client bearer tokens, canonical origin grants, single-use approvals, and settings (telemetry off by default).",
+                  "SQLite",
+                  "Stores profiles, SHA-256 client token hashes, grants, approvals, and settings.",
                 ],
                 [
-                  "Minimal audit log",
-                  "Timestamps, IDs, action names, canonical origins (scheme, host, port), decisions, and reason codes only. Full URLs, query parameters, cookies, tokens, passwords, and page bodies are excluded.",
+                  "Audit log",
+                  "Records time, IDs, origin, action, decision, and reason. It excludes full URLs and page content.",
                 ],
                 [
-                  "Opt-in cloud sync",
-                  "Guest Mode makes zero outbound network calls. Optional Supabase control-plane sync is disabled unless HANSON_SUPABASE_URL and HANSON_SUPABASE_ANON_KEY are explicitly set.",
+                  "Cloud configuration",
+                  "Guest mode sends no control-plane requests. Optional Supabase settings enable status and reachability checks.",
                 ],
               ]),
             ]),
-            panelEl("Default-deny origin enforcement", [
+            panelEl("Origin rules", [
               el("p", {
                 className: "muted",
-                text: "Grants bind a client to a profile and an exact canonical origin (scheme + host + port). The interceptor enforces that scope across direct loads, HTTP and JS redirects, iframes, popups (including fail-closed rel=noopener attribution), and WebSocket upgrades.",
+                text: "Grants apply to the client, profile, scheme, host, and port across loads, redirects, frames, popups, and WebSockets. Agent tabs block workers and downloads. Agents have no raw CDP or admin access.",
               }),
               el("p", {
                 className: "muted",
-                text: "Agent tabs block Worker, SharedWorker, and ServiceWorker registration and cancel agent downloads without affecting operator tabs. Single-use write approvals bind atomically to (clientId, profileId, origin, actionType, targetHash) and reject replay.",
+                text: "Each write approval binds to the client, profile, origin, action, and target, and covers one matching retry before expiry.",
               }),
             ])
           ),
@@ -936,12 +867,12 @@
           "div",
           { className: "cards two" },
           cardEl(
-            "Loopback and dashboard hardening",
-            "The local server binds to 127.0.0.1, validates Host, exact Origin, and Sec-Fetch-Site headers against DNS rebinding and cross-port CSRF, serves the offline Guest Dashboard with strict CSP, and uses an HttpOnly SameSite=Strict session cookie."
+            "Local console",
+            "The console listens on 127.0.0.1, checks Host and Origin headers, serves same-origin assets under strict CSP, and uses a per-daemon HttpOnly SameSite=Strict cookie."
           ),
           cardEl(
-            "Single-user workstation scope",
-            "Detached Chromium exposes a loopback debugging port so HansOnHub can reattach cleanly after daemon restarts without dropping your sign-in cookies. Run Phase 1 on a single-user workstation where local processes are trusted."
+            "Use a single-user workstation",
+            "Detached Chromium listens on a loopback debugging port so HansOnHub can reattach after restarts. Other local processes on the machine can reach that port and control the profile."
           )
         )
       ),
@@ -950,77 +881,47 @@
 
   function buildReleasesView() {
     return [
-      introEl(
-        "Local MVP (v0.1.0).",
-        "The Phase 1 local CLI, loopback daemon, MCP server, offline Guest Dashboard, and opt-in Phase 2 Supabase control-plane foundation are implemented.",
-        "Releases"
-      ),
+      introEl("v0.1.0"),
       el(
         "div",
         { className: "page-stack" },
-        el(
-          "div",
-          { className: "page-columns" },
+        panelEl("Windows verification", [
+          el("p", {
+            className: "muted",
+            text: "Windows source passed the real-Chromium E2E suite. The compiled Windows executable (dist/hanson.exe) was checked with --version, doctor --json, and cloud status --json.",
+          }),
+          listEl("ul", [
+            "Local CLI, offline Guest Console, detached Chromium profiles, and 6 MCP tools over HTTP or stdio.",
+            "Exact canonical origin enforcement across loads, redirects, frames, popups, WebSockets, workers, and downloads.",
+            "Optional Supabase schema (forced RLS, privacy RPCs) and status/probe client (hanson cloud status). Automatic daemon sync is planned.",
+          ]),
           el(
-            "section",
-            { className: "stack" },
-            panelEl("v0.1.0", [
-              badgeEl("Windows verified (source + dist/hanson.exe)", "good"),
-              el("p", {
-                className: "muted",
-                text: "Verified on Windows from source and as a compiled standalone Bun executable across unit and real-Chromium E2E tests.",
-              }),
-              listEl("ul", [
-                "Detached Chromium profiles with CDP reattachment across daemon restarts and needs_reauth detection.",
-                "Exact canonical origin enforcement across loads, redirects, iframes, popups, WebSockets, Workers, and downloads.",
-                "Streamable HTTP (/mcp) and stdio (hanson mcp) transports exposing 6 lean tools plus single-use write approvals.",
-                "Offline loopback Guest Dashboard with Signal Room, Permission Atlas, and Session Lab themes, minimal audit log, and privacy JSON export.",
-                "Opt-in Phase 2 Supabase schema (forced RLS, privacy RPCs) and sanitized sync adapter (hanson cloud status) while Guest Mode stays offline.",
-              ]),
-              el(
-                "div",
-                { className: "actions" },
-                actionLink("docs", "Run from source", "primary"),
-                el(
-                  "a",
-                  {
-                    className: "text-link",
-                    attrs: {
-                      href: "https://github.com/kxnghans/HansOnHub/releases",
-                      target: "_blank",
-                      rel: "noopener noreferrer",
-                    },
-                  },
-                  "GitHub Releases ",
-                  el("span", { text: "\u2197", attrs: { "aria-hidden": "true" } })
-                )
-              ),
-            ]),
-            cardEl(
-              "Next verification milestones",
-              "Clean macOS and Linux host verification, browser discovery checks across platforms, npm distribution (npx hanson up), and Executor dogfooding.",
-              textLink("roadmap", "See the roadmap")
-            )
+            "div",
+            { className: "actions" },
+            actionLink("docs", "Quick start", "primary"),
+            el(
+              "a",
+              {
+                className: "text-link",
+                attrs: {
+                  href: "https://github.com/kxnghans/HansOnHub/releases",
+                  target: "_blank",
+                  rel: "noopener noreferrer",
+                },
+              },
+              "GitHub Releases ",
+              el("span", { text: "\u2197", attrs: { "aria-hidden": "true" } })
+            ),
+            textLink("roadmap", "Roadmap")
           ),
-          el(
-            "section",
-            { className: "stack" },
-            terminalEl("setup", "Source quick start"),
-            terminalEl("doctor", "Local environment check"),
-            terminalEl("cloudStatus", "Cloud sync status check")
-          )
-        )
+        ])
       ),
     ];
   }
 
   function buildRoadmapView() {
     return [
-      introEl(
-        "Local first. Connected relay next.",
-        "Honest availability labels separating what is shipped today from planned remote connectivity and future research.",
-        "Roadmap"
-      ),
+      introEl("Roadmap"),
       el(
         "div",
         { className: "page-stack" },
@@ -1028,33 +929,29 @@
           "div",
           { className: "cards" },
           panelEl("Phase 1: Local core", [
-            badgeEl("Shipped | Windows verified", "good"),
+            badgeEl("Windows source verified", "good"),
             el("p", {
               className: "muted",
-              text: "MIT-licensed loopback gateway, CLI, 6 MCP tools, offline Guest Dashboard, exact origin grants, single-use approvals, and privacy export. Next: macOS/Linux verification and npm packaging.",
+              text: "Verify clean macOS, Linux, and Windows installs. Confirm npm packaging and test Executor.",
             }),
-            textLink("docs", "Run from source"),
+            textLink("docs", "Quick start"),
           ]),
-          panelEl("Phase 2: Control plane & relay", [
-            badgeEl("Foundation shipped | Relay planned", "warn"),
+          panelEl("Phase 2: Control plane and relay", [
+            badgeEl("Schema shipped | Relay planned", "warn"),
             el("p", {
               className: "muted",
-              text: "Opt-in Supabase Postgres schema with forced RLS, outbound sanitizer, and this public Cloudflare Pages site are live. Planned next: Cloudflare Workers + Durable Objects relay, paired node sync, hosted web dashboard, and approval notifications.",
+              text: "Build node pairing, automatic daemon sync, the Cloudflare relay, hosted console, and approval notifications.",
             }),
-            textLink("security", "Inspect the data boundary"),
+            textLink("security", "Security and privacy"),
           ]),
-          panelEl("Phase 3+: Always-on & teams", [
-            badgeEl("Planned & research"),
+          panelEl("Phase 3+: Always-on and teams", [
+            badgeEl("Planned"),
             el("p", {
               className: "muted",
-              text: "OS service installers (LaunchAgent, systemd, Task Scheduler), background session-health polling, contributed recipes, hosted browser custody research, and team SSO and org policies.",
+              text: "Add service installers and session health checks. Evaluate hosted browsers and team controls.",
             }),
-            textLink("releases", "See v0.1.0 release notes"),
+            textLink("releases", "v0.1.0"),
           ])
-        ),
-        cardEl(
-          "Current operating mode",
-          "Your local workstation hosts the dedicated Chromium profile and enforces all origin and approval policies. Availability follows that machine and its network while Guest Mode stays strictly offline."
         )
       ),
     ];
@@ -1169,7 +1066,7 @@
     }
     try {
       await navigator.clipboard.writeText(COMMANDS[key]);
-      feedbackRegion.textContent = "Copied command to clipboard.";
+      feedbackRegion.textContent = "Copied.";
       button.textContent = "Copied";
       window.setTimeout(() => {
         if (button.isConnected) {
@@ -1188,7 +1085,7 @@
           selection.addRange(range);
         }
       }
-      feedbackRegion.textContent = "Command selected. Press Ctrl+C or Cmd+C to copy.";
+      feedbackRegion.textContent = "Selected. Press Ctrl+C or Cmd+C to copy.";
       button.textContent = "Selected";
     }
   }
@@ -1202,7 +1099,7 @@
     direction = next;
     persistDirection(direction);
     render();
-    feedbackRegion.textContent = `Switched visual direction to ${directionSelect.selectedOptions[0]?.textContent || direction}.`;
+    feedbackRegion.textContent = `Theme set to ${directionSelect.selectedOptions[0]?.textContent || direction}.`;
   });
 
   window.addEventListener("hashchange", () => {
