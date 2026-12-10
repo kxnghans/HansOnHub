@@ -237,7 +237,7 @@ export class SupabaseControlPlaneClient {
   }
 
   /**
-   * Check reachability of the configured Supabase PostgREST endpoint.
+   * Check reachability and publishable/anon key acceptance via Supabase's `/auth/v1/health` endpoint.
    * Returns Guest Mode status immediately with ZERO network calls when unconfigured.
    */
   async healthCheck(): Promise<CloudSyncStatus> {
@@ -247,7 +247,7 @@ export class SupabaseControlPlaneClient {
 
     const startedAt = Date.now();
     try {
-      const { response } = await this.request("/rest/v1/", { method: "GET" });
+      const { response } = await this.request("/auth/v1/health", { method: "GET" });
       const latencyMs = Math.max(0, Date.now() - startedAt);
       if (response.ok) {
         return buildCloudStatus(this.config, {

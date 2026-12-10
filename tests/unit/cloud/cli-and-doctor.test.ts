@@ -84,9 +84,9 @@ describe("hanson cloud CLI and doctor cloud_sync integration", () => {
       port: 0,
       fetch(request) {
         serverHits += 1;
-        if (new URL(request.url).pathname === "/rest/v1/") {
+        if (new URL(request.url).pathname === "/auth/v1/health") {
           if (respondHealthy) {
-            return Response.json({ openapi: "3.0.0" });
+            return Response.json({ name: "GoTrue", version: "v2.199.0" });
           }
           return new Response("Service Unavailable", { status: 503 });
         }
