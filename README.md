@@ -1,20 +1,24 @@
 # HansOnHub
 
-Let your AI assistant check sites you sign in to on your computer. Sign in inside a dedicated browser profile, grant read access to that origin, and ask whether your export is ready. Your passwords and cookies stay in your local browser.
+Hands-off browser sessions for AI agents. Let any local or remote MCP client check websites you sign in to on your computer without handing over passwords or cookies. 1Password holds your credentials, Executor connects your APIs, and Tailscale connects your machines; HansOnHub is the missing browser layer for logged-in sites that have no usable API.
 
 > [!NOTE]
-> `v0.1.0` is verified on Windows from source and compiled binary (`dist/hanson.exe`), with multi-origin SPA companion grants, the optional Supabase control-plane foundation, and an opt-in zero-retention Cloudflare Workers relay. Guest mode stays offline by default. See [release status](docs/checklist.md).
+> **Local alpha.** HansOnHub is verified on Windows from source and the compiled binary (`dist/hanson.exe`). macOS, Linux, and fresh Windows installs are unverified, no npm package or tagged GitHub release exists yet, and the remote cloud beta is not ready for external testers. See [delivery status](docs/checklist.md).
+
+CLI command: `hanson` (package `hansonhub`; target domain `HansOn.Hub`).
 
 ## Quick start
 
 Requires [Bun](https://bun.sh) and a local copy of Chromium, Google Chrome, or Microsoft Edge.
 
 ```bash
+git clone https://github.com/kxnghans/HansOnHub.git
+cd HansOnHub
 bun install
 bun run cli -- up
 ```
 
-This starts the loopback daemon at `127.0.0.1:4321`, creates a default guest profile and MCP client if missing, and prints the Guest Console link along with Streamable HTTP and stdio MCP config.
+`bun run cli -- up` starts the loopback daemon at `127.0.0.1:4321`, creates a `default` guest profile and an MCP client if none exist, and prints the Guest Console link along with Streamable HTTP and stdio MCP config (including a one-time `hsn_` bearer token on first client creation).
 
 Check local setup, blocked companion origins, cloud config, or optional relay status:
 
@@ -25,14 +29,14 @@ bun run cli -- cloud status --json
 bun run cli -- relay status --json
 ```
 
-When using the compiled binary (`dist/hanson.exe`) or `hanson` on PATH, run `hanson up`, `hanson doctor --json`, `hanson blocked`, `hanson cloud status`, and `hanson relay status`.
+To build the standalone Windows executable instead of running from source, run `bun run build:exe`, then invoke `.\dist\hanson.exe up` or `.\dist\hanson.exe doctor --json`.
 
 Guest mode is the default and makes zero outbound network calls. Optional Supabase and Cloudflare Workers relay settings live in [.env.example](.env.example).
 
 ## Links
 
-- [Public site](https://hansonhub.pages.dev)
 - [User guide](guides/README.md)
 - [Developer docs](docs/README.md)
+- [Preview site](https://hansonhub.pages.dev) (target brand domain: `HansOn.Hub`)
 
-MIT License: [LICENSE](LICENSE).
+Built by HansOnHub. MIT License: [LICENSE](LICENSE).

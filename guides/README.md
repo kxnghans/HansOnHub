@@ -1,29 +1,41 @@
 # HansOnHub user guide
 
-Start with the [Windows quick start](../README.md#quick-start) or check [release status](../docs/checklist.md) and [GitHub Releases](https://github.com/kxnghans/HansOnHub/releases).
+HansOnHub is a local alpha verified on Windows from source and compiled binary (`dist/hanson.exe`), with no tagged GitHub releases or npm package yet. Start with the [quick start](../README.md#quick-start) or check [delivery status](../docs/checklist.md).
+
+The commands below run from a source checkout with `bun run cli -- ...`. If you built the Windows executable (`bun run build:exe`), substitute `.\dist\hanson.exe ...`.
 
 ## Connect a client
 
-Guest mode runs on your computer with no HansOnHub account:
+Guest mode runs locally on your computer with no HansOnHub account and makes zero outbound network calls:
 
-1. Start the daemon with `bun run cli -- up` and open the printed Guest Console link.
-2. Launch a dedicated browser profile and sign in to the website directly in Chromium.
-3. Grant your MCP client read access to that exact site origin (or choose **Require approval** if the client needs to write).
+1. Start the daemon with `bun run cli -- up` and open the printed Guest Console link (`http://127.0.0.1:4321/?token=...`, which sets a local `HttpOnly` session cookie).
+2. Launch a dedicated browser profile (`default` is created automatically) and sign in to the website directly in Chromium.
+3. Grant your MCP client read access to that exact site origin in the Guest Console (or choose **Require approval** if the client needs to write).
 4. Copy the Streamable HTTP or stdio config into your AI assistant.
 
-A daemon restart keeps your detached Chromium session open and closes the assistant's tabs. If a site signs you out (including client-side single-page apps that return HTTP 200 before rendering a login screen), `navigate` and `session_status` report `needs_reauth`; reopen the same profile, sign back in, and retry.
+### Where client IDs and bearer tokens come from
 
-When an approved SPA fetches data from a separate API or companion origin, HansOnHub blocks that origin by default and lists it under **Clients & Policies > Blocked companion origins** (and in `hanson blocked`). Click **Allow read-only** to allow the browser to reach that companion origin while keeping MCP write interactions (clicks, typing, and form submits) denied.
+- The first time `bun run cli -- up` creates the default MCP client, it prints both the client ID and the one-time `hsn_` bearer token directly inside the Streamable HTTP snippet.
+- HansOnHub stores only a SHA-256 hash of each bearer token. Later runs of `bun run cli -- up` print `<YOUR_HANSON_TOKEN>` instead of the secret.
+- To create another client and print a fresh one-time `hsn_` bearer token, run `bun run cli -- token create <name>` or use **Clients & Policies** in the Guest Console.
+- To look up an existing client ID for stdio (`bun run cli -- mcp --client <client-id>`), run `bun run cli -- token list`.
 
-To reach your local node from a remote MCP host (such as Hosted Executor Cloud), opt in to the zero-retention Cloudflare Workers relay by setting `HANSON_RELAY_URL`, `HANSON_RELAY_NODE_ID` (or `HANSON_CLOUD_NODE_ID`), and `HANSON_RELAY_SECRET` from [.env.example](../.env.example), then run `hanson start` (or pass `--relay-url` and `--node-id`; the secret is read from the environment only). Check tunnel health with `hanson relay status`.
+### Session restarts, re-authentication, and companion origins
 
-Read-only access blocks MCP clicks and typing, not browser-initiated network requests to allowed origins. Loading a page can still trigger site scripts or GET/POST API requests against granted origins, so grant read access only to sites and companion origins you trust with that behavior. For network and frame isolation rules, see the [data boundary](../docs/architecture.md#data-and-permissions).
+A daemon restart keeps your detached Chromium session open and closes the assistant's tabs. If a site signs you out (including client-side single-page apps that return HTTP 200 before rendering a login screen), `navigate` and `session_status` report `needs_reauth`. Reopen the same profile in Chromium, sign back in manually, and retry.
+
+When an approved SPA fetches data from a separate API or companion origin, HansOnHub blocks that origin by default and lists it under **Clients & Policies > Blocked companion origins** and in `bun run cli -- blocked`. Click **Allow read-only** to let the browser reach that companion origin while keeping MCP write interactions (clicks, typing, and form submits) denied.
+
+### Opt-in remote relay (operator preview)
+
+Remote multi-tenant pairing is not ready for external testers yet. The current Cloudflare Workers relay (`relay/`) is a single-operator bridge secured by a shared secret. To point your own local node at a deployed relay, set `HANSON_RELAY_URL`, `HANSON_RELAY_NODE_ID` (or `HANSON_CLOUD_NODE_ID`), and `HANSON_RELAY_SECRET` from [.env.example](../.env.example), then run `bun run cli -- start` (or pass `--relay-url` and `--node-id`; the secret is read from the environment only). Check tunnel health with `bun run cli -- relay status`.
 
 ## Who sees your data
 
-- Cookies and site storage stay in the local profile under `HANSON_HOME` (default `%LOCALAPPDATA%\HansOnHub`). Use a single-user workstation: detached Chromium opens an unauthenticated loopback debugging port so HansOnHub can reattach after restarts, and other local processes or OS users on the machine can reach it.
-- Your assistant can receive bounded page text, an accessibility snapshot, or a screenshot from granted origins.
-- Use **Data & Privacy** in the Guest Console to inspect, export as JSON, or reset local guest data. See the [data boundary](../docs/architecture.md#data-and-permissions).
+- **Read-only scope**: Read-only access blocks MCP clicks, typing, and form submits, not browser-initiated network requests to allowed origins. Loading a page can still run site scripts or send GET/POST API calls against granted origins, so grant read access only to sites and companion origins you trust with that behavior.
+- **Local storage and single-user workstation scope**: Cookies and site storage stay in the local profile under `HANSON_HOME` (default `%LOCALAPPDATA%\HansOnHub`). Detached Chromium opens an unauthenticated loopback debugging port so HansOnHub can reattach after daemon restarts, and other local processes or OS users on the same machine can reach that port. Use HansOnHub only on a single-user workstation.
+- **Assistant visibility**: Your MCP client can receive bounded page text, an optional accessibility snapshot, or a screenshot from granted origins only.
+- **Inspection and reset**: Use **Data & Privacy** in the Guest Console to inspect, export as JSON, or reset local guest data. See [data and permissions](../docs/architecture.md#data-and-permissions).
 
 ## Share a workflow
 

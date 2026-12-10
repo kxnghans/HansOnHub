@@ -1,4 +1,4 @@
-# Linting and tests
+# HansOnHub linting and tests
 
 From the repository root:
 
@@ -14,4 +14,4 @@ From the repository root:
 - Fix type and unused-variable errors directly instead of adding inline `eslint-disable` comments.
 - Use `import type` for type-only imports.
 - Limit ESLint auto-fixes to files changed for the task.
-- Keep secrets, tokens, cookies, and page payloads out of logs, diagnostics, audits, and outbound sync payloads; see [data and permissions](architecture.md#data-and-permissions).
+- Keep secrets, tokens, cookies, and page payloads out of logs, diagnostics, audits, and outbound sync payloads. See [data and permissions](architecture.md#data-and-permissions).
