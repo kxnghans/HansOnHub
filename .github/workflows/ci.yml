@@ -27,6 +27,9 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
+      - name: Typecheck Cloudflare relay
+        run: bunx tsc -p relay/tsconfig.json --noEmit
+
       - name: Tests (unit and real-Chromium E2E)
         env:
           # ubuntu-latest ships Google Chrome; the browser suites run it headless.

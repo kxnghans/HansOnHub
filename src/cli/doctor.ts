@@ -12,6 +12,7 @@ import {
   getProfilesRootDir,
   resolveHansonPort,
 } from "../contracts/paths";
+import { buildRemoteMcpUrl, parseRelayConfig } from "../contracts/relay";
 import type {
   DiscoveredBrowser,
   DoctorCheck,
@@ -481,6 +482,73 @@ function checkCloudSync(env: NodeJS.ProcessEnv): DoctorCheck {
 }
 
 /**
+ * Check 8: Validate optional remote MCP relay configuration without making
+ * outbound network calls or exposing HANSON_RELAY_SECRET.
+ */
+function checkRelay(env: NodeJS.ProcessEnv): DoctorCheck {
+  const rawUrl = (env.HANSON_RELAY_URL ?? "").trim();
+  const rawSecret = (env.HANSON_RELAY_SECRET ?? "").trim();
+  const secretConfigured = rawSecret.length > 0;
+
+  if (rawUrl.length === 0) {
+    return {
+      name: "relay",
+      status: "ok",
+      summary: "Local-only loopback mode (relay disabled)",
+      details: {
+        enabled: false,
+        state: "local_only",
+        secretConfigured,
+      },
+    };
+  }
+
+  try {
+    const config = parseRelayConfig(env);
+    if (!config) {
+      return {
+        name: "relay",
+        status: "ok",
+        summary: "Local-only loopback mode (relay disabled)",
+        details: {
+          enabled: false,
+          state: "local_only",
+          secretConfigured,
+        },
+      };
+    }
+
+    const remoteMcpUrl = buildRemoteMcpUrl(config.relayUrl, config.nodeId);
+    return {
+      name: "relay",
+      status: "ok",
+      summary: `Relay configured for ${config.relayUrl} (node ${config.nodeId})`,
+      details: {
+        enabled: true,
+        state: "configured",
+        relayOrigin: config.relayUrl,
+        nodeId: config.nodeId,
+        remoteMcpUrl,
+        secretConfigured: true,
+      },
+    };
+  } catch (err) {
+    const rawReason = err instanceof Error ? err.message : "Invalid relay configuration";
+    const scrubbed = rawSecret ? rawReason.split(rawSecret).join("[REDACTED]") : rawReason;
+    return {
+      name: "relay",
+      status: "fail",
+      summary: `Invalid relay configuration: ${scrubbed}`,
+      details: {
+        enabled: false,
+        state: "invalid_config",
+        secretConfigured,
+      },
+    };
+  }
+}
+
+/**
  * Execute all local secret-free diagnostics and return a structured report suitable
  * for both `--json` automation and human-readable CLI output.
  */
@@ -497,6 +565,7 @@ export async function runDoctor(options: RunDoctorOptions): Promise<DoctorReport
     await checkBrowserProfiles(options.homeDir, fixStale),
     checkMcpConfig(options.homeDir, port),
     checkCloudSync(env),
+    checkRelay(env),
   ];
 
   return {

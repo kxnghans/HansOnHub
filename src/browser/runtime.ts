@@ -2,6 +2,7 @@ import path from "node:path";
 import {
   assertSafeProfileId,
   HansonError,
+  type BlockedOriginSummary,
   type BrowserRuntimeState,
   type DiscoveredBrowser,
   type IBrowserRuntime,
@@ -18,6 +19,7 @@ import {
   type SessionStatusResult,
 } from "../contracts";
 import { discoverBrowser as discoverLocalBrowser } from "./discovery";
+import { BlockedOriginTracker } from "./interceptor";
 import { ProfileBrowserLauncher, type AttachedBrowserHandle } from "./launcher";
 import {
   checkSessionStatus,
@@ -44,6 +46,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   private readonly policy: IPolicyEvaluator;
   private readonly store?: IStateStore;
   private readonly launcher: ProfileBrowserLauncher;
+  private readonly blockedOrigins: BlockedOriginTracker;
   private readonly tabs: ClientTabManager;
   private readonly opQueues = new Map<string, Promise<unknown>>();
 
@@ -52,7 +55,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     this.policy = options.policy;
     this.store = options.store;
     this.launcher = new ProfileBrowserLauncher(this.homeDir);
-    this.tabs = new ClientTabManager(this.policy);
+    this.blockedOrigins = new BlockedOriginTracker({ store: this.store });
+    this.tabs = new ClientTabManager(this.policy, this.blockedOrigins);
 
     this.launcher.onProfileDisconnected((profileId) => {
       void this.tabs.releaseProfile(profileId);
@@ -193,6 +197,21 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         dashboardBaseUrl,
       });
     });
+  }
+
+  public listBlockedOrigins(filter?: {
+    clientId?: string;
+    profileId?: string;
+  }): BlockedOriginSummary[] {
+    return this.blockedOrigins.list(filter);
+  }
+
+  public clearBlockedOrigins(filter?: {
+    clientId?: string;
+    profileId?: string;
+    origin?: string;
+  }): void {
+    this.blockedOrigins.clear(filter);
   }
 
   /**

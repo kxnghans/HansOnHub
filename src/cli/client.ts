@@ -10,6 +10,7 @@ import { HansonError } from "../contracts/schemas";
 import type { HansonErrorCode } from "../contracts/schemas";
 import type {
   AuditLogRecord,
+  BlockedOriginSummary,
   BrowserRuntimeState,
   ClientRecord,
   CreatedClientResult,
@@ -403,6 +404,41 @@ export class HansonAdminClient {
     origin: string;
   }): Promise<{ revoked: boolean }> {
     return this.request<{ revoked: boolean }>("DELETE", "/api/policies", { body: params });
+  }
+
+  public async listBlockedOrigins(filter?: {
+    clientId?: string;
+    profileId?: string;
+  }): Promise<BlockedOriginSummary[]> {
+    const query = new URLSearchParams();
+    if (filter?.clientId) {
+      query.set("clientId", filter.clientId);
+    }
+    if (filter?.profileId) {
+      query.set("profileId", filter.profileId);
+    }
+    const suffix = query.size > 0 ? `?${query.toString()}` : "";
+    const data = await this.request<unknown>("GET", `/api/blocked-origins${suffix}`);
+    return unwrapEnvelope<BlockedOriginSummary[]>(data, "blockedOrigins");
+  }
+
+  public async clearBlockedOrigins(filter?: {
+    clientId?: string;
+    profileId?: string;
+    origin?: string;
+  }): Promise<{ cleared: boolean }> {
+    const query = new URLSearchParams();
+    if (filter?.clientId) {
+      query.set("clientId", filter.clientId);
+    }
+    if (filter?.profileId) {
+      query.set("profileId", filter.profileId);
+    }
+    if (filter?.origin) {
+      query.set("origin", filter.origin);
+    }
+    const suffix = query.size > 0 ? `?${query.toString()}` : "";
+    return this.request<{ cleared: boolean }>("DELETE", `/api/blocked-origins${suffix}`);
   }
 
   public async listApprovals(filter?: {

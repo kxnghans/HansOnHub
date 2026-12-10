@@ -1,4 +1,8 @@
 import {
+  RelayNodeIdSchema,
+  parseRelayOrigin,
+} from "../contracts/relay";
+import {
   DisplayNameSchema,
   HansonError,
   HttpUrlInputSchema,
@@ -12,8 +16,20 @@ import type { InteractMode } from "../contracts/types";
 export const CLI_VERSION = "0.1.0";
 
 export type ParsedCliCommand =
-  | { command: "up"; port?: number; openDashboard: boolean }
-  | { command: "start"; port?: number; foreground: boolean }
+  | {
+      command: "up";
+      port?: number;
+      openDashboard: boolean;
+      relayUrl?: string;
+      nodeId?: string;
+    }
+  | {
+      command: "start";
+      port?: number;
+      foreground: boolean;
+      relayUrl?: string;
+      nodeId?: string;
+    }
   | { command: "status"; port?: number; json: boolean }
   | { command: "stop"; port?: number; withBrowsers?: boolean }
   | { command: "profile"; subcommand: "list"; port?: number; json: boolean }
@@ -58,6 +74,14 @@ export type ParsedCliCommand =
       json: boolean;
     }
   | { command: "policies"; clientId?: string; profileId?: string; port?: number; json: boolean }
+  | {
+      command: "blocked";
+      clientId?: string;
+      profileId?: string;
+      clear: boolean;
+      port?: number;
+      json: boolean;
+    }
   | { command: "approvals"; subcommand: "list"; port?: number; json: boolean }
   | {
       command: "approvals";
@@ -69,6 +93,7 @@ export type ParsedCliCommand =
   | { command: "approvals"; subcommand: "deny"; approvalId: string; port?: number; json: boolean }
   | { command: "mcp"; clientId: string; port?: number }
   | { command: "cloud"; subcommand: "status"; json: boolean; check: boolean }
+  | { command: "relay"; subcommand: "status"; port?: number; json: boolean }
   | { command: "doctor"; port?: number; json: boolean; fixStale: boolean }
   | { command: "help" }
   | { command: "version" };
@@ -201,6 +226,29 @@ function parseNonEmptyId(raw: string, label: string): string {
     throw new HansonError("VALIDATION_ERROR", `${label} is required`);
   }
   return trimmed;
+}
+
+function parseOptionalRelayUrl(flags: Map<string, string | boolean>): string | undefined {
+  const raw = getStringFlag(flags, "--relay-url");
+  if (raw === undefined) {
+    return undefined;
+  }
+  return parseRelayOrigin(raw);
+}
+
+function parseOptionalRelayNodeId(flags: Map<string, string | boolean>): string | undefined {
+  const raw = getStringFlag(flags, "--node-id");
+  if (raw === undefined) {
+    return undefined;
+  }
+  const parsed = RelayNodeIdSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      parsed.error.issues[0]?.message ?? "Invalid --node-id"
+    );
+  }
+  return parsed.data;
 }
 
 /** Parse `hanson profile ...` subcommands with strict argument validation. */
@@ -477,6 +525,37 @@ function parseCloudCommand(rest: readonly string[]): ParsedCliCommand {
   }
 }
 
+/** Parse `hanson relay ...` subcommands for optional remote MCP relay diagnostics. */
+function parseRelayCommand(rest: readonly string[]): ParsedCliCommand {
+  const subcommand = rest[0];
+  if (!subcommand || subcommand === "--help" || subcommand === "-h") {
+    return { command: "help" };
+  }
+  const subRest = rest.slice(1);
+
+  switch (subcommand) {
+    case "status": {
+      const { positionals, flags } = extractArgs(subRest, {
+        valueFlags: new Set(["--port"]),
+        booleanFlags: new Set(["--json"]),
+      });
+      requireExactPositionals(positionals, 0, "hanson relay status [--json]");
+      return {
+        command: "relay",
+        subcommand: "status",
+        port: parseOptionalPort(flags),
+        json: getBooleanFlag(flags, "--json"),
+      };
+    }
+
+    default:
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        `Unknown relay subcommand "${subcommand}". Run hanson relay status.`
+      );
+  }
+}
+
 /**
  * Parse raw CLI arguments (excluding binary/script path) into a strictly-typed command union.
  * Throws `HansonError("VALIDATION_ERROR", ...)` on invalid subcommands, flags, or values.
@@ -499,27 +578,43 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
   switch (first) {
     case "up": {
       const { positionals, flags } = extractArgs(rest, {
-        valueFlags: new Set(["--port"]),
+        valueFlags: new Set(["--port", "--relay-url", "--node-id"]),
         booleanFlags: new Set(["--no-open"]),
       });
-      requireExactPositionals(positionals, 0, "hanson up [--port <n>] [--no-open]");
+      requireExactPositionals(
+        positionals,
+        0,
+        "hanson up [--port <n>] [--no-open] [--relay-url <url>] [--node-id <id>]"
+      );
+      const relayUrl = parseOptionalRelayUrl(flags);
+      const nodeId = parseOptionalRelayNodeId(flags);
       return {
         command: "up",
         port: parseOptionalPort(flags),
         openDashboard: !getBooleanFlag(flags, "--no-open"),
+        ...(relayUrl !== undefined ? { relayUrl } : {}),
+        ...(nodeId !== undefined ? { nodeId } : {}),
       };
     }
 
     case "start": {
       const { positionals, flags } = extractArgs(rest, {
-        valueFlags: new Set(["--port"]),
+        valueFlags: new Set(["--port", "--relay-url", "--node-id"]),
         booleanFlags: new Set(["--foreground"]),
       });
-      requireExactPositionals(positionals, 0, "hanson start [--port <n>] [--foreground]");
+      requireExactPositionals(
+        positionals,
+        0,
+        "hanson start [--port <n>] [--foreground] [--relay-url <url>] [--node-id <id>]"
+      );
+      const relayUrl = parseOptionalRelayUrl(flags);
+      const nodeId = parseOptionalRelayNodeId(flags);
       return {
         command: "start",
         port: parseOptionalPort(flags),
         foreground: true,
+        ...(relayUrl !== undefined ? { relayUrl } : {}),
+        ...(nodeId !== undefined ? { nodeId } : {}),
       };
     }
 
@@ -621,6 +716,28 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
       };
     }
 
+    case "blocked": {
+      const { positionals, flags } = extractArgs(rest, {
+        valueFlags: new Set(["--client", "--profile", "--port"]),
+        booleanFlags: new Set(["--clear", "--json"]),
+      });
+      requireExactPositionals(
+        positionals,
+        0,
+        "hanson blocked [--profile <id>] [--client <id>] [--clear] [--json]"
+      );
+      const rawProfile = getStringFlag(flags, "--profile");
+      const rawClient = getStringFlag(flags, "--client");
+      return {
+        command: "blocked",
+        clientId: rawClient !== undefined ? parseNonEmptyId(rawClient, "clientId") : undefined,
+        profileId: rawProfile !== undefined ? parseProfileId(rawProfile) : undefined,
+        clear: getBooleanFlag(flags, "--clear"),
+        port: parseOptionalPort(flags),
+        json: getBooleanFlag(flags, "--json"),
+      };
+    }
+
     case "approvals":
       return parseApprovalsCommand(rest);
 
@@ -644,6 +761,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
 
     case "cloud":
       return parseCloudCommand(rest);
+
+    case "relay":
+      return parseRelayCommand(rest);
 
     case "doctor": {
       const { positionals, flags } = extractArgs(rest, {
@@ -672,8 +792,8 @@ export function formatHelp(): string {
     "  hanson <command> [options]",
     "",
     "Daemon:",
-    "  hanson up [--port <n>] [--no-open]            Start daemon and print console and MCP setup",
-    "  hanson start [--port <n>]                     Run daemon in the foreground",
+    "  hanson up [--port <n>] [--no-open] [--relay-url <url>] [--node-id <id>]",
+    "  hanson start [--port <n>] [--relay-url <url>] [--node-id <id>]",
     "  hanson status [--json]                        Show daemon status and profile counts",
     "  hanson stop [--with-browsers]                 Stop daemon (browsers stay open by default)",
     "  hanson doctor [--json] [--fix-stale]          Check local setup",
@@ -693,6 +813,7 @@ export function formatHelp(): string {
     "  hanson allow <client> <profile> <origin> [--interact deny|approve|allow]",
     "  hanson deny <client> <profile> <origin>       Revoke site access",
     "  hanson policies [--client <id>] [--profile <id>] [--json]",
+    "  hanson blocked [--profile <id>] [--client <id>] [--clear] [--json]",
     "",
     "Approvals and MCP:",
     "  hanson approvals list [--json]                List approval records",
@@ -700,8 +821,9 @@ export function formatHelp(): string {
     "  hanson approvals deny <id>                    Deny a pending write",
     "  hanson mcp --client <id>                      Start MCP over stdio",
     "",
-    "Cloud setup:",
+    "Cloud and relay:",
     "  hanson cloud status [--json] [--check]        Show Supabase setup (add --check to probe endpoint)",
+    "  hanson relay status [--json]                  Show local relay tunnel status and remote MCP URL",
     "",
     "General:",
     "  hanson help | --help | -h                     Show help",

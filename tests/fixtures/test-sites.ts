@@ -11,12 +11,15 @@ export interface SiteBHit {
 export interface ControlledTestSites {
   readonly siteAOrigin: string;
   readonly siteBOrigin: string;
+  readonly siteApiOrigin: string;
   readonly credentials: {
     readonly user: string;
     readonly pass: string;
   };
   getSiteBHits(): SiteBHit[];
   resetSiteBHits(): void;
+  getSiteApiHits(): SiteBHit[];
+  resetSiteApiHits(): void;
   getExportApprovedCount(): number;
   expireSession(): void;
   close(): void;
@@ -137,14 +140,63 @@ function renderDashboardPage(exportApprovedCount: number): string {
   ].join("\n");
 }
 
+/** Render the HTTP 200 SPA shell that checks /api/session and fetches the companion API origin. */
+function renderSpaPage(siteApiOrigin: string): string {
+  return [
+    "<!doctype html>",
+    '<html lang="en">',
+    '<head><meta charset="utf-8" /><title>Vendor Portal SPA</title></head>',
+    "<body>",
+    '  <div id="spa-root">Loading...</div>',
+    "  <script>",
+    "    (async function bootSpa() {",
+    '      const root = document.getElementById("spa-root");',
+    "      if (!root) return;",
+    "      try {",
+    '        const sessionRes = await fetch("/api/session", { credentials: "same-origin" });',
+    "        if (!sessionRes.ok) {",
+    '          window.history.replaceState(null, "", "/spa-login");',
+    '          root.textContent = "";',
+    '          const form = document.createElement("form");',
+    '          form.setAttribute("action", "/login");',
+    '          form.setAttribute("method", "POST");',
+    '          const heading = document.createElement("h1");',
+    '          heading.textContent = "Sign in to Portal";',
+    '          const input = document.createElement("input");',
+    '          input.setAttribute("type", "password");',
+    '          input.setAttribute("name", "password");',
+    "          form.appendChild(heading);",
+    "          form.appendChild(input);",
+    "          root.appendChild(form);",
+    "          return;",
+    "        }",
+    `        const apiRes = await fetch("${siteApiOrigin}/v1/export-summary");`,
+    "        if (!apiRes.ok) {",
+    '          root.textContent = "Companion API error";',
+    "          return;",
+    "        }",
+    "        const payload = await apiRes.json();",
+    '        root.textContent = payload.message || "Companion API loaded";',
+    "      } catch {",
+    '        root.textContent = "Companion API unavailable";',
+    "      }",
+    "    })();",
+    "  </script>",
+    "</body>",
+    "</html>",
+  ].join("\n");
+}
+
 /**
- * Start two isolated loopback HTTP servers on distinct ephemeral ports:
- * - Site A: authorized vendor portal with cookie auth, write counter, session expiry, and Site B escape vectors.
+ * Start three isolated loopback HTTP servers on distinct ephemeral ports:
+ * - Site A: authorized vendor portal with cookie auth, SPA shell, write counter, session expiry, and Site B escape vectors.
  * - Site B: unapproved external origin that records every incoming request for zero-leak verification.
+ * - Site API: companion API origin fetched by Site A's SPA shell to test companion origin blocking and 1-click grants.
  */
 export async function startControlledTestSites(): Promise<ControlledTestSites> {
   const validSessions = new Set<string>();
   const siteBHits: SiteBHit[] = [];
+  const siteApiHits: SiteBHit[] = [];
   let exportApprovedCount = 0;
 
   // Start Site B first so Site A HTML and 302 responses embed Site B's exact ephemeral origin.
@@ -188,6 +240,62 @@ export async function startControlledTestSites(): Promise<ControlledTestSites> {
 
   const siteBOrigin = `http://127.0.0.1:${serverB.port}`;
   const siteBWsOrigin = `ws://127.0.0.1:${serverB.port}`;
+
+  // Start Site API as a distinct companion origin for multi-origin SPA testing.
+  const serverApi = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const url = new URL(request.url);
+      const corsHeaders: Record<string, string> = {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type",
+        "Cache-Control": "no-store",
+      };
+
+      if (request.method === "OPTIONS") {
+        return new Response(null, { status: 204, headers: corsHeaders });
+      }
+
+      siteApiHits.push({
+        method: request.method,
+        path: `${url.pathname}${url.search}`,
+      });
+
+      if (request.method === "GET" && url.pathname === "/v1/export-summary") {
+        return Response.json(
+          {
+            batch: "#9001",
+            status: "Verified",
+            message: "Companion API: Batch #9001 Verified",
+          },
+          { status: 200, headers: corsHeaders }
+        );
+      }
+
+      if (request.method === "POST" && url.pathname === "/v1/mutate") {
+        return Response.json({ mutated: true }, { status: 200, headers: corsHeaders });
+      }
+
+      return htmlResponse(
+        [
+          "<!doctype html>",
+          '<html lang="en">',
+          '<head><meta charset="utf-8" /><title>Companion API Console</title></head>',
+          "<body>",
+          "  <h1>Companion API Console</h1>",
+          '  <button id="api-write-btn" type="button" onclick="fetch(\'/v1/mutate\',{method:\'POST\'})">Mutate API</button>',
+          "</body>",
+          "</html>",
+        ].join("\n"),
+        200,
+        corsHeaders
+      );
+    },
+  });
+
+  const siteApiOrigin = `http://127.0.0.1:${serverApi.port}`;
 
   const isAuthenticated = (request: Request): boolean => {
     const token = readCookie(request.headers.get("cookie"), SESSION_COOKIE_NAME);
@@ -235,6 +343,72 @@ export async function startControlledTestSites(): Promise<ControlledTestSites> {
           );
         }
         return htmlResponse(renderDashboardPage(exportApprovedCount), 200);
+      }
+
+      if (request.method === "GET" && pathname === "/api/session") {
+        if (isAuthenticated(request)) {
+          return Response.json(
+            { authenticated: true },
+            { status: 200, headers: { "Cache-Control": "no-store" } }
+          );
+        }
+        return Response.json(
+          { authenticated: false },
+          { status: 401, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+
+      if (request.method === "GET" && pathname === "/spa") {
+        return htmlResponse(renderSpaPage(siteApiOrigin), 200);
+      }
+
+      if (request.method === "GET" && pathname === "/spa-redirect-401") {
+        return htmlResponse(
+          [
+            "<!doctype html>",
+            '<html lang="en">',
+            '<head><meta charset="utf-8" /><title>SPA Shell</title></head>',
+            "<body>",
+            '  <main id="app">Loading...</main>',
+            "  <script>",
+            '    setTimeout(() => { window.location.assign("/restricted-401"); }, 40);',
+            "  </script>",
+            "</body>",
+            "</html>",
+          ].join("\n"),
+          200
+        );
+      }
+
+      if (request.method === "GET" && pathname === "/restricted-401") {
+        return htmlResponse(
+          [
+            "<!doctype html>",
+            '<html lang="en">',
+            '<head><meta charset="utf-8" /><title>Restricted Workspace</title></head>',
+            "<body><main><h1>Session Required</h1><p>Access denied.</p></main></body>",
+            "</html>",
+          ].join("\n"),
+          401
+        );
+      }
+
+      if (request.method === "GET" && pathname === "/spa-redirect-to-b") {
+        return htmlResponse(
+          [
+            "<!doctype html>",
+            '<html lang="en">',
+            '<head><meta charset="utf-8" /><title>SPA Delayed Redirect</title></head>',
+            "<body>",
+            '  <div id="spa-root">Checking session...</div>',
+            "  <script>",
+            `    fetch("/api/session").finally(function () { window.location.href = "${siteBOrigin}/secret"; });`,
+            "  </script>",
+            "</body>",
+            "</html>",
+          ].join("\n"),
+          200
+        );
       }
 
       if (request.method === "POST" && pathname === "/export/approve") {
@@ -386,6 +560,7 @@ export async function startControlledTestSites(): Promise<ControlledTestSites> {
   return {
     siteAOrigin,
     siteBOrigin,
+    siteApiOrigin,
     credentials: {
       user: DEMO_USER,
       pass: DEMO_PASS,
@@ -396,6 +571,12 @@ export async function startControlledTestSites(): Promise<ControlledTestSites> {
     resetSiteBHits(): void {
       siteBHits.length = 0;
     },
+    getSiteApiHits(): SiteBHit[] {
+      return siteApiHits.map((hit) => ({ ...hit }));
+    },
+    resetSiteApiHits(): void {
+      siteApiHits.length = 0;
+    },
     getExportApprovedCount(): number {
       return exportApprovedCount;
     },
@@ -405,6 +586,7 @@ export async function startControlledTestSites(): Promise<ControlledTestSites> {
     close(): void {
       serverA.stop(true);
       serverB.stop(true);
+      serverApi.stop(true);
     },
   };
 }
