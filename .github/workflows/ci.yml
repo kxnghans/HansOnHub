@@ -39,13 +39,42 @@ jobs:
       - name: Typecheck Cloudflare relay
         run: bunx tsc -p relay/tsconfig.json --noEmit
 
-      - name: Install Playwright Chromium (Linux)
+      - name: Configure browser binary (Linux)
         if: runner.os == 'Linux'
-        run: bunx playwright-core install --with-deps chromium
+        run: |
+          if [ -x /usr/bin/google-chrome ]; then
+            echo "HANSONHUB_BROWSER_PATH=/usr/bin/google-chrome" >> "$GITHUB_ENV"
+          elif [ -x /usr/bin/chromium ]; then
+            echo "HANSONHUB_BROWSER_PATH=/usr/bin/chromium" >> "$GITHUB_ENV"
+          else
+            bunx playwright-core install chromium
+          fi
 
-      - name: Install Playwright Chromium (macOS & Windows)
-        if: runner.os != 'Linux'
-        run: bunx playwright-core install chromium
+      - name: Configure browser binary (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          if [ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]; then
+            echo "HANSONHUB_BROWSER_PATH=/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" >> "$GITHUB_ENV"
+          else
+            bunx playwright-core install chromium
+          fi
+
+      - name: Configure browser binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "C:\Program Files\Google\Chrome\Application\chrome.exe",
+            "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            "C:\Program Files\Microsoft\Edge\Application\msedge.exe"
+          )
+          $found = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if ($found) {
+            "HANSONHUB_BROWSER_PATH=$found" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } else {
+            bunx playwright-core install chromium
+          }
 
       - name: Unit tests
         run: bun run test:unit

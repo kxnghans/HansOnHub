@@ -208,6 +208,22 @@ function probePortBindable(host: string, port: number): Promise<{ available: boo
 /** Check 3: Verify loopback port is free or serving a healthy HansOnHub daemon vs occupied. */
 async function checkPort(port: number): Promise<DoctorCheck> {
   const host = HANSON_DEFAULT_HOST;
+
+  // Probe bindability first (<1ms) so free ports skip Windows loopback TCP SYN retry delays.
+  const probe = await probePortBindable(host, port);
+  if (probe.available) {
+    return {
+      name: "port",
+      status: "ok",
+      summary: `Loopback port ${host}:${port} is free`,
+      details: {
+        host,
+        port,
+        state: "available",
+      },
+    };
+  }
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), HEALTH_PROBE_TIMEOUT_MS);
 
@@ -257,23 +273,9 @@ async function checkPort(port: number): Promise<DoctorCheck> {
       },
     };
   } catch {
-    // No HTTP server responded cleanly; verify whether the TCP port can be bound exclusively.
+    // Occupied port did not answer HTTP cleanly; report the bind error below.
   } finally {
     clearTimeout(timer);
-  }
-
-  const probe = await probePortBindable(host, port);
-  if (probe.available) {
-    return {
-      name: "port",
-      status: "ok",
-      summary: `Loopback port ${host}:${port} is free`,
-      details: {
-        host,
-        port,
-        state: "available",
-      },
-    };
   }
 
   return {
