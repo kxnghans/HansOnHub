@@ -19,6 +19,7 @@ import {
 import type { OwnedClientTab } from "./tab-manager";
 
 const NAVIGATE_TIMEOUT_MS = 15_000;
+const SPA_SETTLE_TIMEOUT_MS = 1_200;
 const INTERACT_TIMEOUT_MS = 5_000;
 const SNAPSHOT_TIMEOUT_MS = 3_000;
 const MAX_TITLE_CHARS = 512;
@@ -299,13 +300,70 @@ export async function navigatePage(params: {
     });
   }
 
+  let settledUrl = finalUrl;
+  let settledOrigin = finalOrigin;
+  let authStatus = await detectPageAuthStatus(page, httpStatus);
+
+  // For HTTP 200 shells that have not yet shown a login wall, allow brief SPA hydration
+  // so client-side route transitions or mounted password forms are caught on navigate().
+  if (httpStatus === 200 && authStatus !== "needs_reauth") {
+    const mayHydrate = await page
+      .evaluate(
+        () =>
+          document.scripts.length > 0 ||
+          document.querySelector('meta[http-equiv="refresh" i]') !== null
+      )
+      .catch(() => false);
+
+    if (mayHydrate) {
+      await page
+        .waitForLoadState("networkidle", { timeout: SPA_SETTLE_TIMEOUT_MS })
+        .catch(() => {});
+
+      const lateBlockedDoc = interceptor.getLastBlockedDocument();
+      if (lateBlockedDoc) {
+        await resetPageToBlank(page);
+        tab.lastHttpStatus = null;
+        interceptor.clearLastBlocked();
+        throw new HansonError(
+          "ORIGIN_NOT_ALLOWED",
+          "Client-side redirect blocked by origin policy",
+          {
+            origin: lateBlockedDoc.origin,
+            reasonCode: lateBlockedDoc.reasonCode,
+          }
+        );
+      }
+
+      const postSettleUrl = page.url();
+      const postSettleOrigin = safeCanonicalOrigin(postSettleUrl);
+      const postSettleCheck = policy.evaluateNavigation(clientId, profileId, postSettleUrl);
+      if (!postSettleOrigin || !postSettleCheck.allowed) {
+        await resetPageToBlank(page);
+        tab.lastHttpStatus = null;
+        interceptor.clearLastBlocked();
+        throw new HansonError(
+          "ORIGIN_NOT_ALLOWED",
+          "Final navigation origin is not allowed by policy",
+          {
+            origin: postSettleCheck.origin ?? postSettleOrigin,
+            reasonCode: postSettleCheck.reasonCode,
+          }
+        );
+      }
+
+      settledUrl = postSettleUrl;
+      settledOrigin = postSettleOrigin;
+      authStatus = await detectPageAuthStatus(page, httpStatus);
+    }
+  }
+
   const rawTitle = await page.title().catch(() => "");
   const { value: title } = truncateText(rawTitle.trim(), MAX_TITLE_CHARS);
-  const authStatus = await detectPageAuthStatus(page, httpStatus);
 
   return {
-    url: finalUrl,
-    origin: finalOrigin,
+    url: settledUrl,
+    origin: settledOrigin,
     title,
     httpStatus,
     authStatus,

@@ -229,6 +229,16 @@ export interface ProfileVisibilitySummary {
   }>;
 }
 
+/** Bounded summary of a denied subresource or companion origin for operator review. */
+export interface BlockedOriginSummary {
+  clientId: string;
+  profileId: string;
+  origin: string;
+  resourceTypes: NetworkResourceType[];
+  count: number;
+  lastSeenAt: string;
+}
+
 export type DoctorCheckStatus = "ok" | "warn" | "fail";
 
 export type ScalarDetailValue = string | number | boolean | null;

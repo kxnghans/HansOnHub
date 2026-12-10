@@ -435,6 +435,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         }
 
         await browser.stopProfileBrowser(profileId);
+        browser.clearBlockedOrigins?.({ profileId });
         const deleted = store.deleteProfile(profileId);
         removeProfileUserDataDirSafe(profile.userDataDir, homeDir);
 
@@ -481,6 +482,8 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           throw new HansonError("CLIENT_NOT_FOUND", `Client "${clientId}" not found`);
         }
 
+        browser.clearBlockedOrigins?.({ clientId });
+
         store.appendAudit({
           clientId,
           action: "admin.client.revoke",
@@ -524,6 +527,14 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           interactMode: parsed.interactMode,
           expiresAt: parsed.expiresAt ?? null,
         });
+
+        if (parsed.readAllowed) {
+          browser.clearBlockedOrigins?.({
+            clientId: parsed.clientId,
+            profileId: parsed.profileId,
+            origin: parsed.origin,
+          });
+        }
 
         store.appendAudit({
           clientId: parsed.clientId,
@@ -578,6 +589,22 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         });
 
         return jsonResponse({ revoked: true });
+      }
+
+      // --- Blocked Companion Origins ---
+      if (pathname === "/api/blocked-origins" && method === "GET") {
+        const clientId = url.searchParams.get("clientId")?.trim() || undefined;
+        const profileId = url.searchParams.get("profileId")?.trim() || undefined;
+        const blockedOrigins = browser.listBlockedOrigins?.({ clientId, profileId }) ?? [];
+        return jsonResponse({ blockedOrigins });
+      }
+
+      if (pathname === "/api/blocked-origins" && method === "DELETE") {
+        const clientId = url.searchParams.get("clientId")?.trim() || undefined;
+        const profileId = url.searchParams.get("profileId")?.trim() || undefined;
+        const origin = url.searchParams.get("origin")?.trim() || undefined;
+        browser.clearBlockedOrigins?.({ clientId, profileId, origin });
+        return jsonResponse({ cleared: true });
       }
 
       // --- Approvals ---
@@ -681,6 +708,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           removeProfileUserDataDirSafe(profile.userDataDir, homeDir);
         }
 
+        browser.clearBlockedOrigins?.();
         store.resetGuestData();
         return jsonResponse({ ok: true, reset: true });
       }
