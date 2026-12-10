@@ -15,6 +15,7 @@ import {
   type IStateStore,
   type InteractAction,
   type InteractActionType,
+  type WriteApprovalRecord,
 } from "../contracts/index.ts";
 
 const DEFAULT_MAX_TEXT_CHARS = 16_384;
@@ -26,6 +27,7 @@ export interface McpToolsOptions {
   policy: IPolicyEvaluator;
   browser: IBrowserRuntime;
   dashboardBaseUrl?: string;
+  onApprovalCreated?: (approval: WriteApprovalRecord) => void;
 }
 
 function safeOriginFromUrl(url: string | null | undefined): string | null {
@@ -145,7 +147,22 @@ function handleToolError(params: {
  * Build a client-scoped MCP server exposing only the 6 lean, policy-enforced browser tools.
  */
 export function createMcpServerForClient(options: McpToolsOptions): McpServer {
-  const { clientId, store, policy, browser, dashboardBaseUrl } = options;
+  const { clientId, store, policy, browser, dashboardBaseUrl, onApprovalCreated } = options;
+
+  /** Emit a non-blocking notification when a pending write approval is created. */
+  const notifyApprovalCreated = (approvalId: string | null | undefined): void => {
+    if (!onApprovalCreated || !approvalId) {
+      return;
+    }
+    try {
+      const record = store.getApproval(approvalId);
+      if (record) {
+        onApprovalCreated(record);
+      }
+    } catch {
+      // Never allow webhook notification hooks to interfere with MCP tool execution.
+    }
+  };
 
   const server = new McpServer({
     name: "hansonhub",
@@ -574,6 +591,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
             decision: "pending_approval",
             reasonCode: "APPROVAL_REQUIRED",
           });
+          notifyApprovalCreated(result.approvalId);
 
           return jsonTextResult(
             {
@@ -620,6 +638,11 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           true
         );
       } catch (err) {
+        if (isHansonError(err) && err.code === "APPROVAL_REQUIRED") {
+          const approvalId =
+            typeof err.details?.approvalId === "string" ? err.details.approvalId : null;
+          notifyApprovalCreated(approvalId);
+        }
         return handleToolError({
           err,
           store,

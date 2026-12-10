@@ -1,7 +1,16 @@
 import crypto from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import type { IBrowserRuntime, IPolicyEvaluator, IStateStore } from "../contracts/index.ts";
+import {
+  RELAY_OAUTH_CLIENT_ID_HEADER,
+  RELAY_OAUTH_CLIENT_NAME_HEADER,
+  SafeIdentifierSchema,
+  type ClientRecord,
+  type IBrowserRuntime,
+  type IPolicyEvaluator,
+  type IStateStore,
+  type WriteApprovalRecord,
+} from "../contracts/index.ts";
 import { extractBearerToken, jsonResponse } from "./http.ts";
 import { createMcpServerForClient } from "./mcp-tools.ts";
 
@@ -23,10 +32,15 @@ export interface McpHttpHandlerOptions {
   policy: IPolicyEvaluator;
   browser: IBrowserRuntime;
   dashboardBaseUrl?: string;
+  onApprovalCreated?: (approval: WriteApprovalRecord) => void;
+}
+
+export interface McpHandleRequestOptions {
+  trustedRelayOAuth?: boolean;
 }
 
 export interface McpHttpHandler {
-  handleRequest(request: Request): Promise<Response>;
+  handleRequest(request: Request, options?: McpHandleRequestOptions): Promise<Response>;
   closeAll(): Promise<void>;
   activeSessionCount(): number;
 }
@@ -78,7 +92,7 @@ function withImmediateSseFlush(response: Response): Response {
 }
 
 export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHandler {
-  const { store, policy, browser, dashboardBaseUrl } = options;
+  const { store, policy, browser, dashboardBaseUrl, onApprovalCreated } = options;
   const sessions = new Map<string, BoundMcpSession>();
 
   const closeSessionResources = async (session: BoundMcpSession): Promise<void> => {
@@ -141,7 +155,10 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
     return sessions.size < MAX_ACTIVE_SESSIONS;
   };
 
-  const handleRequest = async (request: Request): Promise<Response> => {
+  const handleRequest = async (
+    request: Request,
+    handleOptions?: McpHandleRequestOptions
+  ): Promise<Response> => {
     const method = request.method.toUpperCase();
     if (!ALLOWED_MCP_METHODS.has(method)) {
       return jsonResponse(
@@ -151,11 +168,29 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       );
     }
 
-    const token = extractBearerToken(request.headers.get("authorization"));
-    const client = token ? store.verifyClientToken(token) : null;
+    let client: ClientRecord | null = null;
+    if (handleOptions?.trustedRelayOAuth === true) {
+      const rawOAuthClientId = request.headers.get(RELAY_OAUTH_CLIENT_ID_HEADER)?.trim() ?? "";
+      if (rawOAuthClientId.length > 0) {
+        const parsedClientId = SafeIdentifierSchema.safeParse(rawOAuthClientId);
+        if (parsedClientId.success) {
+          const rawOAuthName = request.headers.get(RELAY_OAUTH_CLIENT_NAME_HEADER)?.trim() ?? "";
+          const clientName = rawOAuthName.slice(0, 80) || parsedClientId.data;
+          client = store.ensureExternalClient(parsedClientId.data, clientName);
+        }
+      } else {
+        const token = extractBearerToken(request.headers.get("authorization"));
+        client = token ? store.verifyClientToken(token) : null;
+      }
+    } else {
+      // Direct loopback HTTP strictly ignores OAuth relay headers and requires a local bearer token.
+      const token = extractBearerToken(request.headers.get("authorization"));
+      client = token ? store.verifyClientToken(token) : null;
+    }
+
     if (!client || client.revokedAt !== null) {
       store.appendAudit({
-        clientId: null,
+        clientId: client?.id ?? null,
         profileId: null,
         action: "mcp.auth",
         origin: null,
@@ -233,6 +268,7 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       policy,
       browser,
       dashboardBaseUrl,
+      onApprovalCreated,
     });
 
     let capacityRejected = false;

@@ -56,6 +56,7 @@ import {
   formatUpSummary,
 } from "./format.ts";
 import { formatInitHuman, runInit } from "./init.ts";
+import { formatLoginResult, runLogin, type LoginListeningInfo } from "./login.ts";
 import { formatPairResult, runPair } from "./pair.ts";
 import {
   inspectOsServiceStatus,
@@ -79,6 +80,8 @@ export interface CliExecutionContext {
   platform?: NodeJS.Platform;
   fetchImpl?: typeof fetch;
   cliInvocation?: CliInvocation;
+  openBrowser?: (url: string) => void;
+  onLoginListening?: (info: LoginListeningInfo) => void;
 }
 
 /**
@@ -838,6 +841,29 @@ export async function runCliCommand(
     case "update": {
       const result = await checkForUpdates({ fetchImpl: context.fetchImpl });
       writeOut(formatUpdateResult(result, parsed.json));
+      return 0;
+    }
+
+    case "login": {
+      const writeErr = context.stderr ?? ((line: string) => console.error(line));
+      const result = await runLogin({
+        homeDir,
+        nodeId: parsed.nodeId,
+        consoleUrl: parsed.consoleUrl,
+        openBrowser: parsed.openBrowser,
+        timeoutMs: parsed.timeoutMs,
+        env,
+        platform: context.platform,
+        openUrl: context.openBrowser ?? openDashboardInBrowser,
+        onListening: (info) => {
+          context.onLoginListening?.(info);
+          if (!parsed.json) {
+            writeErr(`Open in your browser to pair node "${info.nodeId}": ${info.loginUrl}`);
+            writeErr("Waiting for browser authorization...");
+          }
+        },
+      });
+      writeOut(formatLoginResult(result, parsed.json));
       return 0;
     }
 

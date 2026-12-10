@@ -1,6 +1,8 @@
 import os from "node:os";
-import type { CloudConfig } from "../contracts/cloud";
+import type { CloudConfig, CloudRemotePolicy } from "../contracts/cloud";
 import type { IBrowserRuntime, IStateStore } from "../contracts/interfaces";
+import { SafeIdentifierSchema } from "../contracts/schemas";
+import type { BlockedOriginSummary } from "../contracts/types";
 import { redactSensitiveValue } from "../core/redaction";
 import { inspectCloudEnv } from "./config";
 import type { RawControlPlaneSnapshotInput } from "./sanitizer";
@@ -20,12 +22,14 @@ export interface CloudSyncCoordinatorOptions {
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
   runImmediately?: boolean;
+  getBlockedOrigins?: () => BlockedOriginSummary[];
 }
 
 export interface CloudSyncCycleResult {
   synced: boolean;
   skipped: boolean;
   appliedDecisions: number;
+  appliedPolicies: number;
   syncedAt: string | null;
   error: string | null;
 }
@@ -38,6 +42,7 @@ export interface CloudCoordinatorStatus {
   lastSyncedAt: string | null;
   lastError: string | null;
   appliedDecisionsCount: number;
+  appliedPoliciesCount: number;
 }
 
 /**
@@ -85,6 +90,7 @@ export class CloudSyncCoordinator {
   private readonly platform: string;
   private readonly intervalMs: number;
   private readonly runImmediately: boolean;
+  private readonly getBlockedOrigins?: () => BlockedOriginSummary[];
   private readonly client: SupabaseControlPlaneClient | null;
 
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -93,6 +99,7 @@ export class CloudSyncCoordinator {
   private lastSyncedAt: string | null = null;
   private lastError: string | null = null;
   private appliedDecisionsCount = 0;
+  private appliedPoliciesCount = 0;
 
   constructor(options: CloudSyncCoordinatorOptions) {
     const trimmedToken = (options.accessToken ?? "").trim();
@@ -108,6 +115,7 @@ export class CloudSyncCoordinator {
     this.platform = options.platform ?? process.platform;
     this.intervalMs = Math.max(10, Math.floor(options.intervalMs ?? DEFAULT_CLOUD_SYNC_INTERVAL_MS));
     this.runImmediately = options.runImmediately !== false;
+    this.getBlockedOrigins = options.getBlockedOrigins;
     this.client = isEnabled
       ? new SupabaseControlPlaneClient(this.config, {
           timeoutMs: options.timeoutMs,
@@ -130,6 +138,7 @@ export class CloudSyncCoordinator {
       lastSyncedAt: this.lastSyncedAt,
       lastError: this.lastError,
       appliedDecisionsCount: this.appliedDecisionsCount,
+      appliedPoliciesCount: this.appliedPoliciesCount,
     };
   }
 
@@ -173,6 +182,7 @@ export class CloudSyncCoordinator {
         synced: false,
         skipped: true,
         appliedDecisions: 0,
+        appliedPolicies: 0,
         syncedAt: this.lastSyncedAt,
         error: null,
       };
@@ -183,6 +193,7 @@ export class CloudSyncCoordinator {
         synced: false,
         skipped: true,
         appliedDecisions: 0,
+        appliedPolicies: 0,
         syncedAt: this.lastSyncedAt,
         error: null,
       };
@@ -195,6 +206,10 @@ export class CloudSyncCoordinator {
       const snapshot = await this.buildRawSnapshot(this.config.nodeId);
       const pushResult = await this.client.pushMetadataSnapshot(this.accessToken, snapshot);
       const decisions = await this.client.pullApprovalDecisions(
+        this.accessToken,
+        this.config.nodeId
+      );
+      const remotePolicies = await this.client.pullRemotePolicies(
         this.accessToken,
         this.config.nodeId
       );
@@ -230,7 +245,10 @@ export class CloudSyncCoordinator {
         }
       }
 
+      const appliedPolicies = this.reconcileRemotePolicies(remotePolicies);
+
       this.appliedDecisionsCount += applied;
+      this.appliedPoliciesCount += appliedPolicies;
       this.lastSyncedAt = pushResult.syncedAt ?? new Date().toISOString();
       this.lastError = null;
 
@@ -238,6 +256,7 @@ export class CloudSyncCoordinator {
         synced: pushResult.synced,
         skipped: pushResult.skipped,
         appliedDecisions: applied,
+        appliedPolicies,
         syncedAt: this.lastSyncedAt,
         error: null,
       };
@@ -248,12 +267,112 @@ export class CloudSyncCoordinator {
         synced: false,
         skipped: false,
         appliedDecisions: 0,
+        appliedPolicies: 0,
         syncedAt: this.lastSyncedAt,
         error: safeError,
       };
     } finally {
       this.inFlight = false;
     }
+  }
+
+  /**
+   * Reconcile cloud-managed origin policies (`source = 'cloud'`) into local SQLite.
+   * Ensures referenced external OAuth clients exist cleanly while NEVER overwriting or
+   * reactivating locally revoked clients.
+   */
+  private reconcileRemotePolicies(remotePolicies: readonly CloudRemotePolicy[]): number {
+    let applied = 0;
+    const nowMs = Date.now();
+
+    for (const remote of remotePolicies) {
+      const profile = this.store.getProfile(remote.profileId);
+      if (!profile) {
+        continue;
+      }
+
+      let client = this.store.getClient(remote.clientId);
+      if (client && client.revokedAt !== null) {
+        // Never reactivate or grant policies to a revoked local/OAuth client.
+        continue;
+      }
+
+      if (remote.revokedAt !== null) {
+        if (!client) {
+          continue;
+        }
+        try {
+          const revoked = this.store.revokePolicy(client.id, profile.id, remote.origin);
+          if (revoked) {
+            this.store.appendAudit({
+              clientId: client.id,
+              profileId: profile.id,
+              origin: remote.origin,
+              action: "cloud.policy.revoke",
+              decision: "deny",
+              reasonCode: "CLOUD_POLICY_REVOKED",
+            });
+            applied += 1;
+          }
+        } catch {
+          // Ignore concurrent revocation races cleanly.
+        }
+        continue;
+      }
+
+      if (remote.expiresAt !== null && Date.parse(remote.expiresAt) <= nowMs) {
+        continue;
+      }
+
+      if (!client) {
+        const parsedClientId = SafeIdentifierSchema.safeParse(remote.clientId);
+        if (!parsedClientId.success) {
+          continue;
+        }
+        try {
+          client = this.store.ensureExternalClient(parsedClientId.data, parsedClientId.data);
+        } catch {
+          continue;
+        }
+        if (client.revokedAt !== null) {
+          continue;
+        }
+      }
+
+      const existing = this.store.getActivePolicy(client.id, profile.id, remote.origin);
+      const alreadyMatches =
+        existing !== null &&
+        existing.readAllowed === remote.readAllowed &&
+        existing.interactMode === remote.interactMode &&
+        (existing.expiresAt ?? null) === (remote.expiresAt ?? null);
+      if (alreadyMatches) {
+        continue;
+      }
+
+      try {
+        this.store.upsertPolicy({
+          clientId: client.id,
+          profileId: profile.id,
+          origin: remote.origin,
+          readAllowed: remote.readAllowed,
+          interactMode: remote.interactMode,
+          expiresAt: remote.expiresAt,
+        });
+        this.store.appendAudit({
+          clientId: client.id,
+          profileId: profile.id,
+          origin: remote.origin,
+          action: "cloud.policy.grant",
+          decision: "allow",
+          reasonCode: "CLOUD_POLICY_GRANTED",
+        });
+        applied += 1;
+      } catch {
+        // Skip invalid or concurrently modified rows without breaking the sync loop.
+      }
+    }
+
+    return applied;
   }
 
   private async buildRawSnapshot(nodeId: string): Promise<RawControlPlaneSnapshotInput> {
@@ -269,6 +388,10 @@ export class CloudSyncCoordinator {
       lastHealthCheckAt: nowIso,
     }));
 
+    const blockedOrigins = this.getBlockedOrigins
+      ? this.getBlockedOrigins()
+      : (this.browser.listBlockedOrigins?.() ?? []);
+
     return {
       nodeId,
       nodeName: this.nodeName,
@@ -280,6 +403,7 @@ export class CloudSyncCoordinator {
       policies: this.store.listPolicies({ activeOnly: false }),
       approvals: this.store.listApprovals(),
       auditEvents: this.store.listAudit(100),
+      ...(blockedOrigins.length > 0 ? { blockedOrigins } : {}),
     };
   }
 }

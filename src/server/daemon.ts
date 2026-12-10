@@ -23,8 +23,9 @@ import {
   type RelayConfig,
   type RelayStatusSummary,
 } from "../contracts/index.ts";
-import { mergeConfigIntoEnv } from "../core/index.ts";
+import { mergeConfigIntoEnv, parseApprovalWebhookUrl } from "../core/index.ts";
 import { createAdminApiHandler, type AdminApiHandler } from "./admin-api.ts";
+import { dispatchApprovalWebhook } from "./approval-webhook.ts";
 import {
   assertLoopbackHost,
   baseSecurityHeaders,
@@ -52,6 +53,8 @@ export interface DaemonServerOptions {
   relayConfig?: RelayConfig | null;
   cloudSyncIntervalMs?: number;
   cloudFetchImpl?: typeof fetch;
+  approvalWebhookUrl?: string | null;
+  webhookFetchImpl?: typeof fetch;
   onRequestStop?: (options?: { stopBrowsers?: boolean }) => Promise<void>;
 }
 
@@ -124,6 +127,8 @@ export class DaemonServer implements IDaemonServer {
   private readonly cloudSyncCredentials: { config: CloudConfig; accessToken: string } | null;
   private readonly cloudSyncIntervalMs?: number;
   private readonly cloudFetchImpl?: typeof fetch;
+  private readonly approvalWebhookUrl: string | null;
+  private readonly webhookFetchImpl?: typeof fetch;
   private readonly onRequestStopHook?: (options?: { stopBrowsers?: boolean }) => Promise<void>;
 
   private boundPort: number;
@@ -155,6 +160,14 @@ export class DaemonServer implements IDaemonServer {
     this.cloudSyncCredentials = resolveCloudSyncCredentials(effectiveEnv);
     this.cloudSyncIntervalMs = options.cloudSyncIntervalMs;
     this.cloudFetchImpl = options.cloudFetchImpl;
+
+    const rawWebhookUrl =
+      options.approvalWebhookUrl !== undefined
+        ? (options.approvalWebhookUrl ?? "").trim()
+        : (effectiveEnv.HANSONHUB_APPROVAL_WEBHOOK_URL ?? "").trim();
+    this.approvalWebhookUrl = rawWebhookUrl.length > 0 ? parseApprovalWebhookUrl(rawWebhookUrl) : null;
+    this.webhookFetchImpl = options.webhookFetchImpl;
+
     this.onRequestStopHook = options.onRequestStop;
     this.adminToken = ensureAdminToken(this.homeDir, options.adminToken);
   }
@@ -194,11 +207,25 @@ export class DaemonServer implements IDaemonServer {
       policy: this.policy,
       browser: this.browser,
       dashboardBaseUrl,
+      ...(this.approvalWebhookUrl
+        ? {
+            onApprovalCreated: (approval) => {
+              if (!this.approvalWebhookUrl) {
+                return;
+              }
+              void dispatchApprovalWebhook({
+                webhookUrl: this.approvalWebhookUrl,
+                approval,
+                fetchImpl: this.webhookFetchImpl,
+              });
+            },
+          }
+        : {}),
     });
 
     if (this.relayConfig) {
       // Forward tunneled MCP frames straight into the local MCP handler so bearer auth,
-      // origin policies, tab ownership, and write approvals remain strictly local.
+      // trusted relay OAuth identity, origin policies, tab ownership, and write approvals remain strictly local.
       this.relayClient = new NodeRelayClient({
         config: this.relayConfig,
         dispatchLocalMcp: async (request) => {
@@ -208,14 +235,14 @@ export class DaemonServer implements IDaemonServer {
               503
             );
           }
-          return this.mcpHandler.handleRequest(request);
+          return this.mcpHandler.handleRequest(request, { trustedRelayOAuth: true });
         },
       });
       this.relayClient.start();
     }
 
     if (this.cloudSyncCredentials) {
-      // Opt-in control-plane metadata sync & approval decision reconciliation.
+      // Opt-in control-plane metadata sync, blocked companion sync, & remote policy/approval reconciliation.
       this.cloudSyncCoordinator = new CloudSyncCoordinator({
         config: this.cloudSyncCredentials.config,
         accessToken: this.cloudSyncCredentials.accessToken,
@@ -224,6 +251,7 @@ export class DaemonServer implements IDaemonServer {
         daemonVersion: this.version,
         intervalMs: this.cloudSyncIntervalMs,
         fetchImpl: this.cloudFetchImpl,
+        getBlockedOrigins: () => this.browser.listBlockedOrigins?.() ?? [],
       });
       this.cloudSyncCoordinator.start();
     }

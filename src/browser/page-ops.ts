@@ -36,6 +36,94 @@ type TargetHandle = ElementHandle<HTMLElement | SVGElement>;
 const LOGIN_PATH_PATTERN =
   /(?:^|\/)(?:login|log-in|signin|sign-in|auth|sso|oauth|session-expired|reauth)(?:\/|$)/i;
 
+const KNOWN_SSO_HOSTNAMES = new Set([
+  "accounts.google.com",
+  "login.microsoftonline.com",
+  "login.live.com",
+  "appleid.apple.com",
+]);
+
+const SSO_REDIRECT_PATH_PATTERN = /(?:^|\/)(?:login|signin|oauth|sso)(?:\/|$|[._-])/i;
+
+/**
+ * Determine whether a blocked redirect target looks like a third-party or enterprise SSO
+ * sign-in origin/URL so operators get an actionable `needs_reauth` hint while still failing closed.
+ */
+export function isLikelySsoTarget(
+  originOrUrl: string | null,
+  redirectTargetUrl?: string | null
+): boolean {
+  const candidates = [redirectTargetUrl, originOrUrl].filter(
+    (item): item is string => typeof item === "string" && item.trim().length > 0
+  );
+
+  for (const raw of candidates) {
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      continue;
+    }
+
+    const hostname = parsed.hostname.toLowerCase();
+    if (
+      KNOWN_SSO_HOSTNAMES.has(hostname) ||
+      hostname === "auth0.com" ||
+      hostname.endsWith(".auth0.com") ||
+      hostname === "okta.com" ||
+      hostname.endsWith(".okta.com") ||
+      hostname.startsWith("sso.") ||
+      hostname.startsWith("id.")
+    ) {
+      return true;
+    }
+
+    if (SSO_REDIRECT_PATH_PATTERN.test(parsed.pathname)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Build a fail-closed `ORIGIN_NOT_ALLOWED` error for a blocked redirect, enriching `details`
+ * with `SSO_REDIRECT_NEEDS_REAUTH` and an operator re-auth hint when the redirect target looks
+ * like an SSO/sign-in flow. Never leaks full URLs, query strings, or response bodies.
+ */
+export function buildBlockedRedirectError(params: {
+  message: string;
+  blockedOrigin: string | null;
+  fallbackReasonCode: string;
+  redirectUrl?: string | null;
+}): HansonError {
+  const canonicalOrigin =
+    (params.blockedOrigin ? safeCanonicalOrigin(params.blockedOrigin) : null) ??
+    (params.redirectUrl ? safeCanonicalOrigin(params.redirectUrl) : null);
+
+  // Only inspect redirectUrl's path if it belongs to the same blocked origin (never a prior hop).
+  const matchingRedirectUrl =
+    params.redirectUrl &&
+    canonicalOrigin &&
+    safeCanonicalOrigin(params.redirectUrl) === canonicalOrigin
+      ? params.redirectUrl
+      : null;
+
+  if (canonicalOrigin && isLikelySsoTarget(canonicalOrigin, matchingRedirectUrl)) {
+    return new HansonError("ORIGIN_NOT_ALLOWED", params.message, {
+      origin: canonicalOrigin,
+      reasonCode: "SSO_REDIRECT_NEEDS_REAUTH",
+      authStatus: "needs_reauth",
+      operatorMessage: `Site redirected to sign-in origin ${canonicalOrigin}. Complete sign-in in the local Chromium profile window and retry.`,
+    });
+  }
+
+  return new HansonError("ORIGIN_NOT_ALLOWED", params.message, {
+    origin: canonicalOrigin ?? params.blockedOrigin,
+    reasonCode: params.fallbackReasonCode,
+  });
+}
+
 function clampInt(value: number | undefined, min: number, max: number, fallback: number): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
     return fallback;
@@ -224,14 +312,29 @@ export async function navigatePage(params: {
 
   let httpStatus: number | null = null;
   let latestMainFrameStatus: number | null = null;
+  let lastRedirectLocation: string | null = null;
   const onMainFrameResponse = (res: {
     frame(): unknown;
     request(): { isNavigationRequest(): boolean };
     status(): number;
+    url?(): string;
+    headers?(): Record<string, string>;
   }): void => {
     try {
       if (res.frame() === page.mainFrame() && res.request().isNavigationRequest()) {
-        latestMainFrameStatus = res.status();
+        const status = res.status();
+        latestMainFrameStatus = status;
+        if (status >= 300 && status < 400 && typeof res.headers === "function") {
+          const location = res.headers().location;
+          if (location) {
+            try {
+              const baseUrl = typeof res.url === "function" ? res.url() : url;
+              lastRedirectLocation = new URL(location, baseUrl).toString();
+            } catch {
+              // Ignore unparseable Location headers.
+            }
+          }
+        }
       }
     } catch {
       // Ignore responses from frames detached mid-navigation.
@@ -278,9 +381,12 @@ export async function navigatePage(params: {
         await resetPageToBlank(page);
         tab.lastHttpStatus = null;
         interceptor.clearLastBlocked();
-        throw new HansonError("ORIGIN_NOT_ALLOWED", "Navigation or redirect blocked by origin policy", {
-          origin: blocked?.origin ?? interruptedDecision?.origin ?? null,
-          reasonCode: blocked?.reasonCode ?? interruptedDecision?.reasonCode ?? "REDIRECT_BLOCKED",
+        throw buildBlockedRedirectError({
+          message: "Navigation or redirect blocked by origin policy",
+          blockedOrigin: blocked?.origin ?? interruptedDecision?.origin ?? null,
+          fallbackReasonCode:
+            blocked?.reasonCode ?? interruptedDecision?.reasonCode ?? "REDIRECT_BLOCKED",
+          redirectUrl: interruptedUrl ?? lastRedirectLocation,
         });
       }
       if (isHansonError(err)) {
@@ -297,9 +403,11 @@ export async function navigatePage(params: {
       await resetPageToBlank(page);
       tab.lastHttpStatus = null;
       interceptor.clearLastBlocked();
-      throw new HansonError("ORIGIN_NOT_ALLOWED", "Client-side redirect blocked by origin policy", {
-        origin: blockedDocument.origin,
-        reasonCode: blockedDocument.reasonCode,
+      throw buildBlockedRedirectError({
+        message: "Client-side redirect blocked by origin policy",
+        blockedOrigin: blockedDocument.origin,
+        fallbackReasonCode: blockedDocument.reasonCode,
+        redirectUrl: lastRedirectLocation,
       });
     }
 
@@ -311,9 +419,11 @@ export async function navigatePage(params: {
       await resetPageToBlank(page);
       tab.lastHttpStatus = null;
       interceptor.clearLastBlocked();
-      throw new HansonError("ORIGIN_NOT_ALLOWED", "Final navigation origin is not allowed by policy", {
-        origin: postCheck.origin ?? finalOrigin,
-        reasonCode: postCheck.reasonCode,
+      throw buildBlockedRedirectError({
+        message: "Final navigation origin is not allowed by policy",
+        blockedOrigin: postCheck.origin ?? finalOrigin,
+        fallbackReasonCode: postCheck.reasonCode,
+        redirectUrl: finalUrl,
       });
     }
 
@@ -329,9 +439,11 @@ export async function navigatePage(params: {
         await resetPageToBlank(page);
         tab.lastHttpStatus = null;
         interceptor.clearLastBlocked();
-        throw new HansonError("ORIGIN_NOT_ALLOWED", "Client-side redirect blocked by origin policy", {
-          origin: midBlockedDoc.origin,
-          reasonCode: midBlockedDoc.reasonCode,
+        throw buildBlockedRedirectError({
+          message: "Client-side redirect blocked by origin policy",
+          blockedOrigin: midBlockedDoc.origin,
+          fallbackReasonCode: midBlockedDoc.reasonCode,
+          redirectUrl: lastRedirectLocation,
         });
       }
 
@@ -341,14 +453,12 @@ export async function navigatePage(params: {
         await resetPageToBlank(page);
         tab.lastHttpStatus = null;
         interceptor.clearLastBlocked();
-        throw new HansonError(
-          "ORIGIN_NOT_ALLOWED",
-          "Final navigation origin is not allowed by policy",
-          {
-            origin: postAuthCheck.origin ?? postAuthOrigin,
-            reasonCode: postAuthCheck.reasonCode,
-          }
-        );
+        throw buildBlockedRedirectError({
+          message: "Final navigation origin is not allowed by policy",
+          blockedOrigin: postAuthCheck.origin ?? postAuthOrigin,
+          fallbackReasonCode: postAuthCheck.reasonCode,
+          redirectUrl: postAuthUrl,
+        });
       }
 
       if (latestMainFrameStatus !== null) {
@@ -380,14 +490,12 @@ export async function navigatePage(params: {
           await resetPageToBlank(page);
           tab.lastHttpStatus = null;
           interceptor.clearLastBlocked();
-          throw new HansonError(
-            "ORIGIN_NOT_ALLOWED",
-            "Client-side redirect blocked by origin policy",
-            {
-              origin: lateBlockedDoc.origin,
-              reasonCode: lateBlockedDoc.reasonCode,
-            }
-          );
+          throw buildBlockedRedirectError({
+            message: "Client-side redirect blocked by origin policy",
+            blockedOrigin: lateBlockedDoc.origin,
+            fallbackReasonCode: lateBlockedDoc.reasonCode,
+            redirectUrl: lastRedirectLocation,
+          });
         }
 
         const postSettleUrl = page.url();
@@ -397,14 +505,12 @@ export async function navigatePage(params: {
           await resetPageToBlank(page);
           tab.lastHttpStatus = null;
           interceptor.clearLastBlocked();
-          throw new HansonError(
-            "ORIGIN_NOT_ALLOWED",
-            "Final navigation origin is not allowed by policy",
-            {
-              origin: postSettleCheck.origin ?? postSettleOrigin,
-              reasonCode: postSettleCheck.reasonCode,
-            }
-          );
+          throw buildBlockedRedirectError({
+            message: "Final navigation origin is not allowed by policy",
+            blockedOrigin: postSettleCheck.origin ?? postSettleOrigin,
+            fallbackReasonCode: postSettleCheck.reasonCode,
+            redirectUrl: postSettleUrl,
+          });
         }
 
         if (latestMainFrameStatus !== null) {

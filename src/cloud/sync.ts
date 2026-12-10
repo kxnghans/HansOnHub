@@ -2,13 +2,20 @@ import { z } from "zod";
 import {
   CLOUD_TARGET_SUMMARY_MAX_CHARS,
   CloudApprovalDecisionSchema,
+  CloudRemotePolicySchema,
   validateSupabaseAnonKey,
   type CloudApprovalDecision,
   type CloudConfig,
   type CloudMetadataSnapshot,
+  type CloudRemotePolicy,
   type CloudSyncStatus,
 } from "../contracts/cloud";
-import { HansonError, SafeIdentifierSchema, parseCanonicalOrigin } from "../contracts/schemas";
+import {
+  HansonError,
+  InteractModeSchema,
+  SafeIdentifierSchema,
+  parseCanonicalOrigin,
+} from "../contracts/schemas";
 import { redactSensitiveValue } from "../core/redaction";
 import { buildCloudStatus } from "./config";
 import {
@@ -35,6 +42,7 @@ export interface PushSnapshotResult {
     policies: number;
     approvals: number;
     auditEvents: number;
+    blockedOrigins?: number;
   };
 }
 
@@ -61,6 +69,23 @@ const PostgrestApprovalRowSchema = z.object({
 });
 
 const PostgrestApprovalRowListSchema = z.array(PostgrestApprovalRowSchema);
+
+/** Raw PostgREST row shape returned by remote `node_policies` queries (`source = 'cloud'`). */
+const PostgrestRemotePolicyRowSchema = z.object({
+  id: z.string(),
+  node_id: z.string(),
+  client_id: z.string(),
+  profile_id: z.string(),
+  origin: z.string(),
+  read_allowed: z.boolean(),
+  interact_mode: InteractModeSchema,
+  expires_at: z.string().nullable().optional(),
+  revoked_at: z.string().nullable().optional(),
+  source: z.literal("cloud"),
+  updated_at: z.string().nullable().optional(),
+});
+
+const PostgrestRemotePolicyRowListSchema = z.array(PostgrestRemotePolicyRowSchema);
 
 /**
  * Redact any network error message before surfacing it to callers or logs so
@@ -442,6 +467,29 @@ export class SupabaseControlPlaneClient {
       assertOk(auditRes, "audit_events");
     }
 
+    // 6. Upsert blocked companion origins when present (canonical origin + counts only, zero URLs/PII).
+    if (snapshot.blockedOrigins && snapshot.blockedOrigins.length > 0) {
+      const blockedRows = snapshot.blockedOrigins.map((entry) => ({
+        node_id: snapshot.nodeId,
+        client_id: entry.clientId,
+        profile_id: entry.profileId,
+        origin: entry.origin,
+        resource_types: entry.resourceTypes,
+        hit_count: entry.count,
+        last_seen_at: entry.lastSeenAt,
+      }));
+      const { response: blockedRes } = await this.request(
+        "/rest/v1/node_blocked_origins?on_conflict=node_id,client_id,profile_id,origin",
+        {
+          method: "POST",
+          accessToken: trimmedToken,
+          prefer: "resolution=merge-duplicates,return=minimal",
+          body: blockedRows,
+        }
+      );
+      assertOk(blockedRes, "node_blocked_origins");
+    }
+
     return {
       synced: true,
       skipped: false,
@@ -452,6 +500,9 @@ export class SupabaseControlPlaneClient {
         policies: snapshot.policies.length,
         approvals: snapshot.approvals.length,
         auditEvents: snapshot.auditEvents.length,
+        ...(snapshot.blockedOrigins !== undefined
+          ? { blockedOrigins: snapshot.blockedOrigins.length }
+          : {}),
       },
     };
   }
@@ -544,5 +595,84 @@ export class SupabaseControlPlaneClient {
     }
 
     return decisions;
+  }
+
+  /**
+   * Pull cloud-managed origin policies (`source = 'cloud'`) for the configured node so grants
+   * and revocations made in Beta Console reconcile down into local SQLite.
+   * Returns an empty list with ZERO network calls in Guest Mode.
+   */
+  async pullRemotePolicies(accessToken: string, nodeId?: string): Promise<CloudRemotePolicy[]> {
+    if (this.config === null) {
+      return [];
+    }
+
+    const configuredNodeId = this.requireConfiguredNodeId();
+
+    const trimmedToken = accessToken.trim();
+    if (trimmedToken.length === 0) {
+      throw new HansonError("UNAUTHORIZED", "Operator access token is required for cloud sync");
+    }
+
+    let targetNodeId = configuredNodeId;
+    if (nodeId !== undefined) {
+      const parsedNodeId = SafeIdentifierSchema.safeParse(nodeId);
+      if (!parsedNodeId.success) {
+        throw new HansonError("VALIDATION_ERROR", "Invalid nodeId for remote policy pull");
+      }
+      targetNodeId = parsedNodeId.data;
+    }
+    if (targetNodeId !== configuredNodeId) {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "Requested nodeId does not match configured HANSONHUB_CLOUD_NODE_ID"
+      );
+    }
+
+    const selectColumns =
+      "id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,expires_at,revoked_at,source,updated_at";
+    const { response, json: rawJson } = await this.request(
+      `/rest/v1/node_policies?node_id=eq.${encodeURIComponent(targetNodeId)}&source=eq.cloud&select=${selectColumns}&order=updated_at.asc`,
+      {
+        method: "GET",
+        accessToken: trimmedToken,
+        expectJson: true,
+      }
+    );
+
+    if (!response.ok) {
+      throw new HansonError(
+        response.status === 401 || response.status === 403 ? "UNAUTHORIZED" : "INTERNAL_ERROR",
+        `Failed to pull remote cloud policies (HTTP ${response.status})`
+      );
+    }
+
+    const parsedRows = PostgrestRemotePolicyRowListSchema.safeParse(rawJson);
+    if (!parsedRows.success) {
+      throw new HansonError("VALIDATION_ERROR", "Unexpected remote policy payload from cloud");
+    }
+
+    const policies: CloudRemotePolicy[] = [];
+    for (const row of parsedRows.data) {
+      if (row.node_id !== configuredNodeId) {
+        continue;
+      }
+      const parsedPolicy = CloudRemotePolicySchema.parse({
+        id: row.id,
+        nodeId: row.node_id,
+        clientId: row.client_id,
+        profileId: row.profile_id,
+        origin: parseCanonicalOrigin(row.origin),
+        readAllowed: row.read_allowed,
+        interactMode: row.interact_mode,
+        expiresAt: row.expires_at ?? null,
+        revokedAt: row.revoked_at ?? null,
+        source: row.source,
+        updatedAt: row.updated_at ?? null,
+      });
+      policies.push(parsedPolicy);
+    }
+
+    return policies;
   }
 }
