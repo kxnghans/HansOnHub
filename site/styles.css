@@ -1302,6 +1302,32 @@ body[data-direction="lab"] .hero h1 {
   font-size: 14px;
 }
 
+.field input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  min-height: 0;
+  padding: 0;
+  margin: 0;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+
+.field-checkbox {
+  align-content: end;
+}
+
+.checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 42px;
+  padding: 8px 12px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  cursor: pointer;
+}
+
 .field input:focus-visible,
 .field select:focus-visible {
   border-color: var(--accent);
@@ -1349,8 +1375,28 @@ body[data-direction="lab"] .hero h1 {
   background: color-mix(in srgb, var(--surface-alt) 85%, var(--surface));
 }
 
+.oauth-url-card,
+.cli-pair-card {
+  border-color: color-mix(in srgb, var(--accent) 52%, var(--line));
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--accent-wash) 42%, var(--surface)) 0%,
+    var(--surface) 100%
+  );
+}
+
+.cli-pair-done {
+  border-color: var(--accent);
+}
+
+.grant-form {
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line);
+}
+
 .node-list,
-.approval-list {
+.approval-list,
+.policy-list {
   display: grid;
   gap: 12px;
 }

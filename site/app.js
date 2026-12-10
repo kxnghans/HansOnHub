@@ -17,6 +17,7 @@
 
   const RELAY_BASE_URL = "https://hansonhub-relay.hansoncreation.workers.dev";
   const RELAY_HEALTH_URL = `${RELAY_BASE_URL}/health`;
+  const RELAY_MCP_URL = `${RELAY_BASE_URL}/mcp`;
 
   /* Theme stays in localStorage; auth sessions and console keys stay strictly in sessionStorage. */
   const DIRECTION_STORAGE_KEY = "hansonhub.site.direction";
@@ -25,6 +26,11 @@
   const CONSOLE_PUBKEY_SESSION_PREFIX = "hansonhub.beta.pubkey.";
   const FETCH_TIMEOUT_MS = 10000;
   const NODE_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+  const CLI_STATE_PATTERN = /^[A-Za-z0-9]{1,256}$/;
+  const PKCE_CHALLENGE_PATTERN = /^[A-Za-z0-9_-]{43,128}$/;
+  const SAFE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
+  const CANONICAL_ORIGIN_PATTERN =
+    /^https?:\/\/(\[[0-9a-fA-F:]+\]|[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*)(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?$/;
 
   const PUBLIC_PAGES = {
     home: "Home",
@@ -36,6 +42,11 @@
     releases: "Releases",
     roadmap: "Roadmap",
     console: "Beta Console",
+  };
+
+  const ROUTE_TITLES = {
+    ...PUBLIC_PAGES,
+    oauth: "Authorize MCP Client",
   };
 
   const DIRECTIONS = {
@@ -234,6 +245,8 @@
     setup:
       "git clone https://github.com/kxnghans/HansOnHub.git && cd HansOnHub && bun install && bun run cli -- up",
     doctor: "hansonhub doctor --fix",
+    cliLogin: "hansonhub login",
+    universalMcpUrl: RELAY_MCP_URL,
     cloudStatus: "hansonhub cloud status",
     pairCli: 'hansonhub pair --node-id my-workstation --name "My Workstation"',
     http: JSON.stringify(
@@ -304,12 +317,25 @@
     nodes: [],
     profiles: [],
     approvals: [],
+    policies: [],
+    blockedOrigins: [],
+    oauthTokens: [],
     pairBusy: false,
     activePairingReveal: null,
     rotatingNodeId: null,
     confirmRevokeNodeId: null,
     revokingNodeId: null,
     decidingApprovalId: null,
+    cliPairBusy: false,
+    cliPairError: "",
+    cliPairSuccess: null,
+    oauthBusy: false,
+    oauthError: "",
+    grantBusy: false,
+    grantNodeId: "",
+    revokingPolicyId: null,
+    allowingBlockedKey: null,
+    revokingOAuthTokenId: null,
     exportBusy: false,
     exportSummary: "",
     confirmPurge: false,
@@ -670,6 +696,38 @@
     );
   }
 
+  /* Universal OAuth 2.1 MCP URL panel shared between Quick Start (#docs) and Beta Console (#console). */
+  function buildUniversalMcpPanel() {
+    return el(
+      "section",
+      {
+        className: "panel oauth-url-card",
+        attrs: { "aria-labelledby": "universal-mcp-heading" },
+      },
+      el(
+        "div",
+        { className: "agent-prompt-head" },
+        el(
+          "div",
+          null,
+          el("p", { className: "eyebrow", text: "OAuth 2.1 + PKCE" }),
+          el("h2", { id: "universal-mcp-heading", text: "Universal MCP OAuth URL" }),
+          el("p", {
+            className: "muted",
+            text: "OAuth-compatible MCP clients (Executor, Claude, Cursor, Codex) only need this one URL. Run hansonhub login once on your computer, add this URL in your client, pick your node during sign-in, and approve exact site origins.",
+          })
+        ),
+        el("button", {
+          className: "button primary small",
+          text: "Copy URL",
+          attrs: { type: "button" },
+          dataset: { copy: "universalMcpUrl", copyLabel: "Copy URL" },
+        })
+      ),
+      el("pre", { className: "agent-prompt-code" }, el("code", { text: RELAY_MCP_URL }))
+    );
+  }
+
   function formatTimestamp(isoString) {
     if (!isoString) {
       return "Never";
@@ -1015,6 +1073,7 @@
         "div",
         { className: "page-stack" },
         buildAgentPromptCard(),
+        buildUniversalMcpPanel(),
         el(
           "div",
           { className: "page-columns" },
@@ -1023,12 +1082,13 @@
             { className: "stack" },
             terminalEl("npxUp", "Run with npx (once published on npm)"),
             terminalEl("setup", "Install and start from source (beta testers)", true),
+            terminalEl("cliLogin", "Pair your computer in one command (browser sign-in)"),
             panelEl("First approved read", [
               listEl("ol", [
-                "Open the Guest Console link printed by hansonhub up (or run npx hansonhub init --auto).",
+                "Run hansonhub login (or hansonhub up for local-only Guest Console) to pair your machine.",
                 "Launch a browser profile and sign in to your site normally.",
-                "Grant your MCP client read access to that origin (and 1-click allow any needed SPA companion origin).",
-                "Add the MCP config below to your assistant, then run navigate and read_page.",
+                "Connect your OAuth MCP client with the Universal MCP OAuth URL above (or use local HTTP/stdio config below).",
+                "Grant your client read access to that exact origin (and 1-click allow any needed SPA companion origin).",
               ]),
             ]),
             panelEl("MCP client config", [
@@ -1368,6 +1428,236 @@
     ];
   }
 
+  /* Hash + query parameter parsing and strict validation for CLI login, OAuth 2.1, and origin grants. */
+  function parseLocationHash() {
+    const raw = window.location.hash.replace(/^#/, "");
+    const queryIndex = raw.indexOf("?");
+    if (queryIndex === -1) {
+      return { routeName: raw, hashParams: new URLSearchParams() };
+    }
+    return {
+      routeName: raw.slice(0, queryIndex),
+      hashParams: new URLSearchParams(raw.slice(queryIndex + 1)),
+    };
+  }
+
+  function getMergedRouteParams() {
+    const merged = new URLSearchParams(window.location.search);
+    const { hashParams } = parseLocationHash();
+    for (const [key, value] of hashParams.entries()) {
+      merged.set(key, value);
+    }
+    return merged;
+  }
+
+  function detectBrowserPlatform() {
+    const ua = String(navigator.userAgent || "").toLowerCase();
+    if (ua.includes("windows")) {
+      return "windows";
+    }
+    if (ua.includes("mac os") || ua.includes("macintosh")) {
+      return "macos";
+    }
+    if (ua.includes("linux")) {
+      return "linux";
+    }
+    return "unknown";
+  }
+
+  function sanitizeSuggestedNodeId(raw) {
+    const cleaned = String(raw || "")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "-")
+      .replace(/^[^a-z0-9]+/, "")
+      .slice(0, 64);
+    return NODE_ID_PATTERN.test(cleaned) ? cleaned : "workstation-main";
+  }
+
+  function parseCliPairingParams() {
+    const params = getMergedRouteParams();
+    const rawPort = params.get("cli_port");
+    const rawState = params.get("cli_state");
+    if (rawPort === null && rawState === null) {
+      return null;
+    }
+    const portStr = String(rawPort || "").trim();
+    const stateStr = String(rawState || "").trim();
+    if (!/^\d{4,5}$/.test(portStr)) {
+      return {
+        valid: false,
+        error: "CLI pairing link has an invalid cli_port (expected an integer between 1024 and 65535).",
+      };
+    }
+    const port = Number.parseInt(portStr, 10);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+      return {
+        valid: false,
+        error: "CLI pairing link port must be between 1024 and 65535.",
+      };
+    }
+    if (!CLI_STATE_PATTERN.test(stateStr)) {
+      return {
+        valid: false,
+        error: "CLI pairing link has an invalid or missing cli_state token.",
+      };
+    }
+    return {
+      valid: true,
+      port,
+      state: stateStr,
+      suggestedNodeId: sanitizeSuggestedNodeId(params.get("node_id") || ""),
+    };
+  }
+
+  function isValidOAuthRedirectUri(rawUri) {
+    const trimmed = String(rawUri || "").trim();
+    if (!trimmed) {
+      return false;
+    }
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return false;
+    }
+    if (parsed.username || parsed.password) {
+      return false;
+    }
+    if (parsed.protocol === "https:") {
+      return Boolean(parsed.hostname);
+    }
+    if (parsed.protocol === "http:") {
+      const host = parsed.hostname.toLowerCase();
+      return host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
+    }
+    return false;
+  }
+
+  function inferOAuthClientLabel(clientNameParam, redirectUri) {
+    const explicit = String(clientNameParam || "").trim().slice(0, 80);
+    if (explicit) {
+      return explicit;
+    }
+    try {
+      const host = new URL(redirectUri).hostname.toLowerCase();
+      if (host.includes("claude")) {
+        return "Claude";
+      }
+      if (host.includes("cursor")) {
+        return "Cursor";
+      }
+      if (host.includes("openai") || host.includes("chatgpt")) {
+        return "Codex / ChatGPT";
+      }
+      if (host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1") {
+        return "Local MCP Client";
+      }
+      return host.slice(0, 80);
+    } catch {
+      return "MCP Client";
+    }
+  }
+
+  function parseOAuthRequestParams() {
+    const params = getMergedRouteParams();
+    const responseType = (params.get("response_type") || "").trim();
+    const clientId = (params.get("client_id") || "").trim();
+    const redirectUri = (params.get("redirect_uri") || "").trim();
+    const state = params.get("state") || "";
+    const codeChallenge = (params.get("code_challenge") || "").trim();
+    const codeChallengeMethod = (params.get("code_challenge_method") || "").trim();
+    const scope = (params.get("scope") || "mcp").trim() || "mcp";
+
+    if (responseType && responseType !== "code") {
+      return { valid: false, error: 'Unsupported response_type. Only "code" is accepted.' };
+    }
+    if (!clientId || clientId.length > 128) {
+      return { valid: false, error: "Missing or invalid client_id parameter." };
+    }
+    if (codeChallengeMethod !== "S256") {
+      return { valid: false, error: "PKCE code_challenge_method must be S256." };
+    }
+    if (!PKCE_CHALLENGE_PATTERN.test(codeChallenge)) {
+      return {
+        valid: false,
+        error: "Missing or invalid PKCE code_challenge (expected 43 to 128 base64url characters).",
+      };
+    }
+    if (!isValidOAuthRedirectUri(redirectUri)) {
+      return {
+        valid: false,
+        error: "Invalid redirect_uri. Only https:// or loopback http:// redirect URIs are allowed.",
+      };
+    }
+
+    return {
+      valid: true,
+      clientId,
+      redirectUri,
+      state,
+      codeChallenge,
+      codeChallengeMethod: "S256",
+      scope,
+      suggestedClientName: inferOAuthClientLabel(params.get("client_name"), redirectUri),
+    };
+  }
+
+  function parseCanonicalOrigin(rawInput) {
+    const trimmed = String(rawInput || "").trim();
+    if (!trimmed || !/^https?:\/\//i.test(trimmed)) {
+      return null;
+    }
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+      return null;
+    }
+    if (parsed.pathname && parsed.pathname !== "/") {
+      return null;
+    }
+    const canonical = parsed.origin.toLowerCase();
+    if (!CANONICAL_ORIGIN_PATTERN.test(canonical)) {
+      return null;
+    }
+    if (
+      (parsed.protocol === "http:" && canonical.endsWith(":80")) ||
+      (parsed.protocol === "https:" && canonical.endsWith(":443"))
+    ) {
+      return null;
+    }
+    return canonical;
+  }
+
+  function generateCloudPolicyId() {
+    if (window.crypto && typeof window.crypto.randomUUID === "function") {
+      return `pol_cloud_${window.crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    }
+    const bytes = new Uint8Array(8);
+    if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+      window.crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < bytes.length; i += 1) {
+        bytes[i] = Math.floor(Math.random() * 256);
+      }
+    }
+    return `pol_cloud_${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+  }
+
+  function isSchemaUnavailableError(error) {
+    if (!(error instanceof Error)) {
+      return false;
+    }
+    return /does not exist|schema cache|404|could not find the table/i.test(error.message);
+  }
+
   /* Zero-dependency Supabase Auth / PostgREST / RPC client helpers for the Hosted Beta Console. */
   async function fetchWithTimeout(url, options) {
     const controller = new AbortController();
@@ -1509,14 +1799,25 @@
     consoleState.nodes = [];
     consoleState.profiles = [];
     consoleState.approvals = [];
+    consoleState.policies = [];
+    consoleState.blockedOrigins = [];
+    consoleState.oauthTokens = [];
     consoleState.confirmRevokeNodeId = null;
     consoleState.confirmPurge = false;
+    consoleState.cliPairError = "";
+    consoleState.cliPairSuccess = null;
+    consoleState.oauthError = "";
+    consoleState.grantNodeId = "";
     consoleState.exportSummary = "";
     saveStoredSession(consoleState.env, null);
     if (message) {
       consoleState.authMessage = message;
       consoleState.authTone = "warn";
     }
+  }
+
+  function isControlPlaneRoute(route) {
+    return route === "console" || route === "oauth";
   }
 
   /* Check live Cloudflare Workers relay health with graceful CORS fallback. */
@@ -1527,7 +1828,7 @@
       detail: RELAY_HEALTH_URL,
       tone: "",
     };
-    if (currentRoute() === "console") {
+    if (isControlPlaneRoute(currentRoute())) {
       render();
     }
     const started = performance.now();
@@ -1577,12 +1878,12 @@
         };
       }
     }
-    if (currentRoute() === "console") {
+    if (isControlPlaneRoute(currentRoute())) {
       render();
     }
   }
 
-  /* Fetch RLS-scoped nodes, profiles, and pending write approvals. */
+  /* Fetch RLS-scoped nodes, profiles, approvals, remote policies, blocked origins, and OAuth tokens. */
   async function loadConsoleData() {
     if (!consoleState.session) {
       return;
@@ -1606,7 +1907,48 @@
         }
       };
 
-      const [nodes, profiles, approvals] = await Promise.all([
+      const fetchPolicies = async () => {
+        try {
+          return await supabaseRequest(
+            "/rest/v1/node_policies?select=id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,source,expires_at,created_at,updated_at,revoked_at&order=created_at.desc"
+          );
+        } catch (err) {
+          if (err instanceof Error && /source|updated_at/i.test(err.message)) {
+            return await supabaseRequest(
+              "/rest/v1/node_policies?select=id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,expires_at,created_at,revoked_at&order=created_at.desc"
+            );
+          }
+          throw err;
+        }
+      };
+
+      const fetchBlockedOrigins = async () => {
+        try {
+          return await supabaseRequest(
+            "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,resource_types,hit_count,last_seen_at&order=last_seen_at.desc"
+          );
+        } catch (err) {
+          if (isSchemaUnavailableError(err)) {
+            return [];
+          }
+          throw err;
+        }
+      };
+
+      const fetchOAuthTokens = async () => {
+        try {
+          return await supabaseRequest(
+            "/rest/v1/oauth_access_tokens?select=id,token_prefix,node_id,oauth_client_id,mcp_client_id,client_name,scope,expires_at,revoked_at,created_at&order=created_at.desc"
+          );
+        } catch (err) {
+          if (isSchemaUnavailableError(err)) {
+            return [];
+          }
+          throw err;
+        }
+      };
+
+      const [nodes, profiles, approvals, policies, blockedOrigins, oauthTokens] = await Promise.all([
         fetchNodes(),
         supabaseRequest(
           "/rest/v1/node_profiles?select=node_id,profile_id,display_name,health_status,last_health_check_at,updated_at&order=updated_at.desc"
@@ -1614,16 +1956,30 @@
         supabaseRequest(
           "/rest/v1/approval_requests?status=eq.pending&select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,expires_at,created_at&order=created_at.desc"
         ),
+        fetchPolicies(),
+        fetchBlockedOrigins(),
+        fetchOAuthTokens(),
       ]);
       consoleState.nodes = Array.isArray(nodes) ? nodes : [];
       consoleState.profiles = Array.isArray(profiles) ? profiles : [];
       consoleState.approvals = Array.isArray(approvals) ? approvals : [];
+      consoleState.policies = Array.isArray(policies) ? policies : [];
+      consoleState.blockedOrigins = Array.isArray(blockedOrigins) ? blockedOrigins : [];
+      consoleState.oauthTokens = Array.isArray(oauthTokens) ? oauthTokens : [];
+
+      const activeNodes = consoleState.nodes.filter((node) => node.status !== "revoked");
+      if (
+        !consoleState.grantNodeId ||
+        !activeNodes.some((node) => node.id === consoleState.grantNodeId)
+      ) {
+        consoleState.grantNodeId = activeNodes[0]?.id || "";
+      }
     } catch (error) {
       consoleState.dataError =
         error instanceof Error ? error.message : "Failed to load Beta Console data.";
     } finally {
       consoleState.loadingData = false;
-      if (currentRoute() === "console") {
+      if (isControlPlaneRoute(currentRoute())) {
         render();
       }
     }
@@ -1726,7 +2082,7 @@
       consoleState.authTone = "danger";
     } finally {
       consoleState.authBusy = false;
-      if (currentRoute() === "console") {
+      if (isControlPlaneRoute(currentRoute())) {
         render();
       }
     }
@@ -2001,6 +2357,406 @@
       consoleState.noticeTone = "danger";
     } finally {
       consoleState.purgeBusy = false;
+      if (currentRoute() === "console") {
+        render();
+      }
+    }
+  }
+
+  /* Authorize a local CLI login callback by issuing a node token and posting it to 127.0.0.1. */
+  async function handleCliPairSubmit(form) {
+    if (consoleState.cliPairBusy) {
+      return;
+    }
+    const cliParams = parseCliPairingParams();
+    if (!cliParams || !cliParams.valid) {
+      consoleState.cliPairError = cliParams?.error || "CLI pairing parameters are missing.";
+      render();
+      return;
+    }
+
+    const formData = new FormData(form);
+    const nodeId = String(formData.get("nodeId") || "").trim().toLowerCase();
+    const rawName = String(formData.get("name") || "").trim();
+    const name = rawName || nodeId;
+    const platform = String(formData.get("platform") || detectBrowserPlatform()).trim() || "unknown";
+
+    if (!NODE_ID_PATTERN.test(nodeId)) {
+      consoleState.cliPairError =
+        "Node ID must start with a lowercase letter or digit and use only a-z, 0-9, -, or _ (max 64 chars).";
+      render();
+      return;
+    }
+
+    consoleState.cliPairBusy = true;
+    consoleState.cliPairError = "";
+    render();
+
+    let pairingToken = "";
+    try {
+      const cfg = getActiveEnvConfig();
+      const freshSession = await ensureFreshSession();
+      if (!freshSession) {
+        throw new Error("Sign in to authorize this local computer.");
+      }
+
+      const data = await supabaseRequest("/rest/v1/rpc/issue_node_pairing_token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          p_node_id: nodeId,
+          p_name: name,
+          p_platform: platform,
+          p_daemon_version: "0.1.0",
+          p_ttl_hours: 720,
+        }),
+      });
+      if (!data || typeof data.pairing_token !== "string" || !data.pairing_token) {
+        throw new Error("Pairing RPC did not return a pairing token.");
+      }
+      const resolvedNodeId = data.node_id || nodeId;
+      pairingToken = data.pairing_token;
+      data.pairing_token = "";
+
+      const callbackUrl = `http://127.0.0.1:${cliParams.port}/callback`;
+      const callbackResponse = await fetchWithTimeout(callbackUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          state: cliParams.state,
+          nodeId: resolvedNodeId,
+          pairingToken,
+          relayUrl: RELAY_BASE_URL,
+          supabaseUrl: cfg.url,
+          supabaseAnonKey: cfg.publishableKey,
+          accessToken: freshSession.access_token,
+        }),
+      });
+      if (!callbackResponse.ok) {
+        const callbackBody = await parseJsonSafe(callbackResponse);
+        throw new Error(
+          extractApiError(callbackBody, callbackResponse.status) +
+            " Re-run hansonhub login if the CLI listener expired."
+        );
+      }
+
+      consoleState.cliPairSuccess = {
+        state: cliParams.state,
+        nodeId: resolvedNodeId,
+      };
+      consoleState.notice = `Local computer ${resolvedNodeId} paired via CLI callback.`;
+      consoleState.noticeTone = "good";
+      feedbackRegion.textContent = "Local computer paired. You can close this tab and run hansonhub up.";
+      await loadConsoleData();
+    } catch (error) {
+      consoleState.cliPairError =
+        error instanceof Error
+          ? error.message
+          : "Could not complete local CLI pairing. Confirm hansonhub login is still running.";
+    } finally {
+      pairingToken = "";
+      consoleState.cliPairBusy = false;
+      if (currentRoute() === "console") {
+        render();
+      }
+    }
+  }
+
+  /* OAuth 2.1 consent approval: mint a short-lived PKCE code and redirect back to the client. */
+  async function handleOAuthAuthorize(form) {
+    if (consoleState.oauthBusy) {
+      return;
+    }
+    const oauthParams = parseOAuthRequestParams();
+    if (!oauthParams.valid) {
+      consoleState.oauthError = oauthParams.error;
+      render();
+      return;
+    }
+
+    const formData = new FormData(form);
+    const nodeId = String(formData.get("nodeId") || "").trim().toLowerCase();
+    const clientName = String(formData.get("clientName") || "").trim();
+
+    if (!NODE_ID_PATTERN.test(nodeId)) {
+      consoleState.oauthError = "Select a valid paired node before authorizing.";
+      render();
+      return;
+    }
+    if (!clientName || clientName.length > 80) {
+      consoleState.oauthError = "Enter a client label between 1 and 80 characters.";
+      render();
+      return;
+    }
+
+    consoleState.oauthBusy = true;
+    consoleState.oauthError = "";
+    render();
+    try {
+      const data = await supabaseRequest("/rest/v1/rpc/create_oauth_authorization_code", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          p_node_id: nodeId,
+          p_oauth_client_id: oauthParams.clientId,
+          p_client_name: clientName,
+          p_redirect_uri: oauthParams.redirectUri,
+          p_code_challenge: oauthParams.codeChallenge,
+          p_scope: oauthParams.scope,
+        }),
+      });
+      if (!data || typeof data.code !== "string" || !data.code) {
+        throw new Error("Authorization server did not return an authorization code.");
+      }
+
+      const redirectUrl = new URL(oauthParams.redirectUri);
+      redirectUrl.searchParams.set("code", data.code);
+      if (oauthParams.state) {
+        redirectUrl.searchParams.set("state", oauthParams.state);
+      }
+      feedbackRegion.textContent = "Authorized. Redirecting back to your MCP client.";
+      window.location.assign(redirectUrl.toString());
+    } catch (error) {
+      consoleState.oauthError =
+        error instanceof Error ? error.message : "Could not authorize MCP client.";
+      consoleState.oauthBusy = false;
+      if (currentRoute() === "oauth") {
+        render();
+      }
+    }
+  }
+
+  function handleOAuthCancel() {
+    const oauthParams = parseOAuthRequestParams();
+    if (!oauthParams.valid) {
+      return;
+    }
+    const redirectUrl = new URL(oauthParams.redirectUri);
+    redirectUrl.searchParams.set("error", "access_denied");
+    if (oauthParams.state) {
+      redirectUrl.searchParams.set("state", oauthParams.state);
+    }
+    window.location.assign(redirectUrl.toString());
+  }
+
+  /* Add a cloud-sourced canonical origin policy row synced back to the target daemon. */
+  async function handleAddGrantSubmit(form) {
+    if (consoleState.grantBusy) {
+      return;
+    }
+    const formData = new FormData(form);
+    const nodeId = String(formData.get("nodeId") || "").trim().toLowerCase();
+    const profileId = String(formData.get("profileId") || "").trim();
+    const clientId = String(formData.get("clientId") || "").trim();
+    const canonicalOrigin = parseCanonicalOrigin(formData.get("origin"));
+    const readAllowed = formData.get("readAllowed") === "on";
+    const interactMode = String(formData.get("interactMode") || "deny").trim();
+
+    if (!NODE_ID_PATTERN.test(nodeId)) {
+      consoleState.notice = "Select a valid paired node for the origin grant.";
+      consoleState.noticeTone = "danger";
+      render();
+      return;
+    }
+    if (!SAFE_ID_PATTERN.test(profileId)) {
+      consoleState.notice =
+        "Choose a synced browser profile ID (start your daemon with hansonhub up to sync profiles).";
+      consoleState.noticeTone = "danger";
+      render();
+      return;
+    }
+    if (!SAFE_ID_PATTERN.test(clientId)) {
+      consoleState.notice =
+        "Enter a valid MCP client ID (letters, digits, dot, underscore, colon, or hyphen).";
+      consoleState.noticeTone = "danger";
+      render();
+      return;
+    }
+    if (!canonicalOrigin) {
+      consoleState.notice =
+        "Enter a valid canonical origin only, such as https://vendor.example (no path, query, or default port).";
+      consoleState.noticeTone = "danger";
+      render();
+      return;
+    }
+    if (interactMode !== "deny" && interactMode !== "approve" && interactMode !== "allow") {
+      consoleState.notice = "Interact mode must be deny, approve, or allow.";
+      consoleState.noticeTone = "danger";
+      render();
+      return;
+    }
+
+    consoleState.grantBusy = true;
+    consoleState.notice = "";
+    render();
+    try {
+      await supabaseRequest("/rest/v1/node_policies", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Prefer: "return=representation",
+        },
+        body: JSON.stringify({
+          id: generateCloudPolicyId(),
+          node_id: nodeId,
+          client_id: clientId,
+          profile_id: profileId,
+          origin: canonicalOrigin,
+          read_allowed: readAllowed,
+          interact_mode: interactMode,
+          source: "cloud",
+          updated_at: new Date().toISOString(),
+        }),
+      });
+      consoleState.grantNodeId = nodeId;
+      consoleState.notice = `Added remote grant for ${canonicalOrigin} on ${nodeId}.`;
+      consoleState.noticeTone = "good";
+      feedbackRegion.textContent = `Origin grant added for ${canonicalOrigin}.`;
+      await loadConsoleData();
+    } catch (error) {
+      consoleState.notice =
+        error instanceof Error ? error.message : "Could not add remote origin grant.";
+      consoleState.noticeTone = "danger";
+    } finally {
+      consoleState.grantBusy = false;
+      if (currentRoute() === "console") {
+        render();
+      }
+    }
+  }
+
+  /* Revoke a remote origin policy by stamping revoked_at and marking source=cloud for daemon sync. */
+  async function handleRevokePolicy(policyId) {
+    if (consoleState.revokingPolicyId) {
+      return;
+    }
+    consoleState.revokingPolicyId = policyId;
+    consoleState.notice = "";
+    render();
+    const nowIso = new Date().toISOString();
+    try {
+      try {
+        await supabaseRequest(`/rest/v1/node_policies?id=eq.${encodeURIComponent(policyId)}`, {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Prefer: "return=representation",
+          },
+          body: JSON.stringify({
+            revoked_at: nowIso,
+            source: "cloud",
+            updated_at: nowIso,
+          }),
+        });
+      } catch (err) {
+        if (err instanceof Error && /source|updated_at/i.test(err.message)) {
+          await supabaseRequest(`/rest/v1/node_policies?id=eq.${encodeURIComponent(policyId)}`, {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              Prefer: "return=representation",
+            },
+            body: JSON.stringify({ revoked_at: nowIso }),
+          });
+        } else {
+          throw err;
+        }
+      }
+      consoleState.notice = `Revoked origin grant ${policyId}.`;
+      consoleState.noticeTone = "warn";
+      feedbackRegion.textContent = "Origin grant revoked.";
+      await loadConsoleData();
+    } catch (error) {
+      consoleState.notice =
+        error instanceof Error ? error.message : "Could not revoke origin grant.";
+      consoleState.noticeTone = "danger";
+    } finally {
+      consoleState.revokingPolicyId = null;
+      if (currentRoute() === "console") {
+        render();
+      }
+    }
+  }
+
+  /* 1-click allow read-only for a blocked SPA companion origin and delete the blocked notice row. */
+  async function handleAllowBlockedOrigin(nodeId, clientId, profileId, origin) {
+    const key = `${nodeId}|${clientId}|${profileId}|${origin}`;
+    if (consoleState.allowingBlockedKey) {
+      return;
+    }
+    const canonicalOrigin = parseCanonicalOrigin(origin);
+    if (!canonicalOrigin) {
+      consoleState.notice = "Blocked origin is not a valid canonical origin.";
+      consoleState.noticeTone = "danger";
+      render();
+      return;
+    }
+    consoleState.allowingBlockedKey = key;
+    consoleState.notice = "";
+    render();
+    try {
+      await supabaseRequest("/rest/v1/node_policies", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Prefer: "return=representation",
+        },
+        body: JSON.stringify({
+          id: generateCloudPolicyId(),
+          node_id: nodeId,
+          client_id: clientId,
+          profile_id: profileId,
+          origin: canonicalOrigin,
+          read_allowed: true,
+          interact_mode: "deny",
+          source: "cloud",
+          updated_at: new Date().toISOString(),
+        }),
+      });
+      await supabaseRequest(
+        `/rest/v1/node_blocked_origins?node_id=eq.${encodeURIComponent(nodeId)}&client_id=eq.${encodeURIComponent(clientId)}&profile_id=eq.${encodeURIComponent(profileId)}&origin=eq.${encodeURIComponent(canonicalOrigin)}`,
+        { method: "DELETE" }
+      );
+      consoleState.notice = `Allowed read-only access for companion origin ${canonicalOrigin}.`;
+      consoleState.noticeTone = "good";
+      feedbackRegion.textContent = `Allowed read-only access for ${canonicalOrigin}.`;
+      await loadConsoleData();
+    } catch (error) {
+      consoleState.notice =
+        error instanceof Error ? error.message : "Could not allow blocked companion origin.";
+      consoleState.noticeTone = "danger";
+    } finally {
+      consoleState.allowingBlockedKey = null;
+      if (currentRoute() === "console") {
+        render();
+      }
+    }
+  }
+
+  /* Revoke an OAuth 2.1 access token via the authenticated revoke_oauth_token RPC. */
+  async function handleRevokeOAuthToken(tokenId, clientName) {
+    if (consoleState.revokingOAuthTokenId) {
+      return;
+    }
+    consoleState.revokingOAuthTokenId = tokenId;
+    consoleState.notice = "";
+    render();
+    try {
+      await supabaseRequest("/rest/v1/rpc/revoke_oauth_token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ p_token_id: tokenId }),
+      });
+      consoleState.notice = `Revoked OAuth client token for ${clientName || tokenId}.`;
+      consoleState.noticeTone = "warn";
+      feedbackRegion.textContent = "OAuth client token revoked.";
+      await loadConsoleData();
+    } catch (error) {
+      consoleState.notice =
+        error instanceof Error ? error.message : "Could not revoke OAuth client token.";
+      consoleState.noticeTone = "danger";
+    } finally {
+      consoleState.revokingOAuthTokenId = null;
       if (currentRoute() === "console") {
         render();
       }
@@ -2541,7 +3297,872 @@
     ]);
   }
 
-  function buildConsoleSignedInView() {
+  /* Build a lookup map from MCP client ID to friendly OAuth client name for grants and blocked notices. */
+  function buildClientLabelMap() {
+    const map = new Map();
+    for (const token of consoleState.oauthTokens) {
+      if (token.mcp_client_id && token.client_name && !map.has(token.mcp_client_id)) {
+        map.set(token.mcp_client_id, token.client_name);
+      }
+    }
+    return map;
+  }
+
+  /* CLI browser pairing card rendered at the top of #console when cli_port & cli_state are present. */
+  function buildCliPairingCard(cliParams) {
+    if (!cliParams) {
+      return null;
+    }
+    if (!cliParams.valid) {
+      return el(
+        "section",
+        { className: "panel cli-pair-card", attrs: { role: "alert" } },
+        el("p", { className: "eyebrow", text: "CLI pairing" }),
+        el("h2", { text: "Invalid CLI pairing link" }),
+        el("p", { className: "console-notice danger", text: cliParams.error })
+      );
+    }
+
+    if (consoleState.cliPairSuccess && consoleState.cliPairSuccess.state === cliParams.state) {
+      return el(
+        "section",
+        {
+          className: "panel cli-pair-card cli-pair-done",
+          attrs: { role: "status", "aria-labelledby": "cli-pair-success-heading" },
+        },
+        el(
+          "div",
+          { className: "node-head" },
+          el(
+            "div",
+            null,
+            el("p", { className: "eyebrow", text: "CLI pairing complete" }),
+            el("h2", { id: "cli-pair-success-heading", text: "Authorize Local Computer" })
+          ),
+          badgeEl(`Node: ${consoleState.cliPairSuccess.nodeId}`, "good")
+        ),
+        el(
+          "p",
+          { className: "console-notice good" },
+          "Local computer paired! You can close this tab and run ",
+          el("code", { text: "hansonhub up" }),
+          "."
+        )
+      );
+    }
+
+    const detectedPlatform = detectBrowserPlatform();
+    const platformOptions = [
+      ["windows", "Windows"],
+      ["macos", "macOS"],
+      ["linux", "Linux"],
+      ["unknown", "Other"],
+    ];
+
+    return el(
+      "section",
+      {
+        className: "panel cli-pair-card",
+        attrs: { "aria-labelledby": "cli-pair-heading", role: "region" },
+      },
+      el(
+        "div",
+        { className: "node-head" },
+        el(
+          "div",
+          null,
+          el("p", { className: "eyebrow", text: "Local CLI login request" }),
+          el("h2", { id: "cli-pair-heading", text: "Authorize Local Computer" })
+        ),
+        badgeEl(`127.0.0.1:${cliParams.port}`, "good")
+      ),
+      el("p", {
+        className: "muted",
+        text: "Confirm the Node ID below to mint a per-node pairing token and send it directly to your local hansonhub login listener on loopback.",
+      }),
+      consoleState.cliPairError
+        ? el("p", {
+            className: "console-notice danger",
+            text: consoleState.cliPairError,
+            attrs: { role: "alert" },
+          })
+        : null,
+      el(
+        "form",
+        { className: "console-form", dataset: { consoleForm: "cli-pair" } },
+        el(
+          "div",
+          { className: "field-row" },
+          el(
+            "div",
+            { className: "field" },
+            el("label", { text: "Node ID", attrs: { for: "cli-pair-node-id" } }),
+            el("input", {
+              id: "cli-pair-node-id",
+              attrs: {
+                name: "nodeId",
+                type: "text",
+                value: cliParams.suggestedNodeId,
+                pattern: "^[a-z0-9][a-z0-9_\\-]{0,63}$",
+                required: true,
+              },
+            })
+          ),
+          el(
+            "div",
+            { className: "field" },
+            el("label", { text: "Display name", attrs: { for: "cli-pair-node-name" } }),
+            el("input", {
+              id: "cli-pair-node-name",
+              attrs: {
+                name: "name",
+                type: "text",
+                value: cliParams.suggestedNodeId,
+                required: true,
+              },
+            })
+          )
+        ),
+        el(
+          "div",
+          { className: "field-row" },
+          el(
+            "div",
+            { className: "field" },
+            el("label", { text: "Platform", attrs: { for: "cli-pair-platform" } }),
+            el(
+              "select",
+              { id: "cli-pair-platform", attrs: { name: "platform" } },
+              platformOptions.map(([val, label]) =>
+                el("option", {
+                  text: label,
+                  attrs: { value: val, selected: val === detectedPlatform },
+                })
+              )
+            )
+          ),
+          el(
+            "div",
+            { className: "field" },
+            el("label", { text: "Loopback callback" }),
+            el("p", {
+              className: "field-hint mono",
+              text: `http://127.0.0.1:${cliParams.port}/callback`,
+            })
+          )
+        ),
+        el(
+          "div",
+          { className: "actions" },
+          el("button", {
+            className: "button primary",
+            text: consoleState.cliPairBusy ? "Authorizing..." : "Authorize & Connect Node",
+            attrs: { type: "submit", disabled: consoleState.cliPairBusy },
+          })
+        )
+      )
+    );
+  }
+
+  /* Populate or refresh profile selector options for the selected node in Remote Origin Grants. */
+  function buildGrantProfileField(nodeId) {
+    const matchingProfiles = consoleState.profiles.filter((p) => p.node_id === nodeId);
+    if (matchingProfiles.length > 0) {
+      return el(
+        "select",
+        { id: "grant-profile-id", attrs: { name: "profileId", required: true } },
+        matchingProfiles.map((prof) =>
+          el("option", {
+            text: prof.display_name ? `${prof.display_name} (${prof.profile_id})` : prof.profile_id,
+            attrs: { value: prof.profile_id },
+          })
+        )
+      );
+    }
+    return el("input", {
+      id: "grant-profile-id",
+      attrs: {
+        name: "profileId",
+        type: "text",
+        placeholder: "default",
+        required: true,
+      },
+    });
+  }
+
+  /* Remote Origin Grants panel: list node_policies, add cloud-sourced grants, or revoke grants. */
+  function buildRemoteGrantsPanel() {
+    const activeNodes = consoleState.nodes.filter((n) => n.status !== "revoked");
+    const selectedNodeId =
+      consoleState.grantNodeId && activeNodes.some((n) => n.id === consoleState.grantNodeId)
+        ? consoleState.grantNodeId
+        : activeNodes[0]?.id || "";
+    const clientLabels = buildClientLabelMap();
+
+    const knownClients = new Map();
+    for (const token of consoleState.oauthTokens) {
+      if (token.mcp_client_id && !token.revoked_at) {
+        knownClients.set(token.mcp_client_id, token.client_name || token.mcp_client_id);
+      }
+    }
+    for (const pol of consoleState.policies) {
+      if (pol.client_id && !knownClients.has(pol.client_id)) {
+        knownClients.set(pol.client_id, clientLabels.get(pol.client_id) || pol.client_id);
+      }
+    }
+    for (const blk of consoleState.blockedOrigins) {
+      if (blk.client_id && !knownClients.has(blk.client_id)) {
+        knownClients.set(blk.client_id, clientLabels.get(blk.client_id) || blk.client_id);
+      }
+    }
+
+    const sortedPolicies = [...consoleState.policies].sort((a, b) => {
+      const aRevoked = a.revoked_at ? 1 : 0;
+      const bRevoked = b.revoked_at ? 1 : 0;
+      if (aRevoked !== bRevoked) {
+        return aRevoked - bRevoked;
+      }
+      return String(b.created_at || "").localeCompare(String(a.created_at || ""));
+    });
+
+    const content = [
+      el("p", {
+        className: "muted",
+        text: "Manage canonical origin grants across your paired nodes. Cloud grants sync back to your local daemon and enforce exact scheme, host, and port rules.",
+      }),
+    ];
+
+    if (activeNodes.length > 0) {
+      const hasSyncedProfiles = consoleState.profiles.some((p) => p.node_id === selectedNodeId);
+      content.push(
+        el(
+          "form",
+          { className: "console-form grant-form", dataset: { consoleForm: "add-grant" } },
+          el(
+            "div",
+            { className: "field-row" },
+            el(
+              "div",
+              { className: "field" },
+              el("label", { text: "Node", attrs: { for: "grant-node-id" } }),
+              el(
+                "select",
+                {
+                  id: "grant-node-id",
+                  attrs: { name: "nodeId", required: true },
+                  dataset: { grantNodeSelect: "true" },
+                },
+                activeNodes.map((node) =>
+                  el("option", {
+                    text: `${node.name || node.id} (${node.id})`,
+                    attrs: { value: node.id, selected: node.id === selectedNodeId },
+                  })
+                )
+              )
+            ),
+            el(
+              "div",
+              { className: "field", id: "grant-profile-field" },
+              el("label", { text: "Profile", attrs: { for: "grant-profile-id" } }),
+              buildGrantProfileField(selectedNodeId),
+              !hasSyncedProfiles
+                ? el("p", {
+                    className: "field-hint",
+                    text: "No synced profiles for this node yet. Run hansonhub up so profiles sync before granting.",
+                  })
+                : null
+            )
+          ),
+          el(
+            "div",
+            { className: "field-row" },
+            el(
+              "div",
+              { className: "field" },
+              el("label", { text: "MCP client ID", attrs: { for: "grant-client-id" } }),
+              el("input", {
+                id: "grant-client-id",
+                attrs: {
+                  name: "clientId",
+                  type: "text",
+                  list: "console-known-clients",
+                  placeholder: "oauth_... or local client ID",
+                  required: true,
+                },
+              }),
+              el(
+                "datalist",
+                { id: "console-known-clients" },
+                Array.from(knownClients.entries()).map(([cid, label]) =>
+                  el("option", {
+                    attrs: {
+                      value: cid,
+                      label: label !== cid ? `${label} (${cid})` : cid,
+                    },
+                  })
+                )
+              )
+            ),
+            el(
+              "div",
+              { className: "field" },
+              el("label", { text: "Canonical origin", attrs: { for: "grant-origin" } }),
+              el("input", {
+                id: "grant-origin",
+                attrs: {
+                  name: "origin",
+                  type: "url",
+                  placeholder: "https://vendor.example",
+                  required: true,
+                },
+              })
+            )
+          ),
+          el(
+            "div",
+            { className: "field-row" },
+            el(
+              "div",
+              { className: "field" },
+              el("label", { text: "Write interaction mode", attrs: { for: "grant-interact-mode" } }),
+              el(
+                "select",
+                { id: "grant-interact-mode", attrs: { name: "interactMode" } },
+                el("option", { text: "Deny writes (read-only)", attrs: { value: "deny" } }),
+                el("option", { text: "Require 1-click approval", attrs: { value: "approve" } }),
+                el("option", { text: "Allow writes", attrs: { value: "allow" } })
+              )
+            ),
+            el(
+              "div",
+              { className: "field field-checkbox" },
+              el("label", {
+                className: "checkbox-label",
+                attrs: { for: "grant-read-allowed" },
+              },
+              el("input", {
+                id: "grant-read-allowed",
+                attrs: {
+                  name: "readAllowed",
+                  type: "checkbox",
+                  checked: true,
+                },
+              }),
+              "Allow reading pages on this origin")
+            )
+          ),
+          el(
+            "div",
+            { className: "actions" },
+            el("button", {
+              className: "button primary small",
+              text: consoleState.grantBusy ? "Saving grant..." : "Add origin grant",
+              attrs: { type: "submit", disabled: consoleState.grantBusy },
+            })
+          )
+        )
+      );
+    } else {
+      content.push(
+        el("p", {
+          className: "field-hint",
+          text: "Pair an active node first to add remote origin grants.",
+        })
+      );
+    }
+
+    if (sortedPolicies.length === 0) {
+      content.push(
+        el("p", {
+          className: "muted",
+          text: "No origin grants synced yet. New OAuth clients start with zero site grants until you approve exact origins.",
+        })
+      );
+    } else {
+      content.push(
+        el(
+          "div",
+          { className: "policy-list" },
+          sortedPolicies.map((pol) => {
+            const isRevoked = Boolean(pol.revoked_at);
+            const sourceLabel = pol.source === "cloud" ? "cloud" : "local";
+            const clientLabel = clientLabels.get(pol.client_id);
+            const interactTone =
+              pol.interact_mode === "allow"
+                ? "warn"
+                : pol.interact_mode === "approve"
+                  ? "good"
+                  : "";
+            return el(
+              "article",
+              { className: "approval-card" },
+              el(
+                "div",
+                { className: "node-head" },
+                el("code", { text: pol.origin }),
+                el(
+                  "div",
+                  { className: "actions" },
+                  badgeEl(isRevoked ? "Revoked" : "Active", isRevoked ? "danger" : "good"),
+                  badgeEl(`source: ${sourceLabel}`, sourceLabel === "cloud" ? "good" : ""),
+                  badgeEl(pol.read_allowed ? "read: allow" : "read: deny", pol.read_allowed ? "good" : "warn"),
+                  badgeEl(`writes: ${pol.interact_mode || "deny"}`, interactTone)
+                )
+              ),
+              el(
+                "div",
+                { className: "node-meta" },
+                el("span", { text: `Node: ${pol.node_id}` }),
+                el("span", { text: `Profile: ${pol.profile_id}` }),
+                el(
+                  "span",
+                  null,
+                  "Client: ",
+                  el("code", {
+                    text: clientLabel ? `${clientLabel} (${pol.client_id})` : pol.client_id,
+                  })
+                ),
+                el("span", {
+                  text: isRevoked
+                    ? `Revoked: ${formatTimestamp(pol.revoked_at)}`
+                    : `Updated: ${formatTimestamp(pol.updated_at || pol.created_at)}`,
+                })
+              ),
+              !isRevoked
+                ? el(
+                    "div",
+                    { className: "actions" },
+                    el("button", {
+                      className: "button small danger",
+                      text: consoleState.revokingPolicyId === pol.id ? "Revoking..." : "Revoke",
+                      attrs: {
+                        type: "button",
+                        disabled: Boolean(consoleState.revokingPolicyId),
+                      },
+                      dataset: {
+                        consoleAction: "revoke-policy",
+                        policyId: pol.id,
+                      },
+                    })
+                  )
+                : null
+            );
+          })
+        )
+      );
+    }
+
+    return panelEl("Remote origin grants", content);
+  }
+
+  /* Blocked Companion Origins panel: read node_blocked_origins with 1-click Allow read-only. */
+  function buildBlockedOriginsPanel() {
+    const clientLabels = buildClientLabelMap();
+    const content = [];
+
+    if (consoleState.blockedOrigins.length === 0) {
+      content.push(
+        el("p", {
+          className: "muted",
+          text: "No blocked companion origins reported. When a page tries to load data from an unlisted API or asset origin, it appears here for 1-click read-only approval.",
+        })
+      );
+    } else {
+      content.push(
+        el(
+          "div",
+          { className: "approval-list" },
+          consoleState.blockedOrigins.map((row) => {
+            const key = `${row.node_id}|${row.client_id}|${row.profile_id}|${row.origin}`;
+            const busy = consoleState.allowingBlockedKey === key;
+            const resourceList = Array.isArray(row.resource_types) && row.resource_types.length > 0
+              ? row.resource_types.join(", ")
+              : "subresource";
+            const clientLabel = clientLabels.get(row.client_id);
+            return el(
+              "article",
+              { className: "approval-card" },
+              el(
+                "div",
+                { className: "node-head" },
+                el("code", { text: row.origin }),
+                badgeEl(`${Number(row.hit_count) || 1} blocked`, "warn")
+              ),
+              el(
+                "div",
+                { className: "node-meta" },
+                el("span", { text: `Node: ${row.node_id}` }),
+                el("span", { text: `Profile: ${row.profile_id}` }),
+                el(
+                  "span",
+                  null,
+                  "Client: ",
+                  el("code", {
+                    text: clientLabel ? `${clientLabel} (${row.client_id})` : row.client_id,
+                  })
+                ),
+                el("span", { text: `Resources: ${resourceList}` }),
+                el("span", { text: `Last seen: ${formatTimestamp(row.last_seen_at)}` })
+              ),
+              el(
+                "div",
+                { className: "actions" },
+                el("button", {
+                  className: "button small primary",
+                  text: busy ? "Allowing..." : "Allow read-only",
+                  attrs: {
+                    type: "button",
+                    disabled: Boolean(consoleState.allowingBlockedKey),
+                  },
+                  dataset: {
+                    consoleAction: "allow-blocked-origin",
+                    nodeId: row.node_id,
+                    clientId: row.client_id,
+                    profileId: row.profile_id,
+                    origin: row.origin,
+                  },
+                })
+              )
+            );
+          })
+        )
+      );
+    }
+
+    return panelEl("Blocked companion origins", content);
+  }
+
+  /* Connected OAuth Clients panel: list safe oauth_access_tokens columns with 1-click Revoke. */
+  function buildOAuthClientsPanel() {
+    const content = [];
+    if (consoleState.oauthTokens.length === 0) {
+      content.push(
+        el("p", {
+          className: "muted",
+          text: "No OAuth MCP clients connected yet. Point Executor, Claude, Cursor, or Codex at the Universal MCP OAuth URL above to connect.",
+        })
+      );
+    } else {
+      const nowMs = Date.now();
+      content.push(
+        el(
+          "div",
+          { className: "approval-list" },
+          consoleState.oauthTokens.map((tok) => {
+            const isRevoked = Boolean(tok.revoked_at);
+            const expiresMs = tok.expires_at ? Date.parse(tok.expires_at) : Number.NaN;
+            const isExpired = !isRevoked && Number.isFinite(expiresMs) && expiresMs <= nowMs;
+            const statusLabel = isRevoked ? "Revoked" : isExpired ? "Expired" : "Active";
+            const statusTone = isRevoked ? "danger" : isExpired ? "warn" : "good";
+            const busy = consoleState.revokingOAuthTokenId === tok.id;
+
+            return el(
+              "article",
+              { className: "approval-card" },
+              el(
+                "div",
+                { className: "node-head" },
+                el(
+                  "div",
+                  null,
+                  el("strong", { text: tok.client_name || "MCP Client" }),
+                  " ",
+                  el("code", { className: "muted", text: tok.mcp_client_id || "" })
+                ),
+                badgeEl(statusLabel, statusTone)
+              ),
+              el(
+                "div",
+                { className: "node-meta" },
+                el("span", { text: `Node: ${tok.node_id}` }),
+                el("span", { text: `Prefix: ${tok.token_prefix || "hsn_oat_"}` }),
+                el("span", { text: `Scope: ${tok.scope || "mcp"}` }),
+                el("span", { text: `Connected: ${formatTimestamp(tok.created_at)}` }),
+                el("span", {
+                  text: isRevoked
+                    ? `Revoked: ${formatTimestamp(tok.revoked_at)}`
+                    : `Expires: ${formatTimestamp(tok.expires_at)}`,
+                })
+              ),
+              !isRevoked
+                ? el(
+                    "div",
+                    { className: "actions" },
+                    el("button", {
+                      className: "button small danger",
+                      text: busy ? "Revoking..." : "Revoke",
+                      attrs: {
+                        type: "button",
+                        disabled: Boolean(consoleState.revokingOAuthTokenId),
+                      },
+                      dataset: {
+                        consoleAction: "revoke-oauth-token",
+                        tokenId: tok.id,
+                        clientName: tok.client_name || tok.mcp_client_id || "",
+                      },
+                    })
+                  )
+                : null
+            );
+          })
+        )
+      );
+    }
+
+    return panelEl("Connected OAuth clients", content);
+  }
+
+  /* MCP OAuth 2.1 + PKCE Consent Page (#oauth). */
+  function buildOAuthView() {
+    const oauthParams = parseOAuthRequestParams();
+    const cfg = getActiveEnvConfig();
+    const bodyChildren = [buildRelayHealthBar()];
+
+    if (!oauthParams.valid) {
+      bodyChildren.push(
+        panelEl("Invalid OAuth authorization request", [
+          el("p", {
+            className: "console-notice danger",
+            text: oauthParams.error,
+            attrs: { role: "alert" },
+          }),
+          el("p", {
+            className: "muted",
+            text: "This page is opened automatically by OAuth 2.1 MCP clients after discovering the Universal MCP OAuth URL.",
+          }),
+          el(
+            "div",
+            { className: "actions" },
+            actionLink("console", "Open Beta Console", "primary"),
+            actionLink("docs", "Quick start")
+          ),
+        ])
+      );
+      return [
+        introEl(
+          "Authorize MCP Client",
+          "Connect an OAuth 2.1 MCP client to one of your paired HansOnHub nodes using PKCE (S256).",
+          "OAuth 2.1 consent"
+        ),
+        el("div", { className: "page-stack" }, bodyChildren),
+      ];
+    }
+
+    if (!consoleState.session) {
+      bodyChildren.push(
+        panelEl("Pending authorization request", [
+          el("p", {
+            className: "muted",
+            text: "Sign in to your HansOnHub account below to choose which paired computer this MCP client can reach. Your OAuth parameters are preserved.",
+          }),
+          factsEl([
+            ["Client ID", el("code", { text: oauthParams.clientId })],
+            ["Redirect URI", el("code", { text: oauthParams.redirectUri })],
+            ["Scope", el("code", { text: oauthParams.scope })],
+            ["PKCE", badgeEl("S256 verified", "good")],
+          ]),
+        ]),
+        buildConsoleAuthView()
+      );
+      return [
+        introEl(
+          "Authorize MCP Client",
+          "Sign in to choose a paired node and approve this OAuth 2.1 PKCE request.",
+          "OAuth 2.1 consent"
+        ),
+        el("div", { className: "page-stack" }, bodyChildren),
+      ];
+    }
+
+    const activeNodes = consoleState.nodes
+      .filter((node) => node.status !== "revoked")
+      .sort((a, b) => {
+        if (a.status === "online" && b.status !== "online") {
+          return -1;
+        }
+        if (b.status === "online" && a.status !== "online") {
+          return 1;
+        }
+        return String(a.id).localeCompare(String(b.id));
+      });
+
+    bodyChildren.push(
+      el(
+        "div",
+        { className: "panel console-toolbar" },
+        el(
+          "div",
+          { className: "console-toolbar-group" },
+          badgeEl(cfg.label, "good"),
+          el("strong", { text: consoleState.session.user.email }),
+          el("span", { className: "field-hint", text: "Signed in" })
+        ),
+        el(
+          "div",
+          { className: "actions" },
+          el("button", {
+            className: "button small",
+            text: consoleState.loadingData ? "Refreshing..." : "Refresh nodes",
+            attrs: { type: "button", disabled: consoleState.loadingData },
+            dataset: { consoleAction: "refresh-console" },
+          }),
+          el("button", {
+            className: "button small",
+            text: "Sign out",
+            attrs: { type: "button" },
+            dataset: { consoleAction: "sign-out" },
+          })
+        )
+      )
+    );
+
+    if (consoleState.loadingData && consoleState.nodes.length === 0) {
+      bodyChildren.push(
+        panelEl("Loading paired nodes", [
+          el("p", { className: "muted", text: "Fetching your active paired nodes..." }),
+        ])
+      );
+    } else if (consoleState.dataError) {
+      bodyChildren.push(
+        panelEl("Could not load nodes", [
+          el("p", {
+            className: "console-notice danger",
+            text: consoleState.dataError,
+            attrs: { role: "alert" },
+          }),
+          el(
+            "div",
+            { className: "actions" },
+            el("button", {
+              className: "button small primary",
+              text: "Retry",
+              attrs: { type: "button" },
+              dataset: { consoleAction: "refresh-console" },
+            }),
+            el("button", {
+              className: "button small",
+              text: "Cancel",
+              attrs: { type: "button" },
+              dataset: { consoleAction: "oauth-cancel" },
+            })
+          ),
+        ])
+      );
+    } else if (activeNodes.length === 0) {
+      bodyChildren.push(
+        panelEl("No paired nodes available", [
+          el("p", {
+            className: "muted",
+            text: "Pair a local computer first by running hansonhub login in your terminal (or pairing in Beta Console), then click Refresh nodes.",
+          }),
+          terminalEl("cliLogin", "Pair your computer"),
+          el(
+            "div",
+            { className: "actions" },
+            el("button", {
+              className: "button small primary",
+              text: "Refresh nodes",
+              attrs: { type: "button" },
+              dataset: { consoleAction: "refresh-console" },
+            }),
+            actionLink("console", "Open Beta Console"),
+            el("button", {
+              className: "button small danger",
+              text: "Cancel",
+              attrs: { type: "button" },
+              dataset: { consoleAction: "oauth-cancel" },
+            })
+          ),
+        ])
+      );
+    } else {
+      bodyChildren.push(
+        panelEl("Connect MCP client to a node", [
+          factsEl([
+            ["Client ID", el("code", { text: oauthParams.clientId })],
+            ["Redirect URI", el("code", { text: oauthParams.redirectUri })],
+            ["Scope", el("code", { text: oauthParams.scope })],
+            ["PKCE", badgeEl("S256", "good")],
+          ]),
+          el("p", {
+            className: "console-notice warn",
+            text: "Starts with zero site grants until you approve exact origins on your node or in Beta Console",
+          }),
+          consoleState.oauthError
+            ? el("p", {
+                className: "console-notice danger",
+                text: consoleState.oauthError,
+                attrs: { role: "alert" },
+              })
+            : null,
+          el(
+            "form",
+            { className: "console-form", dataset: { consoleForm: "oauth-consent" } },
+            el(
+              "div",
+              { className: "field-row" },
+              el(
+                "div",
+                { className: "field" },
+                el("label", { text: "Target node", attrs: { for: "oauth-node-id" } }),
+                el(
+                  "select",
+                  { id: "oauth-node-id", attrs: { name: "nodeId", required: true } },
+                  activeNodes.map((node) =>
+                    el("option", {
+                      text: `${node.name || node.id} (${node.id}) [${node.status || "offline"}]`,
+                      attrs: { value: node.id },
+                    })
+                  )
+                )
+              ),
+              el(
+                "div",
+                { className: "field" },
+                el("label", { text: "Client label", attrs: { for: "oauth-client-name" } }),
+                el("input", {
+                  id: "oauth-client-name",
+                  attrs: {
+                    name: "clientName",
+                    type: "text",
+                    maxlength: 80,
+                    value: oauthParams.suggestedClientName,
+                    required: true,
+                  },
+                })
+              )
+            ),
+            el(
+              "div",
+              { className: "actions" },
+              el("button", {
+                className: "button primary",
+                text: consoleState.oauthBusy ? "Authorizing..." : "Authorize",
+                attrs: { type: "submit", disabled: consoleState.oauthBusy },
+              }),
+              el("button", {
+                className: "button danger",
+                text: "Cancel",
+                attrs: { type: "button", disabled: consoleState.oauthBusy },
+                dataset: { consoleAction: "oauth-cancel" },
+              })
+            )
+          ),
+        ])
+      );
+    }
+
+    return [
+      introEl(
+        "Authorize MCP Client",
+        "Choose which paired HansOnHub node this MCP client can access. New clients always start with zero site grants.",
+        "OAuth 2.1 consent"
+      ),
+      el("div", { className: "page-stack" }, bodyChildren),
+    ];
+  }
+
+  function buildConsoleSignedInView(cliParams) {
     const cfg = getActiveEnvConfig();
     return el(
       "div",
@@ -2573,6 +4194,7 @@
           })
         )
       ),
+      buildCliPairingCard(cliParams),
       consoleState.notice
         ? el("p", {
             className: consoleState.noticeTone
@@ -2592,13 +4214,14 @@
       consoleState.activePairingReveal
         ? buildOneTimeTokenReveal(consoleState.activePairingReveal)
         : null,
+      buildUniversalMcpPanel(),
       el(
         "div",
         { className: "console-grid" },
         panelEl("Pair a node", [
           el("p", {
             className: "muted",
-            text: "Issue a one-time hsn_node_ token to connect a local HansOnHub daemon to the zero-retention relay.",
+            text: "Run hansonhub login for 1-command browser pairing, or issue a manual one-time hsn_node_ token below.",
           }),
           el(
             "form",
@@ -2613,7 +4236,7 @@
                   name: "nodeId",
                   type: "text",
                   placeholder: "workstation-main",
-                  pattern: "^[a-z0-9][a-z0-9_-]{0,63}$",
+                  pattern: "^[a-z0-9][a-z0-9_\\-]{0,63}$",
                   required: true,
                 },
               })
@@ -2679,22 +4302,46 @@
         buildApprovalsPanel()
       ),
       buildPairedNodesPanel(),
+      buildRemoteGrantsPanel(),
+      el(
+        "div",
+        { className: "console-grid" },
+        buildBlockedOriginsPanel(),
+        buildOAuthClientsPanel()
+      ),
       buildPrivacyPanel()
     );
   }
 
   function buildConsoleView() {
+    const cliParams = parseCliPairingParams();
+    const signedOutBanner =
+      !consoleState.session && cliParams
+        ? cliParams.valid
+          ? el("p", {
+              className: "console-notice good",
+              text: `Local CLI pairing requested (127.0.0.1:${cliParams.port}). Sign in below to authorize and connect your computer.`,
+              attrs: { role: "status" },
+            })
+          : el("p", {
+              className: "console-notice danger",
+              text: cliParams.error,
+              attrs: { role: "alert" },
+            })
+        : null;
+
     return [
       introEl(
         "Hosted Beta Console",
-        "Companion control plane for your self-hosted HansOnHub daemons. Pair local nodes over the zero-retention relay, review remote write approvals, check relay health, and export or purge metadata. Hosted cloud browsers are not live yet.",
+        "Companion control plane for your self-hosted HansOnHub daemons. Pair local nodes over the zero-retention relay, manage remote origin grants and OAuth MCP clients, review write approvals, and export or purge metadata. Hosted cloud browsers are not live yet.",
         "Self-hosted beta"
       ),
       el(
         "div",
         { className: "page-stack" },
         buildRelayHealthBar(),
-        consoleState.session ? buildConsoleSignedInView() : buildConsoleAuthView()
+        signedOutBanner,
+        consoleState.session ? buildConsoleSignedInView(cliParams) : buildConsoleAuthView()
       ),
     ];
   }
@@ -2709,11 +4356,12 @@
     releases: buildReleasesView,
     roadmap: buildRoadmapView,
     console: buildConsoleView,
+    oauth: buildOAuthView,
   };
 
   function currentRoute() {
-    const hash = window.location.hash.replace(/^#/, "");
-    return Object.hasOwn(VIEWS, hash) ? hash : "home";
+    const { routeName } = parseLocationHash();
+    return Object.hasOwn(VIEWS, routeName) ? routeName : "home";
   }
 
   function renderNav(activeRoute) {
@@ -2732,7 +4380,7 @@
   function render() {
     const route = currentRoute();
     document.body.dataset.direction = direction;
-    document.title = `${PUBLIC_PAGES[route]} | HansOnHub`;
+    document.title = `${ROUTE_TITLES[route] || "HansOnHub"} | HansOnHub`;
     renderNav(route);
     mainRoot.replaceChildren(...VIEWS[route]());
   }
@@ -2740,6 +4388,8 @@
   function onRouteEnter(route) {
     if (route !== "console") {
       consoleState.activePairingReveal = null;
+    }
+    if (!isControlPlaneRoute(route)) {
       return;
     }
     if (consoleState.relayHealth.status === "idle") {
@@ -2828,7 +4478,7 @@
         }
       }, 1400);
     } catch {
-      const container = button.closest(".terminal, .agent-prompt-card");
+      const container = button.closest(".terminal, .agent-prompt-card, .oauth-url-card");
       const code = container?.querySelector("code");
       if (code) {
         const range = document.createRange();
@@ -2865,6 +4515,31 @@
     mainRoot.focus({ preventScroll: true });
   });
 
+  document.addEventListener("change", (event) => {
+    const target = event.target;
+    if (!(target instanceof HTMLSelectElement) || !target.dataset.grantNodeSelect) {
+      return;
+    }
+    consoleState.grantNodeId = target.value;
+    const profileField = document.getElementById("grant-profile-field");
+    if (profileField) {
+      const hasSynced = consoleState.profiles.some((p) => p.node_id === consoleState.grantNodeId);
+      const nextChildren = [
+        el("label", { text: "Profile", attrs: { for: "grant-profile-id" } }),
+        buildGrantProfileField(consoleState.grantNodeId),
+      ];
+      if (!hasSynced) {
+        nextChildren.push(
+          el("p", {
+            className: "field-hint",
+            text: "No synced profiles for this node yet. Run hansonhub up so profiles sync before granting.",
+          })
+        );
+      }
+      profileField.replaceChildren(...nextChildren);
+    }
+  });
+
   document.addEventListener("submit", (event) => {
     const form = event.target;
     if (!(form instanceof HTMLFormElement)) {
@@ -2878,6 +4553,21 @@
     if (form.dataset.consoleForm === "pair-node") {
       event.preventDefault();
       void handlePairNodeSubmit(form);
+      return;
+    }
+    if (form.dataset.consoleForm === "cli-pair") {
+      event.preventDefault();
+      void handleCliPairSubmit(form);
+      return;
+    }
+    if (form.dataset.consoleForm === "oauth-consent") {
+      event.preventDefault();
+      void handleOAuthAuthorize(form);
+      return;
+    }
+    if (form.dataset.consoleForm === "add-grant") {
+      event.preventDefault();
+      void handleAddGrantSubmit(form);
     }
   });
 
@@ -2950,9 +4640,16 @@
         consoleState.dataError = "";
         consoleState.confirmRevokeNodeId = null;
         consoleState.confirmPurge = false;
+        consoleState.cliPairError = "";
+        consoleState.cliPairSuccess = null;
+        consoleState.oauthError = "";
+        consoleState.grantNodeId = "";
         consoleState.nodes = [];
         consoleState.profiles = [];
         consoleState.approvals = [];
+        consoleState.policies = [];
+        consoleState.blockedOrigins = [];
+        consoleState.oauthTokens = [];
         consoleState.session = loadStoredSession(consoleState.env);
         render();
         if (consoleState.session) {
@@ -3010,6 +4707,25 @@
       render();
     } else if (action === "confirm-privacy-purge") {
       void handlePrivacyPurge();
+    } else if (action === "oauth-cancel") {
+      handleOAuthCancel();
+    } else if (action === "revoke-policy" && button.dataset.policyId) {
+      void handleRevokePolicy(button.dataset.policyId);
+    } else if (
+      action === "allow-blocked-origin" &&
+      button.dataset.nodeId &&
+      button.dataset.clientId &&
+      button.dataset.profileId &&
+      button.dataset.origin
+    ) {
+      void handleAllowBlockedOrigin(
+        button.dataset.nodeId,
+        button.dataset.clientId,
+        button.dataset.profileId,
+        button.dataset.origin
+      );
+    } else if (action === "revoke-oauth-token" && button.dataset.tokenId) {
+      void handleRevokeOAuthToken(button.dataset.tokenId, button.dataset.clientName || "");
     }
   });
 
