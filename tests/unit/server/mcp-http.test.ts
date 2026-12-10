@@ -234,7 +234,7 @@ describe("Live MCP Streamable HTTP roundtrip against DaemonServer", () => {
       // 6b. Operator approves via Admin REST API
       const approveRes = await fetch(`${baseUrl}/api/approvals/${approvalId}/approve`, {
         method: "POST",
-        headers: { "X-Hanson-Admin-Token": daemon.adminToken },
+        headers: { "X-HansonHub-Admin-Token": daemon.adminToken },
       });
       expect(approveRes.status).toBe(200);
 

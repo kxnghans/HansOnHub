@@ -218,7 +218,7 @@ function detectBrowserVersion(executablePath: string): string | null {
 
 /**
  * Discover all locally installed Chromium-family browsers in priority order:
- * 1. Explicit `HANSON_BROWSER_PATH` override
+ * 1. Explicit `HANSONHUB_BROWSER_PATH` override
  * 2. Playwright-managed Chromium installations
  * 3. System Chrome, Edge, and Chromium binaries
  */
@@ -227,7 +227,7 @@ export function discoverInstalledBrowsers(
 ): DiscoveredBrowser[] {
   const candidates: BrowserCandidate[] = [];
 
-  const envOverride = env.HANSON_BROWSER_PATH?.trim() || env.CHROME_PATH?.trim();
+  const envOverride = env.HANSONHUB_BROWSER_PATH?.trim() || env.CHROME_PATH?.trim();
   if (envOverride) {
     candidates.push({ executablePath: path.resolve(envOverride), kind: "custom" });
   }

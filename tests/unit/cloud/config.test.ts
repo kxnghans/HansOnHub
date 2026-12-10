@@ -18,8 +18,8 @@ describe("cloud config resolution", () => {
     expect(resolveCloudConfig({})).toBeNull();
     expect(
       resolveCloudConfig({
-        HANSON_SUPABASE_URL: "   ",
-        HANSON_SUPABASE_ANON_KEY: "",
+        HANSONHUB_SUPABASE_URL: "   ",
+        HANSONHUB_SUPABASE_ANON_KEY: "",
       })
     ).toBeNull();
     expect(inspectCloudEnv({})).toEqual({ state: "guest" });
@@ -27,10 +27,10 @@ describe("cloud config resolution", () => {
 
   test("resolves valid publishable keys and legacy anon JWTs without colliding default node IDs", () => {
     const httpsConfig = resolveCloudConfig({
-      HANSON_SUPABASE_URL: "https://hansonhub.supabase.co/",
-      HANSON_SUPABASE_ANON_KEY: "sb_publishable_test_key_12345",
-      HANSON_CLOUD_NODE_ID: "Workstation-01",
-      HANSON_CLOUD_ENV: "production",
+      HANSONHUB_SUPABASE_URL: "https://hansonhub.supabase.co/",
+      HANSONHUB_SUPABASE_ANON_KEY: "sb_publishable_test_key_12345",
+      HANSONHUB_CLOUD_NODE_ID: "Workstation-01",
+      HANSONHUB_CLOUD_ENV: "production",
     });
 
     expect(httpsConfig).toEqual({
@@ -42,8 +42,8 @@ describe("cloud config resolution", () => {
 
     const legacyAnonJwt = buildFakeJwt({ iss: "supabase", role: "anon", ref: "local" });
     const localConfig = resolveCloudConfig({
-      HANSON_SUPABASE_URL: "http://127.0.0.1:54321",
-      HANSON_SUPABASE_ANON_KEY: legacyAnonJwt,
+      HANSONHUB_SUPABASE_URL: "http://127.0.0.1:54321",
+      HANSONHUB_SUPABASE_ANON_KEY: legacyAnonJwt,
     });
     expect(localConfig).toEqual({
       supabaseUrl: "http://127.0.0.1:54321",
@@ -53,9 +53,9 @@ describe("cloud config resolution", () => {
     });
 
     const qaConfig = resolveCloudConfig({
-      HANSON_SUPABASE_URL: "https://hansonhub.supabase.co",
-      HANSON_SUPABASE_ANON_KEY: "sb_publishable_qa_key_12345",
-      HANSON_CLOUD_ENV: "qa",
+      HANSONHUB_SUPABASE_URL: "https://hansonhub.supabase.co",
+      HANSONHUB_SUPABASE_ANON_KEY: "sb_publishable_qa_key_12345",
+      HANSONHUB_CLOUD_ENV: "qa",
     });
     expect(qaConfig).toEqual({
       supabaseUrl: "https://hansonhub.supabase.co",
@@ -72,78 +72,78 @@ describe("cloud config resolution", () => {
     const personalAccessToken = "sbp_1234567890abcdef1234567890";
 
     const invalidEnvs: Array<{ env: NodeJS.ProcessEnv; secretToNeverLeak?: string }> = [
-      { env: { HANSON_SUPABASE_URL: "https://hansonhub.supabase.co" } },
-      { env: { HANSON_SUPABASE_ANON_KEY: "sb_publishable_only_without_url" } },
+      { env: { HANSONHUB_SUPABASE_URL: "https://hansonhub.supabase.co" } },
+      { env: { HANSONHUB_SUPABASE_ANON_KEY: "sb_publishable_only_without_url" } },
       {
         env: {
-          HANSON_SUPABASE_URL: "https://hansonhub.supabase.co",
-          HANSON_SUPABASE_ANON_KEY: secretKey,
+          HANSONHUB_SUPABASE_URL: "https://hansonhub.supabase.co",
+          HANSONHUB_SUPABASE_ANON_KEY: secretKey,
         },
         secretToNeverLeak: secretKey,
       },
       {
         env: {
-          HANSON_SUPABASE_URL: "https://hansonhub.supabase.co",
-          HANSON_SUPABASE_ANON_KEY: serviceRoleJwt,
+          HANSONHUB_SUPABASE_URL: "https://hansonhub.supabase.co",
+          HANSONHUB_SUPABASE_ANON_KEY: serviceRoleJwt,
         },
         secretToNeverLeak: serviceRoleJwt,
       },
       {
         env: {
-          HANSON_SUPABASE_URL: "https://hansonhub.supabase.co",
-          HANSON_SUPABASE_ANON_KEY: adminJwt,
+          HANSONHUB_SUPABASE_URL: "https://hansonhub.supabase.co",
+          HANSONHUB_SUPABASE_ANON_KEY: adminJwt,
         },
         secretToNeverLeak: adminJwt,
       },
       {
         env: {
-          HANSON_SUPABASE_URL: "https://hansonhub.supabase.co",
-          HANSON_SUPABASE_ANON_KEY: personalAccessToken,
+          HANSONHUB_SUPABASE_URL: "https://hansonhub.supabase.co",
+          HANSONHUB_SUPABASE_ANON_KEY: personalAccessToken,
         },
         secretToNeverLeak: personalAccessToken,
       },
       {
         env: {
-          HANSON_SUPABASE_URL: "https://hansonhub.supabase.co",
-          HANSON_SUPABASE_ANON_KEY: "arbitrary_non_publishable_key",
+          HANSONHUB_SUPABASE_URL: "https://hansonhub.supabase.co",
+          HANSONHUB_SUPABASE_ANON_KEY: "arbitrary_non_publishable_key",
         },
       },
       {
         env: {
-          HANSON_SUPABASE_URL: "http://remote.example.com",
-          HANSON_SUPABASE_ANON_KEY: "sb_publishable_valid_1",
+          HANSONHUB_SUPABASE_URL: "http://remote.example.com",
+          HANSONHUB_SUPABASE_ANON_KEY: "sb_publishable_valid_1",
         },
       },
       {
         env: {
-          HANSON_SUPABASE_URL: "https://user:pass@hansonhub.supabase.co",
-          HANSON_SUPABASE_ANON_KEY: "sb_publishable_valid_2",
+          HANSONHUB_SUPABASE_URL: "https://user:pass@hansonhub.supabase.co",
+          HANSONHUB_SUPABASE_ANON_KEY: "sb_publishable_valid_2",
         },
       },
       {
         env: {
-          HANSON_SUPABASE_URL: "https://hansonhub.supabase.co/rest/v1?secret=1",
-          HANSON_SUPABASE_ANON_KEY: "sb_publishable_valid_3",
+          HANSONHUB_SUPABASE_URL: "https://hansonhub.supabase.co/rest/v1?secret=1",
+          HANSONHUB_SUPABASE_ANON_KEY: "sb_publishable_valid_3",
         },
       },
       {
         env: {
-          HANSON_SUPABASE_URL: "https://hansonhub.supabase.co",
-          HANSON_SUPABASE_ANON_KEY: "sb_publishable_invalid key with spaces",
+          HANSONHUB_SUPABASE_URL: "https://hansonhub.supabase.co",
+          HANSONHUB_SUPABASE_ANON_KEY: "sb_publishable_invalid key with spaces",
         },
       },
       {
         env: {
-          HANSON_SUPABASE_URL: "https://hansonhub.supabase.co",
-          HANSON_SUPABASE_ANON_KEY: "sb_publishable_valid_4",
-          HANSON_CLOUD_NODE_ID: "../bad-node",
+          HANSONHUB_SUPABASE_URL: "https://hansonhub.supabase.co",
+          HANSONHUB_SUPABASE_ANON_KEY: "sb_publishable_valid_4",
+          HANSONHUB_CLOUD_NODE_ID: "../bad-node",
         },
       },
       {
         env: {
-          HANSON_SUPABASE_URL: "https://hansonhub.supabase.co",
-          HANSON_SUPABASE_ANON_KEY: "sb_publishable_valid_5",
-          HANSON_CLOUD_ENV: "invalid-env",
+          HANSONHUB_SUPABASE_URL: "https://hansonhub.supabase.co",
+          HANSONHUB_SUPABASE_ANON_KEY: "sb_publishable_valid_5",
+          HANSONHUB_CLOUD_ENV: "invalid-env",
         },
       },
     ];
@@ -166,9 +166,9 @@ describe("cloud config resolution", () => {
   test("never leaks supabaseAnonKey in buildCloudStatus or formatted CLI output and avoids em dashes", () => {
     const anonKeySentinel = "sb_publishable_SUPER_SECRET_ANON_KEY_987654";
     const config = resolveCloudConfig({
-      HANSON_SUPABASE_URL: "https://hansonhub.supabase.co",
-      HANSON_SUPABASE_ANON_KEY: anonKeySentinel,
-      HANSON_CLOUD_NODE_ID: "node-alpha",
+      HANSONHUB_SUPABASE_URL: "https://hansonhub.supabase.co",
+      HANSONHUB_SUPABASE_ANON_KEY: anonKeySentinel,
+      HANSONHUB_CLOUD_NODE_ID: "node-alpha",
     });
 
     const status = buildCloudStatus(config, {

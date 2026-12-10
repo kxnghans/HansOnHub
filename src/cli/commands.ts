@@ -17,9 +17,21 @@ import {
   parseRelayConfig,
   resolveHansonHome,
   resolveHansonPort,
+  type CliInvocation,
   type ClientRecord,
   type RelayStatusSummary,
 } from "../contracts/index.ts";
+import {
+  getConfigPath,
+  isSecretConfigKey,
+  mergeConfigIntoEnv,
+  readLocalConfig,
+  resolveKeychainBackend,
+  summarizeConfig,
+  validateConfigValue,
+  writeLocalConfig,
+  type LocalConfig,
+} from "../core/index.ts";
 import { startStdioMcpServer } from "../server/index.ts";
 import { CLI_VERSION, formatHelp, type ParsedCliCommand } from "./args.ts";
 import { HansonAdminClient } from "./client.ts";
@@ -30,15 +42,27 @@ import {
   formatBlockedOrigins,
   formatClients,
   formatCloudStatus,
+  formatConfigGet,
+  formatConfigList,
   formatCreatedClient,
   formatJson,
   formatPolicies,
   formatProfileStatus,
   formatProfiles,
   formatRelayStatus,
+  formatServiceMutation,
+  formatServiceStatus,
   formatStatus,
   formatUpSummary,
 } from "./format.ts";
+import { formatInitHuman, runInit } from "./init.ts";
+import { formatPairResult, runPair } from "./pair.ts";
+import {
+  inspectOsServiceStatus,
+  installOsService,
+  uninstallOsService,
+} from "./service.ts";
+import { checkForUpdates, formatUpdateResult } from "./update.ts";
 
 const DEFAULT_GUEST_PROFILE_ID = "default";
 const DEFAULT_GUEST_PROFILE_NAME = "Default Guest Profile";
@@ -51,6 +75,10 @@ export interface CliExecutionContext {
   stdout?: (line: string) => void;
   stderr?: (line: string) => void;
   env?: NodeJS.ProcessEnv;
+  userHome?: string;
+  platform?: NodeJS.Platform;
+  fetchImpl?: typeof fetch;
+  cliInvocation?: CliInvocation;
 }
 
 /**
@@ -76,7 +104,7 @@ function resolveSelfSpawnCommand(port: number): { command: string; args: string[
 }
 
 /**
- * Best-effort local browser opener for `hanson up` when interactive desktop opening is requested.
+ * Best-effort local browser opener for `hansonhub up` when interactive desktop opening is requested.
  */
 function openDashboardInBrowser(url: string): void {
   try {
@@ -124,8 +152,8 @@ async function ensureDaemonRunning(params: {
     stdio: "ignore",
     env: {
       ...params.env,
-      HANSON_HOME: params.homeDir,
-      HANSON_PORT: String(params.port),
+      HANSONHUB_HOME: params.homeDir,
+      HANSONHUB_PORT: String(params.port),
     },
   });
   child.unref();
@@ -140,7 +168,7 @@ async function ensureDaemonRunning(params: {
 
   throw new HansonError(
     "INTERNAL_ERROR",
-    `Timed out waiting for local HansOn daemon on http://${HANSON_DEFAULT_HOST}:${params.port}`
+    `Timed out waiting for local HansOnHub daemon on http://${HANSON_DEFAULT_HOST}:${params.port}`
   );
 }
 
@@ -154,7 +182,7 @@ function readAdminTokenSafe(homeDir: string): string | null {
 }
 
 /**
- * Read the bound loopback port from daemon.json when a daemon is active so `hanson mcp`
+ * Read the bound loopback port from daemon.json when a daemon is active so `hansonhub mcp`
  * generates accurate dashboard approval URLs without requiring `--port`.
  */
 function readRunningDaemonPortSafe(homeDir: string): number | null {
@@ -207,12 +235,13 @@ export async function runCliCommand(
 
     case "start": {
       const port = resolvePort(parsed.port);
-      const relayEnv: NodeJS.ProcessEnv = { ...env };
+      const effectiveEnv = mergeConfigIntoEnv(homeDir, env);
+      const relayEnv: NodeJS.ProcessEnv = { ...effectiveEnv };
       if (parsed.relayUrl !== undefined) {
-        relayEnv.HANSON_RELAY_URL = parsed.relayUrl;
+        relayEnv.HANSONHUB_RELAY_URL = parsed.relayUrl;
       }
       if (parsed.nodeId !== undefined) {
-        relayEnv.HANSON_RELAY_NODE_ID = parsed.nodeId;
+        relayEnv.HANSONHUB_RELAY_NODE_ID = parsed.nodeId;
       }
       const relayConfig = parseRelayConfig(relayEnv);
 
@@ -231,7 +260,7 @@ export async function runCliCommand(
       });
 
       writeOut(
-        `HansOn daemon v${CLI_VERSION} listening on http://${handle.daemon.host}:${handle.daemon.port} (PID ${process.pid})`
+        `HansOnHub daemon v${CLI_VERSION} listening on http://${handle.daemon.host}:${handle.daemon.port} (PID ${process.pid})`
       );
       writeOut(`MCP endpoint: http://${handle.daemon.host}:${handle.daemon.port}/mcp`);
       if (relayConfig) {
@@ -246,14 +275,15 @@ export async function runCliCommand(
 
     case "up": {
       const port = resolvePort(parsed.port);
-      const relayEnv: NodeJS.ProcessEnv = { ...env };
+      const effectiveEnv = mergeConfigIntoEnv(homeDir, env);
+      const relayEnv: NodeJS.ProcessEnv = { ...effectiveEnv };
       if (parsed.relayUrl !== undefined) {
-        relayEnv.HANSON_RELAY_URL = parsed.relayUrl;
+        relayEnv.HANSONHUB_RELAY_URL = parsed.relayUrl;
       }
       if (parsed.nodeId !== undefined) {
-        relayEnv.HANSON_RELAY_NODE_ID = parsed.nodeId;
+        relayEnv.HANSONHUB_RELAY_NODE_ID = parsed.nodeId;
       }
-      // Validate relay env upfront so missing HANSON_RELAY_SECRET fails fast before spawning.
+      // Validate relay env upfront so missing HANSONHUB_RELAY_SECRET fails fast before spawning.
       parseRelayConfig(relayEnv);
 
       const client = createClient(port);
@@ -315,8 +345,8 @@ export async function runCliCommand(
       await createClient(parsed.port).stopDaemon({ stopBrowsers });
       writeOut(
         stopBrowsers
-          ? "HansOn daemon stopping (managed Chromium browsers will also be stopped)."
-          : "HansOn daemon stopping (detached Chromium sessions preserved for restart reattachment)."
+          ? "HansOnHub daemon stopping (managed Chromium browsers will also be stopped)."
+          : "HansOnHub daemon stopping (detached Chromium sessions preserved for restart reattachment)."
       );
       return 0;
     }
@@ -573,14 +603,17 @@ export async function runCliCommand(
 
     case "cloud": {
       if (parsed.subcommand === "status") {
-        const config = resolveCloudConfig(env);
+        const effectiveEnv = mergeConfigIntoEnv(homeDir, env);
+        const config = resolveCloudConfig(effectiveEnv);
         if (config === null) {
           // Guest Mode default: never perform outbound network calls.
           writeOut(formatCloudStatus(buildCloudStatus(null), parsed.json));
           return 0;
         }
         const status = parsed.check
-          ? await new SupabaseControlPlaneClient(config).healthCheck()
+          ? await new SupabaseControlPlaneClient(config, {
+              fetchImpl: context.fetchImpl,
+            }).healthCheck()
           : buildCloudStatus(config);
         writeOut(formatCloudStatus(status, parsed.json));
         return parsed.check && status.reachable === false ? 1 : 0;
@@ -590,6 +623,7 @@ export async function runCliCommand(
 
     case "relay": {
       if (parsed.subcommand === "status") {
+        const effectiveEnv = mergeConfigIntoEnv(homeDir, env);
         let relayStatus: RelayStatusSummary | null = null;
         const adminToken = readAdminTokenSafe(homeDir);
         if (adminToken) {
@@ -599,12 +633,12 @@ export async function runCliCommand(
               relayStatus = daemonStatus.relay;
             }
           } catch {
-            // Daemon may be stopped; fall back to secret-free local env inspection.
+            // Daemon may be stopped; fall back to secret-free local env/config inspection.
           }
         }
 
         if (!relayStatus) {
-          const config = parseRelayConfig(env);
+          const config = parseRelayConfig(effectiveEnv);
           relayStatus = config
             ? {
                 enabled: true,
@@ -625,14 +659,203 @@ export async function runCliCommand(
     }
 
     case "doctor": {
+      const effectiveEnv = mergeConfigIntoEnv(homeDir, env);
       const report = await runDoctor({
         homeDir,
         port: resolvePort(parsed.port),
-        fixStale: parsed.fixStale,
-        env,
+        fix: parsed.fix,
+        env: effectiveEnv,
+        userHome: context.userHome,
+        platform: context.platform,
       });
       writeOut(parsed.json ? formatJson(report) : formatDoctorHuman(report));
       return report.ok ? 0 : 1;
+    }
+
+    case "config": {
+      const platform = context.platform ?? process.platform;
+      const backend = resolveKeychainBackend(homeDir, env, platform);
+
+      switch (parsed.subcommand) {
+        case "list": {
+          const summary = summarizeConfig(homeDir, env, backend);
+          writeOut(formatConfigList(summary, parsed.json));
+          return 0;
+        }
+        case "get": {
+          if (isSecretConfigKey(parsed.key)) {
+            const configured = backend.getSecret(parsed.key) !== null;
+            writeOut(
+              formatConfigGet(
+                {
+                  key: parsed.key,
+                  secret: true,
+                  configured,
+                  keychainBackend: backend.kind,
+                },
+                parsed.json
+              )
+            );
+            return 0;
+          }
+          const config = readLocalConfig(homeDir);
+          const value = config[parsed.key] ?? null;
+          writeOut(
+            formatConfigGet(
+              {
+                key: parsed.key,
+                secret: false,
+                configured: value !== null,
+                value,
+              },
+              parsed.json
+            )
+          );
+          return 0;
+        }
+        case "set": {
+          const validated = validateConfigValue(parsed.key, parsed.value);
+          if (isSecretConfigKey(parsed.key)) {
+            backend.setSecret(parsed.key, String(validated));
+            writeOut(
+              parsed.json
+                ? formatJson({
+                    key: parsed.key,
+                    secret: true,
+                    configured: true,
+                    keychainBackend: backend.kind,
+                  })
+                : `Stored secret "${parsed.key}" securely in ${backend.kind}.`
+            );
+            return 0;
+          }
+          const current = readLocalConfig(homeDir);
+          const next: LocalConfig = { ...current, [parsed.key]: validated };
+          writeLocalConfig(homeDir, next);
+          writeOut(
+            parsed.json
+              ? formatJson({
+                  key: parsed.key,
+                  secret: false,
+                  value: validated,
+                  configPath: getConfigPath(homeDir),
+                })
+              : `Saved ${parsed.key} = ${String(validated)} in ${getConfigPath(homeDir)}`
+          );
+          return 0;
+        }
+        case "unset": {
+          if (isSecretConfigKey(parsed.key)) {
+            const removed = backend.deleteSecret(parsed.key);
+            writeOut(
+              parsed.json
+                ? formatJson({
+                    key: parsed.key,
+                    secret: true,
+                    removed,
+                    keychainBackend: backend.kind,
+                  })
+                : removed
+                  ? `Removed secret "${parsed.key}" from ${backend.kind}.`
+                  : `Secret "${parsed.key}" was not configured in ${backend.kind}.`
+            );
+            return 0;
+          }
+          const current = readLocalConfig(homeDir);
+          const hadKey = current[parsed.key] !== undefined;
+          const next: LocalConfig = { ...current };
+          delete next[parsed.key];
+          writeLocalConfig(homeDir, next);
+          writeOut(
+            parsed.json
+              ? formatJson({
+                  key: parsed.key,
+                  secret: false,
+                  removed: hadKey,
+                  configPath: getConfigPath(homeDir),
+                })
+              : hadKey
+                ? `Removed "${parsed.key}" from ${getConfigPath(homeDir)}`
+                : `"${parsed.key}" was not configured in ${getConfigPath(homeDir)}`
+          );
+          return 0;
+        }
+      }
+      break;
+    }
+
+    case "init": {
+      const port = resolvePort(parsed.port);
+      const effectiveEnv = mergeConfigIntoEnv(homeDir, env);
+      const client = createClient(port);
+      const result = await runInit({
+        homeDir,
+        port,
+        auto: parsed.auto,
+        origin: parsed.origin,
+        openDashboard: parsed.openDashboard,
+        env: effectiveEnv,
+        userHome: context.userHome,
+        client,
+        ensureDaemon: () =>
+          ensureDaemonRunning({ client, port, homeDir, env: effectiveEnv }),
+        openBrowser: openDashboardInBrowser,
+        cliInvocation: context.cliInvocation,
+      });
+      writeOut(parsed.json ? formatJson(result) : formatInitHuman(result));
+      return 0;
+    }
+
+    case "service": {
+      const port = resolvePort(parsed.port);
+      const serviceOptions = {
+        homeDir,
+        port,
+        dryRun: parsed.dryRun,
+        platform: context.platform,
+        userHome: context.userHome,
+      };
+      switch (parsed.subcommand) {
+        case "install": {
+          const result = installOsService(serviceOptions);
+          writeOut(formatServiceMutation(result, parsed.json));
+          return result.dryRun || result.installed ? 0 : 1;
+        }
+        case "uninstall": {
+          const result = uninstallOsService(serviceOptions);
+          writeOut(formatServiceMutation(result, parsed.json));
+          return 0;
+        }
+        case "status": {
+          const status = inspectOsServiceStatus(serviceOptions);
+          writeOut(formatServiceStatus(status, parsed.json));
+          return 0;
+        }
+      }
+      break;
+    }
+
+    case "update": {
+      const result = await checkForUpdates({ fetchImpl: context.fetchImpl });
+      writeOut(formatUpdateResult(result, parsed.json));
+      return 0;
+    }
+
+    case "pair": {
+      const result = await runPair({
+        homeDir,
+        nodeId: parsed.nodeId,
+        name: parsed.name,
+        relayUrl: parsed.relayUrl,
+        supabaseUrl: parsed.supabaseUrl,
+        anonKey: parsed.anonKey,
+        ttlHours: parsed.ttlHours,
+        env,
+        platform: context.platform,
+        fetchImpl: context.fetchImpl,
+      });
+      writeOut(formatPairResult(result, parsed.json));
+      return 0;
     }
   }
 

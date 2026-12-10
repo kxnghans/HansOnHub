@@ -14,7 +14,7 @@ describe("Admin REST API CRUD, approvals, privacy export, and telemetry toggle",
   let baseUrl: string;
 
   const adminHeaders = (extra?: Record<string, string>): Record<string, string> => ({
-    "X-Hanson-Admin-Token": daemon.adminToken,
+    "X-HansonHub-Admin-Token": daemon.adminToken,
     "Content-Type": "application/json",
     ...extra,
   });
@@ -58,7 +58,7 @@ describe("Admin REST API CRUD, approvals, privacy export, and telemetry toggle",
     });
     expect(okRes.status).toBe(200);
     const cookie = (okRes.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
-    expect(cookie).toContain("hanson_admin=");
+    expect(cookie).toContain("hansonhub_admin=");
 
     const statusRes = await fetch(`${baseUrl}/api/status`, {
       headers: { Cookie: cookie },
@@ -66,11 +66,20 @@ describe("Admin REST API CRUD, approvals, privacy export, and telemetry toggle",
     expect(statusRes.status).toBe(200);
     const statusBody = (await statusRes.json()) as {
       ok: boolean;
-      onboarding: { mcpHttpUrl: string; snippets: { streamableHttpJson: string } };
+      rssBytes: number;
+      onboarding: {
+        mcpHttpUrl: string;
+        guidance: { token: string; clientId: string };
+        snippets: { streamableHttpJson: string };
+      };
     };
     expect(statusBody.ok).toBe(true);
+    expect(typeof statusBody.rssBytes).toBe("number");
+    expect(statusBody.rssBytes).toBeGreaterThan(0);
     expect(statusBody.onboarding.mcpHttpUrl).toBe(`${baseUrl}/mcp`);
     expect(statusBody.onboarding.snippets.streamableHttpJson).toContain(`${baseUrl}/mcp`);
+    expect(statusBody.onboarding.guidance.token).toContain("<YOUR_HANSONHUB_TOKEN>");
+    expect(statusBody.onboarding.guidance.clientId).toContain("<YOUR_CLIENT_ID>");
   });
 
   it("manages profiles, clients, policies, and approvals end-to-end", async () => {

@@ -5,7 +5,7 @@ import { parseCliArgs } from "./args.ts";
 import { runCliCommand } from "./commands.ts";
 
 /**
- * Main CLI entrypoint for `hanson`.
+ * Main CLI entrypoint for `hansonhub`.
  * Parses argv strictly, executes the requested command, and formats errors without leaking secrets.
  */
 async function main(): Promise<void> {

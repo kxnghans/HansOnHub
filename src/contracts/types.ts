@@ -283,6 +283,7 @@ export interface DaemonStatusResponse {
   port: number;
   startedAt: string;
   uptimeSeconds: number;
+  rssBytes: number;
   browserDiscovery: DiscoveredBrowser | null;
   profilesCount: number;
   activeBrowsersCount: number;
@@ -292,10 +293,28 @@ export interface DaemonStatusResponse {
   relay?: RelayStatusSummary;
 }
 
+export type CliInvocationMode = "source_checkout" | "compiled_binary" | "installed_cli";
+
+export interface CliInvocation {
+  mode: CliInvocationMode;
+  command: string;
+  baseArgs: string[];
+  displayCommand: string;
+}
+
 export interface OnboardingConfigResponse {
   mcpHttpUrl: string;
   dashboardUrl: string;
   stdioCommand: string;
+  stdioConfig: {
+    mode: CliInvocationMode;
+    command: string;
+    args: string[];
+  };
+  guidance: {
+    token: string;
+    clientId: string;
+  };
   snippets: {
     streamableHttpJson: string;
     stdioJson: string;

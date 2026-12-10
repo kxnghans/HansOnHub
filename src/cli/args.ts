@@ -1,4 +1,8 @@
 import {
+  SupabaseAnonKeySchema,
+  parseSupabaseOrigin,
+} from "../contracts/cloud";
+import {
   RelayNodeIdSchema,
   parseRelayOrigin,
 } from "../contracts/relay";
@@ -11,6 +15,11 @@ import {
   parseCanonicalOrigin,
 } from "../contracts/schemas";
 import type { InteractMode } from "../contracts/types";
+import {
+  ALL_CONFIG_KEYS,
+  isAllConfigKey,
+  type AllConfigKey,
+} from "../core/config-store";
 
 /** CLI version aligned with package.json for --version output. */
 export const CLI_VERSION = "0.1.0";
@@ -94,7 +103,37 @@ export type ParsedCliCommand =
   | { command: "mcp"; clientId: string; port?: number }
   | { command: "cloud"; subcommand: "status"; json: boolean; check: boolean }
   | { command: "relay"; subcommand: "status"; port?: number; json: boolean }
-  | { command: "doctor"; port?: number; json: boolean; fixStale: boolean }
+  | { command: "doctor"; port?: number; json: boolean; fix: boolean }
+  | { command: "config"; subcommand: "list"; json: boolean }
+  | { command: "config"; subcommand: "get"; key: AllConfigKey; json: boolean }
+  | { command: "config"; subcommand: "set"; key: AllConfigKey; value: string; json: boolean }
+  | { command: "config"; subcommand: "unset"; key: AllConfigKey; json: boolean }
+  | {
+      command: "init";
+      auto: boolean;
+      origin?: string;
+      port?: number;
+      openDashboard: boolean;
+      json: boolean;
+    }
+  | {
+      command: "service";
+      subcommand: "install" | "uninstall" | "status";
+      dryRun: boolean;
+      port?: number;
+      json: boolean;
+    }
+  | { command: "update"; checkOnly: boolean; json: boolean }
+  | {
+      command: "pair";
+      nodeId?: string;
+      name?: string;
+      relayUrl?: string;
+      supabaseUrl?: string;
+      anonKey?: string;
+      ttlHours?: number;
+      json: boolean;
+    }
   | { command: "help" }
   | { command: "version" };
 
@@ -251,7 +290,138 @@ function parseOptionalRelayNodeId(flags: Map<string, string | boolean>): string 
   return parsed.data;
 }
 
-/** Parse `hanson profile ...` subcommands with strict argument validation. */
+function parseConfigKey(raw: string): AllConfigKey {
+  const trimmed = raw.trim();
+  if (!isAllConfigKey(trimmed)) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      `Unknown config key "${trimmed}". Valid keys: ${ALL_CONFIG_KEYS.join(", ")}`
+    );
+  }
+  return trimmed;
+}
+
+function parseOptionalTtlHours(flags: Map<string, string | boolean>): number | undefined {
+  const raw = getStringFlag(flags, "--ttl-hours");
+  if (raw === undefined) {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new HansonError("VALIDATION_ERROR", "--ttl-hours must be an integer between 1 and 8760");
+  }
+  const hours = Number(trimmed);
+  if (!Number.isInteger(hours) || hours < 1 || hours > 8760) {
+    throw new HansonError("VALIDATION_ERROR", "--ttl-hours must be an integer between 1 and 8760");
+  }
+  return hours;
+}
+
+/** Parse `hansonhub config list | get | set | unset` subcommands. */
+function parseConfigCommand(rest: readonly string[]): ParsedCliCommand {
+  const subcommand = rest[0];
+  if (!subcommand || subcommand === "--help" || subcommand === "-h") {
+    return { command: "help" };
+  }
+  const subRest = rest.slice(1);
+
+  switch (subcommand) {
+    case "list": {
+      const { positionals, flags } = extractArgs(subRest, {
+        valueFlags: new Set(),
+        booleanFlags: new Set(["--json"]),
+      });
+      requireExactPositionals(positionals, 0, "hansonhub config list [--json]");
+      return {
+        command: "config",
+        subcommand: "list",
+        json: getBooleanFlag(flags, "--json"),
+      };
+    }
+
+    case "get": {
+      const { positionals, flags } = extractArgs(subRest, {
+        valueFlags: new Set(),
+        booleanFlags: new Set(["--json"]),
+      });
+      requireExactPositionals(positionals, 1, "hansonhub config get <key> [--json]");
+      return {
+        command: "config",
+        subcommand: "get",
+        key: parseConfigKey(positionals[0] ?? ""),
+        json: getBooleanFlag(flags, "--json"),
+      };
+    }
+
+    case "set": {
+      const { positionals, flags } = extractArgs(subRest, {
+        valueFlags: new Set(),
+        booleanFlags: new Set(["--json"]),
+      });
+      requireExactPositionals(positionals, 2, "hansonhub config set <key> <value> [--json]");
+      return {
+        command: "config",
+        subcommand: "set",
+        key: parseConfigKey(positionals[0] ?? ""),
+        value: positionals[1] ?? "",
+        json: getBooleanFlag(flags, "--json"),
+      };
+    }
+
+    case "unset": {
+      const { positionals, flags } = extractArgs(subRest, {
+        valueFlags: new Set(),
+        booleanFlags: new Set(["--json"]),
+      });
+      requireExactPositionals(positionals, 1, "hansonhub config unset <key> [--json]");
+      return {
+        command: "config",
+        subcommand: "unset",
+        key: parseConfigKey(positionals[0] ?? ""),
+        json: getBooleanFlag(flags, "--json"),
+      };
+    }
+
+    default:
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        `Unknown config subcommand "${subcommand}". Use list, get, set, or unset.`
+      );
+  }
+}
+
+/** Parse `hansonhub service install | uninstall | status` subcommands. */
+function parseServiceCommand(rest: readonly string[]): ParsedCliCommand {
+  const subcommand = rest[0];
+  if (!subcommand || subcommand === "--help" || subcommand === "-h") {
+    return { command: "help" };
+  }
+  if (subcommand !== "install" && subcommand !== "uninstall" && subcommand !== "status") {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      `Unknown service subcommand "${subcommand}". Use install, uninstall, or status.`
+    );
+  }
+
+  const { positionals, flags } = extractArgs(rest.slice(1), {
+    valueFlags: new Set(["--port"]),
+    booleanFlags: new Set(["--dry-run", "--json"]),
+  });
+  requireExactPositionals(
+    positionals,
+    0,
+    `hansonhub service ${subcommand} [--dry-run] [--port <n>] [--json]`
+  );
+  return {
+    command: "service",
+    subcommand,
+    dryRun: getBooleanFlag(flags, "--dry-run"),
+    port: parseOptionalPort(flags),
+    json: getBooleanFlag(flags, "--json"),
+  };
+}
+
+/** Parse `hansonhub profile ...` subcommands with strict argument validation. */
 function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
   const subcommand = rest[0];
   if (!subcommand || subcommand === "--help" || subcommand === "-h") {
@@ -265,7 +435,7 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
         valueFlags: new Set(["--port"]),
         booleanFlags: new Set(["--json"]),
       });
-      requireExactPositionals(positionals, 0, "hanson profile list [--json]");
+      requireExactPositionals(positionals, 0, "hansonhub profile list [--json]");
       return {
         command: "profile",
         subcommand: "list",
@@ -279,7 +449,7 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
         valueFlags: new Set(["--name", "--port"]),
         booleanFlags: new Set(["--json"]),
       });
-      requireExactPositionals(positionals, 1, "hanson profile create <id> [--name <name>]");
+      requireExactPositionals(positionals, 1, "hansonhub profile create <id> [--name <name>]");
       const profileId = parseProfileId(positionals[0] ?? "");
       const rawName = getStringFlag(flags, "--name") ?? profileId;
       return {
@@ -297,7 +467,7 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
         valueFlags: new Set(["--port", "--url"]),
         booleanFlags: new Set(["--headless", "--json"]),
       });
-      requireExactPositionals(positionals, 1, "hanson profile launch <id> [--headless]");
+      requireExactPositionals(positionals, 1, "hansonhub profile launch <id> [--headless]");
       const profileId = parseProfileId(positionals[0] ?? "");
       const rawUrl = getStringFlag(flags, "--url");
       let initialUrl: string | undefined;
@@ -324,7 +494,7 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
         valueFlags: new Set(["--port"]),
         booleanFlags: new Set(["--json"]),
       });
-      requireExactPositionals(positionals, 1, "hanson profile stop <id>");
+      requireExactPositionals(positionals, 1, "hansonhub profile stop <id>");
       return {
         command: "profile",
         subcommand: "stop",
@@ -339,7 +509,7 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
         valueFlags: new Set(["--port"]),
         booleanFlags: new Set(["--json"]),
       });
-      requireExactPositionals(positionals, 1, "hanson profile status <id> [--json]");
+      requireExactPositionals(positionals, 1, "hansonhub profile status <id> [--json]");
       return {
         command: "profile",
         subcommand: "status",
@@ -354,7 +524,7 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
         valueFlags: new Set(["--port"]),
         booleanFlags: new Set(["--json"]),
       });
-      requireExactPositionals(positionals, 1, "hanson profile delete <id> [--json]");
+      requireExactPositionals(positionals, 1, "hansonhub profile delete <id> [--json]");
       return {
         command: "profile",
         subcommand: "delete",
@@ -367,12 +537,12 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
     default:
       throw new HansonError(
         "VALIDATION_ERROR",
-        `Unknown profile subcommand "${subcommand}". Run hanson profile --help.`
+        `Unknown profile subcommand "${subcommand}". Run hansonhub profile --help.`
       );
   }
 }
 
-/** Parse `hanson token ...` subcommands for MCP client bearer tokens. */
+/** Parse `hansonhub token ...` subcommands for MCP client bearer tokens. */
 function parseTokenCommand(rest: readonly string[]): ParsedCliCommand {
   const subcommand = rest[0];
   if (!subcommand || subcommand === "--help" || subcommand === "-h") {
@@ -386,7 +556,7 @@ function parseTokenCommand(rest: readonly string[]): ParsedCliCommand {
         valueFlags: new Set(["--port"]),
         booleanFlags: new Set(["--json"]),
       });
-      requireExactPositionals(positionals, 1, "hanson token create <name>");
+      requireExactPositionals(positionals, 1, "hansonhub token create <name>");
       return {
         command: "token",
         subcommand: "create",
@@ -401,7 +571,7 @@ function parseTokenCommand(rest: readonly string[]): ParsedCliCommand {
         valueFlags: new Set(["--port"]),
         booleanFlags: new Set(["--json"]),
       });
-      requireExactPositionals(positionals, 0, "hanson token list [--json]");
+      requireExactPositionals(positionals, 0, "hansonhub token list [--json]");
       return {
         command: "token",
         subcommand: "list",
@@ -415,7 +585,7 @@ function parseTokenCommand(rest: readonly string[]): ParsedCliCommand {
         valueFlags: new Set(["--port"]),
         booleanFlags: new Set(["--json"]),
       });
-      requireExactPositionals(positionals, 1, "hanson token revoke <clientId>");
+      requireExactPositionals(positionals, 1, "hansonhub token revoke <clientId>");
       return {
         command: "token",
         subcommand: "revoke",
@@ -428,12 +598,12 @@ function parseTokenCommand(rest: readonly string[]): ParsedCliCommand {
     default:
       throw new HansonError(
         "VALIDATION_ERROR",
-        `Unknown token subcommand "${subcommand}". Run hanson token --help.`
+        `Unknown token subcommand "${subcommand}". Run hansonhub token --help.`
       );
   }
 }
 
-/** Parse `hanson approvals ...` subcommands for single-use write approvals. */
+/** Parse `hansonhub approvals ...` subcommands for single-use write approvals. */
 function parseApprovalsCommand(rest: readonly string[]): ParsedCliCommand {
   const subcommand = rest[0];
   if (!subcommand || subcommand === "--help" || subcommand === "-h") {
@@ -447,7 +617,7 @@ function parseApprovalsCommand(rest: readonly string[]): ParsedCliCommand {
         valueFlags: new Set(["--port"]),
         booleanFlags: new Set(["--json"]),
       });
-      requireExactPositionals(positionals, 0, "hanson approvals list [--json]");
+      requireExactPositionals(positionals, 0, "hansonhub approvals list [--json]");
       return {
         command: "approvals",
         subcommand: "list",
@@ -461,7 +631,7 @@ function parseApprovalsCommand(rest: readonly string[]): ParsedCliCommand {
         valueFlags: new Set(["--port"]),
         booleanFlags: new Set(["--json"]),
       });
-      requireExactPositionals(positionals, 1, "hanson approvals approve <id>");
+      requireExactPositionals(positionals, 1, "hansonhub approvals approve <id>");
       return {
         command: "approvals",
         subcommand: "approve",
@@ -476,7 +646,7 @@ function parseApprovalsCommand(rest: readonly string[]): ParsedCliCommand {
         valueFlags: new Set(["--port"]),
         booleanFlags: new Set(["--json"]),
       });
-      requireExactPositionals(positionals, 1, "hanson approvals deny <id>");
+      requireExactPositionals(positionals, 1, "hansonhub approvals deny <id>");
       return {
         command: "approvals",
         subcommand: "deny",
@@ -489,12 +659,12 @@ function parseApprovalsCommand(rest: readonly string[]): ParsedCliCommand {
     default:
       throw new HansonError(
         "VALIDATION_ERROR",
-        `Unknown approvals subcommand "${subcommand}". Run hanson approvals --help.`
+        `Unknown approvals subcommand "${subcommand}". Run hansonhub approvals --help.`
       );
   }
 }
 
-/** Parse `hanson cloud ...` subcommands for optional Phase 2 control-plane diagnostics. */
+/** Parse `hansonhub cloud ...` subcommands for optional Phase 2 control-plane diagnostics. */
 function parseCloudCommand(rest: readonly string[]): ParsedCliCommand {
   const subcommand = rest[0];
   if (!subcommand || subcommand === "--help" || subcommand === "-h") {
@@ -508,7 +678,7 @@ function parseCloudCommand(rest: readonly string[]): ParsedCliCommand {
         valueFlags: new Set(),
         booleanFlags: new Set(["--json", "--check"]),
       });
-      requireExactPositionals(positionals, 0, "hanson cloud status [--json] [--check]");
+      requireExactPositionals(positionals, 0, "hansonhub cloud status [--json] [--check]");
       return {
         command: "cloud",
         subcommand: "status",
@@ -520,12 +690,12 @@ function parseCloudCommand(rest: readonly string[]): ParsedCliCommand {
     default:
       throw new HansonError(
         "VALIDATION_ERROR",
-        `Unknown cloud subcommand "${subcommand}". Run hanson cloud status.`
+        `Unknown cloud subcommand "${subcommand}". Run hansonhub cloud status.`
       );
   }
 }
 
-/** Parse `hanson relay ...` subcommands for optional remote MCP relay diagnostics. */
+/** Parse `hansonhub relay ...` subcommands for optional remote MCP relay diagnostics. */
 function parseRelayCommand(rest: readonly string[]): ParsedCliCommand {
   const subcommand = rest[0];
   if (!subcommand || subcommand === "--help" || subcommand === "-h") {
@@ -539,7 +709,7 @@ function parseRelayCommand(rest: readonly string[]): ParsedCliCommand {
         valueFlags: new Set(["--port"]),
         booleanFlags: new Set(["--json"]),
       });
-      requireExactPositionals(positionals, 0, "hanson relay status [--json]");
+      requireExactPositionals(positionals, 0, "hansonhub relay status [--json]");
       return {
         command: "relay",
         subcommand: "status",
@@ -551,7 +721,7 @@ function parseRelayCommand(rest: readonly string[]): ParsedCliCommand {
     default:
       throw new HansonError(
         "VALIDATION_ERROR",
-        `Unknown relay subcommand "${subcommand}". Run hanson relay status.`
+        `Unknown relay subcommand "${subcommand}". Run hansonhub relay status.`
       );
   }
 }
@@ -584,7 +754,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
       requireExactPositionals(
         positionals,
         0,
-        "hanson up [--port <n>] [--no-open] [--relay-url <url>] [--node-id <id>]"
+        "hansonhub up [--port <n>] [--no-open] [--relay-url <url>] [--node-id <id>]"
       );
       const relayUrl = parseOptionalRelayUrl(flags);
       const nodeId = parseOptionalRelayNodeId(flags);
@@ -605,7 +775,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
       requireExactPositionals(
         positionals,
         0,
-        "hanson start [--port <n>] [--foreground] [--relay-url <url>] [--node-id <id>]"
+        "hansonhub start [--port <n>] [--foreground] [--relay-url <url>] [--node-id <id>]"
       );
       const relayUrl = parseOptionalRelayUrl(flags);
       const nodeId = parseOptionalRelayNodeId(flags);
@@ -623,7 +793,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
         valueFlags: new Set(["--port"]),
         booleanFlags: new Set(["--json"]),
       });
-      requireExactPositionals(positionals, 0, "hanson status [--json]");
+      requireExactPositionals(positionals, 0, "hansonhub status [--json]");
       return {
         command: "status",
         port: parseOptionalPort(flags),
@@ -636,7 +806,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
         valueFlags: new Set(["--port"]),
         booleanFlags: new Set(["--with-browsers"]),
       });
-      requireExactPositionals(positionals, 0, "hanson stop [--port <n>] [--with-browsers]");
+      requireExactPositionals(positionals, 0, "hansonhub stop [--port <n>] [--with-browsers]");
       return {
         command: "stop",
         port: parseOptionalPort(flags),
@@ -658,7 +828,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
       requireExactPositionals(
         positionals,
         3,
-        "hanson allow <clientId> <profileId> <origin> [--interact deny|approve|allow]"
+        "hansonhub allow <clientId> <profileId> <origin> [--interact deny|approve|allow]"
       );
       const rawInteract = getStringFlag(flags, "--interact") ?? "deny";
       const parsedInteract = InteractModeSchema.safeParse(rawInteract);
@@ -684,7 +854,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
         valueFlags: new Set(["--port"]),
         booleanFlags: new Set(["--json"]),
       });
-      requireExactPositionals(positionals, 3, "hanson deny <clientId> <profileId> <origin>");
+      requireExactPositionals(positionals, 3, "hansonhub deny <clientId> <profileId> <origin>");
       return {
         command: "deny",
         clientId: parseNonEmptyId(positionals[0] ?? "", "clientId"),
@@ -703,7 +873,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
       requireExactPositionals(
         positionals,
         0,
-        "hanson policies [--client <id>] [--profile <id>] [--json]"
+        "hansonhub policies [--client <id>] [--profile <id>] [--json]"
       );
       const rawProfile = getStringFlag(flags, "--profile");
       const rawClient = getStringFlag(flags, "--client");
@@ -724,7 +894,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
       requireExactPositionals(
         positionals,
         0,
-        "hanson blocked [--profile <id>] [--client <id>] [--clear] [--json]"
+        "hansonhub blocked [--profile <id>] [--client <id>] [--clear] [--json]"
       );
       const rawProfile = getStringFlag(flags, "--profile");
       const rawClient = getStringFlag(flags, "--client");
@@ -746,7 +916,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
         valueFlags: new Set(["--client", "--port"]),
         booleanFlags: new Set(["--stdio"]),
       });
-      requireExactPositionals(positionals, 0, "hanson mcp --client <id> [--port <n>]");
+      requireExactPositionals(positionals, 0, "hansonhub mcp --client <id> [--port <n>]");
       const rawClient = getStringFlag(flags, "--client");
       if (rawClient === undefined) {
         throw new HansonError("VALIDATION_ERROR", "Missing required flag --client <id>");
@@ -768,19 +938,108 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
     case "doctor": {
       const { positionals, flags } = extractArgs(rest, {
         valueFlags: new Set(["--port"]),
-        booleanFlags: new Set(["--json", "--fix-stale"]),
+        booleanFlags: new Set(["--json", "--fix"]),
       });
-      requireExactPositionals(positionals, 0, "hanson doctor [--json] [--fix-stale]");
+      requireExactPositionals(positionals, 0, "hansonhub doctor [--json] [--fix]");
       return {
         command: "doctor",
         port: parseOptionalPort(flags),
         json: getBooleanFlag(flags, "--json"),
-        fixStale: getBooleanFlag(flags, "--fix-stale"),
+        fix: getBooleanFlag(flags, "--fix"),
+      };
+    }
+
+    case "config":
+      return parseConfigCommand(rest);
+
+    case "init": {
+      const { positionals, flags } = extractArgs(rest, {
+        valueFlags: new Set(["--origin", "--port"]),
+        booleanFlags: new Set(["--auto", "--no-open", "--json"]),
+      });
+      requireExactPositionals(
+        positionals,
+        0,
+        "hansonhub init [--auto] [--origin <url>] [--port <n>] [--no-open] [--json]"
+      );
+      const rawOrigin = getStringFlag(flags, "--origin");
+      const origin = rawOrigin !== undefined ? parseCanonicalOrigin(rawOrigin) : undefined;
+      return {
+        command: "init",
+        auto: getBooleanFlag(flags, "--auto"),
+        ...(origin !== undefined ? { origin } : {}),
+        port: parseOptionalPort(flags),
+        openDashboard: !getBooleanFlag(flags, "--no-open"),
+        json: getBooleanFlag(flags, "--json"),
+      };
+    }
+
+    case "service":
+      return parseServiceCommand(rest);
+
+    case "update": {
+      const { positionals, flags } = extractArgs(rest, {
+        valueFlags: new Set(),
+        booleanFlags: new Set(["--check", "--json"]),
+      });
+      requireExactPositionals(positionals, 0, "hansonhub update [--check] [--json]");
+      return {
+        command: "update",
+        checkOnly: getBooleanFlag(flags, "--check"),
+        json: getBooleanFlag(flags, "--json"),
+      };
+    }
+
+    case "pair": {
+      const { positionals, flags } = extractArgs(rest, {
+        valueFlags: new Set([
+          "--node-id",
+          "--name",
+          "--relay-url",
+          "--supabase-url",
+          "--anon-key",
+          "--ttl-hours",
+        ]),
+        booleanFlags: new Set(["--json"]),
+      });
+      requireExactPositionals(
+        positionals,
+        0,
+        "hansonhub pair [--node-id <id>] [--name <name>] [--relay-url <url>] [--supabase-url <url>] [--anon-key <key>] [--ttl-hours <n>] [--json]"
+      );
+      const nodeId = parseOptionalRelayNodeId(flags);
+      const rawName = getStringFlag(flags, "--name");
+      const name = rawName !== undefined ? parseDisplayName(rawName, "node name") : undefined;
+      const relayUrl = parseOptionalRelayUrl(flags);
+      const rawSupabaseUrl = getStringFlag(flags, "--supabase-url");
+      const supabaseUrl = rawSupabaseUrl !== undefined ? parseSupabaseOrigin(rawSupabaseUrl) : undefined;
+      const rawAnonKey = getStringFlag(flags, "--anon-key");
+      let anonKey: string | undefined;
+      if (rawAnonKey !== undefined) {
+        const parsedKey = SupabaseAnonKeySchema.safeParse(rawAnonKey);
+        if (!parsedKey.success) {
+          throw new HansonError(
+            "VALIDATION_ERROR",
+            parsedKey.error.issues[0]?.message ?? "Invalid --anon-key"
+          );
+        }
+        anonKey = parsedKey.data;
+      }
+      const ttlHours = parseOptionalTtlHours(flags);
+      return {
+        command: "pair",
+        ...(nodeId !== undefined ? { nodeId } : {}),
+        ...(name !== undefined ? { name } : {}),
+        ...(relayUrl !== undefined ? { relayUrl } : {}),
+        ...(supabaseUrl !== undefined ? { supabaseUrl } : {}),
+        ...(anonKey !== undefined ? { anonKey } : {}),
+        ...(ttlHours !== undefined ? { ttlHours } : {}),
+        json: getBooleanFlag(flags, "--json"),
       };
     }
 
     default:
-      throw new HansonError("VALIDATION_ERROR", `Unknown command "${first}". Run hanson help.`);
+      throw new HansonError("VALIDATION_ERROR", `Unknown command "${first}". Run hansonhub help.`);
   }
 }
 
@@ -789,44 +1048,54 @@ export function formatHelp(): string {
     `HansOnHub v${CLI_VERSION}`,
     "",
     "Usage:",
-    "  hanson <command> [options]",
+    "  hansonhub <command> [options]",
     "",
-    "Daemon:",
-    "  hanson up [--port <n>] [--no-open] [--relay-url <url>] [--node-id <id>]",
-    "  hanson start [--port <n>] [--relay-url <url>] [--node-id <id>]",
-    "  hanson status [--json]                        Show daemon status and profile counts",
-    "  hanson stop [--with-browsers]                 Stop daemon (browsers stay open by default)",
-    "  hanson doctor [--json] [--fix-stale]          Check local setup",
+    "Setup & Daemon:",
+    "  hansonhub init [--auto] [--origin <url>] [--port <n>] [--no-open] [--json]",
+    "  hansonhub up [--port <n>] [--no-open] [--relay-url <url>] [--node-id <id>]",
+    "  hansonhub start [--port <n>] [--relay-url <url>] [--node-id <id>]",
+    "  hansonhub status [--json]                        Show daemon status, RSS memory, and counts",
+    "  hansonhub stop [--with-browsers]                 Stop daemon (browsers stay open by default)",
+    "  hansonhub doctor [--json] [--fix]                Check local setup and safely repair issues",
+    "  hansonhub service install|uninstall|status [--dry-run] [--port <n>] [--json]",
+    "  hansonhub update [--check] [--json]              Check for latest release and print upgrade steps",
+    "",
+    "Configuration & Keychain:",
+    "  hansonhub config list [--json]                   List config.json values and keychain secret states",
+    "  hansonhub config get <key> [--json]              Show a config value (secrets print status only)",
+    "  hansonhub config set <key> <value> [--json]      Save a config value or OS Keychain secret",
+    "  hansonhub config unset <key> [--json]            Remove a config value or OS Keychain secret",
     "",
     "Profiles:",
-    "  hanson profile list [--json]                  List profiles",
-    "  hanson profile create <id> [--name <name>]    Create a browser profile",
-    "  hanson profile launch <id> [--headless] [--url <url>]  Launch or reattach a browser",
-    "  hanson profile stop <id>                      Stop the profile's browser",
-    "  hanson profile status <id> [--json]           Show profile status",
-    "  hanson profile delete <id> [--json]           Delete profile and browser data",
+    "  hansonhub profile list [--json]                  List profiles",
+    "  hansonhub profile create <id> [--name <name>]    Create a browser profile",
+    "  hansonhub profile launch <id> [--headless] [--url <url>]  Launch or reattach a browser",
+    "  hansonhub profile stop <id>                      Stop the profile's browser",
+    "  hansonhub profile status <id> [--json]           Show profile status",
+    "  hansonhub profile delete <id> [--json]           Delete profile and browser data",
     "",
     "Clients and grants:",
-    "  hanson token create <name>                    Create a client and print its token once",
-    "  hanson token list [--json]                    List clients",
-    "  hanson token revoke <id>                      Revoke a client",
-    "  hanson allow <client> <profile> <origin> [--interact deny|approve|allow]",
-    "  hanson deny <client> <profile> <origin>       Revoke site access",
-    "  hanson policies [--client <id>] [--profile <id>] [--json]",
-    "  hanson blocked [--profile <id>] [--client <id>] [--clear] [--json]",
+    "  hansonhub token create <name>                    Create a client and print its token once",
+    "  hansonhub token list [--json]                    List clients",
+    "  hansonhub token revoke <id>                      Revoke a client",
+    "  hansonhub allow <client> <profile> <origin> [--interact deny|approve|allow]",
+    "  hansonhub deny <client> <profile> <origin>       Revoke site access",
+    "  hansonhub policies [--client <id>] [--profile <id>] [--json]",
+    "  hansonhub blocked [--profile <id>] [--client <id>] [--clear] [--json]",
     "",
     "Approvals and MCP:",
-    "  hanson approvals list [--json]                List approval records",
-    "  hanson approvals approve <id>                 Approve one matching write",
-    "  hanson approvals deny <id>                    Deny a pending write",
-    "  hanson mcp --client <id>                      Start MCP over stdio",
+    "  hansonhub approvals list [--json]                List approval records",
+    "  hansonhub approvals approve <id>                 Approve one matching write",
+    "  hansonhub approvals deny <id>                    Deny a pending write",
+    "  hansonhub mcp --client <id>                      Start MCP over stdio",
     "",
     "Cloud and relay:",
-    "  hanson cloud status [--json] [--check]        Show Supabase setup (add --check to probe endpoint)",
-    "  hanson relay status [--json]                  Show local relay tunnel status and remote MCP URL",
+    "  hansonhub pair [--node-id <id>] [--name <name>] [--relay-url <url>] [--supabase-url <url>] [--anon-key <key>] [--ttl-hours <n>] [--json]",
+    "  hansonhub cloud status [--json] [--check]        Show Supabase setup (add --check to probe endpoint)",
+    "  hansonhub relay status [--json]                  Show local relay tunnel status and remote MCP URL",
     "",
     "General:",
-    "  hanson help | --help | -h                     Show help",
-    "  hanson --version | -v                         Print version",
+    "  hansonhub help | --help | -h                     Show help",
+    "  hansonhub --version | -v                         Print version",
   ].join("\n");
 }

@@ -108,7 +108,7 @@ export class SupabaseControlPlaneClient {
     if (this.config.nodeId === null) {
       throw new HansonError(
         "VALIDATION_ERROR",
-        "HANSON_CLOUD_NODE_ID must be set to a unique pairing-issued node ID before syncing"
+        "HANSONHUB_CLOUD_NODE_ID must be set to a unique pairing-issued node ID before syncing"
       );
     }
     return this.config.nodeId;
@@ -302,7 +302,7 @@ export class SupabaseControlPlaneClient {
     if (snapshot.nodeId !== configuredNodeId) {
       throw new HansonError(
         "VALIDATION_ERROR",
-        "Snapshot nodeId does not match configured HANSON_CLOUD_NODE_ID"
+        "Snapshot nodeId does not match configured HANSONHUB_CLOUD_NODE_ID"
       );
     }
 
@@ -486,7 +486,7 @@ export class SupabaseControlPlaneClient {
     if (targetNodeId !== configuredNodeId) {
       throw new HansonError(
         "VALIDATION_ERROR",
-        "Requested nodeId does not match configured HANSON_CLOUD_NODE_ID"
+        "Requested nodeId does not match configured HANSONHUB_CLOUD_NODE_ID"
       );
     }
 

@@ -37,14 +37,14 @@ describe("browser discovery", () => {
     expect(fs.existsSync(primary?.executablePath ?? "")).toBe(true);
   });
 
-  test("prioritizes HANSON_BROWSER_PATH override when file exists", () => {
+  test("prioritizes HANSONHUB_BROWSER_PATH override when file exists", () => {
     const dir = createTempDir("hanson-discovery-");
     const fakeBinary = path.join(dir, "custom-chromium.exe");
     fs.writeFileSync(fakeBinary, "stub", "utf8");
 
     const env: NodeJS.ProcessEnv = {
       ...process.env,
-      HANSON_BROWSER_PATH: fakeBinary,
+      HANSONHUB_BROWSER_PATH: fakeBinary,
     };
 
     const primary = discoverBrowser(env);
@@ -57,7 +57,7 @@ describe("browser discovery", () => {
     const missingPath = path.join(os.tmpdir(), `hanson-nonexistent-${Date.now()}`);
     const env: NodeJS.ProcessEnv = {
       ...process.env,
-      HANSON_BROWSER_PATH: path.join(missingPath, "chrome.exe"),
+      HANSONHUB_BROWSER_PATH: path.join(missingPath, "chrome.exe"),
       PLAYWRIGHT_BROWSERS_PATH: missingPath,
     };
 

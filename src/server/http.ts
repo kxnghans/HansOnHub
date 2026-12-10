@@ -6,8 +6,8 @@ import embeddedIndexHtml from "../dashboard/index.html" with { type: "text" };
 import embeddedStylesCss from "../dashboard/styles.css" with { type: "text" };
 import embeddedAppJs from "../dashboard/app.js" with { type: "text" };
 
-export const ADMIN_COOKIE_NAME = "hanson_admin";
-export const ADMIN_TOKEN_HEADER = "x-hanson-admin-token";
+export const ADMIN_COOKIE_NAME = "hansonhub_admin";
+export const ADMIN_TOKEN_HEADER = "x-hansonhub-admin-token";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 const LOOPBACK_HOST_HEADER_PATTERN = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i;

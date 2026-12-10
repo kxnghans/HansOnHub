@@ -1,4 +1,4 @@
-# Linting and tests
+# HansOnHub linting and tests
 
 From the repository root:
 
@@ -6,7 +6,9 @@ From the repository root:
 - `bun run typecheck` runs strict `tsc --noEmit` on the root TypeScript project.
 - `bunx tsc -p relay/tsconfig.json --noEmit` typechecks the Cloudflare Workers relay package.
 - `bun run test:unit` runs unit tests.
-- `bun test` runs the full unit and E2E suite.
+- `bun test` runs the full unit and real-Chromium E2E suite.
+- `bun run build:exe` compiles the standalone Windows executable to `dist/hansonhub.exe`.
+- `npm pack --dry-run` inspects the npm tarball manifest before publishing.
 
 ## Project rules
 
@@ -14,4 +16,4 @@ From the repository root:
 - Fix type and unused-variable errors directly instead of adding inline `eslint-disable` comments.
 - Use `import type` for type-only imports.
 - Limit ESLint auto-fixes to files changed for the task.
-- Keep secrets, tokens, cookies, and page payloads out of logs, diagnostics, audits, and outbound sync payloads; see [data and permissions](architecture.md#data-and-permissions).
+- Keep secrets, tokens, cookies, and page payloads out of logs, diagnostics, audits, and outbound sync payloads. See [data and permissions](architecture.md#data-and-permissions).

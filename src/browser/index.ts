@@ -28,6 +28,12 @@ export {
   takeScreenshot,
 } from "./page-ops";
 export {
+  DEFAULT_PACE_MIN_INTERVAL_MS,
+  InteractionPacer,
+  resolvePaceMinIntervalMs,
+  type InteractionPacerOptions,
+} from "./pacing";
+export {
   PlaywrightBrowserRuntime,
   type PlaywrightBrowserRuntimeOptions,
 } from "./runtime";

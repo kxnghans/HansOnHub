@@ -13,8 +13,16 @@ describe("parseCliArgs", () => {
     expect(parseCliArgs(["--version"])).toEqual({ command: "version" });
     expect(parseCliArgs(["-v"])).toEqual({ command: "version" });
     expect(CLI_VERSION).toMatch(/^\d+\.\d+\.\d+$/);
-    expect(formatHelp()).toContain("hanson up");
-    expect(formatHelp()).toContain("hanson doctor");
+    const help = formatHelp();
+    expect(help).toContain("hansonhub <command>");
+    expect(help).not.toContain("  hanson <command>");
+    expect(help).toContain("hansonhub up");
+    expect(help).toContain("hansonhub init");
+    expect(help).toContain("hansonhub doctor [--json] [--fix]");
+    expect(help).toContain("hansonhub config list");
+    expect(help).toContain("hansonhub service install|uninstall|status");
+    expect(help).toContain("hansonhub update");
+    expect(help).toContain("hansonhub pair");
   });
 
   test("parses daemon lifecycle commands and flags", () => {
@@ -180,11 +188,112 @@ describe("parseCliArgs", () => {
       clientId: "cli_123",
     });
 
-    expect(parseCliArgs(["doctor", "--json", "--fix-stale", "--port", "4444"])).toEqual({
+    expect(parseCliArgs(["doctor", "--json", "--fix", "--port", "4444"])).toEqual({
       command: "doctor",
       port: 4444,
       json: true,
-      fixStale: true,
+      fix: true,
+    });
+
+    expect(parseCliArgs(["config", "list", "--json"])).toEqual({
+      command: "config",
+      subcommand: "list",
+      json: true,
+    });
+    expect(parseCliArgs(["config", "get", "relaySecret"])).toEqual({
+      command: "config",
+      subcommand: "get",
+      key: "relaySecret",
+      json: false,
+    });
+    expect(parseCliArgs(["config", "set", "relayUrl", "https://relay.example.com"])).toEqual({
+      command: "config",
+      subcommand: "set",
+      key: "relayUrl",
+      value: "https://relay.example.com",
+      json: false,
+    });
+    expect(parseCliArgs(["config", "unset", "cloudAccessToken", "--json"])).toEqual({
+      command: "config",
+      subcommand: "unset",
+      key: "cloudAccessToken",
+      json: true,
+    });
+
+    expect(
+      parseCliArgs([
+        "init",
+        "--auto",
+        "--origin",
+        "https://portal.example.com/app?foo=bar",
+        "--port",
+        "4555",
+        "--no-open",
+        "--json",
+      ])
+    ).toEqual({
+      command: "init",
+      auto: true,
+      origin: "https://portal.example.com",
+      port: 4555,
+      openDashboard: false,
+      json: true,
+    });
+
+    expect(parseCliArgs(["service", "install", "--dry-run", "--port", "4322", "--json"])).toEqual({
+      command: "service",
+      subcommand: "install",
+      dryRun: true,
+      port: 4322,
+      json: true,
+    });
+    expect(parseCliArgs(["service", "uninstall", "--dry-run"])).toEqual({
+      command: "service",
+      subcommand: "uninstall",
+      dryRun: true,
+      port: undefined,
+      json: false,
+    });
+    expect(parseCliArgs(["service", "status", "--json"])).toEqual({
+      command: "service",
+      subcommand: "status",
+      dryRun: false,
+      port: undefined,
+      json: true,
+    });
+
+    expect(parseCliArgs(["update", "--check", "--json"])).toEqual({
+      command: "update",
+      checkOnly: true,
+      json: true,
+    });
+
+    expect(
+      parseCliArgs([
+        "pair",
+        "--node-id",
+        "dev-box-01",
+        "--name",
+        "Dev Box",
+        "--relay-url",
+        "https://relay.example.com",
+        "--supabase-url",
+        "https://demo.supabase.co",
+        "--anon-key",
+        "sb_publishable_demo_key_123",
+        "--ttl-hours",
+        "48",
+        "--json",
+      ])
+    ).toEqual({
+      command: "pair",
+      nodeId: "dev-box-01",
+      name: "Dev Box",
+      relayUrl: "https://relay.example.com",
+      supabaseUrl: "https://demo.supabase.co",
+      anonKey: "sb_publishable_demo_key_123",
+      ttlHours: 48,
+      json: true,
     });
 
     expect(
@@ -240,8 +349,8 @@ describe("parseCliArgs", () => {
       nodeId: "local-node-1",
     });
 
-    expect(formatHelp()).toContain("hanson blocked");
-    expect(formatHelp()).toContain("hanson relay status");
+    expect(formatHelp()).toContain("hansonhub blocked");
+    expect(formatHelp()).toContain("hansonhub relay status");
   });
 
   test("rejects invalid commands, flags, ports, interact modes, and origins", () => {
@@ -262,6 +371,15 @@ describe("parseCliArgs", () => {
       ["approvals", "approve"],
       ["mcp"],
       ["doctor", "--json=true"],
+      ["doctor", "--fix-stale"],
+      ["config", "unknown"],
+      ["config", "get", "nonExistentKey"],
+      ["config", "set", "relayUrl"],
+      ["service", "restart"],
+      ["update", "extra"],
+      ["pair", "--ttl-hours", "0"],
+      ["pair", "--ttl-hours", "99999"],
+      ["pair", "--anon-key", "sb_secret_forbidden"],
       ["relay", "unknown"],
       ["blocked", "extra"],
       ["start", "--relay-secret", "should-never-exist"],
