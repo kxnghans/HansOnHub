@@ -128,7 +128,7 @@ function probePortBindable(host: string, port: number): Promise<{ available: boo
   });
 }
 
-/** Check 3: Verify loopback port is free or serving a healthy HansOn daemon vs occupied. */
+/** Check 3: Verify loopback port is free or serving a healthy HansOnHub daemon vs occupied. */
 async function checkPort(port: number): Promise<DoctorCheck> {
   const host = HANSON_DEFAULT_HOST;
   const controller = new AbortController();
@@ -159,7 +159,7 @@ async function checkPort(port: number): Promise<DoctorCheck> {
       return {
         name: "port",
         status: "ok",
-        summary: `Healthy HansOn daemon responding on ${host}:${port}`,
+        summary: `Healthy HansOnHub daemon responding on ${host}:${port}`,
         details: {
           host,
           port,
@@ -403,7 +403,7 @@ function checkMcpConfig(homeDir: string, port: number): DoctorCheck {
     return {
       name: "mcp_config",
       status: "warn",
-      summary: `Loopback MCP endpoint ${endpointUrl} valid; run "hanson up" to initialize local state`,
+      summary: `Loopback MCP endpoint ${endpointUrl} valid; run "hansonhub up" to initialize local state`,
       details: {
         endpoint: endpointUrl,
         loopbackOnly: true,
@@ -483,11 +483,11 @@ function checkCloudSync(env: NodeJS.ProcessEnv): DoctorCheck {
 
 /**
  * Check 8: Validate optional remote MCP relay configuration without making
- * outbound network calls or exposing HANSON_RELAY_SECRET.
+ * outbound network calls or exposing HANSONHUB_RELAY_SECRET.
  */
 function checkRelay(env: NodeJS.ProcessEnv): DoctorCheck {
-  const rawUrl = (env.HANSON_RELAY_URL ?? "").trim();
-  const rawSecret = (env.HANSON_RELAY_SECRET ?? "").trim();
+  const rawUrl = (env.HANSONHUB_RELAY_URL ?? "").trim();
+  const rawSecret = (env.HANSONHUB_RELAY_SECRET ?? "").trim();
   const secretConfigured = rawSecret.length > 0;
 
   if (rawUrl.length === 0) {
@@ -589,7 +589,7 @@ export function formatDoctorHuman(report: DoctorReport): string {
   };
 
   const lines: string[] = [
-    `HansOn Doctor — ${report.ok ? "READY" : "ISSUES DETECTED"}`,
+    `HansOnHub Doctor — ${report.ok ? "READY" : "ISSUES DETECTED"}`,
     `Runtime: Bun ${report.runtime.bunVersion} (${report.runtime.platform}) | Home: ${report.runtime.homeDir}`,
     "",
   ];

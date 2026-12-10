@@ -76,7 +76,7 @@ function resolveSelfSpawnCommand(port: number): { command: string; args: string[
 }
 
 /**
- * Best-effort local browser opener for `hanson up` when interactive desktop opening is requested.
+ * Best-effort local browser opener for `hansonhub up` when interactive desktop opening is requested.
  */
 function openDashboardInBrowser(url: string): void {
   try {
@@ -124,8 +124,8 @@ async function ensureDaemonRunning(params: {
     stdio: "ignore",
     env: {
       ...params.env,
-      HANSON_HOME: params.homeDir,
-      HANSON_PORT: String(params.port),
+      HANSONHUB_HOME: params.homeDir,
+      HANSONHUB_PORT: String(params.port),
     },
   });
   child.unref();
@@ -140,7 +140,7 @@ async function ensureDaemonRunning(params: {
 
   throw new HansonError(
     "INTERNAL_ERROR",
-    `Timed out waiting for local HansOn daemon on http://${HANSON_DEFAULT_HOST}:${params.port}`
+    `Timed out waiting for local HansOnHub daemon on http://${HANSON_DEFAULT_HOST}:${params.port}`
   );
 }
 
@@ -154,7 +154,7 @@ function readAdminTokenSafe(homeDir: string): string | null {
 }
 
 /**
- * Read the bound loopback port from daemon.json when a daemon is active so `hanson mcp`
+ * Read the bound loopback port from daemon.json when a daemon is active so `hansonhub mcp`
  * generates accurate dashboard approval URLs without requiring `--port`.
  */
 function readRunningDaemonPortSafe(homeDir: string): number | null {
@@ -209,10 +209,10 @@ export async function runCliCommand(
       const port = resolvePort(parsed.port);
       const relayEnv: NodeJS.ProcessEnv = { ...env };
       if (parsed.relayUrl !== undefined) {
-        relayEnv.HANSON_RELAY_URL = parsed.relayUrl;
+        relayEnv.HANSONHUB_RELAY_URL = parsed.relayUrl;
       }
       if (parsed.nodeId !== undefined) {
-        relayEnv.HANSON_RELAY_NODE_ID = parsed.nodeId;
+        relayEnv.HANSONHUB_RELAY_NODE_ID = parsed.nodeId;
       }
       const relayConfig = parseRelayConfig(relayEnv);
 
@@ -231,7 +231,7 @@ export async function runCliCommand(
       });
 
       writeOut(
-        `HansOn daemon v${CLI_VERSION} listening on http://${handle.daemon.host}:${handle.daemon.port} (PID ${process.pid})`
+        `HansOnHub daemon v${CLI_VERSION} listening on http://${handle.daemon.host}:${handle.daemon.port} (PID ${process.pid})`
       );
       writeOut(`MCP endpoint: http://${handle.daemon.host}:${handle.daemon.port}/mcp`);
       if (relayConfig) {
@@ -248,12 +248,12 @@ export async function runCliCommand(
       const port = resolvePort(parsed.port);
       const relayEnv: NodeJS.ProcessEnv = { ...env };
       if (parsed.relayUrl !== undefined) {
-        relayEnv.HANSON_RELAY_URL = parsed.relayUrl;
+        relayEnv.HANSONHUB_RELAY_URL = parsed.relayUrl;
       }
       if (parsed.nodeId !== undefined) {
-        relayEnv.HANSON_RELAY_NODE_ID = parsed.nodeId;
+        relayEnv.HANSONHUB_RELAY_NODE_ID = parsed.nodeId;
       }
-      // Validate relay env upfront so missing HANSON_RELAY_SECRET fails fast before spawning.
+      // Validate relay env upfront so missing HANSONHUB_RELAY_SECRET fails fast before spawning.
       parseRelayConfig(relayEnv);
 
       const client = createClient(port);
@@ -315,8 +315,8 @@ export async function runCliCommand(
       await createClient(parsed.port).stopDaemon({ stopBrowsers });
       writeOut(
         stopBrowsers
-          ? "HansOn daemon stopping (managed Chromium browsers will also be stopped)."
-          : "HansOn daemon stopping (detached Chromium sessions preserved for restart reattachment)."
+          ? "HansOnHub daemon stopping (managed Chromium browsers will also be stopped)."
+          : "HansOnHub daemon stopping (detached Chromium sessions preserved for restart reattachment)."
       );
       return 0;
     }

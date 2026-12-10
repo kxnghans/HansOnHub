@@ -134,8 +134,8 @@
 
   const COMMANDS = {
     setup: "bun install\nbun run cli -- up",
-    doctor: "hanson doctor --json",
-    cloudStatus: "hanson cloud status",
+    doctor: "hansonhub doctor --json",
+    cloudStatus: "hansonhub cloud status",
     http: JSON.stringify(
       {
         mcpServers: {
@@ -143,7 +143,7 @@
             type: "http",
             url: "http://127.0.0.1:4321/mcp",
             headers: {
-              Authorization: "Bearer <YOUR_HANSON_TOKEN>",
+              Authorization: "Bearer <YOUR_HANSONHUB_TOKEN>",
             },
           },
         },
@@ -155,7 +155,7 @@
       {
         mcpServers: {
           hansonhub: {
-            command: "hanson",
+            command: "hansonhub",
             args: ["mcp", "--client", "<YOUR_CLIENT_ID>"],
           },
         },
@@ -678,7 +678,7 @@
             flowEl(["MCP client", "Loopback gateway", "Chromium profile", "Approved origin"]),
             el("p", {
               className: "muted",
-              text: "Clients connect over Streamable HTTP (127.0.0.1:4321/mcp) or stdio (hanson mcp). Each client uses its own tab. Grants match the scheme, host, and port. Writes set to require approval wait for one decision.",
+              text: "Clients connect over Streamable HTTP (127.0.0.1:4321/mcp) or stdio (hansonhub mcp). Each client uses its own tab. Grants match the scheme, host, and port. Writes set to require approval wait for one decision.",
             }),
             textLink("security", "Security and privacy"),
           ])
@@ -745,7 +745,7 @@
                 transportKey,
                 transportKey === "http"
                   ? "Streamable HTTP (http://127.0.0.1:4321/mcp)"
-                  : "Stdio (hanson mcp --client <YOUR_CLIENT_ID>)"
+                  : "Stdio (hansonhub mcp --client <YOUR_CLIENT_ID>)"
               ),
             ])
           ),
@@ -756,7 +756,7 @@
             terminalEl("cloudStatus", "Cloud configuration"),
             cardEl(
               "Windows executable",
-              "Build with bun run build:exe. Run dist/hanson.exe up, or use hanson on PATH. From source, replace hanson with bun run cli --."
+              "Build with bun run build:exe. Run dist/hansonhub.exe up, or use hanson on PATH. From source, replace hanson with bun run cli --."
             ),
             cardEl(
               "Expired sign-in",
@@ -834,7 +834,7 @@
               factsEl([
                 [
                   "Browser profile",
-                  "Cookies and site storage stay in the local profile under HANSON_HOME/profiles/<id>/.",
+                  "Cookies and site storage stay in the local profile under HANSONHUB_HOME/profiles/<id>/.",
                 ],
                 [
                   "SQLite",
@@ -888,12 +888,12 @@
         panelEl("Windows verification", [
           el("p", {
             className: "muted",
-            text: "Windows source passed the real-Chromium E2E suite. The compiled Windows executable (dist/hanson.exe) was checked with --version, doctor --json, and cloud status --json.",
+            text: "Windows source passed the real-Chromium E2E suite. The compiled Windows executable (dist/hansonhub.exe) was checked with --version, doctor --json, and cloud status --json.",
           }),
           listEl("ul", [
             "Local CLI, offline Guest Console, detached Chromium profiles, and 6 MCP tools over HTTP or stdio.",
             "Exact canonical origin enforcement across loads, redirects, frames, popups, WebSockets, workers, and downloads.",
-            "Optional Supabase schema (forced RLS, privacy RPCs) and status/probe client (hanson cloud status). Automatic daemon sync is planned.",
+            "Optional Supabase schema (forced RLS, privacy RPCs) and status/probe client (hansonhub cloud status). Automatic daemon sync is planned.",
           ]),
           el(
             "div",

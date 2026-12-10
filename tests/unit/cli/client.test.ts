@@ -31,7 +31,7 @@ describe("HansonAdminClient", () => {
       port: 0,
       async fetch(request) {
         const url = new URL(request.url);
-        const token = request.headers.get("x-hanson-admin-token");
+        const token = request.headers.get("x-hansonhub-admin-token");
         let parsedBody: unknown = null;
         if (request.method !== "GET") {
           const text = await request.text();
@@ -437,7 +437,7 @@ describe("HansonAdminClient redirect handling", () => {
       hostname: "127.0.0.1",
       port: 0,
       fetch(request) {
-        leakedTokens.push(request.headers.get("x-hanson-admin-token"));
+        leakedTokens.push(request.headers.get("x-hansonhub-admin-token"));
         return Response.json({ ok: true });
       },
     });

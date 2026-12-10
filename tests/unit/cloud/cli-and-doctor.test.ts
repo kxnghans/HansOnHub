@@ -41,8 +41,8 @@ afterEach(() => {
   }
 });
 
-describe("hanson cloud CLI and doctor cloud_sync integration", () => {
-  test("parses hanson cloud status flags and documents cloud status in help", () => {
+describe("hansonhub cloud CLI and doctor cloud_sync integration", () => {
+  test("parses hansonhub cloud status flags and documents cloud status in help", () => {
     expect(parseCliArgs(["cloud", "status"])).toEqual({
       command: "cloud",
       subcommand: "status",
@@ -56,7 +56,7 @@ describe("hanson cloud CLI and doctor cloud_sync integration", () => {
       check: true,
     });
     expect(parseCliArgs(["cloud", "--help"])).toEqual({ command: "help" });
-    expect(formatHelp()).toContain("hanson cloud status");
+    expect(formatHelp()).toContain("hansonhub cloud status");
 
     for (const invalid of [
       ["cloud", "unknown"],
@@ -117,9 +117,9 @@ describe("hanson cloud CLI and doctor cloud_sync integration", () => {
 
     const anonKeySentinel = "sb_publishable_CLI_SECRET_SENTINEL_112233";
     const connectedEnv: NodeJS.ProcessEnv = {
-      HANSON_SUPABASE_URL: `http://127.0.0.1:${server.port}`,
-      HANSON_SUPABASE_ANON_KEY: anonKeySentinel,
-      HANSON_CLOUD_NODE_ID: "node-cli-test",
+      HANSONHUB_SUPABASE_URL: `http://127.0.0.1:${server.port}`,
+      HANSONHUB_SUPABASE_ANON_KEY: anonKeySentinel,
+      HANSONHUB_CLOUD_NODE_ID: "node-cli-test",
     };
 
     // 2. Connected Mode WITHOUT --check must make zero outbound requests and report reachable: null.
@@ -219,9 +219,9 @@ describe("hanson cloud CLI and doctor cloud_sync integration", () => {
       homeDir,
       port: freePort,
       env: {
-        HANSON_SUPABASE_URL: `http://127.0.0.1:${server.port}`,
-        HANSON_SUPABASE_ANON_KEY: anonSecret,
-        HANSON_CLOUD_NODE_ID: "node-doctor",
+        HANSONHUB_SUPABASE_URL: `http://127.0.0.1:${server.port}`,
+        HANSONHUB_SUPABASE_ANON_KEY: anonSecret,
+        HANSONHUB_CLOUD_NODE_ID: "node-doctor",
       },
     });
     expect(doctorHits).toBe(0);
@@ -239,8 +239,8 @@ describe("hanson cloud CLI and doctor cloud_sync integration", () => {
       homeDir,
       port: freePort,
       env: {
-        HANSON_SUPABASE_URL: `http://127.0.0.1:${server.port}`,
-        HANSON_SUPABASE_ANON_KEY: privilegedSecret,
+        HANSONHUB_SUPABASE_URL: `http://127.0.0.1:${server.port}`,
+        HANSONHUB_SUPABASE_ANON_KEY: privilegedSecret,
       },
     });
     expect(doctorHits).toBe(0);
@@ -257,8 +257,8 @@ describe("hanson cloud CLI and doctor cloud_sync integration", () => {
       homeDir,
       port: freePort,
       env: {
-        HANSON_SUPABASE_URL: "http://insecure-remote.example.com",
-        HANSON_SUPABASE_ANON_KEY: badSecret,
+        HANSONHUB_SUPABASE_URL: "http://insecure-remote.example.com",
+        HANSONHUB_SUPABASE_ANON_KEY: badSecret,
       },
     });
     const invalidCheck = invalidReport.checks.find((c) => c.name === "cloud_sync");

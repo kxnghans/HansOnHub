@@ -1,6 +1,6 @@
 # HansOnHub project review and open gaps
 
-Verified fixes (`HH-01` through `HH-05`), open technical gaps, hardening items, and unresolved product questions across the HansOnHub CLI (`hanson`), local daemon, browser runtime, Cloudflare relay, Supabase control plane, Guest Console, Executor bridge, and preview site. Actionable tasks live in [delivery checklist](checklist.md).
+Verified fixes (`HH-01` through `HH-05`), open technical gaps, hardening items, and unresolved product questions across the HansOnHub CLI (`hansonhub`), local daemon, browser runtime, Cloudflare relay, Supabase control plane, Guest Console, Executor bridge, and preview site. Actionable tasks live in [delivery checklist](checklist.md).
 
 ## Resolved findings
 
@@ -35,12 +35,12 @@ No P0 defects were confirmed. Five P1 and P2 findings from the initial review ar
 - **RLS policies scoped `TO public`**: All RLS policies in [0001_control_plane.sql](../supabase/migrations/0001_control_plane.sql) omit `TO authenticated` (defaulting to `TO public`) and rely solely on table grants to block `anon`.
 - **Audit immutability conflict and dead policy**: `audit_events` currently grants `DELETE` to authenticated owners for privacy purge and cascades, which conflicts with tamper-evident audit claims. The migration also defines an `audit_events_update_own` policy even though `UPDATE` is never granted on `audit_events`.
 - **Missing server-side pairing lifecycle**: No Postgres RPC or Supabase Edge Function exists yet for issuing, expiring, or rotating node pairing tokens.
-- **Shallow health check**: `controlPlane*Health` and `hanson cloud status --check` only prove Supabase Auth gateway HTTP 401 reachability; they do not verify database connectivity, RLS enforcement, pairing, or authenticated writes.
+- **Shallow health check**: `controlPlane*Health` and `hansonhub cloud status --check` only prove Supabase Auth gateway HTTP 401 reachability; they do not verify database connectivity, RLS enforcement, pairing, or authenticated writes.
 
 ### Remote pairing and Executor integration
 
 - **No permanently linked Executor node**: No persistent `HansOnHub Node` is linked in Executor (`tools.hansonhub`), so `tools.hansonhub.node.*` tools are absent until an operator completes live pairing.
-- **Incomplete setup walkthrough**: `nodeSetupGuide` hardcodes a Windows-only quickstart (`./dist/hanson.exe up`) that breaks on macOS and Linux, and lacks a complete clone, relay configuration, pairing, and Executor link walkthrough.
+- **Incomplete setup walkthrough**: `nodeSetupGuide` hardcodes a Windows-only quickstart (`./dist/hansonhub.exe up`) that breaks on macOS and Linux, and lacks a complete clone, relay configuration, pairing, and Executor link walkthrough.
 - **Executor search noise**: Cloudflare account descriptions inside Executor introduce keyword search noise during tool discovery.
 - **Unverified live relay contract**: Beyond unit tests and the single `405` probe, live verification of production relay headers, status codes, `503` offline node responses, peak memory, admission limits, and reconnect latency across a Cloudflare Worker restart is still pending.
 - **Single-operator relay auth**: The live relay (`hansonhub-relay.hansoncreation.workers.dev`) relies on a single shared `RELAY_AUTH_SECRET` plus optional `RELAY_ALLOWED_NODE_ID` pinning; multi-tenant per-node authentication is not built yet.
@@ -50,9 +50,9 @@ No P0 defects were confirmed. Five P1 and P2 findings from the initial review ar
 - **Zero GitHub releases or tags**: `kxnghans/HansOnHub` has 0 tags and 0 GitHub Releases, while older docs and `site/` referenced `v0.1.0`.
 - **Stale preview site copy**: The live preview site (`hansonhub.pages.dev`) still lists the Cloudflare relay as planned on its roadmap and omits relay retention guarantees and companion-origin behavior on its Security page.
 - **JS-only public site rendering**: [site/index.html](../site/index.html) leaves `<main>` empty until `site/app.js` runs, breaking no-JS browsers and plain HTML crawlers.
-- **Snippet and CLI naming mismatch**: [package.json](../package.json) registers only the `hanson` bin (not `hansonhub`), [commands.ts](../src/cli/commands.ts) and [doctor.ts](../src/cli/doctor.ts) still print `"HansOn"` in a few messages, and generated MCP snippets in [onboarding.ts](../src/contracts/onboarding.ts) plus copy on `site/` assume `hanson` on PATH and display `<YOUR_HANSON_TOKEN>` / `<YOUR_CLIENT_ID>` placeholders without explaining how to mint or look them up from a source checkout.
-- **Platform verification and cold-start friction**: Only Windows (source and `dist/hanson.exe`) has been verified. macOS, Linux, WSL, containers, and fresh Windows hosts are unverified, and Linux cold-start friction when no Chrome or Chromium binary is installed is unhandled.
-- **Missing packaging and operator ergonomics**: `hanson init --auto`, full `hanson doctor --fix` (beyond `--fix-stale`), `hanson config` with OS Keychain secret storage, `hanson pair` / live daemon wiring for [sync.ts](../src/cloud/sync.ts), `hanson service install` (LaunchAgent, systemd, Task Scheduler), `hanson update`, the copyable "Let Your Agent Set It Up" site prompt, and npm distribution (`npx hansonhub up`) are not built yet.
+- **Snippet and CLI naming mismatch**: [package.json](../package.json) registers only the `hansonhub` bin (not `hansonhub`), [commands.ts](../src/cli/commands.ts) and [doctor.ts](../src/cli/doctor.ts) still print `"HansOnHub"` in a few messages, and generated MCP snippets in [onboarding.ts](../src/contracts/onboarding.ts) plus copy on `site/` assume `hansonhub` on PATH and display `<YOUR_HANSONHUB_TOKEN>` / `<YOUR_CLIENT_ID>` placeholders without explaining how to mint or look them up from a source checkout.
+- **Platform verification and cold-start friction**: Only Windows (source and `dist/hansonhub.exe`) has been verified. macOS, Linux, WSL, containers, and fresh Windows hosts are unverified, and Linux cold-start friction when no Chrome or Chromium binary is installed is unhandled.
+- **Missing packaging and operator ergonomics**: `hansonhub init --auto`, full `hansonhub doctor --fix` (beyond `--fix-stale`), `hansonhub config` with OS Keychain secret storage, `hansonhub pair` / live daemon wiring for [sync.ts](../src/cloud/sync.ts), `hansonhub service install` (LaunchAgent, systemd, Task Scheduler), `hansonhub update`, the copyable "Let Your Agent Set It Up" site prompt, and npm distribution (`npx hansonhub up`) are not built yet.
 
 ### Runtime and policy
 
@@ -75,4 +75,4 @@ Before storing signed-in profiles on hosted infrastructure, verify tenant isolat
 
 - Compare setup time and daily use against Playwright MCP, Chrome DevTools MCP, Steel, Browserbase, and Kernel during Phase 2 interviews.
 - Test willingness to pay separately from open-source adoption before committing to hosted capacity or static IP costs. See [Phase 2](checklist.md#phase-2-public-core-and-pro-connect).
-- Confirm domain availability and TLD rules for `HansOn.Hub` (with fallback `hansonhub.*` options if `.hub` is not an active public TLD), npm package naming (`hansonhub` with `hanson` bin), and distribution licensing before public launch.
+- Confirm domain availability and TLD rules for `HansOn.Hub` (with fallback `hansonhub.*` options if `.hub` is not an active public TLD), npm package naming (`hansonhub` with `hansonhub` bin), and distribution licensing before public launch.

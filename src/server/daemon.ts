@@ -131,7 +131,7 @@ export class DaemonServer implements IDaemonServer {
     this.policy = options.policy;
     this.browser = options.browser;
     this.version = options.version ?? DAEMON_VERSION;
-    // Stay 100% offline in Guest Mode when relayConfig is unset and HANSON_RELAY_URL is absent.
+    // Stay 100% offline in Guest Mode when relayConfig is unset and HANSONHUB_RELAY_URL is absent.
     this.relayConfig =
       options.relayConfig !== undefined ? options.relayConfig : parseRelayConfig(process.env);
     this.onRequestStopHook = options.onRequestStop;

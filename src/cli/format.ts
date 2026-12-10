@@ -62,7 +62,7 @@ export function formatProfiles(profiles: readonly ProfileRecord[], json = false)
     return formatJson(profiles);
   }
   if (profiles.length === 0) {
-    return "No profiles configured. Run hanson profile create <id>.";
+    return "No profiles configured. Run hansonhub profile create <id>.";
   }
   const lines = ["Profiles:"];
   for (const profile of profiles) {
@@ -99,7 +99,7 @@ export function formatClients(clients: readonly ClientRecord[], json = false): s
     return formatJson(clients);
   }
   if (clients.length === 0) {
-    return "No MCP clients. Run hanson token create <name>.";
+    return "No MCP clients. Run hansonhub token create <name>.";
   }
   const lines = ["MCP Clients:"];
   for (const client of clients) {
@@ -109,7 +109,7 @@ export function formatClients(clients: readonly ClientRecord[], json = false): s
   return lines.join("\n");
 }
 
-/** Format one-time output for `hanson token create`. */
+/** Format one-time output for `hansonhub token create`. */
 export function formatCreatedClient(created: CreatedClientResult, json = false): string {
   if (json) {
     return formatJson(created);
@@ -167,7 +167,7 @@ function formatApprovalLine(approval: WriteApprovalRecord): string {
   return `  - ${approval.id} [${approval.status}] ${approval.clientId} -> ${approval.profileId} @ ${approval.origin} | ${approval.actionType}: ${approval.targetSummary} (expires ${approval.expiresAt})`;
 }
 
-/** Format `hanson up` bootstrap summary with dashboard URL and copyable MCP config snippet. */
+/** Format `hansonhub up` bootstrap summary with dashboard URL and copyable MCP config snippet. */
 export function formatUpSummary(params: {
   port: number;
   profileId: string;
@@ -191,7 +191,7 @@ export function formatUpSummary(params: {
     lines.push("Notice:     Save the new client token below. It is shown once.");
   } else {
     lines.push(
-      `Notice:     Replace ${REDACTED_TOKEN_PLACEHOLDER} with your client token, or run hanson token create <name>.`
+      `Notice:     Replace ${REDACTED_TOKEN_PLACEHOLDER} with your client token, or run hansonhub token create <name>.`
     );
   }
 
@@ -265,7 +265,7 @@ export function formatRelayStatus(status: RelayStatusSummary, json = false): str
   if (!status.enabled) {
     return [
       "Relay:      Off (local loopback)",
-      "Config:     Set HANSON_RELAY_URL, HANSON_RELAY_NODE_ID (or HANSON_CLOUD_NODE_ID), and HANSON_RELAY_SECRET to opt in.",
+      "Config:     Set HANSONHUB_RELAY_URL, HANSONHUB_RELAY_NODE_ID (or HANSONHUB_CLOUD_NODE_ID), and HANSONHUB_RELAY_SECRET to opt in.",
     ].join("\n");
   }
 

@@ -10,8 +10,8 @@ HansOnHub gives any MCP client (Claude, Codex, Gemini, T3 Code, Executor, or VPS
 
 ## Core experience
 
-- Move from a local source checkout or release package to an approved MCP read with no HansOnHub account (target: under 1 minute, not yet benchmarked), including a planned copyable "Let Your Agent Set It Up" prompt powered by `hanson init --auto`. See [Gate 1 onboarding](checklist.md#gate-1-complete-onboarding-and-release-packaging).
-- Keep the MCP surface razor-thin (6 tools) to protect agent prompt caching and context economy; put setup, configuration, and `hanson doctor` triage in the `hanson` CLI and local Guest Console.
+- Move from a local source checkout or release package to an approved MCP read with no HansOnHub account (target: under 1 minute, not yet benchmarked), including a planned copyable "Let Your Agent Set It Up" prompt powered by `hansonhub init --auto`. See [Gate 1 onboarding](checklist.md#gate-1-complete-onboarding-and-release-packaging).
+- Keep the MCP surface razor-thin (6 tools) to protect agent prompt caching and context economy; put setup, configuration, and `hansonhub doctor` triage in the `hansonhub` CLI and local Guest Console.
 - Sign in inside a dedicated Chromium profile and choose which exact origins each MCP client can read or change.
 - Keep browser sign-in alive across daemon restarts and report `needs_reauth` clearly when a site expires the session.
 - Prioritize headed human sign-in plus `needs_reauth` alerts over headless password replay, because CAPTCHAs, hCaptcha, and passkeys block automated login flows. Password-manager CLI recipes (`op` for 1Password and `bw` for Bitwarden) are strictly opt-in for non-CAPTCHA TOTP portals and require vault-lock and user-presence testing before automation. See [runtime and policy](review.md#runtime-and-policy).
@@ -36,7 +36,7 @@ HansOnHub gives any MCP client (Claude, Codex, Gemini, T3 Code, Executor, or VPS
 HansOnHub competes on four moats:
 
 1. **Vendor neutrality**: Works across Claude, Codex, Gemini, T3 Code, and Executor without locking sessions to one model vendor.
-2. **Operational reliability and `hanson doctor`**: Solves real-world failure modes (stale lockfiles, daemon reattachment, redirect-proof allowlists, companion origins, exit-node routing).
+2. **Operational reliability and `hansonhub doctor`**: Solves real-world failure modes (stale lockfiles, daemon reattachment, redirect-proof allowlists, companion origins, exit-node routing).
 3. **Radical trust and transparency**: MIT open-source core, zero cloud storage of cookies or passwords, and a live **Data & Privacy** inspection UI.
 4. **Community auth and policy recipes**: Shared origin allowlist templates, read/write action rules, and opt-in TOTP portal recipes.
 
@@ -46,11 +46,11 @@ All current onboarding, concurrency, and runtime efficiency figures (1-minute lo
 
 ## Business and pricing hypotheses
 
-Company arc: build, dogfood, and launch the MIT open-core on a $0 MVP budget, grow bootstrapped MRR through Pro Connect and Always-On Cloud, and consider YC or Seed funding only after proving traction. Brand name is **HansOnHub** (target domain: `HansOn.Hub`, keeping the `o` in `HansOn`, with registrar fallback check before public launch; CLI: `hanson`). Planned Phase 2 billing uses Stripe and planned opt-out CLI telemetry uses PostHog (disclosed, 1-toggle opt-out, zero URLs and zero PII). Validate paid remote access only after paired-node routing and approvals work reliably.
+Company arc: build, dogfood, and launch the MIT open-core on a $0 MVP budget, grow bootstrapped MRR through Pro Connect and Always-On Cloud, and consider YC or Seed funding only after proving traction. Brand name is **HansOnHub** (target domain: `HansOn.Hub`, keeping the `o` in `HansOnHub`, with registrar fallback check before public launch; CLI: `hansonhub`). Planned Phase 2 billing uses Stripe and planned opt-out CLI telemetry uses PostHog (disclosed, 1-toggle opt-out, zero URLs and zero PII). Validate paid remote access only after paired-node routing and approvals work reliably.
 
 | Tier | Price hypothesis | Scope |
 | --- | --- | --- |
-| Free / MIT core | Free | Local and self-hosted daemon, MCP tools, guest mode, origin policies, opt-in `op`/`bw` recipes, `hanson doctor`, and Tailscale/LAN mode. |
+| Free / MIT core | Free | Local and self-hosted daemon, MCP tools, guest mode, origin policies, opt-in `op`/`bw` recipes, `hansonhub doctor`, and Tailscale/LAN mode. |
 | Pro Connect | $15/month | Managed multi-tenant Cloudflare relay, hosted cross-node console, write-action push approvals, hybrid exit-node guide, and proposed 30-day audit history. |
 | Always-On Cloud | $29/month | 1-click hosted headed Chromium container with one dedicated static ISP IP. |
 | Team Governance | $25/seat/month | SSO, per-employee vaults (employees keep their own vendor SaaS seats), shared service-account profiles, org policies, and 1-click offboarding. |

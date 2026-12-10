@@ -14,7 +14,7 @@ describe("Admin REST API CRUD, approvals, privacy export, and telemetry toggle",
   let baseUrl: string;
 
   const adminHeaders = (extra?: Record<string, string>): Record<string, string> => ({
-    "X-Hanson-Admin-Token": daemon.adminToken,
+    "X-HansonHub-Admin-Token": daemon.adminToken,
     "Content-Type": "application/json",
     ...extra,
   });
@@ -58,7 +58,7 @@ describe("Admin REST API CRUD, approvals, privacy export, and telemetry toggle",
     });
     expect(okRes.status).toBe(200);
     const cookie = (okRes.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
-    expect(cookie).toContain("hanson_admin=");
+    expect(cookie).toContain("hansonhub_admin=");
 
     const statusRes = await fetch(`${baseUrl}/api/status`, {
       headers: { Cookie: cookie },

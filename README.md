@@ -3,9 +3,9 @@
 Hands-off browser sessions for AI agents. Let any local or remote MCP client check websites you sign in to on your computer without handing over passwords or cookies. 1Password holds your credentials, Executor connects your APIs, and Tailscale connects your machines; HansOnHub is the missing browser layer for logged-in sites that have no usable API.
 
 > [!NOTE]
-> **Local alpha.** HansOnHub is verified on Windows from source and the compiled binary (`dist/hanson.exe`). macOS, Linux, and fresh Windows installs are unverified, no npm package or tagged GitHub release exists yet, and the remote cloud beta is not ready for external testers. See [delivery status](docs/checklist.md).
+> **Local alpha.** HansOnHub is verified on Windows from source and the compiled binary (`dist/hansonhub.exe`). macOS, Linux, and fresh Windows installs are unverified, no npm package or tagged GitHub release exists yet, and the remote cloud beta is not ready for external testers. See [delivery status](docs/checklist.md).
 
-CLI command: `hanson` (package `hansonhub`; target domain `HansOn.Hub`).
+CLI command: `hansonhub` (package `hansonhub`; target domain `HansOn.Hub`).
 
 ## Quick start
 
@@ -29,7 +29,7 @@ bun run cli -- cloud status --json
 bun run cli -- relay status --json
 ```
 
-To build the standalone Windows executable instead of running from source, run `bun run build:exe`, then invoke `.\dist\hanson.exe up` or `.\dist\hanson.exe doctor --json`.
+To build the standalone Windows executable instead of running from source, run `bun run build:exe`, then invoke `.\dist\hansonhub.exe up` or `.\dist\hansonhub.exe doctor --json`.
 
 Guest mode is the default and makes zero outbound network calls. Optional Supabase and Cloudflare Workers relay settings live in [.env.example](.env.example).
 

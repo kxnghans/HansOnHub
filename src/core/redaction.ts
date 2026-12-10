@@ -26,7 +26,7 @@ const SENSITIVE_KEY_TOKENS = new Set([
 ]);
 
 const HEADER_VALUE_PATTERN =
-  /\b(authorization|cookie|set-cookie|x-hanson-admin-token|x-api-key)\s*:\s*([^\r\n]+)/gi;
+  /\b(authorization|cookie|set-cookie|x-hansonhub-admin-token|x-hansonhub-relay-secret|x-api-key)\s*:\s*([^\r\n]+)/gi;
 const BEARER_PATTERN = /\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi;
 const HSN_TOKEN_PATTERN = /\bhsn_[A-Za-z0-9_-]{8,}\b/g;
 const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;

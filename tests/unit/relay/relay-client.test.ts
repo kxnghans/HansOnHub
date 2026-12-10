@@ -153,7 +153,7 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
     }
   });
 
-  test("authenticates with X-Hanson-Relay-Secret and roundtrips POST, DELETE, 401, and 200 MCP traffic", async () => {
+  test("authenticates with X-HansonHub-Relay-Secret and roundtrips POST, DELETE, 401, and 200 MCP traffic", async () => {
     const relaySecret = "relay_secret_integration_test_998877";
     const harness = startMockRelayServer(relaySecret);
     activeServers.push(harness.server);

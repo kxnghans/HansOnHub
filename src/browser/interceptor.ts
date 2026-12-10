@@ -317,7 +317,7 @@ async function installWorkerBlockInitScript(targetPage: Page): Promise<void> {
   await targetPage.addInitScript(() => {
     const deny = (name: string) =>
       function blockedWorker() {
-        throw new DOMException(`${name} is blocked by HansOn policy`, "SecurityError");
+        throw new DOMException(`${name} is blocked by HansOnHub policy`, "SecurityError");
       };
     for (const ctor of ["Worker", "SharedWorker"] as const) {
       if (ctor in globalThis) {
@@ -333,7 +333,7 @@ async function installWorkerBlockInitScript(targetPage: Page): Promise<void> {
       Object.defineProperty(swProto, "register", {
         value: () =>
           Promise.reject(
-            new DOMException("Service Worker registration blocked by HansOn policy", "SecurityError")
+            new DOMException("Service Worker registration blocked by HansOnHub policy", "SecurityError")
           ),
         writable: false,
         configurable: false,

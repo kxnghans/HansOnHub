@@ -13,8 +13,8 @@ describe("parseCliArgs", () => {
     expect(parseCliArgs(["--version"])).toEqual({ command: "version" });
     expect(parseCliArgs(["-v"])).toEqual({ command: "version" });
     expect(CLI_VERSION).toMatch(/^\d+\.\d+\.\d+$/);
-    expect(formatHelp()).toContain("hanson up");
-    expect(formatHelp()).toContain("hanson doctor");
+    expect(formatHelp()).toContain("hansonhub up");
+    expect(formatHelp()).toContain("hansonhub doctor");
   });
 
   test("parses daemon lifecycle commands and flags", () => {
@@ -240,8 +240,8 @@ describe("parseCliArgs", () => {
       nodeId: "local-node-1",
     });
 
-    expect(formatHelp()).toContain("hanson blocked");
-    expect(formatHelp()).toContain("hanson relay status");
+    expect(formatHelp()).toContain("hansonhub blocked");
+    expect(formatHelp()).toContain("hansonhub relay status");
   });
 
   test("rejects invalid commands, flags, ports, interact modes, and origins", () => {

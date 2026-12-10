@@ -149,7 +149,7 @@ describe("relay protocol helpers", () => {
       Cookie: "session=must-never-forward",
       Host: "relay.example.com",
       Origin: "https://evil.example",
-      "X-Hanson-Relay-Secret": "must-strip",
+      "X-HansonHub-Relay-Secret": "must-strip",
     });
 
     expect(filterRequestHeaders(reqHeaders)).toEqual({
@@ -257,7 +257,7 @@ describe("Cloudflare relay Worker and NodeRelayDO", () => {
       new Request("https://relay.example/nodes/node-1/connect", {
         headers: {
           Upgrade: "websocket",
-          "X-Hanson-Relay-Secret": "wrong_secret_value_1234567890",
+          "X-HansonHub-Relay-Secret": "wrong_secret_value_1234567890",
         },
       }),
       env
@@ -285,7 +285,7 @@ describe("Cloudflare relay Worker and NodeRelayDO", () => {
 
     const connect1 = await relayWorker.fetch(
       new Request("https://relay.example/nodes/node-alpha/connect", {
-        headers: { Upgrade: "websocket", "X-Hanson-Relay-Secret": secret },
+        headers: { Upgrade: "websocket", "X-HansonHub-Relay-Secret": secret },
       }),
       env
     );
@@ -293,7 +293,7 @@ describe("Cloudflare relay Worker and NodeRelayDO", () => {
 
     const statusRes = await relayWorker.fetch(
       new Request("https://relay.example/nodes/node-alpha/status", {
-        headers: { "X-Hanson-Relay-Secret": secret },
+        headers: { "X-HansonHub-Relay-Secret": secret },
       }),
       env
     );
@@ -303,7 +303,7 @@ describe("Cloudflare relay Worker and NodeRelayDO", () => {
     // A second daemon connection cleanly supersedes the first socket with code 1000.
     const connect2 = await relayWorker.fetch(
       new Request("https://relay.example/nodes/node-alpha/connect", {
-        headers: { Upgrade: "websocket", "X-Hanson-Relay-Secret": secret },
+        headers: { Upgrade: "websocket", "X-HansonHub-Relay-Secret": secret },
       }),
       env
     );
@@ -426,7 +426,7 @@ describe("Cloudflare relay Worker and NodeRelayDO", () => {
     // Wrong nodeId is rejected with 403 even with a valid relay secret when pinned.
     const otherConnect = await relayWorker.fetch(
       new Request("https://relay.example/nodes/other-node/connect", {
-        headers: { Upgrade: "websocket", "X-Hanson-Relay-Secret": secret },
+        headers: { Upgrade: "websocket", "X-HansonHub-Relay-Secret": secret },
       }),
       env
     );
@@ -434,7 +434,7 @@ describe("Cloudflare relay Worker and NodeRelayDO", () => {
 
     const pinnedConnect = await relayWorker.fetch(
       new Request("https://relay.example/nodes/pinned-node/connect", {
-        headers: { Upgrade: "websocket", "X-Hanson-Relay-Secret": secret },
+        headers: { Upgrade: "websocket", "X-HansonHub-Relay-Secret": secret },
       }),
       env
     );
@@ -471,7 +471,7 @@ describe("Cloudflare relay Worker and NodeRelayDO", () => {
 
     const connectRes = await relayWorker.fetch(
       new Request("https://relay.example/nodes/node-cap/connect", {
-        headers: { Upgrade: "websocket", "X-Hanson-Relay-Secret": secret },
+        headers: { Upgrade: "websocket", "X-HansonHub-Relay-Secret": secret },
       }),
       env
     );
@@ -587,7 +587,7 @@ describe("Cloudflare relay Worker and NodeRelayDO", () => {
     // Reconnect and verify a stalled upload times out with 408 and frees capacity cleanly.
     const reconnectRes = await relayWorker.fetch(
       new Request("https://relay.example/nodes/node-cap/connect", {
-        headers: { Upgrade: "websocket", "X-Hanson-Relay-Secret": secret },
+        headers: { Upgrade: "websocket", "X-HansonHub-Relay-Secret": secret },
       }),
       env
     );

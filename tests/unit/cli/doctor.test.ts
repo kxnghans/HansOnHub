@@ -61,13 +61,13 @@ describe("runDoctor", () => {
     expect(byName.get("mcp_config")?.status).toBe("warn");
 
     const human = formatDoctorHuman(report);
-    expect(human).toContain("HansOn Doctor");
+    expect(human).toContain("HansOnHub Doctor");
     expect(human).toContain("runtime:");
     expect(human).toContain("port:");
     expect(human).toContain("mcp_config:");
   });
 
-  test("detects healthy HansOn daemon vs port_conflict on occupied loopback ports", async () => {
+  test("detects healthy HansOnHub daemon vs port_conflict on occupied loopback ports", async () => {
     const homeDir = createTempHome();
 
     const healthyServer = Bun.serve({
@@ -225,7 +225,7 @@ describe("runDoctor", () => {
     }
   });
 
-  test("validates optional relay configuration in doctor without leaking HANSON_RELAY_SECRET", async () => {
+  test("validates optional relay configuration in doctor without leaking HANSONHUB_RELAY_SECRET", async () => {
     const homeDir = createTempHome();
     const freePort = await getFreeLoopbackPort();
 
@@ -239,9 +239,9 @@ describe("runDoctor", () => {
       homeDir,
       port: freePort,
       env: {
-        HANSON_RELAY_URL: "https://hansonhub-relay.example.workers.dev",
-        HANSON_RELAY_NODE_ID: "workstation-01",
-        HANSON_RELAY_SECRET: relaySecret,
+        HANSONHUB_RELAY_URL: "https://hansonhub-relay.example.workers.dev",
+        HANSONHUB_RELAY_NODE_ID: "workstation-01",
+        HANSONHUB_RELAY_SECRET: relaySecret,
       },
     });
     const configuredRelay = configuredReport.checks.find((c) => c.name === "relay");
@@ -257,9 +257,9 @@ describe("runDoctor", () => {
       homeDir,
       port: freePort,
       env: {
-        HANSON_RELAY_URL: "http://insecure.example.com",
-        HANSON_RELAY_NODE_ID: "workstation-01",
-        HANSON_RELAY_SECRET: relaySecret,
+        HANSONHUB_RELAY_URL: "http://insecure.example.com",
+        HANSONHUB_RELAY_NODE_ID: "workstation-01",
+        HANSONHUB_RELAY_SECRET: relaySecret,
       },
     });
     const invalidRelay = invalidReport.checks.find((c) => c.name === "relay");

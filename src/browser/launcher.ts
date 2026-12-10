@@ -278,7 +278,7 @@ export interface StaleProfileLocksReport {
 /**
  * Inspect profile `.runtime.json` files and Chromium lock indicators with conservative
  * ownership checks, optionally removing confirmed stale files when `options.remove` is true.
- * Shared by `cleanupStaleLocks` and `hanson doctor` so both make identical ownership decisions.
+ * Shared by `cleanupStaleLocks` and `hansonhub doctor` so both make identical ownership decisions.
  */
 export async function inspectStaleProfileLocks(
   homeDir: string,

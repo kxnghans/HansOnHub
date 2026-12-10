@@ -4,7 +4,7 @@ See [project review and open gaps](review.md) for verified fixes and technical g
 
 ## Summary of all completed milestones
 
-- **Windows local alpha verified**: The local runtime passed the real-Chromium [E2E suite](../tests/e2e/mvp.test.ts) on Windows (sign-in, scoped MCP reads, screenshots, single-use write approvals, tab isolation, daemon reattachment, SPA sign-in recovery, direct local `GET /mcp` SSE, and official MCP SDK `POST`/`DELETE` forwarding over the relay). Both the source checkout and compiled Windows binary (`dist/hanson.exe`) plus live Guest Console companion grants were exercised. macOS, Linux, and fresh Windows installs remain unverified, and the remote cloud beta is not ready for external testers.
+- **Windows local alpha verified**: The local runtime passed the real-Chromium [E2E suite](../tests/e2e/mvp.test.ts) on Windows (sign-in, scoped MCP reads, screenshots, single-use write approvals, tab isolation, daemon reattachment, SPA sign-in recovery, direct local `GET /mcp` SSE, and official MCP SDK `POST`/`DELETE` forwarding over the relay). Both the source checkout and compiled Windows binary (`dist/hansonhub.exe`) plus live Guest Console companion grants were exercised. macOS, Linux, and fresh Windows installs remain unverified, and the remote cloud beta is not ready for external testers.
 - **Local cleanup and accessibility fixes (`HH-01`, `HH-05`)**: Profile deletion and Guest Reset stop Chromium, remove profile directories before SQLite deletion, and serialize concurrent launches ([HH-01](review.md#hh-01-profile-deletion-and-guest-reset-disk-cleanup)). Approval polling preserves keyboard focus safely without shifting focus onto another request's action button ([HH-05](review.md#hh-05-approval-refresh-keyboard-focus-preservation)).
 - **Single-operator relay and preview site live (`HH-02`, `HH-03`, `HH-04`)**: The zero-retention Cloudflare Workers relay (`hansonhub-relay.hansoncreation.workers.dev`) and preview site (`hansonhub.pages.dev`) deployed, and a live Hosted Executor Cloud call reached local Chromium through the relay and Windows binary. Relay admission caps and upload deadlines ([HH-02](review.md#hh-02-relay-admission-cap-and-upload-deadline)), prompt `405` on standalone relay `GET` ([HH-03](review.md#hh-03-buffered-relay-get-contract)), and heartbeat timeout reconnects ([HH-04](review.md#hh-04-relay-heartbeat-timeout-and-automatic-reconnect)) landed and passed automated tests.
 - **Supabase control-plane schema provisioned**: The 6-table forced-RLS schema in [0001_control_plane.sql](../supabase/migrations/0001_control_plane.sql) was applied to `hansonhub-qa` and `hansonhub-prod` while Guest Mode stayed offline. Neither database holds users, rows, Edge Functions, Realtime wiring, or live daemon sync yet.
@@ -16,16 +16,16 @@ See [project review and open gaps](review.md) for verified fixes and technical g
 ### Gate 1: Complete onboarding and release packaging
 
 - [ ] Cut the first tagged GitHub release on `kxnghans/HansOnHub` and verify the exact clone-to-first-read flow from a clean checkout.
-- [ ] Align CLI and brand naming across code and docs: register `"hansonhub"` alongside `"hanson"` in [package.json](../package.json), clean leftover `"HansOn"` strings in [commands.ts](../src/cli/commands.ts) and [doctor.ts](../src/cli/doctor.ts), and align `bun run cli -- ...` vs `hanson` plus inline token/client-ID instructions across [onboarding.ts](../src/contracts/onboarding.ts), docs, and `site/` (keeping the Windows-only local alpha notice upfront until other OSes pass).
+- [ ] Align CLI and brand naming across code and docs: register `"hansonhub"` alongside `"hanson"` in [package.json](../package.json), clean leftover `"HansOnHub"` strings in [commands.ts](../src/cli/commands.ts) and [doctor.ts](../src/cli/doctor.ts), and align `bun run cli -- ...` vs `hansonhub` plus inline token/client-ID instructions across [onboarding.ts](../src/contracts/onboarding.ts), docs, and `site/` (keeping the Windows-only local alpha notice upfront until other OSes pass).
 - [ ] Update `site/` (`hansonhub.pages.dev`) with pre-rendered static HTML fallback, copyable "Let Your Agent Set It Up" prompt, accurate relay roadmap status, and Security page docs covering relay retention and companion-origin grants. See [public site, packaging, and cold-start](review.md#public-site-packaging-and-cold-start).
-- [ ] Build `hanson init --auto`, `hanson doctor --fix` (expanding beyond `--fix-stale` to repair missing Chrome/Brave/Edge binaries, zombie processes, dead tunnels/tokens, locked `op`/`bw` sessions, and misconfigured Claude Code, Cursor, Codex, T3 Code, and Executor MCP entries), `hanson config` with OS Keychain secret storage, and clear Linux no-Chrome cold-start guidance.
-- [ ] Verify clean macOS, Linux, and fresh Windows installs, browser discovery, stale-lock cleanup, and npm package publishing (`npx hansonhub up` / `hanson up`).
+- [ ] Build `hansonhub init --auto`, `hansonhub doctor --fix` (expanding beyond `--fix-stale` to repair missing Chrome/Brave/Edge binaries, zombie processes, dead tunnels/tokens, locked `op`/`bw` sessions, and misconfigured Claude Code, Cursor, Codex, T3 Code, and Executor MCP entries), `hansonhub config` with OS Keychain secret storage, and clear Linux no-Chrome cold-start guidance.
+- [ ] Verify clean macOS, Linux, and fresh Windows installs, browser discovery, stale-lock cleanup, and npm package publishing (`npx hansonhub up` / `hansonhub up`).
 
 ### Gate 2: End-to-end remote node pairing and Executor bridge
 
 - [ ] Build server-side node pairing token issuance, expiry, and rotation (Postgres RPC or Supabase Edge Function).
 - [ ] Replace the single-operator shared `RELAY_AUTH_SECRET` bridge with per-node relay authentication backed by paired node credentials.
-- [ ] Update `nodeSetupGuide` (replace the Windows-only `./dist/hanson.exe up` quickstart with cross-platform clone, relay, pairing, and link steps) and link a persistent `HansOnHub Node` in Executor (`tools.hansonhub`) so `tools.hansonhub.node.*` tools stay available.
+- [ ] Update `nodeSetupGuide` (replace the Windows-only `./dist/hansonhub.exe up` quickstart with cross-platform clone, relay, pairing, and link steps) and link a persistent `HansOnHub Node` in Executor (`tools.hansonhub`) so `tools.hansonhub.node.*` tools stay available.
 - [ ] Clean up Cloudflare account descriptions in Executor to remove keyword search noise.
 - [ ] Verify live relay headers, status codes, `503` offline responses, peak memory, per-node admission capacity, and reconnect latency across a live Cloudflare Worker restart. See [remote pairing and Executor integration](review.md#remote-pairing-and-executor-integration).
 
@@ -46,7 +46,7 @@ See [project review and open gaps](review.md) for verified fixes and technical g
 
 Target: weeks 5 to 10 and 50+ weekly active nodes.
 
-- [ ] Register the HansOnHub brand domain (`HansOn.Hub`, keeping the `o` in `HansOn`, or registrar fallback if `.hub` is unavailable), point DNS to Cloudflare, and wire public site and relay endpoints.
+- [ ] Register the HansOnHub brand domain (`HansOn.Hub`, keeping the `o` in `HansOnHub`, or registrar fallback if `.hub` is unavailable), point DNS to Cloudflare, and wire public site and relay endpoints.
 - [ ] Publish the Hybrid Always-On VPS setup guide (headed Chromium under Xvfb routing through a home Apple TV or Raspberry Pi Tailscale Exit Node).
 - [ ] Interview 10 to 15 multi-machine or VPS builders on willingness to pay and setup time versus DIY browser MCP setups; measure time to first read against the 1-minute target.
 - [ ] Record a 60-second split-screen demo against a controlled test portal showing 1-URL MCP setup, an approved read, a blocked origin, and expired-session recovery.
@@ -58,7 +58,7 @@ Target: weeks 5 to 10 and 50+ weekly active nodes.
 Target: months 3 to 5 and $3k to $5k monthly recurring revenue.
 
 - [ ] Evaluate hosted browser unit economics and resolve [hosted profile custody](review.md#hosted-profile-custody).
-- [ ] Add `hanson service install` (macOS `LaunchAgent` preserving GUI/Touch ID, Linux `systemd --user`, Windows Task Scheduler) with an idle RSS watchdog (250 MB / sub-100ms restart target), proactive session-health heartbeats, `hanson update`, human-paced per-site rate limits (avoiding LinkedIn/X/bank bans), and community auth and allowlist recipes.
+- [ ] Add `hansonhub service install` (macOS `LaunchAgent` preserving GUI/Touch ID, Linux `systemd --user`, Windows Task Scheduler) with an idle RSS watchdog (250 MB / sub-100ms restart target), proactive session-health heartbeats, `hansonhub update`, human-paced per-site rate limits (avoiding LinkedIn/X/bank bans), and community auth and allowlist recipes.
 - [ ] Evaluate authenticated local browser control (replacing the unauthenticated loopback CDP port) before supporting shared multi-user hosts.
 - [ ] Test whether monitoring and approvals need an Expo/React Native mobile app beyond the responsive hosted web console.
 

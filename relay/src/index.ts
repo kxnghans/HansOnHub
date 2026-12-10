@@ -14,7 +14,7 @@ export type { RelayWorkerEnv };
 const NODE_ROUTE_PATTERN = /^\/nodes\/([^/]+)\/(connect|status|mcp)$/;
 
 /**
- * Verify `X-Hanson-Relay-Secret` in constant time against the configured Worker secret
+ * Verify `X-HansonHub-Relay-Secret` in constant time against the configured Worker secret
  * and optionally enforce single-node pinning when `RELAY_ALLOWED_NODE_ID` is configured.
  * Returns a rejection Response on failure or `null` when authorized.
  */
@@ -58,7 +58,7 @@ const BEARER_HEADER_PATTERN = /^Bearer\s+\S+$/i;
 
 /**
  * Cloudflare Worker entrypoint for the zero-retention HansOnHub relay.
- * Authenticates daemon tunnel control routes with `X-Hanson-Relay-Secret` and forwards
+ * Authenticates daemon tunnel control routes with `X-HansonHub-Relay-Secret` and forwards
  * remote MCP traffic directly to the node's Durable Object without inspecting or storing tokens.
  */
 const relayWorker = {

@@ -2,7 +2,7 @@ import { HANSON_DEFAULT_HOST } from "./paths";
 import type { OnboardingConfigResponse } from "./types";
 
 /** Safe placeholder rendered in MCP config snippets whenever a new token is not being minted. */
-export const REDACTED_TOKEN_PLACEHOLDER = "<YOUR_HANSON_TOKEN>";
+export const REDACTED_TOKEN_PLACEHOLDER = "<YOUR_HANSONHUB_TOKEN>";
 
 /**
  * Format a loopback URL safely, bracketing raw IPv6 addresses like `::1`.
@@ -21,7 +21,7 @@ export interface BuildOnboardingConfigOptions {
 
 /**
  * Single source of truth for MCP Streamable HTTP and stdio client onboarding snippets.
- * Shared across the Admin REST API, Guest Dashboard, and CLI `hanson up` output.
+ * Shared across the Admin REST API, Guest Dashboard, and CLI `hansonhub up` output.
  */
 export function buildOnboardingConfig(
   options: BuildOnboardingConfigOptions
@@ -32,7 +32,7 @@ export function buildOnboardingConfig(
   const mcpHttpUrl = `${baseUrl}/mcp`;
   const clientId = options.clientId ?? "<YOUR_CLIENT_ID>";
   const bearerValue = options.oneTimeToken ?? REDACTED_TOKEN_PLACEHOLDER;
-  const stdioCommand = `hanson mcp --client ${clientId}`;
+  const stdioCommand = `hansonhub mcp --client ${clientId}`;
 
   const streamableHttpJson = JSON.stringify(
     {
@@ -54,7 +54,7 @@ export function buildOnboardingConfig(
     {
       mcpServers: {
         hansonhub: {
-          command: "hanson",
+          command: "hansonhub",
           args: ["mcp", "--client", clientId],
         },
       },

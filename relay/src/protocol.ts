@@ -7,7 +7,7 @@
 export const RELAY_MAX_BODY_BYTES = 8 * 1024 * 1024;
 export const RELAY_MAX_BASE64_CHARS = Math.ceil(RELAY_MAX_BODY_BYTES / 3) * 4;
 export const RELAY_REQUEST_TIMEOUT_MS = 30_000;
-export const RELAY_SECRET_HEADER = "x-hanson-relay-secret";
+export const RELAY_SECRET_HEADER = "x-hansonhub-relay-secret";
 export const RELAY_MIN_SECRET_LENGTH = 16;
 
 const NODE_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
