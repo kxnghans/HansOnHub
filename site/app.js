@@ -6,12 +6,12 @@
     prod: {
       label: "Production",
       url: "https://apunsfabsndizoedcbuv.supabase.co",
-      publishableKey: "",
+      publishableKey: "sb_publishable_rbvVPVOsVbUpLjIfhznhhQ_uQ0EalDq",
     },
     qa: {
       label: "QA",
       url: "https://mlsvewqfkhqfktwiaebn.supabase.co",
-      publishableKey: "",
+      publishableKey: "sb_publishable_fKBS3o9pxugot8RflQRfZw_LeLlo4kq",
     },
   };
 
