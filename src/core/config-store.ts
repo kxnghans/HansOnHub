@@ -25,6 +25,7 @@ export type LocalConfigKey = (typeof LOCAL_CONFIG_KEYS)[number];
 export const SECRET_CONFIG_KEYS = ["relaySecret", "cloudAccessToken"] as const;
 export type SecretConfigKey = (typeof SECRET_CONFIG_KEYS)[number];
 
+export const ALL_CONFIG_KEYS = [...LOCAL_CONFIG_KEYS, ...SECRET_CONFIG_KEYS] as const;
 export type AllConfigKey = LocalConfigKey | SecretConfigKey;
 
 export type KeychainBackendKind =
@@ -62,6 +63,10 @@ export function isLocalConfigKey(key: string): key is LocalConfigKey {
 
 export function isSecretConfigKey(key: string): key is SecretConfigKey {
   return (SECRET_CONFIG_KEYS as readonly string[]).includes(key);
+}
+
+export function isAllConfigKey(key: string): key is AllConfigKey {
+  return isLocalConfigKey(key) || isSecretConfigKey(key);
 }
 
 export function getConfigPath(homeDir: string): string {

@@ -1,7 +1,12 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { NodeRelayClient } from "../cloud/index.ts";
+import {
+  CloudSyncCoordinator,
+  NodeRelayClient,
+  resolveCloudSyncCredentials,
+  type CloudCoordinatorStatus,
+} from "../cloud/index.ts";
 import {
   HANSON_DEFAULT_HOST,
   HANSON_DEFAULT_PORT,
@@ -9,6 +14,7 @@ import {
   getAdminTokenPath,
   getDaemonStatePath,
   parseRelayConfig,
+  type CloudConfig,
   type DaemonState,
   type IBrowserRuntime,
   type IDaemonServer,
@@ -17,6 +23,7 @@ import {
   type RelayConfig,
   type RelayStatusSummary,
 } from "../contracts/index.ts";
+import { mergeConfigIntoEnv } from "../core/index.ts";
 import { createAdminApiHandler, type AdminApiHandler } from "./admin-api.ts";
 import {
   assertLoopbackHost,
@@ -41,7 +48,10 @@ export interface DaemonServerOptions {
   browser: IBrowserRuntime;
   adminToken?: string;
   version?: string;
+  env?: NodeJS.ProcessEnv;
   relayConfig?: RelayConfig | null;
+  cloudSyncIntervalMs?: number;
+  cloudFetchImpl?: typeof fetch;
   onRequestStop?: (options?: { stopBrowsers?: boolean }) => Promise<void>;
 }
 
@@ -111,6 +121,9 @@ export class DaemonServer implements IDaemonServer {
   private readonly browser: IBrowserRuntime;
   private readonly version: string;
   private readonly relayConfig: RelayConfig | null;
+  private readonly cloudSyncCredentials: { config: CloudConfig; accessToken: string } | null;
+  private readonly cloudSyncIntervalMs?: number;
+  private readonly cloudFetchImpl?: typeof fetch;
   private readonly onRequestStopHook?: (options?: { stopBrowsers?: boolean }) => Promise<void>;
 
   private boundPort: number;
@@ -119,6 +132,7 @@ export class DaemonServer implements IDaemonServer {
   private mcpHandler: McpHttpHandler | null = null;
   private adminHandler: AdminApiHandler | null = null;
   private relayClient: NodeRelayClient | null = null;
+  private cloudSyncCoordinator: CloudSyncCoordinator | null = null;
   private stoppingPromise: Promise<void> | null = null;
 
   constructor(options: DaemonServerOptions) {
@@ -131,9 +145,16 @@ export class DaemonServer implements IDaemonServer {
     this.policy = options.policy;
     this.browser = options.browser;
     this.version = options.version ?? DAEMON_VERSION;
+
+    // Merge local config.json + OS Keychain values when env vars are unset (0 keychain prompts in Guest Mode).
+    const effectiveEnv = mergeConfigIntoEnv(this.homeDir, options.env ?? process.env);
+
     // Stay 100% offline in Guest Mode when relayConfig is unset and HANSONHUB_RELAY_URL is absent.
     this.relayConfig =
-      options.relayConfig !== undefined ? options.relayConfig : parseRelayConfig(process.env);
+      options.relayConfig !== undefined ? options.relayConfig : parseRelayConfig(effectiveEnv);
+    this.cloudSyncCredentials = resolveCloudSyncCredentials(effectiveEnv);
+    this.cloudSyncIntervalMs = options.cloudSyncIntervalMs;
+    this.cloudFetchImpl = options.cloudFetchImpl;
     this.onRequestStopHook = options.onRequestStop;
     this.adminToken = ensureAdminToken(this.homeDir, options.adminToken);
   }
@@ -145,6 +166,11 @@ export class DaemonServer implements IDaemonServer {
   /** Return a secret-free relay status summary for diagnostics and /api/status. */
   public getRelayStatus(): RelayStatusSummary {
     return this.relayClient ? this.relayClient.getStatus() : createDisabledRelayStatus();
+  }
+
+  /** Return a secret-free cloud sync coordinator status summary. */
+  public getCloudSyncStatus(): CloudCoordinatorStatus | null {
+    return this.cloudSyncCoordinator ? this.cloudSyncCoordinator.getStatus() : null;
   }
 
   public async start(): Promise<void> {
@@ -188,6 +214,20 @@ export class DaemonServer implements IDaemonServer {
       this.relayClient.start();
     }
 
+    if (this.cloudSyncCredentials) {
+      // Opt-in control-plane metadata sync & approval decision reconciliation.
+      this.cloudSyncCoordinator = new CloudSyncCoordinator({
+        config: this.cloudSyncCredentials.config,
+        accessToken: this.cloudSyncCredentials.accessToken,
+        store: this.store,
+        browser: this.browser,
+        daemonVersion: this.version,
+        intervalMs: this.cloudSyncIntervalMs,
+        fetchImpl: this.cloudFetchImpl,
+      });
+      this.cloudSyncCoordinator.start();
+    }
+
     this.adminHandler = createAdminApiHandler({
       homeDir: this.homeDir,
       version: this.version,
@@ -222,6 +262,11 @@ export class DaemonServer implements IDaemonServer {
 
     this.stoppingPromise = (async () => {
       try {
+        if (this.cloudSyncCoordinator) {
+          this.cloudSyncCoordinator.stop();
+          this.cloudSyncCoordinator = null;
+        }
+
         if (this.relayClient) {
           this.relayClient.stop();
           this.relayClient = null;

@@ -122,7 +122,7 @@ describe("runDoctor", () => {
     }
   });
 
-  test("detects stale daemon.json and browser profile locks and repairs them with fixStale", async () => {
+  test("detects stale daemon.json and browser profile locks and repairs them with --fix", async () => {
     const homeDir = createTempHome();
     const freePort = await getFreeLoopbackPort();
     const deadPid = 999_999;
@@ -159,7 +159,13 @@ describe("runDoctor", () => {
     const lockPath = path.join(profileDir, "SingletonLock");
     fs.writeFileSync(lockPath, "stale-lock", "utf8");
 
-    const beforeFix = await runDoctor({ homeDir, port: freePort, fixStale: false });
+    const beforeFix = await runDoctor({
+      homeDir,
+      port: freePort,
+      fix: false,
+      userHome: homeDir,
+      env: { HANSONHUB_KEYCHAIN_MODE: "file" },
+    });
     const daemonBefore = beforeFix.checks.find((c) => c.name === "daemon_state");
     const profilesBefore = beforeFix.checks.find((c) => c.name === "browser_profiles");
     expect(daemonBefore?.status).toBe("warn");
@@ -168,7 +174,13 @@ describe("runDoctor", () => {
     expect(profilesBefore?.details?.staleRuntimeFiles).toBe(1);
     expect(profilesBefore?.details?.staleLockFiles).toBe(1);
 
-    const afterFix = await runDoctor({ homeDir, port: freePort, fixStale: true });
+    const afterFix = await runDoctor({
+      homeDir,
+      port: freePort,
+      fix: true,
+      userHome: homeDir,
+      env: { HANSONHUB_KEYCHAIN_MODE: "file" },
+    });
     const daemonAfter = afterFix.checks.find((c) => c.name === "daemon_state");
     const profilesAfter = afterFix.checks.find((c) => c.name === "browser_profiles");
     expect(daemonAfter?.status).toBe("ok");
@@ -178,6 +190,167 @@ describe("runDoctor", () => {
     expect(fs.existsSync(getDaemonStatePath(homeDir))).toBe(false);
     expect(fs.existsSync(runtimePath)).toBe(false);
     expect(fs.existsSync(lockPath)).toBe(false);
+  });
+
+  test("emits OS-specific browser install guidance when no browser is discovered", async () => {
+    const homeDir = createTempHome();
+    const freePort = await getFreeLoopbackPort();
+
+    const darwinReport = await runDoctor({
+      homeDir,
+      port: freePort,
+      userHome: homeDir,
+      platform: "darwin",
+      env: { HANSONHUB_KEYCHAIN_MODE: "file" },
+      discoverBrowserFn: () => null,
+      commandExistsFn: () => false,
+    });
+    const darwinBrowser = darwinReport.checks.find((c) => c.name === "browser");
+    expect(darwinBrowser?.status).toBe("fail");
+    expect(darwinBrowser?.summary).toContain("brew install --cask google-chrome");
+    expect(darwinBrowser?.summary).toContain("npx playwright install chromium");
+
+    const linuxReport = await runDoctor({
+      homeDir,
+      port: freePort,
+      userHome: homeDir,
+      platform: "linux",
+      env: { HANSONHUB_KEYCHAIN_MODE: "file" },
+      discoverBrowserFn: () => null,
+      commandExistsFn: () => false,
+    });
+    const linuxBrowser = linuxReport.checks.find((c) => c.name === "browser");
+    expect(linuxBrowser?.summary).toContain("apt-get install -y chromium");
+    expect(linuxBrowser?.summary).toContain("npx playwright install chromium");
+
+    const winReport = await runDoctor({
+      homeDir,
+      port: freePort,
+      userHome: homeDir,
+      platform: "win32",
+      env: { HANSONHUB_KEYCHAIN_MODE: "file" },
+      discoverBrowserFn: () => null,
+      commandExistsFn: () => false,
+    });
+    const winBrowser = winReport.checks.find((c) => c.name === "browser");
+    expect(winBrowser?.summary).toContain("Google.Chrome");
+    expect(winBrowser?.summary).toContain("Microsoft.Edge");
+    expect(winBrowser?.summary).toContain("npx playwright install chromium");
+  });
+
+  test("inspects mcp_clients across Claude Code, Cursor, and Codex and repairs malformed JSON entries with --fix without touching other servers", async () => {
+    const homeDir = createTempHome();
+    const userHome = createTempHome();
+    const freePort = await getFreeLoopbackPort();
+
+    const claudePath = path.join(userHome, ".claude.json");
+    fs.writeFileSync(
+      claudePath,
+      JSON.stringify(
+        {
+          theme: "dark",
+          mcpServers: {
+            otherServer: { command: "npx", args: ["-y", "other-mcp"] },
+            hansonhub: { command: "hanson", args: "bad-not-array" },
+          },
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+
+    const cursorDir = path.join(userHome, ".cursor");
+    fs.mkdirSync(cursorDir, { recursive: true });
+    const cursorPath = path.join(cursorDir, "mcp.json");
+    fs.writeFileSync(
+      cursorPath,
+      JSON.stringify(
+        {
+          mcpServers: {
+            filesystem: { command: "mcp-fs", args: ["."] },
+            hanson: { command: "hanson", args: ["mcp"] },
+          },
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+
+    const codexDir = path.join(userHome, ".codex");
+    fs.mkdirSync(codexDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(codexDir, "config.toml"),
+      '[mcp_servers.hansonhub]\ncommand = "hansonhub"\nargs = ["mcp", "--client", "cli_1"]\n',
+      "utf8"
+    );
+
+    const before = await runDoctor({
+      homeDir,
+      port: freePort,
+      userHome,
+      fix: false,
+      env: { HANSONHUB_KEYCHAIN_MODE: "file" },
+      commandExistsFn: () => false,
+    });
+    const mcpBefore = before.checks.find((c) => c.name === "mcp_clients");
+    expect(mcpBefore?.status).toBe("warn");
+    expect(mcpBefore?.details?.claudeCode).toBe("malformed");
+    expect(mcpBefore?.details?.cursor).toBe("malformed");
+    expect(mcpBefore?.details?.codex).toBe("configured");
+
+    const after = await runDoctor({
+      homeDir,
+      port: freePort,
+      userHome,
+      fix: true,
+      env: { HANSONHUB_KEYCHAIN_MODE: "file" },
+      commandExistsFn: () => false,
+    });
+    const mcpAfter = after.checks.find((c) => c.name === "mcp_clients");
+    expect(mcpAfter?.status).toBe("ok");
+    expect(mcpAfter?.details?.claudeCode).toBe("repaired");
+    expect(mcpAfter?.details?.cursor).toBe("repaired");
+    expect(mcpAfter?.details?.repairedCount).toBe(2);
+
+    const repairedClaude = JSON.parse(fs.readFileSync(claudePath, "utf8")) as {
+      theme: string;
+      mcpServers: Record<string, { command: string; args: string[] }>;
+    };
+    expect(repairedClaude.theme).toBe("dark");
+    expect(repairedClaude.mcpServers.otherServer).toEqual({
+      command: "npx",
+      args: ["-y", "other-mcp"],
+    });
+    expect(repairedClaude.mcpServers.hansonhub?.command).toBeTruthy();
+    expect(repairedClaude.mcpServers.hansonhub?.args).toContain("mcp");
+
+    const repairedCursor = JSON.parse(fs.readFileSync(cursorPath, "utf8")) as {
+      mcpServers: Record<string, unknown>;
+    };
+    expect(repairedCursor.mcpServers.filesystem).toEqual({ command: "mcp-fs", args: ["."] });
+    expect("hanson" in repairedCursor.mcpServers).toBe(false);
+    expect("hansonhub" in repairedCursor.mcpServers).toBe(true);
+  });
+
+  test("reports active keychain backend and optional op/bw CLI presence", async () => {
+    const homeDir = createTempHome();
+    const freePort = await getFreeLoopbackPort();
+
+    const report = await runDoctor({
+      homeDir,
+      port: freePort,
+      userHome: homeDir,
+      platform: "win32",
+      env: {},
+      commandExistsFn: (cmd) => cmd === "op",
+    });
+    const keychainCheck = report.checks.find((c) => c.name === "keychain");
+    expect(keychainCheck?.status).toBe("ok");
+    expect(keychainCheck?.details?.backend).toBe("windows_dpapi");
+    expect(keychainCheck?.details?.opCliAvailable).toBe(true);
+    expect(keychainCheck?.details?.bwCliAvailable).toBe(false);
   });
 
   test("never leaks admin tokens, bearer tokens, hashes, or cookies into report JSON or human output", async () => {
