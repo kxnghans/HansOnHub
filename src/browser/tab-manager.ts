@@ -1,6 +1,10 @@
 import type { BrowserContext, Page } from "playwright-core";
 import { HansonError, type IPolicyEvaluator } from "../contracts";
-import { ContextPolicyCoordinator, PagePolicyInterceptor } from "./interceptor";
+import {
+  ContextPolicyCoordinator,
+  PagePolicyInterceptor,
+  type BlockedOriginTracker,
+} from "./interceptor";
 
 export interface OwnedClientTab {
   profileId: string;
@@ -18,14 +22,16 @@ export interface OwnedClientTab {
  */
 export class ClientTabManager {
   private readonly policy: IPolicyEvaluator;
+  private readonly blockedOrigins?: BlockedOriginTracker;
   private readonly tabsByKey = new Map<string, OwnedClientTab>();
   private readonly ownerByPage = new Map<Page, { profileId: string; clientId: string }>();
   private readonly coordinators = new WeakMap<BrowserContext, ContextPolicyCoordinator>();
   private readonly coordinatorsByProfile = new Map<string, ContextPolicyCoordinator>();
   private readonly inFlightTabs = new Map<string, Promise<OwnedClientTab>>();
 
-  constructor(policy: IPolicyEvaluator) {
+  constructor(policy: IPolicyEvaluator, blockedOrigins?: BlockedOriginTracker) {
     this.policy = policy;
+    this.blockedOrigins = blockedOrigins;
   }
 
   private static makeKey(profileId: string, clientId: string): string {
@@ -125,6 +131,7 @@ export class ClientTabManager {
       context,
       policy: this.policy,
       coordinator,
+      blockedOrigins: this.blockedOrigins,
     });
 
     const ownedTab: OwnedClientTab = {

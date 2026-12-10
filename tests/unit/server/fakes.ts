@@ -4,6 +4,7 @@ import {
   parseCanonicalOrigin,
   type AppendAuditParams,
   type AuditLogRecord,
+  type BlockedOriginSummary,
   type BrowserRuntimeState,
   type ClientRecord,
   type CreateApprovalParams,
@@ -499,6 +500,7 @@ export class FakeBrowserRuntime implements IBrowserRuntime {
 
   private runtimes = new Map<string, BrowserRuntimeState>();
   private clientTabs = new Map<string, { url: string; title: string; text: string }>();
+  private blockedOrigins: BlockedOriginSummary[] = [];
 
   constructor(
     private readonly store: IStateStore,
@@ -769,5 +771,65 @@ export class FakeBrowserRuntime implements IBrowserRuntime {
       reasonCode: decision.reasonCode,
       message: `Executed ${action.type} on ${action.selector}`,
     };
+  }
+
+  public recordBlockedOrigin(entry: BlockedOriginSummary): void {
+    const normalizedOrigin = parseCanonicalOrigin(entry.origin);
+    this.blockedOrigins = this.blockedOrigins.filter(
+      (item) =>
+        !(
+          item.clientId === entry.clientId &&
+          item.profileId === entry.profileId &&
+          item.origin === normalizedOrigin
+        )
+    );
+    this.blockedOrigins.unshift({
+      ...entry,
+      origin: normalizedOrigin,
+      resourceTypes: [...entry.resourceTypes],
+    });
+  }
+
+  public listBlockedOrigins(filter?: {
+    clientId?: string;
+    profileId?: string;
+  }): BlockedOriginSummary[] {
+    return this.blockedOrigins
+      .filter(
+        (item) =>
+          (!filter?.clientId || item.clientId === filter.clientId) &&
+          (!filter?.profileId || item.profileId === filter.profileId)
+      )
+      .map((item) => ({
+        ...item,
+        resourceTypes: [...item.resourceTypes],
+      }));
+  }
+
+  public clearBlockedOrigins(filter?: {
+    clientId?: string;
+    profileId?: string;
+    origin?: string;
+  }): void {
+    const hasFilter = Boolean(filter?.clientId || filter?.profileId || filter?.origin);
+    if (!hasFilter) {
+      this.blockedOrigins = [];
+      return;
+    }
+    const normalizedOrigin = filter?.origin
+      ? (() => {
+          try {
+            return parseCanonicalOrigin(filter.origin);
+          } catch {
+            return filter.origin;
+          }
+        })()
+      : undefined;
+    this.blockedOrigins = this.blockedOrigins.filter((item) => {
+      const matchesClient = !filter?.clientId || item.clientId === filter.clientId;
+      const matchesProfile = !filter?.profileId || item.profileId === filter.profileId;
+      const matchesOrigin = !normalizedOrigin || item.origin === normalizedOrigin;
+      return !(matchesClient && matchesProfile && matchesOrigin);
+    });
   }
 }

@@ -326,4 +326,135 @@ describe("Admin REST API CRUD, approvals, privacy export, and telemetry toggle",
     const malformedBody = (await malformedRes.json()) as { error: { code: string } };
     expect(malformedBody.error.code).toBe("VALIDATION_ERROR");
   });
+
+  it("lists, filters, clears blocked companion origins and auto-clears on policy grant, profile delete, and reset", async () => {
+    const profileA = store.createProfile({
+      id: "prof-a",
+      name: "Profile A",
+      userDataDir: path.join(homeDir, "profiles", "prof-a"),
+    });
+    const profileB = store.createProfile({
+      id: "prof-b",
+      name: "Profile B",
+      userDataDir: path.join(homeDir, "profiles", "prof-b"),
+    });
+    const clientA = store.createClient("Agent A").client;
+    const clientB = store.createClient("Agent B").client;
+
+    const nowIso = new Date().toISOString();
+    browser.recordBlockedOrigin({
+      clientId: clientA.id,
+      profileId: profileA.id,
+      origin: "https://api.vendor.test",
+      resourceTypes: ["fetch", "xhr"],
+      count: 3,
+      lastSeenAt: nowIso,
+    });
+    browser.recordBlockedOrigin({
+      clientId: clientA.id,
+      profileId: profileA.id,
+      origin: "https://cdn.vendor.test",
+      resourceTypes: ["script"],
+      count: 1,
+      lastSeenAt: nowIso,
+    });
+    browser.recordBlockedOrigin({
+      clientId: clientB.id,
+      profileId: profileB.id,
+      origin: "https://metrics.vendor.test",
+      resourceTypes: ["fetch"],
+      count: 2,
+      lastSeenAt: nowIso,
+    });
+
+    // Unfiltered GET /api/blocked-origins returns all three entries.
+    const allRes = await fetch(`${baseUrl}/api/blocked-origins`, { headers: adminHeaders() });
+    expect(allRes.status).toBe(200);
+    const allBody = (await allRes.json()) as {
+      blockedOrigins: Array<{ clientId: string; profileId: string; origin: string; count: number }>;
+    };
+    expect(allBody.blockedOrigins).toHaveLength(3);
+
+    // Filtered GET /api/blocked-origins narrows by clientId and profileId.
+    const filteredRes = await fetch(
+      `${baseUrl}/api/blocked-origins?clientId=${encodeURIComponent(clientA.id)}&profileId=${encodeURIComponent(profileA.id)}`,
+      { headers: adminHeaders() }
+    );
+    expect(filteredRes.status).toBe(200);
+    const filteredBody = (await filteredRes.json()) as {
+      blockedOrigins: Array<{ origin: string }>;
+    };
+    expect(filteredBody.blockedOrigins).toHaveLength(2);
+
+    // Granting a matching origin via POST /api/policies clears only that blocked entry.
+    const grantRes = await fetch(`${baseUrl}/api/policies`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({
+        clientId: clientA.id,
+        profileId: profileA.id,
+        origin: "https://api.vendor.test",
+        readAllowed: true,
+        interactMode: "deny",
+      }),
+    });
+    expect(grantRes.status).toBe(201);
+
+    const afterGrantRes = await fetch(`${baseUrl}/api/blocked-origins`, {
+      headers: adminHeaders(),
+    });
+    const afterGrantBody = (await afterGrantRes.json()) as {
+      blockedOrigins: Array<{ origin: string }>;
+    };
+    expect(afterGrantBody.blockedOrigins.map((item) => item.origin)).toEqual([
+      "https://metrics.vendor.test",
+      "https://cdn.vendor.test",
+    ]);
+
+    // Scoped DELETE /api/blocked-origins clears matching client/profile without touching others.
+    const scopedDelRes = await fetch(
+      `${baseUrl}/api/blocked-origins?clientId=${encodeURIComponent(clientA.id)}`,
+      { method: "DELETE", headers: adminHeaders() }
+    );
+    expect(scopedDelRes.status).toBe(200);
+    expect(await scopedDelRes.json()).toEqual({ cleared: true });
+
+    const afterScopedDel = (await (
+      await fetch(`${baseUrl}/api/blocked-origins`, { headers: adminHeaders() })
+    ).json()) as { blockedOrigins: Array<{ origin: string }> };
+    expect(afterScopedDel.blockedOrigins.map((item) => item.origin)).toEqual([
+      "https://metrics.vendor.test",
+    ]);
+
+    // Deleting a profile clears its tracked blocked origins.
+    const delProfileRes = await fetch(`${baseUrl}/api/profiles/${profileB.id}`, {
+      method: "DELETE",
+      headers: adminHeaders(),
+    });
+    expect(delProfileRes.status).toBe(200);
+    const afterProfileDel = (await (
+      await fetch(`${baseUrl}/api/blocked-origins`, { headers: adminHeaders() })
+    ).json()) as { blockedOrigins: Array<{ origin: string }> };
+    expect(afterProfileDel.blockedOrigins).toHaveLength(0);
+
+    // Guest reset clears any remaining blocked origins.
+    browser.recordBlockedOrigin({
+      clientId: clientA.id,
+      profileId: profileA.id,
+      origin: "https://stale.vendor.test",
+      resourceTypes: ["image"],
+      count: 1,
+      lastSeenAt: nowIso,
+    });
+    const resetRes = await fetch(`${baseUrl}/api/privacy/reset`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ confirm: "RESET_LOCAL_DATA" }),
+    });
+    expect(resetRes.status).toBe(200);
+    const afterReset = (await (
+      await fetch(`${baseUrl}/api/blocked-origins`, { headers: adminHeaders() })
+    ).json()) as { blockedOrigins: Array<{ origin: string }> };
+    expect(afterReset.blockedOrigins).toHaveLength(0);
+  });
 });

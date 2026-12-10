@@ -1,0 +1,372 @@
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  BlockedOriginTracker,
+  canonicalizeCompanionOrigin,
+  PlaywrightBrowserRuntime,
+} from "../../../src/browser";
+import { HansonError } from "../../../src/contracts";
+import { PolicyEvaluator, SqliteStateStore } from "../../../src/core";
+import {
+  startControlledTestSites,
+  type ControlledTestSites,
+} from "../../fixtures/test-sites";
+
+/**
+ * Remove a temporary Chromium home directory with brief Windows handle retries.
+ */
+async function removeDirWithRetry(dir: string): Promise<void> {
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch {
+      await Bun.sleep(150);
+    }
+  }
+}
+
+let sites: ControlledTestSites;
+const activeRuntimes: Array<{
+  runtime: PlaywrightBrowserRuntime;
+  profileIds: string[];
+  store: SqliteStateStore;
+}> = [];
+const tempHomeDirs: string[] = [];
+
+function createRealStack(profileId: string): {
+  homeDir: string;
+  store: SqliteStateStore;
+  policy: PolicyEvaluator;
+  runtime: PlaywrightBrowserRuntime;
+  clientId: string;
+} {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hanson-spa-test-"));
+  tempHomeDirs.push(homeDir);
+
+  const store = new SqliteStateStore(path.join(homeDir, "hansonhub.db"));
+  store.createProfile({
+    id: profileId,
+    name: "SPA Profile",
+    userDataDir: path.join(homeDir, "profiles", profileId),
+  });
+  const createdClient = store.createClient("SPA Agent");
+  const policy = new PolicyEvaluator(store);
+  const runtime = new PlaywrightBrowserRuntime({ homeDir, policy, store });
+  activeRuntimes.push({ runtime, profileIds: [profileId], store });
+
+  return {
+    homeDir,
+    store,
+    policy,
+    runtime,
+    clientId: createdClient.client.id,
+  };
+}
+
+beforeAll(async () => {
+  sites = await startControlledTestSites();
+});
+
+afterEach(async () => {
+  sites.resetSiteBHits();
+  sites.resetSiteApiHits();
+  sites.expireSession();
+
+  while (activeRuntimes.length > 0) {
+    const entry = activeRuntimes.pop();
+    if (!entry) {
+      continue;
+    }
+    for (const profileId of entry.profileIds) {
+      await entry.runtime.stopProfileBrowser(profileId).catch(() => {});
+    }
+    await entry.runtime.detachAll().catch(() => {});
+    entry.store.close();
+  }
+
+  while (tempHomeDirs.length > 0) {
+    const dir = tempHomeDirs.pop();
+    if (dir) {
+      await removeDirWithRetry(dir);
+    }
+  }
+});
+
+afterAll(() => {
+  sites.close();
+});
+
+describe("BlockedOriginTracker unit invariants", () => {
+  test("canonicalizes http/https/ws/wss, skips non-HTTP schemes, enforces 200 max, and rate-limits audits", () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hanson-tracker-test-"));
+    tempHomeDirs.push(homeDir);
+    const store = new SqliteStateStore(path.join(homeDir, "hansonhub.db"));
+
+    try {
+      const tracker = new BlockedOriginTracker({
+        store,
+        maxEntries: 200,
+        auditCooldownMs: 30_000,
+      });
+
+      expect(canonicalizeCompanionOrigin("wss://api.example.test:8443/stream?token=secret")).toBe(
+        "https://api.example.test:8443"
+      );
+      expect(canonicalizeCompanionOrigin("ws://127.0.0.1:9001/ws")).toBe("http://127.0.0.1:9001");
+      expect(canonicalizeCompanionOrigin("data:text/plain;base64,SGVsbG8=")).toBeNull();
+      expect(canonicalizeCompanionOrigin("blob:https://app.example.test/123")).toBeNull();
+      expect(canonicalizeCompanionOrigin("javascript:alert(1)")).toBeNull();
+
+      // Non-HTTP schemes are ignored completely.
+      expect(
+        tracker.record({
+          clientId: "cli_1",
+          profileId: "prof_1",
+          requestUrl: "data:image/png;base64,abc",
+          resourceType: "image",
+          nowMs: 1_000,
+        })
+      ).toBeNull();
+      expect(tracker.list()).toHaveLength(0);
+
+      // WebSocket and HTTP subresources on the same companion origin aggregate under one canonical key.
+      tracker.record({
+        clientId: "cli_1",
+        profileId: "prof_1",
+        requestUrl: "https://api.example.test/v1/export?secret=1",
+        resourceType: "fetch",
+        nowMs: 1_000,
+      });
+      tracker.record({
+        clientId: "cli_1",
+        profileId: "prof_1",
+        requestUrl: "wss://api.example.test/socket?token=2",
+        resourceType: "websocket",
+        nowMs: 5_000,
+      });
+
+      const listAfterTwo = tracker.list({ clientId: "cli_1", profileId: "prof_1" });
+      expect(listAfterTwo).toHaveLength(1);
+      expect(listAfterTwo[0]?.origin).toBe("https://api.example.test");
+      expect(listAfterTwo[0]?.count).toBe(2);
+      expect(listAfterTwo[0]?.resourceTypes).toEqual(["fetch", "websocket"]);
+
+      // Rate-limited audit emits once within the 30s cooldown, with strictly canonical origin.
+      const auditsWithinCooldown = store.listAudit(50);
+      expect(auditsWithinCooldown).toHaveLength(1);
+      expect(auditsWithinCooldown[0]?.action).toBe("network.subresource");
+      expect(auditsWithinCooldown[0]?.origin).toBe("https://api.example.test");
+      expect(auditsWithinCooldown[0]?.decision).toBe("deny");
+      expect(auditsWithinCooldown[0]?.reasonCode).toBe("ORIGIN_NOT_ALLOWED");
+
+      // After 30s cooldown elapses, another blocked hit records a second audit row.
+      tracker.record({
+        clientId: "cli_1",
+        profileId: "prof_1",
+        requestUrl: "https://api.example.test/v1/export?secret=3",
+        resourceType: "xhr",
+        nowMs: 32_000,
+      });
+      expect(store.listAudit(50)).toHaveLength(2);
+
+      // Bounded to 200 entries: inserting 210 distinct origins retains the newest 200.
+      for (let i = 0; i < 210; i += 1) {
+        tracker.record({
+          clientId: "cli_2",
+          profileId: "prof_2",
+          requestUrl: `https://svc-${i}.example.test/data`,
+          resourceType: "fetch",
+          nowMs: 40_000 + i,
+        });
+      }
+      expect(tracker.list()).toHaveLength(200);
+
+      // Scoped clear removes only matching client/profile/origin.
+      tracker.clear({ clientId: "cli_2", profileId: "prof_2", origin: "https://svc-209.example.test" });
+      expect(tracker.list()).toHaveLength(199);
+      tracker.clear({ clientId: "cli_2" });
+      expect(tracker.list()).toHaveLength(0);
+    } finally {
+      store.close();
+    }
+  });
+});
+
+describe("Multi-origin SPA auth detection and companion origin tracking (real Chromium)", () => {
+  test(
+    "detects needs_reauth on HTTP 200 SPA shell immediately on navigate when unauthenticated",
+    async () => {
+      const profileId = "spa-unauth-prof";
+      const { store, runtime, clientId } = createRealStack(profileId);
+      store.upsertPolicy({
+        clientId,
+        profileId,
+        origin: sites.siteAOrigin,
+        readAllowed: true,
+        interactMode: "deny",
+      });
+
+      await runtime.launchProfile(profileId, { headless: true });
+
+      const nav = await runtime.navigate(clientId, profileId, `${sites.siteAOrigin}/spa`);
+      expect(nav.httpStatus).toBe(200);
+      expect(nav.authStatus).toBe("needs_reauth");
+      expect(nav.url).toBe(`${sites.siteAOrigin}/spa-login`);
+
+      const status = await runtime.sessionStatus(clientId, profileId, sites.siteAOrigin);
+      expect(status.status).toBe("needs_reauth");
+      expect(sites.getSiteApiHits()).toHaveLength(0);
+      expect(sites.getSiteBHits()).toHaveLength(0);
+    },
+    30_000
+  );
+
+  test(
+    "tracks blocked companion origin, emits canonical rate-limited audit, and succeeds after read-only grant while keeping writes denied",
+    async () => {
+      const profileId = "spa-companion-prof";
+      const { store, runtime, clientId } = createRealStack(profileId);
+      store.upsertPolicy({
+        clientId,
+        profileId,
+        origin: sites.siteAOrigin,
+        readAllowed: true,
+        interactMode: "allow",
+      });
+
+      await runtime.launchProfile(profileId, { headless: true });
+
+      // Authenticate inside the dedicated profile via Site A's login form.
+      await runtime.navigate(clientId, profileId, `${sites.siteAOrigin}/`);
+      await runtime.interact(clientId, profileId, {
+        type: "fill",
+        selector: "#user",
+        value: sites.credentials.user,
+      });
+      await runtime.interact(clientId, profileId, {
+        type: "fill",
+        selector: "#pass",
+        value: sites.credentials.pass,
+      });
+      await runtime.interact(clientId, profileId, {
+        type: "submit",
+        selector: "#login-form",
+      });
+      await Bun.sleep(200);
+
+      // Navigate to Site A /spa with only Site A granted -> companion Site API fetch is blocked.
+      const navBeforeGrant = await runtime.navigate(
+        clientId,
+        profileId,
+        `${sites.siteAOrigin}/spa`
+      );
+      expect(navBeforeGrant.httpStatus).toBe(200);
+      expect(navBeforeGrant.authStatus).toBe("authenticated");
+      expect(sites.getSiteApiHits()).toHaveLength(0);
+      expect(sites.getSiteBHits()).toHaveLength(0);
+
+      const blocked = runtime.listBlockedOrigins({ clientId, profileId });
+      expect(blocked).toHaveLength(1);
+      expect(blocked[0]?.origin).toBe(sites.siteApiOrigin);
+      expect(blocked[0]?.count).toBeGreaterThanOrEqual(1);
+      expect(
+        blocked[0]?.resourceTypes.some((type) => type === "fetch" || type === "xhr")
+      ).toBe(true);
+      expect(Date.parse(blocked[0]?.lastSeenAt ?? "")).toBeGreaterThan(0);
+
+      const subresourceAudits = store
+        .listAudit(50)
+        .filter((row) => row.action === "network.subresource");
+      expect(subresourceAudits).toHaveLength(1);
+      expect(subresourceAudits[0]?.clientId).toBe(clientId);
+      expect(subresourceAudits[0]?.profileId).toBe(profileId);
+      expect(subresourceAudits[0]?.origin).toBe(sites.siteApiOrigin);
+      expect(subresourceAudits[0]?.decision).toBe("deny");
+      expect(subresourceAudits[0]?.reasonCode).toBe("ORIGIN_NOT_ALLOWED");
+      expect(JSON.stringify(subresourceAudits[0])).not.toContain("/v1/export-summary");
+
+      // Navigating again within 30s increments the blocked counter without flooding audit_logs.
+      await runtime.navigate(clientId, profileId, `${sites.siteAOrigin}/spa`);
+      const blockedTwice = runtime.listBlockedOrigins({ clientId, profileId });
+      expect(blockedTwice[0]?.count).toBeGreaterThan(blocked[0]?.count ?? 0);
+      const subresourceAuditsAfterRetry = store
+        .listAudit(50)
+        .filter((row) => row.action === "network.subresource");
+      expect(subresourceAuditsAfterRetry).toHaveLength(1);
+
+      // Grant Site API read-only (interactMode: "deny") and clear its blocked entry.
+      store.upsertPolicy({
+        clientId,
+        profileId,
+        origin: sites.siteApiOrigin,
+        readAllowed: true,
+        interactMode: "deny",
+      });
+      runtime.clearBlockedOrigins({
+        clientId,
+        profileId,
+        origin: sites.siteApiOrigin,
+      });
+      expect(runtime.listBlockedOrigins({ clientId, profileId })).toHaveLength(0);
+
+      // Reload /spa -> companion API data renders cleanly with zero Site B hits.
+      await runtime.navigate(clientId, profileId, `${sites.siteAOrigin}/spa`);
+      const spaRead = await runtime.readPage(clientId, profileId);
+      expect(spaRead.text).toContain("Companion API: Batch #9001 Verified");
+      expect(sites.getSiteApiHits().length).toBeGreaterThanOrEqual(1);
+      expect(sites.getSiteBHits()).toHaveLength(0);
+
+      // Writes to Site API remain strictly denied under read-only grant.
+      await runtime.navigate(clientId, profileId, `${sites.siteApiOrigin}/`);
+      let writeErr: unknown = null;
+      try {
+        await runtime.interact(clientId, profileId, {
+          type: "click",
+          selector: "#api-write-btn",
+        });
+      } catch (err) {
+        writeErr = err;
+      }
+      expect(writeErr).toBeInstanceOf(HansonError);
+      expect((writeErr as HansonError).code).toBe("FORBIDDEN");
+      expect((writeErr as HansonError).details?.reasonCode).toBe("INTERACTION_DENIED");
+      expect(sites.getSiteApiHits().some((hit) => hit.method === "POST")).toBe(false);
+    },
+    30_000
+  );
+
+  test(
+    "blocks delayed SPA client-side redirect to denied origin, resets to about:blank, and leaks zero Site B hits",
+    async () => {
+      const profileId = "spa-redirect-prof";
+      const { store, runtime, clientId } = createRealStack(profileId);
+      store.upsertPolicy({
+        clientId,
+        profileId,
+        origin: sites.siteAOrigin,
+        readAllowed: true,
+        interactMode: "deny",
+      });
+
+      await runtime.launchProfile(profileId, { headless: true });
+
+      let redirectErr: unknown = null;
+      try {
+        await runtime.navigate(clientId, profileId, `${sites.siteAOrigin}/spa-redirect-to-b`);
+      } catch (err) {
+        redirectErr = err;
+      }
+
+      expect(redirectErr).toBeInstanceOf(HansonError);
+      expect((redirectErr as HansonError).code).toBe("ORIGIN_NOT_ALLOWED");
+      expect(sites.getSiteBHits()).toHaveLength(0);
+
+      const tab = runtime.getClientTabManager().getExistingTab(profileId, clientId);
+      expect(tab?.page.url()).toBe("about:blank");
+    },
+    30_000
+  );
+});
