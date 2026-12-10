@@ -28,12 +28,15 @@ import {
   readPage,
   takeScreenshot,
 } from "./page-ops";
+import { InteractionPacer, resolvePaceMinIntervalMs } from "./pacing";
 import { ClientTabManager, type OwnedClientTab } from "./tab-manager";
 
 export interface PlaywrightBrowserRuntimeOptions {
   homeDir: string;
   policy: IPolicyEvaluator;
   store?: IStateStore;
+  pacer?: InteractionPacer;
+  paceMinIntervalMs?: number;
 }
 
 /**
@@ -47,6 +50,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   private readonly store?: IStateStore;
   private readonly launcher: ProfileBrowserLauncher;
   private readonly blockedOrigins: BlockedOriginTracker;
+  private readonly pacer: InteractionPacer;
   private readonly tabs: ClientTabManager;
   private readonly opQueues = new Map<string, Promise<unknown>>();
 
@@ -56,9 +60,15 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     this.store = options.store;
     this.launcher = new ProfileBrowserLauncher(this.homeDir);
     this.blockedOrigins = new BlockedOriginTracker({ store: this.store });
+    this.pacer =
+      options.pacer ??
+      new InteractionPacer({
+        minIntervalMs: options.paceMinIntervalMs ?? resolvePaceMinIntervalMs(process.env),
+      });
     this.tabs = new ClientTabManager(this.policy, this.blockedOrigins);
 
     this.launcher.onProfileDisconnected((profileId) => {
+      this.pacer.clear(profileId);
       void this.tabs.releaseProfile(profileId);
     });
   }
@@ -100,6 +110,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
   public async stopProfileBrowser(profileId: string): Promise<boolean> {
     const safeId = assertSafeProfileId(profileId);
+    this.pacer.clear(safeId);
     await this.tabs.releaseProfile(safeId);
     return this.launcher.stopProfileBrowser(safeId);
   }
@@ -189,6 +200,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     const safeId = assertSafeProfileId(profileId);
     return this.enqueueClientOp(safeId, clientId, async () => {
       const tab = await this.requireExistingClientTab(clientId, safeId);
+      const targetOrigin = await this.resolvePacedInteractionOrigin(tab, action);
+      if (targetOrigin) {
+        await this.pacer.pace(safeId, targetOrigin);
+      }
       return executeInteraction({
         tab,
         policy: this.policy,
@@ -220,6 +235,82 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
    */
   public getClientTabManager(): ClientTabManager {
     return this.tabs;
+  }
+
+  /**
+   * Non-destructively determine whether an upcoming interaction is permitted (or has a valid
+   * operator approval) so human pacing only delays actual writes — never denied or
+   * `APPROVAL_REQUIRED` responses. Never passes `approvalId` into `evaluateInteraction` so
+   * single-use approvals are only consumed by `executeInteraction`.
+   */
+  private async resolvePacedInteractionOrigin(
+    tab: OwnedClientTab,
+    action: InteractAction
+  ): Promise<string | null> {
+    const pageUrl = tab.page.url();
+    if (!this.policy.normalizeOrigin(pageUrl)) {
+      return null;
+    }
+
+    let targetUrl = pageUrl;
+    const handle = await tab.page
+      .locator(action.selector)
+      .first()
+      .elementHandle({ timeout: 250 })
+      .catch(() => null);
+    if (handle) {
+      try {
+        const ownerFrame = await handle.ownerFrame().catch(() => null);
+        if (ownerFrame) {
+          targetUrl = ownerFrame === tab.page.mainFrame() ? pageUrl : ownerFrame.url();
+        }
+      } finally {
+        await handle.dispose().catch(() => {});
+      }
+    }
+
+    const targetHash = this.policy.hashActionTarget(
+      action.type,
+      action.selector,
+      action.value,
+      action.key
+    );
+    const preflight = this.policy.evaluateInteraction({
+      clientId: tab.clientId,
+      profileId: tab.profileId,
+      currentUrl: targetUrl,
+      actionType: action.type,
+      targetHash,
+    });
+
+    if (preflight.allowed && preflight.origin) {
+      return preflight.origin;
+    }
+
+    if (preflight.requiresApproval && preflight.origin) {
+      const approvalId = action.approvalId?.trim();
+      if (!approvalId) {
+        return null;
+      }
+      if (this.store && typeof this.store.getApproval === "function") {
+        const record = this.store.getApproval(approvalId);
+        if (
+          !record ||
+          record.status !== "approved" ||
+          record.clientId !== tab.clientId ||
+          record.profileId !== tab.profileId ||
+          record.origin !== preflight.origin ||
+          record.actionType !== action.type ||
+          record.targetHash !== targetHash ||
+          Date.parse(record.expiresAt) <= Date.now()
+        ) {
+          return null;
+        }
+      }
+      return preflight.origin;
+    }
+
+    return null;
   }
 
   /**

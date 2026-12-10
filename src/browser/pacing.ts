@@ -31,6 +31,8 @@ export class InteractionPacer {
   private readonly now: () => number;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly lastWriteAtByKey = new Map<string, number>();
+  private readonly keyQueues = new Map<string, Promise<void>>();
+  private clearEpoch = 0;
 
   constructor(options: InteractionPacerOptions = {}) {
     this.minIntervalMs = Math.max(0, options.minIntervalMs ?? DEFAULT_PACE_MIN_INTERVAL_MS);
@@ -40,7 +42,8 @@ export class InteractionPacer {
 
   /**
    * Wait just long enough so back-to-back interactions on the same `(profileId, origin)`
-   * respect `minIntervalMs`. Returns the number of milliseconds slept.
+   * respect `minIntervalMs`, serializing concurrent callers on the same key.
+   * Returns the number of milliseconds slept.
    */
   public async pace(profileId: string, origin: string): Promise<number> {
     if (this.minIntervalMs <= 0) {
@@ -48,23 +51,43 @@ export class InteractionPacer {
     }
 
     const key = `${profileId}:${origin}`;
-    const current = this.now();
-    const previous = this.lastWriteAtByKey.get(key);
-    let waitedMs = 0;
+    const prior = this.keyQueues.get(key) ?? Promise.resolve();
+    let releaseTurn!: () => void;
+    const turnDone = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+    const nextTail = prior.then(() => turnDone);
+    this.keyQueues.set(key, nextTail);
 
-    if (previous !== undefined) {
-      const elapsed = current - previous;
-      if (elapsed < this.minIntervalMs) {
-        waitedMs = this.minIntervalMs - elapsed;
-        await this.sleep(waitedMs);
+    await prior;
+    const epochBefore = this.clearEpoch;
+    try {
+      const current = this.now();
+      const previous = this.lastWriteAtByKey.get(key);
+      let waitedMs = 0;
+
+      if (previous !== undefined) {
+        const elapsed = current - previous;
+        if (elapsed < this.minIntervalMs) {
+          waitedMs = this.minIntervalMs - elapsed;
+          await this.sleep(waitedMs);
+        }
+      }
+
+      if (this.clearEpoch === epochBefore) {
+        this.lastWriteAtByKey.set(key, this.now());
+      }
+      return waitedMs;
+    } finally {
+      releaseTurn();
+      if (this.keyQueues.get(key) === nextTail) {
+        this.keyQueues.delete(key);
       }
     }
-
-    this.lastWriteAtByKey.set(key, this.now());
-    return waitedMs;
   }
 
   public clear(profileId?: string): void {
+    this.clearEpoch += 1;
     if (!profileId) {
       this.lastWriteAtByKey.clear();
       return;
