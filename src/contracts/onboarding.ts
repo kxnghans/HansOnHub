@@ -33,7 +33,7 @@ export function resolveCliInvocation(options: ResolveCliInvocationOptions = {}):
   const argv1 = options.argv1 !== undefined ? options.argv1 : (process.argv[1] ?? null);
   const fileExists = options.fileExists ?? ((targetPath: string) => fs.existsSync(targetPath));
 
-  const execBase = path.basename(execPath).toLowerCase();
+  const execBase = path.posix.basename(execPath.replaceAll("\\", "/")).toLowerCase();
   const isBunRuntime = execBase === "bun" || execBase === "bun.exe";
   const isNodeRuntime = execBase === "node" || execBase === "node.exe";
 

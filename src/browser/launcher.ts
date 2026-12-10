@@ -514,16 +514,39 @@ export class ProfileBrowserLauncher {
       "--no-first-run",
       "--no-default-browser-check",
       "--disable-background-networking",
+      "--disable-background-timer-throttling",
+      "--disable-backgrounding-occluded-windows",
+      "--disable-renderer-backgrounding",
+      "--disable-ipc-flooding-protection",
+      "--disable-hang-monitor",
+      "--disable-features=AvoidCorsURLLoaderRestartOnRedirect,TcpPortRandomizationWin",
       "--disable-sync",
       "--disable-default-apps",
     ];
 
+    // Prevent Chrome for Testing 159+ main-thread profiler crashes and elevated-runner relaunches on Windows.
+    if (process.platform === "win32") {
+      args.push("--disable-stack-profiler", "--do-not-de-elevate");
+    }
+
     if (headless) {
       args.push("--headless=new", "--disable-gpu");
-      // Avoid /dev/shm exhaustion and D-Bus/keyring cold-start stalls on headless Linux hosts/CI.
-      if (process.platform === "linux") {
+      if (process.platform === "darwin") {
+        // Avoid macOS Keychain GUI prompts stalling headless browser sessions.
+        args.push("--use-mock-keychain", "--password-store=basic");
+      } else if (process.platform === "linux") {
+        // Avoid /dev/shm exhaustion and D-Bus/keyring cold-start stalls on headless Linux hosts/CI.
         args.push("--disable-dev-shm-usage", "--password-store=basic");
       }
+    }
+
+    // Ubuntu 24.04 AppArmor restricts unprivileged userns for Chrome for Testing in CI/containers.
+    // Keep the OS sandbox enabled by default on desktop Linux unless CI headless or explicitly opted in.
+    if (
+      process.platform === "linux" &&
+      (process.env.HANSONHUB_BROWSER_NO_SANDBOX === "1" || (headless && process.env.CI === "true"))
+    ) {
+      args.push("--no-sandbox", "--disable-setuid-sandbox");
     }
     args.push(options?.initialUrl ?? "about:blank");
 

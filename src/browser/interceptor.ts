@@ -11,7 +11,7 @@ const DEFAULT_MAX_BLOCKED_ORIGINS = 200;
 const DEFAULT_SUBRESOURCE_AUDIT_COOLDOWN_MS = 30_000;
 const MAX_TRACKED_CDP_TARGETS = 2_000;
 const MAX_OPENER_CHAIN_DEPTH = 16;
-const CDP_TARGET_LOOKUP_TIMEOUT_MS = 1_500;
+const CDP_TARGET_LOOKUP_TIMEOUT_MS = 5_000;
 
 interface CdpTargetMetadata {
   targetId: string;
@@ -826,6 +826,8 @@ export class ContextPolicyCoordinator {
   private installPromise: Promise<void> | null = null;
   private routeHandler: ((route: Route) => Promise<void>) | null = null;
   private pageListener: ((page: Page) => void) | null = null;
+  private pendingAgentCreations = 0;
+  private readonly deferredNewPages: Page[] = [];
 
   constructor(context: BrowserContext, policy: IPolicyEvaluator) {
     this.context = context;
@@ -834,6 +836,32 @@ export class ContextPolicyCoordinator {
     // Preserve pre-existing operator tabs so human sign-in flows remain unobstructed.
     for (const existingPage of context.pages()) {
       this.operatorPages.add(existingPage);
+    }
+  }
+
+  /**
+   * Create a new agent-owned tab and register it before `context.on("page")` runs CDP target
+   * classification, avoiding a redundant concurrent CDP session attach/detach on agent tabs.
+   */
+  public async createOwnedPage(
+    createInterceptor: (page: Page) => PagePolicyInterceptor
+  ): Promise<{ page: Page; interceptor: PagePolicyInterceptor }> {
+    this.pendingAgentCreations += 1;
+    try {
+      const page = await this.context.newPage();
+      const interceptor = createInterceptor(page);
+      this.registerOwnedPage(page, interceptor);
+      return { page, interceptor };
+    } finally {
+      this.pendingAgentCreations -= 1;
+      if (this.pendingAgentCreations === 0 && this.deferredNewPages.length > 0) {
+        const queued = this.deferredNewPages.splice(0, this.deferredNewPages.length);
+        for (const candidate of queued) {
+          if (!this.ownedPages.has(candidate) && !this.operatorPages.has(candidate)) {
+            void this.handleNewContextPage(candidate);
+          }
+        }
+      }
     }
   }
 
@@ -951,6 +979,7 @@ export class ContextPolicyCoordinator {
 
     await this.uninstallBrowserCdpDiscovery();
 
+    this.deferredNewPages.length = 0;
     this.ownedPages.clear();
     this.ownedTargetIds.clear();
     this.ownedFrameOwners.clear();
@@ -968,6 +997,10 @@ export class ContextPolicyCoordinator {
     await this.context.route("**/*", this.routeHandler);
 
     this.pageListener = (newPage: Page) => {
+      if (this.pendingAgentCreations > 0 && isBlankUrl(newPage.url())) {
+        this.deferredNewPages.push(newPage);
+        return;
+      }
       void this.handleNewContextPage(newPage);
     };
     this.context.on("page", this.pageListener);

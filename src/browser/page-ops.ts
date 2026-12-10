@@ -321,6 +321,44 @@ export async function navigatePage(params: {
     let settledOrigin = finalOrigin;
     let authStatus = await detectPageAuthStatus(page, httpStatus);
 
+    // Re-sync URL/policy if an SPA ran history.replaceState or redirected while detectPageAuthStatus ran.
+    const postAuthUrl = page.url();
+    if (postAuthUrl !== settledUrl) {
+      const midBlockedDoc = interceptor.getLastBlockedDocument();
+      if (midBlockedDoc) {
+        await resetPageToBlank(page);
+        tab.lastHttpStatus = null;
+        interceptor.clearLastBlocked();
+        throw new HansonError("ORIGIN_NOT_ALLOWED", "Client-side redirect blocked by origin policy", {
+          origin: midBlockedDoc.origin,
+          reasonCode: midBlockedDoc.reasonCode,
+        });
+      }
+
+      const postAuthOrigin = safeCanonicalOrigin(postAuthUrl);
+      const postAuthCheck = policy.evaluateNavigation(clientId, profileId, postAuthUrl);
+      if (!postAuthOrigin || !postAuthCheck.allowed) {
+        await resetPageToBlank(page);
+        tab.lastHttpStatus = null;
+        interceptor.clearLastBlocked();
+        throw new HansonError(
+          "ORIGIN_NOT_ALLOWED",
+          "Final navigation origin is not allowed by policy",
+          {
+            origin: postAuthCheck.origin ?? postAuthOrigin,
+            reasonCode: postAuthCheck.reasonCode,
+          }
+        );
+      }
+
+      if (latestMainFrameStatus !== null) {
+        httpStatus = latestMainFrameStatus;
+        tab.lastHttpStatus = httpStatus;
+      }
+      settledUrl = postAuthUrl;
+      settledOrigin = postAuthOrigin;
+    }
+
     // For HTTP 200 shells that have not yet shown a login wall, allow brief SPA hydration
     // so client-side route transitions or mounted password forms are caught on navigate().
     if (httpStatus === 200 && authStatus !== "needs_reauth") {
