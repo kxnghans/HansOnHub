@@ -8,6 +8,8 @@
 - [Cloudflare relay worker](../relay/wrangler.toml)
 - [Supabase control-plane migration 0001](../supabase/migrations/0001_control_plane.sql)
 - [Supabase beta hardening and pairing migration 0002](../supabase/migrations/0002_beta_hardening_and_pairing.sql)
+- [Supabase OAuth 2.1 and remote grants migration 0003](../supabase/migrations/0003_oauth_and_remote_grants.sql)
 - [Cross-OS CI workflow](../.github/workflows/ci.yml)
+- [Tag-triggered cross-OS release workflow](../.github/workflows/release.yml)
 - [Public website and Hosted Beta Console source](../site/index.html)
 - [User guide](../guides/README.md)

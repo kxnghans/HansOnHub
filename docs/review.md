@@ -1,10 +1,10 @@
 # HansOnHub project review and open gaps
 
-Verified fixes (`HH-01` through `HH-10`), open technical gaps, hardening items, and unresolved product questions across the HansOnHub CLI (`hansonhub`), local daemon, browser runtime, Cloudflare relay, Supabase control plane, Guest Console, Executor bridge, and public site. Actionable tasks live in [delivery checklist](checklist.md).
+Verified fixes (`HH-01` through `HH-14`), open technical gaps, hardening items, and unresolved product questions across the HansOnHub CLI (`hansonhub`), local daemon, browser runtime, Cloudflare relay, Supabase control plane, Guest Console, Executor bridge, and public site. Actionable tasks live in [delivery checklist](checklist.md).
 
 ## Resolved findings
 
-No P0 defects were confirmed. Ten findings and beta readiness gaps are now implemented in source and covered by automated unit and real-Chromium tests.
+No P0 defects were confirmed. Fourteen findings and beta readiness items are now implemented in source and covered by automated unit and real-Chromium tests (152 tests across 32 files, 2,291 assertions, 0 failures).
 
 ### HH-01 Profile deletion and Guest Reset disk cleanup
 
@@ -46,18 +46,34 @@ Standardized brand, CLI (`hansonhub`), `HANSONHUB_*` env vars, `X-HansonHub-Rela
 
 [pacing.ts](../src/browser/pacing.ts) and [runtime.ts](../src/browser/runtime.ts) add per-`(profileId, origin)` serialized write pacing (`InteractionPacer`, `350ms` default via `HANSONHUB_PACE_MS` or `config.json`, `0` disables) before allowed or validly approved `interact()` calls only, skipping denied and `APPROVAL_REQUIRED` paths and clearing state on `stopProfileBrowser`. Verified in [opener-and-pacing.test.ts](../tests/unit/browser/opener-and-pacing.test.ts).
 
+### HH-11 Universal per-user MCP OAuth 2.1 + PKCE relay and local zero-trust enforcement
+
+[0003_oauth_and_remote_grants.sql](../supabase/migrations/0003_oauth_and_remote_grants.sql), [relay/src/oauth.ts](../relay/src/oauth.ts), [relay/src/index.ts](../relay/src/index.ts), [relay/src/node-relay-do.ts](../relay/src/node-relay-do.ts), [site/app.js](../site/app.js), [mcp-http.ts](../src/server/mcp-http.ts), and [store.ts](../src/core/store.ts) deliver universal per-user MCP OAuth 2.1 + PKCE at `https://hansonhub-relay.hansoncreation.workers.dev/mcp` (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/oauth/register`, `/oauth/token`, `#oauth` consent view, and 1-click revoke via `revoke_oauth_token`). The Worker verifies SHA-256 OAuth token digests against `verify_oauth_access_token` (bounded 60s positive cache, failing closed on errors), strips untrusted external headers, persists `relayTier` across Durable Object hibernation via `serializeAttachment`/`deserializeAttachment`, and attaches verified OAuth identity headers only inside relay frames. The local daemon ignores OAuth headers on direct loopback HTTP, provisions external OAuth clients via `ensureExternalClient()` with zero initial origin grants (default-deny), and never reactivates locally revoked clients. Verified in [oauth-and-discovery.test.ts](../tests/unit/relay/oauth-and-discovery.test.ts), [auth-and-quotas.test.ts](../tests/unit/relay/auth-and-quotas.test.ts), and [oauth-and-webhook.test.ts](../tests/unit/server/oauth-and-webhook.test.ts).
+
+### HH-12 One-command browser pairing (`hansonhub login`)
+
+[login.ts](../src/cli/login.ts), [site/_headers](../site/_headers) (allowing `http://127.0.0.1:*` in `connect-src`), and [site/app.js](../site/app.js) deliver 1-command per-user browser pairing (`hansonhub login`). The CLI starts an ephemeral `127.0.0.1` callback server with a random `state` nonce, opens `https://hansonhub.pages.dev/#console?cli_port=...`, validates the returned payload with Zod, writes non-secret node/relay/Supabase settings to `config.json`, and stores `relaySecret` and `cloudAccessToken` in the OS keychain without printing secrets. Verified in [login.test.ts](../tests/unit/cli/login.test.ts).
+
+### HH-13 Bidirectional remote origin grants and synced blocked companion origins
+
+[0003_oauth_and_remote_grants.sql](../supabase/migrations/0003_oauth_and_remote_grants.sql), [sanitizer.ts](../src/cloud/sanitizer.ts), [sync.ts](../src/cloud/sync.ts), [coordinator.ts](../src/cloud/coordinator.ts), and [site/app.js](../site/app.js) add `node_policies.source` (`local` or `cloud`), `node_blocked_origins` with canonical origin validation and forced RLS, and updated privacy exports. `CloudSyncCoordinator` pushes blocked companion origins to Supabase and pulls remote cloud grants and revocations (`source='cloud'`) into local SQLite while honoring local client revocations; the Hosted Beta Console adds remote origin management and 1-click **Allow read-only** for blocked companion origins. Verified in [remote-policy-and-blocked-sync.test.ts](../tests/unit/cloud/remote-policy-and-blocked-sync.test.ts).
+
+### HH-14 Optional approval webhook, SSO redirect hints, and release workflow
+
+[approval-webhook.ts](../src/server/approval-webhook.ts) and [config-store.ts](../src/core/config-store.ts) add optional `approvalWebhookUrl` notifications (strict HTTPS or loopback HTTP validation, secret-free `approval_required` JSON payload, 3s timeout, `redirect: "error"`, non-blocking). [page-ops.ts](../src/browser/page-ops.ts) enriches blocked redirects targeting known SSO providers or auth paths with `reasonCode: "SSO_REDIRECT_NEEDS_REAUTH"`, `authStatus: "needs_reauth"`, and an operator re-auth hint while remaining fail-closed (`ORIGIN_NOT_ALLOWED`) and never leaking query strings. [release.yml](../.github/workflows/release.yml) adds tag-triggered (`v*`) cross-OS standalone binary builds (Windows x64, macOS arm64, Linux x64) and `SHA256SUMS.txt` publishing. Verified in [oauth-and-webhook.test.ts](../tests/unit/server/oauth-and-webhook.test.ts) and [sso-reauth.test.ts](../tests/unit/browser/sso-reauth.test.ts).
+
 ## Open gaps and questions
 
 ### Release publication and cross-OS hardware verification
 
-- **No public npm package or tagged GitHub release yet**: `npm pack --dry-run` produces a clean 54-file tarball (`hansonhub@0.1.0`), and Windows source plus `dist/hansonhub.exe` are verified, but `kxnghans/HansOnHub` still needs its first tagged GitHub release and public npm publication (`npx hansonhub up`).
+- **No public npm package or tagged GitHub release yet**: `npm pack --dry-run` produces a clean tarball (`hansonhub@0.1.0`), [release.yml](../.github/workflows/release.yml) is wired for `v*` cross-OS binary releases, and Windows source plus `dist/hansonhub.exe` are verified, but `kxnghans/HansOnHub` still needs its first tagged GitHub release (`v0.1.0-beta.1`) and public npm publication (`npx hansonhub up`).
 - **Real macOS, Linux, and fresh Windows hardware checks**: GitHub Actions CI covers Ubuntu, macOS, and Windows ([ci.yml](../.github/workflows/ci.yml)), but physical macOS GUI/Touch ID `LaunchAgent` + Keychain prompts, desktop Linux `systemd --user` + `secret-tool` + no-Chrome cold-start, WSL, containers, and fresh Windows hosts still need hands-on verification.
 
 ### Remote pairing, live control plane, and Executor integration
 
 - **Persistent Executor node and account cleanup**: Live Supabase QA/Prod `0002` migrations, Cloudflare Workers relay, Cloudflare Pages site, and the updated Executor app (`tools.hansonhub`, all 5 tools passing) are deployed and verified, while linking a persistent `HansOnHub Node` in Executor (`tools.hansonhub.node.*`) and removing keyword search noise from Cloudflare account descriptions in Executor remain open.
-- **Unmeasured live relay load and failover**: Measure peak Worker memory, per-node admission capacity under real multi-client load, and reconnect latency across a live Cloudflare Worker restart. Also persist verified `relayTier` on the hibernated WebSocket attachment (`serializeAttachment`/`deserializeAttachment`) in [node-relay-do.ts](../relay/src/node-relay-do.ts) so Pro/Cloud/Team nodes retain higher tier limits after Durable Object hibernation wakeups instead of falling back to `free`.
-- **Push and elicitation approval channels**: Remote approval reconciliation works over Supabase polling (`CloudSyncCoordinator`), while MCP Elicitation, Discord, Telegram, and PWA push notifications remain unbuilt.
+- **Unmeasured live relay load and failover**: Measure peak Worker memory, per-node admission capacity under real multi-client load, and reconnect latency across a live Cloudflare Worker restart.
+- **Push and elicitation approval channels**: Remote approval reconciliation works over Supabase polling (`CloudSyncCoordinator`) alongside optional secret-free `approvalWebhookUrl` alerts, while MCP Elicitation, Discord, Telegram, and PWA push notifications remain unbuilt.
 
 ### Runtime and policy
 
