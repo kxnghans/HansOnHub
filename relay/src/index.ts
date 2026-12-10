@@ -352,7 +352,9 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
             { Allow: "GET" }
           );
         }
-        return jsonSecurityResponse({ ok: true, service: "hansonhub-relay" }, 200);
+        return jsonSecurityResponse({ ok: true, service: "hansonhub-relay" }, 200, {
+          "Access-Control-Allow-Origin": "*",
+        });
       }
 
       const match = NODE_ROUTE_PATTERN.exec(url.pathname);

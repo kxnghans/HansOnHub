@@ -233,6 +233,7 @@ describe("Cloudflare relay Worker and NodeRelayDO", () => {
 
     const healthRes = await relayWorker.fetch(new Request("https://relay.example/health"), env);
     expect(healthRes.status).toBe(200);
+    expect(healthRes.headers.get("access-control-allow-origin")).toBe("*");
     expect(healthRes.headers.get("cache-control")).toBe("no-store");
     expect(healthRes.headers.get("x-content-type-options")).toBe("nosniff");
     expect(healthRes.headers.get("x-frame-options")).toBe("DENY");
@@ -253,6 +254,7 @@ describe("Cloudflare relay Worker and NodeRelayDO", () => {
       env
     );
     expect(unauthStatus.status).toBe(401);
+    expect(unauthStatus.headers.get("access-control-allow-origin")).toBeNull();
 
     const wrongSecretConnect = await relayWorker.fetch(
       new Request("https://relay.example/nodes/node-1/connect", {
@@ -274,6 +276,7 @@ describe("Cloudflare relay Worker and NodeRelayDO", () => {
       env
     );
     expect(offlineMcp.status).toBe(503);
+    expect(offlineMcp.headers.get("access-control-allow-origin")).toBeNull();
     expect(offlineMcp.headers.get("cache-control")).toBe("no-store");
     expect(await offlineMcp.json()).toEqual({
       error: { code: "NODE_OFFLINE", message: "HansOnHub local node is offline" },
