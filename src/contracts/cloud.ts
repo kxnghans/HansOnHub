@@ -169,7 +169,7 @@ export const SupabaseAnonKeySchema = z
     }
   });
 
-export const CloudEnvNameSchema = z.enum(["development", "staging", "production"]);
+export const CloudEnvNameSchema = z.enum(["development", "qa", "staging", "production"]);
 export type CloudEnvName = z.infer<typeof CloudEnvNameSchema>;
 
 export const CloudModeSchema = z.enum(["guest", "connected"]);

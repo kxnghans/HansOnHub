@@ -43,24 +43,24 @@ export function formatStatus(status: DaemonStatusResponse, json = false): string
 
   const browserLine = status.browserDiscovery
     ? `${status.browserDiscovery.kind} (${status.browserDiscovery.executablePath})`
-    : "none detected";
+    : "not found";
 
   return [
-    `HansOn Daemon v${status.version} — ${status.ok ? "RUNNING" : "DEGRADED"}`,
+    `HansOnHub v${status.version} (${status.ok ? "RUNNING" : "DEGRADED"})`,
     `Endpoint:  http://${status.host}:${status.port} (PID ${status.pid}, uptime ${formatUptime(status.uptimeSeconds)})`,
     `Browser:   ${browserLine}`,
-    `Profiles:  ${status.profilesCount} total (${status.activeBrowsersCount} browser(s) active)`,
-    `Clients:   ${status.clientsCount} | Active policies: ${status.activePoliciesCount} | Pending approvals: ${status.pendingApprovalsCount}`,
+    `Profiles:  ${status.profilesCount} (${status.activeBrowsersCount} running)`,
+    `Clients:   ${status.clientsCount} | Active grants: ${status.activePoliciesCount} | Pending approvals: ${status.pendingApprovalsCount}`,
   ].join("\n");
 }
 
-/** Format the list of local browser profiles without exposing internal cookies or session files. */
+/** Format local browser profiles without exposing cookies or session files. */
 export function formatProfiles(profiles: readonly ProfileRecord[], json = false): string {
   if (json) {
     return formatJson(profiles);
   }
   if (profiles.length === 0) {
-    return "No profiles configured. Create one with: hanson profile create <id>";
+    return "No profiles configured. Run hanson profile create <id>.";
   }
   const lines = ["Profiles:"];
   for (const profile of profiles) {
@@ -97,7 +97,7 @@ export function formatClients(clients: readonly ClientRecord[], json = false): s
     return formatJson(clients);
   }
   if (clients.length === 0) {
-    return "No MCP clients configured. Create one with: hanson token create <name>";
+    return "No MCP clients. Run hanson token create <name>.";
   }
   const lines = ["MCP Clients:"];
   for (const client of clients) {
@@ -107,28 +107,25 @@ export function formatClients(clients: readonly ClientRecord[], json = false): s
   return lines.join("\n");
 }
 
-/**
- * Format one-time output for `hanson token create`.
- * This is the sole client formatter permitted to render a newly minted plaintext bearer token.
- */
+/** Format one-time output for `hanson token create`. */
 export function formatCreatedClient(created: CreatedClientResult, json = false): string {
   if (json) {
     return formatJson(created);
   }
   return [
     `Created MCP client "${created.client.name}" (${created.client.id})`,
-    `Bearer token (shown ONCE — store securely now):`,
+    "Bearer token (shown ONCE):",
     `  ${created.token}`,
   ].join("\n");
 }
 
-/** Format granted origin policies cleanly for operator review. */
+/** Format granted origin policies for operator review. */
 export function formatPolicies(policies: readonly OriginPolicyRecord[], json = false): string {
   if (json) {
     return formatJson(policies);
   }
   if (policies.length === 0) {
-    return "No origin policies configured (default-deny active).";
+    return "No origin grants (default-deny).";
   }
   const lines = ["Origin Policies:"];
   for (const policy of policies) {
@@ -141,13 +138,13 @@ export function formatPolicies(policies: readonly OriginPolicyRecord[], json = f
   return lines.join("\n");
 }
 
-/** Format write approval queue entries with clear context for approve/deny decisions. */
+/** Format write approval queue entries for approve/deny decisions. */
 export function formatApprovals(approvals: readonly WriteApprovalRecord[], json = false): string {
   if (json) {
     return formatJson(approvals);
   }
   if (approvals.length === 0) {
-    return "No write approvals found.";
+    return "No write approvals.";
   }
   const lines = ["Write Approvals:"];
   for (const approval of approvals) {
@@ -182,7 +179,6 @@ export function formatUpSummary(params: {
   });
 
   const lines = [
-    "HansOn local gateway is ready.",
     `Dashboard:  ${onboarding.dashboardUrl}`,
     `MCP HTTP:   ${onboarding.mcpHttpUrl}`,
     `Profile:    ${params.profileId}`,
@@ -190,23 +186,20 @@ export function formatUpSummary(params: {
   ];
 
   if (params.oneTimeToken) {
-    lines.push("Notice:     New client bearer token included below (shown once — save it now).");
+    lines.push("Notice:     Save the new client token below. It is shown once.");
   } else {
     lines.push(
-      `Notice:     Replace ${REDACTED_TOKEN_PLACEHOLDER} with your existing client token or run "hanson token create <name>".`
+      `Notice:     Replace ${REDACTED_TOKEN_PLACEHOLDER} with your client token, or run hanson token create <name>.`
     );
   }
 
-  lines.push("", "Streamable HTTP MCP config:", onboarding.snippets.streamableHttpJson);
-  lines.push("", `Stdio MCP command: ${onboarding.stdioCommand}`);
+  lines.push("", "Streamable HTTP config:", onboarding.snippets.streamableHttpJson);
+  lines.push("", `Stdio command: ${onboarding.stdioCommand}`);
 
   return lines.join("\n");
 }
 
-/**
- * Format Phase 2 opt-in cloud control-plane status without ever printing API keys or tokens.
- * Guest Mode renders cleanly offline with zero network assumptions.
- */
+/** Format optional cloud control-plane configuration status without exposing keys. */
 export function formatCloudStatus(status: CloudSyncStatus, json = false): string {
   if (json) {
     return formatJson(status);
@@ -214,17 +207,17 @@ export function formatCloudStatus(status: CloudSyncStatus, json = false): string
 
   if (status.mode === "guest") {
     return [
-      "HansOn Cloud Control Plane: GUEST MODE (local-only)",
-      "Configured:  no (zero outbound cloud calls)",
-      "Tip:         Set HANSON_SUPABASE_URL and HANSON_SUPABASE_ANON_KEY to opt into cloud sync.",
+      "Cloud setup: Guest mode",
+      "Supabase:    not configured",
+      "Config:      See .env.example for optional Supabase settings.",
     ].join("\n");
   }
 
   const lines = [
-    "HansOn Cloud Control Plane: CONNECTED",
+    "Cloud setup: Configured",
     `Supabase:    ${status.supabaseOrigin ?? "unconfigured"}`,
     `Anon key:    ${status.anonKeyConfigured ? "configured" : "missing"}`,
-    `Node ID:     ${status.nodeId ?? "unpaired (set HANSON_CLOUD_NODE_ID)"}`,
+    `Node ID:     ${status.nodeId ?? "unpaired"}`,
     `Environment: ${status.environment ?? "development"}`,
   ];
 
@@ -235,7 +228,7 @@ export function formatCloudStatus(status: CloudSyncStatus, json = false): string
     const detail = status.lastError ? ` (${status.lastError})` : "";
     lines.push(`Reachable:   no${detail}`);
   } else {
-    lines.push("Reachable:   not checked (run with --check to probe endpoint)");
+    lines.push("Reachable:   run with --check");
   }
 
   return lines.join("\n");

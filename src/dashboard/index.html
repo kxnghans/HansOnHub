@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Overview | HansOnHub Local Console</title>
+    <title>Overview | HansOnHub Guest Console</title>
     <link
       rel="icon"
       type="image/svg+xml"
@@ -21,15 +21,15 @@
             <span class="brand-mark" aria-hidden="true">H</span>
             <span class="brand-name">HansOnHub</span>
           </a>
-          <span id="loopback-badge" class="badge good" title="Bound strictly to local loopback">
-            Local loopback
+          <span id="loopback-badge" class="badge good" title="Available on this computer only">
+            Loopback only
           </span>
         </div>
 
         <div class="console-controls">
           <div class="direction-control">
-            <label class="sr-only" for="direction-select">Visual direction</label>
-            <select id="direction-select" class="direction-select" aria-label="Visual direction">
+            <label class="sr-only" for="direction-select">Theme</label>
+            <select id="direction-select" class="direction-select" aria-label="Theme">
               <option value="signal-room">Signal Room</option>
               <option value="permission-atlas">Permission Atlas</option>
               <option value="session-lab">Session Lab</option>
@@ -131,14 +131,13 @@
         <section id="panel-overview" class="tab-panel" role="tabpanel" aria-labelledby="tab-overview">
           <div class="page-intro">
             <h1>Overview</h1>
-            <p class="lede">Connect a client and get to the first read from your local browser.</p>
           </div>
 
           <section class="panel status-strip" aria-label="Runtime summary">
             <div class="status-cell">
               <p class="muted">Gateway</p>
               <strong id="kpi-daemon">Connecting</strong>
-              <span id="kpi-daemon-meta" class="status-sub">Checking local daemon</span>
+              <span id="kpi-daemon-meta" class="status-sub">Checking daemon</span>
             </div>
             <div class="status-cell">
               <p class="muted">Profiles</p>
@@ -148,17 +147,14 @@
             <div class="status-cell">
               <p class="muted">Clients</p>
               <strong id="kpi-clients">0</strong>
-              <span class="status-sub">Active MCP clients</span>
             </div>
             <div class="status-cell">
-              <p class="muted">Active policies</p>
+              <p class="muted">Active grants</p>
               <strong id="kpi-policies">0</strong>
-              <span class="status-sub">Exact origin grants</span>
             </div>
             <div class="status-cell">
               <p class="muted">Pending approvals</p>
               <strong id="kpi-approvals">0</strong>
-              <span class="status-sub">Single-use writes</span>
             </div>
           </section>
 
@@ -166,7 +162,7 @@
             <section class="stack">
               <article class="panel">
                 <div class="heading-row">
-                  <h2>Set up a read</h2>
+                  <h2>First read setup</h2>
                   <span id="checklist-progress-badge" class="badge">0 of 4 ready</span>
                 </div>
                 <div id="first-read-checklist" class="items"></div>
@@ -180,7 +176,7 @@
                 <dl class="key-values">
                   <div>
                     <dt>Mode</dt>
-                    <dd>Local guest mode on loopback (no cloud relay)</dd>
+                    <dd>Guest mode (loopback only)</dd>
                   </div>
                   <div>
                     <dt>Endpoint</dt>
@@ -188,11 +184,11 @@
                   </div>
                   <div>
                     <dt>Process</dt>
-                    <dd id="runtime-process-text">Waiting for daemon status</dd>
+                    <dd id="runtime-process-text">Waiting for status</dd>
                   </div>
                   <div>
                     <dt>Browser</dt>
-                    <dd><code id="browser-path-text">Detecting local Chromium binary</code></dd>
+                    <dd><code id="browser-path-text">Finding browser</code></dd>
                   </div>
                 </dl>
               </article>
@@ -201,9 +197,6 @@
             <section class="stack">
               <article class="panel">
                 <h2>MCP client config</h2>
-                <p class="muted">
-                  Connect an MCP client over local Streamable HTTP with a bearer token or over stdio.
-                </p>
 
                 <div class="segmented" role="group" aria-label="MCP transport">
                   <button
@@ -247,9 +240,7 @@
         >
           <div class="page-intro">
             <h1>Profiles</h1>
-            <p class="lede">
-              Each profile has its own browser data directory and keeps its local sign-in session.
-            </p>
+            <p class="lede">Each profile keeps its own browser sign-in.</p>
           </div>
 
           <div class="page-columns">
@@ -262,7 +253,7 @@
                 <div id="profiles-list" class="items"></div>
                 <div class="panel-footer">
                   <button class="text-link" type="button" data-nav-target="clients">
-                    <span>Review origin grants</span>
+                    <span>Origin grants</span>
                     <span class="link-arrow" aria-hidden="true">&#x2197;</span>
                   </button>
                 </div>
@@ -271,10 +262,8 @@
 
             <section class="stack">
               <article class="panel">
-                <h2>Open a dedicated profile</h2>
-                <p class="muted">
-                  Create a profile with a clear name, launch its browser window, and sign in directly there.
-                </p>
+                <h2>Create a profile</h2>
+                <p class="muted">After creating it, choose Launch to sign in.</p>
                 <form id="create-profile-form" class="stacked-form">
                   <label class="field">
                     <span class="field-label">Display name</span>
@@ -306,10 +295,7 @@
 
               <article class="panel">
                 <h2>When a site signs you out</h2>
-                <p class="muted">
-                  Launch or reopen the same profile and complete sign-in inside its browser window.
-                  Once signed in, retry the agent request without changing your origin policy.
-                </p>
+                <p class="muted">Reopen the same profile, sign in, and retry the request.</p>
               </article>
             </section>
           </div>
@@ -324,19 +310,15 @@
         >
           <div class="page-intro">
             <h1>Clients &amp; Policies</h1>
-            <p class="lede">
-              See who can use each profile, which origins they can reach, and which writes need review.
-            </p>
           </div>
 
           <div id="token-banner" class="panel token-banner is-hidden" role="alert">
             <div class="token-banner-body">
               <div class="heading-row">
-                <h2>One-time client bearer token</h2>
-                <span class="badge good">Shown once</span>
+                <h2>MCP client token</h2>
               </div>
               <p class="muted">
-                Store this token now. HansOnHub saves only a salted hash and cannot display it again.
+                Copy this token now. HansOnHub stores only its SHA-256 hash and shows it once.
               </p>
               <code id="created-token-value" class="token-box"></code>
             </div>
@@ -354,10 +336,10 @@
             <section class="stack">
               <article class="panel">
                 <div class="heading-row">
-                  <h2>Active origin policies</h2>
+                  <h2>Origin grants</h2>
                   <span id="policies-summary-count" class="badge">0 active</span>
                 </div>
-                <div class="table-wrap" tabindex="0" role="region" aria-label="Active origin policies table">
+                <div class="table-wrap" tabindex="0" role="region" aria-label="Origin grants table">
                   <table class="policies-table">
                     <thead>
                       <tr>
@@ -380,7 +362,7 @@
                 </div>
                 <form id="create-client-form" class="inline-form">
                   <label class="field field-grow">
-                    <span class="field-label">New client name</span>
+                    <span class="field-label">Client name</span>
                     <input
                       id="client-name-input"
                       name="name"
@@ -401,7 +383,7 @@
             <section class="stack">
               <article class="panel">
                 <div class="heading-row">
-                  <h2>Grant origin scope</h2>
+                  <h2>Grant site access</h2>
                   <span class="badge">Default deny</span>
                 </div>
 
@@ -416,7 +398,7 @@
                   </label>
 
                   <label class="field">
-                    <span class="field-label">Allowed origin (scheme, host, optional port)</span>
+                    <span class="field-label">Origin (scheme, host, optional port)</span>
                     <input
                       id="policy-origin-input"
                       name="origin"
@@ -427,10 +409,10 @@
                   </label>
 
                   <label class="field">
-                    <span class="field-label">Write interaction mode</span>
+                    <span class="field-label">Write access</span>
                     <select id="policy-interact-select" name="interactMode">
                       <option value="deny">Deny writes (read only)</option>
-                      <option value="approve" selected>Require operator approval</option>
+                      <option value="approve" selected>Require approval</option>
                       <option value="allow">Allow unattended writes</option>
                     </select>
                   </label>
@@ -441,7 +423,7 @@
                   </label>
 
                   <div class="preview-well" aria-live="polite">
-                    <p class="preview-heading">Preview a grant</p>
+                    <p class="preview-heading">Grant preview</p>
                     <div class="flow">
                       <b id="preview-client-chip">Select client</b>
                       <span aria-hidden="true">-&gt;</span>
@@ -450,20 +432,20 @@
                     <dl class="key-values compact">
                       <div>
                         <dt>Origin</dt>
-                        <dd><code id="preview-origin-text">Enter an origin URL</code></dd>
+                        <dd><code id="preview-origin-text">Enter an origin</code></dd>
                       </div>
                       <div>
-                        <dt>Enforcement</dt>
+                        <dt>Access</dt>
                         <dd><span id="preview-access-badge" class="badge warn">Read &amp; review</span></dd>
                       </div>
                     </dl>
                     <p id="preview-enforcement-copy" class="muted">
-                      Page reads are allowed. Each write waits for a matching one-time approval.
+                      Reads and screenshots allowed. Writes need approval.
                     </p>
                   </div>
 
                   <div class="actions">
-                    <button class="button primary" type="submit">Grant policy</button>
+                    <button class="button primary" type="submit">Save grant</button>
                   </div>
                 </form>
               </article>
@@ -480,9 +462,6 @@
         >
           <div class="page-intro">
             <h1>Approvals</h1>
-            <p class="lede">
-              Review one requested write at a time. A decision applies to the shown request.
-            </p>
           </div>
 
           <div class="page-columns">
@@ -511,14 +490,14 @@
               </article>
 
               <article class="panel">
-                <h2>Bound to the request</h2>
+                <h2>Approval rules</h2>
                 <p class="muted">
-                  The client, profile, origin, action, and target must match when the client retries.
-                  Each approval is consumed after one matching execution.
+                  The retry must match the client, profile, origin, action, and target. Approval
+                  expires and covers one execution.
                 </p>
                 <div class="panel-footer">
                   <button class="text-link" type="button" data-nav-target="clients">
-                    <span>Inspect origin policies</span>
+                    <span>Origin grants</span>
                     <span class="link-arrow" aria-hidden="true">&#x2197;</span>
                   </button>
                 </div>
@@ -536,9 +515,6 @@
         >
           <div class="page-intro">
             <h1>Data &amp; Privacy</h1>
-            <p class="lede">
-              Review local storage boundaries, telemetry preferences, and the minimal decision history.
-            </p>
           </div>
 
           <div class="page-columns">
@@ -546,35 +522,28 @@
               <article class="panel">
                 <div class="heading-row">
                   <h2>Where data lives</h2>
-                  <span class="badge good">Local only</span>
                 </div>
                 <dl class="key-values">
                   <div>
-                    <dt>Browser profile disk</dt>
-                    <dd>
-                      Site cookies and local storage stay in each dedicated profile directory on this
-                      machine. Never copied to SQLite or exported.
-                    </dd>
+                    <dt>Browser profile</dt>
+                    <dd>Cookies and site storage stay in the local profile.</dd>
                   </div>
                   <div>
-                    <dt>Local SQLite</dt>
+                    <dt>SQLite</dt>
                     <dd>
-                      Profile metadata, salted client token hashes, origin grants, single-use approvals,
-                      and local settings. Plaintext tokens, URL paths, page text, and form secrets are
-                      excluded.
+                      Stores profile metadata, SHA-256 client token hashes, grants, approvals, and
+                      settings.
                     </dd>
                   </div>
                   <div>
                     <dt>Cloud control plane</dt>
-                    <dd>
-                      Not active in local guest mode. Zero browser sessions, page reads, or audit rows
-                      leave loopback.
-                    </dd>
+                    <dd>Guest mode sends no control-plane requests.</dd>
                   </div>
                   <div>
-                    <dt>Minimal audit</dt>
+                    <dt>Audit log</dt>
                     <dd>
-                      Canonical origin (scheme, host, port), action name, decision, and reason code only.
+                      Stores time, action, client, profile, origin, decision, and reason. Full URLs
+                      and page content are excluded.
                     </dd>
                   </div>
                 </dl>
@@ -590,20 +559,22 @@
 
                 <div class="setting-row">
                   <div>
-                    <h3 class="setting-title">Anonymous diagnostics telemetry</h3>
-                    <p class="muted">
-                      Off by default. Never includes URLs, client tokens, cookies, or page content.
-                    </p>
+                    <h3 id="telemetry-setting-title" class="setting-title">Diagnostics preference</h3>
+                    <p class="muted">Off by default. The console saves this setting locally.</p>
                   </div>
                   <label class="switch">
-                    <input id="telemetry-toggle" type="checkbox" />
+                    <input
+                      id="telemetry-toggle"
+                      type="checkbox"
+                      aria-labelledby="telemetry-setting-title"
+                    />
                     <span id="telemetry-state-label" class="switch-label">OFF</span>
                   </label>
                 </div>
 
                 <div class="actions">
                   <button id="export-privacy-btn" class="button" type="button">
-                    Export privacy JSON
+                    Export privacy data (JSON)
                   </button>
                 </div>
               </article>
@@ -611,8 +582,8 @@
               <article class="panel danger-panel">
                 <h2>Reset guest data</h2>
                 <p class="muted">
-                  Stops active browsers and clears all local profiles, MCP clients, origin policies,
-                  approvals, and audit records. Confirmation is required before clearing data.
+                  Stops profile browsers and deletes local browser data, clients, grants, approvals,
+                  and audit history.
                 </p>
                 <div class="actions">
                   <button id="open-reset-modal-btn" class="button danger-solid" type="button">
@@ -625,10 +596,9 @@
 
           <article class="panel">
             <div class="heading-row">
-              <h2>Minimal audit log</h2>
-              <span class="muted mono">Origin + action + decision only</span>
+              <h2>Audit log</h2>
             </div>
-            <div class="table-wrap" tabindex="0" role="region" aria-label="Minimal audit log table">
+            <div class="table-wrap" tabindex="0" role="region" aria-label="Audit log table">
               <table class="audit-table">
                 <thead>
                   <tr>
@@ -660,14 +630,13 @@
       aria-labelledby="auth-modal-title"
     >
       <div class="modal-card panel">
-        <h2 id="auth-modal-title">Connect to local daemon</h2>
+        <h2 id="auth-modal-title">Sign in to the Guest Console</h2>
         <p class="muted">
-          Enter the local admin token from your CLI output or <code>admin.token</code> file to open
-          an HttpOnly session cookie.
+          Paste the admin token from your CLI output or <code>admin.token</code> file.
         </p>
         <form id="auth-form" class="stacked-form">
           <label class="field">
-            <span class="field-label">Admin bootstrap token</span>
+            <span class="field-label">Admin token</span>
             <input
               id="admin-token-input"
               type="password"
@@ -679,7 +648,7 @@
           <p id="auth-error-text" class="error-text is-hidden" role="alert"></p>
           <div class="modal-actions">
             <button id="cancel-auth-btn" class="button" type="button">Close</button>
-            <button class="button primary" type="submit">Authenticate</button>
+            <button class="button primary" type="submit">Sign in</button>
           </div>
         </form>
       </div>
@@ -694,10 +663,10 @@
       aria-labelledby="reset-modal-title"
     >
       <div class="modal-card panel danger-panel">
-        <h2 id="reset-modal-title">Reset local guest data</h2>
+        <h2 id="reset-modal-title">Reset guest data</h2>
         <p class="muted">
-          This clears all local profile directories, profile metadata, MCP clients, origin policies,
-          approvals, and audit records. Type <code>RESET_LOCAL_DATA</code> to confirm.
+          This deletes local browser profiles and their data, clients, grants, approvals, and audit
+          history. Type <code>RESET_LOCAL_DATA</code> to confirm.
         </p>
         <form id="reset-form" class="stacked-form">
           <label class="field">
