@@ -1,7 +1,9 @@
 import { afterAll, describe, expect, it } from "bun:test";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { Server, ServerWebSocket } from "bun";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { chromium } from "playwright-core";
@@ -9,6 +11,12 @@ import { startLocalDaemon, type LocalDaemonHandle } from "../../src/bootstrap.ts
 import { isProcessAlive } from "../../src/browser/index.ts";
 import { HansonAdminClient } from "../../src/cli/client.ts";
 import { runDoctor } from "../../src/cli/doctor.ts";
+import {
+  RELAY_REQUEST_HEADER_ALLOWLIST,
+  RELAY_SECRET_HEADER,
+  type RelayMcpRequestFrame,
+  type RelayMcpResponseFrame,
+} from "../../src/contracts/relay.ts";
 import { startControlledTestSites, type ControlledTestSites } from "../fixtures/test-sites.ts";
 
 interface ToolCallEnvelope {
@@ -64,7 +72,14 @@ async function performOperatorBrowserSignIn(params: {
   const browser = await chromium.connectOverCDP(`http://127.0.0.1:${params.cdpPort}`);
   try {
     const context = browser.contexts()[0] ?? (await browser.newContext());
-    const page = await context.newPage();
+    // Reuse Chromium's initial operator tab when present so operator sign-in stays
+    // separate from agent-owned tabs and context-level popup guards.
+    const existingOperatorPage = context.pages()[0];
+    const createdPage = existingOperatorPage ? null : await context.newPage();
+    const page = existingOperatorPage ?? createdPage;
+    if (!page) {
+      throw new Error("Operator browser page unavailable");
+    }
     await page.goto(`${params.siteAOrigin}/`, { waitUntil: "domcontentloaded" });
     await page.fill("#user", params.user);
     await page.fill("#pass", params.pass);
@@ -74,7 +89,9 @@ async function performOperatorBrowserSignIn(params: {
     ]);
     const statusText = await page.locator("#export-status").textContent();
     expect(statusText).toContain("Export #4821 is READY for download");
-    await page.close();
+    if (createdPage) {
+      await createdPage.close();
+    }
   } finally {
     // Disconnect CDP only; detached Chromium remains running with the HttpOnly cookie.
     await browser.close();
@@ -542,6 +559,310 @@ describe("Phase 1 Local MVP End-to-End Proof", () => {
 
       // Final Site B sanity check across the entire E2E session.
       expect(sites.getSiteBHits()).toHaveLength(0);
+    },
+    45_000
+  );
+
+  it(
+    "proves multi-origin SPA auth settle, companion origin blocking + read-only grant, and MCP StreamableHTTP over local WebSocket relay",
+    async () => {
+      const spaHome = fs.mkdtempSync(path.join(os.tmpdir(), "hanson-spa-relay-e2e-"));
+      const relaySecret = "test-relay-secret-e2e-0123456789abcdef";
+      const relayNodeId = "e2e-relay-node-01";
+      const localClients: Array<{ client: Client; transport: StreamableHTTPClientTransport }> = [];
+      let spaSites: ControlledTestSites | null = null;
+      let spaDaemon: LocalDaemonHandle | null = null;
+      let relayServer: Server<{ nodeId: string }> | null = null;
+
+      interface LocalRelaySocketData {
+        nodeId: string;
+      }
+
+      const pendingRelay = new Map<string, (frame: RelayMcpResponseFrame) => void>();
+      let nodeSocket: ServerWebSocket<LocalRelaySocketData> | null = null;
+
+      try {
+        // 1. Start a lightweight local loopback WebSocket relay mirroring the Cloudflare Worker contract.
+        relayServer = Bun.serve<LocalRelaySocketData>({
+          hostname: "127.0.0.1",
+          port: 0,
+          async fetch(request, server) {
+            const url = new URL(request.url);
+            const connectMatch = /^\/nodes\/([^/]+)\/connect$/.exec(url.pathname);
+            if (connectMatch) {
+              if (request.headers.get(RELAY_SECRET_HEADER) !== relaySecret) {
+                return new Response("Unauthorized", { status: 401 });
+              }
+              const upgraded = server.upgrade(request, {
+                data: { nodeId: connectMatch[1] ?? "" },
+              });
+              return upgraded ? undefined : new Response("Upgrade failed", { status: 400 });
+            }
+
+            const mcpMatch = /^\/nodes\/([^/]+)\/mcp$/.exec(url.pathname);
+            if (mcpMatch) {
+              if (!request.headers.get("authorization")?.startsWith("Bearer ")) {
+                return Response.json(
+                  { error: { code: "UNAUTHORIZED", message: "Bearer token required" } },
+                  { status: 401, headers: { "Cache-Control": "no-store" } }
+                );
+              }
+              if (!nodeSocket || mcpMatch[1] !== relayNodeId) {
+                return Response.json(
+                  { error: { code: "NODE_OFFLINE", message: "Node offline" } },
+                  { status: 503, headers: { "Cache-Control": "no-store" } }
+                );
+              }
+
+              const method = request.method.toUpperCase();
+              if (method !== "POST" && method !== "GET" && method !== "DELETE") {
+                return new Response("Method Not Allowed", { status: 405 });
+              }
+
+              const headers: Record<string, string> = {};
+              for (const key of RELAY_REQUEST_HEADER_ALLOWLIST) {
+                const value = request.headers.get(key);
+                if (value !== null) {
+                  headers[key] = value;
+                }
+              }
+
+              const bodyBytes =
+                method === "POST" ? new Uint8Array(await request.arrayBuffer()) : null;
+              const frameId = crypto.randomUUID();
+              const reqFrame: RelayMcpRequestFrame = {
+                type: "mcp_request",
+                id: frameId,
+                method,
+                headers,
+                bodyBase64:
+                  bodyBytes && bodyBytes.byteLength > 0
+                    ? Buffer.from(bodyBytes).toString("base64")
+                    : null,
+              };
+
+              const responseFrame = await new Promise<RelayMcpResponseFrame>((resolve, reject) => {
+                const timer = setTimeout(() => {
+                  pendingRelay.delete(frameId);
+                  reject(new Error("Relay frame timeout"));
+                }, 15_000);
+                pendingRelay.set(frameId, (frame) => {
+                  clearTimeout(timer);
+                  resolve(frame);
+                });
+                nodeSocket?.send(JSON.stringify(reqFrame));
+              });
+
+              const responseBytes = Buffer.from(responseFrame.bodyBase64, "base64");
+              return new Response(responseBytes, {
+                status: responseFrame.status,
+                headers: {
+                  ...responseFrame.headers,
+                  "Cache-Control": "no-store",
+                },
+              });
+            }
+
+            return new Response("Not Found", { status: 404 });
+          },
+          websocket: {
+            open(ws) {
+              nodeSocket = ws;
+            },
+            message(ws, raw) {
+              const text =
+                typeof raw === "string" ? raw : new TextDecoder().decode(new Uint8Array(raw));
+              const parsed = JSON.parse(text) as
+                | RelayMcpResponseFrame
+                | { type: "ping"; ts: number };
+              if (parsed.type === "ping") {
+                ws.send(JSON.stringify({ type: "pong", ts: parsed.ts }));
+                return;
+              }
+              if (parsed.type === "mcp_response") {
+                const resolver = pendingRelay.get(parsed.id);
+                if (resolver) {
+                  pendingRelay.delete(parsed.id);
+                  resolver(parsed);
+                }
+              }
+            },
+            close(ws) {
+              if (nodeSocket === ws) {
+                nodeSocket = null;
+              }
+            },
+          },
+        });
+
+        const relayOrigin = `http://127.0.0.1:${relayServer.port}`;
+        const remoteMcpUrl = `${relayOrigin}/nodes/${relayNodeId}/mcp`;
+
+        spaSites = await startControlledTestSites();
+        const { siteAOrigin, siteApiOrigin, credentials } = spaSites;
+
+        // 2. Boot local DaemonServer wired to the local WebSocket relay.
+        spaDaemon = await startLocalDaemon({
+          homeDir: spaHome,
+          port: 0,
+          relayConfig: {
+            relayUrl: relayOrigin,
+            nodeId: relayNodeId,
+            relaySecret,
+          },
+          installSignalHandlers: false,
+        });
+
+        const admin = new HansonAdminClient({
+          port: spaDaemon.daemon.port,
+          homeDir: spaHome,
+          adminToken: spaDaemon.daemon.adminToken,
+        });
+
+        // Wait until the daemon's NodeRelayClient reaches "connected".
+        const deadline = Date.now() + 5_000;
+        let status = await admin.status();
+        while (status.relay?.state !== "connected" && Date.now() < deadline) {
+          await Bun.sleep(25);
+          status = await admin.status();
+        }
+        expect(status.relay?.enabled).toBe(true);
+        expect(status.relay?.state).toBe("connected");
+        expect(status.relay?.remoteMcpUrl).toBe(remoteMcpUrl);
+        expect(JSON.stringify(status)).not.toContain(relaySecret);
+
+        // Unauthenticated remote MCP calls must fail with 401 and Cache-Control: no-store.
+        const unauthRes = await fetch(remoteMcpUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+        });
+        expect(unauthRes.status).toBe(401);
+        expect(unauthRes.headers.get("cache-control")).toContain("no-store");
+
+        // 3. Provision profile, launch headless Chromium, create client, grant Site A only.
+        const profile = await admin.createProfile({
+          id: "spa-portal",
+          name: "SPA Portal Profile",
+        });
+        const launched = await admin.launchProfile(profile.id, { headless: true });
+
+        const createdClient = await admin.createClient("remote-relay-agent");
+        const clientId = createdClient.client.id;
+        await admin.grantPolicy({
+          clientId,
+          profileId: profile.id,
+          origin: siteAOrigin,
+          readAllowed: true,
+          interactMode: "approve",
+        });
+
+        // 4. Connect an official MCP SDK client THROUGH the WebSocket relay endpoint.
+        const remoteMcp = await connectMcpClient(remoteMcpUrl, createdClient.token);
+        localClients.push(remoteMcp);
+
+        const profilesRes = (await remoteMcp.client.callTool({
+          name: "list_profiles",
+          arguments: {},
+        })) as ToolCallEnvelope;
+        expect(profilesRes.isError).not.toBe(true);
+        const visibleProfiles = parseToolJson(profilesRes).profiles as Array<{
+          profileId: string;
+        }>;
+        expect(visibleProfiles.map((p) => p.profileId)).toContain(profile.id);
+
+        // 5. Unauthenticated HTTP 200 SPA shell must report needs_reauth after settle.
+        const unauthSpaNav = (await remoteMcp.client.callTool({
+          name: "navigate",
+          arguments: { profileId: profile.id, url: `${siteAOrigin}/spa` },
+        })) as ToolCallEnvelope;
+        expect(unauthSpaNav.isError).not.toBe(true);
+        expect(parseToolJson(unauthSpaNav).authStatus).toBe("needs_reauth");
+
+        // 6. Operator signs in to Site A, then navigates to /spa; companion siteApi is blocked.
+        await performOperatorBrowserSignIn({
+          cdpPort: launched.cdpPort,
+          siteAOrigin,
+          user: credentials.user,
+          pass: credentials.pass,
+        });
+
+        const blockedSpaNav = (await remoteMcp.client.callTool({
+          name: "navigate",
+          arguments: { profileId: profile.id, url: `${siteAOrigin}/spa` },
+        })) as ToolCallEnvelope;
+        expect(blockedSpaNav.isError).not.toBe(true);
+        expect(parseToolJson(blockedSpaNav).authStatus).toBe("authenticated");
+
+        const blockedBeforeGrant = await admin.listBlockedOrigins({
+          clientId,
+          profileId: profile.id,
+        });
+        expect(blockedBeforeGrant.some((entry) => entry.origin === siteApiOrigin)).toBe(true);
+        expect(spaSites.getSiteApiHits()).toHaveLength(0);
+        expect(spaSites.getSiteBHits()).toHaveLength(0);
+
+        // 7. Grant read-only access to the companion API origin and re-read via the relay tunnel.
+        await admin.grantPolicy({
+          clientId,
+          profileId: profile.id,
+          origin: siteApiOrigin,
+          readAllowed: true,
+          interactMode: "deny",
+        });
+
+        const blockedAfterGrant = await admin.listBlockedOrigins({
+          clientId,
+          profileId: profile.id,
+        });
+        expect(blockedAfterGrant.some((entry) => entry.origin === siteApiOrigin)).toBe(false);
+
+        const grantedSpaNav = (await remoteMcp.client.callTool({
+          name: "navigate",
+          arguments: { profileId: profile.id, url: `${siteAOrigin}/spa` },
+        })) as ToolCallEnvelope;
+        expect(grantedSpaNav.isError).not.toBe(true);
+
+        const grantedRead = parseToolJson(
+          (await remoteMcp.client.callTool({
+            name: "read_page",
+            arguments: { profileId: profile.id },
+          })) as ToolCallEnvelope
+        );
+        expect(String(grantedRead.text)).toContain("Companion API: Batch #9001 Verified");
+        expect(spaSites.getSiteBHits()).toHaveLength(0);
+
+        // Confirm writes to the read-only companion origin remain strictly denied.
+        await remoteMcp.client.callTool({
+          name: "navigate",
+          arguments: { profileId: profile.id, url: `${siteApiOrigin}/` },
+        });
+        const deniedCompanionWrite = (await remoteMcp.client.callTool({
+          name: "interact",
+          arguments: { profileId: profile.id, type: "click", selector: "#api-write-btn" },
+        })) as ToolCallEnvelope;
+        expect(deniedCompanionWrite.isError).toBe(true);
+        expect(parseToolJson(deniedCompanionWrite).code).toBe("FORBIDDEN");
+      } finally {
+        while (localClients.length > 0) {
+          const entry = localClients.pop();
+          if (entry) {
+            await entry.client.close().catch(() => {});
+            await entry.transport.close().catch(() => {});
+          }
+        }
+        if (spaDaemon) {
+          await spaDaemon.stop({ stopBrowsers: true }).catch(() => {});
+        }
+        if (relayServer) {
+          relayServer.stop(true);
+        }
+        if (spaSites) {
+          spaSites.close();
+        }
+        await Bun.sleep(200);
+        fs.rmSync(spaHome, { recursive: true, force: true });
+      }
     },
     45_000
   );

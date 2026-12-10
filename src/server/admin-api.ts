@@ -13,6 +13,7 @@ import {
   SafeIdentifierSchema,
   TelemetryUpdateInputSchema,
   buildOnboardingConfig,
+  createDisabledRelayStatus,
   getProfileDir,
   getProfilesRootDir,
   type ApprovalStatus,
@@ -20,6 +21,7 @@ import {
   type IBrowserRuntime,
   type IStateStore,
   type OnboardingConfigResponse,
+  type RelayStatusSummary,
 } from "../contracts/index.ts";
 import {
   ADMIN_COOKIE_NAME,
@@ -53,6 +55,7 @@ export interface AdminApiOptions {
   getDashboardSessionSecret: () => string;
   store: IStateStore;
   browser: IBrowserRuntime;
+  getRelayStatus?: () => RelayStatusSummary;
   onRequestStop: (options?: { stopBrowsers?: boolean }) => Promise<void>;
 }
 
@@ -144,6 +147,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
     getDashboardSessionSecret,
     store,
     browser,
+    getRelayStatus,
     onRequestStop,
   } = options;
 
@@ -322,6 +326,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           clientsCount: clients.length,
           activePoliciesCount: activePolicies.length,
           pendingApprovalsCount: pendingApprovals.length,
+          relay: getRelayStatus ? getRelayStatus() : createDisabledRelayStatus(),
           onboarding: buildOnboardingConfig({ host, port }),
         };
 

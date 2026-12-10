@@ -59,6 +59,7 @@ const els = {
   runtimeEndpointText: document.getElementById("runtime-endpoint-text"),
   runtimeProcessText: document.getElementById("runtime-process-text"),
   browserPathText: document.getElementById("browser-path-text"),
+  runtimeRelayText: document.getElementById("runtime-relay-text"),
   transportHttpBtn: document.getElementById("transport-http-btn"),
   transportStdioBtn: document.getElementById("transport-stdio-btn"),
   mcpConfigLabel: document.getElementById("mcp-config-label"),
@@ -752,6 +753,28 @@ function renderOverview() {
     els.browserKindBadge.textContent = "Not found";
     els.browserKindBadge.className = "badge warn";
     els.browserPathText.textContent = "No supported browser found.";
+  }
+
+  if (els.runtimeRelayText) {
+    clearElement(els.runtimeRelayText);
+    const relay = status.relay;
+    if (!relay || !relay.enabled) {
+      els.runtimeRelayText.textContent = "Off (local loopback)";
+    } else {
+      const stateLabels = {
+        connected: "Connected",
+        connecting: "Connecting",
+        disconnected: "Disconnected",
+        error: "Error",
+      };
+      const label = stateLabels[relay.state] || "Enabled";
+      els.runtimeRelayText.appendChild(document.createTextNode(`${label} `));
+      if (relay.remoteMcpUrl) {
+        const code = document.createElement("code");
+        code.textContent = relay.remoteMcpUrl;
+        els.runtimeRelayText.appendChild(code);
+      }
+    }
   }
 
   renderMcpConfig();

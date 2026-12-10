@@ -186,6 +186,62 @@ describe("parseCliArgs", () => {
       json: true,
       fixStale: true,
     });
+
+    expect(
+      parseCliArgs(["blocked", "--profile", "default", "--client", "cli_123", "--clear", "--json"])
+    ).toEqual({
+      command: "blocked",
+      clientId: "cli_123",
+      profileId: "default",
+      clear: true,
+      port: undefined,
+      json: true,
+    });
+
+    expect(parseCliArgs(["relay", "status", "--json", "--port", "4322"])).toEqual({
+      command: "relay",
+      subcommand: "status",
+      port: 4322,
+      json: true,
+    });
+
+    expect(
+      parseCliArgs([
+        "start",
+        "--port",
+        "4322",
+        "--relay-url",
+        "https://hansonhub-relay.example.workers.dev/",
+        "--node-id",
+        "win-node-01",
+      ])
+    ).toEqual({
+      command: "start",
+      port: 4322,
+      foreground: true,
+      relayUrl: "https://hansonhub-relay.example.workers.dev",
+      nodeId: "win-node-01",
+    });
+
+    expect(
+      parseCliArgs([
+        "up",
+        "--no-open",
+        "--relay-url",
+        "http://127.0.0.1:8787",
+        "--node-id",
+        "local-node-1",
+      ])
+    ).toEqual({
+      command: "up",
+      port: undefined,
+      openDashboard: false,
+      relayUrl: "http://127.0.0.1:8787",
+      nodeId: "local-node-1",
+    });
+
+    expect(formatHelp()).toContain("hanson blocked");
+    expect(formatHelp()).toContain("hanson relay status");
   });
 
   test("rejects invalid commands, flags, ports, interact modes, and origins", () => {
@@ -206,6 +262,11 @@ describe("parseCliArgs", () => {
       ["approvals", "approve"],
       ["mcp"],
       ["doctor", "--json=true"],
+      ["relay", "unknown"],
+      ["blocked", "extra"],
+      ["start", "--relay-secret", "should-never-exist"],
+      ["start", "--relay-url", "http://insecure.example.com"],
+      ["start", "--node-id", "Invalid_Upper"],
     ];
 
     for (const argv of invalidCases) {

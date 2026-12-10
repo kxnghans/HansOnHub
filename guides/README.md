@@ -11,7 +11,11 @@ Guest mode runs on your computer with no HansOnHub account:
 3. Grant your MCP client read access to that exact site origin (or choose **Require approval** if the client needs to write).
 4. Copy the Streamable HTTP or stdio config into your AI assistant.
 
-A daemon restart keeps your detached Chromium session open and closes the assistant's tabs. If a site signs you out, `session_status` reports `needs_reauth`; reopen the same profile, sign back in, and retry.
+A daemon restart keeps your detached Chromium session open and closes the assistant's tabs. If a site signs you out (including client-side single-page apps that return HTTP 200 before rendering a login screen), `navigate` and `session_status` report `needs_reauth`; reopen the same profile, sign back in, and retry.
+
+When an approved SPA fetches data from a separate API or companion origin, HansOnHub blocks that origin by default and lists it under **Clients & Policies > Blocked companion origins** (and in `hanson blocked`). Click **Allow read-only** to grant read access to that companion origin while keeping writes denied.
+
+To reach your local node from a remote MCP host (such as Hosted Executor Cloud), opt in to the zero-retention Cloudflare Workers relay by setting `HANSON_RELAY_URL`, `HANSON_RELAY_NODE_ID` (or `HANSON_CLOUD_NODE_ID`), and `HANSON_RELAY_SECRET` from [.env.example](../.env.example), then run `hanson start` (or pass `--relay-url` and `--node-id`; the secret is read from the environment only). Check tunnel health with `hanson relay status`.
 
 Read-only access blocks clicks and typing. Loading a page can still change data on sites that write on GET requests, so grant read access only to sites you trust with that behavior. For network and frame isolation rules, see the [data boundary](../docs/architecture.md#data-and-permissions).
 

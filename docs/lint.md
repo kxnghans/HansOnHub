@@ -3,7 +3,8 @@
 From the repository root:
 
 - `bun run lint` runs ESLint ([eslint.config.mjs](../eslint.config.mjs)) across `src/`, `site/`, and `tests/`.
-- `bun run typecheck` runs strict `tsc --noEmit`.
+- `bun run typecheck` runs strict `tsc --noEmit` on the root TypeScript project.
+- `bunx tsc -p relay/tsconfig.json --noEmit` typechecks the Cloudflare Workers relay package.
 - `bun run test:unit` runs unit tests.
 - `bun test` runs the full unit and E2E suite.
 

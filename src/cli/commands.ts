@@ -10,11 +10,15 @@ import {
 import {
   HANSON_DEFAULT_HOST,
   HansonError,
+  buildRemoteMcpUrl,
+  createDisabledRelayStatus,
   getAdminTokenPath,
   getDaemonStatePath,
+  parseRelayConfig,
   resolveHansonHome,
   resolveHansonPort,
   type ClientRecord,
+  type RelayStatusSummary,
 } from "../contracts/index.ts";
 import { startStdioMcpServer } from "../server/index.ts";
 import { CLI_VERSION, formatHelp, type ParsedCliCommand } from "./args.ts";
@@ -23,6 +27,7 @@ import { formatDoctorHuman, runDoctor } from "./doctor.ts";
 import {
   formatApproval,
   formatApprovals,
+  formatBlockedOrigins,
   formatClients,
   formatCloudStatus,
   formatCreatedClient,
@@ -30,6 +35,7 @@ import {
   formatPolicies,
   formatProfileStatus,
   formatProfiles,
+  formatRelayStatus,
   formatStatus,
   formatUpSummary,
 } from "./format.ts";
@@ -201,6 +207,15 @@ export async function runCliCommand(
 
     case "start": {
       const port = resolvePort(parsed.port);
+      const relayEnv: NodeJS.ProcessEnv = { ...env };
+      if (parsed.relayUrl !== undefined) {
+        relayEnv.HANSON_RELAY_URL = parsed.relayUrl;
+      }
+      if (parsed.nodeId !== undefined) {
+        relayEnv.HANSON_RELAY_NODE_ID = parsed.nodeId;
+      }
+      const relayConfig = parseRelayConfig(relayEnv);
+
       let resolveStopped: (() => void) | null = null;
       const stoppedPromise = new Promise<void>((resolve) => {
         resolveStopped = resolve;
@@ -210,6 +225,7 @@ export async function runCliCommand(
         homeDir,
         host: HANSON_DEFAULT_HOST,
         port,
+        relayConfig,
         installSignalHandlers: true,
         onStopped: () => resolveStopped?.(),
       });
@@ -218,6 +234,9 @@ export async function runCliCommand(
         `HansOn daemon v${CLI_VERSION} listening on http://${handle.daemon.host}:${handle.daemon.port} (PID ${process.pid})`
       );
       writeOut(`MCP endpoint: http://${handle.daemon.host}:${handle.daemon.port}/mcp`);
+      if (relayConfig) {
+        writeOut(`Remote MCP:   ${buildRemoteMcpUrl(relayConfig.relayUrl, relayConfig.nodeId)}`);
+      }
       writeOut(`Home dir:     ${handle.runtime.homeDir}`);
 
       // Keep foreground daemon process alive until interrupted or stopped via API.
@@ -227,8 +246,18 @@ export async function runCliCommand(
 
     case "up": {
       const port = resolvePort(parsed.port);
+      const relayEnv: NodeJS.ProcessEnv = { ...env };
+      if (parsed.relayUrl !== undefined) {
+        relayEnv.HANSON_RELAY_URL = parsed.relayUrl;
+      }
+      if (parsed.nodeId !== undefined) {
+        relayEnv.HANSON_RELAY_NODE_ID = parsed.nodeId;
+      }
+      // Validate relay env upfront so missing HANSON_RELAY_SECRET fails fast before spawning.
+      parseRelayConfig(relayEnv);
+
       const client = createClient(port);
-      await ensureDaemonRunning({ client, port, homeDir, env });
+      await ensureDaemonRunning({ client, port, homeDir, env: relayEnv });
 
       // Ensure at least one guest browser profile exists.
       const profiles = await client.listProfiles();
@@ -424,6 +453,33 @@ export async function runCliCommand(
       return 0;
     }
 
+    case "blocked": {
+      const client = createClient(parsed.port);
+      if (parsed.clear) {
+        const result = await client.clearBlockedOrigins({
+          clientId: parsed.clientId,
+          profileId: parsed.profileId,
+        });
+        writeOut(
+          parsed.json
+            ? formatJson({
+                ...(parsed.clientId ? { clientId: parsed.clientId } : {}),
+                ...(parsed.profileId ? { profileId: parsed.profileId } : {}),
+                ...result,
+              })
+            : "Cleared blocked companion origins."
+        );
+        return 0;
+      }
+
+      const entries = await client.listBlockedOrigins({
+        clientId: parsed.clientId,
+        profileId: parsed.profileId,
+      });
+      writeOut(formatBlockedOrigins(entries, parsed.json));
+      return 0;
+    }
+
     case "approvals": {
       const client = createClient(parsed.port);
       switch (parsed.subcommand) {
@@ -528,6 +584,42 @@ export async function runCliCommand(
           : buildCloudStatus(config);
         writeOut(formatCloudStatus(status, parsed.json));
         return parsed.check && status.reachable === false ? 1 : 0;
+      }
+      break;
+    }
+
+    case "relay": {
+      if (parsed.subcommand === "status") {
+        let relayStatus: RelayStatusSummary | null = null;
+        const adminToken = readAdminTokenSafe(homeDir);
+        if (adminToken) {
+          try {
+            const daemonStatus = await createClient(parsed.port).status();
+            if (daemonStatus.relay) {
+              relayStatus = daemonStatus.relay;
+            }
+          } catch {
+            // Daemon may be stopped; fall back to secret-free local env inspection.
+          }
+        }
+
+        if (!relayStatus) {
+          const config = parseRelayConfig(env);
+          relayStatus = config
+            ? {
+                enabled: true,
+                state: "disconnected",
+                relayOrigin: config.relayUrl,
+                nodeId: config.nodeId,
+                remoteMcpUrl: buildRemoteMcpUrl(config.relayUrl, config.nodeId),
+                lastConnectedAt: null,
+                lastError: "Daemon not running",
+              }
+            : createDisabledRelayStatus();
+        }
+
+        writeOut(formatRelayStatus(relayStatus, parsed.json));
+        return 0;
       }
       break;
     }

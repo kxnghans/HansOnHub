@@ -1,3 +1,5 @@
+import type { RelayStatusSummary } from "./relay";
+
 /**
  * Shared domain contracts for HansOnHub Phase 1 local MVP.
  * Keep all types strictly UI-independent and free of sensitive browser payloads
@@ -287,6 +289,7 @@ export interface DaemonStatusResponse {
   clientsCount: number;
   activePoliciesCount: number;
   pendingApprovalsCount: number;
+  relay?: RelayStatusSummary;
 }
 
 export interface OnboardingConfigResponse {

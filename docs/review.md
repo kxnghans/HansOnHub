@@ -7,7 +7,7 @@ See [runtime boundaries](architecture.md#runtime-boundaries) for current enforce
 - Test worker-dependent sites (editors, chat widgets) before adding worker-target interception or allowing workers in agent tabs.
 - While an agent tab is open, unattributed new tabs in that profile close, including tabs the operator opens manually. Sign in before the agent attaches until CDP opener tracking distinguishes operator tabs from `noopener` popups.
 - Decide whether read-only grants need per-path limits for sites that change data on GET requests.
-- Test real portals that rely on third-party asset CDNs, OAuth/SSO identity providers, or payment iframes, and define explicit opt-in allowlist rules without weakening default-deny.
+- Blocked companion origins from multi-origin SPAs now surface in the Guest Console and `hanson blocked` for 1-click read-only grants. Test real portals that rely on third-party asset CDNs, OAuth/SSO identity providers, or payment iframes before adding broader allowlist presets without weakening default-deny.
 - Decide which writes always require live approval even under an `allow` policy, and define remote node pairing, token rotation, and mid-flight cancellation rules.
 
 ## Runtime and distribution
@@ -16,11 +16,11 @@ See [runtime boundaries](architecture.md#runtime-boundaries) for current enforce
 - Evaluate authenticated local browser control that survives daemon restarts before supporting shared hosts (detached Chromium currently listens on an unauthenticated loopback debugging port).
 - Verify browser discovery, stale-lock cleanup, standalone binaries, clean installs, and service supervision across macOS, Linux, WSL, containers, and fresh Windows hosts. Confirm package naming and whether npm distribution can support `npx hanson up`.
 - Test locked vaults, user-presence prompts, and safe operator handoff in 1Password and Bitwarden.
-- Verify authenticated sync end to end once node pairing, daemon sync orchestration, and the Cloudflare relay are built.
+- Verify authenticated Supabase sync end to end once node pairing and daemon sync orchestration are built (the zero-retention Cloudflare Workers relay is already verified end to end).
 
 ## Hosted profile custody
 
-Before storing signed-in profiles on hosted infrastructure, verify tenant isolation, disk encryption, deletion guarantees, and backup rules. Document and verify relay transit handling and zero-retention rules for Cloudflare Workers and Durable Objects before launching Pro Connect or Always-On Cloud.
+Before storing signed-in profiles on hosted infrastructure, verify tenant isolation, disk encryption, deletion guarantees, and backup rules. The zero-retention Cloudflare Workers and Durable Objects relay handles transient MCP framing without persistence; audit its production rate limits and telemetry headers before launching Pro Connect or Always-On Cloud.
 
 ## Market and launch assumptions
 
