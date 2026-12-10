@@ -30,6 +30,7 @@ export interface ServiceInstallOptions {
   platform?: NodeJS.Platform;
   userHome?: string;
   dryRun?: boolean;
+  spawnImpl?: typeof spawnSync;
 }
 
 function escapeXml(value: string): string {
@@ -39,6 +40,18 @@ function escapeXml(value: string): string {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&apos;");
+}
+
+function escapeSystemdQuotedValue(value: string): string {
+  return value.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+}
+
+/** Encode OS service definition bytes (UTF-16LE with BOM for Windows Task Scheduler XML). */
+export function encodeServiceDefinition(plan: Pick<ServicePlan, "platform" | "content">): Buffer {
+  if (plan.platform === "win32") {
+    return Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(plan.content, "utf16le")]);
+  }
+  return Buffer.from(plan.content, "utf8");
 }
 
 function resolveServiceProgram(options: ServiceInstallOptions): {
@@ -169,7 +182,7 @@ export function buildServicePlan(options: ServiceInstallOptions): ServicePlan {
     `[Service]`,
     `Type=simple`,
     `ExecStart=${execStart}`,
-    `Environment=HANSONHUB_HOME=${options.homeDir}`,
+    `Environment="HANSONHUB_HOME=${escapeSystemdQuotedValue(options.homeDir)}"`,
     `Environment=HANSONHUB_PORT=${options.port}`,
     `Restart=on-failure`,
     `RestartSec=1`,
@@ -209,13 +222,14 @@ export function installOsService(options: ServiceInstallOptions): {
 
   fs.mkdirSync(path.dirname(plan.definitionPath), { recursive: true });
   fs.mkdirSync(path.join(options.homeDir, "logs"), { recursive: true });
-  fs.writeFileSync(plan.definitionPath, plan.content, { encoding: "utf8", mode: 0o600 });
+  fs.writeFileSync(plan.definitionPath, encodeServiceDefinition(plan), { mode: 0o600 });
 
   const [cmd, ...cmdArgs] = plan.activateCommand;
   if (!cmd) {
     throw new HansonError("INTERNAL_ERROR", "Missing OS service activation command");
   }
-  const res = spawnSync(cmd, cmdArgs, { encoding: "utf8", timeout: 10_000 });
+  const runSpawn = options.spawnImpl ?? spawnSync;
+  const res = runSpawn(cmd, cmdArgs, { encoding: "utf8", timeout: 10_000 });
   if (res.status !== 0) {
     const detail = (res.stderr || res.stdout || "activation command failed").trim();
     return {
@@ -252,7 +266,8 @@ export function uninstallOsService(options: ServiceInstallOptions): {
 
   const [cmd, ...cmdArgs] = plan.deactivateCommand;
   if (cmd) {
-    spawnSync(cmd, cmdArgs, { encoding: "utf8", timeout: 10_000 });
+    const runSpawn = options.spawnImpl ?? spawnSync;
+    runSpawn(cmd, cmdArgs, { encoding: "utf8", timeout: 10_000 });
   }
   if (fs.existsSync(plan.definitionPath)) {
     fs.rmSync(plan.definitionPath, { force: true });

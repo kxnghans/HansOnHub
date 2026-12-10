@@ -32,6 +32,8 @@ export interface RelayDurableSocket {
   send(message: string | ArrayBuffer): void;
   close(code?: number, reason?: string): void;
   readonly readyState?: number;
+  serializeAttachment?(value: unknown): void;
+  deserializeAttachment?(): unknown;
 }
 
 export interface RelayDurableObjectState {
@@ -140,7 +142,6 @@ export class NodeRelayDO {
   private readonly closingSockets = new WeakSet<RelayDurableSocket>();
   private readonly socketTiers = new WeakMap<RelayDurableSocket, RelayTier>();
   private readonly requestTimestamps: number[] = [];
-  private activeTier: RelayTier = "free";
   private inFlightForwards = 0;
 
   constructor(ctx: RelayDurableObjectState, _env: RelayWorkerEnv, deps?: NodeRelayDODeps) {
@@ -273,9 +274,36 @@ export class NodeRelayDO {
     });
   }
 
-  /** Resolve active tier limits for the live daemon socket (in-memory only, default `free`). */
+  /**
+   * Resolve the verified tier for a live daemon socket: check the in-memory WeakMap
+   * first, then restore from Cloudflare WebSocket Hibernation attachment metadata
+   * before safely defaulting to `free`.
+   */
+  private getActiveTier(daemonSocket: RelayDurableSocket): RelayTier {
+    const cached = this.socketTiers.get(daemonSocket);
+    if (cached) {
+      return cached;
+    }
+
+    let attachment: unknown;
+    try {
+      attachment = daemonSocket.deserializeAttachment?.();
+    } catch {
+      return "free";
+    }
+
+    if (typeof attachment === "object" && attachment !== null && "tier" in attachment) {
+      const restored = normalizeRelayTier((attachment as { tier?: unknown }).tier);
+      this.socketTiers.set(daemonSocket, restored);
+      return restored;
+    }
+
+    return "free";
+  }
+
+  /** Resolve active tier limits for the live daemon socket (hibernation-safe, default `free`). */
   private resolveTierLimits(daemonSocket: RelayDurableSocket): RelayTierLimits {
-    const tier = this.socketTiers.get(daemonSocket) ?? this.activeTier;
+    const tier = this.getActiveTier(daemonSocket);
     const baseLimits = RELAY_TIER_LIMITS[tier];
     return {
       maxRequestsPerMinute: this.overrideMaxRequestsPerMinute ?? baseLimits.maxRequestsPerMinute,
@@ -325,9 +353,15 @@ export class NodeRelayDO {
     const pair = this.createWebSocketPair();
     const clientSocket = pair[0];
     const serverSocket = pair[1];
-    this.activeTier = tier;
     this.socketTiers.set(serverSocket, tier);
     this.ctx.acceptWebSocket(serverSocket);
+    // Persist the verified tier in Cloudflare's ephemeral per-socket hibernation attachment
+    // so Pro/Cloud/Team limits survive Durable Object wakeups without writing to ctx.storage.
+    try {
+      serverSocket.serializeAttachment?.({ tier });
+    } catch {
+      // Fall back to in-memory socketTiers when running on a mock socket without attachment support.
+    }
 
     return this.createUpgradeResponse(clientSocket);
   }

@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import type { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseCliArgs } from "../../../src/cli/args";
 import { runCliCommand } from "../../../src/cli/commands";
+import { buildServicePlan, encodeServiceDefinition, installOsService } from "../../../src/cli/service";
 import { checkForUpdates, compareSemver, formatUpdateResult } from "../../../src/cli/update";
 import {
   mergeConfigIntoEnv,
@@ -156,6 +158,46 @@ describe("hansonhub config and OS Keychain store", () => {
     expect(keychainReads).toBe(0);
     expect(merged.HANSONHUB_RELAY_SECRET).toBeUndefined();
     expect(merged.HANSONHUB_ACCESS_TOKEN).toBeUndefined();
+  });
+
+  test("writes macOS Keychain secrets via `security -i` stdin with proper quoting instead of argv", () => {
+    const homeDir = createTempDir("hanson-macos-keychain-");
+    const calls: Array<{ command: string; args: readonly string[]; input: unknown }> = [];
+    const mockSpawn = ((
+      command: string,
+      args?: readonly string[],
+      options?: { input?: unknown }
+    ) => {
+      calls.push({ command, args: args ?? [], input: options?.input });
+      return {
+        pid: 1,
+        output: [null, "", ""],
+        stdout: "",
+        stderr: "",
+        status: 0,
+        signal: null,
+      };
+    }) as unknown as typeof spawnSync;
+
+    const backend = resolveKeychainBackend(homeDir, {}, "darwin", mockSpawn);
+    expect(backend.kind).toBe("macos_keychain");
+
+    const secretWithSpecials = 'hsn_secret_with_"quotes"_and_\\slash';
+    backend.setSecret("relaySecret", secretWithSpecials);
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.command).toBe("security");
+    expect(calls[0]?.args).toEqual(["-i"]);
+    expect(calls[0]?.args.join(" ")).not.toContain(secretWithSpecials);
+    expect(calls[0]?.input).toBe(
+      'add-generic-password -U -s "hansonhub" -a "relaySecret" -w "hsn_secret_with_\\"quotes\\"_and_\\\\slash"\n'
+    );
+
+    // Reject newline injection attempts before invoking `security -i`.
+    expect(() => backend.setSecret("relaySecret", "line1\nadd-generic-password -s evil")).toThrow(
+      /newline/i
+    );
+    expect(calls).toHaveLength(1);
   });
 });
 
@@ -332,6 +374,55 @@ describe("hansonhub service --dry-run across win32, darwin, and linux", () => {
     });
     expect(statusCode).toBe(0);
     expect(JSON.parse(statusLines.join("\n"))).toMatchObject({ definitionExists: false });
+  });
+
+  test("writes UTF-16LE with BOM for win32 Task Scheduler XML and double-quotes Linux systemd HANSONHUB_HOME", () => {
+    // 1. Windows Task Scheduler XML must be written as UTF-16LE with 0xFF 0xFE BOM.
+    const winHome = createTempDir("hanson-service-win16-");
+    const spawnCalls: Array<{ cmd: string; args: readonly string[] }> = [];
+    const mockSpawn = ((cmd: string, args?: readonly string[]) => {
+      spawnCalls.push({ cmd, args: args ?? [] });
+      return {
+        pid: 1,
+        output: [null, "SUCCESS", ""],
+        stdout: "SUCCESS",
+        stderr: "",
+        status: 0,
+        signal: null,
+      };
+    }) as unknown as typeof spawnSync;
+
+    const winResult = installOsService({
+      homeDir: winHome,
+      port: 4321,
+      platform: "win32",
+      spawnImpl: mockSpawn,
+    });
+    expect(winResult.installed).toBe(true);
+    expect(spawnCalls).toHaveLength(1);
+    expect(spawnCalls[0]?.cmd).toBe("schtasks");
+
+    const writtenBytes = fs.readFileSync(winResult.plan.definitionPath);
+    expect(writtenBytes[0]).toBe(0xff);
+    expect(writtenBytes[1]).toBe(0xfe);
+    expect(writtenBytes.equals(encodeServiceDefinition(winResult.plan))).toBe(true);
+    const decodedXml = writtenBytes.subarray(2).toString("utf16le");
+    expect(decodedXml).toBe(winResult.plan.content);
+    expect(decodedXml).toContain('<?xml version="1.0" encoding="UTF-16"?>');
+
+    // 2. Linux systemd unit must double-quote HANSONHUB_HOME and escape quotes and backslashes.
+    const trickyLinuxHome = '/home/alice/my "hanson"\\hub dir';
+    const linuxPlan = buildServicePlan({
+      homeDir: trickyLinuxHome,
+      userHome: "/home/alice",
+      port: 4321,
+      platform: "linux",
+      execPath: "/usr/local/bin/hansonhub",
+      scriptPath: null,
+    });
+    expect(linuxPlan.content).toContain(
+      'Environment="HANSONHUB_HOME=/home/alice/my \\"hanson\\"\\\\hub dir"'
+    );
   });
 });
 

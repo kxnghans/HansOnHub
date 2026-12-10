@@ -23,6 +23,7 @@ class FakeDurableSocket implements RelayDurableSocket {
   public readonly sent: string[] = [];
   public closedCode: number | null = null;
   public closedReason: string | null = null;
+  private attachment: unknown = null;
 
   public send(message: string | ArrayBuffer): void {
     if (this.readyState !== 1) {
@@ -37,6 +38,14 @@ class FakeDurableSocket implements RelayDurableSocket {
     this.readyState = 3;
     this.closedCode = code ?? 1000;
     this.closedReason = reason ?? "";
+  }
+
+  public serializeAttachment(value: unknown): void {
+    this.attachment = value === undefined ? null : (JSON.parse(JSON.stringify(value)) as unknown);
+  }
+
+  public deserializeAttachment(): unknown {
+    return this.attachment;
   }
 }
 
@@ -654,6 +663,124 @@ describe("tier-aware fair-use quotas in NodeRelayDO", () => {
     }
     const proResults = await Promise.all(proConcurrent);
     expect(proResults.every((res) => res.status === 200)).toBe(true);
+  });
+
+  test("preserves pro tier limits across Durable Object hibernation wakeups via WebSocket attachment", async () => {
+    const state = new FakeDurableObjectState();
+    const serverSockets: FakeDurableSocket[] = [];
+    const env = {} as RelayWorkerEnv;
+
+    // 1. Initial DO instance accepts a pro-tier /connect and persists `{ tier: "pro" }` attachment.
+    const initialDO = new NodeRelayDO(state, env, {
+      requestTimeoutMs: 400,
+      createWebSocketPair(): RelayWebSocketPair {
+        const client = new FakeDurableSocket();
+        const server = new FakeDurableSocket();
+        serverSockets.push(server);
+        return { 0: client, 1: server };
+      },
+      createUpgradeResponse(): Response {
+        return new Response(null, { status: 200 });
+      },
+    });
+
+    const connectRes = await initialDO.fetch(
+      new Request("https://do.internal/connect", {
+        headers: {
+          Upgrade: "websocket",
+          [RELAY_INTERNAL_TIER_HEADER]: "pro",
+        },
+      })
+    );
+    expect(connectRes.status).toBe(200);
+    const hibernatedSocket = serverSockets[0]!;
+    expect(hibernatedSocket.deserializeAttachment()).toEqual({ tier: "pro" });
+
+    // 2. Simulate DO hibernation wakeup: fresh NodeRelayDO with empty WeakMap and existing socket.
+    const wokenDO = new NodeRelayDO(state, env, { requestTimeoutMs: 400 });
+
+    // Woken DO must still accept a 9 MiB payload (exceeds free 8 MiB cap, within pro 16 MiB cap).
+    const nineMiB = new Uint8Array(9 * 1024 * 1024);
+    nineMiB.fill(66);
+    const largePromise = wokenDO.fetch(
+      new Request("https://do.internal/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer hsn_client_token",
+          "Content-Type": "application/octet-stream",
+        },
+        body: nineMiB,
+      })
+    );
+    await Bun.sleep(40);
+    expect(hibernatedSocket.sent).toHaveLength(1);
+    respondToLatestMcpFrame(wokenDO, hibernatedSocket);
+    expect((await largePromise).status).toBe(200);
+
+    // Woken DO must still allow 8 concurrent in-flight forwards (pro cap) and reject the 9th.
+    const concurrent = Array.from({ length: 8 }, (_, idx) =>
+      wokenDO.fetch(
+        new Request("https://do.internal/mcp", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer hsn_client_token",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: idx + 1, method: "tools/list" }),
+        })
+      )
+    );
+    await Bun.sleep(20);
+    expect(hibernatedSocket.sent).toHaveLength(9);
+
+    const ninthRes = await wokenDO.fetch(
+      new Request("https://do.internal/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer hsn_client_token",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/list" }),
+      })
+    );
+    expect(ninthRes.status).toBe(429);
+    expect((await ninthRes.json()).error.code).toBe("RELAY_BUSY");
+
+    for (const raw of hibernatedSocket.sent.slice(1)) {
+      const frame = JSON.parse(raw) as { id: string };
+      wokenDO.webSocketMessage(
+        hibernatedSocket,
+        JSON.stringify({
+          type: "mcp_response",
+          id: frame.id,
+          status: 200,
+          headers: { "content-type": "application/json" },
+          bodyBase64: Buffer.from('{"ok":true}').toString("base64"),
+        })
+      );
+    }
+    expect((await Promise.all(concurrent)).every((res) => res.status === 200)).toBe(true);
+
+    // 3. Invalid or missing attachment metadata on wakeup fails safely back to free limits (8 MiB).
+    const invalidState = new FakeDurableObjectState();
+    const invalidSocket = new FakeDurableSocket();
+    invalidSocket.serializeAttachment({ tier: "enterprise_spoof" });
+    invalidState.acceptWebSocket(invalidSocket);
+    const fallbackDO = new NodeRelayDO(invalidState, env, { requestTimeoutMs: 400 });
+
+    const rejectedRes = await fallbackDO.fetch(
+      new Request("https://do.internal/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer hsn_client_token",
+          "Content-Type": "application/json",
+          "Content-Length": String(RELAY_FREE_MAX_BODY_BYTES + 1),
+        },
+        body: "small",
+      })
+    );
+    expect(rejectedRes.status).toBe(413);
+    expect((await rejectedRes.json()).error.code).toBe("PAYLOAD_TOO_LARGE");
   });
 });
 

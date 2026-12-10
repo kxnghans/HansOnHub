@@ -249,12 +249,28 @@ function createWindowsDpapiKeychain(homeDir: string): KeychainBackend {
   };
 }
 
-/** macOS Keychain backend using the native `security` CLI. */
-function createMacOsKeychain(): KeychainBackend {
+/** Quote a single argument for macOS `security -i` stdin command parsing. */
+function quoteMacOsSecurityArg(value: string): string {
+  if (/[\r\n\0]/.test(value)) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "Keychain secret values must not contain newline or NUL characters"
+    );
+  }
+  return `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
+}
+
+/** Build the `security -i` stdin line so macOS Keychain writes never expose secrets in argv (`ps`). */
+export function buildMacOsKeychainSetCommand(key: SecretConfigKey, value: string): string {
+  return `add-generic-password -U -s ${quoteMacOsSecurityArg(KEYCHAIN_SERVICE)} -a ${quoteMacOsSecurityArg(key)} -w ${quoteMacOsSecurityArg(value)}\n`;
+}
+
+/** macOS Keychain backend using the native `security` CLI (`-i` stdin for secret writes). */
+function createMacOsKeychain(spawnImpl: typeof spawnSync = spawnSync): KeychainBackend {
   return {
     kind: "macos_keychain",
     getSecret(key) {
-      const res = spawnSync(
+      const res = spawnImpl(
         "security",
         ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", key, "-w"],
         { encoding: "utf8", timeout: 5000 }
@@ -266,17 +282,18 @@ function createMacOsKeychain(): KeychainBackend {
       return value.length > 0 ? value : null;
     },
     setSecret(key, value) {
-      const res = spawnSync(
-        "security",
-        ["add-generic-password", "-U", "-s", KEYCHAIN_SERVICE, "-a", key, "-w", value],
-        { encoding: "utf8", timeout: 5000 }
-      );
+      const commandLine = buildMacOsKeychainSetCommand(key, value);
+      const res = spawnImpl("security", ["-i"], {
+        input: commandLine,
+        encoding: "utf8",
+        timeout: 5000,
+      });
       if (res.status !== 0) {
         throw new HansonError("INTERNAL_ERROR", "Failed to store secret in macOS Keychain");
       }
     },
     deleteSecret(key) {
-      const res = spawnSync(
+      const res = spawnImpl(
         "security",
         ["delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", key],
         { encoding: "utf8", timeout: 5000 }
@@ -338,13 +355,14 @@ function isSecretToolAvailable(env: NodeJS.ProcessEnv): boolean {
 export function resolveKeychainBackend(
   homeDir: string,
   env: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = process.platform
+  platform: NodeJS.Platform = process.platform,
+  spawnImpl: typeof spawnSync = spawnSync
 ): KeychainBackend {
   if (env.HANSONHUB_KEYCHAIN_MODE === "file") {
     return createFileFallbackKeychain(homeDir);
   }
   if (platform === "darwin") {
-    return createMacOsKeychain();
+    return createMacOsKeychain(spawnImpl);
   }
   if (platform === "win32") {
     return createWindowsDpapiKeychain(homeDir);
