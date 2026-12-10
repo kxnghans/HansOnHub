@@ -56,7 +56,11 @@ class FakeDurableObjectState implements RelayDurableObjectState {
   }
 }
 
-function createWorkerHarness(options?: { secret?: string; timeoutMs?: number }): {
+function createWorkerHarness(options?: {
+  secret?: string;
+  timeoutMs?: number;
+  maxInFlightForwards?: number;
+}): {
   env: RelayWorkerEnv;
   getDO: (nodeId: string) => { state: FakeDurableObjectState; doInstance: NodeRelayDO; serverSockets: FakeDurableSocket[] };
 } {
@@ -79,6 +83,7 @@ function createWorkerHarness(options?: { secret?: string; timeoutMs?: number }):
           const serverSockets: FakeDurableSocket[] = [];
           const doInstance = new NodeRelayDO(state, env, {
             requestTimeoutMs: options?.timeoutMs ?? 500,
+            maxInFlightForwards: options?.maxInFlightForwards,
             createWebSocketPair(): RelayWebSocketPair {
               const client = new FakeDurableSocket();
               const server = new FakeDurableSocket();
@@ -367,9 +372,28 @@ describe("Cloudflare relay Worker and NodeRelayDO", () => {
     expect(mcpRes.headers.get("x-frame-options")).toBe("DENY");
     expect(await mcpRes.json()).toEqual({ jsonrpc: "2.0", id: 7, result: [] });
 
-    // Timeout produces 504 Gateway Timeout.
+    // Optional standalone SSE GET is rejected promptly at the relay edge with 405.
+    const streamRes = await relayWorker.fetch(
+      new Request("https://relay.example/nodes/node-alpha/mcp", {
+        method: "GET",
+        headers: { Accept: "text/event-stream" },
+      }),
+      env
+    );
+    expect(streamRes.status).toBe(405);
+    expect(streamRes.headers.get("allow")).toBe("POST, DELETE");
+    expect(streamRes.headers.get("cache-control")).toBe("no-store");
+    expect(await streamRes.json()).toEqual({
+      error: { code: "METHOD_NOT_ALLOWED", message: "Relay supports MCP POST and DELETE" },
+    });
+
+    // Timeout on a dispatched request produces 504 Gateway Timeout.
     const timeoutRes = await relayWorker.fetch(
-      new Request("https://relay.example/nodes/node-alpha/mcp", { method: "GET" }),
+      new Request("https://relay.example/nodes/node-alpha/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 8, method: "tools/list" }),
+      }),
       env
     );
     expect(timeoutRes.status).toBe(504);
@@ -383,5 +407,165 @@ describe("Cloudflare relay Worker and NodeRelayDO", () => {
     doInstance.webSocketClose(activeSocket);
     const dropRes = await dropPromise;
     expect(dropRes.status).toBe(502);
+  });
+
+  test("caps concurrent in-flight forwards before reading body and recovers after completion, disconnect, timeout, and stalled uploads", async () => {
+    const secret = "worker_shared_relay_secret_123456";
+    const { env, getDO } = createWorkerHarness({ secret, timeoutMs: 80 });
+
+    const connectRes = await relayWorker.fetch(
+      new Request("https://relay.example/nodes/node-cap/connect", {
+        headers: { Upgrade: "websocket", "X-Hanson-Relay-Secret": secret },
+      }),
+      env
+    );
+    expect(connectRes.status).toBe(200);
+    const { doInstance, serverSockets } = getDO("node-cap");
+    const socket1 = serverSockets[0]!;
+
+    // Fill all 4 default admission slots with in-flight POST requests.
+    const inFlightPromises = [1, 2, 3, 4].map((n) =>
+      relayWorker.fetch(
+        new Request("https://relay.example/nodes/node-cap/mcp", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: n, method: "tools/list" }),
+        }),
+        env
+      )
+    );
+    await Bun.sleep(15);
+    expect(socket1.sent).toHaveLength(4);
+
+    // 5th concurrent request must be rejected with 429 BEFORE its stream body is pulled.
+    let fifthBodyPulled = false;
+    const fifthBodyStream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          fifthBodyPulled = true;
+          controller.enqueue(new TextEncoder().encode('{"jsonrpc":"2.0","id":5}'));
+          controller.close();
+        },
+      },
+      { highWaterMark: 0 }
+    );
+    const fifthRequest = new Request("https://relay.example/nodes/node-cap/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: fifthBodyStream,
+    });
+    const busyRes = await relayWorker.fetch(fifthRequest, env);
+    expect(busyRes.status).toBe(429);
+    expect(busyRes.headers.get("retry-after")).toBe("1");
+    expect(busyRes.headers.get("cache-control")).toBe("no-store");
+    expect(busyRes.headers.get("x-frame-options")).toBe("DENY");
+    expect(await busyRes.json()).toEqual({
+      error: { code: "RELAY_BUSY", message: "Too many requests for this node" },
+    });
+    expect(fifthBodyPulled).toBe(false);
+    expect(fifthRequest.bodyUsed).toBe(false);
+
+    // Completing one in-flight request immediately frees a slot.
+    const firstFrame = JSON.parse(socket1.sent[0]!) as { id: string };
+    doInstance.webSocketMessage(
+      socket1,
+      JSON.stringify({
+        type: "mcp_response",
+        id: firstFrame.id,
+        status: 200,
+        headers: { "content-type": "application/json" },
+        bodyBase64: Buffer.from('{"ok":1}').toString("base64"),
+      })
+    );
+    expect((await inFlightPromises[0]!).status).toBe(200);
+
+    // Next request now fits into the freed slot and succeeds.
+    const recoveredPromise = relayWorker.fetch(
+      new Request("https://relay.example/nodes/node-cap/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 6, method: "tools/list" }),
+      }),
+      env
+    );
+    await Bun.sleep(15);
+    expect(socket1.sent).toHaveLength(5);
+    const recoveredFrame = JSON.parse(socket1.sent[4]!) as { id: string };
+    doInstance.webSocketMessage(
+      socket1,
+      JSON.stringify({
+        type: "mcp_response",
+        id: recoveredFrame.id,
+        status: 200,
+        headers: { "content-type": "application/json" },
+        bodyBase64: Buffer.from('{"ok":6}').toString("base64"),
+      })
+    );
+    expect((await recoveredPromise).status).toBe(200);
+
+    // Remaining 3 requests time out (504) and release their slots.
+    const timedOutResponses = await Promise.all(inFlightPromises.slice(1));
+    expect(timedOutResponses.map((res) => res.status)).toEqual([504, 504, 504]);
+
+    // Disconnect mid-flight (502) releases slots too.
+    const dropPromise = relayWorker.fetch(
+      new Request("https://relay.example/nodes/node-cap/mcp", { method: "DELETE" }),
+      env
+    );
+    await Bun.sleep(10);
+    doInstance.webSocketClose(socket1);
+    expect((await dropPromise).status).toBe(502);
+
+    // Reconnect and verify a stalled upload times out with 408 and frees capacity cleanly.
+    const reconnectRes = await relayWorker.fetch(
+      new Request("https://relay.example/nodes/node-cap/connect", {
+        headers: { Upgrade: "websocket", "X-Hanson-Relay-Secret": secret },
+      }),
+      env
+    );
+    expect(reconnectRes.status).toBe(200);
+    const socket2 = serverSockets[1]!;
+
+    const stalledStream = new ReadableStream<Uint8Array>({
+      start() {
+        // Intentionally never enqueue or close to simulate a stalled upload.
+      },
+    });
+    const stalledRes = await relayWorker.fetch(
+      new Request("https://relay.example/nodes/node-cap/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: stalledStream,
+      }),
+      env
+    );
+    expect(stalledRes.status).toBe(408);
+    expect(stalledRes.headers.get("cache-control")).toBe("no-store");
+    expect(await stalledRes.json()).toEqual({
+      error: { code: "REQUEST_TIMEOUT", message: "Timed out reading MCP request body" },
+    });
+
+    // After stalled upload cleanup, a normal request succeeds on the new socket.
+    const finalPromise = relayWorker.fetch(
+      new Request("https://relay.example/nodes/node-cap/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/list" }),
+      }),
+      env
+    );
+    await Bun.sleep(10);
+    const finalFrame = JSON.parse(socket2.sent[0]!) as { id: string };
+    doInstance.webSocketMessage(
+      socket2,
+      JSON.stringify({
+        type: "mcp_response",
+        id: finalFrame.id,
+        status: 200,
+        headers: { "content-type": "application/json" },
+        bodyBase64: Buffer.from('{"ok":9}').toString("base64"),
+      })
+    );
+    expect((await finalPromise).status).toBe(200);
   });
 });

@@ -114,6 +114,7 @@ function safeDecodePathParam(raw: string | undefined, label: string): string {
 /**
  * Remove a deleted profile's Chromium userDataDir only when it resolves strictly under
  * the configured profiles root directory (prevents deleting arbitrary host paths).
+ * Propagates path-escape or filesystem lock errors so callers preserve database state for retry.
  */
 function removeProfileUserDataDirSafe(userDataDir: string, homeDir: string): void {
   const profilesRoot = path.resolve(getProfilesRootDir(homeDir));
@@ -121,15 +122,66 @@ function removeProfileUserDataDirSafe(userDataDir: string, homeDir: string): voi
   const relative = path.relative(profilesRoot, targetDir);
 
   if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
-    return;
+    throw new HansonError("INTERNAL_ERROR", "Browser profile data is outside the profiles directory");
   }
 
   try {
-    if (fs.existsSync(targetDir)) {
-      fs.rmSync(targetDir, { recursive: true, force: true });
-    }
+    fs.rmSync(targetDir, { recursive: true, force: true });
   } catch {
-    // Best-effort cleanup if the OS briefly holds a file lock after Chromium exit.
+    throw new HansonError(
+      "INTERNAL_ERROR",
+      "Could not remove browser profile data. Close Chromium and retry."
+    );
+  }
+}
+
+/**
+ * Serializes per-profile lifecycle mutations (create, launch, stop, delete) against
+ * one another and against global Guest Reset so concurrent launches cannot recreate
+ * files while profile directories are being removed.
+ */
+class ProfileLifecycleGate {
+  private globalBarrier: Promise<void> = Promise.resolve();
+  private readonly profileTails = new Map<string, Promise<void>>();
+
+  public async runForProfile<T>(profileId: string, task: () => Promise<T>): Promise<T> {
+    const prevGlobal = this.globalBarrier;
+    const prevProfile = this.profileTails.get(profileId) ?? Promise.resolve();
+
+    let release!: () => void;
+    const myTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.profileTails.set(profileId, myTail);
+
+    try {
+      await Promise.all([prevGlobal, prevProfile]);
+      return await task();
+    } finally {
+      if (this.profileTails.get(profileId) === myTail) {
+        this.profileTails.delete(profileId);
+      }
+      release();
+    }
+  }
+
+  public async runGlobal<T>(task: () => Promise<T>): Promise<T> {
+    const prevGlobal = this.globalBarrier;
+    const activeProfiles = Array.from(this.profileTails.values());
+
+    let release!: () => void;
+    const myGlobal = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.globalBarrier = myGlobal;
+
+    try {
+      await prevGlobal;
+      await Promise.all(activeProfiles);
+      return await task();
+    } finally {
+      release();
+    }
   }
 }
 
@@ -150,6 +202,8 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
     getRelayStatus,
     onRequestStop,
   } = options;
+
+  const lifecycleGate = new ProfileLifecycleGate();
 
   // The CLI header carries the persistent admin token; the browser cookie carries only the
   // per-daemon session secret, so another service on a loopback port that receives the
@@ -356,28 +410,30 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const parsed = parseInput(CreateProfileInputSchema, rawBody);
         const profileId = parsed.id ?? deriveProfileId(parsed.name);
 
-        if (store.getProfile(profileId)) {
-          throw new HansonError(
-            "PROFILE_ALREADY_EXISTS",
-            `Profile "${profileId}" already exists`
-          );
-        }
+        return await lifecycleGate.runForProfile(profileId, async () => {
+          if (store.getProfile(profileId)) {
+            throw new HansonError(
+              "PROFILE_ALREADY_EXISTS",
+              `Profile "${profileId}" already exists`
+            );
+          }
 
-        const userDataDir = getProfileDir(profileId, homeDir);
-        const profile = store.createProfile({
-          id: profileId,
-          name: parsed.name,
-          userDataDir,
+          const userDataDir = getProfileDir(profileId, homeDir);
+          const profile = store.createProfile({
+            id: profileId,
+            name: parsed.name,
+            userDataDir,
+          });
+
+          store.appendAudit({
+            profileId: profile.id,
+            action: "admin.profile.create",
+            decision: "allow",
+            reasonCode: "OK",
+          });
+
+          return jsonResponse({ profile }, 201);
         });
-
-        store.appendAudit({
-          profileId: profile.id,
-          action: "admin.profile.create",
-          decision: "allow",
-          reasonCode: "OK",
-        });
-
-        return jsonResponse({ profile }, 201);
       }
 
       const profileActionMatch = /^\/api\/profiles\/([^/]+)\/(launch|stop|status)$/.exec(pathname);
@@ -386,38 +442,53 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const actionName = profileActionMatch[2];
         const profileId = parseInput(SafeIdentifierSchema, rawProfileId);
 
-        const profile = store.getProfile(profileId);
-        if (!profile) {
-          throw new HansonError("PROFILE_NOT_FOUND", `Profile "${profileId}" not found`);
-        }
-
         if (actionName === "launch" && method === "POST") {
           const rawBody = await readJsonBody(request, { allowEmpty: true });
           const parsed = parseInput(LaunchProfileInputSchema, rawBody);
-          const runtime = await browser.launchProfile(profileId, parsed);
 
-          store.appendAudit({
-            profileId,
-            action: "admin.profile.launch",
-            decision: "allow",
-            reasonCode: "OK",
+          return await lifecycleGate.runForProfile(profileId, async () => {
+            const profile = store.getProfile(profileId);
+            if (!profile) {
+              throw new HansonError("PROFILE_NOT_FOUND", `Profile "${profileId}" not found`);
+            }
+
+            const runtime = await browser.launchProfile(profileId, parsed);
+
+            store.appendAudit({
+              profileId,
+              action: "admin.profile.launch",
+              decision: "allow",
+              reasonCode: "OK",
+            });
+
+            return jsonResponse({ runtime });
           });
-
-          return jsonResponse({ runtime });
         }
 
         if (actionName === "stop" && method === "POST") {
-          const stopped = await browser.stopProfileBrowser(profileId);
-          store.appendAudit({
-            profileId,
-            action: "admin.profile.stop",
-            decision: "allow",
-            reasonCode: stopped ? "STOPPED" : "ALREADY_STOPPED",
+          return await lifecycleGate.runForProfile(profileId, async () => {
+            const profile = store.getProfile(profileId);
+            if (!profile) {
+              throw new HansonError("PROFILE_NOT_FOUND", `Profile "${profileId}" not found`);
+            }
+
+            const stopped = await browser.stopProfileBrowser(profileId);
+            store.appendAudit({
+              profileId,
+              action: "admin.profile.stop",
+              decision: "allow",
+              reasonCode: stopped ? "STOPPED" : "ALREADY_STOPPED",
+            });
+            return jsonResponse({ profileId, stopped });
           });
-          return jsonResponse({ profileId, stopped });
         }
 
         if (actionName === "status" && method === "GET") {
+          const profile = store.getProfile(profileId);
+          if (!profile) {
+            throw new HansonError("PROFILE_NOT_FOUND", `Profile "${profileId}" not found`);
+          }
+
           const runtimeStatus = await browser.getProfileRuntimeStatus(profileId);
           return jsonResponse({
             profileId,
@@ -434,24 +505,29 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           SafeIdentifierSchema,
           safeDecodePathParam(profileIdMatch[1], "profileId")
         );
-        const profile = store.getProfile(profileId);
-        if (!profile) {
-          throw new HansonError("PROFILE_NOT_FOUND", `Profile "${profileId}" not found`);
-        }
 
-        await browser.stopProfileBrowser(profileId);
-        browser.clearBlockedOrigins?.({ profileId });
-        const deleted = store.deleteProfile(profileId);
-        removeProfileUserDataDirSafe(profile.userDataDir, homeDir);
+        return await lifecycleGate.runForProfile(profileId, async () => {
+          const profile = store.getProfile(profileId);
+          if (!profile) {
+            throw new HansonError("PROFILE_NOT_FOUND", `Profile "${profileId}" not found`);
+          }
 
-        store.appendAudit({
-          profileId,
-          action: "admin.profile.delete",
-          decision: "allow",
-          reasonCode: "OK",
+          // Stop Chromium and wipe disk state before deleting the SQLite row so a locked
+          // directory fails cleanly with 500 and preserves the profile record for retry.
+          await browser.stopProfileBrowser(profileId);
+          removeProfileUserDataDirSafe(profile.userDataDir, homeDir);
+          browser.clearBlockedOrigins?.({ profileId });
+          const deleted = store.deleteProfile(profileId);
+
+          store.appendAudit({
+            profileId,
+            action: "admin.profile.delete",
+            decision: "allow",
+            reasonCode: "OK",
+          });
+
+          return jsonResponse({ deleted, profileId });
         });
-
-        return jsonResponse({ deleted, profileId });
       }
 
       // --- Clients ---
@@ -704,18 +780,27 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const rawBody = await readJsonBody(request);
         parseInput(ResetGuestDataInputSchema, rawBody);
 
-        // Detach/stop active browsers and wipe local profile dirs before resetting SQLite state.
-        const existingProfiles = store.listProfiles();
-        const activeIds = await browser.listActiveProfileIds();
-        await Promise.all(activeIds.map((id) => browser.stopProfileBrowser(id).catch(() => false)));
-        await browser.detachAll().catch(() => {});
-        for (const profile of existingProfiles) {
-          removeProfileUserDataDirSafe(profile.userDataDir, homeDir);
-        }
+        return await lifecycleGate.runGlobal(async () => {
+          // Stop all profile browsers and wipe every profile directory before resetting SQLite
+          // so any locked directory fails with 500 and preserves state for safe retry.
+          const existingProfiles = store.listProfiles();
+          const activeIds = await browser.listActiveProfileIds();
+          const idsToStop = Array.from(
+            new Set([...activeIds, ...existingProfiles.map((profile) => profile.id)])
+          );
+          await Promise.all(
+            idsToStop.map((id) => browser.stopProfileBrowser(id).catch(() => false))
+          );
+          await browser.detachAll().catch(() => {});
 
-        browser.clearBlockedOrigins?.();
-        store.resetGuestData();
-        return jsonResponse({ ok: true, reset: true });
+          for (const profile of existingProfiles) {
+            removeProfileUserDataDirSafe(profile.userDataDir, homeDir);
+          }
+
+          browser.clearBlockedOrigins?.();
+          store.resetGuestData();
+          return jsonResponse({ ok: true, reset: true });
+        });
       }
 
       // --- Graceful Daemon Stop (preserves detached Chromium sessions by default) ---

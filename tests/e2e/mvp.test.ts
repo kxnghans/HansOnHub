@@ -601,6 +601,24 @@ describe("Phase 1 Local MVP End-to-End Proof", () => {
 
             const mcpMatch = /^\/nodes\/([^/]+)\/mcp$/.exec(url.pathname);
             if (mcpMatch) {
+              const method = request.method.toUpperCase();
+              if (method !== "POST" && method !== "DELETE") {
+                return Response.json(
+                  {
+                    error: {
+                      code: "METHOD_NOT_ALLOWED",
+                      message: "Relay supports MCP POST and DELETE",
+                    },
+                  },
+                  {
+                    status: 405,
+                    headers: {
+                      Allow: "POST, DELETE",
+                      "Cache-Control": "no-store",
+                    },
+                  }
+                );
+              }
               if (!request.headers.get("authorization")?.startsWith("Bearer ")) {
                 return Response.json(
                   { error: { code: "UNAUTHORIZED", message: "Bearer token required" } },
@@ -612,11 +630,6 @@ describe("Phase 1 Local MVP End-to-End Proof", () => {
                   { error: { code: "NODE_OFFLINE", message: "Node offline" } },
                   { status: 503, headers: { "Cache-Control": "no-store" } }
                 );
-              }
-
-              const method = request.method.toUpperCase();
-              if (method !== "POST" && method !== "GET" && method !== "DELETE") {
-                return new Response("Method Not Allowed", { status: 405 });
               }
 
               const headers: Record<string, string> = {};
@@ -757,9 +770,70 @@ describe("Phase 1 Local MVP End-to-End Proof", () => {
           interactMode: "approve",
         });
 
-        // 4. Connect an official MCP SDK client THROUGH the WebSocket relay endpoint.
+        // 4. Verify relay GET returns prompt 405 while direct local GET /mcp SSE stays 200.
+        const relayGetRes = await fetch(remoteMcpUrl, {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${createdClient.token}`,
+            Accept: "text/event-stream",
+          },
+        });
+        expect(relayGetRes.status).toBe(405);
+        expect(relayGetRes.headers.get("allow")).toBe("POST, DELETE");
+        expect(relayGetRes.headers.get("cache-control")).toContain("no-store");
+
+        const localMcpUrl = `http://127.0.0.1:${spaDaemon.daemon.port}/mcp`;
+        const localInitRes = await fetch(localMcpUrl, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${createdClient.token}`,
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 101,
+            method: "initialize",
+            params: {
+              protocolVersion: "2025-03-26",
+              capabilities: {},
+              clientInfo: { name: "local-sse-check", version: "0.1.0" },
+            },
+          }),
+        });
+        expect(localInitRes.status).toBe(200);
+        const localSessionId = localInitRes.headers.get("mcp-session-id");
+        expect(localSessionId).toBeTruthy();
+
+        const sseAbort = new AbortController();
+        const localSseRes = await fetch(localMcpUrl, {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${createdClient.token}`,
+            Accept: "text/event-stream",
+            "Mcp-Session-Id": localSessionId!,
+          },
+          signal: sseAbort.signal,
+        });
+        expect(localSseRes.status).toBe(200);
+        expect(localSseRes.headers.get("content-type")).toContain("text/event-stream");
+        sseAbort.abort();
+        await localSseRes.body?.cancel().catch(() => undefined);
+        const localCloseRes = await fetch(localMcpUrl, {
+          method: "DELETE",
+          headers: {
+            Authorization: `Bearer ${createdClient.token}`,
+            "Mcp-Session-Id": localSessionId!,
+          },
+        });
+        expect([200, 204]).toContain(localCloseRes.status);
+
+        // 5. Connect an official MCP SDK client THROUGH the WebSocket relay endpoint (POST + DELETE).
         const remoteMcp = await connectMcpClient(remoteMcpUrl, createdClient.token);
         localClients.push(remoteMcp);
+
+        const remoteTools = await remoteMcp.client.listTools();
+        expect(remoteTools.tools.map((t) => t.name)).toContain("list_profiles");
 
         const profilesRes = (await remoteMcp.client.callTool({
           name: "list_profiles",
@@ -843,6 +917,10 @@ describe("Phase 1 Local MVP End-to-End Proof", () => {
         })) as ToolCallEnvelope;
         expect(deniedCompanionWrite.isError).toBe(true);
         expect(parseToolJson(deniedCompanionWrite).code).toBe("FORBIDDEN");
+
+        // Explicitly terminate the remote MCP session via DELETE through the relay.
+        expect(remoteMcp.transport.sessionId).toBeTruthy();
+        await remoteMcp.transport.terminateSession();
       } finally {
         while (localClients.length > 0) {
           const entry = localClients.pop();

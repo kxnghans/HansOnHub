@@ -100,9 +100,9 @@ const relayWorker = {
     if (action === "mcp") {
       if (!isAllowedMcpMethod(method)) {
         return jsonSecurityResponse(
-          { error: { code: "METHOD_NOT_ALLOWED", message: "Method not allowed on /mcp" } },
+          { error: { code: "METHOD_NOT_ALLOWED", message: "Relay supports MCP POST and DELETE" } },
           405,
-          { Allow: "GET, POST, DELETE" }
+          { Allow: "POST, DELETE" }
         );
       }
 

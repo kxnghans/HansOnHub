@@ -184,6 +184,15 @@ describe("relay contracts and config parsing", () => {
         bodyBase64: null,
       }).success
     ).toBe(false);
+    expect(
+      RelayFrameSchema.safeParse({
+        type: "mcp_request",
+        id: "req-3",
+        method: "GET",
+        headers: {},
+        bodyBase64: null,
+      }).success
+    ).toBe(false);
 
     const disabledStatus = createDisabledRelayStatus();
     expect(RelayStatusSummarySchema.parse(disabledStatus)).toEqual({

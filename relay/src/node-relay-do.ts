@@ -4,6 +4,7 @@ import {
   RELAY_REQUEST_TIMEOUT_MS,
   RelayPayloadTooLargeError,
   RelayProtocolError,
+  RelayRequestTimeoutError,
   applySecurityHeaders,
   decodeBase64ToBytes,
   encodeBytesToBase64,
@@ -13,6 +14,7 @@ import {
   jsonSecurityResponse,
   parseRelayFrame,
   readBoundedBodyBytes,
+  type RelayMcpMethod,
   type RelayMcpRequestFrame,
   type RelayMcpResponseFrame,
 } from "./protocol";
@@ -56,6 +58,7 @@ export interface NodeRelayDODeps {
   createWebSocketPair?: () => RelayWebSocketPair;
   createUpgradeResponse?: (clientSocket: RelayDurableSocket) => Response;
   requestTimeoutMs?: number;
+  maxInFlightForwards?: number;
 }
 
 interface CloudflareUpgradeResponseInit extends ResponseInit {
@@ -71,6 +74,7 @@ interface PendingRelayRequest {
 
 const MAX_INBOUND_WS_FRAME_CHARS = RELAY_MAX_BASE64_CHARS + 64 * 1024;
 const WEBSOCKET_OPEN_READY_STATE = 1;
+const MAX_IN_FLIGHT_FORWARDS = 4;
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 
 class GatewayTimeoutError extends Error {
@@ -115,14 +119,17 @@ export class NodeRelayDO {
   private readonly createWebSocketPair: () => RelayWebSocketPair;
   private readonly createUpgradeResponse: (clientSocket: RelayDurableSocket) => Response;
   private readonly requestTimeoutMs: number;
+  private readonly maxInFlightForwards: number;
   private readonly pending = new Map<string, PendingRelayRequest>();
   private readonly closingSockets = new WeakSet<RelayDurableSocket>();
+  private inFlightForwards = 0;
 
   constructor(ctx: RelayDurableObjectState, _env: RelayWorkerEnv, deps?: NodeRelayDODeps) {
     this.ctx = ctx;
     this.createWebSocketPair = deps?.createWebSocketPair ?? defaultCreateWebSocketPair;
     this.createUpgradeResponse = deps?.createUpgradeResponse ?? defaultCreateUpgradeResponse;
     this.requestTimeoutMs = deps?.requestTimeoutMs ?? RELAY_REQUEST_TIMEOUT_MS;
+    this.maxInFlightForwards = Math.max(1, deps?.maxInFlightForwards ?? MAX_IN_FLIGHT_FORWARDS);
   }
 
   public async fetch(request: Request): Promise<Response> {
@@ -155,9 +162,9 @@ export class NodeRelayDO {
     if (url.pathname === "/mcp") {
       if (!isAllowedMcpMethod(method)) {
         return jsonSecurityResponse(
-          { error: { code: "METHOD_NOT_ALLOWED", message: "Method not allowed on /mcp" } },
+          { error: { code: "METHOD_NOT_ALLOWED", message: "Relay supports MCP POST and DELETE" } },
           405,
-          { Allow: "GET, POST, DELETE" }
+          { Allow: "POST, DELETE" }
         );
       }
       return this.handleMcpForward(request, method);
@@ -262,10 +269,7 @@ export class NodeRelayDO {
     return this.createUpgradeResponse(clientSocket);
   }
 
-  private async handleMcpForward(
-    request: Request,
-    method: "POST" | "GET" | "DELETE"
-  ): Promise<Response> {
+  private async handleMcpForward(request: Request, method: RelayMcpMethod): Promise<Response> {
     const liveSockets = this.getLiveDaemonSockets();
     const daemonSocket = liveSockets[liveSockets.length - 1];
     if (!daemonSocket) {
@@ -275,10 +279,37 @@ export class NodeRelayDO {
       );
     }
 
+    if (this.inFlightForwards >= this.maxInFlightForwards) {
+      return jsonSecurityResponse(
+        { error: { code: "RELAY_BUSY", message: "Too many requests for this node" } },
+        429,
+        { "Retry-After": "1" }
+      );
+    }
+
+    // Reserve capacity before reading or buffering the incoming HTTP body.
+    this.inFlightForwards += 1;
+    try {
+      return await this.forwardToDaemon(request, method, daemonSocket);
+    } finally {
+      this.inFlightForwards -= 1;
+    }
+  }
+
+  private async forwardToDaemon(
+    request: Request,
+    method: RelayMcpMethod,
+    daemonSocket: RelayDurableSocket
+  ): Promise<Response> {
+    const startedAt = Date.now();
     let bodyBase64: string | null = null;
     if (method === "POST") {
       try {
-        const bodyBytes = await readBoundedBodyBytes(request, RELAY_MAX_BODY_BYTES);
+        const bodyBytes = await readBoundedBodyBytes(
+          request,
+          RELAY_MAX_BODY_BYTES,
+          this.requestTimeoutMs
+        );
         bodyBase64 = bodyBytes.byteLength > 0 ? encodeBytesToBase64(bodyBytes) : null;
       } catch (err) {
         if (err instanceof RelayPayloadTooLargeError) {
@@ -290,6 +321,17 @@ export class NodeRelayDO {
               },
             },
             413
+          );
+        }
+        if (err instanceof RelayRequestTimeoutError) {
+          return jsonSecurityResponse(
+            {
+              error: {
+                code: "REQUEST_TIMEOUT",
+                message: err.message,
+              },
+            },
+            408
           );
         }
         return jsonSecurityResponse(
@@ -308,8 +350,13 @@ export class NodeRelayDO {
       bodyBase64,
     };
 
+    const remainingTimeoutMs = Math.max(1, this.requestTimeoutMs - (Date.now() - startedAt));
     try {
-      const responseFrame = await this.sendAndAwaitResponse(daemonSocket, requestFrame);
+      const responseFrame = await this.sendAndAwaitResponse(
+        daemonSocket,
+        requestFrame,
+        remainingTimeoutMs
+      );
       const decodedBody = decodeBase64ToBytes(responseFrame.bodyBase64, RELAY_MAX_BODY_BYTES);
       const responseHeaders = new Headers(filterResponseHeaders(responseFrame.headers));
       applySecurityHeaders(responseHeaders);
@@ -350,13 +397,14 @@ export class NodeRelayDO {
 
   private sendAndAwaitResponse(
     socket: RelayDurableSocket,
-    frame: RelayMcpRequestFrame
+    frame: RelayMcpRequestFrame,
+    timeoutMs: number
   ): Promise<RelayMcpResponseFrame> {
     return new Promise<RelayMcpResponseFrame>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(frame.id);
         reject(new GatewayTimeoutError());
-      }, this.requestTimeoutMs);
+      }, timeoutMs);
 
       this.pending.set(frame.id, { socket, resolve, reject, timer });
 

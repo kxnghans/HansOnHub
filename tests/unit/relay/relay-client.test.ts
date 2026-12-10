@@ -18,6 +18,7 @@ interface MockRelayHarness {
   upgradeSecrets: Array<string | null>;
   receivedPings: number[];
   receivedPongs: number[];
+  closedCodes: number[];
   getActiveSocket: () => ServerWebSocket<MockRelaySocketData> | null;
   waitForConnections: (count: number, timeoutMs?: number) => Promise<void>;
   sendMcpRequest: (frame: RelayMcpRequestFrame) => Promise<RelayMcpResponseFrame>;
@@ -34,10 +35,14 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 3_000): Promise<v
   throw new Error("Timed out waiting for condition");
 }
 
-function startMockRelayServer(expectedSecret: string): MockRelayHarness {
+function startMockRelayServer(
+  expectedSecret: string,
+  options?: { shouldReplyPong?: (connectionIndex: number) => boolean }
+): MockRelayHarness {
   const upgradeSecrets: Array<string | null> = [];
   const receivedPings: number[] = [];
   const receivedPongs: number[] = [];
+  const closedCodes: number[] = [];
   const pendingResponses = new Map<string, (frame: RelayMcpResponseFrame) => void>();
   let activeSocket: ServerWebSocket<MockRelaySocketData> | null = null;
   let openCount = 0;
@@ -78,7 +83,10 @@ function startMockRelayServer(expectedSecret: string): MockRelayHarness {
           | { type: "pong"; ts: number };
         if (frame.type === "ping") {
           receivedPings.push(frame.ts);
-          ws.send(JSON.stringify({ type: "pong", ts: frame.ts }));
+          const replyPong = options?.shouldReplyPong ? options.shouldReplyPong(openCount) : true;
+          if (replyPong) {
+            ws.send(JSON.stringify({ type: "pong", ts: frame.ts }));
+          }
           return;
         }
         if (frame.type === "pong") {
@@ -93,7 +101,8 @@ function startMockRelayServer(expectedSecret: string): MockRelayHarness {
           }
         }
       },
-      close(ws) {
+      close(ws, code) {
+        closedCodes.push(code);
         if (activeSocket === ws) {
           activeSocket = null;
         }
@@ -107,6 +116,7 @@ function startMockRelayServer(expectedSecret: string): MockRelayHarness {
     upgradeSecrets,
     receivedPings,
     receivedPongs,
+    closedCodes,
     getActiveSocket: () => activeSocket,
     waitForConnections: (count, timeoutMs) => waitUntil(() => openCount >= count, timeoutMs),
     sendMcpRequest(frame: RelayMcpRequestFrame): Promise<RelayMcpResponseFrame> {
@@ -143,7 +153,7 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
     }
   });
 
-  test("authenticates with X-Hanson-Relay-Secret and roundtrips POST, GET, DELETE, 401, and 200 MCP traffic", async () => {
+  test("authenticates with X-Hanson-Relay-Secret and roundtrips POST, DELETE, 401, and 200 MCP traffic", async () => {
     const relaySecret = "relay_secret_integration_test_998877";
     const harness = startMockRelayServer(relaySecret);
     activeServers.push(harness.server);
@@ -191,13 +201,6 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
               "Mcp-Protocol-Version": "2025-03-26",
               "Set-Cookie": "local-cookie-must-not-escape",
             },
-          });
-        }
-
-        if (request.method === "GET") {
-          return new Response("event: ready\n\n", {
-            status: 200,
-            headers: { "Content-Type": "text/event-stream" },
           });
         }
 
@@ -256,17 +259,7 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
       echoed: { jsonrpc: "2.0", id: 2, method: "tools/list" },
     });
 
-    // 3. GET and DELETE roundtrips.
-    const getRes = await harness.sendMcpRequest({
-      type: "mcp_request",
-      id: "req-get",
-      method: "GET",
-      headers: { authorization: "Bearer hsn_valid_client_token" },
-      bodyBase64: null,
-    });
-    expect(getRes.status).toBe(200);
-    expect(Buffer.from(getRes.bodyBase64, "base64").toString("utf8")).toBe("event: ready\n\n");
-
+    // 3. DELETE roundtrip.
     const delRes = await harness.sendMcpRequest({
       type: "mcp_request",
       id: "req-del",
@@ -278,7 +271,7 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
       bodyBase64: null,
     });
     expect(delRes.status).toBe(200);
-    expect(observedMethods).toEqual(["POST", "POST", "GET", "DELETE"]);
+    expect(observedMethods).toEqual(["POST", "POST", "DELETE"]);
 
     // 4. Verify both server-initiated ping -> pong and client keepalive ping.
     harness.getActiveSocket()!.send(JSON.stringify({ type: "ping", ts: 424242 }));
@@ -341,5 +334,72 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
 
     await Bun.sleep(150);
     expect(harness.upgradeSecrets.length).toBe(connectionsBeforeStop);
+  });
+
+  test("reconnects automatically when relay heartbeats go unanswered and resumes MCP traffic", async () => {
+    const relaySecret = "relay_secret_heartbeat_test_112233";
+    // Connection 1 drops all pings silently; connection 2 answers pings normally.
+    const harness = startMockRelayServer(relaySecret, {
+      shouldReplyPong: (connectionIndex) => connectionIndex >= 2,
+    });
+    activeServers.push(harness.server);
+
+    const statusHistory: RelayStatusSummary[] = [];
+    const client = new NodeRelayClient({
+      config: {
+        relayUrl: harness.origin,
+        nodeId: "node-heartbeat",
+        relaySecret,
+      },
+      pingIntervalMs: 100,
+      reconnectBaseMs: 25,
+      reconnectMaxMs: 60,
+      onStatusChange: (status) => {
+        statusHistory.push(status);
+      },
+      dispatchLocalMcp: async (request) => {
+        const body = await request.text();
+        return new Response(JSON.stringify({ recovered: true, body: JSON.parse(body) }), {
+          status: 200,
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+        });
+      },
+    });
+    activeClients.push(client);
+    client.start();
+
+    await harness.waitForConnections(1);
+    await waitUntil(() => client.getStatus().state === "connected");
+
+    // Wait for missed-pong timeout to close socket #1 and establish replacement socket #2.
+    await harness.waitForConnections(2, 3_000);
+    await waitUntil(() => client.getStatus().state === "connected" && client.getStatus().lastError === null);
+
+    expect(
+      statusHistory.some(
+        (entry) =>
+          entry.state === "disconnected" && entry.lastError === "Relay heartbeat timed out"
+      )
+    ).toBe(true);
+    expect(harness.closedCodes).toContain(4000);
+
+    // Subsequent MCP request succeeds over the replacement connection.
+    const recoveredRes = await harness.sendMcpRequest({
+      type: "mcp_request",
+      id: "req-after-heartbeat-recover",
+      method: "POST",
+      headers: {
+        authorization: "Bearer hsn_valid_client_token",
+        "content-type": "application/json",
+      },
+      bodyBase64: Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/list" })).toString(
+        "base64"
+      ),
+    });
+    expect(recoveredRes.status).toBe(200);
+    expect(JSON.parse(Buffer.from(recoveredRes.bodyBase64, "base64").toString("utf8"))).toEqual({
+      recovered: true,
+      body: { jsonrpc: "2.0", id: 10, method: "tools/list" },
+    });
   });
 });

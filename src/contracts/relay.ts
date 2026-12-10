@@ -153,7 +153,7 @@ export const RelayStatusSummarySchema = z.object({
 });
 export type RelayStatusSummary = z.infer<typeof RelayStatusSummarySchema>;
 
-export const RelayMcpMethodSchema = z.enum(["POST", "GET", "DELETE"]);
+export const RelayMcpMethodSchema = z.enum(["POST", "DELETE"]);
 export type RelayMcpMethod = z.infer<typeof RelayMcpMethodSchema>;
 
 export const RelayMcpRequestFrameSchema = z.object({

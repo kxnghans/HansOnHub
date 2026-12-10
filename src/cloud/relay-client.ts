@@ -195,6 +195,7 @@ export class NodeRelayClient {
   private lastError: string | null = null;
   private socket: WebSocket | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private pendingPingTs: number | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
   private stopped = true;
@@ -274,6 +275,7 @@ export class NodeRelayClient {
   }
 
   private clearTimers(): void {
+    this.pendingPingTs = null;
     if (this.pingTimer !== null) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
@@ -338,17 +340,11 @@ export class NodeRelayClient {
     });
 
     ws.addEventListener("close", (event) => {
-      if (this.socket === ws) {
-        this.socket = null;
-        if (this.pingTimer !== null) {
-          clearInterval(this.pingTimer);
-          this.pingTimer = null;
-        }
-      }
-      if (this.stopped) {
-        this.updateStatus("disconnected", this.lastError);
+      if (this.stopped || this.socket !== ws) {
         return;
       }
+      this.socket = null;
+      this.clearTimers();
 
       const closeReason = event.reason ? ` (${event.reason})` : "";
       const nextError =
@@ -359,6 +355,7 @@ export class NodeRelayClient {
   }
 
   private startPingLoop(ws: WebSocket): void {
+    this.pendingPingTs = null;
     if (this.pingTimer !== null) {
       clearInterval(this.pingTimer);
     }
@@ -366,7 +363,21 @@ export class NodeRelayClient {
       if (this.stopped || this.socket !== ws || ws.readyState !== WebSocket.OPEN) {
         return;
       }
-      this.safeSend(ws, { type: "ping", ts: Date.now() });
+      if (this.pendingPingTs !== null) {
+        this.socket = null;
+        this.clearTimers();
+        this.updateStatus("disconnected", "Relay heartbeat timed out");
+        this.scheduleReconnect();
+        try {
+          ws.close(4000, "Relay heartbeat timed out");
+        } catch {
+          // Ignore close errors on stalled sockets.
+        }
+        return;
+      }
+
+      this.pendingPingTs = Date.now();
+      this.safeSend(ws, { type: "ping", ts: this.pendingPingTs });
     }, this.pingIntervalMs);
   }
 
@@ -398,7 +409,7 @@ export class NodeRelayClient {
 
   private async handleMessageEvent(ws: WebSocket, rawData: unknown): Promise<void> {
     const text = await messageDataToText(rawData);
-    if (!text) {
+    if (!text || this.stopped || this.socket !== ws) {
       return;
     }
 
@@ -421,6 +432,9 @@ export class NodeRelayClient {
     }
 
     if (frame.type === "pong") {
+      if (this.pendingPingTs === frame.ts) {
+        this.pendingPingTs = null;
+      }
       return;
     }
 

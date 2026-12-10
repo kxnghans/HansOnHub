@@ -15,7 +15,7 @@ const HEADER_CONTROL_CHAR_PATTERN = /[\r\n\0]/;
 const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const BASE64_ENCODE_CHUNK_BYTES = 32 * 1024;
 
-export const ALLOWED_MCP_METHODS = new Set<string>(["POST", "GET", "DELETE"]);
+export const ALLOWED_MCP_METHODS = new Set<string>(["POST", "DELETE"]);
 
 export const FORWARDED_REQUEST_HEADERS = new Set<string>([
   "authorization",
@@ -39,7 +39,7 @@ export const SECURITY_RESPONSE_HEADERS: Readonly<Record<string, string>> = {
   "X-Frame-Options": "DENY",
 };
 
-export type RelayMcpMethod = "POST" | "GET" | "DELETE";
+export type RelayMcpMethod = "POST" | "DELETE";
 
 export interface RelayMcpRequestFrame {
   type: "mcp_request";
@@ -84,6 +84,13 @@ export class RelayProtocolError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "RelayProtocolError";
+  }
+}
+
+export class RelayRequestTimeoutError extends Error {
+  constructor(message = "Timed out reading MCP request body") {
+    super(message);
+    this.name = "RelayRequestTimeoutError";
   }
 }
 
@@ -247,11 +254,13 @@ export function decodeBase64ToBytes(
 
 /**
  * Stream a Request or Response body into a single Uint8Array while strictly enforcing
- * the 8 MiB relay cap both via Content-Length fast-fail and incremental byte accounting.
+ * the 8 MiB relay cap (via Content-Length fast-fail and incremental byte accounting)
+ * and an optional upload-read deadline so stalled clients cannot pin admission slots.
  */
 export async function readBoundedBodyBytes(
   message: Request | Response,
-  maxBytes: number = RELAY_MAX_BODY_BYTES
+  maxBytes: number = RELAY_MAX_BODY_BYTES,
+  timeoutMs?: number
 ): Promise<Uint8Array<ArrayBuffer>> {
   const rawLength = message.headers.get("content-length");
   if (rawLength !== null) {
@@ -268,10 +277,32 @@ export async function readBoundedBodyBytes(
   const reader = message.body.getReader();
   const chunks: Uint8Array[] = [];
   let totalBytes = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
+
+  const timeoutPromise =
+    timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            reject(new RelayRequestTimeoutError());
+            void reader.cancel().catch(() => undefined);
+          }, timeoutMs);
+        })
+      : null;
 
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      const readPromise = reader.read();
+      if (timeoutPromise) {
+        readPromise.catch(() => undefined);
+      }
+      const { done, value } = timeoutPromise
+        ? await Promise.race([readPromise, timeoutPromise])
+        : await readPromise;
+      if (timedOut) {
+        throw new RelayRequestTimeoutError();
+      }
       if (done) {
         break;
       }
@@ -286,7 +317,14 @@ export async function readBoundedBodyBytes(
       chunks.push(value);
     }
   } finally {
-    reader.releaseLock();
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // Lock may already be released after a timeout-triggered cancel.
+    }
   }
 
   const buffer = new ArrayBuffer(totalBytes);

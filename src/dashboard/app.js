@@ -1288,6 +1288,7 @@ function renderApprovalReceipt(approval) {
     approveBtn.type = "button";
     approveBtn.className = "button primary";
     approveBtn.textContent = "Approve once";
+    approveBtn.dataset.decision = "approve";
     approveBtn.addEventListener("click", async () => {
       state.approvalDecisionInFlight = true;
       approveBtn.disabled = true;
@@ -1311,6 +1312,7 @@ function renderApprovalReceipt(approval) {
     denyBtn.type = "button";
     denyBtn.className = "button danger";
     denyBtn.textContent = "Deny";
+    denyBtn.dataset.decision = "deny";
     denyBtn.addEventListener("click", async () => {
       state.approvalDecisionInFlight = true;
       approveBtn.disabled = true;
@@ -1349,6 +1351,17 @@ function renderApprovalReceipt(approval) {
 }
 
 function renderApprovals(options = {}) {
+  const focused = document.activeElement;
+  const previousSelection = state.selectedApprovalId;
+  const focusedApprovalId =
+    focused instanceof HTMLButtonElement && els.approvalsList.contains(focused)
+      ? focused.dataset.approvalId
+      : undefined;
+  const focusedDecision =
+    focused instanceof HTMLButtonElement && els.approvalReceiptContent.contains(focused)
+      ? focused.dataset.decision
+      : undefined;
+
   clearElement(els.approvalsList);
 
   if (state.approvals.length === 0) {
@@ -1359,6 +1372,9 @@ function renderApprovals(options = {}) {
     empty.textContent =
       els.approvalStatusFilter.value === "pending" ? "No pending approvals" : "No approvals";
     els.approvalsList.appendChild(empty);
+    if (focusedApprovalId || focusedDecision) {
+      els.approvalStatusFilter.focus();
+    }
     return;
   }
 
@@ -1371,11 +1387,15 @@ function renderApprovals(options = {}) {
   renderApprovalReceipt(selected);
 
   let selectedBtn = null;
+  let focusedQueueButton = null;
   for (const approval of state.approvals) {
     const isSelected = approval.id === state.selectedApprovalId;
     const btn = document.createElement("button");
     btn.type = "button";
     btn.dataset.approvalId = approval.id;
+    if (approval.id === focusedApprovalId) {
+      focusedQueueButton = btn;
+    }
     btn.className = isSelected ? "queue-item-btn is-selected" : "queue-item-btn";
     if (isSelected) {
       btn.setAttribute("aria-current", "true");
@@ -1409,8 +1429,14 @@ function renderApprovals(options = {}) {
     els.approvalsList.appendChild(btn);
   }
 
-  if (options.focusSelected && selectedBtn) {
-    selectedBtn.focus();
+  if (options.focusSelected || focusedApprovalId || focusedDecision) {
+    // A refreshed receipt can show a different request. Never transfer focus to its decision.
+    const decisionButton =
+      focusedDecision && previousSelection === selected.id
+        ? els.approvalReceiptContent.querySelector(`button[data-decision="${focusedDecision}"]`)
+        : null;
+    const nextFocus = decisionButton || focusedQueueButton || selectedBtn || els.approvalStatusFilter;
+    nextFocus.focus();
   }
 }
 

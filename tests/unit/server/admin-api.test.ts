@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { DaemonServer } from "../../../src/server/index.ts";
 import { FakeBrowserRuntime, FakePolicyEvaluator, FakeStateStore } from "./fakes.ts";
 
@@ -456,5 +456,208 @@ describe("Admin REST API CRUD, approvals, privacy export, and telemetry toggle",
       await fetch(`${baseUrl}/api/blocked-origins`, { headers: adminHeaders() })
     ).json()) as { blockedOrigins: Array<{ origin: string }> };
     expect(afterReset.blockedOrigins).toHaveLength(0);
+  });
+
+  it("preserves profile DB state on locked disk cleanup and succeeds on retry for DELETE and Guest Reset", async () => {
+    const createA = await fetch(`${baseUrl}/api/profiles`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ id: "locked-prof", name: "Locked Profile" }),
+    });
+    expect(createA.status).toBe(201);
+    const profA = ((await createA.json()) as { profile: { id: string; userDataDir: string } })
+      .profile;
+
+    fs.mkdirSync(profA.userDataDir, { recursive: true });
+    fs.writeFileSync(path.join(profA.userDataDir, "Cookies"), "signed-in-session", "utf8");
+
+    // Inject an OS file-lock error on DELETE /api/profiles/:id.
+    const realRmSync = fs.rmSync.bind(fs);
+    let lockedPath: string | null = path.resolve(profA.userDataDir);
+    const rmSpy = spyOn(fs, "rmSync").mockImplementation((target, opts) => {
+      if (lockedPath && path.resolve(String(target)) === lockedPath) {
+        const err = new Error("EBUSY: resource busy or locked") as NodeJS.ErrnoException;
+        err.code = "EBUSY";
+        throw err;
+      }
+      return realRmSync(target, opts);
+    });
+
+    try {
+      const failedDel = await fetch(`${baseUrl}/api/profiles/locked-prof`, {
+        method: "DELETE",
+        headers: adminHeaders(),
+      });
+      expect(failedDel.status).toBe(500);
+      const failedDelBody = (await failedDel.json()) as { error: { code: string } };
+      expect(failedDelBody.error.code).toBe("INTERNAL_ERROR");
+      // Profile row and directory must remain intact so the operator can retry safely.
+      expect(store.getProfile("locked-prof")).not.toBeNull();
+      expect(fs.existsSync(profA.userDataDir)).toBe(true);
+
+      // Clear the lock and retry DELETE -> succeeds and removes both disk and DB row.
+      lockedPath = null;
+      const retryDel = await fetch(`${baseUrl}/api/profiles/locked-prof`, {
+        method: "DELETE",
+        headers: adminHeaders(),
+      });
+      expect(retryDel.status).toBe(200);
+      expect(store.getProfile("locked-prof")).toBeNull();
+      expect(fs.existsSync(profA.userDataDir)).toBe(false);
+
+      // Now verify the same guarantee for POST /api/privacy/reset with two profiles.
+      const createB = await fetch(`${baseUrl}/api/profiles`, {
+        method: "POST",
+        headers: adminHeaders(),
+        body: JSON.stringify({ id: "reset-prof-a", name: "Reset A" }),
+      });
+      const createC = await fetch(`${baseUrl}/api/profiles`, {
+        method: "POST",
+        headers: adminHeaders(),
+        body: JSON.stringify({ id: "reset-prof-b", name: "Reset B" }),
+      });
+      expect(createB.status).toBe(201);
+      expect(createC.status).toBe(201);
+      const profB = ((await createB.json()) as { profile: { userDataDir: string } }).profile;
+      const profC = ((await createC.json()) as { profile: { userDataDir: string } }).profile;
+      fs.mkdirSync(profB.userDataDir, { recursive: true });
+      fs.mkdirSync(profC.userDataDir, { recursive: true });
+      fs.writeFileSync(path.join(profC.userDataDir, "Cookies"), "session-b", "utf8");
+      await fetch(`${baseUrl}/api/privacy/settings`, {
+        method: "PATCH",
+        headers: adminHeaders(),
+        body: JSON.stringify({ telemetryEnabled: true }),
+      });
+
+      lockedPath = path.resolve(profC.userDataDir);
+      const failedReset = await fetch(`${baseUrl}/api/privacy/reset`, {
+        method: "POST",
+        headers: adminHeaders(),
+        body: JSON.stringify({ confirm: "RESET_LOCAL_DATA" }),
+      });
+      expect(failedReset.status).toBe(500);
+      // SQLite rows and settings must stay preserved until every profile directory is wiped.
+      expect(store.getProfile("reset-prof-b")).not.toBeNull();
+      expect(store.getSettings().telemetryEnabled).toBe(true);
+      expect(fs.existsSync(profC.userDataDir)).toBe(true);
+
+      lockedPath = null;
+      const retryReset = await fetch(`${baseUrl}/api/privacy/reset`, {
+        method: "POST",
+        headers: adminHeaders(),
+        body: JSON.stringify({ confirm: "RESET_LOCAL_DATA" }),
+      });
+      expect(retryReset.status).toBe(200);
+      expect(store.listProfiles()).toHaveLength(0);
+      expect(store.getSettings().telemetryEnabled).toBe(false);
+      expect(fs.existsSync(profB.userDataDir)).toBe(false);
+      expect(fs.existsSync(profC.userDataDir)).toBe(false);
+    } finally {
+      rmSpy.mockRestore();
+    }
+  });
+
+  it("serializes concurrent profile launch against DELETE and Guest Reset", async () => {
+    const createRes = await fetch(`${baseUrl}/api/profiles`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ id: "race-prof", name: "Race Profile" }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = ((await createRes.json()) as { profile: { id: string; userDataDir: string } })
+      .profile;
+
+    const events: string[] = [];
+    let releaseLaunch!: () => void;
+    const launchGate = new Promise<void>((resolve) => {
+      releaseLaunch = resolve;
+    });
+
+    const originalLaunch = browser.launchProfile.bind(browser);
+    const originalStop = browser.stopProfileBrowser.bind(browser);
+
+    browser.launchProfile = async (profileId, opts) => {
+      events.push(`launch:start:${profileId}`);
+      await launchGate;
+      fs.mkdirSync(created.userDataDir, { recursive: true });
+      fs.writeFileSync(path.join(created.userDataDir, "Cookies"), "created-by-launch", "utf8");
+      const state = await originalLaunch(profileId, opts);
+      events.push(`launch:end:${profileId}`);
+      return state;
+    };
+
+    browser.stopProfileBrowser = async (profileId) => {
+      events.push(`stop:${profileId}`);
+      return originalStop(profileId);
+    };
+
+    // Start launch and immediately issue DELETE for the same profile.
+    const launchPromise = fetch(`${baseUrl}/api/profiles/race-prof/launch`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ headless: true }),
+    });
+    await Bun.sleep(15);
+    const deletePromise = fetch(`${baseUrl}/api/profiles/race-prof`, {
+      method: "DELETE",
+      headers: adminHeaders(),
+    });
+    await Bun.sleep(15);
+
+    // DELETE must wait for the in-flight launch to finish before stopping and removing files.
+    expect(events).toEqual(["launch:start:race-prof"]);
+    releaseLaunch();
+
+    const [launchRes, deleteRes] = await Promise.all([launchPromise, deletePromise]);
+    expect(launchRes.status).toBe(200);
+    expect(deleteRes.status).toBe(200);
+    expect(events).toEqual(["launch:start:race-prof", "launch:end:race-prof", "stop:race-prof"]);
+    expect(store.getProfile("race-prof")).toBeNull();
+    expect(fs.existsSync(created.userDataDir)).toBe(false);
+
+    // Reverse race: DELETE starts first, concurrent launch waits and fails with 404 without recreating files.
+    const createRes2 = await fetch(`${baseUrl}/api/profiles`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ id: "race-prof-2", name: "Race Profile 2" }),
+    });
+    expect(createRes2.status).toBe(201);
+    const created2 = ((await createRes2.json()) as { profile: { id: string; userDataDir: string } })
+      .profile;
+    fs.mkdirSync(created2.userDataDir, { recursive: true });
+
+    let releaseDeleteStop!: () => void;
+    const deleteStopGate = new Promise<void>((resolve) => {
+      releaseDeleteStop = resolve;
+    });
+    browser.launchProfile = async (profileId, opts) => {
+      fs.mkdirSync(created2.userDataDir, { recursive: true });
+      return originalLaunch(profileId, opts);
+    };
+    browser.stopProfileBrowser = async (profileId) => {
+      await deleteStopGate;
+      return originalStop(profileId);
+    };
+
+    const deletePromise2 = fetch(`${baseUrl}/api/profiles/race-prof-2`, {
+      method: "DELETE",
+      headers: adminHeaders(),
+    });
+    await Bun.sleep(15);
+    const launchAfterDeletePromise = fetch(`${baseUrl}/api/profiles/race-prof-2/launch`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ headless: true }),
+    });
+    await Bun.sleep(15);
+    releaseDeleteStop();
+
+    const [deleteRes2, launchAfterDeleteRes] = await Promise.all([
+      deletePromise2,
+      launchAfterDeletePromise,
+    ]);
+    expect(deleteRes2.status).toBe(200);
+    expect(launchAfterDeleteRes.status).toBe(404);
+    expect(fs.existsSync(created2.userDataDir)).toBe(false);
   });
 });
