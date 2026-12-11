@@ -13,6 +13,8 @@ const RELAY_NODE_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const RELAY_MAX_BODY_BYTES = 8 * 1024 * 1024;
 export const RELAY_MAX_BASE64_CHARS = Math.ceil(RELAY_MAX_BODY_BYTES / 3) * 4;
 export const RELAY_SECRET_HEADER = "X-HansonHub-Relay-Secret";
+export const RELAY_OAUTH_CLIENT_ID_HEADER = "x-hansonhub-oauth-client-id";
+export const RELAY_OAUTH_CLIENT_NAME_HEADER = "x-hansonhub-oauth-client-name";
 
 /** Strictly allowlisted MCP request headers forwarded across the relay tunnel. */
 export const RELAY_REQUEST_HEADER_ALLOWLIST = [
@@ -22,6 +24,8 @@ export const RELAY_REQUEST_HEADER_ALLOWLIST = [
   "mcp-session-id",
   "mcp-protocol-version",
   "last-event-id",
+  RELAY_OAUTH_CLIENT_ID_HEADER,
+  RELAY_OAUTH_CLIENT_NAME_HEADER,
 ] as const;
 
 /** Strictly allowlisted MCP response headers returned through the relay tunnel. */

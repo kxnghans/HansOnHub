@@ -281,6 +281,7 @@ describe("hansonhub init --auto", () => {
     expect(output).toContain("https://portal.example.com");
     expect(output).toContain("30-Second First-Read Checklist:");
     expect(output).toContain("hanson_read_page");
+    expect(output).toContain("hansonhub service install");
 
     // Verify default profile, active client, and read-only policy were created in daemon store.
     expect(store.listProfiles()).toHaveLength(1);
@@ -441,8 +442,8 @@ describe("hansonhub update --check", () => {
     expect(npmUpdate.latestVersion).toBe("0.2.0");
     expect(npmUpdate.source).toBe("npm");
     const humanUpdate = formatUpdateResult(npmUpdate, false);
-    expect(humanUpdate).toContain("npm i -g hansonhub@latest");
-    expect(humanUpdate).toContain("npx hansonhub@latest up");
+    expect(humanUpdate).toContain("npm i -g @hansonhub/cli@latest");
+    expect(humanUpdate).toContain("npx @hansonhub/cli@latest up");
 
     // 2. npm 404 falls back to GitHub Releases
     const ghFallback = await checkForUpdates({
@@ -476,8 +477,8 @@ describe("hansonhub update --check", () => {
       upgradeCommands: string[];
     };
     expect(offlinePayload.status).toBe("offline");
-    expect(offlinePayload.upgradeCommands).toContain("npm i -g hansonhub@latest");
-    expect(offlinePayload.upgradeCommands).toContain("npx hansonhub@latest up");
+    expect(offlinePayload.upgradeCommands).toContain("npm i -g @hansonhub/cli@latest");
+    expect(offlinePayload.upgradeCommands).toContain("npx @hansonhub/cli@latest up");
   });
 });
 

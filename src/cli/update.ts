@@ -1,10 +1,13 @@
 import { CLI_VERSION } from "./args.ts";
 
 const DEFAULT_UPDATE_TIMEOUT_MS = 4_000;
-const DEFAULT_NPM_LATEST_URL = "https://registry.npmjs.org/hansonhub/latest";
+const DEFAULT_NPM_LATEST_URL = "https://registry.npmjs.org/@hansonhub/cli/latest";
 const DEFAULT_GITHUB_LATEST_URL = "https://api.github.com/repos/kxnghans/HansOnHub/releases/latest";
 
-export const UPGRADE_COMMANDS = ["npm i -g hansonhub@latest", "npx hansonhub@latest up"] as const;
+export const UPGRADE_COMMANDS = [
+  "npm i -g @hansonhub/cli@latest",
+  "npx @hansonhub/cli@latest up",
+] as const;
 
 export interface UpdateCheckOptions {
   currentVersion?: string;
@@ -25,9 +28,12 @@ export interface UpdateCheckResult {
   error: string | null;
 }
 
-function normalizeSemver(raw: string): [number, number, number] | null {
-  const cleaned = raw.trim().replace(/^v/i, "").split("-")[0] ?? "";
-  const parts = cleaned.split(".");
+function parseSemver(raw: string): { core: [number, number, number]; prerelease: string | null } | null {
+  const cleaned = raw.trim().replace(/^v/i, "");
+  const hyphenIndex = cleaned.indexOf("-");
+  const coreStr = hyphenIndex >= 0 ? cleaned.slice(0, hyphenIndex) : cleaned;
+  const prerelease = hyphenIndex >= 0 ? cleaned.slice(hyphenIndex + 1) || null : null;
+  const parts = coreStr.split(".");
   if (parts.length !== 3) {
     return null;
   }
@@ -35,21 +41,21 @@ function normalizeSemver(raw: string): [number, number, number] | null {
   if (nums.some((n) => !Number.isInteger(n) || n < 0)) {
     return null;
   }
-  return [nums[0] ?? 0, nums[1] ?? 0, nums[2] ?? 0];
+  return { core: [nums[0] ?? 0, nums[1] ?? 0, nums[2] ?? 0], prerelease };
 }
 
 /**
- * Compare two semver strings (`major.minor.patch`).
+ * Compare two semver strings (`major.minor.patch` with optional `-prerelease`).
  * Returns 1 if `a > b`, -1 if `a < b`, 0 if equal or unparseable.
  */
 export function compareSemver(a: string, b: string): -1 | 0 | 1 {
-  const pa = normalizeSemver(a);
-  const pb = normalizeSemver(b);
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
   if (!pa || !pb) {
     return 0;
   }
   for (let i = 0; i < 3; i += 1) {
-    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    const diff = (pa.core[i] ?? 0) - (pb.core[i] ?? 0);
     if (diff > 0) {
       return 1;
     }
@@ -57,7 +63,16 @@ export function compareSemver(a: string, b: string): -1 | 0 | 1 {
       return -1;
     }
   }
-  return 0;
+  if (pa.prerelease === pb.prerelease) {
+    return 0;
+  }
+  if (pa.prerelease === null) {
+    return 1;
+  }
+  if (pb.prerelease === null) {
+    return -1;
+  }
+  return pa.prerelease.localeCompare(pb.prerelease, undefined, { numeric: true }) > 0 ? 1 : -1;
 }
 
 async function fetchJsonWithTimeout(
@@ -107,7 +122,7 @@ export async function checkForUpdates(
     const npmRes = await fetchJsonWithTimeout(npmUrl, fetchImpl, timeoutMs);
     if (npmRes.ok && typeof npmRes.data === "object" && npmRes.data !== null) {
       const versionRaw = (npmRes.data as { version?: unknown }).version;
-      if (typeof versionRaw === "string" && normalizeSemver(versionRaw) !== null) {
+      if (typeof versionRaw === "string" && parseSemver(versionRaw) !== null) {
         const latestVersion = versionRaw.trim().replace(/^v/i, "");
         const updateAvailable = compareSemver(latestVersion, currentVersion) > 0;
         return {
@@ -116,7 +131,7 @@ export async function checkForUpdates(
           updateAvailable,
           source: "npm",
           status: updateAvailable ? "update_available" : "up_to_date",
-          releaseUrl: `https://www.npmjs.com/package/hansonhub/v/${latestVersion}`,
+          releaseUrl: `https://www.npmjs.com/package/@hansonhub/cli/v/${latestVersion}`,
           upgradeCommands: UPGRADE_COMMANDS,
           error: null,
         };
@@ -135,7 +150,7 @@ export async function checkForUpdates(
     if (ghRes.ok && typeof ghRes.data === "object" && ghRes.data !== null) {
       const tagRaw = (ghRes.data as { tag_name?: unknown }).tag_name;
       const htmlUrl = (ghRes.data as { html_url?: unknown }).html_url;
-      if (typeof tagRaw === "string" && normalizeSemver(tagRaw) !== null) {
+      if (typeof tagRaw === "string" && parseSemver(tagRaw) !== null) {
         const latestVersion = tagRaw.trim().replace(/^v/i, "");
         const updateAvailable = compareSemver(latestVersion, currentVersion) > 0;
         return {

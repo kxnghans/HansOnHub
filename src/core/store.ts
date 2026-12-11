@@ -391,6 +391,43 @@ export class SqliteStateStore implements IStateStore {
   }
 
   /**
+   * Idempotently ensure an external (OAuth-managed) client row exists with ZERO origin policies.
+   * Preserves any existing row (including `revokedAt`) and uses a non-matchable placeholder hash
+   * so external clients can never authenticate via direct loopback `Bearer hsn_...` tokens.
+   */
+  public ensureExternalClient(clientId: string, name: string): ClientRecord {
+    const parsedId = SafeIdentifierSchema.safeParse(clientId);
+    if (!parsedId.success) {
+      throw new HansonError("VALIDATION_ERROR", "External clientId contains invalid characters");
+    }
+
+    const existing = this.getClient(parsedId.data);
+    if (existing) {
+      return existing;
+    }
+
+    const trimmedName = name.trim().slice(0, 80) || parsedId.data;
+    const parsedName = DisplayNameSchema.safeParse(trimmedName);
+    const safeName = parsedName.success ? parsedName.data : parsedId.data;
+    const createdAt = nowIso();
+    const placeholderHash = `oauth-managed:${sha256Hex(parsedId.data)}`;
+
+    // INSERT OR IGNORE avoids concurrent first-request races and never overwrites a revoked row.
+    this.db
+      .query(
+        `INSERT OR IGNORE INTO clients (id, name, token_prefix, token_hash, created_at, revoked_at)
+         VALUES (?, ?, 'oauth', ?, ?, NULL)`
+      )
+      .run(parsedId.data, safeName, placeholderHash, createdAt);
+
+    const record = this.getClient(parsedId.data);
+    if (!record) {
+      throw new HansonError("INTERNAL_ERROR", "Failed to provision external OAuth client");
+    }
+    return record;
+  }
+
+  /**
    * Verify a bearer token against stored SHA-256 digests using constant-time comparison.
    * Rejects empty, malformed, unknown, or revoked client tokens.
    */

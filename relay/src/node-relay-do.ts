@@ -301,9 +301,15 @@ export class NodeRelayDO {
     return "free";
   }
 
-  /** Resolve active tier limits for the live daemon socket (hibernation-safe, default `free`). */
-  private resolveTierLimits(daemonSocket: RelayDurableSocket): RelayTierLimits {
-    const tier = this.getActiveTier(daemonSocket);
+  /** Resolve active tier limits, preferring a worker-verified request tier over socket attachment. */
+  private resolveTierLimits(
+    daemonSocket: RelayDurableSocket,
+    verifiedRequestTier?: string | null
+  ): RelayTierLimits {
+    const tier =
+      verifiedRequestTier && verifiedRequestTier.trim().length > 0
+        ? normalizeRelayTier(verifiedRequestTier)
+        : this.getActiveTier(daemonSocket);
     const baseLimits = RELAY_TIER_LIMITS[tier];
     return {
       maxRequestsPerMinute: this.overrideMaxRequestsPerMinute ?? baseLimits.maxRequestsPerMinute,
@@ -376,7 +382,10 @@ export class NodeRelayDO {
       );
     }
 
-    const limits = this.resolveTierLimits(daemonSocket);
+    const limits = this.resolveTierLimits(
+      daemonSocket,
+      request.headers.get(RELAY_INTERNAL_TIER_HEADER)
+    );
     const nowMs = this.now();
 
     // Enforce sliding-window fair-use rate limit before reading request bodies.

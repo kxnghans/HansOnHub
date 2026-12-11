@@ -101,6 +101,23 @@ export class FakeStateStore implements IStateStore {
     return { client, token };
   }
 
+  public ensureExternalClient(clientId: string, name: string): ClientRecord {
+    const normalizedId = clientId.trim().toLowerCase();
+    const existing = this.clients.get(normalizedId);
+    if (existing) {
+      return existing;
+    }
+    const client: ClientRecord = {
+      id: normalizedId,
+      name: name.trim().slice(0, 80) || normalizedId,
+      tokenPrefix: "oauth",
+      createdAt: new Date().toISOString(),
+      revokedAt: null,
+    };
+    this.clients.set(normalizedId, client);
+    return client;
+  }
+
   public verifyClientToken(bearerToken: string): ClientRecord | null {
     const clientId = this.tokenToClientId.get(bearerToken);
     if (!clientId) {
