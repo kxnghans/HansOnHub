@@ -1,0 +1,1359 @@
+/*
+ * HansOnHub base reset, Swiss 1px chrome, icons, buttons, badges,
+ * reusable containers, and responsive shell layout.
+ */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  background: var(--bg);
+  color: var(--ink);
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--ink);
+  font: 15px/1.6 var(--font-sans);
+  text-rendering: optimizeLegibility;
+  transition:
+    background-color var(--dur-med) var(--ease-out),
+    color var(--dur-med) var(--ease-out);
+}
+
+button,
+select,
+input,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button,
+a,
+select {
+  -webkit-tap-highlight-color: transparent;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+button {
+  cursor: pointer;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+main:focus {
+  outline: none;
+}
+
+img {
+  display: block;
+  max-width: 100%;
+}
+
+h1,
+h2,
+h3,
+h4,
+p,
+figure {
+  margin: 0;
+}
+
+h1,
+h2 {
+  font-family: var(--font-display);
+  line-height: 1.06;
+  font-weight: 650;
+  letter-spacing: -0.03em;
+}
+
+h3 {
+  line-height: 1.3;
+  font-weight: 600;
+}
+
+code,
+pre,
+kbd,
+.mono {
+  font-family: var(--font-mono);
+}
+
+code {
+  overflow-wrap: anywhere;
+}
+
+ul,
+ol {
+  padding-inline-start: 20px;
+  margin-block: var(--s-2) 0;
+}
+
+li + li {
+  margin-top: var(--s-2);
+}
+
+/* Centralized SVG icon primitive; inherits currentColor across themes. */
+.hh-icon {
+  display: inline-block;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+
+/* Token-reactive Winged-H Globe brand emblem layers (syncs live with data-theme). */
+.hh-brand-logo {
+  display: block;
+  overflow: visible;
+}
+
+.hh-brand-logo .hh-logo-accent {
+  fill: var(--accent);
+  stroke: none;
+}
+
+.hh-brand-logo .hh-logo-contrast {
+  fill: var(--ink);
+  stroke: none;
+}
+
+/* Dark Mode: bg-colored globe meridian cuts with no ring; Light Mode: obsidian ring + grid. */
+.hh-brand-logo .hh-logo-globe-line {
+  fill: none;
+  stroke: var(--bg);
+}
+
+.hh-brand-logo .hh-logo-globe-ring {
+  fill: none;
+  stroke: none;
+}
+
+:root[data-theme="light"] .hh-brand-logo .hh-logo-globe-line,
+:root[data-theme="light"] .hh-brand-logo .hh-logo-globe-ring {
+  stroke: var(--ink);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .hh-brand-logo .hh-logo-globe-line,
+  :root:not([data-theme]) .hh-brand-logo .hh-logo-globe-ring {
+    stroke: var(--ink);
+  }
+}
+
+/* Shared frosted glass + subtle directional top-left specular rim utility. */
+.glass-surface {
+  background: var(--glass-bg);
+  backdrop-filter: blur(var(--glass-blur));
+  -webkit-backdrop-filter: blur(var(--glass-blur));
+  border: 1px solid var(--line);
+  border-top-color: color-mix(in srgb, var(--specular-border) 72%, var(--line));
+  border-left-color: color-mix(in srgb, var(--specular-border) 50%, var(--line));
+  box-shadow: var(--specular-inset), var(--shadow-sm);
+}
+
+/* Recessed neumorphic tonal well for inputs, segmented tracks, and code wells. */
+.well-inset {
+  background: var(--well-bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--well-shadow);
+}
+
+/* Sheer 32px glass squircle bay framing section and reassurance icons. */
+.icon-bay {
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  border-radius: 9px;
+  background: var(--icon-bay-bg);
+  border: 1px solid var(--icon-bay-border);
+  box-shadow: var(--specular-inset);
+  color: var(--accent);
+}
+
+.icon-bay.warn {
+  background: var(--warm-wash);
+  border-color: color-mix(in srgb, var(--warm) 36%, var(--line));
+  color: var(--warm);
+}
+
+.icon-bay.danger {
+  background: var(--danger-wash);
+  border-color: color-mix(in srgb, var(--danger) 36%, var(--line));
+  color: var(--danger);
+}
+
+.icon-bay.neutral {
+  background: var(--surface-alt);
+  border-color: var(--line);
+  color: var(--ink-muted);
+}
+
+/* Local privacy-preserving brand, browser, and domain identity strips & 1px pills. */
+.brand-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.brand-strip-label {
+  color: var(--ink-muted);
+  font: 500 12px/1.3 var(--font-mono);
+  margin-right: 4px;
+}
+
+.brand-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 30px;
+  max-width: 100%;
+  padding: 3px 10px 3px 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  box-shadow: var(--specular-inset);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.2;
+}
+
+.brand-pill-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  border-radius: 4px;
+  background: var(--surface-alt);
+  border: 1px solid var(--line);
+  color: var(--ink);
+}
+
+.brand-pill-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.browser-pill .brand-pill-icon {
+  background: var(--icon-bay-bg);
+  border-color: var(--icon-bay-border);
+  color: var(--accent);
+}
+
+.domain-pill {
+  background: var(--surface-alt);
+}
+
+.domain-pill .brand-pill-label {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+/* Deterministic local monogram tiles for arbitrary/example origins (WCAG AA+ both themes). */
+.domain-monogram {
+  font: 700 11px/1 var(--font-mono);
+  letter-spacing: -0.02em;
+}
+
+.domain-monogram[data-tone="0"] {
+  background: var(--accent-wash);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--line));
+  color: var(--accent);
+}
+
+.domain-monogram[data-tone="1"] {
+  background: var(--warm-wash);
+  border-color: color-mix(in srgb, var(--warm) 40%, var(--line));
+  color: var(--warm);
+}
+
+.domain-monogram[data-tone="2"] {
+  background: var(--surface);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+.domain-monogram[data-tone="3"] {
+  background: var(--icon-bay-bg);
+  border-color: var(--icon-bay-border);
+  color: var(--ink);
+}
+
+/* Transient async text light-sweep (Design.md §3.3): runs strictly while .is-loading is active. */
+.status-sweep {
+  display: inline-block;
+}
+
+.status-sweep.is-loading {
+  background: linear-gradient(
+    100deg,
+    var(--ink-muted) 25%,
+    var(--accent) 50%,
+    var(--ink-muted) 75%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  animation: hh-status-sweep 1.35s linear infinite;
+}
+
+.button.primary .status-sweep.is-loading {
+  background: linear-gradient(
+    100deg,
+    var(--accent-ink) 25%,
+    color-mix(in srgb, var(--accent-ink) 45%, #ffffff) 50%,
+    var(--accent-ink) 75%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+}
+
+@keyframes hh-status-sweep {
+  from {
+    background-position: 120% 0;
+  }
+  to {
+    background-position: -120% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .status-sweep.is-loading,
+  .button.primary .status-sweep.is-loading {
+    animation: none;
+    background: none;
+    color: inherit;
+    -webkit-text-fill-color: currentColor;
+  }
+}
+
+/* Screen-reader and skip-link accessibility helpers. */
+.visually-hidden,
+.skip:not(:focus) {
+  clip-path: inset(50%);
+  overflow: hidden;
+  position: absolute;
+  white-space: nowrap;
+  width: 1px;
+  height: 1px;
+}
+
+.skip:focus {
+  position: fixed;
+  z-index: 200;
+  inset: var(--s-3) auto auto var(--s-3);
+  padding: 10px 14px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm);
+  color: var(--ink);
+  box-shadow: var(--shadow-md);
+}
+
+/* Page container frame and main vertical flex region. */
+.frame {
+  width: min(var(--frame-max), calc(100% - var(--s-7)));
+  margin-inline: auto;
+}
+
+.public-main {
+  flex: 1 0 auto;
+}
+
+/* Sticky frosted-glass header bar with subtle specular bottom seam. */
+.site-head {
+  position: sticky;
+  top: 0;
+  z-index: 60;
+  border-bottom: 1px solid var(--line);
+  background: var(--header-bg);
+  backdrop-filter: blur(var(--glass-blur));
+  -webkit-backdrop-filter: blur(var(--glass-blur));
+  box-shadow: inset 0 -1px 0 color-mix(in srgb, var(--specular-border) 35%, transparent);
+  transition:
+    background-color var(--dur-med) var(--ease-out),
+    border-color var(--dur-med) var(--ease-out);
+}
+
+.site-head-inner {
+  display: flex;
+  min-height: var(--header-h);
+  gap: var(--s-2) clamp(12px, 2vw, 24px);
+  align-items: center;
+  justify-content: space-between;
+  padding-inline: 1px;
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  font-family: var(--font-display);
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.mark,
+.brand-mark {
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+}
+
+.mark {
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm);
+  background: var(--accent-wash);
+  color: var(--accent);
+  font: 700 14px/1 var(--font-mono);
+}
+
+/* Give the unboxed Winged-H Globe clean breathing room in header and footer lockups. */
+.mark:has(.hh-brand-logo, .brand-logo-img),
+.brand-mark {
+  border: 0;
+  background: transparent;
+  padding: 0;
+}
+
+.brand-mark .hh-brand-logo,
+.brand-logo-img {
+  width: 30px;
+  height: 30px;
+  display: block;
+}
+
+.footer-lockup .brand-mark,
+.footer-lockup .brand-mark .hh-brand-logo,
+.footer-lockup .brand-logo-img {
+  width: 32px;
+  height: 32px;
+}
+
+.site-nav {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.site-nav a {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  color: var(--ink-muted);
+  font-size: 13.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition:
+    color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out);
+}
+
+.site-nav a:hover {
+  color: var(--ink);
+  background: var(--surface-alt);
+}
+
+.site-nav a[aria-current="page"] {
+  color: var(--accent);
+  background: var(--accent-wash);
+  font-weight: 600;
+}
+
+.head-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  max-width: 100%;
+}
+
+/* Theme mode button cycling system -> light -> dark. */
+.theme-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink-muted);
+  font: 500 12px/1 var(--font-mono);
+  white-space: nowrap;
+  transition:
+    color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out);
+}
+
+.theme-toggle:hover {
+  color: var(--ink);
+  border-color: var(--line-strong);
+  background: var(--surface-alt);
+}
+
+.theme-toggle-label {
+  text-transform: capitalize;
+}
+
+/* Desktop "More" disclosure menu (Recipes, Releases, Roadmap). */
+.nav-more {
+  position: relative;
+}
+
+.nav-more > summary {
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  color: var(--ink-muted);
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out);
+}
+
+.nav-more > summary::-webkit-details-marker {
+  display: none;
+}
+
+.nav-more > summary:hover,
+.nav-more[open] > summary {
+  color: var(--ink);
+  background: var(--surface-alt);
+}
+
+.nav-more-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 90;
+  min-width: 176px;
+  display: grid;
+  gap: 2px;
+  padding: 6px;
+  border: 1px solid var(--line-strong);
+  border-top-color: color-mix(in srgb, var(--specular-border) 75%, var(--line-strong));
+  border-left-color: color-mix(in srgb, var(--specular-border) 50%, var(--line-strong));
+  border-radius: var(--radius-md);
+  background: var(--glass-bg-dense);
+  backdrop-filter: blur(var(--glass-blur));
+  -webkit-backdrop-filter: blur(var(--glass-blur));
+  box-shadow: var(--specular-inset), var(--shadow-md);
+}
+
+.nav-more-menu a {
+  width: 100%;
+  justify-content: space-between;
+}
+
+/* Quiet right-side Beta Console link inside header utility cluster. */
+.head-console-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 0 11px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition:
+    color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out);
+}
+
+.head-console-link:hover,
+.head-console-link[aria-current="page"] {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-wash);
+}
+
+/* Mobile menu button and collapsible route + theme drawer (<= 860px). */
+.nav-menu-toggle {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink);
+  transition:
+    border-color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out);
+}
+
+.nav-menu-toggle:hover {
+  border-color: var(--line-strong);
+  background: var(--surface-alt);
+}
+
+.site-mobile-drawer {
+  border-top: 1px solid var(--line);
+  background: var(--glass-bg-dense);
+  backdrop-filter: blur(var(--glass-blur));
+  -webkit-backdrop-filter: blur(var(--glass-blur));
+  box-shadow: var(--specular-inset), var(--shadow-md);
+  padding: var(--s-3) 0 var(--s-4);
+}
+
+.site-mobile-drawer[hidden] {
+  display: none;
+}
+
+.site-mobile-drawer-nav {
+  display: grid;
+  gap: 2px;
+}
+
+.site-mobile-drawer-nav a {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  color: var(--ink-muted);
+  font-size: 15px;
+  font-weight: 500;
+  transition:
+    color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out);
+}
+
+.site-mobile-drawer-nav a:hover,
+.site-mobile-drawer-nav a[aria-current="page"] {
+  color: var(--accent);
+  background: var(--accent-wash);
+}
+
+.site-mobile-drawer-theme {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-3);
+  margin-top: var(--s-3);
+  padding-top: var(--s-3);
+  border-top: 1px solid var(--line);
+  color: var(--ink-muted);
+  font-size: 13.5px;
+}
+
+.site-mobile-drawer-theme .theme-toggle {
+  width: auto;
+  padding: 0 12px;
+}
+
+.site-mobile-drawer-theme .theme-toggle-label {
+  display: inline;
+}
+
+/* Grounded opaque tactile button hierarchy, links, text styles, and semantic badges. */
+.button,
+.btn {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 7px;
+  min-height: 40px;
+  padding: 8px 15px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 1.25;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: var(--btn-press-shadow);
+  transition:
+    color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
+}
+
+.button:hover:not(:disabled),
+.btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--surface-alt);
+}
+
+.button:active:not(:disabled),
+.btn:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow: none;
+}
+
+.button.primary,
+.btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  box-shadow: var(--btn-primary-shadow);
+}
+
+.button.primary:hover:not(:disabled),
+.btn.primary:hover:not(:disabled) {
+  background: var(--accent);
+  border-color: var(--accent);
+  opacity: 0.92;
+}
+
+.button.primary:active:not(:disabled),
+.btn.primary:active:not(:disabled) {
+  box-shadow: none;
+}
+
+.button.ghost,
+.btn.ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--ink-muted);
+  box-shadow: none;
+}
+
+.button.ghost:hover:not(:disabled),
+.btn.ghost:hover:not(:disabled) {
+  background: var(--surface-alt);
+  border-color: var(--line);
+  color: var(--ink);
+}
+
+.button.small,
+.btn.small {
+  min-height: 34px;
+  padding: 6px 11px;
+  font-size: 13px;
+}
+
+.button.danger,
+.btn.danger {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 44%, var(--line));
+  background: var(--danger-wash);
+  box-shadow: none;
+}
+
+.button.danger:hover:not(:disabled),
+.btn.danger:hover:not(:disabled) {
+  border-color: var(--danger);
+}
+
+.button:disabled,
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-2) var(--s-3);
+}
+
+.text-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 36px;
+  padding-block: 6px;
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  text-underline-offset: 4px;
+  transition:
+    color var(--dur-fast) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out);
+}
+
+.text-link:hover {
+  text-decoration-color: var(--accent);
+}
+
+.eyebrow {
+  color: var(--accent);
+  font: 500 12px/1.4 var(--font-mono);
+  letter-spacing: 0.02em;
+}
+
+.muted {
+  color: var(--ink-muted);
+}
+
+.lede {
+  max-width: 62ch;
+  color: var(--ink-muted);
+  font-size: clamp(15.5px, 1.45vw, 18px);
+  line-height: 1.55;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: max-content;
+  max-width: 100%;
+  padding: 3px 8px;
+  background: var(--surface-alt);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  font: 500 12px/1.35 var(--font-mono);
+  color: var(--ink-muted);
+}
+
+.badge.good {
+  color: var(--accent);
+  background: var(--accent-wash);
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--line));
+}
+
+.badge.warn {
+  color: var(--warm);
+  background: var(--warm-wash);
+  border-color: color-mix(in srgb, var(--warm) 36%, var(--line));
+}
+
+.badge.danger {
+  color: var(--danger);
+  background: var(--danger-wash);
+  border-color: color-mix(in srgb, var(--danger) 36%, var(--line));
+}
+
+/* Structural page primitives shared by public views and Beta Console. */
+.page-intro {
+  display: grid;
+  gap: var(--s-3);
+  justify-items: start;
+  padding-block: var(--s-7) var(--s-5);
+}
+
+.page-intro h1 {
+  font-size: clamp(2rem, 4.4vw, 3.6rem);
+  letter-spacing: -0.045em;
+  text-wrap: balance;
+}
+
+.page-stack {
+  display: grid;
+  gap: var(--s-5);
+  padding-bottom: var(--s-8);
+}
+
+.page-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.88fr);
+  gap: var(--s-5);
+  align-items: start;
+}
+
+.page-columns > *,
+.stack {
+  min-width: 0;
+}
+
+.stack {
+  display: grid;
+  gap: var(--s-4);
+  align-content: start;
+}
+
+.section-title {
+  font-size: clamp(22px, 2.6vw, 34px);
+  letter-spacing: -0.035em;
+}
+
+/* Swiss 1px panels, cards, grids, and segmented switches. */
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: clamp(16px, 2.2vw, 24px);
+  min-width: 0;
+  box-shadow: var(--shadow-sm);
+}
+
+.panel > * + * {
+  margin-top: var(--s-3);
+}
+
+.panel > .actions {
+  margin-top: var(--s-4);
+}
+
+.panel h2 {
+  font-size: 20px;
+  letter-spacing: -0.025em;
+}
+
+.panel h3 {
+  font-size: 16px;
+}
+
+.cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--s-4);
+}
+
+.cards.two {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.segmented {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px;
+  background: var(--well-bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--well-shadow);
+}
+
+.segmented button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 5px 11px;
+  border-radius: calc(var(--radius-sm) - 2px);
+  border: 1px solid transparent;
+  color: var(--ink-muted);
+  background: transparent;
+  font-size: 13px;
+  font-weight: 500;
+  transition:
+    color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+.segmented button:hover {
+  color: var(--ink);
+}
+
+.segmented button:active {
+  transform: translateY(1px);
+}
+
+.segmented button[aria-pressed="true"] {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+  background: var(--surface);
+  box-shadow: var(--btn-press-shadow);
+  font-weight: 600;
+}
+
+/* Request-path flow chips, key-value specs, and tool grids. */
+.flow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-muted);
+  font: 12.5px/1.35 var(--font-mono);
+}
+
+.flow b {
+  border: 1px solid var(--line);
+  background: var(--surface-alt);
+  padding: 5px 9px;
+  border-radius: var(--radius-sm);
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.flow-sep {
+  color: var(--ink-muted);
+}
+
+.key-values {
+  margin: 0;
+}
+
+.key-values > div {
+  display: grid;
+  grid-template-columns: minmax(7rem, 0.45fr) minmax(0, 1fr);
+  gap: var(--s-3);
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+}
+
+.key-values > div:first-child {
+  border-top: 0;
+  padding-top: 0;
+}
+
+.key-values dt {
+  color: var(--ink-muted);
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
+.key-values dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+
+.tool-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--s-3);
+}
+
+.tool-card {
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-alt);
+  display: grid;
+  gap: 6px;
+  align-content: start;
+}
+
+.tool-card code {
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.tool-card p {
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+/* Token-driven code terminal blocks (seamless in Light & Dark modes). */
+.terminal {
+  overflow: hidden;
+  padding: 0;
+}
+
+.terminal .bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-2);
+  border-bottom: 1px solid var(--line);
+  padding: 8px 12px 8px 14px;
+  color: var(--ink-muted);
+  background: var(--surface-alt);
+  font: 12.5px/1.35 var(--font-mono);
+}
+
+.terminal .bar-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.terminal pre {
+  margin: 0;
+  padding: 14px 16px;
+  background: var(--code-bg);
+  color: var(--code-ink);
+  white-space: pre;
+  overflow-x: auto;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.terminal-wrap pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Architectural two-zone closing footer (brand + next-action bridge, clean link columns). */
+.site-footer {
+  color: var(--ink-muted);
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+  padding-block: var(--s-6) var(--s-5);
+  font-size: 13.5px;
+}
+
+.footer-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+  gap: var(--s-6);
+  align-items: start;
+}
+
+.footer-brand-zone {
+  display: grid;
+  justify-items: start;
+  gap: var(--s-3);
+  max-width: 38ch;
+}
+
+.footer-lockup {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+
+.footer-tagline {
+  color: var(--ink-muted);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+.footer-cta {
+  margin-top: var(--s-1);
+}
+
+.footer-nav-zones {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(120px, 1fr));
+  gap: var(--s-5);
+}
+
+.footer-col {
+  display: grid;
+  gap: var(--s-2);
+  align-content: start;
+}
+
+.footer-col-title {
+  color: var(--ink);
+  font: 600 12px/1.3 var(--font-mono);
+}
+
+.footer-col-links {
+  display: grid;
+  gap: 4px;
+}
+
+.footer-col-links a {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: fit-content;
+  min-height: 30px;
+  color: var(--ink-muted);
+  transition: color var(--dur-fast) var(--ease-out);
+}
+
+.footer-col-links a:hover {
+  color: var(--accent);
+}
+
+.footer-bottom {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-2) var(--s-4);
+  margin-top: var(--s-5);
+  padding-top: var(--s-4);
+  border-top: 1px solid var(--line);
+  font: 12px/1.4 var(--font-mono);
+  color: var(--ink-muted);
+}
+
+.footer-inner {
+  display: flex;
+  gap: var(--s-3) var(--s-5);
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.footer-brand {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
+.footer-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-1) var(--s-4);
+}
+
+.footer-links a {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 36px;
+  padding-block: 4px;
+  transition: color var(--dur-fast) var(--ease-out);
+}
+
+.footer-links a:hover {
+  color: var(--accent);
+}
+
+/* Mid-width desktop breathing room so search, theme, and Beta Console never clip. */
+@media (max-width: 1280px) {
+  .site-head-inner {
+    gap: var(--s-2) var(--s-3);
+  }
+
+  .site-nav a,
+  .nav-more > summary {
+    padding-inline: 8px;
+  }
+
+  .head-console-link {
+    padding: 0 10px;
+  }
+}
+
+/* Tablet breakpoint: keep nav cleanly wrapped without crowding search/theme controls. */
+@media (max-width: 1120px) {
+  .frame {
+    width: min(var(--frame-max), calc(100% - var(--s-6)));
+  }
+
+  .site-head-inner {
+    flex-wrap: wrap;
+    padding-block: var(--s-2);
+    gap: var(--s-2) var(--s-4);
+  }
+
+  .site-nav {
+    order: 3;
+    width: 100%;
+    overflow-x: auto;
+    padding-top: var(--s-2);
+    border-top: 1px solid var(--line);
+    scrollbar-width: none;
+  }
+
+  .site-nav::-webkit-scrollbar {
+    display: none;
+  }
+
+  .tool-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* Compact mobile header (single crisp 56px row on 390px screens). */
+@media (max-width: 860px) {
+  .site-head-inner {
+    min-height: 56px;
+    flex-wrap: nowrap;
+    padding-block: 0;
+    gap: var(--s-2);
+  }
+
+  .site-nav,
+  .head-console-link,
+  .head-controls > .theme-toggle {
+    display: none;
+  }
+
+  .nav-menu-toggle {
+    display: inline-flex;
+  }
+}
+
+/* Mobile breakpoint: clean spacing and single-column grids. */
+@media (max-width: 760px) {
+  .frame {
+    width: calc(100% - var(--s-5));
+  }
+
+  .brand {
+    font-size: 16px;
+  }
+
+  .head-cta {
+    display: none;
+  }
+
+  .page-intro {
+    padding-block: var(--s-6) var(--s-4);
+  }
+
+  .page-stack {
+    padding-bottom: var(--s-7);
+  }
+
+  .page-columns,
+  .cards,
+  .cards.two,
+  .tool-grid,
+  .footer-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .footer-grid {
+    gap: var(--s-5);
+  }
+
+  .key-values > div {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--s-1);
+  }
+}

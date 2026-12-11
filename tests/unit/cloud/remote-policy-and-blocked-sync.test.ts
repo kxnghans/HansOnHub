@@ -189,6 +189,127 @@ describe("Bidirectional remote policy sync and blocked companion origin sync", (
     ).toBeNull();
   });
 
+  test("preserves Beta Console revocation of a synced local grant across syncOnce cycles (pull before push)", async () => {
+    const dir = createTempDir();
+    const store = new SqliteStateStore(path.join(dir, "state.db"));
+    activeStores.push(store);
+    const policy = new PolicyEvaluator(store);
+    const browser = new FakeBrowserRuntime(store, policy);
+
+    store.createProfile({
+      id: "work",
+      name: "Work",
+      userDataDir: path.join(dir, "profiles", "work"),
+    });
+    const { client } = store.createClient("local-agent");
+    const localPolicy = store.upsertPolicy({
+      clientId: client.id,
+      profileId: "work",
+      origin: "https://portal.example.com",
+      readAllowed: true,
+      interactMode: "allow",
+    });
+
+    // Simulate a stateful Supabase `node_policies` table where `on_conflict=id` upserts
+    // overwrite `revoked_at` if local push runs before remote pull.
+    const supabasePolicies = new Map<
+      string,
+      {
+        id: string;
+        node_id: string;
+        client_id: string;
+        profile_id: string;
+        origin: string;
+        read_allowed: boolean;
+        interact_mode: "deny" | "approve" | "allow";
+        expires_at: string | null;
+        revoked_at: string | null;
+        source: "local" | "cloud";
+        updated_at: string;
+      }
+    >();
+
+    // Seed Supabase as if the operator clicked Revoke in Beta Console on the synced local grant.
+    supabasePolicies.set(localPolicy.id, {
+      id: localPolicy.id,
+      node_id: "node-revoke-1",
+      client_id: client.id,
+      profile_id: "work",
+      origin: "https://portal.example.com",
+      read_allowed: true,
+      interact_mode: "allow",
+      expires_at: null,
+      revoked_at: "2026-06-02T10:00:00.000Z",
+      source: "cloud",
+      updated_at: "2026-06-02T10:00:00.000Z",
+    });
+
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(typeof input === "string" ? input : input.toString());
+      const method = (init?.method ?? "GET").toUpperCase();
+
+      if (method === "PATCH" && url.pathname === "/rest/v1/nodes") {
+        return Response.json([{ id: "node-revoke-1", status: "online" }]);
+      }
+      if (method === "GET" && url.pathname === "/rest/v1/approval_requests") {
+        return Response.json([]);
+      }
+      if (method === "GET" && url.pathname === "/rest/v1/node_policies") {
+        const rows = Array.from(supabasePolicies.values()).filter((row) => row.source === "cloud");
+        return Response.json(rows);
+      }
+      if (method === "POST" && url.pathname === "/rest/v1/node_policies") {
+        const pushed = JSON.parse(String(init?.body ?? "[]")) as Array<{
+          id: string;
+          node_id: string;
+          client_id: string;
+          profile_id: string;
+          origin: string;
+          read_allowed: boolean;
+          interact_mode: "deny" | "approve" | "allow";
+          expires_at: string | null;
+          revoked_at: string | null;
+        }>;
+        for (const row of pushed) {
+          const prev = supabasePolicies.get(row.id);
+          supabasePolicies.set(row.id, {
+            ...row,
+            source: prev?.source ?? "local",
+            updated_at: "2026-06-02T10:01:00.000Z",
+          });
+        }
+        return new Response(null, { status: 201 });
+      }
+      return new Response(null, { status: 201 });
+    }) as unknown as typeof fetch;
+
+    const coordinator = new CloudSyncCoordinator({
+      config: {
+        supabaseUrl: "https://demo.supabase.co",
+        supabaseAnonKey: "sb_publishable_remote_sync_key",
+        nodeId: "node-revoke-1",
+        environment: "production",
+      },
+      accessToken: "operator-jwt-token-1234567890",
+      store,
+      browser,
+      daemonVersion: "0.1.0-beta.1",
+      fetchImpl: mockFetch,
+    });
+
+    const cycle1 = await coordinator.syncOnce();
+    expect(cycle1.synced).toBe(true);
+    expect(cycle1.appliedPolicies).toBe(1);
+    expect(store.getActivePolicy(client.id, "work", "https://portal.example.com")).toBeNull();
+    expect(supabasePolicies.get(localPolicy.id)?.revoked_at).not.toBeNull();
+
+    // A second sync cycle must also keep the policy revoked in both SQLite and Supabase.
+    const cycle2 = await coordinator.syncOnce();
+    expect(cycle2.synced).toBe(true);
+    expect(store.getActivePolicy(client.id, "work", "https://portal.example.com")).toBeNull();
+    expect(supabasePolicies.get(localPolicy.id)?.revoked_at).not.toBeNull();
+  });
+
   test("pullRemotePolicies stays zero-network in Guest Mode", async () => {
     let calls = 0;
     const client = new SupabaseControlPlaneClient(null, {
