@@ -304,9 +304,9 @@ export const INSTALL_METHODS = Object.freeze({
   npm: Object.freeze({
     key: "npm",
     label: "npx / npm",
-    badge: "Once published",
-    tone: "warn",
-    note: "Single-command launch once the npm package publishes. Use From source in the meantime.",
+    badge: "Live on npm",
+    tone: "good",
+    note: "Single-command launch via npm (@hansonhub/cli). Requires Bun >=1.2.0 and Chromium, Chrome, or Edge.",
     commandLabel: "Run with npx",
     command: COMMANDS.npxUp,
     wrap: false,
@@ -465,35 +465,41 @@ export const PLANNED_TIERS = Object.freeze([
   {
     name: "Always-On Cloud",
     price: "$29/mo",
-    badge: "Not live yet (Phase 3)",
+    badge: "Waitlist open",
     tone: "warn",
-    summary: "Planned 24/7 hosted headed Chromium with 1 dedicated static ISP IP and session health alerts.",
+    summary: "24/7 hosted headed Chromium with 1 dedicated static ISP IP and automated session health alerts.",
+    waitlistLabel: "Join waitlist",
+    waitlistHref:
+      "mailto:support@hansonhub.dev?subject=HansOnHub%20Always-On%20Cloud%20Waitlist&body=Hi%20HansOnHub%2C%0A%0APlease%20add%20me%20to%20the%20Always-On%20Cloud%20(%2429%2Fmo)%20waitlist.%0A%0APrimary%20workflow%3A%20",
   },
   {
     name: "Team Governance",
     price: "$25/seat/mo",
-    badge: "Planned (Phase 4)",
+    badge: "Waitlist open",
     tone: "",
     summary: "SSO, per-employee isolated browser vaults, organization-wide origin policies, and 1-click offboarding.",
+    waitlistLabel: "Join waitlist",
+    waitlistHref:
+      "mailto:support@hansonhub.dev?subject=HansOnHub%20Team%20Governance%20Waitlist&body=Hi%20HansOnHub%2C%0A%0APlease%20add%20our%20team%20to%20the%20Team%20Governance%20(%2425%2Fseat%2Fmo)%20waitlist.%0A%0ATeam%20size%20%26%20use%20case%3A%20",
   },
 ]);
 
 /* Chronological release entries for #releases. */
 export const RELEASES = Object.freeze([
   {
-    version: "v0.1.0 Beta",
+    version: "v0.1.0-beta.2",
     status: "Current beta",
     verification:
-      "Windows source passed the real-Chromium E2E suite, and dist/hansonhub.exe was checked with --version, doctor --json, and cloud status --json. macOS and Linux run in cross-OS CI.",
+      "Published on npm as @hansonhub/cli, live at hansonhub.dev and relay.hansonhub.dev, and verified across Ubuntu, macOS, and Windows CI plus real-Chromium E2E tests.",
     platforms: [
-      { label: "Windows: Verified locally", tone: "good" },
-      { label: "macOS: CI-tested", tone: "warn" },
-      { label: "Linux: CI-tested", tone: "warn" },
+      { label: "Windows: Verified locally + CI", tone: "good" },
+      { label: "macOS: CI-verified", tone: "good" },
+      { label: "Linux: CI-verified + E2E", tone: "good" },
     ],
     changes: [
-      "Local CLI (hansonhub), offline Guest Console, detached Chromium profiles, and 6 MCP tools over Streamable HTTP or stdio.",
-      "Exact canonical origin enforcement across loads, redirects, frames, popups, WebSockets, workers, and downloads, plus 1-click SPA companion read grants.",
-      "Live Cloudflare Workers zero-retention relay, Supabase forced-RLS control plane, 1-command node pairing, and embedded Hosted Beta Console.",
+      "Published @hansonhub/cli on npm (npx @hansonhub/cli up) with cross-platform Node-to-Bun launcher, standalone binaries, and hansonhub.dev / relay.hansonhub.dev custom domains.",
+      "Universal per-user MCP OAuth 2.1 + PKCE endpoint (https://relay.hansonhub.dev/mcp), 1-command hansonhub login pairing, and bidirectional remote origin grants.",
+      "Exact canonical origin enforcement across loads, redirects, frames, popups, WebSockets, workers, and downloads, plus 1-click SPA companion read grants and gentle anti-ban pacing.",
     ],
   },
 ]);
@@ -526,7 +532,7 @@ export const ROADMAP_PHASES = Object.freeze([
     status: "Planned",
     tone: "warn",
     outcome:
-      "Hosted 24/7 headed Chromium with 1 dedicated static ISP IP and automated session reauth alerts. Not live yet.",
+      "Hosted 24/7 headed Chromium with 1 dedicated static ISP IP and automated session reauth alerts. Join the waitlist on Pricing.",
     linkRoute: "pricing",
     linkLabel: "Compare plans",
   },

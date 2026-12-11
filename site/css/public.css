@@ -65,6 +65,36 @@
   text-wrap: balance;
 }
 
+.hero-install-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 100%;
+  padding: 6px 8px 6px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--well-bg);
+}
+
+.hero-install-icon {
+  color: var(--accent);
+  flex: none;
+}
+
+.hero-install-code {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--code-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hero-install-copy {
+  flex: none;
+  margin-left: auto;
+}
+
 .home-hero-actions {
   display: flex;
   flex-wrap: wrap;
@@ -1781,6 +1811,10 @@
 .planned-tier-price {
   font-size: 13px;
   color: var(--ink-muted);
+}
+
+.planned-tier-waitlist {
+  margin-left: auto;
 }
 
 .ownership-line {
