@@ -3293,6 +3293,65 @@ body {
   cursor: grabbing;
 }
 
+/* Graceful in-flow fallback layout when WebGL initialization is unavailable. */
+.portal-stage[data-webgl="off"] {
+  cursor: default;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding-inline: var(--hero-gutter);
+}
+
+.portal-stage[data-webgl="off"] .portal-orbit-hint {
+  display: none;
+}
+
+.portal-stage[data-webgl="off"] .portal-overlay {
+  position: relative;
+  inset: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 26px 18px;
+  max-width: 460px;
+  padding: 22px 24px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--specular-border, var(--line-strong));
+  background: color-mix(in srgb, var(--glass-bg-dense) 88%, transparent);
+  backdrop-filter: blur(var(--glass-blur));
+  -webkit-backdrop-filter: blur(var(--glass-blur));
+  box-shadow: var(--specular-inset), var(--shadow-md);
+  pointer-events: auto;
+}
+
+.portal-stage[data-webgl="off"] .portal-medallion,
+.portal-stage[data-webgl="off"] .portal-gate-tag,
+.portal-stage[data-webgl="off"] .portal-approval-callout {
+  position: relative;
+  top: auto;
+  left: auto;
+  transform: none;
+  will-change: auto;
+}
+
+.portal-stage[data-webgl="off"] .portal-agent-medallion {
+  display: inline-flex;
+}
+
+.portal-stage[data-webgl="off"] .portal-approval-callout {
+  width: 100%;
+  justify-content: center;
+}
+
+.portal-stage[data-webgl="off"] .portal-approval-callout[data-visible="false"] {
+  display: none;
+}
+
+.portal-stage[data-webgl="off"] .portal-callout-leader {
+  display: none;
+}
+
 .winged-portal-canvas {
   position: absolute;
   inset: 0;
@@ -3647,17 +3706,19 @@ body {
 
 .portal-callout-line {
   width: 0;
-  height: 24px;
+  height: 18px;
   border-left: 1.5px dotted var(--callout-tone);
-  opacity: 0.9;
+  opacity: 0.92;
 }
 
 .portal-callout-anchor {
-  width: 5px;
-  height: 5px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: var(--callout-tone);
-  box-shadow: 0 0 8px color-mix(in srgb, var(--callout-tone) 70%, transparent);
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--callout-tone) 24%, transparent),
+    0 0 10px color-mix(in srgb, var(--callout-tone) 76%, transparent);
 }
 
 /* Ultra-minimal 3-dot state indicator at the bottom of the open hero. */
@@ -4220,6 +4281,14 @@ body {
     height: clamp(320px, 48vw, 410px);
   }
 
+  .portal-stage[data-webgl="off"] {
+    justify-content: center;
+    height: auto;
+    min-height: 160px;
+    padding-inline: 0;
+    margin-bottom: 0;
+  }
+
   /* Avoid opaque vignette seam across ambient hero glow on stacked tablet/mobile layouts. */
   .portal-stage::after {
     display: none;
@@ -4293,6 +4362,12 @@ body {
     margin-bottom: 72px;
   }
 
+  .portal-gate-tag {
+    padding: 2px 7px;
+    font-size: 9.5px;
+    gap: 5px;
+  }
+
   /* Keep narrow mobile 3D stage razor-clean: active agent -> Winged-H Globe -> 3D glass card. */
   .portal-medallion[data-active="false"],
   .portal-orbit-hint {
@@ -4314,6 +4389,8 @@ body {
 
   .portal-callout-leader {
     flex-direction: column-reverse;
+    align-self: flex-start;
+    transform: translateX(calc(var(--gx, 50%) - 50%));
   }
 
   .portal-callout-line {
