@@ -12,10 +12,10 @@ import { cycleTheme } from "./theme.js";
 
 const DEBOUNCE_MS = 150;
 const QUICK_ACTION_COPY = {
-  "copy-quickstart": "npx hansonhub up",
+  "copy-quickstart": "npx @hansonhub/cli up",
   "copy-agent-prompt":
-    "Run npx hansonhub init --auto (or from source: git clone https://github.com/kxnghans/HansOnHub.git && cd HansOnHub && bun install && bun run cli -- init --auto). Verify local health with hansonhub doctor --fix, print the Guest Console link, and show me the exact MCP server config for my assistant.",
-  "copy-mcp-url": "https://hansonhub-relay.hansoncreation.workers.dev/mcp",
+    "Run npx @hansonhub/cli init --auto (or from source: git clone https://github.com/kxnghans/HansOnHub.git && cd HansOnHub && bun install && bun run cli -- init --auto). Verify local health with hansonhub doctor --fix, print the Guest Console link, and show me the exact MCP server config for my assistant.",
+  "copy-mcp-url": "https://relay.hansonhub.dev/mcp",
 };
 
 /* Check if the active event target is an editable form control so "/" never hijacks typing. */

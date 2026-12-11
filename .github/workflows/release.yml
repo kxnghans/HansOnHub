@@ -101,3 +101,42 @@ jobs:
             release-assets/hansonhub-macos-arm64
             release-assets/hansonhub-linux-x64
             release-assets/SHA256SUMS.txt
+
+  npm-publish:
+    name: Publish @hansonhub/cli to npm (OIDC Trusted Publishing)
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js (npm OIDC Trusted Publishing)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies and build npm bundle
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+          node bin/hansonhub.cjs --version
+
+      - name: Publish @hansonhub/cli with provenance
+        shell: bash
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          if [[ "$TAG_NAME" == *-* ]]; then
+            npm publish --provenance --access public --tag beta
+          else
+            npm publish --provenance --access public
+          fi

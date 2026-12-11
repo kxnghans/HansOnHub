@@ -16,7 +16,7 @@ export const CLOUD_ENVIRONMENTS = Object.freeze({
   }),
 });
 
-export const RELAY_BASE_URL = "https://hansonhub-relay.hansoncreation.workers.dev";
+export const RELAY_BASE_URL = "https://relay.hansonhub.dev";
 export const RELAY_HEALTH_URL = `${RELAY_BASE_URL}/health`;
 export const RELAY_MCP_URL = `${RELAY_BASE_URL}/mcp`;
 export const CLI_LOGIN_COMMAND = "hansonhub login";
@@ -475,7 +475,7 @@ export async function probeRelayHealth() {
       return {
         status: "offline",
         label: "Relay unreachable",
-        detail: "Could not reach hansonhub-relay.hansoncreation.workers.dev.",
+        detail: "Could not reach relay.hansonhub.dev.",
         tone: "danger",
       };
     }

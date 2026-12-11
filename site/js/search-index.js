@@ -357,7 +357,7 @@ const RAW_CATALOG = [
     id: "action-copy-quickstart",
     category: "Quick Actions",
     title: "Copy Quick Start Command",
-    subtitle: "Copies npx hansonhub up to your clipboard",
+    subtitle: "Copies npx @hansonhub/cli up to your clipboard",
     description:
       "Start the local HansOnHub daemon and Guest Console right away with a single terminal command.",
     keywords: ["copy", "npx", "quickstart", "command", "up", "terminal", "install"],
@@ -384,7 +384,7 @@ const RAW_CATALOG = [
     title: "Copy Universal MCP OAuth URL",
     subtitle: "Copies the Cloudflare Workers /mcp endpoint",
     description:
-      "Copies https://hansonhub-relay.hansoncreation.workers.dev/mcp for OAuth 2.1 + PKCE MCP clients.",
+      "Copies https://relay.hansonhub.dev/mcp for OAuth 2.1 + PKCE MCP clients.",
     keywords: ["copy", "url", "mcp", "oauth", "relay", "endpoint"],
     action: "copy-mcp-url",
     icon: "key",

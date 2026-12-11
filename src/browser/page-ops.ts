@@ -431,22 +431,24 @@ export async function navigatePage(params: {
     let settledOrigin = finalOrigin;
     let authStatus = await detectPageAuthStatus(page, httpStatus);
 
+    // Check unconditionally for a client-side redirect blocked during detectPageAuthStatus
+    // (a blocked navigation leaves page.url() unchanged at settledUrl).
+    const midBlockedDoc = interceptor.getLastBlockedDocument();
+    if (midBlockedDoc) {
+      await resetPageToBlank(page);
+      tab.lastHttpStatus = null;
+      interceptor.clearLastBlocked();
+      throw buildBlockedRedirectError({
+        message: "Client-side redirect blocked by origin policy",
+        blockedOrigin: midBlockedDoc.origin,
+        fallbackReasonCode: midBlockedDoc.reasonCode,
+        redirectUrl: lastRedirectLocation,
+      });
+    }
+
     // Re-sync URL/policy if an SPA ran history.replaceState or redirected while detectPageAuthStatus ran.
     const postAuthUrl = page.url();
     if (postAuthUrl !== settledUrl) {
-      const midBlockedDoc = interceptor.getLastBlockedDocument();
-      if (midBlockedDoc) {
-        await resetPageToBlank(page);
-        tab.lastHttpStatus = null;
-        interceptor.clearLastBlocked();
-        throw buildBlockedRedirectError({
-          message: "Client-side redirect blocked by origin policy",
-          blockedOrigin: midBlockedDoc.origin,
-          fallbackReasonCode: midBlockedDoc.reasonCode,
-          redirectUrl: lastRedirectLocation,
-        });
-      }
-
       const postAuthOrigin = safeCanonicalOrigin(postAuthUrl);
       const postAuthCheck = policy.evaluateNavigation(clientId, profileId, postAuthUrl);
       if (!postAuthOrigin || !postAuthCheck.allowed) {
@@ -472,13 +474,15 @@ export async function navigatePage(params: {
     // For HTTP 200 shells that have not yet shown a login wall, allow brief SPA hydration
     // so client-side route transitions or mounted password forms are caught on navigate().
     if (httpStatus === 200 && authStatus !== "needs_reauth") {
+      // If evaluation throws (e.g., execution context destroyed by an active client-side redirect),
+      // treat the page as hydrating so we still settle and inspect blocked redirect records.
       const mayHydrate = await page
         .evaluate(
           () =>
             document.scripts.length > 0 ||
             document.querySelector('meta[http-equiv="refresh" i]') !== null
         )
-        .catch(() => false);
+        .catch(() => true);
 
       if (mayHydrate) {
         await page
@@ -524,6 +528,18 @@ export async function navigatePage(params: {
     }
 
     const rawTitle = await page.title().catch(() => "");
+    const finalBlockedDoc = interceptor.getLastBlockedDocument();
+    if (finalBlockedDoc) {
+      await resetPageToBlank(page);
+      tab.lastHttpStatus = null;
+      interceptor.clearLastBlocked();
+      throw buildBlockedRedirectError({
+        message: "Client-side redirect blocked by origin policy",
+        blockedOrigin: finalBlockedDoc.origin,
+        fallbackReasonCode: finalBlockedDoc.reasonCode,
+        redirectUrl: lastRedirectLocation,
+      });
+    }
     const { value: title } = truncateText(rawTitle.trim(), MAX_TITLE_CHARS);
 
     return {

@@ -5,7 +5,7 @@
  * and reconciled beta relay limits.
  */
 
-export const RELAY_BASE_URL = "https://hansonhub-relay.hansoncreation.workers.dev";
+export const RELAY_BASE_URL = "https://relay.hansonhub.dev";
 export const RELAY_MCP_URL = `${RELAY_BASE_URL}/mcp`;
 export const GITHUB_REPO_URL = "https://github.com/kxnghans/HansOnHub";
 export const GITHUB_RELEASES_URL = `${GITHUB_REPO_URL}/releases`;
@@ -13,9 +13,9 @@ export const GITHUB_RELEASES_URL = `${GITHUB_REPO_URL}/releases`;
 /* Canonical CLI commands and client configuration snippets referenced across Home and Docs. */
 export const COMMANDS = Object.freeze({
   agentPrompt:
-    "Run npx hansonhub init --auto (or from source: git clone https://github.com/kxnghans/HansOnHub.git && cd HansOnHub && bun install && bun run cli -- init --auto). Verify local health with hansonhub doctor --fix, print the Guest Console link, and show me the exact MCP server config for my assistant.",
-  npxUp: "npx hansonhub up",
-  npxInit: "npx hansonhub init --auto",
+    "Run npx @hansonhub/cli init --auto (or from source: git clone https://github.com/kxnghans/HansOnHub.git && cd HansOnHub && bun install && bun run cli -- init --auto). Verify local health with hansonhub doctor --fix, print the Guest Console link, and show me the exact MCP server config for my assistant.",
+  npxUp: "npx @hansonhub/cli up",
+  npxInit: "npx @hansonhub/cli init --auto",
   setup:
     "git clone https://github.com/kxnghans/HansOnHub.git && cd HansOnHub && bun install && bun run cli -- up",
   buildExe: "bun run build:exe\ndist\\hansonhub.exe up",

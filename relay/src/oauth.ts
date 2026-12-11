@@ -20,7 +20,7 @@ import {
 export type RelayFetchFn = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
-const OAUTH_AUTHORIZATION_ENDPOINT = "https://hansonhub.pages.dev/#oauth";
+const OAUTH_AUTHORIZATION_ENDPOINT = "https://hansonhub.dev/#oauth";
 const OAUTH_MAX_REQUEST_BODY_BYTES = 16 * 1024;
 const OAUTH_MAX_CLIENT_NAME_LENGTH = 80;
 const OAUTH_MAX_REDIRECT_URIS = 10;

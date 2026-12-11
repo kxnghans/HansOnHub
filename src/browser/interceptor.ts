@@ -811,6 +811,7 @@ export class ContextPolicyCoordinator {
   private readonly popupOwners = new WeakMap<Page, PagePolicyInterceptor>();
   private readonly trackedPopups = new Set<Page>();
   private readonly pageTargetIds = new WeakMap<Page, string>();
+  private readonly assignedTargetIds = new Set<string>();
   private readonly ownedTargetIds = new Map<string, PagePolicyInterceptor>();
   private readonly ownedFrameOwners = new Map<string, PagePolicyInterceptor>();
   private readonly popupTargetOwners = new Map<string, PagePolicyInterceptor>();
@@ -875,6 +876,26 @@ export class ContextPolicyCoordinator {
     this.ownedPages.set(page, interceptor);
   }
 
+  private bindPageTargetId(page: Page, targetId: string): void {
+    const previous = this.pageTargetIds.get(page);
+    if (previous === targetId && this.assignedTargetIds.has(targetId)) {
+      return;
+    }
+    if (previous && previous !== targetId) {
+      this.assignedTargetIds.delete(previous);
+    }
+    this.pageTargetIds.set(page, targetId);
+    this.assignedTargetIds.add(targetId);
+    if (!previous) {
+      page.once("close", () => {
+        const closedId = this.pageTargetIds.get(page);
+        if (closedId) {
+          this.assignedTargetIds.delete(closedId);
+        }
+      });
+    }
+  }
+
   public registerOwnedPageTarget(
     page: Page,
     interceptor: PagePolicyInterceptor,
@@ -883,7 +904,7 @@ export class ContextPolicyCoordinator {
   ): void {
     this.operatorPages.delete(page);
     this.operatorTargetIds.delete(targetId);
-    this.pageTargetIds.set(page, targetId);
+    this.bindPageTargetId(page, targetId);
     this.ownedTargetIds.set(targetId, interceptor);
     if (mainFrameId) {
       this.ownedFrameOwners.set(mainFrameId, interceptor);
@@ -934,7 +955,7 @@ export class ContextPolicyCoordinator {
   ): void {
     this.operatorPages.delete(popup);
     this.operatorTargetIds.delete(targetId);
-    this.pageTargetIds.set(popup, targetId);
+    this.bindPageTargetId(popup, targetId);
     this.popupTargetOwners.set(targetId, owner);
     if (mainFrameId) {
       this.ownedFrameOwners.set(mainFrameId, owner);
@@ -981,6 +1002,7 @@ export class ContextPolicyCoordinator {
 
     this.deferredNewPages.length = 0;
     this.ownedPages.clear();
+    this.assignedTargetIds.clear();
     this.ownedTargetIds.clear();
     this.ownedFrameOwners.clear();
     this.popupTargetOwners.clear();
@@ -1150,7 +1172,61 @@ export class ContextPolicyCoordinator {
   }
 
   private async fetchPageTargetMetadata(page: Page): Promise<CdpTargetMetadata | null> {
-    if (page.isClosed() || typeof this.context.newCDPSession !== "function") {
+    if (page.isClosed()) {
+      return null;
+    }
+
+    // Fast path: resolve via the browser-level CDP session (`Target.getTargets`) so we never
+    // stall `context.newCDPSession(page)` while `context.route` is pausing a brand-new tab's
+    // initial navigation on Linux/macOS Chromium.
+    if (this.browserCdpSession) {
+      try {
+        const snapshot = await this.browserCdpSession.send("Target.getTargets");
+        const unassignedPages: Array<{ targetId: string; url: string }> = [];
+        for (const item of snapshot.targetInfos) {
+          if (!item.targetId) {
+            continue;
+          }
+          this.recordTargetMetadata(item);
+          if (
+            item.type === "page" &&
+            !item.url.startsWith("devtools://") &&
+            !item.url.startsWith("chrome-extension://") &&
+            !this.assignedTargetIds.has(item.targetId) &&
+            !this.ownedTargetIds.has(item.targetId) &&
+            !this.popupTargetOwners.has(item.targetId) &&
+            !this.operatorTargetIds.has(item.targetId)
+          ) {
+            unassignedPages.push({ targetId: item.targetId, url: item.url });
+          }
+        }
+
+        let matchedTargetId: string | null = null;
+        if (unassignedPages.length === 1) {
+          matchedTargetId = unassignedPages[0]!.targetId;
+        } else if (unassignedPages.length > 1) {
+          const pageUrl = page.url();
+          if (!isBlankUrl(pageUrl)) {
+            const urlMatches = unassignedPages.filter((candidate) => candidate.url === pageUrl);
+            if (urlMatches.length === 1) {
+              matchedTargetId = urlMatches[0]!.targetId;
+            }
+          }
+        }
+
+        if (matchedTargetId) {
+          const matchedMeta = this.targetMetaById.get(matchedTargetId);
+          if (matchedMeta) {
+            this.bindPageTargetId(page, matchedTargetId);
+            return matchedMeta;
+          }
+        }
+      } catch {
+        // Fall through to per-page CDP lookup below.
+      }
+    }
+
+    if (typeof this.context.newCDPSession !== "function") {
       return null;
     }
 
@@ -1160,7 +1236,7 @@ export class ContextPolicyCoordinator {
       try {
         const session = await this.context.newCDPSession(page);
         if (timedOut) {
-          await session.detach().catch(() => {});
+          void session.detach().catch(() => {});
           return null;
         }
         tempSession = session;
@@ -1170,7 +1246,7 @@ export class ContextPolicyCoordinator {
           return null;
         }
 
-        this.pageTargetIds.set(page, targetInfo.targetId);
+        this.bindPageTargetId(page, targetInfo.targetId);
         let merged = this.recordTargetMetadata({
           targetId: targetInfo.targetId,
           openerId: targetInfo.openerId,
@@ -1204,7 +1280,11 @@ export class ContextPolicyCoordinator {
         if (tempSession) {
           const toDetach = tempSession;
           tempSession = null;
-          await toDetach.detach().catch(() => {});
+          if (timedOut) {
+            void toDetach.detach().catch(() => {});
+          } else {
+            await toDetach.detach().catch(() => {});
+          }
         }
       }
     })();
