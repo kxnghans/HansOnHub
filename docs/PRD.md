@@ -20,46 +20,46 @@ Four boundaries keep the product focused and trustworthy:
 ## Core experience
 
 - Move from a source checkout, binary, or published npm package (`npx @hansonhub/cli init --auto`) to an approved MCP read with no HansOnHub account (target: under 1 minute, not yet benchmarked), including the copyable "Let Your Agent Set It Up" prompt on `hansonhub.dev` powered by `hansonhub init --auto`.
-- Keep the MCP surface razor-thin (currently 6 tools) to protect agent prompt caching and context economy; put setup, configuration (`hansonhub config` with OS Keychain), background supervision (`hansonhub service install`), 1-command browser pairing (`hansonhub login`), headless pairing (`hansonhub pair`), planned 1-command BYO tunnels (`hansonhub up --tunnel tailscale | cloudflared | ngrok` or `--public-url`), update checks (`hansonhub update`), and `hansonhub doctor --fix` triage in the `hansonhub` CLI and web console.
-- Offer one universal per-user MCP OAuth 2.1 + PKCE endpoint (`https://relay.hansonhub.dev/mcp`) so any OAuth-capable MCP client (Executor, Claude, Cursor, Codex) connects through a single URL and operator consent with 1-click revocation, while newly authorized OAuth clients start default-deny on the local node until origins are granted.
-- Keep browser sign-in alive across daemon restarts and report `needs_reauth` honestly when a site expires the session (including HTTP 200 SPA shells and fail-closed `SSO_REDIRECT_NEEDS_REAUTH` hints on ungranted SSO redirects). Do not promise permanent login on medical or banking portals; detect expiry via `session_status` and alert the user cleanly.
+- Keep the MCP surface razor-thin (6 tools) to protect agent prompt caching and context economy; put setup, configuration (`hansonhub config` with OS Keychain), token rotation (`hansonhub token rotate`), global pause (`hansonhub pause`), profile attach and cookie clearing (`hansonhub profile attach`, `hansonhub profile clear-cookies`), background supervision (`hansonhub service install`), 1-command browser pairing (`hansonhub login`), headless pairing (`hansonhub pair`), 1-command BYO tunnels (`hansonhub up --tunnel tailscale | cloudflared | ngrok` or `--public-url`), update checks (`hansonhub update`), and `hansonhub doctor --fix` triage in the `hansonhub` CLI and Control Portal.
+- Offer one universal per-user MCP OAuth 2.1 + PKCE endpoint (`https://relay.hansonhub.dev/mcp`, advertising fragment-free `https://hansonhub.dev/oauth`) so any OAuth-capable MCP client (Executor, Claude, Cursor, Codex) connects through a single URL and operator consent with 1-click revocation, while newly authorized OAuth clients start default-deny on the local node until origins are granted.
+- Keep browser sign-in alive across daemon restarts (with opt-in per-profile `autoLaunch`) and report `needs_reauth` honestly when a site expires the session (including HTTP 200 SPA shells, blocked-auth empty shells, and fail-closed `SSO_REDIRECT_NEEDS_REAUTH` hints on ungranted SSO redirects). Do not promise permanent login on medical or banking portals; detect expiry via `session_status` and alert the user cleanly.
 - Prioritize headed human sign-in plus `needs_reauth` alerts over headless password replay, because CAPTCHAs, hCaptcha, and passkeys block automated login flows. Password-manager CLI recipes (`op` for 1Password and `bw` for Bitwarden) are strictly opt-in for non-CAPTCHA TOTP portals and require vault-lock and user-presence testing before automation. See [runtime and policy](review.md#browser-runtime-policy-edge-cases-and-security-boundaries).
 - Isolate each client in its own browser tab, preserve manually opened operator tabs via CDP opener tracking, and protect operator accounts with gentle anti-ban interaction pacing (`350ms` default per `(profileId, origin)` free in MIT core). Proactive session-health heartbeats (`Healthy` / `Expiring` / `Needs Auth`) are planned for Phase 3.
-- Let operators inspect, export, and delete stored metadata from **Data & Privacy** locally and in the hosted console. See [data and permissions](architecture.md#data-and-permissions).
+- Let operators inspect, export, and delete stored metadata from **Data & Privacy** locally and in the Control Portal. See [data and permissions](architecture.md#data-and-permissions).
 
-## Permissions, safety, and browser utility (target state)
+## Permissions, safety, and browser utility
 
 ### Tiered permissions and non-escalation
 
-Today's local daemon enforces exact-origin `readAllowed` plus `interactMode` (`deny`, `approve`, `allow`), with single-use write approvals and optional secret-free `approvalWebhookUrl` alerts. Target-state policy extends this into a unified model so humans configure policy once and agents run without nagging inside safe bounds:
+The local daemon and Control Portal enforce a unified policy model so humans configure rules once and agents run without nagging inside safe bounds:
 
-- **Three permission modes (global default + per-domain and per-action overrides)**:
+- **Three permission modes (global default plus per-domain and per-action overrides)**:
   - **Auto (Always Allow)**: Runs hands-off with zero popups for low-risk workflows (such as unattended reads or media downloads on `labs.google` or `gemini.google.com`).
-  - **Ask (1-Tap Approval)**: Pauses for human confirmation on sensitive portals or actions (such as file uploads, form submits, or payments on `mychart.org` or banking sites), with planned delivery over MCP Elicitation, Discord, Telegram, and PWA push alongside console and webhook channels.
+  - **Ask (1-Tap Approval)**: Pauses for human confirmation on sensitive portals or actions (such as file uploads, form submits, or payments on `mychart.org` or banking sites), handled via the Guest Console, Control Portal, and optional `approvalWebhookUrl` today, with MCP Elicitation, Discord, Telegram, and PWA push planned.
   - **Block (Hard Deny)**: Blocked regardless of agent request (password or 2FA changes, account deletions, and unapproved domains).
 - **Non-escalation invariant**: Humans own policy in `hansonhub.dev` or the local Guest Console. Agents run freely inside `Auto` rules across any connected MCP client and can never self-upgrade `Ask` to `Auto` or bypass `Block`.
-- **Client scopes and profile modes**: Add three client scopes (**None** default, **Some** cherry-pick, and **All non-protected** read-only paired with a **Protected** lock flag on sensitive profiles), **Locked** (default) vs. **Open Browsing** (opt-in non-sensitive read-only `*`) profile modes, and curated SPA companion-origin presets during both first-run onboarding and OAuth consent.
-- **SSRF protection**: Hard-block `file://`, `chrome://` (already enforced), plus `localhost`, `127.0.0.1`, `[::1]`, and private/link-local LAN IPs (`192.168.x`, `10.x`, `172.16.0.0/12`, `169.254.x`) by default, with explicit loopback opt-in reserved for local development and tests.
+- **Client scopes and profile modes**: Three client scopes (**None** default, **Some** cherry-pick, and **All non-protected** read-only paired with a **Protected** lock flag on sensitive profiles), **Locked** (default) vs. **Open Browsing** (opt-in non-sensitive read-only `*`) profile modes, and curated SPA companion-origin presets (Google Drive, Outlook/M365, GitHub, Notion).
+- **SSRF protection**: Hard-blocks `file://`, `chrome://`, `localhost`, `127.0.0.1`, `[::1]`, `0.0.0.0`, and private/link-local/ULA LAN ranges (`SSRF_BLOCKED`) by default, with explicit `HANSONHUB_ALLOW_LOOPBACK_ORIGINS=1` opt-in reserved for local development and tests.
 
 ### Control plane vs. data plane (uploads, downloads, and real-world actions)
 
 To cover everyday web workflows without breaking zero data custody on the relay:
 
-- **Control-plane relay only**: `relay.hansonhub.dev` passes small signed JSON commands and receipts (~1 to 2 KB control plane plus bounded screenshots). Heavy files never transit Cloudflare Workers.
-- **Sandboxed local staging + BYO cloud storage (planned Phase 2)**: Opt-in per profile (disabled by default) and strictly confined to one local staging directory (`HANSONHUB_HOME/staging/`). Pairs directly with the user's own **Google Drive, iCloud, or S3** so cookies, medical records, and media stay on the user's device and own cloud storage:
-  - **Sandboxed file uploads**: User drops a document (such as a medical PDF while traveling) into their synced iCloud or Drive folder; the remote agent sends a ~1 KB command over the relay; the local node attaches the staged file to the browser file chooser (gated by `Ask` approval on sensitive portals).
-  - **Download capture (`capture_download`)**: Intercepts browser downloads (such as `.mp4` outputs from Google Flow, Gemini, or Vids in autonomous `mediagen` pipelines, or portal PDFs/CSVs) locally into staging and optionally uploads directly from the user's machine to their Google Drive, iCloud, or S3, returning only a compact storage handle (`fileId` or local staging receipt) over the relay.
-- **Real-world browser primitives (planned Phase 2)**: Extend agent actions beyond basic clicks/typing to cover native JS dialogs (`alert`, `confirm`, `prompt`), explicit wait primitives, and policy-scoped legitimate tabs/popups while keeping unapproved popups blocked fail-closed and keeping the MCP tool surface lean.
+- **Control-plane relay only**: `relay.hansonhub.dev` passes small signed JSON commands and receipts (`2 MiB` Free control-plane payload ceiling). Heavy files never transit Cloudflare Workers.
+- **Sandboxed local staging + planned BYO cloud storage adapters**: Opt-in per profile (`stagingEnabled`, disabled by default) and strictly confined to `HANSONHUB_HOME/staging/` with path-traversal and symlink guards:
+  - **Sandboxed file uploads (`upload_file`)**: Local node attaches a staged file to the browser file chooser on a ~1 KB relay command (gated by `Ask` approval on sensitive portals).
+  - **Download capture (`capture_download`)**: Intercepts browser downloads (such as `.mp4` outputs from Google Flow, Gemini, or Vids, or portal PDFs/CSVs) locally into staging with streaming SHA-256 receipts. Direct host-to-BYO-cloud upload adapters (**Google Drive, iCloud, S3**) returning compact storage handles (`fileId` / receipt) remain planned in Phase 2.
+- **Real-world browser primitives**: `interact` covers clicks, typing, form submits, native JS dialogs (`alert`, `confirm`, `prompt`), explicit waits, and policy-scoped legitimate popups (`popupIndex`) while unapproved popups stay blocked fail-closed and the MCP tool surface stays at 6 tools.
 
 ### Human Control Portal (`hansonhub.dev`)
 
-Evolve the Hosted Beta Console (`#console`) into a five-part visual control portal with zero vendor lock-in:
+Standalone `/signin` and the 5-pillar Control Portal (`/console` and `#console`) provide zero-lock-in management across paired nodes:
 
-1. **Connected Sites & Profiles**: Visual app grid grouped by browser profile (*Personal*, *Work*) showing live status (`Connected`, `Needs Login`, `Paused`) with 1-click pause and revoke.
-2. **Nodes & Tunnels**: Each paired machine with its active transport badge (**HansOn Relay**, **Local**, **Tailscale**, **Cloudflare Tunnel**, **ngrok**) and 1-click copyable BYO tunnel commands right beside HansOn Relay.
-3. **AI Clients & Tokens**: Visual connection cards (Executor, Claude, Cursor, Codex, Gemini), scoped `hsn_` token management, and a top-bar **Pause All Nodes** global kill switch.
-4. **Live Activity & Approvals**: Real-time metadata audit feed and pending `APPROVAL_REQUIRED` cards.
-5. **Usage & Billing**: Live relay call meter (`used / cap`), active node count, and a transparent switch between Free (Local / BYO tunnels) and **Get HansOn Relay**.
+1. **Sites & Profiles**: Connected sites grouped by profile (*Personal*, *Work*) with live status, 1-click pause/revoke, and per-action `Auto`/`Ask`/`Block` policy toggles.
+2. **Nodes & Tunnels**: Paired machines with active transport badges (**HansOn Relay**, **Local**, **Tailscale**, **Cloudflare Tunnel**, **ngrok**) and 1-click copyable BYO tunnel commands beside HansOn Relay.
+3. **AI Clients**: Client connection cards (Executor, Claude, Cursor, Codex, Gemini), scope selectors (`None` / `Some` / `All non-protected`), OAuth revocation, and the top-bar **Pause All Nodes** global kill switch.
+4. **Activity & Approvals**: Metadata audit feed and pending `APPROVAL_REQUIRED` cards.
+5. **Usage & Billing**: Live relay call meter (`used / cap`), active node limits, and a transparent switch between Free (Local / BYO tunnels / Capped Free Relay) and **Get HansOn Relay**.
 
 ## Where sessions run
 
@@ -78,7 +78,7 @@ Evolve the Hosted Beta Console (`#console`) into a five-part visual control port
 HansOnHub competes on four moats:
 
 1. **Vendor neutrality**: Works across Claude, Codex, Gemini, T3 Code, OpenBot, and Executor without locking sessions to one model vendor.
-2. **Operational reliability and `hansonhub doctor --fix`**: Solves real-world failure modes (missing browsers, stale lockfiles, broken MCP client JSON, daemon reattachment, redirect-proof allowlists, companion origins, exit-node routing).
+2. **Operational reliability and `hansonhub doctor --fix`**: Solves real-world failure modes (missing browsers, stale lockfiles, broken MCP client JSON, legacy relay URLs, sync gaps, daemon reattachment, redirect-proof allowlists, companion origins, exit-node routing).
 3. **Radical trust and transparency**: MIT open-source core, zero cloud storage of cookies, passwords, or files, zero-retention relay transit, and live **Data & Privacy** inspection UIs.
 4. **Community auth and policy recipes**: Shared origin allowlist templates, read/write action rules, and opt-in TOTP portal recipes.
 
@@ -88,7 +88,7 @@ All current onboarding, concurrency, and runtime efficiency figures (1-minute lo
 
 ## Open-core licensing, monetization, and fair-use relay strategy
 
-Company arc: build, dogfood, and launch the MIT open-core on a $0 MVP budget, grow bootstrapped MRR through paid relay and Always-On Cloud tiers, and consider YC or Seed funding only after proving traction. Brand name is **HansOnHub**, live at `https://hansonhub.dev` (public site and Hosted Beta Console) and `https://relay.hansonhub.dev` (zero-retention Cloudflare Workers relay), with npm package `@hansonhub/cli` (`hansonhub`).
+Company arc: build, dogfood, and launch the MIT open-core on a $0 MVP budget, grow bootstrapped MRR through paid relay and Always-On Cloud tiers, and consider YC or Seed funding only after proving traction. Brand name is **HansOnHub**, live at `https://hansonhub.dev` (public site, standalone `/signin`, and 5-pillar Control Portal) and `https://relay.hansonhub.dev` (zero-retention Cloudflare Workers relay), with npm package `@hansonhub/cli` (`hansonhub`).
 
 ### Licensing boundary
 
@@ -98,16 +98,16 @@ Company arc: build, dogfood, and launch the MIT open-core on a $0 MVP budget, gr
 
 ### Packaging, CTAs, and relay quotas
 
-Core safety and reliability features are never paywalled: local execution, BYO tunnels (Tailscale, Cloudflare Tunnel, ngrok, custom public URL), exact origin allowlists, CDP opener tracking, and gentle anti-ban interaction pacing (`InteractionPacer`, `350ms` default) stay free forever in the MIT core.
+Core safety and reliability features are never paywalled: local execution, 1-command BYO tunnels (Tailscale, Cloudflare Tunnel, ngrok, custom public URL), exact origin allowlists, SSRF hard-blocking, tiered permissions, CDP opener tracking, and gentle anti-ban interaction pacing (`InteractionPacer`, `350ms` default) stay free forever in the MIT core.
 
-User-facing upgrade buttons use the clean CTA **"Get HansOn Relay"** rather than tiered marketing labels, while backend entitlements track internal plan tiers (`free`, `relay` / `pro`, `cloud`, `team`, `enterprise`) and access cohorts (`developer`, `beta_tester`, `public`) on `operator_accounts` alongside Stripe billing and disclosed 1-toggle opt-out PostHog CLI telemetry (zero URLs, zero PII).
+User-facing upgrade buttons use the clean CTA **"Get HansOn Relay"**, while backend entitlements on `operator_accounts` (Supabase migration `0004`) track internal plan tiers (`free`, `relay`, `pro`, `cloud`, `team`, `enterprise`) and access cohorts (`developer`, `beta_tester`, `public`) ready for Stripe billing and planned disclosed 1-toggle opt-out PostHog CLI telemetry (zero URLs, zero PII).
 
-To preserve the 30-second zero-config remote "aha" moment from any phone or cloud AI without exposing Cloudflare Workers to runaway free-tier costs, the Free tier keeps a **capped HansOn Relay** allowance instead of paywalling the relay completely on Day 1. Target starter guardrails tighten the current beta relay limits (`60 req/min`, `4` concurrent, `8 MiB` max payload, `30s` timeout, no monthly cap) by adding monthly call caps, node/profile limits, and a tighter control-plane payload ceiling on Free before public launch. Validate paid remote access only after paired-node routing and approvals run reliably in daily dogfooding.
+To preserve the 30-second zero-config remote onboarding moment from any phone or cloud AI without exposing Cloudflare Workers to runaway free-tier costs, the Free tier includes a **capped HansOn Relay** allowance enforced across Supabase (`record_and_check_relay_usage`) and `NodeRelayDO`: `1` active node, `2` profiles/node, `1,000` calls/month, `60 req/min`, `4` concurrent in-flight, `2 MiB` max control-plane payload, and `30s` timeout.
 
 | Tier | Price | Relay fair-use quota | Scope |
 | --- | --- | --- | --- |
-| Free / MIT Core | $0 | Current beta: 60 req/min, 4 concurrent, 8 MiB payload, 30s timeout. Target launch guardrails: 1 active node, 1 to 2 profiles, 500 to 1,000 relay calls/month, 30 to 60 req/min burst, 1 to 2 MB max payload, 30s timeout. | Unlimited local daemon (`127.0.0.1:4321/mcp`), 1-command BYO tunnels (`tailscale`, `cloudflared`, `ngrok`, `--public-url`), MCP tools, Guest Mode, origin policies, gentle anti-ban pacing, opt-in `op`/`bw` recipes, `hansonhub init --auto`, `hansonhub doctor --fix`, `hansonhub config`, `hansonhub login`, `hansonhub service install`, `hansonhub update`, universal MCP OAuth 2.1, and capped HansOn Relay. |
-| HansOn Relay (Pro Connect) | $15/month | 240 req/min, 8 concurrent in-flight, 16 MiB max payload (higher/unlimited monthly relay volume) | Multi-node and multi-profile managed Cloudflare relay, hosted cross-node Control Portal (remote origin grants, synced blocked companion origins, OAuth client revocation, live usage meter), remote write-action approvals, hybrid exit-node guide, and proposed 30-day audit history. |
+| Free / MIT Core | $0 | Capped Free Relay: 1 active node, 2 profiles/node, 1,000 calls/month, 60 req/min burst, 4 concurrent, 2 MiB max payload, 30s timeout. | Unlimited local daemon (`127.0.0.1:4321/mcp`), 1-command BYO tunnels (`tailscale`, `cloudflared`, `ngrok`, `--public-url`), 6 MCP tools, Guest Mode, SSRF hard-blocking, tiered policies, local staging, gentle anti-ban pacing, opt-in `op`/`bw` recipes, `hansonhub init --auto`, `doctor --fix`, `config`, `token rotate`, `pause`, `login`, `service install`, `update`, universal MCP OAuth 2.1, and capped HansOn Relay. |
+| HansOn Relay | $15/month (Stripe billing pending) | 240 req/min, 8 concurrent in-flight, 16 MiB max payload (higher/unlimited monthly relay volume) | Multi-node and multi-profile managed Cloudflare relay, hosted cross-node Control Portal (remote origin grants, synced blocked companion origins, OAuth client revocation, live usage meter), remote write-action approvals, hybrid exit-node guide, and proposed 30-day audit history. |
 | Always-On Cloud | $29/month (hypothesis) | 240 req/min, 8 concurrent in-flight, 16 MiB max payload | 1-click hosted headed Chromium container with 1 dedicated static ISP IP (not live yet; Phase 3). |
 | Team Governance | $25/seat/month (hypothesis) | 240 req/min, 8 concurrent in-flight, 16 MiB max payload | SSO/SAML, per-employee vaults (employees keep their own paid vendor SaaS seats), shared service-account profiles, org policies, compliance retention, and 1-click offboarding (Phase 4). |
 

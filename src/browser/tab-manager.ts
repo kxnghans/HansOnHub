@@ -1,4 +1,4 @@
-import type { BrowserContext, Page } from "playwright-core";
+import type { BrowserContext, Dialog, Page } from "playwright-core";
 import { HansonError, type IPolicyEvaluator } from "../contracts";
 import {
   ContextPolicyCoordinator,
@@ -6,12 +6,26 @@ import {
   type BlockedOriginTracker,
 } from "./interceptor";
 
+export interface ArmedDialogRule {
+  action: "accept" | "dismiss";
+  promptText?: string;
+}
+
+export interface HandledDialogSummary {
+  dialogType: string;
+  message: string;
+  action: "accept" | "dismiss";
+}
+
 export interface OwnedClientTab {
   profileId: string;
   clientId: string;
   page: Page;
   interceptor: PagePolicyInterceptor;
   lastHttpStatus: number | null;
+  pendingDialog: Dialog | null;
+  armedDialog: ArmedDialogRule | null;
+  lastHandledDialog: HandledDialogSummary | null;
 }
 
 /**
@@ -142,10 +156,37 @@ export class ClientTabManager {
       page,
       interceptor,
       lastHttpStatus: null,
+      pendingDialog: null,
+      armedDialog: null,
+      lastHandledDialog: null,
     };
 
     this.tabsByKey.set(key, ownedTab);
     this.ownerByPage.set(page, { profileId, clientId });
+
+    // Handle native JS alert/confirm/prompt dialogs via armed rule or hold as pendingDialog.
+    page.on("dialog", (dialog) => {
+      if (ownedTab.armedDialog) {
+        const rule = ownedTab.armedDialog;
+        ownedTab.armedDialog = null;
+        ownedTab.lastHandledDialog = {
+          dialogType: dialog.type(),
+          message: dialog.message().slice(0, 240),
+          action: rule.action,
+        };
+        if (rule.action === "accept") {
+          void dialog.accept(rule.promptText).catch(() => {});
+        } else {
+          void dialog.dismiss().catch(() => {});
+        }
+        return;
+      }
+
+      if (ownedTab.pendingDialog) {
+        void ownedTab.pendingDialog.dismiss().catch(() => {});
+      }
+      ownedTab.pendingDialog = dialog;
+    });
 
     // Arm both context routing and page CDP Fetch/WebSocket interception before returning the tab.
     await interceptor.ensureAttached();

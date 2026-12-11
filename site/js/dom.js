@@ -1,6 +1,6 @@
 /*
  * Safe DOM builders, clipboard helpers, timestamp formatting, and live-region
- * announcements shared across public views and the Hosted Beta Console.
+ * announcements shared across public views and the Control Portal.
  */
 
 import { icon } from "./icons.js";
@@ -186,7 +186,7 @@ export function flowEl(labels) {
 export function introEl(title, description = "", category = "") {
   return el(
     "div",
-    { className: "page-intro" },
+    { className: "page-intro", dataset: { scEnter: "true" } },
     category ? el("p", { className: "eyebrow", text: category }) : null,
     el("h1", { text: title }),
     description ? el("p", { className: "lede", text: description }) : null

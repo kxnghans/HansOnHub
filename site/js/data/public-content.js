@@ -2,7 +2,7 @@
  * Structured content, commands, interactive scenarios, recipes, security specs,
  * pricing deltas, release highlights, and roadmap phases for public HansOnHub views.
  * All copy avoids em/en dashes and preserves verified CLI commands, MCP tool names,
- * and reconciled beta relay limits.
+ * and reconciled Capped Free Relay + HansOn Relay limits.
  */
 
 export const RELAY_BASE_URL = "https://relay.hansonhub.dev";
@@ -24,6 +24,12 @@ export const COMMANDS = Object.freeze({
   universalMcpUrl: RELAY_MCP_URL,
   cloudStatus: "hansonhub cloud status",
   pairCli: 'hansonhub pair --node-id my-workstation --name "My Workstation"',
+  byoTunnels: [
+    "hansonhub up --tunnel tailscale",
+    "hansonhub up --tunnel cloudflared",
+    "hansonhub up --tunnel ngrok",
+    "hansonhub up --public-url https://mcp.example.com",
+  ].join("\n"),
   http: JSON.stringify(
     {
       mcpServers: {
@@ -379,7 +385,7 @@ export const RECIPES = Object.freeze([
     prompt: "Click Confirm export once the batch shows ready.",
     outcomeLabel: "Approval required",
     outcomeTitle: "Waiting for 1-click decision",
-    outcomeDetail: "Approve once in the local Guest Console or Beta Console to release this exact click.",
+    outcomeDetail: "Approve once in the local Guest Console or Control Portal to release this exact click.",
     payload: {
       code: "APPROVAL_REQUIRED",
       approvalId: "apr_example_01",
@@ -536,7 +542,7 @@ export const SECURITY_SPECS = Object.freeze({
     rows: [
       ["Response headers", "Cache-Control: no-store, X-Content-Type-Options: nosniff, and X-Frame-Options: DENY."],
       ["Node auth", "Outbound tunnels verify X-HansonHub-Relay-Secret by SHA-256 hash against Supabase node records."],
-      ["Relay quotas", "Free Beta: 1 node, 60 req/min, 8 MiB. Pro Connect: 240 req/min, 8 concurrent, 16 MiB."],
+      ["Relay quotas", "Free Relay: 1 active node, 1-2 profiles, 1,000 calls/mo, 2 MiB, 30s timeout. HansOn Relay: multi-node, 240 req/min, 16 MiB."],
     ],
   }),
   csp: Object.freeze({
@@ -567,7 +573,7 @@ export const SECURITY_MATRIX = Object.freeze([
   {
     surface: "Write interactions",
     rule: "Single-use approval binds to client, profile, origin, action, and target for one matching retry before expiry.",
-    enforcement: "Local or Beta Console",
+    enforcement: "Local or Control Portal",
     audit: "Approval ID + outcome",
   },
   {
@@ -578,7 +584,7 @@ export const SECURITY_MATRIX = Object.freeze([
   },
   {
     surface: "Opt-in relay quotas",
-    rule: "Free Beta Relay: 1 node, 60 req/min, 8 MiB. Pro Connect: 240 req/min, 8 concurrent Pro requests, 16 MiB.",
+    rule: "Capped Free Relay: 1 node, 1-2 profiles, 1,000 calls/mo, 2 MiB, 30s timeout. HansOn Relay: multi-node, 240 req/min, 16 MiB.",
     enforcement: "Workers edge + daemon",
     audit: "Zero payload storage",
   },
@@ -587,45 +593,45 @@ export const SECURITY_MATRIX = Object.freeze([
 /* Visual metric delta bars powering the 2-column architectural split on #pricing. */
 export const PRICING_DELTAS = Object.freeze([
   {
-    metric: "Managed relay nodes",
-    freeValue: "1 node",
+    metric: "Active relay nodes & profiles",
+    freeValue: "1 node · 1-2 profiles",
     freeFill: "q1",
-    proValue: "Multi-node",
+    proValue: "Multi-node · Unlimited",
     proFill: "q4",
   },
   {
-    metric: "Relay throughput",
-    freeValue: "60 req/min",
+    metric: "Monthly relay calls",
+    freeValue: "1,000 calls/mo",
     freeFill: "q1",
-    proValue: "240 req/min",
+    proValue: "High-throughput",
     proFill: "q4",
   },
   {
-    metric: "Max payload size",
-    freeValue: "8 MiB",
-    freeFill: "q2",
-    proValue: "16 MiB",
+    metric: "Payload & timeout",
+    freeValue: "2 MiB · 30s",
+    freeFill: "q1",
+    proValue: "16 MiB · Extended",
     proFill: "q4",
   },
   {
-    metric: "Write approvals",
-    freeValue: "Local",
-    freeFill: "q2",
-    proValue: "Local + remote",
+    metric: "Local & 1-command BYO tunnels",
+    freeValue: "Unlimited",
+    freeFill: "q4",
+    proValue: "Unlimited + Managed",
     proFill: "q4",
   },
 ]);
 
-/* Full Free vs Pro comparison rows inside the collapsible spec drawer on #pricing. */
+/* Full Free vs HansOn Relay comparison rows inside the collapsible spec drawer on #pricing. */
 export const PRICING_ROWS = Object.freeze([
-  ["Local and Tailscale daemon", "Unlimited", "Unlimited"],
-  ["6 MCP tools and origin allowlists", "Included", "Included"],
-  ["SPA companion read-only grants", "Included", "Included"],
-  ["Managed relay nodes", "1 node (fair-use beta)", "Multi-node managed relay"],
-  ["Relay throughput", "60 req/min", "240 req/min"],
-  ["Concurrent relay requests", "Fair-use single node", "8 concurrent Pro requests"],
-  ["Maximum payload size", "8 MiB", "16 MiB"],
-  ["Write approvals", "Local Guest Console", "Local + remote approvals"],
+  ["Local daemon & 6 MCP tools", "Unlimited", "Unlimited"],
+  ["1-command BYO tunnels (tailscale, cloudflared, ngrok, --public-url)", "Unlimited", "Unlimited"],
+  ["Exact origin allowlists & SPA companion reads", "Included", "Included"],
+  ["Hosted relay nodes", "1 active node", "Multi-node managed relay"],
+  ["Synced browser profiles", "1-2 profiles", "Unlimited profiles"],
+  ["Monthly hosted relay budget", "1,000 calls/mo", "High-throughput (240 req/min)"],
+  ["Control-plane payload & timeout", "2 MiB · 30s timeout", "16 MiB · Extended"],
+  ["Write approvals", "Local + Capped remote", "Local + multi-node remote"],
   ["Control-plane audit history", "Local SQLite audit log", "Local + 30-day hosted history"],
 ]);
 
@@ -658,8 +664,8 @@ export const PLANNED_TIERS = Object.freeze([
 /* Visual release entries for #releases. */
 export const RELEASES = Object.freeze([
   {
-    version: "v0.1.0-beta.2",
-    status: "Current beta",
+    version: "v0.1.0",
+    status: "Current release",
     platforms: [
       { label: "Win", detail: "Verified locally + CI", tone: "good" },
       { label: "macOS", detail: "CI-verified", tone: "good" },
@@ -699,13 +705,13 @@ export const ROADMAP_PHASES = Object.freeze([
   },
   {
     phase: "Phase 2",
-    title: "Zero-retention relay",
-    status: "Beta",
+    title: "HansOn Relay",
+    status: "Live",
     tone: "good",
     active: true,
-    chips: ["Workers tunnel", "Supabase RLS", "hansonhub login", "Remote approvals"],
+    chips: ["Workers tunnel", "BYO tunnels", "hansonhub login", "Remote approvals"],
     linkRoute: "console",
-    linkLabel: "Beta Console",
+    linkLabel: "Control Portal",
   },
   {
     phase: "Phase 3",

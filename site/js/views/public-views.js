@@ -12,7 +12,6 @@ import {
   cleanupSpatialVault,
   selectSpatialSession,
 } from "../components/spatial-session-vault.js";
-import { cleanupSignalScene } from "../components/signal-scene.js";
 import {
   COMMANDS,
   GITHUB_RELEASES_URL,
@@ -41,7 +40,7 @@ import {
   terminalEl,
   textLink,
 } from "../dom.js";
-import { brandLogoSvg, browserBadge, clientBadge, domainBadge, icon } from "../icons.js";
+import { brandLogoSvg, domainBadge, icon } from "../icons.js";
 
 const DOCS_PROGRESS_KEY = "hansonhub.docs.progress";
 const DOCS_STEP_KEYS = Object.freeze(["install", "connect", "firstRead"]);
@@ -95,34 +94,24 @@ const viewState = {
   lastOnRerender: null,
 };
 
-/* Supported ecosystem catalogs rotated smoothly across Act 2's 3-slot middleman bridge. */
-const ECOSYSTEM_CLIENTS = Object.freeze([
-  "Claude",
-  "Cursor",
-  "Codex",
-  "Executor",
-  "T3 Code",
-  "Gemini",
-  "Windsurf",
-  "VS Code",
-  "Cline",
-  "Zed",
-  "Any MCP client",
+/* Supported ecosystem marks rendered as flat icon rails around the 127.0.0.1 gate. */
+const RAIL_CLIENTS = Object.freeze([
+  { name: "Claude", icon: "brandClaude" },
+  { name: "Cursor", icon: "brandCursor" },
+  { name: "Codex", icon: "brandCodex" },
+  { name: "Executor", icon: "brandExecutor" },
+  { name: "Gemini", icon: "brandGemini" },
 ]);
 
-const ECOSYSTEM_BROWSERS = Object.freeze([
-  "Chrome",
-  "Brave",
-  "Edge",
-  "Arc",
-  "Vivaldi",
-  "Chromium",
-  "Opera",
+const RAIL_BROWSERS = Object.freeze([
+  { name: "Chrome", icon: "brandChrome" },
+  { name: "Brave", icon: "brandBrave" },
+  { name: "Edge", icon: "brandEdge" },
+  { name: "Arc", icon: "brandArc" },
+  { name: "Chromium", icon: "brandChromium" },
 ]);
 
-const ECOSYSTEM_SLOT_COUNT = 3;
-const ECOSYSTEM_ROTATE_MS = 3200;
-const ECOSYSTEM_FADE_MS = 220;
+const SVG_NS = "http://www.w3.org/2000/svg";
 const PIPELINE_STEP_MS = 2400;
 
 /* Switch active browser session stage (supports search and recipe deep-links). */
@@ -132,7 +121,6 @@ export function selectSignalScenario(scenarioKey) {
 
 /* Clear active ambient shader, ecosystem timers, pipeline loop, and 3D vault hooks on unmount. */
 export function cleanupPublicView() {
-  cleanupSignalScene();
   cleanupSpatialVault();
   if (typeof viewState.shaderCleanup === "function") {
     viewState.shaderCleanup();
@@ -155,12 +143,12 @@ function iconBay(name, size = 16, tone = "") {
   return el("span", { className: cls, attrs: { "aria-hidden": "true" } }, icon(name, { size }));
 }
 
-/* Compact 1-click copyable agent onboarding prompt surface shared across Docs and external callers. */
+/* Compact 1-click copyable agent onboarding surface: Copy CTA + 3-step strip + collapsible preview. */
 export function buildAgentPromptCard() {
   const copyBtn = el(
     "button",
     {
-      className: "button primary small",
+      className: "button primary",
       attrs: { type: "button" },
       dataset: { copyLabel: "Copy prompt" },
       on: {
@@ -188,19 +176,41 @@ export function buildAgentPromptCard() {
       el(
         "div",
         { className: "agent-prompt-copy" },
-        el("h2", { id: "agent-prompt-heading", text: "1-click agent onboarding prompt" }),
+        el("h2", { id: "agent-prompt-heading", text: "1-click agent onboarding" }),
         el("p", {
           className: "muted",
-          text: "Paste into Claude, Cursor, Codex, T3 Code, or Gemini to initialize, verify health, and print your MCP config.",
+          text: "Paste into Claude, Cursor, Codex, or Gemini to initialize, verify health, and print your MCP config.",
         })
       ),
       copyBtn
     ),
-    el("pre", { className: "agent-prompt-code" }, el("code", { text: COMMANDS.agentPrompt }))
+    el(
+      "div",
+      { className: "docs-step-strip", attrs: { role: "list", "aria-label": "Onboarding steps" } },
+      [
+        { num: "01", label: "Initialize", detail: "init --auto", tone: "neutral" },
+        { num: "02", label: "Verify", detail: "doctor --fix", tone: "neutral" },
+        { num: "03", label: "Configure", detail: "MCP config ready", tone: "good" },
+      ].map((step) =>
+        el(
+          "div",
+          { className: "docs-step-strip-item", attrs: { role: "listitem" }, dataset: { tone: step.tone } },
+          el("span", { className: "docs-step-strip-num mono", text: step.num }),
+          el("strong", { text: step.label }),
+          el("code", { className: "docs-step-strip-code", text: step.detail })
+        )
+      )
+    ),
+    el(
+      "details",
+      { className: "docs-prompt-preview" },
+      el("summary", null, icon("code", { size: 14 }), el("span", { text: "Preview full prompt" })),
+      el("pre", { className: "agent-prompt-code" }, el("code", { text: COMMANDS.agentPrompt }))
+    )
   );
 }
 
-/* Reusable Universal OAuth 2.1 MCP endpoint surface for Docs Connect and Beta Console. */
+/* Reusable Universal OAuth 2.1 MCP endpoint surface for Docs Connect and Control Portal. */
 export function buildUniversalMcpPanel() {
   const copyBtn = el(
     "button",
@@ -273,202 +283,144 @@ function buildCopyCmdPill(command, ariaLabel) {
 }
 
 /* -------------------------------------------------------------------------- */
-/* #home: 4 unboxed acts (Winged-H Portal -> Ecosystem -> Trust Split -> CLI) */
+/* #home: Unified Local Boundary Schematic + Compact Closing Command Strip    */
 /* -------------------------------------------------------------------------- */
 
-function buildQuietPauseAct() {
-  const clientSlots = [];
-  const browserSlots = [];
+/* Build CSP-safe inline SVG schematic illustrating Allowed reads, Gated writes, and Sealed local data. */
+function buildBoundarySvgDiagram() {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 640 168");
+  svg.setAttribute("class", "boundary-svg");
+  svg.setAttribute("role", "img");
+  svg.setAttribute(
+    "aria-label",
+    "Signal diagram: allowed reads pass through 127.0.0.1, gated writes pause for 1-click approval, and cookies stay sealed locally."
+  );
 
-  for (let i = 0; i < ECOSYSTEM_SLOT_COUNT; i += 1) {
-    clientSlots.push(
-      el(
-        "div",
-        { className: "ecosystem-slot", dataset: { swapping: "false" } },
-        clientBadge(ECOSYSTEM_CLIENTS[i], { className: "ecosystem-badge" })
-      )
-    );
-    browserSlots.push(
-      el(
-        "div",
-        { className: "ecosystem-slot", dataset: { swapping: "false" } },
-        browserBadge(ECOSYSTEM_BROWSERS[i], { className: "ecosystem-badge" })
-      )
-    );
-  }
+  const mk = (tag, attrs) => {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      node.setAttribute(k, String(v));
+    }
+    return node;
+  };
 
-  const makeConnector = () =>
+  /* Vertical 127.0.0.1 policy wall + right local workstation enclosure. */
+  svg.append(
+    mk("rect", { x: "340", y: "10", width: "292", height: "148", rx: "12", class: "bsvg-vault-zone" }),
+    mk("line", { x1: "320", y1: "8", x2: "320", y2: "160", class: "bsvg-wall-line" }),
+    /* Lane 1: Allowed reads (teal continuous line crossing 127.0.0.1). */
+    mk("line", { x1: "24", y1: "42", x2: "606", y2: "42", class: "bsvg-lane-read" }),
+    mk("circle", { cx: "24", cy: "42", r: "4", class: "bsvg-dot-read" }),
+    mk("circle", { cx: "320", cy: "42", r: "6", class: "bsvg-gate-read" }),
+    mk("circle", { cx: "606", cy: "42", r: "4", class: "bsvg-dot-read" }),
+    mk("circle", { cx: "160", cy: "42", r: "3.5", class: "bsvg-pulse-read" }),
+    /* Lane 2: Gated writes (amber line pausing at 127.0.0.1 diamond). */
+    mk("line", { x1: "24", y1: "88", x2: "312", y2: "88", class: "bsvg-lane-write" }),
+    mk("line", { x1: "328", y1: "88", x2: "606", y2: "88", class: "bsvg-lane-write-held" }),
+    mk("circle", { cx: "24", cy: "88", r: "4", class: "bsvg-dot-write" }),
+    mk("polygon", { points: "320,80 328,88 320,96 312,88", class: "bsvg-gate-write" }),
+    mk("circle", { cx: "606", cy: "88", r: "4", class: "bsvg-dot-muted" }),
+    /* Lane 3: Data held locally (sealed strictly inside right workstation box). */
+    mk("line", { x1: "358", y1: "132", x2: "606", y2: "132", class: "bsvg-lane-sealed" }),
+    mk("circle", { cx: "358", cy: "132", r: "4", class: "bsvg-dot-read" }),
+    mk("circle", { cx: "606", cy: "132", r: "4", class: "bsvg-dot-read" })
+  );
+
+  return svg;
+}
+
+function buildUnifiedBoundaryAct() {
+  const makeRailItem = (item) =>
     el(
-      "div",
-      { className: "ecosystem-connector", attrs: { "aria-hidden": "true" } },
-      el("span", { className: "ecosystem-connector-line" }),
-      icon("arrowRight", { size: 14, className: "ecosystem-connector-arrow" })
+      "span",
+      { className: "rail-mark", attrs: { title: item.name } },
+      icon(item.icon, { size: 17 }),
+      el("span", { className: "rail-mark-label", text: item.name })
     );
 
-  const bridge = el(
+  const iconBridge = el(
     "div",
     {
-      className: "ecosystem-bridge",
+      className: "boundary-icon-rails",
       dataset: { scIn: "true" },
-      attrs: {
-        role: "group",
-        "aria-label": "Compatible MCP clients routed through HansOnHub to local Chromium browsers",
-      },
+      attrs: { role: "group", "aria-label": "MCP clients routed through 127.0.0.1 to local browsers" },
     },
     el(
       "div",
-      { className: "ecosystem-side ecosystem-clients" },
-      el("span", { className: "ecosystem-side-label", text: "MCP clients" }),
-      el("div", { className: "ecosystem-slots" }, clientSlots)
+      { className: "rail-group" },
+      el("span", { className: "rail-kicker mono", text: "AI clients" }),
+      el("div", { className: "rail-items" }, RAIL_CLIENTS.map(makeRailItem))
     ),
-    makeConnector(),
     el(
       "div",
-      { className: "ecosystem-hub" },
-      el("span", { className: "ecosystem-side-label", text: "Local policy gate" }),
+      { className: "rail-gate-marker" },
+      el("span", { className: "rail-line", attrs: { "aria-hidden": "true" } }),
       el(
         "div",
-        { className: "ecosystem-hub-pill" },
-        brandLogoSvg({ size: 22 }),
-        el("span", { className: "ecosystem-hub-name", text: "HansOnHub" })
-      )
+        { className: "rail-gate-badge" },
+        brandLogoSvg({ size: 20 }),
+        el("code", { text: "127.0.0.1" })
+      ),
+      el("span", { className: "rail-line", attrs: { "aria-hidden": "true" } })
     ),
-    makeConnector(),
     el(
       "div",
-      { className: "ecosystem-side ecosystem-browsers" },
-      el("span", { className: "ecosystem-side-label", text: "Local browsers" }),
-      el("div", { className: "ecosystem-slots" }, browserSlots)
+      { className: "rail-group" },
+      el("span", { className: "rail-kicker mono", text: "Local browsers" }),
+      el("div", { className: "rail-items" }, RAIL_BROWSERS.map(makeRailItem))
     )
   );
 
-  /* Smoothly cross-fade client and browser badges every ~3.2s; pause on hover/focus or reduced motion. */
-  const reducedMql =
-    typeof window.matchMedia === "function"
-      ? window.matchMedia("(prefers-reduced-motion: reduce)")
-      : { matches: false, addEventListener: null, removeEventListener: null };
-
-  let clientOffset = 0;
-  let browserOffset = 0;
-  let paused = false;
-  let intervalId = 0;
-  let disposed = false;
-  const pendingTimeouts = new Set();
-
-  function scheduleTimeout(fn, delayMs) {
-    const id = window.setTimeout(() => {
-      pendingTimeouts.delete(id);
-      if (!disposed) {
-        fn();
-      }
-    }, delayMs);
-    pendingTimeouts.add(id);
-  }
-
-  function clearPendingSwaps() {
-    for (const id of pendingTimeouts) {
-      window.clearTimeout(id);
-    }
-    pendingTimeouts.clear();
-  }
-
-  function swapRow(slots, catalog, nextOffset, buildBadge) {
-    slots.forEach((slot, idx) => {
-      const staggerMs = idx * 55;
-      scheduleTimeout(() => {
-        slot.dataset.swapping = "true";
-        scheduleTimeout(() => {
-          const item = catalog[(nextOffset + idx) % catalog.length];
-          slot.replaceChildren(buildBadge(item, { className: "ecosystem-badge" }));
-          slot.dataset.swapping = "false";
-        }, ECOSYSTEM_FADE_MS);
-      }, staggerMs);
-    });
-  }
-
-  function tickRotation() {
-    if (disposed || paused || document.hidden || reducedMql.matches) {
-      return;
-    }
-    clientOffset = (clientOffset + ECOSYSTEM_SLOT_COUNT) % ECOSYSTEM_CLIENTS.length;
-    browserOffset = (browserOffset + ECOSYSTEM_SLOT_COUNT) % ECOSYSTEM_BROWSERS.length;
-    swapRow(clientSlots, ECOSYSTEM_CLIENTS, clientOffset, clientBadge);
-    swapRow(browserSlots, ECOSYSTEM_BROWSERS, browserOffset, browserBadge);
-  }
-
-  function syncRotationLoop() {
-    if (intervalId) {
-      window.clearInterval(intervalId);
-      intervalId = 0;
-    }
-    if (!disposed && !reducedMql.matches) {
-      intervalId = window.setInterval(tickRotation, ECOSYSTEM_ROTATE_MS);
-    }
-  }
-
-  const handlePause = () => {
-    paused = true;
-  };
-  const handleResume = () => {
-    paused = false;
-  };
-
-  bridge.addEventListener("mouseenter", handlePause);
-  bridge.addEventListener("mouseleave", handleResume);
-  bridge.addEventListener("focusin", handlePause);
-  bridge.addEventListener("focusout", handleResume);
-  if (typeof reducedMql.addEventListener === "function") {
-    reducedMql.addEventListener("change", syncRotationLoop);
-  }
-  syncRotationLoop();
-
-  const cleanup = () => {
-    disposed = true;
-    if (intervalId) {
-      window.clearInterval(intervalId);
-      intervalId = 0;
-    }
-    clearPendingSwaps();
-    bridge.removeEventListener("mouseenter", handlePause);
-    bridge.removeEventListener("mouseleave", handleResume);
-    bridge.removeEventListener("focusin", handlePause);
-    bridge.removeEventListener("focusout", handleResume);
-    if (typeof reducedMql.removeEventListener === "function") {
-      reducedMql.removeEventListener("change", syncRotationLoop);
-    }
-  };
-
-  const section = el(
-    "section",
-    { className: "home-pause-act", attrs: { "aria-labelledby": "pause-statement" } },
-    el("p", {
-      id: "pause-statement",
-      className: "home-pause-statement",
-      dataset: { scKinetic: "true" },
-      text: "Your cookies never leave your machine.",
-    }),
-    bridge
+  const schematicPanel = el(
+    "div",
+    { className: "boundary-schematic-card glass-surface", dataset: { scIn: "true" } },
+    el(
+      "div",
+      { className: "boundary-schematic-head" },
+      el("span", { className: "mono", text: "AI client side" }),
+      el("code", { className: "boundary-wall-pill", text: "127.0.0.1 policy gate" }),
+      el("span", { className: "mono boundary-local-tag", text: "Sealed on workstation" })
+    ),
+    buildBoundarySvgDiagram(),
+    el(
+      "div",
+      { className: "boundary-lanes-legend" },
+      el(
+        "div",
+        { className: "boundary-lane-item", dataset: { tone: "good" } },
+        el("span", { className: "boundary-lane-dot", attrs: { "aria-hidden": "true" } }),
+        el("strong", { text: "Allowed reads" }),
+        el("span", { className: "muted", text: "Bounded page text & screenshots on granted origins only." })
+      ),
+      el(
+        "div",
+        { className: "boundary-lane-item", dataset: { tone: "warn" } },
+        el("span", { className: "boundary-lane-dot", attrs: { "aria-hidden": "true" } }),
+        el("strong", { text: "Gated writes" }),
+        el("span", { className: "muted", text: "State-changing clicks pause at 127.0.0.1 for 1-click approval." })
+      ),
+      el(
+        "div",
+        { className: "boundary-lane-item", dataset: { tone: "local" } },
+        el("span", { className: "boundary-lane-dot", attrs: { "aria-hidden": "true" } }),
+        el("strong", { text: "Data held locally" }),
+        el("span", { className: "muted", text: "Chromium profiles, HttpOnly cookies, and SQLite stay on your machine." })
+      )
+    )
   );
 
-  return { section, cleanup };
-}
-
-function buildTrustSplitAct() {
   return el(
     "section",
-    {
-      className: "home-split-act",
-      dataset: { scScene: "boundary", scSpan: "460", scState: "complete" },
-      attrs: { "aria-labelledby": "boundary-heading" },
-    },
+    { className: "home-boundary-act", attrs: { "aria-labelledby": "pause-statement" } },
     el(
       "div",
       { className: "split-act-head" },
       el("h2", {
-        id: "boundary-heading",
-        className: "split-act-title",
+        id: "pause-statement",
+        className: "home-pause-statement",
         dataset: { scKinetic: "true" },
-        text: "Two sides of one local wall.",
+        text: "Your cookies never leave your machine.",
       }),
       el(
         "a",
@@ -476,43 +428,8 @@ function buildTrustSplitAct() {
         el("span", { text: "Read the security model" })
       )
     ),
-    el(
-      "div",
-      { className: "split-act-grid", attrs: { role: "group", "aria-label": "Trust boundary split" } },
-      el(
-        "div",
-        { className: "split-side split-side-remote" },
-        el("h3", { className: "split-side-heading", text: "Crosses to your AI" }),
-        el(
-          "ul",
-          { className: "split-list", dataset: { scIn: "true", scStagger: "70" } },
-          el("li", { text: "Bounded visible text and accessibility tree" }),
-          el("li", { text: "Viewport screenshots from granted origins only" }),
-          el("li", { text: "6 lean MCP tools over loopback or zero-retention relay" }),
-          el("li", { text: "Single-use write approvals before any state-changing click" })
-        )
-      ),
-      el(
-        "div",
-        { className: "split-wall-axis", attrs: { "aria-hidden": "true" } },
-        el("span", { className: "split-wall-track" }),
-        el("span", { className: "split-wall-beam" }),
-        el("code", { className: "split-wall-chip", text: "127.0.0.1" })
-      ),
-      el(
-        "div",
-        { className: "split-side split-side-local" },
-        el("h3", { className: "split-side-heading", text: "Sealed on your workstation" }),
-        el(
-          "ul",
-          { className: "split-list", dataset: { scIn: "true", scStagger: "70" } },
-          el("li", { text: "Signed-in Chromium profiles under HANSONHUB_HOME" }),
-          el("li", { text: "HttpOnly and hardware-bound session cookies" }),
-          el("li", { text: "Exact canonical origin allowlists in local SQLite" }),
-          el("li", { text: "Zero credentials, cookies, or page payloads stored in the relay" })
-        )
-      )
-    )
+    iconBridge,
+    schematicPanel
   );
 }
 
@@ -523,7 +440,7 @@ function buildResolvedCloseAct() {
     {
       className: "button primary small",
       attrs: { type: "button" },
-      dataset: { copyLabel: "Copy command" },
+      dataset: { copyLabel: "Copy" },
       on: {
         click: (event) => {
           const btn = event.currentTarget;
@@ -534,16 +451,15 @@ function buildResolvedCloseAct() {
         },
       },
     },
-    icon("copy", { size: 14 }),
-    el("span", { text: "Copy command" })
+    icon("copy", { size: 13 }),
+    el("span", { text: "Copy" })
   );
 
   const tabButtons = new Map();
   const syncCloseTab = () => {
     const isPrompt = viewState.closeTab === "prompt";
-    codeEl.textContent = isPrompt ? COMMANDS.agentPrompt : COMMANDS.npxUp;
-    codeEl.classList.toggle("is-wrapped", isPrompt);
-    const label = isPrompt ? "Copy prompt" : "Copy command";
+    codeEl.textContent = isPrompt ? "Agent setup prompt (init --auto + doctor --fix)" : COMMANDS.npxUp;
+    const label = isPrompt ? "Copy prompt" : "Copy";
     copyBtn.dataset.copyLabel = label;
     const labelSpan = copyBtn.querySelector("span");
     if (labelSpan) {
@@ -576,38 +492,38 @@ function buildResolvedCloseAct() {
   const section = el(
     "section",
     { className: "home-close-act", attrs: { "aria-labelledby": "close-act-heading" } },
-    el("h2", {
-      id: "close-act-heading",
-      className: "close-act-title",
-      dataset: { scKinetic: "true" },
-      text: "Start in one line.",
-    }),
-    el("p", {
-      className: "close-act-sub",
-      dataset: { scIn: "true" },
-      text: "Run free and locally under the MIT core, or pair remotely through the Beta Console.",
-    }),
     el(
       "div",
-      { className: "close-cmd-surface", dataset: { scIn: "true" } },
+      { className: "close-act-head" },
+      el("h2", {
+        id: "close-act-heading",
+        className: "close-act-title",
+        dataset: { scKinetic: "true" },
+        text: "Start in one line.",
+      }),
+      el("p", {
+        className: "close-act-sub",
+        dataset: { scIn: "true" },
+        text: "Run free locally with BYO tunnels, or pair remotely via the Control Portal.",
+      })
+    ),
+    el(
+      "div",
+      { className: "close-cmd-strip", dataset: { scIn: "true" } },
       el(
         "div",
-        { className: "close-cmd-bar" },
-        el(
-          "div",
-          { className: "close-tab-group", attrs: { role: "group", "aria-label": "Setup command mode" } },
-          makeTab("cli", "CLI"),
-          makeTab("prompt", "Agent setup prompt")
-        ),
-        copyBtn
+        { className: "close-tab-group", attrs: { role: "group", "aria-label": "Setup command mode" } },
+        makeTab("cli", "CLI"),
+        makeTab("prompt", "Agent prompt")
       ),
-      el("pre", { className: "close-cmd-pre" }, codeEl)
+      codeEl,
+      copyBtn
     ),
     el(
       "div",
       { className: "close-act-links" },
-      actionLink("docs", "Read quick start", "small"),
-      actionLink("console", "Open Beta Console", "small")
+      textLink("docs", "Read quick start"),
+      textLink("console", "Open Portal")
     )
   );
 
@@ -642,21 +558,29 @@ function buildHomeView({ onRerender } = {}) {
     el("div", { className: "portal-readability-scrim", attrs: { "aria-hidden": "true" } }),
     el(
       "div",
-      { className: "portal-hero-copy" },
-      el("h1", {
-        id: "home-hero-heading",
-        text: "Give AI access to the sites you choose.",
-      }),
-      el("p", {
-        className: "portal-hero-lede",
-        text: "A local MCP gateway for your signed-in browser sessions. Allow reads per origin, seal private tabs, and approve writes one click at a time.",
-      }),
-      heroInstallBar,
+      { className: "portal-hero-copy", dataset: { scEnter: "true" } },
       el(
         "div",
-        { className: "home-hero-actions" },
-        primaryCta,
-        el("a", { className: "hero-quiet-link", attrs: { href: "#security" }, text: "Security model" })
+        { className: "portal-hero-intro" },
+        el("h1", {
+          id: "home-hero-heading",
+          text: "Give AI access to the sites you choose.",
+        }),
+        el("p", {
+          className: "portal-hero-lede",
+          text: "A local MCP gateway for your signed-in browser. Allow reads per origin, seal private tabs, and approve writes one click at a time.",
+        })
+      ),
+      el(
+        "div",
+        { className: "portal-hero-cta" },
+        heroInstallBar,
+        el(
+          "div",
+          { className: "home-hero-actions" },
+          primaryCta,
+          el("a", { className: "hero-quiet-link", attrs: { href: "#security" }, text: "Security model" })
+        )
       )
     ),
     vault.dockElement
@@ -665,15 +589,11 @@ function buildHomeView({ onRerender } = {}) {
   /* Subtle sea-glass teal / pine-teal WebGL ambient backdrop behind the full-bleed hero. */
   viewState.shaderCleanup = mountAmbientShader(heroSection);
 
-  const pauseAct = buildQuietPauseAct();
-  viewState.bridgeCleanup = pauseAct.cleanup;
-
   return el(
     "div",
     { className: "public-view view-home" },
     heroSection,
-    pauseAct.section,
-    buildTrustSplitAct(),
+    buildUnifiedBoundaryAct(),
     buildResolvedCloseAct()
   );
 }
@@ -873,7 +793,11 @@ function buildHowView() {
 
   const pipelineStage = el(
     "section",
-    { className: "pipe-stage glass-surface", attrs: { "aria-label": "Interactive request pipeline" } },
+    {
+      className: "pipe-stage glass-surface",
+      dataset: { scEnter: "true" },
+      attrs: { "aria-label": "Interactive request pipeline" },
+    },
     el(
       "div",
       { className: "pipe-stage-bar" },
@@ -941,7 +865,11 @@ function buildHowView() {
 
   const toolSection = el(
     "section",
-    { className: "tool-scope-section", attrs: { "aria-labelledby": "mcp-tools-heading" } },
+    {
+      className: "tool-scope-section",
+      dataset: { scIn: "true" },
+      attrs: { "aria-labelledby": "mcp-tools-heading" },
+    },
     el(
       "div",
       { className: "section-header-row" },
@@ -1147,16 +1075,8 @@ function buildDocsView() {
   autoModePanel.append(
     el(
       "div",
-      { className: "docs-auto-stage glass-surface" },
+      { className: "docs-auto-stage glass-surface", dataset: { scEnter: "true" } },
       buildAgentPromptCard(),
-      buildVisualChipStrip(
-        [
-          { label: "Initialize daemon", code: "init --auto", icon: "terminal", tone: "neutral" },
-          { label: "Verify health", code: "doctor --fix", icon: "wrench", tone: "neutral" },
-          { label: "Print MCP config", code: "ready", icon: "checkCircle", tone: "good" },
-        ],
-        "What Agent Auto-Setup executes"
-      ),
       el(
         "div",
         { className: "docs-auto-foot" },
@@ -1169,7 +1089,7 @@ function buildDocsView() {
         el(
           "div",
           { className: "docs-auto-actions" },
-          actionLink("console", "Open Beta Console", "primary small", { iconName: "server" }),
+          actionLink("console", "Open Portal", "primary small", { iconName: "server" }),
           el("button", {
             className: "button ghost small",
             text: "Configure manually",
@@ -1268,6 +1188,16 @@ function buildDocsView() {
       );
       return;
     }
+    if (mode === "tunnels") {
+      connectBody.replaceChildren(
+        terminalEl(COMMANDS.byoTunnels, "1-command BYO tunnels (zero relay caps)", { wrap: true }),
+        el("p", {
+          className: "muted docs-inline-hint",
+          text: "Expose your local daemon over Tailscale, Cloudflare Tunnel, ngrok, or your own HTTPS URL.",
+        })
+      );
+      return;
+    }
     connectBody.replaceChildren(
       terminalEl(COMMANDS.http, "Streamable HTTP (http://127.0.0.1:4321/mcp)", {
         iconName: "code",
@@ -1286,6 +1216,7 @@ function buildDocsView() {
       ["http", "Local HTTP"],
       ["stdio", "Stdio"],
       ["oauth", "OAuth MCP"],
+      ["tunnels", "BYO Tunnels"],
     ].map(([key, label]) => {
       const btn = el("button", {
         text: label,
@@ -1385,7 +1316,7 @@ function buildDocsView() {
       el(
         "div",
         { className: "actions" },
-        actionLink("console", "Open Beta Console", "primary small", { iconName: "server" }),
+        actionLink("console", "Open Portal", "primary small", { iconName: "server" }),
         textLink("recipes", "Browse recipes")
       )
     )
@@ -1402,14 +1333,14 @@ function buildDocsView() {
   );
   syncDocsMode();
 
-  /* Native <details> disclosures for troubleshooting, health repair, and manual pairing. */
+  /* Crisp hairline-divided Troubleshooting disclosures. */
   const troubleshooting = el(
     "section",
     { className: "docs-troubleshooting", id: "troubleshooting", attrs: { "aria-labelledby": "trouble-heading" } },
     el("h2", { id: "trouble-heading", className: "section-title", text: "Troubleshooting" }),
     el(
       "div",
-      { className: "disclosure-list" },
+      { className: "disclosure-list is-hairline" },
       el(
         "details",
         { className: "disclosure" },
@@ -1526,18 +1457,29 @@ function buildRecipesView({ onNavigate } = {}) {
         el(
           "div",
           { className: "recipe-flow-stage" },
-          el("span", { className: "recipe-stage-kicker mono", text: "1. Prompt" }),
+          el(
+            "span",
+            { className: "recipe-stage-kicker mono" },
+            el("span", { className: "recipe-stage-dot", attrs: { "aria-hidden": "true" } }),
+            "1. Prompt"
+          ),
           el("p", { className: "recipe-prompt-well", text: `"${recipe.prompt}"` })
         ),
         el(
           "div",
           { className: "recipe-flow-arrow", attrs: { "aria-hidden": "true" } },
-          icon("arrowRight", { size: 15 })
+          el("span", { className: "recipe-flow-line" }),
+          icon("arrowRight", { size: 14 })
         ),
         el(
           "div",
           { className: "recipe-flow-stage" },
-          el("span", { className: "recipe-stage-kicker mono", text: "2. Policy gate" }),
+          el(
+            "span",
+            { className: "recipe-stage-kicker mono" },
+            el("span", { className: "recipe-stage-dot", dataset: { tone: recipe.tone }, attrs: { "aria-hidden": "true" } }),
+            "2. Policy gate"
+          ),
           el(
             "div",
             { className: "recipe-gate-line", dataset: { tone: recipe.tone } },
@@ -1548,12 +1490,18 @@ function buildRecipesView({ onNavigate } = {}) {
         el(
           "div",
           { className: "recipe-flow-arrow", attrs: { "aria-hidden": "true" } },
-          icon("arrowRight", { size: 15 })
+          el("span", { className: "recipe-flow-line" }),
+          icon("arrowRight", { size: 14 })
         ),
         el(
           "div",
-          { className: "recipe-flow-stage" },
-          el("span", { className: "recipe-stage-kicker mono", text: "3. Outcome" }),
+          { className: "recipe-flow-stage recipe-flow-outcome", dataset: { tone: recipe.tone } },
+          el(
+            "span",
+            { className: "recipe-stage-kicker mono" },
+            el("span", { className: "recipe-stage-dot", dataset: { tone: recipe.tone }, attrs: { "aria-hidden": "true" } }),
+            "3. Outcome"
+          ),
           el(
             "div",
             { className: "recipe-verdict-line" },
@@ -1692,13 +1640,13 @@ function buildSecurityView() {
       ),
       el(
         "div",
-        { className: isOffline ? "sec-zone-col sec-zone-remote is-offline" : "sec-zone-col sec-zone-remote" },
+        { className: isOffline ? "sec-zone-col sec-zone-remote is-disconnected" : "sec-zone-col sec-zone-remote" },
         el(
           "div",
           { className: "sec-col-head" },
-          iconBay(isOffline ? "eyeOff" : "server", 15, isOffline ? "neutral" : ""),
+          iconBay(isOffline ? "shieldOff" : "server", 15, isOffline ? "neutral" : ""),
           el("h3", { text: mode.transitTitle }),
-          badgeEl(mode.transitStatus, isOffline ? "" : "good")
+          badgeEl(isOffline ? "Disconnected" : mode.transitStatus, isOffline ? "" : "good", isOffline ? "shieldOff" : "checkCircle")
         ),
         el(
           "ul",
@@ -1743,6 +1691,7 @@ function buildSecurityView() {
     {
       className: "sec-stage glass-surface",
       id: "data-boundary",
+      dataset: { scEnter: "true" },
       attrs: { "aria-labelledby": "sec-boundary-heading" },
     },
     el(
@@ -1836,7 +1785,11 @@ function buildSecurityView() {
 
   const threatSection = el(
     "section",
-    { className: "sec-stage glass-surface", attrs: { "aria-labelledby": "sec-sim-heading" } },
+    {
+      className: "sec-stage glass-surface",
+      dataset: { scIn: "true" },
+      attrs: { "aria-labelledby": "sec-sim-heading" },
+    },
     el(
       "div",
       { className: "sec-stage-head" },
@@ -1917,77 +1870,69 @@ function buildSecurityView() {
 }
 
 /* -------------------------------------------------------------------------- */
-/* #pricing: Unboxed 2-Column Split + Visual Metric Delta Bars                */
+/* #pricing: Clean 2-Plan Header Pair + Hairline Label-Value Comparison       */
 /* -------------------------------------------------------------------------- */
 
 function buildPricingView() {
-  const buildDeltaRow = (label, value, fillKey, isPro) =>
+  const buildSpecRow = (label, value, isPro) =>
     el(
       "div",
-      { className: "pricing-delta-row" },
-      el(
-        "div",
-        { className: "pricing-delta-meta" },
-        el("span", { className: "pricing-delta-label muted", text: label }),
-        el("span", { className: isPro ? "pricing-delta-val is-pro mono" : "pricing-delta-val mono", text: value })
-      ),
-      el(
-        "div",
-        { className: "pricing-bar-track", attrs: { "aria-hidden": "true" } },
-        el("span", {
-          className: isPro ? "pricing-bar-fill is-pro" : "pricing-bar-fill",
-          dataset: { fill: fillKey },
-        })
-      )
+      { className: "pricing-spec-row" },
+      el("span", { className: "pricing-delta-label muted", text: label }),
+      el("span", { className: isPro ? "pricing-delta-val is-pro mono" : "pricing-delta-val mono", text: value })
     );
 
+  /* Both plan prices + primary CTAs sit cleanly at the top across Desktop AND Mobile (375px). */
   const heroSplit = el(
     "section",
-    { className: "pricing-split glass-surface", attrs: { "aria-label": "Free versus Pro Connect plans" } },
+    {
+      className: "pricing-split glass-surface",
+      dataset: { scEnter: "true" },
+      attrs: { "aria-label": "Free versus HansOn Relay plans" },
+    },
     el(
       "div",
-      { className: "pricing-col pricing-col-free" },
+      { className: "pricing-heads-grid" },
       el(
         "div",
-        { className: "pricing-col-top" },
+        { className: "pricing-head-cell pricing-head-free" },
         el("div", { className: "pricing-col-title" }, el("h2", { text: "Free / MIT Core" }), badgeEl("Live", "good")),
         el("div", { className: "pricing-price-row" }, el("span", { className: "pricing-col-price", text: "$0" }), el("span", { className: "muted mono pricing-price-note", text: "forever local" })),
+        el("p", { className: "pricing-one-liner muted", text: "Local daemon, unlimited BYO tunnels, and Capped Free Relay." }),
         actionLink("docs", "Quick start", "small", { iconName: "terminal" })
       ),
       el(
         "div",
-        { className: "pricing-deltas" },
-        PRICING_DELTAS.map((d) => buildDeltaRow(d.metric, d.freeValue, d.freeFill, false))
-      ),
-      el("p", {
-        className: "pricing-core-note muted",
-        text: "Unlimited local & Tailscale daemon, 6 MCP tools, exact origin allowlists, and SPA companion reads.",
-      })
+        { className: "pricing-head-cell pricing-head-pro" },
+        el("div", { className: "pricing-col-title" }, el("h2", { text: "HansOn Relay" }), badgeEl("Recommended", "good")),
+        el("div", { className: "pricing-price-row" }, el("span", { className: "pricing-col-price", text: "$15/mo" }), el("span", { className: "pricing-value-anchor mono", text: "multi-node relay" })),
+        el("p", { className: "pricing-one-liner muted", text: "Zero-retention edge relay across machines with 30-day audit history." }),
+        actionLink("console", "Get HansOn Relay", "primary small", { iconName: "zap" })
+      )
     ),
     el(
       "div",
-      { className: "pricing-col pricing-col-pro" },
+      { className: "pricing-specs-grid" },
       el(
         "div",
-        { className: "pricing-col-top" },
-        el("div", { className: "pricing-col-title" }, el("h2", { text: "Pro Connect" }), badgeEl("Beta", "good")),
+        { className: "pricing-spec-col pricing-col-free" },
+        el("span", { className: "pricing-spec-col-kicker mono", text: "Free / MIT Core includes" }),
         el(
           "div",
-          { className: "pricing-price-row" },
-          el("span", { className: "pricing-col-price", text: "$15/mo" }),
-          el("span", { className: "pricing-value-anchor mono", text: "$0.50/day multi-node" })
-        ),
-        actionLink("console", "Open Beta Console", "primary small", { iconName: "server" })
+          { className: "pricing-spec-list" },
+          PRICING_DELTAS.map((d) => buildSpecRow(d.metric, d.freeValue, false))
+        )
       ),
       el(
         "div",
-        { className: "pricing-deltas" },
-        PRICING_DELTAS.map((d) => buildDeltaRow(d.metric, d.proValue, d.proFill, true))
-      ),
-      el("p", {
-        className: "pricing-core-note muted",
-        text: "Includes 8 concurrent Pro requests, 30-day hosted metadata history, and zero lock-in.",
-      })
+        { className: "pricing-spec-col pricing-col-pro" },
+        el("span", { className: "pricing-spec-col-kicker mono", text: "HansOn Relay includes" }),
+        el(
+          "div",
+          { className: "pricing-spec-list" },
+          PRICING_DELTAS.map((d) => buildSpecRow(d.metric, d.proValue, true))
+        )
+      )
     )
   );
 
@@ -2018,7 +1963,7 @@ function buildPricingView() {
               null,
               el("th", { text: "Capability", attrs: { scope: "col" } }),
               el("th", { text: "Free / MIT Core", attrs: { scope: "col" } }),
-              el("th", { className: "is-pro-col", text: "Pro Connect", attrs: { scope: "col" } })
+              el("th", { className: "is-pro-col", text: "HansOn Relay", attrs: { scope: "col" } })
             )
           ),
           el(
@@ -2083,7 +2028,7 @@ function buildPricingView() {
     { className: "public-view view-pricing" },
     introEl(
       "Pricing",
-      "Free local MIT core on your machine today, with opt-in Pro Connect for multi-node relay."
+      "Free local MIT core with 1-command BYO tunnels and Capped Free Relay, or upgrade to HansOn Relay."
     ),
     el("div", { className: "page-stack" }, heroSplit, fullSpecDrawer, waitlistStrip, ownershipLine)
   );
@@ -2097,14 +2042,14 @@ function buildReleasesView() {
   return el(
     "div",
     { className: "public-view view-releases" },
-    introEl("Releases", "Shipped beta milestones and cross-platform verification."),
+    introEl("Releases", "Shipped milestones and cross-platform verification."),
     el(
       "div",
       { className: "page-stack" },
       RELEASES.map((release) =>
         el(
           "article",
-          { className: "release-rail-stage glass-surface" },
+          { className: "release-rail-stage glass-surface", dataset: { scEnter: "true" } },
           el(
             "div",
             { className: "release-rail-top" },
@@ -2114,22 +2059,17 @@ function buildReleasesView() {
               el("h2", { className: "release-version", text: release.version }),
               badgeEl(release.status, "good")
             ),
-            el(
-              "div",
-              { className: "release-os-chips", attrs: { "aria-label": "Verified platforms" } },
-              release.platforms.map((platform) =>
-                el(
-                  "span",
-                  {
-                    className: "release-os-chip",
-                    attrs: { title: `${platform.label}: ${platform.detail}` },
-                  },
-                  el("span", { text: platform.label }),
-                  icon("check", { size: 13, className: "release-os-check" })
-                )
-              )
-            ),
             buildCopyCmdPill(COMMANDS.npxUp, "Copy npx @hansonhub/cli up")
+          ),
+          el(
+            "div",
+            { className: "release-platform-strip", attrs: { "aria-label": "Verified platforms" } },
+            icon("checkCircle", { size: 14, className: "release-os-check" }),
+            el("span", { className: "release-platform-label mono", text: "Verified:" }),
+            el("span", {
+              className: "release-platform-list mono",
+              text: release.platforms.map((p) => p.label).join(" · "),
+            })
           ),
           el(
             "ul",
@@ -2171,7 +2111,11 @@ function buildRoadmapView() {
       { className: "page-stack" },
       el(
         "ol",
-        { className: "roadmap-track", attrs: { "aria-label": "Four-phase roadmap track" } },
+        {
+          className: "roadmap-track",
+          dataset: { scIn: "true", scStagger: "75" },
+          attrs: { "aria-label": "Four-phase roadmap track" },
+        },
         ROADMAP_PHASES.map((item) =>
           el(
             "li",
@@ -2197,10 +2141,10 @@ function buildRoadmapView() {
               el("h2", { className: "roadmap-phase-title", text: item.title }),
               el(
                 "ul",
-                { className: "roadmap-chip-list" },
-                item.chips.map((chip) => el("li", { className: "roadmap-cap-chip", text: chip }))
+                { className: "roadmap-plain-list" },
+                item.chips.map((chip) => el("li", { className: "roadmap-plain-item", text: chip }))
               ),
-              textLink(item.linkRoute, item.linkLabel)
+              el("div", { className: "roadmap-phase-cta" }, textLink(item.linkRoute, item.linkLabel))
             )
           )
         )

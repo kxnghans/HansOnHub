@@ -5,8 +5,9 @@
  * token hashing, and mandatory no-store security headers.
  */
 
-export const RELAY_FREE_MAX_BODY_BYTES = 8 * 1024 * 1024;
+export const RELAY_FREE_MAX_BODY_BYTES = 2 * 1024 * 1024;
 export const RELAY_MAX_BODY_BYTES = 16 * 1024 * 1024;
+export const RELAY_FREE_MONTHLY_CALL_CAP = 1_000;
 export const RELAY_MAX_BASE64_CHARS = Math.ceil(RELAY_MAX_BODY_BYTES / 3) * 4;
 export const RELAY_REQUEST_TIMEOUT_MS = 30_000;
 export const RELAY_SECRET_HEADER = "x-hansonhub-relay-secret";
@@ -15,7 +16,7 @@ export const RELAY_OAUTH_CLIENT_ID_HEADER = "x-hansonhub-oauth-client-id";
 export const RELAY_OAUTH_CLIENT_NAME_HEADER = "x-hansonhub-oauth-client-name";
 export const RELAY_MIN_SECRET_LENGTH = 16;
 
-export type RelayTier = "free" | "pro" | "cloud" | "team";
+export type RelayTier = "free" | "relay" | "pro" | "cloud" | "team" | "enterprise";
 
 export interface RelayTierLimits {
   readonly maxRequestsPerMinute: number;
@@ -30,6 +31,11 @@ export const RELAY_TIER_LIMITS: Readonly<Record<RelayTier, RelayTierLimits>> = {
     maxInFlight: 4,
     maxBodyBytes: RELAY_FREE_MAX_BODY_BYTES,
   },
+  relay: {
+    maxRequestsPerMinute: 240,
+    maxInFlight: 8,
+    maxBodyBytes: RELAY_MAX_BODY_BYTES,
+  },
   pro: {
     maxRequestsPerMinute: 240,
     maxInFlight: 8,
@@ -41,6 +47,11 @@ export const RELAY_TIER_LIMITS: Readonly<Record<RelayTier, RelayTierLimits>> = {
     maxBodyBytes: RELAY_MAX_BODY_BYTES,
   },
   team: {
+    maxRequestsPerMinute: 240,
+    maxInFlight: 8,
+    maxBodyBytes: RELAY_MAX_BODY_BYTES,
+  },
+  enterprise: {
     maxRequestsPerMinute: 240,
     maxInFlight: 8,
     maxBodyBytes: RELAY_MAX_BODY_BYTES,
@@ -153,9 +164,11 @@ export function normalizeRelayTier(value: unknown): RelayTier {
   const normalized = value.trim().toLowerCase();
   if (
     normalized === "free" ||
+    normalized === "relay" ||
     normalized === "pro" ||
     normalized === "cloud" ||
-    normalized === "team"
+    normalized === "team" ||
+    normalized === "enterprise"
   ) {
     return normalized;
   }

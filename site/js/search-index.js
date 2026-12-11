@@ -83,10 +83,10 @@ const RAW_CATALOG = [
     id: "page-pricing",
     category: "Pages",
     title: "Pricing",
-    subtitle: "Free MIT Core, Pro Connect, and planned cloud tiers",
+    subtitle: "Free MIT Core, BYO Tunnels, and HansOn Relay",
     description:
-      "Start free locally or with the fair-use Beta Relay ($0), or scale to multi-node Pro Connect ($15/mo).",
-    keywords: ["cost", "free", "mit", "pro", "cloud", "team", "plans", "quota"],
+      "Start free locally with 1-command BYO tunnels and Capped Free Relay ($0), or upgrade to HansOn Relay ($15/mo).",
+    keywords: ["cost", "free", "mit", "relay", "tunnel", "cloud", "team", "plans", "quota"],
     route: "pricing",
     icon: "sliders",
     badge: "Page",
@@ -95,10 +95,10 @@ const RAW_CATALOG = [
     id: "page-releases",
     category: "Pages",
     title: "Releases",
-    subtitle: "v0.1.0 Beta verification record and changelog",
+    subtitle: "Latest release verification record and changelog",
     description:
       "Windows real-Chromium E2E verification, standalone exe build, and macOS/Linux CI status.",
-    keywords: ["changelog", "version", "beta", "windows", "macos", "linux", "exe"],
+    keywords: ["changelog", "version", "windows", "macos", "linux", "exe"],
     route: "releases",
     icon: "activity",
     badge: "Page",
@@ -109,23 +109,35 @@ const RAW_CATALOG = [
     title: "Roadmap",
     subtitle: "Phases 1 to 4 from local core to team governance",
     description:
-      "Track live local core and beta relay features alongside planned Always-On Cloud and Team Governance.",
+      "Track live local core and zero-retention relay features alongside Always-On Cloud and Team Governance.",
     keywords: ["phases", "future", "planned", "always-on", "sso", "governance"],
     route: "roadmap",
     icon: "globe",
     badge: "Page",
   },
   {
+    id: "page-signin",
+    category: "Pages",
+    title: "Sign in",
+    subtitle: "Sign in with Google or email to open your Control Portal",
+    description:
+      "Authenticate to manage connected browser profiles, paired nodes, AI clients, and write approvals.",
+    keywords: ["signin", "login", "account", "google", "oauth", "auth"],
+    route: "signin",
+    icon: "logIn",
+    badge: "Auth",
+  },
+  {
     id: "page-console",
     category: "Pages",
-    title: "Hosted Beta Console",
-    subtitle: "Pair nodes, approve writes, and manage origin grants",
+    title: "Control Portal",
+    subtitle: "Manage sites, nodes, tunnels, AI clients, and write approvals",
     description:
-      "Sign in to pair workstations, inspect relay health, allow blocked companion origins, and export or purge metadata.",
-    keywords: ["beta", "nodes", "pairing", "approvals", "grants", "oauth", "supabase"],
+      "Sign in to manage connected browser profiles, paired workstations, BYO tunnels, and single-use write approvals.",
+    keywords: ["portal", "console", "nodes", "pairing", "approvals", "grants", "oauth", "tunnels"],
     route: "console",
     icon: "server",
-    badge: "Console",
+    badge: "Portal",
     recommended: true,
   },
 
@@ -209,9 +221,9 @@ const RAW_CATALOG = [
     id: "cli-login",
     category: "MCP Tools",
     title: "hansonhub login",
-    subtitle: "CLI: 1-command browser pairing with Beta Console",
+    subtitle: "CLI: 1-command browser pairing with Control Portal",
     description:
-      "Pairs your workstation to the zero-retention relay and hosted Beta Console via loopback callback.",
+      "Pairs your workstation to HansOn Relay and the Control Portal via loopback callback.",
     keywords: ["cli", "pair", "workstation", "browser", "connect", "relay"],
     route: "docs",
     icon: "terminal",
@@ -393,11 +405,11 @@ const RAW_CATALOG = [
   {
     id: "action-open-console",
     category: "Quick Actions",
-    title: "Open Beta Console",
-    subtitle: "Jump directly to node pairing, grants, and write approvals",
+    title: "Open Control Portal",
+    subtitle: "Jump directly to sites, nodes, AI clients, and write approvals",
     description:
       "Navigate to #console to manage paired workstations, allow blocked companion origins, and review approvals.",
-    keywords: ["open", "console", "beta", "pair", "approve", "dashboard"],
+    keywords: ["open", "portal", "console", "pair", "approve", "dashboard"],
     route: "console",
     icon: "server",
     badge: "Jump",
@@ -452,7 +464,7 @@ export function getRecommendedItems(limit = 6) {
   const picked = [];
   const seenIds = new Set();
 
-  /* Include core high-intent destinations first (Quick start, Connect MCP, Try write approval, Where data lives, Open Beta Console). */
+  /* Include core high-intent destinations first (Quick start, Connect MCP, Try write approval, Where data lives, Open Control Portal). */
   const pinned = SEARCH_CATALOG.filter((item) => typeof item.pinnedRank === "number").sort(
     (a, b) => a.pinnedRank - b.pinnedRank
   );
@@ -591,9 +603,20 @@ export function searchCatalog(rawQuery, limit = 10) {
   };
 }
 
-/* Trim long descriptions around the first query hit so highlighted matches stay visible. */
-export function smartSnippet(text, rawQuery, maxLength = 96) {
-  const source = String(text || "");
+/* Trim a string strictly at a clean word boundary so snippets never cut mid-word. */
+function trimAtWordBoundary(source, maxLength) {
+  if (source.length <= maxLength) {
+    return source;
+  }
+  const slice = source.slice(0, maxLength);
+  const lastSpace = slice.lastIndexOf(" ");
+  const clean = lastSpace >= Math.floor(maxLength * 0.55) ? slice.slice(0, lastSpace) : slice;
+  return `${clean.replace(/[\s.,;:—-]+$/, "")}...`;
+}
+
+/* Trim long descriptions around the first query hit at clean word boundaries. */
+export function smartSnippet(text, rawQuery, maxLength = 92) {
+  const source = String(text || "").trim();
   if (source.length <= maxLength) {
     return source;
   }
@@ -604,7 +627,7 @@ export function smartSnippet(text, rawQuery, maxLength = 96) {
     .filter(Boolean);
 
   if (tokens.length === 0) {
-    return `${source.slice(0, maxLength - 1).trimEnd()}...`;
+    return trimAtWordBoundary(source, maxLength);
   }
 
   const lower = source.toLowerCase();
@@ -617,12 +640,18 @@ export function smartSnippet(text, rawQuery, maxLength = 96) {
   }
 
   if (matchIndex <= Math.floor(maxLength * 0.45)) {
-    return `${source.slice(0, maxLength - 1).trimEnd()}...`;
+    return trimAtWordBoundary(source, maxLength);
   }
 
-  const start = Math.max(0, matchIndex - 24);
-  const end = Math.min(source.length, start + maxLength);
-  const prefix = start > 0 ? "..." : "";
-  const suffix = end < source.length ? "..." : "";
-  return `${prefix}${source.slice(start, end).trim()}${suffix}`;
+  /* Snap start index forward to the next word boundary so leading words stay intact. */
+  let start = Math.max(0, matchIndex - 22);
+  if (start > 0) {
+    const nextSpace = source.indexOf(" ", start);
+    if (nextSpace !== -1 && nextSpace < matchIndex) {
+      start = nextSpace + 1;
+    }
+  }
+  const windowText = source.slice(start);
+  const trimmed = trimAtWordBoundary(windowText, maxLength - (start > 0 ? 3 : 0));
+  return start > 0 ? `...${trimmed}` : trimmed;
 }

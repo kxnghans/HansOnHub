@@ -12,6 +12,7 @@
 import {
   AdditiveBlending,
   AmbientLight,
+  BackSide,
   BufferAttribute,
   BufferGeometry,
   CanvasTexture,
@@ -21,6 +22,7 @@ import {
   DirectionalLight,
   DoubleSide,
   ExtrudeGeometry,
+  FrontSide,
   Group,
   Material,
   MathUtils,
@@ -46,6 +48,13 @@ import {
   Vector3,
   WebGLRenderer,
 } from "three";
+
+import {
+  getBrowserCardPalette,
+  getWorldMapPalette,
+  readPortalPalette,
+  type PortalPalette,
+} from "./tokens-bridge.ts";
 
 export type SessionKey = "read" | "approve" | "block";
 export type ApproveDecision = "pending" | "approved" | "denied";
@@ -79,23 +88,13 @@ export interface PortalSceneController {
   destroy: () => void;
 }
 
-interface PaletteHex {
-  isLight: boolean;
-  accent: Color;
-  accentDeep: Color;
-  warm: Color;
-  danger: Color;
-  obsidian: Color;
-  glass: Color;
-}
-
 // 3D anchor coordinates: left outside (agents), center (Winged-H Globe Portal), right inside (browser panes).
 const GATE_POS = new Vector3(-0.58, 0.0, 0.0);
 
 const GATE_LABEL_ANCHOR = new Vector3(GATE_POS.x, GATE_POS.y - 0.94, GATE_POS.z);
-const GATE_LABEL_ANCHOR_MOBILE = new Vector3(GATE_POS.x, GATE_POS.y - 1.12, GATE_POS.z);
-const GATE_TOP_ANCHOR = new Vector3(GATE_POS.x, GATE_POS.y + 1.06, GATE_POS.z);
-const GATE_BOTTOM_ANCHOR_MOBILE = new Vector3(GATE_POS.x, GATE_POS.y - 1.52, GATE_POS.z);
+const GATE_LABEL_ANCHOR_MOBILE = new Vector3(GATE_POS.x - 0.54, GATE_POS.y - 1.04, GATE_POS.z);
+const GATE_TOP_ANCHOR = new Vector3(GATE_POS.x, GATE_POS.y + 0.92, GATE_POS.z);
+const GATE_BOTTOM_ANCHOR_MOBILE = new Vector3(GATE_POS.x + 0.2, GATE_POS.y - 1.34, GATE_POS.z);
 
 const AGENT_ANCHORS: Record<SessionKey, Vector3> = {
   read: new Vector3(-2.46, 0.9, 0.34),
@@ -103,14 +102,14 @@ const AGENT_ANCHORS: Record<SessionKey, Vector3> = {
   block: new Vector3(-2.42, -0.9, 0.28),
 };
 
-// Sanctuary sphere geometry centered cleanly behind the Winged-H Globe Portal with generous air gap.
-const SPHERE_CENTER = new Vector3(1.68, 0.0, 0.0);
+// World-map glass globe docked right into the Winged-H portal entry via a translucent optical neck.
+const SPHERE_CENTER = new Vector3(1.42, 0.0, 0.0);
 const SPHERE_RADIUS = 1.42;
 
 const PANE_ANCHORS: Record<SessionKey, Vector3> = {
-  read: new Vector3(1.66, 0.66, 0.14),
-  approve: new Vector3(1.66, 0.0, -0.02),
-  block: new Vector3(1.66, -0.66, 0.12),
+  read: new Vector3(1.44, 0.66, 0.14),
+  approve: new Vector3(1.44, 0.0, -0.02),
+  block: new Vector3(1.44, -0.66, 0.12),
 };
 
 interface BrowserCardSpec {
@@ -133,21 +132,21 @@ const RIG_HULL_POINTS: readonly Vector3[] = [
   new Vector3(-2.74, 0.0, -0.35),
   new Vector3(-0.58, 1.54, 0.0),
   new Vector3(-0.58, -1.24, 0.0),
-  new Vector3(1.68, 1.5, 0.0),
-  new Vector3(1.68, -1.5, 0.0),
-  new Vector3(1.68, 0.0, 1.48),
-  new Vector3(1.68, 0.0, -1.48),
-  new Vector3(3.16, 0.0, 0.0),
-  new Vector3(2.72, 1.05, 0.0),
-  new Vector3(2.72, -1.05, 0.0),
-  new Vector3(1.68, 1.05, 1.05),
-  new Vector3(1.68, -1.05, 1.05),
-  new Vector3(1.68, 1.05, -1.05),
-  new Vector3(1.68, -1.05, -1.05),
-  new Vector3(2.54, 0.85, 0.85),
-  new Vector3(2.54, -0.85, 0.85),
-  new Vector3(2.54, 0.85, -0.85),
-  new Vector3(2.54, -0.85, -0.85),
+  new Vector3(1.42, 1.5, 0.0),
+  new Vector3(1.42, -1.5, 0.0),
+  new Vector3(1.42, 0.0, 1.48),
+  new Vector3(1.42, 0.0, -1.48),
+  new Vector3(2.9, 0.0, 0.0),
+  new Vector3(2.46, 1.05, 0.0),
+  new Vector3(2.46, -1.05, 0.0),
+  new Vector3(1.42, 1.05, 1.05),
+  new Vector3(1.42, -1.05, 1.05),
+  new Vector3(1.42, 1.05, -1.05),
+  new Vector3(1.42, -1.05, -1.05),
+  new Vector3(2.28, 0.85, 0.85),
+  new Vector3(2.28, -0.85, 0.85),
+  new Vector3(2.28, 0.85, -0.85),
+  new Vector3(2.28, -0.85, -0.85),
 ];
 
 // Exact Winged-H arm polygons from HansOnHub's 64x64 brand emblem, mapped to centered 3D units.
@@ -242,11 +241,6 @@ function shapeFromSvgPolygon(points: readonly [number, number][], scale = 0.025)
   return shape;
 }
 
-function createBackArcGeometry(points: Vector3[], tubeRadius: number): TubeGeometry {
-  const curve = new CatmullRomCurve3(points, false);
-  return new TubeGeometry(curve, 56, tubeRadius, 8, false);
-}
-
 function roundedRectShape(width: number, height: number, radius: number): Shape {
   const s = new Shape();
   const hw = width * 0.5;
@@ -262,35 +256,6 @@ function roundedRectShape(width: number, height: number, radius: number): Shape 
   s.lineTo(-hw, -hh + r);
   s.quadraticCurveTo(-hw, -hh, -hw + r, -hh);
   return s;
-}
-
-function readThemePalette(isLight: boolean): PaletteHex {
-  const styles = getComputedStyle(document.documentElement);
-  const pick = (prop: string, fallback: string) => {
-    const raw = styles.getPropertyValue(prop).trim();
-    try {
-      return new Color(raw || fallback);
-    } catch {
-      return new Color(fallback);
-    }
-  };
-  return {
-    isLight,
-    accent: pick("--accent", isLight ? "#0d9488" : "#7be8cc"),
-    accentDeep: new Color(isLight ? "#0f766e" : "#1ea889"),
-    warm: pick("--warm", isLight ? "#d97706" : "#f2b974"),
-    danger: pick("--danger", isLight ? "#e11d48" : "#ff7c7c"),
-    obsidian: new Color(isLight ? "#102027" : "#121a1e"),
-    glass: new Color(isLight ? "#f4f9fb" : "#162428"),
-  };
-}
-
-function colorToRgba(color: Color, alpha: number): string {
-  const hex = color.getHex();
-  const r = (hex >> 16) & 255;
-  const g = (hex >> 8) & 255;
-  const b = hex & 255;
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
 function traceRoundedRect(
@@ -315,10 +280,133 @@ function traceRoundedRect(
   ctx.closePath();
 }
 
+// Simplified geographic landmass polygons in [longitude, latitude] degrees for procedural Earth texture.
+const WORLD_CONTINENT_POLYGONS: readonly (readonly [number, number][])[] = [
+  // North & Central America
+  [
+    [-166, 66], [-156, 71], [-140, 70], [-126, 70], [-110, 68], [-94, 68], [-82, 64],
+    [-76, 62], [-64, 60], [-55, 52], [-64, 45], [-70, 42], [-76, 35], [-81, 25],
+    [-83, 30], [-90, 29], [-97, 26], [-96, 19], [-88, 21], [-83, 15], [-82, 9],
+    [-78, 8], [-84, 9], [-92, 14], [-104, 19], [-110, 24], [-117, 32], [-124, 41],
+    [-125, 49], [-136, 58], [-152, 60], [-162, 56], [-166, 60],
+  ],
+  // Greenland
+  [
+    [-52, 60], [-42, 60], [-32, 68], [-20, 76], [-26, 82], [-48, 82], [-62, 76], [-56, 68],
+  ],
+  // South America
+  [
+    [-78, 9], [-72, 12], [-61, 10], [-50, 2], [-35, -6], [-38, -14], [-41, -23],
+    [-52, -33], [-58, -38], [-65, -43], [-68, -54], [-74, -52], [-73, -40], [-71, -18],
+    [-81, -5], [-79, 2],
+  ],
+  // Europe (mainland + Iberia + Italy + Greece + Scandinavia)
+  [
+    [-9, 37], [-9, 43], [-2, 44], [-5, 48], [2, 51], [8, 54], [10, 57], [5, 61],
+    [14, 68], [28, 71], [38, 67], [46, 66], [42, 56], [38, 46], [28, 41], [23, 37],
+    [18, 40], [14, 45], [16, 41], [12, 42], [9, 44], [3, 43], [-5, 36],
+  ],
+  // Great Britain & Ireland
+  [
+    [-6, 50], [1, 51], [1, 55], [-3, 58], [-6, 56], [-5, 52],
+  ],
+  // Africa
+  [
+    [-17, 15], [-13, 28], [-6, 36], [10, 37], [20, 32], [32, 31], [39, 21], [43, 12],
+    [51, 11], [41, -2], [40, -15], [35, -24], [28, -33], [18, -34], [14, -22], [12, -6],
+    [9, 4], [-8, 5], [-16, 11],
+  ],
+  // Madagascar
+  [
+    [44, -25], [47, -25], [50, -13], [46, -16],
+  ],
+  // Asia (Arabia, India, Siberia, East & SE Asia)
+  [
+    [27, 41], [40, 41], [45, 50], [46, 66], [66, 70], [88, 73], [116, 73], [144, 71],
+    [172, 66], [162, 58], [142, 54], [136, 44], [129, 36], [121, 39], [122, 31],
+    [118, 24], [108, 21], [109, 12], [103, 2], [99, 8], [97, 16], [90, 22], [80, 14],
+    [77, 8], [72, 20], [66, 25], [56, 26], [59, 22], [44, 13], [35, 29], [36, 37],
+  ],
+  // Japan
+  [
+    [130, 31], [136, 34], [141, 38], [145, 44], [140, 42], [134, 35],
+  ],
+  // Indonesia / Borneo / New Guinea
+  [
+    [96, 5], [105, -6], [116, -8], [119, -4], [110, -1], [103, 1],
+  ],
+  [
+    [109, 1], [118, 5], [118, -3], [112, -3],
+  ],
+  [
+    [131, -2], [141, -3], [150, -10], [143, -8], [133, -4],
+  ],
+  // Australia
+  [
+    [114, -22], [122, -17], [131, -12], [137, -15], [142, -11], [146, -18], [153, -27],
+    [150, -37], [140, -38], [130, -32], [115, -34], [113, -26],
+  ],
+  // New Zealand
+  [
+    [167, -46], [174, -41], [178, -37], [173, -36], [170, -43],
+  ],
+];
+
+function drawWorldMapTexture(ctx: CanvasRenderingContext2D, palette: PortalPalette): void {
+  const w = ctx.canvas.width;
+  const h = ctx.canvas.height;
+  const mapPalette = getWorldMapPalette(palette);
+
+  ctx.clearRect(0, 0, w, h);
+
+  const traceLandmasses = () => {
+    ctx.beginPath();
+    for (const poly of WORLD_CONTINENT_POLYGONS) {
+      poly.forEach(([lon, lat], idx) => {
+        const x = ((lon + 180) / 360) * w;
+        const y = ((90 - lat) / 180) * h;
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.closePath();
+    }
+  };
+
+  // Soft frosted translucent landmass fill + delicate coastline hint.
+  ctx.save();
+  traceLandmasses();
+  ctx.fillStyle = mapPalette.landFill;
+  ctx.fill();
+  ctx.strokeStyle = mapPalette.landEdge;
+  ctx.lineWidth = 1.2;
+  ctx.lineJoin = "round";
+  ctx.stroke();
+
+  // Clip crisp cosine-compensated stippled dot grid strictly inside the continent silhouettes.
+  ctx.clip();
+  ctx.fillStyle = mapPalette.landDot;
+  const latStep = 3.2;
+  const baseLonStep = 3.2;
+  const dotRadius = 1.45;
+  for (let lat = -60; lat <= 82; lat += latStep) {
+    const cosLat = Math.max(0.28, Math.cos((lat * Math.PI) / 180));
+    const lonStep = baseLonStep / cosLat;
+    const rowOffset = (Math.round(lat / latStep) % 2) * (lonStep * 0.5);
+    const py = ((90 - lat) / 180) * h;
+    for (let lon = -180 + rowOffset; lon < 180; lon += lonStep) {
+      const px = ((lon + 180) / 360) * w;
+      ctx.beginPath();
+      ctx.arc(px, py, dotRadius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
 function drawBrowserCardTexture(
   ctx: CanvasRenderingContext2D,
   key: SessionKey,
-  palette: PaletteHex,
+  palette: PortalPalette,
   decision: ApproveDecision,
   isActive: boolean
 ): void {
@@ -337,108 +425,46 @@ function drawBrowserCardTexture(
     toneColor = palette.danger;
   }
 
+  const cardPalette = getBrowserCardPalette(palette, toneColor, isActive);
+
+  // Clean borderless frosted tonal strip: soft gradient backing + ambient corner tint, zero perimeter borders.
   ctx.clearRect(0, 0, w, h);
   ctx.save();
-  traceRoundedRect(ctx, 4, 4, w - 8, h - 8, 30);
+  traceRoundedRect(ctx, 2, 2, w - 4, h - 4, 30);
   ctx.clip();
 
-  // Frosted-glass surface backing: bright crisp glass when active, cool desaturated glass when inactive.
-  if (isActive) {
-    ctx.fillStyle = isLight ? "rgba(252, 254, 255, 0.94)" : "rgba(12, 23, 29, 0.86)";
-  } else {
-    ctx.fillStyle = isLight ? "rgba(224, 233, 238, 0.82)" : "rgba(15, 23, 28, 0.78)";
-  }
+  ctx.fillStyle = cardPalette.surfaceFill;
   ctx.fillRect(0, 0, w, h);
 
-  // Subtle diagonal optical glass sheen (+ soft semantic corner wash only on active cards).
   const sheenGrad = ctx.createLinearGradient(0, 0, w, h);
-  if (isActive) {
-    if (isLight) {
-      sheenGrad.addColorStop(0, "rgba(255, 255, 255, 0.78)");
-      sheenGrad.addColorStop(0.55, "rgba(232, 242, 245, 0.16)");
-      sheenGrad.addColorStop(1, colorToRgba(toneColor, 0.12));
-    } else {
-      sheenGrad.addColorStop(0, "rgba(255, 255, 255, 0.1)");
-      sheenGrad.addColorStop(0.55, "rgba(255, 255, 255, 0.02)");
-      sheenGrad.addColorStop(1, colorToRgba(toneColor, 0.16));
-    }
-  } else if (isLight) {
-    sheenGrad.addColorStop(0, "rgba(255, 255, 255, 0.34)");
-    sheenGrad.addColorStop(1, "rgba(166, 184, 192, 0.12)");
-  } else {
-    sheenGrad.addColorStop(0, "rgba(210, 228, 236, 0.045)");
-    sheenGrad.addColorStop(1, "rgba(90, 114, 124, 0.04)");
+  sheenGrad.addColorStop(0, cardPalette.sheenStart);
+  if (cardPalette.sheenMid) {
+    sheenGrad.addColorStop(0.55, cardPalette.sheenMid);
   }
+  sheenGrad.addColorStop(1, cardPalette.sheenEnd);
   ctx.fillStyle = sheenGrad;
   ctx.fillRect(0, 0, w, h);
 
-  // Crisp top micro-header: 3 tiny tasteful window dots top-left + ultra-faint hairline separator.
+  // Subtle top-left micro window dots without any harsh divider stroke.
   const dotY = 26;
-  const dotColors = isActive
-    ? isLight
-      ? ["rgba(225, 29, 72, 0.45)", "rgba(217, 119, 6, 0.45)", "rgba(13, 148, 136, 0.52)"]
-      : ["rgba(255, 124, 124, 0.56)", "rgba(242, 185, 116, 0.56)", "rgba(123, 232, 204, 0.64)"]
-    : isLight
-      ? ["rgba(84, 102, 112, 0.24)", "rgba(84, 102, 112, 0.2)", "rgba(84, 102, 112, 0.16)"]
-      : ["rgba(148, 168, 176, 0.24)", "rgba(148, 168, 176, 0.2)", "rgba(148, 168, 176, 0.16)"];
   for (let i = 0; i < 3; i += 1) {
-    ctx.fillStyle = dotColors[i]!;
+    ctx.fillStyle = cardPalette.windowDots[i]!;
     ctx.beginPath();
-    ctx.arc(30 + i * 16, dotY, 4.2, 0, Math.PI * 2);
+    ctx.arc(30 + i * 16, dotY, 3.8, 0, Math.PI * 2);
     ctx.fill();
   }
 
-  const sepGrad = ctx.createLinearGradient(20, 0, w - 20, 0);
-  const sepPeak = isActive
-    ? isLight
-      ? "rgba(11, 24, 30, 0.11)"
-      : "rgba(255, 255, 255, 0.12)"
-    : isLight
-      ? "rgba(11, 24, 30, 0.06)"
-      : "rgba(255, 255, 255, 0.06)";
-  sepGrad.addColorStop(0, "rgba(255, 255, 255, 0)");
-  sepGrad.addColorStop(0.12, sepPeak);
-  sepGrad.addColorStop(0.88, sepPeak);
-  sepGrad.addColorStop(1, "rgba(255, 255, 255, 0)");
-  ctx.strokeStyle = sepGrad;
-  ctx.lineWidth = 1.25;
-  ctx.beginPath();
-  ctx.moveTo(20, 44);
-  ctx.lineTo(w - 20, 44);
-  ctx.stroke();
+  // Main row center positioned harmoniously inside the borderless tonal strip.
+  const cy = 104;
 
-  // Main row center positioned harmoniously between micro-header (y=44) and bottom accent sheen (y=164).
-  const cy = 109;
-
-  // Soft radial glow behind the right-side status indicator on active cards.
+  // Soft radial ambient glow behind the right-side status indicator on active strips.
   if (isActive) {
-    const rightGlow = ctx.createRadialGradient(w - 48, cy, 4, w - 48, cy, 140);
-    rightGlow.addColorStop(0, colorToRgba(toneColor, isLight ? 0.16 : 0.26));
-    rightGlow.addColorStop(1, colorToRgba(toneColor, 0));
+    const rightGlow = ctx.createRadialGradient(w - 48, cy, 4, w - 48, cy, 150);
+    rightGlow.addColorStop(0, cardPalette.rightGlowStart);
+    rightGlow.addColorStop(1, cardPalette.rightGlowEnd);
     ctx.fillStyle = rightGlow;
-    ctx.fillRect(0, 44, w, h - 44);
+    ctx.fillRect(0, 0, w, h);
   }
-
-  // Soft top specular highlight hairline across the inner top bevel.
-  const topHighlight = ctx.createLinearGradient(28, 0, w - 28, 0);
-  topHighlight.addColorStop(0, "rgba(255, 255, 255, 0)");
-  topHighlight.addColorStop(
-    0.5,
-    isActive
-      ? isLight
-        ? "rgba(255, 255, 255, 0.9)"
-        : "rgba(255, 255, 255, 0.28)"
-      : isLight
-        ? "rgba(255, 255, 255, 0.4)"
-        : "rgba(255, 255, 255, 0.1)"
-  );
-  topHighlight.addColorStop(1, "rgba(255, 255, 255, 0)");
-  ctx.strokeStyle = topHighlight;
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(28, 7);
-  ctx.lineTo(w - 28, 7);
-  ctx.stroke();
 
   // Main row: bold emoji + clean domain.
   const emojiFont = '38px "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif';
@@ -452,25 +478,19 @@ function drawBrowserCardTexture(
     ctx.globalAlpha = 0.68;
     ctx.filter = "grayscale(72%)";
   } else if (isLight) {
-    ctx.shadowColor = "rgba(11, 24, 30, 0.2)";
+    ctx.shadowColor = cardPalette.emojiShadow;
     ctx.shadowBlur = 2.5;
   }
-  ctx.fillStyle = isLight ? "#0b161c" : "#f5fbfa";
+  ctx.fillStyle = cardPalette.emojiFill;
   ctx.fillText(spec.emoji, 32, cy + 1);
   ctx.restore();
 
   ctx.font = domainFont;
-  ctx.fillStyle = isActive
-    ? isLight
-      ? "#0b161c"
-      : "#f5fbfa"
-    : isLight
-      ? "rgba(44, 64, 74, 0.78)"
-      : "rgba(196, 212, 220, 0.82)";
+  ctx.fillStyle = cardPalette.domainFill;
   const maxDomainW = key === "approve" && decision !== "pending" ? w - 198 : w - 166;
   ctx.fillText(spec.domain, 88, cy + 1, maxDomainW);
 
-  // Right: crisp ✓ / ✕ pill on wallet.com when approved/denied, otherwise glowing status dot (muted when inactive).
+  // Right: borderless ✓ / ✕ tonal pill on wallet.com when decided, otherwise soft glowing status dot.
   if (key === "approve" && (decision === "approved" || decision === "denied")) {
     const pillW = 60;
     const pillH = 44;
@@ -479,19 +499,10 @@ function drawBrowserCardTexture(
     const iconCx = pillX + pillW * 0.5;
 
     traceRoundedRect(ctx, pillX, pillY, pillW, pillH, 22);
-    ctx.fillStyle = colorToRgba(toneColor, isActive ? (isLight ? 0.16 : 0.26) : 0.1);
+    ctx.fillStyle = cardPalette.pillBg;
     ctx.fill();
-    ctx.strokeStyle = colorToRgba(toneColor, isActive ? (isLight ? 0.62 : 0.78) : 0.3);
-    ctx.lineWidth = 2;
-    ctx.stroke();
 
-    ctx.strokeStyle = isActive
-      ? isLight
-        ? colorToRgba(toneColor, 1)
-        : "#f5fbfa"
-      : isLight
-        ? "rgba(64, 82, 92, 0.55)"
-        : "rgba(176, 194, 202, 0.55)";
+    ctx.strokeStyle = cardPalette.pillIconStroke;
     ctx.lineWidth = 3.5;
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
@@ -513,62 +524,29 @@ function drawBrowserCardTexture(
     const dotX = w - 42;
     if (isActive) {
       const dotGlow = ctx.createRadialGradient(dotX, cy, 2, dotX, cy, 26);
-      dotGlow.addColorStop(0, colorToRgba(toneColor, isLight ? 0.54 : 0.78));
-      dotGlow.addColorStop(1, colorToRgba(toneColor, 0));
+      dotGlow.addColorStop(0, cardPalette.dotGlowStart);
+      dotGlow.addColorStop(1, cardPalette.dotGlowEnd);
       ctx.fillStyle = dotGlow;
       ctx.beginPath();
       ctx.arc(dotX, cy, 26, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.fillStyle = colorToRgba(toneColor, 1);
+      ctx.fillStyle = cardPalette.dotCore;
       ctx.beginPath();
-      ctx.arc(dotX, cy, 8.8, 0, Math.PI * 2);
+      ctx.arc(dotX, cy, 8.2, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.fillStyle = "rgba(255, 255, 255, 0.78)";
+      ctx.fillStyle = cardPalette.dotSpecular;
       ctx.beginPath();
-      ctx.arc(dotX - 2.4, cy - 2.4, 2.4, 0, Math.PI * 2);
+      ctx.arc(dotX - 2.2, cy - 2.2, 2.2, 0, Math.PI * 2);
       ctx.fill();
     } else {
-      ctx.fillStyle = isLight ? "rgba(116, 136, 146, 0.42)" : "rgba(130, 150, 160, 0.36)";
+      ctx.fillStyle = cardPalette.inactiveDot;
       ctx.beginPath();
-      ctx.arc(dotX, cy, 7.2, 0, Math.PI * 2);
+      ctx.arc(dotX, cy, 6.8, 0, Math.PI * 2);
       ctx.fill();
     }
   }
-
-  // One whisper-subtle translucent accent line/sheen beneath the main row so the card feels crafted and tactile.
-  const accentLineGrad = ctx.createLinearGradient(30, 0, w - 30, 0);
-  if (isActive) {
-    accentLineGrad.addColorStop(0, colorToRgba(toneColor, 0));
-    accentLineGrad.addColorStop(0.18, colorToRgba(toneColor, isLight ? 0.34 : 0.46));
-    accentLineGrad.addColorStop(0.55, colorToRgba(toneColor, isLight ? 0.42 : 0.56));
-    accentLineGrad.addColorStop(1, colorToRgba(toneColor, 0));
-  } else {
-    const muteCol = isLight ? "rgba(96, 116, 126, 0.14)" : "rgba(156, 176, 184, 0.12)";
-    accentLineGrad.addColorStop(0, "rgba(156, 176, 184, 0)");
-    accentLineGrad.addColorStop(0.4, muteCol);
-    accentLineGrad.addColorStop(1, "rgba(156, 176, 184, 0)");
-  }
-  ctx.strokeStyle = accentLineGrad;
-  ctx.lineWidth = isActive ? 2.5 : 1.5;
-  ctx.lineCap = "round";
-  ctx.beginPath();
-  ctx.moveTo(32, h - 22);
-  ctx.lineTo(w - 32, h - 22);
-  ctx.stroke();
-
-  // Delicate inner specular hairline border with subtle semantic tint when active.
-  traceRoundedRect(ctx, 5, 5, w - 10, h - 10, 29);
-  ctx.strokeStyle = isActive
-    ? isLight
-      ? colorToRgba(toneColor, 0.24)
-      : colorToRgba(toneColor, 0.32)
-    : isLight
-      ? "rgba(11, 24, 30, 0.09)"
-      : "rgba(255, 255, 255, 0.08)";
-  ctx.lineWidth = 2;
-  ctx.stroke();
 
   ctx.restore();
 }
@@ -594,7 +572,7 @@ const FRESNEL_FRAG = /* glsl */ `
   varying vec3 vViewDir;
   void main() {
     float ndotv = abs(dot(normalize(vNormal), normalize(vViewDir)));
-    float fresnel = pow(1.0 - clamp(ndotv, 0.0, 1.0), uPower);
+    float fresnel = pow(max(0.0001, 1.0 - clamp(ndotv, 0.0, 1.0)), uPower);
     float alpha = clamp(fresnel * uOpacity + uCoreFill, 0.0, 0.92);
     gl_FragColor = vec4(uColor, alpha);
   }
@@ -612,12 +590,12 @@ const SHELL_FRESNEL_FRAG = /* glsl */ `
     vec3 n = normalize(vNormal);
     vec3 v = normalize(vViewDir);
     float ndotv = abs(dot(n, v));
-    float rim = pow(1.0 - clamp(ndotv, 0.0, 1.0), uPower);
+    float rim = pow(max(0.0001, 1.0 - clamp(ndotv, 0.0, 1.0)), uPower);
     // Subtle secondary studio sheen across the upper-left glass curvature.
     vec3 keyHalf = normalize(vec3(-0.42, 0.62, 0.66) + v);
-    float primarySheen = pow(max(dot(n, keyHalf), 0.0), 22.0) * uSheenOpacity;
+    float primarySheen = pow(max(0.0001, dot(n, keyHalf)), 22.0) * uSheenOpacity;
     vec3 backHalf = normalize(vec3(0.55, -0.35, 0.58) + v);
-    float secondarySheen = pow(max(dot(n, backHalf), 0.0), 14.0) * (uSheenOpacity * 0.45);
+    float secondarySheen = pow(max(0.0001, dot(n, backHalf)), 14.0) * (uSheenOpacity * 0.45);
     float alpha = clamp(rim * uOpacity + primarySheen + secondarySheen, 0.0, 0.68);
     vec3 tint = mix(uColor, vec3(1.0), clamp((primarySheen + secondarySheen) * 2.2, 0.0, 0.42));
     gl_FragColor = vec4(tint, alpha);
@@ -646,16 +624,17 @@ const CAST_GLOW_FRAG = /* glsl */ `
   }
 `;
 
-// Custom GLSL soft circular bokeh particle shader (no square WebGL points).
+// Custom GLSL refined circular optical particle shader (viewport-normalized pinpoint + subtle core).
 const BOKEH_VERT = /* glsl */ `
   attribute float aSize;
   attribute float aAlpha;
   varying float vAlpha;
   uniform float uPixelRatio;
+  uniform float uBaseScale;
   void main() {
     vAlpha = aAlpha;
     vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
-    gl_PointSize = aSize * uPixelRatio * (22.0 / max(1.5, -mvPos.z));
+    gl_PointSize = aSize * uPixelRatio * (uBaseScale / max(1.5, -mvPos.z));
     gl_Position = projectionMatrix * mvPos;
   }
 `;
@@ -663,13 +642,67 @@ const BOKEH_VERT = /* glsl */ `
 const BOKEH_FRAG = /* glsl */ `
   uniform vec3 uColor;
   uniform float uSharpness;
+  uniform float uCoreGlow;
   varying float vAlpha;
   void main() {
     vec2 uv = gl_PointCoord - vec2(0.5);
     float d = length(uv);
     if (d > 0.5) discard;
     float soft = 1.0 - smoothstep(uSharpness, 0.5, d);
-    gl_FragColor = vec4(uColor, soft * vAlpha);
+    float core = 1.0 - smoothstep(0.0, 0.24, d);
+    vec3 col = mix(uColor, vec3(1.0), core * uCoreGlow);
+    gl_FragColor = vec4(col, clamp(soft * vAlpha, 0.0, 1.0));
+  }
+`;
+
+// Depth-modulated continuous thin orbital track shader (crisp foreground arc + translucent rear arc).
+const ORBIT_DEPTH_VERT = /* glsl */ `
+  varying float vLocalZ;
+  void main() {
+    vLocalZ = position.z;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+
+const ORBIT_DEPTH_FRAG = /* glsl */ `
+  uniform vec3 uColor;
+  uniform float uOpacity;
+  uniform float uRearOpacity;
+  varying float vLocalZ;
+  void main() {
+    float frontMix = smoothstep(-0.36, 0.36, vLocalZ);
+    float alpha = mix(uRearOpacity, 1.0, frontMix) * uOpacity;
+    gl_FragColor = vec4(uColor, clamp(alpha, 0.0, 0.98));
+  }
+`;
+
+// Smooth borderless optical portal neck shader softly joining the Winged-H core to the glass Earth globe.
+const PORTAL_NECK_VERT = /* glsl */ `
+  varying vec2 vUv;
+  varying vec3 vNormal;
+  varying vec3 vViewDir;
+  void main() {
+    vUv = uv;
+    vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+    vNormal = normalize(normalMatrix * normal);
+    vViewDir = normalize(-mvPos.xyz);
+    gl_Position = projectionMatrix * mvPos;
+  }
+`;
+
+const PORTAL_NECK_FRAG = /* glsl */ `
+  uniform vec3 uColor;
+  uniform float uOpacity;
+  varying vec2 vUv;
+  varying vec3 vNormal;
+  varying vec3 vViewDir;
+  void main() {
+    float ndotv = abs(dot(normalize(vNormal), normalize(vViewDir)));
+    float fresnel = pow(max(0.0001, 1.0 - clamp(ndotv, 0.0, 1.0)), 1.6);
+    float endFade = smoothstep(0.0, 0.28, vUv.y) * smoothstep(1.0, 0.72, vUv.y);
+    float alpha = clamp((0.28 + fresnel * 0.72) * endFade * uOpacity, 0.0, 0.46);
+    vec3 col = mix(uColor, vec3(1.0), fresnel * 0.26);
+    gl_FragColor = vec4(col, alpha);
   }
 `;
 
@@ -677,7 +710,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   const { container, onProject, onInteract, onSelectSession } = options;
 
   let isLight = document.documentElement.dataset.theme === "light";
-  let palette = readThemePalette(isLight);
+  let palette = readPortalPalette(isLight);
 
   const scene = new Scene();
   const camera = new PerspectiveCamera(36, 1.6, 0.1, 40);
@@ -702,6 +735,8 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     renderer = new WebGLRenderer({
       antialias: true,
       alpha: true,
+      premultipliedAlpha: true,
+      preserveDrawingBuffer: true,
       powerPreference: "high-performance",
     });
     delete container.dataset.webgl;
@@ -711,18 +746,19 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   }
 
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-  renderer.setClearColor(0x000000, 0);
+  renderer.setClearColor(palette.clearHex, 0);
   renderer.domElement.className = "winged-portal-canvas";
   renderer.domElement.setAttribute("aria-hidden", "true");
   container.prepend(renderer.domElement);
 
-  // Studio 3-point lighting tailored for brushed sea-glass metal and frosted glass panes.
-  const ambientLight = new AmbientLight(0xffffff, isLight ? 1.28 : 0.72);
-  const keyLight = new DirectionalLight(palette.accent, isLight ? 1.55 : 1.85);
+  // Clean monochrome studio 3-point lighting (zero broad cyan/teal spotlight flood).
+  const ambientLight = new AmbientLight(palette.neutralLightHex, isLight ? 1.24 : 0.84);
+  const keyLight = new DirectionalLight(palette.neutralLight, isLight ? 1.25 : 1.75);
   keyLight.position.set(-3.2, 4.4, 5.2);
-  const rimLight = new DirectionalLight(0xffffff, isLight ? 1.0 : 1.15);
+  const rimLight = new DirectionalLight(palette.neutralLightHex, isLight ? 0.76 : 1.32);
   rimLight.position.set(4.5, -2.0, 3.6);
-  const portalPointLight = new PointLight(palette.accent, 2.2, 9.5, 1.4);
+  // Tightly scoped localized core glint inside the Winged-H (never washes the browser globe or stage).
+  const portalPointLight = new PointLight(palette.accent, isLight ? 0.45 : 0.95, 3.8, 1.8);
   portalPointLight.position.copy(GATE_POS);
   scene.add(ambientLight, keyLight, rimLight, portalPointLight);
 
@@ -731,7 +767,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   scene.add(worldRig);
 
   /* ------------------------------------------------------------------------ */
-  /* 1. Sculpted 3D HansOnHub Winged-H Logo + Central Rotating Globe Portal   */
+  /* 1. Sculpted 3D HansOnHub Winged-H Logo + Clean Luminous Glass Core       */
   /* ------------------------------------------------------------------------ */
   const gatewayGroup = new Group();
   gatewayGroup.position.copy(GATE_POS);
@@ -739,29 +775,33 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   gatewayGroup.rotation.y = 0.44;
   worldRig.add(gatewayGroup);
 
+  // Architectural neutral silver/graphite chassis with a delicate restrained surgical teal glint.
   const wingAccentMat = new MeshPhysicalMaterial({
-    color: palette.accent,
-    metalness: 0.48,
-    roughness: 0.24,
-    clearcoat: 0.85,
-    clearcoatRoughness: 0.16,
+    color: palette.chassisMetallic,
+    metalness: isLight ? 0.24 : 0.56,
+    roughness: isLight ? 0.34 : 0.22,
+    clearcoat: isLight ? 0.36 : 0.92,
+    clearcoatRoughness: isLight ? 0.26 : 0.14,
     emissive: palette.accentDeep,
-    emissiveIntensity: isLight ? 0.16 : 0.34,
+    emissiveIntensity: isLight ? 0.08 : 0.16,
   });
 
+  // High-contrast architectural facets: crisp silver-white in Dark Mode, deep obsidian in Light Mode.
   const wingContrastMat = new MeshPhysicalMaterial({
-    color: palette.obsidian,
-    metalness: 0.65,
-    roughness: 0.3,
-    clearcoat: 0.6,
-    clearcoatRoughness: 0.22,
+    color: palette.wingContrast,
+    emissive: palette.wingContrastEmissive,
+    emissiveIntensity: isLight ? 0.03 : 0.18,
+    metalness: isLight ? 0.16 : 0.24,
+    roughness: isLight ? 0.36 : 0.2,
+    clearcoat: isLight ? 0.24 : 0.9,
+    clearcoatRoughness: isLight ? 0.28 : 0.12,
   });
 
   const wingExtrudeOpts = {
     depth: 0.088,
     bevelEnabled: true,
-    bevelThickness: 0.019,
-    bevelSize: 0.013,
+    bevelThickness: 0.015,
+    bevelSize: 0.01,
     bevelSegments: 3,
   };
 
@@ -774,24 +814,41 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   for (const poly of WINGED_H_CONTRAST_POLYGONS) {
     const geom = new ExtrudeGeometry(shapeFromSvgPolygon(poly), {
       ...wingExtrudeOpts,
-      depth: 0.072,
-      bevelThickness: 0.014,
-      bevelSize: 0.009,
+      depth: 0.074,
+      bevelThickness: 0.012,
+      bevelSize: 0.008,
     });
-    geom.translate(0, 0, -0.036);
+    geom.translate(0, 0, -0.037);
     wingedHMeshGroup.add(new Mesh(geom, wingContrastMat));
   }
   gatewayGroup.add(wingedHMeshGroup);
 
-  // Central Rotating 3D Globe Portal sitting right inside the center of the Winged-H!
+  // Clean, sleek luminous glass core orb sitting inside the Winged-H (zero noisy wireframe rings).
   const globePortalGroup = new Group();
   gatewayGroup.add(globePortalGroup);
 
+  const globeShellUniforms = {
+    uColor: { value: palette.accent.clone() },
+    uPower: { value: 2.35 },
+    uOpacity: { value: isLight ? 0.54 : 0.74 },
+    uSheenOpacity: { value: isLight ? 0.16 : 0.24 },
+  };
+  const globeShellMat = new ShaderMaterial({
+    vertexShader: FRESNEL_VERT,
+    fragmentShader: SHELL_FRESNEL_FRAG,
+    uniforms: globeShellUniforms,
+    transparent: true,
+    depthWrite: false,
+    side: DoubleSide,
+  });
+  const globeShellMesh = new Mesh(new SphereGeometry(0.32, 40, 32), globeShellMat);
+  globePortalGroup.add(globeShellMesh);
+
   const globeUniforms = {
     uColor: { value: palette.accent.clone() },
-    uPower: { value: 2.1 },
-    uOpacity: { value: 0.86 },
-    uCoreFill: { value: 0.12 },
+    uPower: { value: 1.75 },
+    uOpacity: { value: isLight ? 0.44 : 0.62 },
+    uCoreFill: { value: isLight ? 0.1 : 0.2 },
   };
   const globeFresnelMat = new ShaderMaterial({
     vertexShader: FRESNEL_VERT,
@@ -801,73 +858,168 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     depthWrite: false,
     side: DoubleSide,
   });
-
-  const globeCoreMesh = new Mesh(new SphereGeometry(0.33, 36, 28), globeFresnelMat);
+  const globeCoreMesh = new Mesh(new SphereGeometry(0.21, 32, 24), globeFresnelMat);
   globePortalGroup.add(globeCoreMesh);
 
-  // Machined 3D meridian & latitude globe rings matching the Winged-H globe icon.
-  const meridianMat = new MeshStandardMaterial({
-    color: palette.accent,
-    emissive: palette.accent,
-    emissiveIntensity: isLight ? 0.35 : 0.72,
-    metalness: 0.55,
-    roughness: 0.22,
-  });
-
-  const globeRingGroup = new Group();
-  const equatorRing = new Mesh(new TorusGeometry(0.34, 0.013, 12, 56), meridianMat);
-  equatorRing.rotation.x = Math.PI * 0.5;
-  const primeMeridian = new Mesh(new TorusGeometry(0.34, 0.012, 12, 56), meridianMat);
-  const crossMeridian = new Mesh(new TorusGeometry(0.34, 0.012, 12, 56), meridianMat);
-  crossMeridian.rotation.y = Math.PI * 0.5;
-  const upperLat = new Mesh(new TorusGeometry(0.26, 0.0095, 10, 44), meridianMat);
-  upperLat.rotation.x = Math.PI * 0.5;
-  upperLat.position.y = 0.2;
-  const lowerLat = new Mesh(new TorusGeometry(0.26, 0.0095, 10, 44), meridianMat);
-  lowerLat.rotation.x = Math.PI * 0.5;
-  lowerLat.position.y = -0.2;
-  globeRingGroup.add(equatorRing, primeMeridian, crossMeridian, upperLat, lowerLat);
-  globePortalGroup.add(globeRingGroup);
-
-  // Sculpted outer gimbal halo wrapping the central portal.
-  const outerGimbalMat = new MeshStandardMaterial({
-    color: palette.accent,
-    emissive: palette.accent,
-    emissiveIntensity: 0.45,
-    metalness: 0.7,
-    roughness: 0.2,
+  // Smooth, borderless neutral translucent glass portal neck docking the Winged-H into the world-map globe.
+  const portalNeckUniforms = {
+    uColor: { value: palette.neckGlass.clone() },
+    uOpacity: { value: isLight ? 0.22 : 0.28 },
+  };
+  const portalNeckMat = new ShaderMaterial({
+    vertexShader: PORTAL_NECK_VERT,
+    fragmentShader: PORTAL_NECK_FRAG,
+    uniforms: portalNeckUniforms,
     transparent: true,
-    opacity: 0.65,
+    depthWrite: false,
+    side: DoubleSide,
   });
-  const outerGimbal = new Mesh(new TorusGeometry(0.45, 0.012, 14, 72), outerGimbalMat);
-  globePortalGroup.add(outerGimbal);
+  const portalNeckMesh = new Mesh(
+    new CylinderGeometry(0.28, 0.42, 0.72, 36, 1, true),
+    portalNeckMat
+  );
+  portalNeckMesh.rotation.z = Math.PI * 0.5;
+  portalNeckMesh.position.set(MathUtils.lerp(GATE_POS.x + 0.12, SPHERE_CENTER.x - SPHERE_RADIUS + 0.16, 0.5), 0, 0);
+  portalNeckMesh.renderOrder = 2;
+  worldRig.add(portalNeckMesh);
 
-  const AMBER_ORBIT_TILT_X = 0.48;
-  const AMBER_ORBIT_TILT_Y = 0.28;
+  const AMBER_ORBIT_RADIUS = 0.54;
+  const AMBER_ORBIT_TILT_X = 0.44;
+  const AMBER_ORBIT_TILT_Y = 0.24;
   const AMBER_ORBIT_COS_X = Math.cos(AMBER_ORBIT_TILT_X);
   const AMBER_ORBIT_SIN_X = Math.sin(AMBER_ORBIT_TILT_X);
   const AMBER_ORBIT_COS_Y = Math.cos(AMBER_ORBIT_TILT_Y);
   const AMBER_ORBIT_SIN_Y = Math.sin(AMBER_ORBIT_TILT_Y);
 
-  // Prominent glowing amber orbital halo shown exclusively when a write is held for approval.
+  // Helper converting local tilted orbit angle -> worldRig coordinates around GATE_POS.
+  function orbitPointAt(angle: number, radius = AMBER_ORBIT_RADIUS): Vector3 {
+    const cx = Math.cos(angle) * radius;
+    const cy = Math.sin(angle) * radius;
+    const y1 = cy * AMBER_ORBIT_COS_X;
+    const z1 = cy * AMBER_ORBIT_SIN_X;
+    return new Vector3(
+      GATE_POS.x + cx * AMBER_ORBIT_COS_Y + z1 * AMBER_ORBIT_SIN_Y,
+      GATE_POS.y + y1,
+      GATE_POS.z - cx * AMBER_ORBIT_SIN_Y + z1 * AMBER_ORBIT_COS_Y
+    );
+  }
+
+  // ONE continuous crisp thin amber orbital track (with foreground + rear depth shading) + branch paths
+  // connecting cleanly to BOTH the docked Approve/Deny anchor AND the highlighted wallet.com tab card.
   const amberOrbitGroup = new Group();
   amberOrbitGroup.position.copy(GATE_POS);
   amberOrbitGroup.rotation.set(AMBER_ORBIT_TILT_X, AMBER_ORBIT_TILT_Y, 0);
   amberOrbitGroup.visible = false;
   worldRig.add(amberOrbitGroup);
 
-  const amberOrbitMat = new MeshStandardMaterial({
-    color: palette.warm,
-    emissive: palette.warm,
-    emissiveIntensity: isLight ? 0.65 : 1.05,
-    metalness: 0.35,
-    roughness: 0.18,
+  const amberOrbitUniforms = {
+    uColor: { value: palette.amberTrack.clone() },
+    uOpacity: { value: 0.0 },
+    uRearOpacity: { value: 0.34 },
+  };
+  const amberOrbitMat = new ShaderMaterial({
+    vertexShader: ORBIT_DEPTH_VERT,
+    fragmentShader: ORBIT_DEPTH_FRAG,
+    uniforms: amberOrbitUniforms,
+    transparent: true,
+    depthWrite: false,
+  });
+  const amberOrbitRing = new Mesh(
+    new TorusGeometry(AMBER_ORBIT_RADIUS, 0.0085, 14, 96),
+    amberOrbitMat
+  );
+  amberOrbitRing.renderOrder = 3;
+  amberOrbitGroup.add(amberOrbitRing);
+
+  const amberBranchesGroup = new Group();
+  amberBranchesGroup.visible = false;
+  worldRig.add(amberBranchesGroup);
+
+  const amberBranchMat = new MeshBasicMaterial({
+    color: palette.amberTrack,
     transparent: true,
     opacity: 0.0,
     depthWrite: false,
   });
-  const amberOrbitRing = new Mesh(new TorusGeometry(0.52, 0.014, 12, 72), amberOrbitMat);
-  amberOrbitGroup.add(amberOrbitRing);
+
+  // Branch 1A (desktop/tablet): continuous amber arc from top of orbit directly into docked Approve/Deny junction.
+  const amberOrbitTopExit = orbitPointAt(Math.PI * 0.5);
+  const amberTopBranchCurve = new CatmullRomCurve3([
+    amberOrbitTopExit,
+    new Vector3(
+      GATE_POS.x + 0.02,
+      MathUtils.lerp(amberOrbitTopExit.y, GATE_TOP_ANCHOR.y, 0.48),
+      amberOrbitTopExit.z * 0.45
+    ),
+    GATE_TOP_ANCHOR.clone(),
+  ]);
+  const amberTopBranchMesh = new Mesh(
+    new TubeGeometry(amberTopBranchCurve, 28, 0.0056, 8, false),
+    amberBranchMat
+  );
+  amberTopBranchMesh.renderOrder = 3;
+
+  // Branch 1B (compact mobile <=640px): continuous amber arc curving cleanly clear of 127.0.0.1
+  // off the bottom-right of the orbit straight down to meet the docked Approve/Deny optical filament.
+  const amberOrbitBottomExit = orbitPointAt(-Math.PI * 0.36);
+  const amberMobileBranchCurve = new CatmullRomCurve3([
+    amberOrbitBottomExit,
+    new Vector3(
+      MathUtils.lerp(amberOrbitBottomExit.x, GATE_BOTTOM_ANCHOR_MOBILE.x, 0.72),
+      MathUtils.lerp(amberOrbitBottomExit.y, GATE_BOTTOM_ANCHOR_MOBILE.y, 0.45),
+      amberOrbitBottomExit.z * 0.45
+    ),
+    new Vector3(
+      GATE_BOTTOM_ANCHOR_MOBILE.x,
+      MathUtils.lerp(amberOrbitBottomExit.y, GATE_BOTTOM_ANCHOR_MOBILE.y, 0.8),
+      amberOrbitBottomExit.z * 0.12
+    ),
+    GATE_BOTTOM_ANCHOR_MOBILE.clone(),
+  ]);
+  const amberMobileBranchMesh = new Mesh(
+    new TubeGeometry(amberMobileBranchCurve, 28, 0.0056, 8, false),
+    amberBranchMat
+  );
+  amberMobileBranchMesh.renderOrder = 3;
+
+  // Branch 2 (all viewports): continuous thin amber arc linking the orbit directly into wallet.com.
+  const amberOrbitRightExit = orbitPointAt(0);
+  const walletDockPoint = new Vector3(
+    PANE_ANCHORS.approve.x - 0.65,
+    PANE_ANCHORS.approve.y,
+    PANE_ANCHORS.approve.z + 0.22
+  );
+  const amberWalletBranchCurve = new CatmullRomCurve3([
+    amberOrbitRightExit,
+    new Vector3(
+      SPHERE_CENTER.x - 1.34,
+      0.02,
+      0.06
+    ),
+    new Vector3(
+      MathUtils.lerp(SPHERE_CENTER.x - 1.34, walletDockPoint.x, 0.55),
+      0.01,
+      0.16
+    ),
+    walletDockPoint,
+  ]);
+  const amberWalletBranchMesh = new Mesh(
+    new TubeGeometry(amberWalletBranchCurve, 36, 0.0054, 8, false),
+    amberBranchMat
+  );
+  amberWalletBranchMesh.renderOrder = 3;
+
+  // Subtle pinpoint docking bead on the left edge of wallet.com (no heavy ring clutter).
+  const walletDockCore = new Mesh(new SphereGeometry(0.018, 14, 12), amberBranchMat);
+  walletDockCore.position.copy(walletDockPoint);
+  walletDockCore.renderOrder = 3;
+
+  amberBranchesGroup.add(
+    amberTopBranchMesh,
+    amberMobileBranchMesh,
+    amberWalletBranchMesh,
+    walletDockCore
+  );
 
   // Crisp pulsing red impact ripple rings on the front face of the crimson Globe shield on deflect/block.
   const blockImpactGroup = new Group();
@@ -894,7 +1046,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   });
 
   /* ------------------------------------------------------------------------ */
-  /* 2. Clean Architectural Meridian Sphere Sanctuary & Aperture Collar       */
+  /* 2. Pure Borderless Atmospheric Glass Sanctuary Sphere                    */
   /* ------------------------------------------------------------------------ */
   const sanctuaryGroup = new Group();
   worldRig.add(sanctuaryGroup);
@@ -903,137 +1055,53 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   sphereStructureGroup.position.copy(SPHERE_CENTER);
   sanctuaryGroup.add(sphereStructureGroup);
 
-  const ribMat = new MeshPhysicalMaterial({
-    color: palette.accent,
-    emissive: palette.accentDeep,
-    emissiveIntensity: isLight ? 0.12 : 0.24,
-    metalness: 0.62,
-    roughness: 0.24,
-    clearcoat: 0.65,
-    clearcoatRoughness: 0.2,
-    transparent: true,
-    opacity: isLight ? 0.28 : 0.38,
-  });
-
-  const latitudeMat = new MeshStandardMaterial({
-    color: palette.accent,
-    emissive: palette.accentDeep,
-    emissiveIntensity: isLight ? 0.12 : 0.22,
-    metalness: 0.6,
-    roughness: 0.26,
-    transparent: true,
-    opacity: isLight ? 0.22 : 0.32,
-  });
-
-  const polarCapMat = new MeshPhysicalMaterial({
-    color: palette.obsidian,
-    emissive: palette.accentDeep,
-    emissiveIntensity: isLight ? 0.1 : 0.22,
-    metalness: 0.74,
-    roughness: 0.24,
-    clearcoat: 0.75,
-    clearcoatRoughness: 0.18,
-  });
-
-  const apertureCollarMat = new MeshPhysicalMaterial({
-    color: palette.accent,
-    emissive: palette.accent,
-    emissiveIntensity: isLight ? 0.22 : 0.42,
-    metalness: 0.68,
-    roughness: 0.2,
-    clearcoat: 0.8,
-    clearcoatRoughness: 0.15,
-    transparent: true,
-    opacity: isLight ? 0.66 : 0.76,
-  });
-
-  // Back-hemisphere architectural framing arcs strictly behind and flanking the browser cards
-  // (z <= -0.10 everywhere, zero wires crossing in front of OR dead-center behind card text!).
-  const backArcRadius = SPHERE_RADIUS - 0.005;
-  for (const azimuth of [-1.14, 1.14] as const) {
-    const pts: Vector3[] = [];
-    const steps = 32;
-    const latRange = 1.38;
-    for (let s = 0; s <= steps; s += 1) {
-      const lat = -latRange + (s / steps) * latRange * 2;
-      const cosLat = Math.cos(lat);
-      pts.push(
-        new Vector3(
-          backArcRadius * cosLat * Math.sin(azimuth),
-          backArcRadius * Math.sin(lat),
-          -backArcRadius * cosLat * Math.cos(azimuth)
-        )
-      );
-    }
-    const backMeridian = new Mesh(createBackArcGeometry(pts, 0.0085), ribMat);
-    backMeridian.renderOrder = 1;
-    sphereStructureGroup.add(backMeridian);
+  // Pure borderless atmospheric Fresnel glass sphere + subtle rotating frosted/stippled world-map continents.
+  const worldMapCanvas = document.createElement("canvas");
+  worldMapCanvas.width = 1024;
+  worldMapCanvas.height = 512;
+  const worldMapCtx = worldMapCanvas.getContext("2d");
+  if (worldMapCtx) {
+    drawWorldMapTexture(worldMapCtx, palette);
   }
+  const worldMapTexture = new CanvasTexture(worldMapCanvas);
+  worldMapTexture.colorSpace = SRGBColorSpace;
+  worldMapTexture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  worldMapTexture.needsUpdate = true;
 
-  // Machined top & bottom polar cap rings + hub discs at y = +-1.42 (safely clear above/below all cards).
-  const polarRingGeom = new TorusGeometry(0.14, 0.011, 10, 36);
-  const polarDiscGeom = new CylinderGeometry(0.135, 0.145, 0.018, 32);
-  const polarPinGeom = new CylinderGeometry(0.038, 0.044, 0.026, 24);
-  for (const sign of [1, -1] as const) {
-    const polarRing = new Mesh(polarRingGeom, apertureCollarMat);
-    polarRing.rotation.x = Math.PI * 0.5;
-    polarRing.position.y = sign * (SPHERE_RADIUS - 0.008);
-    polarRing.renderOrder = 1;
+  const worldMapGroup = new Group();
+  // Subtle axial tilt + initial longitude framing Americas, Atlantic, Europe, Africa, and Asia cleanly.
+  worldMapGroup.rotation.set(0.14, -2.05, 0.12);
+  sphereStructureGroup.add(worldMapGroup);
 
-    const polarDisc = new Mesh(polarDiscGeom, polarCapMat);
-    polarDisc.position.y = sign * SPHERE_RADIUS;
-    polarDisc.renderOrder = 1;
+  const worldBackMat = new MeshBasicMaterial({
+    map: worldMapTexture,
+    transparent: true,
+    opacity: isLight ? 0.2 : 0.22,
+    depthWrite: false,
+    side: BackSide,
+    toneMapped: false,
+  });
+  const worldBackSphere = new Mesh(new SphereGeometry(SPHERE_RADIUS - 0.026, 48, 32), worldBackMat);
+  worldBackSphere.renderOrder = 0;
 
-    const polarPin = new Mesh(polarPinGeom, ribMat);
-    polarPin.position.y = sign * (SPHERE_RADIUS + 0.008);
-    polarPin.renderOrder = 1;
+  const worldFrontMat = new MeshBasicMaterial({
+    map: worldMapTexture,
+    transparent: true,
+    opacity: isLight ? 0.34 : 0.36,
+    depthWrite: false,
+    side: FrontSide,
+    toneMapped: false,
+  });
+  const worldFrontSphere = new Mesh(new SphereGeometry(SPHERE_RADIUS - 0.014, 48, 32), worldFrontMat);
+  // Render strictly behind the 3 borderless browser cards (renderOrder=2) so card domain copy stays 100% crisp.
+  worldFrontSphere.renderOrder = 1;
+  worldMapGroup.add(worldBackSphere, worldFrontSphere);
 
-    sphereStructureGroup.add(polarRing, polarDisc, polarPin);
-  }
-
-  // Subtle back-hemisphere upper & lower polar latitude arcs (y = +-1.08, strictly behind and clear of cards).
-  const latY = 1.08;
-  const latR = Math.sqrt(backArcRadius * backArcRadius - latY * latY);
-  for (const sign of [1, -1] as const) {
-    const latPts: Vector3[] = [];
-    const latSteps = 28;
-    const latMargin = 0.28;
-    for (let s = 0; s <= latSteps; s += 1) {
-      const theta = latMargin + (s / latSteps) * (Math.PI - latMargin * 2);
-      latPts.push(
-        new Vector3(latR * Math.cos(theta), sign * latY, -latR * Math.sin(theta))
-      );
-    }
-    const backLatArc = new Mesh(createBackArcGeometry(latPts, 0.008), latitudeMat);
-    backLatArc.renderOrder = 1;
-    sphereStructureGroup.add(backLatArc);
-  }
-
-  // Sleek entrance aperture collar on the -X face of the sphere facing the Winged-H Globe Portal.
-  const apertureCollarPrimary = new Mesh(
-    new TorusGeometry(0.45, 0.017, 14, 64),
-    apertureCollarMat
-  );
-  apertureCollarPrimary.rotation.y = Math.PI * 0.5;
-  apertureCollarPrimary.position.set(-1.34, 0, 0);
-  apertureCollarPrimary.renderOrder = 1;
-
-  const apertureCollarBevel = new Mesh(
-    new TorusGeometry(0.39, 0.0095, 12, 56),
-    ribMat
-  );
-  apertureCollarBevel.rotation.y = Math.PI * 0.5;
-  apertureCollarBevel.position.set(-1.375, 0, 0);
-  apertureCollarBevel.renderOrder = 1;
-
-  sphereStructureGroup.add(apertureCollarPrimary, apertureCollarBevel);
-
-  // Crisp outer rim Fresnel glass shell (crystal-clear center, sculpted optical rim, zero front wires).
   const shellUniforms = {
-    uColor: { value: palette.accent.clone() },
-    uPower: { value: 3.6 },
-    uOpacity: { value: isLight ? 0.21 : 0.25 },
-    uSheenOpacity: { value: isLight ? 0.065 : 0.08 },
+    uColor: { value: palette.shellGlass.clone() },
+    uPower: { value: 3.25 },
+    uOpacity: { value: isLight ? 0.2 : 0.26 },
+    uSheenOpacity: { value: isLight ? 0.06 : 0.095 },
   };
   const shellFresnelMat = new ShaderMaterial({
     vertexShader: FRESNEL_VERT,
@@ -1048,8 +1116,8 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   shellDome.renderOrder = 3;
   sphereStructureGroup.add(shellDome);
 
-  // Subtle cast glow on the opposite far inner wall of the sphere (tracks active pane Y smoothly).
-  const cardCastLight = new PointLight(palette.accent, isLight ? 0.85 : 1.28, 3.8, 1.6);
+  // Subtle neutral studio depth glow on the opposite inner wall of the glass sphere (zero teal flood).
+  const cardCastLight = new PointLight(palette.castGlowNeutral, isLight ? 0.32 : 0.62, 3.4, 1.8);
   cardCastLight.position.set(SPHERE_CENTER.x + 0.96, PANE_ANCHORS.read.y * 0.72, 0.08);
   sanctuaryGroup.add(cardCastLight);
 
@@ -1058,8 +1126,8 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   sanctuaryGroup.add(castGlowPivot);
 
   const castGlowUniforms = {
-    uColor: { value: palette.accent.clone() },
-    uIntensity: { value: isLight ? 0.16 : 0.24 },
+    uColor: { value: palette.castGlowNeutral.clone() },
+    uIntensity: { value: isLight ? 0.04 : 0.09 },
   };
   const castGlowMat = new ShaderMaterial({
     vertexShader: CAST_GLOW_VERT,
@@ -1091,12 +1159,11 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   let blockImpactMix = 0;
 
   /* ------------------------------------------------------------------------ */
-  /* 3. Three Beveled Canvas-Textured Frosted-Glass Browser Cards             */
+  /* 3. Three Borderless Frosted-Glass Browser Strips Inside the Sanctuary    */
   /* ------------------------------------------------------------------------ */
   interface PaneRig {
     group: Group;
     glassMat: MeshPhysicalMaterial;
-    rimMat: MeshStandardMaterial;
     faceMat: MeshBasicMaterial;
     activeTexture: CanvasTexture;
     activeCtx: CanvasRenderingContext2D | null;
@@ -1112,29 +1179,21 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
 
   const paneRigs: Record<SessionKey, PaneRig> = {} as Record<SessionKey, PaneRig>;
   const paneHitMeshes: Mesh[] = [];
-  // Goldilocks card footprint: 1.24 x 0.46 (r = 0.08) with flush 1.20 x 0.44 front face.
+  // Borderless frosted slab footprint: 1.24 x 0.46 (r = 0.08) with flush 1.20 x 0.44 front face.
   const paneGeom = new ExtrudeGeometry(roundedRectShape(1.24, 0.46, 0.08), {
-    depth: 0.032,
+    depth: 0.024,
     bevelEnabled: true,
-    bevelThickness: 0.012,
-    bevelSize: 0.011,
+    bevelThickness: 0.008,
+    bevelSize: 0.007,
     bevelSegments: 2,
   });
-  paneGeom.translate(0, 0, -0.016);
+  paneGeom.translate(0, 0, -0.012);
 
   // Flush front plane matching 512x188 CanvasTexture aspect ratio (1.20 / 0.44 = 2.727).
   const paneFaceGeom = new PlaneGeometry(1.2, 0.44);
   const maxAnisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
 
-  // Thin specular rim hugging the exact beveled edge of the glass pane.
-  const paneEdgePoints = roundedRectShape(1.262, 0.482, 0.087).getPoints(28);
-  const paneRimCurve = new CatmullRomCurve3(
-    paneEdgePoints.map((p: Vector2) => new Vector3(p.x, p.y, 0.018)),
-    true
-  );
-  const paneRimGeom = new TubeGeometry(paneRimCurve, 64, 0.0065, 8, true);
-
-  const mutedGlassColor = new Color(isLight ? "#d6e2e7" : "#111b20");
+  const mutedGlassColor = palette.mutedGlass.clone();
 
   for (const key of ["read", "approve", "block"] as const) {
     const g = new Group();
@@ -1144,24 +1203,14 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     const isInitiallyActive = key === "read";
     const glassMat = new MeshPhysicalMaterial({
       color: isInitiallyActive ? palette.glass.clone() : mutedGlassColor.clone(),
-      emissive: palette.accent.clone(),
-      emissiveIntensity: isInitiallyActive ? (isLight ? 0.15 : 0.26) : 0.0,
-      metalness: 0.12,
-      roughness: 0.18,
-      clearcoat: 1.0,
-      clearcoatRoughness: 0.1,
+      emissive: palette.castGlowNeutral.clone(),
+      emissiveIntensity: isInitiallyActive ? (isLight ? 0.03 : 0.07) : 0.0,
+      metalness: 0.06,
+      roughness: 0.24,
+      clearcoat: isLight ? 0.35 : 0.65,
+      clearcoatRoughness: 0.18,
       transparent: true,
-      opacity: isInitiallyActive ? (isLight ? 0.86 : 0.62) : isLight ? 0.24 : 0.15,
-    });
-
-    const rimMat = new MeshStandardMaterial({
-      color: palette.accent,
-      emissive: palette.accent,
-      emissiveIntensity: isInitiallyActive ? 0.45 : 0.04,
-      metalness: 0.55,
-      roughness: 0.22,
-      transparent: true,
-      opacity: isInitiallyActive ? 0.78 : 0.12,
+      opacity: isInitiallyActive ? (isLight ? 0.74 : 0.56) : isLight ? 0.2 : 0.14,
     });
 
     // Dual High-DPI 512x188 CanvasTextures (crisp active vs cool desaturated muted/inactive).
@@ -1202,20 +1251,16 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     paneMesh.renderOrder = 2;
     paneHitMeshes.push(paneMesh);
 
-    const rimMesh = new Mesh(paneRimGeom, rimMat);
-    rimMesh.renderOrder = 2;
-
     const faceMesh = new Mesh(paneFaceGeom, faceMat);
-    faceMesh.position.z = 0.0295;
+    faceMesh.position.z = 0.022;
     faceMesh.renderOrder = 2;
 
-    g.add(paneMesh, rimMesh, faceMesh);
+    g.add(paneMesh, faceMesh);
     sanctuaryGroup.add(g);
 
     paneRigs[key] = {
       group: g,
       glassMat,
-      rimMat,
       faceMat,
       activeTexture,
       activeCtx,
@@ -1271,8 +1316,8 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     ambientPos[i * 3] = bx;
     ambientPos[i * 3 + 1] = by;
     ambientPos[i * 3 + 2] = bz;
-    ambientSize[i] = 1.2 + seeded(i * 5 + 7) * 2.1;
-    ambientAlpha[i] = (isLight ? 0.14 : 0.22) + seeded(i * 7 + 2) * (isLight ? 0.22 : 0.42);
+    ambientSize[i] = 0.5 + seeded(i * 5 + 7) * 0.75;
+    ambientAlpha[i] = (isLight ? 0.07 : 0.14) + seeded(i * 7 + 2) * (isLight ? 0.12 : 0.24);
     ambientPhase[i] = seeded(i * 11 + 4) * Math.PI * 2;
   }
 
@@ -1282,9 +1327,11 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   ambientGeom.setAttribute("aAlpha", new BufferAttribute(ambientAlpha, 1));
 
   const ambientUniforms = {
-    uColor: { value: palette.accent.clone() },
+    uColor: { value: palette.ambientDust.clone() },
     uPixelRatio: { value: renderer.getPixelRatio() },
-    uSharpness: { value: isLight ? 0.24 : 0.06 },
+    uBaseScale: { value: 11.2 },
+    uSharpness: { value: isLight ? 0.3 : 0.2 },
+    uCoreGlow: { value: isLight ? 0.12 : 0.24 },
   };
   const ambientMat = new ShaderMaterial({
     vertexShader: BOKEH_VERT,
@@ -1296,20 +1343,23 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   });
   worldRig.add(new Points(ambientGeom, ambientMat));
 
-  // Active agent-to-portal-to-browser particle stream (84 orbs for lush 3-stage Approve flow).
-  const streamCount = 84;
+  // Lively multi-ribbon pinpoint optical particle stream (energetic motion & bounce, fine pinpoint size).
+  const streamCount = 120;
   const streamPos = new Float32Array(streamCount * 3);
   const streamSize = new Float32Array(streamCount);
   const streamAlpha = new Float32Array(streamCount);
   const streamMeta = Array.from({ length: streamCount }, (_, i) => ({
     t: i / streamCount,
-    speed: 0.24 + seeded(i * 13 + 1) * 0.12,
-    spreadY: (seeded(i * 17 + 2) - 0.5) * 0.22,
-    spreadZ: (seeded(i * 19 + 3) - 0.5) * 0.24,
-    orbitRadius: 0.48 + seeded(i * 23 + 5) * 0.08,
-    deflectY: (seeded(i * 29 + 6) - 0.5) * 1.85,
-    deflectZ: (seeded(i * 31 + 7) - 0.5) * 1.45,
-    baseSize: 2.5 + seeded(i * 37 + 8) * 2.5,
+    speed: 0.34 + (i % 3) * 0.035,
+    phase: seeded(i * 17 + 3) * Math.PI * 2,
+    ribbon: (i % 3) - 1,
+    spreadY: (seeded(i * 19 + 2) - 0.5) * 0.14,
+    spreadZ: (seeded(i * 23 + 5) - 0.5) * 0.15,
+    branchToWallet: i % 5 === 1 || i % 5 === 3,
+    deflectLane: i % 2 === 0 ? 1 : -1,
+    deflectPower: 0.65 + seeded(i * 29 + 7) * 0.65,
+    deflectZ: (seeded(i * 31 + 11) - 0.5) * 0.75,
+    baseSize: 1.32 + seeded(i * 37 + 8) * 0.62,
   }));
 
   const streamGeom = new BufferGeometry();
@@ -1320,7 +1370,9 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   const streamUniforms = {
     uColor: { value: palette.accent.clone() },
     uPixelRatio: { value: renderer.getPixelRatio() },
-    uSharpness: { value: isLight ? 0.26 : 0.06 },
+    uBaseScale: { value: 11.2 },
+    uSharpness: { value: isLight ? 0.32 : 0.22 },
+    uCoreGlow: { value: isLight ? 0.16 : 0.38 },
   };
   const streamMat = new ShaderMaterial({
     vertexShader: BOKEH_VERT,
@@ -1371,9 +1423,12 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   let currentRigOffsetX = 0.0;
 
   const tempVec = new Vector3();
+  const branchPt = new Vector3();
   const tempToneColor = new Color();
-  const whiteColor = new Color(0xffffff);
-  const lightAmberOrbColor = new Color("#d98c16");
+  const whiteColor = palette.pureWhite.clone();
+  const lightAmberOrbColor = palette.lightAmberParticle.clone();
+  let isStageVisible = true;
+  let isTabHidden = typeof document !== "undefined" && document.hidden;
   const raycaster = new Raycaster();
   const pointerNdc = new Vector2();
   let dragMoved = false;
@@ -1591,6 +1646,43 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   resizeObserver?.observe(container);
   window.addEventListener("resize", resize);
 
+  // Polite GPU lifecycle: pause WebGL animation loop when scrolled off-screen or when tab is hidden.
+  function syncAnimationLoop(): void {
+    if (destroyed || reducedMotion || !hasStarted) return;
+    const shouldRun = isStageVisible && !isTabHidden;
+    if (!shouldRun) {
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      return;
+    }
+    if (!rafId) {
+      lastTime = performance.now();
+      rafId = window.requestAnimationFrame(animate);
+    }
+  }
+
+  const onVisibilityChange = (): void => {
+    isTabHidden = document.hidden;
+    syncAnimationLoop();
+  };
+  document.addEventListener("visibilitychange", onVisibilityChange);
+
+  const stageVisibilityObserver =
+    typeof IntersectionObserver === "function"
+      ? new IntersectionObserver(
+          (entries) => {
+            const entry = entries[0];
+            if (!entry) return;
+            isStageVisible = entry.isIntersecting;
+            syncAnimationLoop();
+          },
+          { threshold: 0.01 }
+        )
+      : null;
+  stageVisibilityObserver?.observe(container);
+
   function cleanupScene(clearWebglAttr: boolean): void {
     if (destroyed) {
       if (clearWebglAttr) {
@@ -1611,7 +1703,9 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     container.classList.remove("is-orbiting");
     container.style.cursor = "";
     window.removeEventListener("resize", resize);
+    document.removeEventListener("visibilitychange", onVisibilityChange);
     resizeObserver?.disconnect();
+    stageVisibilityObserver?.disconnect();
 
     // Dispose every geometry, material, and texture across the scene graph (tolerates partial init).
     const disposedGeometries = new Set<BufferGeometry>();
@@ -1643,6 +1737,11 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
         }
       }
     });
+
+    if (!disposedTextures.has(worldMapTexture)) {
+      disposedTextures.add(worldMapTexture);
+      worldMapTexture.dispose();
+    }
 
     for (const key of ["read", "approve", "block"] as const) {
       const rig = paneRigs[key];
@@ -1694,17 +1793,15 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     dragYaw += (targetDragYaw - dragYaw) * Math.min(1, dt * 8.5);
     dragPitch += (targetDragPitch - dragPitch) * Math.min(1, dt * 8.5);
 
-    // Smooth color-state interpolation across all emissive & shader materials.
+    // Smooth color-state interpolation scoped strictly to the surgical inner core & traffic stream
+    // while keeping the browser globe, neck, and stage purely neutral monochrome.
     currentToneColor.lerp(targetToneColor, reducedMotion ? 1 : Math.min(1, dt * 6.5));
     portalPointLight.color.copy(currentToneColor);
-    cardCastLight.color.copy(currentToneColor);
-    castGlowUniforms.uColor.value.copy(currentToneColor);
-    apertureCollarMat.emissive.copy(palette.accent).lerp(currentToneColor, 0.32);
+    cardCastLight.color.copy(palette.castGlowNeutral);
+    castGlowUniforms.uColor.value.copy(palette.castGlowNeutral);
     globeUniforms.uColor.value.copy(currentToneColor);
-    meridianMat.color.copy(currentToneColor);
-    meridianMat.emissive.copy(currentToneColor);
-    outerGimbalMat.color.copy(currentToneColor);
-    outerGimbalMat.emissive.copy(currentToneColor);
+    globeShellUniforms.uColor.value.copy(palette.shellGlass).lerp(currentToneColor, 0.36);
+    portalNeckUniforms.uColor.value.copy(palette.neckGlass);
     const behavior = getBehavior();
     // Keep bokeh particles crisp and clean in Light mode (golden amber instead of muddy rust-brown).
     if (isLight) {
@@ -1750,15 +1847,28 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     camera.position.z = currentCamZ;
     camera.lookAt(0, 0, 0);
 
-    // Animate the Winged-H Central Globe Portal according to policy state.
-    const spinRate = behavior === "block" ? 0.14 : behavior === "approve" ? 0.55 : 0.92;
+    // Normalize point-sprite scale against camera distance so particles stay uniformly crisp across desktop, tablet, and mobile.
+    const normalizedParticleScale = (currentCamZ / 8.2) * (isLight ? 10.6 : 11.4);
+    ambientUniforms.uBaseScale.value = normalizedParticleScale;
+    streamUniforms.uBaseScale.value = normalizedParticleScale;
+
+    // Slow continuous rotation on the world-map glass globe.
     if (!reducedMotion) {
-      globeRingGroup.rotation.y += dt * (spinRate + burstTimer * 3.2);
-      globeRingGroup.rotation.x = Math.sin(elapsed * 0.55) * 0.16;
-      outerGimbal.rotation.z -= dt * (behavior === "approve" ? 1.15 : 0.38);
+      worldMapGroup.rotation.y += dt * 0.06;
     }
 
-    const targetCoreFill = behavior === "block" ? 0.42 : behavior === "approve" ? 0.2 : 0.1;
+    const targetCoreFill =
+      behavior === "block"
+        ? isLight
+          ? 0.22
+          : 0.4
+        : behavior === "approve"
+          ? isLight
+            ? 0.08
+            : 0.18
+          : isLight
+            ? 0.05
+            : 0.1;
     globeUniforms.uCoreFill.value = MathUtils.lerp(
       globeUniforms.uCoreFill.value,
       targetCoreFill,
@@ -1766,21 +1876,25 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     );
     const globePulse =
       1 +
-      (behavior === "approve" ? Math.sin(elapsed * 3.8) * 0.045 : Math.sin(elapsed * 1.6) * 0.015) +
+      (behavior === "approve" ? Math.sin(elapsed * 3.8) * 0.036 : Math.sin(elapsed * 1.6) * 0.014) +
       burstTimer * 0.14;
     globePortalGroup.scale.setScalar(globePulse);
 
-    // Subtle glowing amber orbital halo ring shown only during pending approval hold.
+    // Continuous thin amber orbital track + branches to Approve/Deny AND wallet.com (visible in still shots too).
     approveOrbitMix += ((behavior === "approve" ? 1 : 0) - approveOrbitMix) * stateBlend;
-    amberOrbitGroup.visible = approveOrbitMix > 0.01;
-    if (amberOrbitGroup.visible) {
-      amberOrbitMat.opacity = approveOrbitMix * (isLight ? 0.56 : 0.68);
-      amberOrbitMat.emissiveIntensity = (isLight ? 0.65 : 1.1) * approveOrbitMix;
-      const orbitBreath = reducedMotion ? 1 : 1 + Math.sin(elapsed * 3.2) * 0.04;
+    const showAmberTrack = approveOrbitMix > 0.01;
+    amberOrbitGroup.visible = showAmberTrack;
+    amberBranchesGroup.visible = showAmberTrack;
+    if (showAmberTrack) {
+      amberOrbitUniforms.uOpacity.value = approveOrbitMix * (isLight ? 0.92 : 0.88);
+      amberOrbitUniforms.uRearOpacity.value = isLight ? 0.3 : 0.32;
+      amberBranchMat.opacity = approveOrbitMix * (isLight ? 0.84 : 0.78);
+      amberTopBranchMesh.visible = !isMobileCompact;
+      amberMobileBranchMesh.visible = isMobileCompact;
+      const orbitBreath = reducedMotion ? 1 : 1 + Math.sin(elapsed * 3.0) * 0.018;
       amberOrbitRing.scale.setScalar(orbitBreath);
-      if (!reducedMotion) {
-        amberOrbitRing.rotation.z = elapsed * 0.9;
-      }
+      const dockPulse = reducedMotion ? 1 : 1 + Math.sin(elapsed * 4.2) * 0.14;
+      walletDockCore.scale.setScalar(dockPulse);
     }
 
     // Crisp pulsing red impact ripple rings on the crimson Globe shield front face when deflecting.
@@ -1831,60 +1945,32 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
 
       tempToneColor.copy(palette.accent).lerp(currentToneColor, m);
 
-      // Active card glows with bright frosted glass; inactive cards recess into legible muted cool glass.
+      // Neutral frosted glass strip lifts subtly when active (zero teal/cyan surface wash).
       rig.glassMat.color.copy(mutedGlassColor).lerp(palette.glass, m);
-      rig.glassMat.emissive.copy(tempToneColor);
-      rig.glassMat.emissiveIntensity = MathUtils.lerp(0.0, isLight ? 0.16 : 0.28, m);
-      rig.glassMat.opacity = MathUtils.lerp(isLight ? 0.28 : 0.2, isLight ? 0.88 : 0.64, m);
+      rig.glassMat.emissive.copy(palette.castGlowNeutral);
+      rig.glassMat.emissiveIntensity = MathUtils.lerp(0.0, isLight ? 0.03 : 0.07, m);
+      rig.glassMat.opacity = MathUtils.lerp(isLight ? 0.2 : 0.14, isLight ? 0.74 : 0.56, m);
 
-      // Thin specular edge highlight brightens on active card and recedes softly on inactive cards.
-      rig.rimMat.color.copy(mutedGlassColor).lerp(tempToneColor, m);
-      rig.rimMat.emissive.copy(tempToneColor);
-      rig.rimMat.emissiveIntensity = MathUtils.lerp(0.03, isLight ? 0.48 : 0.62, m);
-      rig.rimMat.opacity = MathUtils.lerp(isHovered ? 0.36 : 0.16, isLight ? 0.78 : 0.84, m);
-
-      // Active card texture renders at full razor-sharp opacity; inactive cards dim to legible 0.56 disabled state.
+      // Active strip typography renders at full razor-sharp opacity; inactive strips dim cleanly.
       rig.faceMat.opacity = MathUtils.lerp(isHovered ? 0.74 : 0.56, 1.0, m);
     }
 
-    // Track the active browser pane smoothly so the opposite far inner wall receives a subtle cast glow.
+    // Track the active browser pane smoothly with subtle neutral studio depth (zero color fog).
     const activePanePos = paneRigs[activeKey].group.position;
     const castBlend = reducedMotion ? 1 : Math.min(1, dt * 5.8);
     castGlowCurrentY = MathUtils.lerp(castGlowCurrentY, activePanePos.y * 0.72, castBlend);
     castGlowCurrentZ = MathUtils.lerp(castGlowCurrentZ, activePanePos.z * 0.32, castBlend);
 
-    const castWallPulse = reducedMotion ? 0 : Math.sin(elapsed * 2.1) * 0.015;
-    const basePatchIntensity =
-      behavior === "block"
-        ? isLight
-          ? 0.11
-          : 0.16
-        : behavior === "approve"
-          ? isLight
-            ? 0.14
-            : 0.21
-          : isLight
-            ? 0.16
-            : 0.24;
-    const targetPatchIntensity = basePatchIntensity + burstTimer * 0.08 + castWallPulse;
+    const castWallPulse = reducedMotion ? 0 : Math.sin(elapsed * 2.1) * 0.008;
+    const basePatchIntensity = isLight ? 0.035 : 0.085;
+    const targetPatchIntensity = basePatchIntensity + burstTimer * 0.03 + castWallPulse;
     castGlowUniforms.uIntensity.value = MathUtils.lerp(
       castGlowUniforms.uIntensity.value,
       targetPatchIntensity,
       stateBlend
     );
 
-    const baseLightIntensity =
-      behavior === "block"
-        ? isLight
-          ? 0.58
-          : 0.82
-        : behavior === "approve"
-          ? isLight
-            ? 0.78
-            : 1.12
-          : isLight
-            ? 0.88
-            : 1.3;
+    const baseLightIntensity = isLight ? 0.28 : 0.58;
     cardCastLight.intensity = MathUtils.lerp(
       cardCastLight.intensity,
       baseLightIntensity + burstTimer * 0.45,
@@ -1920,7 +2006,10 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     const sSizeAttr = streamGeom.getAttribute("aSize") as BufferAttribute;
     const sAlphaAttr = streamGeom.getAttribute("aAlpha") as BufferAttribute;
 
-    const orbScale = (isMobileCompact ? 0.68 : 1.0) * (isLight ? 0.76 : 1.0);
+    const orbScale = isLight ? 0.94 : 1.0;
+    const entryPt = orbitPointAt(Math.PI);
+    const activeApproveBranch = isMobileCompact ? amberMobileBranchCurve : amberTopBranchCurve;
+
     for (let i = 0; i < streamCount; i += 1) {
       const m = streamMeta[i]!;
       if (!reducedMotion) {
@@ -1930,102 +2019,102 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
       let x: number;
       let y: number;
       let z: number;
-      let alpha = 0.92;
+      let alpha = 0.94;
       let sizeMult = 1.0;
 
       if (behavior === "read" || behavior === "approved") {
-        if (m.t < 0.46) {
-          const u = m.t / 0.46;
+        // Lively multi-ribbon helical optical stream gliding through the Winged-H core & portal neck.
+        if (m.t < 0.44) {
+          const u = m.t / 0.44;
           const ease = u * u * (3 - 2 * u);
+          const wave = Math.sin(u * Math.PI * 2.5 - elapsed * 4.2 + m.phase) * (1 - u * 0.65);
           x = MathUtils.lerp(aPos.x, GATE_POS.x, u);
-          y = MathUtils.lerp(aPos.y, GATE_POS.y, ease) + m.spreadY * (1 - u);
-          z = MathUtils.lerp(aPos.z, GATE_POS.z, ease) + m.spreadZ * (1 - u);
+          y = MathUtils.lerp(aPos.y, GATE_POS.y, ease) + m.spreadY * (1 - u) + wave * 0.055;
+          z = MathUtils.lerp(aPos.z, GATE_POS.z, ease) + m.spreadZ * (1 - u) + Math.cos(u * Math.PI * 2.5 + m.phase) * 0.045 * (1 - u);
+          sizeMult = 0.98 + Math.sin(u * Math.PI) * 0.14;
         } else {
-          const u = (m.t - 0.46) / 0.54;
+          const u = (m.t - 0.44) / 0.56;
           const arc = Math.sin(u * Math.PI);
+          const spiral = Math.sin(u * Math.PI * 3.0 - elapsed * 5.2 + m.phase) * arc;
           x = MathUtils.lerp(GATE_POS.x, pPos.x, u);
-          y = MathUtils.lerp(GATE_POS.y, pPos.y, u) + m.spreadY * arc * 0.7;
-          z = MathUtils.lerp(GATE_POS.z, pPos.z, u) + m.spreadZ * arc * 0.7;
-          alpha = 1.0 - u * 0.36;
+          y = MathUtils.lerp(GATE_POS.y, pPos.y, u) + m.ribbon * 0.055 * arc + spiral * 0.04;
+          z = MathUtils.lerp(GATE_POS.z, pPos.z, u) + m.spreadZ * arc * 0.8 + Math.cos(u * Math.PI * 3.0 + m.phase) * 0.04 * arc;
+          alpha = 1.0 - u * 0.18;
+          sizeMult = 1.05 - u * 0.16;
         }
       } else if (behavior === "approve") {
-        // 3-Stage Amber Approval Flow:
-        //   Stage 1 (0.00..0.32): Executor -> Winged-H Globe entry
-        //   Stage 2 (0.32..0.64): Smooth orbit around glowing amber Globe (r = 0.48..0.56)
-        //   Stage 3 (0.64..1.00): Desktop/tablet peels UP out of globe top into gateTop (y = +1.06);
-        //     mobile (<=640px) peels DOWN out of globe bottom into the bottom-docked callout leader!
-        const r = m.orbitRadius;
-        const entryX = GATE_POS.x - r * AMBER_ORBIT_COS_Y;
-        const entryY = GATE_POS.y;
-        const entryZ = GATE_POS.z + r * AMBER_ORBIT_SIN_Y;
-
+        // Lively swirling amber approval flow: client orb -> energetic orbital swirl -> dual branches (Approve/Deny + wallet.com).
         const peelSign = isMobileCompact ? -1 : 1;
-        const peelTarget = isMobileCompact ? GATE_BOTTOM_ANCHOR_MOBILE : GATE_TOP_ANCHOR;
-        const peelY1 = peelSign * r * AMBER_ORBIT_COS_X;
-        const peelZ1 = peelSign * r * AMBER_ORBIT_SIN_X;
-        const peelX = GATE_POS.x + peelZ1 * AMBER_ORBIT_SIN_Y;
-        const peelY = GATE_POS.y + peelY1;
-        const peelZ = GATE_POS.z + peelZ1 * AMBER_ORBIT_COS_Y;
-
-        if (m.t < 0.32) {
-          const u = m.t / 0.32;
+        if (m.t < 0.28) {
+          const u = m.t / 0.28;
           const ease = u * u * (3 - 2 * u);
-          x = MathUtils.lerp(aPos.x, entryX, u);
-          y = MathUtils.lerp(aPos.y, entryY, ease) + m.spreadY * 0.7 * (1 - u);
-          z = MathUtils.lerp(aPos.z, entryZ, ease) + m.spreadZ * 0.7 * (1 - u);
+          const ripple = Math.sin(u * Math.PI * 2.2 - elapsed * 4.5 + m.phase) * (1 - u);
+          x = MathUtils.lerp(aPos.x, entryPt.x, u);
+          y = MathUtils.lerp(aPos.y, entryPt.y, ease) + m.spreadY * 0.6 * (1 - u) + ripple * 0.045;
+          z = MathUtils.lerp(aPos.z, entryPt.z, ease) + m.spreadZ * 0.6 * (1 - u);
           alpha = 0.96;
-          sizeMult = 1.24;
+          sizeMult = 1.0;
         } else if (m.t < 0.64) {
-          const u = (m.t - 0.32) / 0.32;
-          // Sweep 1.25 turns from left entry (PI) to top exit (+PI/2) or mobile bottom exit (-PI/2).
-          const ang = Math.PI - peelSign * u * Math.PI * 2.5;
-          const cx = Math.cos(ang) * r;
-          const cy = Math.sin(ang) * r;
+          const u = (m.t - 0.28) / 0.36;
+          const exitAngle = m.branchToWallet ? 0 : isMobileCompact ? -Math.PI * 0.36 : Math.PI * 0.5;
+          const sweepSpan = m.branchToWallet ? Math.PI * 3 : isMobileCompact ? Math.PI * 2.64 : Math.PI * 2.5;
+          const ang = Math.PI - peelSign * u * sweepSpan;
+          const targetAng = m.branchToWallet ? Math.PI - u * Math.PI * 3 : ang;
+          const resolvedAng = u > 0.95 ? MathUtils.lerp(targetAng, exitAngle, (u - 0.95) / 0.05) : targetAng;
+          const swirlRadius = AMBER_ORBIT_RADIUS + Math.sin(u * Math.PI * 4 + m.phase) * 0.026 * (1 - u * 0.5);
+          const cx = Math.cos(resolvedAng) * swirlRadius;
+          const cy = Math.sin(resolvedAng) * swirlRadius;
           const y1 = cy * AMBER_ORBIT_COS_X;
           const z1 = cy * AMBER_ORBIT_SIN_X;
           x = GATE_POS.x + cx * AMBER_ORBIT_COS_Y + z1 * AMBER_ORBIT_SIN_Y;
           y = GATE_POS.y + y1;
           z = GATE_POS.z - cx * AMBER_ORBIT_SIN_Y + z1 * AMBER_ORBIT_COS_Y;
-          alpha = 1.0;
-          sizeMult = 1.44;
+          const depthMix = MathUtils.clamp((z - GATE_POS.z + 0.42) / 0.82, 0.42, 1.0);
+          alpha = depthMix;
+          sizeMult = 1.08;
         } else {
-          const u = (m.t - 0.64) / 0.36;
-          // Crisp peel out of the globe straight into the Approve / Deny callout leader!
-          const peelEase = 1 - Math.pow(1 - u, 1.35);
-          const arch = Math.sin(u * Math.PI);
-          x = MathUtils.lerp(peelX, peelTarget.x, peelEase) + m.spreadY * arch * 0.28;
-          y = MathUtils.lerp(peelY, peelTarget.y + peelSign * 0.04, peelEase);
-          z = MathUtils.lerp(peelZ, peelTarget.z, peelEase) + m.spreadZ * arch * 0.22;
-          alpha = u < 0.84 ? 1.0 : MathUtils.lerp(1.0, 0.2, (u - 0.84) / 0.16);
-          sizeMult = MathUtils.lerp(1.48, 1.14, u);
+          const u = MathUtils.clamp((m.t - 0.64) / 0.36, 0, 1);
+          const branchCurve = m.branchToWallet ? amberWalletBranchCurve : activeApproveBranch;
+          branchCurve.getPoint(u, branchPt);
+          const flutter = Math.sin(u * Math.PI * 2.5 - elapsed * 4.0 + m.phase) * (1 - u) * 0.028;
+          x = branchPt.x + m.spreadY * (1 - u) * 0.22 + flutter;
+          y = branchPt.y;
+          z = branchPt.z + m.spreadZ * (1 - u) * 0.22;
+          alpha = u < 0.92 ? 1.0 : MathUtils.lerp(1.0, 0.74, (u - 0.92) / 0.08);
+          sizeMult = MathUtils.lerp(1.06, 0.88, u);
         }
       } else {
-        // High-contrast red stream striking the front shield face and ricocheting sharply back left.
-        if (m.t < 0.4) {
-          const u = m.t / 0.4;
-          x = MathUtils.lerp(aPos.x, GATE_POS.x - 0.31, u);
-          y = MathUtils.lerp(aPos.y, GATE_POS.y, u) + m.spreadY * 0.65 * (1 - u);
-          z = MathUtils.lerp(aPos.z, GATE_POS.z, u) + m.spreadZ * 0.65 * (1 - u);
+        // Lively dynamic ricochet & bounce physics on red blocked requests (fine pinpoint particles, energetic rebound).
+        if (m.t < 0.34) {
+          const u = m.t / 0.34;
+          const accel = u * u * 0.35 + u * 0.65;
+          x = MathUtils.lerp(aPos.x, GATE_POS.x - 0.32, accel);
+          y = MathUtils.lerp(aPos.y, GATE_POS.y, accel) + m.spreadY * 0.55 * (1 - u);
+          z = MathUtils.lerp(aPos.z, GATE_POS.z, accel) + m.spreadZ * 0.55 * (1 - u);
           alpha = 1.0;
-          sizeMult = 1.38;
+          sizeMult = 1.04;
         } else {
-          const u = (m.t - 0.4) / 0.6;
-          const bounceEase = 1 - Math.pow(1 - u, 1.65);
-          const dirY = m.deflectY >= 0 ? 1 : -1;
-          x = GATE_POS.x - 0.31 - bounceEase * 1.92;
+          const u = (m.t - 0.34) / 0.66;
+          // Crisp elastic launch -> ballistic gravity arc -> energetic secondary micro-bounce!
+          const launchX = 1 - Math.pow(1 - u, 1.75);
+          const primaryBounce = Math.abs(Math.sin(u * Math.PI * 1.45)) * Math.exp(-u * 1.25);
+          const gravityDrop = 0.24 * u * u;
+          x = GATE_POS.x - 0.32 - launchX * (1.35 + m.deflectPower * 0.55);
           y =
             GATE_POS.y +
-            dirY * (0.36 + Math.abs(m.deflectY) * 1.12) * bounceEase -
-            0.2 * u * u;
-          z = GATE_POS.z + m.deflectZ * 1.22 * bounceEase;
-          alpha = Math.min(1.0, Math.max(0, (1 - u) * 1.55));
-          sizeMult = MathUtils.lerp(1.36, 0.95, u);
+            m.deflectLane * (0.28 + m.deflectPower * 0.68) * launchX +
+            m.deflectLane * primaryBounce * 0.32 -
+            gravityDrop;
+          z = GATE_POS.z + m.deflectZ * launchX;
+          const impactFlash = u < 0.08 ? 1.28 : 1.0;
+          alpha = Math.min(1.0, Math.max(0, (1 - u) * 1.45));
+          sizeMult = MathUtils.lerp(1.08, 0.72, u) * impactFlash;
         }
       }
 
       sPosAttr.setXYZ(i, x, y, z);
-      sSizeAttr.setX(i, m.baseSize * sizeMult * orbScale * (burstTimer > 0 ? 1.25 : 1.0));
-      sAlphaAttr.setX(i, isLight ? Math.min(0.82, alpha * 0.78) : alpha);
+      sSizeAttr.setX(i, m.baseSize * sizeMult * orbScale * (burstTimer > 0 ? 1.2 : 1.0));
+      sAlphaAttr.setX(i, isLight ? Math.min(0.94, alpha * 0.92) : alpha);
     }
     sPosAttr.needsUpdate = true;
     sSizeAttr.needsUpdate = true;
@@ -2064,18 +2153,29 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
           block: projectSession("block"),
         },
         gate: projectWorldPoint(isMobileCompact ? GATE_LABEL_ANCHOR_MOBILE : GATE_LABEL_ANCHOR),
-        gateTop: projectWorldPoint(GATE_TOP_ANCHOR),
+        gateTop: projectWorldPoint(isMobileCompact ? GATE_BOTTOM_ANCHOR_MOBILE : GATE_TOP_ANCHOR),
       });
     }
 
-    if (!reducedMotion) {
+    if (!reducedMotion && isStageVisible && !isTabHidden) {
       rafId = window.requestAnimationFrame(animate);
+    } else {
+      rafId = 0;
     }
   }
 
   try {
     resize();
     updateTargetTone();
+    // Pre-compile all state shaders (approve orbit/branches + block impact ripples) up front so
+    // switching into approve/block never stalls mid-frame or flashes during compositor layer promotion.
+    amberOrbitGroup.visible = true;
+    amberBranchesGroup.visible = true;
+    blockImpactGroup.visible = true;
+    renderer.compile(scene, camera);
+    amberOrbitGroup.visible = false;
+    amberBranchesGroup.visible = false;
+    blockImpactGroup.visible = false;
     hasStarted = true;
     animate(performance.now());
   } catch {
@@ -2111,61 +2211,72 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     setTheme(nextLight: boolean) {
       if (destroyed) return;
       isLight = nextLight;
-      palette = readThemePalette(isLight);
+      palette = readPortalPalette(isLight);
+      lightAmberOrbColor.copy(palette.lightAmberParticle);
       updateTargetTone();
-      ambientLight.intensity = isLight ? 1.28 : 0.72;
-      keyLight.color.copy(palette.accent);
-      keyLight.intensity = isLight ? 1.55 : 1.85;
-      wingAccentMat.color.copy(palette.accent);
+      ambientLight.intensity = isLight ? 1.24 : 0.84;
+      keyLight.color.copy(palette.neutralLight);
+      keyLight.intensity = isLight ? 1.25 : 1.75;
+      rimLight.intensity = isLight ? 0.76 : 1.32;
+      portalPointLight.intensity = isLight ? 0.45 : 0.95;
+      wingAccentMat.color.copy(palette.chassisMetallic);
       wingAccentMat.emissive.copy(palette.accentDeep);
-      wingAccentMat.emissiveIntensity = isLight ? 0.16 : 0.34;
-      wingContrastMat.color.copy(palette.obsidian);
-      amberOrbitMat.color.copy(palette.warm);
-      amberOrbitMat.emissive.copy(palette.warm);
+      wingAccentMat.emissiveIntensity = isLight ? 0.08 : 0.16;
+      wingAccentMat.metalness = isLight ? 0.24 : 0.56;
+      wingAccentMat.roughness = isLight ? 0.34 : 0.22;
+      wingAccentMat.clearcoat = isLight ? 0.36 : 0.92;
+      wingAccentMat.clearcoatRoughness = isLight ? 0.26 : 0.14;
+      wingContrastMat.color.copy(palette.wingContrast);
+      wingContrastMat.emissive.copy(palette.wingContrastEmissive);
+      wingContrastMat.emissiveIntensity = isLight ? 0.03 : 0.18;
+      wingContrastMat.metalness = isLight ? 0.16 : 0.24;
+      wingContrastMat.roughness = isLight ? 0.36 : 0.2;
+      wingContrastMat.clearcoat = isLight ? 0.24 : 0.9;
+      wingContrastMat.clearcoatRoughness = isLight ? 0.28 : 0.12;
+      amberOrbitUniforms.uColor.value.copy(palette.amberTrack);
+      amberBranchMat.color.copy(palette.amberTrack);
       for (const ripple of blockRippleRings) {
         ripple.mat.color.copy(palette.danger);
         ripple.mat.emissive.copy(palette.danger);
       }
-      ribMat.color.copy(palette.accent);
-      ribMat.emissive.copy(palette.accentDeep);
-      ribMat.emissiveIntensity = isLight ? 0.12 : 0.24;
-      ribMat.opacity = isLight ? 0.28 : 0.38;
-      latitudeMat.color.copy(palette.accent);
-      latitudeMat.emissive.copy(palette.accentDeep);
-      latitudeMat.emissiveIntensity = isLight ? 0.12 : 0.22;
-      latitudeMat.opacity = isLight ? 0.22 : 0.32;
       const ambientAlphaAttr = ambientGeom.getAttribute("aAlpha") as BufferAttribute;
       for (let i = 0; i < ambientCount; i += 1) {
         ambientAlphaAttr.setX(
           i,
-          (isLight ? 0.14 : 0.22) + seeded(i * 7 + 2) * (isLight ? 0.22 : 0.42)
+          (isLight ? 0.07 : 0.14) + seeded(i * 7 + 2) * (isLight ? 0.12 : 0.24)
         );
       }
       ambientAlphaAttr.needsUpdate = true;
-      polarCapMat.color.copy(palette.obsidian);
-      polarCapMat.emissive.copy(palette.accentDeep);
-      polarCapMat.emissiveIntensity = isLight ? 0.1 : 0.22;
-      apertureCollarMat.color.copy(palette.accent);
-      apertureCollarMat.emissive.copy(palette.accent);
-      apertureCollarMat.emissiveIntensity = isLight ? 0.22 : 0.42;
-      apertureCollarMat.opacity = isLight ? 0.66 : 0.76;
-      shellUniforms.uColor.value.copy(palette.accent);
-      shellUniforms.uOpacity.value = isLight ? 0.21 : 0.25;
-      shellUniforms.uSheenOpacity.value = isLight ? 0.065 : 0.08;
+      shellUniforms.uColor.value.copy(palette.shellGlass);
+      shellUniforms.uOpacity.value = isLight ? 0.2 : 0.26;
+      shellUniforms.uSheenOpacity.value = isLight ? 0.06 : 0.095;
+      globeShellUniforms.uOpacity.value = isLight ? 0.54 : 0.74;
+      globeShellUniforms.uSheenOpacity.value = isLight ? 0.16 : 0.24;
+      globeUniforms.uOpacity.value = isLight ? 0.44 : 0.62;
+      portalNeckUniforms.uColor.value.copy(palette.neckGlass);
+      portalNeckUniforms.uOpacity.value = isLight ? 0.22 : 0.28;
+      worldBackMat.opacity = isLight ? 0.2 : 0.22;
+      worldFrontMat.opacity = isLight ? 0.34 : 0.36;
+      if (worldMapCtx) {
+        drawWorldMapTexture(worldMapCtx, palette);
+        worldMapTexture.needsUpdate = true;
+      }
       castGlowMat.blending = isLight ? NormalBlending : AdditiveBlending;
-      ambientUniforms.uColor.value.copy(palette.accent);
-      ambientUniforms.uSharpness.value = isLight ? 0.24 : 0.06;
+      ambientUniforms.uColor.value.copy(palette.ambientDust);
+      ambientUniforms.uSharpness.value = isLight ? 0.3 : 0.2;
+      ambientUniforms.uCoreGlow.value = isLight ? 0.12 : 0.24;
       ambientMat.blending = isLight ? NormalBlending : AdditiveBlending;
-      streamUniforms.uSharpness.value = isLight ? 0.26 : 0.06;
+      streamUniforms.uSharpness.value = isLight ? 0.32 : 0.22;
+      streamUniforms.uCoreGlow.value = isLight ? 0.16 : 0.38;
       streamMat.blending = isLight ? NormalBlending : AdditiveBlending;
-      mutedGlassColor.set(isLight ? "#d6e2e7" : "#111b20");
+      mutedGlassColor.copy(palette.mutedGlass);
       for (const key of ["read", "approve", "block"] as const) {
         paneRigs[key].glassMat.color
           .copy(mutedGlassColor)
           .lerp(palette.glass, paneRigs[key].activeMix);
       }
       redrawAllCardTextures();
-      if (reducedMotion) {
+      if (reducedMotion || !isStageVisible || isTabHidden) {
         animate(performance.now());
       }
     },

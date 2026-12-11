@@ -151,6 +151,89 @@ const ICON_SHAPES = {
     ["path", { d: "M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" }],
     ["circle", { cx: "12", cy: "7", r: "4" }],
   ],
+  /* Control Portal 5-pillar & auth semantic icons (uniform 24x24 Lucide stroke grid). */
+  pause: [
+    ["rect", { x: "6", y: "4", width: "4", height: "16", rx: "1" }],
+    ["rect", { x: "14", y: "4", width: "4", height: "16", rx: "1" }],
+  ],
+  power: [
+    ["path", { d: "M12 2v10M18.36 6.64a9 9 0 1 1-12.73 0" }],
+  ],
+  upload: [
+    ["path", { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12" }],
+  ],
+  cloud: [
+    ["path", { d: "M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" }],
+  ],
+  link: [
+    ["path", { d: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" }],
+    ["path", { d: "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" }],
+  ],
+  radio: [
+    ["circle", { cx: "12", cy: "12", r: "2" }],
+    ["path", { d: "M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14" }],
+  ],
+  wifi: [
+    ["path", { d: "M5 12.55a11 11 0 0 1 14.08 0M1.42 9a16 16 0 0 1 21.16 0M8.53 16.11a6 6 0 0 1 6.95 0M12 20h.01" }],
+  ],
+  creditCard: [
+    ["rect", { x: "2", y: "5", width: "20", height: "14", rx: "2" }],
+    ["path", { d: "M2 10h20" }],
+  ],
+  gauge: [
+    ["path", { d: "m12 14 4-4M3.34 19a10 10 0 1 1 17.32 0" }],
+  ],
+  folder: [
+    ["path", { d: "M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" }],
+  ],
+  folderLock: [
+    ["path", { d: "M10 20H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v2.5" }],
+    ["rect", { x: "14", y: "15", width: "8", height: "5", rx: "1" }],
+    ["path", { d: "M16 15v-2a2 2 0 1 1 4 0v2" }],
+  ],
+  shieldCheck: [
+    ["path", { d: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" }],
+    ["path", { d: "m9 12 2 2 4-4" }],
+  ],
+  shieldAlert: [
+    ["path", { d: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" }],
+    ["path", { d: "M12 8v4M12 16h.01" }],
+  ],
+  shieldOff: [
+    ["path", { d: "m2 2 20 20M5 5a1 1 0 0 0-1 1v7c0 5 3.5 7.5 7.67 8.94a1 1 0 0 0 .67.01c2.35-.82 4.48-1.97 5.9-3.71M9.3 3.74 12 3l8 3v7a10.5 10.5 0 0 1-.46 3.06" }],
+  ],
+  logIn: [
+    ["path", { d: "M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3" }],
+  ],
+  logOut: [
+    ["path", { d: "M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9" }],
+  ],
+  clock: [
+    ["circle", { cx: "12", cy: "12", r: "10" }],
+    ["path", { d: "M12 6v6l4 2" }],
+  ],
+  bell: [
+    ["path", { d: "M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10.3 21a1.94 1.94 0 0 0 3.4 0" }],
+  ],
+  ban: [
+    ["circle", { cx: "12", cy: "12", r: "10" }],
+    ["path", { d: "m4.9 4.9 14.2 14.2" }],
+  ],
+  plus: [
+    ["path", { d: "M12 5v14M5 12h14" }],
+  ],
+  moreHorizontal: [
+    ["circle", { cx: "12", cy: "12", r: "1", fill: "currentColor" }],
+    ["circle", { cx: "19", cy: "12", r: "1", fill: "currentColor" }],
+    ["circle", { cx: "5", cy: "12", r: "1", fill: "currentColor" }],
+  ],
+  /* Official 4-color Google identity mark for standalone Sign In OAuth button. */
+  brandGoogle: [
+    ["path", { d: "M21.8 12.23c0-.72-.06-1.41-.18-2.08H12v3.94h5.49a4.7 4.7 0 0 1-2.04 3.08v2.56h3.3c1.93-1.78 3.05-4.4 3.05-7.5Z", fill: "#4285F4", stroke: "none" }],
+    ["path", { d: "M12 22c2.76 0 5.07-.91 6.76-2.47l-3.3-2.56c-.91.61-2.08.98-3.46.98-2.66 0-4.91-1.8-5.72-4.21H2.87v2.64A10.2 10.2 0 0 0 12 22Z", fill: "#34A853", stroke: "none" }],
+    ["path", { d: "M6.28 13.74a6.12 6.12 0 0 1 0-3.48V7.62H2.87a10.2 10.2 0 0 0 0 8.76l3.41-2.64Z", fill: "#FBBC05", stroke: "none" }],
+    ["path", { d: "M12 6.05c1.5 0 2.85.52 3.91 1.53l2.93-2.93C17.06 2.99 14.76 2 12 2A10.2 10.2 0 0 0 2.87 7.62l3.41 2.64c.81-2.41 3.06-4.21 5.72-4.21Z", fill: "#EA4335", stroke: "none" }],
+  ],
   /* Authentic local multi-color browser marks (strictly inline SVG, zero external requests). */
   brandChrome: [
     ["path", { d: "M12 2.5A9.5 9.5 0 0 1 20.23 7.25H12A4.75 4.75 0 0 0 7.6 10.1L4.1 4.05A9.48 9.48 0 0 1 12 2.5Z", fill: "#EA4335", stroke: "none" }],
@@ -340,22 +423,22 @@ const BRAND_MARK_SHAPES = [
   ["path", { d: "M60 57.2H51.8L43.9 51.6V36.8L48.4 40.4V49L60 57.2Z", class: "hh-logo-accent" }],
   ["path", { d: "M48.4 40.8L43.9 37.2H39.83A9.4 9.4 0 0 0 41.32 33.2H48.4V40.8Z", class: "hh-logo-contrast" }],
   ["path", { d: "M53.65 50.6L50.2 48.15V33.2L53.65 36.65V50.6Z", class: "hh-logo-contrast" }],
-  /* Centered Web Globe: bg-colored cuts in Dark Mode; obsidian ring + grid in Light Mode. */
-  ["circle", { cx: "32", cy: "32", r: "7.4", class: "hh-logo-accent" }],
+  /* Centered Web Globe: crisp optical cuts tuned for 28-30px navbar legibility. */
+  ["circle", { cx: "32", cy: "32", r: "7.8", class: "hh-logo-accent" }],
   [
     "path",
     {
-      d: "M32 24.6V39.4M24.6 32H39.4M32 24.6A3.65 7.4 0 0 0 32 39.4M32 24.6A3.65 7.4 0 0 1 32 39.4M25.78 28Q32 30.05 38.22 28M25.78 36Q32 33.95 38.22 36",
-      "stroke-width": "1.45",
+      d: "M32 24.2V39.8M24.2 32H39.8M32 24.2A3.95 7.8 0 0 0 32 39.8M32 24.2A3.95 7.8 0 0 1 32 39.8M25.4 28.1Q32 29.9 38.6 28.1M25.4 35.9Q32 34.1 38.6 35.9",
+      "stroke-width": "1.8",
       "stroke-linecap": "butt",
       class: "hh-logo-globe-line",
     },
   ],
-  ["circle", { cx: "32", cy: "32", r: "7.4", "stroke-width": "1.65", class: "hh-logo-globe-ring" }],
+  ["circle", { cx: "32", cy: "32", r: "7.8", "stroke-width": "1.85", class: "hh-logo-globe-ring" }],
 ];
 
 /* Frozen catalog of supported icon names for validation and discovery. */
-export const ICON_NAMES = Object.freeze([...Object.keys(ICON_SHAPES), "brandMark"]);
+export const ICON_NAMES = Object.freeze([...Object.keys(ICON_SHAPES), "brandMark", "logoMark"]);
 
 /* Build the scalable HansOnHub Winged-H Globe logo using DOM SVG APIs (adapts live to data-theme). */
 export function brandLogoSvg(options = {}) {
@@ -365,6 +448,7 @@ export function brandLogoSvg(options = {}) {
   svg.setAttribute("width", String(size));
   svg.setAttribute("height", String(size));
   svg.setAttribute("fill", "none");
+  svg.setAttribute("shape-rendering", "geometricPrecision");
   svg.setAttribute("stroke-linecap", "round");
   svg.setAttribute("stroke-linejoin", "round");
   svg.setAttribute("class", className ? `hh-icon hh-brand-logo ${className}` : "hh-icon hh-brand-logo");
@@ -387,9 +471,12 @@ export function brandLogoSvg(options = {}) {
   return svg;
 }
 
+/* Alias for consistent logoMark lookups across portal & navbar surfaces. */
+export const logoMark = brandLogoSvg;
+
 /* Build a crisp inline SVG node using DOM APIs only (never innerHTML). */
 export function icon(name, options = {}) {
-  if (name === "brandMark") {
+  if (name === "brandMark" || name === "logoMark") {
     return brandLogoSvg(options);
   }
   const { size = 18, className = "", label = "", strokeWidth = 1.75 } = options;

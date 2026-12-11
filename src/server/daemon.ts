@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import packageJson from "../../package.json";
 import {
   CloudSyncCoordinator,
   NodeRelayClient,
@@ -42,7 +43,7 @@ import {
 } from "./http.ts";
 import { createMcpHttpHandler, type McpHttpHandler } from "./mcp-http.ts";
 
-const DAEMON_VERSION = "0.1.0";
+export const DAEMON_VERSION: string = packageJson.version;
 
 export interface DaemonServerOptions {
   homeDir: string;

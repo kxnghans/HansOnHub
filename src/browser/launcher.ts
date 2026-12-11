@@ -593,6 +593,84 @@ export class ProfileBrowserLauncher {
   }
 
   /**
+   * Attach to an external unmanaged Chromium instance listening on a loopback CDP URL
+   * without spawning or assuming process-kill ownership over the user's browser.
+   */
+  public async attachExternalCdp(
+    profileId: string,
+    cdpUrl: string
+  ): Promise<BrowserRuntimeState | null> {
+    const safeId = assertSafeProfileId(profileId);
+    const cached = this.getAttachedHandle(safeId);
+    if (cached) {
+      return cached.state;
+    }
+
+    let wsEndpoint = cdpUrl.trim();
+    let cdpPort = 9222;
+    try {
+      const parsed = new URL(wsEndpoint);
+      if (parsed.port) {
+        cdpPort = Number(parsed.port);
+      }
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        const probeRes = await fetch(`${wsEndpoint.replace(/\/+$/, "")}/json/version`, {
+          signal: AbortSignal.timeout(CDP_PROBE_TIMEOUT_MS),
+        });
+        if (!probeRes.ok) {
+          return null;
+        }
+        const parsedJson = CdpVersionResponseSchema.safeParse(await probeRes.json());
+        if (!parsedJson.success) {
+          return null;
+        }
+        wsEndpoint = parsedJson.data.webSocketDebuggerUrl;
+      }
+    } catch {
+      return null;
+    }
+
+    const state: BrowserRuntimeState = {
+      profileId: safeId,
+      pid: 0,
+      cdpPort,
+      wsEndpoint,
+      executablePath: "external-cdp",
+      headless: false,
+      startedAt: new Date().toISOString(),
+    };
+
+    try {
+      await this.connectAndCache(safeId, state);
+      return state;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Disconnect only this daemon's Playwright CDP client for `profileId` without terminating
+   * the underlying Chromium process (used for unlinking unmanaged external profiles).
+   */
+  public async detachProfile(profileId: string): Promise<void> {
+    const safeId = assertSafeProfileId(profileId);
+    const handle = this.handles.get(safeId);
+    this.handles.delete(safeId);
+    if (handle) {
+      try {
+        if (handle.browser.isConnected()) {
+          await handle.browser.close();
+        }
+      } catch {
+        // Ignore already-closed connections.
+      }
+    }
+    for (const cb of this.onDisconnectCallbacks) {
+      cb(safeId);
+    }
+  }
+
+  /**
    * Reattach to a running detached Chromium instance by reading `.runtime.json`,
    * probing its loopback CDP endpoint, and connecting via `chromium.connectOverCDP`.
    * Deduplicates concurrent attach calls per profileId to prevent leaking CDP handles.

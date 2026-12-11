@@ -143,11 +143,11 @@ describe("parseCliArgs", () => {
       json: false,
     });
 
-    expect(parseCliArgs(["deny", "cli_123", "default", "http://127.0.0.1:8080/dashboard"])).toEqual({
+    expect(parseCliArgs(["deny", "cli_123", "default", "https://app.example.org:8443/dashboard"])).toEqual({
       command: "deny",
       clientId: "cli_123",
       profileId: "default",
-      origin: "http://127.0.0.1:8080",
+      origin: "https://app.example.org:8443",
       port: undefined,
       json: false,
     });
@@ -351,6 +351,108 @@ describe("parseCliArgs", () => {
 
     expect(formatHelp()).toContain("hansonhub blocked");
     expect(formatHelp()).toContain("hansonhub relay status");
+    expect(formatHelp()).toContain("hansonhub token rotate");
+    expect(formatHelp()).toContain("hansonhub pause");
+    expect(formatHelp()).toContain("hansonhub profile attach");
+    expect(formatHelp()).toContain("hansonhub profile clear-cookies");
+  });
+
+  test("parses token rotate, BYO tunnels, profile attach/clear-cookies, and pause commands", () => {
+    expect(parseCliArgs(["token", "rotate", "cli_abc", "--json"])).toEqual({
+      command: "token",
+      subcommand: "rotate",
+      clientId: "cli_abc",
+      port: undefined,
+      json: true,
+    });
+
+    expect(
+      parseCliArgs([
+        "up",
+        "--no-open",
+        "--tunnel",
+        "tailscale",
+        "--public-url",
+        "https://laptop.tailnet.ts.net:8443",
+      ])
+    ).toEqual({
+      command: "up",
+      port: undefined,
+      openDashboard: false,
+      tunnel: "tailscale",
+      publicUrl: "https://laptop.tailnet.ts.net:8443",
+    });
+
+    expect(
+      parseCliArgs([
+        "profile",
+        "attach",
+        "chrome-work",
+        "--name",
+        "Work Chrome",
+        "--cdp",
+        "http://127.0.0.1:9222",
+      ])
+    ).toEqual({
+      command: "profile",
+      subcommand: "attach",
+      profileId: "chrome-work",
+      name: "Work Chrome",
+      cdpUrl: "http://127.0.0.1:9222/",
+      port: undefined,
+      json: false,
+    });
+
+    expect(
+      parseCliArgs([
+        "profile",
+        "attach",
+        "chrome-personal",
+        "--name",
+        "Personal Chrome",
+        "--user-data-dir",
+        "/tmp/chrome-personal",
+        "--json",
+      ])
+    ).toEqual({
+      command: "profile",
+      subcommand: "attach",
+      profileId: "chrome-personal",
+      name: "Personal Chrome",
+      userDataDir: "/tmp/chrome-personal",
+      port: undefined,
+      json: true,
+    });
+
+    expect(
+      parseCliArgs([
+        "profile",
+        "clear-cookies",
+        "default",
+        "--origin",
+        "https://drive.google.com/drive/u/0",
+      ])
+    ).toEqual({
+      command: "profile",
+      subcommand: "clear-cookies",
+      profileId: "default",
+      origin: "https://drive.google.com",
+      port: undefined,
+      json: false,
+    });
+
+    expect(parseCliArgs(["pause"])).toEqual({
+      command: "pause",
+      paused: true,
+      port: undefined,
+      json: false,
+    });
+    expect(parseCliArgs(["pause", "--resume", "--json"])).toEqual({
+      command: "pause",
+      paused: false,
+      port: undefined,
+      json: true,
+    });
   });
 
   test("rejects invalid commands, flags, ports, interact modes, and origins", () => {
@@ -385,6 +487,15 @@ describe("parseCliArgs", () => {
       ["start", "--relay-secret", "should-never-exist"],
       ["start", "--relay-url", "http://insecure.example.com"],
       ["start", "--node-id", "Invalid_Upper"],
+      ["up", "--tunnel", "invalid-provider"],
+      ["up", "--public-url", "http://insecure.example.com"],
+      ["up", "--public-url", "https://host.example.com/path"],
+      ["token", "rotate"],
+      ["profile", "attach", "p1", "--name", "No Target"],
+      ["profile", "attach", "p1", "--name", "Bad CDP", "--cdp", "http://evil.example.com:9222"],
+      ["profile", "attach", "p1", "--name", "Both", "--cdp", "http://127.0.0.1:9222", "--user-data-dir", "/tmp/a"],
+      ["profile", "clear-cookies", "p1"],
+      ["pause", "extra"],
     ];
 
     for (const argv of invalidCases) {

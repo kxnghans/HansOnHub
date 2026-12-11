@@ -343,7 +343,11 @@ function createTestHomeDir(): string {
   return dir;
 }
 
+let prevAllowLoopback: string | undefined;
+
 beforeAll(() => {
+  prevAllowLoopback = process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS;
+  process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS = "1";
   siteB = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -411,6 +415,11 @@ afterEach(async () => {
 });
 
 afterAll(() => {
+  if (prevAllowLoopback === undefined) {
+    delete process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS;
+  } else {
+    process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS = prevAllowLoopback;
+  }
   siteA.stop(true);
   siteB.stop(true);
 });

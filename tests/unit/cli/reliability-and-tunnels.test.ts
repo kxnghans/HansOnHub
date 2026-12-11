@@ -1,0 +1,270 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { parseCliArgs } from "../../../src/cli/args";
+import { runCliCommand } from "../../../src/cli/commands";
+import { prepareByoTunnelPlan } from "../../../src/cli/tunnel";
+import { getAdminTokenPath } from "../../../src/contracts/paths";
+
+const tempDirs: string[] = [];
+
+function createTempHome(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hanson-cli-reliability-"));
+  tempDirs.push(dir);
+  fs.writeFileSync(getAdminTokenPath(dir), "adm_test_token_1234567890", "utf8");
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("CLI reliability, token rotate, BYO tunnels, profile attach/clear-cookies, and pause", () => {
+  test("prepareByoTunnelPlan validates URL, auto-registers allowedHosts, and generates safe tunnel commands", () => {
+    const homeDir = createTempHome();
+
+    const tsPlan = prepareByoTunnelPlan({
+      homeDir,
+      port: 4321,
+      provider: "tailscale",
+      detectTailscaleHostFn: () => "laptop.tailbeb795.ts.net",
+    });
+    expect(tsPlan.hostname).toBe("laptop.tailbeb795.ts.net");
+    expect(tsPlan.remoteMcpUrl).toBe("https://laptop.tailbeb795.ts.net:8443/mcp");
+    expect(tsPlan.command).toBe("tailscale serve --bg --https=8443 http://127.0.0.1:4321");
+    expect(tsPlan.allowedHostsRegistered).toBe(true);
+
+    // Adding a second BYO host preserves existing allowedHosts entries cleanly.
+    const cfPlan = prepareByoTunnelPlan({
+      homeDir,
+      port: 4321,
+      provider: "cloudflared",
+      publicUrl: "https://mcp.example.org",
+    });
+    expect(cfPlan.remoteMcpUrl).toBe("https://mcp.example.org/mcp");
+    expect(cfPlan.command).toBe("cloudflared tunnel --url http://127.0.0.1:4321");
+    expect(cfPlan.allowedHostsValue).toBe("laptop.tailbeb795.ts.net,mcp.example.org");
+
+    const ngrokPlan = prepareByoTunnelPlan({
+      homeDir,
+      port: 4321,
+      provider: "ngrok",
+      publicUrl: "https://demo.ngrok.app",
+    });
+    expect(ngrokPlan.command).toBe("ngrok http --url=https://demo.ngrok.app http://127.0.0.1:4321");
+
+    const persisted = JSON.parse(
+      fs.readFileSync(path.join(homeDir, "config.json"), "utf8")
+    ) as { allowedHosts?: string };
+    expect(persisted.allowedHosts).toBe("laptop.tailbeb795.ts.net,mcp.example.org,demo.ngrok.app");
+  });
+
+  test("executes token rotate, pause, profile attach, profile clear-cookies, and status diagnostics against daemon HTTP API", async () => {
+    const homeDir = createTempHome();
+    const observed: Array<{ method: string; url: string; body: unknown }> = [];
+
+    const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const parsedBody =
+        typeof init?.body === "string" && init.body.length > 0
+          ? (JSON.parse(init.body) as unknown)
+          : null;
+      observed.push({ method, url, body: parsedBody });
+
+      if (url.endsWith("/api/clients/cli_1/rotate")) {
+        return Response.json({
+          client: {
+            id: "cli_1",
+            name: "Claude Desktop",
+            tokenPrefix: "hsn_newprefix",
+            createdAt: "2026-12-11T00:00:00.000Z",
+            revokedAt: null,
+          },
+          token: "hsn_newprefix_secret_rotated_value",
+        });
+      }
+      if (url.endsWith("/api/pause")) {
+        const paused = Boolean((parsedBody as { paused?: boolean } | null)?.paused);
+        return Response.json({ paused, updatedAt: "2026-12-11T00:00:00.000Z" });
+      }
+      if (url.endsWith("/api/profiles/attach")) {
+        return Response.json({
+          profile: {
+            id: "ext-chrome",
+            name: "Work Chrome",
+            userDataDir: "/tmp/work",
+            createdAt: "2026-12-11T00:00:00.000Z",
+            updatedAt: "2026-12-11T00:00:00.000Z",
+          },
+        });
+      }
+      if (url.endsWith("/api/profiles/default/clear-cookies")) {
+        return Response.json({
+          cleared: true,
+          profileId: "default",
+          origin: "https://drive.google.com",
+        });
+      }
+      if (url.endsWith("/api/status")) {
+        return Response.json({
+          ok: true,
+          version: "0.1.0-beta.2",
+          pid: 1234,
+          host: "127.0.0.1",
+          port: 4321,
+          uptimeSeconds: 42,
+          rssBytes: 64 * 1024 * 1024,
+          browserDiscovery: null,
+          profilesCount: 1,
+          activeBrowsersCount: 1,
+          clientsCount: 1,
+          activePoliciesCount: 2,
+          pendingApprovalsCount: 0,
+          paused: false,
+        });
+      }
+      if (url.endsWith("/health")) {
+        return Response.json({ ok: true, service: "hansonhub-relay" });
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    // 1. token rotate
+    const rotateOut: string[] = [];
+    expect(
+      await runCliCommand(parseCliArgs(["token", "rotate", "cli_1"]), {
+        homeDir,
+        env: { HANSONHUB_KEYCHAIN_MODE: "file" },
+        fetchImpl: fakeFetch,
+        stdout: (line) => rotateOut.push(line),
+      })
+    ).toBe(0);
+    expect(rotateOut.join("\n")).toContain("hsn_newprefix_secret_rotated_value");
+    expect(rotateOut.join("\n")).toContain("Streamable HTTP config:");
+
+    // 2. pause and pause --resume
+    const pauseOut: string[] = [];
+    expect(
+      await runCliCommand(parseCliArgs(["pause"]), {
+        homeDir,
+        env: { HANSONHUB_KEYCHAIN_MODE: "file" },
+        fetchImpl: fakeFetch,
+        stdout: (line) => pauseOut.push(line),
+      })
+    ).toBe(0);
+    expect(pauseOut.join("\n")).toContain("PAUSED");
+
+    const resumeOut: string[] = [];
+    expect(
+      await runCliCommand(parseCliArgs(["pause", "--resume"]), {
+        homeDir,
+        env: { HANSONHUB_KEYCHAIN_MODE: "file" },
+        fetchImpl: fakeFetch,
+        stdout: (line) => resumeOut.push(line),
+      })
+    ).toBe(0);
+    expect(resumeOut.join("\n")).toContain("RESUMED");
+
+    // 3. profile attach & clear-cookies
+    const attachOut: string[] = [];
+    expect(
+      await runCliCommand(
+        parseCliArgs([
+          "profile",
+          "attach",
+          "ext-chrome",
+          "--name",
+          "Work Chrome",
+          "--cdp",
+          "http://127.0.0.1:9222",
+        ]),
+        {
+          homeDir,
+          env: { HANSONHUB_KEYCHAIN_MODE: "file" },
+          fetchImpl: fakeFetch,
+          stdout: (line) => attachOut.push(line),
+        }
+      )
+    ).toBe(0);
+    expect(attachOut.join("\n")).toContain('Attached unmanaged profile "ext-chrome"');
+
+    const clearOut: string[] = [];
+    expect(
+      await runCliCommand(
+        parseCliArgs([
+          "profile",
+          "clear-cookies",
+          "default",
+          "--origin",
+          "https://drive.google.com",
+        ]),
+        {
+          homeDir,
+          env: { HANSONHUB_KEYCHAIN_MODE: "file" },
+          fetchImpl: fakeFetch,
+          stdout: (line) => clearOut.push(line),
+        }
+      )
+    ).toBe(0);
+    expect(clearOut.join("\n")).toContain("Cleared cookies and site storage for https://drive.google.com");
+
+    // 4. status probes relay /health and surfaces sync-gap & legacy workers.dev warnings
+    const statusOut: string[] = [];
+    expect(
+      await runCliCommand(parseCliArgs(["status"]), {
+        homeDir,
+        env: {
+          HANSONHUB_KEYCHAIN_MODE: "file",
+          HANSONHUB_RELAY_URL: "https://hansonhub-relay.hansoncreation.workers.dev",
+          HANSONHUB_RELAY_SECRET: "relay_secret_value_1234567890",
+        },
+        fetchImpl: fakeFetch,
+        stdout: (line) => statusOut.push(line),
+      })
+    ).toBe(0);
+    const statusText = statusOut.join("\n");
+    expect(statusText).toContain("Legacy relay URL");
+    expect(statusText).toContain("hansonhub doctor --fix");
+    expect(statusText).toContain("Cloud sync gap");
+    expect(statusText).toContain("hansonhub login");
+    expect(statusText).toContain("/health -> ok");
+
+    expect(observed.some((req) => req.url.endsWith("/api/clients/cli_1/rotate"))).toBe(true);
+    expect(observed.some((req) => req.url.endsWith("/api/pause"))).toBe(true);
+    expect(observed.some((req) => req.url.endsWith("/api/profiles/attach"))).toBe(true);
+    expect(observed.some((req) => req.url.endsWith("/api/profiles/default/clear-cookies"))).toBe(true);
+  });
+
+  test("Local Console HTML and JS stay CSP-clean and expose pause, sync-gap, rotate, profile, scope, and Auto/Ask/Block controls", () => {
+    const repoRoot = path.resolve(import.meta.dir, "../../..");
+    const html = fs.readFileSync(path.join(repoRoot, "src", "dashboard", "index.html"), "utf8");
+    const js = fs.readFileSync(path.join(repoRoot, "src", "dashboard", "app.js"), "utf8");
+
+    // Strict CSP compliance: no inline event handlers, no inline script bodies, no innerHTML.
+    expect(html).not.toMatch(/\son[a-z]+\s*=/i);
+    expect(html).not.toMatch(/<script(?![^>]*\bsrc=)/i);
+    expect(js).not.toContain("innerHTML");
+
+    // Production polish (no Beta framing) + required Local Console controls.
+    expect(html).not.toMatch(/\bBeta\b/);
+    expect(html).toContain('id="pause-all-btn"');
+    expect(html).toContain('id="sync-gap-banner"');
+    expect(html).toContain('id="default-policy-rules-list"');
+    expect(js).toContain("/api/pause");
+    expect(js).toContain("/rotate");
+    expect(js).toContain("/scope");
+    expect(js).toContain("/api/policies/defaults");
+    expect(js).toContain("Auto-launch");
+    expect(js).toContain("Protected");
+    expect(js).toContain("Local Staging");
+    expect(js).toContain("Open Browsing");
+    expect(js).toContain("all_non_protected");
+  });
+});

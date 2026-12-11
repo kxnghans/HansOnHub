@@ -120,6 +120,7 @@ li + li {
 .hh-brand-logo {
   display: block;
   overflow: visible;
+  shape-rendering: geometricPrecision;
 }
 
 .hh-brand-logo .hh-logo-accent {
@@ -132,26 +133,30 @@ li + li {
   stroke: none;
 }
 
-/* Dark Mode: bg-colored globe meridian cuts with no ring; Light Mode: obsidian ring + grid. */
+/* Dark Mode: crisp bg-cut meridian lines with subtle ring; Light Mode: obsidian ring + grid. */
 .hh-brand-logo .hh-logo-globe-line {
   fill: none;
   stroke: var(--bg);
+  stroke-width: 1.55;
 }
 
 .hh-brand-logo .hh-logo-globe-ring {
   fill: none;
-  stroke: none;
+  stroke: color-mix(in srgb, var(--bg) 82%, transparent);
+  stroke-width: 1.35;
 }
 
 :root[data-theme="light"] .hh-brand-logo .hh-logo-globe-line,
 :root[data-theme="light"] .hh-brand-logo .hh-logo-globe-ring {
   stroke: var(--ink);
+  stroke-width: 1.65;
 }
 
 @media (prefers-color-scheme: light) {
   :root:not([data-theme]) .hh-brand-logo .hh-logo-globe-line,
   :root:not([data-theme]) .hh-brand-logo .hh-logo-globe-ring {
     stroke: var(--ink);
+    stroke-width: 1.65;
   }
 }
 
@@ -185,7 +190,7 @@ li + li {
   background: var(--icon-bay-bg);
   border: 1px solid var(--icon-bay-border);
   box-shadow: var(--specular-inset);
-  color: var(--accent);
+  color: var(--ink);
 }
 
 .icon-bay.warn {
@@ -259,7 +264,7 @@ li + li {
 .browser-pill .brand-pill-icon {
   background: var(--icon-bay-bg);
   border-color: var(--icon-bay-border);
-  color: var(--accent);
+  color: var(--ink);
 }
 
 .domain-pill {
@@ -278,9 +283,9 @@ li + li {
 }
 
 .domain-monogram[data-tone="0"] {
-  background: var(--accent-wash);
-  border-color: color-mix(in srgb, var(--accent) 40%, var(--line));
-  color: var(--accent);
+  background: var(--surface-alt);
+  border-color: var(--line-strong);
+  color: var(--ink);
 }
 
 .domain-monogram[data-tone="1"] {
@@ -325,7 +330,7 @@ li + li {
   background: linear-gradient(
     100deg,
     var(--accent-ink) 25%,
-    color-mix(in srgb, var(--accent-ink) 45%, #ffffff) 50%,
+    color-mix(in srgb, var(--accent-ink) 45%, var(--sweep-highlight)) 50%,
     var(--accent-ink) 75%
   );
   background-size: 220% 100%;
@@ -467,15 +472,19 @@ li + li {
   gap: 2px;
   min-width: 0;
   flex: 0 1 auto;
+  padding: 3px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 72%, transparent);
 }
 
 .site-nav a {
   position: relative;
   display: inline-flex;
   align-items: center;
-  min-height: 36px;
-  padding: 6px 10px;
-  border-radius: var(--radius-sm);
+  min-height: 32px;
+  padding: 5px 12px;
+  border-radius: 999px;
   color: var(--ink-muted);
   font-size: 13.5px;
   font-weight: 500;
@@ -491,8 +500,8 @@ li + li {
 }
 
 .site-nav a[aria-current="page"] {
-  color: var(--accent);
-  background: var(--accent-wash);
+  color: var(--ink);
+  background: var(--surface-alt);
   font-weight: 600;
 }
 
@@ -535,88 +544,78 @@ li + li {
   text-transform: capitalize;
 }
 
-/* Desktop "More" disclosure menu (Recipes, Releases, Roadmap). */
-.nav-more {
-  position: relative;
-}
-
-.nav-more > summary {
-  list-style: none;
+/* Header auth / portal controls: Sign in when signed out; Portal + account pill when signed in. */
+.head-auth-slot {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  min-height: 36px;
-  padding: 6px 10px;
-  border-radius: var(--radius-sm);
-  color: var(--ink-muted);
-  font-size: 13.5px;
-  font-weight: 500;
-  cursor: pointer;
-  user-select: none;
-  transition:
-    color var(--dur-fast) var(--ease-out),
-    background-color var(--dur-fast) var(--ease-out);
+  gap: 8px;
 }
 
-.nav-more > summary::-webkit-details-marker {
-  display: none;
-}
-
-.nav-more > summary:hover,
-.nav-more[open] > summary {
-  color: var(--ink);
-  background: var(--surface-alt);
-}
-
-.nav-more-menu {
-  position: absolute;
-  top: calc(100% + 6px);
-  left: 0;
-  z-index: 90;
-  min-width: 176px;
-  display: grid;
-  gap: 2px;
-  padding: 6px;
-  border: 1px solid var(--line-strong);
-  border-top-color: color-mix(in srgb, var(--specular-border) 75%, var(--line-strong));
-  border-left-color: color-mix(in srgb, var(--specular-border) 50%, var(--line-strong));
-  border-radius: var(--radius-md);
-  background: var(--glass-bg-dense);
-  backdrop-filter: blur(var(--glass-blur));
-  -webkit-backdrop-filter: blur(var(--glass-blur));
-  box-shadow: var(--specular-inset), var(--shadow-md);
-}
-
-.nav-more-menu a {
-  width: 100%;
-  justify-content: space-between;
-}
-
-/* Quiet right-side Beta Console link inside header utility cluster. */
+.head-signin-link,
 .head-console-link {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   min-height: 36px;
-  padding: 0 11px;
-  border: 1px solid var(--line);
+  padding: 0 12px;
+  border: 1px solid var(--line-strong);
   border-radius: var(--radius-sm);
   background: var(--surface);
   color: var(--ink);
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 600;
   white-space: nowrap;
+  box-shadow: var(--btn-press-shadow);
   transition:
     color var(--dur-fast) var(--ease-out),
     border-color var(--dur-fast) var(--ease-out),
     background-color var(--dur-fast) var(--ease-out);
 }
 
+.head-signin-link:hover,
+.head-signin-link[aria-current="page"],
 .head-console-link:hover,
 .head-console-link[aria-current="page"] {
-  border-color: var(--accent);
-  color: var(--accent);
-  background: var(--accent-wash);
+  border-color: var(--line-strong);
+  color: var(--ink);
+  background: var(--surface-alt);
+}
+
+.head-account-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 36px;
+  max-width: 176px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-alt);
+  color: var(--ink-muted);
+  font: 500 12px/1 var(--font-mono);
+  white-space: nowrap;
+  transition:
+    color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.head-account-pill:hover {
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+.head-account-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
+
+.head-account-email {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Mobile menu button and collapsible route + theme drawer (<= 860px). */
@@ -676,8 +675,8 @@ li + li {
 
 .site-mobile-drawer-nav a:hover,
 .site-mobile-drawer-nav a[aria-current="page"] {
-  color: var(--accent);
-  background: var(--accent-wash);
+  color: var(--ink);
+  background: var(--surface-alt);
 }
 
 .site-mobile-drawer-theme {
@@ -729,8 +728,8 @@ li + li {
 
 .button:hover:not(:disabled),
 .btn:hover:not(:disabled) {
-  border-color: var(--accent);
-  background: var(--surface-alt);
+  border-color: var(--line-strong);
+  background: var(--surface-hover);
 }
 
 .button:active:not(:disabled),
@@ -830,7 +829,7 @@ li + li {
 }
 
 .eyebrow {
-  color: var(--accent);
+  color: var(--ink-muted);
   font: 500 12px/1.4 var(--font-mono);
   letter-spacing: 0.02em;
 }
@@ -862,8 +861,8 @@ li + li {
 
 .badge.good {
   color: var(--accent);
-  background: var(--accent-wash);
-  border-color: color-mix(in srgb, var(--accent) 36%, var(--line));
+  background: var(--surface-alt);
+  border-color: var(--line-strong);
 }
 
 .badge.warn {
@@ -878,7 +877,7 @@ li + li {
   border-color: color-mix(in srgb, var(--danger) 36%, var(--line));
 }
 
-/* Structural page primitives shared by public views and Beta Console. */
+/* Structural page primitives shared by public views and Control Portal. */
 .page-intro {
   display: grid;
   gap: var(--s-3);
@@ -997,8 +996,8 @@ li + li {
 }
 
 .segmented button[aria-pressed="true"] {
-  color: var(--accent);
-  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+  color: var(--ink);
+  border-color: var(--line-strong);
   background: var(--surface);
   box-shadow: var(--btn-press-shadow);
   font-weight: 600;
@@ -1202,7 +1201,7 @@ li + li {
 }
 
 .footer-col-links a:hover {
-  color: var(--accent);
+  color: var(--ink);
 }
 
 .footer-bottom {
@@ -1249,22 +1248,26 @@ li + li {
 }
 
 .footer-links a:hover {
-  color: var(--accent);
+  color: var(--ink);
 }
 
-/* Mid-width desktop breathing room so search, theme, and Beta Console never clip. */
+/* Mid-width desktop breathing room so search, theme, and auth controls never clip. */
 @media (max-width: 1280px) {
   .site-head-inner {
     gap: var(--s-2) var(--s-3);
   }
 
-  .site-nav a,
-  .nav-more > summary {
+  .site-nav a {
     padding-inline: 8px;
   }
 
+  .head-signin-link,
   .head-console-link {
     padding: 0 10px;
+  }
+
+  .head-account-pill {
+    max-width: 132px;
   }
 }
 
@@ -1308,7 +1311,10 @@ li + li {
   }
 
   .site-nav,
+  .head-auth-slot,
+  .head-signin-link,
   .head-console-link,
+  .head-account-pill,
   .head-controls > .theme-toggle {
     display: none;
   }

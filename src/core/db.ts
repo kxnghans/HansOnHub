@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 /**
  * Core SQLite DDL for HansOnHub local control metadata.
@@ -14,7 +14,13 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     name TEXT NOT NULL,
     user_data_dir TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    auto_launch INTEGER NOT NULL DEFAULT 0 CHECK (auto_launch IN (0, 1)),
+    is_protected INTEGER NOT NULL DEFAULT 0 CHECK (is_protected IN (0, 1)),
+    browse_mode TEXT NOT NULL DEFAULT 'locked' CHECK (browse_mode IN ('locked', 'open_browsing')),
+    staging_enabled INTEGER NOT NULL DEFAULT 0 CHECK (staging_enabled IN (0, 1)),
+    unmanaged INTEGER NOT NULL DEFAULT 0 CHECK (unmanaged IN (0, 1)),
+    cdp_url TEXT
   );`,
 
   `CREATE TABLE IF NOT EXISTS clients (
@@ -23,7 +29,8 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     token_prefix TEXT NOT NULL,
     token_hash TEXT NOT NULL UNIQUE,
     created_at TEXT NOT NULL,
-    revoked_at TEXT
+    revoked_at TEXT,
+    scope_mode TEXT NOT NULL DEFAULT 'none' CHECK (scope_mode IN ('none', 'some', 'all_non_protected'))
   );`,
 
   `CREATE INDEX IF NOT EXISTS idx_clients_token_prefix
@@ -39,6 +46,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     origin TEXT NOT NULL,
     read_allowed INTEGER NOT NULL CHECK (read_allowed IN (0, 1)),
     interact_mode TEXT NOT NULL CHECK (interact_mode IN ('deny', 'approve', 'allow')),
+    action_rules_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     expires_at TEXT,
@@ -57,7 +65,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
     profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
     origin TEXT NOT NULL,
-    action_type TEXT NOT NULL CHECK (action_type IN ('click', 'fill', 'select', 'press', 'submit')),
+    action_type TEXT NOT NULL CHECK (action_type IN ('click', 'fill', 'select', 'press', 'submit', 'wait', 'dialog', 'upload_file', 'capture_download')),
     target_summary TEXT NOT NULL,
     target_hash TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied', 'consumed', 'expired')),
@@ -93,14 +101,83 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS node_settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     telemetry_enabled INTEGER NOT NULL DEFAULT 0 CHECK (telemetry_enabled IN (0, 1)),
+    paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
+    default_action_rules_json TEXT NOT NULL DEFAULT '{}',
     updated_at TEXT NOT NULL
   );`,
 ];
 
+interface TableColumnInfo {
+  name: string;
+}
+
+/**
+ * Idempotently add a column to an existing SQLite table when absent (used for v1 -> v2 upgrades).
+ */
+function ensureColumn(
+  db: Database,
+  tableName: string,
+  columnName: string,
+  columnDefinition: string
+): void {
+  const columns = db.query<TableColumnInfo, []>(`PRAGMA table_info(${tableName});`).all();
+  if (columns.some((col) => col.name === columnName)) {
+    return;
+  }
+  db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${columnDefinition};`);
+}
+
+/**
+ * Upgrade legacy v1 `write_approvals` tables whose CHECK constraint omitted the newer
+ * `wait`, `dialog`, `upload_file`, and `capture_download` action types.
+ */
+function upgradeWriteApprovalsActionTypeCheck(db: Database): void {
+  const meta = db
+    .query<{ sql: string | null }, []>(
+      `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'write_approvals'`
+    )
+    .get();
+
+  if (!meta?.sql || meta.sql.includes("'upload_file'")) {
+    return;
+  }
+
+  db.exec(`CREATE TABLE write_approvals_v2 (
+    id TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+    profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    origin TEXT NOT NULL,
+    action_type TEXT NOT NULL CHECK (action_type IN ('click', 'fill', 'select', 'press', 'submit', 'wait', 'dialog', 'upload_file', 'capture_download')),
+    target_summary TEXT NOT NULL,
+    target_hash TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied', 'consumed', 'expired')),
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    decided_at TEXT,
+    consumed_at TEXT
+  );`);
+
+  db.exec(`INSERT INTO write_approvals_v2
+    (id, client_id, profile_id, origin, action_type, target_summary, target_hash,
+     status, created_at, expires_at, decided_at, consumed_at)
+    SELECT id, client_id, profile_id, origin, action_type, target_summary, target_hash,
+           status, created_at, expires_at, decided_at, consumed_at
+    FROM write_approvals;`);
+
+  db.exec("DROP TABLE write_approvals;");
+  db.exec("ALTER TABLE write_approvals_v2 RENAME TO write_approvals;");
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_write_approvals_status_expiry ON write_approvals (status, expires_at);"
+  );
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_write_approvals_client_status ON write_approvals (client_id, status);"
+  );
+}
+
 /**
  * Open and initialize a local SQLite database for HansOnHub.
  * Creates parent directories for file-backed paths, enables WAL and foreign keys,
- * and ensures all schema tables, indexes, and default settings exist.
+ * and applies idempotent schema migrations and default settings.
  */
 export function openDatabase(dbPath: string): Database {
   const normalizedPath = dbPath.trim();
@@ -124,10 +201,42 @@ export function openDatabase(dbPath: string): Database {
       db.exec(statement);
     }
 
-    // Telemetry is strictly opt-in (off by default) on every fresh local node.
+    // Idempotent ALTER TABLE migrations for pre-existing v1 databases.
+    ensureColumn(db, "profiles", "auto_launch", "INTEGER NOT NULL DEFAULT 0 CHECK (auto_launch IN (0, 1))");
+    ensureColumn(db, "profiles", "is_protected", "INTEGER NOT NULL DEFAULT 0 CHECK (is_protected IN (0, 1))");
+    ensureColumn(
+      db,
+      "profiles",
+      "browse_mode",
+      "TEXT NOT NULL DEFAULT 'locked' CHECK (browse_mode IN ('locked', 'open_browsing'))"
+    );
+    ensureColumn(
+      db,
+      "profiles",
+      "staging_enabled",
+      "INTEGER NOT NULL DEFAULT 0 CHECK (staging_enabled IN (0, 1))"
+    );
+    ensureColumn(db, "profiles", "unmanaged", "INTEGER NOT NULL DEFAULT 0 CHECK (unmanaged IN (0, 1))");
+    ensureColumn(db, "profiles", "cdp_url", "TEXT");
+
+    ensureColumn(
+      db,
+      "clients",
+      "scope_mode",
+      "TEXT NOT NULL DEFAULT 'none' CHECK (scope_mode IN ('none', 'some', 'all_non_protected'))"
+    );
+
+    ensureColumn(db, "origin_policies", "action_rules_json", "TEXT NOT NULL DEFAULT '{}'");
+
+    ensureColumn(db, "node_settings", "paused", "INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1))");
+    ensureColumn(db, "node_settings", "default_action_rules_json", "TEXT NOT NULL DEFAULT '{}'");
+
+    upgradeWriteApprovalsActionTypeCheck(db);
+
+    // Telemetry and pause state default to off (0) on every fresh local node.
     db.query(
-      `INSERT OR IGNORE INTO node_settings (id, telemetry_enabled, updated_at)
-       VALUES (1, 0, ?)`
+      `INSERT OR IGNORE INTO node_settings (id, telemetry_enabled, paused, default_action_rules_json, updated_at)
+       VALUES (1, 0, 0, '{}', ?)`
     ).run(new Date().toISOString());
 
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);

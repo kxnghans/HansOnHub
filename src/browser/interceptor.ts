@@ -434,12 +434,30 @@ export class PagePolicyInterceptor {
   private attached = false;
   private lastBlocked: BlockedRequestRecord | null = null;
   private lastBlockedDocument: BlockedRequestRecord | null = null;
+  private readonly recentBlocked: BlockedRequestRecord[] = [];
+  private downloadCaptureArmed = false;
+  private activeDownloadCapture: {
+    resolve: (download: Download) => void;
+    reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  } | null = null;
   private readonly popupSessions = new Set<CDPSession>();
   private readonly popupPages = new Set<Page>();
   private readonly guardedPopups = new WeakSet<Page>();
   private readonly inFlightPopups = new Map<Page, Promise<void>>();
   private popupListener: ((popup: Page) => void) | null = null;
   private closeListener: (() => void) | null = null;
+  private readonly handleDownload = (download: Download): void => {
+    if (this.downloadCaptureArmed && this.activeDownloadCapture) {
+      const pending = this.activeDownloadCapture;
+      this.activeDownloadCapture = null;
+      this.downloadCaptureArmed = false;
+      clearTimeout(pending.timer);
+      pending.resolve(download);
+      return;
+    }
+    cancelDownload(download);
+  };
 
   constructor(params: {
     profileId: string;
@@ -464,6 +482,10 @@ export class PagePolicyInterceptor {
     if (record.resourceType === "document") {
       this.lastBlockedDocument = record;
     }
+    if (this.recentBlocked.length >= 64) {
+      this.recentBlocked.shift();
+    }
+    this.recentBlocked.push(record);
   }
 
   public getLastBlocked(): BlockedRequestRecord | null {
@@ -474,9 +496,83 @@ export class PagePolicyInterceptor {
     return this.lastBlockedDocument;
   }
 
+  public getRecentBlocked(): readonly BlockedRequestRecord[] {
+    return this.recentBlocked;
+  }
+
   public clearLastBlocked(): void {
     this.lastBlocked = null;
     this.lastBlockedDocument = null;
+    this.recentBlocked.length = 0;
+  }
+
+  /**
+   * Arm a single-use, timeout-bounded download capture window for an authorized `capture_download`
+   * action. Outside this window, downloads remain cancelled fail-closed.
+   */
+  public armDownloadCapture(timeoutMs: number): {
+    promise: Promise<Download>;
+    disarm: () => void;
+  } {
+    this.disarmDownloadCapture();
+    this.downloadCaptureArmed = true;
+
+    let resolveFn!: (download: Download) => void;
+    let rejectFn!: (err: Error) => void;
+    const promise = new Promise<Download>((resolve, reject) => {
+      resolveFn = resolve;
+      rejectFn = reject;
+    });
+
+    const timer = setTimeout(() => {
+      if (this.activeDownloadCapture?.reject === rejectFn) {
+        this.activeDownloadCapture = null;
+        this.downloadCaptureArmed = false;
+        rejectFn(new Error("Timed out waiting for browser download"));
+      }
+    }, Math.max(250, timeoutMs));
+
+    this.activeDownloadCapture = {
+      resolve: resolveFn,
+      reject: rejectFn,
+      timer,
+    };
+
+    return {
+      promise,
+      disarm: () => this.disarmDownloadCapture(),
+    };
+  }
+
+  private disarmDownloadCapture(): void {
+    this.downloadCaptureArmed = false;
+    if (this.activeDownloadCapture) {
+      const pending = this.activeDownloadCapture;
+      this.activeDownloadCapture = null;
+      clearTimeout(pending.timer);
+    }
+  }
+
+  /**
+   * Return currently open, policy-guarded popup pages owned by this client tab.
+   */
+  public getAllowedPopups(): Page[] {
+    const allowed: Page[] = [];
+    for (const popup of this.popupPages) {
+      if (popup.isClosed()) {
+        this.popupPages.delete(popup);
+        continue;
+      }
+      const popupUrl = popup.url();
+      if (isBlankUrl(popupUrl)) {
+        continue;
+      }
+      const decision = this.policy.evaluateNavigation(this.clientId, this.profileId, popupUrl);
+      if (decision.allowed) {
+        allowed.push(popup);
+      }
+    }
+    return allowed;
   }
 
   /**
@@ -517,9 +613,8 @@ export class PagePolicyInterceptor {
     await session.send("Network.setBypassServiceWorker", { bypass: true });
     await installWorkerBlockInitScript(this.page);
 
-    // Cancel any remaining browser download triggered from this agent tab (e.g. `<a download>`)
-    // without touching Chromium's context-wide download setting used by operator tabs.
-    this.page.on("download", cancelDownload);
+    // Cancel browser downloads fail-closed unless an authorized `capture_download` window is armed.
+    this.page.on("download", this.handleDownload);
 
     // Enforce default-deny origin policy on WebSocket upgrades before connecting upstream.
     await this.page.routeWebSocket("**/*", (ws) => {
@@ -643,7 +738,7 @@ export class PagePolicyInterceptor {
     }
 
     try {
-      popup.on("download", cancelDownload);
+      popup.on("download", this.handleDownload);
       const popupSession = await this.context.newCDPSession(popup);
       this.popupSessions.add(popupSession);
       const [popupTreeRes, popupTargetRes] = await Promise.all([
@@ -715,7 +810,8 @@ export class PagePolicyInterceptor {
    */
   public async detach(): Promise<void> {
     this.attached = false;
-    this.page.off("download", cancelDownload);
+    this.disarmDownloadCapture();
+    this.page.off("download", this.handleDownload);
 
     if (this.popupListener) {
       this.page.off("popup", this.popupListener);
@@ -756,6 +852,7 @@ export class PagePolicyInterceptor {
       try {
         if (
           event.responseErrorReason === undefined &&
+          !this.downloadCaptureArmed &&
           isDownloadDocumentResponse(event.responseHeaders)
         ) {
           await session.send("Fetch.failRequest", {
@@ -1396,9 +1493,21 @@ export class ContextPolicyCoordinator {
     }
 
     const refererHeader = request.headers()["referer"] ?? null;
-    const classification = reqPage
-      ? await this.classifyPage(reqPage, refererHeader)
-      : ({ kind: "unknown" } as const);
+    let classification: PageClassification;
+    if (reqPage) {
+      classification = await this.classifyPage(reqPage, refererHeader);
+    } else if (refererHeader) {
+      // On a popup's very first document navigation, Playwright may not have attached a Page yet.
+      // Attribute uniquely via Referer so policy-allowed same-origin/companion popups can proceed
+      // while unapproved or ambiguous popups still abort fail-closed before a byte leaves Chromium.
+      const refererMatch = this.matchRefererOwner(refererHeader);
+      classification =
+        refererMatch.kind === "matched"
+          ? { kind: "agent", owner: refererMatch.owner }
+          : { kind: "unknown" };
+    } else {
+      classification = { kind: "unknown" };
+    }
 
     if (classification.kind === "operator") {
       await route.continue().catch(() => {});
@@ -1439,6 +1548,57 @@ export class ContextPolicyCoordinator {
         await route.abort("blockedbyclient").catch(() => {});
         return;
       }
+    }
+
+    // When a brand-new popup's first document request arrives before Playwright attaches a Page,
+    // CDP Fetch is not yet armed on that target. Fetch with maxRedirects: 0 so a 3xx redirect
+    // from an allowed origin can NEVER leak a single byte to an unapproved destination.
+    if (!reqPage) {
+      try {
+        const response = await route.fetch({ maxRedirects: 0 });
+        const status = response.status();
+        const headers = response.headers();
+        if (status >= 300 && status < 400) {
+          const location = headers["location"];
+          if (!location) {
+            await route.abort("blockedbyclient").catch(() => {});
+            return;
+          }
+          let resolvedLocation: string;
+          try {
+            resolvedLocation = new URL(location, requestUrl).toString();
+          } catch {
+            await route.abort("blockedbyclient").catch(() => {});
+            return;
+          }
+          const hopCheck = owner.evaluateRequest(resolvedLocation, resourceType);
+          if (!hopCheck.allowed) {
+            await route.abort("blockedbyclient").catch(() => {});
+            return;
+          }
+          // Commit the popup on its allowed origin so CDP Fetch attaches before following the allowed hop.
+          const escapedTarget = JSON.stringify(resolvedLocation);
+          await route
+            .fulfill({
+              status: 200,
+              contentType: "text/html; charset=utf-8",
+              body: `<!doctype html><html><head><script>window.location.replace(${escapedTarget});</script></head><body></body></html>`,
+            })
+            .catch(() => {});
+          return;
+        }
+
+        const headerEntries = Object.entries(headers).map(([name, value]) => ({ name, value }));
+        if (isDownloadDocumentResponse(headerEntries)) {
+          await route.abort("blockedbyclient").catch(() => {});
+          return;
+        }
+
+        await route.fulfill({ response }).catch(() => {});
+      } catch {
+        await route.abort("blockedbyclient").catch(() => {});
+      }
+      return;
     }
 
     await route.continue().catch(() => {});

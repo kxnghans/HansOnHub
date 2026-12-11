@@ -87,3 +87,17 @@ export function getBrowserRuntimePath(
 export function getAdminTokenPath(homeDir: string = resolveHansonHome()): string {
   return path.join(homeDir, "admin.token");
 }
+
+/** Root directory for opt-in sandboxed local file uploads and captured downloads. */
+export function getStagingRootDir(homeDir: string = resolveHansonHome()): string {
+  return path.join(homeDir, "staging");
+}
+
+/** Per-profile subdirectory under HANSONHUB_HOME/staging/ for captured downloads. */
+export function getProfileStagingDir(
+  profileId: string,
+  homeDir: string = resolveHansonHome()
+): string {
+  const safeId = assertSafeProfileId(profileId);
+  return path.join(getStagingRootDir(homeDir), safeId);
+}
