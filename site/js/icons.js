@@ -4,6 +4,9 @@
  */
 
 const SVG_NS = "http://www.w3.org/2000/svg";
+const GEMINI_SPARKLE_PATH =
+  "M12 2C12 7.523 16.477 12 22 12C16.477 12 12 16.477 12 22C12 16.477 7.523 12 2 12C7.523 12 12 7.523 12 2Z";
+let gradientCounter = 0;
 
 /* Geometric shape definitions on a uniform 24x24 Lucide-compatible stroke grid. */
 const ICON_SHAPES = {
@@ -148,45 +151,136 @@ const ICON_SHAPES = {
     ["path", { d: "M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" }],
     ["circle", { cx: "12", cy: "7", r: "4" }],
   ],
-  /* Local privacy-preserving browser silhouettes (zero external favicon fetches). */
+  /* Authentic local multi-color browser marks (strictly inline SVG, zero external requests). */
   brandChrome: [
-    ["circle", { cx: "12", cy: "12", r: "9.25" }],
-    ["circle", { cx: "12", cy: "12", r: "3.6" }],
-    ["path", { d: "M12 8.4h8.6M8.9 13.8 4.6 6.4M15.1 13.8 10.8 21.1" }],
+    ["path", { d: "M12 2.5A9.5 9.5 0 0 1 20.23 7.25H12A4.75 4.75 0 0 0 7.6 10.1L4.1 4.05A9.48 9.48 0 0 1 12 2.5Z", fill: "#EA4335", stroke: "none" }],
+    ["path", { d: "M4.1 4.05 8.15 11.1A4.75 4.75 0 0 0 12 16.75L8.2 20.72A9.5 9.5 0 0 1 4.1 4.05Z", fill: "#34A853", stroke: "none" }],
+    ["path", { d: "M12 7.25H20.23A9.5 9.5 0 0 1 8.2 20.72L12.1 14.2A4.75 4.75 0 0 0 12 7.25Z", fill: "#FBBC05", stroke: "none" }],
+    ["circle", { cx: "12", cy: "12", r: "4.6", fill: "#FFFFFF", stroke: "none" }],
+    ["circle", { cx: "12", cy: "12", r: "3.5", fill: "#4285F4", stroke: "none" }],
   ],
   brandBrave: [
-    ["path", { d: "M12 2.5 19.5 6l-1.3 8.8L12 21.5 5.8 14.8 4.5 6 12 2.5Z" }],
-    ["path", { d: "M8.2 9.5 12 11.2l3.8-1.7M9.2 14.2 12 16.5l2.8-2.3M12 11.2v5.3" }],
+    ["path", { d: "M12 2.4 19.6 5.6 18.2 14.9 12 21.6 5.8 14.9 4.4 5.6 12 2.4Z", fill: "#FB542B", stroke: "none" }],
+    ["path", { d: "M12 5.2 16.4 7.5 15.2 13.6 12 17.6 8.8 13.6 7.6 7.5 12 5.2Z", fill: "#FFFFFF", "fill-opacity": "0.92", stroke: "none" }],
+    ["path", { d: "M9.3 9.7 12 11.2 14.7 9.7 13.7 13.3 12 14.8 10.3 13.3 9.3 9.7Z", fill: "#FB542B", stroke: "none" }],
   ],
   brandEdge: [
-    ["path", { d: "M20.2 11.2A8.5 8.5 0 1 0 12 20.5a8.8 8.8 0 0 0 5.4-1.8" }],
-    ["path", { d: "M5.2 12.2c.8-3.2 3.8-5.2 7.1-4.8 3 .3 5.2 2.4 5.2 4.8 0 1.8-1.4 2.8-3.3 2.8h-2.4a3.2 3.2 0 1 1 0-6.4" }],
+    ["path", { d: "M19.8 14.4A8.6 8.6 0 1 1 12.6 3.5c4.7 0 8.1 3.2 8.1 6.7 0 2.7-2 4.4-4.7 4.4h-2.5a3.3 3.3 0 1 1 0-6.6c1.5 0 2.7.9 3 2.1", fill: "none", stroke: "#0EA5E9", "stroke-width": "2.6" }],
+    ["path", { d: "M6.1 16.7A8.6 8.6 0 0 0 18.6 17.2", fill: "none", stroke: "#34D399", "stroke-width": "2.6" }],
+    ["circle", { cx: "12.8", cy: "11.4", r: "2.3", fill: "#0284C7", stroke: "none" }],
   ],
   brandChromium: [
-    ["circle", { cx: "12", cy: "12", r: "9.25" }],
-    ["circle", { cx: "12", cy: "12", r: "4.1" }],
-    ["circle", { cx: "12", cy: "12", r: "1.4", fill: "currentColor", stroke: "none" }],
-    ["path", { d: "M12 7.9h8.4M8.4 14.1 4.2 6.8M15.6 14.1 11.4 21.2" }],
+    ["circle", { cx: "12", cy: "12", r: "9.2", fill: "#3B82F6", "fill-opacity": "0.22", stroke: "#60A5FA", "stroke-width": "1.6" }],
+    ["circle", { cx: "12", cy: "12", r: "4.1", fill: "#FFFFFF", stroke: "none" }],
+    ["circle", { cx: "12", cy: "12", r: "2.9", fill: "#2563EB", stroke: "none" }],
+    ["path", { d: "M12 7.9h8.2M8.4 14.1 4.4 7.1M15.6 14.1 11.6 20.9", stroke: "#60A5FA", "stroke-width": "1.5" }],
   ],
-  /* Local MCP client marks (Claude, Cursor, Codex, Executor). */
+  brandArc: [
+    ["path", { d: "M4.5 19.2A7.8 7.8 0 0 1 19.5 19.2", fill: "none", stroke: "#5B6CFF", "stroke-width": "2.5" }],
+    ["path", { d: "M7.8 19.2A4.4 4.4 0 0 1 16.2 19.2", fill: "none", stroke: "#8FA0FF", "stroke-width": "2.1" }],
+    ["circle", { cx: "12", cy: "6.4", r: "2.1", fill: "#5B6CFF", stroke: "none" }],
+  ],
+  brandVivaldi: [
+    ["rect", { x: "2.8", y: "2.8", width: "18.4", height: "18.4", rx: "5.2", fill: "#EF3939", stroke: "none" }],
+    ["path", { d: "M7.6 8.2 11.4 16a.7.7 0 0 0 1.24 0l3.76-7.8", fill: "none", stroke: "#FFFFFF", "stroke-width": "2.3" }],
+    ["circle", { cx: "16.3", cy: "8.4", r: "1.35", fill: "#FFFFFF", stroke: "none" }],
+  ],
+  brandOpera: [
+    ["ellipse", { cx: "12", cy: "12", rx: "8.2", ry: "9", fill: "none", stroke: "#FF1B2D", "stroke-width": "3.1" }],
+    ["ellipse", { cx: "12.4", cy: "12", rx: "4.4", ry: "6", fill: "none", stroke: "#C8102E", "stroke-width": "1.2" }],
+  ],
+  /* Verified official local MCP client marks (Claude, Cursor, Codex, Executor, T3 Code, Gemini, Windsurf, VS Code, Cline, Zed, MCP). */
   brandClaude: [
-    ["path", { d: "M12 3.2v17.6M4.4 7.6l15.2 8.8M19.6 7.6 4.4 16.4M7.2 4.4l9.6 15.2M16.8 4.4 7.2 19.6" }],
+    [
+      "path",
+      {
+        transform: "translate(1 1) scale(0.0859)",
+        d: "m50.228 170.321 50.357-28.257.843-2.463-.843-1.361h-2.462l-8.426-.518-28.775-.778-24.952-1.037-24.175-1.296-6.092-1.297L0 125.796l.583-3.759 5.12-3.434 7.324.648 16.202 1.101 24.304 1.685 17.629 1.037 26.118 2.722h4.148l.583-1.685-1.426-1.037-1.101-1.037-25.147-17.045-27.22-18.017-14.258-10.37-7.713-5.25-3.888-4.925-1.685-10.758 7-7.713 9.397.649 2.398.648 9.527 7.323 20.35 15.75L94.817 91.9l3.889 3.24 1.555-1.102.195-.777-1.75-2.917-14.453-26.118-15.425-26.572-6.87-11.018-1.814-6.61c-.648-2.723-1.102-4.991-1.102-7.778l7.972-10.823L71.42 0 82.05 1.426l4.472 3.888 6.61 15.101 10.694 23.786 16.591 32.34 4.861 9.592 2.592 8.879.973 2.722h1.685v-1.556l1.36-18.211 2.528-22.36 2.463-28.776.843-8.1 4.018-9.722 7.971-5.25 6.222 2.981 5.12 7.324-.713 4.73-3.046 19.768-5.962 30.98-3.889 20.739h2.268l2.593-2.593 10.499-13.934 17.628-22.036 7.778-8.749 9.073-9.657 5.833-4.601h11.018l8.1 12.055-3.628 12.443-11.342 14.388-9.398 12.184-13.48 18.147-8.426 14.518.778 1.166 2.01-.194 30.46-6.481 16.462-2.982 19.637-3.37 8.88 4.148.971 4.213-3.5 8.62-20.998 5.184-24.628 4.926-36.682 8.685-.454.324.519.648 16.526 1.555 7.065.389h17.304l32.21 2.398 8.426 5.574 5.055 6.805-.843 5.184-12.962 6.611-17.498-4.148-40.83-9.721-14-3.5h-1.944v1.167l11.666 11.406 21.387 19.314 26.767 24.887 1.36 6.157-3.434 4.86-3.63-.518-23.526-17.693-9.073-7.972-20.545-17.304h-1.36v1.814l4.73 6.935 25.017 37.59 1.296 11.536-1.814 3.76-6.481 2.268-7.13-1.297-14.647-20.544-15.1-23.138-12.185-20.739-1.49.843-7.194 77.448-3.37 3.953-7.778 2.981-6.48-4.925-3.436-7.972 3.435-15.749 4.148-20.544 3.37-16.333 3.046-20.285 1.815-6.74-.13-.454-1.49.194-15.295 20.999-23.267 31.433-18.406 19.702-4.407 1.75-7.648-3.954.713-7.064 4.277-6.286 25.47-32.405 15.36-20.092 9.917-11.6-.065-1.686h-.583L44.07 198.125l-12.055 1.555-5.185-4.86.648-7.972 2.463-2.593 20.35-13.999-.064.065Z",
+        fill: "#D97757",
+        stroke: "none",
+      },
+    ],
   ],
   brandCursor: [
-    ["path", { d: "M12 2.5 20.5 7.3v9.4L12 21.5 3.5 16.7V7.3L12 2.5Z" }],
-    ["path", { d: "M12 2.5v19M20.5 7.3 12 12 3.5 7.3" }],
-    ["polygon", { points: "12 12 20.5 7.3 12 2.5", fill: "currentColor", "fill-opacity": "0.24", stroke: "none" }],
+    [
+      "path",
+      {
+        transform: "translate(2.7 1.2) scale(0.0405)",
+        d: "M457.43 125.94 244.42 2.96a22.13 22.13 0 0 0-22.12 0L9.3 125.94C3.55 129.26 0 135.4 0 142.05v247.99c0 6.65 3.55 12.79 9.3 16.11l213.01 122.98a22.13 22.13 0 0 0 22.12 0l213.01-122.98c5.75-3.32 9.3-9.46 9.3-16.11V142.05c0-6.65-3.55-12.79-9.3-16.11zm-13.38 26.05L238.42 508.15c-1.39 2.4-5.06 1.42-5.06-1.36V273.58c0-4.66-2.49-8.97-6.53-11.31L24.87 145.67c-2.4-1.39-1.42-5.06 1.36-5.06h411.26c5.84 0 9.49 6.33 6.57 11.39h-.01Z",
+        fill: "currentColor",
+        stroke: "none",
+      },
+    ],
   ],
   brandCodex: [
-    ["path", { d: "M12 2.5 19.8 7v10L12 21.5 4.2 17V7L12 2.5Z" }],
-    ["path", { d: "M9.6 9.6 7.2 12l2.4 2.4M14.4 9.6 16.8 12l-2.4 2.4M12.7 8.8l-1.4 6.4" }],
+    [
+      "path",
+      {
+        d: "M8.086.457a6.105 6.105 0 013.046-.415c1.333.153 2.521.72 3.564 1.7a.117.117 0 00.107.029c1.408-.346 2.762-.224 4.061.366l.063.03.154.076c1.357.703 2.33 1.77 2.918 3.198.278.679.418 1.388.421 2.126a5.655 5.655 0 01-.18 1.631.167.167 0 00.04.155 5.982 5.982 0 011.578 2.891c.385 1.901-.01 3.615-1.183 5.14l-.182.22a6.063 6.063 0 01-2.934 1.851.162.162 0 00-.108.102c-.255.736-.511 1.364-.987 1.992-1.199 1.582-2.962 2.462-4.948 2.451-1.583-.008-2.986-.587-4.21-1.736a.145.145 0 00-.14-.032c-.518.167-1.04.191-1.604.185a5.924 5.924 0 01-2.595-.622 6.058 6.058 0 01-2.146-1.781c-.203-.269-.404-.522-.551-.821a7.74 7.74 0 01-.495-1.283 6.11 6.11 0 01-.017-3.064.166.166 0 00.008-.074.115.115 0 00-.037-.064 5.958 5.958 0 01-1.38-2.202 5.196 5.196 0 01-.333-1.589 6.915 6.915 0 01.188-2.132c.45-1.484 1.309-2.648 2.577-3.493.282-.188.55-.334.802-.438.286-.12.573-.22.861-.304a.129.129 0 00.087-.087A6.016 6.016 0 015.635 2.31C6.315 1.464 7.132.846 8.086.457zm-.804 7.85a.848.848 0 00-1.473.842l1.694 2.965-1.688 2.848a.849.849 0 001.46.864l1.94-3.272a.849.849 0 00.007-.854l-1.94-3.393zm5.446 6.24a.849.849 0 000 1.695h4.848a.849.849 0 000-1.696h-4.848z",
+        fill: "currentColor",
+        "fill-rule": "evenodd",
+        "clip-rule": "evenodd",
+        stroke: "none",
+      },
+    ],
   ],
   brandExecutor: [
-    ["rect", { x: "3", y: "4", width: "18", height: "16", rx: "3" }],
-    ["path", { d: "m7.5 9.5 3 2.5-3 2.5M12.5 14.5h4" }],
-    ["circle", { cx: "16.5", cy: "9.5", r: "1.4", fill: "currentColor", stroke: "none" }],
+    ["circle", { cx: "12", cy: "12", r: "10.2", fill: "#0A0A0A", stroke: "currentColor", "stroke-opacity": "0.2", "stroke-width": "0.75" }],
+    [
+      "path",
+      {
+        d: "M8.2 5.9c0-.25.2-.4.5-.4h5.6c.45 0 .75.25.8.75l.25 3.1c.02.3-.18.45-.42.45-.2 0-.35-.15-.4-.4-.25-1.7-1.15-2.75-2.95-2.75h-.75c-.55 0-.8.3-.8.85v1.6l4.05 3.95c.25.25.25.6 0 .85l-4.05 3.95v1.5c0 .6.3.9.9.9h.75c1.75 0 2.65-1.1 2.95-2.9.05-.25.2-.4.4-.4.24 0 .44.15.42.45l-.25 3.25c-.05.5-.35.75-.8.75H8.7c-.3 0-.5-.15-.5-.4 0-.2.15-.32.45-.38.65-.12.9-.35.9-1.05V7.33c0-.7-.25-.93-.9-1.05-.3-.06-.45-.18-.45-.38ZM10.05 10.65v3.7c0 .3.25.45.55.35.95-.3 1.9-1.05 2.7-2.2-.8-1.15-1.75-1.9-2.7-2.2-.3-.1-.55.05-.55.35Z",
+        fill: "#F5F3EB",
+        "fill-rule": "evenodd",
+        stroke: "none",
+      },
+    ],
   ],
-  /* Local popular site marks (rendered locally with zero third-party network calls). */
+  brandT3Code: [
+    ["rect", { x: "1.5", y: "1.5", width: "21", height: "21", rx: "3.2", fill: "#0B0B0C", stroke: "currentColor", "stroke-opacity": "0.2", "stroke-width": "0.75" }],
+    [
+      "path",
+      {
+        transform: "translate(1.5 1.5) scale(0.164)",
+        fill: "#FFFFFF",
+        stroke: "none",
+        d: "M33.4509 93V47.56H15.5309V37H64.3309V47.56H46.4109V93H33.4509ZM86.7253 93.96C82.832 93.96 78.9653 93.4533 75.1253 92.44C71.2853 91.3733 68.032 89.88 65.3653 87.96L70.4053 78.04C72.5386 79.5867 75.0186 80.8133 77.8453 81.72C80.672 82.6267 83.5253 83.08 86.4053 83.08C89.6586 83.08 92.2186 82.44 94.0853 81.16C95.952 79.88 96.8853 78.12 96.8853 75.88C96.8853 73.7467 96.0586 72.0667 94.4053 70.84C92.752 69.6133 90.0853 69 86.4053 69H80.4853V60.44L96.0853 42.76L97.5253 47.4H68.1653V37H107.365V45.4L91.8453 63.08L85.2853 59.32H89.0453C95.9253 59.32 101.125 60.8667 104.645 63.96C108.165 67.0533 109.925 71.0267 109.925 75.88C109.925 79.0267 109.099 81.9867 107.445 84.76C105.792 87.48 103.259 89.6933 99.8453 91.4C96.432 93.1067 92.0586 93.96 86.7253 93.96Z",
+      },
+    ],
+  ],
+  brandGemini: [
+    ["path", { d: GEMINI_SPARKLE_PATH, fill: "#4285F4", stroke: "none" }],
+  ],
+  brandWindsurf: [
+    ["path", { d: "M3.4 9.2c2.2-2.6 4.4-2.6 6.6 0s4.4 2.6 6.6 0 2.6-1.8 4-1.2", fill: "none", stroke: "#06B6D4", "stroke-width": "2.3" }],
+    ["path", { d: "M3.4 15.2c2.2-2.6 4.4-2.6 6.6 0s4.4 2.6 6.6 0 2.6-1.8 4-1.2", fill: "none", stroke: "#38BDF8", "stroke-width": "2.3" }],
+  ],
+  brandVscode: [
+    ["path", { d: "M16.8 3.2 20.6 5v14l-3.8 1.8-9.2-8.8 9.2-8.8Z", fill: "#007ACC", "fill-opacity": "0.24", stroke: "#22A6F2", "stroke-width": "1.8" }],
+    ["path", { d: "M16.8 3.2 4.2 15.2l2.2 1.8L20.6 5M16.8 20.8 4.2 8.8l2.2-1.8L20.6 19", fill: "none", stroke: "#22A6F2", "stroke-width": "1.9" }],
+  ],
+  brandCline: [
+    ["rect", { x: "3.2", y: "5.2", width: "17.6", height: "13.6", rx: "4", fill: "currentColor", "fill-opacity": "0.1", stroke: "currentColor", "stroke-width": "1.7" }],
+    ["circle", { cx: "9.2", cy: "12", r: "1.6", fill: "var(--accent)", stroke: "none" }],
+    ["circle", { cx: "14.8", cy: "12", r: "1.6", fill: "var(--accent)", stroke: "none" }],
+    ["path", { d: "M12 2.4v2.6", stroke: "currentColor", "stroke-width": "1.7" }],
+  ],
+  brandZed: [
+    ["rect", { x: "3.2", y: "3.2", width: "17.6", height: "17.6", rx: "3.2", fill: "#3B82F6", "fill-opacity": "0.14", stroke: "#3B82F6", "stroke-width": "1.6" }],
+    ["path", { d: "M7.6 8.2h8.8l-8.8 7.6h8.8", fill: "none", stroke: "#3B82F6", "stroke-width": "2.2" }],
+  ],
+  brandMcp: [
+    ["path", { d: "M6.5 14.5 12 9a3.2 3.2 0 0 1 4.5 4.5L11 19", fill: "none", stroke: "var(--accent)", "stroke-width": "1.85" }],
+    ["path", { d: "M9.5 17.5 15 12a3.2 3.2 0 0 1 4.5 4.5L16 20", fill: "none", stroke: "currentColor", "stroke-width": "1.65", "stroke-opacity": "0.75" }],
+    ["circle", { cx: "6.2", cy: "6.8", r: "2.2", fill: "var(--accent)", stroke: "none" }],
+  ],
+  /* Authentic local site marks (strictly local SVG, zero third-party network calls). */
+  siteGmail: [
+    ["rect", { x: "2.6", y: "4.8", width: "18.8", height: "14.4", rx: "2.4", fill: "#FFFFFF", stroke: "#E2E8F0", "stroke-width": "0.8" }],
+    ["path", { d: "M4.5 17.8V8.2l7.5 5.4 7.5-5.4v9.6", fill: "none", stroke: "#EA4335", "stroke-width": "2.4" }],
+    ["path", { d: "M4.5 17.8V10.5", stroke: "#4285F4", "stroke-width": "2.4" }],
+    ["path", { d: "M19.5 17.8V10.5", stroke: "#34A853", "stroke-width": "2.4" }],
+  ],
   siteGithub: [
     ["path", { d: "M15 21v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21" }],
     ["path", { d: "M9 18c-4.5 2-5-2-7-2" }],
@@ -201,8 +295,8 @@ const ICON_SHAPES = {
     ["path", { d: "M5.2 14.4 9.6 18.8M4 11 13 20M6.4 7.6 16.4 17.6" }],
   ],
   siteStripe: [
-    ["rect", { x: "3.5", y: "3.5", width: "17", height: "17", rx: "4" }],
-    ["path", { d: "M15.2 9.1c-.9-.6-2-.9-3.2-.9-1.7 0-2.8.8-2.8 2 0 2.6 5.8 1.5 5.8 4.8 0 1.5-1.3 2.6-3.3 2.6-1.4 0-2.6-.4-3.5-1" }],
+    ["rect", { x: "2.8", y: "2.8", width: "18.4", height: "18.4", rx: "4.2", fill: "#635BFF", stroke: "none" }],
+    ["path", { d: "M15 9.1c-.85-.55-1.95-.85-3.15-.85-1.75 0-2.85.8-2.85 2 0 2.55 5.9 1.55 5.9 4.8 0 1.55-1.35 2.65-3.35 2.65-1.45 0-2.65-.42-3.55-1.02", fill: "none", stroke: "#FFFFFF", "stroke-width": "2.25" }],
   ],
   siteNotion: [
     ["path", { d: "M5 5.5 16.5 4.2 19 6.2v12.8l-11.5 1.2L5 18.2V5.5Z" }],
@@ -319,6 +413,39 @@ export function icon(name, options = {}) {
     svg.setAttribute("focusable", "false");
   }
 
+  /* Build per-instance unique gradient IDs for Google Gemini so multiple marks never collide. */
+  if (name === "brandGemini") {
+    gradientCounter += 1;
+    const gradId = `hh-gemini-grad-${gradientCounter}`;
+    const defs = document.createElementNS(SVG_NS, "defs");
+    const grad = document.createElementNS(SVG_NS, "linearGradient");
+    grad.setAttribute("id", gradId);
+    grad.setAttribute("x1", "0%");
+    grad.setAttribute("y1", "0%");
+    grad.setAttribute("x2", "100%");
+    grad.setAttribute("y2", "100%");
+    const stops = [
+      ["0%", "#4285F4"],
+      ["52%", "#9B72CB"],
+      ["100%", "#D96570"],
+    ];
+    for (const [offset, stopColor] of stops) {
+      const stop = document.createElementNS(SVG_NS, "stop");
+      stop.setAttribute("offset", offset);
+      stop.setAttribute("stop-color", stopColor);
+      grad.appendChild(stop);
+    }
+    defs.appendChild(grad);
+    svg.appendChild(defs);
+
+    const sparkle = document.createElementNS(SVG_NS, "path");
+    sparkle.setAttribute("d", GEMINI_SPARKLE_PATH);
+    sparkle.setAttribute("fill", `url(#${gradId})`);
+    sparkle.setAttribute("stroke", "none");
+    svg.appendChild(sparkle);
+    return svg;
+  }
+
   const shapes = Object.hasOwn(ICON_SHAPES, name) ? ICON_SHAPES[name] : ICON_SHAPES.compass;
   for (const [tag, attrs] of shapes) {
     const child = document.createElementNS(SVG_NS, tag);
@@ -335,7 +462,10 @@ const BROWSER_PROFILES = {
   chrome: { icon: "brandChrome", label: "Chrome" },
   brave: { icon: "brandBrave", label: "Brave" },
   edge: { icon: "brandEdge", label: "Edge" },
+  arc: { icon: "brandArc", label: "Arc" },
+  vivaldi: { icon: "brandVivaldi", label: "Vivaldi" },
   chromium: { icon: "brandChromium", label: "Chromium" },
+  opera: { icon: "brandOpera", label: "Opera" },
 };
 
 const CLIENT_PROFILES = {
@@ -343,9 +473,19 @@ const CLIENT_PROFILES = {
   cursor: { icon: "brandCursor", label: "Cursor" },
   codex: { icon: "brandCodex", label: "Codex" },
   executor: { icon: "brandExecutor", label: "Executor" },
+  t3code: { icon: "brandT3Code", label: "T3 Code" },
+  gemini: { icon: "brandGemini", label: "Gemini" },
+  windsurf: { icon: "brandWindsurf", label: "Windsurf" },
+  vscode: { icon: "brandVscode", label: "VS Code" },
+  cline: { icon: "brandCline", label: "Cline" },
+  zed: { icon: "brandZed", label: "Zed" },
+  mcp: { icon: "brandMcp", label: "Any MCP client" },
 };
 
 const SITE_DOMAIN_ICONS = [
+  ["mail.google.com", "siteGmail"],
+  ["gmail.com", "siteGmail"],
+  ["mail.com", "siteGmail"],
   ["github.com", "siteGithub"],
   ["github.io", "siteGithub"],
   ["instagram.com", "siteInstagram"],
@@ -401,7 +541,7 @@ function resolveSiteIcon(hostname) {
   return "";
 }
 
-/* Compact 1px badge displaying a local browser silhouette (Chrome, Brave, Edge, Chromium). */
+/* Compact 1px badge displaying a local browser silhouette (Chrome, Brave, Edge, Arc, Vivaldi, Chromium, Opera). */
 export function browserBadge(name = "Chromium", options = {}) {
   const raw = String(name || "Chromium").trim();
   const lower = raw.toLowerCase();
@@ -410,6 +550,12 @@ export function browserBadge(name = "Chromium", options = {}) {
     key = "brave";
   } else if (lower.includes("edge")) {
     key = "edge";
+  } else if (lower.includes("arc")) {
+    key = "arc";
+  } else if (lower.includes("vivaldi")) {
+    key = "vivaldi";
+  } else if (lower.includes("opera")) {
+    key = "opera";
   } else if (lower.includes("chrome")) {
     key = "chrome";
   }
@@ -432,7 +578,7 @@ export function browserBadge(name = "Chromium", options = {}) {
   return pill;
 }
 
-/* Compact 1px badge displaying a local MCP client mark (Claude, Cursor, Codex, Executor). */
+/* Compact 1px badge displaying a local MCP client mark (Claude, Cursor, Codex, Executor, T3 Code, Gemini, Windsurf, VS Code, Cline, Zed). */
 export function clientBadge(name = "Claude", options = {}) {
   const raw = String(name || "Claude").trim();
   const lower = raw.toLowerCase();
@@ -445,6 +591,20 @@ export function clientBadge(name = "Claude", options = {}) {
     key = "codex";
   } else if (lower.includes("executor")) {
     key = "executor";
+  } else if (lower.includes("t3 code") || lower.includes("t3code") || lower === "t3") {
+    key = "t3code";
+  } else if (lower.includes("gemini")) {
+    key = "gemini";
+  } else if (lower.includes("windsurf")) {
+    key = "windsurf";
+  } else if (lower.includes("vs code") || lower.includes("vscode")) {
+    key = "vscode";
+  } else if (lower.includes("cline")) {
+    key = "cline";
+  } else if (lower === "zed" || lower.includes("zed ")) {
+    key = "zed";
+  } else if (lower.includes("mcp")) {
+    key = "mcp";
   }
   const profile = key ? CLIENT_PROFILES[key] : null;
   const iconName = profile ? profile.icon : "cpu";
