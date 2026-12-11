@@ -33,7 +33,7 @@ import {
   actionLink,
   announce,
   badgeEl,
-  copyText,
+  copyText as copyToClipboard,
   el,
   factsEl,
   introEl,
@@ -141,6 +141,13 @@ export function cleanupPublicView() {
 function iconBay(name, size = 16, tone = "") {
   const cls = tone ? `icon-bay ${tone}` : "icon-bay";
   return el("span", { className: cls, attrs: { "aria-hidden": "true" } }, icon(name, { size }));
+}
+
+// The shared clipboard helper replaces the icon again when the label resets.
+async function copyText(value, button) {
+  if (await copyToClipboard(value, button)) {
+    button.querySelector("svg")?.classList.add("copy-confirmed");
+  }
 }
 
 /* Compact 1-click copyable agent onboarding surface: Copy CTA + 3-step strip + collapsible preview. */
@@ -586,7 +593,6 @@ function buildHomeView({ onRerender } = {}) {
     vault.dockElement
   );
 
-  /* Subtle sea-glass teal / pine-teal WebGL ambient backdrop behind the full-bleed hero. */
   viewState.shaderCleanup = mountAmbientShader(heroSection);
 
   return el(
@@ -884,7 +890,7 @@ function buildHowView() {
     { className: "public-view view-how" },
     introEl(
       "How it works",
-      "Trace every hop an MCP request crosses between your assistant and your local browser."
+      "Follow an MCP request from your assistant to your browser and see what each gate checks."
     ),
     el(
       "div",
@@ -1381,7 +1387,7 @@ function buildDocsView() {
     { className: "public-view view-docs" },
     introEl(
       "Quick start",
-      "Let your coding agent configure HansOnHub in one paste, or follow the 3-step local checklist."
+      "Paste the setup prompt into your coding agent or follow the three steps to configure HansOnHub yourself."
     ),
     el("div", { className: "page-stack" }, modeSwitch, autoModePanel, manualModePanel, troubleshooting)
   );
@@ -2008,7 +2014,7 @@ function buildPricingView() {
     { className: "public-view view-pricing" },
     introEl(
       "Pricing",
-      "Free local MIT core with 1-command BYO tunnels and Capped Free Relay, or upgrade to HansOn Relay."
+      "Run the MIT-licensed core for free. Bring your own tunnel, use the capped free relay, or upgrade to HansOn Relay."
     ),
     el("div", { className: "page-stack" }, heroSplit, fullSpecDrawer, waitlistStrip)
   );

@@ -16,8 +16,7 @@ import {
   BufferAttribute,
   BufferGeometry,
   CanvasTexture,
-  CatmullRomCurve3,
-  Color,
+  CubicBezierCurve3,
   CylinderGeometry,
   DirectionalLight,
   DoubleSide,
@@ -49,6 +48,7 @@ import {
   WebGLRenderer,
 } from "three";
 
+import { WORLD_LAND } from "../../site/js/world-land.js";
 import {
   getBrowserCardPalette,
   getWorldMapPalette,
@@ -92,9 +92,9 @@ export interface PortalSceneController {
 const GATE_POS = new Vector3(-0.58, 0.0, 0.0);
 
 const GATE_LABEL_ANCHOR = new Vector3(GATE_POS.x, GATE_POS.y - 0.94, GATE_POS.z);
-const GATE_LABEL_ANCHOR_MOBILE = new Vector3(GATE_POS.x - 0.54, GATE_POS.y - 1.04, GATE_POS.z);
+const GATE_LABEL_ANCHOR_MOBILE = new Vector3(GATE_POS.x - 0.66, GATE_POS.y - 1.04, GATE_POS.z);
 const GATE_TOP_ANCHOR = new Vector3(GATE_POS.x, GATE_POS.y + 0.92, GATE_POS.z);
-const GATE_BOTTOM_ANCHOR_MOBILE = new Vector3(GATE_POS.x + 0.2, GATE_POS.y - 1.34, GATE_POS.z);
+const GATE_BOTTOM_ANCHOR_MOBILE = new Vector3(GATE_POS.x + 0.55, GATE_POS.y - 1.34, GATE_POS.z);
 
 const AGENT_ANCHORS: Record<SessionKey, Vector3> = {
   read: new Vector3(-2.46, 0.9, 0.34),
@@ -107,9 +107,9 @@ const SPHERE_CENTER = new Vector3(1.42, 0.0, 0.0);
 const SPHERE_RADIUS = 1.42;
 
 const PANE_ANCHORS: Record<SessionKey, Vector3> = {
-  read: new Vector3(1.44, 0.66, 0.14),
+  read: new Vector3(1.42, 0.62, 0.04),
   approve: new Vector3(1.44, 0.0, -0.02),
-  block: new Vector3(1.44, -0.66, 0.12),
+  block: new Vector3(1.42, -0.62, 0.04),
 };
 
 interface BrowserCardSpec {
@@ -280,125 +280,24 @@ function traceRoundedRect(
   ctx.closePath();
 }
 
-// Simplified geographic landmass polygons in [longitude, latitude] degrees for procedural Earth texture.
-const WORLD_CONTINENT_POLYGONS: readonly (readonly [number, number][])[] = [
-  // North & Central America
-  [
-    [-166, 66], [-156, 71], [-140, 70], [-126, 70], [-110, 68], [-94, 68], [-82, 64],
-    [-76, 62], [-64, 60], [-55, 52], [-64, 45], [-70, 42], [-76, 35], [-81, 25],
-    [-83, 30], [-90, 29], [-97, 26], [-96, 19], [-88, 21], [-83, 15], [-82, 9],
-    [-78, 8], [-84, 9], [-92, 14], [-104, 19], [-110, 24], [-117, 32], [-124, 41],
-    [-125, 49], [-136, 58], [-152, 60], [-162, 56], [-166, 60],
-  ],
-  // Greenland
-  [
-    [-52, 60], [-42, 60], [-32, 68], [-20, 76], [-26, 82], [-48, 82], [-62, 76], [-56, 68],
-  ],
-  // South America
-  [
-    [-78, 9], [-72, 12], [-61, 10], [-50, 2], [-35, -6], [-38, -14], [-41, -23],
-    [-52, -33], [-58, -38], [-65, -43], [-68, -54], [-74, -52], [-73, -40], [-71, -18],
-    [-81, -5], [-79, 2],
-  ],
-  // Europe (mainland + Iberia + Italy + Greece + Scandinavia)
-  [
-    [-9, 37], [-9, 43], [-2, 44], [-5, 48], [2, 51], [8, 54], [10, 57], [5, 61],
-    [14, 68], [28, 71], [38, 67], [46, 66], [42, 56], [38, 46], [28, 41], [23, 37],
-    [18, 40], [14, 45], [16, 41], [12, 42], [9, 44], [3, 43], [-5, 36],
-  ],
-  // Great Britain & Ireland
-  [
-    [-6, 50], [1, 51], [1, 55], [-3, 58], [-6, 56], [-5, 52],
-  ],
-  // Africa
-  [
-    [-17, 15], [-13, 28], [-6, 36], [10, 37], [20, 32], [32, 31], [39, 21], [43, 12],
-    [51, 11], [41, -2], [40, -15], [35, -24], [28, -33], [18, -34], [14, -22], [12, -6],
-    [9, 4], [-8, 5], [-16, 11],
-  ],
-  // Madagascar
-  [
-    [44, -25], [47, -25], [50, -13], [46, -16],
-  ],
-  // Asia (Arabia, India, Siberia, East & SE Asia)
-  [
-    [27, 41], [40, 41], [45, 50], [46, 66], [66, 70], [88, 73], [116, 73], [144, 71],
-    [172, 66], [162, 58], [142, 54], [136, 44], [129, 36], [121, 39], [122, 31],
-    [118, 24], [108, 21], [109, 12], [103, 2], [99, 8], [97, 16], [90, 22], [80, 14],
-    [77, 8], [72, 20], [66, 25], [56, 26], [59, 22], [44, 13], [35, 29], [36, 37],
-  ],
-  // Japan
-  [
-    [130, 31], [136, 34], [141, 38], [145, 44], [140, 42], [134, 35],
-  ],
-  // Indonesia / Borneo / New Guinea
-  [
-    [96, 5], [105, -6], [116, -8], [119, -4], [110, -1], [103, 1],
-  ],
-  [
-    [109, 1], [118, 5], [118, -3], [112, -3],
-  ],
-  [
-    [131, -2], [141, -3], [150, -10], [143, -8], [133, -4],
-  ],
-  // Australia
-  [
-    [114, -22], [122, -17], [131, -12], [137, -15], [142, -11], [146, -18], [153, -27],
-    [150, -37], [140, -38], [130, -32], [115, -34], [113, -26],
-  ],
-  // New Zealand
-  [
-    [167, -46], [174, -41], [178, -37], [173, -36], [170, -43],
-  ],
-];
-
 function drawWorldMapTexture(ctx: CanvasRenderingContext2D, palette: PortalPalette): void {
-  const w = ctx.canvas.width;
-  const h = ctx.canvas.height;
-  const mapPalette = getWorldMapPalette(palette);
-
-  ctx.clearRect(0, 0, w, h);
-
-  const traceLandmasses = () => {
-    ctx.beginPath();
-    for (const poly of WORLD_CONTINENT_POLYGONS) {
-      poly.forEach(([lon, lat], idx) => {
-        const x = ((lon + 180) / 360) * w;
-        const y = ((90 - lat) / 180) * h;
-        if (idx === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
-      ctx.closePath();
-    }
-  };
-
-  // Soft frosted translucent landmass fill + delicate coastline hint.
+  const { landFill, landEdge } = getWorldMapPalette(palette);
+  const coast = new Path2D(WORLD_LAND);
+  ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
   ctx.save();
-  traceLandmasses();
-  ctx.fillStyle = mapPalette.landFill;
-  ctx.fill();
-  ctx.strokeStyle = mapPalette.landEdge;
-  ctx.lineWidth = 1.2;
+  ctx.fillStyle = landFill;
+  ctx.fill(coast, "evenodd");
+  ctx.strokeStyle = landEdge;
   ctx.lineJoin = "round";
-  ctx.stroke();
+  ctx.lineWidth = 1.5;
+  ctx.stroke(coast);
 
-  // Clip crisp cosine-compensated stippled dot grid strictly inside the continent silhouettes.
-  ctx.clip();
-  ctx.fillStyle = mapPalette.landDot;
-  const latStep = 3.2;
-  const baseLonStep = 3.2;
-  const dotRadius = 1.45;
-  for (let lat = -60; lat <= 82; lat += latStep) {
-    const cosLat = Math.max(0.28, Math.cos((lat * Math.PI) / 180));
-    const lonStep = baseLonStep / cosLat;
-    const rowOffset = (Math.round(lat / latStep) % 2) * (lonStep * 0.5);
-    const py = ((90 - lat) / 180) * h;
-    for (let lon = -180 + rowOffset; lon < 180; lon += lonStep) {
-      const px = ((lon + 180) / 360) * w;
-      ctx.beginPath();
-      ctx.arc(px, py, dotRadius, 0, Math.PI * 2);
-      ctx.fill();
-    }
+  // Fade the relief inland, retaining small islands and the negative space of lakes.
+  ctx.clip(coast, "evenodd");
+  for (const width of [6, 14, 26]) {
+    ctx.globalAlpha = 2 / width;
+    ctx.lineWidth = width;
+    ctx.stroke(coast);
   }
   ctx.restore();
 }
@@ -416,9 +315,9 @@ function drawBrowserCardTexture(
   const spec = BROWSER_CARD_SPECS[key];
 
   // Resolve semantic accent tone (wallet.com shifts amber -> sea-glass on approve, crimson on deny).
-  let toneColor = palette.accent;
+  let toneColor = palette.allow;
   if (key === "approve") {
-    if (decision === "approved") toneColor = palette.accent;
+    if (decision === "approved") toneColor = palette.allow;
     else if (decision === "denied") toneColor = palette.danger;
     else toneColor = palette.warm;
   } else if (key === "block") {
@@ -553,10 +452,12 @@ function drawBrowserCardTexture(
 
 // Custom GLSL Fresnel shader for the glowing Globe Portal sphere & protective canopy.
 const FRESNEL_VERT = /* glsl */ `
+  varying vec3 vSurface;
   varying vec3 vNormal;
   varying vec3 vViewDir;
   void main() {
     vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+    vSurface = normal;
     vNormal = normalize(normalMatrix * normal);
     vViewDir = normalize(-mvPos.xyz);
     gl_Position = projectionMatrix * mvPos;
@@ -568,13 +469,34 @@ const FRESNEL_FRAG = /* glsl */ `
   uniform float uPower;
   uniform float uOpacity;
   uniform float uCoreFill;
+  uniform float uTime;
+  uniform float uLight;
+  varying vec3 vSurface;
+
+  // Filter each engraving in screen space so the lines taper cleanly at the limb.
+  float etch(float distanceToLine) {
+    float width = max(0.003, fwidth(distanceToLine));
+    return 1.0 - smoothstep(0.0, 1.26 * width, abs(distanceToLine));
+  }
   varying vec3 vNormal;
   varying vec3 vViewDir;
   void main() {
     float ndotv = abs(dot(normalize(vNormal), normalize(vViewDir)));
     float fresnel = pow(max(0.0001, 1.0 - clamp(ndotv, 0.0, 1.0)), uPower);
-    float alpha = clamp(fresnel * uOpacity + uCoreFill, 0.0, 0.92);
-    gl_FragColor = vec4(uColor, alpha);
+    vec3 p = normalize(vSurface);
+    p.yz = mat2(0.98, 0.2, -0.2, 0.98) * p.yz;
+    float spin = uTime * 0.16;
+    p.xz = mat2(cos(spin), sin(spin), -sin(spin), cos(spin)) * p.xz;
+
+    // Three great circles meet at the poles. Fade the back hemisphere through the glass.
+    float meridian = max(etch(p.x), max(etch(0.5*p.x + 0.866*p.z), etch(0.5*p.x - 0.866*p.z)));
+    float latitude = max(etch(p.y), 0.78 * etch(abs(p.y) - 0.55));
+    float lines = max(meridian, latitude) * smoothstep(0.05, 0.48, ndotv);
+    float pulse = 0.92 + 0.08 * sin(uTime * 2.2);
+    float ink = lines * pulse * (gl_FrontFacing ? 0.86 : 0.18);
+    float depth = ndotv * ndotv * pulse * 0.11;
+    vec3 tint = mix(uColor, vec3(1.0 - uLight), ink * mix(0.62, 0.26, uLight));
+    gl_FragColor = vec4(tint, clamp(fresnel * uOpacity + uCoreFill + depth + ink, 0.0, 0.96));
   }
 `;
 
@@ -696,7 +618,7 @@ const STREAM_FRAG = /* glsl */ `
     float d = length(uv);
     if (d > 0.5) discard;
     // Packet nodes get a wider soft halo; micro-sparks stay crisp pinpoints.
-    float soft = 1.0 - smoothstep(uSharpness * (1.0 - 0.55 * vBig), 0.5, d);
+    float soft = 1.0 - smoothstep(uSharpness * (1.0 - 0.24 * vBig), 0.5, d);
     float core = 1.0 - smoothstep(0.0, 0.24, d);
     vec3 base = mix(uColor, uNeutral, vNeutral);
     float glow = clamp(core * uCoreGlow * (0.65 + 0.7 * vShim) * (1.0 + 0.6 * vBig), 0.0, 1.0);
@@ -709,7 +631,7 @@ const STREAM_TAU = Math.PI * 2;
 const WISP_STRAND = 4;
 
 // Braided strands: 0 = fast dense core, 1-3 = harmonic flanks with distinct amplitude, frequency, spin and
-// phase (flank 2 counter-rotates so strands visibly cross over). fan*/halo shape the post-gate branching.
+// phase (flank 2 counter-rotates so strands visibly cross over). Fan offsets shape the post-gate branching.
 interface StreamStrandSpec {
   amp: number;
   freq: number;
@@ -719,20 +641,19 @@ interface StreamStrandSpec {
   speed: number;
   fanY: number;
   fanZ: number;
-  halo: number;
 }
 const STREAM_STRANDS: readonly StreamStrandSpec[] = [
-  { amp: 0.014, freq: 1.2, rate: 2.6, phase: 0, spread: 0.012, speed: 0.4, fanY: 0, fanZ: 0, halo: 0 },
-  { amp: 0.075, freq: 1.6, rate: 3.4, phase: 0, spread: 0.026, speed: 0.31, fanY: 0.1, fanZ: 0.07, halo: 0.034 },
-  { amp: 0.058, freq: 2.1, rate: -3.0, phase: 2.09, spread: 0.022, speed: 0.34, fanY: -0.11, fanZ: -0.05, halo: -0.03 },
-  { amp: 0.046, freq: 2.7, rate: 4.1, phase: 4.19, spread: 0.02, speed: 0.28, fanY: 0.0, fanZ: 0.12, halo: 0.05 },
+  { amp: 0.038, freq: 1.2, rate: 2.6, phase: 0, spread: 0.012, speed: 0.4, fanY: 0, fanZ: 0 },
+  { amp: 0.157, freq: 1.6, rate: 3.4, phase: 0, spread: 0.026, speed: 0.31, fanY: 0.1, fanZ: 0.07 },
+  { amp: 0.126, freq: 2.1, rate: -3.0, phase: 2.09, spread: 0.022, speed: 0.34, fanY: -0.11, fanZ: -0.05 },
+  { amp: 0.096, freq: 2.7, rate: 4.1, phase: 4.19, spread: 0.02, speed: 0.28, fanY: 0.0, fanZ: 0.12 },
 ];
-// [strand, particle count] layout: ~268 active-stream particles + 2 x 26 idle wisps = 320 total.
+// [strand, particle count] layout: 688 active particles plus two idle wisps.
 const STREAM_LAYOUT: readonly (readonly [number, number])[] = [
-  [0, 100],
-  [1, 56],
-  [2, 56],
-  [3, 56],
+  [0, 208],
+  [1, 160],
+  [2, 160],
+  [3, 160],
   [WISP_STRAND, 26],
   [WISP_STRAND, 26],
 ];
@@ -748,20 +669,16 @@ interface StreamParticle {
   packet: boolean;
   spark: boolean;
   baseSize: number;
-  branchToWallet: boolean;
-  deflectLane: number;
+  deflectAngle: number;
   deflectPower: number;
   deflectZ: number;
-  bounceFreq: number;
-  launchPow: number;
-  decay: number;
 }
 
 // Depth-modulated continuous thin orbital track shader (crisp foreground arc + translucent rear arc).
 const ORBIT_DEPTH_VERT = /* glsl */ `
   varying float vLocalZ;
   void main() {
-    vLocalZ = position.z;
+    vLocalZ = dot(position, vec3(modelViewMatrix[0].z, modelViewMatrix[1].z, modelViewMatrix[2].z));
     gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
   }
 `;
@@ -772,7 +689,7 @@ const ORBIT_DEPTH_FRAG = /* glsl */ `
   uniform float uRearOpacity;
   varying float vLocalZ;
   void main() {
-    float frontMix = smoothstep(-0.36, 0.36, vLocalZ);
+    float frontMix = smoothstep(-0.13, 0.13, vLocalZ);
     float alpha = mix(uRearOpacity, 1.0, frontMix) * uOpacity;
     gl_FragColor = vec4(uColor, clamp(alpha, 0.0, 0.98));
   }
@@ -860,7 +777,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   const rimLight = new DirectionalLight(palette.neutralLightHex, isLight ? 0.76 : 1.32);
   rimLight.position.set(4.5, -2.0, 3.6);
   // Tightly scoped localized core glint inside the Winged-H (never washes the browser globe or stage).
-  const portalPointLight = new PointLight(palette.accent, isLight ? 0.45 : 0.95, 3.8, 1.8);
+  const portalPointLight = new PointLight(palette.neutralLightHex, isLight ? 0.45 : 0.95, 3.8, 1.8);
   portalPointLight.position.copy(GATE_POS);
   scene.add(ambientLight, keyLight, rimLight, portalPointLight);
 
@@ -877,26 +794,25 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   gatewayGroup.rotation.y = 0.44;
   worldRig.add(gatewayGroup);
 
-  // Architectural neutral silver/graphite chassis with a delicate restrained surgical teal glint.
+  // Keep the logo finish independent of the current request verdict.
   const wingAccentMat = new MeshPhysicalMaterial({
-    color: palette.chassisMetallic,
-    metalness: isLight ? 0.24 : 0.56,
-    roughness: isLight ? 0.34 : 0.22,
-    clearcoat: isLight ? 0.36 : 0.92,
-    clearcoatRoughness: isLight ? 0.26 : 0.14,
+    color: palette.accent,
+    metalness: 0.48,
+    roughness: 0.24,
+    clearcoat: 0.85,
+    clearcoatRoughness: 0.16,
     emissive: palette.accentDeep,
-    emissiveIntensity: isLight ? 0.08 : 0.16,
+    emissiveIntensity: isLight ? 0.16 : 0.34,
   });
 
-  // High-contrast architectural facets: crisp silver-white in Dark Mode, deep obsidian in Light Mode.
   const wingContrastMat = new MeshPhysicalMaterial({
-    color: palette.wingContrast,
-    emissive: palette.wingContrastEmissive,
-    emissiveIntensity: isLight ? 0.03 : 0.18,
-    metalness: isLight ? 0.16 : 0.24,
-    roughness: isLight ? 0.36 : 0.2,
-    clearcoat: isLight ? 0.24 : 0.9,
-    clearcoatRoughness: isLight ? 0.28 : 0.12,
+    color: palette.obsidian,
+    emissive: palette.obsidian,
+    emissiveIntensity: 0,
+    metalness: 0.65,
+    roughness: 0.3,
+    clearcoat: 0.6,
+    clearcoatRoughness: 0.22,
   });
 
   const wingExtrudeOpts = {
@@ -930,7 +846,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   gatewayGroup.add(globePortalGroup);
 
   const globeShellUniforms = {
-    uColor: { value: palette.accent.clone() },
+    uColor: { value: palette.allow.clone() },
     uPower: { value: 2.35 },
     uOpacity: { value: isLight ? 0.54 : 0.74 },
     uSheenOpacity: { value: isLight ? 0.16 : 0.24 },
@@ -943,13 +859,16 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     depthWrite: false,
     side: DoubleSide,
   });
-  const globeShellMesh = new Mesh(new SphereGeometry(0.32, 40, 32), globeShellMat);
+  const skinRadius = 0.232;
+  const globeShellMesh = new Mesh(new SphereGeometry(skinRadius, 40, 32), globeShellMat);
   globePortalGroup.add(globeShellMesh);
 
   const globeUniforms = {
-    uColor: { value: palette.accent.clone() },
+    uColor: { value: palette.allow.clone() },
     uPower: { value: 1.75 },
     uOpacity: { value: isLight ? 0.44 : 0.62 },
+    uTime: { value: 0 },
+    uLight: { value: Number(isLight) },
     uCoreFill: { value: isLight ? 0.1 : 0.2 },
   };
   const globeFresnelMat = new ShaderMaterial({
@@ -985,29 +904,18 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   portalNeckMesh.renderOrder = 2;
   worldRig.add(portalNeckMesh);
 
-  const AMBER_ORBIT_RADIUS = 0.54;
-  const AMBER_ORBIT_TILT_X = 0.44;
-  const AMBER_ORBIT_TILT_Y = 0.24;
-  const AMBER_ORBIT_COS_X = Math.cos(AMBER_ORBIT_TILT_X);
-  const AMBER_ORBIT_SIN_X = Math.sin(AMBER_ORBIT_TILT_X);
-  const AMBER_ORBIT_COS_Y = Math.cos(AMBER_ORBIT_TILT_Y);
-  const AMBER_ORBIT_SIN_Y = Math.sin(AMBER_ORBIT_TILT_Y);
-
-  // Helper converting local tilted orbit angle -> worldRig coordinates around GATE_POS.
-  function orbitPointAt(angle: number, radius = AMBER_ORBIT_RADIUS): Vector3 {
-    const cx = Math.cos(angle) * radius;
-    const cy = Math.sin(angle) * radius;
-    const y1 = cy * AMBER_ORBIT_COS_X;
-    const z1 = cy * AMBER_ORBIT_SIN_X;
-    return new Vector3(
-      GATE_POS.x + cx * AMBER_ORBIT_COS_Y + z1 * AMBER_ORBIT_SIN_Y,
-      GATE_POS.y + y1,
-      GATE_POS.z - cx * AMBER_ORBIT_SIN_Y + z1 * AMBER_ORBIT_COS_Y
-    );
+  const AMBER_ORBIT_RADIUS = skinRadius + 0.004;
+  const AMBER_ORBIT_TILT_X = -0.72;
+  const AMBER_ORBIT_TILT_Y = 0.41;
+  // Sample the same transform as the torus so the stream and both exits stay on its skin.
+  function orbitPointAt(angle: number, out = new Vector3()): Vector3 {
+    return out.set(Math.cos(angle), Math.sin(angle), 0)
+      .multiplyScalar(AMBER_ORBIT_RADIUS)
+      .applyQuaternion(amberOrbitGroup.quaternion)
+      .add(GATE_POS);
   }
 
-  // ONE continuous crisp thin amber orbital track (with foreground + rear depth shading) + branch paths
-  // connecting cleanly to BOTH the docked Approve/Deny anchor AND the highlighted wallet.com tab card.
+  // Pending requests leave the orbit only at the visible approval capsule.
   const amberOrbitGroup = new Group();
   amberOrbitGroup.position.copy(GATE_POS);
   amberOrbitGroup.rotation.set(AMBER_ORBIT_TILT_X, AMBER_ORBIT_TILT_Y, 0);
@@ -1027,7 +935,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     depthWrite: false,
   });
   const amberOrbitRing = new Mesh(
-    new TorusGeometry(AMBER_ORBIT_RADIUS, 0.0085, 14, 96),
+    new TorusGeometry(AMBER_ORBIT_RADIUS, 0.0045, 14, 96),
     amberOrbitMat
   );
   amberOrbitRing.renderOrder = 3;
@@ -1044,88 +952,44 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     depthWrite: false,
   });
 
-  // Branch 1A (desktop/tablet): continuous amber arc from top of orbit directly into docked Approve/Deny junction.
-  const amberOrbitTopExit = orbitPointAt(Math.PI * 0.5);
-  const amberTopBranchCurve = new CatmullRomCurve3([
-    amberOrbitTopExit,
-    new Vector3(
-      GATE_POS.x + 0.02,
-      MathUtils.lerp(amberOrbitTopExit.y, GATE_TOP_ANCHOR.y, 0.48),
-      amberOrbitTopExit.z * 0.45
-    ),
-    GATE_TOP_ANCHOR.clone(),
-  ]);
+  // Scale B?zier handles by segment duration to match the circular velocity at both joins.
+  const entryTime = 0.44;
+  const exitTime = 0.73;
+  function amberRoute(direction: number, endAngle: number, control: Vector3, target: Vector3) {
+    const start = direction * Math.PI * 0.89;
+    const sweep = direction * endAngle - start;
+    const speed = AMBER_ORBIT_RADIUS * sweep / (exitTime - entryTime);
+    function handle(angle: number, duration: number) {
+      const tangent = new Vector3(-Math.sin(angle), Math.cos(angle), 0)
+        .applyQuaternion(amberOrbitGroup.quaternion);
+      return orbitPointAt(angle).addScaledVector(tangent, speed * duration / 3);
+    }
+    const source = AGENT_ANCHORS.approve;
+    const entry = new CubicBezierCurve3(
+      source, source.clone().add(new Vector3(0.83, 0, -0.12)),
+      handle(start, -entryTime), orbitPointAt(start)
+    );
+    const exit = new CubicBezierCurve3(
+      orbitPointAt(start + sweep), handle(start + sweep, 1 - exitTime), control, target
+    );
+    return { start, sweep, entry, exit };
+  }
+
+  const topRoute = amberRoute(1, STREAM_TAU + 1.1,
+    GATE_TOP_ANCHOR.clone().add(new Vector3(0, -0.34, 0)), GATE_TOP_ANCHOR);
+  const amberTopBranchCurve = topRoute.exit;
   const amberTopBranchMesh = new Mesh(
     new TubeGeometry(amberTopBranchCurve, 28, 0.0056, 8, false),
     amberBranchMat
   );
   amberTopBranchMesh.renderOrder = 3;
 
-  // Branch 1B (compact mobile <=640px): continuous amber arc curving cleanly clear of 127.0.0.1
-  // off the bottom-right of the orbit straight down to meet the docked Approve/Deny optical filament.
-  const amberOrbitBottomExit = orbitPointAt(-Math.PI * 0.36);
-  const amberMobileBranchCurve = new CatmullRomCurve3([
-    amberOrbitBottomExit,
-    new Vector3(
-      MathUtils.lerp(amberOrbitBottomExit.x, GATE_BOTTOM_ANCHOR_MOBILE.x, 0.72),
-      MathUtils.lerp(amberOrbitBottomExit.y, GATE_BOTTOM_ANCHOR_MOBILE.y, 0.45),
-      amberOrbitBottomExit.z * 0.45
-    ),
-    new Vector3(
-      GATE_BOTTOM_ANCHOR_MOBILE.x,
-      MathUtils.lerp(amberOrbitBottomExit.y, GATE_BOTTOM_ANCHOR_MOBILE.y, 0.8),
-      amberOrbitBottomExit.z * 0.12
-    ),
-    GATE_BOTTOM_ANCHOR_MOBILE.clone(),
-  ]);
-  const amberMobileBranchMesh = new Mesh(
-    new TubeGeometry(amberMobileBranchCurve, 28, 0.0056, 8, false),
-    amberBranchMat
-  );
-  amberMobileBranchMesh.renderOrder = 3;
-
-  // Branch 2 (all viewports): continuous thin amber arc linking the orbit directly into wallet.com.
-  const amberOrbitRightExit = orbitPointAt(0);
-  const walletDockPoint = new Vector3(
-    PANE_ANCHORS.approve.x - 0.65,
-    PANE_ANCHORS.approve.y,
-    PANE_ANCHORS.approve.z + 0.22
-  );
-  const amberWalletBranchCurve = new CatmullRomCurve3([
-    amberOrbitRightExit,
-    new Vector3(
-      SPHERE_CENTER.x - 1.34,
-      0.02,
-      0.06
-    ),
-    new Vector3(
-      MathUtils.lerp(SPHERE_CENTER.x - 1.34, walletDockPoint.x, 0.55),
-      0.01,
-      0.16
-    ),
-    walletDockPoint,
-  ]);
-  const amberWalletBranchMesh = new Mesh(
-    new TubeGeometry(amberWalletBranchCurve, 36, 0.0054, 8, false),
-    amberBranchMat
-  );
-  amberWalletBranchMesh.renderOrder = 3;
-
-  // Subtle pinpoint docking bead on the left edge of wallet.com (no heavy ring clutter).
-  const walletDockCore = new Mesh(new SphereGeometry(0.018, 14, 12), amberBranchMat);
-  walletDockCore.position.copy(walletDockPoint);
-  walletDockCore.renderOrder = 3;
-
-  amberBranchesGroup.add(
-    amberTopBranchMesh,
-    amberMobileBranchMesh,
-    amberWalletBranchMesh,
-    walletDockCore
-  );
+  const mobileRoute = amberRoute(-1, STREAM_TAU + 1.04, new Vector3(), GATE_BOTTOM_ANCHOR_MOBILE.clone());
+  amberBranchesGroup.add(amberTopBranchMesh);
 
   // Crisp pulsing red impact ripple rings on the front face of the crimson Globe shield on deflect/block.
   const blockImpactGroup = new Group();
-  blockImpactGroup.position.set(GATE_POS.x - 0.31, GATE_POS.y, GATE_POS.z + 0.06);
+  blockImpactGroup.position.set(GATE_POS.x - skinRadius, GATE_POS.y, GATE_POS.z + 0.06);
   blockImpactGroup.rotation.y = 0.58;
   blockImpactGroup.visible = false;
   worldRig.add(blockImpactGroup);
@@ -1157,10 +1021,10 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   sphereStructureGroup.position.copy(SPHERE_CENTER);
   sanctuaryGroup.add(sphereStructureGroup);
 
-  // Pure borderless atmospheric Fresnel glass sphere + subtle rotating frosted/stippled world-map continents.
+  // Pure borderless atmospheric Fresnel glass sphere + subtle rotating coastline-shaded world-map continents.
   const worldMapCanvas = document.createElement("canvas");
-  worldMapCanvas.width = 1024;
-  worldMapCanvas.height = 512;
+  worldMapCanvas.width = 2048;
+  worldMapCanvas.height = 1024;
   const worldMapCtx = worldMapCanvas.getContext("2d");
   if (worldMapCtx) {
     drawWorldMapTexture(worldMapCtx, palette);
@@ -1183,7 +1047,9 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     side: BackSide,
     toneMapped: false,
   });
-  const worldBackSphere = new Mesh(new SphereGeometry(SPHERE_RADIUS - 0.026, 48, 32), worldBackMat);
+  // Keep the entire pane stack inside one land sphere, with an air gap under the glass.
+  const landGeometry = new SphereGeometry(SPHERE_RADIUS - 0.075, 64, 48);
+  const worldBackSphere = new Mesh(landGeometry, worldBackMat);
   worldBackSphere.renderOrder = 0;
 
   const worldFrontMat = new MeshBasicMaterial({
@@ -1194,7 +1060,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     side: FrontSide,
     toneMapped: false,
   });
-  const worldFrontSphere = new Mesh(new SphereGeometry(SPHERE_RADIUS - 0.014, 48, 32), worldFrontMat);
+  const worldFrontSphere = new Mesh(landGeometry, worldFrontMat);
   // Render strictly behind the 3 borderless browser cards (renderOrder=2) so card domain copy stays 100% crisp.
   worldFrontSphere.renderOrder = 1;
   worldMapGroup.add(worldBackSphere, worldFrontSphere);
@@ -1215,7 +1081,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   });
   const shellDome = new Mesh(new SphereGeometry(SPHERE_RADIUS, 48, 36), shellFresnelMat);
   shellDome.scale.set(1, 1, 1);
-  shellDome.renderOrder = 3;
+  shellDome.renderOrder = 4;
   sphereStructureGroup.add(shellDome);
 
   // Subtle neutral studio depth glow on the opposite inner wall of the glass sphere (zero teal flood).
@@ -1355,7 +1221,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
 
     const faceMesh = new Mesh(paneFaceGeom, faceMat);
     faceMesh.position.z = 0.022;
-    faceMesh.renderOrder = 2;
+    faceMesh.renderOrder = 3;
 
     g.add(paneMesh, faceMesh);
     sanctuaryGroup.add(g);
@@ -1372,7 +1238,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
       basePos: PANE_ANCHORS[key].clone(),
       targetScale: isInitiallyActive ? 1.12 : 0.83,
       currentScale: isInitiallyActive ? 1.12 : 0.83,
-      currentZOffset: isInitiallyActive ? 0.26 : -0.26,
+      currentZOffset: isInitiallyActive ? 0.18 : -0.16,
       activeMix: isInitiallyActive ? 1 : 0,
     };
   }
@@ -1446,7 +1312,6 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   worldRig.add(new Points(ambientGeom, ambientMat));
 
   const idleAnchors: Vector3[] = [AGENT_ANCHORS.read, AGENT_ANCHORS.approve];
-  const entryPtApprove = orbitPointAt(Math.PI);
 
   // Multi-strand braided particle streams: dense core + wavy flank filaments from the active client, plus faint
   // trickle wisps from the two idle clients. Mixed micro-sparks / mid particles / pulsing packet nodes.
@@ -1472,15 +1337,11 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
         baseSize: packet
           ? 2.6 + seeded(i * 37 + 8) * 0.7
           : spark
-            ? 0.85 + seeded(i * 37 + 8) * 0.35
-            : 1.35 + seeded(i * 37 + 8) * 0.5,
-        branchToWallet: strand === 1 || strand === 3 || (strand === 0 && k % 2 === 0),
-        deflectLane: strand === 1 ? 1 : strand === 2 ? -1 : k % 2 === 0 ? 1 : -1,
-        deflectPower: 0.3 + seeded(i * 29 + 7) * 0.9,
+            ? 0.72 + seeded(i * 37 + 8) * 0.46
+            : 1.28 + seeded(i * 37 + 8) * 0.76,
+        deflectAngle: 0.04 + seeded(i * 41 + 3) * (spark ? 1.02 : 0.79),
+        deflectPower: 1.35 + seeded(i * 29 + 7) * 0.91,
         deflectZ: (seeded(i * 31 + 11) - 0.5) * 0.85,
-        bounceFreq: 1.1 + seeded(i * 41 + 3) * 1.3,
-        launchPow: 1.4 + seeded(i * 43 + 9) * 1.1,
-        decay: 0.9 + seeded(i * 47 + 6) * 1.2,
       });
     }
   }
@@ -1499,7 +1360,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   streamGeom.setAttribute("aNeutral", new BufferAttribute(streamNeutral, 1));
 
   const streamUniforms = {
-    uColor: { value: palette.accent.clone() },
+    uColor: { value: palette.allow.clone() },
     uNeutral: { value: palette.ambientDust.clone() },
     uPixelRatio: { value: renderer.getPixelRatio() },
     uBaseScale: { value: 11.2 },
@@ -1524,7 +1385,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   const streamOut = { x: 0, y: 0, z: 0, alpha: 1, size: 1 };
   let braidY = 0;
   let braidZ = 0;
-  const impactX = GATE_POS.x - 0.32;
+  const impactX = GATE_POS.x - skinRadius;
 
   // Harmonic braid offset around the straight path; `env` pins both ends (emit at orb, converge at aperture).
   function braid(m: StreamParticle, spec: StreamStrandSpec, u: number, env: number, e: number) {
@@ -1532,7 +1393,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     const a = STREAM_TAU * spec.freq * u - e * spec.rate + spec.phase;
     braidY =
       spec.amp * breathe * env * Math.sin(a) +
-      0.03 * env * Math.sin(STREAM_TAU * 0.8 * u - e * 1.3) +
+      0.052 * env * Math.sin(STREAM_TAU * 0.8 * u - e * 1.3) +
       m.jitY * spec.spread * env;
     braidZ = spec.amp * 0.85 * breathe * env * Math.cos(a) + m.jitZ * spec.spread * env;
   }
@@ -1553,7 +1414,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   }
 
   // Active-client stream path per state. Positions come from the braided approach, then a state-specific exit:
-  // allow = neck compression + fan-out, approve = swirling halo + dual branches, block = ricochet scatter.
+  // allow = neck compression + fan-out, approve = orbit to approval capsule, block = ricochet scatter.
   function sampleStream(
     m: StreamParticle,
     e: number,
@@ -1576,7 +1437,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
       if (warp < 0.42) {
         const u = warp / 0.42;
         const ease = u * u * (3 - 2 * u);
-        braid(m, spec, u, Math.sin(Math.PI * u) * (1 - 0.4 * u), e);
+        braid(m, spec, u, Math.sin(Math.PI * u) ** 2, e);
         o.x = MathUtils.lerp(aPos.x, GATE_POS.x, u);
         o.y = MathUtils.lerp(aPos.y, GATE_POS.y, ease) + braidY;
         o.z = MathUtils.lerp(aPos.z, GATE_POS.z, ease) + braidZ;
@@ -1586,58 +1447,45 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
         // Compress through the optical neck, then fan into curved filaments toward the target pane.
         const u = (warp - 0.42) / 0.58;
         const pinch = MathUtils.smoothstep(u, 0, 0.22);
-        const fan = pinch * (1 - 0.25 * MathUtils.smoothstep(u, 0.8, 1));
+        const fan = pinch * (1 - MathUtils.smoothstep(u, 0.6, 1));
         const bow = Math.sin(Math.PI * u) * pinch;
-        const wave = Math.sin(STREAM_TAU * 1.6 * u - e * spec.rate * 0.8 + spec.phase) * 0.02 * bow;
+        const wave = Math.sin(STREAM_TAU * 1.6 * u - e * spec.rate * 0.8 + spec.phase) * 0.052 * bow;
         o.x = MathUtils.lerp(GATE_POS.x, pPos.x, u);
-        o.y = MathUtils.lerp(GATE_POS.y, pPos.y, u) + spec.fanY * fan + spec.fanY * 0.35 * bow + wave;
+        o.y = MathUtils.lerp(GATE_POS.y, pPos.y, MathUtils.smoothstep(u, 0.16, 1)) + spec.fanY * fan + spec.fanY * 0.35 * bow + wave;
         o.z = MathUtils.lerp(GATE_POS.z, pPos.z, u) + spec.fanZ * fan + wave * 0.8;
         alpha = 1 - 0.3 * MathUtils.smoothstep(u, 0.78, 1);
         size = 0.78 + 0.3 * MathUtils.smoothstep(u, 0, 0.5);
       }
     } else if (behavior === "approve") {
-      const peelSign = compact ? -1 : 1;
-      if (warp < 0.28) {
-        const u = warp / 0.28;
-        const ease = u * u * (3 - 2 * u);
-        braid(m, spec, u, Math.sin(Math.PI * u) * (1 - 0.4 * u), e);
-        o.x = MathUtils.lerp(aPos.x, entryPtApprove.x, u);
-        o.y = MathUtils.lerp(aPos.y, entryPtApprove.y, ease) + braidY;
-        o.z = MathUtils.lerp(aPos.z, entryPtApprove.z, ease) + braidZ;
+      const route = compact ? mobileRoute : topRoute;
+      if (warp < entryTime) {
+        const u = warp / entryTime;
+        route.entry.getPoint(u, branchPt);
+        braid(m, spec, u, 0.68 * Math.sin(Math.PI * u) ** 2, e);
+        branchPt.y += braidY;
+        branchPt.z += braidZ;
         alpha = MathUtils.smoothstep(u, 0, 0.1);
-      } else if (warp < 0.64) {
-        // Multi-filament halo: each strand rides its own radial lane around the tilted amber orbit.
-        const u = (warp - 0.28) / 0.36;
-        const sweepSpan = m.branchToWallet ? Math.PI * 3 : compact ? Math.PI * 2.64 : Math.PI * 2.5;
-        const ang = Math.PI - peelSign * u * sweepSpan;
-        const radius =
-          AMBER_ORBIT_RADIUS +
-          spec.halo * (1 - u * 0.4) +
-          Math.sin(u * Math.PI * 4 + m.phase) * 0.02 * (1 - u * 0.5);
-        const cx = Math.cos(ang) * radius;
-        const cy = Math.sin(ang) * radius;
-        const y1 = cy * AMBER_ORBIT_COS_X;
-        const z1 = cy * AMBER_ORBIT_SIN_X;
-        o.x = GATE_POS.x + cx * AMBER_ORBIT_COS_Y + z1 * AMBER_ORBIT_SIN_Y;
-        o.y = GATE_POS.y + y1;
-        o.z = GATE_POS.z - cx * AMBER_ORBIT_SIN_Y + z1 * AMBER_ORBIT_COS_Y;
-        alpha = MathUtils.clamp((o.z - GATE_POS.z + 0.42) / 0.82, 0.42, 1.0);
-        size = 1.08;
+      } else if (warp < exitTime) {
+        const u = (warp - entryTime) / (exitTime - entryTime);
+        orbitPointAt(route.start + route.sweep * u, branchPt);
+        alpha = 0.48 + 0.52 * MathUtils.smoothstep(branchPt.z, -0.12, 0.1);
+        size = 0.9;
       } else {
-        const u = MathUtils.clamp((warp - 0.64) / 0.36, 0, 1);
-        const branchCurve = m.branchToWallet
-          ? amberWalletBranchCurve
-          : compact
-            ? amberMobileBranchCurve
-            : amberTopBranchCurve;
-        branchCurve.getPoint(u, branchPt);
-        const flutter = spec.amp * 0.4 * (1 - u) * Math.sin(u * Math.PI * 2.5 - e * 4.0 + m.phase);
-        o.x = branchPt.x + flutter;
-        o.y = branchPt.y + flutter * 0.7;
-        o.z = branchPt.z + m.jitZ * spec.spread * (1 - u);
-        alpha = u < 0.92 ? 1.0 : MathUtils.lerp(1.0, 0.74, (u - 0.92) / 0.08);
-        size = MathUtils.lerp(1.06, 0.88, u);
+        // Squared envelope keeps the departure tangent and the endpoint fixed during pulses.
+        const u = (warp - exitTime) / (1 - exitTime);
+        route.exit.getPoint(u, branchPt);
+        const env = Math.sin(Math.PI * u) ** 2;
+        const pulse = 0.5 + 0.5 * Math.cos(STREAM_TAU * u - e * 5);
+        const flutter = spec.amp * 0.17 * env * Math.sin(u * STREAM_TAU - e * 4 + m.phase);
+        branchPt.x += flutter;
+        branchPt.y += flutter * 0.7;
+        branchPt.z += m.jitZ * spec.spread * env;
+        alpha = 0.68 + 0.32 * pulse;
+        size = 0.86 + 0.34 * pulse;
       }
+      o.x = branchPt.x;
+      o.y = branchPt.y;
+      o.z = branchPt.z;
     } else if (warp < 0.34) {
       // Block: the braid tightens as it aims hard at the shield, compressing just before impact.
       const u = warp / 0.34;
@@ -1649,19 +1497,14 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
       alpha = MathUtils.smoothstep(u, 0, 0.1);
       size = 1 - 0.18 * MathUtils.smoothstep(u, 0.3, 0.9);
     } else {
-      // Impact flare, then elastic ricochet: per-particle angle, speed, bounce count and fade; sparks scatter wider.
+      // Independent launch angles and speeds give the reflected cone a soft ballistic edge.
       const u = (warp - 0.34) / 0.66;
-      const uu = m.spark ? Math.min(1, u * 1.55) : u;
-      const launch = 1 - Math.pow(Math.max(0.0001, 1 - uu), m.launchPow);
-      const bounce = Math.abs(Math.sin(uu * Math.PI * m.bounceFreq)) * Math.exp(-uu * m.decay);
-      const reach = (0.9 + m.deflectPower * 0.8) * (m.spark ? 1.25 : 1);
-      const lift = 0.16 + m.deflectPower * 0.62;
-      const wobble = Math.sin(uu * STREAM_TAU * 1.5 + m.phase) * 0.02 * uu * (1 - uu);
-      o.x = impactX - launch * reach;
-      o.y = GATE_POS.y + m.deflectLane * (lift * launch + bounce * 0.3) - 0.24 * uu * uu + wobble;
-      o.z = GATE_POS.z + m.deflectZ * launch + wobble;
-      alpha = MathUtils.clamp((1 - uu) * (m.spark ? 1.2 : 1.45), 0, 1) * (m.spark ? 1 - uu : 1);
-      size = MathUtils.lerp(1.0, 0.6, uu) * (1 + 1.3 * (1 - MathUtils.smoothstep(u, 0, 0.12))) * (m.spark ? 0.85 : 1);
+      const travel = m.deflectPower * u * (1.42 - 0.42 * u);
+      o.x = impactX - travel * Math.cos(m.deflectAngle);
+      o.y = GATE_POS.y + travel * Math.sin(m.deflectAngle) - 0.28 * u * u;
+      o.z = GATE_POS.z + m.deflectZ * travel;
+      alpha = 1 - MathUtils.smoothstep(u, 0.46, 1);
+      size = 1.12 - 0.28 * u + 0.16 * Math.exp(-24 * u);
     }
 
     // Kind-based pulsing: packets surge bright with the traveling wave, sparks shimmer, mid particles breathe.
@@ -1691,8 +1534,8 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   let dragBaseYaw = 0;
   let dragBasePitch = 0;
 
-  const currentToneColor = palette.accent.clone();
-  const targetToneColor = palette.accent.clone();
+  const currentToneColor = palette.allow.clone();
+  const targetToneColor = palette.allow.clone();
 
   const reducedMotion =
     typeof window.matchMedia === "function" &&
@@ -1711,7 +1554,6 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
 
   const tempVec = new Vector3();
   const branchPt = new Vector3();
-  const tempToneColor = new Color();
   const lightAmberOrbColor = palette.lightAmberParticle.clone();
   let isStageVisible = true;
   let isTabHidden = typeof document !== "undefined" && document.hidden;
@@ -1804,13 +1646,12 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     const behavior = getBehavior();
     if (behavior === "approve") targetToneColor.copy(palette.warm);
     else if (behavior === "block") targetToneColor.copy(palette.danger);
-    else targetToneColor.copy(palette.accent);
+    else targetToneColor.copy(palette.allow);
   }
 
   function resize() {
-    const rect = container.getBoundingClientRect();
-    width = Math.max(280, Math.round(rect.width));
-    height = Math.max(240, Math.round(rect.height));
+    width = Math.max(280, container.clientWidth);
+    height = Math.max(240, container.clientHeight);
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     renderer.setPixelRatio(dpr);
     renderer.setSize(width, height, false);
@@ -2079,25 +1920,25 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     dragYaw += (targetDragYaw - dragYaw) * Math.min(1, dt * 8.5);
     dragPitch += (targetDragPitch - dragPitch) * Math.min(1, dt * 8.5);
 
-    // Smooth color-state interpolation scoped strictly to the surgical inner core & traffic stream
-    // while keeping the browser globe, neck, and stage purely neutral monochrome.
+    // The core fades between verdicts, but particles switch color with their route.
     currentToneColor.lerp(targetToneColor, reducedMotion ? 1 : Math.min(1, dt * 6.5));
-    portalPointLight.color.copy(currentToneColor);
     cardCastLight.color.copy(palette.castGlowNeutral);
     castGlowUniforms.uColor.value.copy(palette.castGlowNeutral);
+    globeUniforms.uTime.value = reducedMotion ? 0 : elapsed;
+    globeUniforms.uLight.value = Number(isLight);
     globeUniforms.uColor.value.copy(currentToneColor);
     globeShellUniforms.uColor.value.copy(palette.shellGlass).lerp(currentToneColor, 0.36);
     portalNeckUniforms.uColor.value.copy(palette.neckGlass);
     const behavior = getBehavior();
-    // Light mode: deepen the stream tone (no white lerp) so fine strands read crisply against white.
+    // The custom shader writes directly to the canvas. Preserve the display hue against white.
     if (isLight) {
       if (behavior === "approve") {
-        streamUniforms.uColor.value.copy(lightAmberOrbColor);
+        streamUniforms.uColor.value.copy(lightAmberOrbColor).convertLinearToSRGB();
       } else {
-        streamUniforms.uColor.value.copy(currentToneColor).multiplyScalar(0.86);
+        streamUniforms.uColor.value.copy(targetToneColor).convertLinearToSRGB();
       }
     } else {
-      streamUniforms.uColor.value.copy(currentToneColor);
+      streamUniforms.uColor.value.copy(targetToneColor);
     }
 
     const stateBlend = reducedMotion ? 1 : Math.min(1, dt * 7);
@@ -2163,11 +2004,10 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
       1 +
       (behavior === "approve" ? Math.sin(elapsed * 3.8) * 0.036 : Math.sin(elapsed * 1.6) * 0.014) +
       burstTimer * 0.14;
-    globePortalGroup.scale.setScalar(globePulse);
+    globeCoreMesh.scale.setScalar(Math.min(1.08, globePulse));
 
-    // Continuous thin amber orbital track + branches to Approve/Deny AND wallet.com (visible in still shots too).
     approveOrbitMix += ((behavior === "approve" ? 1 : 0) - approveOrbitMix) * stateBlend;
-    const showAmberTrack = approveOrbitMix > 0.01;
+    const showAmberTrack = behavior === "approve";
     amberOrbitGroup.visible = showAmberTrack;
     amberBranchesGroup.visible = showAmberTrack;
     if (showAmberTrack) {
@@ -2175,11 +2015,18 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
       amberOrbitUniforms.uRearOpacity.value = isLight ? 0.3 : 0.32;
       amberBranchMat.opacity = approveOrbitMix * (isLight ? 0.84 : 0.78);
       amberTopBranchMesh.visible = !isMobileCompact;
-      amberMobileBranchMesh.visible = isMobileCompact;
-      const orbitBreath = reducedMotion ? 1 : 1 + Math.sin(elapsed * 3.0) * 0.018;
-      amberOrbitRing.scale.setScalar(orbitBreath);
-      const dockPulse = reducedMotion ? 1 : 1 + Math.sin(elapsed * 4.2) * 0.14;
-      walletDockCore.scale.setScalar(dockPulse);
+      if (isMobileCompact) {
+        // Preserve projected depth and extend the stream just beneath the capsule.
+        camera.updateMatrixWorld();
+        const { v2, v3 } = mobileRoute.exit;
+        worldRig.localToWorld(v3.copy(GATE_BOTTOM_ANCHOR_MOBILE)).project(camera);
+        v3.y = -1;
+        worldRig.worldToLocal(v3.unproject(camera));
+        // Bow around the loopback label before turning back towards the dock.
+        v2.copy(v3);
+        v2.x += 0.36;
+        v2.y *= 0.58;
+      }
     }
 
     // Crisp pulsing red impact ripple rings on the crimson Globe shield front face when deflecting.
@@ -2196,7 +2043,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
       }
     }
 
-    // Pronounced active grow (1.12) vs muted/disabled inactive shrink (0.83) + deeper Z recess (-0.26).
+    // Pronounced active grow (1.12) vs muted/disabled inactive shrink (0.83) with a shallow depth shift.
     for (const key of ["read", "approve", "block"] as const) {
       const rig = paneRigs[key];
       const isActive = key === activeKey;
@@ -2223,12 +2070,10 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
         rig.group.rotation.y = -0.22;
       }
 
-      const targetZOffset = isActive ? 0.26 : -0.26;
+      const targetZOffset = isActive ? 0.18 : -0.16;
       rig.currentZOffset += (targetZOffset - rig.currentZOffset) * stateBlend;
       const bob = reducedMotion ? 0 : Math.sin(elapsed * 0.9 + rig.basePos.y) * 0.02;
       rig.group.position.z = rig.basePos.z + rig.currentZOffset + bob;
-
-      tempToneColor.copy(palette.accent).lerp(currentToneColor, m);
 
       // Neutral frosted glass strip lifts subtly when active (zero teal/cyan surface wash).
       rig.glassMat.color.copy(mutedGlassColor).lerp(palette.glass, m);
@@ -2352,7 +2197,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
           block: projectSession("block"),
         },
         gate: projectWorldPoint(isMobileCompact ? GATE_LABEL_ANCHOR_MOBILE : GATE_LABEL_ANCHOR),
-        gateTop: projectWorldPoint(isMobileCompact ? GATE_BOTTOM_ANCHOR_MOBILE : GATE_TOP_ANCHOR),
+        gateTop: projectWorldPoint(isMobileCompact ? mobileRoute.exit.v3 : GATE_TOP_ANCHOR),
       });
     }
 
@@ -2418,20 +2263,11 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
       keyLight.intensity = isLight ? 1.25 : 1.75;
       rimLight.intensity = isLight ? 0.76 : 1.32;
       portalPointLight.intensity = isLight ? 0.45 : 0.95;
-      wingAccentMat.color.copy(palette.chassisMetallic);
+      wingAccentMat.color.copy(palette.accent);
       wingAccentMat.emissive.copy(palette.accentDeep);
-      wingAccentMat.emissiveIntensity = isLight ? 0.08 : 0.16;
-      wingAccentMat.metalness = isLight ? 0.24 : 0.56;
-      wingAccentMat.roughness = isLight ? 0.34 : 0.22;
-      wingAccentMat.clearcoat = isLight ? 0.36 : 0.92;
-      wingAccentMat.clearcoatRoughness = isLight ? 0.26 : 0.14;
-      wingContrastMat.color.copy(palette.wingContrast);
-      wingContrastMat.emissive.copy(palette.wingContrastEmissive);
-      wingContrastMat.emissiveIntensity = isLight ? 0.03 : 0.18;
-      wingContrastMat.metalness = isLight ? 0.16 : 0.24;
-      wingContrastMat.roughness = isLight ? 0.36 : 0.2;
-      wingContrastMat.clearcoat = isLight ? 0.24 : 0.9;
-      wingContrastMat.clearcoatRoughness = isLight ? 0.28 : 0.12;
+      wingAccentMat.emissiveIntensity = isLight ? 0.16 : 0.34;
+      wingContrastMat.color.copy(palette.obsidian);
+      wingContrastMat.emissive.copy(palette.obsidian);
       amberOrbitUniforms.uColor.value.copy(palette.amberTrack);
       amberBranchMat.color.copy(palette.amberTrack);
       for (const ripple of blockRippleRings) {
@@ -2483,8 +2319,8 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     triggerApproveBurst() {
       if (destroyed) return;
       burstTimer = 1.0;
-      // Snap stream tone rapidly into sea-glass green so approved orbs fire immediately into wallet.com.
-      currentToneColor.lerp(palette.accent, 0.65);
+      // Brighten the core as the approved request crosses the neck.
+      currentToneColor.lerp(palette.allow, 0.65);
       for (let i = 0; i < streamCount; i += 1) {
         const m = streamMeta[i]!;
         // Repack particles onto the outgoing Globe -> wallet.com beam for an instant visual burst.

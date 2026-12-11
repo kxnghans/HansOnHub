@@ -249,6 +249,7 @@
 }
 
 .hh-search-item {
+  scroll-margin-block: var(--s-2);
   width: 100%;
   display: grid;
   grid-template-columns: 26px minmax(0, 1fr) auto;
@@ -262,7 +263,8 @@
   text-align: left;
   transition:
     background-color var(--dur-fast) var(--ease-out),
-    border-color var(--dur-fast) var(--ease-out);
+    border-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
 }
 
 .hh-search-item-icon {

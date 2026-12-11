@@ -491,7 +491,7 @@ export class PagePolicyInterceptor {
     if (this.downloadCaptureArmed && this.activeDownloadCapture) {
       const pending = this.activeDownloadCapture;
       this.activeDownloadCapture = null;
-      this.downloadCaptureArmed = false;
+      this.setDownloadCaptureArmed(false);
       clearTimeout(pending.timer);
       pending.resolve(download);
       return;
@@ -558,7 +558,7 @@ export class PagePolicyInterceptor {
     disarm: () => void;
   } {
     this.disarmDownloadCapture();
-    this.downloadCaptureArmed = true;
+    this.setDownloadCaptureArmed(true);
 
     let resolveFn!: (download: CapturedDownload) => void;
     let rejectFn!: (err: Error) => void;
@@ -570,7 +570,7 @@ export class PagePolicyInterceptor {
     const timer = setTimeout(() => {
       if (this.activeDownloadCapture?.reject === rejectFn) {
         this.activeDownloadCapture = null;
-        this.downloadCaptureArmed = false;
+        this.setDownloadCaptureArmed(false);
         rejectFn(
           new HansonError(
             "ELEMENT_NOT_INTERACTABLE",
@@ -594,8 +594,25 @@ export class PagePolicyInterceptor {
     };
   }
 
+  /**
+   * Flip the armed flag and bypass Chromium's HTTP cache only while a capture window is open, so
+   * back-to-back clicks on the same URL always reach CDP `Fetch.requestPaused` instead of being
+   * served from cache. Cache behavior is restored as soon as the window closes.
+   */
+  private setDownloadCaptureArmed(armed: boolean): void {
+    if (this.downloadCaptureArmed === armed) {
+      return;
+    }
+    this.downloadCaptureArmed = armed;
+    this.cdpSession
+      ?.send("Network.setCacheDisabled", { cacheDisabled: armed })
+      .catch(() => {
+        // Session already closed; nothing to restore.
+      });
+  }
+
   private disarmDownloadCapture(): void {
-    this.downloadCaptureArmed = false;
+    this.setDownloadCaptureArmed(false);
     if (this.activeDownloadCapture) {
       const pending = this.activeDownloadCapture;
       this.activeDownloadCapture = null;
@@ -906,7 +923,7 @@ export class PagePolicyInterceptor {
       return false;
     }
     this.activeDownloadCapture = null;
-    this.downloadCaptureArmed = false;
+    this.setDownloadCaptureArmed(false);
     clearTimeout(pending.timer);
 
     try {

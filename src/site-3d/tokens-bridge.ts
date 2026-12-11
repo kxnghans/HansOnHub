@@ -10,12 +10,9 @@ import { Color } from "three";
 export interface PortalPalette {
   isLight: boolean;
   accent: Color;
+  allow: Color;
   accentDeep: Color;
   neutralLight: Color;
-  chassisMetallic: Color;
-  chassisEmissive: Color;
-  wingContrast: Color;
-  wingContrastEmissive: Color;
   shellGlass: Color;
   neckGlass: Color;
   ambientDust: Color;
@@ -34,7 +31,6 @@ export interface PortalPalette {
 
 export interface WorldMapCanvasPalette {
   landFill: string;
-  landDot: string;
   landEdge: string;
 }
 
@@ -71,12 +67,8 @@ export interface BrowserCardCanvasPalette {
 
 const DARK_FALLBACKS = {
   accent: "#7be8cc",
-  accentDeep: "#156e5c",
+  accentDeep: "#1ea889",
   neutralLight: "#e4e4e7",
-  chassisMetallic: "#b4b4be",
-  chassisEmissive: "#18181b",
-  wingContrast: "#f4f4f5",
-  wingContrastEmissive: "#3f3f46",
   shellGlass: "#d4d4d8",
   neckGlass: "#a1a1aa",
   ambientDust: "#a1a1aa",
@@ -85,20 +77,16 @@ const DARK_FALLBACKS = {
   amberTrack: "#f6c478",
   lightAmberParticle: "#d97706",
   danger: "#ff7c7c",
-  obsidian: "#0e0e11",
+  obsidian: "#121a1e",
   glass: "#18181b",
   mutedGlass: "#121215",
   pureWhite: "#ffffff",
 } as const;
 
 const LIGHT_FALLBACKS = {
-  accent: "#0b756b",
-  accentDeep: "#095c54",
+  accent: "#0d9488",
+  accentDeep: "#0f766e",
   neutralLight: "#ffffff",
-  chassisMetallic: "#52525b",
-  chassisEmissive: "#18181b",
-  wingContrast: "#09090b",
-  wingContrastEmissive: "#09090b",
   shellGlass: "#71717a",
   neckGlass: "#a1a1aa",
   ambientDust: "#71717a",
@@ -107,7 +95,7 @@ const LIGHT_FALLBACKS = {
   amberTrack: "#b45309",
   lightAmberParticle: "#c25e00",
   danger: "#c4143b",
-  obsidian: "#18181b",
+  obsidian: "#102027",
   glass: "#fafafa",
   mutedGlass: "#e4e4e7",
   pureWhite: "#ffffff",
@@ -140,13 +128,10 @@ export function readPortalPalette(isLight: boolean): PortalPalette {
 
   return {
     isLight,
-    accent: pick("--accent", fb.accent),
+    accent: new Color(fb.accent),
+    allow: pick("--portal-allow", fb.accent),
     accentDeep: new Color(fb.accentDeep),
     neutralLight: new Color(fb.neutralLight),
-    chassisMetallic: new Color(fb.chassisMetallic),
-    chassisEmissive: new Color(fb.chassisEmissive),
-    wingContrast: pick("--ink", fb.wingContrast),
-    wingContrastEmissive: new Color(fb.wingContrastEmissive),
     shellGlass: new Color(fb.shellGlass),
     neckGlass: new Color(fb.neckGlass),
     ambientDust: new Color(fb.ambientDust),
@@ -164,18 +149,16 @@ export function readPortalPalette(isLight: boolean): PortalPalette {
   };
 }
 
-/* Resolve neutral monochrome frosted landmass + crisp stippled dots for the glass Earth globe. */
+/* Resolve neutral monochrome frosted landmass with coastal relief for the glass Earth globe. */
 export function getWorldMapPalette(palette: PortalPalette): WorldMapCanvasPalette {
   if (palette.isLight) {
     return {
-      landFill: "rgba(63, 63, 70, 0.14)",
-      landDot: "rgba(39, 39, 42, 0.44)",
+      landFill: "rgba(63, 63, 70, 0.23)",
       landEdge: "rgba(82, 82, 91, 0.2)",
     };
   }
   return {
-    landFill: "rgba(228, 228, 231, 0.13)",
-    landDot: "rgba(244, 244, 245, 0.48)",
+    landFill: "rgba(228, 228, 231, 0.2)",
     landEdge: "rgba(212, 212, 216, 0.2)",
   };
 }

@@ -416,6 +416,45 @@ export function initScrollMotion(rootEl) {
   on(reducedMql, "change", scheduleUpdate);
   on(mobileMql, "change", scheduleUpdate);
 
+  // Delegate to include controls replaced by the simulator and console.
+  let sheenFrame = 0;
+  let litSurface = null;
+  function clearSheen() {
+    window.cancelAnimationFrame(sheenFrame);
+    sheenFrame = 0;
+    if (!litSurface) return;
+    delete litSurface.dataset.sheen;
+    litSurface.style.removeProperty("--mx");
+    litSurface.style.removeProperty("--my");
+    litSurface = null;
+  }
+
+  if (finePointer) {
+    const surfaces = [
+      ".glass-surface", ".button", ".recipe-rail-item", ".roadmap-phase-body",
+      ".pricing-head-cell", ".close-cmd-strip", ".signin-card",
+      ".portal-stat-card", ".portal-site-card", ".portal-plan-card", ".panel",
+    ].join(",");
+    // Coalesce pointer events and measure the nearest surface before writing styles.
+    on(scope, "pointermove", ({ target, clientX, clientY }) => {
+      if (reducedMql.matches || !(target instanceof Element)) return;
+      const surface = target.closest(surfaces);
+      if (!surface) return clearSheen();
+      window.cancelAnimationFrame(sheenFrame);
+      sheenFrame = window.requestAnimationFrame(() => {
+        const rect = surface.getBoundingClientRect();
+        if (surface !== litSurface) clearSheen();
+        litSurface = surface;
+        if (!surface.hasAttribute("data-sheen")) surface.dataset.sheen = "";
+        surface.style.setProperty("--mx", Math.round(clientX - rect.left) + "px");
+        surface.style.setProperty("--my", Math.round(clientY - rect.top) + "px");
+      });
+    }, { passive: true });
+    on(scope, "pointerleave", clearSheen);
+    on(reducedMql, "change", clearSheen);
+    on(window, "scroll", clearSheen, { passive: true });
+  }
+
   // --- 4. Fine-pointer magnetic primary CTAs ([data-sc-magnet]) ---
   if (finePointer && !reducedMql.matches) {
     for (const btn of magnetTargets) {
@@ -435,6 +474,7 @@ export function initScrollMotion(rootEl) {
   }
 
   return function cleanupScrollMotion() {
+    clearSheen();
     if (frameId !== null) {
       window.cancelAnimationFrame(frameId);
       frameId = null;

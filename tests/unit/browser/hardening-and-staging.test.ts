@@ -143,6 +143,8 @@ beforeAll(() => {
           headers: {
             "content-type": "application/octet-stream",
             "content-disposition": 'attachment; filename="quarterly-report.csv"',
+            // Back-to-back clicks must never be served from Chromium's HTTP cache.
+            "cache-control": "no-store",
           },
         });
       }
