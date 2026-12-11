@@ -34,8 +34,44 @@ export const SAFE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
 export const CANONICAL_ORIGIN_PATTERN =
   /^https?:\/\/(\[[0-9a-fA-F:]+\]|[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*)(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?$/;
 
+/* Detect whether the internal QA environment switcher should be exposed (loopback or ?env=qa). */
+export function isQaEnvRequested() {
+  try {
+    const searchParams = new URLSearchParams(window.location.search || "");
+    if (searchParams.get("env") === "qa") {
+      return true;
+    }
+    const rawHash = String(window.location.hash || "");
+    const qIdx = rawHash.indexOf("?");
+    if (qIdx >= 0) {
+      const hashParams = new URLSearchParams(rawHash.slice(qIdx + 1));
+      if (hashParams.get("env") === "qa") {
+        return true;
+      }
+    }
+  } catch {
+    // Ignore URL parsing issues.
+  }
+  return false;
+}
+
+export function shouldShowQaEnvSwitcher(activeEnv = "prod") {
+  if (activeEnv === "qa" || isQaEnvRequested()) {
+    return true;
+  }
+  try {
+    const host = String(window.location.hostname || "").toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "::1";
+  } catch {
+    return false;
+  }
+}
+
 /* Load and persist active Supabase environment strictly in tab-scoped sessionStorage. */
 export function loadConsoleEnv() {
+  if (isQaEnvRequested()) {
+    return "qa";
+  }
   try {
     const saved = window.sessionStorage.getItem(CONSOLE_ENV_SESSION_KEY);
     if (saved && Object.hasOwn(CLOUD_ENVIRONMENTS, saved)) {

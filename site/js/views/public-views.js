@@ -75,7 +75,7 @@ function saveDocsProgress(progress) {
 /* Persistent lightweight UI selections for interactive public widgets. */
 const viewState = {
   traceStepKey: "policy",
-  installMethod: "source",
+  installMethod: "npm",
   connectMode: "http",
   recipeKey: "vendor-export",
   docsProgress: loadDocsProgress(),
@@ -339,6 +339,33 @@ function buildHomeView({ onRerender } = {}) {
     viewState.shaderCleanup = null;
   }
 
+  const heroInstallCopyBtn = el(
+    "button",
+    {
+      className: "button small hero-install-copy",
+      attrs: { type: "button", "aria-label": "Copy npx @hansonhub/cli up" },
+      dataset: { copyLabel: "Copy" },
+      on: {
+        click: (event) => {
+          const btn = event.currentTarget;
+          if (btn instanceof HTMLButtonElement) {
+            void copyText(COMMANDS.npxUp, btn);
+          }
+        },
+      },
+    },
+    icon("copy", { size: 13 }),
+    el("span", { text: "Copy" })
+  );
+
+  const heroInstallBar = el(
+    "div",
+    { className: "hero-install-pill", attrs: { role: "group", "aria-label": "One-line install command" } },
+    icon("terminal", { size: 15, className: "hero-install-icon" }),
+    el("code", { className: "hero-install-code", text: COMMANDS.npxUp }),
+    heroInstallCopyBtn
+  );
+
   const heroSection = el(
     "section",
     { className: "home-hero", attrs: { "aria-labelledby": "home-hero-heading" } },
@@ -353,10 +380,12 @@ function buildHomeView({ onRerender } = {}) {
         className: "lede",
         text: "A local MCP gateway for your signed-in browser. Approve sensitive actions one at a time.",
       }),
+      heroInstallBar,
       el(
         "div",
         { className: "home-hero-actions" },
         actionLink("docs", "Quick start", "primary", { iconName: "terminal" }),
+        actionLink("console", "Open Beta Console", "small"),
         textLink("security", "Security model")
       )
     ),
@@ -1318,7 +1347,17 @@ function buildPricingView() {
             { className: "planned-tier-main" },
             el("strong", { text: tier.name }),
             el("span", { className: "mono planned-tier-price", text: tier.price }),
-            badgeEl(tier.badge, tier.tone)
+            badgeEl(tier.badge, tier.tone),
+            tier.waitlistHref
+              ? el(
+                  "a",
+                  {
+                    className: "button small planned-tier-waitlist",
+                    attrs: { href: tier.waitlistHref },
+                  },
+                  el("span", { text: tier.waitlistLabel || "Join waitlist" })
+                )
+              : null
           ),
           el("p", { className: "muted", text: tier.summary })
         )
@@ -1340,7 +1379,7 @@ function buildPricingView() {
     { className: "public-view view-pricing" },
     introEl(
       "Pricing",
-      "Strictly self-hosted on your own machine today (local, Tailscale, or zero-retention relay). Hosted cloud browsers are not live yet."
+      "Self-hosted on your own machine today with free local MIT core and opt-in Pro Connect relay. Join the waitlist below for managed cloud and team plans."
     ),
     el("div", { className: "page-stack" }, comparisonTable, plannedStrip, ownershipLine)
   );

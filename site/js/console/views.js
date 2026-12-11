@@ -26,6 +26,7 @@ import {
   detectBrowserPlatform,
   parseCliPairingParams,
   parseOAuthRequestParams,
+  shouldShowQaEnvSwitcher,
 } from "./api.js";
 import { consoleState, getActiveEnvConfig } from "./state.js";
 
@@ -74,16 +75,22 @@ function buildStatusBar() {
         ? "alertTriangle"
         : "activity";
 
-  const envSwitch = segmentedEl(
-    "Control plane environment",
-    [
-      ["prod", "Production"],
-      ["qa", "QA"],
-    ],
-    consoleState.env,
-    "consoleEnv"
-  );
-  envSwitch.classList.add("well-inset");
+  const showQaSwitcher = shouldShowQaEnvSwitcher(consoleState.env);
+  const envControl = showQaSwitcher
+    ? (() => {
+        const sw = segmentedEl(
+          "Control plane environment",
+          [
+            ["prod", "Production"],
+            ["qa", "QA"],
+          ],
+          consoleState.env,
+          "consoleEnv"
+        );
+        sw.classList.add("well-inset");
+        return sw;
+      })()
+    : el("span", { className: "badge good", text: "Production" });
 
   const relayBadge = el(
     "span",
@@ -95,8 +102,8 @@ function buildStatusBar() {
   const leftGroup = el(
     "div",
     { className: "console-status-group" },
-    el("span", { className: "console-status-label", text: "Env" }),
-    envSwitch,
+    showQaSwitcher ? el("span", { className: "console-status-label", text: "Env" }) : null,
+    envControl,
     relayBadge
   );
 
