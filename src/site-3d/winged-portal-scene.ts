@@ -655,6 +655,108 @@ const BOKEH_FRAG = /* glsl */ `
   }
 `;
 
+// Braided stream shader: per-particle harmonic shimmer (size + brightness) driven by uTime/aPhase, with an optional
+// neutral tint for the idle-client trickle wisps so only the active client carries the state color.
+const STREAM_VERT = /* glsl */ `
+  attribute float aSize;
+  attribute float aAlpha;
+  attribute float aPhase;
+  attribute float aNeutral;
+  varying float vAlpha;
+  varying float vShim;
+  varying float vNeutral;
+  varying float vBig;
+  uniform float uPixelRatio;
+  uniform float uBaseScale;
+  uniform float uTime;
+  void main() {
+    float freq = 2.2 + fract(aPhase * 0.6366) * 3.4;
+    float shim = 0.5 + 0.5 * sin(uTime * freq + aPhase);
+    vShim = shim;
+    vNeutral = aNeutral;
+    vBig = clamp((aSize - 2.0) * 0.8, 0.0, 1.0);
+    vAlpha = aAlpha * (0.84 + 0.16 * shim);
+    vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+    gl_PointSize = aSize * (0.9 + 0.2 * shim) * uPixelRatio * (uBaseScale / max(1.5, -mvPos.z));
+    gl_Position = projectionMatrix * mvPos;
+  }
+`;
+
+const STREAM_FRAG = /* glsl */ `
+  uniform vec3 uColor;
+  uniform vec3 uNeutral;
+  uniform float uSharpness;
+  uniform float uCoreGlow;
+  varying float vAlpha;
+  varying float vShim;
+  varying float vNeutral;
+  varying float vBig;
+  void main() {
+    vec2 uv = gl_PointCoord - vec2(0.5);
+    float d = length(uv);
+    if (d > 0.5) discard;
+    // Packet nodes get a wider soft halo; micro-sparks stay crisp pinpoints.
+    float soft = 1.0 - smoothstep(uSharpness * (1.0 - 0.55 * vBig), 0.5, d);
+    float core = 1.0 - smoothstep(0.0, 0.24, d);
+    vec3 base = mix(uColor, uNeutral, vNeutral);
+    float glow = clamp(core * uCoreGlow * (0.65 + 0.7 * vShim) * (1.0 + 0.6 * vBig), 0.0, 1.0);
+    gl_FragColor = vec4(mix(base, vec3(1.0), glow), clamp(soft * vAlpha, 0.0, 1.0));
+  }
+`;
+
+const STREAM_TAU = Math.PI * 2;
+// Index 4 marks ambient trickle wisps from the idle client orbs.
+const WISP_STRAND = 4;
+
+// Braided strands: 0 = fast dense core, 1-3 = harmonic flanks with distinct amplitude, frequency, spin and
+// phase (flank 2 counter-rotates so strands visibly cross over). fan*/halo shape the post-gate branching.
+interface StreamStrandSpec {
+  amp: number;
+  freq: number;
+  rate: number;
+  phase: number;
+  spread: number;
+  speed: number;
+  fanY: number;
+  fanZ: number;
+  halo: number;
+}
+const STREAM_STRANDS: readonly StreamStrandSpec[] = [
+  { amp: 0.014, freq: 1.2, rate: 2.6, phase: 0, spread: 0.012, speed: 0.4, fanY: 0, fanZ: 0, halo: 0 },
+  { amp: 0.075, freq: 1.6, rate: 3.4, phase: 0, spread: 0.026, speed: 0.31, fanY: 0.1, fanZ: 0.07, halo: 0.034 },
+  { amp: 0.058, freq: 2.1, rate: -3.0, phase: 2.09, spread: 0.022, speed: 0.34, fanY: -0.11, fanZ: -0.05, halo: -0.03 },
+  { amp: 0.046, freq: 2.7, rate: 4.1, phase: 4.19, spread: 0.02, speed: 0.28, fanY: 0.0, fanZ: 0.12, halo: 0.05 },
+];
+// [strand, particle count] layout: ~268 active-stream particles + 2 x 26 idle wisps = 320 total.
+const STREAM_LAYOUT: readonly (readonly [number, number])[] = [
+  [0, 100],
+  [1, 56],
+  [2, 56],
+  [3, 56],
+  [WISP_STRAND, 26],
+  [WISP_STRAND, 26],
+];
+
+interface StreamParticle {
+  t: number;
+  speed: number;
+  phase: number;
+  strand: number;
+  wisp: number;
+  jitY: number;
+  jitZ: number;
+  packet: boolean;
+  spark: boolean;
+  baseSize: number;
+  branchToWallet: boolean;
+  deflectLane: number;
+  deflectPower: number;
+  deflectZ: number;
+  bounceFreq: number;
+  launchPow: number;
+  decay: number;
+}
+
 // Depth-modulated continuous thin orbital track shader (crisp foreground arc + translucent rear arc).
 const ORBIT_DEPTH_VERT = /* glsl */ `
   varying float vLocalZ;
@@ -1343,46 +1445,231 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   });
   worldRig.add(new Points(ambientGeom, ambientMat));
 
-  // Lively multi-ribbon pinpoint optical particle stream (energetic motion & bounce, fine pinpoint size).
-  const streamCount = 120;
+  const idleAnchors: Vector3[] = [AGENT_ANCHORS.read, AGENT_ANCHORS.approve];
+  const entryPtApprove = orbitPointAt(Math.PI);
+
+  // Multi-strand braided particle streams: dense core + wavy flank filaments from the active client, plus faint
+  // trickle wisps from the two idle clients. Mixed micro-sparks / mid particles / pulsing packet nodes.
+  const streamMeta: StreamParticle[] = [];
+  for (const [strand, count] of STREAM_LAYOUT) {
+    const wisp = strand === WISP_STRAND ? streamMeta.filter((p) => p.strand === WISP_STRAND).length / count : 0;
+    for (let k = 0; k < count; k += 1) {
+      const i = streamMeta.length;
+      const isWisp = strand === WISP_STRAND;
+      const packet = !isWisp && k % 11 === 5;
+      const spark = !packet && (isWisp || k % 3 === 1);
+      const spec = STREAM_STRANDS[strand];
+      streamMeta.push({
+        t: (k + seeded(i * 13 + 1) * 0.8) / count,
+        speed: (spec ? spec.speed : 0.16) * (0.94 + seeded(i * 7 + 4) * 0.12),
+        phase: seeded(i * 17 + 3) * STREAM_TAU,
+        strand,
+        wisp: Math.floor(wisp),
+        jitY: (seeded(i * 19 + 2) - 0.5) * 2,
+        jitZ: (seeded(i * 23 + 5) - 0.5) * 2,
+        packet,
+        spark,
+        baseSize: packet
+          ? 2.6 + seeded(i * 37 + 8) * 0.7
+          : spark
+            ? 0.85 + seeded(i * 37 + 8) * 0.35
+            : 1.35 + seeded(i * 37 + 8) * 0.5,
+        branchToWallet: strand === 1 || strand === 3 || (strand === 0 && k % 2 === 0),
+        deflectLane: strand === 1 ? 1 : strand === 2 ? -1 : k % 2 === 0 ? 1 : -1,
+        deflectPower: 0.3 + seeded(i * 29 + 7) * 0.9,
+        deflectZ: (seeded(i * 31 + 11) - 0.5) * 0.85,
+        bounceFreq: 1.1 + seeded(i * 41 + 3) * 1.3,
+        launchPow: 1.4 + seeded(i * 43 + 9) * 1.1,
+        decay: 0.9 + seeded(i * 47 + 6) * 1.2,
+      });
+    }
+  }
+  const streamCount = streamMeta.length;
   const streamPos = new Float32Array(streamCount * 3);
   const streamSize = new Float32Array(streamCount);
   const streamAlpha = new Float32Array(streamCount);
-  const streamMeta = Array.from({ length: streamCount }, (_, i) => ({
-    t: i / streamCount,
-    speed: 0.34 + (i % 3) * 0.035,
-    phase: seeded(i * 17 + 3) * Math.PI * 2,
-    ribbon: (i % 3) - 1,
-    spreadY: (seeded(i * 19 + 2) - 0.5) * 0.14,
-    spreadZ: (seeded(i * 23 + 5) - 0.5) * 0.15,
-    branchToWallet: i % 5 === 1 || i % 5 === 3,
-    deflectLane: i % 2 === 0 ? 1 : -1,
-    deflectPower: 0.65 + seeded(i * 29 + 7) * 0.65,
-    deflectZ: (seeded(i * 31 + 11) - 0.5) * 0.75,
-    baseSize: 1.32 + seeded(i * 37 + 8) * 0.62,
-  }));
+  const streamPhase = Float32Array.from(streamMeta, (m) => m.phase);
+  const streamNeutral = Float32Array.from(streamMeta, (m) => (m.strand === WISP_STRAND ? 1 : 0));
 
   const streamGeom = new BufferGeometry();
   streamGeom.setAttribute("position", new BufferAttribute(streamPos, 3));
   streamGeom.setAttribute("aSize", new BufferAttribute(streamSize, 1));
   streamGeom.setAttribute("aAlpha", new BufferAttribute(streamAlpha, 1));
+  streamGeom.setAttribute("aPhase", new BufferAttribute(streamPhase, 1));
+  streamGeom.setAttribute("aNeutral", new BufferAttribute(streamNeutral, 1));
 
   const streamUniforms = {
     uColor: { value: palette.accent.clone() },
+    uNeutral: { value: palette.ambientDust.clone() },
     uPixelRatio: { value: renderer.getPixelRatio() },
     uBaseScale: { value: 11.2 },
-    uSharpness: { value: isLight ? 0.32 : 0.22 },
-    uCoreGlow: { value: isLight ? 0.16 : 0.38 },
+    uTime: { value: 0 },
+    uSharpness: { value: isLight ? 0.34 : 0.22 },
+    uCoreGlow: { value: isLight ? 0.06 : 0.38 },
   };
   const streamMat = new ShaderMaterial({
-    vertexShader: BOKEH_VERT,
-    fragmentShader: BOKEH_FRAG,
+    vertexShader: STREAM_VERT,
+    fragmentShader: STREAM_FRAG,
     uniforms: streamUniforms,
     transparent: true,
     depthWrite: false,
     blending: isLight ? NormalBlending : AdditiveBlending,
   });
-  worldRig.add(new Points(streamGeom, streamMat));
+  const streamPoints = new Points(streamGeom, streamMat);
+  // Particles roam far from the geometry origin; skip frustum culling on the bounding sphere.
+  streamPoints.frustumCulled = false;
+  worldRig.add(streamPoints);
+
+  // Scratch outputs for the per-particle path samplers (no per-frame allocations).
+  const streamOut = { x: 0, y: 0, z: 0, alpha: 1, size: 1 };
+  let braidY = 0;
+  let braidZ = 0;
+  const impactX = GATE_POS.x - 0.32;
+
+  // Harmonic braid offset around the straight path; `env` pins both ends (emit at orb, converge at aperture).
+  function braid(m: StreamParticle, spec: StreamStrandSpec, u: number, env: number, e: number) {
+    const breathe = 0.82 + 0.28 * Math.sin(e * 0.7 + m.strand * 1.9);
+    const a = STREAM_TAU * spec.freq * u - e * spec.rate + spec.phase;
+    braidY =
+      spec.amp * breathe * env * Math.sin(a) +
+      0.03 * env * Math.sin(STREAM_TAU * 0.8 * u - e * 1.3) +
+      m.jitY * spec.spread * env;
+    braidZ = spec.amp * 0.85 * breathe * env * Math.cos(a) + m.jitZ * spec.spread * env;
+  }
+
+  // Idle-client trickle: faint neutral wisps that drift partway toward the aperture and fade out.
+  function sampleWisp(m: StreamParticle, e: number, src: Vector3) {
+    const o = streamOut;
+    const u = m.t;
+    const p = u * 0.5;
+    const env = Math.sin(Math.PI * u);
+    const a = STREAM_TAU * 1.8 * u - e * 2.2 + m.phase;
+    const vol = 0.5 + 0.5 * Math.sin(e * 0.8 + m.wisp * 2.4 + u * 3);
+    o.x = MathUtils.lerp(src.x, GATE_POS.x - 0.18, p);
+    o.y = MathUtils.lerp(src.y, GATE_POS.y, p) + 0.05 * env * Math.sin(a);
+    o.z = MathUtils.lerp(src.z, GATE_POS.z, p) + 0.04 * env * Math.cos(a);
+    o.alpha = 0.55 * env * (0.35 + 0.65 * vol);
+    o.size = 0.9 + 0.3 * vol;
+  }
+
+  // Active-client stream path per state. Positions come from the braided approach, then a state-specific exit:
+  // allow = neck compression + fan-out, approve = swirling halo + dual branches, block = ricochet scatter.
+  function sampleStream(
+    m: StreamParticle,
+    e: number,
+    behavior: "read" | "approve" | "approved" | "block",
+    aPos: Vector3,
+    pPos: Vector3,
+    compact: boolean
+  ) {
+    const o = streamOut;
+    const spec = STREAM_STRANDS[m.strand]!;
+    const t = m.t;
+    // Traveling density pulse: warps spacing so volume surges in clusters then thins out (ends stay pinned).
+    const warp = t + 0.05 * Math.sin(Math.PI * t) * Math.sin(STREAM_TAU * 2 * t - e * 1.1 + m.strand * 0.7);
+    const surge = 0.5 + 0.5 * Math.sin(STREAM_TAU * 1.5 * t - e * 2.8 + m.strand * 0.9);
+    const vol = 0.72 + 0.28 * Math.sin(e * 0.9 + m.strand * 1.7);
+    let alpha = 1;
+    let size = 1;
+
+    if (behavior === "read" || behavior === "approved") {
+      if (warp < 0.42) {
+        const u = warp / 0.42;
+        const ease = u * u * (3 - 2 * u);
+        braid(m, spec, u, Math.sin(Math.PI * u) * (1 - 0.4 * u), e);
+        o.x = MathUtils.lerp(aPos.x, GATE_POS.x, u);
+        o.y = MathUtils.lerp(aPos.y, GATE_POS.y, ease) + braidY;
+        o.z = MathUtils.lerp(aPos.z, GATE_POS.z, ease) + braidZ;
+        alpha = MathUtils.smoothstep(u, 0, 0.1);
+        size = 1 - 0.22 * MathUtils.smoothstep(u, 0.6, 1);
+      } else {
+        // Compress through the optical neck, then fan into curved filaments toward the target pane.
+        const u = (warp - 0.42) / 0.58;
+        const pinch = MathUtils.smoothstep(u, 0, 0.22);
+        const fan = pinch * (1 - 0.25 * MathUtils.smoothstep(u, 0.8, 1));
+        const bow = Math.sin(Math.PI * u) * pinch;
+        const wave = Math.sin(STREAM_TAU * 1.6 * u - e * spec.rate * 0.8 + spec.phase) * 0.02 * bow;
+        o.x = MathUtils.lerp(GATE_POS.x, pPos.x, u);
+        o.y = MathUtils.lerp(GATE_POS.y, pPos.y, u) + spec.fanY * fan + spec.fanY * 0.35 * bow + wave;
+        o.z = MathUtils.lerp(GATE_POS.z, pPos.z, u) + spec.fanZ * fan + wave * 0.8;
+        alpha = 1 - 0.3 * MathUtils.smoothstep(u, 0.78, 1);
+        size = 0.78 + 0.3 * MathUtils.smoothstep(u, 0, 0.5);
+      }
+    } else if (behavior === "approve") {
+      const peelSign = compact ? -1 : 1;
+      if (warp < 0.28) {
+        const u = warp / 0.28;
+        const ease = u * u * (3 - 2 * u);
+        braid(m, spec, u, Math.sin(Math.PI * u) * (1 - 0.4 * u), e);
+        o.x = MathUtils.lerp(aPos.x, entryPtApprove.x, u);
+        o.y = MathUtils.lerp(aPos.y, entryPtApprove.y, ease) + braidY;
+        o.z = MathUtils.lerp(aPos.z, entryPtApprove.z, ease) + braidZ;
+        alpha = MathUtils.smoothstep(u, 0, 0.1);
+      } else if (warp < 0.64) {
+        // Multi-filament halo: each strand rides its own radial lane around the tilted amber orbit.
+        const u = (warp - 0.28) / 0.36;
+        const sweepSpan = m.branchToWallet ? Math.PI * 3 : compact ? Math.PI * 2.64 : Math.PI * 2.5;
+        const ang = Math.PI - peelSign * u * sweepSpan;
+        const radius =
+          AMBER_ORBIT_RADIUS +
+          spec.halo * (1 - u * 0.4) +
+          Math.sin(u * Math.PI * 4 + m.phase) * 0.02 * (1 - u * 0.5);
+        const cx = Math.cos(ang) * radius;
+        const cy = Math.sin(ang) * radius;
+        const y1 = cy * AMBER_ORBIT_COS_X;
+        const z1 = cy * AMBER_ORBIT_SIN_X;
+        o.x = GATE_POS.x + cx * AMBER_ORBIT_COS_Y + z1 * AMBER_ORBIT_SIN_Y;
+        o.y = GATE_POS.y + y1;
+        o.z = GATE_POS.z - cx * AMBER_ORBIT_SIN_Y + z1 * AMBER_ORBIT_COS_Y;
+        alpha = MathUtils.clamp((o.z - GATE_POS.z + 0.42) / 0.82, 0.42, 1.0);
+        size = 1.08;
+      } else {
+        const u = MathUtils.clamp((warp - 0.64) / 0.36, 0, 1);
+        const branchCurve = m.branchToWallet
+          ? amberWalletBranchCurve
+          : compact
+            ? amberMobileBranchCurve
+            : amberTopBranchCurve;
+        branchCurve.getPoint(u, branchPt);
+        const flutter = spec.amp * 0.4 * (1 - u) * Math.sin(u * Math.PI * 2.5 - e * 4.0 + m.phase);
+        o.x = branchPt.x + flutter;
+        o.y = branchPt.y + flutter * 0.7;
+        o.z = branchPt.z + m.jitZ * spec.spread * (1 - u);
+        alpha = u < 0.92 ? 1.0 : MathUtils.lerp(1.0, 0.74, (u - 0.92) / 0.08);
+        size = MathUtils.lerp(1.06, 0.88, u);
+      }
+    } else if (warp < 0.34) {
+      // Block: the braid tightens as it aims hard at the shield, compressing just before impact.
+      const u = warp / 0.34;
+      const accel = u * u * 0.35 + u * 0.65;
+      braid(m, spec, u, Math.sin(Math.PI * u) * (1 - 0.55 * u) * (1 - 0.5 * u), e);
+      o.x = MathUtils.lerp(aPos.x, impactX, accel);
+      o.y = MathUtils.lerp(aPos.y, GATE_POS.y, accel) + braidY;
+      o.z = MathUtils.lerp(aPos.z, GATE_POS.z, accel) + braidZ;
+      alpha = MathUtils.smoothstep(u, 0, 0.1);
+      size = 1 - 0.18 * MathUtils.smoothstep(u, 0.3, 0.9);
+    } else {
+      // Impact flare, then elastic ricochet: per-particle angle, speed, bounce count and fade; sparks scatter wider.
+      const u = (warp - 0.34) / 0.66;
+      const uu = m.spark ? Math.min(1, u * 1.55) : u;
+      const launch = 1 - Math.pow(Math.max(0.0001, 1 - uu), m.launchPow);
+      const bounce = Math.abs(Math.sin(uu * Math.PI * m.bounceFreq)) * Math.exp(-uu * m.decay);
+      const reach = (0.9 + m.deflectPower * 0.8) * (m.spark ? 1.25 : 1);
+      const lift = 0.16 + m.deflectPower * 0.62;
+      const wobble = Math.sin(uu * STREAM_TAU * 1.5 + m.phase) * 0.02 * uu * (1 - uu);
+      o.x = impactX - launch * reach;
+      o.y = GATE_POS.y + m.deflectLane * (lift * launch + bounce * 0.3) - 0.24 * uu * uu + wobble;
+      o.z = GATE_POS.z + m.deflectZ * launch + wobble;
+      alpha = MathUtils.clamp((1 - uu) * (m.spark ? 1.2 : 1.45), 0, 1) * (m.spark ? 1 - uu : 1);
+      size = MathUtils.lerp(1.0, 0.6, uu) * (1 + 1.3 * (1 - MathUtils.smoothstep(u, 0, 0.12))) * (m.spark ? 0.85 : 1);
+    }
+
+    // Kind-based pulsing: packets surge bright with the traveling wave, sparks shimmer, mid particles breathe.
+    const kindAlpha = m.packet ? 0.72 + 0.28 * surge : m.spark ? 0.5 + 0.2 * surge : 0.78 + 0.22 * vol;
+    const kindSize = m.packet ? 0.82 + 0.5 * surge : m.spark ? 0.85 + 0.25 * surge : (0.85 + 0.3 * vol) * (0.92 + 0.16 * surge);
+    o.alpha = alpha * kindAlpha;
+    o.size = size * kindSize;
+  }
 
   /* ------------------------------------------------------------------------ */
   /* 5. State, Critically Damped Scroll Spring, Drag-to-Orbit, & Projection   */
@@ -1425,7 +1712,6 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   const tempVec = new Vector3();
   const branchPt = new Vector3();
   const tempToneColor = new Color();
-  const whiteColor = palette.pureWhite.clone();
   const lightAmberOrbColor = palette.lightAmberParticle.clone();
   let isStageVisible = true;
   let isTabHidden = typeof document !== "undefined" && document.hidden;
@@ -1803,13 +2089,12 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     globeShellUniforms.uColor.value.copy(palette.shellGlass).lerp(currentToneColor, 0.36);
     portalNeckUniforms.uColor.value.copy(palette.neckGlass);
     const behavior = getBehavior();
-    // Keep bokeh particles crisp and clean in Light mode (golden amber instead of muddy rust-brown).
+    // Light mode: deepen the stream tone (no white lerp) so fine strands read crisply against white.
     if (isLight) {
       if (behavior === "approve") {
         streamUniforms.uColor.value.copy(lightAmberOrbColor);
       } else {
-        tempToneColor.copy(currentToneColor).lerp(whiteColor, 0.16);
-        streamUniforms.uColor.value.copy(tempToneColor);
+        streamUniforms.uColor.value.copy(currentToneColor).multiplyScalar(0.86);
       }
     } else {
       streamUniforms.uColor.value.copy(currentToneColor);
@@ -1999,122 +2284,36 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
       posAttr.needsUpdate = true;
     }
 
-    // Update curved request stream particles flowing from active outside agent -> Winged-H Globe -> live target pane.
+    // Update braided request streams: active client -> Winged-H -> live target pane, plus idle-client wisps.
     const aPos = AGENT_ANCHORS[activeKey];
     const pPos = paneRigs[activeKey].group.position;
     const sPosAttr = streamGeom.getAttribute("position") as BufferAttribute;
     const sSizeAttr = streamGeom.getAttribute("aSize") as BufferAttribute;
     const sAlphaAttr = streamGeom.getAttribute("aAlpha") as BufferAttribute;
 
-    const orbScale = isLight ? 0.94 : 1.0;
-    const entryPt = orbitPointAt(Math.PI);
-    const activeApproveBranch = isMobileCompact ? amberMobileBranchCurve : amberTopBranchCurve;
+    const orbScale = isLight ? 0.96 : 1.0;
+    streamUniforms.uTime.value = elapsed;
+    let idleSlot = 0;
+    for (const key of ["read", "approve", "block"] as const) {
+      if (key !== activeKey && idleSlot < idleAnchors.length) {
+        idleAnchors[idleSlot] = AGENT_ANCHORS[key];
+        idleSlot += 1;
+      }
+    }
 
     for (let i = 0; i < streamCount; i += 1) {
       const m = streamMeta[i]!;
       if (!reducedMotion) {
         m.t = (m.t + dt * m.speed * (burstTimer > 0 ? 1.95 : 1.0)) % 1;
       }
-
-      let x: number;
-      let y: number;
-      let z: number;
-      let alpha = 0.94;
-      let sizeMult = 1.0;
-
-      if (behavior === "read" || behavior === "approved") {
-        // Lively multi-ribbon helical optical stream gliding through the Winged-H core & portal neck.
-        if (m.t < 0.44) {
-          const u = m.t / 0.44;
-          const ease = u * u * (3 - 2 * u);
-          const wave = Math.sin(u * Math.PI * 2.5 - elapsed * 4.2 + m.phase) * (1 - u * 0.65);
-          x = MathUtils.lerp(aPos.x, GATE_POS.x, u);
-          y = MathUtils.lerp(aPos.y, GATE_POS.y, ease) + m.spreadY * (1 - u) + wave * 0.055;
-          z = MathUtils.lerp(aPos.z, GATE_POS.z, ease) + m.spreadZ * (1 - u) + Math.cos(u * Math.PI * 2.5 + m.phase) * 0.045 * (1 - u);
-          sizeMult = 0.98 + Math.sin(u * Math.PI) * 0.14;
-        } else {
-          const u = (m.t - 0.44) / 0.56;
-          const arc = Math.sin(u * Math.PI);
-          const spiral = Math.sin(u * Math.PI * 3.0 - elapsed * 5.2 + m.phase) * arc;
-          x = MathUtils.lerp(GATE_POS.x, pPos.x, u);
-          y = MathUtils.lerp(GATE_POS.y, pPos.y, u) + m.ribbon * 0.055 * arc + spiral * 0.04;
-          z = MathUtils.lerp(GATE_POS.z, pPos.z, u) + m.spreadZ * arc * 0.8 + Math.cos(u * Math.PI * 3.0 + m.phase) * 0.04 * arc;
-          alpha = 1.0 - u * 0.18;
-          sizeMult = 1.05 - u * 0.16;
-        }
-      } else if (behavior === "approve") {
-        // Lively swirling amber approval flow: client orb -> energetic orbital swirl -> dual branches (Approve/Deny + wallet.com).
-        const peelSign = isMobileCompact ? -1 : 1;
-        if (m.t < 0.28) {
-          const u = m.t / 0.28;
-          const ease = u * u * (3 - 2 * u);
-          const ripple = Math.sin(u * Math.PI * 2.2 - elapsed * 4.5 + m.phase) * (1 - u);
-          x = MathUtils.lerp(aPos.x, entryPt.x, u);
-          y = MathUtils.lerp(aPos.y, entryPt.y, ease) + m.spreadY * 0.6 * (1 - u) + ripple * 0.045;
-          z = MathUtils.lerp(aPos.z, entryPt.z, ease) + m.spreadZ * 0.6 * (1 - u);
-          alpha = 0.96;
-          sizeMult = 1.0;
-        } else if (m.t < 0.64) {
-          const u = (m.t - 0.28) / 0.36;
-          const exitAngle = m.branchToWallet ? 0 : isMobileCompact ? -Math.PI * 0.36 : Math.PI * 0.5;
-          const sweepSpan = m.branchToWallet ? Math.PI * 3 : isMobileCompact ? Math.PI * 2.64 : Math.PI * 2.5;
-          const ang = Math.PI - peelSign * u * sweepSpan;
-          const targetAng = m.branchToWallet ? Math.PI - u * Math.PI * 3 : ang;
-          const resolvedAng = u > 0.95 ? MathUtils.lerp(targetAng, exitAngle, (u - 0.95) / 0.05) : targetAng;
-          const swirlRadius = AMBER_ORBIT_RADIUS + Math.sin(u * Math.PI * 4 + m.phase) * 0.026 * (1 - u * 0.5);
-          const cx = Math.cos(resolvedAng) * swirlRadius;
-          const cy = Math.sin(resolvedAng) * swirlRadius;
-          const y1 = cy * AMBER_ORBIT_COS_X;
-          const z1 = cy * AMBER_ORBIT_SIN_X;
-          x = GATE_POS.x + cx * AMBER_ORBIT_COS_Y + z1 * AMBER_ORBIT_SIN_Y;
-          y = GATE_POS.y + y1;
-          z = GATE_POS.z - cx * AMBER_ORBIT_SIN_Y + z1 * AMBER_ORBIT_COS_Y;
-          const depthMix = MathUtils.clamp((z - GATE_POS.z + 0.42) / 0.82, 0.42, 1.0);
-          alpha = depthMix;
-          sizeMult = 1.08;
-        } else {
-          const u = MathUtils.clamp((m.t - 0.64) / 0.36, 0, 1);
-          const branchCurve = m.branchToWallet ? amberWalletBranchCurve : activeApproveBranch;
-          branchCurve.getPoint(u, branchPt);
-          const flutter = Math.sin(u * Math.PI * 2.5 - elapsed * 4.0 + m.phase) * (1 - u) * 0.028;
-          x = branchPt.x + m.spreadY * (1 - u) * 0.22 + flutter;
-          y = branchPt.y;
-          z = branchPt.z + m.spreadZ * (1 - u) * 0.22;
-          alpha = u < 0.92 ? 1.0 : MathUtils.lerp(1.0, 0.74, (u - 0.92) / 0.08);
-          sizeMult = MathUtils.lerp(1.06, 0.88, u);
-        }
+      if (m.strand === WISP_STRAND) {
+        sampleWisp(m, elapsed, idleAnchors[m.wisp] ?? aPos);
       } else {
-        // Lively dynamic ricochet & bounce physics on red blocked requests (fine pinpoint particles, energetic rebound).
-        if (m.t < 0.34) {
-          const u = m.t / 0.34;
-          const accel = u * u * 0.35 + u * 0.65;
-          x = MathUtils.lerp(aPos.x, GATE_POS.x - 0.32, accel);
-          y = MathUtils.lerp(aPos.y, GATE_POS.y, accel) + m.spreadY * 0.55 * (1 - u);
-          z = MathUtils.lerp(aPos.z, GATE_POS.z, accel) + m.spreadZ * 0.55 * (1 - u);
-          alpha = 1.0;
-          sizeMult = 1.04;
-        } else {
-          const u = (m.t - 0.34) / 0.66;
-          // Crisp elastic launch -> ballistic gravity arc -> energetic secondary micro-bounce!
-          const launchX = 1 - Math.pow(1 - u, 1.75);
-          const primaryBounce = Math.abs(Math.sin(u * Math.PI * 1.45)) * Math.exp(-u * 1.25);
-          const gravityDrop = 0.24 * u * u;
-          x = GATE_POS.x - 0.32 - launchX * (1.35 + m.deflectPower * 0.55);
-          y =
-            GATE_POS.y +
-            m.deflectLane * (0.28 + m.deflectPower * 0.68) * launchX +
-            m.deflectLane * primaryBounce * 0.32 -
-            gravityDrop;
-          z = GATE_POS.z + m.deflectZ * launchX;
-          const impactFlash = u < 0.08 ? 1.28 : 1.0;
-          alpha = Math.min(1.0, Math.max(0, (1 - u) * 1.45));
-          sizeMult = MathUtils.lerp(1.08, 0.72, u) * impactFlash;
-        }
+        sampleStream(m, elapsed, behavior, aPos, pPos, isMobileCompact);
       }
-
-      sPosAttr.setXYZ(i, x, y, z);
-      sSizeAttr.setX(i, m.baseSize * sizeMult * orbScale * (burstTimer > 0 ? 1.2 : 1.0));
-      sAlphaAttr.setX(i, isLight ? Math.min(0.94, alpha * 0.92) : alpha);
+      sPosAttr.setXYZ(i, streamOut.x, streamOut.y, streamOut.z);
+      sSizeAttr.setX(i, m.baseSize * streamOut.size * orbScale * (burstTimer > 0 ? 1.2 : 1.0));
+      sAlphaAttr.setX(i, isLight ? Math.min(0.96, streamOut.alpha * 0.98) : streamOut.alpha);
     }
     sPosAttr.needsUpdate = true;
     sSizeAttr.needsUpdate = true;
@@ -2266,8 +2465,9 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
       ambientUniforms.uSharpness.value = isLight ? 0.3 : 0.2;
       ambientUniforms.uCoreGlow.value = isLight ? 0.12 : 0.24;
       ambientMat.blending = isLight ? NormalBlending : AdditiveBlending;
-      streamUniforms.uSharpness.value = isLight ? 0.32 : 0.22;
-      streamUniforms.uCoreGlow.value = isLight ? 0.16 : 0.38;
+      streamUniforms.uNeutral.value.copy(palette.ambientDust);
+      streamUniforms.uSharpness.value = isLight ? 0.34 : 0.22;
+      streamUniforms.uCoreGlow.value = isLight ? 0.06 : 0.38;
       streamMat.blending = isLight ? NormalBlending : AdditiveBlending;
       mutedGlassColor.copy(palette.mutedGlass);
       for (const key of ["read", "approve", "block"] as const) {
@@ -2288,7 +2488,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
       for (let i = 0; i < streamCount; i += 1) {
         const m = streamMeta[i]!;
         // Repack particles onto the outgoing Globe -> wallet.com beam for an instant visual burst.
-        if (m.t >= 0.46) {
+        if (m.strand < WISP_STRAND && m.t >= 0.46) {
           m.t = 0.46 + (m.t - 0.46) * 0.65;
         }
       }

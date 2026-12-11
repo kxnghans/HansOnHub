@@ -1,11 +1,14 @@
+import fs from "node:fs";
 import type { BrowserContext, CDPSession, Download, Page, Route } from "playwright-core";
 import {
+  HansonError,
   parseWebSocketCanonicalOrigin,
   type BlockedOriginSummary,
   type IPolicyEvaluator,
   type IStateStore,
   type NetworkResourceType,
 } from "../contracts";
+import { DEFAULT_MAX_STAGING_FILE_BYTES } from "./staging";
 
 const DEFAULT_MAX_BLOCKED_ORIGINS = 200;
 const DEFAULT_SUBRESOURCE_AUDIT_COOLDOWN_MS = 30_000;
@@ -399,6 +402,42 @@ interface PausedCdpFetchEvent {
   responseHeaders?: Array<{ name: string; value: string }>;
 }
 
+/** Minimal download surface shared by Playwright `Download` and CDP-buffered captures. */
+export type CapturedDownload = Pick<Download, "suggestedFilename" | "saveAs">;
+
+function findHeader(
+  headers: Array<{ name: string; value: string }> | undefined,
+  wanted: string
+): string | undefined {
+  return headers?.find((item) => item.name.toLowerCase() === wanted)?.value;
+}
+
+/** Derive a download filename from Content-Disposition, falling back to the URL's last segment. */
+function parseDownloadFilename(
+  headers: Array<{ name: string; value: string }> | undefined,
+  url: string
+): string {
+  const disposition = findHeader(headers, "content-disposition") ?? "";
+  const encoded = /filename\*\s*=\s*[^']*'[^']*'([^;]+)/i.exec(disposition)?.[1];
+  if (encoded) {
+    try {
+      return decodeURIComponent(encoded.trim());
+    } catch {
+      // Fall through to the plain filename parameter.
+    }
+  }
+  const plain = /filename\s*=\s*(?:"([^"]*)"|([^;]+))/i.exec(disposition);
+  const plainName = (plain?.[1] ?? plain?.[2])?.trim();
+  if (plainName) {
+    return plainName;
+  }
+  try {
+    return decodeURIComponent(new URL(url).pathname.split("/").pop() ?? "") || "download.bin";
+  } catch {
+    return "download.bin";
+  }
+}
+
 /** Return true when a document response carries download headers rather than a renderable page. */
 function isDownloadDocumentResponse(headers: Array<{ name: string; value: string }> | undefined): boolean {
   if (!headers) {
@@ -437,9 +476,10 @@ export class PagePolicyInterceptor {
   private readonly recentBlocked: BlockedRequestRecord[] = [];
   private downloadCaptureArmed = false;
   private activeDownloadCapture: {
-    resolve: (download: Download) => void;
+    resolve: (download: CapturedDownload) => void;
     reject: (err: Error) => void;
     timer: ReturnType<typeof setTimeout>;
+    maxBytes: number;
   } | null = null;
   private readonly popupSessions = new Set<CDPSession>();
   private readonly popupPages = new Set<Page>();
@@ -510,16 +550,19 @@ export class PagePolicyInterceptor {
    * Arm a single-use, timeout-bounded download capture window for an authorized `capture_download`
    * action. Outside this window, downloads remain cancelled fail-closed.
    */
-  public armDownloadCapture(timeoutMs: number): {
-    promise: Promise<Download>;
+  public armDownloadCapture(
+    timeoutMs: number,
+    maxBytes?: number
+  ): {
+    promise: Promise<CapturedDownload>;
     disarm: () => void;
   } {
     this.disarmDownloadCapture();
     this.downloadCaptureArmed = true;
 
-    let resolveFn!: (download: Download) => void;
+    let resolveFn!: (download: CapturedDownload) => void;
     let rejectFn!: (err: Error) => void;
-    const promise = new Promise<Download>((resolve, reject) => {
+    const promise = new Promise<CapturedDownload>((resolve, reject) => {
       resolveFn = resolve;
       rejectFn = reject;
     });
@@ -528,7 +571,13 @@ export class PagePolicyInterceptor {
       if (this.activeDownloadCapture?.reject === rejectFn) {
         this.activeDownloadCapture = null;
         this.downloadCaptureArmed = false;
-        rejectFn(new Error("Timed out waiting for browser download"));
+        rejectFn(
+          new HansonError(
+            "ELEMENT_NOT_INTERACTABLE",
+            "Timed out waiting for the click to start a browser download",
+            { reasonCode: "DOWNLOAD_TIMEOUT" }
+          )
+        );
       }
     }, Math.max(250, timeoutMs));
 
@@ -536,6 +585,7 @@ export class PagePolicyInterceptor {
       resolve: resolveFn,
       reject: rejectFn,
       timer,
+      maxBytes: Math.min(DEFAULT_MAX_STAGING_FILE_BYTES, Math.max(1, Math.floor(maxBytes ?? Infinity))),
     };
 
     return {
@@ -840,6 +890,65 @@ export class PagePolicyInterceptor {
     );
   }
 
+  /**
+   * Capture an armed download's body directly at the CDP response stage and answer the navigation
+   * with `204 No Content` so the page stays put. This skips Chromium's download manager, whose
+   * per-tab rate limiter can silently drop back-to-back downloads on Linux/headless.
+   * Returns false when the response should fall back to the browser's native download path.
+   */
+  private async captureDownloadResponse(
+    session: CDPSession,
+    event: PausedCdpFetchEvent
+  ): Promise<boolean> {
+    const pending = this.activeDownloadCapture;
+    const status = event.responseStatusCode ?? 0;
+    if (!pending || status < 200 || status >= 300) {
+      return false;
+    }
+    this.activeDownloadCapture = null;
+    this.downloadCaptureArmed = false;
+    clearTimeout(pending.timer);
+
+    try {
+      const declared = Number(findHeader(event.responseHeaders, "content-length"));
+      if (Number.isFinite(declared) && declared > pending.maxBytes) {
+        await session.send("Fetch.fulfillRequest", {
+          requestId: event.requestId,
+          responseCode: 204,
+        });
+        pending.reject(this.downloadTooLarge(declared, pending.maxBytes));
+        return true;
+      }
+
+      const body = await session.send("Fetch.getResponseBody", { requestId: event.requestId });
+      const bytes = Buffer.from(body.body, body.base64Encoded ? "base64" : "utf8");
+      await session.send("Fetch.fulfillRequest", {
+        requestId: event.requestId,
+        responseCode: 204,
+      });
+      if (bytes.byteLength > pending.maxBytes) {
+        pending.reject(this.downloadTooLarge(bytes.byteLength, pending.maxBytes));
+        return true;
+      }
+      const filename = parseDownloadFilename(event.responseHeaders, event.request.url);
+      pending.resolve({
+        suggestedFilename: () => filename,
+        saveAs: (targetPath: string) => fs.promises.writeFile(targetPath, bytes),
+      });
+    } catch (err) {
+      pending.reject(err instanceof Error ? err : new Error("Download capture failed"));
+    }
+    return true;
+  }
+
+  private downloadTooLarge(bytes: number, maxBytes: number): HansonError {
+    return new HansonError("VALIDATION_ERROR", "Captured download exceeds maximum allowed size", {
+      reasonCode: "DOWNLOAD_TOO_LARGE",
+      bytes,
+      maxBytes,
+    });
+  }
+
   private async handleCdpRequestPaused(
     session: CDPSession,
     event: PausedCdpFetchEvent,
@@ -850,15 +959,16 @@ export class PagePolicyInterceptor {
     // and otherwise pass through untouched via Fetch.continueResponse (preserving OOPIFs & cookies).
     if (event.responseStatusCode !== undefined || event.responseErrorReason !== undefined) {
       try {
-        if (
+        const isDownload =
           event.responseErrorReason === undefined &&
-          !this.downloadCaptureArmed &&
-          isDownloadDocumentResponse(event.responseHeaders)
-        ) {
+          isDownloadDocumentResponse(event.responseHeaders);
+        if (isDownload && !this.downloadCaptureArmed) {
           await session.send("Fetch.failRequest", {
             requestId: event.requestId,
             errorReason: "BlockedByClient",
           });
+        } else if (isDownload && (await this.captureDownloadResponse(session, event))) {
+          // Body captured over CDP; the browser never starts its own download.
         } else {
           await session.send("Fetch.continueResponse", { requestId: event.requestId });
         }

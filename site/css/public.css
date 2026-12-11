@@ -1492,10 +1492,6 @@
   background: var(--surface-alt);
 }
 
-.sec-sim-sub {
-  font-size: 13px;
-}
-
 /* 3-column unboxed spatial boundary visualizer (Local | Pipe | Transit). */
 .sec-boundary-canvas {
   display: grid;
@@ -2086,19 +2082,6 @@
 
 .waitlist-pill-cta {
   margin-inline-start: auto;
-}
-
-.ownership-line {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  color: var(--ink-muted);
-  font-size: 13px;
-}
-
-.ownership-line .hh-icon {
-  color: var(--accent);
-  flex: none;
 }
 
 /* -------------------------------------------------------------------------- */

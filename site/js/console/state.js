@@ -365,7 +365,8 @@ export async function consumeSupabaseOAuthCallback() {
     announce("Signed in to HansOnHub Control Portal.");
 
     const returnTarget = consumeOAuthReturnTarget();
-    if (returnTarget && returnTarget.startsWith("/")) {
+    // Reject protocol-relative targets ("//host") so the restore stays same-origin.
+    if (returnTarget && returnTarget.startsWith("/") && !returnTarget.startsWith("//")) {
       window.history.replaceState(null, "", returnTarget);
       requestRender();
     } else if (typeof navigateCallback === "function") {

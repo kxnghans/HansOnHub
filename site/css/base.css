@@ -357,6 +357,44 @@ li + li {
   }
 }
 
+/* Neutral sweeping-light text shimmer for a handful of focal labels (never body copy).
+   Doubled class outranks element-level color rules regardless of stylesheet order. */
+.text-shimmer.text-shimmer {
+  display: inline-block;
+  background: linear-gradient(
+    100deg,
+    var(--shimmer-base) 0%,
+    var(--shimmer-base) 38%,
+    var(--shimmer-peak) 50%,
+    var(--shimmer-base) 62%,
+    var(--shimmer-base) 100%
+  );
+  background-size: 250% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  animation: hh-text-shimmer 3.2s linear infinite;
+}
+
+@keyframes hh-text-shimmer {
+  from {
+    background-position: 125% 0;
+  }
+  to {
+    background-position: -125% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .text-shimmer.text-shimmer {
+    animation: none;
+    background: none;
+    color: var(--shimmer-base);
+    -webkit-text-fill-color: currentColor;
+  }
+}
+
 /* Screen-reader and skip-link accessibility helpers. */
 .visually-hidden,
 .skip:not(:focus) {

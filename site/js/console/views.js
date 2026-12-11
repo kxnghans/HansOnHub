@@ -32,6 +32,7 @@ import {
   shouldShowQaEnvSwitcher,
 } from "./api.js";
 import { consoleState, getActiveEnvConfig } from "./state.js";
+import { SITE_VERSION } from "../data/public-content.js";
 
 const FEATURED_AI_CLIENTS = Object.freeze(["Executor", "Claude", "Cursor", "Codex", "Gemini"]);
 
@@ -325,7 +326,9 @@ function buildStatusBar({ showKillSwitch = true } = {}) {
     "span",
     { className: rh.tone ? `badge ${rh.tone}` : "badge" },
     icon(relayIcon, { size: 13 }),
-    asyncLabelEl(rh.label, checkingRelay)
+    rh.tone === "good"
+      ? el("span", { className: "text-shimmer", text: rh.label })
+      : asyncLabelEl(rh.label, checkingRelay)
   );
 
   const leftGroup = el("div", { className: "console-status-group" }, envControl, relayBadge);
@@ -987,8 +990,7 @@ function buildSitesAndProfilesPillar() {
       el(
         "div",
         { className: "portal-section-copy" },
-        el("h2", { text: "Connected Sites & Profiles" }),
-        el("p", { text: "Exact origins granted per browser profile. Pause or revoke any site in one click." })
+        el("h2", { text: "Connected Sites & Profiles" })
       )
     ),
     ...groupsContent,
@@ -1071,7 +1073,7 @@ function buildNodesAndTunnelsPillar() {
                   "div",
                   { className: "node-meta" },
                   el("span", { text: `Platform: ${node.platform || "unknown"}` }),
-                  el("span", { text: `Daemon: ${node.daemon_version || "0.1.0"}` }),
+                  el("span", { text: `Daemon: ${node.daemon_version || SITE_VERSION}` }),
                   el("span", { text: `Last seen: ${formatTimestamp(node.last_seen_at)}` })
                 ),
                 nodeProfiles.length > 0
@@ -1155,10 +1157,7 @@ function buildNodesAndTunnelsPillar() {
     el(
       "div",
       { className: "portal-section-copy" },
-      el("h2", { id: "tunnels-heading", text: "Transport & 1-Command Tunnels" }),
-      el("p", {
-        text: "Use HansOn Relay for zero-config remote access, or bring your own tunnel with zero relay caps.",
-      })
+      el("h2", { id: "tunnels-heading", text: "Transport & 1-Command Tunnels" })
     ),
     el(
       "div",
@@ -1298,8 +1297,7 @@ function buildNodesAndTunnelsPillar() {
       el(
         "div",
         { className: "portal-section-copy" },
-        el("h2", { text: "Nodes & Tunnels" }),
-        el("p", { text: "Paired workstations, active transports, and 1-command BYO tunnel presets." })
+        el("h2", { text: "Nodes & Tunnels" })
       )
     ),
     ...nodeCards,
@@ -1680,8 +1678,7 @@ function buildActivityAndApprovalsPillar() {
       el(
         "div",
         { className: "portal-section-copy" },
-        el("h2", { text: "Live Activity & Approvals" }),
-        el("p", { text: "1-click write approvals, Auto / Ask / Block rules, and metadata-only audit events." })
+        el("h2", { text: "Live Activity & Approvals" })
       )
     ),
     approvalsSection,
@@ -1766,8 +1763,7 @@ function buildUsageAndBillingPillar() {
         "ul",
         { className: "portal-plan-list" },
         el("li", null, icon("check", { size: 14 }), "Capped Free Relay: 1 node, 1-2 profiles, 1,000 calls/mo"),
-        el("li", null, icon("check", { size: 14 }), "2 MiB control-plane payload, 30s timeout"),
-        el("li", null, icon("check", { size: 14 }), "1-command BYO tunnels with zero relay caps")
+        el("li", null, icon("check", { size: 14 }), "60 req/min, 4 concurrent, 2 MiB payload, 30s timeout")
       ),
       el("button", {
         className: "button small",
@@ -1785,7 +1781,7 @@ function buildUsageAndBillingPillar() {
         "ul",
         { className: "portal-plan-list" },
         el("li", null, icon("check", { size: 14 }), "Multi-node managed relay + unlimited profiles"),
-        el("li", null, icon("check", { size: 14 }), "High-throughput calls, 16 MiB payloads, remote approvals"),
+        el("li", null, icon("check", { size: 14 }), "240 req/min, 8 concurrent, 16 MiB payloads, remote approvals"),
         el("li", null, icon("check", { size: 14 }), "30-day metadata audit history, zero payload retention")
       ),
       isPaid
@@ -1803,8 +1799,7 @@ function buildUsageAndBillingPillar() {
       el(
         "div",
         { className: "portal-section-copy" },
-        el("h2", { text: "Usage & Billing" }),
-        el("p", { text: "Live Free Relay usage meter and transparent switch between BYO tunnels and HansOn Relay." })
+        el("h2", { text: "Usage & Billing" })
       )
     ),
     statsGrid,
@@ -2105,11 +2100,7 @@ export function buildConsoleView() {
       el(
         "div",
         { className: "console-head-copy" },
-        el("h1", { text: "Control Portal" }),
-        el("p", {
-          className: "lede",
-          text: "Manage connected sites, paired workstations, AI clients, and write approvals.",
-        })
+        el("h1", { text: "Control Portal" })
       ),
       el("span", { className: "console-account-email", text: consoleState.session.user.email })
     ),
@@ -2139,7 +2130,7 @@ export function buildOAuthView() {
           el("h1", { text: "Authorize MCP Client" }),
           el("p", {
             className: "lede",
-            text: "Start connection from your MCP client (Executor, Claude, Cursor, or Codex) using https://relay.hansonhub.dev/mcp.",
+            text: "Start from your MCP client using https://relay.hansonhub.dev/mcp.",
           })
         )
       ),
@@ -2148,7 +2139,7 @@ export function buildOAuthView() {
         [
           el("p", {
             className: "muted",
-            text: "This authorization link is incomplete or expired. Open your Control Portal to manage paired nodes, or follow Quick Start to reconnect.",
+            text: "This authorization link is incomplete or expired.",
           }),
           el(
             "div",

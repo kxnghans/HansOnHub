@@ -139,7 +139,7 @@ async function sha256File(filePath: string): Promise<string> {
 export async function saveCapturedDownload(params: {
   homeDir: string;
   profileId: string;
-  download: Download;
+  download: Pick<Download, "suggestedFilename" | "saveAs">;
   maxBytes?: number;
 }): Promise<DownloadReceipt> {
   const { homeDir, profileId, download } = params;

@@ -53,6 +53,8 @@
   --specular-rim: rgba(255, 255, 255, 0.22);
   --specular-rim-strong: rgba(255, 255, 255, 0.34);
   --sweep-highlight: #ffffff;
+  --shimmer-base: #a1a1aa;
+  --shimmer-peak: #ffffff;
   --mask-solid: #000000;
   --well-fallback-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.26);
 
@@ -133,6 +135,8 @@
   --specular-rim: rgba(255, 255, 255, 0.22);
   --specular-rim-strong: rgba(255, 255, 255, 0.34);
   --sweep-highlight: #ffffff;
+  --shimmer-base: #a1a1aa;
+  --shimmer-peak: #ffffff;
   --mask-solid: #000000;
   --well-fallback-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.26);
 }
@@ -182,6 +186,8 @@
   --specular-rim: rgba(255, 255, 255, 0.68);
   --specular-rim-strong: rgba(255, 255, 255, 0.9);
   --sweep-highlight: #ffffff;
+  --shimmer-base: #52525b;
+  --shimmer-peak: #09090b;
   --mask-solid: #000000;
   --well-fallback-shadow: inset 0 1px 2px rgba(9, 9, 11, 0.09);
 }
@@ -232,6 +238,8 @@
     --specular-rim: rgba(255, 255, 255, 0.68);
     --specular-rim-strong: rgba(255, 255, 255, 0.9);
     --sweep-highlight: #ffffff;
+    --shimmer-base: #52525b;
+    --shimmer-peak: #09090b;
     --mask-solid: #000000;
     --well-fallback-shadow: inset 0 1px 2px rgba(9, 9, 11, 0.09);
   }

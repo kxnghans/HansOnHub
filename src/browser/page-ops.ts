@@ -170,6 +170,9 @@ const PASSWORD_CHANGE_SELECTOR_PATTERN =
   /(?:change[-_]?password|new[-_]?password|current[-_]?password|reset[-_]?password|disable[-_]?2fa|two[-_]?factor)/i;
 const ACCOUNT_DELETE_SELECTOR_PATTERN =
   /(?:delete[-_]?account|account[-_]?delete|close[-_]?account|deactivate[-_]?account)/i;
+/** Max wait for a loading SPA shell to render after a non-SSO companion request was blocked. */
+const SPA_SHELL_SETTLE_MS = 2_000;
+
 const EMPTY_SPA_SHELL_LOADING_PATTERN =
   /^(?:loading(?:\.{0,3})?|please wait(?:\.{0,3})?|signing in(?:\.{0,3})?|redirecting(?:\.{0,3})?|checking session(?:\.{0,3})?)$/i;
 
@@ -296,7 +299,8 @@ export async function detectPageAuthStatus(
 
   // Inspect DOM for visible password fields, sign-in forms, or empty blocked-auth SPA shells.
   try {
-    const signals = await retryOnContextDestroyed(page, () =>
+    const readSignals = () =>
+      retryOnContextDestroyed(page, () =>
       page.evaluate(() => {
         const passwordInputs = Array.from(document.querySelectorAll('input[type="password"]'));
         const hasVisiblePassword = passwordInputs.some((el) => {
@@ -328,6 +332,7 @@ export async function detectPageAuthStatus(
         };
       })
     );
+    let signals = await readSignals();
 
     if (signals.hasLoginSignals) {
       return "needs_reauth";
@@ -355,14 +360,31 @@ export async function detectPageAuthStatus(
           rec.resourceType === "script" ||
           rec.resourceType === "sub_frame"
       );
-      const looksLikeEmptyShell =
+      const looksLikeEmptyShell = () =>
         signals.bodyTextLength === 0 ||
         (signals.bodyTextLength < 40 &&
           !signals.hasInteractiveContent &&
           EMPTY_SPA_SHELL_LOADING_PATTERN.test(signals.trimmedText));
 
-      if (looksLikeEmptyShell && (hasBlockedSsoCompanion || hasBlockedRuntimeSubresource)) {
+      // A blocked SSO/auth companion on an empty shell is a definitive re-auth signal.
+      if (looksLikeEmptyShell() && hasBlockedSsoCompanion) {
         return "needs_reauth";
+      }
+
+      // A blocked non-SSO data fetch only means the SPA may still be running its error path;
+      // give slow hosts a bounded window to render before concluding the shell is stuck.
+      if (looksLikeEmptyShell() && hasBlockedRuntimeSubresource) {
+        const settleDeadline = Date.now() + SPA_SHELL_SETTLE_MS;
+        while (looksLikeEmptyShell() && Date.now() < settleDeadline) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          signals = await readSignals();
+        }
+        if (signals.hasLoginSignals || LOGIN_PATH_PATTERN.test(new URL(page.url()).pathname)) {
+          return "needs_reauth";
+        }
+        if (looksLikeEmptyShell()) {
+          return "needs_reauth";
+        }
       }
     }
   } catch {
@@ -1567,7 +1589,7 @@ async function authorizeAndDispatch(params: {
         if (!homeDir) {
           throw new HansonError("INTERNAL_ERROR", "Staging home directory is not configured");
         }
-        const captureWindow = interceptor.armDownloadCapture(timeoutMs);
+        const captureWindow = interceptor.armDownloadCapture(timeoutMs, action.maxBytes);
         try {
           const [download] = await Promise.all([
             captureWindow.promise,

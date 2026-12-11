@@ -728,7 +728,7 @@ function buildHowView() {
           el(
             "div",
             { className: "pipe-inspector-heading" },
-            el("span", { className: "pipe-step-tag mono", text: `0${step.index} / ${step.actor}` }),
+            el("span", { className: "pipe-step-tag mono text-shimmer", text: `0${step.index} / ${step.actor}` }),
             el("h2", { text: step.label })
           ),
           badgeEl(step.badge, step.tone)
@@ -808,7 +808,7 @@ function buildHowView() {
     inspectorHost
   );
 
-  /* Filterable 6-Tool Scope Strip (All / Session / Read / Write-gated). */
+  /* Filterable 6-Tool Scope Strip (All / Session / Read / Tiered). */
   const toolFilterButtons = new Map();
   const toolStripHost = el("div", { className: "tool-scope-strip", attrs: { role: "list" } });
 
@@ -843,7 +843,7 @@ function buildHowView() {
       ["all", "All (6)"],
       ["session", "Session"],
       ["read", "Read"],
-      ["write", "Write-gated"],
+      ["write", "Tiered"],
     ].map(([key, label]) => {
       const btn = el("button", {
         text: label,
@@ -895,7 +895,6 @@ function buildHowView() {
         "div",
         { className: "actions" },
         actionLink("docs", "Quick start", "primary", { iconName: "terminal" }),
-        textLink("recipes", "See recipes"),
         textLink("security", "Security rules")
       )
     )
@@ -1048,7 +1047,7 @@ function buildDocsView() {
         return btn;
       })
     ),
-    el("span", { className: "docs-mode-hint muted", text: "Recommended: paste once into your coding agent." })
+    el("span", { className: "docs-mode-hint muted text-shimmer", text: "Recommended: paste once into your coding agent." })
   );
 
   /* Helper for visual 3-chip horizontal strips (used in both Auto-Setup and Manual Step 3). */
@@ -1089,18 +1088,7 @@ function buildDocsView() {
         el(
           "div",
           { className: "docs-auto-actions" },
-          actionLink("console", "Open Portal", "primary small", { iconName: "server" }),
-          el("button", {
-            className: "button ghost small",
-            text: "Configure manually",
-            attrs: { type: "button" },
-            on: {
-              click: () => {
-                viewState.docsMode = "manual";
-                syncDocsMode();
-              },
-            },
-          })
+          actionLink("console", "Open Portal", "primary small", { iconName: "server" })
         )
       )
     )
@@ -1358,6 +1346,12 @@ function buildDocsView() {
       el(
         "details",
         { className: "disclosure" },
+        el("summary", null, icon("sliders", { size: 15 }), el("span", { text: "Rotate tokens, pause, and manage profiles" })),
+        el("div", { className: "disclosure-body" }, terminalEl(COMMANDS.controls, "Daily controls", { wrap: true }))
+      ),
+      el(
+        "details",
+        { className: "disclosure" },
         el("summary", null, icon("refresh", { size: 15 }), el("span", { text: "Expired sign-in (needs_reauth)" })),
         el(
           "div",
@@ -1527,7 +1521,7 @@ function buildRecipesView({ onNavigate } = {}) {
               icon("alertTriangle", { size: 14 }),
               el("span", { text: "Note: GET page loads can still mutate sites that trigger writes on GET." })
             )
-          : el("span", { className: "muted recipe-caveat-inline", text: "Example uses fictional *.example domain." }),
+          : null,
         nextAction
       )
     );
@@ -1747,7 +1741,7 @@ function buildSecurityView() {
         el(
           "div",
           { className: "sec-verdict-head" },
-          el("span", { className: "sec-cell-kicker mono", text: "Verdict" }),
+          el("span", { className: "sec-cell-kicker mono text-shimmer", text: "Verdict" }),
           badgeEl(threat.verdictBadge, threat.tone)
         ),
         el("p", { className: "sec-cell-text", text: threat.verdict }),
@@ -1790,12 +1784,7 @@ function buildSecurityView() {
       dataset: { scIn: "true" },
       attrs: { "aria-labelledby": "sec-sim-heading" },
     },
-    el(
-      "div",
-      { className: "sec-stage-head" },
-      el("h2", { id: "sec-sim-heading", className: "section-title", text: "Threat simulator" }),
-      el("span", { className: "muted sec-sim-sub", text: "Pick an attack vector to inspect enforcement" })
-    ),
+    el("div", { className: "sec-stage-head" }, el("h2", { id: "sec-sim-heading", className: "section-title", text: "Threat simulator" })),
     threatPills,
     threatSchematic
   );
@@ -1853,7 +1842,7 @@ function buildSecurityView() {
       "summary",
       null,
       icon("layers", { size: 15 }),
-      el("span", { text: "Technical specifications (SQLite, Headers, CSP)" })
+      el("span", { text: "Technical specifications" })
     ),
     el("div", { className: "disclosure-body sec-spec-drawer-body" }, specTabs, specBody)
   );
@@ -1905,7 +1894,7 @@ function buildPricingView() {
         "div",
         { className: "pricing-head-cell pricing-head-pro" },
         el("div", { className: "pricing-col-title" }, el("h2", { text: "HansOn Relay" }), badgeEl("Recommended", "good")),
-        el("div", { className: "pricing-price-row" }, el("span", { className: "pricing-col-price", text: "$15/mo" }), el("span", { className: "pricing-value-anchor mono", text: "multi-node relay" })),
+        el("div", { className: "pricing-price-row" }, el("span", { className: "pricing-col-price", text: "$15/mo" }), el("span", { className: "pricing-value-anchor mono text-shimmer", text: "multi-node relay" })),
         el("p", { className: "pricing-one-liner muted", text: "Zero-retention edge relay across machines with 30-day audit history." }),
         actionLink("console", "Get HansOn Relay", "primary small", { iconName: "zap" })
       )
@@ -1936,7 +1925,7 @@ function buildPricingView() {
     )
   );
 
-  /* Collapsible full 9-row spec drawer. */
+  /* Collapsible full capability spec drawer. */
   const fullSpecDrawer = el(
     "details",
     { className: "disclosure pricing-spec-drawer" },
@@ -1944,7 +1933,7 @@ function buildPricingView() {
       "summary",
       null,
       icon("sliders", { size: 15 }),
-      el("span", { text: "Full 9-row capability spec" })
+      el("span", { text: "Full capability spec" })
     ),
     el(
       "div",
@@ -2014,15 +2003,6 @@ function buildPricingView() {
     )
   );
 
-  const ownershipLine = el(
-    "p",
-    { className: "ownership-line" },
-    icon("shield", { size: 15 }),
-    el("span", {
-      text: "Zero lock-in: profiles and SQLite stay local; export or purge hosted metadata any time.",
-    })
-  );
-
   return el(
     "div",
     { className: "public-view view-pricing" },
@@ -2030,7 +2010,7 @@ function buildPricingView() {
       "Pricing",
       "Free local MIT core with 1-command BYO tunnels and Capped Free Relay, or upgrade to HansOn Relay."
     ),
-    el("div", { className: "page-stack" }, heroSplit, fullSpecDrawer, waitlistStrip, ownershipLine)
+    el("div", { className: "page-stack" }, heroSplit, fullSpecDrawer, waitlistStrip)
   );
 }
 
@@ -2088,8 +2068,7 @@ function buildReleasesView() {
             "div",
             { className: "release-rail-foot" },
             actionLink("docs", "Quick start", "primary small", { iconName: "terminal" }),
-            textLink(GITHUB_RELEASES_URL, "GitHub Releases"),
-            textLink("roadmap", "Roadmap")
+            textLink(GITHUB_RELEASES_URL, "GitHub Releases")
           )
         )
       )

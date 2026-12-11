@@ -506,7 +506,11 @@ export class ProfileBrowserLauncher {
     fs.mkdirSync(profileDir, { recursive: true });
 
     const cdpPort = await allocateFreeLoopbackPort();
-    const headless = options?.headless === true;
+    // Headed Chromium exits immediately on Linux without a display server, so default to
+    // headless there when the caller did not choose explicitly.
+    const displayless =
+      process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
+    const headless = options?.headless ?? displayless;
     const args = [
       `--user-data-dir=${profileDir}`,
       `--remote-debugging-address=${CDP_HOST}`,
