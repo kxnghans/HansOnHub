@@ -107,12 +107,19 @@ function resolveSelfSpawnCommand(port: number): { command: string; args: string[
 }
 
 /**
- * Best-effort local browser opener for `hansonhub up` when interactive desktop opening is requested.
+ * Best-effort local browser opener for `hansonhub up` and `hansonhub login`.
+ * Validates HTTP/HTTPS schemes and avoids `cmd.exe` on Windows so query parameters containing
+ * `&` (such as `cli_port=...&cli_state=...&node_id=...`) are never truncated or interpreted.
  */
 function openDashboardInBrowser(url: string): void {
   try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return;
+    }
+    const safeUrl = parsed.toString();
     if (process.platform === "win32") {
-      const child = spawn("cmd", ["/c", "start", "", url], {
+      const child = spawn("rundll32.exe", ["url.dll,FileProtocolHandler", safeUrl], {
         detached: true,
         stdio: "ignore",
       });
@@ -120,7 +127,7 @@ function openDashboardInBrowser(url: string): void {
       return;
     }
     const opener = process.platform === "darwin" ? "open" : "xdg-open";
-    const child = spawn(opener, [url], { detached: true, stdio: "ignore" });
+    const child = spawn(opener, [safeUrl], { detached: true, stdio: "ignore" });
     child.unref();
   } catch {
     // Non-fatal: the bootstrap URL is always printed to stdout for manual opening.

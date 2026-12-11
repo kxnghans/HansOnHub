@@ -203,8 +203,9 @@ export class CloudSyncCoordinator {
     const secrets = [this.config.supabaseAnonKey, this.accessToken];
 
     try {
-      const snapshot = await this.buildRawSnapshot(this.config.nodeId);
-      const pushResult = await this.client.pushMetadataSnapshot(this.accessToken, snapshot);
+      // Pull and reconcile remote approval decisions and cloud-managed policies BEFORE pushing
+      // local metadata so Beta Console revocations of synced local grants are stamped locally
+      // first instead of being overwritten back to revoked_at = NULL by an upsert.
       const decisions = await this.client.pullApprovalDecisions(
         this.accessToken,
         this.config.nodeId
@@ -246,6 +247,9 @@ export class CloudSyncCoordinator {
       }
 
       const appliedPolicies = this.reconcileRemotePolicies(remotePolicies);
+
+      const snapshot = await this.buildRawSnapshot(this.config.nodeId);
+      const pushResult = await this.client.pushMetadataSnapshot(this.accessToken, snapshot);
 
       this.appliedDecisionsCount += applied;
       this.appliedPoliciesCount += appliedPolicies;

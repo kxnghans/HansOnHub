@@ -1,10 +1,10 @@
 # HansOnHub project review and open gaps
 
-Verified fixes (`HH-01` through `HH-14`), open technical gaps, hardening items, and unresolved product questions across the HansOnHub CLI (`hansonhub`), local daemon, browser runtime, Cloudflare relay, Supabase control plane, Guest Console, Executor bridge, and public site. Actionable tasks live in [delivery checklist](checklist.md).
+Verified fixes (`HH-01` through `HH-15`), open technical gaps, hardening items, and unresolved product questions across the HansOnHub CLI (`hansonhub`), local daemon, browser runtime, Cloudflare relay, Supabase control plane, Guest Console, Executor bridge, and public site. Actionable tasks live in [delivery checklist](checklist.md).
 
 ## Resolved findings
 
-No P0 defects were confirmed. Fourteen findings and beta readiness items are now implemented in source and covered by automated unit and real-Chromium tests (152 tests across 32 files, 2,291 assertions, 0 failures).
+No P0 defects were confirmed. Fifteen findings and beta readiness items are now implemented in source and covered by automated unit and real-Chromium tests.
 
 ### HH-01 Profile deletion and Guest Reset disk cleanup
 
@@ -70,7 +70,7 @@ Published `@hansonhub/cli@0.1.0-beta.1` publicly to npm with `bin/hansonhub.cjs`
 
 ### Release publication and cross-OS hardware verification
 
-- **GitHub tagged binary release and npm OIDC binding**: `@hansonhub/cli@0.1.0-beta.1` is published to npm and [release.yml](../.github/workflows/release.yml) is wired for `v*` cross-OS binaries plus npm OIDC Trusted Publishing; linking `kxnghans/HansOnHub` (`release.yml`) under npm Trusted Publishing on `npmjs.com` and cutting the first `v0.1.0-beta.1` tag after PR #19 merges remain open.
+- **GitHub tagged binary release and npm OIDC binding**: `@hansonhub/cli@0.1.0-beta.1` is published to npm and [release.yml](../.github/workflows/release.yml) is wired for `v*` cross-OS binaries plus npm OIDC Trusted Publishing with a tag-vs-`package.json` version check; linking `kxnghans/HansOnHub` (`release.yml`) under npm Trusted Publishing on `npmjs.com` and bumping `package.json` before cutting the next `v0.1.0-beta.2` (or `v0.1.0`) tag remain open.
 - **Real macOS, Linux, and fresh Windows hardware checks**: GitHub Actions CI covers Ubuntu, macOS, and Windows ([ci.yml](../.github/workflows/ci.yml)), but physical macOS GUI/Touch ID `LaunchAgent` + Keychain prompts, desktop Linux `systemd --user` + `secret-tool` + no-Chrome cold-start, WSL, containers, and fresh Windows hosts still need hands-on verification.
 
 ### Remote pairing, live control plane, and Executor integration

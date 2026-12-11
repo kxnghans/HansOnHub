@@ -877,6 +877,9 @@ export class ContextPolicyCoordinator {
   }
 
   private bindPageTargetId(page: Page, targetId: string): void {
+    if (page.isClosed()) {
+      return;
+    }
     const previous = this.pageTargetIds.get(page);
     if (previous === targetId && this.assignedTargetIds.has(targetId)) {
       return;
@@ -1182,6 +1185,9 @@ export class ContextPolicyCoordinator {
     if (this.browserCdpSession) {
       try {
         const snapshot = await this.browserCdpSession.send("Target.getTargets");
+        if (page.isClosed()) {
+          return null;
+        }
         const unassignedPages: Array<{ targetId: string; url: string }> = [];
         for (const item of snapshot.targetInfos) {
           if (!item.targetId) {
@@ -1198,6 +1204,16 @@ export class ContextPolicyCoordinator {
             !this.operatorTargetIds.has(item.targetId)
           ) {
             unassignedPages.push({ targetId: item.targetId, url: item.url });
+          }
+        }
+
+        // If this page already has a bound targetId (for example after targetMetaById LRU
+        // eviction), return its refreshed metadata directly instead of matching another tab.
+        const knownId = this.pageTargetIds.get(page);
+        if (knownId) {
+          const refreshedKnown = this.targetMetaById.get(knownId);
+          if (refreshedKnown) {
+            return refreshedKnown;
           }
         }
 

@@ -856,6 +856,7 @@ export async function handleCliPairSubmit(form) {
         supabaseUrl: cfg.url,
         supabaseAnonKey: cfg.publishableKey,
         accessToken: freshSession.access_token,
+        cloudEnv: cfg.env === "qa" ? "qa" : "production",
       }),
     });
     if (!callbackResponse.ok) {

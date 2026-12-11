@@ -16,17 +16,32 @@ if (!fs.existsSync(cliEntry)) {
 }
 
 /**
- * Resolve the Bun binary from PATH, npm-installed Bun shims (Windows `bun.cmd`), or standard
- * `~/.bun/bin` install locations so `npx @hansonhub/cli` works across Windows, macOS, and Linux.
+ * Quote and escape a single argument for `cmd.exe /d /s /c` so spaces and shell metacharacters
+ * (`&`, `|`, `<`, `>`, `^`, `%`, `!`, `"`) are passed literally without command injection.
+ */
+function quoteCmdArg(arg) {
+  const str = String(arg);
+  const escaped = str
+    .replace(/(\\*)"/g, '$1$1\\"')
+    .replace(/(\\+)$/, "$1$1")
+    .replace(/%/g, "%%")
+    .replace(/!/g, "^!");
+  return `"${escaped}"`;
+}
+
+/**
+ * Resolve the Bun binary from PATH, npm-installed Bun shims (Windows `bun.cmd` -> `bun.exe`),
+ * or standard `~/.bun/bin` install locations so `npx @hansonhub/cli` works across Windows, macOS,
+ * and Linux without ever invoking Node's unsafe `shell: true` argument concatenation.
  */
 function resolveBunCandidates() {
   const candidates = [];
   const seen = new Set();
-  const add = (command, useShell = false) => {
-    const key = `${useShell ? "sh:" : "bin:"}${command}`;
+  const add = (command, isCmdShim = false) => {
+    const key = `${isCmdShim ? "cmd:" : "bin:"}${command}`;
     if (!seen.has(key)) {
       seen.add(key);
-      candidates.push({ command, useShell });
+      candidates.push({ command, isCmdShim });
     }
   };
 
@@ -65,7 +80,7 @@ function resolveBunCandidates() {
       }
     }
 
-    // Final Windows fallback for custom bun.cmd shims.
+    // Final Windows fallback for custom bun.cmd shims (executed via ComSpec with verbatim quoting).
     for (const dir of pathDirs) {
       const cmdPath = path.join(dir, "bun.cmd");
       if (fs.existsSync(cmdPath)) {
@@ -92,10 +107,17 @@ const args = [cliEntry, ...process.argv.slice(2)];
 let lastResult = null;
 
 for (const candidate of resolveBunCandidates()) {
-  const result = spawnSync(candidate.command, args, {
-    stdio: "inherit",
-    shell: candidate.useShell,
-  });
+  const result = candidate.isCmdShim
+    ? spawnSync(
+        process.env.ComSpec || "cmd.exe",
+        ["/d", "/s", "/c", `"${[candidate.command, ...args].map(quoteCmdArg).join(" ")}"`],
+        { stdio: "inherit", shell: false, windowsVerbatimArguments: true }
+      )
+    : spawnSync(candidate.command, args, {
+        stdio: "inherit",
+        shell: false,
+      });
+
   if (!result.error || result.error.code !== "ENOENT") {
     lastResult = result;
     break;
