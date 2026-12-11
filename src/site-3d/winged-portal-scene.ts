@@ -104,9 +104,9 @@ const SPHERE_CENTER = new Vector3(1.52, 0.0, 0.0);
 const SPHERE_RADIUS = 1.48;
 
 const PANE_ANCHORS: Record<SessionKey, Vector3> = {
-  read: new Vector3(1.46, 0.82, 0.14),
+  read: new Vector3(1.46, 0.72, 0.14),
   approve: new Vector3(1.58, 0.0, -0.04),
-  block: new Vector3(1.46, -0.82, 0.12),
+  block: new Vector3(1.46, -0.72, 0.12),
 };
 
 interface BrowserCardSpec {
@@ -305,513 +305,6 @@ function traceRoundedRect(
   ctx.closePath();
 }
 
-function drawReadCardBody(
-  ctx: CanvasRenderingContext2D,
-  toneColor: Color,
-  isLight: boolean
-): void {
-  const panelFill = isLight ? "rgba(255, 255, 255, 0.72)" : "rgba(255, 255, 255, 0.055)";
-  const panelStroke = isLight ? "rgba(11, 24, 30, 0.11)" : "rgba(255, 255, 255, 0.12)";
-  const barStrong = isLight ? "rgba(11, 24, 30, 0.22)" : "rgba(232, 246, 244, 0.26)";
-  const barSoft = isLight ? "rgba(11, 24, 30, 0.11)" : "rgba(232, 246, 244, 0.13)";
-
-  // Left panel: luminous sea-glass sparkline chart card.
-  const lx = 18;
-  const ly = 84;
-  const lw = 242;
-  const lh = 162;
-  traceRoundedRect(ctx, lx, ly, lw, lh, 15);
-  ctx.fillStyle = panelFill;
-  ctx.fill();
-  ctx.strokeStyle = panelStroke;
-  ctx.lineWidth = 1.5;
-  ctx.stroke();
-
-  // Mini panel header bar + live upward trend pill.
-  traceRoundedRect(ctx, lx + 16, ly + 18, 76, 9, 4.5);
-  ctx.fillStyle = barStrong;
-  ctx.fill();
-  traceRoundedRect(ctx, lx + 16, ly + 33, 46, 6.5, 3.25);
-  ctx.fillStyle = barSoft;
-  ctx.fill();
-
-  traceRoundedRect(ctx, lx + lw - 62, ly + 15, 46, 20, 10);
-  ctx.fillStyle = colorToRgba(toneColor, isLight ? 0.16 : 0.22);
-  ctx.fill();
-  ctx.strokeStyle = colorToRgba(toneColor, isLight ? 0.45 : 0.55);
-  ctx.lineWidth = 1.25;
-  ctx.stroke();
-  ctx.fillStyle = colorToRgba(toneColor, 1);
-  ctx.beginPath();
-  ctx.arc(lx + lw - 49, ly + 25, 3.5, 0, Math.PI * 2);
-  ctx.fill();
-  traceRoundedRect(ctx, lx + lw - 41, ly + 22.5, 17, 5, 2.5);
-  ctx.fillStyle = colorToRgba(toneColor, isLight ? 0.85 : 0.92);
-  ctx.fill();
-
-  // Subtle horizontal guide lines inside sparkline area.
-  ctx.strokeStyle = isLight ? "rgba(11, 24, 30, 0.06)" : "rgba(255, 255, 255, 0.07)";
-  ctx.lineWidth = 1;
-  for (const gy of [ly + 82, ly + 116]) {
-    ctx.beginPath();
-    ctx.moveTo(lx + 16, gy);
-    ctx.lineTo(lx + lw - 16, gy);
-    ctx.stroke();
-  }
-
-  // Smooth rising sparkline curve + luminous area gradient underneath.
-  const pts: readonly [number, number][] = [
-    [lx + 18, ly + 132],
-    [lx + 58, ly + 118],
-    [lx + 96, ly + 124],
-    [lx + 138, ly + 90],
-    [lx + 180, ly + 98],
-    [lx + 222, ly + 62],
-  ];
-
-  const traceSparkline = () => {
-    const first = pts[0]!;
-    ctx.moveTo(first[0], first[1]);
-    for (let i = 1; i < pts.length; i += 1) {
-      const prev = pts[i - 1]!;
-      const curr = pts[i]!;
-      const midX = (prev[0] + curr[0]) * 0.5;
-      ctx.bezierCurveTo(midX, prev[1], midX, curr[1], curr[0], curr[1]);
-    }
-  };
-
-  ctx.save();
-  ctx.beginPath();
-  traceSparkline();
-  const lastPt = pts[pts.length - 1]!;
-  const firstPt = pts[0]!;
-  ctx.lineTo(lastPt[0], ly + lh - 12);
-  ctx.lineTo(firstPt[0], ly + lh - 12);
-  ctx.closePath();
-  const areaGrad = ctx.createLinearGradient(0, ly + 56, 0, ly + lh - 12);
-  areaGrad.addColorStop(0, colorToRgba(toneColor, isLight ? 0.3 : 0.36));
-  areaGrad.addColorStop(1, colorToRgba(toneColor, 0.01));
-  ctx.fillStyle = areaGrad;
-  ctx.fill();
-  ctx.restore();
-
-  ctx.save();
-  ctx.beginPath();
-  traceSparkline();
-  ctx.strokeStyle = colorToRgba(toneColor, 1);
-  ctx.lineWidth = 3.5;
-  ctx.lineCap = "round";
-  ctx.lineJoin = "round";
-  ctx.shadowColor = colorToRgba(toneColor, isLight ? 0.35 : 0.72);
-  ctx.shadowBlur = 10;
-  ctx.stroke();
-  ctx.restore();
-
-  // Glowing endpoint node on the sparkline peak.
-  ctx.fillStyle = colorToRgba(toneColor, isLight ? 0.26 : 0.34);
-  ctx.beginPath();
-  ctx.arc(lastPt[0], lastPt[1], 10, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = isLight ? colorToRgba(toneColor, 1) : "#effffb";
-  ctx.beginPath();
-  ctx.arc(lastPt[0], lastPt[1], 4.5, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Right column: 2 tidy floating row cards with tiny status pills.
-  const rx = 272;
-  const rw = 222;
-  const rowH = 75;
-  const rows: readonly { y: number; bar1: number; bar2: number; pillW: number }[] = [
-    { y: 84, bar1: 88, bar2: 58, pillW: 44 },
-    { y: 171, bar1: 76, bar2: 66, pillW: 44 },
-  ];
-
-  for (const row of rows) {
-    traceRoundedRect(ctx, rx, row.y, rw, rowH, 14);
-    ctx.fillStyle = panelFill;
-    ctx.fill();
-    ctx.strokeStyle = panelStroke;
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-
-    // Left circular sea-glass icon dot.
-    const iconX = rx + 26;
-    const iconY = row.y + rowH * 0.5;
-    ctx.fillStyle = colorToRgba(toneColor, isLight ? 0.16 : 0.22);
-    ctx.beginPath();
-    ctx.arc(iconX, iconY, 13, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = colorToRgba(toneColor, 1);
-    ctx.beginPath();
-    ctx.arc(iconX, iconY, 4.5, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Two crisp row bars.
-    traceRoundedRect(ctx, rx + 50, row.y + 23, row.bar1, 10, 5);
-    ctx.fillStyle = barStrong;
-    ctx.fill();
-    traceRoundedRect(ctx, rx + 50, row.y + 41, row.bar2, 7.5, 3.75);
-    ctx.fillStyle = barSoft;
-    ctx.fill();
-
-    // Tiny luminous status pill on right.
-    const px = rx + rw - row.pillW - 14;
-    const py = row.y + (rowH - 22) * 0.5;
-    traceRoundedRect(ctx, px, py, row.pillW, 22, 11);
-    ctx.fillStyle = colorToRgba(toneColor, isLight ? 0.18 : 0.24);
-    ctx.fill();
-    ctx.strokeStyle = colorToRgba(toneColor, isLight ? 0.48 : 0.58);
-    ctx.lineWidth = 1.25;
-    ctx.stroke();
-    traceRoundedRect(ctx, px + 11, py + 8.5, row.pillW - 22, 5, 2.5);
-    ctx.fillStyle = colorToRgba(toneColor, 1);
-    ctx.fill();
-  }
-}
-
-function drawWalletCardBody(
-  ctx: CanvasRenderingContext2D,
-  toneColor: Color,
-  isLight: boolean,
-  decision: ApproveDecision
-): void {
-  const panelFill = isLight ? "rgba(255, 255, 255, 0.72)" : "rgba(255, 255, 255, 0.055)";
-  const panelStroke = isLight ? "rgba(11, 24, 30, 0.11)" : "rgba(255, 255, 255, 0.12)";
-  const barStrong = isLight ? "rgba(11, 24, 30, 0.22)" : "rgba(232, 246, 244, 0.28)";
-  const barSoft = isLight ? "rgba(11, 24, 30, 0.11)" : "rgba(232, 246, 244, 0.14)";
-
-  // Left panel: sleek miniature payment card with metallic EMV chip block.
-  const cx = 18;
-  const cy = 84;
-  const cw = 256;
-  const ch = 162;
-
-  ctx.save();
-  traceRoundedRect(ctx, cx, cy, cw, ch, 16);
-  ctx.clip();
-
-  const cardGrad = ctx.createLinearGradient(cx, cy, cx + cw, cy + ch);
-  if (isLight) {
-    cardGrad.addColorStop(0, colorToRgba(toneColor, 0.22));
-    cardGrad.addColorStop(0.55, "rgba(255, 255, 255, 0.85)");
-    cardGrad.addColorStop(1, colorToRgba(toneColor, 0.14));
-  } else {
-    cardGrad.addColorStop(0, colorToRgba(toneColor, 0.28));
-    cardGrad.addColorStop(0.55, "rgba(20, 32, 38, 0.72)");
-    cardGrad.addColorStop(1, colorToRgba(toneColor, 0.14));
-  }
-  ctx.fillStyle = cardGrad;
-  ctx.fillRect(cx, cy, cw, ch);
-
-  // Subtle diagonal optical card sheen.
-  const glint = ctx.createLinearGradient(cx, cy, cx + cw * 0.75, cy + ch * 0.6);
-  glint.addColorStop(0, isLight ? "rgba(255, 255, 255, 0.55)" : "rgba(255, 255, 255, 0.11)");
-  glint.addColorStop(1, "rgba(255, 255, 255, 0)");
-  ctx.fillStyle = glint;
-  ctx.fillRect(cx, cy, cw, ch);
-  ctx.restore();
-
-  traceRoundedRect(ctx, cx, cy, cw, ch, 16);
-  ctx.strokeStyle = colorToRgba(toneColor, isLight ? 0.42 : 0.48);
-  ctx.lineWidth = 1.6;
-  ctx.stroke();
-
-  // Metallic EMV chip block top-left with inner trace lines.
-  const chipX = cx + 22;
-  const chipY = cy + 22;
-  const chipW = 46;
-  const chipH = 34;
-  const chipGrad = ctx.createLinearGradient(chipX, chipY, chipX + chipW, chipY + chipH);
-  chipGrad.addColorStop(0, colorToRgba(toneColor, isLight ? 0.55 : 0.72));
-  chipGrad.addColorStop(1, colorToRgba(toneColor, isLight ? 0.28 : 0.38));
-  traceRoundedRect(ctx, chipX, chipY, chipW, chipH, 7);
-  ctx.fillStyle = chipGrad;
-  ctx.fill();
-  ctx.strokeStyle = isLight ? "rgba(11, 24, 30, 0.24)" : "rgba(255, 255, 255, 0.34)";
-  ctx.lineWidth = 1.2;
-  ctx.stroke();
-
-  ctx.strokeStyle = isLight ? "rgba(11, 24, 30, 0.24)" : "rgba(10, 18, 22, 0.45)";
-  ctx.lineWidth = 1.1;
-  ctx.beginPath();
-  ctx.moveTo(chipX + 15, chipY + 2);
-  ctx.lineTo(chipX + 15, chipY + chipH - 2);
-  ctx.moveTo(chipX + 31, chipY + 2);
-  ctx.lineTo(chipX + 31, chipY + chipH - 2);
-  ctx.moveTo(chipX + 2, chipY + chipH * 0.5);
-  ctx.lineTo(chipX + chipW - 2, chipY + chipH * 0.5);
-  ctx.stroke();
-
-  // Minimalist contactless wave arcs top-right of mini card.
-  const waveX = cx + cw - 34;
-  const waveY = cy + 39;
-  ctx.strokeStyle = colorToRgba(toneColor, isLight ? 0.72 : 0.82);
-  ctx.lineWidth = 2.2;
-  ctx.lineCap = "round";
-  for (const r of [7, 13, 19]) {
-    ctx.beginPath();
-    ctx.arc(waveX, waveY, r, -Math.PI * 0.32, Math.PI * 0.32);
-    ctx.stroke();
-  }
-
-  // Card digits silhouette (masked dots + crisp bar groups) + cardholder bar.
-  ctx.fillStyle = isLight ? "rgba(11, 24, 30, 0.42)" : "rgba(244, 250, 249, 0.62)";
-  for (let d = 0; d < 4; d += 1) {
-    ctx.beginPath();
-    ctx.arc(cx + 27 + d * 11, cy + 96, 3.2, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  traceRoundedRect(ctx, cx + 80, cy + 91.5, 48, 9, 4.5);
-  ctx.fillStyle = barStrong;
-  ctx.fill();
-  traceRoundedRect(ctx, cx + 140, cy + 91.5, 48, 9, 4.5);
-  ctx.fillStyle = barSoft;
-  ctx.fill();
-
-  traceRoundedRect(ctx, cx + 22, cy + 124, 108, 8, 4);
-  ctx.fillStyle = barSoft;
-  ctx.fill();
-  traceRoundedRect(ctx, cx + cw - 58, cy + 122, 36, 12, 6);
-  ctx.fillStyle = colorToRgba(toneColor, isLight ? 0.34 : 0.42);
-  ctx.fill();
-
-  // Right panel: summary metric bars + crisp glowing action button silhouette.
-  const rx = 286;
-  const ry = 84;
-  const rw = 208;
-  const rh = 162;
-  traceRoundedRect(ctx, rx, ry, rw, rh, 16);
-  ctx.fillStyle = panelFill;
-  ctx.fill();
-  ctx.strokeStyle = panelStroke;
-  ctx.lineWidth = 1.5;
-  ctx.stroke();
-
-  // Amount / transfer summary silhouette.
-  traceRoundedRect(ctx, rx + 18, ry + 22, 114, 15, 7.5);
-  ctx.fillStyle = isLight ? "rgba(11, 24, 30, 0.28)" : "rgba(244, 250, 249, 0.36)";
-  ctx.fill();
-  traceRoundedRect(ctx, rx + 18, ry + 48, 84, 8.5, 4.25);
-  ctx.fillStyle = barSoft;
-  ctx.fill();
-  traceRoundedRect(ctx, rx + 18, ry + 64, 58, 7, 3.5);
-  ctx.fillStyle = barSoft;
-  ctx.fill();
-
-  // Tone indicator dot top-right of right panel.
-  ctx.fillStyle = colorToRgba(toneColor, isLight ? 0.24 : 0.3);
-  ctx.beginPath();
-  ctx.arc(rx + rw - 28, ry + 30, 11, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = colorToRgba(toneColor, 1);
-  ctx.beginPath();
-  ctx.arc(rx + rw - 28, ry + 30, 4.5, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Glowing action button (amber pending -> sea-glass ✓ on approved -> crimson ✕ on denied).
-  const bx = rx + 16;
-  const by = ry + 94;
-  const bw = rw - 32;
-  const bh = 50;
-
-  ctx.save();
-  ctx.shadowColor = colorToRgba(toneColor, isLight ? 0.32 : 0.65);
-  ctx.shadowBlur = 16;
-  traceRoundedRect(ctx, bx, by, bw, bh, 14);
-  const btnGrad = ctx.createLinearGradient(bx, by, bx + bw, by + bh);
-  btnGrad.addColorStop(0, colorToRgba(toneColor, isLight ? 0.94 : 0.92));
-  btnGrad.addColorStop(1, colorToRgba(toneColor, isLight ? 0.78 : 0.68));
-  ctx.fillStyle = btnGrad;
-  ctx.fill();
-  ctx.restore();
-
-  // Smooth top-down optical highlight inside the action button (seamless, zero hard seam).
-  ctx.save();
-  traceRoundedRect(ctx, bx + 1.5, by + 1.5, bw - 3, bh - 3, 13);
-  ctx.clip();
-  const btnSheen = ctx.createLinearGradient(0, by, 0, by + bh * 0.58);
-  btnSheen.addColorStop(0, "rgba(255, 255, 255, 0.28)");
-  btnSheen.addColorStop(1, "rgba(255, 255, 255, 0)");
-  ctx.fillStyle = btnSheen;
-  ctx.fillRect(bx, by, bw, bh * 0.58);
-  ctx.restore();
-
-  const iconCx = bx + 32;
-  const iconCy = by + bh * 0.5;
-  const fgInk = isLight ? "#ffffff" : "#071316";
-
-  // Crisp icon badge inside button matching pending / approved / denied state.
-  ctx.fillStyle = isLight ? "rgba(255, 255, 255, 0.26)" : "rgba(7, 19, 22, 0.22)";
-  ctx.beginPath();
-  ctx.arc(iconCx, iconCy, 14, 0, Math.PI * 2);
-  ctx.fill();
-
-  ctx.strokeStyle = fgInk;
-  ctx.lineWidth = 3;
-  ctx.lineCap = "round";
-  ctx.lineJoin = "round";
-
-  if (decision === "approved") {
-    // Crisp checkmark ✓ badge.
-    ctx.beginPath();
-    ctx.moveTo(iconCx - 6, iconCy + 0.5);
-    ctx.lineTo(iconCx - 1.5, iconCy + 5.5);
-    ctx.lineTo(iconCx + 7, iconCy - 5);
-    ctx.stroke();
-  } else if (decision === "denied") {
-    // Crisp cross ✕ badge.
-    ctx.beginPath();
-    ctx.moveTo(iconCx - 5.5, iconCy - 5.5);
-    ctx.lineTo(iconCx + 5.5, iconCy + 5.5);
-    ctx.moveTo(iconCx + 5.5, iconCy - 5.5);
-    ctx.lineTo(iconCx - 5.5, iconCy + 5.5);
-    ctx.stroke();
-  } else {
-    // Crisp pending hold / confirm ring + dot.
-    ctx.beginPath();
-    ctx.arc(iconCx, iconCy, 6.5, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.fillStyle = fgInk;
-    ctx.beginPath();
-    ctx.arc(iconCx, iconCy, 2.2, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  // Sleek button label silhouette bar beside the icon badge.
-  traceRoundedRect(ctx, bx + 58, iconCy - 5, bw - 78, 10, 5);
-  ctx.fillStyle = isLight ? "rgba(255, 255, 255, 0.9)" : "rgba(7, 19, 22, 0.78)";
-  ctx.fill();
-}
-
-function drawMailCardBody(
-  ctx: CanvasRenderingContext2D,
-  toneColor: Color,
-  isLight: boolean
-): void {
-  const rowFill = isLight ? "rgba(255, 255, 255, 0.7)" : "rgba(255, 255, 255, 0.055)";
-  const rowStroke = isLight ? "rgba(11, 24, 30, 0.10)" : "rgba(255, 255, 255, 0.11)";
-  const barStrong = isLight ? "rgba(11, 24, 30, 0.22)" : "rgba(232, 246, 244, 0.26)";
-  const barSoft = isLight ? "rgba(11, 24, 30, 0.11)" : "rgba(232, 246, 244, 0.14)";
-
-  // 3 clean miniature inbox rows with avatar dots.
-  const rows: readonly { senderW: number; subjectW: number; avatarAlpha: number }[] = [
-    { senderW: 112, subjectW: 214, avatarAlpha: 0.42 },
-    { senderW: 94, subjectW: 190, avatarAlpha: 0.3 },
-    { senderW: 124, subjectW: 176, avatarAlpha: 0.24 },
-  ];
-
-  const startX = 18;
-  const rowW = 476;
-  const rowH = 46;
-  const rowGap = 12;
-
-  rows.forEach((row, idx) => {
-    const ry = 84 + idx * (rowH + rowGap);
-    traceRoundedRect(ctx, startX, ry, rowW, rowH, 12);
-    ctx.fillStyle = rowFill;
-    ctx.fill();
-    ctx.strokeStyle = rowStroke;
-    ctx.lineWidth = 1.3;
-    ctx.stroke();
-
-    // Circular inbox avatar dot.
-    const ax = startX + 25;
-    const ay = ry + rowH * 0.5;
-    ctx.fillStyle = colorToRgba(toneColor, isLight ? row.avatarAlpha : row.avatarAlpha + 0.08);
-    ctx.beginPath();
-    ctx.arc(ax, ay, 11.5, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Sender & subject preview bars.
-    traceRoundedRect(ctx, startX + 48, ry + 12, row.senderW, 8.5, 4.25);
-    ctx.fillStyle = barStrong;
-    ctx.fill();
-    traceRoundedRect(ctx, startX + 48, ry + 26.5, row.subjectW, 7, 3.5);
-    ctx.fillStyle = barSoft;
-    ctx.fill();
-  });
-
-  // Subtle translucent crimson frosted glass veil over the inbox rows.
-  const vx = 14;
-  const vy = 80;
-  const vw = 484;
-  const vh = 170;
-  ctx.save();
-  traceRoundedRect(ctx, vx, vy, vw, vh, 16);
-  ctx.clip();
-
-  const veilGrad = ctx.createLinearGradient(vx, vy, vx + vw, vy + vh);
-  if (isLight) {
-    veilGrad.addColorStop(0, colorToRgba(toneColor, 0.05));
-    veilGrad.addColorStop(0.55, colorToRgba(toneColor, 0.12));
-    veilGrad.addColorStop(1, colorToRgba(toneColor, 0.2));
-  } else {
-    veilGrad.addColorStop(0, colorToRgba(toneColor, 0.08));
-    veilGrad.addColorStop(0.55, colorToRgba(toneColor, 0.16));
-    veilGrad.addColorStop(1, colorToRgba(toneColor, 0.28));
-  }
-  ctx.fillStyle = veilGrad;
-  ctx.fillRect(vx, vy, vw, vh);
-
-  // Diagonal frosted glass sheen line across the sealed veil.
-  const frostSheen = ctx.createLinearGradient(vx + 60, vy, vx + 320, vy + vh);
-  frostSheen.addColorStop(0, "rgba(255, 255, 255, 0)");
-  frostSheen.addColorStop(0.5, isLight ? "rgba(255, 255, 255, 0.24)" : "rgba(255, 255, 255, 0.06)");
-  frostSheen.addColorStop(1, "rgba(255, 255, 255, 0)");
-  ctx.fillStyle = frostSheen;
-  ctx.fillRect(vx, vy, vw, vh);
-  ctx.restore();
-
-  traceRoundedRect(ctx, vx, vy, vw, vh, 16);
-  ctx.strokeStyle = colorToRgba(toneColor, isLight ? 0.3 : 0.36);
-  ctx.lineWidth = 1.5;
-  ctx.stroke();
-
-  // Crisp minimalist padlock medallion on the right signaling sealed access.
-  const lockCx = 426;
-  const lockCy = 165;
-  const lockGlow = ctx.createRadialGradient(lockCx, lockCy, 8, lockCx, lockCy, 56);
-  lockGlow.addColorStop(0, colorToRgba(toneColor, isLight ? 0.32 : 0.45));
-  lockGlow.addColorStop(1, colorToRgba(toneColor, 0));
-  ctx.fillStyle = lockGlow;
-  ctx.beginPath();
-  ctx.arc(lockCx, lockCy, 56, 0, Math.PI * 2);
-  ctx.fill();
-
-  ctx.fillStyle = isLight ? "rgba(255, 248, 250, 0.92)" : "rgba(24, 12, 18, 0.86)";
-  ctx.beginPath();
-  ctx.arc(lockCx, lockCy, 38, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.strokeStyle = colorToRgba(toneColor, isLight ? 0.78 : 0.86);
-  ctx.lineWidth = 2.2;
-  ctx.stroke();
-
-  // Padlock shackle arch.
-  ctx.strokeStyle = colorToRgba(toneColor, 1);
-  ctx.lineWidth = 4.4;
-  ctx.lineCap = "round";
-  ctx.beginPath();
-  ctx.arc(lockCx, lockCy - 6, 11.5, Math.PI, 0, false);
-  ctx.lineTo(lockCx + 11.5, lockCy + 1);
-  ctx.moveTo(lockCx - 11.5, lockCy - 6);
-  ctx.lineTo(lockCx - 11.5, lockCy + 1);
-  ctx.stroke();
-
-  // Padlock rounded body.
-  traceRoundedRect(ctx, lockCx - 17, lockCy - 1, 34, 24, 6);
-  ctx.fillStyle = colorToRgba(toneColor, 1);
-  ctx.fill();
-
-  // Crisp minimalist keyhole dot + short stem.
-  const keyholeInk = isLight ? "#ffffff" : "#180c12";
-  ctx.fillStyle = keyholeInk;
-  ctx.beginPath();
-  ctx.arc(lockCx, lockCy + 9, 3.3, 0, Math.PI * 2);
-  ctx.fill();
-  traceRoundedRect(ctx, lockCx - 1.6, lockCy + 10.5, 3.2, 6.5, 1.5);
-  ctx.fill();
-}
-
 function drawBrowserCardTexture(
   ctx: CanvasRenderingContext2D,
   key: SessionKey,
@@ -823,7 +316,7 @@ function drawBrowserCardTexture(
   const isLight = palette.isLight;
   const spec = BROWSER_CARD_SPECS[key];
 
-  // Resolve card accent tone (wallet.com shifts amber -> sea-glass on approve, crimson on deny).
+  // Resolve semantic accent tone (wallet.com shifts amber -> sea-glass on approve, crimson on deny).
   let toneColor = palette.accent;
   if (key === "approve") {
     if (decision === "approved") toneColor = palette.accent;
@@ -838,122 +331,125 @@ function drawBrowserCardTexture(
   traceRoundedRect(ctx, 4, 4, w - 8, h - 8, 28);
   ctx.clip();
 
-  // Rich frosted glass surface backing for crisp readability over 3D sphere & light/dark backgrounds.
-  ctx.fillStyle = isLight ? "rgba(250, 253, 254, 0.92)" : "rgba(10, 18, 23, 0.84)";
+  // Plain, refined frosted-glass surface backing for clean legibility over the 3D sanctuary.
+  ctx.fillStyle = isLight ? "rgba(252, 254, 255, 0.90)" : "rgba(11, 20, 25, 0.80)";
   ctx.fillRect(0, 0, w, h);
 
-  // Subtle diagonal optical sheen + tone wash.
-  const sheenGrad = ctx.createLinearGradient(0, 0, w * 0.88, h);
+  // Gentle diagonal optical glass sheen + soft right-side tone wash.
+  const sheenGrad = ctx.createLinearGradient(0, 0, w, h);
   if (isLight) {
-    sheenGrad.addColorStop(0, "rgba(255, 255, 255, 0.65)");
+    sheenGrad.addColorStop(0, "rgba(255, 255, 255, 0.72)");
     sheenGrad.addColorStop(0.55, "rgba(232, 241, 244, 0.14)");
-    sheenGrad.addColorStop(1, colorToRgba(toneColor, 0.09));
+    sheenGrad.addColorStop(1, colorToRgba(toneColor, 0.1));
   } else {
-    sheenGrad.addColorStop(0, "rgba(255, 255, 255, 0.07)");
+    sheenGrad.addColorStop(0, "rgba(255, 255, 255, 0.08)");
     sheenGrad.addColorStop(0.55, "rgba(255, 255, 255, 0.015)");
     sheenGrad.addColorStop(1, colorToRgba(toneColor, 0.14));
   }
   ctx.fillStyle = sheenGrad;
   ctx.fillRect(0, 0, w, h);
 
-  const cornerGlow = ctx.createRadialGradient(w - 36, 36, 4, w - 36, 36, 200);
-  cornerGlow.addColorStop(0, colorToRgba(toneColor, isLight ? 0.14 : 0.24));
-  cornerGlow.addColorStop(1, colorToRgba(toneColor, 0));
-  ctx.fillStyle = cornerGlow;
+  // Soft radial glow behind the right-side status indicator.
+  const cy = h * 0.5;
+  const rightGlow = ctx.createRadialGradient(w - 46, cy, 4, w - 46, cy, 130);
+  rightGlow.addColorStop(0, colorToRgba(toneColor, isLight ? 0.15 : 0.24));
+  rightGlow.addColorStop(1, colorToRgba(toneColor, 0));
+  ctx.fillStyle = rightGlow;
   ctx.fillRect(0, 0, w, h);
 
-  // Compact browser header strip (zero wasted top gap): window dots + URL address pill + status pip.
-  const headerH = 72;
-  ctx.fillStyle = isLight ? "rgba(11, 24, 30, 0.04)" : "rgba(255, 255, 255, 0.045)";
-  ctx.fillRect(0, 0, w, headerH);
-
-  // 3 clean window dots top-left.
-  ctx.fillStyle = isLight ? "rgba(11, 24, 30, 0.32)" : "rgba(232, 246, 244, 0.46)";
-  for (let d = 0; d < 3; d += 1) {
-    ctx.beginPath();
-    ctx.arc(26 + d * 17, 38, 5.4, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  // Sleek recessed browser URL address pill containing bold emoji + domain.
-  const pillX = 78;
-  const pillY = 13;
-  const pillW = 376;
-  const pillH = 50;
-  traceRoundedRect(ctx, pillX, pillY, pillW, pillH, 15);
-  ctx.fillStyle = isLight ? "rgba(11, 24, 30, 0.07)" : "rgba(4, 9, 13, 0.64)";
-  ctx.fill();
-  ctx.strokeStyle = colorToRgba(toneColor, isLight ? 0.38 : 0.38);
-  ctx.lineWidth = 1.5;
+  // Soft top specular highlight hairline across the inner top bevel.
+  const topHighlight = ctx.createLinearGradient(28, 0, w - 28, 0);
+  topHighlight.addColorStop(0, "rgba(255, 255, 255, 0)");
+  topHighlight.addColorStop(
+    0.5,
+    isLight ? "rgba(255, 255, 255, 0.85)" : "rgba(255, 255, 255, 0.26)"
+  );
+  topHighlight.addColorStop(1, "rgba(255, 255, 255, 0)");
+  ctx.strokeStyle = topHighlight;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(28, 7);
+  ctx.lineTo(w - 28, 7);
   ctx.stroke();
 
-  const emojiFont = '29px "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif';
-  const domainFont = '700 31px "Inter", "Segoe UI", system-ui, -apple-system, sans-serif';
-  const gap = 10;
-
-  ctx.font = emojiFont;
-  const emojiW = Math.min(36, ctx.measureText(spec.emoji).width);
-  ctx.font = domainFont;
-  const domainW = Math.min(pillW - emojiW - gap - 26, ctx.measureText(spec.domain).width);
-  const startTextX = pillX + (pillW - (emojiW + gap + domainW)) * 0.5;
-  const textCy = pillY + pillH * 0.5 + 1;
-
+  // Left: vibrant emoji + bold clean domain centered vertically.
+  const emojiFont = '36px "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif';
+  const domainFont = '700 38px "Inter", "Segoe UI", system-ui, -apple-system, sans-serif';
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
-  ctx.fillStyle = isLight ? "#0b161c" : "#f5fbfa";
+
   ctx.save();
   ctx.font = emojiFont;
+  ctx.fillStyle = isLight ? "#0b161c" : "#f5fbfa";
   if (isLight) {
-    ctx.shadowColor = "rgba(11, 24, 30, 0.24)";
+    ctx.shadowColor = "rgba(11, 24, 30, 0.22)";
     ctx.shadowBlur = 2.5;
   }
-  ctx.fillText(spec.emoji, startTextX, textCy);
+  ctx.fillText(spec.emoji, 34, cy + 1);
   ctx.restore();
 
   ctx.font = domainFont;
-  ctx.fillText(spec.domain, startTextX + emojiW + gap, textCy, pillW - emojiW - gap - 22);
+  ctx.fillStyle = isLight ? "#0b161c" : "#f5fbfa";
+  const maxDomainW = key === "approve" && decision !== "pending" ? w - 196 : w - 166;
+  ctx.fillText(spec.domain, 88, cy + 1, maxDomainW);
 
-  // Glowing tone status pip top-right.
-  const dotX = w - 30;
-  const dotY = 38;
-  const dotGlow = ctx.createRadialGradient(dotX, dotY, 2, dotX, dotY, 17);
-  dotGlow.addColorStop(0, colorToRgba(toneColor, isLight ? 0.5 : 0.72));
-  dotGlow.addColorStop(1, colorToRgba(toneColor, 0));
-  ctx.fillStyle = dotGlow;
-  ctx.beginPath();
-  ctx.arc(dotX, dotY, 17, 0, Math.PI * 2);
-  ctx.fill();
+  // Right: crisp ✓ / ✕ pill on wallet.com when approved/denied, otherwise glowing status dot.
+  if (key === "approve" && (decision === "approved" || decision === "denied")) {
+    const pillW = 58;
+    const pillH = 44;
+    const pillX = w - 28 - pillW;
+    const pillY = cy - pillH * 0.5;
+    const iconCx = pillX + pillW * 0.5;
 
-  ctx.fillStyle = colorToRgba(toneColor, 1);
-  ctx.beginPath();
-  ctx.arc(dotX, dotY, 6.2, 0, Math.PI * 2);
-  ctx.fill();
+    traceRoundedRect(ctx, pillX, pillY, pillW, pillH, 22);
+    ctx.fillStyle = colorToRgba(toneColor, isLight ? 0.16 : 0.24);
+    ctx.fill();
+    ctx.strokeStyle = colorToRgba(toneColor, isLight ? 0.58 : 0.72);
+    ctx.lineWidth = 2;
+    ctx.stroke();
 
-  ctx.fillStyle = "rgba(255, 255, 255, 0.72)";
-  ctx.beginPath();
-  ctx.arc(dotX - 1.8, dotY - 1.8, 1.8, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Crisp hairline header divider.
-  ctx.strokeStyle = isLight ? "rgba(11, 24, 30, 0.11)" : "rgba(255, 255, 255, 0.12)";
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.moveTo(14, headerH);
-  ctx.lineTo(w - 14, headerH);
-  ctx.stroke();
-
-  // Mini visual page body filling the card cleanly beneath the header.
-  if (key === "read") {
-    drawReadCardBody(ctx, toneColor, isLight);
-  } else if (key === "approve") {
-    drawWalletCardBody(ctx, toneColor, isLight, decision);
+    ctx.strokeStyle = isLight ? colorToRgba(toneColor, 1) : "#f5fbfa";
+    ctx.lineWidth = 3.5;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    if (decision === "approved") {
+      ctx.beginPath();
+      ctx.moveTo(iconCx - 8.5, cy + 0.5);
+      ctx.lineTo(iconCx - 2, cy + 7);
+      ctx.lineTo(iconCx + 9, cy - 6.5);
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.moveTo(iconCx - 7, cy - 7);
+      ctx.lineTo(iconCx + 7, cy + 7);
+      ctx.moveTo(iconCx + 7, cy - 7);
+      ctx.lineTo(iconCx - 7, cy + 7);
+      ctx.stroke();
+    }
   } else {
-    drawMailCardBody(ctx, toneColor, isLight);
+    const dotX = w - 42;
+    const dotGlow = ctx.createRadialGradient(dotX, cy, 2, dotX, cy, 22);
+    dotGlow.addColorStop(0, colorToRgba(toneColor, isLight ? 0.48 : 0.7));
+    dotGlow.addColorStop(1, colorToRgba(toneColor, 0));
+    ctx.fillStyle = dotGlow;
+    ctx.beginPath();
+    ctx.arc(dotX, cy, 22, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = colorToRgba(toneColor, 1);
+    ctx.beginPath();
+    ctx.arc(dotX, cy, 8.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = "rgba(255, 255, 255, 0.72)";
+    ctx.beginPath();
+    ctx.arc(dotX - 2.3, cy - 2.3, 2.3, 0, Math.PI * 2);
+    ctx.fill();
   }
 
-  // Delicate inner specular hairline border.
+  // Delicate inner specular hairline border with subtle semantic tint.
   traceRoundedRect(ctx, 5, 5, w - 10, h - 10, 27);
-  ctx.strokeStyle = isLight ? "rgba(11, 24, 30, 0.11)" : "rgba(255, 255, 255, 0.15)";
+  ctx.strokeStyle = isLight ? "rgba(11, 24, 30, 0.12)" : "rgba(255, 255, 255, 0.16)";
   ctx.lineWidth = 2;
   ctx.stroke();
 
@@ -1454,26 +950,26 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
 
   const paneRigs: Record<SessionKey, PaneRig> = {} as Record<SessionKey, PaneRig>;
   const paneHitMeshes: Mesh[] = [];
-  const paneGeom = new ExtrudeGeometry(roundedRectShape(1.24, 0.64, 0.088), {
-    depth: 0.034,
+  const paneGeom = new ExtrudeGeometry(roundedRectShape(1.24, 0.33, 0.075), {
+    depth: 0.032,
     bevelEnabled: true,
-    bevelThickness: 0.013,
-    bevelSize: 0.012,
+    bevelThickness: 0.012,
+    bevelSize: 0.011,
     bevelSegments: 2,
   });
-  paneGeom.translate(0, 0, -0.017);
+  paneGeom.translate(0, 0, -0.016);
 
-  // Flush front plane matching 512x264 CanvasTexture aspect ratio (1.20 / 0.62 = 1.9355).
-  const paneFaceGeom = new PlaneGeometry(1.2, 0.62);
+  // Flush front plane matching 512x132 CanvasTexture aspect ratio (1.20 / 0.31 = 3.871).
+  const paneFaceGeom = new PlaneGeometry(1.2, 0.31);
   const maxAnisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
 
   // Thin specular rim hugging the exact beveled edge of the glass pane (avoids double-box outline clash).
-  const paneEdgePoints = roundedRectShape(1.264, 0.664, 0.094).getPoints(28);
+  const paneEdgePoints = roundedRectShape(1.262, 0.352, 0.082).getPoints(28);
   const paneRimCurve = new CatmullRomCurve3(
-    paneEdgePoints.map((p: Vector2) => new Vector3(p.x, p.y, 0.019)),
+    paneEdgePoints.map((p: Vector2) => new Vector3(p.x, p.y, 0.018)),
     true
   );
-  const paneRimGeom = new TubeGeometry(paneRimCurve, 64, 0.007, 8, true);
+  const paneRimGeom = new TubeGeometry(paneRimCurve, 64, 0.0065, 8, true);
 
   for (const key of ["read", "approve", "block"] as const) {
     const g = new Group();
@@ -1503,10 +999,10 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
       opacity: 0.35,
     });
 
-    // High-DPI 512x264 CanvasTexture rendering compact browser chrome + miniature visual UI.
+    // High-DPI 512x132 CanvasTexture rendering clean, slim frosted-glass domain cards.
     const canvas = document.createElement("canvas");
     canvas.width = 512;
-    canvas.height = 264;
+    canvas.height = 132;
     const faceCtx = canvas.getContext("2d");
     if (faceCtx) {
       drawBrowserCardTexture(faceCtx, key, palette, "pending");
@@ -1519,7 +1015,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     const faceMat = new MeshBasicMaterial({
       map: faceTexture,
       transparent: true,
-      opacity: isInitiallyActive ? 1.0 : 0.68,
+      opacity: isInitiallyActive ? 1.0 : 0.7,
       depthWrite: false,
       toneMapped: false,
     });
@@ -1533,7 +1029,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     rimMesh.renderOrder = 2;
 
     const faceMesh = new Mesh(paneFaceGeom, faceMat);
-    faceMesh.position.z = 0.0315;
+    faceMesh.position.z = 0.0295;
     faceMesh.renderOrder = 2;
 
     g.add(paneMesh, rimMesh, faceMesh);
@@ -1547,8 +1043,8 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
       faceTexture,
       faceCtx,
       basePos: PANE_ANCHORS[key].clone(),
-      targetScale: isInitiallyActive ? 1.08 : 0.87,
-      currentScale: isInitiallyActive ? 1.08 : 0.87,
+      targetScale: isInitiallyActive ? 1.07 : 0.88,
+      currentScale: isInitiallyActive ? 1.07 : 0.88,
       currentZOffset: isInitiallyActive ? 0.24 : -0.18,
       activeMix: isInitiallyActive ? 1 : 0,
     };
@@ -2022,7 +1518,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
       rig.activeMix += ((isActive ? 1 : 0) - rig.activeMix) * stateBlend;
       const m = rig.activeMix;
 
-      rig.targetScale = isActive ? 1.08 : isHovered ? 0.92 : 0.87;
+      rig.targetScale = isActive ? 1.07 : isHovered ? 0.93 : 0.88;
       rig.currentScale += (rig.targetScale - rig.currentScale) * stateBlend;
       if (isMobileCompact) {
         // Uniform slightly generous scale + flatter angle on mobile so textured domains stay sharp & undistorted.
@@ -2052,7 +1548,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
       rig.rimMat.opacity = MathUtils.lerp(isHovered ? 0.38 : 0.18, isLight ? 0.72 : 0.76, m);
 
       // Keep active 3D textured face razor-sharp at full opacity while inactive cards remain softly legible.
-      rig.faceMat.opacity = MathUtils.lerp(isHovered ? 0.82 : 0.68, 1.0, m);
+      rig.faceMat.opacity = MathUtils.lerp(isHovered ? 0.84 : 0.7, 1.0, m);
     }
 
     // Track the active browser pane smoothly so the opposite far inner wall receives a subtle cast glow.
@@ -2222,7 +1718,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
           x: pt.x,
           y: pt.y,
           // Pass live pane scale so HTML site emblems grow and shrink in exact lockstep with 3D glass cards.
-          scale: MathUtils.clamp(rig.currentScale, 0.85, 1.1),
+          scale: MathUtils.clamp(rig.currentScale, 0.86, 1.09),
         };
       };
 
