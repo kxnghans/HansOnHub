@@ -49,20 +49,44 @@ function isValidThemeMode(value) {
   return value === "system" || value === "light" || value === "dark";
 }
 
-/* Check URL overrides first (including legacy ?direction=), then localStorage. */
+/* Read explicit ?theme= or legacy ?direction= overrides from location.hash query or location.search. */
+function readUrlThemeOverride() {
+  const sources = [];
+  const rawHash = String(window.location.hash || "");
+  const hashQueryIdx = rawHash.indexOf("?");
+  if (hashQueryIdx !== -1) {
+    sources.push(rawHash.slice(hashQueryIdx + 1));
+  }
+  if (window.location.search) {
+    sources.push(window.location.search.replace(/^\?/, ""));
+  }
+
+  for (const query of sources) {
+    if (!query) {
+      continue;
+    }
+    try {
+      const params = new URLSearchParams(query);
+      const queryTheme = (params.get("theme") || "").trim().toLowerCase();
+      if (isValidThemeMode(queryTheme)) {
+        return queryTheme;
+      }
+      const legacyDirection = (params.get("direction") || "").trim().toLowerCase();
+      if (legacyDirection && Object.hasOwn(LEGACY_DIRECTION_TO_THEME, legacyDirection)) {
+        return LEGACY_DIRECTION_TO_THEME[legacyDirection];
+      }
+    } catch {
+      // Ignore malformed query strings.
+    }
+  }
+  return null;
+}
+
+/* Check URL overrides first (including hash ?theme= and legacy ?direction=), then localStorage. */
 function readInitialMode() {
-  try {
-    const params = new URLSearchParams(window.location.search);
-    const queryTheme = (params.get("theme") || "").trim().toLowerCase();
-    if (isValidThemeMode(queryTheme)) {
-      return queryTheme;
-    }
-    const legacyDirection = (params.get("direction") || "").trim().toLowerCase();
-    if (legacyDirection && Object.hasOwn(LEGACY_DIRECTION_TO_THEME, legacyDirection)) {
-      return LEGACY_DIRECTION_TO_THEME[legacyDirection];
-    }
-  } catch {
-    // Ignore malformed query strings.
+  const urlOverride = readUrlThemeOverride();
+  if (urlOverride) {
+    return urlOverride;
   }
 
   try {
@@ -180,6 +204,14 @@ export function initTheme() {
     }
   }
 
+  return getThemeState();
+}
+
+export function syncThemeFromUrl() {
+  const urlOverride = readUrlThemeOverride();
+  if (urlOverride && urlOverride !== currentMode) {
+    applyTheme(urlOverride, true);
+  }
   return getThemeState();
 }
 

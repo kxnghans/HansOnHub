@@ -8,6 +8,28 @@ import type { RelayStatusSummary } from "./relay";
 
 export type InteractMode = "deny" | "approve" | "allow";
 
+export type ProfileBrowseMode = "locked" | "open_browsing";
+
+export type ClientScopeMode = "none" | "some" | "all_non_protected";
+
+export type PermissionTier = "auto" | "ask" | "block";
+
+export type ActionCategory =
+  | "read"
+  | "click"
+  | "fill"
+  | "select"
+  | "press"
+  | "submit"
+  | "wait"
+  | "dialog"
+  | "upload"
+  | "download"
+  | "password_change"
+  | "account_delete";
+
+export type ActionRuleMap = Partial<Record<ActionCategory, PermissionTier>>;
+
 export type ApprovalStatus = "pending" | "approved" | "denied" | "consumed" | "expired";
 
 export type AuditDecision = "allow" | "deny" | "pending_approval" | "error";
@@ -18,7 +40,16 @@ export type SessionHealthStatus =
   | "browser_stopped"
   | "unknown";
 
-export type InteractActionType = "click" | "fill" | "select" | "press" | "submit";
+export type InteractActionType =
+  | "click"
+  | "fill"
+  | "select"
+  | "press"
+  | "submit"
+  | "wait"
+  | "dialog"
+  | "upload_file"
+  | "capture_download";
 
 export type NetworkResourceType =
   | "document"
@@ -43,6 +74,12 @@ export interface ProfileRecord {
   userDataDir: string;
   createdAt: string;
   updatedAt: string;
+  autoLaunch?: boolean;
+  isProtected?: boolean;
+  browseMode?: ProfileBrowseMode;
+  stagingEnabled?: boolean;
+  unmanaged?: boolean;
+  cdpUrl?: string | null;
 }
 
 /** Public client metadata; token hashes and plaintext tokens are never included here. */
@@ -52,9 +89,10 @@ export interface ClientRecord {
   tokenPrefix: string;
   createdAt: string;
   revokedAt: string | null;
+  scopeMode?: ClientScopeMode;
 }
 
-/** Returned once when creating a client token; callers must store the token securely. */
+/** Returned once when creating or rotating a client token; callers must store the token securely. */
 export interface CreatedClientResult {
   client: ClientRecord;
   token: string;
@@ -67,10 +105,20 @@ export interface OriginPolicyRecord {
   origin: string;
   readAllowed: boolean;
   interactMode: InteractMode;
+  actionRules?: ActionRuleMap;
   createdAt: string;
   updatedAt: string;
   expiresAt: string | null;
   revokedAt: string | null;
+}
+
+export interface CompanionPreset {
+  id: string;
+  name: string;
+  description: string;
+  primaryOrigin: string;
+  companionOrigins: readonly string[];
+  defaultInteractMode: InteractMode;
 }
 
 /**
@@ -109,6 +157,8 @@ export interface AuditLogRecord {
 
 export interface NodeSettings {
   telemetryEnabled: boolean;
+  paused?: boolean;
+  defaultActionRules?: ActionRuleMap;
   updatedAt: string;
 }
 
@@ -159,10 +209,33 @@ export interface NavigateResult {
   authStatus: SessionHealthStatus;
 }
 
+export interface PopupTabSummary {
+  index: number;
+  url: string;
+  origin: string;
+  title: string;
+}
+
+export interface DownloadReceipt {
+  filename: string;
+  bytes: number;
+  sha256: string;
+  stagingRelativePath: string;
+}
+
+export interface DialogReceipt {
+  action: "accept" | "dismiss";
+  handled: boolean;
+  armed: boolean;
+  dialogType?: string;
+  message?: string;
+}
+
 export interface ReadPageOptions {
   maxTextChars?: number;
   maxSnapshotChars?: number;
   includeSnapshot?: boolean;
+  popupIndex?: number;
 }
 
 export interface ReadPageResult {
@@ -174,6 +247,7 @@ export interface ReadPageResult {
   accessibilitySnapshot: string | null;
   truncated: boolean;
   untrustedContentNotice: string;
+  openPopups?: PopupTabSummary[];
 }
 
 export interface ScreenshotOptions {
@@ -208,6 +282,12 @@ export interface InteractAction {
   value?: string;
   key?: string;
   approvalId?: string;
+  timeoutMs?: number;
+  waitUntil?: "load" | "domcontentloaded" | "networkidle";
+  dialogAction?: "accept" | "dismiss";
+  stagingPath?: string;
+  maxBytes?: number;
+  popupIndex?: number;
 }
 
 export interface InteractResult {
@@ -219,6 +299,9 @@ export interface InteractResult {
   origin: string;
   reasonCode: string;
   message: string;
+  downloadReceipt?: DownloadReceipt;
+  dialogReceipt?: DialogReceipt;
+  openPopups?: PopupTabSummary[];
 }
 
 export interface ProfileVisibilitySummary {
@@ -290,6 +373,7 @@ export interface DaemonStatusResponse {
   clientsCount: number;
   activePoliciesCount: number;
   pendingApprovalsCount: number;
+  paused?: boolean;
   relay?: RelayStatusSummary;
 }
 

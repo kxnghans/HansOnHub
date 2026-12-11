@@ -87,6 +87,13 @@ const PostgrestRemotePolicyRowSchema = z.object({
 
 const PostgrestRemotePolicyRowListSchema = z.array(PostgrestRemotePolicyRowSchema);
 
+/** Raw PostgREST row shape returned by `operator_accounts` global pause lookup. */
+const PostgrestAccountPauseRowListSchema = z.array(
+  z.object({
+    nodes_paused: z.boolean(),
+  })
+);
+
 /**
  * Redact any network error message before surfacing it to callers or logs so
  * Supabase anon keys, bearer JWTs, or response secrets never leak.
@@ -198,6 +205,16 @@ export class SupabaseControlPlaneClient {
       }
 
       if (init.expectJson && response.ok) {
+        // Treat empty 201/204 responses without JSON bodies safely when callers inspect status.
+        const contentLength = response.headers.get("content-length");
+        const contentType = response.headers.get("content-type") ?? "";
+        if (
+          response.status === 204 ||
+          (response.status === 201 && contentLength !== "0" && !contentType.includes("json"))
+        ) {
+          await response.body?.cancel().catch(() => undefined);
+          return { response, json: undefined };
+        }
         let parsedJson: unknown;
         try {
           parsedJson = await this.readJsonWithinDeadline(response, controller.signal);
@@ -674,5 +691,53 @@ export class SupabaseControlPlaneClient {
     }
 
     return policies;
+  }
+
+  /**
+   * Pull the operator's global `nodes_paused` kill switch from `operator_accounts`.
+   * Returns `null` with ZERO network calls in Guest Mode, or when the remote schema
+   * predates migration `0004` (HTTP 400/404).
+   */
+  async pullAccountPauseState(accessToken: string): Promise<boolean | null> {
+    if (this.config === null) {
+      return null;
+    }
+
+    const trimmedToken = accessToken.trim();
+    if (trimmedToken.length === 0) {
+      throw new HansonError("UNAUTHORIZED", "Operator access token is required for cloud sync");
+    }
+
+    const { response, json: rawJson } = await this.request(
+      "/rest/v1/operator_accounts?select=nodes_paused&limit=1",
+      {
+        method: "GET",
+        accessToken: trimmedToken,
+        expectJson: true,
+      }
+    );
+
+    if (response.status === 401 || response.status === 403) {
+      throw new HansonError(
+        "UNAUTHORIZED",
+        `Failed to pull account pause state (HTTP ${response.status})`
+      );
+    }
+    if (response.status === 400 || response.status === 404 || response.status === 201) {
+      return null;
+    }
+    if (!response.ok) {
+      throw new HansonError(
+        "INTERNAL_ERROR",
+        `Failed to pull account pause state (HTTP ${response.status})`
+      );
+    }
+
+    const parsedRows = PostgrestAccountPauseRowListSchema.safeParse(rawJson);
+    if (!parsedRows.success || parsedRows.data.length === 0) {
+      return null;
+    }
+
+    return parsedRows.data[0]?.nodes_paused ?? null;
   }
 }

@@ -104,6 +104,8 @@ describe("Phase 1 Local MVP End-to-End Proof", () => {
   let activeDaemon: LocalDaemonHandle | null = null;
   const openClients: Array<{ client: Client; transport: StreamableHTTPClientTransport }> = [];
   let launchedBrowserPid: number | null = null;
+  const prevAllowLoopback = process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS;
+  process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS = "1";
 
   const closeAllMcpClients = async (): Promise<void> => {
     while (openClients.length > 0) {
@@ -132,6 +134,11 @@ describe("Phase 1 Local MVP End-to-End Proof", () => {
       }
     }
 
+    if (prevAllowLoopback === undefined) {
+      delete process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS;
+    } else {
+      process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS = prevAllowLoopback;
+    }
     if (sites) {
       sites.close();
       sites = null;

@@ -1,0 +1,499 @@
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  PlaywrightBrowserRuntime,
+  resolveStagedUploadFile,
+} from "../../../src/browser";
+import { getStagingRootDir, HansonError } from "../../../src/contracts";
+import { PolicyEvaluator, SqliteStateStore } from "../../../src/core";
+
+async function removeDirWithRetry(dir: string): Promise<void> {
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch {
+      await Bun.sleep(150);
+    }
+  }
+}
+
+let prevAllowLoopback: string | undefined;
+let siteA: ReturnType<typeof Bun.serve>;
+let siteB: ReturnType<typeof Bun.serve>;
+let originA = "";
+let originB = "";
+const siteBHits: string[] = [];
+const uploadedPayloadSizes: number[] = [];
+
+const activeRuntimes: Array<{
+  runtime: PlaywrightBrowserRuntime;
+  profileIds: string[];
+  store: SqliteStateStore;
+}> = [];
+const tempDirs: string[] = [];
+
+function createStack(profileOptions?: {
+  autoLaunch?: boolean;
+  stagingEnabled?: boolean;
+}): {
+  homeDir: string;
+  store: SqliteStateStore;
+  policy: PolicyEvaluator;
+  runtime: PlaywrightBrowserRuntime;
+  clientId: string;
+  profileId: string;
+} {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hanson-hardening-"));
+  tempDirs.push(homeDir);
+  const store = new SqliteStateStore(path.join(homeDir, "hansonhub.db"));
+  const profile = store.createProfile({
+    id: "work",
+    name: "Work",
+    userDataDir: path.join(homeDir, "profiles", "work"),
+    autoLaunch: profileOptions?.autoLaunch ?? false,
+    stagingEnabled: profileOptions?.stagingEnabled ?? false,
+  });
+  const created = store.createClient("Hardening Agent");
+  const policy = new PolicyEvaluator(store);
+  const runtime = new PlaywrightBrowserRuntime({
+    homeDir,
+    policy,
+    store,
+    paceMinIntervalMs: 0,
+  });
+  activeRuntimes.push({ runtime, profileIds: [profile.id], store });
+
+  return {
+    homeDir,
+    store,
+    policy,
+    runtime,
+    clientId: created.client.id,
+    profileId: profile.id,
+  };
+}
+
+beforeAll(() => {
+  prevAllowLoopback = process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS;
+  process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS = "1";
+
+  siteB = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      siteBHits.push(new URL(req.url).pathname);
+      return new Response("Site B secret", { headers: { "content-type": "text/plain" } });
+    },
+  });
+  originB = `http://127.0.0.1:${siteB.port}`;
+
+  siteA = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+
+      if (url.pathname === "/set-cookie") {
+        return new Response("<html><body><p id='cookie-status'>Cookie Set</p></body></html>", {
+          headers: {
+            "content-type": "text/html; charset=utf-8",
+            "set-cookie": "hh_test_session=secret123; Path=/; HttpOnly",
+          },
+        });
+      }
+
+      if (url.pathname === "/check-cookie") {
+        const hasCookie = (req.headers.get("cookie") ?? "").includes("hh_test_session=secret123");
+        return new Response(
+          `<html><body><p id='cookie-check'>${hasCookie ? "COOKIE_PRESENT" : "COOKIE_CLEARED"}</p></body></html>`,
+          { headers: { "content-type": "text/html; charset=utf-8" } }
+        );
+      }
+
+      if (url.pathname === "/blocked-auth-spa") {
+        // Simulates an HTTP 200 empty SPA shell whose auth fetch targets an ungranted origin.
+        return new Response(
+          `<!doctype html><html><head><title>App</title></head><body><div id="root">Loading...</div>
+            <script>fetch("${originB}/auth/session").catch(() => {});</script>
+          </body></html>`,
+          { headers: { "content-type": "text/html; charset=utf-8" } }
+        );
+      }
+
+      if (url.pathname === "/fast-redirect") {
+        return new Response(
+          `<!doctype html><html><body><script>setTimeout(() => { window.location.href = "/settled"; }, 15);</script></body></html>`,
+          { headers: { "content-type": "text/html; charset=utf-8" } }
+        );
+      }
+
+      if (url.pathname === "/settled") {
+        return new Response(
+          `<!doctype html><html><head><title>Settled Page</title></head><body><main><h1>Settled OK</h1></main></body></html>`,
+          { headers: { "content-type": "text/html; charset=utf-8" } }
+        );
+      }
+
+      if (url.pathname === "/download-file") {
+        return new Response("REPORT_BYTES_1234567890", {
+          headers: {
+            "content-type": "application/octet-stream",
+            "content-disposition": 'attachment; filename="quarterly-report.csv"',
+          },
+        });
+      }
+
+      if (url.pathname === "/upload-echo" && req.method === "POST") {
+        const body = await req.arrayBuffer();
+        uploadedPayloadSizes.push(body.byteLength);
+        return new Response("ok");
+      }
+
+      if (url.pathname === "/popup-child") {
+        return new Response(
+          `<!doctype html><html><head><title>Allowed Popup</title></head><body>
+            <h1>Popup Workspace</h1>
+            <button id="popup-action" onclick="document.getElementById('popup-out').textContent='POPUP_CLICKED'">Run</button>
+            <p id="popup-out">INITIAL</p>
+            <button id="popup-evil" onclick="fetch('${originB}/leak').catch(()=>{})">Leak</button>
+          </body></html>`,
+          { headers: { "content-type": "text/html; charset=utf-8" } }
+        );
+      }
+
+      return new Response(
+        `<!doctype html><html><head><title>Primitives Harness</title></head><body>
+          <h1>Primitives Harness</h1>
+          <button id="hidden-btn" style="display:none">Hidden</button>
+          <button class="dup-btn">One</button>
+          <button class="dup-btn">Two</button>
+          <button id="delayed-trigger" onclick="setTimeout(() => { const d = document.createElement('div'); d.id='delayed-ready'; d.textContent='ASYNC_DONE'; document.body.appendChild(d); }, 120)">Start</button>
+          <button id="confirm-btn" onclick="document.getElementById('dialog-out').textContent = window.confirm('Proceed?') ? 'CONFIRMED' : 'CANCELLED'">Confirm</button>
+          <button id="prompt-btn" onclick="document.getElementById('dialog-out').textContent = window.prompt('Enter code') || 'NONE'">Prompt</button>
+          <p id="dialog-out">IDLE</p>
+          <input id="file-input" type="file" style="display:none" onchange="document.getElementById('file-out').textContent = this.files[0]?.name || 'EMPTY'" />
+          <p id="file-out">NONE</p>
+          <a id="download-link" href="/download-file">Download Report</a>
+          <a id="allowed-popup-link" href="/popup-child" target="_blank">Open Allowed Popup</a>
+          <a id="denied-popup-link" href="${originB}/blocked-popup" target="_blank" rel="noopener">Open Denied Popup</a>
+        </body></html>`,
+        { headers: { "content-type": "text/html; charset=utf-8" } }
+      );
+    },
+  });
+  originA = `http://127.0.0.1:${siteA.port}`;
+});
+
+afterEach(async () => {
+  siteBHits.length = 0;
+  uploadedPayloadSizes.length = 0;
+
+  while (activeRuntimes.length > 0) {
+    const entry = activeRuntimes.pop();
+    if (!entry) {
+      continue;
+    }
+    for (const profileId of entry.profileIds) {
+      await entry.runtime.stopProfileBrowser(profileId).catch(() => {});
+    }
+    await entry.runtime.detachAll().catch(() => {});
+    entry.store.close();
+  }
+
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      await removeDirWithRetry(dir);
+    }
+  }
+});
+
+afterAll(() => {
+  if (prevAllowLoopback === undefined) {
+    delete process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS;
+  } else {
+    process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS = prevAllowLoopback;
+  }
+  siteA.stop(true);
+  siteB.stop(true);
+});
+
+describe("Staging path containment unit invariants", () => {
+  test("rejects traversal, absolute paths, and symlink escapes outside HANSONHUB_HOME/staging/", () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hanson-staging-unit-"));
+    tempDirs.push(homeDir);
+    const stagingDir = getStagingRootDir(homeDir);
+    fs.mkdirSync(stagingDir, { recursive: true });
+    const insideFile = path.join(stagingDir, "report.txt");
+    fs.writeFileSync(insideFile, "hello staging", "utf8");
+    const outsideFile = path.join(homeDir, "secret.txt");
+    fs.writeFileSync(outsideFile, "top secret", "utf8");
+
+    const resolved = resolveStagedUploadFile(homeDir, "report.txt");
+    expect(resolved.stagingRelativePath).toBe("report.txt");
+    expect(resolved.bytes).toBe(13);
+
+    expect(() => resolveStagedUploadFile(homeDir, "../secret.txt")).toThrow(HansonError);
+    expect(() => resolveStagedUploadFile(homeDir, outsideFile)).toThrow(HansonError);
+    expect(() => resolveStagedUploadFile(homeDir, "missing.txt")).toThrow(HansonError);
+  });
+});
+
+describe("Browser runtime hardening, selector diagnostics, staging primitives, popups, and CDP cookie clear", () => {
+  test(
+    "enforces opt-in autoLaunch, structured selector diagnostics without burning approvals, SPA blocked-auth detection, and CDP cookie clear",
+    async () => {
+      const { store, policy, runtime, clientId, profileId } = createStack({
+        autoLaunch: false,
+      });
+      store.upsertPolicy({
+        clientId,
+        profileId,
+        origin: originA,
+        readAllowed: true,
+        interactMode: "approve",
+      });
+
+      // Stopped profile with autoLaunch=false fails with BROWSER_UNAVAILABLE.
+      await expect(runtime.navigate(clientId, profileId, `${originA}/`)).rejects.toMatchObject({
+        code: "BROWSER_UNAVAILABLE",
+      });
+
+      // Enable autoLaunch=true -> authorized navigate wakes Chromium automatically.
+      store.updateProfile(profileId, { autoLaunch: true });
+      const nav = await runtime.navigate(clientId, profileId, `${originA}/`);
+      expect(nav.origin).toBe(originA);
+      expect(nav.authStatus).toBe("authenticated");
+
+      // Selector diagnostics: hidden element -> ELEMENT_NOT_INTERACTABLE, multi-match -> SELECTOR_AMBIGUOUS,
+      // missing -> ELEMENT_NOT_INTERACTABLE (SELECTOR_TIMEOUT), without consuming a single-use approval.
+      const hiddenHash = policy.hashActionTarget("click", "#hidden-btn");
+      const approval = store.createApproval({
+        clientId,
+        profileId,
+        origin: originA,
+        actionType: "click",
+        targetSummary: "click(#hidden-btn)",
+        targetHash: hiddenHash,
+      });
+      store.decideApproval(approval.id, "approved");
+
+      await expect(
+        runtime.interact(clientId, profileId, {
+          type: "click",
+          selector: "#hidden-btn",
+          approvalId: approval.id,
+        })
+      ).rejects.toMatchObject({
+        code: "ELEMENT_NOT_INTERACTABLE",
+        details: { reasonCode: "ELEMENT_HIDDEN" },
+      });
+      // Approval was NOT burned because element visibility failed upfront.
+      expect(store.getApproval(approval.id)?.status).toBe("approved");
+
+      await expect(
+        runtime.interact(clientId, profileId, { type: "click", selector: ".dup-btn" })
+      ).rejects.toMatchObject({
+        code: "SELECTOR_AMBIGUOUS",
+      });
+
+      await expect(
+        runtime.interact(clientId, profileId, {
+          type: "click",
+          selector: "#does-not-exist",
+          timeoutMs: 300,
+        })
+      ).rejects.toMatchObject({
+        code: "ELEMENT_NOT_INTERACTABLE",
+        details: { reasonCode: "SELECTOR_TIMEOUT" },
+      });
+
+      // Fast client-side redirect settles cleanly without crashing on Execution context destroyed.
+      const fastNav = await runtime.navigate(clientId, profileId, `${originA}/fast-redirect`);
+      expect(fastNav.authStatus).toBe("authenticated");
+
+      // Blocked-auth empty SPA shell reports needs_reauth rather than false authenticated.
+      const blockedSpaNav = await runtime.navigate(clientId, profileId, `${originA}/blocked-auth-spa`);
+      expect(blockedSpaNav.authStatus).toBe("needs_reauth");
+      expect(siteBHits).toHaveLength(0);
+
+      // CDP Storage.clearDataForOrigin clears HttpOnly cookies for originA.
+      await runtime.navigate(clientId, profileId, `${originA}/set-cookie`);
+      await runtime.navigate(clientId, profileId, `${originA}/check-cookie`);
+      const beforeClear = await runtime.readPage(clientId, profileId, { includeSnapshot: false });
+      expect(beforeClear.text).toContain("COOKIE_PRESENT");
+
+      await runtime.clearOriginStorage(profileId, originA);
+      await runtime.navigate(clientId, profileId, `${originA}/check-cookie`);
+      const afterClear = await runtime.readPage(clientId, profileId, { includeSnapshot: false });
+      expect(afterClear.text).toContain("COOKIE_CLEARED");
+    },
+    45_000
+  );
+
+  test(
+    "supports wait, native dialogs, sandboxed upload_file, capture_download, and policy-scoped allowed popups",
+    async () => {
+      const { homeDir, store, runtime, clientId, profileId } = createStack({
+        autoLaunch: false,
+        stagingEnabled: false,
+      });
+
+      store.upsertPolicy({
+        clientId,
+        profileId,
+        origin: originA,
+        readAllowed: true,
+        interactMode: "allow",
+      });
+
+      await runtime.launchProfile(profileId, { headless: true });
+      await runtime.navigate(clientId, profileId, `${originA}/`);
+
+      // 1. Explicit `wait` primitive catches dynamically rendered DOM content.
+      await runtime.interact(clientId, profileId, { type: "click", selector: "#delayed-trigger" });
+      const waitRes = await runtime.interact(clientId, profileId, {
+        type: "wait",
+        selector: "#delayed-ready",
+        timeoutMs: 3_000,
+      });
+      expect(waitRes.executed).toBe(true);
+
+      // 2. Native JS `dialog` handling (confirm accept + prompt with text).
+      const armConfirm = await runtime.interact(clientId, profileId, {
+        type: "dialog",
+        selector: "",
+        dialogAction: "accept",
+      });
+      expect(armConfirm.dialogReceipt?.armed).toBe(true);
+      await runtime.interact(clientId, profileId, { type: "click", selector: "#confirm-btn" });
+      const afterConfirm = await runtime.readPage(clientId, profileId, { includeSnapshot: false });
+      expect(afterConfirm.text).toContain("CONFIRMED");
+
+      await runtime.interact(clientId, profileId, {
+        type: "dialog",
+        selector: "",
+        dialogAction: "accept",
+        value: "OTP-9942",
+      });
+      await runtime.interact(clientId, profileId, { type: "click", selector: "#prompt-btn" });
+      const afterPrompt = await runtime.readPage(clientId, profileId, { includeSnapshot: false });
+      expect(afterPrompt.text).toContain("OTP-9942");
+
+      // 3. Staging disabled by default blocks both upload_file and capture_download fail-closed.
+      await expect(
+        runtime.interact(clientId, profileId, {
+          type: "upload_file",
+          selector: "#file-input",
+          stagingPath: "sample.txt",
+        })
+      ).rejects.toMatchObject({
+        code: "FORBIDDEN",
+        details: { reasonCode: "STAGING_DISABLED" },
+      });
+
+      await expect(
+        runtime.interact(clientId, profileId, {
+          type: "capture_download",
+          selector: "#download-link",
+        })
+      ).rejects.toMatchObject({
+        code: "FORBIDDEN",
+        details: { reasonCode: "STAGING_DISABLED" },
+      });
+
+      // Enable stagingEnabled on the profile -> staged upload & capture_download succeed cleanly.
+      store.updateProfile(profileId, { stagingEnabled: true });
+      const stagingDir = getStagingRootDir(homeDir);
+      fs.mkdirSync(stagingDir, { recursive: true });
+      fs.writeFileSync(path.join(stagingDir, "sample.txt"), "staged-doc-content", "utf8");
+
+      const uploadRes = await runtime.interact(clientId, profileId, {
+        type: "upload_file",
+        selector: "#file-input",
+        stagingPath: "sample.txt",
+      });
+      expect(uploadRes.executed).toBe(true);
+      const afterUpload = await runtime.readPage(clientId, profileId, { includeSnapshot: false });
+      expect(afterUpload.text).toContain("sample.txt");
+
+      const downloadRes = await runtime.interact(clientId, profileId, {
+        type: "capture_download",
+        selector: "#download-link",
+        timeoutMs: 5_000,
+      });
+      expect(downloadRes.executed).toBe(true);
+      expect(downloadRes.downloadReceipt).toBeDefined();
+      expect(downloadRes.downloadReceipt?.filename).toBe("quarterly-report.csv");
+      expect(downloadRes.downloadReceipt?.bytes).toBe("REPORT_BYTES_1234567890".length);
+      const expectedSha = crypto
+        .createHash("sha256")
+        .update("REPORT_BYTES_1234567890")
+        .digest("hex");
+      expect(downloadRes.downloadReceipt?.sha256).toBe(expectedSha);
+      expect(downloadRes.downloadReceipt?.stagingRelativePath.startsWith(`${profileId}/`)).toBe(
+        true
+      );
+
+      // Enforces maxBytes bound on capture_download.
+      await expect(
+        runtime.interact(clientId, profileId, {
+          type: "capture_download",
+          selector: "#download-link",
+          maxBytes: 5,
+          timeoutMs: 5_000,
+        })
+      ).rejects.toMatchObject({
+        code: "VALIDATION_ERROR",
+        details: { reasonCode: "DOWNLOAD_TOO_LARGE" },
+      });
+
+      // 4. Policy-scoped legitimate same-origin popup stays open, readable, interactable, and guarded,
+      //    while unapproved Site B popups remain blocked fail-closed (0 Site B hits).
+      await runtime.interact(clientId, profileId, {
+        type: "click",
+        selector: "#allowed-popup-link",
+      });
+      await Bun.sleep(300);
+
+      const mainRead = await runtime.readPage(clientId, profileId, { includeSnapshot: false });
+      expect(mainRead.openPopups?.length).toBe(1);
+      expect(mainRead.openPopups?.[0]?.origin).toBe(originA);
+
+      const popupRead = await runtime.readPage(clientId, profileId, {
+        includeSnapshot: false,
+        popupIndex: 0,
+      });
+      expect(popupRead.text).toContain("Popup Workspace");
+
+      await runtime.interact(clientId, profileId, {
+        type: "click",
+        selector: "#popup-action",
+        popupIndex: 0,
+      });
+      const popupAfterClick = await runtime.readPage(clientId, profileId, {
+        includeSnapshot: false,
+        popupIndex: 0,
+      });
+      expect(popupAfterClick.text).toContain("POPUP_CLICKED");
+
+      // Even inside the allowed popup, fetches to ungranted Site B are blocked with 0 hits.
+      await runtime.interact(clientId, profileId, {
+        type: "click",
+        selector: "#popup-evil",
+        popupIndex: 0,
+      });
+      await runtime.interact(clientId, profileId, {
+        type: "click",
+        selector: "#denied-popup-link",
+      });
+      await Bun.sleep(250);
+      expect(siteBHits).toHaveLength(0);
+    },
+    45_000
+  );
+});

@@ -398,7 +398,7 @@ describe("runDoctor", () => {
     }
   });
 
-  test("validates optional relay configuration in doctor without leaking HANSONHUB_RELAY_SECRET", async () => {
+  test("validates optional relay configuration, probes /health, auto-migrates legacy workers.dev, and warns on sync-gap without leaking secrets", async () => {
     const homeDir = createTempHome();
     const freePort = await getFreeLoopbackPort();
 
@@ -408,23 +408,100 @@ describe("runDoctor", () => {
     expect(localRelay?.details?.state).toBe("local_only");
 
     const relaySecret = "relay_SUPER_SECRET_SENTINEL_1234567890";
+    const cloudToken = "cloud_SUPER_SECRET_TOKEN_9876543210";
+    const healthyFetch = (async () =>
+      Response.json({ ok: true, service: "hansonhub-relay" })) as unknown as typeof fetch;
+
     const configuredReport = await runDoctor({
       homeDir,
       port: freePort,
       env: {
-        HANSONHUB_RELAY_URL: "https://hansonhub-relay.example.workers.dev",
+        HANSONHUB_RELAY_URL: "https://relay.hansonhub.dev",
         HANSONHUB_RELAY_NODE_ID: "workstation-01",
         HANSONHUB_RELAY_SECRET: relaySecret,
+        HANSONHUB_CLOUD_ACCESS_TOKEN: cloudToken,
       },
+      fetchImpl: healthyFetch,
     });
     const configuredRelay = configuredReport.checks.find((c) => c.name === "relay");
     expect(configuredRelay?.status).toBe("ok");
     expect(configuredRelay?.details?.state).toBe("configured");
+    expect(configuredRelay?.details?.relayReachable).toBe(true);
+    expect(configuredRelay?.details?.syncGap).toBe(false);
     expect(configuredRelay?.details?.remoteMcpUrl).toBe(
-      "https://hansonhub-relay.example.workers.dev/nodes/workstation-01/mcp"
+      "https://relay.hansonhub.dev/nodes/workstation-01/mcp"
     );
     expect(JSON.stringify(configuredReport)).not.toContain(relaySecret);
+    expect(JSON.stringify(configuredReport)).not.toContain(cloudToken);
     expect(formatDoctorHuman(configuredReport)).not.toContain(relaySecret);
+
+    // Sync-gap warning when relaySecret is active without cloudAccessToken.
+    const syncGapReport = await runDoctor({
+      homeDir,
+      port: freePort,
+      env: {
+        HANSONHUB_RELAY_URL: "https://relay.hansonhub.dev",
+        HANSONHUB_RELAY_NODE_ID: "workstation-01",
+        HANSONHUB_RELAY_SECRET: relaySecret,
+      },
+      fetchImpl: healthyFetch,
+    });
+    const syncGapRelay = syncGapReport.checks.find((c) => c.name === "relay");
+    expect(syncGapRelay?.status).toBe("warn");
+    expect(syncGapRelay?.details?.syncGap).toBe(true);
+    expect(syncGapRelay?.summary).toContain("hansonhub login");
+
+    // Legacy workers.dev URL warns without --fix and auto-migrates config.json with --fix.
+    fs.writeFileSync(
+      path.join(homeDir, "config.json"),
+      JSON.stringify({
+        relayUrl: "https://hansonhub-relay.hansoncreation.workers.dev",
+        relayNodeId: "workstation-01",
+      }),
+      "utf8"
+    );
+    const legacyBefore = await runDoctor({
+      homeDir,
+      port: freePort,
+      fix: false,
+      env: {
+        HANSONHUB_KEYCHAIN_MODE: "file",
+        HANSONHUB_RELAY_SECRET: relaySecret,
+        HANSONHUB_CLOUD_ACCESS_TOKEN: cloudToken,
+      },
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        if (String(input).includes("workers.dev")) {
+          return new Response("Error 1042", { status: 502 });
+        }
+        return Response.json({ ok: true, service: "hansonhub-relay" });
+      }) as unknown as typeof fetch,
+    });
+    const legacyRelayBefore = legacyBefore.checks.find((c) => c.name === "relay");
+    expect(legacyRelayBefore?.status).toBe("warn");
+    expect(legacyRelayBefore?.details?.legacyRelayUrl).toBe(true);
+    expect(legacyRelayBefore?.summary).toContain("hansonhub doctor --fix");
+
+    const legacyAfter = await runDoctor({
+      homeDir,
+      port: freePort,
+      fix: true,
+      env: {
+        HANSONHUB_KEYCHAIN_MODE: "file",
+        HANSONHUB_RELAY_SECRET: relaySecret,
+        HANSONHUB_CLOUD_ACCESS_TOKEN: cloudToken,
+      },
+      fetchImpl: healthyFetch,
+    });
+    const legacyRelayAfter = legacyAfter.checks.find((c) => c.name === "relay");
+    expect(legacyRelayAfter?.status).toBe("ok");
+    expect(legacyRelayAfter?.details?.relayOrigin).toBe("https://relay.hansonhub.dev");
+    expect(legacyRelayAfter?.details?.migratedFrom).toBe(
+      "https://hansonhub-relay.hansoncreation.workers.dev"
+    );
+    const persistedConfig = JSON.parse(
+      fs.readFileSync(path.join(homeDir, "config.json"), "utf8")
+    ) as { relayUrl?: string };
+    expect(persistedConfig.relayUrl).toBe("https://relay.hansonhub.dev");
 
     const invalidReport = await runDoctor({
       homeDir,

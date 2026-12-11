@@ -1,4 +1,4 @@
-/* HansOnHub Local Guest Console - Multi-Direction Design System
+/* HansOnHub Local Console - Multi-Direction Design System
  * Default direction: Signal Room (near-black graphite, white type, sea-glass teal signal).
  * Alternate directions: Permission Atlas (warm parchment cardstock) and Session Lab (midnight cobalt).
  */
@@ -6,16 +6,16 @@
 :root,
 :root[data-theme="signal-room"] {
   color-scheme: dark;
-  --bg: #070809;
-  --surface: #0d1112;
-  --surface-alt: #13191b;
-  --line: #283437;
-  --ink: #f1f5f6;
-  --muted: #acbdc2;
-  --accent: #94ebd3;
-  --accent-hover: #b4f3e1;
-  --accent-ink: #092a21;
-  --accent-wash: #1d3a32;
+  --bg: #09090b;
+  --surface: #111113;
+  --surface-alt: #161619;
+  --line: #27272a;
+  --ink: #fafafa;
+  --muted: #a1a1aa;
+  --accent: #5eead4;
+  --accent-hover: #99f6e4;
+  --accent-ink: #042f2e;
+  --accent-wash: #1c1c20;
   --warm: #f5c68e;
   --warm-wash: #271f13;
   --danger: #ffaca0;
@@ -1035,6 +1035,69 @@ input::placeholder {
   min-width: 0;
   display: grid;
   gap: 8px;
+}
+
+/* Sync-Gap Warning Banner */
+.warning-banner {
+  border-color: color-mix(in srgb, var(--warm) 62%, var(--line));
+  background: var(--warm-wash);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  margin-bottom: 18px;
+}
+
+.warning-banner > * + * {
+  margin-top: 0;
+}
+
+.warning-banner-body {
+  flex: 1 1 280px;
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.button.is-paused {
+  background: var(--warm-wash);
+  border-color: var(--warm);
+  color: var(--warm);
+}
+
+.profile-settings-grid {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+
+.profile-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.profile-toggle input {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+}
+
+.profile-mode-select,
+.client-scope-select,
+.policy-rule-select {
+  width: auto;
+  min-height: 34px;
+  padding: 4px 8px;
+  font-size: 12.5px;
 }
 
 .token-box {

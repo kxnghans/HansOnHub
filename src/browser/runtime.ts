@@ -2,6 +2,7 @@ import path from "node:path";
 import {
   assertSafeProfileId,
   HansonError,
+  parseCanonicalOrigin,
   type BlockedOriginSummary,
   type BrowserRuntimeState,
   type DiscoveredBrowser,
@@ -83,11 +84,26 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   ): Promise<BrowserRuntimeState> {
     const safeId = assertSafeProfileId(profileId);
     const storedProfile = this.store?.getProfile(safeId);
+    if (storedProfile?.unmanaged && storedProfile.cdpUrl) {
+      const attached = await this.launcher.attachExternalCdp(safeId, storedProfile.cdpUrl);
+      if (!attached) {
+        throw new HansonError(
+          "BROWSER_UNAVAILABLE",
+          "Unable to attach to external unmanaged CDP endpoint",
+          { profileId: safeId }
+        );
+      }
+      return attached;
+    }
     return this.launcher.launchProfile(safeId, options, storedProfile?.userDataDir);
   }
 
   public async attachProfile(profileId: string): Promise<BrowserRuntimeState | null> {
     const safeId = assertSafeProfileId(profileId);
+    const storedProfile = this.store?.getProfile(safeId);
+    if (storedProfile?.unmanaged && storedProfile.cdpUrl) {
+      return this.launcher.attachExternalCdp(safeId, storedProfile.cdpUrl);
+    }
     return this.launcher.attachProfile(safeId);
   }
 
@@ -122,6 +138,43 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return this.launcher.cleanupStaleLocks();
   }
 
+  public async detachProfile(profileId: string): Promise<void> {
+    const safeId = assertSafeProfileId(profileId);
+    this.pacer.clear(safeId);
+    await this.tabs.releaseProfile(safeId);
+    await this.launcher.detachProfile(safeId);
+  }
+
+  /**
+   * Clear cookies and site storage for one canonical origin inside `profileId` via CDP
+   * `Storage.clearDataForOrigin`, without exposing or reading cookie values.
+   */
+  public async clearOriginStorage(profileId: string, origin: string): Promise<void> {
+    const safeId = assertSafeProfileId(profileId);
+    const canonicalOrigin = parseCanonicalOrigin(origin);
+    const handle = await this.requireAttachedHandle(safeId, { allowAutoLaunch: false });
+
+    const targetPage = handle.context.pages().find((page) => !page.isClosed());
+    const tempPage = targetPage ? null : await handle.context.newPage();
+    const cdpTarget = targetPage ?? tempPage;
+    if (!cdpTarget) {
+      throw new HansonError("BROWSER_UNAVAILABLE", "No browser page available for CDP storage clear");
+    }
+
+    const session = await handle.context.newCDPSession(cdpTarget);
+    try {
+      await session.send("Storage.clearDataForOrigin", {
+        origin: canonicalOrigin,
+        storageTypes: "all",
+      });
+    } finally {
+      await session.detach().catch(() => {});
+      if (tempPage && !tempPage.isClosed()) {
+        await tempPage.close().catch(() => {});
+      }
+    }
+  }
+
   public async navigate(
     clientId: string,
     profileId: string,
@@ -138,7 +191,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         });
       }
 
-      const tab = await this.requireClientTab(clientId, safeId);
+      const tab = await this.requireClientTab(clientId, safeId, { allowAutoLaunch: true });
       return navigatePage({ tab, policy: this.policy, url });
     });
   }
@@ -208,6 +261,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         tab,
         policy: this.policy,
         store: this.store,
+        homeDir: this.homeDir,
         action,
         dashboardBaseUrl,
       });
@@ -252,20 +306,26 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       return null;
     }
 
+    if (action.type === "wait" || action.type === "dialog") {
+      return null;
+    }
+
     let targetUrl = pageUrl;
-    const handle = await tab.page
-      .locator(action.selector)
-      .first()
-      .elementHandle({ timeout: 250 })
-      .catch(() => null);
-    if (handle) {
-      try {
-        const ownerFrame = await handle.ownerFrame().catch(() => null);
-        if (ownerFrame) {
-          targetUrl = ownerFrame === tab.page.mainFrame() ? pageUrl : ownerFrame.url();
+    if (action.selector.trim().length > 0) {
+      const handle = await tab.page
+        .locator(action.selector)
+        .first()
+        .elementHandle({ timeout: 250 })
+        .catch(() => null);
+      if (handle) {
+        try {
+          const ownerFrame = await handle.ownerFrame().catch(() => null);
+          if (ownerFrame) {
+            targetUrl = ownerFrame === tab.page.mainFrame() ? pageUrl : ownerFrame.url();
+          }
+        } finally {
+          await handle.dispose().catch(() => {});
         }
-      } finally {
-        await handle.dispose().catch(() => {});
       }
     }
 
@@ -315,15 +375,32 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
   /**
    * Ensure the profile's Chromium instance is attached via CDP, auto-reattaching
-   * across daemon restarts when `.runtime.json` points to a live browser.
+   * across daemon restarts when `.runtime.json` points to a live browser, and
+   * honoring opt-in per-profile `autoLaunch` on authorized `navigate` calls.
    */
-  private async requireAttachedHandle(profileId: string): Promise<AttachedBrowserHandle> {
+  private async requireAttachedHandle(
+    profileId: string,
+    options?: { allowAutoLaunch?: boolean }
+  ): Promise<AttachedBrowserHandle> {
     const existing = this.launcher.getAttachedHandle(profileId);
     if (existing) {
       return existing;
     }
 
-    const attachedState = await this.launcher.attachProfile(profileId);
+    const storedProfile = this.store?.getProfile(profileId);
+    let attachedState: BrowserRuntimeState | null = null;
+    if (storedProfile?.unmanaged && storedProfile.cdpUrl) {
+      attachedState = await this.launcher.attachExternalCdp(profileId, storedProfile.cdpUrl);
+    } else {
+      attachedState = await this.launcher.attachProfile(profileId);
+    }
+
+    if (!attachedState && options?.allowAutoLaunch === true && storedProfile?.autoLaunch === true) {
+      if (!(storedProfile.unmanaged && storedProfile.cdpUrl)) {
+        attachedState = await this.launchProfile(profileId);
+      }
+    }
+
     if (!attachedState) {
       throw new HansonError(
         "BROWSER_UNAVAILABLE",
@@ -366,8 +443,12 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return next;
   }
 
-  private async requireClientTab(clientId: string, profileId: string): Promise<OwnedClientTab> {
-    const handle = await this.requireAttachedHandle(profileId);
+  private async requireClientTab(
+    clientId: string,
+    profileId: string,
+    options?: { allowAutoLaunch?: boolean }
+  ): Promise<OwnedClientTab> {
+    const handle = await this.requireAttachedHandle(profileId, options);
     return this.tabs.getOrCreateTab(profileId, clientId, handle.context);
   }
 

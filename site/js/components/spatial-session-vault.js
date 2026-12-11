@@ -1,18 +1,13 @@
 /*
  * Full-bleed Three.js Winged-H Globe Portal Hero Controller.
- * Mounts the local CSP-safe Three.js bundle (`site/js/vendor/vault-3d.js`)
- * with clean frosted-glass agent discs, direct 3D raycast selection on the
- * canvas-textured glass browser cards, a dotted-leader Approve/Deny callout
- * anchored to the central Globe Portal, an ultra-minimal 3-dot state indicator,
- * snappy 2.8s auto-cycling (holding indefinitely on Approve/Deny until Reset),
- * and ScrollCraft camera springs.
+ * Dynamically lazy-loads the local CSP-safe Three.js bundle (`site/js/vendor/vault-3d.js`)
+ * ONLY when mounting the `#home` hero so secondary routes never download Three.js.
  *
  * Strictly zero innerHTML, zero third-party network calls, first-class Light & Dark modes.
  */
 
 import { announce, el } from "../dom.js";
 import { icon } from "../icons.js";
-import { createWingedPortalScene } from "../vendor/vault-3d.js";
 
 export const VAULT_SESSIONS = Object.freeze([
   {
@@ -52,6 +47,18 @@ const INTERACTION_PAUSE_MS = 12000;
 const EDGE_PAD_PX = 20;
 const AGENT_CAPTION_PAD_PX = 24;
 
+let vault3dModulePromise = null;
+
+function loadVault3dModule() {
+  if (!vault3dModulePromise) {
+    vault3dModulePromise = import("../vendor/vault-3d.js").catch((err) => {
+      vault3dModulePromise = null;
+      throw err;
+    });
+  }
+  return vault3dModulePromise;
+}
+
 const vaultState = {
   activeKey: "read",
   approveDecision: "pending", // "pending" | "approved" | "denied"
@@ -90,7 +97,7 @@ export function cleanupSpatialVault() {
 }
 
 /**
- * Mount the full-bleed Three.js Winged-H Globe Portal inside `heroSection`.
+ * Mount the full-bleed Three.js Winged-H Globe Portal inside `heroElement`.
  * Returns `{ stageElement, dockElement, sync }`.
  */
 export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
@@ -101,7 +108,7 @@ export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
     "div",
     {
       className: "portal-stage",
-      dataset: { tone: "good" },
+      dataset: { tone: "good", loading: "true", ready: "false" },
       attrs: { role: "region", "aria-label": "Interactive 3D Winged-H Globe Portal" },
     },
     overlay,
@@ -116,10 +123,13 @@ export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
   );
 
   let sceneCtrl = null;
+  let disposed = false;
+  let hasProjected = false;
   let cycleTimer = 0;
   let resumeTimer = 0;
   let stageHasFocus = false;
   let interactionResumeAt = 0;
+  let lastScrollClamped = 0;
 
   function isDecisionHeld() {
     return vaultState.activeKey === "approve" && vaultState.approveDecision !== "pending";
@@ -192,17 +202,23 @@ export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
     }
   }
 
-  // Frosted-glass Agent jewel discs (outside left); inside browser cards render as true 3D textures.
+  // Borderless circular glass-orb Agent marks (outside left); inside browser strips render as borderless 3D glass.
   for (const item of VAULT_SESSIONS) {
     const agentBtn = el(
       "button",
       {
         className: "portal-medallion portal-agent-medallion",
-        dataset: { sessionKey: item.key, tone: item.tone, active: "false" },
+        dataset: {
+          sessionKey: item.key,
+          tone: item.tone,
+          active: "false",
+          borderless: "true",
+          glassOrb: "true",
+        },
         attrs: { type: "button", title: item.agent, "aria-label": `${item.agent} requesting ${item.domain}` },
         on: { click: () => selectSession(item.key, true) },
       },
-      icon(item.agentIcon, { size: 19 }),
+      icon(item.agentIcon, { size: 22 }),
       el("span", {
         className: "portal-agent-caption",
         text: item.agent,
@@ -213,16 +229,27 @@ export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
     overlay.append(agentBtn);
   }
 
-  // Single minimal 127.0.0.1 label etched below the Winged-H Globe Portal.
+  // Borderless frosted-glass capsule 127.0.0.1 label etched below the Winged-H Portal.
   const gateTag = el(
     "div",
-    { className: "portal-gate-tag", dataset: { tone: "good" }, attrs: { "aria-hidden": "true" } },
+    {
+      className: "portal-gate-tag",
+      dataset: { tone: "good", borderless: "true", glassCapsule: "true" },
+      attrs: { "aria-hidden": "true" },
+    },
     el("span", { className: "portal-tone-dot" }),
     el("code", { text: "127.0.0.1" })
   );
   overlay.append(gateTag);
 
-  // Dotted-leader Approve / Deny callout anchored straight off the central Winged-H Globe Portal.
+  // Cohesive optical gate callout directly fed by the amber particle stream at frame.gateTop.
+  const calloutTargetChip = el(
+    "span",
+    { className: "portal-callout-target", attrs: { "aria-hidden": "true" } },
+    el("span", { className: "portal-tone-dot" }),
+    el("code", { text: "wallet.com" })
+  );
+
   const calloutStatusText = el("span", { className: "portal-callout-status", text: "Approved" });
   const calloutStatusPill = el(
     "span",
@@ -295,22 +322,31 @@ export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
   const calloutCard = el(
     "div",
     { className: "portal-callout-card" },
+    calloutTargetChip,
     calloutStatusPill,
     el("div", { className: "portal-callout-actions" }, approveBtn, denyBtn, resetBtn)
   );
 
+  // Whisper-thin vertical optical filament connecting the frosted capsule straight to the amber convergence.
+  const calloutLine = el("span", { className: "portal-callout-line" });
   const calloutLeader = el(
     "div",
     { className: "portal-callout-leader", attrs: { "aria-hidden": "true" } },
-    el("span", { className: "portal-callout-line" }),
-    el("span", { className: "portal-callout-anchor" })
+    calloutLine
   );
 
   const approvalCallout = el(
     "div",
     {
       className: "portal-approval-callout",
-      dataset: { tone: "warn", visible: "false" },
+      dataset: {
+        tone: "warn",
+        visible: "false",
+        state: "pending",
+        docked: "true",
+        plateless: "true",
+        glassCapsule: "true",
+      },
       attrs: { role: "region", "aria-label": "Write approval gate", "aria-hidden": "true" },
     },
     calloutCard,
@@ -383,10 +419,13 @@ export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
 
     const isApprove = item.key === "approve";
     const isPending = vaultState.approveDecision === "pending";
-    approvalCallout.dataset.visible = isApprove ? "true" : "false";
+    const showCallout = isApprove && (hasProjected || stageElement.dataset.webgl === "off");
+    approvalCallout.dataset.visible = showCallout ? "true" : "false";
     approvalCallout.dataset.tone = isApprove ? tone : "warn";
-    approvalCallout.setAttribute("aria-hidden", isApprove ? "false" : "true");
+    approvalCallout.dataset.state = vaultState.approveDecision;
+    approvalCallout.setAttribute("aria-hidden", showCallout ? "false" : "true");
     approvalCallout.inert = !isApprove;
+    calloutTargetChip.hidden = !isPending;
     calloutStatusPill.hidden = isPending;
     calloutStatusText.textContent = vaultState.approveDecision === "approved" ? "Approved" : "Denied";
     approveBtn.hidden = !isPending;
@@ -428,36 +467,78 @@ export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
     }
     place(gateTag, frame.gate);
 
-    // Anchor the dotted-leader Approve/Deny callout cleanly where rising amber orbs arrive at frame.gateTop.
+    // Dock the compact Approve/Deny callout directly onto frame.gateTop where the 3D amber orbit branch terminates.
     const gateTop = frame.gateTop || {
       x: frame.gate.x,
-      y: Math.max(84, frame.gate.y - 180),
+      y: Math.max(80, frame.gate.y - 164),
       scale: frame.gate.scale,
     };
-    const calloutW = approvalCallout.offsetWidth || 196;
-    const calloutH = approvalCallout.offsetHeight || 66;
+    const isMobileStage = stageW <= 640;
+    const calloutW = approvalCallout.offsetWidth || 220;
+    const calloutH = approvalCallout.offsetHeight || 54;
     const minCalloutX = Math.min(stageW * 0.5, calloutW * 0.5 + 16);
     const maxCalloutX = Math.max(stageW * 0.5, stageW - calloutW * 0.5 - 16);
     const cx = Math.max(minCalloutX, Math.min(maxCalloutX, gateTop.x));
-    const cy = Math.max(calloutH + 10, Math.min(stageH - 16, gateTop.y));
-    // Track exact horizontal globe position so the mobile bottom-docked leader aligns straight under the H.
-    const cardW = calloutCard.offsetWidth || 204;
+    const cy = Math.max(calloutH + 8, Math.min(stageH - 16, gateTop.y + 7));
+    // Track exact horizontal branch tip so the mobile bottom-docked optical filament joins seamlessly with zero gap.
+    const cardW = calloutCard.offsetWidth || 220;
     const leaderMinX = Math.max(24, (stageW - cardW) * 0.5 + 22);
     const leaderMaxX = Math.min(stageW - 24, (stageW + cardW) * 0.5 - 22);
-    const gx = Math.max(leaderMinX, Math.min(leaderMaxX, frame.gate.x));
+    const mobileAnchorX = isMobileStage ? gateTop.x : frame.gate.x;
+    const gx = Math.max(leaderMinX, Math.min(leaderMaxX, mobileAnchorX));
     approvalCallout.style.setProperty("--vx", `${cx.toFixed(1)}px`);
     approvalCallout.style.setProperty("--vy", `${cy.toFixed(1)}px`);
     approvalCallout.style.setProperty("--gx", `${gx.toFixed(1)}px`);
+
+    if (isMobileStage) {
+      // Extend the vertical amber hairline smoothly up to the exact projected 3D mobile branch tip
+      // without shifting the frosted capsule downward into the breadcrumb dots.
+      const baseStemPx = 10;
+      const capsuleTopY = stageH - 2 + baseStemPx;
+      const reachPx = Math.max(baseStemPx, Math.min(110, Math.round(capsuleTopY - gateTop.y + 2)));
+      calloutLine.style.height = `${reachPx}px`;
+      calloutLeader.style.marginTop = `${baseStemPx - reachPx}px`;
+    } else {
+      calloutLine.style.height = "";
+      calloutLeader.style.marginTop = "";
+    }
+
+    if (!hasProjected) {
+      hasProjected = true;
+      stageElement.dataset.ready = "true";
+      if (vaultState.activeKey === "approve") {
+        approvalCallout.dataset.visible = "true";
+        approvalCallout.setAttribute("aria-hidden", "false");
+      }
+    }
   }
 
-  sceneCtrl = createWingedPortalScene({
-    container: stageElement,
-    onProject: applyProjectedFrame,
-    onInteract: pauseAutoCycle,
-    onSelectSession: (key) => selectSession(key, true),
-  });
+  // Lazy-load Three.js bundle strictly when `#home` mounts the 3D stage.
+  loadVault3dModule()
+    .then((mod) => {
+      if (disposed || typeof mod?.createWingedPortalScene !== "function") {
+        return;
+      }
+      sceneCtrl = mod.createWingedPortalScene({
+        container: stageElement,
+        onProject: applyProjectedFrame,
+        onInteract: pauseAutoCycle,
+        onSelectSession: (key) => selectSession(key, true),
+      });
+      delete stageElement.dataset.loading;
+      sceneCtrl.setTheme(document.documentElement.dataset.theme === "light");
+      sceneCtrl.setState(vaultState.activeKey, vaultState.approveDecision);
+      sceneCtrl.setScrollProgress(lastScrollClamped);
+    })
+    .catch(() => {
+      if (disposed) return;
+      delete stageElement.dataset.loading;
+      stageElement.dataset.webgl = "off";
+      stageElement.dataset.ready = "true";
+      sync();
+    });
 
-  // Feed ScrollCraft scroll progress (0..1 across hero travel) directly into the Three.js spring camera!
+  // Feed ScrollCraft scroll progress (0..1 across hero travel) directly into the Three.js spring camera.
   let scrollRaf = 0;
   const updateScroll = () => {
     scrollRaf = 0;
@@ -465,8 +546,8 @@ export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
     const rect = host.getBoundingClientRect();
     const travel = Math.max(260, rect.height);
     const raw = -rect.top / travel;
-    const clamped = raw < 0 ? 0 : raw > 1 ? 1 : raw;
-    sceneCtrl?.setScrollProgress(clamped);
+    lastScrollClamped = raw < 0 ? 0 : raw > 1 ? 1 : raw;
+    sceneCtrl?.setScrollProgress(lastScrollClamped);
   };
   const onScroll = () => {
     if (!scrollRaf) {
@@ -505,6 +586,7 @@ export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
   startAutoCycle();
 
   vaultState.destroyFn = () => {
+    disposed = true;
     clearCycleTimers();
     if (scrollRaf) {
       window.cancelAnimationFrame(scrollRaf);

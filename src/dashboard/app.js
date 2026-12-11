@@ -15,6 +15,17 @@ const LEGACY_THEME_MAP = {
   light: "permission-atlas",
 };
 
+const DEFAULT_ACTION_POLICY_ROWS = [
+  { key: "read", label: "Page reads & snapshots", lockedBlock: false, fallback: "auto" },
+  { key: "click", label: "Button & link clicks", lockedBlock: false, fallback: "ask" },
+  { key: "fill", label: "Form input & typing", lockedBlock: false, fallback: "ask" },
+  { key: "submit", label: "Form submits & payments", lockedBlock: false, fallback: "ask" },
+  { key: "upload_file", label: "Staged file uploads", lockedBlock: false, fallback: "ask" },
+  { key: "capture_download", label: "Download capture", lockedBlock: false, fallback: "ask" },
+  { key: "password_2fa", label: "Password & 2FA changes", lockedBlock: true, fallback: "block" },
+  { key: "account_delete", label: "Account deletion", lockedBlock: true, fallback: "block" },
+];
+
 const state = {
   activeTab: "overview",
   activeTransport: "http",
@@ -24,6 +35,7 @@ const state = {
   profiles: [],
   clients: [],
   policies: [],
+  defaultActionRules: {},
   blockedOrigins: [],
   approvals: [],
   auditLogs: [],
@@ -31,6 +43,7 @@ const state = {
   pollTimer: null,
   approvalsRequestSeq: 0,
   approvalDecisionInFlight: false,
+  syncFixCommand: "hansonhub login",
 };
 
 const els = {
@@ -39,8 +52,13 @@ const els = {
   daemonHealthBadge: document.getElementById("daemon-health-badge"),
   sidebarLoopbackMeta: document.getElementById("sidebar-loopback-meta"),
   directionSelect: document.getElementById("direction-select"),
+  pauseAllBtn: document.getElementById("pause-all-btn"),
   refreshAllBtn: document.getElementById("refresh-all-btn"),
   stopDaemonBtn: document.getElementById("stop-daemon-btn"),
+  syncGapBanner: document.getElementById("sync-gap-banner"),
+  syncGapTitle: document.getElementById("sync-gap-title"),
+  syncGapCopy: document.getElementById("sync-gap-copy"),
+  copySyncFixBtn: document.getElementById("copy-sync-fix-btn"),
   pendingCountPill: document.getElementById("pending-count-pill"),
   toastRegion: document.getElementById("toast-region"),
   consoleNav: document.querySelector(".console-nav"),
@@ -56,6 +74,7 @@ const els = {
   checklistProgressBadge: document.getElementById("checklist-progress-badge"),
   firstReadChecklist: document.getElementById("first-read-checklist"),
   browserKindBadge: document.getElementById("browser-kind-badge"),
+  runtimeModeText: document.getElementById("runtime-mode-text"),
   runtimeEndpointText: document.getElementById("runtime-endpoint-text"),
   runtimeProcessText: document.getElementById("runtime-process-text"),
   browserPathText: document.getElementById("browser-path-text"),
@@ -75,6 +94,8 @@ const els = {
 
   // Clients & Policies
   tokenBanner: document.getElementById("token-banner"),
+  tokenBannerTitle: document.getElementById("token-banner-title"),
+  tokenBannerCopy: document.getElementById("token-banner-copy"),
   createdTokenValue: document.getElementById("created-token-value"),
   copyCreatedTokenBtn: document.getElementById("copy-created-token-btn"),
   dismissTokenBannerBtn: document.getElementById("dismiss-token-banner-btn"),
@@ -93,6 +114,7 @@ const els = {
   previewOriginText: document.getElementById("preview-origin-text"),
   previewAccessBadge: document.getElementById("preview-access-badge"),
   previewEnforcementCopy: document.getElementById("preview-enforcement-copy"),
+  defaultPolicyRulesList: document.getElementById("default-policy-rules-list"),
   policiesSummaryCount: document.getElementById("policies-summary-count"),
   policiesTableBody: document.getElementById("policies-table-body"),
   blockedOriginsPanel: document.getElementById("blocked-origins-panel"),
@@ -447,46 +469,57 @@ function formatProfileDisplay(profileId) {
   return match ? `${match.name} (${profileId})` : profileId;
 }
 
+function showOneTimeTokenBanner(token, title, copy) {
+  if (els.tokenBannerTitle) {
+    els.tokenBannerTitle.textContent = title;
+  }
+  if (els.tokenBannerCopy) {
+    els.tokenBannerCopy.textContent = copy;
+  }
+  els.createdTokenValue.textContent = token;
+  els.tokenBanner.classList.remove("is-hidden");
+}
+
 function describePolicyAccess(readAllowed, interactMode) {
   if (readAllowed && interactMode === "deny") {
     return {
-      label: "Read only",
+      label: "Read Auto / Writes Block",
       tone: "good",
-      copy: "Reads and screenshots allowed. Writes blocked.",
+      copy: "Reads and screenshots run automatically. Writes are blocked.",
     };
   }
   if (readAllowed && interactMode === "approve") {
     return {
-      label: "Read & review",
+      label: "Read Auto / Writes Ask",
       tone: "warn",
-      copy: "Reads and screenshots allowed. Writes need approval.",
+      copy: "Reads and screenshots run automatically. Writes require 1-tap approval.",
     };
   }
   if (readAllowed && interactMode === "allow") {
     return {
-      label: "Read & writes",
+      label: "Auto (Read & Write)",
       tone: "danger",
-      copy: "Reads, screenshots, and unattended writes allowed.",
+      copy: "Reads, screenshots, and writes run automatically without prompts.",
     };
   }
   if (!readAllowed && interactMode === "approve") {
     return {
-      label: "Review writes",
+      label: "Writes Ask",
       tone: "warn",
-      copy: "Writes need approval. Reads and screenshots blocked.",
+      copy: "Writes require 1-tap approval. Reads and screenshots are blocked.",
     };
   }
   if (!readAllowed && interactMode === "allow") {
     return {
-      label: "Writes only",
+      label: "Writes Auto",
       tone: "danger",
-      copy: "Unattended writes allowed. Reads and screenshots blocked.",
+      copy: "Writes run automatically. Reads and screenshots are blocked.",
     };
   }
   return {
-    label: "Blocked",
+    label: "Block",
     tone: "danger",
-    copy: "Reads, screenshots, and writes blocked.",
+    copy: "Reads, screenshots, and writes are blocked.",
   };
 }
 
@@ -529,7 +562,7 @@ function updatePendingCountBadge(count) {
 function setActiveTab(tabName, options = {}) {
   const safeTab = VALID_TABS.has(tabName) ? tabName : "overview";
   state.activeTab = safeTab;
-  document.title = `${TAB_TITLES[safeTab]} | HansOnHub Guest Console`;
+  document.title = `${TAB_TITLES[safeTab]} | HansOnHub Local Console`;
 
   const tabButtons = document.querySelectorAll(".tab-btn");
   const panels = document.querySelectorAll(".tab-panel");
@@ -713,29 +746,89 @@ function renderFirstReadChecklist() {
   }
 }
 
+function renderPauseAndSyncBanners() {
+  const status = state.status;
+  const paused = Boolean(status && status.paused);
+
+  if (els.pauseAllBtn) {
+    els.pauseAllBtn.textContent = paused ? "Resume all" : "Pause all";
+    els.pauseAllBtn.setAttribute("aria-pressed", paused ? "true" : "false");
+    els.pauseAllBtn.classList.toggle("is-paused", paused);
+  }
+
+  if (!els.syncGapBanner || !status) {
+    return;
+  }
+
+  const relay = status.relay || null;
+  const cloudSync = status.cloudSync || null;
+  const relayOrigin = (relay && relay.relayOrigin) || "";
+  const isLegacyRelay = relayOrigin.toLowerCase().includes("hansonhub-relay.hansoncreation.workers.dev");
+  const hasSyncGap = Boolean(
+    status.syncGap ||
+      (cloudSync && cloudSync.syncGap) ||
+      (relay && relay.enabled && cloudSync && cloudSync.enabled === false)
+  );
+
+  if (isLegacyRelay) {
+    state.syncFixCommand = "hansonhub doctor --fix";
+    els.syncGapTitle.textContent = "Legacy relay URL detected";
+    els.syncGapCopy.textContent =
+      "This node is still pointing at hansonhub-relay.hansoncreation.workers.dev. Run `hansonhub doctor --fix` to migrate to https://relay.hansonhub.dev.";
+    els.copySyncFixBtn.textContent = "Copy doctor --fix";
+    els.syncGapBanner.classList.remove("is-hidden");
+    return;
+  }
+
+  if (hasSyncGap) {
+    state.syncFixCommand = "hansonhub login";
+    els.syncGapTitle.textContent = "Cloud sync repair needed";
+    els.syncGapCopy.textContent =
+      "Relay secret is active without a cloud access token. Remote console origin grants and pause toggles will not sync locally until you run `hansonhub login`.";
+    els.copySyncFixBtn.textContent = "Copy hansonhub login";
+    els.syncGapBanner.classList.remove("is-hidden");
+    return;
+  }
+
+  els.syncGapBanner.classList.add("is-hidden");
+}
+
 function renderOverview() {
   const status = state.status;
+  renderPauseAndSyncBanners();
   if (!status) {
     renderFirstReadChecklist();
     renderMcpConfig();
     return;
   }
 
+  const paused = Boolean(status.paused);
   const loopbackAddress = `${status.host}:${status.port}`;
   els.loopbackBadge.textContent = `Loopback ${loopbackAddress}`;
   els.loopbackBadge.className = status.ok ? "badge good" : "badge danger";
 
-  els.daemonHealthBadge.textContent = status.ok ? "Running" : "Degraded";
-  els.daemonHealthBadge.className = status.ok ? "badge good" : "badge danger";
+  els.daemonHealthBadge.textContent = paused ? "Paused" : status.ok ? "Running" : "Degraded";
+  els.daemonHealthBadge.className = paused
+    ? "badge warn"
+    : status.ok
+      ? "badge good"
+      : "badge danger";
   els.sidebarLoopbackMeta.textContent = `${loopbackAddress} (v${status.version})`;
 
-  els.kpiDaemon.textContent = status.ok ? "Running" : "Degraded";
+  els.kpiDaemon.textContent = paused ? "Paused" : status.ok ? "Running" : "Degraded";
   els.kpiDaemonMeta.textContent = `v${status.version}, up ${formatUptime(status.uptimeSeconds)}`;
   els.kpiProfiles.textContent = String(status.profilesCount);
   els.kpiBrowsersMeta.textContent = `${formatCountLabel(status.activeBrowsersCount, "browser", "browsers")} running`;
   els.kpiClients.textContent = String(status.clientsCount);
   els.kpiPolicies.textContent = String(status.activePoliciesCount);
   updatePendingCountBadge(status.pendingApprovalsCount);
+
+  if (els.runtimeModeText) {
+    els.runtimeModeText.textContent =
+      status.relay && status.relay.enabled
+        ? "Connected (HansOn Relay + local loopback)"
+        : "Local loopback";
+  }
 
   const rawEndpoint =
     (status.onboarding && status.onboarding.dashboardUrl) || `http://${loopbackAddress}`;
@@ -818,6 +911,12 @@ function renderProfiles() {
       ? createBadge(profile.attached ? "Running, attached" : "Running", "good")
       : createBadge("Stopped");
     titleRow.appendChild(statusBadge);
+    if (profile.isProtected) {
+      titleRow.appendChild(createBadge("Protected", "warn"));
+    }
+    if (profile.browseMode === "open") {
+      titleRow.appendChild(createBadge("Open Browsing", "good"));
+    }
 
     const meta = document.createElement("p");
     meta.className = "item-meta";
@@ -827,8 +926,80 @@ function renderProfiles() {
     }
     meta.textContent = metaParts.join(", ");
 
+    const settingsRow = document.createElement("div");
+    settingsRow.className = "profile-settings-grid";
+
+    const buildProfileToggle = (labelText, checked, fieldKey) => {
+      const label = document.createElement("label");
+      label.className = "profile-toggle";
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.checked = Boolean(checked);
+      input.addEventListener("change", async () => {
+        const nextVal = input.checked;
+        input.disabled = true;
+        try {
+          await apiRequest(`/api/profiles/${encodeURIComponent(profile.id)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ [fieldKey]: nextVal }),
+          });
+          showToast(`Updated ${labelText} for "${profile.name}"`);
+          await refreshAll();
+        } catch (err) {
+          input.checked = !nextVal;
+          input.disabled = false;
+          showToast(err.message, true);
+        }
+      });
+      const text = document.createElement("span");
+      text.textContent = labelText;
+      label.appendChild(input);
+      label.appendChild(text);
+      return label;
+    };
+
+    settingsRow.appendChild(buildProfileToggle("Auto-launch", profile.autoLaunch, "autoLaunch"));
+    settingsRow.appendChild(buildProfileToggle("Protected", profile.isProtected, "isProtected"));
+    settingsRow.appendChild(
+      buildProfileToggle("Local Staging", profile.stagingEnabled, "stagingEnabled")
+    );
+
+    const browseSelect = document.createElement("select");
+    browseSelect.className = "profile-mode-select";
+    browseSelect.setAttribute("aria-label", `Browsing mode for ${profile.name}`);
+    const optLocked = document.createElement("option");
+    optLocked.value = "locked";
+    optLocked.textContent = "Locked (allowlist only)";
+    const optOpen = document.createElement("option");
+    optOpen.value = "open";
+    optOpen.textContent = "Open Browsing (* read-only)";
+    browseSelect.appendChild(optLocked);
+    browseSelect.appendChild(optOpen);
+    browseSelect.value = profile.browseMode === "open" ? "open" : "locked";
+    browseSelect.addEventListener("change", async () => {
+      const prevMode = profile.browseMode === "open" ? "open" : "locked";
+      const nextMode = browseSelect.value;
+      browseSelect.disabled = true;
+      try {
+        await apiRequest(`/api/profiles/${encodeURIComponent(profile.id)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ browseMode: nextMode }),
+        });
+        showToast(
+          `Set "${profile.name}" to ${nextMode === "open" ? "Open Browsing" : "Locked"} mode`
+        );
+        await refreshAll();
+      } catch (err) {
+        browseSelect.value = prevMode;
+        browseSelect.disabled = false;
+        showToast(err.message, true);
+      }
+    });
+    settingsRow.appendChild(browseSelect);
+
     main.appendChild(titleRow);
     main.appendChild(meta);
+    main.appendChild(settingsRow);
 
     const actions = document.createElement("div");
     actions.className = "item-actions";
@@ -961,6 +1132,70 @@ function renderClientsAndSelectors() {
       actions.className = "item-actions";
 
       if (!client.revokedAt) {
+        const scopeSelect = document.createElement("select");
+        scopeSelect.className = "client-scope-select";
+        scopeSelect.setAttribute("aria-label", `Access scope for ${client.name}`);
+        const scopeOptions = [
+          { value: "none", label: "Scope: None" },
+          { value: "some", label: "Scope: Some" },
+          { value: "all_non_protected", label: "Scope: All non-protected" },
+        ];
+        for (const optDef of scopeOptions) {
+          const opt = document.createElement("option");
+          opt.value = optDef.value;
+          opt.textContent = optDef.label;
+          scopeSelect.appendChild(opt);
+        }
+        const currentScope = client.scopeMode || "some";
+        scopeSelect.value = scopeOptions.some((o) => o.value === currentScope)
+          ? currentScope
+          : "some";
+        scopeSelect.addEventListener("change", async () => {
+          const prevScope = currentScope;
+          const nextScope = scopeSelect.value;
+          scopeSelect.disabled = true;
+          try {
+            await apiRequest(`/api/clients/${encodeURIComponent(client.id)}/scope`, {
+              method: "POST",
+              body: JSON.stringify({ scopeMode: nextScope }),
+            });
+            showToast(`Updated scope for "${client.name}"`);
+            await refreshAll();
+          } catch (err) {
+            scopeSelect.value = prevScope;
+            scopeSelect.disabled = false;
+            showToast(err.message, true);
+          }
+        });
+        actions.appendChild(scopeSelect);
+
+        const rotateBtn = document.createElement("button");
+        rotateBtn.type = "button";
+        rotateBtn.className = "button small";
+        rotateBtn.textContent = "Rotate token";
+        rotateBtn.addEventListener("click", async () => {
+          if (!window.confirm(`Rotate bearer token for "${client.name}"? Existing origin grants stay active.`)) {
+            return;
+          }
+          rotateBtn.disabled = true;
+          try {
+            const rotated = await apiRequest(`/api/clients/${encodeURIComponent(client.id)}/rotate`, {
+              method: "POST",
+            });
+            showOneTimeTokenBanner(
+              rotated.token,
+              `Rotated token for ${client.name}`,
+              "Copy this new token now. Existing origin grants were preserved; the old token is revoked."
+            );
+            showToast(`Rotated token for "${client.name}"`);
+            await refreshAll();
+          } catch (err) {
+            rotateBtn.disabled = false;
+            showToast(err.message, true);
+          }
+        });
+        actions.appendChild(rotateBtn);
+
         const revokeBtn = document.createElement("button");
         revokeBtn.type = "button";
         revokeBtn.className = "button danger small";
@@ -1030,6 +1265,85 @@ function renderClientsAndSelectors() {
   }
 
   updatePolicyGrantPreview();
+}
+
+function renderDefaultActionRules() {
+  if (!els.defaultPolicyRulesList) {
+    return;
+  }
+  clearElement(els.defaultPolicyRulesList);
+
+  const rules = state.defaultActionRules || {};
+  for (const rowDef of DEFAULT_ACTION_POLICY_ROWS) {
+    const item = document.createElement("div");
+    item.className = "item";
+
+    const main = document.createElement("div");
+    main.className = "item-main";
+    const title = document.createElement("strong");
+    title.textContent = rowDef.label;
+    const meta = document.createElement("p");
+    meta.className = "item-meta mono";
+    meta.textContent = rowDef.key;
+    main.appendChild(title);
+    main.appendChild(meta);
+
+    const actions = document.createElement("div");
+    actions.className = "item-actions";
+
+    if (rowDef.lockedBlock) {
+      actions.appendChild(createBadge("Block (locked)", "danger"));
+    } else {
+      const select = document.createElement("select");
+      select.className = "policy-rule-select";
+      select.setAttribute("aria-label", `Default policy for ${rowDef.label}`);
+      for (const mode of [
+        { value: "auto", label: "Auto" },
+        { value: "ask", label: "Ask" },
+        { value: "block", label: "Block" },
+      ]) {
+        const opt = document.createElement("option");
+        opt.value = mode.value;
+        opt.textContent = mode.label;
+        select.appendChild(opt);
+      }
+      const rawVal = typeof rules[rowDef.key] === "string" ? rules[rowDef.key].toLowerCase() : rowDef.fallback;
+      select.value = rawVal === "auto" || rawVal === "ask" || rawVal === "block" ? rawVal : rowDef.fallback;
+
+      select.addEventListener("change", async () => {
+        const prevVal = rawVal;
+        const nextVal = select.value;
+        select.disabled = true;
+        try {
+          const updated = await apiRequest("/api/policies/defaults", {
+            method: "PATCH",
+            body: JSON.stringify({
+              defaultActionRules: {
+                ...state.defaultActionRules,
+                [rowDef.key]: nextVal,
+              },
+            }),
+          });
+          state.defaultActionRules =
+            (updated && updated.defaultActionRules) || {
+              ...state.defaultActionRules,
+              [rowDef.key]: nextVal,
+            };
+          showToast(`Default "${rowDef.label}" set to ${nextVal.toUpperCase()}`);
+          renderDefaultActionRules();
+        } catch (err) {
+          select.value = prevVal;
+          select.disabled = false;
+          showToast(err.message, true);
+        }
+      });
+      actions.appendChild(select);
+    }
+
+    item.appendChild(main);
+    item.appendChild(actions);
+    els.defaultPolicyRulesList.appendChild(item);
+  }
 }
 
 function renderPolicies() {
@@ -1574,7 +1888,7 @@ async function refreshAll() {
     state.authenticated = true;
     state.status = statusData;
 
-    const [profilesRes, clientsRes, policiesRes, blockedRes, settingsRes, auditRes] =
+    const [profilesRes, clientsRes, policiesRes, blockedRes, settingsRes, auditRes, defaultsRes] =
       await Promise.all([
         apiRequest("/api/profiles"),
         apiRequest("/api/clients"),
@@ -1582,11 +1896,13 @@ async function refreshAll() {
         apiRequest("/api/blocked-origins"),
         apiRequest("/api/privacy/settings"),
         apiRequest("/api/privacy/audit?limit=50"),
+        apiRequest("/api/policies/defaults").catch(() => ({ defaultActionRules: {} })),
       ]);
 
     state.profiles = profilesRes.profiles || [];
     state.clients = clientsRes.clients || [];
     state.policies = policiesRes.policies || [];
+    state.defaultActionRules = (defaultsRes && defaultsRes.defaultActionRules) || {};
     state.blockedOrigins = blockedRes.blockedOrigins || [];
     state.settings = settingsRes.settings || { telemetryEnabled: false };
     state.auditLogs = auditRes.auditLogs || [];
@@ -1594,6 +1910,7 @@ async function refreshAll() {
     renderOverview();
     renderProfiles();
     renderClientsAndSelectors();
+    renderDefaultActionRules();
     renderPolicies();
     renderBlockedOrigins();
     renderPrivacy();
@@ -1688,6 +2005,38 @@ function bindEvents() {
     void refreshAll();
   });
 
+  if (els.pauseAllBtn) {
+    els.pauseAllBtn.addEventListener("click", async () => {
+      const nextPaused = !(state.status && state.status.paused);
+      els.pauseAllBtn.disabled = true;
+      try {
+        const res = await apiRequest("/api/pause", {
+          method: "POST",
+          body: JSON.stringify({ paused: nextPaused }),
+        });
+        if (state.status) {
+          state.status.paused = Boolean(res && res.paused);
+        }
+        renderOverview();
+        showToast(
+          nextPaused
+            ? "All agent access paused on this node"
+            : "Agent access resumed on this node"
+        );
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        els.pauseAllBtn.disabled = false;
+      }
+    });
+  }
+
+  if (els.copySyncFixBtn) {
+    els.copySyncFixBtn.addEventListener("click", () => {
+      void copyTextWithFallback(state.syncFixCommand, "Repair command");
+    });
+  }
+
   els.transportHttpBtn.addEventListener("click", () => {
     state.activeTransport = "http";
     renderMcpConfig();
@@ -1776,8 +2125,11 @@ function bindEvents() {
           body: JSON.stringify({ name }),
         });
         els.clientNameInput.value = "";
-        els.createdTokenValue.textContent = created.token;
-        els.tokenBanner.classList.remove("is-hidden");
+        showOneTimeTokenBanner(
+          created.token,
+          "MCP client token",
+          "Copy this token now. HansOnHub stores only its SHA-256 hash and shows it once."
+        );
         showToast(`Client "${name}" created`);
         await refreshAll();
       } catch (err) {
@@ -1913,7 +2265,7 @@ function bindEvents() {
         });
         clearTokenBanner();
         closeResetModal();
-        showToast("Guest data reset");
+        showToast("Local data reset");
         await refreshAll();
       } catch (err) {
         showToast(err.message, true);
@@ -1954,6 +2306,7 @@ async function bootstrap() {
   renderFirstReadChecklist();
   renderMcpConfig();
   renderBlockedOrigins();
+  renderDefaultActionRules();
   updatePolicyGrantPreview();
   startPolling();
 

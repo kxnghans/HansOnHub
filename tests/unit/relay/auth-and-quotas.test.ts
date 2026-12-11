@@ -182,9 +182,16 @@ describe("multi-tenant Supabase per-node relay authentication", () => {
     const worker = createRelayWorker({
       now: () => clockMs,
       fetchImpl: async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const url = String(input);
+        if (url.endsWith("/rpc/record_and_check_relay_usage")) {
+          return new Response(
+            JSON.stringify({ allowed: true, tier: "pro", used: 1, cap: null, nodes_paused: false }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
         const headers = new Headers(init?.headers);
         rpcCalls.push({
-          url: String(input),
+          url,
           apikey: headers.get("apikey"),
           authorization: headers.get("authorization"),
           redirect: init?.redirect,
@@ -516,16 +523,30 @@ describe("tier-aware fair-use quotas in NodeRelayDO", () => {
     expect((await recoveredPromise).status).toBe(200);
   });
 
-  test("applies distinct concurrency (4 vs 8) and payload (8 MiB vs 16 MiB) caps for free vs pro tiers", async () => {
+  test("applies distinct concurrency (4 vs 8) and payload (2 MiB vs 16 MiB) caps for free vs pro tiers", async () => {
+    expect(RELAY_FREE_MAX_BODY_BYTES).toBe(2 * 1024 * 1024);
     const tierByNode: Record<string, string> = {
       "node-free-tier": "free",
       "node-pro-tier": "pro",
     };
 
     const worker = createRelayWorker({
-      fetchImpl: async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      fetchImpl: async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const url = String(input);
         const body = JSON.parse(String(init?.body ?? "{}")) as { p_node_id?: string };
         const tier = tierByNode[body.p_node_id ?? ""] ?? "free";
+        if (url.endsWith("/rpc/record_and_check_relay_usage")) {
+          return new Response(
+            JSON.stringify({
+              allowed: true,
+              tier,
+              used: 1,
+              cap: tier === "free" ? 1000 : null,
+              nodes_paused: false,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
         return new Response(JSON.stringify({ authorized: true, relay_tier: tier }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
@@ -761,7 +782,7 @@ describe("tier-aware fair-use quotas in NodeRelayDO", () => {
     }
     expect((await Promise.all(concurrent)).every((res) => res.status === 200)).toBe(true);
 
-    // 3. Invalid or missing attachment metadata on wakeup fails safely back to free limits (8 MiB).
+    // 3. Invalid or missing attachment metadata on wakeup fails safely back to free limits (2 MiB).
     const invalidState = new FakeDurableObjectState();
     const invalidSocket = new FakeDurableSocket();
     invalidSocket.serializeAttachment({ tier: "enterprise_spoof" });
@@ -781,6 +802,110 @@ describe("tier-aware fair-use quotas in NodeRelayDO", () => {
     );
     expect(rejectedRes.status).toBe(413);
     expect((await rejectedRes.json()).error.code).toBe("PAYLOAD_TOO_LARGE");
+  });
+
+  test("enforces monthly Free Relay call cap (429 RELAY_MONTHLY_CAP_EXCEEDED) and global nodes_paused (503 NODES_PAUSED) before waking DO", async () => {
+    const clockMs = Date.UTC(2026, 11, 11, 12, 0, 0);
+    let usageResponse: Record<string, unknown> = {
+      allowed: false,
+      tier: "free",
+      used: 1000,
+      cap: 1000,
+      nodes_paused: false,
+    };
+
+    const worker = createRelayWorker({
+      now: () => clockMs,
+      fetchImpl: async (input: RequestInfo | URL): Promise<Response> => {
+        const url = String(input);
+        if (url.endsWith("/rpc/verify_oauth_access_token")) {
+          return new Response(
+            JSON.stringify({
+              authorized: true,
+              node_id: "node-capped",
+              mcp_client_id: "oauth_client_1",
+              client_name: "Executor",
+              relay_tier: "free",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (url.endsWith("/rpc/record_and_check_relay_usage")) {
+          return new Response(JSON.stringify(usageResponse), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("unexpected", { status: 500 });
+      },
+    });
+
+    const { env } = createMultiTenantHarness({
+      supabaseUrl: "https://control.hansonhub.supabase.co",
+      serviceRoleKey: "sb_secret_service_role_test_key_123456",
+      now: () => clockMs,
+    });
+
+    // 1. Monthly cap exceeded on /nodes/:id/mcp returns 429 with Retry-After and "Get HansOn Relay" hint.
+    let capBodyPulled = false;
+    const capStream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          capBodyPulled = true;
+          controller.enqueue(new TextEncoder().encode("{}"));
+          controller.close();
+        },
+      },
+      { highWaterMark: 0 }
+    );
+    const cappedRes = await worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-capped/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer hsn_client_token",
+          "Content-Type": "application/json",
+        },
+        body: capStream,
+      }),
+      env
+    );
+    expect(cappedRes.status).toBe(429);
+    expect(cappedRes.headers.get("cache-control")).toBe("no-store");
+    expect(Number(cappedRes.headers.get("retry-after"))).toBeGreaterThanOrEqual(60);
+    const cappedJson = (await cappedRes.json()) as {
+      error: { code: string; message: string; upgradeHint: string; used: number; cap: number };
+    };
+    expect(cappedJson.error.code).toBe("RELAY_MONTHLY_CAP_EXCEEDED");
+    expect(cappedJson.error.upgradeHint).toBe("Get HansOn Relay");
+    expect(cappedJson.error.message).toContain("Get HansOn Relay");
+    expect(cappedJson.error.used).toBe(1000);
+    expect(cappedJson.error.cap).toBe(1000);
+    expect(capBodyPulled).toBe(false);
+
+    // 2. Global nodes_paused kill switch on universal /mcp returns 503 NODES_PAUSED.
+    usageResponse = {
+      allowed: false,
+      tier: "free",
+      used: 12,
+      cap: 1000,
+      nodes_paused: true,
+    };
+    const pausedRes = await worker.fetch(
+      new Request("https://relay.hansonhub.dev/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer hsn_oauth_paused_token",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      }),
+      env
+    );
+    expect(pausedRes.status).toBe(503);
+    expect(pausedRes.headers.get("cache-control")).toBe("no-store");
+    const pausedJson = (await pausedRes.json()) as { error: { code: string; message: string } };
+    expect(pausedJson.error.code).toBe("NODES_PAUSED");
+    expect(pausedJson.error.message).toContain("paused");
   });
 });
 

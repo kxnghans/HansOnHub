@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { detectCloudSyncGap } from "../../../src/cloud/config";
 import { CloudSyncCoordinator } from "../../../src/cloud/coordinator";
 import { resolveKeychainBackend, writeLocalConfig } from "../../../src/core/config-store";
 import { DaemonServer } from "../../../src/server/daemon";
@@ -256,5 +257,91 @@ describe("CloudSyncCoordinator", () => {
 
     await Bun.sleep(90);
     expect(hits).toBe(hitsAfterStop);
+  });
+
+  test("reconciles remote nodes_paused kill switch from Supabase and exposes sync-gap status when relaySecret lacks cloudAccessToken", async () => {
+    const store = new FakeStateStore();
+    const policy = new FakePolicyEvaluator(store);
+    const browser = new FakeBrowserRuntime(store, policy);
+
+    let remotePaused = true;
+    const observedPauseChanges: boolean[] = [];
+
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/rest/v1/operator_accounts" && (init?.method ?? "GET") === "GET") {
+        return Response.json([{ nodes_paused: remotePaused }]);
+      }
+      if (url.pathname === "/rest/v1/nodes" && init?.method === "PATCH") {
+        return Response.json([{ id: "node-pause-1", status: "online" }]);
+      }
+      if (url.pathname === "/rest/v1/node_policies" && (init?.method ?? "GET") === "GET") {
+        return Response.json([]);
+      }
+      if (url.pathname === "/rest/v1/approval_requests" && (init?.method ?? "GET") === "GET") {
+        return Response.json([]);
+      }
+      return new Response(null, { status: 201 });
+    }) as unknown as typeof fetch;
+
+    const coordinator = new CloudSyncCoordinator({
+      config: {
+        supabaseUrl: "https://demo.supabase.co",
+        supabaseAnonKey: "sb_publishable_demo_key_12345",
+        nodeId: "node-pause-1",
+        environment: "production",
+      },
+      accessToken: "operator-jwt-token-1234567890",
+      store,
+      browser,
+      daemonVersion: "0.1.0-beta.2",
+      fetchImpl: mockFetch,
+      onRemotePauseChange: (paused) => {
+        observedPauseChanges.push(paused);
+      },
+    });
+
+    const cycle1 = await coordinator.syncOnce();
+    expect(cycle1.synced).toBe(true);
+    expect(cycle1.remotePaused).toBe(true);
+    expect(observedPauseChanges).toEqual([true]);
+    expect(coordinator.getStatus().remotePaused).toBe(true);
+    expect(coordinator.getStatus().syncGap).toBe(false);
+    expect(store.listAudit().some((a) => a.action === "cloud.pause.reconcile")).toBe(true);
+
+    // Repeating while unchanged does not emit duplicate callbacks.
+    await coordinator.syncOnce();
+    expect(observedPauseChanges).toEqual([true]);
+
+    // Resuming remotely propagates false cleanly.
+    remotePaused = false;
+    const cycle3 = await coordinator.syncOnce();
+    expect(cycle3.remotePaused).toBe(false);
+    expect(observedPauseChanges).toEqual([true, false]);
+
+    // Sync-gap status is clearly exposed when relaySecret exists without cloudAccessToken.
+    const gapCoord = new CloudSyncCoordinator({
+      config: null,
+      accessToken: null,
+      relaySecretConfigured: true,
+      store,
+      browser,
+      daemonVersion: "0.1.0-beta.2",
+    });
+    expect(gapCoord.getStatus().syncGap).toBe(true);
+    expect(gapCoord.getStatus().syncGapHint).toContain("hansonhub login");
+
+    const envGap = detectCloudSyncGap({
+      HANSONHUB_RELAY_SECRET: "hsn_node_secret_value_1234567890",
+    });
+    expect(envGap.syncGap).toBe(true);
+    expect(envGap.hint).toContain("hansonhub login");
+
+    const noEnvGap = detectCloudSyncGap({
+      HANSONHUB_RELAY_SECRET: "hsn_node_secret_value_1234567890",
+      HANSONHUB_ACCESS_TOKEN: "jwt_access_token_1234567890",
+    });
+    expect(noEnvGap.syncGap).toBe(false);
+    expect(noEnvGap.hint).toBeNull();
   });
 });

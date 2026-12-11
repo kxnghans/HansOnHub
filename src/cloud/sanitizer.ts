@@ -154,12 +154,18 @@ export function sanitizeBoundedText(raw: string, maxChars: number, fallback: str
   return `${compact.slice(0, sliceLength).trimEnd()}...`;
 }
 
-/** Normalize local `InteractActionType` (`submit`) onto the cloud schema enum. */
+/** Normalize local `InteractActionType` extensions onto the compact cloud schema enum. */
 function normalizeCloudActionType(actionType: CloudActionType | InteractActionType): CloudActionType {
-  if (actionType === "submit") {
-    return "click";
+  if (
+    actionType === "click" ||
+    actionType === "fill" ||
+    actionType === "type" ||
+    actionType === "press" ||
+    actionType === "select"
+  ) {
+    return actionType;
   }
-  return actionType;
+  return "click";
 }
 
 /** Build a fixed, non-PII cloud approval summary from the normalized action type alone. */

@@ -193,7 +193,7 @@ describe("OAuth 2.1 RFC 9728 / RFC 8414 discovery & CORS preflight", () => {
     expect(authServerRes.headers.get("cache-control")).toBe("no-store");
     expect(await authServerRes.json()).toEqual({
       issuer: "https://relay.hansonhub.dev",
-      authorization_endpoint: "https://hansonhub.dev/#oauth",
+      authorization_endpoint: "https://hansonhub.dev/oauth",
       token_endpoint: "https://relay.hansonhub.dev/oauth/token",
       registration_endpoint: "https://relay.hansonhub.dev/oauth/register",
       response_types_supported: ["code"],
@@ -524,6 +524,20 @@ describe("Universal /mcp OAuth routing and header spoofing prevention", () => {
               mcp_client_id: "oauth_a1b2c3d4e5f60718",
               client_name: "Executor Cloud",
               relay_tier: "pro",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+
+        if (url.endsWith("/rpc/record_and_check_relay_usage")) {
+          expect(body).toEqual({ p_node_id: "kobby-pc" });
+          return new Response(
+            JSON.stringify({
+              allowed: true,
+              tier: "pro",
+              used: 1,
+              cap: null,
+              nodes_paused: false,
             }),
             { status: 200, headers: { "Content-Type": "application/json" } }
           );

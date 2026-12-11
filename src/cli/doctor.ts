@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { discoverBrowser as discoverBrowserFromRuntime } from "../browser/discovery";
 import { inspectStaleProfileLocks, isProcessAlive } from "../browser/launcher";
-import { inspectCloudEnv } from "../cloud/config";
+import { detectCloudSyncGap, inspectCloudEnv } from "../cloud/config";
 import {
   CLIENT_ID_PLACEHOLDER,
   resolveCliInvocation,
@@ -25,13 +25,106 @@ import type {
   DoctorCheck,
   DoctorReport,
 } from "../contracts/types";
-import { mergeConfigIntoEnv, resolveKeychainBackend } from "../core/config-store";
+import {
+  mergeConfigIntoEnv,
+  readLocalConfig,
+  resolveKeychainBackend,
+  writeLocalConfig,
+  type LocalConfig,
+} from "../core/config-store";
 import { assertLoopbackBaseUrl } from "./client";
 
 export { isProcessAlive };
 
 const HEALTH_PROBE_TIMEOUT_MS = 600;
+const RELAY_HEALTH_PROBE_TIMEOUT_MS = 2_000;
 const CLI_PROBE_TIMEOUT_MS = 1_500;
+
+export const CANONICAL_RELAY_ORIGIN = "https://relay.hansonhub.dev";
+export const LEGACY_RELAY_ORIGINS = new Set<string>([
+  "https://hansonhub-relay.hansoncreation.workers.dev",
+]);
+
+export interface RelayHealthProbeResult {
+  readonly ok: boolean;
+  readonly status: number | null;
+  readonly latencyMs: number;
+  readonly error: string | null;
+}
+
+/** Return true when a relay origin matches a known deprecated workers.dev host. */
+export function isLegacyRelayOrigin(origin: string): boolean {
+  return LEGACY_RELAY_ORIGINS.has(origin.trim().replace(/\/+$/, "").toLowerCase());
+}
+
+/**
+ * Probe `<relayOrigin>/health` without sending secrets or following redirects.
+ * Returns structured reachability metadata for `doctor` and `status`.
+ */
+export async function probeRelayHealth(
+  relayOrigin: string,
+  fetchImpl: typeof fetch = fetch,
+  timeoutMs: number = RELAY_HEALTH_PROBE_TIMEOUT_MS
+): Promise<RelayHealthProbeResult> {
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const cleanOrigin = relayOrigin.trim().replace(/\/+$/, "");
+
+  try {
+    const response = await fetchImpl(`${cleanOrigin}/health`, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      redirect: "error",
+      signal: controller.signal,
+    });
+    const latencyMs = Math.max(0, Date.now() - startedAt);
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      return {
+        ok: false,
+        status: response.status,
+        latencyMs,
+        error: `HTTP ${response.status}`,
+      };
+    }
+
+    let payload: unknown = null;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
+
+    const healthy =
+      isPlainRecord(payload) &&
+      payload.ok === true &&
+      (payload.service === undefined || payload.service === "hansonhub-relay");
+
+    return healthy
+      ? { ok: true, status: response.status, latencyMs, error: null }
+      : {
+          ok: false,
+          status: response.status,
+          latencyMs,
+          error: "Unexpected /health payload",
+        };
+  } catch (err) {
+    const latencyMs = Math.max(0, Date.now() - startedAt);
+    const reason =
+      err instanceof Error && err.name === "AbortError"
+        ? `Timed out after ${timeoutMs}ms`
+        : "Unable to reach relay /health endpoint";
+    return {
+      ok: false,
+      status: null,
+      latencyMs,
+      error: reason,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export interface RunDoctorOptions {
   homeDir: string;
@@ -42,6 +135,7 @@ export interface RunDoctorOptions {
   platform?: NodeJS.Platform;
   discoverBrowserFn?: (env: NodeJS.ProcessEnv) => DiscoveredBrowser | null;
   commandExistsFn?: (command: string) => boolean;
+  fetchImpl?: typeof fetch;
 }
 
 /**
@@ -789,15 +883,40 @@ function checkCloudSync(env: NodeJS.ProcessEnv): DoctorCheck {
 }
 
 /**
- * Check 10: Validate optional remote MCP relay configuration without making
- * outbound network calls or exposing HANSONHUB_RELAY_SECRET.
+ * Check 10: Validate optional remote MCP relay configuration, auto-migrate known legacy
+ * workers.dev URLs when `--fix` is enabled, probe `<relayUrl>/health`, and warn when
+ * `relaySecret` is configured without `cloudAccessToken` (sync gap).
+ * Never exposes HANSONHUB_RELAY_SECRET or HANSONHUB_CLOUD_ACCESS_TOKEN.
  */
-function checkRelay(env: NodeJS.ProcessEnv): DoctorCheck {
+async function checkRelay(
+  homeDir: string,
+  env: NodeJS.ProcessEnv,
+  fix: boolean,
+  fetchImpl?: typeof fetch
+): Promise<DoctorCheck> {
   const rawUrl = (env.HANSONHUB_RELAY_URL ?? "").trim();
   const rawSecret = (env.HANSONHUB_RELAY_SECRET ?? "").trim();
-  const secretConfigured = rawSecret.length > 0;
+  const gap = detectCloudSyncGap(env);
+  const secretConfigured = gap.relaySecretConfigured;
+  const cloudAccessTokenConfigured = gap.cloudAccessTokenConfigured;
+  const syncGap = gap.syncGap;
 
   if (rawUrl.length === 0) {
+    if (syncGap) {
+      return {
+        name: "relay",
+        status: "warn",
+        summary:
+          'Relay secret is stored without cloudAccessToken; remote grants will not sync locally. Run "hansonhub login" to repair cloud sync.',
+        details: {
+          enabled: false,
+          state: "sync_gap",
+          secretConfigured: true,
+          cloudAccessTokenConfigured: false,
+          syncGap: true,
+        },
+      };
+    }
     return {
       name: "relay",
       status: "ok",
@@ -806,6 +925,8 @@ function checkRelay(env: NodeJS.ProcessEnv): DoctorCheck {
         enabled: false,
         state: "local_only",
         secretConfigured,
+        cloudAccessTokenConfigured,
+        syncGap: false,
       },
     };
   }
@@ -821,23 +942,87 @@ function checkRelay(env: NodeJS.ProcessEnv): DoctorCheck {
           enabled: false,
           state: "local_only",
           secretConfigured,
+          cloudAccessTokenConfigured,
+          syncGap: false,
         },
       };
     }
 
-    const remoteMcpUrl = buildRemoteMcpUrl(config.relayUrl, config.nodeId);
+    let effectiveRelayOrigin = config.relayUrl;
+    let migratedFrom: string | null = null;
+    let legacyDetected = false;
+
+    if (isLegacyRelayOrigin(config.relayUrl)) {
+      legacyDetected = true;
+      if (fix) {
+        const currentConfig = readLocalConfig(homeDir);
+        const nextConfig: LocalConfig = {
+          ...currentConfig,
+          relayUrl: CANONICAL_RELAY_ORIGIN,
+        };
+        writeLocalConfig(homeDir, nextConfig);
+        migratedFrom = config.relayUrl;
+        effectiveRelayOrigin = CANONICAL_RELAY_ORIGIN;
+      }
+    }
+
+    const remoteMcpUrl = buildRemoteMcpUrl(effectiveRelayOrigin, config.nodeId);
+    const health = await probeRelayHealth(effectiveRelayOrigin, fetchImpl);
+
+    const warnings: string[] = [];
+    if (legacyDetected && !migratedFrom) {
+      warnings.push(
+        `Legacy relay URL ${config.relayUrl} detected; run "hansonhub doctor --fix" to migrate to ${CANONICAL_RELAY_ORIGIN}`
+      );
+    }
+    if (!health.ok) {
+      warnings.push(
+        `Relay health probe failed for ${effectiveRelayOrigin}/health (${health.error ?? "unreachable"})`
+      );
+    }
+    if (syncGap) {
+      warnings.push(
+        'relaySecret is configured without cloudAccessToken (remote console grants will not sync locally); run "hansonhub login"'
+      );
+    }
+
+    const details = {
+      enabled: true,
+      state: warnings.length > 0 ? "degraded" : "configured",
+      relayOrigin: effectiveRelayOrigin,
+      nodeId: config.nodeId,
+      remoteMcpUrl,
+      secretConfigured: true,
+      cloudAccessTokenConfigured,
+      syncGap,
+      relayReachable: health.ok,
+      relayHealthStatus: health.status,
+      relayHealthLatencyMs: health.latencyMs,
+      legacyRelayUrl: legacyDetected && !migratedFrom,
+      migratedFrom,
+    };
+
+    if (warnings.length > 0) {
+      const prefix = migratedFrom
+        ? `Migrated relayUrl from ${migratedFrom} to ${CANONICAL_RELAY_ORIGIN}; `
+        : "";
+      return {
+        name: "relay",
+        status: "warn",
+        summary: `${prefix}${warnings.join("; ")}`,
+        details,
+      };
+    }
+
+    const summary = migratedFrom
+      ? `Migrated legacy relayUrl from ${migratedFrom} to ${CANONICAL_RELAY_ORIGIN} (node ${config.nodeId}, /health ok)`
+      : `Relay configured for ${effectiveRelayOrigin} (node ${config.nodeId}, /health ok)`;
+
     return {
       name: "relay",
       status: "ok",
-      summary: `Relay configured for ${config.relayUrl} (node ${config.nodeId})`,
-      details: {
-        enabled: true,
-        state: "configured",
-        relayOrigin: config.relayUrl,
-        nodeId: config.nodeId,
-        remoteMcpUrl,
-        secretConfigured: true,
-      },
+      summary,
+      details,
     };
   } catch (err) {
     const rawReason = err instanceof Error ? err.message : "Invalid relay configuration";
@@ -850,6 +1035,8 @@ function checkRelay(env: NodeJS.ProcessEnv): DoctorCheck {
         enabled: false,
         state: "invalid_config",
         secretConfigured,
+        cloudAccessTokenConfigured,
+        syncGap,
       },
     };
   }
@@ -880,7 +1067,7 @@ export async function runDoctor(options: RunDoctorOptions): Promise<DoctorReport
     checkMcpClients(options.homeDir, userHome, fix),
     checkKeychain(options.homeDir, env, platform, commandExists),
     checkCloudSync(env),
-    checkRelay(env),
+    await checkRelay(options.homeDir, env, fix, options.fetchImpl),
   ];
 
   return {

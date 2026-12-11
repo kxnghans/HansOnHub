@@ -1,9 +1,12 @@
 import type {
+  ActionCategory,
+  ActionRuleMap,
   AuditDecision,
   AuditLogRecord,
   BlockedOriginSummary,
   BrowserRuntimeState,
   ClientRecord,
+  ClientScopeMode,
   CreatedClientResult,
   DiscoveredBrowser,
   InteractAction,
@@ -17,6 +20,7 @@ import type {
   OriginPolicyRecord,
   PolicyDecision,
   PrivacyExport,
+  ProfileBrowseMode,
   ProfileRecord,
   ReadPageOptions,
   ReadPageResult,
@@ -26,12 +30,33 @@ import type {
   WriteApprovalRecord,
 } from "./types";
 
+export interface CreateProfileParams {
+  id?: string;
+  name: string;
+  userDataDir: string;
+  autoLaunch?: boolean;
+  isProtected?: boolean;
+  browseMode?: ProfileBrowseMode;
+  stagingEnabled?: boolean;
+  unmanaged?: boolean;
+  cdpUrl?: string | null;
+}
+
+export interface UpdateProfileParams {
+  name?: string;
+  autoLaunch?: boolean;
+  isProtected?: boolean;
+  browseMode?: ProfileBrowseMode;
+  stagingEnabled?: boolean;
+}
+
 export interface GrantPolicyParams {
   clientId: string;
   profileId: string;
   origin: string;
   readAllowed: boolean;
   interactMode: InteractMode;
+  actionRules?: ActionRuleMap;
   expiresAt?: string | null;
 }
 
@@ -64,13 +89,16 @@ export interface IStateStore {
   // Profiles
   listProfiles(): ProfileRecord[];
   getProfile(profileId: string): ProfileRecord | null;
-  createProfile(params: { id?: string; name: string; userDataDir: string }): ProfileRecord;
+  createProfile(params: CreateProfileParams): ProfileRecord;
+  updateProfile(profileId: string, patch: UpdateProfileParams): ProfileRecord;
   deleteProfile(profileId: string): boolean;
 
   // Clients & hashed bearer tokens
   listClients(): ClientRecord[];
   getClient(clientId: string): ClientRecord | null;
-  createClient(name: string): CreatedClientResult;
+  createClient(name: string, scopeMode?: ClientScopeMode): CreatedClientResult;
+  rotateClientToken(clientId: string): CreatedClientResult;
+  setClientScope(clientId: string, scopeMode: ClientScopeMode): ClientRecord;
   ensureExternalClient(clientId: string, name: string): ClientRecord;
   verifyClientToken(bearerToken: string): ClientRecord | null;
   revokeClient(clientId: string): boolean;
@@ -101,6 +129,10 @@ export interface IStateStore {
   listAudit(limit?: number): AuditLogRecord[];
   getSettings(): NodeSettings;
   setTelemetryEnabled(enabled: boolean): NodeSettings;
+  getPaused(): boolean;
+  setPaused(paused: boolean): NodeSettings;
+  getDefaultActionRules(): ActionRuleMap;
+  setDefaultActionRules(rules: ActionRuleMap): NodeSettings;
   exportPrivacyData(homeDir: string): PrivacyExport;
   resetGuestData(): void;
 }
@@ -126,6 +158,7 @@ export interface IPolicyEvaluator {
     actionType: InteractActionType;
     targetHash: string;
     approvalId?: string;
+    actionCategory?: ActionCategory;
   }): PolicyDecision;
 }
 
@@ -174,6 +207,10 @@ export interface IBrowserRuntime {
   listBlockedOrigins?(filter?: { clientId?: string; profileId?: string }): BlockedOriginSummary[];
   /** Clear tracked blocked subresource/companion origins matching optional scope filters. */
   clearBlockedOrigins?(filter?: { clientId?: string; profileId?: string; origin?: string }): void;
+  /** Clear cookies and site storage for one canonical origin via CDP `Storage.clearDataForOrigin`. */
+  clearOriginStorage?(profileId: string, origin: string): Promise<void>;
+  /** Detach CDP connection for one profile without terminating an unmanaged browser process. */
+  detachProfile?(profileId: string): Promise<void>;
 }
 
 /**

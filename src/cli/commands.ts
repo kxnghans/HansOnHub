@@ -5,6 +5,7 @@ import { createLocalRuntime, startLocalDaemon } from "../bootstrap.ts";
 import {
   SupabaseControlPlaneClient,
   buildCloudStatus,
+  detectCloudSyncGap,
   resolveCloudConfig,
 } from "../cloud/index.ts";
 import {
@@ -35,7 +36,13 @@ import {
 import { startStdioMcpServer } from "../server/index.ts";
 import { CLI_VERSION, formatHelp, type ParsedCliCommand } from "./args.ts";
 import { HansonAdminClient } from "./client.ts";
-import { formatDoctorHuman, runDoctor } from "./doctor.ts";
+import {
+  CANONICAL_RELAY_ORIGIN,
+  formatDoctorHuman,
+  isLegacyRelayOrigin,
+  probeRelayHealth,
+  runDoctor,
+} from "./doctor.ts";
 import {
   formatApproval,
   formatApprovals,
@@ -50,10 +57,12 @@ import {
   formatProfileStatus,
   formatProfiles,
   formatRelayStatus,
+  formatRotatedClient,
   formatServiceMutation,
   formatServiceStatus,
   formatStatus,
   formatUpSummary,
+  type StatusDiagnostics,
 } from "./format.ts";
 import { formatInitHuman, runInit } from "./init.ts";
 import { formatLoginResult, runLogin, type LoginListeningInfo } from "./login.ts";
@@ -63,6 +72,7 @@ import {
   installOsService,
   uninstallOsService,
 } from "./service.ts";
+import { prepareByoTunnelPlan, type TunnelPlan } from "./tunnel.ts";
 import { checkForUpdates, formatUpdateResult } from "./update.ts";
 
 const DEFAULT_GUEST_PROFILE_ID = "default";
@@ -82,6 +92,7 @@ export interface CliExecutionContext {
   cliInvocation?: CliInvocation;
   openBrowser?: (url: string) => void;
   onLoginListening?: (info: LoginListeningInfo) => void;
+  detectTailscaleHostFn?: () => string | null;
 }
 
 /**
@@ -232,6 +243,7 @@ export async function runCliCommand(
       host: HANSON_DEFAULT_HOST,
       port: resolvePort(port),
       homeDir,
+      fetchImpl: context.fetchImpl,
     });
 
   switch (parsed.command) {
@@ -296,6 +308,21 @@ export async function runCliCommand(
       // Validate relay env upfront so missing HANSONHUB_RELAY_SECRET fails fast before spawning.
       parseRelayConfig(relayEnv);
 
+      // Prepare optional BYO tunnel and auto-register its hostname into allowedHosts before daemon launch.
+      let tunnelPlan: TunnelPlan | undefined;
+      if (parsed.tunnel !== undefined || parsed.publicUrl !== undefined) {
+        tunnelPlan = prepareByoTunnelPlan({
+          homeDir,
+          port,
+          provider: parsed.tunnel,
+          publicUrl: parsed.publicUrl,
+          detectTailscaleHostFn: context.detectTailscaleHostFn,
+        });
+        if (tunnelPlan.allowedHostsValue) {
+          relayEnv.HANSONHUB_ALLOWED_HOSTS = tunnelPlan.allowedHostsValue;
+        }
+      }
+
       const client = createClient(port);
       await ensureDaemonRunning({ client, port, homeDir, env: relayEnv });
 
@@ -332,6 +359,7 @@ export async function runCliCommand(
           profileId: activeProfile.id,
           client: activeClient,
           oneTimeToken,
+          tunnelPlan,
         })
       );
       writeOut("");
@@ -345,8 +373,56 @@ export async function runCliCommand(
     }
 
     case "status": {
+      const effectiveEnv = mergeConfigIntoEnv(homeDir, env);
       const status = await createClient(parsed.port).status();
-      writeOut(formatStatus(status, parsed.json));
+      const warnings: string[] = [];
+      let relayOrigin: string | null = null;
+      let relayHealth = null;
+      let legacyRelayUrl = false;
+
+      const gap = detectCloudSyncGap(effectiveEnv);
+      const syncGap = gap.syncGap;
+      if (syncGap) {
+        warnings.push(
+          'Cloud sync gap: relaySecret is configured without cloudAccessToken. Remote console grants will not sync locally; run "hansonhub login".'
+        );
+      }
+
+      const configuredRelayUrl = (effectiveEnv.HANSONHUB_RELAY_URL ?? "").trim();
+      if (configuredRelayUrl.length > 0) {
+        relayOrigin = configuredRelayUrl.replace(/\/+$/, "");
+        if (isLegacyRelayOrigin(relayOrigin)) {
+          legacyRelayUrl = true;
+          warnings.push(
+            `Legacy relay URL ${relayOrigin} detected; run "hansonhub doctor --fix" to migrate to ${CANONICAL_RELAY_ORIGIN}.`
+          );
+        }
+        relayHealth = await probeRelayHealth(relayOrigin, context.fetchImpl, 1_500);
+        if (!relayHealth.ok) {
+          warnings.push(
+            `Relay health check failed for ${relayOrigin}/health (${relayHealth.error ?? "unreachable"}).`
+          );
+        }
+      }
+
+      const diagnostics: StatusDiagnostics | undefined =
+        warnings.length > 0 || relayHealth
+          ? { relayOrigin, relayHealth, legacyRelayUrl, syncGap, warnings }
+          : undefined;
+
+      writeOut(formatStatus(status, parsed.json, diagnostics));
+      return 0;
+    }
+
+    case "pause": {
+      const result = await createClient(parsed.port).setPaused(parsed.paused);
+      writeOut(
+        parsed.json
+          ? formatJson(result)
+          : result.paused
+            ? "HansOnHub node PAUSED: all agent MCP requests are blocked until resumed."
+            : "HansOnHub node RESUMED: authorized agent MCP requests are active."
+      );
       return 0;
     }
 
@@ -418,6 +494,29 @@ export async function runCliCommand(
           );
           return 0;
         }
+        case "attach": {
+          const profile = await client.attachProfile({
+            id: parsed.profileId,
+            name: parsed.name,
+            ...(parsed.cdpUrl !== undefined ? { cdpUrl: parsed.cdpUrl } : {}),
+            ...(parsed.userDataDir !== undefined ? { userDataDir: parsed.userDataDir } : {}),
+          });
+          writeOut(
+            parsed.json
+              ? formatJson(profile)
+              : `Attached unmanaged profile "${profile.id}" (${profile.name})`
+          );
+          return 0;
+        }
+        case "clear-cookies": {
+          const result = await client.clearProfileCookies(parsed.profileId, parsed.origin);
+          writeOut(
+            parsed.json
+              ? formatJson(result)
+              : `Cleared cookies and site storage for ${result.origin} in profile "${parsed.profileId}".`
+          );
+          return 0;
+        }
       }
       break;
     }
@@ -433,6 +532,11 @@ export async function runCliCommand(
         case "list": {
           const clients = await client.listClients();
           writeOut(formatClients(clients, parsed.json));
+          return 0;
+        }
+        case "rotate": {
+          const rotated = await client.rotateClientToken(parsed.clientId);
+          writeOut(formatRotatedClient(rotated, resolvePort(parsed.port), parsed.json));
           return 0;
         }
         case "revoke": {
@@ -677,6 +781,7 @@ export async function runCliCommand(
         env: effectiveEnv,
         userHome: context.userHome,
         platform: context.platform,
+        fetchImpl: context.fetchImpl,
       });
       writeOut(parsed.json ? formatJson(report) : formatDoctorHuman(report));
       return report.ok ? 0 : 1;

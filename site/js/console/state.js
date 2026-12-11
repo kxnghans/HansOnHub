@@ -1,7 +1,7 @@
 /*
- * Stateful orchestration and async control-plane handlers for the Hosted Beta
- * Console (#console) and OAuth 2.1 + PKCE consent flow (#oauth).
- * One-time pairing tokens exist strictly in closure memory until dismissed.
+ * Stateful orchestration and async control-plane handlers for the HansOnHub
+ * Control Portal (#console), standalone Sign-In (#signin), and OAuth 2.1 + PKCE
+ * consent flow (#oauth). One-time pairing tokens live strictly in memory.
  */
 
 import { announce } from "../dom.js";
@@ -11,6 +11,8 @@ import {
   RELAY_BASE_URL,
   RELAY_HEALTH_URL,
   SAFE_ID_PATTERN,
+  buildGoogleOAuthUrl,
+  consumeOAuthReturnTarget,
   detectBrowserPlatform,
   extractApiError,
   fetchWithTimeout,
@@ -24,27 +26,63 @@ import {
   parseCliPairingParams,
   parseJsonSafe,
   parseOAuthRequestParams,
+  parseSupabaseOAuthCallback,
   probeRelayHealth,
   saveConsoleEnv,
+  saveOAuthReturnTarget,
   saveSessionPublishableKey,
   saveStoredSession,
 } from "./api.js";
 
+const PORTAL_TABS = new Set(["sites", "nodes", "clients", "activity", "billing"]);
+const CLIENT_SCOPES_STORAGE_KEY = "hansonhub.portal.client_scopes";
+
 let renderCallback = () => {};
 let routeGetter = () => "home";
+let navigateCallback = null;
+let authChangeCallback = () => {};
+
+function loadSavedClientScopes() {
+  try {
+    const raw = window.sessionStorage.getItem(CLIENT_SCOPES_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") {
+        return parsed;
+      }
+    }
+  } catch {
+    // Ignore sessionStorage restrictions.
+  }
+  return {};
+}
+
+function persistClientScopes(scopes) {
+  try {
+    window.sessionStorage.setItem(CLIENT_SCOPES_STORAGE_KEY, JSON.stringify(scopes));
+  } catch {
+    // Ignore sessionStorage write errors.
+  }
+}
 
 /* Register host router hooks so state mutations re-render control-plane views cleanly. */
-export function bindConsoleHost({ onRender, getRoute }) {
+export function bindConsoleHost({ onRender, getRoute, onNavigate, onAuthChange }) {
   if (typeof onRender === "function") {
     renderCallback = onRender;
   }
   if (typeof getRoute === "function") {
     routeGetter = getRoute;
   }
+  if (typeof onNavigate === "function") {
+    navigateCallback = onNavigate;
+  }
+  if (typeof onAuthChange === "function") {
+    authChangeCallback = onAuthChange;
+  }
 }
 
 export function isControlPlaneRoute(route) {
-  return route === "console" || route === "oauth";
+  return route === "console" || route === "oauth" || route === "signin";
 }
 
 function requestRender() {
@@ -58,14 +96,21 @@ function requestRenderIfActive(targetRoute = "") {
   }
 }
 
-/* Central in-memory console state; cleared on tab close or sign-out. */
+function notifyAuthState() {
+  authChangeCallback(consoleState.session);
+}
+
+/* Central in-memory portal state; cleared on tab close or sign-out. */
 export const consoleState = {
   env: loadConsoleEnv(),
+  activeTab: "sites",
   authMode: "signin",
   authBusy: false,
+  googleAuthBusy: false,
   authMessage: "",
   authTone: "",
   session: null,
+  account: null,
   relayHealth: {
     status: "idle",
     label: "Not checked",
@@ -82,6 +127,9 @@ export const consoleState = {
   policies: [],
   blockedOrigins: [],
   oauthTokens: [],
+  auditEvents: [],
+  clientScopes: loadSavedClientScopes(),
+  pauseBusy: false,
   pairBusy: false,
   activePairingReveal: null,
   rotatingNodeId: null,
@@ -96,6 +144,7 @@ export const consoleState = {
   grantBusy: false,
   grantNodeId: "",
   revokingPolicyId: null,
+  updatingPolicyId: null,
   allowingBlockedKey: null,
   revokingOAuthTokenId: null,
   exportBusy: false,
@@ -112,9 +161,43 @@ export function getActiveEnvConfig() {
   return getEnvConfig(consoleState.env);
 }
 
+/* Switch between the 5 minimal Control Portal pillars without reloading data. */
+export function setActivePortalTab(tabKey) {
+  if (!PORTAL_TABS.has(tabKey) || consoleState.activeTab === tabKey) {
+    return;
+  }
+  consoleState.activeTab = tabKey;
+  requestRender();
+}
+
+/* Update per-client scoped access level (None / Some / All non-protected). */
+export function setClientScope(clientKey, scopeValue) {
+  if (!clientKey) {
+    return;
+  }
+  if (scopeValue !== "none" && scopeValue !== "some" && scopeValue !== "all_non_protected") {
+    return;
+  }
+  consoleState.clientScopes = {
+    ...consoleState.clientScopes,
+    [clientKey]: scopeValue,
+  };
+  persistClientScopes(consoleState.clientScopes);
+  const labelMap = {
+    none: "None",
+    some: "Some (selected origins)",
+    all_non_protected: "All non-protected",
+  };
+  consoleState.notice = `Updated ${clientKey} scope preference to ${labelMap[scopeValue]}.`;
+  consoleState.noticeTone = "good";
+  announce(`Scope updated to ${labelMap[scopeValue]}.`);
+  requestRender();
+}
+
 /* Reset all tab session and control-plane state when signing out or expiring. */
 export function clearConsoleSession(message) {
   consoleState.session = null;
+  consoleState.account = null;
   consoleState.activePairingReveal = null;
   consoleState.nodes = [];
   consoleState.profiles = [];
@@ -122,6 +205,7 @@ export function clearConsoleSession(message) {
   consoleState.policies = [];
   consoleState.blockedOrigins = [];
   consoleState.oauthTokens = [];
+  consoleState.auditEvents = [];
   consoleState.confirmRevokeNodeId = null;
   consoleState.confirmPurge = false;
   consoleState.cliPairError = "";
@@ -130,6 +214,7 @@ export function clearConsoleSession(message) {
   consoleState.grantNodeId = "";
   consoleState.exportSummary = "";
   saveStoredSession(consoleState.env, null);
+  notifyAuthState();
   if (message) {
     consoleState.authMessage = message;
     consoleState.authTone = "warn";
@@ -181,6 +266,7 @@ export async function ensureFreshSession() {
     };
     consoleState.session = refreshed;
     saveStoredSession(consoleState.env, refreshed);
+    notifyAuthState();
     return refreshed;
   } catch {
     return session;
@@ -195,7 +281,7 @@ async function supabaseRequest(path, options) {
   }
   const session = await ensureFreshSession();
   if (!session) {
-    throw new Error("Sign in to access the Beta Console.");
+    throw new Error("Sign in to access the Control Portal.");
   }
   const headers = {
     apikey: cfg.publishableKey,
@@ -218,6 +304,134 @@ async function supabaseRequest(path, options) {
   return payload;
 }
 
+/* Parse and hydrate a Supabase OAuth redirect callback (#access_token=... or ?error=...). */
+export async function consumeSupabaseOAuthCallback() {
+  const parsed = parseSupabaseOAuthCallback();
+  if (!parsed) {
+    return false;
+  }
+
+  /* Strip token fragments or provider errors from the URL bar right away. */
+  const cleanPath = window.location.pathname === "/signin" ? "/signin" : "/";
+  try {
+    window.history.replaceState(null, "", `${cleanPath}#signin`);
+  } catch {
+    // Ignore history API restrictions.
+  }
+
+  if (parsed.kind === "error") {
+    const desc = parsed.errorDescription || parsed.errorCode || "Google sign-in could not complete.";
+    if (/provider is not enabled|unsupported provider/i.test(desc)) {
+      consoleState.authMessage =
+        "Google sign-in is not enabled on this Supabase project yet. Sign in with email and password below.";
+      consoleState.authTone = "warn";
+    } else {
+      consoleState.authMessage = desc;
+      consoleState.authTone = "danger";
+    }
+    requestRender();
+    return true;
+  }
+
+  const cfg = getActiveEnvConfig();
+  consoleState.googleAuthBusy = true;
+  requestRender();
+  try {
+    const response = await fetchWithTimeout(`${cfg.url}/auth/v1/user`, {
+      method: "GET",
+      headers: {
+        apikey: cfg.publishableKey,
+        Authorization: `Bearer ${parsed.accessToken}`,
+      },
+    });
+    const userPayload = await parseJsonSafe(response);
+    if (!response.ok || !userPayload || typeof userPayload.email !== "string") {
+      throw new Error(extractApiError(userPayload, response.status));
+    }
+    const nextSession = {
+      access_token: parsed.accessToken,
+      refresh_token: parsed.refreshToken || "",
+      expires_at: parsed.expiresAt,
+      user: {
+        id: userPayload.id || "",
+        email: userPayload.email,
+      },
+    };
+    consoleState.session = nextSession;
+    saveStoredSession(consoleState.env, nextSession);
+    consoleState.notice = "Signed in with Google.";
+    consoleState.noticeTone = "good";
+    notifyAuthState();
+    announce("Signed in to HansOnHub Control Portal.");
+
+    const returnTarget = consumeOAuthReturnTarget();
+    // Reject protocol-relative targets ("//host") so the restore stays same-origin.
+    if (returnTarget && returnTarget.startsWith("/") && !returnTarget.startsWith("//")) {
+      window.history.replaceState(null, "", returnTarget);
+      requestRender();
+    } else if (typeof navigateCallback === "function") {
+      navigateCallback("console");
+    } else {
+      window.location.hash = "#console";
+    }
+    await loadConsoleData();
+  } catch (error) {
+    consoleState.authMessage =
+      error instanceof Error ? error.message : "Could not complete Google sign-in.";
+    consoleState.authTone = "danger";
+  } finally {
+    consoleState.googleAuthBusy = false;
+    requestRender();
+  }
+  return true;
+}
+
+/* Initiate Supabase Google OAuth with graceful pre-flight detection when provider is disabled. */
+export async function handleGoogleSignIn() {
+  if (consoleState.googleAuthBusy || consoleState.authBusy) {
+    return;
+  }
+  const cfg = getActiveEnvConfig();
+  if (!cfg.publishableKey) {
+    consoleState.authMessage = "Publishable key is not configured for this environment.";
+    consoleState.authTone = "warn";
+    requestRender();
+    return;
+  }
+
+  consoleState.googleAuthBusy = true;
+  consoleState.authMessage = "";
+  consoleState.authTone = "";
+  requestRender();
+
+  try {
+    /* Probe Supabase auth settings to detect disabled Google provider cleanly before redirecting. */
+    const settingsResp = await fetchWithTimeout(`${cfg.url}/auth/v1/settings`, {
+      method: "GET",
+      headers: { apikey: cfg.publishableKey },
+    });
+    if (settingsResp.ok) {
+      const settings = await parseJsonSafe(settingsResp);
+      if (settings && settings.external && settings.external.google === false) {
+        consoleState.authMessage =
+          "Google sign-in is not enabled on this Supabase project yet. Sign in with email and password below, or enable Google OAuth in Supabase Auth.";
+        consoleState.authTone = "warn";
+        consoleState.googleAuthBusy = false;
+        requestRender();
+        return;
+      }
+    }
+  } catch {
+    // Proceed to redirect if settings probe fails due to network/CORS.
+  }
+
+  const activeRoute = routeGetter();
+  if (activeRoute === "oauth" || activeRoute === "console") {
+    saveOAuthReturnTarget(`${window.location.pathname}${window.location.search}${window.location.hash}`);
+  }
+  window.location.assign(buildGoogleOAuthUrl(cfg));
+}
+
 /* Live relay health probe rendered in the slim operational status row. */
 export async function checkRelayHealth() {
   consoleState.relayHealth = {
@@ -231,7 +445,7 @@ export async function checkRelayHealth() {
   requestRenderIfActive();
 }
 
-/* Load RLS-scoped nodes, profiles, approvals, remote grants, blocked origins, and OAuth clients. */
+/* Load RLS-scoped account quotas, nodes, profiles, approvals, grants, blocked origins, OAuth, and audits. */
 export async function loadConsoleData() {
   if (!consoleState.session) {
     return;
@@ -240,6 +454,28 @@ export async function loadConsoleData() {
   consoleState.dataError = "";
   requestRender();
   try {
+    const fetchAccount = async () => {
+      try {
+        const rows = await supabaseRequest(
+          "/rest/v1/operator_accounts?select=id,display_name,plan_tier,hosted_relay_enabled,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,updated_at&limit=1"
+        );
+        return Array.isArray(rows) && rows.length > 0 ? rows[0] : null;
+      } catch (err) {
+        if (err instanceof Error && /plan_tier|nodes_paused|monthly_relay_call_cap|does not exist/i.test(err.message)) {
+          return {
+            plan_tier: "free",
+            hosted_relay_enabled: true,
+            max_active_nodes: 1,
+            max_profiles_per_node: 2,
+            monthly_relay_call_cap: 1000,
+            monthly_relay_calls_used: 0,
+            nodes_paused: false,
+          };
+        }
+        return null;
+      }
+    };
+
     const fetchNodes = async () => {
       try {
         return await supabaseRequest(
@@ -296,25 +532,43 @@ export async function loadConsoleData() {
       }
     };
 
-    const [nodes, profiles, approvals, policies, blockedOrigins, oauthTokens] = await Promise.all([
-      fetchNodes(),
-      supabaseRequest(
-        "/rest/v1/node_profiles?select=node_id,profile_id,display_name,health_status,last_health_check_at,updated_at&order=updated_at.desc"
-      ),
-      supabaseRequest(
-        "/rest/v1/approval_requests?status=eq.pending&select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,expires_at,created_at&order=created_at.desc"
-      ),
-      fetchPolicies(),
-      fetchBlockedOrigins(),
-      fetchOAuthTokens(),
-    ]);
+    const fetchAuditEvents = async () => {
+      try {
+        return await supabaseRequest(
+          "/rest/v1/audit_events?select=id,ts,node_id,client_id,profile_id,action,origin,decision,reason_code&order=ts.desc&limit=30"
+        );
+      } catch (err) {
+        if (isSchemaUnavailableError(err)) {
+          return [];
+        }
+        return [];
+      }
+    };
 
+    const [account, nodes, profiles, approvals, policies, blockedOrigins, oauthTokens, auditEvents] =
+      await Promise.all([
+        fetchAccount(),
+        fetchNodes(),
+        supabaseRequest(
+          "/rest/v1/node_profiles?select=node_id,profile_id,display_name,health_status,last_health_check_at,updated_at&order=updated_at.desc"
+        ),
+        supabaseRequest(
+          "/rest/v1/approval_requests?status=eq.pending&select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,expires_at,created_at&order=created_at.desc"
+        ),
+        fetchPolicies(),
+        fetchBlockedOrigins(),
+        fetchOAuthTokens(),
+        fetchAuditEvents(),
+      ]);
+
+    consoleState.account = account;
     consoleState.nodes = Array.isArray(nodes) ? nodes : [];
     consoleState.profiles = Array.isArray(profiles) ? profiles : [];
     consoleState.approvals = Array.isArray(approvals) ? approvals : [];
     consoleState.policies = Array.isArray(policies) ? policies : [];
     consoleState.blockedOrigins = Array.isArray(blockedOrigins) ? blockedOrigins : [];
     consoleState.oauthTokens = Array.isArray(oauthTokens) ? oauthTokens : [];
+    consoleState.auditEvents = Array.isArray(auditEvents) ? auditEvents : [];
 
     const activeNodes = consoleState.nodes.filter((node) => node.status !== "revoked");
     if (
@@ -325,14 +579,49 @@ export async function loadConsoleData() {
     }
   } catch (error) {
     consoleState.dataError =
-      error instanceof Error ? error.message : "Failed to load Beta Console data.";
+      error instanceof Error ? error.message : "Failed to load Control Portal data.";
   } finally {
     consoleState.loadingData = false;
     requestRenderIfActive();
   }
 }
 
-/* Route lifecycle hook: discard transient pairing tokens when leaving #console and hydrate on enter. */
+/* Global Pause All Nodes kill switch backed by Supabase set_operator_nodes_paused RPC. */
+export async function handleToggleGlobalPause() {
+  if (consoleState.pauseBusy || !consoleState.session) {
+    return;
+  }
+  const currentlyPaused = Boolean(consoleState.account?.nodes_paused);
+  const nextPaused = !currentlyPaused;
+  consoleState.pauseBusy = true;
+  consoleState.notice = "";
+  requestRender();
+  try {
+    await supabaseRequest("/rest/v1/rpc/set_operator_nodes_paused", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ p_paused: nextPaused }),
+    });
+    consoleState.account = {
+      ...(consoleState.account || {}),
+      nodes_paused: nextPaused,
+    };
+    consoleState.notice = nextPaused
+      ? "All nodes paused. Remote MCP traffic is halted until you click Resume All Nodes."
+      : "Nodes resumed. Remote MCP traffic is active again.";
+    consoleState.noticeTone = nextPaused ? "warn" : "good";
+    announce(nextPaused ? "All nodes paused." : "All nodes resumed.");
+  } catch (error) {
+    consoleState.notice =
+      error instanceof Error ? error.message : "Could not update global pause state.";
+    consoleState.noticeTone = "danger";
+  } finally {
+    consoleState.pauseBusy = false;
+    requestRenderIfActive("console");
+  }
+}
+
+/* Route lifecycle hook: consume OAuth callback, clear transient pairing tokens, and hydrate. */
 export function onControlPlaneRouteEnter(route) {
   if (route !== "console") {
     consoleState.activePairingReveal = null;
@@ -340,10 +629,16 @@ export function onControlPlaneRouteEnter(route) {
   if (!isControlPlaneRoute(route)) {
     return;
   }
-  if (consoleState.relayHealth.status === "idle") {
+  void consumeSupabaseOAuthCallback();
+  if (route !== "signin" && consoleState.relayHealth.status === "idle") {
     void checkRelayHealth();
   }
-  if (consoleState.session && !consoleState.loadingData && consoleState.nodes.length === 0) {
+  if (
+    route !== "signin" &&
+    consoleState.session &&
+    !consoleState.loadingData &&
+    consoleState.nodes.length === 0
+  ) {
     void loadConsoleData();
   }
 }
@@ -367,13 +662,16 @@ export function switchConsoleEnv(envKey) {
   consoleState.cliPairSuccess = null;
   consoleState.oauthError = "";
   consoleState.grantNodeId = "";
+  consoleState.account = null;
   consoleState.nodes = [];
   consoleState.profiles = [];
   consoleState.approvals = [];
   consoleState.policies = [];
   consoleState.blockedOrigins = [];
   consoleState.oauthTokens = [];
+  consoleState.auditEvents = [];
   consoleState.session = loadStoredSession(consoleState.env);
+  notifyAuthState();
   requestRender();
   if (consoleState.session) {
     void loadConsoleData();
@@ -500,7 +798,15 @@ export async function handleAuthSubmit(form) {
       saveStoredSession(consoleState.env, nextSession);
       consoleState.notice = isSignUp ? "Account created and signed in." : "Signed in.";
       consoleState.noticeTone = "good";
-      announce("Signed in to Beta Console.");
+      notifyAuthState();
+      announce("Signed in to HansOnHub Control Portal.");
+      if (routeGetter() === "signin") {
+        if (typeof navigateCallback === "function") {
+          navigateCallback("console");
+        } else {
+          window.location.hash = "#console";
+        }
+      }
       await loadConsoleData();
       return;
     }
@@ -712,6 +1018,84 @@ export async function handleApprovalDecision(approvalId, decision) {
     consoleState.noticeTone = "danger";
   } finally {
     consoleState.decidingApprovalId = null;
+    requestRenderIfActive("console");
+  }
+}
+
+/* Update an origin policy's write rule (Auto = allow, Ask = approve, Block = deny). */
+export async function handleSetPolicyMode(policyId, interactMode) {
+  if (
+    consoleState.updatingPolicyId ||
+    (interactMode !== "allow" && interactMode !== "approve" && interactMode !== "deny")
+  ) {
+    return;
+  }
+  consoleState.updatingPolicyId = policyId;
+  consoleState.notice = "";
+  requestRender();
+  const nowIso = new Date().toISOString();
+  try {
+    await supabaseRequest(`/rest/v1/node_policies?id=eq.${encodeURIComponent(policyId)}`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Prefer: "return=representation",
+      },
+      body: JSON.stringify({
+        interact_mode: interactMode,
+        source: "cloud",
+        updated_at: nowIso,
+      }),
+    });
+    const label = interactMode === "allow" ? "Auto" : interactMode === "approve" ? "Ask" : "Block";
+    consoleState.notice = `Updated write policy rule to ${label}.`;
+    consoleState.noticeTone = "good";
+    announce(`Policy set to ${label}.`);
+    await loadConsoleData();
+  } catch (error) {
+    consoleState.notice =
+      error instanceof Error ? error.message : "Could not update policy rule.";
+    consoleState.noticeTone = "danger";
+  } finally {
+    consoleState.updatingPolicyId = null;
+    requestRenderIfActive("console");
+  }
+}
+
+/* 1-click pause/resume a site origin grant by toggling read_allowed. */
+export async function handleTogglePolicyRead(policyId, nextReadAllowed) {
+  if (consoleState.updatingPolicyId) {
+    return;
+  }
+  consoleState.updatingPolicyId = policyId;
+  consoleState.notice = "";
+  requestRender();
+  const nowIso = new Date().toISOString();
+  try {
+    await supabaseRequest(`/rest/v1/node_policies?id=eq.${encodeURIComponent(policyId)}`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Prefer: "return=representation",
+      },
+      body: JSON.stringify({
+        read_allowed: nextReadAllowed,
+        source: "cloud",
+        updated_at: nowIso,
+      }),
+    });
+    consoleState.notice = nextReadAllowed
+      ? "Site access resumed."
+      : "Site access paused. Click Resume anytime to restore.";
+    consoleState.noticeTone = nextReadAllowed ? "good" : "warn";
+    announce(nextReadAllowed ? "Site access resumed." : "Site access paused.");
+    await loadConsoleData();
+  } catch (error) {
+    consoleState.notice =
+      error instanceof Error ? error.message : "Could not toggle site access.";
+    consoleState.noticeTone = "danger";
+  } finally {
+    consoleState.updatingPolicyId = null;
     requestRenderIfActive("console");
   }
 }

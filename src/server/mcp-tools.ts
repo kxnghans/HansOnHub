@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import packageJson from "../../package.json";
 import {
   HansonError,
   InteractToolInputShape,
@@ -10,6 +11,7 @@ import {
   isHansonError,
   parseCanonicalOrigin,
   type AuditDecision,
+  type ClientRecord,
   type IBrowserRuntime,
   type IPolicyEvaluator,
   type IStateStore,
@@ -20,6 +22,7 @@ import {
 
 const DEFAULT_MAX_TEXT_CHARS = 16_384;
 const DEFAULT_MAX_SNAPSHOT_CHARS = 16_384;
+const MCP_SERVER_VERSION: string = packageJson.version;
 
 export interface McpToolsOptions {
   clientId: string;
@@ -49,7 +52,17 @@ function jsonTextResult(payload: unknown, isError = false): CallToolResult {
 }
 
 function normalizeInteractType(
-  rawType: "click" | "fill" | "type" | "select" | "press" | "submit"
+  rawType:
+    | "click"
+    | "fill"
+    | "type"
+    | "select"
+    | "press"
+    | "submit"
+    | "wait"
+    | "dialog"
+    | "upload_file"
+    | "capture_download"
 ): InteractActionType {
   // Support "type" as an ergonomic alias for contract action "fill".
   return rawType === "type" ? "fill" : rawType;
@@ -91,6 +104,8 @@ function handleToolError(params: {
     const resolvedOrigin =
       origin ??
       safeOriginFromUrl(typeof err.details?.origin === "string" ? err.details.origin : null);
+    const detailReasonCode =
+      typeof err.details?.reasonCode === "string" ? err.details.reasonCode : null;
 
     store.appendAudit({
       clientId,
@@ -98,7 +113,7 @@ function handleToolError(params: {
       action,
       origin: resolvedOrigin,
       decision,
-      reasonCode: err.code,
+      reasonCode: detailReasonCode ?? err.code,
     });
 
     const isError = err.code !== "APPROVAL_REQUIRED";
@@ -117,6 +132,7 @@ function handleToolError(params: {
     return jsonTextResult(
       {
         code: err.code,
+        ...(detailReasonCode ? { reasonCode: detailReasonCode } : {}),
         message: err.message,
         ...approvalExtras,
         ...(err.details ? { details: err.details } : {}),
@@ -166,22 +182,30 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
 
   const server = new McpServer({
     name: "hansonhub",
-    version: "0.1.0",
+    version: MCP_SERVER_VERSION,
   });
 
   /**
-   * Verify on every tool invocation that the client still exists and has not been revoked
-   * (critical for long-lived stdio MCP sessions where auth is not re-checked per HTTP request).
+   * Verify on every tool invocation that the client still exists, has not been revoked,
+   * and that the node is not globally paused (critical for long-lived stdio and HTTP sessions).
    */
-  const assertActiveClient = (): void => {
+  const assertActiveClient = (): ClientRecord => {
     const client = store.getClient(clientId);
     if (!client || client.revokedAt !== null) {
       throw new HansonError("UNAUTHORIZED", "MCP client has been revoked or removed");
     }
+    if (store.getPaused()) {
+      throw new HansonError(
+        "FORBIDDEN",
+        "All HansOnHub nodes are currently paused by the operator",
+        { reasonCode: "NODES_PAUSED" }
+      );
+    }
+    return client;
   };
 
   const assertProfileVisible = (profileId: string, requireRead = false) => {
-    assertActiveClient();
+    const client = assertActiveClient();
     const profile = store.getProfile(profileId);
     if (!profile) {
       throw new HansonError("PROFILE_NOT_FOUND", `Profile "${profileId}" does not exist`);
@@ -193,11 +217,14 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       activeOnly: true,
     });
 
-    const hasAccess = requireRead
+    const hasExplicitAccess = requireRead
       ? activePolicies.some((item) => item.readAllowed)
       : activePolicies.some((item) => item.readAllowed || item.interactMode !== "deny");
 
-    if (!hasAccess) {
+    const hasScopeAccess =
+      client.scopeMode === "all_non_protected" && profile.isProtected !== true;
+
+    if (!hasExplicitAccess && !hasScopeAccess) {
       throw new HansonError(
         "ORIGIN_NOT_ALLOWED",
         "Client has no active origin policy for this profile"
@@ -218,7 +245,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     },
     async () => {
       try {
-        assertActiveClient();
+        const client = assertActiveClient();
         const policies = store.listPolicies({ clientId, activeOnly: true });
         const activeIds = new Set(await browser.listActiveProfileIds());
 
@@ -240,22 +267,53 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           grouped.set(grant.profileId, existing);
         }
 
+        const visibleProfileIds = new Set<string>(grouped.keys());
+        if (client.scopeMode === "all_non_protected") {
+          for (const candidate of store.listProfiles()) {
+            if (candidate.isProtected !== true) {
+              visibleProfileIds.add(candidate.id);
+            }
+          }
+        }
+
         const profiles: Array<{
           profileId: string;
           name: string;
           browserRunning: boolean;
+          autoLaunch: boolean;
+          isProtected: boolean;
+          browseMode: string;
+          stagingEnabled: boolean;
           allowedOrigins: Array<{ origin: string; readAllowed: boolean; interactMode: string }>;
         }> = [];
 
-        for (const [profileId, allowedOrigins] of grouped.entries()) {
+        for (const profileId of visibleProfileIds) {
           const profile = store.getProfile(profileId);
           if (!profile) {
             continue;
           }
+          const explicitOrigins = grouped.get(profileId) ?? [];
+          const hasWildcardRead =
+            profile.isProtected !== true &&
+            (client.scopeMode === "all_non_protected" ||
+              (profile.browseMode === "open_browsing" &&
+                explicitOrigins.some((item) => item.readAllowed)));
+
+          const allowedOrigins = hasWildcardRead
+            ? [
+                ...explicitOrigins,
+                { origin: "*", readAllowed: true, interactMode: "deny" },
+              ]
+            : explicitOrigins;
+
           profiles.push({
             profileId: profile.id,
             name: profile.name,
             browserRunning: activeIds.has(profile.id),
+            autoLaunch: profile.autoLaunch === true,
+            isProtected: profile.isProtected === true,
+            browseMode: profile.browseMode ?? "locked",
+            stagingEnabled: profile.stagingEnabled === true,
             allowedOrigins,
           });
         }
@@ -268,6 +326,14 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           decision: "allow",
           reasonCode: "OK",
         });
+
+        if (profiles.length === 0) {
+          const localConsoleUrl = dashboardBaseUrl ?? "http://127.0.0.1:4321";
+          return jsonTextResult({
+            profiles,
+            hint: `No browser profiles or origins are granted to this client yet. Grant access in the local console (${localConsoleUrl}), run \`hansonhub allow ${clientId} <profile> <origin>\`, or manage remote grants at https://hansonhub.dev/#console.`,
+          });
+        }
 
         return jsonTextResult({ profiles });
       } catch (err) {
@@ -422,6 +488,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           maxTextChars,
           maxSnapshotChars,
           includeSnapshot: args.includeSnapshot,
+          popupIndex: args.popupIndex,
         });
 
         const decision = policy.evaluateNavigation(clientId, args.profileId, result.url);
@@ -554,12 +621,26 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       try {
         assertProfileVisible(args.profileId, false);
 
+        const selector = args.selector?.trim() ?? "";
+        if (normalizedType !== "wait" && normalizedType !== "dialog" && selector.length === 0) {
+          throw new HansonError(
+            "VALIDATION_ERROR",
+            `Action "${normalizedType}" requires a non-empty CSS selector`
+          );
+        }
+
         const action: InteractAction = {
           type: normalizedType,
-          selector: args.selector,
+          selector,
           value: args.value,
           key: args.key,
           approvalId: args.approvalId,
+          timeoutMs: args.timeoutMs,
+          waitUntil: args.waitUntil,
+          dialogAction: args.dialogAction,
+          stagingPath: args.stagingPath,
+          maxBytes: args.maxBytes,
+          popupIndex: args.popupIndex,
         };
 
         const result = await browser.interact(

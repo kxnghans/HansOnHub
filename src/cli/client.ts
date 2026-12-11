@@ -55,6 +55,42 @@ export interface DaemonStatusApiResponse extends DaemonStatusResponse {
   onboarding?: OnboardingConfigResponse;
 }
 
+export interface PauseStatusResponse {
+  paused: boolean;
+  updatedAt?: string;
+}
+
+export interface ProfileSettingsPatch {
+  name?: string;
+  autoLaunch?: boolean;
+  isProtected?: boolean;
+  browseMode?: "locked" | "open";
+  stagingEnabled?: boolean;
+}
+
+export type ClientScopeMode = "none" | "some" | "all_non_protected";
+
+export interface AttachProfileInput {
+  id?: string;
+  name: string;
+  cdpUrl?: string;
+  userDataDir?: string;
+}
+
+export interface ClearProfileCookiesResponse {
+  cleared: boolean;
+  profileId: string;
+  origin: string;
+}
+
+export interface CompanionPresetSummary {
+  id: string;
+  name: string;
+  description?: string;
+  primaryOrigin: string;
+  companionOrigins: string[];
+}
+
 export interface ProfileRuntimeStatusResponse {
   running: boolean;
   attached: boolean;
@@ -312,6 +348,12 @@ export class HansonAdminClient {
     });
   }
 
+  public async setPaused(paused: boolean): Promise<PauseStatusResponse> {
+    return this.request<PauseStatusResponse>("POST", "/api/pause", {
+      body: { paused },
+    });
+  }
+
   public async listProfiles(): Promise<ProfileRecord[]> {
     const data = await this.request<unknown>("GET", "/api/profiles");
     return unwrapEnvelope<ProfileRecord[]>(data, "profiles");
@@ -320,6 +362,34 @@ export class HansonAdminClient {
   public async createProfile(input: { id?: string; name: string }): Promise<ProfileRecord> {
     const data = await this.request<unknown>("POST", "/api/profiles", { body: input });
     return unwrapEnvelope<ProfileRecord>(data, "profile");
+  }
+
+  public async attachProfile(input: AttachProfileInput): Promise<ProfileRecord> {
+    const data = await this.request<unknown>("POST", "/api/profiles/attach", { body: input });
+    return unwrapEnvelope<ProfileRecord>(data, "profile");
+  }
+
+  public async updateProfile(
+    profileId: string,
+    patch: ProfileSettingsPatch
+  ): Promise<ProfileRecord> {
+    const data = await this.request<unknown>(
+      "PATCH",
+      `/api/profiles/${encodeURIComponent(profileId)}`,
+      { body: patch }
+    );
+    return unwrapEnvelope<ProfileRecord>(data, "profile");
+  }
+
+  public async clearProfileCookies(
+    profileId: string,
+    origin: string
+  ): Promise<ClearProfileCookiesResponse> {
+    return this.request<ClearProfileCookiesResponse>(
+      "POST",
+      `/api/profiles/${encodeURIComponent(profileId)}/clear-cookies`,
+      { body: { origin } }
+    );
   }
 
   public async deleteProfile(profileId: string): Promise<{ deleted: boolean }> {
@@ -364,6 +434,41 @@ export class HansonAdminClient {
 
   public async createClient(name: string): Promise<CreatedClientResult> {
     return this.request<CreatedClientResult>("POST", "/api/clients", { body: { name } });
+  }
+
+  public async rotateClientToken(clientId: string): Promise<CreatedClientResult> {
+    return this.request<CreatedClientResult>(
+      "POST",
+      `/api/clients/${encodeURIComponent(clientId)}/rotate`
+    );
+  }
+
+  public async setClientScope(clientId: string, scopeMode: ClientScopeMode): Promise<ClientRecord> {
+    const data = await this.request<unknown>(
+      "POST",
+      `/api/clients/${encodeURIComponent(clientId)}/scope`,
+      { body: { scopeMode } }
+    );
+    return unwrapEnvelope<ClientRecord>(data, "client");
+  }
+
+  public async listCompanionPresets(): Promise<CompanionPresetSummary[]> {
+    const data = await this.request<unknown>("GET", "/api/companion-presets");
+    return unwrapEnvelope<CompanionPresetSummary[]>(data, "presets");
+  }
+
+  public async applyPolicyPreset(input: {
+    clientId: string;
+    profileId: string;
+    presetId: string;
+    interactMode?: "deny" | "approve" | "allow";
+    companionInteractMode?: "deny" | "approve" | "allow";
+  }): Promise<{ presetId: string; policies: OriginPolicyRecord[] }> {
+    return this.request<{ presetId: string; policies: OriginPolicyRecord[] }>(
+      "POST",
+      "/api/policies/apply-preset",
+      { body: input }
+    );
   }
 
   public async deleteClient(clientId: string): Promise<{ revoked: boolean }> {

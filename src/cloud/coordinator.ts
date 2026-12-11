@@ -4,7 +4,7 @@ import type { IBrowserRuntime, IStateStore } from "../contracts/interfaces";
 import { SafeIdentifierSchema } from "../contracts/schemas";
 import type { BlockedOriginSummary } from "../contracts/types";
 import { redactSensitiveValue } from "../core/redaction";
-import { inspectCloudEnv } from "./config";
+import { CLOUD_SYNC_GAP_HINT, inspectCloudEnv } from "./config";
 import type { RawControlPlaneSnapshotInput } from "./sanitizer";
 import { SupabaseControlPlaneClient } from "./sync";
 
@@ -13,6 +13,7 @@ export const DEFAULT_CLOUD_SYNC_INTERVAL_MS = 30_000;
 export interface CloudSyncCoordinatorOptions {
   config: CloudConfig | null;
   accessToken?: string | null;
+  relaySecretConfigured?: boolean;
   store: IStateStore;
   browser: IBrowserRuntime;
   daemonVersion: string;
@@ -23,6 +24,7 @@ export interface CloudSyncCoordinatorOptions {
   fetchImpl?: typeof fetch;
   runImmediately?: boolean;
   getBlockedOrigins?: () => BlockedOriginSummary[];
+  onRemotePauseChange?: (paused: boolean) => void | Promise<void>;
 }
 
 export interface CloudSyncCycleResult {
@@ -30,6 +32,7 @@ export interface CloudSyncCycleResult {
   skipped: boolean;
   appliedDecisions: number;
   appliedPolicies: number;
+  remotePaused: boolean | null;
   syncedAt: string | null;
   error: string | null;
 }
@@ -43,6 +46,9 @@ export interface CloudCoordinatorStatus {
   lastError: string | null;
   appliedDecisionsCount: number;
   appliedPoliciesCount: number;
+  remotePaused: boolean | null;
+  syncGap: boolean;
+  syncGapHint: string | null;
 }
 
 /**
@@ -57,7 +63,11 @@ export function resolveCloudSyncCredentials(
   if (inspection.state !== "configured" || inspection.config.nodeId === null) {
     return null;
   }
-  const accessToken = (env.HANSONHUB_ACCESS_TOKEN ?? "").trim();
+  const accessToken = (
+    env.HANSONHUB_ACCESS_TOKEN ??
+    env.HANSONHUB_CLOUD_ACCESS_TOKEN ??
+    ""
+  ).trim();
   if (accessToken.length === 0) {
     return null;
   }
@@ -91,6 +101,8 @@ export class CloudSyncCoordinator {
   private readonly intervalMs: number;
   private readonly runImmediately: boolean;
   private readonly getBlockedOrigins?: () => BlockedOriginSummary[];
+  private readonly onRemotePauseChange?: (paused: boolean) => void | Promise<void>;
+  private readonly relaySecretConfigured: boolean;
   private readonly client: SupabaseControlPlaneClient | null;
 
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -100,6 +112,7 @@ export class CloudSyncCoordinator {
   private lastError: string | null = null;
   private appliedDecisionsCount = 0;
   private appliedPoliciesCount = 0;
+  private lastRemotePaused: boolean | null = null;
 
   constructor(options: CloudSyncCoordinatorOptions) {
     const trimmedToken = (options.accessToken ?? "").trim();
@@ -108,6 +121,7 @@ export class CloudSyncCoordinator {
 
     this.config = isEnabled ? options.config : null;
     this.accessToken = isEnabled ? trimmedToken : null;
+    this.relaySecretConfigured = options.relaySecretConfigured === true;
     this.store = options.store;
     this.browser = options.browser;
     this.daemonVersion = options.daemonVersion;
@@ -116,6 +130,7 @@ export class CloudSyncCoordinator {
     this.intervalMs = Math.max(10, Math.floor(options.intervalMs ?? DEFAULT_CLOUD_SYNC_INTERVAL_MS));
     this.runImmediately = options.runImmediately !== false;
     this.getBlockedOrigins = options.getBlockedOrigins;
+    this.onRemotePauseChange = options.onRemotePauseChange;
     this.client = isEnabled
       ? new SupabaseControlPlaneClient(this.config, {
           timeoutMs: options.timeoutMs,
@@ -130,6 +145,7 @@ export class CloudSyncCoordinator {
 
   /** Return a secret-free status snapshot safe for diagnostics and tests. */
   public getStatus(): CloudCoordinatorStatus {
+    const syncGap = this.relaySecretConfigured && this.accessToken === null;
     return {
       enabled: this.enabled,
       running: this.running,
@@ -139,6 +155,9 @@ export class CloudSyncCoordinator {
       lastError: this.lastError,
       appliedDecisionsCount: this.appliedDecisionsCount,
       appliedPoliciesCount: this.appliedPoliciesCount,
+      remotePaused: this.lastRemotePaused,
+      syncGap,
+      syncGapHint: syncGap ? CLOUD_SYNC_GAP_HINT : null,
     };
   }
 
@@ -183,6 +202,7 @@ export class CloudSyncCoordinator {
         skipped: true,
         appliedDecisions: 0,
         appliedPolicies: 0,
+        remotePaused: this.lastRemotePaused,
         syncedAt: this.lastSyncedAt,
         error: null,
       };
@@ -194,6 +214,7 @@ export class CloudSyncCoordinator {
         skipped: true,
         appliedDecisions: 0,
         appliedPolicies: 0,
+        remotePaused: this.lastRemotePaused,
         syncedAt: this.lastSyncedAt,
         error: null,
       };
@@ -203,9 +224,13 @@ export class CloudSyncCoordinator {
     const secrets = [this.config.supabaseAnonKey, this.accessToken];
 
     try {
-      // Pull and reconcile remote approval decisions and cloud-managed policies BEFORE pushing
-      // local metadata so Beta Console revocations of synced local grants are stamped locally
-      // first instead of being overwritten back to revoked_at = NULL by an upsert.
+      // Pull global account pause state, remote approval decisions, and cloud-managed policies
+      // BEFORE pushing local metadata so console revocations and global pauses apply immediately.
+      const remotePaused = await this.client.pullAccountPauseState(this.accessToken);
+      if (remotePaused !== null) {
+        await this.reconcileRemotePauseState(remotePaused);
+      }
+
       const decisions = await this.client.pullApprovalDecisions(
         this.accessToken,
         this.config.nodeId
@@ -261,6 +286,7 @@ export class CloudSyncCoordinator {
         skipped: pushResult.skipped,
         appliedDecisions: applied,
         appliedPolicies,
+        remotePaused: this.lastRemotePaused,
         syncedAt: this.lastSyncedAt,
         error: null,
       };
@@ -272,12 +298,46 @@ export class CloudSyncCoordinator {
         skipped: false,
         appliedDecisions: 0,
         appliedPolicies: 0,
+        remotePaused: this.lastRemotePaused,
         syncedAt: this.lastSyncedAt,
         error: safeError,
       };
     } finally {
       this.inFlight = false;
     }
+  }
+
+  /**
+   * Reconcile the Supabase `operator_accounts.nodes_paused` global kill switch down to
+   * the local state store and optional daemon pause callback whenever the state changes.
+   */
+  private async reconcileRemotePauseState(remotePaused: boolean): Promise<void> {
+    const storeWithPause = this.store as IStateStore & {
+      getPaused?: () => boolean;
+      setPaused?: (paused: boolean) => unknown;
+    };
+    const localPaused =
+      typeof storeWithPause.getPaused === "function" ? storeWithPause.getPaused() : null;
+    const changed =
+      this.lastRemotePaused !== remotePaused ||
+      (localPaused !== null && localPaused !== remotePaused);
+
+    this.lastRemotePaused = remotePaused;
+    if (!changed) {
+      return;
+    }
+
+    if (typeof storeWithPause.setPaused === "function") {
+      storeWithPause.setPaused(remotePaused);
+    }
+    if (this.onRemotePauseChange) {
+      await this.onRemotePauseChange(remotePaused);
+    }
+    this.store.appendAudit({
+      action: "cloud.pause.reconcile",
+      decision: remotePaused ? "deny" : "allow",
+      reasonCode: remotePaused ? "CLOUD_NODES_PAUSED" : "CLOUD_NODES_RESUMED",
+    });
   }
 
   /**

@@ -18,6 +18,8 @@ export type HansonErrorCode =
   | "POLICY_NOT_FOUND"
   | "BROWSER_UNAVAILABLE"
   | "SESSION_EXPIRED"
+  | "ELEMENT_NOT_INTERACTABLE"
+  | "SELECTOR_AMBIGUOUS"
   | "VALIDATION_ERROR"
   | "INTERNAL_ERROR";
 
@@ -34,6 +36,8 @@ const ERROR_HTTP_STATUS: Record<HansonErrorCode, number> = {
   POLICY_NOT_FOUND: 404,
   BROWSER_UNAVAILABLE: 503,
   SESSION_EXPIRED: 401,
+  ELEMENT_NOT_INTERACTABLE: 422,
+  SELECTOR_AMBIGUOUS: 422,
   VALIDATION_ERROR: 400,
   INTERNAL_ERROR: 500,
 };
@@ -64,11 +68,182 @@ export function isHansonError(value: unknown): value is HansonError {
   return value instanceof HansonError;
 }
 
+export type SsrfHostClassification = "allowed" | "loopback" | "private_ip";
+
+/** Return true only when explicit local dev/E2E loopback opt-in is active. */
+export function isLoopbackOriginsAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS?.trim() === "1";
+}
+
+function parseIpv4Octets(host: string): [number, number, number, number] | null {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!match) {
+    return null;
+  }
+  const octets = [Number(match[1]), Number(match[2]), Number(match[3]), Number(match[4])];
+  if (octets.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) {
+    return null;
+  }
+  return [octets[0]!, octets[1]!, octets[2]!, octets[3]!];
+}
+
+function classifyIpv4Octets(
+  a: number,
+  b: number,
+  _c: number,
+  _d: number
+): SsrfHostClassification {
+  if (a === 127) {
+    return "loopback";
+  }
+  // Block unspecified (0.0.0.0/8), RFC 1918 private LANs, and link-local / cloud metadata.
+  if (
+    a === 0 ||
+    a === 10 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 169 && b === 254)
+  ) {
+    return "private_ip";
+  }
+  return "allowed";
+}
+
+function parseIpv6Groups(raw: string): number[] | null {
+  const withoutZone = raw.split("%")[0] ?? "";
+  if (!withoutZone) {
+    return null;
+  }
+
+  let normalized = withoutZone;
+  // Convert trailing dotted-quad IPv4 (e.g. ::ffff:127.0.0.1) into two 16-bit hex groups.
+  const lastColon = normalized.lastIndexOf(":");
+  if (lastColon !== -1 && normalized.includes(".")) {
+    const ipv4Tail = normalized.slice(lastColon + 1);
+    const octets = parseIpv4Octets(ipv4Tail);
+    if (!octets) {
+      return null;
+    }
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const doubleColonParts = normalized.split("::");
+  if (doubleColonParts.length > 2) {
+    return null;
+  }
+
+  const parseSegment = (segment: string): number[] | null => {
+    if (!segment) {
+      return [];
+    }
+    const parts = segment.split(":");
+    const values: number[] = [];
+    for (const part of parts) {
+      if (!/^[0-9a-f]{1,4}$/i.test(part)) {
+        return null;
+      }
+      values.push(Number.parseInt(part, 16));
+    }
+    return values;
+  };
+
+  if (doubleColonParts.length === 1) {
+    const groups = parseSegment(doubleColonParts[0] ?? "");
+    return groups && groups.length === 8 ? groups : null;
+  }
+
+  const left = parseSegment(doubleColonParts[0] ?? "");
+  const right = parseSegment(doubleColonParts[1] ?? "");
+  if (!left || !right) {
+    return null;
+  }
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) {
+    return null;
+  }
+  return [...left, ...Array<number>(missing).fill(0), ...right];
+}
+
+/**
+ * Classify a URL hostname for SSRF protection across loopback, RFC 1918 private IPs,
+ * link-local/metadata ranges, and IPv6 ULA/link-local/IPv4-mapped literals.
+ */
+export function classifySsrfHostname(hostname: string): SsrfHostClassification {
+  let host = hostname.trim().toLowerCase().replace(/\.+$/, "");
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+  }
+  if (!host) {
+    return "private_ip";
+  }
+
+  if (host === "localhost" || host.endsWith(".localhost")) {
+    return "loopback";
+  }
+
+  const ipv4 = parseIpv4Octets(host);
+  if (ipv4) {
+    return classifyIpv4Octets(ipv4[0], ipv4[1], ipv4[2], ipv4[3]);
+  }
+
+  if (host.includes(":")) {
+    const groups = parseIpv6Groups(host);
+    if (!groups) {
+      return "private_ip";
+    }
+    const allZero = groups.every((g) => g === 0);
+    if (allZero) {
+      return "private_ip";
+    }
+    const isLoopback = groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1;
+    if (isLoopback) {
+      return "loopback";
+    }
+    // Check IPv4-mapped IPv6 addresses (::ffff:a.b.c.d) against IPv4 SSRF rules.
+    const isIpv4Mapped =
+      groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff;
+    if (isIpv4Mapped) {
+      const g6 = groups[6] ?? 0;
+      const g7 = groups[7] ?? 0;
+      return classifyIpv4Octets((g6 >> 8) & 0xff, g6 & 0xff, (g7 >> 8) & 0xff, g7 & 0xff);
+    }
+    const g0 = groups[0] ?? 0;
+    // Block IPv6 link-local (fe80::/10) and Unique Local Addresses (fc00::/7).
+    if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xfe00) === 0xfc00) {
+      return "private_ip";
+    }
+  }
+
+  return "allowed";
+}
+
+/** Return true when `hostname` is blocked by default SSRF rules. */
+export function isSsrfBlockedHostname(
+  hostname: string,
+  options?: { allowLoopback?: boolean }
+): boolean {
+  const classification = classifySsrfHostname(hostname);
+  if (classification === "private_ip") {
+    return true;
+  }
+  if (classification === "loopback") {
+    const allowLoopback = options?.allowLoopback ?? isLoopbackOriginsAllowed();
+    return !allowLoopback;
+  }
+  return false;
+}
+
 /**
  * Parse an http/https URL string and return its canonical origin (scheme + host + port).
- * Rejects embedded credentials and non-HTTP schemes to keep origin matching unambiguous.
+ * Rejects embedded credentials, non-HTTP schemes, and SSRF loopback/private/link-local hosts
+ * (allowing loopback only when `HANSONHUB_ALLOW_LOOPBACK_ORIGINS=1` or explicit option is set).
  */
-export function parseCanonicalOrigin(input: string): string {
+export function parseCanonicalOrigin(
+  input: string,
+  options?: { allowLoopback?: boolean }
+): string {
   let parsed: URL;
   try {
     parsed = new URL(input.trim());
@@ -90,14 +265,25 @@ export function parseCanonicalOrigin(input: string): string {
     );
   }
 
+  if (isSsrfBlockedHostname(parsed.hostname, options)) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "SSRF_BLOCKED: Loopback, link-local, and private network origins are blocked",
+      { reasonCode: "SSRF_BLOCKED" }
+    );
+  }
+
   return parsed.origin;
 }
 
 /**
  * Normalize a WebSocket URL (`ws://` or `wss://`) onto its corresponding HTTP(S) origin
- * so WebSocket connections follow the exact same canonical origin allowlist as HTTP requests.
+ * so WebSocket connections follow the exact same canonical origin allowlist and SSRF checks.
  */
-export function parseWebSocketCanonicalOrigin(input: string): string {
+export function parseWebSocketCanonicalOrigin(
+  input: string,
+  options?: { allowLoopback?: boolean }
+): string {
   let parsed: URL;
   try {
     parsed = new URL(input.trim());
@@ -107,6 +293,14 @@ export function parseWebSocketCanonicalOrigin(input: string): string {
 
   if (parsed.username || parsed.password) {
     throw new HansonError("VALIDATION_ERROR", "Credentials in URLs are not permitted");
+  }
+
+  if (isSsrfBlockedHostname(parsed.hostname, options)) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "SSRF_BLOCKED: Loopback, link-local, and private network origins are blocked",
+      { reasonCode: "SSRF_BLOCKED" }
+    );
   }
 
   if (parsed.protocol === "ws:") {
@@ -129,6 +323,44 @@ export function parseWebSocketCanonicalOrigin(input: string): string {
   );
 }
 
+/**
+ * Validate a local Chromium CDP endpoint URL for unmanaged external profile attachment.
+ * Restricts CDP connections strictly to loopback hosts without embedded credentials.
+ */
+export function parseLoopbackCdpUrl(input: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(input.trim());
+  } catch {
+    throw new HansonError("VALIDATION_ERROR", "Invalid CDP URL format");
+  }
+
+  if (
+    parsed.protocol !== "http:" &&
+    parsed.protocol !== "https:" &&
+    parsed.protocol !== "ws:" &&
+    parsed.protocol !== "wss:"
+  ) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "CDP URL must use http://, https://, ws://, or wss://"
+    );
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new HansonError("VALIDATION_ERROR", "Credentials in CDP URLs are not permitted");
+  }
+
+  if (classifySsrfHostname(parsed.hostname) !== "loopback") {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "External CDP attachment is restricted strictly to loopback hosts (127.0.0.1, localhost, [::1])"
+    );
+  }
+
+  return parsed.toString().replace(/\/+$/, "");
+}
+
 // Profile IDs map to directories, so they are lowercased to keep case-insensitive
 // filesystems (Windows, default macOS) from aliasing two IDs onto one profile dir.
 export const SafeIdentifierSchema = z
@@ -141,7 +373,40 @@ export const DisplayNameSchema = z.string().trim().min(1).max(80);
 
 export const InteractModeSchema = z.enum(["deny", "approve", "allow"]);
 
-export const InteractActionTypeSchema = z.enum(["click", "fill", "select", "press", "submit"]);
+export const ProfileBrowseModeSchema = z.enum(["locked", "open_browsing"]);
+
+export const ClientScopeModeSchema = z.enum(["none", "some", "all_non_protected"]);
+
+export const PermissionTierSchema = z.enum(["auto", "ask", "block"]);
+
+export const ActionCategorySchema = z.enum([
+  "read",
+  "click",
+  "fill",
+  "select",
+  "press",
+  "submit",
+  "wait",
+  "dialog",
+  "upload",
+  "download",
+  "password_change",
+  "account_delete",
+]);
+
+export const ActionRuleMapSchema = z.partialRecord(ActionCategorySchema, PermissionTierSchema);
+
+export const InteractActionTypeSchema = z.enum([
+  "click",
+  "fill",
+  "select",
+  "press",
+  "submit",
+  "wait",
+  "dialog",
+  "upload_file",
+  "capture_download",
+]);
 
 export const OriginInputSchema = z.string().trim().min(1).transform((raw, ctx) => {
   try {
@@ -173,6 +438,55 @@ export const HttpUrlInputSchema = z.string().trim().min(1).refine((raw) => {
 export const CreateProfileInputSchema = z.object({
   id: SafeIdentifierSchema.optional(),
   name: DisplayNameSchema,
+  autoLaunch: z.boolean().optional(),
+  isProtected: z.boolean().optional(),
+  browseMode: ProfileBrowseModeSchema.optional(),
+  stagingEnabled: z.boolean().optional(),
+});
+
+export const UpdateProfileInputSchema = z
+  .object({
+    name: DisplayNameSchema.optional(),
+    autoLaunch: z.boolean().optional(),
+    isProtected: z.boolean().optional(),
+    browseMode: ProfileBrowseModeSchema.optional(),
+    stagingEnabled: z.boolean().optional(),
+  })
+  .refine((val) => Object.keys(val).length > 0, "At least one profile field must be provided");
+
+export const AttachProfileInputSchema = z
+  .object({
+    id: SafeIdentifierSchema.optional(),
+    name: DisplayNameSchema,
+    cdpUrl: z
+      .string()
+      .trim()
+      .min(1)
+      .transform((raw, ctx) => {
+        try {
+          return parseLoopbackCdpUrl(raw);
+        } catch (err) {
+          ctx.addIssue({
+            code: "custom",
+            message: err instanceof Error ? err.message : "Invalid CDP URL",
+          });
+          return z.NEVER;
+        }
+      })
+      .optional(),
+    userDataDir: z.string().trim().min(1).max(1024).optional(),
+    autoLaunch: z.boolean().optional(),
+    isProtected: z.boolean().optional(),
+    browseMode: ProfileBrowseModeSchema.optional(),
+    stagingEnabled: z.boolean().optional(),
+  })
+  .refine(
+    (val) => Boolean(val.cdpUrl || val.userDataDir),
+    "Either cdpUrl or userDataDir must be provided to attach an unmanaged profile"
+  );
+
+export const ClearCookiesInputSchema = z.object({
+  origin: OriginInputSchema,
 });
 
 export const LaunchProfileInputSchema = z.object({
@@ -182,6 +496,15 @@ export const LaunchProfileInputSchema = z.object({
 
 export const CreateClientInputSchema = z.object({
   name: DisplayNameSchema,
+  scopeMode: ClientScopeModeSchema.optional(),
+});
+
+export const UpdateClientScopeInputSchema = z.object({
+  scopeMode: ClientScopeModeSchema,
+});
+
+export const PauseNodesInputSchema = z.object({
+  paused: z.boolean(),
 });
 
 export const GrantPolicyInputSchema = z.object({
@@ -190,7 +513,22 @@ export const GrantPolicyInputSchema = z.object({
   origin: OriginInputSchema,
   readAllowed: z.boolean().default(true),
   interactMode: InteractModeSchema.default("deny"),
+  actionRules: ActionRuleMapSchema.optional(),
   expiresAt: z.string().datetime().nullable().optional(),
+});
+
+export const ApplyCompanionPresetInputSchema = z.object({
+  clientId: z.string().trim().min(1),
+  profileId: SafeIdentifierSchema,
+  presetId: z.string().trim().min(1).max(64),
+  readAllowed: z.boolean().default(true),
+  interactMode: InteractModeSchema.optional(),
+  companionInteractMode: InteractModeSchema.default("deny"),
+  actionRules: ActionRuleMapSchema.optional(),
+});
+
+export const UpdateDefaultActionRulesInputSchema = z.object({
+  defaultActionRules: ActionRuleMapSchema,
 });
 
 export const RevokePolicyInputSchema = z.object({
@@ -224,6 +562,7 @@ export const ReadPageInputSchema = z.object({
   maxTextChars: z.number().int().min(256).max(65536).optional(),
   maxSnapshotChars: z.number().int().min(256).max(65536).optional(),
   includeSnapshot: z.boolean().optional(),
+  popupIndex: z.number().int().min(0).max(16).optional(),
 });
 
 export const ScreenshotInputSchema = z.object({
@@ -234,15 +573,33 @@ export const ScreenshotInputSchema = z.object({
 });
 
 /**
- * Shared Zod field shape for the MCP `interact` tool (accepts ergonomic `"type"` alias for `"fill"`).
+ * Shared Zod field shape for the MCP `interact` tool (accepts ergonomic `"type"` alias for `"fill"`
+ * alongside real-world `wait`, `dialog`, `upload_file`, and `capture_download` primitives).
  */
 export const InteractToolInputShape = {
   profileId: SafeIdentifierSchema,
-  type: z.enum(["click", "fill", "type", "select", "press", "submit"]),
-  selector: z.string().trim().min(1).max(512),
+  type: z.enum([
+    "click",
+    "fill",
+    "type",
+    "select",
+    "press",
+    "submit",
+    "wait",
+    "dialog",
+    "upload_file",
+    "capture_download",
+  ]),
+  selector: z.string().trim().max(512).optional(),
   value: z.string().max(4096).optional(),
   key: z.string().max(64).optional(),
   approvalId: z.string().trim().min(1).max(128).optional(),
+  timeoutMs: z.number().int().min(100).max(30_000).optional(),
+  waitUntil: z.enum(["load", "domcontentloaded", "networkidle"]).optional(),
+  dialogAction: z.enum(["accept", "dismiss"]).optional(),
+  stagingPath: z.string().trim().min(1).max(512).optional(),
+  maxBytes: z.number().int().min(1).max(100 * 1024 * 1024).optional(),
+  popupIndex: z.number().int().min(0).max(16).optional(),
 };
 
 export const InteractInputSchema = z.object(InteractToolInputShape);

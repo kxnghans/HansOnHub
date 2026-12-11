@@ -3,17 +3,26 @@ import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import {
+  ApplyCompanionPresetInputSchema,
+  AttachProfileInputSchema,
+  COMPANION_ORIGIN_PRESETS,
+  ClearCookiesInputSchema,
   CreateClientInputSchema,
   CreateProfileInputSchema,
   GrantPolicyInputSchema,
   HansonError,
   LaunchProfileInputSchema,
+  PauseNodesInputSchema,
   ResetGuestDataInputSchema,
   RevokePolicyInputSchema,
   SafeIdentifierSchema,
   TelemetryUpdateInputSchema,
+  UpdateClientScopeInputSchema,
+  UpdateDefaultActionRulesInputSchema,
+  UpdateProfileInputSchema,
   buildOnboardingConfig,
   createDisabledRelayStatus,
+  getCompanionPresetById,
   getProfileDir,
   getProfilesRootDir,
   type ApprovalStatus,
@@ -21,6 +30,7 @@ import {
   type IBrowserRuntime,
   type IStateStore,
   type OnboardingConfigResponse,
+  type OriginPolicyRecord,
   type RelayStatusSummary,
 } from "../contracts/index.ts";
 import {
@@ -93,8 +103,12 @@ function deriveProfileId(name: string): string {
 
 const JSON_MUTATION_ROUTES = new Set([
   "POST /api/profiles",
+  "POST /api/profiles/attach",
   "POST /api/clients",
   "POST /api/policies",
+  "POST /api/policies/apply-preset",
+  "PATCH /api/policies/defaults",
+  "POST /api/pause",
   "PATCH /api/privacy/settings",
   "POST /api/privacy/reset",
 ]);
@@ -398,11 +412,30 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           clientsCount: clients.length,
           activePoliciesCount: activePolicies.length,
           pendingApprovalsCount: pendingApprovals.length,
+          paused: store.getPaused(),
           relay: getRelayStatus ? getRelayStatus() : createDisabledRelayStatus(),
           onboarding: buildOnboardingConfig({ host, port }),
         };
 
         return jsonResponse(status);
+      }
+
+      // --- Global Pause All Nodes Kill Switch ---
+      if (pathname === "/api/pause" && method === "POST") {
+        const rawBody = await readJsonBody(request);
+        const parsed = parseInput(PauseNodesInputSchema, rawBody);
+        const settings = store.setPaused(parsed.paused);
+
+        store.appendAudit({
+          action: "admin.nodes.pause",
+          decision: "allow",
+          reasonCode: parsed.paused ? "NODES_PAUSED" : "NODES_RESUMED",
+        });
+
+        return jsonResponse({
+          paused: settings.paused === true,
+          updatedAt: settings.updatedAt,
+        });
       }
 
       // --- Profiles ---
@@ -441,6 +474,10 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             id: profileId,
             name: parsed.name,
             userDataDir,
+            autoLaunch: parsed.autoLaunch,
+            isProtected: parsed.isProtected,
+            browseMode: parsed.browseMode,
+            stagingEnabled: parsed.stagingEnabled,
           });
 
           store.appendAudit({
@@ -454,11 +491,80 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         });
       }
 
-      const profileActionMatch = /^\/api\/profiles\/([^/]+)\/(launch|stop|status)$/.exec(pathname);
+      if (pathname === "/api/profiles/attach" && method === "POST") {
+        const rawBody = await readJsonBody(request);
+        const parsed = parseInput(AttachProfileInputSchema, rawBody);
+        const profileId = parsed.id ?? deriveProfileId(parsed.name);
+
+        return await lifecycleGate.runForProfile(profileId, async () => {
+          if (store.getProfile(profileId)) {
+            throw new HansonError(
+              "PROFILE_ALREADY_EXISTS",
+              `Profile "${profileId}" already exists`
+            );
+          }
+
+          const resolvedUserDataDir = parsed.userDataDir
+            ? path.resolve(parsed.userDataDir)
+            : `external-cdp:${profileId}`;
+
+          const profile = store.createProfile({
+            id: profileId,
+            name: parsed.name,
+            userDataDir: resolvedUserDataDir,
+            autoLaunch: parsed.autoLaunch,
+            isProtected: parsed.isProtected,
+            browseMode: parsed.browseMode,
+            stagingEnabled: parsed.stagingEnabled,
+            unmanaged: true,
+            cdpUrl: parsed.cdpUrl ?? null,
+          });
+
+          store.appendAudit({
+            profileId: profile.id,
+            action: "admin.profile.attach",
+            decision: "allow",
+            reasonCode: "OK",
+          });
+
+          return jsonResponse({ profile }, 201);
+        });
+      }
+
+      const profileActionMatch = /^\/api\/profiles\/([^/]+)\/(launch|stop|status|clear-cookies)$/.exec(
+        pathname
+      );
       if (profileActionMatch) {
         const rawProfileId = safeDecodePathParam(profileActionMatch[1], "profileId");
         const actionName = profileActionMatch[2];
         const profileId = parseInput(SafeIdentifierSchema, rawProfileId);
+
+        if (actionName === "clear-cookies" && method === "POST") {
+          const rawBody = await readJsonBody(request);
+          const parsed = parseInput(ClearCookiesInputSchema, rawBody);
+          const profile = store.getProfile(profileId);
+          if (!profile) {
+            throw new HansonError("PROFILE_NOT_FOUND", `Profile "${profileId}" not found`);
+          }
+          if (!browser.clearOriginStorage) {
+            throw new HansonError(
+              "BROWSER_UNAVAILABLE",
+              "Per-origin cookie clearing is not supported by the active browser runtime"
+            );
+          }
+
+          await browser.clearOriginStorage(profileId, parsed.origin);
+
+          store.appendAudit({
+            profileId,
+            origin: parsed.origin,
+            action: "admin.profile.clear_cookies",
+            decision: "allow",
+            reasonCode: "OK",
+          });
+
+          return jsonResponse({ cleared: true, profileId, origin: parsed.origin });
+        }
 
         if (actionName === "launch" && method === "POST") {
           const rawBody = await readJsonBody(request, { allowEmpty: true });
@@ -518,6 +624,25 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
       }
 
       const profileIdMatch = /^\/api\/profiles\/([^/]+)$/.exec(pathname);
+      if (profileIdMatch && method === "PATCH") {
+        const profileId = parseInput(
+          SafeIdentifierSchema,
+          safeDecodePathParam(profileIdMatch[1], "profileId")
+        );
+        const rawBody = await readJsonBody(request);
+        const parsed = parseInput(UpdateProfileInputSchema, rawBody);
+
+        const profile = store.updateProfile(profileId, parsed);
+        store.appendAudit({
+          profileId: profile.id,
+          action: "admin.profile.update",
+          decision: "allow",
+          reasonCode: "OK",
+        });
+
+        return jsonResponse({ profile });
+      }
+
       if (profileIdMatch && method === "DELETE") {
         const profileId = parseInput(
           SafeIdentifierSchema,
@@ -530,10 +655,19 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             throw new HansonError("PROFILE_NOT_FOUND", `Profile "${profileId}" not found`);
           }
 
-          // Confirm Chromium is stopped and wipe disk state before deleting the SQLite row so an
-          // unconfirmed shutdown or locked directory fails cleanly with 500 for safe retry.
-          await ensureProfileBrowserStopped(browser, profileId);
-          removeProfileUserDataDirSafe(profile.userDataDir, homeDir);
+          if (profile.unmanaged === true) {
+            // Unmanaged external profiles unlink cleanly without deleting userDataDir on disk
+            // or terminating an external browser attached via CDP.
+            if (browser.detachProfile) {
+              await browser.detachProfile(profileId);
+            }
+          } else {
+            // Confirm Chromium is stopped and wipe disk state before deleting the SQLite row so an
+            // unconfirmed shutdown or locked directory fails cleanly with 500 for safe retry.
+            await ensureProfileBrowserStopped(browser, profileId);
+            removeProfileUserDataDirSafe(profile.userDataDir, homeDir);
+          }
+
           browser.clearBlockedOrigins?.({ profileId });
           const deleted = store.deleteProfile(profileId);
 
@@ -541,10 +675,10 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             profileId,
             action: "admin.profile.delete",
             decision: "allow",
-            reasonCode: "OK",
+            reasonCode: profile.unmanaged === true ? "UNLINKED" : "OK",
           });
 
-          return jsonResponse({ deleted, profileId });
+          return jsonResponse({ deleted, profileId, unmanaged: profile.unmanaged === true });
         });
       }
 
@@ -556,7 +690,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
       if (pathname === "/api/clients" && method === "POST") {
         const rawBody = await readJsonBody(request);
         const parsed = parseInput(CreateClientInputSchema, rawBody);
-        const created = store.createClient(parsed.name);
+        const created = store.createClient(parsed.name, parsed.scopeMode);
 
         store.appendAudit({
           clientId: created.client.id,
@@ -567,6 +701,42 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
 
         // Plaintext bearer token is returned ONCE here and never stored or retrievable again.
         return jsonResponse(created, 201);
+      }
+
+      const clientActionMatch = /^\/api\/clients\/([^/]+)\/(rotate|scope)$/.exec(pathname);
+      if (clientActionMatch && method === "POST") {
+        const clientId = safeDecodePathParam(clientActionMatch[1], "clientId").trim();
+        const clientAction = clientActionMatch[2];
+        if (!clientId) {
+          throw new HansonError("VALIDATION_ERROR", "Client ID is required");
+        }
+
+        if (clientAction === "rotate") {
+          const rotated = store.rotateClientToken(clientId);
+          store.appendAudit({
+            clientId,
+            action: "admin.client.rotate",
+            decision: "allow",
+            reasonCode: "OK",
+          });
+          // Fresh one-time bearer token is returned ONCE here; prior policies remain intact.
+          return jsonResponse(rotated, 200);
+        }
+
+        if (clientAction === "scope") {
+          const rawBody = await readJsonBody(request);
+          const parsed = parseInput(UpdateClientScopeInputSchema, rawBody);
+          const updated = store.setClientScope(clientId, parsed.scopeMode);
+
+          store.appendAudit({
+            clientId,
+            action: "admin.client.scope",
+            decision: "allow",
+            reasonCode: parsed.scopeMode.toUpperCase(),
+          });
+
+          return jsonResponse({ client: updated });
+        }
       }
 
       const clientIdMatch = /^\/api\/clients\/([^/]+)$/.exec(pathname);
@@ -591,6 +761,101 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         });
 
         return jsonResponse({ revoked: true, clientId });
+      }
+
+      // --- Companion Presets & Default Action Rules ---
+      if (pathname === "/api/companion-presets" && method === "GET") {
+        return jsonResponse({ presets: COMPANION_ORIGIN_PRESETS });
+      }
+
+      if (pathname === "/api/policies/defaults" && method === "GET") {
+        return jsonResponse({ defaultActionRules: store.getDefaultActionRules() });
+      }
+
+      if (pathname === "/api/policies/defaults" && method === "PATCH") {
+        const rawBody = await readJsonBody(request);
+        const parsed = parseInput(UpdateDefaultActionRulesInputSchema, rawBody);
+        const settings = store.setDefaultActionRules(parsed.defaultActionRules);
+
+        store.appendAudit({
+          action: "admin.policy.defaults_update",
+          decision: "allow",
+          reasonCode: "OK",
+        });
+
+        return jsonResponse({
+          defaultActionRules: settings.defaultActionRules ?? {},
+          updatedAt: settings.updatedAt,
+        });
+      }
+
+      if (pathname === "/api/policies/apply-preset" && method === "POST") {
+        const rawBody = await readJsonBody(request);
+        const parsed = parseInput(ApplyCompanionPresetInputSchema, rawBody);
+        const preset = getCompanionPresetById(parsed.presetId);
+        if (!preset) {
+          throw new HansonError(
+            "VALIDATION_ERROR",
+            `Unknown companion preset "${parsed.presetId}"`
+          );
+        }
+
+        const client = store.getClient(parsed.clientId);
+        if (!client || client.revokedAt !== null) {
+          throw new HansonError("CLIENT_NOT_FOUND", `Active client "${parsed.clientId}" not found`);
+        }
+
+        const profile = store.getProfile(parsed.profileId);
+        if (!profile) {
+          throw new HansonError("PROFILE_NOT_FOUND", `Profile "${parsed.profileId}" not found`);
+        }
+
+        const primaryInteractMode = parsed.interactMode ?? preset.defaultInteractMode;
+        const applied: OriginPolicyRecord[] = [];
+
+        applied.push(
+          store.upsertPolicy({
+            clientId: parsed.clientId,
+            profileId: parsed.profileId,
+            origin: preset.primaryOrigin,
+            readAllowed: parsed.readAllowed,
+            interactMode: primaryInteractMode,
+            actionRules: parsed.actionRules,
+          })
+        );
+
+        for (const companionOrigin of preset.companionOrigins) {
+          applied.push(
+            store.upsertPolicy({
+              clientId: parsed.clientId,
+              profileId: parsed.profileId,
+              origin: companionOrigin,
+              readAllowed: parsed.readAllowed,
+              interactMode: parsed.companionInteractMode,
+            })
+          );
+        }
+
+        if (parsed.readAllowed) {
+          for (const item of applied) {
+            browser.clearBlockedOrigins?.({
+              clientId: parsed.clientId,
+              profileId: parsed.profileId,
+              origin: item.origin,
+            });
+          }
+        }
+
+        store.appendAudit({
+          clientId: parsed.clientId,
+          profileId: parsed.profileId,
+          origin: preset.primaryOrigin,
+          action: "admin.policy.apply_preset",
+          decision: "allow",
+          reasonCode: preset.id.toUpperCase(),
+        });
+
+        return jsonResponse({ presetId: preset.id, policies: applied }, 201);
       }
 
       // --- Policies ---
@@ -624,6 +889,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           origin: parsed.origin,
           readAllowed: parsed.readAllowed,
           interactMode: parsed.interactMode,
+          actionRules: parsed.actionRules,
           expiresAt: parsed.expiresAt ?? null,
         });
 
@@ -802,14 +1068,26 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           // Confirm all profile browsers are stopped and wipe every profile directory before
           // resetting SQLite so an unconfirmed shutdown or locked directory fails with 500.
           const existingProfiles = store.listProfiles();
+          const unmanagedIds = new Set(
+            existingProfiles.filter((profile) => profile.unmanaged === true).map((p) => p.id)
+          );
           const activeIds = await browser.listActiveProfileIds();
           const idsToStop = Array.from(
-            new Set([...activeIds, ...existingProfiles.map((profile) => profile.id)])
+            new Set([
+              ...activeIds.filter((id) => !unmanagedIds.has(id)),
+              ...existingProfiles
+                .filter((profile) => profile.unmanaged !== true)
+                .map((profile) => profile.id),
+            ])
           );
           await Promise.all(idsToStop.map((id) => ensureProfileBrowserStopped(browser, id)));
           await browser.detachAll().catch(() => {});
 
           for (const profile of existingProfiles) {
+            // Never delete external userDataDir directories for unmanaged attached profiles.
+            if (profile.unmanaged === true) {
+              continue;
+            }
             removeProfileUserDataDirSafe(profile.userDataDir, homeDir);
           }
 
