@@ -48,7 +48,7 @@ import {
   WebGLRenderer,
 } from "three";
 
-import { WORLD_LAND } from "./world-land";
+import { WORLD_LAND } from "../../site/js/world-land.js";
 import {
   getBrowserCardPalette,
   getWorldMapPalette,
@@ -92,7 +92,7 @@ export interface PortalSceneController {
 const GATE_POS = new Vector3(-0.58, 0.0, 0.0);
 
 const GATE_LABEL_ANCHOR = new Vector3(GATE_POS.x, GATE_POS.y - 0.94, GATE_POS.z);
-const GATE_LABEL_ANCHOR_MOBILE = new Vector3(GATE_POS.x - 0.54, GATE_POS.y - 1.04, GATE_POS.z);
+const GATE_LABEL_ANCHOR_MOBILE = new Vector3(GATE_POS.x - 0.66, GATE_POS.y - 1.04, GATE_POS.z);
 const GATE_TOP_ANCHOR = new Vector3(GATE_POS.x, GATE_POS.y + 0.92, GATE_POS.z);
 const GATE_BOTTOM_ANCHOR_MOBILE = new Vector3(GATE_POS.x + 0.55, GATE_POS.y - 1.34, GATE_POS.z);
 
@@ -984,18 +984,8 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   );
   amberTopBranchMesh.renderOrder = 3;
 
-  // Compact mobile: continuous amber arc curving cleanly clear of 127.0.0.1
-  // off the bottom-right of the orbit straight down to meet the docked Approve/Deny optical filament.
-  const mobileRoute = amberRoute(-1, STREAM_TAU + 1.04,
-    GATE_BOTTOM_ANCHOR_MOBILE.clone().add(new Vector3(0, 0.56, 0)), GATE_BOTTOM_ANCHOR_MOBILE);
-  const amberMobileBranchCurve = mobileRoute.exit;
-  const amberMobileBranchMesh = new Mesh(
-    new TubeGeometry(amberMobileBranchCurve, 28, 0.0056, 8, false),
-    amberBranchMat
-  );
-  amberMobileBranchMesh.renderOrder = 3;
-
-  amberBranchesGroup.add(amberTopBranchMesh, amberMobileBranchMesh);
+  const mobileRoute = amberRoute(-1, STREAM_TAU + 1.04, new Vector3(), GATE_BOTTOM_ANCHOR_MOBILE.clone());
+  amberBranchesGroup.add(amberTopBranchMesh);
 
   // Crisp pulsing red impact ripple rings on the front face of the crimson Globe shield on deflect/block.
   const blockImpactGroup = new Group();
@@ -1660,9 +1650,8 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   }
 
   function resize() {
-    const rect = container.getBoundingClientRect();
-    width = Math.max(280, Math.round(rect.width));
-    height = Math.max(240, Math.round(rect.height));
+    width = Math.max(280, container.clientWidth);
+    height = Math.max(240, container.clientHeight);
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     renderer.setPixelRatio(dpr);
     renderer.setSize(width, height, false);
@@ -2026,7 +2015,18 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
       amberOrbitUniforms.uRearOpacity.value = isLight ? 0.3 : 0.32;
       amberBranchMat.opacity = approveOrbitMix * (isLight ? 0.84 : 0.78);
       amberTopBranchMesh.visible = !isMobileCompact;
-      amberMobileBranchMesh.visible = isMobileCompact;
+      if (isMobileCompact) {
+        // Preserve projected depth and extend the stream just beneath the capsule.
+        camera.updateMatrixWorld();
+        const { v2, v3 } = mobileRoute.exit;
+        worldRig.localToWorld(v3.copy(GATE_BOTTOM_ANCHOR_MOBILE)).project(camera);
+        v3.y = -1;
+        worldRig.worldToLocal(v3.unproject(camera));
+        // Bow around the loopback label before turning back towards the dock.
+        v2.copy(v3);
+        v2.x += 0.36;
+        v2.y *= 0.58;
+      }
     }
 
     // Crisp pulsing red impact ripple rings on the crimson Globe shield front face when deflecting.
@@ -2197,7 +2197,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
           block: projectSession("block"),
         },
         gate: projectWorldPoint(isMobileCompact ? GATE_LABEL_ANCHOR_MOBILE : GATE_LABEL_ANCHOR),
-        gateTop: projectWorldPoint(isMobileCompact ? GATE_BOTTOM_ANCHOR_MOBILE : GATE_TOP_ANCHOR),
+        gateTop: projectWorldPoint(isMobileCompact ? mobileRoute.exit.v3 : GATE_TOP_ANCHOR),
       });
     }
 
