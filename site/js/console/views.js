@@ -116,7 +116,7 @@ function buildSignInCard({ compact = false, headingText = "" } = {}) {
     {
       className: "signin-card",
       id: "console-auth",
-      dataset: { scEnter: "true" },
+      dataset: { scEnter: "true", scTilt: "5" },
       attrs: { "aria-labelledby": "signin-heading" },
     },
     !compact
@@ -260,7 +260,7 @@ export function buildSignInView() {
       { className: "signin-shell" },
       el(
         "section",
-        { className: "signin-card", dataset: { scEnter: "true" } },
+        { className: "signin-card", dataset: { scEnter: "true", scTilt: "5" } },
         el(
           "div",
           { className: "signin-brand-head" },
@@ -390,7 +390,7 @@ function buildStatusBar({ showKillSwitch = true } = {}) {
         el("span", { className: "console-status-label", text: "Tab-scoped session" })
       );
 
-  return el("div", { className: "console-status-bar glass-surface" }, leftGroup, rightGroup);
+  return el("div", { className: "console-status-bar glass-surface", dataset: { scReveal: "left" } }, leftGroup, rightGroup);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1711,13 +1711,13 @@ function buildUsageAndBillingPillar() {
 
   const statsGrid = el(
     "div",
-    { className: "portal-usage-grid" },
+    { className: "portal-usage-grid", dataset: { scReveal: "up" } },
     el(
       "div",
       { className: "portal-stat-card" },
       el("span", { className: "portal-stat-label", text: "Monthly relay calls" }),
       el("span", {
-        className: "portal-stat-value",
+        className: "portal-stat-value", dataset: { scCount: "" },
         text: isPaid ? `${callsUsed.toLocaleString()} / High` : `${callsUsed.toLocaleString()} / ${callsCap.toLocaleString()}`,
       }),
       el("div", { className: "portal-meter-track" }, meterFill),
@@ -1731,7 +1731,7 @@ function buildUsageAndBillingPillar() {
       { className: "portal-stat-card" },
       el("span", { className: "portal-stat-label", text: "Active paired nodes" }),
       el("span", {
-        className: "portal-stat-value",
+        className: "portal-stat-value", dataset: { scCount: "" },
         text: isPaid ? `${activeNodeCount} / Multi` : `${activeNodeCount} / ${maxNodes}`,
       }),
       el("span", { className: "field-hint", text: "Local & BYO tunnels are always unlimited." })

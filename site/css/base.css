@@ -1448,7 +1448,7 @@ li + li {
   width: 100%;
   height: 100%;
   background: var(--bg);
-  z-index: 9999;
+  z-index: 90;
   pointer-events: none;
 }
 
@@ -1456,6 +1456,55 @@ html:has(.route-globe) {
   overflow-x: clip;
 }
 
-body:has(.route-globe) #main-content {
+body:has(.route-globe) :is(#main-content, #app-main) {
+  transform-style: preserve-3d;
+  backface-visibility: hidden;
   transform-origin: center 45vh;
+}
+
+[data-sc-count] { font-variant-numeric: tabular-nums; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .site-head[data-sc-scrollable]::after {
+    content: "";
+    position: absolute;
+    inset: 100% 0 auto;
+    height: 1.5px;
+    pointer-events: none;
+    background: var(--accent);
+    transform-origin: left;
+    transform: scaleX(var(--sc-page-p, 0));
+  }
+
+  [data-sc-parallax] { translate: 0 var(--sc-py, 0px); }
+  [data-sc-reveal="up"] { --wipe: inset(10% 0 0 0); }
+  [data-sc-reveal="left"] { --wipe: inset(0 12% 0 0); }
+  [data-sc-reveal="iris"] { --wipe: inset(10% 12% round 24px); }
+
+  /* Hide unrevealed wipe targets cleanly until scroll entry, then release clip-path so shadows stay intact. */
+  .sc-ready [data-sc-reveal]:not(.sc-in):not(:focus-within) {
+    opacity: 0;
+    clip-path: var(--wipe);
+    transform: translate3d(0, 10px, 0);
+  }
+  [data-sc-reveal].sc-in { animation: sc-wipe 640ms var(--ease-out) both; }
+
+  @keyframes sc-wipe {
+    from {
+      opacity: 0;
+      clip-path: var(--wipe);
+      transform: translate3d(0, 10px, 0);
+    }
+    to {
+      opacity: 1;
+      clip-path: inset(0 round 0);
+      transform: translate3d(0, 0, 0);
+    }
+  }
+}
+
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  [data-sc-tilt] {
+    transform: perspective(1050px) rotateX(var(--sc-tilt-x, 0deg)) rotateY(var(--sc-tilt-y, 0deg));
+  }
 }

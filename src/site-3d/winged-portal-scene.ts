@@ -1133,15 +1133,10 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     group: Group;
     glassMat: MeshPhysicalMaterial;
     faceMat: MeshBasicMaterial;
-    activeTexture: CanvasTexture;
-    activeCtx: CanvasRenderingContext2D | null;
-    mutedTexture: CanvasTexture;
-    mutedCtx: CanvasRenderingContext2D | null;
-    showingActive: boolean;
+    faces: CanvasTexture[];
+    weights: Vector3;
+    hoverMix: number;
     basePos: Vector3;
-    targetScale: number;
-    currentScale: number;
-    currentZOffset: number;
     activeMix: number;
   }
 
@@ -1181,38 +1176,39 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
       opacity: isInitiallyActive ? (isLight ? 0.74 : 0.56) : isLight ? 0.2 : 0.14,
     });
 
-    // Dual High-DPI 512x188 CanvasTextures (crisp active vs cool desaturated muted/inactive).
-    const activeCanvas = document.createElement("canvas");
-    activeCanvas.width = 512;
-    activeCanvas.height = 188;
-    const activeCtx = activeCanvas.getContext("2d");
-    if (activeCtx) {
-      drawBrowserCardTexture(activeCtx, key, palette, "pending", true);
-    }
-    const activeTexture = new CanvasTexture(activeCanvas);
-    activeTexture.colorSpace = SRGBColorSpace;
-    activeTexture.anisotropy = maxAnisotropy;
-    activeTexture.needsUpdate = true;
-
-    const mutedCanvas = document.createElement("canvas");
-    mutedCanvas.width = 512;
-    mutedCanvas.height = 188;
-    const mutedCtx = mutedCanvas.getContext("2d");
-    if (mutedCtx) {
-      drawBrowserCardTexture(mutedCtx, key, palette, "pending", false);
-    }
-    const mutedTexture = new CanvasTexture(mutedCanvas);
-    mutedTexture.colorSpace = SRGBColorSpace;
-    mutedTexture.anisotropy = maxAnisotropy;
-    mutedTexture.needsUpdate = true;
-
+    // Keep verdict artwork resident. Mixing in the shader avoids uploading canvases mid-flight.
+    const faces = Array.from({ length: key === "approve" ? 4 : 2 }, () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 512;
+      canvas.height = 188;
+      const texture = new CanvasTexture(canvas);
+      texture.colorSpace = SRGBColorSpace;
+      texture.anisotropy = maxAnisotropy;
+      return texture;
+    });
+    const weights = new Vector3();
     const faceMat = new MeshBasicMaterial({
-      map: isInitiallyActive ? activeTexture : mutedTexture,
+      map: faces[0]!,
       transparent: true,
       opacity: isInitiallyActive ? 1.0 : 0.56,
       depthWrite: false,
       toneMapped: false,
     });
+    faceMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uWeights = { value: weights };
+      shader.uniforms.uActive = { value: faces[1] };
+      shader.uniforms.uApproved = { value: faces[2] ?? faces[1] };
+      shader.uniforms.uDenied = { value: faces[3] ?? faces[1] };
+      shader.fragmentShader = `
+        uniform vec3 uWeights;
+        uniform sampler2D uActive, uApproved, uDenied;
+      ` + shader.fragmentShader.replace("#include <map_fragment>", `
+        diffuseColor *= texture2D(map, vMapUv) * (1.0 - dot(uWeights, vec3(1.0)))
+          + texture2D(uActive, vMapUv) * uWeights.x
+          + texture2D(uApproved, vMapUv) * uWeights.y
+          + texture2D(uDenied, vMapUv) * uWeights.z;
+      `);
+    };
 
     const paneMesh = new Mesh(paneGeom, glassMat);
     paneMesh.userData.sessionKey = key;
@@ -1230,36 +1226,24 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
       group: g,
       glassMat,
       faceMat,
-      activeTexture,
-      activeCtx,
-      mutedTexture,
-      mutedCtx,
-      showingActive: isInitiallyActive,
+      faces,
+      weights,
+      hoverMix: 0,
       basePos: PANE_ANCHORS[key].clone(),
-      targetScale: isInitiallyActive ? 1.12 : 0.83,
-      currentScale: isInitiallyActive ? 1.12 : 0.83,
-      currentZOffset: isInitiallyActive ? 0.18 : -0.16,
       activeMix: isInitiallyActive ? 1 : 0,
     };
   }
 
-  function redrawCardTexture(key: SessionKey): void {
-    const rig = paneRigs[key];
-    if (rig.activeCtx) {
-      drawBrowserCardTexture(rig.activeCtx, key, palette, approveDecision, true);
-      rig.activeTexture.needsUpdate = true;
-    }
-    if (rig.mutedCtx) {
-      drawBrowserCardTexture(rig.mutedCtx, key, palette, approveDecision, false);
-      rig.mutedTexture.needsUpdate = true;
-    }
-  }
-
   function redrawAllCardTextures(): void {
-    redrawCardTexture("read");
-    redrawCardTexture("approve");
-    redrawCardTexture("block");
+    for (const key of ["read", "approve", "block"] as const) {
+      paneRigs[key].faces.forEach((texture, i) => {
+        const ctx = texture.image.getContext("2d");
+        if (ctx) drawBrowserCardTexture(ctx, key, palette, i === 2 ? "approved" : i === 3 ? "denied" : "pending", i > 0);
+        texture.needsUpdate = true;
+      });
+    }
   }
+  redrawAllCardTextures();
 
   /* ------------------------------------------------------------------------ */
   /* 4. Custom GLSL Soft Bokeh Particles (Ambient Sanctuary + Request Stream) */
@@ -1346,21 +1330,10 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     }
   }
   const streamCount = streamMeta.length;
-  const streamPos = new Float32Array(streamCount * 3);
-  const streamSize = new Float32Array(streamCount);
-  const streamAlpha = new Float32Array(streamCount);
   const streamPhase = Float32Array.from(streamMeta, (m) => m.phase);
   const streamNeutral = Float32Array.from(streamMeta, (m) => (m.strand === WISP_STRAND ? 1 : 0));
 
-  const streamGeom = new BufferGeometry();
-  streamGeom.setAttribute("position", new BufferAttribute(streamPos, 3));
-  streamGeom.setAttribute("aSize", new BufferAttribute(streamSize, 1));
-  streamGeom.setAttribute("aAlpha", new BufferAttribute(streamAlpha, 1));
-  streamGeom.setAttribute("aPhase", new BufferAttribute(streamPhase, 1));
-  streamGeom.setAttribute("aNeutral", new BufferAttribute(streamNeutral, 1));
-
   const streamUniforms = {
-    uColor: { value: palette.allow.clone() },
     uNeutral: { value: palette.ambientDust.clone() },
     uPixelRatio: { value: renderer.getPixelRatio() },
     uBaseScale: { value: 11.2 },
@@ -1368,18 +1341,40 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     uSharpness: { value: isLight ? 0.34 : 0.22 },
     uCoreGlow: { value: isLight ? 0.06 : 0.38 },
   };
-  const streamMat = new ShaderMaterial({
-    vertexShader: STREAM_VERT,
-    fragmentShader: STREAM_FRAG,
-    uniforms: streamUniforms,
-    transparent: true,
-    depthWrite: false,
-    blending: isLight ? NormalBlending : AdditiveBlending,
-  });
-  const streamPoints = new Points(streamGeom, streamMat);
-  // Particles roam far from the geometry origin; skip frustum culling on the bounding sphere.
-  streamPoints.frustumCulled = false;
-  worldRig.add(streamPoints);
+  // Each route keeps its own geometry so fading amber never travels toward a browser card.
+  // Shared phase and time keep the two live streams synchronized during a crossfade.
+  function createStream(key: SessionKey, decision: ApproveDecision = "pending") {
+    const behavior: SessionKey | "approved" = decision === "denied" ? "block" : decision === "approved" ? "approved" : key;
+    const geometry = new BufferGeometry();
+    const positions = new BufferAttribute(new Float32Array(streamCount * 3), 3);
+    const sizes = new BufferAttribute(new Float32Array(streamCount), 1);
+    const alphas = new BufferAttribute(new Float32Array(streamCount), 1);
+    geometry.setAttribute("position", positions);
+    geometry.setAttribute("aSize", sizes);
+    geometry.setAttribute("aAlpha", alphas);
+    geometry.setAttribute("aPhase", new BufferAttribute(streamPhase, 1));
+    geometry.setAttribute("aNeutral", new BufferAttribute(streamNeutral, 1));
+    const color = palette.allow.clone();
+    const material = new ShaderMaterial({
+      vertexShader: STREAM_VERT,
+      fragmentShader: STREAM_FRAG,
+      uniforms: { ...streamUniforms, uColor: { value: color } },
+      transparent: true,
+      depthWrite: false,
+      blending: isLight ? NormalBlending : AdditiveBlending,
+    });
+    const points = new Points(geometry, material);
+    points.frustumCulled = false;
+    worldRig.add(points);
+    const weight = Number(key === "read");
+    return { key, decision, behavior, points, color, positions, sizes, alphas, weight, start: weight };
+  }
+  const pending = createStream("approve");
+  const approved = createStream("approve", "approved");
+  const denied = createStream("approve", "denied");
+  const blocked = createStream("block");
+  const reading = createStream("read");
+  const streams = [reading, pending, approved, denied, blocked];
 
   // Scratch outputs for the per-particle path samplers (no per-frame allocations).
   const streamOut = { x: 0, y: 0, z: 0, alpha: 1, size: 1 };
@@ -1519,6 +1514,9 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   /* ------------------------------------------------------------------------ */
   let activeKey: SessionKey = "read";
   let approveDecision: ApproveDecision = "pending";
+  let prevState: SessionKey = activeKey;
+  let prevDecision: ApproveDecision = approveDecision;
+  let blendStarted = -Infinity;
   let scrollTarget = 0;
   let scrollValue = 0;
   let scrollVel = 0;
@@ -1535,7 +1533,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   let dragBasePitch = 0;
 
   const currentToneColor = palette.allow.clone();
-  const targetToneColor = palette.allow.clone();
+
 
   const reducedMotion =
     typeof window.matchMedia === "function" &&
@@ -1554,7 +1552,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
 
   const tempVec = new Vector3();
   const branchPt = new Vector3();
-  const lightAmberOrbColor = palette.lightAmberParticle.clone();
+
   let isStageVisible = true;
   let isTabHidden = typeof document !== "undefined" && document.hidden;
   const raycaster = new Raycaster();
@@ -1631,22 +1629,6 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     const camZ = requiredZ + orbitMag * 0.42;
     const rigOffsetX = midNdcX * camZ * tanHalfH - localCenterX;
     return { rigOffsetX, camZ };
-  }
-
-  function getBehavior(): "read" | "approve" | "approved" | "block" {
-    if (activeKey === "approve") {
-      if (approveDecision === "approved") return "approved";
-      if (approveDecision === "denied") return "block";
-      return "approve";
-    }
-    return activeKey;
-  }
-
-  function updateTargetTone() {
-    const behavior = getBehavior();
-    if (behavior === "approve") targetToneColor.copy(palette.warm);
-    else if (behavior === "block") targetToneColor.copy(palette.danger);
-    else targetToneColor.copy(palette.allow);
   }
 
   function resize() {
@@ -1873,7 +1855,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     for (const key of ["read", "approve", "block"] as const) {
       const rig = paneRigs[key];
       if (!rig) continue;
-      for (const tex of [rig.activeTexture, rig.mutedTexture]) {
+      for (const tex of rig.faces) {
         if (tex && !disposedTextures.has(tex)) {
           disposedTextures.add(tex);
           tex.dispose();
@@ -1920,8 +1902,26 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     dragYaw += (targetDragYaw - dragYaw) * Math.min(1, dt * 8.5);
     dragPitch += (targetDragPitch - dragPitch) * Math.min(1, dt * 8.5);
 
-    // The core fades between verdicts, but particles switch color with their route.
-    currentToneColor.lerp(targetToneColor, reducedMotion ? 1 : Math.min(1, dt * 6.5));
+    // Snapshot weights on interruption, then ease every channel from the last displayed frame.
+    const stateBlend = reducedMotion ? 1 : MathUtils.smoothstep(now - blendStarted, 0, 650);
+    currentToneColor.setScalar(0);
+    for (const stream of streams) {
+      const selected = stream.key === activeKey && stream.decision === approveDecision;
+      stream.weight = MathUtils.lerp(stream.start, Number(selected), stateBlend);
+      stream.points.visible = stream.weight > 0;
+      if (!stream.points.visible) continue;
+      const amber = stream.behavior === "approve";
+      const tone = amber ? palette.warm : stream.behavior === "block" ? palette.danger : palette.allow;
+      currentToneColor.r += tone.r * stream.weight;
+      currentToneColor.g += tone.g * stream.weight;
+      currentToneColor.b += tone.b * stream.weight;
+      stream.color.copy(isLight && amber ? palette.lightAmberParticle : tone);
+      if (isLight) stream.color.convertLinearToSRGB();
+    }
+    approveOrbitMix = pending.weight;
+    blockImpactMix = blocked.weight + denied.weight;
+    portalPointLight.color.copy(palette.neutralLight).lerp(currentToneColor, 0.38);
+    portalPointLight.intensity = (isLight ? 0.45 : 0.95) * (1 + 0.18 * approveOrbitMix + 0.32 * blockImpactMix);
     cardCastLight.color.copy(palette.castGlowNeutral);
     castGlowUniforms.uColor.value.copy(palette.castGlowNeutral);
     globeUniforms.uTime.value = reducedMotion ? 0 : elapsed;
@@ -1929,19 +1929,6 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     globeUniforms.uColor.value.copy(currentToneColor);
     globeShellUniforms.uColor.value.copy(palette.shellGlass).lerp(currentToneColor, 0.36);
     portalNeckUniforms.uColor.value.copy(palette.neckGlass);
-    const behavior = getBehavior();
-    // The custom shader writes directly to the canvas. Preserve the display hue against white.
-    if (isLight) {
-      if (behavior === "approve") {
-        streamUniforms.uColor.value.copy(lightAmberOrbColor).convertLinearToSRGB();
-      } else {
-        streamUniforms.uColor.value.copy(targetToneColor).convertLinearToSRGB();
-      }
-    } else {
-      streamUniforms.uColor.value.copy(targetToneColor);
-    }
-
-    const stateBlend = reducedMotion ? 1 : Math.min(1, dt * 7);
     const isMobileCompact = isCompactViewport();
 
     // Compute live rig orientation first, then solve exact frustum-safe camera distance & X offset.
@@ -1983,31 +1970,15 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
       worldMapGroup.rotation.y += dt * 0.06;
     }
 
-    const targetCoreFill =
-      behavior === "block"
-        ? isLight
-          ? 0.22
-          : 0.4
-        : behavior === "approve"
-          ? isLight
-            ? 0.08
-            : 0.18
-          : isLight
-            ? 0.05
-            : 0.1;
-    globeUniforms.uCoreFill.value = MathUtils.lerp(
-      globeUniforms.uCoreFill.value,
-      targetCoreFill,
-      stateBlend
-    );
-    const globePulse =
-      1 +
-      (behavior === "approve" ? Math.sin(elapsed * 3.8) * 0.036 : Math.sin(elapsed * 1.6) * 0.014) +
-      burstTimer * 0.14;
+    const burst = Math.sin(Math.PI * burstTimer) * approved.weight;
+    globeUniforms.uCoreFill.value = (isLight ? 0.05 : 0.1) +
+      approveOrbitMix * (isLight ? 0.03 : 0.08) + blockImpactMix * (isLight ? 0.17 : 0.3);
+    const globePulse = 1 + MathUtils.lerp(
+      Math.sin(elapsed * 1.6) * 0.014, Math.sin(elapsed * 3.8) * 0.036, approveOrbitMix
+    ) + burst * 0.14;
     globeCoreMesh.scale.setScalar(Math.min(1.08, globePulse));
 
-    approveOrbitMix += ((behavior === "approve" ? 1 : 0) - approveOrbitMix) * stateBlend;
-    const showAmberTrack = behavior === "approve";
+    const showAmberTrack = approveOrbitMix > 0;
     amberOrbitGroup.visible = showAmberTrack;
     amberBranchesGroup.visible = showAmberTrack;
     if (showAmberTrack) {
@@ -2030,7 +2001,6 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     }
 
     // Crisp pulsing red impact ripple rings on the crimson Globe shield front face when deflecting.
-    blockImpactMix += ((behavior === "block" ? 1 : 0) - blockImpactMix) * stateBlend;
     blockImpactGroup.visible = blockImpactMix > 0.01;
     if (blockImpactGroup.visible) {
       for (const ripple of blockRippleRings) {
@@ -2048,32 +2018,25 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
       const rig = paneRigs[key];
       const isActive = key === activeKey;
       const isHovered = hoveredPane === key && !isActive;
-      rig.activeMix += ((isActive ? 1 : 0) - rig.activeMix) * stateBlend;
-      const m = rig.activeMix;
-
-      // Swap crisp active texture vs desaturated muted/disabled texture cleanly.
-      const wantActiveTex = isActive || isHovered;
-      if (rig.showingActive !== wantActiveTex) {
-        rig.showingActive = wantActiveTex;
-        rig.faceMat.map = wantActiveTex ? rig.activeTexture : rig.mutedTexture;
-        rig.faceMat.needsUpdate = true;
-      }
-
-      rig.targetScale = isActive ? 1.12 : isHovered ? 0.89 : 0.83;
-      rig.currentScale += (rig.targetScale - rig.currentScale) * stateBlend;
+      const m = key === "approve" ? pending.weight + approved.weight + denied.weight
+        : key === "block" ? blocked.weight : reading.weight;
+      rig.activeMix = m;
+      rig.hoverMix = MathUtils.lerp(rig.hoverMix, Number(isHovered), reducedMotion ? 1 : Math.min(1, dt * 12));
+      const hover = rig.hoverMix * (1 - m);
+      if (key === "approve") rig.weights.set(pending.weight + hover, approved.weight, denied.weight);
+      else rig.weights.set(m + hover, 0, 0);
+      const scale = MathUtils.lerp(0.83, 1.12, m) + 0.06 * hover;
       if (isMobileCompact) {
         // Gentle uniform scale + flatter angle on mobile so cards stay crisp inside the sphere with zero overlap.
-        rig.group.scale.setScalar(rig.currentScale * 1.03);
+        rig.group.scale.setScalar(scale * 1.03);
         rig.group.rotation.y = MathUtils.lerp(-0.12, -0.04, m);
       } else {
-        rig.group.scale.setScalar(rig.currentScale);
+        rig.group.scale.setScalar(scale);
         rig.group.rotation.y = -0.22;
       }
 
-      const targetZOffset = isActive ? 0.18 : -0.16;
-      rig.currentZOffset += (targetZOffset - rig.currentZOffset) * stateBlend;
       const bob = reducedMotion ? 0 : Math.sin(elapsed * 0.9 + rig.basePos.y) * 0.02;
-      rig.group.position.z = rig.basePos.z + rig.currentZOffset + bob;
+      rig.group.position.z = rig.basePos.z + MathUtils.lerp(-0.16, 0.18, m) + bob;
 
       // Neutral frosted glass strip lifts subtly when active (zero teal/cyan surface wash).
       rig.glassMat.color.copy(mutedGlassColor).lerp(palette.glass, m);
@@ -2082,7 +2045,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
       rig.glassMat.opacity = MathUtils.lerp(isLight ? 0.2 : 0.14, isLight ? 0.74 : 0.56, m);
 
       // Active strip typography renders at full razor-sharp opacity; inactive strips dim cleanly.
-      rig.faceMat.opacity = MathUtils.lerp(isHovered ? 0.74 : 0.56, 1.0, m);
+      rig.faceMat.opacity = MathUtils.lerp(0.56, 1.0, m) + 0.18 * hover;
     }
 
     // Track the active browser pane smoothly with subtle neutral studio depth (zero color fog).
@@ -2093,7 +2056,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
 
     const castWallPulse = reducedMotion ? 0 : Math.sin(elapsed * 2.1) * 0.008;
     const basePatchIntensity = isLight ? 0.035 : 0.085;
-    const targetPatchIntensity = basePatchIntensity + burstTimer * 0.03 + castWallPulse;
+    const targetPatchIntensity = basePatchIntensity + burst * 0.03 + castWallPulse;
     castGlowUniforms.uIntensity.value = MathUtils.lerp(
       castGlowUniforms.uIntensity.value,
       targetPatchIntensity,
@@ -2103,7 +2066,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     const baseLightIntensity = isLight ? 0.28 : 0.58;
     cardCastLight.intensity = MathUtils.lerp(
       cardCastLight.intensity,
-      baseLightIntensity + burstTimer * 0.45,
+      baseLightIntensity + burst * 0.45,
       stateBlend
     );
     cardCastLight.position.set(SPHERE_CENTER.x + 0.96, castGlowCurrentY, castGlowCurrentZ);
@@ -2130,39 +2093,28 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     }
 
     // Update braided request streams: active client -> Winged-H -> live target pane, plus idle-client wisps.
-    const aPos = AGENT_ANCHORS[activeKey];
-    const pPos = paneRigs[activeKey].group.position;
-    const sPosAttr = streamGeom.getAttribute("position") as BufferAttribute;
-    const sSizeAttr = streamGeom.getAttribute("aSize") as BufferAttribute;
-    const sAlphaAttr = streamGeom.getAttribute("aAlpha") as BufferAttribute;
-
-    const orbScale = isLight ? 0.96 : 1.0;
     streamUniforms.uTime.value = elapsed;
-    let idleSlot = 0;
-    for (const key of ["read", "approve", "block"] as const) {
-      if (key !== activeKey && idleSlot < idleAnchors.length) {
-        idleAnchors[idleSlot] = AGENT_ANCHORS[key];
-        idleSlot += 1;
-      }
+    if (!reducedMotion) {
+      for (const m of streamMeta) m.t = (m.t + dt * m.speed * (1 + burst * 0.95)) % 1;
     }
-
-    for (let i = 0; i < streamCount; i += 1) {
-      const m = streamMeta[i]!;
-      if (!reducedMotion) {
-        m.t = (m.t + dt * m.speed * (burstTimer > 0 ? 1.95 : 1.0)) % 1;
+    for (const stream of streams) {
+      if (!stream.points.visible) continue;
+      const { key, positions, sizes, alphas, behavior, weight } = stream;
+      const aPos = AGENT_ANCHORS[key];
+      const pPos = paneRigs[key].group.position;
+      idleAnchors[0] = key === "read" ? AGENT_ANCHORS.approve : AGENT_ANCHORS.read;
+      idleAnchors[1] = key === "block" ? AGENT_ANCHORS.approve : AGENT_ANCHORS.block;
+      const orbScale = (isLight ? 0.96 : 1) * (1 + burst * 0.2);
+      for (let i = 0; i < streamCount; i += 1) {
+        const m = streamMeta[i]!;
+        if (m.strand === WISP_STRAND) sampleWisp(m, elapsed, idleAnchors[m.wisp] ?? aPos);
+        else sampleStream(m, elapsed, behavior, aPos, pPos, isMobileCompact);
+        positions.setXYZ(i, streamOut.x, streamOut.y, streamOut.z);
+        sizes.setX(i, m.baseSize * streamOut.size * orbScale);
+        alphas.setX(i, weight * (isLight ? Math.min(0.96, streamOut.alpha * 0.98) : streamOut.alpha));
       }
-      if (m.strand === WISP_STRAND) {
-        sampleWisp(m, elapsed, idleAnchors[m.wisp] ?? aPos);
-      } else {
-        sampleStream(m, elapsed, behavior, aPos, pPos, isMobileCompact);
-      }
-      sPosAttr.setXYZ(i, streamOut.x, streamOut.y, streamOut.z);
-      sSizeAttr.setX(i, m.baseSize * streamOut.size * orbScale * (burstTimer > 0 ? 1.2 : 1.0));
-      sAlphaAttr.setX(i, isLight ? Math.min(0.96, streamOut.alpha * 0.98) : streamOut.alpha);
+      positions.needsUpdate = sizes.needsUpdate = alphas.needsUpdate = true;
     }
-    sPosAttr.needsUpdate = true;
-    sSizeAttr.needsUpdate = true;
-    sAlphaAttr.needsUpdate = true;
 
     worldRig.updateMatrixWorld(true);
     try {
@@ -2181,7 +2133,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
           x: pt.x,
           y: pt.y,
           // Pass live pane scale so projected anchors stay locked to the 0.83..1.12 3D glass card range.
-          scale: MathUtils.clamp(rig.currentScale, 0.82, 1.14),
+          scale: MathUtils.clamp(rig.group.scale.x, 0.82, 1.14),
         };
       };
 
@@ -2210,7 +2162,6 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
 
   try {
     resize();
-    updateTargetTone();
     // Pre-compile all state shaders (approve orbit/branches + block impact ripples) up front so
     // switching into approve/block never stalls mid-frame or flashes during compositor layer promotion.
     amberOrbitGroup.visible = true;
@@ -2233,13 +2184,13 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
   return {
     setState(nextKey: SessionKey, nextDecision: ApproveDecision) {
       if (destroyed) return;
-      const decisionChanged = approveDecision !== nextDecision;
+      prevState = activeKey;
+      prevDecision = approveDecision;
+      if (prevState === nextKey && prevDecision === nextDecision) return;
       activeKey = nextKey;
       approveDecision = nextDecision;
-      if (decisionChanged) {
-        redrawCardTexture("approve");
-      }
-      updateTargetTone();
+      for (const stream of streams) stream.start = stream.weight;
+      blendStarted = performance.now();
       if (reducedMotion) {
         animate(performance.now());
       }
@@ -2256,8 +2207,6 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
       if (destroyed) return;
       isLight = nextLight;
       palette = readPortalPalette(isLight);
-      lightAmberOrbColor.copy(palette.lightAmberParticle);
-      updateTargetTone();
       ambientLight.intensity = isLight ? 1.24 : 0.84;
       keyLight.color.copy(palette.neutralLight);
       keyLight.intensity = isLight ? 1.25 : 1.75;
@@ -2304,7 +2253,7 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
       streamUniforms.uNeutral.value.copy(palette.ambientDust);
       streamUniforms.uSharpness.value = isLight ? 0.34 : 0.22;
       streamUniforms.uCoreGlow.value = isLight ? 0.06 : 0.38;
-      streamMat.blending = isLight ? NormalBlending : AdditiveBlending;
+      for (const stream of streams) stream.points.material.blending = isLight ? NormalBlending : AdditiveBlending;
       mutedGlassColor.copy(palette.mutedGlass);
       for (const key of ["read", "approve", "block"] as const) {
         paneRigs[key].glassMat.color
@@ -2319,15 +2268,6 @@ export function createWingedPortalScene(options: PortalSceneOptions): PortalScen
     triggerApproveBurst() {
       if (destroyed) return;
       burstTimer = 1.0;
-      // Brighten the core as the approved request crosses the neck.
-      currentToneColor.lerp(palette.allow, 0.65);
-      for (let i = 0; i < streamCount; i += 1) {
-        const m = streamMeta[i]!;
-        // Repack particles onto the outgoing Globe -> wallet.com beam for an instant visual burst.
-        if (m.strand < WISP_STRAND && m.t >= 0.46) {
-          m.t = 0.46 + (m.t - 0.46) * 0.65;
-        }
-      }
     },
     resize() {
       if (destroyed) return;
