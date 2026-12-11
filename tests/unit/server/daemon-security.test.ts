@@ -266,4 +266,47 @@ describe("DaemonServer security, loopback enforcement, and lifecycle", () => {
       expect(csp).toContain("frame-ancestors 'none'");
     }
   });
+
+  it("permits explicitly configured opt-in allowedHosts (e.g. Tailscale Serve) while still rejecting unlisted hosts", async () => {
+    const homeDir = createTempHome();
+    const store = new FakeStateStore();
+    const policy = new FakePolicyEvaluator(store);
+    const browser = new FakeBrowserRuntime(store, policy);
+
+    const daemon = new DaemonServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      store,
+      policy,
+      browser,
+      allowedHosts: ["laptop-e7mqckk3.tailbeb795.ts.net"],
+    });
+    runningServers.push(daemon);
+    await daemon.start();
+
+    const baseUrl = `http://127.0.0.1:${daemon.port}`;
+    const tailscaleRes = await fetch(`${baseUrl}/api/health`, {
+      headers: { Host: "laptop-e7mqckk3.tailbeb795.ts.net:8443" },
+    });
+    expect(tailscaleRes.status).toBe(200);
+
+    const unlistedRes = await fetch(`${baseUrl}/api/health`, {
+      headers: { Host: "evil.tailbeb795.ts.net:8443" },
+    });
+    expect(unlistedRes.status).toBe(403);
+
+    expect(
+      () =>
+        new DaemonServer({
+          homeDir,
+          host: "127.0.0.1",
+          port: 0,
+          store,
+          policy,
+          browser,
+          allowedHosts: ["*.tailbeb795.ts.net"],
+        })
+    ).toThrow(/Invalid hostname/i);
+  });
 });

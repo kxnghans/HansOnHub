@@ -23,7 +23,11 @@ import {
   type RelayConfig,
   type RelayStatusSummary,
 } from "../contracts/index.ts";
-import { mergeConfigIntoEnv, parseApprovalWebhookUrl } from "../core/index.ts";
+import {
+  mergeConfigIntoEnv,
+  parseAllowedHostsList,
+  parseApprovalWebhookUrl,
+} from "../core/index.ts";
 import { createAdminApiHandler, type AdminApiHandler } from "./admin-api.ts";
 import { dispatchApprovalWebhook } from "./approval-webhook.ts";
 import {
@@ -55,6 +59,7 @@ export interface DaemonServerOptions {
   cloudFetchImpl?: typeof fetch;
   approvalWebhookUrl?: string | null;
   webhookFetchImpl?: typeof fetch;
+  allowedHosts?: readonly string[];
   onRequestStop?: (options?: { stopBrowsers?: boolean }) => Promise<void>;
 }
 
@@ -129,6 +134,7 @@ export class DaemonServer implements IDaemonServer {
   private readonly cloudFetchImpl?: typeof fetch;
   private readonly approvalWebhookUrl: string | null;
   private readonly webhookFetchImpl?: typeof fetch;
+  private readonly allowedHosts: ReadonlySet<string>;
   private readonly onRequestStopHook?: (options?: { stopBrowsers?: boolean }) => Promise<void>;
 
   private boundPort: number;
@@ -167,6 +173,17 @@ export class DaemonServer implements IDaemonServer {
         : (effectiveEnv.HANSONHUB_APPROVAL_WEBHOOK_URL ?? "").trim();
     this.approvalWebhookUrl = rawWebhookUrl.length > 0 ? parseApprovalWebhookUrl(rawWebhookUrl) : null;
     this.webhookFetchImpl = options.webhookFetchImpl;
+
+    // Opt-in extra Host header allowlist for local reverse proxies (such as Tailscale Serve).
+    if (options.allowedHosts !== undefined) {
+      const joined = options.allowedHosts.map((h) => h.trim()).filter(Boolean).join(",");
+      this.allowedHosts = new Set(joined.length > 0 ? parseAllowedHostsList(joined) : []);
+    } else {
+      const rawAllowedHosts = (effectiveEnv.HANSONHUB_ALLOWED_HOSTS ?? "").trim();
+      this.allowedHosts = new Set(
+        rawAllowedHosts.length > 0 ? parseAllowedHostsList(rawAllowedHosts) : []
+      );
+    }
 
     this.onRequestStopHook = options.onRequestStop;
     this.adminToken = ensureAdminToken(this.homeDir, options.adminToken);
@@ -331,9 +348,10 @@ export class DaemonServer implements IDaemonServer {
   }
 
   private async handleFetch(request: Request): Promise<Response> {
-    // Reject non-loopback Host headers on every route to defend against DNS rebinding.
+    // Reject non-loopback Host headers (unless explicitly allowlisted via allowedHosts)
+    // on every route to defend against DNS rebinding.
     const hostHeader = request.headers.get("host");
-    if (!isAllowedLoopbackHostHeader(hostHeader)) {
+    if (!isAllowedLoopbackHostHeader(hostHeader, this.allowedHosts)) {
       return jsonResponse(
         { error: { code: "FORBIDDEN", message: "Forbidden Host header" } },
         403

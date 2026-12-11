@@ -11,6 +11,7 @@ export const ADMIN_TOKEN_HEADER = "x-hansonhub-admin-token";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 const LOOPBACK_HOST_HEADER_PATTERN = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i;
+const EXTRA_HOST_HEADER_PATTERN = /^([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*)(?::(\d{1,5}))?$/i;
 const DEFAULT_MAX_JSON_BODY_BYTES = 256 * 1024;
 
 export const DASHBOARD_CSP =
@@ -64,27 +65,47 @@ export function assertLoopbackHost(host: string): string {
 }
 
 /**
- * Validate HTTP Host header against loopback hostnames to mitigate DNS rebinding attacks.
+ * Validate HTTP Host header against loopback hostnames (plus optional explicit operator-allowed
+ * reverse-proxy hostnames such as Tailscale Serve `*.ts.net`) to mitigate DNS rebinding attacks.
  */
-export function isAllowedLoopbackHostHeader(hostHeader: string | null): boolean {
+export function isAllowedLoopbackHostHeader(
+  hostHeader: string | null,
+  extraAllowedHosts?: ReadonlySet<string>
+): boolean {
   if (!hostHeader) {
     return false;
   }
 
   const trimmed = hostHeader.trim();
   const match = LOOPBACK_HOST_HEADER_PATTERN.exec(trimmed);
-  if (!match) {
+  if (match) {
+    const portText = match[1];
+    if (portText !== undefined) {
+      const port = Number(portText);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (!extraAllowedHosts || extraAllowedHosts.size === 0) {
     return false;
   }
 
-  const portText = match[1];
+  const extraMatch = EXTRA_HOST_HEADER_PATTERN.exec(trimmed);
+  if (!extraMatch) {
+    return false;
+  }
+  const hostname = (extraMatch[1] ?? "").toLowerCase();
+  const portText = extraMatch[2];
   if (portText !== undefined) {
     const port = Number(portText);
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       return false;
     }
   }
-  return true;
+  return extraAllowedHosts.has(hostname);
 }
 
 /**

@@ -12,6 +12,70 @@ import { HansonError, SafeIdentifierSchema } from "../contracts/schemas";
  */
 
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const ALLOWED_HOST_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
+const MAX_ALLOWED_HOSTS = 10;
+
+/**
+ * Parse and validate an opt-in comma-separated list of extra Host header hostnames
+ * (for example a private Tailscale Serve `*.ts.net` hostname). Rejects schemes, ports,
+ * paths, wildcards, and malformed labels so DNS-rebinding boundaries stay exact.
+ */
+export function parseAllowedHostsList(input: string): string[] {
+  const rawParts = input
+    .split(",")
+    .map((item) => item.trim().toLowerCase())
+    .filter((item) => item.length > 0);
+
+  if (rawParts.length === 0) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "allowedHosts must include at least one valid hostname (for example laptop.tailnet.ts.net)"
+    );
+  }
+  if (rawParts.length > MAX_ALLOWED_HOSTS) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      `allowedHosts supports at most ${MAX_ALLOWED_HOSTS} hostnames`
+    );
+  }
+
+  const normalized: string[] = [];
+  const seen = new Set<string>();
+  for (const host of rawParts) {
+    if (host.length > 253 || !ALLOWED_HOST_LABEL_PATTERN.test(host)) {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        `Invalid hostname "${host}" in allowedHosts (provide bare hostnames without scheme, port, path, or wildcards)`
+      );
+    }
+    if (!seen.has(host)) {
+      seen.add(host);
+      normalized.push(host);
+    }
+  }
+  return normalized;
+}
+
+/** Validate and canonicalize `allowedHosts` into a comma-separated string for config persistence. */
+export function parseAllowedHosts(input: string): string {
+  return parseAllowedHostsList(input).join(",");
+}
+
+export const AllowedHostsSchema = z
+  .string()
+  .trim()
+  .min(1, "allowedHosts must not be empty")
+  .transform((raw, ctx) => {
+    try {
+      return parseAllowedHosts(raw);
+    } catch (err) {
+      ctx.addIssue({
+        code: "custom",
+        message: err instanceof Error ? err.message : "Invalid allowedHosts",
+      });
+      return z.NEVER;
+    }
+  });
 
 /**
  * Validate an optional approval alert webhook URL.
@@ -74,6 +138,7 @@ export const LOCAL_CONFIG_KEYS = [
   "cloudEnv",
   "paceMinIntervalMs",
   "approvalWebhookUrl",
+  "allowedHosts",
 ] as const;
 export type LocalConfigKey = (typeof LOCAL_CONFIG_KEYS)[number];
 
@@ -99,6 +164,7 @@ export const LocalConfigSchema = z
     cloudEnv: CloudEnvNameSchema.optional(),
     paceMinIntervalMs: z.number().int().min(0).max(10_000).optional(),
     approvalWebhookUrl: ApprovalWebhookUrlSchema.optional(),
+    allowedHosts: AllowedHostsSchema.optional(),
   })
   .strict();
 
@@ -175,6 +241,8 @@ export function validateConfigValue(key: AllConfigKey, rawValue: string): string
     }
     case "approvalWebhookUrl":
       return parseApprovalWebhookUrl(trimmed);
+    case "allowedHosts":
+      return parseAllowedHosts(trimmed);
     case "relaySecret":
       return RelaySecretSchema.parse(trimmed);
     case "cloudAccessToken":
@@ -461,6 +529,7 @@ export function mergeConfigIntoEnv(
   setIfEmpty("HANSONHUB_CLOUD_ENV", config.cloudEnv);
   setIfEmpty("HANSONHUB_PACE_MS", config.paceMinIntervalMs);
   setIfEmpty("HANSONHUB_APPROVAL_WEBHOOK_URL", config.approvalWebhookUrl);
+  setIfEmpty("HANSONHUB_ALLOWED_HOSTS", config.allowedHosts);
 
   // Only hit the OS Keychain when a relay or cloud endpoint is actually configured,
   // keeping Guest Mode 100% free of unnecessary keychain prompts.
