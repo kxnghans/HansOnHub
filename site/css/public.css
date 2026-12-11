@@ -1957,7 +1957,8 @@
 }
 
 .pricing-col-price {
-  font: 700 30px/1.05 var(--font-display);
+  font: 700 clamp(32px, 3.7vw, 52px)/1.05 var(--font-display);
+  font-variant-numeric: tabular-nums;
   letter-spacing: -0.035em;
   color: var(--ink);
 }
@@ -2112,7 +2113,8 @@
 }
 
 .release-version {
-  font-size: 22px;
+  font-variant-numeric: tabular-nums;
+  font-size: clamp(22px, 2.4vw, 32px);
   letter-spacing: -0.03em;
 }
 
@@ -2190,7 +2192,9 @@
 .roadmap-track {
   list-style: none;
   margin: 0;
-  padding: 0;
+  padding: clamp(16px, 2.5vw, 32px);
+  border-block: 1px solid var(--line);
+  background: linear-gradient(var(--surface), var(--bg));
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 0;
@@ -2908,6 +2912,9 @@ body {
 }
 
 .portal-orbit-hint {
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg);
   position: absolute;
   right: var(--hero-gutter);
   bottom: 14px;
@@ -3490,9 +3497,11 @@ body {
 }
 
 .boundary-schematic-card {
+  --diagram-pad: clamp(18px, 2.5vw, 26px);
   display: grid;
   gap: var(--s-4);
-  padding: clamp(18px, 2.5vw, 26px);
+  padding: var(--diagram-pad) var(--diagram-pad) 0;
+  overflow: hidden;
   border-radius: var(--radius-lg);
 }
 
@@ -3600,13 +3609,17 @@ body {
 .boundary-lanes-legend {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: var(--s-4);
-  padding-top: var(--s-3);
+  gap: 1px;
+  margin-inline: calc(-1 * var(--diagram-pad));
+  background: var(--line);
   border-top: 1px solid var(--line);
 }
 
 .boundary-lane-item {
   display: grid;
+  padding: var(--s-4) var(--diagram-pad);
+  background: var(--surface-alt);
+  align-content: start;
   grid-template-columns: 10px minmax(0, 1fr);
   gap: 3px 10px;
   align-items: start;
@@ -3621,6 +3634,10 @@ body {
 
 .boundary-lane-item .muted {
   grid-column: 2;
+}
+
+.boundary-lane-item[data-tone="local"] .boundary-lane-dot {
+  background: var(--ink-muted);
 }
 
 .boundary-lane-dot {
@@ -4337,4 +4354,50 @@ body {
     animation: none;
     opacity: 0;
   }
+}
+
+/* Keep the command and its context side by side when both fit. */
+@media (min-width: 1050px) {
+  .home-close-act {
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+    column-gap: var(--s-7);
+  }
+
+  .close-cmd-strip {
+    grid-area: 1 / 2 / 3;
+    align-self: center;
+  }
+}
+
+[data-copy-label]:has(.copy-confirmed) {
+  outline: 1px solid currentColor;
+  outline-offset: -3px;
+}
+
+.portal-approval-callout:not([data-state="pending"]) .portal-callout-card {
+  outline: 1px solid var(--callout-tone);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .copy-confirmed,
+  .pipe-station[data-active="true"] .pipe-node-core,
+  .portal-callout-meta:not([hidden]) {
+    animation: confirm-action 300ms var(--ease-out);
+  }
+
+  .pipe-inspector-left,
+  .sec-threat-verdict,
+  .recipe-stage-head,
+  .recipe-rail-item[aria-pressed="true"] .recipe-item-title {
+    animation: reveal-result 240ms var(--ease-out);
+  }
+}
+
+@keyframes confirm-action {
+  from { scale: 0.75; }
+  55% { scale: 1.13; }
+}
+
+@keyframes reveal-result {
+  from { opacity: 0.45; translate: 0 4px; }
 }

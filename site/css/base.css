@@ -92,6 +92,7 @@ code,
 pre,
 kbd,
 .mono {
+  font-variant-numeric: tabular-nums;
   font-family: var(--font-mono);
 }
 
@@ -921,13 +922,29 @@ li + li {
   display: grid;
   gap: var(--s-3);
   justify-items: start;
-  padding-block: var(--s-7) var(--s-5);
+  padding-block: clamp(40px, 6vw, 80px) var(--s-6);
+  align-items: end;
 }
 
 .page-intro h1 {
-  font-size: clamp(2rem, 4.4vw, 3.6rem);
-  letter-spacing: -0.045em;
+  font-size: clamp(2.5rem, 5vw, 4.5rem);
+  letter-spacing: -0.055em;
+  line-height: 1;
   text-wrap: balance;
+}
+
+@media (min-width: 900px) {
+  .public-view .page-intro {
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+    gap: var(--s-7);
+  }
+
+  .page-intro .lede {
+    padding-left: var(--s-5);
+    border-left: 1px solid var(--line-strong);
+    max-width: 50ch;
+    font-size: clamp(16px, 1.25vw, 18px);
+  }
 }
 
 .page-stack {
@@ -1400,5 +1417,26 @@ li + li {
   .key-values > div {
     grid-template-columns: minmax(0, 1fr);
     gap: var(--s-1);
+  }
+}
+
+/* Keep the highlight independent of each panel's background and hit area. */
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  [data-sheen] {
+    position: relative;
+  }
+
+  [data-sheen]::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    border-radius: inherit;
+    background: radial-gradient(260px circle at var(--mx) var(--my),
+      color-mix(in srgb, var(--ink) 6%, transparent), transparent);
+  }
+
+  :is(.recipe-rail-item, .pipe-station, .segmented button, [data-copy-label]):active {
+    scale: 0.98;
   }
 }
