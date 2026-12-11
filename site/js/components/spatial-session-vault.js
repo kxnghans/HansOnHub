@@ -327,14 +327,6 @@ export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
     el("div", { className: "portal-callout-actions" }, approveBtn, denyBtn, resetBtn)
   );
 
-  // Whisper-thin vertical optical filament connecting the frosted capsule straight to the amber convergence.
-  const calloutLine = el("span", { className: "portal-callout-line" });
-  const calloutLeader = el(
-    "div",
-    { className: "portal-callout-leader", attrs: { "aria-hidden": "true" } },
-    calloutLine
-  );
-
   const approvalCallout = el(
     "div",
     {
@@ -343,14 +335,12 @@ export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
         tone: "warn",
         visible: "false",
         state: "pending",
-        docked: "true",
         plateless: "true",
         glassCapsule: "true",
       },
       attrs: { role: "region", "aria-label": "Write approval gate", "aria-hidden": "true" },
     },
-    calloutCard,
-    calloutLeader
+    calloutCard
   );
   approvalCallout.inert = true;
   overlay.append(approvalCallout);
@@ -467,41 +457,13 @@ export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
     }
     place(gateTag, frame.gate);
 
-    // Dock the compact Approve/Deny callout directly onto frame.gateTop where the 3D amber orbit branch terminates.
-    const gateTop = frame.gateTop || {
-      x: frame.gate.x,
-      y: Math.max(80, frame.gate.y - 164),
-      scale: frame.gate.scale,
-    };
-    const isMobileStage = stageW <= 640;
-    const calloutW = approvalCallout.offsetWidth || 220;
-    const calloutH = approvalCallout.offsetHeight || 54;
-    const minCalloutX = Math.min(stageW * 0.5, calloutW * 0.5 + 16);
-    const maxCalloutX = Math.max(stageW * 0.5, stageW - calloutW * 0.5 - 16);
-    const cx = Math.max(minCalloutX, Math.min(maxCalloutX, gateTop.x));
-    const cy = Math.max(calloutH + 8, Math.min(stageH - 16, gateTop.y + 7));
-    // Track exact horizontal branch tip so the mobile bottom-docked optical filament joins seamlessly with zero gap.
-    const cardW = calloutCard.offsetWidth || 220;
-    const leaderMinX = Math.max(24, (stageW - cardW) * 0.5 + 22);
-    const leaderMaxX = Math.min(stageW - 24, (stageW + cardW) * 0.5 - 22);
-    const mobileAnchorX = isMobileStage ? gateTop.x : frame.gate.x;
-    const gx = Math.max(leaderMinX, Math.min(leaderMaxX, mobileAnchorX));
+    // Keep the sheen on the endpoint even when the capsule hits a side gutter.
+    const { x, y } = frame.gateTop;
+    const inset = Math.min(stageW / 2, approvalCallout.offsetWidth / 2 + 16);
+    const cx = Math.max(inset, Math.min(stageW - inset, x));
     approvalCallout.style.setProperty("--vx", `${cx.toFixed(1)}px`);
-    approvalCallout.style.setProperty("--vy", `${cy.toFixed(1)}px`);
-    approvalCallout.style.setProperty("--gx", `${gx.toFixed(1)}px`);
-
-    if (isMobileStage) {
-      // Extend the vertical amber hairline smoothly up to the exact projected 3D mobile branch tip
-      // without shifting the frosted capsule downward into the breadcrumb dots.
-      const baseStemPx = 10;
-      const capsuleTopY = stageH - 2 + baseStemPx;
-      const reachPx = Math.max(baseStemPx, Math.min(110, Math.round(capsuleTopY - gateTop.y + 2)));
-      calloutLine.style.height = `${reachPx}px`;
-      calloutLeader.style.marginTop = `${baseStemPx - reachPx}px`;
-    } else {
-      calloutLine.style.height = "";
-      calloutLeader.style.marginTop = "";
-    }
+    approvalCallout.style.setProperty("--vy", `${(y + 1).toFixed(1)}px`);
+    approvalCallout.style.setProperty("--arrival", `${(x - cx).toFixed(1)}px`);
 
     if (!hasProjected) {
       hasProjected = true;

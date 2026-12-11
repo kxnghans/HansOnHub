@@ -1957,7 +1957,8 @@
 }
 
 .pricing-col-price {
-  font: 700 30px/1.05 var(--font-display);
+  font: 700 clamp(32px, 3.7vw, 52px)/1.05 var(--font-display);
+  font-variant-numeric: tabular-nums;
   letter-spacing: -0.035em;
   color: var(--ink);
 }
@@ -2112,7 +2113,8 @@
 }
 
 .release-version {
-  font-size: 22px;
+  font-variant-numeric: tabular-nums;
+  font-size: clamp(22px, 2.4vw, 32px);
   letter-spacing: -0.03em;
 }
 
@@ -2190,7 +2192,9 @@
 .roadmap-track {
   list-style: none;
   margin: 0;
-  padding: 0;
+  padding: clamp(16px, 2.5vw, 32px);
+  border-block: 1px solid var(--line);
+  background: linear-gradient(var(--surface), var(--bg));
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 0;
@@ -2801,10 +2805,6 @@ body {
   display: none;
 }
 
-.portal-stage[data-webgl="off"] .portal-callout-leader {
-  display: none;
-}
-
 .winged-portal-canvas {
   position: absolute;
   inset: 0;
@@ -2814,11 +2814,11 @@ body {
   pointer-events: none;
   -webkit-mask-image:
     linear-gradient(to right, transparent 0%, var(--mask-solid) 4%, var(--mask-solid) 95%, transparent 100%),
-    linear-gradient(to bottom, transparent 0%, var(--mask-solid) 6%, var(--mask-solid) 92%, transparent 100%);
+    linear-gradient(to bottom, transparent 0%, var(--mask-solid) 6%, var(--mask-solid) 92%, var(--portal-mask-end, transparent) 100%);
   -webkit-mask-composite: source-in;
   mask-image:
     linear-gradient(to right, transparent 0%, var(--mask-solid) 4%, var(--mask-solid) 95%, transparent 100%),
-    linear-gradient(to bottom, transparent 0%, var(--mask-solid) 6%, var(--mask-solid) 92%, transparent 100%);
+    linear-gradient(to bottom, transparent 0%, var(--mask-solid) 6%, var(--mask-solid) 92%, var(--portal-mask-end, transparent) 100%);
   mask-composite: intersect;
 }
 
@@ -2883,6 +2883,7 @@ body {
 }
 
 .portal-hero-lede {
+  text-wrap: pretty;
   margin: 0;
   max-width: 38ch;
   font-size: clamp(0.98rem, 1.16vw, 1.08rem);
@@ -2907,6 +2908,9 @@ body {
 }
 
 .portal-orbit-hint {
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg);
   position: absolute;
   right: var(--hero-gutter);
   bottom: 14px;
@@ -2932,7 +2936,7 @@ body {
   top: 0;
   left: 0;
   --lift: 1;
-  --medallion-tone: var(--accent);
+  --medallion-tone: var(--portal-allow);
   transform: translate3d(var(--vx, 0px), var(--vy, 0px), 0)
     translate(-50%, -50%)
     scale(calc(var(--vs, 1) * var(--lift)));
@@ -2985,6 +2989,10 @@ body {
     box-shadow 220ms var(--ease-out);
 }
 
+.portal-agent-medallion[data-active="false"] > :first-child {
+  filter: grayscale(1);
+}
+
 .portal-agent-medallion:hover {
   opacity: 0.96;
   --lift: 1.07;
@@ -3001,7 +3009,9 @@ body {
     color-mix(in srgb, var(--surface) 78%, transparent) 100%
   );
   box-shadow:
-    inset 1px 1px 0 color-mix(in srgb, var(--specular-rim-strong) 84%, transparent),
+    inset 1px 1px 1px color-mix(in srgb, var(--specular-rim-strong) 68%, transparent),
+    inset -3px -2px 11px color-mix(in srgb, var(--medallion-tone) 29%, transparent),
+    0 0 15px color-mix(in srgb, var(--medallion-tone) 16%, transparent),
     0 10px 26px color-mix(in srgb, var(--bg) 32%, transparent),
     var(--shadow-sm);
 }
@@ -3114,7 +3124,6 @@ body {
   will-change: transform, opacity;
   transition:
     opacity 220ms var(--ease-out),
-    transform 240ms var(--ease-out),
     visibility 220ms var(--ease-out);
 }
 
@@ -3138,8 +3147,17 @@ body {
   transform: translate3d(var(--vx, 50%), var(--vy, 30%), 0) translate(-50%, -100%);
 }
 
-.portal-approval-callout[data-docked="true"] .portal-callout-line {
-  height: 10px;
+.portal-stage:not([data-webgl="off"]) .portal-approval-callout[data-state="pending"]::after {
+  content: "";
+  position: absolute;
+  left: calc(50% + var(--arrival, 0px));
+  bottom: 0;
+  width: 38px;
+  height: 12px;
+  transform: translate(-50%, 50%);
+  background: radial-gradient(ellipse, var(--warm), transparent 70%);
+  opacity: 0.48;
+  pointer-events: none;
 }
 
 /* Borderless frosted-glass capsule plate for wallet.com + Approve / Deny controls. */
@@ -3235,46 +3253,6 @@ body {
   border: 0;
   background: color-mix(in srgb, var(--danger) 22%, var(--surface));
   transform: translateY(-1px);
-}
-
-/* Ultra-delicate hairline optical filament linking Approve/Deny to the amber convergence point. */
-.portal-callout-leader {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  padding-top: 4px;
-  pointer-events: none;
-}
-
-.portal-callout-beam {
-  display: none;
-}
-
-.portal-callout-line {
-  position: relative;
-  z-index: 1;
-  width: 1px;
-  height: 12px;
-  background: linear-gradient(
-    to bottom,
-    color-mix(in srgb, var(--callout-tone) 32%, transparent) 0%,
-    color-mix(in srgb, var(--callout-tone) 88%, transparent) 100%
-  );
-}
-
-.portal-callout-beacon {
-  display: none;
-}
-
-.portal-callout-anchor {
-  position: relative;
-  z-index: 1;
-  width: 3px;
-  height: 3px;
-  border-radius: 50%;
-  background: var(--callout-tone);
-  box-shadow: none;
 }
 
 /* Ultra-minimal 3-dot state indicator at the bottom of the open hero. */
@@ -3480,9 +3458,11 @@ body {
 }
 
 .boundary-schematic-card {
+  --diagram-pad: clamp(18px, 2.5vw, 26px);
   display: grid;
   gap: var(--s-4);
-  padding: clamp(18px, 2.5vw, 26px);
+  padding: var(--diagram-pad) var(--diagram-pad) 0;
+  overflow: hidden;
   border-radius: var(--radius-lg);
 }
 
@@ -3590,13 +3570,17 @@ body {
 .boundary-lanes-legend {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: var(--s-4);
-  padding-top: var(--s-3);
+  gap: 1px;
+  margin-inline: calc(-1 * var(--diagram-pad));
+  background: var(--line);
   border-top: 1px solid var(--line);
 }
 
 .boundary-lane-item {
   display: grid;
+  padding: var(--s-4) var(--diagram-pad);
+  background: var(--surface-alt);
+  align-content: start;
   grid-template-columns: 10px minmax(0, 1fr);
   gap: 3px 10px;
   align-items: start;
@@ -3611,6 +3595,10 @@ body {
 
 .boundary-lane-item .muted {
   grid-column: 2;
+}
+
+.boundary-lane-item[data-tone="local"] .boundary-lane-dot {
+  background: var(--ink-muted);
 }
 
 .boundary-lane-dot {
@@ -4171,6 +4159,12 @@ body {
     margin-top: -6px;
   }
 
+  @media (max-width: 370px) {
+    .portal-gate-tag {
+      translate: 0 22px;
+    }
+  }
+
   .portal-gate-tag {
     padding: 2px 7px;
     font-size: 9.5px;
@@ -4183,7 +4177,11 @@ body {
     display: none;
   }
 
-  /* Dock the compact Approve/Deny callout tightly below the 3D stage right above the dots. */
+  /* Keep the stream visible through the last pixel of the canvas. */
+  .winged-portal-canvas {
+    --portal-mask-end: var(--mask-solid);
+  }
+
   .portal-approval-callout {
     top: calc(100% - 2px);
     left: 0;
@@ -4196,14 +4194,10 @@ body {
     transform: translate3d(0, 0, 0);
   }
 
-  .portal-callout-leader {
-    flex-direction: column-reverse;
-    align-self: flex-start;
-    transform: translateX(calc(var(--gx, 50%) - 50%));
-  }
-
-  .portal-callout-line {
-    height: 10px;
+  .portal-stage:not([data-webgl="off"]) .portal-approval-callout[data-state="pending"]::after {
+    top: 0;
+    bottom: auto;
+    transform: translate(-50%, -50%);
   }
 
   /* Compact 2-column plan headers on mobile so both prices & primary CTAs sit above the fold. */
@@ -4304,4 +4298,50 @@ body {
     animation: none;
     opacity: 0;
   }
+}
+
+/* Keep the command and its context side by side when both fit. */
+@media (min-width: 1050px) {
+  .home-close-act {
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+    column-gap: var(--s-7);
+  }
+
+  .close-cmd-strip {
+    grid-area: 1 / 2 / 3;
+    align-self: center;
+  }
+}
+
+[data-copy-label]:has(.copy-confirmed) {
+  outline: 1px solid currentColor;
+  outline-offset: -3px;
+}
+
+.portal-approval-callout:not([data-state="pending"]) .portal-callout-card {
+  outline: 1px solid var(--callout-tone);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .copy-confirmed,
+  .pipe-station[data-active="true"] .pipe-node-core,
+  .portal-callout-meta:not([hidden]) {
+    animation: confirm-action 300ms var(--ease-out);
+  }
+
+  .pipe-inspector-left,
+  .sec-threat-verdict,
+  .recipe-stage-head,
+  .recipe-rail-item[aria-pressed="true"] .recipe-item-title {
+    animation: reveal-result 240ms var(--ease-out);
+  }
+}
+
+@keyframes confirm-action {
+  from { scale: 0.75; }
+  55% { scale: 1.13; }
+}
+
+@keyframes reveal-result {
+  from { opacity: 0.45; translate: 0 4px; }
 }

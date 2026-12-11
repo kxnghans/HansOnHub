@@ -17,6 +17,7 @@
   --ink: #fafafa;
   --ink-muted: #a1a1aa;
   --accent: #5eead4;
+  --portal-allow: #55dca5;
   --accent-ink: #042f2e;
   --accent-wash: rgba(255, 255, 255, 0.055);
   --warm: #f5b971;
@@ -32,7 +33,7 @@
   --scene-beam: #a1a1aa;
   --code-bg: #0c0c0e;
   --code-ink: #e4e4e7;
-  --mark-bg: rgba(94, 234, 212, 0.18);
+  --mark-bg: var(--line);
   --mark-ink: #fafafa;
   --header-bg: rgba(9, 9, 11, 0.84);
   --backdrop: rgba(0, 0, 0, 0.72);
@@ -61,9 +62,9 @@
   /* Radii, typography (local system stacks for strict CSP), and spacing scale. */
   --radius-sm: 6px;
   --radius-md: 10px;
-  --radius-lg: 14px;
-  --font-display: "Bahnschrift", "DIN Alternate", "Segoe UI", system-ui, -apple-system, sans-serif;
-  --font-sans: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --radius-lg: 9px;
+  --font-display: "Segoe UI Variable Display", "Bahnschrift", "DIN Alternate", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: "Cascadia Mono", "SFMono-Regular", Consolas, ui-monospace, monospace;
 
   --s-1: 4px;
@@ -103,6 +104,7 @@
   --ink: #fafafa;
   --ink-muted: #a1a1aa;
   --accent: #5eead4;
+  --portal-allow: #55dca5;
   --accent-ink: #042f2e;
   --accent-wash: rgba(255, 255, 255, 0.055);
   --warm: #f5b971;
@@ -116,7 +118,7 @@
   --scene-beam: #a1a1aa;
   --code-bg: #0c0c0e;
   --code-ink: #e4e4e7;
-  --mark-bg: rgba(94, 234, 212, 0.18);
+  --mark-bg: var(--line);
   --mark-ink: #fafafa;
   --header-bg: rgba(9, 9, 11, 0.84);
   --backdrop: rgba(0, 0, 0, 0.72);
@@ -154,6 +156,7 @@
   --ink: #09090b;
   --ink-muted: #52525b;
   --accent: #0f766e;
+  --portal-allow: #087451;
   --accent-ink: #ffffff;
   --accent-wash: rgba(24, 24, 27, 0.045);
   --warm: #b45309;
@@ -167,7 +170,7 @@
   --scene-beam: #52525b;
   --code-bg: #f4f4f5;
   --code-ink: #18181b;
-  --mark-bg: rgba(15, 118, 110, 0.14);
+  --mark-bg: var(--line);
   --mark-ink: #09090b;
   --header-bg: rgba(255, 255, 255, 0.86);
   --backdrop: rgba(9, 9, 11, 0.36);
@@ -206,6 +209,7 @@
     --ink: #09090b;
     --ink-muted: #52525b;
     --accent: #0f766e;
+    --portal-allow: #087451;
     --accent-ink: #ffffff;
     --accent-wash: rgba(24, 24, 27, 0.045);
     --warm: #b45309;
@@ -219,7 +223,7 @@
     --scene-beam: #52525b;
     --code-bg: #f4f4f5;
     --code-ink: #18181b;
-    --mark-bg: rgba(15, 118, 110, 0.14);
+    --mark-bg: var(--line);
     --mark-ink: #09090b;
     --header-bg: rgba(255, 255, 255, 0.86);
     --backdrop: rgba(9, 9, 11, 0.36);

@@ -91,21 +91,24 @@ afterEach(async () => {
     entry.store.close();
   }
 
-  while (tempHomeDirs.length > 0) {
-    const dir = tempHomeDirs.pop();
-    if (dir) {
-      await removeDirWithRetry(dir);
-    }
-  }
+  // Clean up temp home directories in afterAll so Windows Chromium file-lock retries
+  // cannot trip Bun's default 5s per-test afterEach hook timeout.
 });
 
-afterAll(() => {
+afterAll(async () => {
   if (prevAllowLoopback === undefined) {
     delete process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS;
   } else {
     process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS = prevAllowLoopback;
   }
   sites.close();
+
+  while (tempHomeDirs.length > 0) {
+    const dir = tempHomeDirs.pop();
+    if (dir) {
+      await removeDirWithRetry(dir);
+    }
+  }
 });
 
 describe("BlockedOriginTracker unit invariants", () => {
@@ -264,7 +267,20 @@ describe("Multi-origin SPA auth detection and companion origin tracking (real Ch
         type: "submit",
         selector: "#login-form",
       });
-      await Bun.sleep(200);
+
+      // Wait deterministically for the login POST and session redirect to settle
+      // instead of using a fixed sleep that can race under slow CI runner load.
+      const loginDeadline = Date.now() + 8_000;
+      let authenticated = false;
+      while (Date.now() < loginDeadline) {
+        const status = await runtime.sessionStatus(clientId, profileId, sites.siteAOrigin);
+        if (status.status === "authenticated") {
+          authenticated = true;
+          break;
+        }
+        await Bun.sleep(100);
+      }
+      expect(authenticated).toBe(true);
 
       // Navigate to Site A /spa with only Site A granted -> companion Site API fetch is blocked.
       const navBeforeGrant = await runtime.navigate(

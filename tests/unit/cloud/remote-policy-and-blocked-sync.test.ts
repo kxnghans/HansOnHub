@@ -189,7 +189,7 @@ describe("Bidirectional remote policy sync and blocked companion origin sync", (
     ).toBeNull();
   });
 
-  test("preserves Beta Console revocation of a synced local grant across syncOnce cycles (pull before push)", async () => {
+  test("preserves Control Portal revocation of a synced local grant across syncOnce cycles (pull before push)", async () => {
     const dir = createTempDir();
     const store = new SqliteStateStore(path.join(dir, "state.db"));
     activeStores.push(store);
@@ -229,7 +229,7 @@ describe("Bidirectional remote policy sync and blocked companion origin sync", (
       }
     >();
 
-    // Seed Supabase as if the operator clicked Revoke in Beta Console on the synced local grant.
+    // Seed Supabase as if the operator clicked Revoke in Control Portal on the synced local grant.
     supabasePolicies.set(localPolicy.id, {
       id: localPolicy.id,
       node_id: "node-revoke-1",

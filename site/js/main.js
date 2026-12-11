@@ -415,11 +415,31 @@ async function render() {
   }
 }
 
+let activeRoute = currentRoute();
+let navigation;
+let lastUrl = window.location.href;
+
 async function handleRouteTransition() {
+  // History traversal can dispatch both popstate and hashchange for the same URL.
+  if (lastUrl === window.location.href) return;
+  lastUrl = window.location.href;
+  navigation?.abort();
+  navigation = new AbortController();
+  const { signal } = navigation;
   closeHeaderMenus();
   syncThemeFromUrl();
   const route = currentRoute();
+  if (mainRoot && route !== activeRoute && !prefersReducedMotion() && !document.hidden) {
+    const started = performance.now();
+    const motion = await import("./globe-transition.js").catch(() => null);
+    if (motion && !signal.aborted) {
+      await motion.transitionGlobe(mainRoot, activeRoute, route, signal, started);
+    }
+    if (signal.aborted) return;
+  }
+  activeRoute = route;
   await render();
+  if (signal.aborted) return;
   if (CONTROL_PLANE_ROUTES.has(route)) {
     const bundle = await ensureConsoleBundle();
     bundle.state.onControlPlaneRouteEnter(route);
