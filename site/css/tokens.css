@@ -1,0 +1,176 @@
+/*
+ * HansOnHub design tokens: unified Optical Gate / Signal Room palette
+ * across Dark Mode (obsidian graphite + sea-glass teal) and Light Mode
+ * (architectural alabaster + deep optical pine-teal).
+ */
+
+:root {
+  /* Color scheme and default dark tokens (Optical Gate / Signal Room). */
+  color-scheme: dark;
+  --bg: #090c0e;
+  --surface: #101518;
+  --surface-alt: #161d21;
+  --surface-elevated: #1c252b;
+  --line: #232f35;
+  --line-strong: #33454e;
+  --ink: #edf3f5;
+  --ink-muted: #98acb3;
+  --accent: #7be8cc;
+  --accent-ink: #07221b;
+  --accent-wash: rgba(123, 232, 204, 0.12);
+  --warm: #f2b974;
+  --warm-wash: rgba(242, 185, 116, 0.13);
+  --danger: #ff7c7c;
+  --danger-wash: rgba(255, 124, 124, 0.13);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.45), 0 1px 0 rgba(255, 255, 255, 0.03) inset;
+  --shadow-md: 0 16px 40px rgba(0, 0, 0, 0.56), 0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+
+  /* Optical-gate scene, code terminal, and search highlight tokens. */
+  --scene-bg: #0b1013;
+  --scene-grid: rgba(123, 232, 204, 0.08);
+  --scene-beam: #7be8cc;
+  --code-bg: #0c1114;
+  --code-ink: #9beed8;
+  --mark-bg: rgba(123, 232, 204, 0.24);
+  --mark-ink: #effaf7;
+  --header-bg: rgba(9, 12, 14, 0.84);
+  --backdrop: rgba(5, 8, 10, 0.72);
+
+  /* Radii, typography (local system stacks for strict CSP), and spacing scale. */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --font-display: "Bahnschrift", "DIN Alternate", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-sans: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "Cascadia Mono", "SFMono-Regular", Consolas, ui-monospace, monospace;
+
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-5: 24px;
+  --s-6: 32px;
+  --s-7: 48px;
+  --s-8: 64px;
+
+  /* Motion and structural chrome dimensions. */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 140ms;
+  --dur-med: 220ms;
+  --frame-max: 1200px;
+  --header-h: 64px;
+
+  /* Compatibility aliases for transitional selectors. */
+  --muted: var(--ink-muted);
+  --radius: var(--radius-md);
+  --title: var(--font-display);
+  --sans: var(--font-sans);
+  --mono: var(--font-mono);
+}
+
+/* Explicit dark mode keeps identical obsidian graphite + sea-glass tokens. */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #090c0e;
+  --surface: #101518;
+  --surface-alt: #161d21;
+  --surface-elevated: #1c252b;
+  --line: #232f35;
+  --line-strong: #33454e;
+  --ink: #edf3f5;
+  --ink-muted: #98acb3;
+  --accent: #7be8cc;
+  --accent-ink: #07221b;
+  --accent-wash: rgba(123, 232, 204, 0.12);
+  --warm: #f2b974;
+  --warm-wash: rgba(242, 185, 116, 0.13);
+  --danger: #ff7c7c;
+  --danger-wash: rgba(255, 124, 124, 0.13);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.45), 0 1px 0 rgba(255, 255, 255, 0.03) inset;
+  --shadow-md: 0 16px 40px rgba(0, 0, 0, 0.56), 0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+  --scene-bg: #0b1013;
+  --scene-grid: rgba(123, 232, 204, 0.08);
+  --scene-beam: #7be8cc;
+  --code-bg: #0c1114;
+  --code-ink: #9beed8;
+  --mark-bg: rgba(123, 232, 204, 0.24);
+  --mark-ink: #effaf7;
+  --header-bg: rgba(9, 12, 14, 0.84);
+  --backdrop: rgba(5, 8, 10, 0.72);
+}
+
+/* Explicit light mode: architectural alabaster + deep optical pine-teal. */
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f7f6f2;
+  --surface: #ffffff;
+  --surface-alt: #efeee8;
+  --surface-elevated: #ffffff;
+  --line: #dad8ce;
+  --line-strong: #bdb9a8;
+  --ink: #131c1a;
+  --ink-muted: #505e5a;
+  --accent: #15614d;
+  --accent-ink: #f7fbf9;
+  --accent-wash: rgba(21, 97, 77, 0.1);
+  --warm: #854708;
+  --warm-wash: rgba(133, 71, 8, 0.11);
+  --danger: #b83232;
+  --danger-wash: rgba(184, 50, 50, 0.1);
+  --shadow-sm: 0 1px 2px rgba(19, 28, 26, 0.06), 0 1px 3px rgba(19, 28, 26, 0.04);
+  --shadow-md: 0 14px 34px rgba(19, 28, 26, 0.12), 0 2px 6px rgba(19, 28, 26, 0.06);
+  --scene-bg: #f1f0ea;
+  --scene-grid: rgba(21, 97, 77, 0.09);
+  --scene-beam: #15614d;
+  --code-bg: #f2f1eb;
+  --code-ink: #114b3c;
+  --mark-bg: rgba(21, 97, 77, 0.16);
+  --mark-ink: #0d3f32;
+  --header-bg: rgba(247, 246, 242, 0.88);
+  --backdrop: rgba(19, 28, 26, 0.36);
+}
+
+/* Respect OS light preference before JS mounts or when JS is disabled. */
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) {
+    color-scheme: light;
+    --bg: #f7f6f2;
+    --surface: #ffffff;
+    --surface-alt: #efeee8;
+    --surface-elevated: #ffffff;
+    --line: #dad8ce;
+    --line-strong: #bdb9a8;
+    --ink: #131c1a;
+    --ink-muted: #505e5a;
+    --accent: #15614d;
+    --accent-ink: #f7fbf9;
+    --accent-wash: rgba(21, 97, 77, 0.1);
+    --warm: #854708;
+    --warm-wash: rgba(133, 71, 8, 0.11);
+    --danger: #b83232;
+    --danger-wash: rgba(184, 50, 50, 0.1);
+    --shadow-sm: 0 1px 2px rgba(19, 28, 26, 0.06), 0 1px 3px rgba(19, 28, 26, 0.04);
+    --shadow-md: 0 14px 34px rgba(19, 28, 26, 0.12), 0 2px 6px rgba(19, 28, 26, 0.06);
+    --scene-bg: #f1f0ea;
+    --scene-grid: rgba(21, 97, 77, 0.09);
+    --scene-beam: #15614d;
+    --code-bg: #f2f1eb;
+    --code-ink: #114b3c;
+    --mark-bg: rgba(21, 97, 77, 0.16);
+    --mark-ink: #0d3f32;
+    --header-bg: rgba(247, 246, 242, 0.88);
+    --backdrop: rgba(19, 28, 26, 0.36);
+  }
+}
+
+/* Global reduced-motion compliance preserving static visual depth. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

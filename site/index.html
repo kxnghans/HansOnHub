@@ -5,24 +5,24 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta
       name="description"
-      content="HansOnHub lets your personal AI stack read sites you sign in to locally, with canonical origin allowlists, single-use write approvals, and an opt-in zero-retention relay."
+      content="Give AI access to the sites you choose. A local MCP gateway for your signed-in browser with exact origin allowlists and single-use write approvals."
     />
-    <meta property="og:title" content="HansOnHub | Use your signed-in browser with AI" />
+    <meta property="og:title" content="HansOnHub | Give AI access to the sites you choose" />
     <meta
       property="og:description"
-      content="Connect Claude, Cursor, Codex, and MCP agents to local signed-in Chromium profiles with exact origin allowlists, per-write approvals, and zero-retention relay transit."
+      content="Local MCP gateway for signed-in Chromium profiles with exact origin allowlists, single-use write approvals, and an opt-in zero-retention relay."
     />
     <meta name="twitter:card" content="summary" />
     <title>Home | HansOnHub</title>
     <link
       rel="icon"
       type="image/svg+xml"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='1' y='1' width='30' height='30' rx='7' fill='%230d1112' stroke='%2394ebd3' stroke-width='2'/%3E%3Ctext x='16' y='21.5' text-anchor='middle' font-family='monospace' font-size='17' font-weight='700' fill='%2394ebd3'%3EH%3C/text%3E%3C/svg%3E"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='1' y='1' width='30' height='30' rx='7' fill='%23090c0e' stroke='%237be8cc' stroke-width='2'/%3E%3Ctext x='16' y='21.5' text-anchor='middle' font-family='monospace' font-size='17' font-weight='700' fill='%237be8cc'%3EH%3C/text%3E%3C/svg%3E"
     />
     <link rel="stylesheet" href="styles.css" />
-    <script src="app.js" defer></script>
+    <script type="module" src="js/main.js"></script>
   </head>
-  <body data-direction="signal">
+  <body>
     <a class="skip" href="#main-content">Skip to content</a>
 
     <header id="site-header" class="site-head">
@@ -33,159 +33,123 @@
         </a>
 
         <nav id="site-nav" class="site-nav" aria-label="Primary navigation">
-          <a href="#home" aria-current="page">Home</a>
           <a href="#how">How it works</a>
           <a href="#docs">Docs</a>
-          <a href="#recipes">Recipes</a>
           <a href="#security">Security</a>
           <a href="#pricing">Pricing</a>
-          <a href="#releases">Releases</a>
-          <a href="#roadmap">Roadmap</a>
-          <a href="#console">Beta Console</a>
+          <details id="nav-more" class="nav-more">
+            <summary>More</summary>
+            <div class="nav-more-menu">
+              <a href="#recipes">Recipes</a>
+              <a href="#releases">Releases</a>
+              <a href="#roadmap">Roadmap</a>
+            </div>
+          </details>
         </nav>
 
-        <div class="head-controls">
-          <label class="visually-hidden" for="direction-select">Theme</label>
-          <select id="direction-select" class="direction-select" aria-label="Theme">
-            <option value="signal">Signal Room</option>
-            <option value="atlas">Permission Atlas</option>
-            <option value="lab">Session Lab</option>
-          </select>
-          <a class="button small primary head-cta" href="#docs">Quick start</a>
+        <div id="head-controls" class="head-controls">
+          <a class="head-console-link" href="#console">Beta Console</a>
+          <button
+            type="button"
+            id="nav-menu-toggle"
+            class="nav-menu-toggle"
+            aria-label="Open menu"
+            aria-expanded="false"
+            aria-controls="site-mobile-drawer"
+          ></button>
+        </div>
+      </div>
+
+      <div id="site-mobile-drawer" class="site-mobile-drawer" hidden>
+        <div class="frame">
+          <nav class="site-mobile-drawer-nav" aria-label="Mobile navigation">
+            <a href="#home">Home</a>
+            <a href="#how">How it works</a>
+            <a href="#docs">Docs</a>
+            <a href="#recipes">Recipes</a>
+            <a href="#security">Security</a>
+            <a href="#pricing">Pricing</a>
+            <a href="#releases">Releases</a>
+            <a href="#roadmap">Roadmap</a>
+            <a href="#console">Beta Console</a>
+          </nav>
+          <div id="mobile-drawer-theme" class="site-mobile-drawer-theme">
+            <span>Theme</span>
+          </div>
         </div>
       </div>
     </header>
 
     <main id="main-content" class="public-main frame" tabindex="-1">
-      <div class="signal-home static-fallback">
+      <div class="page-stack">
         <noscript>
-          <div class="panel static-noscript" role="status">
+          <div class="panel" role="status">
             <p>
-              <strong>JavaScript is disabled.</strong> The interactive policy demo and Hosted Beta
-              Console require JavaScript, while the HansOnHub quick start, security summary, and
-              pricing below remain readable without it.
+              <strong>JavaScript is disabled.</strong> The interactive Optical Gate demo, site
+              search, and Hosted Beta Console require JavaScript. Core setup and security notes
+              remain readable below.
             </p>
           </div>
         </noscript>
 
-        <section class="signal-intro" aria-labelledby="static-hero-title">
-          <h1 id="static-hero-title">Use your signed-in <br />browser with AI.</h1>
-          <div class="signal-intro-copy">
-            <p class="lede">
-              HansOnHub is the self-hosted browser bridge for your personal AI stack. Run it
-              locally on your machine, connect your own MCP harness or Executor, allow specific
-              site origins, and approve writes one click at a time.
-            </p>
-            <div class="actions">
-              <a class="button primary" href="https://github.com/kxnghans/HansOnHub" target="_blank" rel="noopener noreferrer">
-                View on GitHub
-              </a>
-              <a class="text-link" href="#console">Hosted Beta Console</a>
-            </div>
+        <section class="page-intro" aria-labelledby="static-hero-title">
+          <h1 id="static-hero-title">Give AI access to the sites you choose.</h1>
+          <p class="lede">
+            A local MCP gateway for your signed-in browser. Approve sensitive actions one at a time.
+          </p>
+          <div class="actions">
+            <a
+              class="button primary"
+              href="https://github.com/kxnghans/HansOnHub"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              View on GitHub
+            </a>
+            <a class="button" href="#docs">Quick start</a>
           </div>
         </section>
 
         <section class="panel" aria-labelledby="static-quickstart-title">
           <h2 id="static-quickstart-title">Quick start</h2>
-          <p class="muted">
-            Self-hosted beta: run HansOnHub locally via source clone, npx, or binary, with optional
-            Tailscale or zero-retention relay. Hosted Always-On Cloud browsers are not live yet.
-            Windows is verified locally; macOS and Linux are CI-tested. Target domain: HansOn.Hub.
-          </p>
-          <div class="cards two static-grid-gap">
+          <div class="cards two">
             <div class="panel terminal">
-              <div class="bar"><span>Run with npx (once published)</span></div>
+              <div class="bar"><span>Run locally with npx</span></div>
               <pre><code>npx hansonhub up</code></pre>
             </div>
             <div class="panel terminal">
-              <div class="bar"><span>Install and run from source (beta testers)</span></div>
-              <pre><code>git clone https://github.com/kxnghans/HansOnHub.git &amp;&amp; cd HansOnHub &amp;&amp; bun install &amp;&amp; bun run cli -- up</code></pre>
-            </div>
-          </div>
-          <div class="cards two static-grid-gap">
-            <div class="panel terminal">
-              <div class="bar"><span>1-command browser pairing (CLI login)</span></div>
+              <div class="bar"><span>Pair workstation via CLI</span></div>
               <pre><code>hansonhub login</code></pre>
             </div>
-            <div class="panel terminal">
-              <div class="bar"><span>Universal MCP OAuth URL (Executor, Claude, Cursor, Codex)</span></div>
-              <pre><code>https://hansonhub-relay.hansoncreation.workers.dev/mcp</code></pre>
-            </div>
           </div>
-          <div class="panel terminal static-grid-gap">
-            <div class="bar"><span>Let your agent set it up</span></div>
-            <pre><code>Run npx hansonhub init --auto (or bun run cli -- init --auto from source), verify health with hansonhub doctor --fix, and print the MCP config for my assistant.</code></pre>
+          <div class="panel terminal terminal-wrap">
+            <div class="bar"><span>Universal MCP OAuth URL</span></div>
+            <pre><code>https://hansonhub-relay.hansoncreation.workers.dev/mcp</code></pre>
           </div>
         </section>
 
         <section class="panel" aria-labelledby="static-security-title">
-          <h2 id="static-security-title">Security model</h2>
+          <h2 id="static-security-title">Security boundary</h2>
           <p class="muted">
-            Your cookies and browser storage stay inside local Chromium profiles on your machine.
-            HansOnHub enforces exact canonical origin allowlists (scheme, host, port), blocks
-            unlisted SPA companion origins by default with 1-click read-only grants, and keeps
-            agents away from raw CDP or admin routes.
+            Cookies and site storage stay inside local Chromium profiles on your workstation.
+            HansOnHub enforces exact canonical origin allowlists, blocks unlisted companion origins
+            by default, and passes optional relay traffic with zero payload retention.
           </p>
-          <ul>
-            <li>
-              <strong>Zero-retention Cloudflare Workers relay:</strong> Optional remote MCP tunnel
-              returns <code>Cache-Control: no-store</code>, stores zero cookies or payloads in
-              Durable Objects, KV, D1, or logs, and authenticates each node with per-node tokens.
-            </li>
-            <li>
-              <strong>Single-user workstation scope:</strong> Detached Chromium listens on a
-              loopback debugging port so HansOnHub can reattach after restarts. Run it on a trusted
-              single-user machine.
-            </li>
-          </ul>
-        </section>
-
-        <section class="panel" aria-labelledby="static-pricing-title">
-          <h2 id="static-pricing-title">Pricing</h2>
-          <div class="pricing-grid static-grid-gap">
-            <article class="panel pricing-card">
-              <h3>Free / MIT Core</h3>
-              <p class="pricing-price">$0</p>
-              <p class="muted">
-                Unlimited local and Tailscale daemon, 6 MCP tools, origin allowlists, gentle
-                anti-ban pacing, <code>hansonhub doctor --fix</code>, and fair-use Beta Relay (1
-                node, 60 req/min, 8 MiB).
-              </p>
-            </article>
-            <article class="panel pricing-card">
-              <h3>Pro Connect</h3>
-              <p class="pricing-price">$15/mo</p>
-              <p class="muted">
-                Multi-node managed relay (240 req/min, 8 concurrent, 16 MiB payload), hosted
-                cross-node console, remote write approvals, and 30-day audit history.
-              </p>
-            </article>
-            <article class="panel pricing-card">
-              <h3>Always-On Cloud</h3>
-              <p class="pricing-price">$29/mo</p>
-              <p class="muted">
-                24/7 hosted headed Chromium and 1 dedicated static ISP IP (not live yet; planned
-                Phase 3).
-              </p>
-            </article>
-            <article class="panel pricing-card">
-              <h3>Team Governance</h3>
-              <p class="pricing-price">$25/seat/mo</p>
-              <p class="muted">
-                SSO, per-employee vaults, org policies, and 1-click offboarding (planned Phase 4).
-              </p>
-            </article>
-          </div>
         </section>
       </div>
     </main>
 
     <footer class="site-footer">
       <div class="frame footer-inner">
-        <span>HansOnHub | MIT | HansOn.Hub</span>
-        <div class="actions footer-links">
-          <a href="https://github.com/kxnghans/HansOnHub" target="_blank" rel="noopener noreferrer">
-            GitHub <span aria-hidden="true">&#x2197;</span>
+        <span class="footer-brand">HansOnHub | MIT | HansOn.Hub</span>
+        <div class="footer-links">
+          <a
+            id="footer-github-link"
+            href="https://github.com/kxnghans/HansOnHub"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            GitHub
           </a>
           <a href="#how">How it works</a>
           <a href="#docs">Docs</a>
