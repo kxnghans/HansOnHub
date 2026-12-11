@@ -11,6 +11,8 @@ export const RELAY_MAX_BASE64_CHARS = Math.ceil(RELAY_MAX_BODY_BYTES / 3) * 4;
 export const RELAY_REQUEST_TIMEOUT_MS = 30_000;
 export const RELAY_SECRET_HEADER = "x-hansonhub-relay-secret";
 export const RELAY_INTERNAL_TIER_HEADER = "x-hansonhub-relay-tier";
+export const RELAY_OAUTH_CLIENT_ID_HEADER = "x-hansonhub-oauth-client-id";
+export const RELAY_OAUTH_CLIENT_NAME_HEADER = "x-hansonhub-oauth-client-name";
 export const RELAY_MIN_SECRET_LENGTH = 16;
 
 export type RelayTier = "free" | "pro" | "cloud" | "team";
@@ -59,6 +61,10 @@ export const FORWARDED_REQUEST_HEADERS = new Set<string>([
   "mcp-session-id",
   "mcp-protocol-version",
   "last-event-id",
+  // Trusted OAuth identity headers: stripped from external ingress in `index.ts` and attached
+  // only after `verify_oauth_access_token` succeeds so `NodeRelayDO` can forward them to the daemon.
+  RELAY_OAUTH_CLIENT_ID_HEADER,
+  RELAY_OAUTH_CLIENT_NAME_HEADER,
 ]);
 
 export const FORWARDED_RESPONSE_HEADERS = new Set<string>([
@@ -166,6 +172,18 @@ export async function sha256Hex(value: string): Promise<string> {
     hex += (digestBytes[i] ?? 0).toString(16).padStart(2, "0");
   }
   return hex;
+}
+
+/** Compute an unpadded base64url SHA-256 digest (RFC 7636 PKCE S256 code challenge). */
+export async function sha256Base64Url(value: string): Promise<string> {
+  const bytes = new TextEncoder().encode(value);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  const digestBytes = new Uint8Array(digest);
+  let binary = "";
+  for (let i = 0; i < digestBytes.length; i += 1) {
+    binary += String.fromCharCode(digestBytes[i] ?? 0);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
 /**

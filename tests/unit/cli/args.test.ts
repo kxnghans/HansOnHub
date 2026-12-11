@@ -12,7 +12,7 @@ describe("parseCliArgs", () => {
 
     expect(parseCliArgs(["--version"])).toEqual({ command: "version" });
     expect(parseCliArgs(["-v"])).toEqual({ command: "version" });
-    expect(CLI_VERSION).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(CLI_VERSION).toMatch(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/);
     const help = formatHelp();
     expect(help).toContain("hansonhub <command>");
     expect(help).not.toContain("  hanson <command>");

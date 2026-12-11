@@ -1,21 +1,29 @@
 {
-  "name": "hansonhub",
-  "version": "0.1.0",
+  "name": "@hansonhub/cli",
+  "version": "0.1.0-beta.1",
   "description": "Local browser MCP gateway for policy-scoped access to authenticated browser sessions",
   "type": "module",
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "bun": ">=1.2.0",
+    "node": ">=18.0.0"
+  },
   "repository": {
     "type": "git",
-    "url": "https://github.com/kxnghans/HansOnHub.git"
+    "url": "git+https://github.com/kxnghans/HansOnHub.git"
   },
-  "homepage": "https://hansonhub.pages.dev",
+  "homepage": "https://hansonhub.dev",
   "files": [
-    "src/",
+    "bin/hansonhub.cjs",
+    "dist/cli.js",
     "README.md",
     "LICENSE"
   ],
   "bin": {
-    "hansonhub": "./src/cli/index.ts"
+    "hansonhub": "bin/hansonhub.cjs"
   },
   "scripts": {
     "dev": "bun run src/cli/index.ts start --foreground",
@@ -26,7 +34,8 @@
     "test": "bun test",
     "test:unit": "bun test tests/unit",
     "test:e2e": "bun test tests/e2e",
-    "build": "bun build src/cli/index.ts --outdir dist --target bun",
+    "build": "bun build src/cli/index.ts --outfile dist/cli.js --target bun --packages external",
+    "prepack": "bun run build",
     "build:exe": "bun build src/cli/index.ts --compile --outfile dist/hansonhub.exe"
   },
   "dependencies": {

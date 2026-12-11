@@ -22,7 +22,7 @@ import {
 } from "../core/config-store";
 
 /** CLI version aligned with package.json for --version output. */
-export const CLI_VERSION = "0.1.0";
+export const CLI_VERSION = "0.1.0-beta.1";
 
 export type ParsedCliCommand =
   | {
@@ -124,6 +124,14 @@ export type ParsedCliCommand =
       json: boolean;
     }
   | { command: "update"; checkOnly: boolean; json: boolean }
+  | {
+      command: "login";
+      nodeId?: string;
+      consoleUrl?: string;
+      openBrowser: boolean;
+      timeoutMs?: number;
+      json: boolean;
+    }
   | {
       command: "pair";
       nodeId?: string;
@@ -315,6 +323,64 @@ function parseOptionalTtlHours(flags: Map<string, string | boolean>): number | u
     throw new HansonError("VALIDATION_ERROR", "--ttl-hours must be an integer between 1 and 8760");
   }
   return hours;
+}
+
+function parseOptionalConsoleUrl(flags: Map<string, string | boolean>): string | undefined {
+  const raw = getStringFlag(flags, "--console-url");
+  if (raw === undefined) {
+    return undefined;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    throw new HansonError("VALIDATION_ERROR", "Invalid --console-url format");
+  }
+  if (parsed.username || parsed.password) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "--console-url must not contain embedded credentials"
+    );
+  }
+  const loopbackHosts = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+  const isHttps = parsed.protocol === "https:";
+  const isLoopbackHttp =
+    parsed.protocol === "http:" && loopbackHosts.has(parsed.hostname.toLowerCase());
+  if (!isHttps && !isLoopbackHttp) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "--console-url must use https:// (or http://127.0.0.1 / http://localhost for local tests)"
+    );
+  }
+  if ((parsed.pathname && parsed.pathname !== "/") || parsed.search || parsed.hash) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "--console-url must be an origin without path, query string, or fragment"
+    );
+  }
+  return parsed.origin;
+}
+
+function parseOptionalTimeoutMs(flags: Map<string, string | boolean>): number | undefined {
+  const raw = getStringFlag(flags, "--timeout-ms");
+  if (raw === undefined) {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "--timeout-ms must be an integer between 100 and 600000"
+    );
+  }
+  const ms = Number(trimmed);
+  if (!Number.isInteger(ms) || ms < 100 || ms > 600_000) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "--timeout-ms must be an integer between 100 and 600000"
+    );
+  }
+  return ms;
 }
 
 /** Parse `hansonhub config list | get | set | unset` subcommands. */
@@ -990,6 +1056,29 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
       };
     }
 
+    case "login": {
+      const { positionals, flags } = extractArgs(rest, {
+        valueFlags: new Set(["--node-id", "--console-url", "--timeout-ms"]),
+        booleanFlags: new Set(["--no-open", "--json"]),
+      });
+      requireExactPositionals(
+        positionals,
+        0,
+        "hansonhub login [--node-id <id>] [--console-url <url>] [--no-open] [--timeout-ms <n>] [--json]"
+      );
+      const nodeId = parseOptionalRelayNodeId(flags);
+      const consoleUrl = parseOptionalConsoleUrl(flags);
+      const timeoutMs = parseOptionalTimeoutMs(flags);
+      return {
+        command: "login",
+        ...(nodeId !== undefined ? { nodeId } : {}),
+        ...(consoleUrl !== undefined ? { consoleUrl } : {}),
+        openBrowser: !getBooleanFlag(flags, "--no-open"),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        json: getBooleanFlag(flags, "--json"),
+      };
+    }
+
     case "pair": {
       const { positionals, flags } = extractArgs(rest, {
         valueFlags: new Set([
@@ -1090,6 +1179,7 @@ export function formatHelp(): string {
     "  hansonhub mcp --client <id>                      Start MCP over stdio",
     "",
     "Cloud and relay:",
+    "  hansonhub login [--node-id <id>] [--console-url <url>] [--no-open] [--timeout-ms <n>] [--json]",
     "  hansonhub pair [--node-id <id>] [--name <name>] [--relay-url <url>] [--supabase-url <url>] [--anon-key <key>] [--ttl-hours <n>] [--json]",
     "  hansonhub cloud status [--json] [--check]        Show Supabase setup (add --check to probe endpoint)",
     "  hansonhub relay status [--json]                  Show local relay tunnel status and remote MCP URL",

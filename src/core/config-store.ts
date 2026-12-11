@@ -11,6 +11,60 @@ import { HansonError, SafeIdentifierSchema } from "../contracts/schemas";
  * Eliminates `.env` sprawl while keeping Guest Mode 100% offline by default.
  */
 
+const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+/**
+ * Validate an optional approval alert webhook URL.
+ * Requires HTTPS for remote webhooks and permits HTTP strictly on loopback hosts for local tests.
+ */
+export function parseApprovalWebhookUrl(input: string): string {
+  const trimmed = input.trim();
+  if (trimmed.length === 0 || trimmed.length > 2048) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "approvalWebhookUrl must be a non-empty URL up to 2048 characters"
+    );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new HansonError("VALIDATION_ERROR", "Invalid approvalWebhookUrl format");
+  }
+  if (parsed.username || parsed.password) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "approvalWebhookUrl must not contain embedded credentials"
+    );
+  }
+  const isHttps = parsed.protocol === "https:";
+  const isLoopbackHttp =
+    parsed.protocol === "http:" && LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase());
+  if (!isHttps && !isLoopbackHttp) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "approvalWebhookUrl must use https:// (or http://127.0.0.1 / http://localhost for local tests)"
+    );
+  }
+  return parsed.toString();
+}
+
+export const ApprovalWebhookUrlSchema = z
+  .string()
+  .trim()
+  .min(1, "approvalWebhookUrl must not be empty")
+  .transform((raw, ctx) => {
+    try {
+      return parseApprovalWebhookUrl(raw);
+    } catch (err) {
+      ctx.addIssue({
+        code: "custom",
+        message: err instanceof Error ? err.message : "Invalid approvalWebhookUrl",
+      });
+      return z.NEVER;
+    }
+  });
+
 export const LOCAL_CONFIG_KEYS = [
   "relayUrl",
   "relayNodeId",
@@ -19,6 +73,7 @@ export const LOCAL_CONFIG_KEYS = [
   "cloudNodeId",
   "cloudEnv",
   "paceMinIntervalMs",
+  "approvalWebhookUrl",
 ] as const;
 export type LocalConfigKey = (typeof LOCAL_CONFIG_KEYS)[number];
 
@@ -43,6 +98,7 @@ export const LocalConfigSchema = z
     cloudNodeId: SafeIdentifierSchema.optional(),
     cloudEnv: CloudEnvNameSchema.optional(),
     paceMinIntervalMs: z.number().int().min(0).max(10_000).optional(),
+    approvalWebhookUrl: ApprovalWebhookUrlSchema.optional(),
   })
   .strict();
 
@@ -117,6 +173,8 @@ export function validateConfigValue(key: AllConfigKey, rawValue: string): string
       }
       return parsed;
     }
+    case "approvalWebhookUrl":
+      return parseApprovalWebhookUrl(trimmed);
     case "relaySecret":
       return RelaySecretSchema.parse(trimmed);
     case "cloudAccessToken":
@@ -402,6 +460,7 @@ export function mergeConfigIntoEnv(
   setIfEmpty("HANSONHUB_CLOUD_NODE_ID", config.cloudNodeId);
   setIfEmpty("HANSONHUB_CLOUD_ENV", config.cloudEnv);
   setIfEmpty("HANSONHUB_PACE_MS", config.paceMinIntervalMs);
+  setIfEmpty("HANSONHUB_APPROVAL_WEBHOOK_URL", config.approvalWebhookUrl);
 
   // Only hit the OS Keychain when a relay or cloud endpoint is actually configured,
   // keeping Guest Mode 100% free of unnecessary keychain prompts.

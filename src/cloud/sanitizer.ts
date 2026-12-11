@@ -7,6 +7,7 @@ import {
   type CloudApprovalSnapshot,
   type CloudAuditDecision,
   type CloudAuditEventSnapshot,
+  type CloudBlockedOriginSnapshot,
   type CloudMetadataSnapshot,
   type CloudNodePolicySnapshot,
   type CloudNodeProfileSnapshot,
@@ -81,6 +82,15 @@ export interface RawCloudAuditEventInput {
   reasonCode: string;
 }
 
+export interface RawCloudBlockedOriginInput {
+  clientId: string;
+  profileId: string;
+  origin: string;
+  resourceTypes: readonly string[];
+  count: number;
+  lastSeenAt: string;
+}
+
 export interface RawControlPlaneSnapshotInput {
   nodeId: string;
   nodeName: string;
@@ -92,6 +102,7 @@ export interface RawControlPlaneSnapshotInput {
   policies?: readonly RawCloudPolicyInput[];
   approvals?: readonly RawCloudApprovalInput[];
   auditEvents?: readonly RawCloudAuditEventInput[];
+  blockedOrigins?: readonly RawCloudBlockedOriginInput[];
 }
 
 /**
@@ -249,6 +260,27 @@ export function sanitizeControlPlaneSnapshot(
       reasonCode: sanitizeBoundedText(event.reasonCode, 64, "UNKNOWN"),
     }));
 
+  const blockedOrigins: CloudBlockedOriginSnapshot[] | undefined =
+    input.blockedOrigins !== undefined
+      ? input.blockedOrigins.slice(0, 200).map((entry) => {
+          const uniqueTypes = Array.from(
+            new Set(
+              entry.resourceTypes
+                .slice(0, 20)
+                .map((item) => sanitizeBoundedText(item, 32, "other"))
+            )
+          );
+          return {
+            clientId: entry.clientId.trim(),
+            profileId: entry.profileId.trim(),
+            origin: parseCanonicalOrigin(entry.origin),
+            resourceTypes: uniqueTypes,
+            count: Math.max(1, Math.floor(Number.isFinite(entry.count) ? entry.count : 1)),
+            lastSeenAt: normalizeRequiredIsoTimestamp(entry.lastSeenAt),
+          };
+        })
+      : undefined;
+
   const candidate = {
     nodeId: input.nodeId.trim(),
     nodeName: sanitizeBoundedText(input.nodeName, CLOUD_NODE_NAME_MAX_CHARS, input.nodeId.trim() || "node"),
@@ -260,6 +292,7 @@ export function sanitizeControlPlaneSnapshot(
     policies,
     approvals,
     auditEvents,
+    ...(blockedOrigins !== undefined ? { blockedOrigins } : {}),
   };
 
   const parsed = CloudMetadataSnapshotSchema.safeParse(candidate);

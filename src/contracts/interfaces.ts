@@ -71,6 +71,7 @@ export interface IStateStore {
   listClients(): ClientRecord[];
   getClient(clientId: string): ClientRecord | null;
   createClient(name: string): CreatedClientResult;
+  ensureExternalClient(clientId: string, name: string): ClientRecord;
   verifyClientToken(bearerToken: string): ClientRecord | null;
   revokeClient(clientId: string): boolean;
 

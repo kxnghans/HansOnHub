@@ -128,6 +128,9 @@ describe("CloudSyncCoordinator", () => {
       if (url.pathname === "/rest/v1/nodes" && init?.method === "PATCH") {
         return Response.json([{ id: "node-alpha", status: "online" }]);
       }
+      if (url.pathname === "/rest/v1/node_policies" && (init?.method ?? "GET") === "GET") {
+        return Response.json([]);
+      }
       if (url.pathname === "/rest/v1/approval_requests" && (init?.method ?? "GET") === "GET") {
         return Response.json([
           {
@@ -214,6 +217,9 @@ describe("CloudSyncCoordinator", () => {
       const url = new URL(String(input));
       if (url.pathname === "/rest/v1/nodes" && init?.method === "PATCH") {
         return Response.json([{ id: "daemon-node-1", status: "online" }]);
+      }
+      if (url.pathname === "/rest/v1/node_policies" && (init?.method ?? "GET") === "GET") {
+        return Response.json([]);
       }
       if (url.pathname === "/rest/v1/approval_requests" && (init?.method ?? "GET") === "GET") {
         return Response.json([]);

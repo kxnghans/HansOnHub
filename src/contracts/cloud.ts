@@ -269,6 +269,17 @@ export const CloudAuditEventSnapshotSchema = z.object({
 });
 export type CloudAuditEventSnapshot = z.infer<typeof CloudAuditEventSnapshotSchema>;
 
+/** Sanitized blocked companion/subresource origin summary (canonical origin only, zero URLs/PII). */
+export const CloudBlockedOriginSnapshotSchema = z.object({
+  clientId: z.string().trim().min(1).max(128),
+  profileId: SafeIdentifierSchema,
+  origin: OriginInputSchema,
+  resourceTypes: z.array(z.string().trim().min(1).max(32)).max(20),
+  count: z.number().int().min(1),
+  lastSeenAt: UtcIsoTimestampSchema,
+});
+export type CloudBlockedOriginSnapshot = z.infer<typeof CloudBlockedOriginSnapshotSchema>;
+
 /** Sanitized outbound control-plane metadata snapshot permitted to leave the local node. */
 export const CloudMetadataSnapshotSchema = z.object({
   nodeId: SafeIdentifierSchema,
@@ -281,8 +292,25 @@ export const CloudMetadataSnapshotSchema = z.object({
   policies: z.array(CloudNodePolicySnapshotSchema).max(500),
   approvals: z.array(CloudApprovalSnapshotSchema).max(200),
   auditEvents: z.array(CloudAuditEventSnapshotSchema).max(500),
+  blockedOrigins: z.array(CloudBlockedOriginSnapshotSchema).max(200).optional(),
 });
 export type CloudMetadataSnapshot = z.infer<typeof CloudMetadataSnapshotSchema>;
+
+/** Inbound remote origin policy (`source = "cloud"`) pulled from the control plane. */
+export const CloudRemotePolicySchema = z.object({
+  id: z.string().trim().min(1).max(128),
+  nodeId: SafeIdentifierSchema,
+  clientId: z.string().trim().min(1).max(128),
+  profileId: SafeIdentifierSchema,
+  origin: OriginInputSchema,
+  readAllowed: z.boolean(),
+  interactMode: InteractModeSchema,
+  expiresAt: UtcIsoTimestampSchema.nullable(),
+  revokedAt: UtcIsoTimestampSchema.nullable(),
+  source: z.literal("cloud"),
+  updatedAt: UtcIsoTimestampSchema.nullable().optional(),
+});
+export type CloudRemotePolicy = z.infer<typeof CloudRemotePolicySchema>;
 
 /** Inbound operator decision pulled from the cloud approval queue (correlated by opaque `id`). */
 export const CloudApprovalDecisionSchema = z.object({

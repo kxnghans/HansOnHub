@@ -283,6 +283,7 @@ export async function runInit(options: RunInitOptions): Promise<InitResult> {
     `2. ${grantStep}`,
     "3. Restart/reload your AI client and run hanson_list_profiles -> hanson_navigate -> hanson_read_page.",
     `4. Open the local Dashboard (${onboarding.dashboardUrl}) to review policies, blocked origins, and approvals.`,
+    "5. Optional: keep your node online across terminal closes and reboots: hansonhub service install",
   ];
 
   if (options.openDashboard && env.CI !== "true" && options.openBrowser) {

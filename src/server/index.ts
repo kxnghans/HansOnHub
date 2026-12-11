@@ -5,5 +5,17 @@ export {
   type StdioMcpServerHandle,
   type StdioMcpServerOptions,
 } from "./mcp-stdio.ts";
-export { createMcpHttpHandler, type McpHttpHandler, type McpHttpHandlerOptions } from "./mcp-http.ts";
+export {
+  createMcpHttpHandler,
+  type McpHandleRequestOptions,
+  type McpHttpHandler,
+  type McpHttpHandlerOptions,
+} from "./mcp-http.ts";
 export { createAdminApiHandler, type AdminApiHandler, type AdminApiOptions } from "./admin-api.ts";
+export {
+  DEFAULT_APPROVAL_WEBHOOK_TIMEOUT_MS,
+  buildApprovalWebhookPayload,
+  dispatchApprovalWebhook,
+  type ApprovalWebhookPayload,
+  type DispatchApprovalWebhookOptions,
+} from "./approval-webhook.ts";
