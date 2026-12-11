@@ -1,6 +1,7 @@
 /*
- * Zero-dependency control-plane API client, sessionStorage helpers, and strict
- * parameter validators for the Hosted Beta Console and OAuth 2.1 + PKCE flow.
+ * Zero-dependency control-plane API client, sessionStorage helpers, pathname/hash
+ * route parsers, Google OAuth callback helpers, and strict parameter validators
+ * for the HansOnHub Control Portal, Sign-In page, and OAuth 2.1 + PKCE flow.
  */
 
 export const CLOUD_ENVIRONMENTS = Object.freeze({
@@ -21,10 +22,57 @@ export const RELAY_HEALTH_URL = `${RELAY_BASE_URL}/health`;
 export const RELAY_MCP_URL = `${RELAY_BASE_URL}/mcp`;
 export const CLI_LOGIN_COMMAND = "hansonhub login";
 
+export const BYO_TUNNEL_PRESETS = Object.freeze([
+  {
+    key: "relay",
+    label: "HansOn Relay",
+    badge: "Managed",
+    command: "hansonhub login",
+    summary: "Zero-retention Cloudflare Workers tunnel with remote approvals and OAuth 2.1.",
+    featured: true,
+  },
+  {
+    key: "tailscale",
+    label: "Tailscale",
+    badge: "BYO Free",
+    command: "hansonhub up --tunnel tailscale",
+    summary: "Private tailnet HTTPS endpoint with zero relay quota usage.",
+    featured: false,
+  },
+  {
+    key: "cloudflared",
+    label: "Cloudflare Tunnel",
+    badge: "BYO Free",
+    command: "hansonhub up --tunnel cloudflared",
+    summary: "Expose your local daemon through your own Cloudflare Quick or Named Tunnel.",
+    featured: false,
+  },
+  {
+    key: "ngrok",
+    label: "ngrok",
+    badge: "BYO Free",
+    command: "hansonhub up --tunnel ngrok",
+    summary: "Instant ephemeral HTTPS URL auto-registered in allowedHosts.",
+    featured: false,
+  },
+  {
+    key: "public-url",
+    label: "Custom Public URL",
+    badge: "BYO Free",
+    command: "hansonhub up --public-url https://mcp.example.com",
+    summary: "Bring your own reverse proxy or Caddy/Nginx HTTPS ingress.",
+    featured: false,
+  },
+]);
+
 /* Auth sessions and custom publishable keys live strictly in sessionStorage, never localStorage. */
-const CONSOLE_ENV_SESSION_KEY = "hansonhub.beta.env";
-const CONSOLE_AUTH_SESSION_PREFIX = "hansonhub.beta.session.";
-const CONSOLE_PUBKEY_SESSION_PREFIX = "hansonhub.beta.pubkey.";
+const PORTAL_ENV_SESSION_KEY = "hansonhub.portal.env";
+const PORTAL_AUTH_SESSION_PREFIX = "hansonhub.portal.session.";
+const PORTAL_PUBKEY_SESSION_PREFIX = "hansonhub.portal.pubkey.";
+const LEGACY_ENV_SESSION_KEY = "hansonhub.beta.env";
+const LEGACY_AUTH_SESSION_PREFIX = "hansonhub.beta.session.";
+const LEGACY_PUBKEY_SESSION_PREFIX = "hansonhub.beta.pubkey.";
+const OAUTH_RETURN_SESSION_KEY = "hansonhub.portal.oauth_return";
 const FETCH_TIMEOUT_MS = 10000;
 
 export const NODE_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -33,6 +81,8 @@ export const PKCE_CHALLENGE_PATTERN = /^[A-Za-z0-9_-]{43,128}$/;
 export const SAFE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
 export const CANONICAL_ORIGIN_PATTERN =
   /^https?:\/\/(\[[0-9a-fA-F:]+\]|[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*)(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?$/;
+
+const PATHNAME_ROUTES = new Set(["signin", "oauth", "console"]);
 
 /* Detect whether the internal QA environment switcher should be exposed (loopback or ?env=qa). */
 export function isQaEnvRequested() {
@@ -73,7 +123,9 @@ export function loadConsoleEnv() {
     return "qa";
   }
   try {
-    const saved = window.sessionStorage.getItem(CONSOLE_ENV_SESSION_KEY);
+    const saved =
+      window.sessionStorage.getItem(PORTAL_ENV_SESSION_KEY) ||
+      window.sessionStorage.getItem(LEGACY_ENV_SESSION_KEY);
     if (saved && Object.hasOwn(CLOUD_ENVIRONMENTS, saved)) {
       return saved;
     }
@@ -85,7 +137,7 @@ export function loadConsoleEnv() {
 
 export function saveConsoleEnv(envKey) {
   try {
-    window.sessionStorage.setItem(CONSOLE_ENV_SESSION_KEY, envKey);
+    window.sessionStorage.setItem(PORTAL_ENV_SESSION_KEY, envKey);
   } catch {
     // Ignore storage write errors.
   }
@@ -93,7 +145,9 @@ export function saveConsoleEnv(envKey) {
 
 export function loadStoredSession(envKey) {
   try {
-    const raw = window.sessionStorage.getItem(`${CONSOLE_AUTH_SESSION_PREFIX}${envKey}`);
+    const raw =
+      window.sessionStorage.getItem(`${PORTAL_AUTH_SESSION_PREFIX}${envKey}`) ||
+      window.sessionStorage.getItem(`${LEGACY_AUTH_SESSION_PREFIX}${envKey}`);
     if (!raw) {
       return null;
     }
@@ -115,9 +169,11 @@ export function loadStoredSession(envKey) {
 
 export function saveStoredSession(envKey, session) {
   try {
-    const key = `${CONSOLE_AUTH_SESSION_PREFIX}${envKey}`;
+    const key = `${PORTAL_AUTH_SESSION_PREFIX}${envKey}`;
+    const legacyKey = `${LEGACY_AUTH_SESSION_PREFIX}${envKey}`;
     if (!session) {
       window.sessionStorage.removeItem(key);
+      window.sessionStorage.removeItem(legacyKey);
       return;
     }
     window.sessionStorage.setItem(key, JSON.stringify(session));
@@ -129,7 +185,11 @@ export function saveStoredSession(envKey, session) {
 /* Read any tab-scoped custom publishable key override or fall back to built-in config. */
 export function getSessionPublishableKey(envKey) {
   try {
-    return window.sessionStorage.getItem(`${CONSOLE_PUBKEY_SESSION_PREFIX}${envKey}`)?.trim() || "";
+    return (
+      window.sessionStorage.getItem(`${PORTAL_PUBKEY_SESSION_PREFIX}${envKey}`)?.trim() ||
+      window.sessionStorage.getItem(`${LEGACY_PUBKEY_SESSION_PREFIX}${envKey}`)?.trim() ||
+      ""
+    );
   } catch {
     return "";
   }
@@ -145,14 +205,39 @@ export function getConfiguredPublishableKey(envKey) {
 
 export function saveSessionPublishableKey(envKey, value) {
   try {
-    const key = `${CONSOLE_PUBKEY_SESSION_PREFIX}${envKey}`;
+    const key = `${PORTAL_PUBKEY_SESSION_PREFIX}${envKey}`;
+    const legacyKey = `${LEGACY_PUBKEY_SESSION_PREFIX}${envKey}`;
     if (!value) {
       window.sessionStorage.removeItem(key);
+      window.sessionStorage.removeItem(legacyKey);
       return;
     }
     window.sessionStorage.setItem(key, value);
   } catch {
     // Ignore storage write errors.
+  }
+}
+
+/* Save and consume post-OAuth return destination (e.g. /oauth?... or #console?cli_port=...). */
+export function saveOAuthReturnTarget(targetUrl) {
+  try {
+    if (!targetUrl) {
+      window.sessionStorage.removeItem(OAUTH_RETURN_SESSION_KEY);
+      return;
+    }
+    window.sessionStorage.setItem(OAUTH_RETURN_SESSION_KEY, String(targetUrl));
+  } catch {
+    // Ignore storage write errors.
+  }
+}
+
+export function consumeOAuthReturnTarget() {
+  try {
+    const value = window.sessionStorage.getItem(OAUTH_RETURN_SESSION_KEY) || "";
+    window.sessionStorage.removeItem(OAUTH_RETURN_SESSION_KEY);
+    return value;
+  } catch {
+    return "";
   }
 }
 
@@ -191,17 +276,33 @@ export function getEnvConfig(envKey) {
   };
 }
 
-/* Hash + query parameter parsing preserving #console?cli_port=... and #oauth?response_type=... */
+/* Detect Supabase Auth implicit/error callback fragments before treating hash as a route name. */
+function isSupabaseAuthFragment(rawHash) {
+  return /(?:^|&)(access_token|refresh_token|error|error_code|error_description)=/.test(rawHash);
+}
+
+/* Hash + pathname routing preserving fragment-free /signin, /oauth, /console and #route?params. */
 export function parseLocationHash() {
-  const raw = window.location.hash.replace(/^#/, "");
-  const queryIndex = raw.indexOf("?");
-  if (queryIndex === -1) {
-    return { routeName: raw, hashParams: new URLSearchParams() };
+  const raw = String(window.location.hash || "").replace(/^#/, "");
+  if (raw && !isSupabaseAuthFragment(raw)) {
+    const queryIndex = raw.indexOf("?");
+    if (queryIndex === -1) {
+      return { routeName: raw.replace(/^\/+/, "").toLowerCase(), hashParams: new URLSearchParams() };
+    }
+    return {
+      routeName: raw.slice(0, queryIndex).replace(/^\/+/, "").toLowerCase(),
+      hashParams: new URLSearchParams(raw.slice(queryIndex + 1)),
+    };
   }
-  return {
-    routeName: raw.slice(0, queryIndex),
-    hashParams: new URLSearchParams(raw.slice(queryIndex + 1)),
-  };
+
+  const pathname = String(window.location.pathname || "")
+    .replace(/^\/+|\/+$/g, "")
+    .toLowerCase();
+  if (PATHNAME_ROUTES.has(pathname)) {
+    return { routeName: pathname, hashParams: new URLSearchParams() };
+  }
+
+  return { routeName: "", hashParams: new URLSearchParams() };
 }
 
 export function getMergedRouteParams() {
@@ -211,6 +312,57 @@ export function getMergedRouteParams() {
     merged.set(key, value);
   }
   return merged;
+}
+
+/* Build Supabase Google OAuth authorize URL targeting /signin cleanly. */
+export function buildGoogleOAuthUrl(envConfig) {
+  const origin = window.location.origin;
+  const redirectTo = `${origin}/signin`;
+  const params = new URLSearchParams({
+    provider: "google",
+    redirect_to: redirectTo,
+  });
+  return `${envConfig.url}/auth/v1/authorize?${params.toString()}`;
+}
+
+/* Extract Supabase OAuth callback tokens or errors from hash or query string. */
+export function parseSupabaseOAuthCallback() {
+  const rawHash = String(window.location.hash || "").replace(/^#/, "");
+  const hashParams = isSupabaseAuthFragment(rawHash) ? new URLSearchParams(rawHash) : null;
+  const queryParams = new URLSearchParams(window.location.search || "");
+
+  const accessToken = hashParams?.get("access_token") || "";
+  const refreshToken = hashParams?.get("refresh_token") || "";
+  const expiresIn = Number(hashParams?.get("expires_in") || 0);
+  const expiresAt = Number(hashParams?.get("expires_at") || 0);
+  const errorCode =
+    hashParams?.get("error_code") ||
+    hashParams?.get("error") ||
+    queryParams.get("error_code") ||
+    queryParams.get("error") ||
+    "";
+  const errorDescription =
+    hashParams?.get("error_description") || queryParams.get("error_description") || "";
+
+  if (accessToken) {
+    return {
+      kind: "token",
+      accessToken,
+      refreshToken,
+      expiresAt:
+        Number.isFinite(expiresAt) && expiresAt > 0
+          ? expiresAt
+          : Math.floor(Date.now() / 1000) + (Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : 3600),
+    };
+  }
+  if (errorCode || errorDescription) {
+    return {
+      kind: "error",
+      errorCode,
+      errorDescription,
+    };
+  }
+  return null;
 }
 
 export function detectBrowserPlatform() {
@@ -311,8 +463,14 @@ export function inferOAuthClientLabel(clientNameParam, redirectUri) {
     if (host.includes("cursor")) {
       return "Cursor";
     }
+    if (host.includes("executor")) {
+      return "Executor";
+    }
     if (host.includes("openai") || host.includes("chatgpt")) {
-      return "Codex / ChatGPT";
+      return "Codex";
+    }
+    if (host.includes("gemini") || host.includes("google")) {
+      return "Gemini";
     }
     if (host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1") {
       return "Local MCP Client";

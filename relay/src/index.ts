@@ -61,6 +61,60 @@ function stripInternalRelayHeaders(headers: Headers): void {
   headers.delete(RELAY_OAUTH_CLIENT_NAME_HEADER);
 }
 
+type RelayUsageCheckResult =
+  | { readonly ok: true; readonly relayTier?: RelayTier }
+  | { readonly ok: false; readonly response: Response };
+
+interface ParsedRelayUsagePayload {
+  readonly allowed: boolean;
+  readonly tier: RelayTier;
+  readonly used: number;
+  readonly cap: number | null;
+  readonly nodesPaused: boolean;
+  readonly periodResetAt: string | null;
+}
+
+/** Parse the JSON payload returned by `public.record_and_check_relay_usage`. */
+function parseRelayUsagePayload(payload: unknown): ParsedRelayUsagePayload | null {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    return null;
+  }
+  const record = payload as Record<string, unknown>;
+  if (typeof record.allowed !== "boolean") {
+    return null;
+  }
+  const used = typeof record.used === "number" && Number.isFinite(record.used) ? record.used : 0;
+  const cap =
+    typeof record.cap === "number" && Number.isFinite(record.cap) ? record.cap : null;
+  const nodesPaused = record.nodes_paused === true;
+  const periodResetAt =
+    typeof record.period_reset_at === "string" && record.period_reset_at.trim().length > 0
+      ? record.period_reset_at.trim()
+      : null;
+
+  return {
+    allowed: record.allowed,
+    tier: normalizeRelayTier(record.tier),
+    used,
+    cap,
+    nodesPaused,
+    periodResetAt,
+  };
+}
+
+/** Compute a bounded positive Retry-After duration (seconds) until the next UTC month rollover. */
+function computeMonthlyRetryAfterSeconds(nowMs: number, periodResetAt: string | null): number {
+  if (periodResetAt) {
+    const parsed = Date.parse(periodResetAt);
+    if (Number.isFinite(parsed) && parsed > nowMs) {
+      return Math.max(60, Math.ceil((parsed - nowMs) / 1000));
+    }
+  }
+  const nowDate = new Date(nowMs);
+  const nextMonthMs = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth() + 1, 1, 0, 0, 0);
+  return Math.max(60, Math.ceil((nextMonthMs - nowMs) / 1000));
+}
+
 /** Parse the JSON payload returned by `public.verify_node_relay_token`. */
 function parseVerifyNodeTokenPayload(
   payload: unknown
@@ -291,6 +345,116 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     return { ok: true, relayTier: "free" };
   }
 
+  /**
+   * Enforce Supabase account-level `nodes_paused` kill switch and monthly Free Relay
+   * call budget via `record_and_check_relay_usage` before waking the node Durable Object.
+   */
+  async function checkRelayUsageAndPause(
+    env: RelayWorkerEnv,
+    nodeId: string
+  ): Promise<RelayUsageCheckResult> {
+    const supabase = resolveSupabaseConfig(env);
+    if (!supabase.ok) {
+      if (supabase.configured) {
+        return {
+          ok: false,
+          response: jsonSecurityResponse(
+            { error: { code: supabase.code, message: supabase.message } },
+            503
+          ),
+        };
+      }
+      // Single-secret / local dev mode without Supabase relies purely on in-memory DO quotas.
+      return { ok: true };
+    }
+
+    const rpcResult = await callSupabaseRpc(
+      supabase.origin,
+      supabase.serviceRoleKey,
+      "record_and_check_relay_usage",
+      { p_node_id: nodeId },
+      supabaseAuthTimeoutMs,
+      deps?.fetchImpl
+    );
+
+    if (!rpcResult.ok) {
+      // Allow graceful rollout if migration 0004 has not yet created the RPC on an older instance.
+      if (rpcResult.reason === "http_error" && rpcResult.status === 404) {
+        return { ok: true };
+      }
+      return {
+        ok: false,
+        response: jsonSecurityResponse(
+          {
+            error: {
+              code: "RELAY_QUOTA_UNAVAILABLE",
+              message:
+                rpcResult.reason === "network_error"
+                  ? "Relay usage check timed out or failed"
+                  : "Unable to verify relay usage quota",
+            },
+          },
+          503
+        ),
+      };
+    }
+
+    const parsed = parseRelayUsagePayload(rpcResult.payload);
+    if (!parsed) {
+      return {
+        ok: false,
+        response: jsonSecurityResponse(
+          {
+            error: {
+              code: "RELAY_QUOTA_UNAVAILABLE",
+              message: "Invalid response from relay usage quota verifier",
+            },
+          },
+          503
+        ),
+      };
+    }
+
+    if (parsed.nodesPaused) {
+      return {
+        ok: false,
+        response: jsonSecurityResponse(
+          {
+            error: {
+              code: "NODES_PAUSED",
+              message:
+                "All nodes are paused by the operator. Resume in HansOnHub Console or run `hansonhub pause --resume`.",
+            },
+          },
+          503
+        ),
+      };
+    }
+
+    if (!parsed.allowed) {
+      const retryAfterSeconds = computeMonthlyRetryAfterSeconds(now(), parsed.periodResetAt);
+      return {
+        ok: false,
+        response: jsonSecurityResponse(
+          {
+            error: {
+              code: "RELAY_MONTHLY_CAP_EXCEEDED",
+              message:
+                "Monthly Free Relay call limit reached. Get HansOn Relay for higher limits or use a local/BYO tunnel.",
+              upgradeHint: "Get HansOn Relay",
+              used: parsed.used,
+              cap: parsed.cap,
+            },
+          },
+          429,
+          { "Retry-After": String(retryAfterSeconds) }
+        ),
+      };
+    }
+
+    return { ok: true, relayTier: parsed.tier };
+  }
+
   /** Authenticate and forward universal `/mcp` OAuth Bearer requests to the owner's node DO. */
   async function handleUniversalOAuthMcp(
     request: Request,
@@ -332,13 +496,21 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       );
     }
 
+    const usageCheck = await checkRelayUsageAndPause(env, verified.token.nodeId);
+    if (!usageCheck.ok) {
+      return usageCheck.response;
+    }
+
     // Strip any external spoofed headers before attaching Supabase-verified OAuth identity + tier.
     const stub = env.NODE_RELAY.get(env.NODE_RELAY.idFromName(verified.token.nodeId));
     const forwardHeaders = new Headers(request.headers);
     stripInternalRelayHeaders(forwardHeaders);
     forwardHeaders.set(RELAY_OAUTH_CLIENT_ID_HEADER, verified.token.mcpClientId);
     forwardHeaders.set(RELAY_OAUTH_CLIENT_NAME_HEADER, verified.token.clientName);
-    forwardHeaders.set(RELAY_INTERNAL_TIER_HEADER, verified.token.relayTier);
+    forwardHeaders.set(
+      RELAY_INTERNAL_TIER_HEADER,
+      usageCheck.relayTier ?? verified.token.relayTier
+    );
 
     const forwardInit: RequestInit = {
       method,
@@ -457,10 +629,19 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
           );
         }
 
+        // Enforce account-level pause kill switch and monthly relay budget before waking DO.
+        const usageCheck = await checkRelayUsageAndPause(env, nodeId);
+        if (!usageCheck.ok) {
+          return usageCheck.response;
+        }
+
         // Strip any untrusted internal/OAuth headers before forwarding client Bearer tokens to the daemon.
         const stub = env.NODE_RELAY.get(env.NODE_RELAY.idFromName(nodeId));
         const forwardHeaders = new Headers(request.headers);
         stripInternalRelayHeaders(forwardHeaders);
+        if (usageCheck.relayTier) {
+          forwardHeaders.set(RELAY_INTERNAL_TIER_HEADER, usageCheck.relayTier);
+        }
         const forwardUrl = "https://node-relay.internal/mcp";
         const forwardInit: RequestInit = {
           method,

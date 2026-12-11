@@ -181,4 +181,77 @@ describe("Supabase Phase 2 migration static verification", () => {
     const configToml = fs.readFileSync(CONFIG_PATH, "utf8");
     expect(configToml).toContain('project_id = "hansonhub"');
   });
+
+  test("defines 0004 entitlements, column-level write protection, global pause RPC, and service_role relay usage RPC", () => {
+    const migration0004Path = path.join(
+      REPO_ROOT,
+      "supabase",
+      "migrations",
+      "0004_entitlements_and_relay_caps.sql"
+    );
+    const sql = fs.readFileSync(migration0004Path, "utf8").replace(/\r\n/g, "\n");
+
+    // Entitlement and quota columns on public.operator_accounts.
+    for (const column of [
+      "plan_tier text NOT NULL DEFAULT 'free'",
+      "access_cohort text NOT NULL DEFAULT 'public'",
+      "hosted_relay_enabled boolean NOT NULL DEFAULT true",
+      "max_active_nodes integer NOT NULL DEFAULT 1",
+      "max_profiles_per_node integer NOT NULL DEFAULT 2",
+      "monthly_relay_call_cap integer NOT NULL DEFAULT 1000",
+      "monthly_relay_calls_used integer NOT NULL DEFAULT 0",
+      "relay_usage_period_start timestamptz NOT NULL DEFAULT now()",
+      "nodes_paused boolean NOT NULL DEFAULT false",
+    ]) {
+      expect(sql).toContain(column);
+    }
+
+    expect(sql).toContain("CHECK (plan_tier IN ('free', 'relay', 'pro', 'cloud', 'team', 'enterprise'))");
+    expect(sql).toContain("CHECK (access_cohort IN ('developer', 'beta_tester', 'public'))");
+
+    // Column-level write protection: authenticated INSERT/UPDATE cannot touch quota/entitlement/pause columns.
+    expect(sql).toContain("REVOKE ALL ON TABLE public.operator_accounts FROM PUBLIC, anon, authenticated;");
+    const insertMatch = sql.match(
+      /GRANT INSERT \(([\s\S]*?)\) ON TABLE public\.operator_accounts TO authenticated;/
+    );
+    const updateMatch = sql.match(
+      /GRANT UPDATE \(([\s\S]*?)\) ON TABLE public\.operator_accounts TO authenticated;/
+    );
+    expect(insertMatch?.[1]).toBeDefined();
+    expect(updateMatch?.[1]).toBeDefined();
+    for (const protectedCol of [
+      "plan_tier",
+      "access_cohort",
+      "hosted_relay_enabled",
+      "max_active_nodes",
+      "max_profiles_per_node",
+      "monthly_relay_call_cap",
+      "monthly_relay_calls_used",
+      "relay_usage_period_start",
+      "nodes_paused",
+    ]) {
+      expect(insertMatch![1]).not.toContain(protectedCol);
+      expect(updateMatch![1]).not.toContain(protectedCol);
+    }
+
+    // Dedicated authenticated pause toggle RPC and service_role-only usage check RPC.
+    expect(sql).toContain("CREATE OR REPLACE FUNCTION public.set_operator_nodes_paused(");
+    expect(sql).toContain("GRANT EXECUTE ON FUNCTION public.set_operator_nodes_paused(boolean) TO authenticated;");
+    expect(sql).toContain("CREATE OR REPLACE FUNCTION public.record_and_check_relay_usage(");
+    expect(sql).toContain("GRANT EXECUTE ON FUNCTION public.record_and_check_relay_usage(text) TO service_role;");
+    expect(sql).not.toMatch(
+      /GRANT EXECUTE ON FUNCTION public\.record_and_check_relay_usage\([^)]*\)\s+TO\s+(anon|authenticated|PUBLIC)/i
+    );
+
+    // Privacy export includes non-secret usage/entitlement fields and excludes credential hashes.
+    const exportStart = sql.indexOf("CREATE OR REPLACE FUNCTION public.export_operator_privacy_data()");
+    expect(exportStart).toBeGreaterThan(-1);
+    const exportSql = sql.slice(exportStart);
+    expect(exportSql).toContain("'plan_tier', a.plan_tier");
+    expect(exportSql).toContain("'monthly_relay_call_cap', a.monthly_relay_call_cap");
+    expect(exportSql).toContain("'monthly_relay_calls_used', a.monthly_relay_calls_used");
+    expect(exportSql).toContain("'nodes_paused', a.nodes_paused");
+    expect(exportSql).not.toContain("pairing_token_hash");
+    expect(exportSql).not.toContain("token_hash");
+  });
 });

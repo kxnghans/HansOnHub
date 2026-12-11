@@ -1,17 +1,49 @@
 import { createHash } from "node:crypto";
 import type { IPolicyEvaluator, IStateStore } from "../contracts/interfaces";
-import { parseCanonicalOrigin, parseWebSocketCanonicalOrigin } from "../contracts/schemas";
+import {
+  isSsrfBlockedHostname,
+  parseCanonicalOrigin,
+  parseWebSocketCanonicalOrigin,
+} from "../contracts/schemas";
 import type {
+  ActionCategory,
+  ActionRuleMap,
   InteractActionType,
   NetworkResourceType,
   OriginPolicyRecord,
+  PermissionTier,
   PolicyDecision,
 } from "../contracts/types";
 
 const ACTION_HASH_DOMAIN = "hansonhub:action:v1";
 
+/** Built-in baseline defaults: read/wait auto, sensitive credential/account mutations hard-blocked. */
+export const DEFAULT_GLOBAL_ACTION_RULES: Readonly<ActionRuleMap> = {
+  read: "auto",
+  wait: "auto",
+  password_change: "block",
+  account_delete: "block",
+};
+
+/** Map an `InteractActionType` onto its policy `ActionCategory`. */
+export function mapInteractActionToCategory(actionType: InteractActionType): ActionCategory {
+  switch (actionType) {
+    case "upload_file":
+      return "upload";
+    case "capture_download":
+      return "download";
+    default:
+      return actionType;
+  }
+}
+
 type PolicyLookupResult =
-  | { ok: true; origin: string; policy: OriginPolicyRecord }
+  | {
+      ok: true;
+      origin: string;
+      policy: OriginPolicyRecord | null;
+      grantKind: "explicit" | "scope" | "open_browsing";
+    }
   | { ok: false; decision: PolicyDecision };
 
 /**
@@ -36,6 +68,9 @@ function classifyOriginRejection(urlOrOrigin: string, allowWebSocket = false): s
     if (parsed.username || parsed.password) {
       return "URL_CREDENTIALS_NOT_ALLOWED";
     }
+    if (isSsrfBlockedHostname(parsed.hostname)) {
+      return "SSRF_BLOCKED";
+    }
     return "INVALID_URL";
   } catch {
     return "INVALID_URL";
@@ -43,9 +78,57 @@ function classifyOriginRejection(urlOrOrigin: string, allowWebSocket = false): s
 }
 
 /**
+ * Resolve the effective `Auto` / `Ask` / `Block` tier for one action category against
+ * per-origin overrides, global defaults, and legacy `interactMode`.
+ * Enforces the non-escalation invariant: global rules can restrict but never escalate a denied origin.
+ */
+function resolveActionPermissionTier(params: {
+  policy: OriginPolicyRecord;
+  category: ActionCategory;
+  globalDefaults: ActionRuleMap;
+}): PermissionTier {
+  const { policy, category, globalDefaults } = params;
+
+  // 1. Explicit per-origin, per-action override wins on that origin.
+  const explicitOverride = policy.actionRules?.[category];
+  if (explicitOverride) {
+    return explicitOverride;
+  }
+
+  // 2. High-risk categories (`password_change`, `account_delete`) default to hard-block.
+  if (category === "password_change" || category === "account_delete") {
+    return globalDefaults[category] ?? "block";
+  }
+
+  // 3. Passive `wait` is read-only observation unless explicitly restricted.
+  if (category === "wait") {
+    return globalDefaults.wait ?? "auto";
+  }
+
+  // 4. Derive base tier from origin `interactMode`, then apply stricter global defaults if configured.
+  const baseTier: PermissionTier =
+    policy.interactMode === "allow"
+      ? "auto"
+      : policy.interactMode === "approve"
+        ? "ask"
+        : "block";
+
+  const globalTier = globalDefaults[category];
+  if (globalTier === "block") {
+    return "block";
+  }
+  if (globalTier === "ask" && baseTier === "auto") {
+    return "ask";
+  }
+
+  return baseTier;
+}
+
+/**
  * Default-deny policy evaluator for HansOnHub.
- * Enforces exact canonical origin matching (scheme + host + normalized port) across
- * navigations, network requests (redirects, subframes, XHR/fetch, assets), and writes.
+ * Enforces SSRF hard-blocking, exact canonical origin matching, client scopes (`none` / `some` /
+ * `all_non_protected`), profile modes (`locked` / `open_browsing` / `isProtected`), and tiered
+ * `auto` / `ask` / `block` action rules across navigations, network requests, and writes.
  */
 export class PolicyEvaluator implements IPolicyEvaluator {
   private readonly store: IStateStore;
@@ -56,8 +139,8 @@ export class PolicyEvaluator implements IPolicyEvaluator {
 
   /**
    * Parse and normalize an http/https URL or origin into its canonical `scheme://host[:port]` form.
-   * Returns null for non-HTTP(S) schemes (file:, javascript:, data:, chrome:, about:, etc.),
-   * embedded credentials, or malformed URLs.
+   * Returns null for non-HTTP(S) schemes, embedded credentials, SSRF loopback/private hosts,
+   * or malformed URLs.
    */
   public normalizeOrigin(urlOrOrigin: string): string | null {
     try {
@@ -88,8 +171,8 @@ export class PolicyEvaluator implements IPolicyEvaluator {
   }
 
   /**
-   * Resolve client, profile, canonical origin, and active read-permitted policy.
-   * Any missing entity, revoked client, non-HTTP scheme, or absent grant fails closed.
+   * Resolve client, profile, canonical origin, and active read authorization.
+   * Any missing entity, revoked client, SSRF/non-HTTP URL, or absent grant fails closed.
    */
   private resolveAuthorizedReadPolicy(
     clientId: string,
@@ -163,34 +246,53 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       };
     }
 
+    const globalDefaults = this.store.getDefaultActionRules();
     const policy = this.store.getActivePolicy(clientId, profileId, origin);
-    if (!policy) {
-      return {
-        ok: false,
-        decision: {
-          allowed: false,
-          requiresApproval: false,
-          reasonCode: "ORIGIN_NOT_ALLOWED",
-          policyId: null,
-          origin,
-        },
-      };
+    if (policy) {
+      const readBlockedByRule = policy.actionRules?.read === "block";
+      if (!policy.readAllowed || readBlockedByRule) {
+        return {
+          ok: false,
+          decision: {
+            allowed: false,
+            requiresApproval: false,
+            reasonCode: "READ_NOT_ALLOWED",
+            policyId: policy.id,
+            origin,
+          },
+        };
+      }
+      return { ok: true, origin, policy, grantKind: "explicit" };
     }
 
-    if (!policy.readAllowed) {
-      return {
-        ok: false,
-        decision: {
-          allowed: false,
-          requiresApproval: false,
-          reasonCode: "READ_NOT_ALLOWED",
-          policyId: policy.id,
-          origin,
-        },
-      };
+    // Protected profiles never fall back to client-wide or open-browsing read access.
+    if (profile.isProtected !== true && globalDefaults.read !== "block") {
+      if (client.scopeMode === "all_non_protected") {
+        return { ok: true, origin, policy: null, grantKind: "scope" };
+      }
+
+      if (profile.browseMode === "open_browsing") {
+        const profilePolicies = this.store.listPolicies({
+          clientId,
+          profileId: profile.id,
+          activeOnly: true,
+        });
+        if (profilePolicies.some((item) => item.readAllowed)) {
+          return { ok: true, origin, policy: null, grantKind: "open_browsing" };
+        }
+      }
     }
 
-    return { ok: true, origin, policy };
+    return {
+      ok: false,
+      decision: {
+        allowed: false,
+        requiresApproval: false,
+        reasonCode: "ORIGIN_NOT_ALLOWED",
+        policyId: null,
+        origin,
+      },
+    };
   }
 
   public evaluateNavigation(clientId: string, profileId: string, targetUrl: string): PolicyDecision {
@@ -199,11 +301,18 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       return lookup.decision;
     }
 
+    const reasonCode =
+      lookup.grantKind === "scope"
+        ? "SCOPE_READ_ALLOW"
+        : lookup.grantKind === "open_browsing"
+          ? "OPEN_BROWSING_READ_ALLOW"
+          : "ALLOWED";
+
     return {
       allowed: true,
       requiresApproval: false,
-      reasonCode: "ALLOWED",
-      policyId: lookup.policy.id,
+      reasonCode,
+      policyId: lookup.policy?.id ?? null,
       origin: lookup.origin,
     };
   }
@@ -229,14 +338,14 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       allowed: true,
       requiresApproval: false,
       reasonCode: "ALLOWED",
-      policyId: lookup.policy.id,
+      policyId: lookup.policy?.id ?? null,
       origin: lookup.origin,
     };
   }
 
   /**
-   * Evaluate a page interaction against the active origin policy and, when interactMode
-   * is 'approve', atomically consume a matching single-use operator approval.
+   * Evaluate a page interaction against tiered `auto` / `ask` / `block` rules and,
+   * when the effective tier is `ask`, atomically consume a matching single-use approval.
    */
   public evaluateInteraction(params: {
     clientId: string;
@@ -245,6 +354,7 @@ export class PolicyEvaluator implements IPolicyEvaluator {
     actionType: InteractActionType;
     targetHash: string;
     approvalId?: string;
+    actionCategory?: ActionCategory;
   }): PolicyDecision {
     const lookup = this.resolveAuthorizedReadPolicy(
       params.clientId,
@@ -256,18 +366,45 @@ export class PolicyEvaluator implements IPolicyEvaluator {
     }
 
     const { origin, policy } = lookup;
+    const category = params.actionCategory ?? mapInteractActionToCategory(params.actionType);
+    const globalDefaults = this.store.getDefaultActionRules();
 
-    switch (policy.interactMode) {
-      case "deny":
+    // Scope-wide and open-browsing grants are strictly read-only (passive `wait` only).
+    if (!policy) {
+      if (category === "wait" && (globalDefaults.wait ?? "auto") === "auto") {
+        return {
+          allowed: true,
+          requiresApproval: false,
+          reasonCode: "ALLOWED",
+          policyId: null,
+          origin,
+        };
+      }
+      return {
+        allowed: false,
+        requiresApproval: false,
+        reasonCode: "INTERACTION_DENIED",
+        policyId: null,
+        origin,
+      };
+    }
+
+    const tier = resolveActionPermissionTier({ policy, category, globalDefaults });
+
+    switch (tier) {
+      case "block":
         return {
           allowed: false,
           requiresApproval: false,
-          reasonCode: "INTERACTION_DENIED",
+          reasonCode:
+            category === "password_change" || category === "account_delete"
+              ? "ACTION_BLOCKED"
+              : "INTERACTION_DENIED",
           policyId: policy.id,
           origin,
         };
 
-      case "allow":
+      case "auto":
         return {
           allowed: true,
           requiresApproval: false,
@@ -276,7 +413,7 @@ export class PolicyEvaluator implements IPolicyEvaluator {
           origin,
         };
 
-      case "approve": {
+      case "ask": {
         const approvalId = params.approvalId?.trim();
         if (!approvalId) {
           return {

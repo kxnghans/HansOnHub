@@ -3,8 +3,8 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#090c0e" media="(prefers-color-scheme: dark)" />
-    <meta name="theme-color" content="#f7f6f2" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#09090b" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
     <meta
       name="description"
       content="Give AI access to the sites you choose. A local MCP gateway for your signed-in browser with exact origin allowlists and single-use write approvals."
@@ -17,6 +17,9 @@
     <meta name="twitter:card" content="summary" />
     <title>Home | HansOnHub</title>
     <link rel="icon" href="artwork/logo.svg" type="image/svg+xml" />
+    <link rel="preload" href="styles.css" as="style" />
+    <link rel="modulepreload" href="js/main.js" />
+    <link rel="modulepreload" href="js/views/public-views.js" />
     <link rel="stylesheet" href="styles.css" />
     <script type="module" src="js/main.js"></script>
   </head>
@@ -40,7 +43,9 @@
         </nav>
 
         <div id="head-controls" class="head-controls">
-          <a class="head-console-link" href="#console">Beta Console</a>
+          <div id="head-auth-slot" class="head-auth-slot">
+            <a class="head-signin-link" href="#signin">Sign in</a>
+          </div>
           <button
             type="button"
             id="nav-menu-toggle"
@@ -63,7 +68,7 @@
             <a href="#pricing">Pricing</a>
             <a href="#releases">Releases</a>
             <a href="#roadmap">Roadmap</a>
-            <a href="#console">Beta Console</a>
+            <a id="mobile-auth-link" href="#signin">Sign in</a>
           </nav>
           <div id="mobile-drawer-theme" class="site-mobile-drawer-theme">
             <span>Theme</span>
@@ -78,8 +83,8 @@
           <div class="panel" role="status">
             <p>
               <strong>JavaScript is disabled.</strong> The interactive Optical Gate demo, site
-              search, and Hosted Beta Console require JavaScript. Core setup and security notes
-              remain readable below.
+              search, and Control Portal require JavaScript. Core setup and security notes remain
+              readable below.
             </p>
           </div>
         </noscript>
@@ -166,7 +171,7 @@
                 <a href="#pricing">Pricing</a>
                 <a href="#releases">Releases</a>
                 <a href="#roadmap">Roadmap</a>
-                <a href="#console">Beta Console</a>
+                <a href="#console">Control Portal</a>
                 <a
                   id="footer-github-link"
                   href="https://github.com/kxnghans/HansOnHub"

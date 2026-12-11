@@ -1,27 +1,36 @@
 /*
- * Token-driven Beta Console (#console) and OAuth 2.1 consent (#oauth) styles.
+ * Token-driven Control Portal (#console), standalone Sign-In (#signin),
+ * and OAuth 2.1 consent (#oauth) styles.
  * Applies Hybrid Glassmorphic-Primary cards + Neumorphic-Tactile recessed wells
- * across Light and Dark Optical Gate themes with solid reduced-transparency fallbacks.
+ * across Light and Dark Optical Gate themes with zero raw color literals.
  */
 
-/* Compact console header so the operational bar and sign-in form start immediately. */
+/* Compact header for portal and OAuth flows. */
 .console-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--s-3) var(--s-4);
+  padding-block: var(--s-5) var(--s-3);
+}
+
+.console-head-copy {
   display: grid;
-  gap: var(--s-2);
-  padding-block: var(--s-5) var(--s-4);
+  gap: var(--s-1);
 }
 
 .console-head h1 {
-  font-size: clamp(1.75rem, 3.2vw, 2.5rem);
+  font-size: clamp(1.75rem, 3vw, 2.35rem);
   letter-spacing: -0.04em;
 }
 
 .console-head .lede {
-  font-size: 15px;
-  max-width: 58ch;
+  font-size: 14.5px;
+  max-width: 54ch;
 }
 
-/* Flex column layout anchors Diagnostics cleanly near the grounded architectural footer. */
+/* Flex column layout anchors utility disclosures cleanly near the footer. */
 .console-page {
   display: flex;
   flex-direction: column;
@@ -30,7 +39,160 @@
   padding-bottom: var(--s-6);
 }
 
-/* Slim 1-row operational status bar for env switching, relay pill, and session actions. */
+/* -------------------------------------------------------------------------- */
+/* Standalone Sign-In Page (#signin / /signin)                                */
+/* -------------------------------------------------------------------------- */
+
+.signin-shell {
+  display: grid;
+  justify-items: center;
+  gap: var(--s-3);
+  padding-block: clamp(24px, 5vh, 52px) var(--s-6);
+}
+
+/* Quiet form-width disclosure beneath signed-out Portal and OAuth forms. */
+.console-diagnostics-compact {
+  width: min(424px, 100%);
+  margin-inline: auto;
+}
+
+/* Above-the-fold 2-column desktop split for OAuth requester summary + sign-in form. */
+.oauth-auth-split {
+  display: grid;
+  grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
+  gap: var(--s-5);
+  align-items: start;
+}
+
+.oauth-auth-split .signin-card {
+  width: 100%;
+  max-width: 460px;
+  justify-self: end;
+}
+
+.oauth-tech-detail {
+  padding-top: var(--s-3);
+  border-top: 1px solid var(--line);
+  display: grid;
+  gap: var(--s-2);
+}
+
+.oauth-tech-label {
+  font: 600 11.5px/1.2 var(--font-mono);
+  color: var(--ink-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.signin-card {
+  width: min(424px, 100%);
+  display: grid;
+  gap: var(--s-4);
+  padding: clamp(22px, 3vw, 32px);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--line);
+  border-top-color: color-mix(in srgb, var(--specular-border) 78%, var(--line));
+  border-left-color: color-mix(in srgb, var(--specular-border) 55%, var(--line));
+  background: var(--glass-bg);
+  backdrop-filter: blur(var(--glass-blur));
+  -webkit-backdrop-filter: blur(var(--glass-blur));
+  box-shadow: var(--specular-inset), var(--shadow-md);
+}
+
+.signin-brand-head {
+  display: grid;
+  gap: var(--s-2);
+  justify-items: start;
+}
+
+.signin-brand-lockup {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.signin-card h1 {
+  font-size: clamp(1.55rem, 2.8vw, 1.9rem);
+  letter-spacing: -0.035em;
+}
+
+.signin-sub {
+  font-size: 14px;
+  color: var(--ink-muted);
+  line-height: 1.5;
+}
+
+.signin-google-btn {
+  width: 100%;
+  min-height: 44px;
+  justify-content: center;
+  gap: 10px;
+  background: var(--surface-elevated);
+  border-color: var(--line-strong);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.signin-google-btn:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  background: var(--surface-hover);
+}
+
+.signin-divider {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: var(--s-3);
+  color: var(--ink-muted);
+  font: 500 11.5px/1 var(--font-mono);
+}
+
+.signin-divider::before,
+.signin-divider::after {
+  content: "";
+  height: 1px;
+  background: var(--line);
+}
+
+.signin-mode-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-2);
+  padding-top: var(--s-2);
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+.signin-submit-btn {
+  width: 100%;
+  min-height: 42px;
+}
+
+.signin-reassurance {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: var(--s-1);
+  color: var(--ink-muted);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.signin-reassurance .hh-icon {
+  color: var(--ink-muted);
+  flex: none;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Control Portal Top Status Bar & 5-Pillar Tab Navigation                    */
+/* -------------------------------------------------------------------------- */
+
 .console-status-bar {
   display: flex;
   flex-wrap: wrap;
@@ -38,17 +200,15 @@
   justify-content: space-between;
   gap: var(--s-2) var(--s-4);
   padding: 10px 14px;
-  background: var(--glass-bg, var(--surface));
+  background: var(--glass-bg);
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
-  box-shadow:
-    inset 1px 1px 0 var(--specular-border, transparent),
-    var(--shadow-sm);
+  box-shadow: var(--specular-inset), var(--shadow-sm);
 }
 
 .console-status-bar .segmented {
-  background: var(--well-bg, var(--surface-alt));
-  box-shadow: var(--well-shadow, none);
+  background: var(--well-bg);
+  box-shadow: var(--well-shadow);
 }
 
 .console-status-group {
@@ -65,55 +225,100 @@
 }
 
 .console-account-email {
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--ink);
   overflow-wrap: anywhere;
 }
 
-/* Signed-out layout: sign-in form leads on the left, compact local-data reassurance on the right. */
-.console-auth-grid {
+/* Global Pause All Nodes kill switch button in the portal top bar. */
+.portal-kill-btn {
+  min-height: 34px;
+  padding: 6px 12px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.portal-kill-btn[data-paused="true"] {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: var(--bg);
+}
+
+/* 5-Pillar segmented tab bar keeping the portal concise and scannable. */
+.portal-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  background: var(--well-bg);
+  box-shadow: var(--well-shadow);
+}
+
+.portal-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 36px;
+  padding: 6px 13px;
+  border: 1px solid transparent;
+  border-radius: calc(var(--radius-md) - 4px);
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 13.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition:
+    color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.portal-tab-btn:hover {
+  color: var(--ink);
+}
+
+.portal-tab-btn[aria-selected="true"] {
+  color: var(--ink);
+  background: var(--surface);
+  border-color: var(--line-strong);
+  box-shadow: var(--btn-press-shadow), inset 0 -2px 0 var(--accent);
+  font-weight: 600;
+}
+
+.portal-tab-btn[aria-selected="true"] .hh-icon {
+  color: var(--accent);
+}
+
+.portal-tab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--surface-alt);
+  border: 1px solid var(--line);
+  color: var(--ink-muted);
+  font: 600 11px/1 var(--font-mono);
+}
+
+.portal-tab-count.warn {
+  background: var(--warm-wash);
+  border-color: color-mix(in srgb, var(--warm) 48%, var(--line));
+  color: var(--warm);
+}
+
+/* Pillar container and section headers. */
+.portal-pillar {
   display: grid;
-  grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr);
   gap: var(--s-4);
-  align-items: start;
 }
 
-/* Frosted glass primary surfaces with directional top-left specular hairline rim. */
-.console-auth-card,
-.oauth-consent-card {
-  background: var(--glass-bg, var(--surface));
-  backdrop-filter: blur(var(--glass-blur, 14px));
-  -webkit-backdrop-filter: blur(var(--glass-blur, 14px));
-  border-color: var(--line);
-  box-shadow:
-    inset 1px 1px 0 var(--specular-border, rgba(255, 255, 255, 0.08)),
-    var(--shadow-sm);
-}
-
-.console-auth-card .segmented {
-  background: var(--well-bg, var(--surface-alt));
-  box-shadow: var(--well-shadow, none);
-}
-
-@media (prefers-reduced-transparency: reduce) {
-  .console-status-bar,
-  .console-auth-card,
-  .oauth-consent-card {
-    background: var(--surface);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-  }
-}
-
-@supports not (backdrop-filter: blur(1px)) {
-  .console-auth-card,
-  .oauth-consent-card {
-    background: var(--surface);
-  }
-}
-
-.console-auth-panel-head {
+.portal-section-head {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -121,53 +326,367 @@
   gap: var(--s-2) var(--s-3);
 }
 
-.console-reassurance-list {
-  display: grid;
-  gap: var(--s-3);
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.console-reassurance-item {
-  display: grid;
-  grid-template-columns: 32px minmax(0, 1fr);
-  gap: var(--s-3);
-  align-items: start;
-  margin-top: 0;
-}
-
-.console-reassurance-icon {
-  display: inline-grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  border-radius: 8px;
-  border: 1px solid var(--icon-bay-border, var(--line));
-  background: var(--icon-bay-bg, var(--surface-alt));
-  color: var(--accent);
-}
-
-.console-reassurance-copy {
+.portal-section-copy {
   display: grid;
   gap: 2px;
 }
 
-.console-reassurance-copy strong {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--ink);
+.portal-section-copy h2 {
+  font-size: 19px;
+  letter-spacing: -0.025em;
 }
 
-.console-reassurance-copy span {
-  font-size: 13px;
-  line-height: 1.45;
+.portal-section-copy p {
+  font-size: 13.5px;
   color: var(--ink-muted);
 }
 
-/* Collapsible Diagnostics & endpoints disclosure anchored cleanly above the footer. */
-.console-diagnostics {
+/* Pillar 1: Connected Sites & Profiles visual app grid grouped by profile. */
+.portal-profile-group {
+  display: grid;
+  gap: var(--s-3);
+  padding: clamp(16px, 2vw, 22px);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--glass-bg);
+  box-shadow: var(--specular-inset), var(--shadow-sm);
+}
+
+.portal-profile-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-2) var(--s-3);
+  padding-bottom: var(--s-3);
+  border-bottom: 1px solid var(--line);
+}
+
+.portal-profile-id {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.portal-profile-id h3 {
+  font-size: 16px;
+  font-weight: 650;
+}
+
+.portal-badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.portal-site-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: var(--s-3);
+}
+
+.portal-site-card {
+  display: grid;
+  gap: 10px;
+  padding: 13px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  transition: border-color var(--dur-fast) var(--ease-out);
+}
+
+.portal-site-card:hover {
+  border-color: var(--line-strong);
+}
+
+.portal-site-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.portal-site-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  color: var(--ink-muted);
+  font: 12px/1.35 var(--font-mono);
+}
+
+/* Pillar 2: Nodes & 1-command BYO Tunnels beside HansOn Relay. */
+.portal-tunnel-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--s-3);
+}
+
+.portal-tunnel-card {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.portal-tunnel-card.is-featured {
+  border-color: var(--line-strong);
+  background: var(--surface-elevated);
+}
+
+.portal-tunnel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.portal-tunnel-cmd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 8px 7px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--well-bg);
+  box-shadow: var(--well-shadow);
+}
+
+.portal-tunnel-cmd code {
+  font-size: 12.5px;
+  color: var(--code-ink);
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+/* Pillar 3: AI Clients & Scoped Access Selector (None / Some / All non-protected). */
+.portal-client-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: var(--s-3);
+}
+
+.portal-client-card {
+  display: grid;
+  gap: 12px;
+  padding: 15px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.portal-client-scope {
+  display: grid;
+  gap: 6px;
+}
+
+.portal-scope-label {
+  font: 500 11.5px/1.2 var(--font-mono);
+  color: var(--ink-muted);
+}
+
+/* Pillar 4: Live Activity, Pending Approvals & Policy Rules (Auto / Ask / Block). */
+.portal-activity-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+  gap: var(--s-4);
+  align-items: start;
+}
+
+.portal-policy-list {
+  display: grid;
+  border-top: 1px solid var(--line);
+}
+
+.portal-policy-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 11px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.portal-policy-origin {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.portal-audit-list {
+  display: grid;
+  border-top: 1px solid var(--line);
+}
+
+.portal-audit-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+
+.portal-audit-detail {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.portal-audit-time {
+  font: 11.5px/1.2 var(--font-mono);
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+/* Pillar 5: Usage & Billing live relay meter and Free vs HansOn Relay cards. */
+.portal-usage-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--s-3);
+}
+
+.portal-stat-card {
+  display: grid;
+  gap: 8px;
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.portal-stat-label {
+  font: 500 12px/1.2 var(--font-mono);
+  color: var(--ink-muted);
+}
+
+.portal-stat-value {
+  font-family: var(--font-display);
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  color: var(--ink);
+}
+
+.portal-meter-track {
+  position: relative;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--well-bg);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+
+.portal-meter-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  width: var(--meter-pct, 0%);
+  transition: width 320ms var(--ease-out);
+}
+
+.portal-meter-fill[data-tone="warn"] {
+  background: var(--warm);
+}
+
+.portal-meter-fill[data-tone="danger"] {
+  background: var(--danger);
+}
+
+.portal-plans-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--s-4);
+}
+
+.portal-plan-card {
+  display: grid;
+  gap: var(--s-3);
+  padding: 20px 22px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  align-content: start;
+}
+
+.portal-plan-card.is-relay {
+  border-color: var(--line-strong);
+  background: var(--surface-elevated);
+  box-shadow: var(--specular-inset), var(--shadow-sm);
+}
+
+.portal-plan-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+  font-size: 13.5px;
+  color: var(--ink-muted);
+}
+
+.portal-plan-list li {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+}
+
+.portal-plan-list .hh-icon {
+  color: var(--accent);
+}
+
+/* Signed-out auth & OAuth glass surfaces. */
+.console-auth-card,
+.oauth-consent-card {
+  background: var(--glass-bg);
+  backdrop-filter: blur(var(--glass-blur));
+  -webkit-backdrop-filter: blur(var(--glass-blur));
+  border-color: var(--line);
+  box-shadow: var(--specular-inset), var(--shadow-sm);
+}
+
+.console-auth-card .segmented {
+  background: var(--well-bg);
+  box-shadow: var(--well-shadow);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .signin-card,
+  .console-status-bar,
+  .console-auth-card,
+  .oauth-consent-card,
+  .portal-profile-group,
+  .portal-plan-card.is-relay {
+    background: var(--surface);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+@supports not (backdrop-filter: blur(1px)) {
+  .signin-card,
+  .console-auth-card,
+  .oauth-consent-card {
+    background: var(--surface);
+  }
+}
+
+/* Compact collapsible utility disclosures (Data & Privacy + Diagnostics). */
+.portal-utility-stack {
+  display: grid;
+  gap: var(--s-2);
   margin-top: auto;
+}
+
+.console-diagnostics {
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
@@ -223,7 +742,7 @@
   border-top: 1px solid var(--line);
 }
 
-/* Signed-in workspace grids and recessed neumorphic-tactile form controls. */
+/* Recessed neumorphic-tactile form controls. */
 .console-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -255,8 +774,8 @@
   padding: 8px 11px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--line-strong);
-  background: var(--well-bg, var(--bg));
-  box-shadow: var(--well-shadow, inset 0 1px 2px rgba(0, 0, 0, 0.14));
+  background: var(--well-bg);
+  box-shadow: var(--well-shadow, var(--well-fallback-shadow));
   color: var(--ink);
   font-size: 14px;
   transition:
@@ -296,8 +815,8 @@
   padding: 8px 11px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--line);
-  background: var(--well-bg, var(--bg));
-  box-shadow: var(--well-shadow, none);
+  background: var(--well-bg);
+  box-shadow: var(--well-shadow);
   cursor: pointer;
   font-size: 13.5px;
 }
@@ -333,8 +852,9 @@
 }
 
 .console-notice.good {
-  border-color: color-mix(in srgb, var(--accent) 44%, var(--line));
-  background: var(--accent-wash);
+  border-color: var(--line-strong);
+  border-left: 3px solid var(--accent);
+  background: var(--surface-alt);
   color: var(--ink);
 }
 
@@ -366,7 +886,7 @@
 
 .cli-pair-card,
 .oauth-url-card {
-  border-color: color-mix(in srgb, var(--accent) 48%, var(--line));
+  border-color: var(--line-strong);
   background: var(--surface-elevated);
 }
 
@@ -398,11 +918,6 @@
   font-size: 13px;
   line-height: 1.45;
   overflow-x: auto;
-}
-
-.grant-form {
-  padding-bottom: var(--s-4);
-  border-bottom: 1px solid var(--line);
 }
 
 /* Lists and operational cards for nodes, pending approvals, policies, and OAuth clients. */
@@ -466,11 +981,20 @@
   font-size: 13px;
 }
 
-/* Responsive stacking for tablet and mobile viewports (390px target). */
+/* Responsive stacking for tablet and mobile viewports (375px-390px targets). */
 @media (max-width: 960px) {
-  .console-auth-grid,
-  .console-grid {
+  .console-grid,
+  .portal-tunnel-grid,
+  .portal-activity-grid,
+  .portal-usage-grid,
+  .portal-plans-grid,
+  .oauth-auth-split {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .oauth-auth-split .signin-card {
+    justify-self: stretch;
+    max-width: none;
   }
 }
 
@@ -479,7 +1003,7 @@
     min-height: 0;
   }
 
-  .console-diagnostics {
+  .portal-utility-stack {
     margin-top: 0;
   }
 }
@@ -491,6 +1015,16 @@
 
   .console-status-bar {
     padding: 10px 12px;
+  }
+
+  .portal-tabs {
+    overflow-x: auto;
+    flex-wrap: nowrap;
+    scrollbar-width: none;
+  }
+
+  .portal-tabs::-webkit-scrollbar {
+    display: none;
   }
 
   .field-row {

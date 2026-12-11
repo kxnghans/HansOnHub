@@ -506,7 +506,11 @@ export class ProfileBrowserLauncher {
     fs.mkdirSync(profileDir, { recursive: true });
 
     const cdpPort = await allocateFreeLoopbackPort();
-    const headless = options?.headless === true;
+    // Headed Chromium exits immediately on Linux without a display server, so default to
+    // headless there when the caller did not choose explicitly.
+    const displayless =
+      process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
+    const headless = options?.headless ?? displayless;
     const args = [
       `--user-data-dir=${profileDir}`,
       `--remote-debugging-address=${CDP_HOST}`,
@@ -590,6 +594,84 @@ export class ProfileBrowserLauncher {
 
     await this.connectAndCache(safeId, state);
     return state;
+  }
+
+  /**
+   * Attach to an external unmanaged Chromium instance listening on a loopback CDP URL
+   * without spawning or assuming process-kill ownership over the user's browser.
+   */
+  public async attachExternalCdp(
+    profileId: string,
+    cdpUrl: string
+  ): Promise<BrowserRuntimeState | null> {
+    const safeId = assertSafeProfileId(profileId);
+    const cached = this.getAttachedHandle(safeId);
+    if (cached) {
+      return cached.state;
+    }
+
+    let wsEndpoint = cdpUrl.trim();
+    let cdpPort = 9222;
+    try {
+      const parsed = new URL(wsEndpoint);
+      if (parsed.port) {
+        cdpPort = Number(parsed.port);
+      }
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        const probeRes = await fetch(`${wsEndpoint.replace(/\/+$/, "")}/json/version`, {
+          signal: AbortSignal.timeout(CDP_PROBE_TIMEOUT_MS),
+        });
+        if (!probeRes.ok) {
+          return null;
+        }
+        const parsedJson = CdpVersionResponseSchema.safeParse(await probeRes.json());
+        if (!parsedJson.success) {
+          return null;
+        }
+        wsEndpoint = parsedJson.data.webSocketDebuggerUrl;
+      }
+    } catch {
+      return null;
+    }
+
+    const state: BrowserRuntimeState = {
+      profileId: safeId,
+      pid: 0,
+      cdpPort,
+      wsEndpoint,
+      executablePath: "external-cdp",
+      headless: false,
+      startedAt: new Date().toISOString(),
+    };
+
+    try {
+      await this.connectAndCache(safeId, state);
+      return state;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Disconnect only this daemon's Playwright CDP client for `profileId` without terminating
+   * the underlying Chromium process (used for unlinking unmanaged external profiles).
+   */
+  public async detachProfile(profileId: string): Promise<void> {
+    const safeId = assertSafeProfileId(profileId);
+    const handle = this.handles.get(safeId);
+    this.handles.delete(safeId);
+    if (handle) {
+      try {
+        if (handle.browser.isConnected()) {
+          await handle.browser.close();
+        }
+      } catch {
+        // Ignore already-closed connections.
+      }
+    }
+    for (const cb of this.onDisconnectCallbacks) {
+      cb(safeId);
+    }
   }
 
   /**

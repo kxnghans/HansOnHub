@@ -85,6 +85,35 @@ export function resolveCloudConfig(env: NodeJS.ProcessEnv = process.env): CloudC
   return inspection.config;
 }
 
+export interface CloudSyncGapStatus {
+  readonly syncGap: boolean;
+  readonly relaySecretConfigured: boolean;
+  readonly cloudAccessTokenConfigured: boolean;
+  readonly hint: string | null;
+}
+
+export const CLOUD_SYNC_GAP_HINT =
+  'relaySecret is configured without cloudAccessToken; remote console origin grants and pause toggles will not sync locally. Run "hansonhub login" to repair cloud sync.';
+
+/**
+ * Detect the half-configured relay sync gap where `relaySecret` is active without a
+ * `cloudAccessToken` (`HANSONHUB_ACCESS_TOKEN`), meaning remote MCP traffic flows over
+ * the relay while remote console grants/pauses cannot reconcile down to the local daemon.
+ */
+export function detectCloudSyncGap(env: NodeJS.ProcessEnv = process.env): CloudSyncGapStatus {
+  const relaySecretConfigured = readTrimmedEnv(env, "HANSONHUB_RELAY_SECRET").length > 0;
+  const cloudAccessTokenConfigured =
+    readTrimmedEnv(env, "HANSONHUB_ACCESS_TOKEN").length > 0 ||
+    readTrimmedEnv(env, "HANSONHUB_CLOUD_ACCESS_TOKEN").length > 0;
+  const syncGap = relaySecretConfigured && !cloudAccessTokenConfigured;
+  return {
+    syncGap,
+    relaySecretConfigured,
+    cloudAccessTokenConfigured,
+    hint: syncGap ? CLOUD_SYNC_GAP_HINT : null,
+  };
+}
+
 /**
  * Build a strictly secret-free `CloudSyncStatus` view suitable for CLI output and diagnostics.
  * Never exposes `supabaseAnonKey` or raw bearer tokens.

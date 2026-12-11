@@ -3,28 +3,37 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import type {
   AppendAuditParams,
   CreateApprovalParams,
+  CreateProfileParams,
   GrantPolicyParams,
   IStateStore,
+  UpdateProfileParams,
 } from "../contracts/interfaces";
 import {
+  ActionRuleMapSchema,
+  ClientScopeModeSchema,
   DisplayNameSchema,
   HansonError,
   InteractActionTypeSchema,
   InteractModeSchema,
+  ProfileBrowseModeSchema,
   SafeIdentifierSchema,
   parseCanonicalOrigin,
+  parseLoopbackCdpUrl,
 } from "../contracts/schemas";
 import type {
+  ActionRuleMap,
   ApprovalStatus,
   AuditDecision,
   AuditLogRecord,
   ClientRecord,
+  ClientScopeMode,
   CreatedClientResult,
   InteractActionType,
   InteractMode,
   NodeSettings,
   OriginPolicyRecord,
   PrivacyExport,
+  ProfileBrowseMode,
   ProfileRecord,
   WriteApprovalRecord,
 } from "../contracts/types";
@@ -49,6 +58,12 @@ interface ProfileRow {
   user_data_dir: string;
   created_at: string;
   updated_at: string;
+  auto_launch: number;
+  is_protected: number;
+  browse_mode: ProfileBrowseMode;
+  staging_enabled: number;
+  unmanaged: number;
+  cdp_url: string | null;
 }
 
 interface ClientRow {
@@ -57,6 +72,7 @@ interface ClientRow {
   token_prefix: string;
   created_at: string;
   revoked_at: string | null;
+  scope_mode: ClientScopeMode;
 }
 
 interface ClientAuthRow extends ClientRow {
@@ -70,6 +86,7 @@ interface OriginPolicyRow {
   origin: string;
   read_allowed: number;
   interact_mode: InteractMode;
+  action_rules_json: string;
   created_at: string;
   updated_at: string;
   expires_at: string | null;
@@ -104,6 +121,8 @@ interface AuditLogRow {
 
 interface NodeSettingsRow {
   telemetry_enabled: number;
+  paused: number;
+  default_action_rules_json: string;
   updated_at: string;
 }
 
@@ -148,6 +167,18 @@ function sanitizeAuditField(value: string, fallback: string): string {
   return scrubbed.slice(0, MAX_AUDIT_FIELD_LENGTH);
 }
 
+function parseActionRulesJson(raw: string | null | undefined): ActionRuleMap {
+  if (!raw || raw.trim() === "" || raw.trim() === "{}") {
+    return {};
+  }
+  try {
+    const parsed = ActionRuleMapSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : {};
+  } catch {
+    return {};
+  }
+}
+
 function mapProfileRow(row: ProfileRow): ProfileRecord {
   return {
     id: row.id,
@@ -155,6 +186,12 @@ function mapProfileRow(row: ProfileRow): ProfileRecord {
     userDataDir: row.user_data_dir,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    autoLaunch: row.auto_launch === 1,
+    isProtected: row.is_protected === 1,
+    browseMode: row.browse_mode,
+    stagingEnabled: row.staging_enabled === 1,
+    unmanaged: row.unmanaged === 1,
+    cdpUrl: row.cdp_url,
   };
 }
 
@@ -165,6 +202,7 @@ function mapClientRow(row: ClientRow): ClientRecord {
     tokenPrefix: row.token_prefix,
     createdAt: row.created_at,
     revokedAt: row.revoked_at,
+    scopeMode: row.scope_mode,
   };
 }
 
@@ -176,6 +214,7 @@ function mapPolicyRow(row: OriginPolicyRow): OriginPolicyRecord {
     origin: row.origin,
     readAllowed: row.read_allowed === 1,
     interactMode: row.interact_mode,
+    actionRules: parseActionRulesJson(row.action_rules_json),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     expiresAt: row.expires_at,
@@ -234,7 +273,8 @@ export class SqliteStateStore implements IStateStore {
   public listProfiles(): ProfileRecord[] {
     const rows = this.db
       .query<ProfileRow, []>(
-        `SELECT id, name, user_data_dir, created_at, updated_at
+        `SELECT id, name, user_data_dir, created_at, updated_at,
+                auto_launch, is_protected, browse_mode, staging_enabled, unmanaged, cdp_url
          FROM profiles
          ORDER BY created_at ASC`
       )
@@ -246,7 +286,8 @@ export class SqliteStateStore implements IStateStore {
     // Prefer exact primary-key match; fall back to case-insensitive lookup for legacy mixed-case rows.
     const exact = this.db
       .query<ProfileRow, [string]>(
-        `SELECT id, name, user_data_dir, created_at, updated_at
+        `SELECT id, name, user_data_dir, created_at, updated_at,
+                auto_launch, is_protected, browse_mode, staging_enabled, unmanaged, cdp_url
          FROM profiles
          WHERE id = ?`
       )
@@ -257,7 +298,8 @@ export class SqliteStateStore implements IStateStore {
 
     const caseFolded = this.db
       .query<ProfileRow, [string]>(
-        `SELECT id, name, user_data_dir, created_at, updated_at
+        `SELECT id, name, user_data_dir, created_at, updated_at,
+                auto_launch, is_protected, browse_mode, staging_enabled, unmanaged, cdp_url
          FROM profiles
          WHERE lower(id) = lower(?)
          ORDER BY id ASC
@@ -267,7 +309,7 @@ export class SqliteStateStore implements IStateStore {
     return caseFolded ? mapProfileRow(caseFolded) : null;
   }
 
-  public createProfile(params: { id?: string; name: string; userDataDir: string }): ProfileRecord {
+  public createProfile(params: CreateProfileParams): ProfileRecord {
     const parsedName = DisplayNameSchema.safeParse(params.name);
     if (!parsedName.success) {
       throw new HansonError("VALIDATION_ERROR", "Profile name must be 1-80 characters");
@@ -283,6 +325,24 @@ export class SqliteStateStore implements IStateStore {
     if (!parsedId.success) {
       throw new HansonError("VALIDATION_ERROR", "Profile id contains invalid characters");
     }
+
+    const parsedBrowseMode = ProfileBrowseModeSchema.safeParse(params.browseMode ?? "locked");
+    if (!parsedBrowseMode.success) {
+      throw new HansonError("VALIDATION_ERROR", "Invalid browseMode value");
+    }
+
+    const isProtected = params.isProtected === true;
+    if (isProtected && parsedBrowseMode.data === "open_browsing") {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "Protected profiles cannot enable open_browsing mode"
+      );
+    }
+
+    const normalizedCdpUrl =
+      params.cdpUrl !== undefined && params.cdpUrl !== null && params.cdpUrl.trim().length > 0
+        ? parseLoopbackCdpUrl(params.cdpUrl)
+        : null;
 
     if (this.getProfile(parsedId.data)) {
       throw new HansonError("PROFILE_ALREADY_EXISTS", `Profile '${parsedId.data}' already exists`);
@@ -301,13 +361,31 @@ export class SqliteStateStore implements IStateStore {
     }
 
     const now = nowIso();
+    const autoLaunch = params.autoLaunch === true;
+    const stagingEnabled = params.stagingEnabled === true;
+    const unmanaged = params.unmanaged === true;
+
     try {
       this.db
         .query(
-          `INSERT INTO profiles (id, name, user_data_dir, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?)`
+          `INSERT INTO profiles
+            (id, name, user_data_dir, created_at, updated_at,
+             auto_launch, is_protected, browse_mode, staging_enabled, unmanaged, cdp_url)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
-        .run(parsedId.data, parsedName.data, userDataDir, now, now);
+        .run(
+          parsedId.data,
+          parsedName.data,
+          userDataDir,
+          now,
+          now,
+          autoLaunch ? 1 : 0,
+          isProtected ? 1 : 0,
+          parsedBrowseMode.data,
+          stagingEnabled ? 1 : 0,
+          unmanaged ? 1 : 0,
+          normalizedCdpUrl
+        );
     } catch (err) {
       const msg = err instanceof Error ? err.message : "";
       if (msg.includes("UNIQUE") || msg.includes("PRIMARY KEY")) {
@@ -322,6 +400,80 @@ export class SqliteStateStore implements IStateStore {
       userDataDir,
       createdAt: now,
       updatedAt: now,
+      autoLaunch,
+      isProtected,
+      browseMode: parsedBrowseMode.data,
+      stagingEnabled,
+      unmanaged,
+      cdpUrl: normalizedCdpUrl,
+    };
+  }
+
+  public updateProfile(profileId: string, patch: UpdateProfileParams): ProfileRecord {
+    const existing = this.getProfile(profileId);
+    if (!existing) {
+      throw new HansonError("PROFILE_NOT_FOUND", `Profile '${profileId}' not found`);
+    }
+
+    let nextName = existing.name;
+    if (patch.name !== undefined) {
+      const parsedName = DisplayNameSchema.safeParse(patch.name);
+      if (!parsedName.success) {
+        throw new HansonError("VALIDATION_ERROR", "Profile name must be 1-80 characters");
+      }
+      nextName = parsedName.data;
+    }
+
+    const nextAutoLaunch =
+      patch.autoLaunch !== undefined ? patch.autoLaunch : (existing.autoLaunch ?? false);
+    const nextProtected =
+      patch.isProtected !== undefined ? patch.isProtected : (existing.isProtected ?? false);
+    const nextStagingEnabled =
+      patch.stagingEnabled !== undefined
+        ? patch.stagingEnabled
+        : (existing.stagingEnabled ?? false);
+
+    let nextBrowseMode: ProfileBrowseMode = existing.browseMode ?? "locked";
+    if (patch.browseMode !== undefined) {
+      const parsedBrowseMode = ProfileBrowseModeSchema.safeParse(patch.browseMode);
+      if (!parsedBrowseMode.success) {
+        throw new HansonError("VALIDATION_ERROR", "Invalid browseMode value");
+      }
+      nextBrowseMode = parsedBrowseMode.data;
+    }
+
+    if (nextProtected && nextBrowseMode === "open_browsing") {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "Protected profiles cannot enable open_browsing mode"
+      );
+    }
+
+    const updatedAt = nowIso();
+    this.db
+      .query(
+        `UPDATE profiles
+         SET name = ?, auto_launch = ?, is_protected = ?, browse_mode = ?, staging_enabled = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        nextName,
+        nextAutoLaunch ? 1 : 0,
+        nextProtected ? 1 : 0,
+        nextBrowseMode,
+        nextStagingEnabled ? 1 : 0,
+        updatedAt,
+        existing.id
+      );
+
+    return {
+      ...existing,
+      name: nextName,
+      autoLaunch: nextAutoLaunch,
+      isProtected: nextProtected,
+      browseMode: nextBrowseMode,
+      stagingEnabled: nextStagingEnabled,
+      updatedAt,
     };
   }
 
@@ -340,7 +492,7 @@ export class SqliteStateStore implements IStateStore {
   public listClients(): ClientRecord[] {
     const rows = this.db
       .query<ClientRow, []>(
-        `SELECT id, name, token_prefix, created_at, revoked_at
+        `SELECT id, name, token_prefix, created_at, revoked_at, scope_mode
          FROM clients
          ORDER BY created_at ASC`
       )
@@ -351,7 +503,7 @@ export class SqliteStateStore implements IStateStore {
   public getClient(clientId: string): ClientRecord | null {
     const row = this.db
       .query<ClientRow, [string]>(
-        `SELECT id, name, token_prefix, created_at, revoked_at
+        `SELECT id, name, token_prefix, created_at, revoked_at, scope_mode
          FROM clients
          WHERE id = ?`
       )
@@ -359,10 +511,15 @@ export class SqliteStateStore implements IStateStore {
     return row ? mapClientRow(row) : null;
   }
 
-  public createClient(name: string): CreatedClientResult {
+  public createClient(name: string, scopeMode: ClientScopeMode = "none"): CreatedClientResult {
     const parsedName = DisplayNameSchema.safeParse(name);
     if (!parsedName.success) {
       throw new HansonError("VALIDATION_ERROR", "Client name must be 1-80 characters");
+    }
+
+    const parsedScope = ClientScopeModeSchema.safeParse(scopeMode);
+    if (!parsedScope.success) {
+      throw new HansonError("VALIDATION_ERROR", "Invalid client scopeMode value");
     }
 
     const id = `cli_${randomHex(8)}`;
@@ -373,10 +530,10 @@ export class SqliteStateStore implements IStateStore {
 
     this.db
       .query(
-        `INSERT INTO clients (id, name, token_prefix, token_hash, created_at, revoked_at)
-         VALUES (?, ?, ?, ?, ?, NULL)`
+        `INSERT INTO clients (id, name, token_prefix, token_hash, created_at, revoked_at, scope_mode)
+         VALUES (?, ?, ?, ?, ?, NULL, ?)`
       )
-      .run(id, parsedName.data, tokenPrefix, tokenHash, createdAt);
+      .run(id, parsedName.data, tokenPrefix, tokenHash, createdAt, parsedScope.data);
 
     return {
       client: {
@@ -385,8 +542,79 @@ export class SqliteStateStore implements IStateStore {
         tokenPrefix,
         createdAt,
         revokedAt: null,
+        scopeMode: parsedScope.data,
       },
       token,
+    };
+  }
+
+  /**
+   * Rotate a local client's SHA-256 bearer token hash in place, immediately invalidating the
+   * prior token while preserving existing origin policies, client scope, and audit continuity.
+   */
+  public rotateClientToken(clientId: string): CreatedClientResult {
+    const existing = this.getClient(clientId);
+    if (!existing) {
+      throw new HansonError("CLIENT_NOT_FOUND", `Client '${clientId}' not found`);
+    }
+    if (existing.revokedAt !== null) {
+      throw new HansonError(
+        "FORBIDDEN",
+        `Client '${clientId}' is revoked and cannot rotate tokens`
+      );
+    }
+    if (existing.tokenPrefix === "oauth") {
+      throw new HansonError(
+        "FORBIDDEN",
+        "OAuth-managed external clients cannot rotate local bearer tokens"
+      );
+    }
+
+    const token = generateClientToken();
+    const tokenPrefix = token.slice(0, TOKEN_DISPLAY_PREFIX_LENGTH);
+    const tokenHash = sha256Hex(token);
+
+    this.db
+      .query(
+        `UPDATE clients
+         SET token_prefix = ?, token_hash = ?
+         WHERE id = ? AND revoked_at IS NULL`
+      )
+      .run(tokenPrefix, tokenHash, existing.id);
+
+    return {
+      client: {
+        ...existing,
+        tokenPrefix,
+      },
+      token,
+    };
+  }
+
+  /**
+   * Update a client's profile scope mode (`none` | `some` | `all_non_protected`).
+   */
+  public setClientScope(clientId: string, scopeMode: ClientScopeMode): ClientRecord {
+    const parsedScope = ClientScopeModeSchema.safeParse(scopeMode);
+    if (!parsedScope.success) {
+      throw new HansonError("VALIDATION_ERROR", "Invalid client scopeMode value");
+    }
+
+    const existing = this.getClient(clientId);
+    if (!existing) {
+      throw new HansonError("CLIENT_NOT_FOUND", `Client '${clientId}' not found`);
+    }
+    if (existing.revokedAt !== null) {
+      throw new HansonError("FORBIDDEN", `Client '${clientId}' is revoked`);
+    }
+
+    this.db
+      .query(`UPDATE clients SET scope_mode = ? WHERE id = ?`)
+      .run(parsedScope.data, existing.id);
+
+    return {
+      ...existing,
+      scopeMode: parsedScope.data,
     };
   }
 
@@ -415,8 +643,8 @@ export class SqliteStateStore implements IStateStore {
     // INSERT OR IGNORE avoids concurrent first-request races and never overwrites a revoked row.
     this.db
       .query(
-        `INSERT OR IGNORE INTO clients (id, name, token_prefix, token_hash, created_at, revoked_at)
-         VALUES (?, ?, 'oauth', ?, ?, NULL)`
+        `INSERT OR IGNORE INTO clients (id, name, token_prefix, token_hash, created_at, revoked_at, scope_mode)
+         VALUES (?, ?, 'oauth', ?, ?, NULL, 'none')`
       )
       .run(parsedId.data, safeName, placeholderHash, createdAt);
 
@@ -445,7 +673,7 @@ export class SqliteStateStore implements IStateStore {
     // Narrow candidate rows by indexed prefix, then verify digest in constant time.
     const candidates = this.db
       .query<ClientAuthRow, [string]>(
-        `SELECT id, name, token_prefix, token_hash, created_at, revoked_at
+        `SELECT id, name, token_prefix, token_hash, created_at, revoked_at, scope_mode
          FROM clients
          WHERE token_prefix = ? AND revoked_at IS NULL`
       )
@@ -534,7 +762,7 @@ export class SqliteStateStore implements IStateStore {
     const rows = this.db
       .query<OriginPolicyRow, string[]>(
         `SELECT p.id, p.client_id, p.profile_id, p.origin, p.read_allowed, p.interact_mode,
-                p.created_at, p.updated_at, p.expires_at, p.revoked_at
+                p.action_rules_json, p.created_at, p.updated_at, p.expires_at, p.revoked_at
          FROM origin_policies p
          INNER JOIN clients c ON c.id = p.client_id
          ${whereClause}
@@ -558,7 +786,7 @@ export class SqliteStateStore implements IStateStore {
     const row = this.db
       .query<OriginPolicyRow, [string, string, string, string]>(
         `SELECT id, client_id, profile_id, origin, read_allowed, interact_mode,
-                created_at, updated_at, expires_at, revoked_at
+                action_rules_json, created_at, updated_at, expires_at, revoked_at
          FROM origin_policies
          WHERE client_id = ?
            AND profile_id = ?
@@ -588,6 +816,15 @@ export class SqliteStateStore implements IStateStore {
       throw new HansonError("VALIDATION_ERROR", "Invalid interactMode value");
     }
 
+    let actionRulesJson = "{}";
+    if (params.actionRules !== undefined) {
+      const parsedRules = ActionRuleMapSchema.safeParse(params.actionRules);
+      if (!parsedRules.success) {
+        throw new HansonError("VALIDATION_ERROR", "Invalid actionRules map");
+      }
+      actionRulesJson = JSON.stringify(parsedRules.data);
+    }
+
     let expiresAt: string | null = null;
     if (params.expiresAt !== undefined && params.expiresAt !== null) {
       const parsedDate = new Date(params.expiresAt);
@@ -605,19 +842,20 @@ export class SqliteStateStore implements IStateStore {
     const row = this.db
       .query<
         OriginPolicyRow,
-        [string, string, string, string, number, string, string, string, string | null]
+        [string, string, string, string, number, string, string, string, string, string | null]
       >(
         `INSERT INTO origin_policies
-          (id, client_id, profile_id, origin, read_allowed, interact_mode, created_at, updated_at, expires_at, revoked_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+          (id, client_id, profile_id, origin, read_allowed, interact_mode, action_rules_json, created_at, updated_at, expires_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
          ON CONFLICT(client_id, profile_id, origin) DO UPDATE SET
            read_allowed = excluded.read_allowed,
            interact_mode = excluded.interact_mode,
+           action_rules_json = excluded.action_rules_json,
            updated_at = excluded.updated_at,
            expires_at = excluded.expires_at,
            revoked_at = NULL
          RETURNING id, client_id, profile_id, origin, read_allowed, interact_mode,
-                   created_at, updated_at, expires_at, revoked_at`
+                   action_rules_json, created_at, updated_at, expires_at, revoked_at`
       )
       .get(
         candidateId,
@@ -626,6 +864,7 @@ export class SqliteStateStore implements IStateStore {
         canonicalOrigin,
         readInt,
         parsedMode.data,
+        actionRulesJson,
         now,
         now,
         expiresAt
@@ -952,7 +1191,7 @@ export class SqliteStateStore implements IStateStore {
   public getSettings(): NodeSettings {
     const row = this.db
       .query<NodeSettingsRow, []>(
-        `SELECT telemetry_enabled, updated_at
+        `SELECT telemetry_enabled, paused, default_action_rules_json, updated_at
          FROM node_settings
          WHERE id = 1`
       )
@@ -962,32 +1201,79 @@ export class SqliteStateStore implements IStateStore {
       const updatedAt = nowIso();
       this.db
         .query(
-          `INSERT OR IGNORE INTO node_settings (id, telemetry_enabled, updated_at)
-           VALUES (1, 0, ?)`
+          `INSERT OR IGNORE INTO node_settings (id, telemetry_enabled, paused, default_action_rules_json, updated_at)
+           VALUES (1, 0, 0, '{}', ?)`
         )
         .run(updatedAt);
-      return { telemetryEnabled: false, updatedAt };
+      return { telemetryEnabled: false, paused: false, defaultActionRules: {}, updatedAt };
     }
 
     return {
       telemetryEnabled: row.telemetry_enabled === 1,
+      paused: row.paused === 1,
+      defaultActionRules: parseActionRulesJson(row.default_action_rules_json),
       updatedAt: row.updated_at,
     };
   }
 
   public setTelemetryEnabled(enabled: boolean): NodeSettings {
+    const current = this.getSettings();
     const updatedAt = nowIso();
     const flag = enabled ? 1 : 0;
 
     this.db
       .query(
-        `INSERT INTO node_settings (id, telemetry_enabled, updated_at)
-         VALUES (1, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET telemetry_enabled = excluded.telemetry_enabled, updated_at = excluded.updated_at`
+        `UPDATE node_settings
+         SET telemetry_enabled = ?, updated_at = ?
+         WHERE id = 1`
       )
       .run(flag, updatedAt);
 
-    return { telemetryEnabled: enabled, updatedAt };
+    return { ...current, telemetryEnabled: enabled, updatedAt };
+  }
+
+  public getPaused(): boolean {
+    return this.getSettings().paused === true;
+  }
+
+  public setPaused(paused: boolean): NodeSettings {
+    const current = this.getSettings();
+    const updatedAt = nowIso();
+    const flag = paused ? 1 : 0;
+
+    this.db
+      .query(
+        `UPDATE node_settings
+         SET paused = ?, updated_at = ?
+         WHERE id = 1`
+      )
+      .run(flag, updatedAt);
+
+    return { ...current, paused, updatedAt };
+  }
+
+  public getDefaultActionRules(): ActionRuleMap {
+    return this.getSettings().defaultActionRules ?? {};
+  }
+
+  public setDefaultActionRules(rules: ActionRuleMap): NodeSettings {
+    const parsed = ActionRuleMapSchema.safeParse(rules);
+    if (!parsed.success) {
+      throw new HansonError("VALIDATION_ERROR", "Invalid defaultActionRules map");
+    }
+
+    const current = this.getSettings();
+    const updatedAt = nowIso();
+
+    this.db
+      .query(
+        `UPDATE node_settings
+         SET default_action_rules_json = ?, updated_at = ?
+         WHERE id = 1`
+      )
+      .run(JSON.stringify(parsed.data), updatedAt);
+
+    return { ...current, defaultActionRules: parsed.data, updatedAt };
   }
 
   public exportPrivacyData(homeDir: string): PrivacyExport {
@@ -1014,7 +1300,7 @@ export class SqliteStateStore implements IStateStore {
       this.db
         .query(
           `UPDATE node_settings
-           SET telemetry_enabled = 0, updated_at = ?
+           SET telemetry_enabled = 0, paused = 0, default_action_rules_json = '{}', updated_at = ?
            WHERE id = 1`
         )
         .run(nowIso());

@@ -38,7 +38,7 @@ describe("openDatabase", () => {
       expect(journalMode?.journal_mode.toLowerCase()).toBe("wal");
       expect(foreignKeys?.foreign_keys).toBe(1);
       expect(busyTimeout?.timeout).toBe(5000);
-      expect(userVersion?.user_version).toBe(1);
+      expect(userVersion?.user_version).toBe(2);
 
       const tables = db
         .query<{ name: string }, []>(

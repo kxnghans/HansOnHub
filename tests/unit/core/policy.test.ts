@@ -2,14 +2,14 @@ import { describe, expect, it } from "bun:test";
 import { PolicyEvaluator, SqliteStateStore } from "../../../src/core";
 
 describe("PolicyEvaluator", () => {
-  it("normalizes canonical origins and rejects non-HTTP(S) schemes and embedded credentials", () => {
+  it("normalizes canonical origins, hard-blocks SSRF loopback/private IPs by default, and allows loopback only with explicit opt-in", () => {
     const store = new SqliteStateStore(":memory:");
     const policy = new PolicyEvaluator(store);
+    const prevAllowLoopback = process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS;
 
     try {
+      delete process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS;
       expect(policy.normalizeOrigin("HTTPS://Example.COM:443/a/b?c=1#d")).toBe("https://example.com");
-      expect(policy.normalizeOrigin("http://127.0.0.1:80/test")).toBe("http://127.0.0.1");
-      expect(policy.normalizeOrigin("http://127.0.0.1:4321/api")).toBe("http://127.0.0.1:4321");
 
       const rejectedUrls = [
         "file:///C:/Windows/System32/drivers/etc/hosts",
@@ -27,7 +27,70 @@ describe("PolicyEvaluator", () => {
       for (const candidate of rejectedUrls) {
         expect(policy.normalizeOrigin(candidate)).toBeNull();
       }
+
+      // Default SSRF hard-blocking: loopback, unspecified, RFC 1918, link-local, IPv6 ULA/link-local, IPv4-mapped.
+      const ssrfBlockedByDefault = [
+        "http://localhost:3000/app",
+        "http://sub.localhost/api",
+        "http://127.0.0.1:80/test",
+        "http://127.0.0.1:4321/api",
+        "http://[::1]:8080/admin",
+        "http://0.0.0.0:8080/",
+        "http://10.0.0.1/internal",
+        "http://172.16.0.1/internal",
+        "http://172.31.255.254/internal",
+        "http://192.168.1.1/router",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[fe80::1]/link-local",
+        "http://[fc00::1]/ula",
+        "http://[fd12:3456::1]/ula",
+        "http://[::ffff:127.0.0.1]/mapped-loopback",
+        "http://[::ffff:192.168.1.10]/mapped-private",
+      ];
+
+      const profile = store.createProfile({
+        id: "ssrf-prof",
+        name: "SSRF Test",
+        userDataDir: "/tmp/profiles/ssrf-prof",
+      });
+      const { client } = store.createClient("SSRF Tester");
+
+      for (const candidate of ssrfBlockedByDefault) {
+        expect(policy.normalizeOrigin(candidate)).toBeNull();
+        const decision = policy.evaluateNavigation(client.id, profile.id, candidate);
+        expect(decision.allowed).toBe(false);
+        expect(decision.reasonCode).toBe("SSRF_BLOCKED");
+      }
+
+      // Explicit local dev/E2E opt-in allows ONLY loopback while keeping private/link-local blocked.
+      process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS = "1";
+      expect(policy.normalizeOrigin("http://127.0.0.1:80/test")).toBe("http://127.0.0.1");
+      expect(policy.normalizeOrigin("http://127.0.0.1:4321/api")).toBe("http://127.0.0.1:4321");
+      expect(policy.normalizeOrigin("http://localhost:3000/app")).toBe("http://localhost:3000");
+      expect(policy.normalizeOrigin("http://[::1]:8080/app")).toBe("http://[::1]:8080");
+
+      const stillBlockedPrivate = [
+        "http://0.0.0.0:8080/",
+        "http://10.0.0.1/internal",
+        "http://172.16.0.1/internal",
+        "http://192.168.1.1/router",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[fe80::1]/link-local",
+        "http://[fc00::1]/ula",
+        "http://[::ffff:192.168.1.10]/mapped-private",
+      ];
+      for (const candidate of stillBlockedPrivate) {
+        expect(policy.normalizeOrigin(candidate)).toBeNull();
+        expect(policy.evaluateNavigation(client.id, profile.id, candidate).reasonCode).toBe(
+          "SSRF_BLOCKED"
+        );
+      }
     } finally {
+      if (prevAllowLoopback === undefined) {
+        delete process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS;
+      } else {
+        process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS = prevAllowLoopback;
+      }
       store.close();
     }
   });

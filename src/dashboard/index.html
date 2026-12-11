@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Overview | HansOnHub Guest Console</title>
+    <title>Overview | HansOnHub Local Console</title>
     <link
       rel="icon"
       type="image/svg+xml"
@@ -35,6 +35,15 @@
               <option value="session-lab">Session Lab</option>
             </select>
           </div>
+
+          <button
+            id="pause-all-btn"
+            class="button small"
+            type="button"
+            aria-pressed="false"
+          >
+            Pause all
+          </button>
 
           <button id="refresh-all-btn" class="button small" type="button">
             Refresh
@@ -127,6 +136,23 @@
       </aside>
 
       <main id="main-content" class="console-main" tabindex="-1">
+        <div id="sync-gap-banner" class="panel warning-banner is-hidden" role="alert">
+          <div class="warning-banner-body">
+            <div class="heading-row">
+              <h2 id="sync-gap-title">Cloud sync repair needed</h2>
+              <span class="badge warn">Sync gap</span>
+            </div>
+            <p id="sync-gap-copy" class="muted">
+              Relay secret is active without a cloud access token. Remote console origin grants and pause toggles will not sync locally until you run <code>hansonhub login</code>.
+            </p>
+          </div>
+          <div class="actions">
+            <button id="copy-sync-fix-btn" class="button small primary" type="button">
+              Copy hansonhub login
+            </button>
+          </div>
+        </div>
+
         <!-- View 1: Overview -->
         <section id="panel-overview" class="tab-panel" role="tabpanel" aria-labelledby="tab-overview">
           <div class="page-intro">
@@ -176,7 +202,7 @@
                 <dl class="key-values">
                   <div>
                     <dt>Mode</dt>
-                    <dd>Guest mode (loopback only)</dd>
+                    <dd id="runtime-mode-text">Local loopback</dd>
                   </div>
                   <div>
                     <dt>Endpoint</dt>
@@ -319,9 +345,9 @@
           <div id="token-banner" class="panel token-banner is-hidden" role="alert">
             <div class="token-banner-body">
               <div class="heading-row">
-                <h2>MCP client token</h2>
+                <h2 id="token-banner-title">MCP client token</h2>
               </div>
-              <p class="muted">
+              <p id="token-banner-copy" class="muted">
                 Copy this token now. HansOnHub stores only its SHA-256 hash and shows it once.
               </p>
               <code id="created-token-value" class="token-box"></code>
@@ -426,11 +452,11 @@
                   </label>
 
                   <label class="field">
-                    <span class="field-label">Write access</span>
+                    <span class="field-label">Write policy (Auto / Ask / Block)</span>
                     <select id="policy-interact-select" name="interactMode">
-                      <option value="deny">Deny writes (read only)</option>
-                      <option value="approve" selected>Require approval</option>
-                      <option value="allow">Allow unattended writes</option>
+                      <option value="deny">Block (Deny writes — read only)</option>
+                      <option value="approve" selected>Ask (1-tap human approval)</option>
+                      <option value="allow">Auto (Always allow writes)</option>
                     </select>
                   </label>
 
@@ -465,6 +491,17 @@
                     <button class="button primary" type="submit">Save grant</button>
                   </div>
                 </form>
+              </article>
+
+              <article class="panel">
+                <div class="heading-row">
+                  <h2>Default action policy</h2>
+                  <span class="badge">Auto / Ask / Block</span>
+                </div>
+                <p class="muted">
+                  Baseline rules applied across clients. Agents can never self-upgrade Ask to Auto or bypass Block.
+                </p>
+                <div id="default-policy-rules-list" class="items"></div>
               </article>
             </section>
           </div>
@@ -554,7 +591,7 @@
                   </div>
                   <div>
                     <dt>Cloud control plane</dt>
-                    <dd>Guest mode sends no control-plane requests.</dd>
+                    <dd>Local mode sends zero control-plane requests unless you sign in.</dd>
                   </div>
                   <div>
                     <dt>Audit log</dt>
@@ -597,14 +634,14 @@
               </article>
 
               <article class="panel danger-panel">
-                <h2>Reset guest data</h2>
+                <h2>Reset local data</h2>
                 <p class="muted">
                   Stops profile browsers and deletes local browser data, clients, grants, approvals,
                   and audit history.
                 </p>
                 <div class="actions">
                   <button id="open-reset-modal-btn" class="button danger-solid" type="button">
-                    Reset guest data
+                    Reset local data
                   </button>
                 </div>
               </article>
@@ -647,7 +684,7 @@
       aria-labelledby="auth-modal-title"
     >
       <div class="modal-card panel">
-        <h2 id="auth-modal-title">Sign in to the Guest Console</h2>
+        <h2 id="auth-modal-title">Sign in to HansOnHub Local Console</h2>
         <p class="muted">
           Paste the admin token from your CLI output or <code>admin.token</code> file.
         </p>
@@ -680,7 +717,7 @@
       aria-labelledby="reset-modal-title"
     >
       <div class="modal-card panel danger-panel">
-        <h2 id="reset-modal-title">Reset guest data</h2>
+        <h2 id="reset-modal-title">Reset local data</h2>
         <p class="muted">
           This deletes local browser profiles and their data, clients, grants, approvals, and audit
           history. Type <code>RESET_LOCAL_DATA</code> to confirm.

@@ -361,10 +361,22 @@ export function createSearchWidget({ onNavigate, onAction } = {}) {
         appendHighlighted(titleNode, item.title, result.query);
 
         const snippetSource = result.isRecommended
-          ? item.subtitle
-          : smartSnippet(`${item.subtitle}. ${item.description}`, result.query, 98);
+          ? smartSnippet(item.subtitle, "", 76)
+          : smartSnippet(`${item.subtitle}. ${item.description}`, result.query, 88);
         const snippetNode = el("span", { className: "hh-search-item-snippet" });
         appendHighlighted(snippetNode, snippetSource, result.query);
+
+        /* Suppress redundant type badges that merely repeat the group heading (Page, MCP Tool, Guide, etc.). */
+        const redundantBadges = new Set([
+          "Page",
+          "MCP Tool",
+          "Guide",
+          "Recipe",
+          "Action",
+          "Copy",
+          "Jump",
+        ]);
+        const distinctBadge = item.badge && !redundantBadges.has(item.badge) ? item.badge : "";
 
         const optionBtn = el(
           "button",
@@ -387,7 +399,7 @@ export function createSearchWidget({ onNavigate, onAction } = {}) {
           },
           el("span", { className: "hh-search-item-icon" }, icon(item.icon, { size: 15 })),
           el("span", { className: "hh-search-item-body" }, titleNode, snippetNode),
-          item.badge ? el("span", { className: "hh-search-item-badge", text: item.badge }) : null
+          distinctBadge ? el("span", { className: "hh-search-item-badge", text: distinctBadge }) : null
         );
 
         itemButtons.push(optionBtn);

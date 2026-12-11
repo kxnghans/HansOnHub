@@ -20,6 +20,11 @@ import {
   isAllConfigKey,
   type AllConfigKey,
 } from "../core/config-store";
+import {
+  parsePublicTunnelUrl,
+  parseTunnelProvider,
+  type TunnelProvider,
+} from "./tunnel";
 
 /** CLI version aligned with package.json for --version output. */
 export const CLI_VERSION = "0.1.0-beta.2";
@@ -31,6 +36,8 @@ export type ParsedCliCommand =
       openDashboard: boolean;
       relayUrl?: string;
       nodeId?: string;
+      tunnel?: TunnelProvider;
+      publicUrl?: string;
     }
   | {
       command: "start";
@@ -62,9 +69,29 @@ export type ParsedCliCommand =
   | { command: "profile"; subcommand: "stop"; profileId: string; port?: number; json: boolean }
   | { command: "profile"; subcommand: "status"; profileId: string; port?: number; json: boolean }
   | { command: "profile"; subcommand: "delete"; profileId: string; port?: number; json: boolean }
+  | {
+      command: "profile";
+      subcommand: "attach";
+      profileId: string;
+      name: string;
+      cdpUrl?: string;
+      userDataDir?: string;
+      port?: number;
+      json: boolean;
+    }
+  | {
+      command: "profile";
+      subcommand: "clear-cookies";
+      profileId: string;
+      origin: string;
+      port?: number;
+      json: boolean;
+    }
   | { command: "token"; subcommand: "create"; name: string; port?: number; json: boolean }
   | { command: "token"; subcommand: "list"; port?: number; json: boolean }
+  | { command: "token"; subcommand: "rotate"; clientId: string; port?: number; json: boolean }
   | { command: "token"; subcommand: "revoke"; clientId: string; port?: number; json: boolean }
+  | { command: "pause"; paused: boolean; port?: number; json: boolean }
   | {
       command: "allow";
       clientId: string;
@@ -600,6 +627,90 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
       };
     }
 
+    case "attach": {
+      const { positionals, flags } = extractArgs(subRest, {
+        valueFlags: new Set(["--name", "--cdp", "--user-data-dir", "--port"]),
+        booleanFlags: new Set(["--json"]),
+      });
+      requireExactPositionals(
+        positionals,
+        1,
+        "hansonhub profile attach <id> --name <name> [--cdp <url> | --user-data-dir <path>]"
+      );
+      const profileId = parseProfileId(positionals[0] ?? "");
+      const rawName = getStringFlag(flags, "--name");
+      if (rawName === undefined) {
+        throw new HansonError("VALIDATION_ERROR", "Missing required flag --name <name>");
+      }
+      const name = parseDisplayName(rawName, "profile name");
+      const rawCdp = getStringFlag(flags, "--cdp")?.trim();
+      const rawUserDataDir = getStringFlag(flags, "--user-data-dir")?.trim();
+      if (!rawCdp && !rawUserDataDir) {
+        throw new HansonError(
+          "VALIDATION_ERROR",
+          "Specify either --cdp <url> or --user-data-dir <path> when attaching a profile"
+        );
+      }
+      if (rawCdp && rawUserDataDir) {
+        throw new HansonError(
+          "VALIDATION_ERROR",
+          "Pass either --cdp <url> or --user-data-dir <path>, not both"
+        );
+      }
+      let cdpUrl: string | undefined;
+      if (rawCdp) {
+        let parsedCdp: URL;
+        try {
+          parsedCdp = new URL(rawCdp);
+        } catch {
+          throw new HansonError("VALIDATION_ERROR", "Invalid --cdp URL format");
+        }
+        const loopbackHosts = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+        const validScheme = parsedCdp.protocol === "http:" || parsedCdp.protocol === "ws:";
+        if (!validScheme || !loopbackHosts.has(parsedCdp.hostname.toLowerCase())) {
+          throw new HansonError(
+            "VALIDATION_ERROR",
+            "--cdp must point to a local loopback http:// or ws:// endpoint (127.0.0.1, localhost, or ::1)"
+          );
+        }
+        cdpUrl = parsedCdp.toString();
+      }
+      return {
+        command: "profile",
+        subcommand: "attach",
+        profileId,
+        name,
+        ...(cdpUrl !== undefined ? { cdpUrl } : {}),
+        ...(rawUserDataDir ? { userDataDir: rawUserDataDir } : {}),
+        port: parseOptionalPort(flags),
+        json: getBooleanFlag(flags, "--json"),
+      };
+    }
+
+    case "clear-cookies": {
+      const { positionals, flags } = extractArgs(subRest, {
+        valueFlags: new Set(["--origin", "--port"]),
+        booleanFlags: new Set(["--json"]),
+      });
+      requireExactPositionals(
+        positionals,
+        1,
+        "hansonhub profile clear-cookies <id> --origin <origin>"
+      );
+      const rawOrigin = getStringFlag(flags, "--origin");
+      if (rawOrigin === undefined) {
+        throw new HansonError("VALIDATION_ERROR", "Missing required flag --origin <origin>");
+      }
+      return {
+        command: "profile",
+        subcommand: "clear-cookies",
+        profileId: parseProfileId(positionals[0] ?? ""),
+        origin: parseCanonicalOrigin(rawOrigin),
+        port: parseOptionalPort(flags),
+        json: getBooleanFlag(flags, "--json"),
+      };
+    }
+
     default:
       throw new HansonError(
         "VALIDATION_ERROR",
@@ -641,6 +752,21 @@ function parseTokenCommand(rest: readonly string[]): ParsedCliCommand {
       return {
         command: "token",
         subcommand: "list",
+        port: parseOptionalPort(flags),
+        json: getBooleanFlag(flags, "--json"),
+      };
+    }
+
+    case "rotate": {
+      const { positionals, flags } = extractArgs(subRest, {
+        valueFlags: new Set(["--port"]),
+        booleanFlags: new Set(["--json"]),
+      });
+      requireExactPositionals(positionals, 1, "hansonhub token rotate <clientId> [--json]");
+      return {
+        command: "token",
+        subcommand: "rotate",
+        clientId: parseNonEmptyId(positionals[0] ?? "", "clientId"),
         port: parseOptionalPort(flags),
         json: getBooleanFlag(flags, "--json"),
       };
@@ -814,22 +940,28 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
   switch (first) {
     case "up": {
       const { positionals, flags } = extractArgs(rest, {
-        valueFlags: new Set(["--port", "--relay-url", "--node-id"]),
+        valueFlags: new Set(["--port", "--relay-url", "--node-id", "--tunnel", "--public-url"]),
         booleanFlags: new Set(["--no-open"]),
       });
       requireExactPositionals(
         positionals,
         0,
-        "hansonhub up [--port <n>] [--no-open] [--relay-url <url>] [--node-id <id>]"
+        "hansonhub up [--port <n>] [--no-open] [--relay-url <url>] [--node-id <id>] [--tunnel tailscale|cloudflared|ngrok] [--public-url <https-url>]"
       );
       const relayUrl = parseOptionalRelayUrl(flags);
       const nodeId = parseOptionalRelayNodeId(flags);
+      const rawTunnel = getStringFlag(flags, "--tunnel");
+      const tunnel = rawTunnel !== undefined ? parseTunnelProvider(rawTunnel) : undefined;
+      const rawPublicUrl = getStringFlag(flags, "--public-url");
+      const publicUrl = rawPublicUrl !== undefined ? parsePublicTunnelUrl(rawPublicUrl).origin : undefined;
       return {
         command: "up",
         port: parseOptionalPort(flags),
         openDashboard: !getBooleanFlag(flags, "--no-open"),
         ...(relayUrl !== undefined ? { relayUrl } : {}),
         ...(nodeId !== undefined ? { nodeId } : {}),
+        ...(tunnel !== undefined ? { tunnel } : {}),
+        ...(publicUrl !== undefined ? { publicUrl } : {}),
       };
     }
 
@@ -877,6 +1009,20 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
         command: "stop",
         port: parseOptionalPort(flags),
         ...(getBooleanFlag(flags, "--with-browsers") ? { withBrowsers: true } : {}),
+      };
+    }
+
+    case "pause": {
+      const { positionals, flags } = extractArgs(rest, {
+        valueFlags: new Set(["--port"]),
+        booleanFlags: new Set(["--resume", "--json"]),
+      });
+      requireExactPositionals(positionals, 0, "hansonhub pause [--resume] [--port <n>] [--json]");
+      return {
+        command: "pause",
+        paused: !getBooleanFlag(flags, "--resume"),
+        port: parseOptionalPort(flags),
+        json: getBooleanFlag(flags, "--json"),
       };
     }
 
@@ -1141,9 +1287,10 @@ export function formatHelp(): string {
     "",
     "Setup & Daemon:",
     "  hansonhub init [--auto] [--origin <url>] [--port <n>] [--no-open] [--json]",
-    "  hansonhub up [--port <n>] [--no-open] [--relay-url <url>] [--node-id <id>]",
+    "  hansonhub up [--port <n>] [--no-open] [--relay-url <url>] [--node-id <id>] [--tunnel tailscale|cloudflared|ngrok] [--public-url <https-url>]",
     "  hansonhub start [--port <n>] [--relay-url <url>] [--node-id <id>]",
     "  hansonhub status [--json]                        Show daemon status, RSS memory, and counts",
+    "  hansonhub pause [--resume] [--json]              Pause or resume all agent access on this node",
     "  hansonhub stop [--with-browsers]                 Stop daemon (browsers stay open by default)",
     "  hansonhub doctor [--json] [--fix]                Check local setup and safely repair issues",
     "  hansonhub service install|uninstall|status [--dry-run] [--port <n>] [--json]",
@@ -1158,14 +1305,17 @@ export function formatHelp(): string {
     "Profiles:",
     "  hansonhub profile list [--json]                  List profiles",
     "  hansonhub profile create <id> [--name <name>]    Create a browser profile",
+    "  hansonhub profile attach <id> --name <name> [--cdp <url> | --user-data-dir <path>]",
     "  hansonhub profile launch <id> [--headless] [--url <url>]  Launch or reattach a browser",
     "  hansonhub profile stop <id>                      Stop the profile's browser",
     "  hansonhub profile status <id> [--json]           Show profile status",
+    "  hansonhub profile clear-cookies <id> --origin <origin> [--json]",
     "  hansonhub profile delete <id> [--json]           Delete profile and browser data",
     "",
     "Clients and grants:",
     "  hansonhub token create <name>                    Create a client and print its token once",
     "  hansonhub token list [--json]                    List clients",
+    "  hansonhub token rotate <id> [--json]             Rotate a client's bearer token in place",
     "  hansonhub token revoke <id>                      Revoke a client",
     "  hansonhub allow <client> <profile> <origin> [--interact deny|approve|allow]",
     "  hansonhub deny <client> <profile> <origin>       Revoke site access",

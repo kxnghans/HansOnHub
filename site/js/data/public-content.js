@@ -2,13 +2,15 @@
  * Structured content, commands, interactive scenarios, recipes, security specs,
  * pricing deltas, release highlights, and roadmap phases for public HansOnHub views.
  * All copy avoids em/en dashes and preserves verified CLI commands, MCP tool names,
- * and reconciled beta relay limits.
+ * and reconciled Capped Free Relay + HansOn Relay limits.
  */
 
 export const RELAY_BASE_URL = "https://relay.hansonhub.dev";
 export const RELAY_MCP_URL = `${RELAY_BASE_URL}/mcp`;
 export const GITHUB_REPO_URL = "https://github.com/kxnghans/HansOnHub";
 export const GITHUB_RELEASES_URL = `${GITHUB_REPO_URL}/releases`;
+/* Mirrors package.json; shown on Releases and as the Control Portal daemon fallback. */
+export const SITE_VERSION = "0.1.0-beta.2";
 
 /* Canonical CLI commands and client configuration snippets referenced across Home and Docs. */
 export const COMMANDS = Object.freeze({
@@ -20,10 +22,22 @@ export const COMMANDS = Object.freeze({
     "git clone https://github.com/kxnghans/HansOnHub.git && cd HansOnHub && bun install && bun run cli -- up",
   buildExe: "bun run build:exe\ndist\\hansonhub.exe up",
   doctor: "hansonhub doctor --fix",
+  controls: [
+    "hansonhub token rotate <client-id>",
+    "hansonhub pause",
+    "hansonhub profile attach <id> --cdp http://127.0.0.1:9222",
+    "hansonhub profile clear-cookies <id> https://example.com",
+  ].join("\n"),
   cliLogin: "hansonhub login",
   universalMcpUrl: RELAY_MCP_URL,
   cloudStatus: "hansonhub cloud status",
   pairCli: 'hansonhub pair --node-id my-workstation --name "My Workstation"',
+  byoTunnels: [
+    "hansonhub up --tunnel tailscale",
+    "hansonhub up --tunnel cloudflared",
+    "hansonhub up --tunnel ngrok",
+    "hansonhub up --public-url https://mcp.example.com",
+  ].join("\n"),
   http: JSON.stringify(
     {
       mcpServers: {
@@ -190,9 +204,9 @@ export const REQUEST_TRACE_STEPS = Object.freeze([
     label: "Policy Gate",
     actor: "Loopback daemon",
     icon: "shield",
-    badge: "Exact origin + approval",
+    badge: "Origin + Auto / Ask / Block",
     tone: "warn",
-    rule: "Matches exact scheme, host, and port; pauses writes for 1-click approval.",
+    rule: "Matches exact origin, blocks loopback and LAN, then applies Auto, Ask, or Block.",
     sample: 'allowlist("https://vendor.example") -> APPROVAL_REQUIRED',
   },
   {
@@ -203,8 +217,8 @@ export const REQUEST_TRACE_STEPS = Object.freeze([
     icon: "layers",
     badge: "Per-client tab",
     tone: "good",
-    rule: "Isolates each client in its own tab; workers and downloads stay blocked.",
-    sample: "tab[client_claude] -> workers: blocked, downloads: blocked",
+    rule: "Isolates each client in its own tab; downloads land only in local staging.",
+    sample: "tab[client_claude] -> workers: blocked, downloads: staged",
   },
   {
     key: "action",
@@ -274,11 +288,11 @@ export const MCP_TOOLS = Object.freeze([
   },
   {
     name: "interact",
-    scope: "Write-gated",
+    scope: "Auto / Ask / Block",
     filterKey: "write",
     icon: "lock",
     tone: "warn",
-    summary: "Run click or pause for approval.",
+    summary: "Click, fill, wait, dialog, upload_file, capture_download.",
   },
 ]);
 
@@ -379,7 +393,7 @@ export const RECIPES = Object.freeze([
     prompt: "Click Confirm export once the batch shows ready.",
     outcomeLabel: "Approval required",
     outcomeTitle: "Waiting for 1-click decision",
-    outcomeDetail: "Approve once in the local Guest Console or Beta Console to release this exact click.",
+    outcomeDetail: "Approve once in the local Guest Console or Control Portal to release this exact click.",
     payload: {
       code: "APPROVAL_REQUIRED",
       approvalId: "apr_example_01",
@@ -480,7 +494,7 @@ export const SECURITY_THREATS = Object.freeze([
     tone: "danger",
     verdictBadge: "Blocked",
     attempt: 'navigate("https://billing.example")',
-    gateCheck: "Exact scheme, host, port allowlist check",
+    gateCheck: "Exact origin allowlist; loopback and LAN blocked",
     verdict: "Stopped before request leaves isolated tab",
     code: "ORIGIN_NOT_ALLOWED",
   },
@@ -527,7 +541,8 @@ export const SECURITY_SPECS = Object.freeze({
     rows: [
       ["Local database", "Profiles, SHA-256 client token hashes, origin grants, single-use approvals, and local settings."],
       ["Audit log", "Timestamp, IDs, canonical origin, action, decision, and reason code. Zero cookies, full URLs, or bodies."],
-      ["Tab sandbox", "Dedicated Chromium tab per client. Workers and downloads stay blocked; zero raw CDP access."],
+      ["Tab sandbox", "Dedicated Chromium tab per client. Workers stay blocked and downloads go to local staging; zero raw CDP access."],
+      ["Write tiers", "Per-origin and per-action Auto, Ask, or Block. Pause All Nodes or hansonhub pause halts agents instantly."],
     ],
   }),
   headers: Object.freeze({
@@ -536,7 +551,7 @@ export const SECURITY_SPECS = Object.freeze({
     rows: [
       ["Response headers", "Cache-Control: no-store, X-Content-Type-Options: nosniff, and X-Frame-Options: DENY."],
       ["Node auth", "Outbound tunnels verify X-HansonHub-Relay-Secret by SHA-256 hash against Supabase node records."],
-      ["Relay quotas", "Free Beta: 1 node, 60 req/min, 8 MiB. Pro Connect: 240 req/min, 8 concurrent, 16 MiB."],
+      ["Relay quotas", "Free Relay: 1 node, 1-2 profiles, 1,000 calls/mo, 60 req/min, 4 concurrent, 2 MiB, 30s timeout. HansOn Relay: multi-node, 240 req/min, 8 concurrent, 16 MiB."],
     ],
   }),
   csp: Object.freeze({
@@ -550,82 +565,50 @@ export const SECURITY_SPECS = Object.freeze({
   }),
 });
 
-/* Compact decision matrix preserved for external compatibility. */
-export const SECURITY_MATRIX = Object.freeze([
-  {
-    surface: "Exact canonical origins",
-    rule: "Allowlist matches scheme, host, and port across loads, redirects, frames, popups, and WebSockets.",
-    enforcement: "Local daemon",
-    audit: "Origin + decision",
-  },
-  {
-    surface: "SPA companion origins",
-    rule: "Denied by default. Bounded blocked notices support 1-click read-only grants while keeping MCP writes blocked.",
-    enforcement: "Local daemon + Console",
-    audit: "Origin + hit count",
-  },
-  {
-    surface: "Write interactions",
-    rule: "Single-use approval binds to client, profile, origin, action, and target for one matching retry before expiry.",
-    enforcement: "Local or Beta Console",
-    audit: "Approval ID + outcome",
-  },
-  {
-    surface: "Agent tab boundaries",
-    rule: "Dedicated tab per client. Workers and downloads stay blocked; agents never get raw CDP or admin access.",
-    enforcement: "Chromium session",
-    audit: "Reason code only",
-  },
-  {
-    surface: "Opt-in relay quotas",
-    rule: "Free Beta Relay: 1 node, 60 req/min, 8 MiB. Pro Connect: 240 req/min, 8 concurrent Pro requests, 16 MiB.",
-    enforcement: "Workers edge + daemon",
-    audit: "Zero payload storage",
-  },
-]);
-
 /* Visual metric delta bars powering the 2-column architectural split on #pricing. */
 export const PRICING_DELTAS = Object.freeze([
   {
-    metric: "Managed relay nodes",
-    freeValue: "1 node",
+    metric: "Active relay nodes & profiles",
+    freeValue: "1 node · 1-2 profiles",
     freeFill: "q1",
-    proValue: "Multi-node",
+    proValue: "Multi-node · Unlimited",
     proFill: "q4",
   },
   {
-    metric: "Relay throughput",
-    freeValue: "60 req/min",
+    metric: "Monthly relay calls",
+    freeValue: "1,000 calls/mo",
     freeFill: "q1",
     proValue: "240 req/min",
     proFill: "q4",
   },
   {
-    metric: "Max payload size",
-    freeValue: "8 MiB",
-    freeFill: "q2",
-    proValue: "16 MiB",
+    metric: "Payload & timeout",
+    freeValue: "2 MiB · 30s",
+    freeFill: "q1",
+    proValue: "16 MiB · 30s",
     proFill: "q4",
   },
   {
-    metric: "Write approvals",
-    freeValue: "Local",
-    freeFill: "q2",
-    proValue: "Local + remote",
+    metric: "Local & 1-command BYO tunnels",
+    freeValue: "Unlimited",
+    freeFill: "q4",
+    proValue: "Unlimited + Managed",
     proFill: "q4",
   },
 ]);
 
-/* Full Free vs Pro comparison rows inside the collapsible spec drawer on #pricing. */
+/* Full Free vs HansOn Relay comparison rows inside the collapsible spec drawer on #pricing. */
 export const PRICING_ROWS = Object.freeze([
-  ["Local and Tailscale daemon", "Unlimited", "Unlimited"],
-  ["6 MCP tools and origin allowlists", "Included", "Included"],
-  ["SPA companion read-only grants", "Included", "Included"],
-  ["Managed relay nodes", "1 node (fair-use beta)", "Multi-node managed relay"],
-  ["Relay throughput", "60 req/min", "240 req/min"],
-  ["Concurrent relay requests", "Fair-use single node", "8 concurrent Pro requests"],
-  ["Maximum payload size", "8 MiB", "16 MiB"],
-  ["Write approvals", "Local Guest Console", "Local + remote approvals"],
+  ["Local daemon & 6 MCP tools", "Unlimited", "Unlimited"],
+  ["1-command BYO tunnels (tailscale, cloudflared, ngrok, --public-url)", "Unlimited", "Unlimited"],
+  ["Exact origin allowlists & SPA companion reads", "Included", "Included"],
+  ["Hosted relay nodes", "1 active node", "Multi-node managed relay"],
+  ["Synced browser profiles", "1-2 profiles", "Unlimited profiles"],
+  ["Monthly hosted relay budget", "1,000 calls/mo", "High-throughput"],
+  ["Rate limit and concurrency", "60 req/min · 4 concurrent", "240 req/min · 8 concurrent"],
+  ["Control-plane payload & timeout", "2 MiB · 30s timeout", "16 MiB · 30s timeout"],
+  ["Tiered Auto / Ask / Block + Pause All Nodes", "Included", "Included"],
+  ["Write approvals", "Local + Capped remote", "Local + multi-node remote"],
   ["Control-plane audit history", "Local SQLite audit log", "Local + 30-day hosted history"],
 ]);
 
@@ -658,7 +641,7 @@ export const PLANNED_TIERS = Object.freeze([
 /* Visual release entries for #releases. */
 export const RELEASES = Object.freeze([
   {
-    version: "v0.1.0-beta.2",
+    version: `v${SITE_VERSION}`,
     status: "Current beta",
     platforms: [
       { label: "Win", detail: "Verified locally + CI", tone: "good" },
@@ -667,19 +650,24 @@ export const RELEASES = Object.freeze([
     ],
     highlights: [
       {
-        label: "npm CLI",
+        label: "CLI controls",
         icon: "terminal",
-        summary: "Launch via npx @hansonhub/cli up or standalone binaries on hansonhub.dev.",
+        summary: "up --tunnel, doctor --fix, token rotate, pause, and profile attach or clear-cookies.",
       },
       {
-        label: "OAuth 2.1 MCP",
-        icon: "key",
-        summary: "Connect relay.hansonhub.dev/mcp with 1-command hansonhub login and remote grants.",
-      },
-      {
-        label: "Origin Guard",
+        label: "Tiered scopes",
         icon: "shield",
-        summary: "Enforce exact origins, 1-click SPA companion reads, and gentle anti-ban pacing.",
+        summary: "Auto, Ask, or Block per origin and action, plus a Pause All Nodes kill switch.",
+      },
+      {
+        label: "Browser primitives",
+        icon: "globe",
+        summary: "wait, dialog, upload_file, and capture_download behind SSRF hard-blocking.",
+      },
+      {
+        label: "OAuth 2.1 relay",
+        icon: "key",
+        summary: "Fragment-free /oauth consent with a Free Relay capped at 1,000 calls/mo.",
       },
     ],
   },
@@ -693,19 +681,19 @@ export const ROADMAP_PHASES = Object.freeze([
     status: "Live",
     tone: "good",
     active: true,
-    chips: ["Detached Chromium", "6 MCP tools", "Exact allowlists", "doctor --fix"],
+    chips: ["Detached Chromium", "6 MCP tools", "Auto / Ask / Block", "Pause switch"],
     linkRoute: "docs",
     linkLabel: "Quick start",
   },
   {
     phase: "Phase 2",
-    title: "Zero-retention relay",
-    status: "Beta",
+    title: "HansOn Relay",
+    status: "Live",
     tone: "good",
     active: true,
-    chips: ["Workers tunnel", "Supabase RLS", "hansonhub login", "Remote approvals"],
+    chips: ["Workers relay", "BYO tunnels", "Fragment-free OAuth", "Remote approvals"],
     linkRoute: "console",
-    linkLabel: "Beta Console",
+    linkLabel: "Control Portal",
   },
   {
     phase: "Phase 3",

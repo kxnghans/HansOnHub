@@ -141,7 +141,7 @@
   display: none;
 }
 
-/* High-opacity frosted glass dropdown (Sandwich Rule >= 92% alpha) with specular top-left rim. */
+/* 100% opaque grounded popover surface so the 3D hero canvas never bleeds through. */
 .hh-search-dropdown {
   position: absolute;
   top: calc(100% + 8px);
@@ -156,15 +156,13 @@
   border-top-color: color-mix(in srgb, var(--specular-border) 78%, var(--line-strong));
   border-left-color: color-mix(in srgb, var(--specular-border) 55%, var(--line-strong));
   border-radius: var(--radius-md);
-  background: var(--glass-bg-dense);
-  backdrop-filter: blur(var(--glass-blur));
-  -webkit-backdrop-filter: blur(var(--glass-blur));
+  background: var(--surface);
   box-shadow: var(--specular-inset), var(--shadow-md);
   opacity: 0;
-  transform: translateY(-4px);
+  transform: translateY(-6px);
   transition:
-    opacity var(--dur-fast) var(--ease-out),
-    transform var(--dur-fast) var(--ease-out);
+    opacity 150ms var(--ease-out),
+    transform 160ms var(--ease-out);
 }
 
 .hh-search.is-open .hh-search-dropdown {
@@ -195,6 +193,7 @@
   flex-direction: column;
   flex: 1 1 auto;
   min-height: 0;
+  background: var(--surface);
 }
 
 .hh-search-list-wrap::after {
@@ -203,7 +202,7 @@
   inset: auto 0 0 0;
   height: 26px;
   pointer-events: none;
-  background: linear-gradient(to bottom, transparent, var(--surface-elevated));
+  background: linear-gradient(to bottom, transparent, var(--surface));
   opacity: 0;
   transition: opacity var(--dur-fast) var(--ease-out);
 }
@@ -218,6 +217,7 @@
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 5px 6px 8px;
+  background: var(--surface);
   scroll-padding-block: 8px 24px;
   scrollbar-width: thin;
   scrollbar-color: var(--line-strong) transparent;
@@ -252,9 +252,9 @@
   width: 100%;
   display: grid;
   grid-template-columns: 26px minmax(0, 1fr) auto;
-  align-items: start;
-  gap: 9px;
-  padding: 6px 8px;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 9px;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -318,19 +318,20 @@
 
 .hh-search-item:hover,
 .hh-search-item.is-active {
-  background: var(--accent-wash);
-  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+  box-shadow: inset 2px 0 0 var(--accent);
 }
 
 .hh-search-item.is-active .hh-search-item-icon,
 .hh-search-item:hover .hh-search-item-icon {
-  color: var(--accent);
-  border-color: color-mix(in srgb, var(--accent) 48%, var(--line));
+  color: var(--ink);
+  border-color: var(--line-strong);
 }
 
 .hh-search-item.is-active .hh-search-item-badge {
-  color: var(--accent);
-  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+  color: var(--ink);
+  border-color: var(--line-strong);
 }
 
 /* Safe inline <mark> highlight rendered via DOM nodes. */
@@ -409,9 +410,7 @@
     inset: 0 0 auto 0;
     z-index: 140;
     padding: 12px;
-    background: var(--glass-bg-dense);
-    backdrop-filter: blur(var(--glass-blur));
-    -webkit-backdrop-filter: blur(var(--glass-blur));
+    background: var(--surface);
     border-bottom: 1px solid var(--line-strong);
     box-shadow: var(--specular-inset), var(--shadow-md);
   }

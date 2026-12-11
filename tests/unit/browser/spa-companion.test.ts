@@ -66,7 +66,11 @@ function createRealStack(profileId: string): {
   };
 }
 
+let prevAllowLoopback: string | undefined;
+
 beforeAll(async () => {
+  prevAllowLoopback = process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS;
+  process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS = "1";
   sites = await startControlledTestSites();
 });
 
@@ -96,6 +100,11 @@ afterEach(async () => {
 });
 
 afterAll(() => {
+  if (prevAllowLoopback === undefined) {
+    delete process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS;
+  } else {
+    process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS = prevAllowLoopback;
+  }
   sites.close();
 });
 

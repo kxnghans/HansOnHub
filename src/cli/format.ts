@@ -20,7 +20,17 @@ import type {
   SecretConfigKey,
 } from "../core/config-store";
 import type { ProfileRuntimeStatusResponse } from "./client";
+import type { RelayHealthProbeResult } from "./doctor";
 import type { ServicePlan } from "./service";
+import type { TunnelPlan } from "./tunnel";
+
+export interface StatusDiagnostics {
+  readonly relayOrigin?: string | null;
+  readonly relayHealth?: RelayHealthProbeResult | null;
+  readonly legacyRelayUrl?: boolean;
+  readonly syncGap?: boolean;
+  readonly warnings: readonly string[];
+}
 
 export { REDACTED_TOKEN_PLACEHOLDER, buildOnboardingConfig };
 
@@ -52,22 +62,49 @@ function formatRssBytes(bytes: number): string {
 }
 
 /** Format daemon status cleanly for terminal display or `--json` output. */
-export function formatStatus(status: DaemonStatusResponse, json = false): string {
+export function formatStatus(
+  status: DaemonStatusResponse & { paused?: boolean },
+  json = false,
+  diagnostics?: StatusDiagnostics
+): string {
   if (json) {
+    if (diagnostics && (diagnostics.warnings.length > 0 || diagnostics.relayHealth)) {
+      return formatJson({ ...status, diagnostics });
+    }
     return formatJson(status);
   }
 
   const browserLine = status.browserDiscovery
     ? `${status.browserDiscovery.kind} (${status.browserDiscovery.executablePath})`
     : "not found";
+  const stateLabel = status.paused
+    ? "PAUSED"
+    : status.ok
+      ? "RUNNING"
+      : "DEGRADED";
 
-  return [
-    `HansOnHub v${status.version} (${status.ok ? "RUNNING" : "DEGRADED"})`,
+  const lines = [
+    `HansOnHub v${status.version} (${stateLabel})`,
     `Endpoint:  http://${status.host}:${status.port} (PID ${status.pid}, uptime ${formatUptime(status.uptimeSeconds)}, ${formatRssBytes(status.rssBytes)})`,
     `Browser:   ${browserLine}`,
     `Profiles:  ${status.profilesCount} (${status.activeBrowsersCount} running)`,
     `Clients:   ${status.clientsCount} | Active grants: ${status.activePoliciesCount} | Pending approvals: ${status.pendingApprovalsCount}`,
-  ].join("\n");
+  ];
+
+  if (diagnostics?.relayOrigin && diagnostics.relayHealth) {
+    const healthLabel = diagnostics.relayHealth.ok
+      ? `ok (${diagnostics.relayHealth.latencyMs}ms)`
+      : `failed (${diagnostics.relayHealth.error ?? "unreachable"})`;
+    lines.push(`Relay:     ${diagnostics.relayOrigin}/health -> ${healthLabel}`);
+  }
+
+  if (diagnostics && diagnostics.warnings.length > 0) {
+    for (const warning of diagnostics.warnings) {
+      lines.push(`Warning:   ${warning}`);
+    }
+  }
+
+  return lines.join("\n");
 }
 
 /** Format local browser profiles without exposing cookies or session files. */
@@ -135,6 +172,36 @@ export function formatCreatedClient(created: CreatedClientResult, json = false):
   ].join("\n");
 }
 
+/** Format one-time output and copyable MCP snippet for `hansonhub token rotate`. */
+export function formatRotatedClient(
+  rotated: CreatedClientResult,
+  port: number,
+  json = false
+): string {
+  const onboarding = buildOnboardingConfig({
+    port,
+    clientId: rotated.client.id,
+    oneTimeToken: rotated.token,
+  });
+
+  if (json) {
+    return formatJson({
+      ...rotated,
+      onboarding,
+    });
+  }
+
+  return [
+    `Rotated MCP token for "${rotated.client.name}" (${rotated.client.id})`,
+    "Existing origin grants and policies were preserved.",
+    "Bearer token (shown ONCE):",
+    `  ${rotated.token}`,
+    "",
+    "Streamable HTTP config:",
+    onboarding.snippets.streamableHttpJson,
+  ].join("\n");
+}
+
 /** Format granted origin policies for operator review. */
 export function formatPolicies(policies: readonly OriginPolicyRecord[], json = false): string {
   if (json) {
@@ -181,12 +248,13 @@ function formatApprovalLine(approval: WriteApprovalRecord): string {
   return `  - ${approval.id} [${approval.status}] ${approval.clientId} -> ${approval.profileId} @ ${approval.origin} | ${approval.actionType}: ${approval.targetSummary} (expires ${approval.expiresAt})`;
 }
 
-/** Format `hansonhub up` bootstrap summary with dashboard URL and copyable MCP config snippet. */
+/** Format `hansonhub up` bootstrap summary with dashboard URL, optional BYO tunnel plan, and copyable MCP config snippet. */
 export function formatUpSummary(params: {
   port: number;
   profileId: string;
   client: ClientRecord;
   oneTimeToken?: string;
+  tunnelPlan?: TunnelPlan;
 }): string {
   const onboarding = buildOnboardingConfig({
     port: params.port,
@@ -200,6 +268,23 @@ export function formatUpSummary(params: {
     `Profile:    ${params.profileId}`,
     `Client:     ${params.client.name} (${params.client.id})`,
   ];
+
+  if (params.tunnelPlan) {
+    lines.push(`BYO Tunnel: ${params.tunnelPlan.provider}`);
+    if (params.tunnelPlan.remoteMcpUrl) {
+      lines.push(`Remote MCP: ${params.tunnelPlan.remoteMcpUrl}`);
+    }
+    if (params.tunnelPlan.allowedHostsRegistered && params.tunnelPlan.hostname) {
+      lines.push(`AllowedHost: ${params.tunnelPlan.hostname} (saved to config.json allowedHosts)`);
+    }
+    if (params.tunnelPlan.command) {
+      lines.push(`Tunnel Cmd: ${params.tunnelPlan.command}`);
+    } else if (!params.tunnelPlan.remoteMcpUrl) {
+      lines.push(
+        "Tunnel Tip: Point your HTTPS reverse proxy at the local MCP HTTP URL above and pass --public-url <https://host>."
+      );
+    }
+  }
 
   if (params.oneTimeToken) {
     lines.push("Notice:     Save the new client token below. It is shown once.");

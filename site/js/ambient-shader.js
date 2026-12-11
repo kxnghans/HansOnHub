@@ -32,7 +32,7 @@ void main() {
   float t = u_time * 0.24;
   float w1 = sin(p.x * 3.1 + p.y * 1.9 + t) * 0.5 + 0.5;
   float w2 = sin(p.x * 2.2 - p.y * 3.4 - t * 0.82 + w1 * 1.35) * 0.5 + 0.5;
-  float caustic = pow(w1 * w2, 2.2);
+  float caustic = pow(max(0.0001, w1 * w2), 2.2);
 
   /* Soft diagonal optical ray passing behind the gate aperture. */
   float ray = exp(-abs(p.y * 1.35 - p.x * 0.28 + sin(t * 0.55) * 0.08) * 3.4);
@@ -42,11 +42,11 @@ void main() {
 
   float field = (caustic * 0.62 + ray * 0.38) * radial * edgeFade;
 
-  /* Premultiply RGB by alpha so compositing with premultipliedAlpha: true stays whisper-soft and transparent at edges. */
-  vec3 darkTint = vec3(0.482, 0.910, 0.800);
-  vec3 lightTint = vec3(0.082, 0.380, 0.302);
+  /* Ultra-subtle monochrome neutral light/shadow drift (zero cyan/teal fog). */
+  vec3 darkTint = vec3(0.86, 0.86, 0.88);
+  vec3 lightTint = vec3(0.24, 0.24, 0.26);
   vec3 color = mix(darkTint, lightTint, u_isLight);
-  float maxAlpha = mix(0.145, 0.085, u_isLight);
+  float maxAlpha = mix(0.048, 0.036, u_isLight);
   float alpha = clamp(field * maxAlpha, 0.0, maxAlpha);
   fragColor = vec4(color * alpha, alpha);
 }`;

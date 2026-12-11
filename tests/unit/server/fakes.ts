@@ -2,12 +2,16 @@ import crypto from "node:crypto";
 import {
   HansonError,
   parseCanonicalOrigin,
+  type ActionCategory,
+  type ActionRuleMap,
   type AppendAuditParams,
   type AuditLogRecord,
   type BlockedOriginSummary,
   type BrowserRuntimeState,
   type ClientRecord,
+  type ClientScopeMode,
   type CreateApprovalParams,
+  type CreateProfileParams,
   type CreatedClientResult,
   type DiscoveredBrowser,
   type GrantPolicyParams,
@@ -30,6 +34,7 @@ import {
   type ScreenshotOptions,
   type ScreenshotResult,
   type SessionStatusResult,
+  type UpdateProfileParams,
   type WriteApprovalRecord,
 } from "../../../src/contracts/index.ts";
 
@@ -45,6 +50,8 @@ export class FakeStateStore implements IStateStore {
   private audits: AuditLogRecord[] = [];
   private settings: NodeSettings = {
     telemetryEnabled: false,
+    paused: false,
+    defaultActionRules: {},
     updatedAt: new Date().toISOString(),
   };
 
@@ -60,18 +67,63 @@ export class FakeStateStore implements IStateStore {
     return this.profiles.get(profileId) ?? null;
   }
 
-  public createProfile(params: { id?: string; name: string; userDataDir: string }): ProfileRecord {
+  public createProfile(params: CreateProfileParams): ProfileRecord {
     const id = params.id ?? `profile-${crypto.randomBytes(3).toString("hex")}`;
     const now = new Date().toISOString();
+    const isProtected = params.isProtected === true;
+    const browseMode = params.browseMode ?? "locked";
+    if (isProtected && browseMode === "open_browsing") {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "Protected profiles cannot enable open_browsing mode"
+      );
+    }
     const record: ProfileRecord = {
       id,
       name: params.name,
       userDataDir: params.userDataDir,
       createdAt: now,
       updatedAt: now,
+      autoLaunch: params.autoLaunch === true,
+      isProtected,
+      browseMode,
+      stagingEnabled: params.stagingEnabled === true,
+      unmanaged: params.unmanaged === true,
+      cdpUrl: params.cdpUrl ?? null,
     };
     this.profiles.set(id, record);
     return record;
+  }
+
+  public updateProfile(profileId: string, patch: UpdateProfileParams): ProfileRecord {
+    const existing = this.profiles.get(profileId);
+    if (!existing) {
+      throw new HansonError("PROFILE_NOT_FOUND", `Profile '${profileId}' not found`);
+    }
+    const nextProtected =
+      patch.isProtected !== undefined ? patch.isProtected : (existing.isProtected ?? false);
+    const nextBrowseMode = patch.browseMode ?? existing.browseMode ?? "locked";
+    if (nextProtected && nextBrowseMode === "open_browsing") {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "Protected profiles cannot enable open_browsing mode"
+      );
+    }
+    const updated: ProfileRecord = {
+      ...existing,
+      name: patch.name ?? existing.name,
+      autoLaunch:
+        patch.autoLaunch !== undefined ? patch.autoLaunch : (existing.autoLaunch ?? false),
+      isProtected: nextProtected,
+      browseMode: nextBrowseMode,
+      stagingEnabled:
+        patch.stagingEnabled !== undefined
+          ? patch.stagingEnabled
+          : (existing.stagingEnabled ?? false),
+      updatedAt: new Date().toISOString(),
+    };
+    this.profiles.set(profileId, updated);
+    return updated;
   }
 
   public deleteProfile(profileId: string): boolean {
@@ -86,7 +138,7 @@ export class FakeStateStore implements IStateStore {
     return this.clients.get(clientId) ?? null;
   }
 
-  public createClient(name: string): CreatedClientResult {
+  public createClient(name: string, scopeMode: ClientScopeMode = "none"): CreatedClientResult {
     const id = `cli_${crypto.randomBytes(4).toString("hex")}`;
     const token = `hsn_${crypto.randomBytes(16).toString("hex")}`;
     const client: ClientRecord = {
@@ -95,10 +147,45 @@ export class FakeStateStore implements IStateStore {
       tokenPrefix: token.slice(0, 10),
       createdAt: new Date().toISOString(),
       revokedAt: null,
+      scopeMode,
     };
     this.clients.set(id, client);
     this.tokenToClientId.set(token, id);
     return { client, token };
+  }
+
+  public rotateClientToken(clientId: string): CreatedClientResult {
+    const existing = this.clients.get(clientId);
+    if (!existing) {
+      throw new HansonError("CLIENT_NOT_FOUND", `Client '${clientId}' not found`);
+    }
+    if (existing.revokedAt !== null) {
+      throw new HansonError("FORBIDDEN", `Client '${clientId}' is revoked`);
+    }
+    if (existing.tokenPrefix === "oauth") {
+      throw new HansonError("FORBIDDEN", "OAuth clients cannot rotate local bearer tokens");
+    }
+    for (const [tok, cid] of this.tokenToClientId.entries()) {
+      if (cid === clientId) {
+        this.tokenToClientId.delete(tok);
+      }
+    }
+    const token = `hsn_${crypto.randomBytes(16).toString("hex")}`;
+    existing.tokenPrefix = token.slice(0, 10);
+    this.tokenToClientId.set(token, clientId);
+    return { client: { ...existing }, token };
+  }
+
+  public setClientScope(clientId: string, scopeMode: ClientScopeMode): ClientRecord {
+    const existing = this.clients.get(clientId);
+    if (!existing) {
+      throw new HansonError("CLIENT_NOT_FOUND", `Client '${clientId}' not found`);
+    }
+    if (existing.revokedAt !== null) {
+      throw new HansonError("FORBIDDEN", `Client '${clientId}' is revoked`);
+    }
+    existing.scopeMode = scopeMode;
+    return { ...existing };
   }
 
   public ensureExternalClient(clientId: string, name: string): ClientRecord {
@@ -113,6 +200,7 @@ export class FakeStateStore implements IStateStore {
       tokenPrefix: "oauth",
       createdAt: new Date().toISOString(),
       revokedAt: null,
+      scopeMode: "none",
     };
     this.clients.set(normalizedId, client);
     return client;
@@ -171,6 +259,7 @@ export class FakeStateStore implements IStateStore {
     if (existing) {
       existing.readAllowed = params.readAllowed;
       existing.interactMode = params.interactMode;
+      existing.actionRules = params.actionRules ?? {};
       existing.expiresAt = params.expiresAt ?? null;
       existing.updatedAt = now;
       return existing;
@@ -183,6 +272,7 @@ export class FakeStateStore implements IStateStore {
       origin: params.origin,
       readAllowed: params.readAllowed,
       interactMode: params.interactMode,
+      actionRules: params.actionRules ?? {},
       createdAt: now,
       updatedAt: now,
       expiresAt: params.expiresAt ?? null,
@@ -313,7 +403,34 @@ export class FakeStateStore implements IStateStore {
 
   public setTelemetryEnabled(enabled: boolean): NodeSettings {
     this.settings = {
+      ...this.settings,
       telemetryEnabled: enabled,
+      updatedAt: new Date().toISOString(),
+    };
+    return { ...this.settings };
+  }
+
+  public getPaused(): boolean {
+    return this.settings.paused === true;
+  }
+
+  public setPaused(paused: boolean): NodeSettings {
+    this.settings = {
+      ...this.settings,
+      paused,
+      updatedAt: new Date().toISOString(),
+    };
+    return { ...this.settings };
+  }
+
+  public getDefaultActionRules(): ActionRuleMap {
+    return { ...(this.settings.defaultActionRules ?? {}) };
+  }
+
+  public setDefaultActionRules(rules: ActionRuleMap): NodeSettings {
+    this.settings = {
+      ...this.settings,
+      defaultActionRules: { ...rules },
       updatedAt: new Date().toISOString(),
     };
     return { ...this.settings };
@@ -342,6 +459,8 @@ export class FakeStateStore implements IStateStore {
     this.audits = [];
     this.settings = {
       telemetryEnabled: false,
+      paused: false,
+      defaultActionRules: {},
       updatedAt: new Date().toISOString(),
     };
   }
@@ -425,6 +544,7 @@ export class FakePolicyEvaluator implements IPolicyEvaluator {
     actionType: InteractActionType;
     targetHash: string;
     approvalId?: string;
+    actionCategory?: ActionCategory;
   }): PolicyDecision {
     const origin = this.normalizeOrigin(params.currentUrl);
     if (!origin) {
@@ -514,6 +634,8 @@ export class FakePolicyEvaluator implements IPolicyEvaluator {
 export class FakeBrowserRuntime implements IBrowserRuntime {
   public detachAllCalls = 0;
   public stoppedProfiles: string[] = [];
+  public detachedProfiles: string[] = [];
+  public clearedCookies: Array<{ profileId: string; origin: string }> = [];
 
   private runtimes = new Map<string, BrowserRuntimeState>();
   private clientTabs = new Map<string, { url: string; title: string; text: string }>();
@@ -581,6 +703,17 @@ export class FakeBrowserRuntime implements IBrowserRuntime {
   public async stopProfileBrowser(profileId: string): Promise<boolean> {
     this.stoppedProfiles.push(profileId);
     return this.runtimes.delete(profileId);
+  }
+
+  public async detachProfile(profileId: string): Promise<void> {
+    this.detachedProfiles.push(profileId);
+  }
+
+  public async clearOriginStorage(profileId: string, origin: string): Promise<void> {
+    if (!this.runtimes.has(profileId)) {
+      throw new HansonError("BROWSER_UNAVAILABLE", "Profile browser is not running");
+    }
+    this.clearedCookies.push({ profileId, origin: parseCanonicalOrigin(origin) });
   }
 
   public async cleanupStaleLocks(): Promise<{
