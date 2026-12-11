@@ -32,6 +32,20 @@ export default tseslint.config(
     },
   },
   {
+    files: ["bin/**/*.cjs"],
+    languageOptions: {
+      sourceType: "commonjs",
+      globals: {
+        ...globals.node,
+        ...globals.es2022,
+      },
+    },
+    rules: {
+      "@typescript-eslint/no-require-imports": "off",
+      "prefer-const": "error",
+    },
+  },
+  {
     files: ["src/dashboard/**/*.js", "site/**/*.js"],
     languageOptions: {
       globals: {

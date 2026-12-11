@@ -193,7 +193,7 @@ describe("OAuth 2.1 RFC 9728 / RFC 8414 discovery & CORS preflight", () => {
     expect(authServerRes.headers.get("cache-control")).toBe("no-store");
     expect(await authServerRes.json()).toEqual({
       issuer: "https://relay.hansonhub.dev",
-      authorization_endpoint: "https://hansonhub.pages.dev/#oauth",
+      authorization_endpoint: "https://hansonhub.dev/#oauth",
       token_endpoint: "https://relay.hansonhub.dev/oauth/token",
       registration_endpoint: "https://relay.hansonhub.dev/oauth/register",
       response_types_supported: ["code"],

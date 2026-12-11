@@ -1,8 +1,8 @@
 # HansOnHub user guide
 
-HansOnHub is a self-hosted beta verified locally on Windows from source and the compiled binary (`dist/hansonhub.exe`), with CI verification across Ubuntu, macOS, and Windows and a tag-triggered cross-OS release workflow ([release.yml](../.github/workflows/release.yml)). Public npm publication, the first tagged GitHub release (`v0.1.0-beta.1`), and real macOS/Linux hardware checks remain open. Start with the [quick start](../README.md#quick-start) or check [delivery status](../docs/checklist.md).
+HansOnHub is a self-hosted beta published to npm as `@hansonhub/cli` (`0.1.0-beta.1`) and verified locally on Windows from npm, source, and the compiled binary (`dist/hansonhub.exe`), with CI verification across Ubuntu, macOS, and Windows and a tag-triggered cross-OS binary + npm OIDC release workflow ([release.yml](../.github/workflows/release.yml)). Real macOS/Linux hardware checks and the first tagged GitHub binary release remain open. Start with the [quick start](../README.md#quick-start) or check [delivery status](../docs/checklist.md).
 
-The commands below use `hansonhub ...`. From a source checkout, substitute `bun run cli -- ...`. If you built the Windows executable (`bun run build:exe`), substitute `.\dist\hansonhub.exe ...`. Once published to npm, run `npx hansonhub ...`.
+The commands below use `hansonhub ...` (installed via `npm install -g @hansonhub/cli`). You can also run `npx @hansonhub/cli ...` without installing globally, substitute `bun run cli -- ...` from a source checkout, or substitute `.\dist\hansonhub.exe ...` if you built the Windows executable (`bun run build:exe`).
 
 ## Connect a client
 
@@ -40,9 +40,9 @@ Run `hansonhub doctor --fix` any time to check Chromium discovery (with OS-speci
 
 To connect a remote MCP client (such as Hosted Executor, Claude, Cursor, or Codex) to your local browser:
 
-1. Run `hansonhub login` (with optional `--node-id`, `--console-url`, `--no-open`, or `--timeout-ms`). This starts a temporary loopback callback server with a single-use `state` nonce, opens the Hosted Beta Console (`https://hansonhub.pages.dev/#console?cli_port=...`), pairs your node once you sign in, saves non-secret node/relay/Supabase settings to `config.json`, and stores `relaySecret` and `cloudAccessToken` in your OS keychain. For headless or token-only pairing without a browser, `hansonhub pair` remains available.
+1. Run `hansonhub login` (with optional `--node-id`, `--console-url`, `--no-open`, or `--timeout-ms`). This starts a temporary loopback callback server with a single-use `state` nonce, opens the Hosted Beta Console (`https://hansonhub.dev/#console?cli_port=...`), pairs your node once you sign in, saves non-secret node/relay/Supabase settings to `config.json`, and stores `relaySecret` and `cloudAccessToken` in your OS keychain. For headless or token-only pairing without a browser, `hansonhub pair` remains available.
 2. Start the daemon with `hansonhub start` or `hansonhub up`. The daemon opens an outbound WebSocket to `/nodes/:nodeId/connect` with `X-HansonHub-Relay-Secret` and runs the opt-in background `CloudSyncCoordinator` to sync sanitized node status and blocked companion origins, reconcile remote write approvals, and pull remote origin grants (`source='cloud'`) created in the Hosted Beta Console.
-3. Add the universal MCP OAuth 2.1 endpoint `https://hansonhub-relay.hansoncreation.workers.dev/mcp` to your OAuth-capable MCP client. Complete sign-in and pick your node in the Hosted Beta Console `#oauth` consent view. Newly authorized OAuth clients start with default-deny local access on your node until you grant exact origins locally or remotely from `#console`, and you can revoke any OAuth client in 1 click from `#console`.
+3. Add the universal MCP OAuth 2.1 endpoint `https://relay.hansonhub.dev/mcp` to your OAuth-capable MCP client. Complete sign-in and pick your node in the Hosted Beta Console `#oauth` consent view. Newly authorized OAuth clients start with default-deny local access on your node until you grant exact origins locally or remotely from `#console`, and you can revoke any OAuth client in 1 click from `#console`.
 4. Check tunnel health and your remote MCP URL with `hansonhub relay status` and `hansonhub cloud status --check`.
 
 You can also override relay or Supabase values via `HANSONHUB_*` environment variables in [.env.example](../.env.example).

@@ -58,17 +58,18 @@ describe("hansonhub login CLI args and URL validation", () => {
     });
 
     expect(formatHelp()).toContain("hansonhub login");
-    expect(parseConsoleOrigin("https://hansonhub.pages.dev/")).toBe(DEFAULT_CONSOLE_ORIGIN);
+    expect(parseConsoleOrigin("https://hansonhub.dev/")).toBe(DEFAULT_CONSOLE_ORIGIN);
+    expect(parseConsoleOrigin("https://hansonhub.pages.dev/")).toBe("https://hansonhub.pages.dev");
     expect(parseConsoleOrigin("http://localhost:8080")).toBe("http://localhost:8080");
 
     expect(() =>
       parseCliArgs(["login", "--console-url", "http://evil.example.com"])
     ).toThrow(HansonError);
     expect(() =>
-      parseCliArgs(["login", "--console-url", "https://user:pass@hansonhub.pages.dev"])
+      parseCliArgs(["login", "--console-url", "https://user:pass@hansonhub.dev"])
     ).toThrow(HansonError);
     expect(() =>
-      parseCliArgs(["login", "--console-url", "https://hansonhub.pages.dev/extra"])
+      parseCliArgs(["login", "--console-url", "https://hansonhub.dev/extra"])
     ).toThrow(HansonError);
 
     const loginUrl = buildConsoleLoginUrl({
@@ -78,7 +79,7 @@ describe("hansonhub login CLI args and URL validation", () => {
       nodeId: "kobby-pc",
     });
     expect(loginUrl).toBe(
-      "https://hansonhub.pages.dev/#console?cli_port=54321&cli_state=abc123&node_id=kobby-pc"
+      "https://hansonhub.dev/#console?cli_port=54321&cli_state=abc123&node_id=kobby-pc"
     );
   });
 });

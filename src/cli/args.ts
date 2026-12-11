@@ -22,7 +22,7 @@ import {
 } from "../core/config-store";
 
 /** CLI version aligned with package.json for --version output. */
-export const CLI_VERSION = "0.1.0";
+export const CLI_VERSION = "0.1.0-beta.1";
 
 export type ParsedCliCommand =
   | {

@@ -22,7 +22,7 @@ import {
 } from "../core/index.ts";
 import { deriveDefaultNodeId, maskPairingToken } from "./pair.ts";
 
-export const DEFAULT_CONSOLE_ORIGIN = "https://hansonhub.pages.dev";
+export const DEFAULT_CONSOLE_ORIGIN = "https://hansonhub.dev";
 export const DEFAULT_LOGIN_TIMEOUT_MS = 180_000;
 const MAX_CALLBACK_BODY_BYTES = 32 * 1024;
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);

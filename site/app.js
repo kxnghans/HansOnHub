@@ -15,7 +15,7 @@
     },
   };
 
-  const RELAY_BASE_URL = "https://hansonhub-relay.hansoncreation.workers.dev";
+  const RELAY_BASE_URL = "https://relay.hansonhub.dev";
   const RELAY_HEALTH_URL = `${RELAY_BASE_URL}/health`;
   const RELAY_MCP_URL = `${RELAY_BASE_URL}/mcp`;
 
@@ -239,9 +239,9 @@
 
   const COMMANDS = {
     agentPrompt:
-      "Run npx hansonhub init --auto (or from source: git clone https://github.com/kxnghans/HansOnHub.git && cd HansOnHub && bun install && bun run cli -- init --auto). Verify local health with hansonhub doctor --fix, print the Guest Console link, and show me the exact MCP server config for my assistant.",
-    npxUp: "npx hansonhub up",
-    npxInit: "npx hansonhub init --auto",
+      "Run npx @hansonhub/cli init --auto (or from source: git clone https://github.com/kxnghans/HansOnHub.git && cd HansOnHub && bun install && bun run cli -- init --auto). Verify local health with hansonhub doctor --fix, print the Guest Console link, and show me the exact MCP server config for my assistant.",
+    npxUp: "npx @hansonhub/cli up",
+    npxInit: "npx @hansonhub/cli init --auto",
     setup:
       "git clone https://github.com/kxnghans/HansOnHub.git && cd HansOnHub && bun install && bun run cli -- up",
     doctor: "hansonhub doctor --fix",
@@ -1873,7 +1873,7 @@
         consoleState.relayHealth = {
           status: "offline",
           label: "Relay unreachable",
-          detail: "Could not reach hansonhub-relay.hansoncreation.workers.dev.",
+          detail: "Could not reach relay.hansonhub.dev.",
           tone: "danger",
         };
       }
