@@ -2883,6 +2883,7 @@ body {
 }
 
 .portal-hero-lede {
+  text-wrap: pretty;
   margin: 0;
   max-width: 38ch;
   font-size: clamp(0.98rem, 1.16vw, 1.08rem);
@@ -2932,7 +2933,7 @@ body {
   top: 0;
   left: 0;
   --lift: 1;
-  --medallion-tone: var(--accent);
+  --medallion-tone: var(--portal-allow);
   transform: translate3d(var(--vx, 0px), var(--vy, 0px), 0)
     translate(-50%, -50%)
     scale(calc(var(--vs, 1) * var(--lift)));
@@ -2985,6 +2986,10 @@ body {
     box-shadow 220ms var(--ease-out);
 }
 
+.portal-agent-medallion[data-active="false"] > :first-child {
+  filter: grayscale(1);
+}
+
 .portal-agent-medallion:hover {
   opacity: 0.96;
   --lift: 1.07;
@@ -3001,7 +3006,9 @@ body {
     color-mix(in srgb, var(--surface) 78%, transparent) 100%
   );
   box-shadow:
-    inset 1px 1px 0 color-mix(in srgb, var(--specular-rim-strong) 84%, transparent),
+    inset 1px 1px 1px color-mix(in srgb, var(--specular-rim-strong) 68%, transparent),
+    inset -3px -2px 11px color-mix(in srgb, var(--medallion-tone) 29%, transparent),
+    0 0 15px color-mix(in srgb, var(--medallion-tone) 16%, transparent),
     0 10px 26px color-mix(in srgb, var(--bg) 32%, transparent),
     var(--shadow-sm);
 }
@@ -3243,8 +3250,11 @@ body {
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding-top: 4px;
   pointer-events: none;
+}
+
+.portal-approval-callout:not([data-state="pending"]) .portal-callout-leader {
+  visibility: hidden;
 }
 
 .portal-callout-beam {
@@ -4171,6 +4181,12 @@ body {
     margin-top: -6px;
   }
 
+  @media (max-width: 370px) {
+    .portal-gate-tag {
+      translate: 0 22px;
+    }
+  }
+
   .portal-gate-tag {
     padding: 2px 7px;
     font-size: 9.5px;
@@ -4202,8 +4218,25 @@ body {
     transform: translateX(calc(var(--gx, 50%) - 50%));
   }
 
-  .portal-callout-line {
-    height: 10px;
+  .portal-approval-callout[data-docked="true"] .portal-callout-line {
+    height: var(--leader-length, 10px);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .portal-approval-callout[data-state="pending"] .portal-callout-line::after {
+      content: "";
+      position: absolute;
+      inset-inline: 0;
+      height: 5px;
+      background: var(--callout-tone);
+      box-shadow: 0 0 4px var(--callout-tone);
+      animation: portal-leader-pulse 900ms linear infinite;
+    }
+  }
+
+  @keyframes portal-leader-pulse {
+    from { transform: translateY(0); }
+    to { transform: translateY(calc(var(--leader-length) - 5px)); }
   }
 
   /* Compact 2-column plan headers on mobile so both prices & primary CTAs sit above the fold. */

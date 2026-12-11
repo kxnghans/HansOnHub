@@ -567,6 +567,7 @@
 }
 
 .portal-stat-value {
+  font-variant-numeric: tabular-nums;
   font-family: var(--font-display);
   font-size: 26px;
   font-weight: 700;

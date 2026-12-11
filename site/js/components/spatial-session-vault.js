@@ -495,11 +495,11 @@ export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
       // without shifting the frosted capsule downward into the breadcrumb dots.
       const baseStemPx = 10;
       const capsuleTopY = stageH - 2 + baseStemPx;
-      const reachPx = Math.max(baseStemPx, Math.min(110, Math.round(capsuleTopY - gateTop.y + 2)));
-      calloutLine.style.height = `${reachPx}px`;
+      const reachPx = Math.max(baseStemPx, Math.ceil(capsuleTopY - gateTop.y + 1));
+      calloutLine.style.setProperty("--leader-length", `${reachPx}px`);
       calloutLeader.style.marginTop = `${baseStemPx - reachPx}px`;
     } else {
-      calloutLine.style.height = "";
+      calloutLine.style.removeProperty("--leader-length");
       calloutLeader.style.marginTop = "";
     }
 

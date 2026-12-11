@@ -34,7 +34,6 @@ export interface PortalPalette {
 
 export interface WorldMapCanvasPalette {
   landFill: string;
-  landDot: string;
   landEdge: string;
 }
 
@@ -140,7 +139,7 @@ export function readPortalPalette(isLight: boolean): PortalPalette {
 
   return {
     isLight,
-    accent: pick("--accent", fb.accent),
+    accent: pick("--portal-allow", fb.accent),
     accentDeep: new Color(fb.accentDeep),
     neutralLight: new Color(fb.neutralLight),
     chassisMetallic: new Color(fb.chassisMetallic),
@@ -164,18 +163,16 @@ export function readPortalPalette(isLight: boolean): PortalPalette {
   };
 }
 
-/* Resolve neutral monochrome frosted landmass + crisp stippled dots for the glass Earth globe. */
+/* Resolve neutral monochrome frosted landmass with coastal relief for the glass Earth globe. */
 export function getWorldMapPalette(palette: PortalPalette): WorldMapCanvasPalette {
   if (palette.isLight) {
     return {
-      landFill: "rgba(63, 63, 70, 0.14)",
-      landDot: "rgba(39, 39, 42, 0.44)",
+      landFill: "rgba(63, 63, 70, 0.23)",
       landEdge: "rgba(82, 82, 91, 0.2)",
     };
   }
   return {
-    landFill: "rgba(228, 228, 231, 0.13)",
-    landDot: "rgba(244, 244, 245, 0.48)",
+    landFill: "rgba(228, 228, 231, 0.2)",
     landEdge: "rgba(212, 212, 216, 0.2)",
   };
 }

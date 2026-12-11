@@ -17,6 +17,7 @@
   --ink: #fafafa;
   --ink-muted: #a1a1aa;
   --accent: #5eead4;
+  --portal-allow: #55dca5;
   --accent-ink: #042f2e;
   --accent-wash: rgba(255, 255, 255, 0.055);
   --warm: #f5b971;
@@ -103,6 +104,7 @@
   --ink: #fafafa;
   --ink-muted: #a1a1aa;
   --accent: #5eead4;
+  --portal-allow: #55dca5;
   --accent-ink: #042f2e;
   --accent-wash: rgba(255, 255, 255, 0.055);
   --warm: #f5b971;
@@ -154,6 +156,7 @@
   --ink: #09090b;
   --ink-muted: #52525b;
   --accent: #0f766e;
+  --portal-allow: #087451;
   --accent-ink: #ffffff;
   --accent-wash: rgba(24, 24, 27, 0.045);
   --warm: #b45309;
@@ -206,6 +209,7 @@
     --ink: #09090b;
     --ink-muted: #52525b;
     --accent: #0f766e;
+    --portal-allow: #087451;
     --accent-ink: #ffffff;
     --accent-wash: rgba(24, 24, 27, 0.045);
     --warm: #b45309;

@@ -877,6 +877,7 @@ li + li {
 }
 
 .lede {
+  text-wrap: pretty;
   max-width: 62ch;
   color: var(--ink-muted);
   font-size: clamp(15.5px, 1.45vw, 18px);
