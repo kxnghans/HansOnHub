@@ -1,7 +1,7 @@
 /*
  * DOM view builders for the Form-First Hosted Beta Console (#console) and
  * OAuth 2.1 + PKCE Consent page (#oauth). Uses safe createElement helpers and
- * centralized SVG icons only (zero innerHTML, zero inline styles).
+ * centralized SVG icons only (no raw HTML injection or inline styles).
  */
 
 import {
@@ -15,7 +15,7 @@ import {
   terminalEl,
   textLink,
 } from "../dom.js";
-import { icon } from "../icons.js";
+import { browserBadge, clientBadge, domainBadge, icon } from "../icons.js";
 import {
   CLI_LOGIN_COMMAND,
   RELAY_BASE_URL,
@@ -28,6 +28,14 @@ import {
   parseOAuthRequestParams,
 } from "./api.js";
 import { consoleState, getActiveEnvConfig } from "./state.js";
+
+/* Transient async text light-sweep label: active strictly while in flight. */
+function asyncLabelEl(text, isLoading) {
+  return el("span", {
+    className: isLoading ? "status-sweep is-loading" : undefined,
+    text,
+  });
+}
 
 /* Status notice banner with tone-matched SVG icon. */
 function noticeEl(content, tone = "", role = "status") {
@@ -58,23 +66,38 @@ function noticeEl(content, tone = "", role = "status") {
 /* Slim 1-row operational status bar: Prod/QA switcher, live relay pill, and signed-in controls. */
 function buildStatusBar() {
   const rh = consoleState.relayHealth;
+  const checkingRelay = rh.status === "checking";
   const relayIcon =
-    rh.tone === "good" ? "checkCircle" : rh.tone === "danger" || rh.tone === "warn" ? "alertTriangle" : "activity";
+    rh.tone === "good"
+      ? "checkCircle"
+      : rh.tone === "danger" || rh.tone === "warn"
+        ? "alertTriangle"
+        : "activity";
+
+  const envSwitch = segmentedEl(
+    "Control plane environment",
+    [
+      ["prod", "Production"],
+      ["qa", "QA"],
+    ],
+    consoleState.env,
+    "consoleEnv"
+  );
+  envSwitch.classList.add("well-inset");
+
+  const relayBadge = el(
+    "span",
+    { className: rh.tone ? `badge ${rh.tone}` : "badge" },
+    icon(relayIcon, { size: 13 }),
+    asyncLabelEl(rh.label, checkingRelay)
+  );
 
   const leftGroup = el(
     "div",
     { className: "console-status-group" },
     el("span", { className: "console-status-label", text: "Env" }),
-    segmentedEl(
-      "Control plane environment",
-      [
-        ["prod", "Production"],
-        ["qa", "QA"],
-      ],
-      consoleState.env,
-      "consoleEnv"
-    ),
-    badgeEl(rh.label, rh.tone, relayIcon)
+    envSwitch,
+    relayBadge
   );
 
   const rightGroup = consoleState.session
@@ -90,7 +113,7 @@ function buildStatusBar() {
             dataset: { consoleAction: "refresh-console" },
           },
           icon("refresh", { size: 14 }),
-          el("span", { text: consoleState.loadingData ? "Refreshing..." : "Refresh" })
+          asyncLabelEl(consoleState.loadingData ? "Refreshing..." : "Refresh", consoleState.loadingData)
         ),
         el("button", {
           className: "button small ghost",
@@ -105,13 +128,14 @@ function buildStatusBar() {
         el("span", { className: "console-status-label", text: "Tab-scoped session" })
       );
 
-  return el("div", { className: "console-status-bar" }, leftGroup, rightGroup);
+  return el("div", { className: "console-status-bar glass-surface" }, leftGroup, rightGroup);
 }
 
 /* Collapsible Diagnostics & endpoints disclosure keeping raw URLs and manual probes unobtrusive. */
 function buildDiagnosticsDisclosure() {
   const cfg = getActiveEnvConfig();
   const rh = consoleState.relayHealth;
+  const checkingRelay = rh.status === "checking";
 
   return el(
     "details",
@@ -138,10 +162,7 @@ function buildDiagnosticsDisclosure() {
         ["Environment", `${cfg.label} (${cfg.env})`],
         ["Supabase project", el("code", { text: cfg.url })],
         ["Relay endpoint", el("code", { text: RELAY_BASE_URL })],
-        [
-          "Relay check",
-          rh.detail ? `${rh.label} (${rh.detail})` : rh.label,
-        ],
+        ["Relay check", rh.detail ? `${rh.label} (${rh.detail})` : rh.label],
         [
           "Publishable key",
           cfg.hasSessionOverride
@@ -158,11 +179,11 @@ function buildDiagnosticsDisclosure() {
           "button",
           {
             className: "button small",
-            attrs: { type: "button", disabled: rh.status === "checking" },
+            attrs: { type: "button", disabled: checkingRelay },
             dataset: { consoleAction: "check-relay" },
           },
           icon("refresh", { size: 14 }),
-          el("span", { text: rh.status === "checking" ? "Checking relay..." : "Check relay health" })
+          asyncLabelEl(checkingRelay ? "Checking relay..." : "Check relay health", checkingRelay)
         ),
         textLink(RELAY_HEALTH_URL, "Relay /health")
       ),
@@ -181,6 +202,7 @@ function buildDiagnosticsDisclosure() {
           }),
           el("input", {
             id: "diag-pubkey",
+            className: "well-inset",
             attrs: {
               name: "publishableKey",
               type: "password",
@@ -220,10 +242,24 @@ function buildDiagnosticsDisclosure() {
 function buildConsoleAuthView() {
   const cfg = getActiveEnvConfig();
   const isSignUp = consoleState.authMode === "signup";
+  const authSwitch = segmentedEl(
+    "Authentication mode",
+    [
+      ["signin", "Sign in"],
+      ["signup", "Sign up"],
+    ],
+    consoleState.authMode,
+    "authMode"
+  );
+  authSwitch.classList.add("well-inset");
 
   const authPanel = el(
     "section",
-    { className: "panel", id: "console-auth", attrs: { "aria-labelledby": "console-auth-heading" } },
+    {
+      className: "panel console-auth-card glass-surface",
+      id: "console-auth",
+      attrs: { "aria-labelledby": "console-auth-heading" },
+    },
     el(
       "div",
       { className: "console-auth-panel-head" },
@@ -231,15 +267,7 @@ function buildConsoleAuthView() {
         id: "console-auth-heading",
         text: isSignUp ? "Create operator account" : "Sign in",
       }),
-      segmentedEl(
-        "Authentication mode",
-        [
-          ["signin", "Sign in"],
-          ["signup", "Sign up"],
-        ],
-        consoleState.authMode,
-        "authMode"
-      )
+      authSwitch
     ),
     consoleState.authMessage ? noticeEl(consoleState.authMessage, consoleState.authTone, "status") : null,
     el(
@@ -255,6 +283,7 @@ function buildConsoleAuthView() {
             }),
             el("input", {
               id: "console-pubkey",
+              className: "well-inset",
               attrs: {
                 name: "publishableKey",
                 type: "password",
@@ -276,6 +305,7 @@ function buildConsoleAuthView() {
         el("label", { text: "Email", attrs: { for: "console-email" } }),
         el("input", {
           id: "console-email",
+          className: "well-inset",
           attrs: {
             name: "email",
             type: "email",
@@ -291,6 +321,7 @@ function buildConsoleAuthView() {
         el("label", { text: "Password", attrs: { for: "console-password" } }),
         el("input", {
           id: "console-password",
+          className: "well-inset",
           attrs: {
             name: "password",
             type: "password",
@@ -311,13 +342,10 @@ function buildConsoleAuthView() {
             attrs: { type: "submit", disabled: consoleState.authBusy },
           },
           icon("key", { size: 15 }),
-          el("span", {
-            text: consoleState.authBusy
-              ? "Working..."
-              : isSignUp
-                ? "Create account"
-                : "Sign in",
-          })
+          asyncLabelEl(
+            consoleState.authBusy ? "Working..." : isSignUp ? "Create account" : "Sign in",
+            consoleState.authBusy
+          )
         )
       )
     )
@@ -330,7 +358,7 @@ function buildConsoleAuthView() {
       el(
         "li",
         { className: "console-reassurance-item" },
-        el("span", { className: "console-reassurance-icon" }, icon("shield", { size: 15 })),
+        el("span", { className: "icon-bay console-reassurance-icon" }, icon("shield", { size: 15 })),
         el(
           "div",
           { className: "console-reassurance-copy" },
@@ -343,7 +371,7 @@ function buildConsoleAuthView() {
       el(
         "li",
         { className: "console-reassurance-item" },
-        el("span", { className: "console-reassurance-icon" }, icon("lock", { size: 15 })),
+        el("span", { className: "icon-bay console-reassurance-icon" }, icon("lock", { size: 15 })),
         el(
           "div",
           { className: "console-reassurance-copy" },
@@ -356,7 +384,7 @@ function buildConsoleAuthView() {
       el(
         "li",
         { className: "console-reassurance-item" },
-        el("span", { className: "console-reassurance-icon" }, icon("globe", { size: 15 })),
+        el("span", { className: "icon-bay console-reassurance-icon" }, icon("globe", { size: 15 })),
         el(
           "div",
           { className: "console-reassurance-copy" },
@@ -535,7 +563,9 @@ function buildPairedNodesPanel() {
 
   const content = [];
   if (consoleState.loadingData && consoleState.nodes.length === 0) {
-    content.push(el("p", { className: "muted", text: "Loading paired nodes and profiles..." }));
+    content.push(
+      el("p", { className: "muted" }, asyncLabelEl("Loading paired nodes and profiles...", true))
+    );
   } else if (consoleState.nodes.length === 0) {
     content.push(
       el("p", {
@@ -554,6 +584,8 @@ function buildPairedNodesPanel() {
           const tierLabel = node.relay_tier ? `tier: ${node.relay_tier}` : "tier: free";
           const nodeProfiles = profilesByNode.get(node.id) || [];
           const confirmingRevoke = consoleState.confirmRevokeNodeId === node.id;
+          const rotatingThis = consoleState.rotatingNodeId === node.id;
+          const revokingThis = consoleState.revokingNodeId === node.id;
 
           return el(
             "article",
@@ -570,6 +602,7 @@ function buildPairedNodesPanel() {
               el(
                 "div",
                 { className: "actions" },
+                browserBadge(node.browser || "Chromium"),
                 badgeEl(node.status || "offline", statusTone),
                 badgeEl(tierLabel, node.relay_tier && node.relay_tier !== "free" ? "good" : "")
               )
@@ -630,27 +663,25 @@ function buildPairedNodesPanel() {
                       },
                     },
                     icon("refresh", { size: 14 }),
-                    el("span", {
-                      text: consoleState.rotatingNodeId === node.id ? "Rotating..." : "Rotate token",
-                    })
+                    asyncLabelEl(rotatingThis ? "Rotating..." : "Rotate token", rotatingThis)
                   ),
                   confirmingRevoke
                     ? [
-                        el("button", {
-                          className: "button small danger",
-                          text:
-                            consoleState.revokingNodeId === node.id
-                              ? "Revoking..."
-                              : "Confirm revoke",
-                          attrs: {
-                            type: "button",
-                            disabled: Boolean(consoleState.revokingNodeId),
+                        el(
+                          "button",
+                          {
+                            className: "button small danger",
+                            attrs: {
+                              type: "button",
+                              disabled: Boolean(consoleState.revokingNodeId),
+                            },
+                            dataset: {
+                              consoleAction: "confirm-revoke-node",
+                              nodeId: node.id,
+                            },
                           },
-                          dataset: {
-                            consoleAction: "confirm-revoke-node",
-                            nodeId: node.id,
-                          },
-                        }),
+                          asyncLabelEl(revokingThis ? "Revoking..." : "Confirm revoke", revokingThis)
+                        ),
                         el("button", {
                           className: "button small",
                           text: "Cancel",
@@ -712,12 +743,16 @@ function buildApprovalsPanel() {
               "div",
               { className: "node-head" },
               el("strong", { text: `${req.action_type}: ${req.target_summary}` }),
-              badgeEl("Pending", "warn", "lock")
+              el(
+                "div",
+                { className: "actions" },
+                domainBadge(req.origin, { label: req.origin }),
+                badgeEl("Pending", "warn", "lock")
+              )
             ),
             el(
               "div",
               { className: "node-meta" },
-              el("span", null, "Origin: ", el("code", { text: req.origin })),
               el("span", { text: `Node: ${req.node_id}` }),
               el("span", { text: `Profile: ${req.profile_id}` }),
               el("span", { text: `Client: ${req.client_id}` }),
@@ -738,18 +773,21 @@ function buildApprovalsPanel() {
                   },
                 },
                 icon("check", { size: 14 }),
-                el("span", { text: busy ? "Saving..." : "Approve once" })
+                asyncLabelEl(busy ? "Saving..." : "Approve once", busy)
               ),
-              el("button", {
-                className: "button small danger",
-                text: busy ? "Saving..." : "Deny",
-                attrs: { type: "button", disabled: Boolean(consoleState.decidingApprovalId) },
-                dataset: {
-                  consoleAction: "decide-approval",
-                  approvalId: req.id,
-                  decision: "denied",
+              el(
+                "button",
+                {
+                  className: "button small danger",
+                  attrs: { type: "button", disabled: Boolean(consoleState.decidingApprovalId) },
+                  dataset: {
+                    consoleAction: "decide-approval",
+                    approvalId: req.id,
+                    decision: "denied",
+                  },
                 },
-              })
+                asyncLabelEl(busy ? "Saving..." : "Deny", busy)
+              )
             )
           );
         })
@@ -781,16 +819,22 @@ function buildPrivacyPanel() {
             dataset: { consoleAction: "privacy-export" },
           },
           icon("download", { size: 14 }),
-          el("span", { text: consoleState.exportBusy ? "Exporting..." : "Export JSON" })
+          asyncLabelEl(consoleState.exportBusy ? "Exporting..." : "Export JSON", consoleState.exportBusy)
         ),
         consoleState.confirmPurge
           ? [
-              el("button", {
-                className: "button small danger",
-                text: consoleState.purgeBusy ? "Purging..." : "Confirm permanent purge",
-                attrs: { type: "button", disabled: consoleState.purgeBusy },
-                dataset: { consoleAction: "confirm-privacy-purge" },
-              }),
+              el(
+                "button",
+                {
+                  className: "button small danger",
+                  attrs: { type: "button", disabled: consoleState.purgeBusy },
+                  dataset: { consoleAction: "confirm-privacy-purge" },
+                },
+                asyncLabelEl(
+                  consoleState.purgeBusy ? "Purging..." : "Confirm permanent purge",
+                  consoleState.purgeBusy
+                )
+              ),
               el("button", {
                 className: "button small",
                 text: "Cancel",
@@ -905,6 +949,7 @@ function buildCliPairingCard(cliParams) {
           el("label", { text: "Node ID", attrs: { for: "cli-pair-node-id" } }),
           el("input", {
             id: "cli-pair-node-id",
+            className: "well-inset",
             attrs: {
               name: "nodeId",
               type: "text",
@@ -920,6 +965,7 @@ function buildCliPairingCard(cliParams) {
           el("label", { text: "Display name", attrs: { for: "cli-pair-node-name" } }),
           el("input", {
             id: "cli-pair-node-name",
+            className: "well-inset",
             attrs: {
               name: "name",
               type: "text",
@@ -938,7 +984,7 @@ function buildCliPairingCard(cliParams) {
           el("label", { text: "Platform", attrs: { for: "cli-pair-platform" } }),
           el(
             "select",
-            { id: "cli-pair-platform", attrs: { name: "platform" } },
+            { id: "cli-pair-platform", className: "well-inset", attrs: { name: "platform" } },
             platformOptions.map(([val, label]) =>
               el("option", {
                 text: label,
@@ -967,9 +1013,10 @@ function buildCliPairingCard(cliParams) {
             attrs: { type: "submit", disabled: consoleState.cliPairBusy },
           },
           icon("check", { size: 15 }),
-          el("span", {
-            text: consoleState.cliPairBusy ? "Authorizing..." : "Authorize and connect node",
-          })
+          asyncLabelEl(
+            consoleState.cliPairBusy ? "Authorizing..." : "Authorize and connect node",
+            consoleState.cliPairBusy
+          )
         )
       )
     )
@@ -982,7 +1029,7 @@ export function buildGrantProfileField(nodeId) {
   if (matchingProfiles.length > 0) {
     return el(
       "select",
-      { id: "grant-profile-id", attrs: { name: "profileId", required: true } },
+      { id: "grant-profile-id", className: "well-inset", attrs: { name: "profileId", required: true } },
       matchingProfiles.map((prof) =>
         el("option", {
           text: prof.display_name ? `${prof.display_name} (${prof.profile_id})` : prof.profile_id,
@@ -993,6 +1040,7 @@ export function buildGrantProfileField(nodeId) {
   }
   return el("input", {
     id: "grant-profile-id",
+    className: "well-inset",
     attrs: {
       name: "profileId",
       type: "text",
@@ -1061,6 +1109,7 @@ function buildRemoteGrantsPanel() {
               "select",
               {
                 id: "grant-node-id",
+                className: "well-inset",
                 attrs: { name: "nodeId", required: true },
                 dataset: { grantNodeSelect: "true" },
               },
@@ -1094,6 +1143,7 @@ function buildRemoteGrantsPanel() {
             el("label", { text: "MCP client ID", attrs: { for: "grant-client-id" } }),
             el("input", {
               id: "grant-client-id",
+              className: "well-inset",
               attrs: {
                 name: "clientId",
                 type: "text",
@@ -1121,6 +1171,7 @@ function buildRemoteGrantsPanel() {
             el("label", { text: "Canonical origin", attrs: { for: "grant-origin" } }),
             el("input", {
               id: "grant-origin",
+              className: "well-inset",
               attrs: {
                 name: "origin",
                 type: "url",
@@ -1139,7 +1190,7 @@ function buildRemoteGrantsPanel() {
             el("label", { text: "Write interaction mode", attrs: { for: "grant-interact-mode" } }),
             el(
               "select",
-              { id: "grant-interact-mode", attrs: { name: "interactMode" } },
+              { id: "grant-interact-mode", className: "well-inset", attrs: { name: "interactMode" } },
               el("option", { text: "Deny writes (read-only)", attrs: { value: "deny" } }),
               el("option", { text: "Require 1-click approval", attrs: { value: "approve" } }),
               el("option", { text: "Allow writes", attrs: { value: "allow" } })
@@ -1151,7 +1202,7 @@ function buildRemoteGrantsPanel() {
             el(
               "label",
               {
-                className: "checkbox-label",
+                className: "checkbox-label well-inset",
                 attrs: { for: "grant-read-allowed" },
               },
               el("input", {
@@ -1169,11 +1220,14 @@ function buildRemoteGrantsPanel() {
         el(
           "div",
           { className: "actions" },
-          el("button", {
-            className: "button primary small",
-            text: consoleState.grantBusy ? "Saving grant..." : "Add origin grant",
-            attrs: { type: "submit", disabled: consoleState.grantBusy },
-          })
+          el(
+            "button",
+            {
+              className: "button primary small",
+              attrs: { type: "submit", disabled: consoleState.grantBusy },
+            },
+            asyncLabelEl(consoleState.grantBusy ? "Saving grant..." : "Add origin grant", consoleState.grantBusy)
+          )
         )
       )
     );
@@ -1202,6 +1256,7 @@ function buildRemoteGrantsPanel() {
           const isRevoked = Boolean(pol.revoked_at);
           const sourceLabel = pol.source === "cloud" ? "cloud" : "local";
           const clientLabel = clientLabels.get(pol.client_id);
+          const revokingThis = consoleState.revokingPolicyId === pol.id;
           const interactTone =
             pol.interact_mode === "allow"
               ? "warn"
@@ -1214,7 +1269,7 @@ function buildRemoteGrantsPanel() {
             el(
               "div",
               { className: "node-head" },
-              el("code", { text: pol.origin }),
+              domainBadge(pol.origin, { label: pol.origin }),
               el(
                 "div",
                 { className: "actions" },
@@ -1247,18 +1302,21 @@ function buildRemoteGrantsPanel() {
               ? el(
                   "div",
                   { className: "actions" },
-                  el("button", {
-                    className: "button small danger",
-                    text: consoleState.revokingPolicyId === pol.id ? "Revoking..." : "Revoke",
-                    attrs: {
-                      type: "button",
-                      disabled: Boolean(consoleState.revokingPolicyId),
+                  el(
+                    "button",
+                    {
+                      className: "button small danger",
+                      attrs: {
+                        type: "button",
+                        disabled: Boolean(consoleState.revokingPolicyId),
+                      },
+                      dataset: {
+                        consoleAction: "revoke-policy",
+                        policyId: pol.id,
+                      },
                     },
-                    dataset: {
-                      consoleAction: "revoke-policy",
-                      policyId: pol.id,
-                    },
-                  })
+                    asyncLabelEl(revokingThis ? "Revoking..." : "Revoke", revokingThis)
+                  )
                 )
               : null
           );
@@ -1301,7 +1359,7 @@ function buildBlockedOriginsPanel() {
             el(
               "div",
               { className: "node-head" },
-              el("code", { text: row.origin }),
+              domainBadge(row.origin, { label: row.origin }),
               badgeEl(`${Number(row.hit_count) || 1} blocked`, "warn", "shield")
             ),
             el(
@@ -1340,7 +1398,7 @@ function buildBlockedOriginsPanel() {
                   },
                 },
                 icon("check", { size: 14 }),
-                el("span", { text: busy ? "Allowing..." : "Allow read-only" })
+                asyncLabelEl(busy ? "Allowing..." : "Allow read-only", busy)
               )
             )
           );
@@ -1385,7 +1443,7 @@ function buildOAuthClientsPanel() {
               el(
                 "div",
                 { className: "node-title-stack" },
-                el("strong", { text: tok.client_name || "MCP Client" }),
+                clientBadge(tok.client_name || "MCP Client"),
                 tok.mcp_client_id ? el("code", { className: "muted", text: tok.mcp_client_id }) : null
               ),
               badgeEl(statusLabel, statusTone)
@@ -1407,19 +1465,22 @@ function buildOAuthClientsPanel() {
               ? el(
                   "div",
                   { className: "actions" },
-                  el("button", {
-                    className: "button small danger",
-                    text: busy ? "Revoking..." : "Revoke",
-                    attrs: {
-                      type: "button",
-                      disabled: Boolean(consoleState.revokingOAuthTokenId),
+                  el(
+                    "button",
+                    {
+                      className: "button small danger",
+                      attrs: {
+                        type: "button",
+                        disabled: Boolean(consoleState.revokingOAuthTokenId),
+                      },
+                      dataset: {
+                        consoleAction: "revoke-oauth-token",
+                        tokenId: tok.id,
+                        clientName: tok.client_name || tok.mcp_client_id || "",
+                      },
                     },
-                    dataset: {
-                      consoleAction: "revoke-oauth-token",
-                      tokenId: tok.id,
-                      clientName: tok.client_name || tok.mcp_client_id || "",
-                    },
-                  })
+                    asyncLabelEl(busy ? "Revoking..." : "Revoke", busy)
+                  )
                 )
               : null
           );
@@ -1457,6 +1518,7 @@ function buildConsoleSignedInView(cliParams) {
             el("label", { text: "Node ID", attrs: { for: "pair-node-id" } }),
             el("input", {
               id: "pair-node-id",
+              className: "well-inset",
               attrs: {
                 name: "nodeId",
                 type: "text",
@@ -1472,6 +1534,7 @@ function buildConsoleSignedInView(cliParams) {
             el("label", { text: "Display name", attrs: { for: "pair-node-name" } }),
             el("input", {
               id: "pair-node-name",
+              className: "well-inset",
               attrs: {
                 name: "name",
                 type: "text",
@@ -1489,7 +1552,7 @@ function buildConsoleSignedInView(cliParams) {
               el("label", { text: "Platform", attrs: { for: "pair-node-platform" } }),
               el(
                 "select",
-                { id: "pair-node-platform", attrs: { name: "platform" } },
+                { id: "pair-node-platform", className: "well-inset", attrs: { name: "platform" } },
                 el("option", { text: "Windows", attrs: { value: "windows" } }),
                 el("option", { text: "macOS", attrs: { value: "macos" } }),
                 el("option", { text: "Linux", attrs: { value: "linux" } }),
@@ -1502,6 +1565,7 @@ function buildConsoleSignedInView(cliParams) {
               el("label", { text: "TTL (hours)", attrs: { for: "pair-node-ttl" } }),
               el("input", {
                 id: "pair-node-ttl",
+                className: "well-inset",
                 attrs: {
                   name: "ttlHours",
                   type: "number",
@@ -1523,7 +1587,10 @@ function buildConsoleSignedInView(cliParams) {
                 attrs: { type: "submit", disabled: consoleState.pairBusy },
               },
               icon("key", { size: 15 }),
-              el("span", { text: consoleState.pairBusy ? "Issuing token..." : "Issue pairing token" })
+              asyncLabelEl(
+                consoleState.pairBusy ? "Issuing token..." : "Issue pairing token",
+                consoleState.pairBusy
+              )
             )
           )
         ),
@@ -1583,19 +1650,23 @@ export function buildOAuthView() {
 
   if (!oauthParams.valid) {
     bodyChildren.push(
-      panelEl("Invalid OAuth authorization request", [
-        noticeEl(oauthParams.error, "danger", "alert"),
-        el("p", {
-          className: "muted",
-          text: "This page is opened by OAuth 2.1 MCP clients after discovering the Universal MCP OAuth URL.",
-        }),
-        el(
-          "div",
-          { className: "actions" },
-          actionLink("console", "Open Beta Console", "primary"),
-          actionLink("docs", "Quick start")
-        ),
-      ])
+      panelEl(
+        "Invalid OAuth authorization request",
+        [
+          noticeEl(oauthParams.error, "danger", "alert"),
+          el("p", {
+            className: "muted",
+            text: "This page is opened by OAuth 2.1 MCP clients after discovering the Universal MCP OAuth URL.",
+          }),
+          el(
+            "div",
+            { className: "actions" },
+            actionLink("console", "Open Beta Console", "primary"),
+            actionLink("docs", "Quick start")
+          ),
+        ],
+        "oauth-consent-card glass-surface"
+      )
     );
 
     return el(
@@ -1617,18 +1688,22 @@ export function buildOAuthView() {
 
   if (!consoleState.session) {
     bodyChildren.push(
-      panelEl("Pending authorization request", [
-        el("p", {
-          className: "muted",
-          text: "Sign in below to choose which paired node this MCP client can reach. Your OAuth parameters are preserved.",
-        }),
-        factsEl([
-          ["Client ID", el("code", { text: oauthParams.clientId })],
-          ["Redirect URI", el("code", { text: oauthParams.redirectUri })],
-          ["Scope", el("code", { text: oauthParams.scope })],
-          ["PKCE", badgeEl("S256 verified", "good", "shield")],
-        ]),
-      ]),
+      panelEl(
+        "Pending authorization request",
+        [
+          el("p", {
+            className: "muted",
+            text: "Sign in below to choose which paired node this MCP client can reach. Your OAuth parameters are preserved.",
+          }),
+          factsEl([
+            ["Client ID", el("code", { text: oauthParams.clientId })],
+            ["Redirect URI", el("code", { text: oauthParams.redirectUri })],
+            ["Scope", el("code", { text: oauthParams.scope })],
+            ["PKCE", badgeEl("S256 verified", "good", "shield")],
+          ]),
+        ],
+        "oauth-consent-card glass-surface"
+      ),
       buildConsoleAuthView()
     );
 
@@ -1663,132 +1738,147 @@ export function buildOAuthView() {
 
   if (consoleState.loadingData && consoleState.nodes.length === 0) {
     bodyChildren.push(
-      panelEl("Loading paired nodes", [
-        el("p", { className: "muted", text: "Fetching your active paired nodes..." }),
-      ])
+      panelEl(
+        "Loading paired nodes",
+        [el("p", { className: "muted" }, asyncLabelEl("Fetching your active paired nodes...", true))],
+        "oauth-consent-card glass-surface"
+      )
     );
   } else if (consoleState.dataError) {
     bodyChildren.push(
-      panelEl("Could not load nodes", [
-        noticeEl(consoleState.dataError, "danger", "alert"),
-        el(
-          "div",
-          { className: "actions" },
-          el("button", {
-            className: "button small primary",
-            text: "Retry",
-            attrs: { type: "button" },
-            dataset: { consoleAction: "refresh-console" },
-          }),
-          el("button", {
-            className: "button small",
-            text: "Cancel",
-            attrs: { type: "button" },
-            dataset: { consoleAction: "oauth-cancel" },
-          })
-        ),
-      ])
+      panelEl(
+        "Could not load nodes",
+        [
+          noticeEl(consoleState.dataError, "danger", "alert"),
+          el(
+            "div",
+            { className: "actions" },
+            el("button", {
+              className: "button small primary",
+              text: "Retry",
+              attrs: { type: "button" },
+              dataset: { consoleAction: "refresh-console" },
+            }),
+            el("button", {
+              className: "button small",
+              text: "Cancel",
+              attrs: { type: "button" },
+              dataset: { consoleAction: "oauth-cancel" },
+            })
+          ),
+        ],
+        "oauth-consent-card glass-surface"
+      )
     );
   } else if (activeNodes.length === 0) {
     bodyChildren.push(
-      panelEl("No paired nodes available", [
-        el("p", {
-          className: "muted",
-          text: "Pair a local computer first by running hansonhub login in your terminal, then refresh.",
-        }),
-        terminalEl(CLI_LOGIN_COMMAND, "Pair your computer"),
-        el(
-          "div",
-          { className: "actions" },
-          el("button", {
-            className: "button small primary",
-            text: "Refresh nodes",
-            attrs: { type: "button" },
-            dataset: { consoleAction: "refresh-console" },
+      panelEl(
+        "No paired nodes available",
+        [
+          el("p", {
+            className: "muted",
+            text: "Pair a local computer first by running hansonhub login in your terminal, then refresh.",
           }),
-          actionLink("console", "Open Beta Console"),
-          el("button", {
-            className: "button small danger",
-            text: "Cancel",
-            attrs: { type: "button" },
-            dataset: { consoleAction: "oauth-cancel" },
-          })
-        ),
-      ])
+          terminalEl(CLI_LOGIN_COMMAND, "Pair your computer"),
+          el(
+            "div",
+            { className: "actions" },
+            el("button", {
+              className: "button small primary",
+              text: "Refresh nodes",
+              attrs: { type: "button" },
+              dataset: { consoleAction: "refresh-console" },
+            }),
+            actionLink("console", "Open Beta Console"),
+            el("button", {
+              className: "button small danger",
+              text: "Cancel",
+              attrs: { type: "button" },
+              dataset: { consoleAction: "oauth-cancel" },
+            })
+          ),
+        ],
+        "oauth-consent-card glass-surface"
+      )
     );
   } else {
     bodyChildren.push(
-      panelEl("Connect MCP client to a node", [
-        factsEl([
-          ["Client ID", el("code", { text: oauthParams.clientId })],
-          ["Redirect URI", el("code", { text: oauthParams.redirectUri })],
-          ["Scope", el("code", { text: oauthParams.scope })],
-          ["PKCE", badgeEl("S256 verified", "good", "shield")],
-        ]),
-        noticeEl(
-          "New MCP clients start with zero site grants until you approve exact origins on your node or in Beta Console.",
-          "warn",
-          "status"
-        ),
-        consoleState.oauthError ? noticeEl(consoleState.oauthError, "danger", "alert") : null,
-        el(
-          "form",
-          { className: "console-form", dataset: { consoleForm: "oauth-consent" } },
+      panelEl(
+        "Connect MCP client to a node",
+        [
+          factsEl([
+            ["Client ID", el("code", { text: oauthParams.clientId })],
+            ["Redirect URI", el("code", { text: oauthParams.redirectUri })],
+            ["Scope", el("code", { text: oauthParams.scope })],
+            ["PKCE", badgeEl("S256 verified", "good", "shield")],
+          ]),
+          noticeEl(
+            "New MCP clients start with zero site grants until you approve exact origins on your node or in Beta Console.",
+            "warn",
+            "status"
+          ),
+          consoleState.oauthError ? noticeEl(consoleState.oauthError, "danger", "alert") : null,
           el(
-            "div",
-            { className: "field-row" },
+            "form",
+            { className: "console-form", dataset: { consoleForm: "oauth-consent" } },
             el(
               "div",
-              { className: "field" },
-              el("label", { text: "Target node", attrs: { for: "oauth-node-id" } }),
+              { className: "field-row" },
               el(
-                "select",
-                { id: "oauth-node-id", attrs: { name: "nodeId", required: true } },
-                activeNodes.map((node) =>
-                  el("option", {
-                    text: `${node.name || node.id} (${node.id}) [${node.status || "offline"}]`,
-                    attrs: { value: node.id },
-                  })
+                "div",
+                { className: "field" },
+                el("label", { text: "Target node", attrs: { for: "oauth-node-id" } }),
+                el(
+                  "select",
+                  { id: "oauth-node-id", className: "well-inset", attrs: { name: "nodeId", required: true } },
+                  activeNodes.map((node) =>
+                    el("option", {
+                      text: `${node.name || node.id} (${node.id}) [${node.status || "offline"}]`,
+                      attrs: { value: node.id },
+                    })
+                  )
                 )
+              ),
+              el(
+                "div",
+                { className: "field" },
+                el("label", { text: "Client label", attrs: { for: "oauth-client-name" } }),
+                el("input", {
+                  id: "oauth-client-name",
+                  className: "well-inset",
+                  attrs: {
+                    name: "clientName",
+                    type: "text",
+                    maxlength: 80,
+                    value: oauthParams.suggestedClientName,
+                    required: true,
+                  },
+                })
               )
             ),
             el(
               "div",
-              { className: "field" },
-              el("label", { text: "Client label", attrs: { for: "oauth-client-name" } }),
-              el("input", {
-                id: "oauth-client-name",
-                attrs: {
-                  name: "clientName",
-                  type: "text",
-                  maxlength: 80,
-                  value: oauthParams.suggestedClientName,
-                  required: true,
+              { className: "actions" },
+              el(
+                "button",
+                {
+                  className: "button primary",
+                  attrs: { type: "submit", disabled: consoleState.oauthBusy },
                 },
+                icon("check", { size: 15 }),
+                asyncLabelEl(consoleState.oauthBusy ? "Authorizing..." : "Authorize", consoleState.oauthBusy)
+              ),
+              el("button", {
+                className: "button danger",
+                text: "Cancel",
+                attrs: { type: "button", disabled: consoleState.oauthBusy },
+                dataset: { consoleAction: "oauth-cancel" },
               })
             )
           ),
-          el(
-            "div",
-            { className: "actions" },
-            el(
-              "button",
-              {
-                className: "button primary",
-                attrs: { type: "submit", disabled: consoleState.oauthBusy },
-              },
-              icon("check", { size: 15 }),
-              el("span", { text: consoleState.oauthBusy ? "Authorizing..." : "Authorize" })
-            ),
-            el("button", {
-              className: "button danger",
-              text: "Cancel",
-              attrs: { type: "button", disabled: consoleState.oauthBusy },
-              dataset: { consoleAction: "oauth-cancel" },
-            })
-          )
-        ),
-      ])
+        ],
+        "oauth-consent-card glass-surface"
+      )
     );
   }
 

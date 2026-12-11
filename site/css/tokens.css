@@ -33,8 +33,21 @@
   --code-ink: #9beed8;
   --mark-bg: rgba(123, 232, 204, 0.24);
   --mark-ink: #effaf7;
-  --header-bg: rgba(9, 12, 14, 0.84);
+  --header-bg: rgba(9, 12, 14, 0.8);
   --backdrop: rgba(5, 8, 10, 0.72);
+
+  /* Hybrid glassmorphic-primary + neumorphic-tactile surface tokens. */
+  --glass-bg: rgba(16, 21, 24, 0.78);
+  --glass-bg-dense: rgba(16, 21, 24, 0.94);
+  --glass-blur: 14px;
+  --specular-border: rgba(255, 255, 255, 0.1);
+  --specular-inset: inset 0 1px 0 rgba(255, 255, 255, 0.08), inset 1px 0 0 rgba(255, 255, 255, 0.04);
+  --well-bg: #0b0f12;
+  --well-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.56), inset 0 0 0 1px rgba(0, 0, 0, 0.24);
+  --btn-press-shadow: 0 1px 2px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --btn-primary-shadow: 0 2px 8px rgba(123, 232, 204, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  --icon-bay-bg: rgba(123, 232, 204, 0.08);
+  --icon-bay-border: rgba(123, 232, 204, 0.22);
 
   /* Radii, typography (local system stacks for strict CSP), and spacing scale. */
   --radius-sm: 6px;
@@ -95,8 +108,19 @@
   --code-ink: #9beed8;
   --mark-bg: rgba(123, 232, 204, 0.24);
   --mark-ink: #effaf7;
-  --header-bg: rgba(9, 12, 14, 0.84);
+  --header-bg: rgba(9, 12, 14, 0.8);
   --backdrop: rgba(5, 8, 10, 0.72);
+  --glass-bg: rgba(16, 21, 24, 0.78);
+  --glass-bg-dense: rgba(16, 21, 24, 0.94);
+  --glass-blur: 14px;
+  --specular-border: rgba(255, 255, 255, 0.1);
+  --specular-inset: inset 0 1px 0 rgba(255, 255, 255, 0.08), inset 1px 0 0 rgba(255, 255, 255, 0.04);
+  --well-bg: #0b0f12;
+  --well-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.56), inset 0 0 0 1px rgba(0, 0, 0, 0.24);
+  --btn-press-shadow: 0 1px 2px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --btn-primary-shadow: 0 2px 8px rgba(123, 232, 204, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  --icon-bay-bg: rgba(123, 232, 204, 0.08);
+  --icon-bay-border: rgba(123, 232, 204, 0.22);
 }
 
 /* Explicit light mode: architectural alabaster + deep optical pine-teal. */
@@ -126,8 +150,19 @@
   --code-ink: #114b3c;
   --mark-bg: rgba(21, 97, 77, 0.16);
   --mark-ink: #0d3f32;
-  --header-bg: rgba(247, 246, 242, 0.88);
+  --header-bg: rgba(247, 246, 242, 0.84);
   --backdrop: rgba(19, 28, 26, 0.36);
+  --glass-bg: rgba(255, 255, 255, 0.8);
+  --glass-bg-dense: rgba(255, 255, 255, 0.95);
+  --glass-blur: 14px;
+  --specular-border: rgba(255, 255, 255, 0.9);
+  --specular-inset: inset 0 1px 0 rgba(255, 255, 255, 0.92), inset 1px 0 0 rgba(255, 255, 255, 0.65);
+  --well-bg: #eae8e0;
+  --well-shadow: inset 0 1px 2px rgba(19, 28, 26, 0.1), inset 0 0 0 1px rgba(19, 28, 26, 0.04);
+  --btn-press-shadow: 0 1px 2px rgba(19, 28, 26, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  --btn-primary-shadow: 0 2px 8px rgba(21, 97, 77, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  --icon-bay-bg: rgba(21, 97, 77, 0.07);
+  --icon-bay-border: rgba(21, 97, 77, 0.2);
 }
 
 /* Respect OS light preference before JS mounts or when JS is disabled. */
@@ -158,8 +193,42 @@
     --code-ink: #114b3c;
     --mark-bg: rgba(21, 97, 77, 0.16);
     --mark-ink: #0d3f32;
-    --header-bg: rgba(247, 246, 242, 0.88);
+    --header-bg: rgba(247, 246, 242, 0.84);
     --backdrop: rgba(19, 28, 26, 0.36);
+    --glass-bg: rgba(255, 255, 255, 0.8);
+    --glass-bg-dense: rgba(255, 255, 255, 0.95);
+    --glass-blur: 14px;
+    --specular-border: rgba(255, 255, 255, 0.9);
+    --specular-inset: inset 0 1px 0 rgba(255, 255, 255, 0.92), inset 1px 0 0 rgba(255, 255, 255, 0.65);
+    --well-bg: #eae8e0;
+    --well-shadow: inset 0 1px 2px rgba(19, 28, 26, 0.1), inset 0 0 0 1px rgba(19, 28, 26, 0.04);
+    --btn-press-shadow: 0 1px 2px rgba(19, 28, 26, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+    --btn-primary-shadow: 0 2px 8px rgba(21, 97, 77, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+    --icon-bay-bg: rgba(21, 97, 77, 0.07);
+    --icon-bay-border: rgba(21, 97, 77, 0.2);
+  }
+}
+
+/* Solid opaque fallbacks when users prefer reduced transparency or lack backdrop-filter. */
+@media (prefers-reduced-transparency: reduce) {
+  :root,
+  :root[data-theme="dark"],
+  :root[data-theme="light"] {
+    --glass-bg: var(--surface);
+    --glass-bg-dense: var(--surface-elevated);
+    --header-bg: var(--bg);
+    --glass-blur: 0px;
+  }
+}
+
+@supports not (backdrop-filter: blur(1px)) {
+  :root,
+  :root[data-theme="dark"],
+  :root[data-theme="light"] {
+    --glass-bg: var(--surface);
+    --glass-bg-dense: var(--surface-elevated);
+    --header-bg: var(--bg);
+    --glass-blur: 0px;
   }
 }
 

@@ -6,7 +6,7 @@
 
 import { SCENARIO_ORDER, SCENARIOS } from "../data/public-content.js";
 import { announce, badgeEl, el } from "../dom.js";
-import { icon } from "../icons.js";
+import { browserBadge, domainBadge, icon } from "../icons.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const WALKTHROUGH_INTERVAL_MS = 2600;
@@ -177,7 +177,7 @@ export function buildSignalScene({ onRerender } = {}) {
   const gateStateBadgeHost = el("div", { className: "signal-gate-status" });
   const apertureVisual = el("div", { className: "signal-aperture-ring" }, buildApertureSvg());
 
-  const browserHostEl = el("code", { className: "signal-browser-host" });
+  const browserDomainHost = el("div", { className: "signal-browser-domain" });
   const browserBadgeHost = el("div", { className: "signal-browser-badge" });
   const browserResultEl = el("strong", { className: "signal-browser-result" });
   const browserTimeEl = el("span", { className: "signal-browser-time" });
@@ -255,8 +255,8 @@ export function buildSignalScene({ onRerender } = {}) {
         el(
           "div",
           { className: "signal-browser-bar" },
-          icon("globe", { size: 13 }),
-          browserHostEl
+          browserDomainHost,
+          browserBadge("Chrome", { size: 12, className: "signal-browser-chip" })
         ),
         el(
           "div",
@@ -356,7 +356,7 @@ export function buildSignalScene({ onRerender } = {}) {
             : "lock";
     gateStateBadgeHost.replaceChildren(badgeEl(snap.state, snap.tone, gateIcon));
 
-    browserHostEl.textContent = snap.host;
+    browserDomainHost.replaceChildren(domainBadge(snap.host, { size: 13 }));
     browserBadgeHost.replaceChildren(badgeEl(snap.state, snap.tone));
     browserResultEl.textContent = snap.result;
     browserTimeEl.textContent = snap.time || "";
@@ -411,7 +411,13 @@ export function buildSignalScene({ onRerender } = {}) {
           )
         );
       } else {
+        const isApproved = sceneState.approveDecision === "approved";
         decisionBar.replaceChildren(
+          badgeEl(
+            isApproved ? "Executed once" : "Action blocked",
+            isApproved ? "good" : "danger",
+            isApproved ? "checkCircle" : "shield"
+          ),
           el(
             "button",
             {

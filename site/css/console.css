@@ -1,7 +1,7 @@
 /*
  * Token-driven Beta Console (#console) and OAuth 2.1 consent (#oauth) styles.
- * Form-first hierarchy keeps sign-in above the fold on desktop and mobile while
- * matching both Light and Dark Optical Gate themes via tokens.css variables.
+ * Applies Hybrid Glassmorphic-Primary cards + Neumorphic-Tactile recessed wells
+ * across Light and Dark Optical Gate themes with solid reduced-transparency fallbacks.
  */
 
 /* Compact console header so the operational bar and sign-in form start immediately. */
@@ -21,10 +21,13 @@
   max-width: 58ch;
 }
 
+/* Flex column layout anchors Diagnostics cleanly near the grounded architectural footer. */
 .console-page {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: var(--s-4);
-  padding-bottom: var(--s-8);
+  min-height: calc(100vh - var(--header-h, 64px) - 210px);
+  padding-bottom: var(--s-6);
 }
 
 /* Slim 1-row operational status bar for env switching, relay pill, and session actions. */
@@ -35,10 +38,17 @@
   justify-content: space-between;
   gap: var(--s-2) var(--s-4);
   padding: 10px 14px;
-  background: var(--surface);
+  background: var(--glass-bg, var(--surface));
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
-  box-shadow: var(--shadow-sm);
+  box-shadow:
+    inset 1px 1px 0 var(--specular-border, transparent),
+    var(--shadow-sm);
+}
+
+.console-status-bar .segmented {
+  background: var(--well-bg, var(--surface-alt));
+  box-shadow: var(--well-shadow, none);
 }
 
 .console-status-group {
@@ -69,6 +79,40 @@
   align-items: start;
 }
 
+/* Frosted glass primary surfaces with directional top-left specular hairline rim. */
+.console-auth-card,
+.oauth-consent-card {
+  background: var(--glass-bg, var(--surface));
+  backdrop-filter: blur(var(--glass-blur, 14px));
+  -webkit-backdrop-filter: blur(var(--glass-blur, 14px));
+  border-color: var(--line);
+  box-shadow:
+    inset 1px 1px 0 var(--specular-border, rgba(255, 255, 255, 0.08)),
+    var(--shadow-sm);
+}
+
+.console-auth-card .segmented {
+  background: var(--well-bg, var(--surface-alt));
+  box-shadow: var(--well-shadow, none);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .console-status-bar,
+  .console-auth-card,
+  .oauth-consent-card {
+    background: var(--surface);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+@supports not (backdrop-filter: blur(1px)) {
+  .console-auth-card,
+  .oauth-consent-card {
+    background: var(--surface);
+  }
+}
+
 .console-auth-panel-head {
   display: flex;
   flex-wrap: wrap;
@@ -87,7 +131,7 @@
 
 .console-reassurance-item {
   display: grid;
-  grid-template-columns: 28px minmax(0, 1fr);
+  grid-template-columns: 32px minmax(0, 1fr);
   gap: var(--s-3);
   align-items: start;
   margin-top: 0;
@@ -96,11 +140,11 @@
 .console-reassurance-icon {
   display: inline-grid;
   place-items: center;
-  width: 28px;
-  height: 28px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--line);
-  background: var(--surface-alt);
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  border: 1px solid var(--icon-bay-border, var(--line));
+  background: var(--icon-bay-bg, var(--surface-alt));
   color: var(--accent);
 }
 
@@ -121,8 +165,9 @@
   color: var(--ink-muted);
 }
 
-/* Collapsible Diagnostics & endpoints disclosure tucked out of primary focus. */
+/* Collapsible Diagnostics & endpoints disclosure anchored cleanly above the footer. */
 .console-diagnostics {
+  margin-top: auto;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
@@ -178,7 +223,7 @@
   border-top: 1px solid var(--line);
 }
 
-/* Signed-in workspace grids and forms. */
+/* Signed-in workspace grids and recessed neumorphic-tactile form controls. */
 .console-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -210,10 +255,13 @@
   padding: 8px 11px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--line-strong);
-  background: var(--bg);
+  background: var(--well-bg, var(--bg));
+  box-shadow: var(--well-shadow, inset 0 1px 2px rgba(0, 0, 0, 0.14));
   color: var(--ink);
   font-size: 14px;
-  transition: border-color var(--dur-fast) var(--ease-out);
+  transition:
+    border-color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out);
 }
 
 .field input::placeholder {
@@ -231,6 +279,7 @@
   min-height: 0;
   padding: 0;
   margin: 0;
+  box-shadow: none;
   accent-color: var(--accent);
   flex-shrink: 0;
 }
@@ -247,7 +296,8 @@
   padding: 8px 11px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--line);
-  background: var(--bg);
+  background: var(--well-bg, var(--bg));
+  box-shadow: var(--well-shadow, none);
   cursor: pointer;
   font-size: 13.5px;
 }
@@ -421,6 +471,16 @@
   .console-auth-grid,
   .console-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 860px) {
+  .console-page {
+    min-height: 0;
+  }
+
+  .console-diagnostics {
+    margin-top: 0;
   }
 }
 

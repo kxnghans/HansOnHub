@@ -26,7 +26,8 @@ See [project review and open gaps](review.md) for verified fixes and technical g
 - [x] Capture post-refinement screenshots and collages in `dev-assets/hansonhub` (25 dark/light/interactive/mobile captures in `screenshots/refined/`, 3 refined collages + `dynamic-web-inspiration-collage.png` in `collages/`).
 - [x] Run post-refinement GPT-6.2 Sol review and complete the final polish pass (8.5/10 audit; all 6 polish items plus header fit resolved and verified in live Playwright checks).
 - [x] Verify refinement changes per [linting and tests](lint.md) (`bun run lint`, `bun run typecheck`, `bunx tsc -p relay/tsconfig.json --noEmit`, `bun run test:unit`, `bun test`) plus light/dark browser QA (all 5 checks, 152 tests / 2,291 assertions, and 10-route post-polish Playwright QA passed with 0 errors and 0px mobile overflow).
-- [x] Run `updategit` to sync branch, docs, and tracker, then create or refresh the GitHub PR via `mr-creator` (`feat/site-visual-refinement` -> `feat/per-user-oauth-and-remote-sync`).
+- [x] Deliver Wave 2 `Design.md` polish and finalized brand identity: hybrid glassmorphic-primary / neumorphic-tactile system, polite-GPU WebGL2 ambient caustic shader (`site/js/ambient-shader.js`), Goal Gradient `#docs` progress strip, two-zone architectural footer, local privacy-preserving browser/client/domain brand marks, and finalized dual-polarity Winged-H Globe logo (`site/artwork/logo.svg`, `site/js/icons.js`, `dev-assets/hansonhub/brand/`; verified across all repo gates and Dark/Light Playwright QA).
+- [x] Run `updategit` to sync branch, docs, and tracker, then create and refresh Draft PR #20 via `mr-creator` (`feat/site-visual-refinement` -> `feat/per-user-oauth-and-remote-sync`).
 
 ### Gate 1: Complete onboarding and release packaging
 

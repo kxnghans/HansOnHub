@@ -10,6 +10,7 @@
   align-items: center;
 }
 
+/* Recessed neumorphic tonal well for the desktop search pill. */
 .hh-search-shell {
   position: relative;
   display: flex;
@@ -20,7 +21,8 @@
   gap: 7px;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
-  background: var(--surface);
+  background: var(--well-bg);
+  box-shadow: var(--well-shadow);
   color: var(--ink-muted);
   transition:
     border-color var(--dur-fast) var(--ease-out),
@@ -139,7 +141,7 @@
   display: none;
 }
 
-/* Floating results panel anchored right beneath the search input. */
+/* High-opacity frosted glass dropdown (Sandwich Rule >= 92% alpha) with specular top-left rim. */
 .hh-search-dropdown {
   position: absolute;
   top: calc(100% + 8px);
@@ -151,9 +153,13 @@
   flex-direction: column;
   overflow: hidden;
   border: 1px solid var(--line-strong);
+  border-top-color: color-mix(in srgb, var(--specular-border) 78%, var(--line-strong));
+  border-left-color: color-mix(in srgb, var(--specular-border) 55%, var(--line-strong));
   border-radius: var(--radius-md);
-  background: var(--surface-elevated);
-  box-shadow: var(--shadow-md);
+  background: var(--glass-bg-dense);
+  backdrop-filter: blur(var(--glass-blur));
+  -webkit-backdrop-filter: blur(var(--glass-blur));
+  box-shadow: var(--specular-inset), var(--shadow-md);
   opacity: 0;
   transform: translateY(-4px);
   transition:
@@ -403,9 +409,11 @@
     inset: 0 0 auto 0;
     z-index: 140;
     padding: 12px;
-    background: var(--surface-elevated);
+    background: var(--glass-bg-dense);
+    backdrop-filter: blur(var(--glass-blur));
+    -webkit-backdrop-filter: blur(var(--glass-blur));
     border-bottom: 1px solid var(--line-strong);
-    box-shadow: var(--shadow-md);
+    box-shadow: var(--specular-inset), var(--shadow-md);
   }
 
   .hh-search.is-mobile-open .hh-search-mobile-trigger {

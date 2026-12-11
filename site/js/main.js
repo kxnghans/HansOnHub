@@ -1,11 +1,11 @@
 /*
  * HansOnHub site entry point: initializes unified Light/Dark/System theme,
- * recommended + live search, compact desktop/mobile navigation, Scrollcraft
- * motion hooks, hash routing, and delegated Beta Console / OAuth events.
+ * live theme-adaptive brand mark, recommended + live search, compact header/drawer,
+ * Scrollcraft motion hooks, hash routing, and delegated Beta Console / OAuth events.
  */
 
 import { copyText, el } from "./dom.js";
-import { icon } from "./icons.js";
+import { brandLogoSvg, icon } from "./icons.js";
 import { initScrollMotion } from "./motion.js";
 import { createSearchWidget } from "./search-ui.js";
 import { buildThemeToggle, initTheme } from "./theme.js";
@@ -79,6 +79,7 @@ const navMore = document.getElementById("nav-more");
 const menuToggle = document.getElementById("nav-menu-toggle");
 const mobileDrawer = document.getElementById("site-mobile-drawer");
 const mobileThemeRow = document.getElementById("mobile-drawer-theme");
+const footerBridgeCta = document.getElementById("footer-bridge-cta");
 
 let cleanupMotion = null;
 let pendingDeepLink = null;
@@ -124,7 +125,7 @@ function closeHeaderMenus() {
   }
 }
 
-/* Synchronize aria-current="page" across desktop nav, More menu, console link, and mobile drawer. */
+/* Synchronize aria-current="page" across header nav, More menu, console link, mobile drawer, and footer bridge. */
 function syncNavState(activeRoute) {
   const navLinks = document.querySelectorAll(
     "#site-nav a[href^='#'], .head-console-link[href^='#'], #site-mobile-drawer a[href^='#']"
@@ -146,6 +147,17 @@ function syncNavState(activeRoute) {
       } else {
         summary.removeAttribute("data-active");
       }
+    }
+  }
+
+  /* Keep the footer next-action bridge useful on every route without self-linking. */
+  if (footerBridgeCta instanceof HTMLAnchorElement) {
+    if (activeRoute === "docs") {
+      footerBridgeCta.setAttribute("href", "#console");
+      footerBridgeCta.textContent = "Open Beta Console";
+    } else {
+      footerBridgeCta.setAttribute("href", "#docs");
+      footerBridgeCta.textContent = "Quick start";
     }
   }
 }
@@ -173,7 +185,8 @@ function flushPendingDeepLink(activeRoute) {
     selectSignalScenario(scenario);
     window.requestAnimationFrame(() => {
       const sceneEl =
-        mainRoot?.querySelector(".signal-scene, #signal-scene, [data-signal-scene]") || null;
+        mainRoot?.querySelector(".signal-scene, #signal-demo, #signal-scene, [data-signal-scene]") ||
+        null;
       if (sceneEl instanceof HTMLElement) {
         sceneEl.scrollIntoView({ behavior: getScrollBehavior(), block: "center" });
       }
@@ -260,9 +273,18 @@ function render() {
   }
 }
 
-/* Mount theme toggle, search widget, SVG icons on chrome buttons, and drawer controls. */
+/* Upgrade static img brand marks to live inline SVG logos so manual data-theme toggles update immediately. */
+function upgradeBrandMarks() {
+  const marks = document.querySelectorAll(".brand-mark");
+  marks.forEach((host) => {
+    host.replaceChildren(brandLogoSvg({ size: 28 }));
+  });
+}
+
+/* Mount theme toggle, live brand logo, search widget, SVG icons on chrome buttons, and drawer controls. */
 function initHeaderChrome() {
   initTheme();
+  upgradeBrandMarks();
 
   /* Add subtle chevron SVG to desktop More menu summary and externalLink to footer GitHub link. */
   const moreSummary = navMore?.querySelector("summary");
