@@ -185,8 +185,9 @@ function flushPendingDeepLink(activeRoute) {
     selectSignalScenario(scenario);
     window.requestAnimationFrame(() => {
       const sceneEl =
-        mainRoot?.querySelector(".signal-scene, #signal-demo, #signal-scene, [data-signal-scene]") ||
-        null;
+        mainRoot?.querySelector(
+          ".portal-stage, .signal-scene, #signal-demo, #signal-scene, [data-signal-scene]"
+        ) || null;
       if (sceneEl instanceof HTMLElement) {
         sceneEl.scrollIntoView({ behavior: getScrollBehavior(), block: "center" });
       }
@@ -198,6 +199,17 @@ function flushPendingDeepLink(activeRoute) {
     window.requestAnimationFrame(() => {
       const target = document.getElementById(section);
       if (target instanceof HTMLElement) {
+        // Reveal Manual 3-Step docs panel or closed <details> ancestors before scrolling to deep-linked anchors.
+        if (target.closest(".docs-manual-panel[hidden]")) {
+          const manualBtn = mainRoot?.querySelector('button[data-docs-mode="manual"]');
+          if (manualBtn instanceof HTMLButtonElement) {
+            manualBtn.click();
+          }
+        }
+        const hiddenDetails = target.closest("details:not([open])");
+        if (hiddenDetails instanceof HTMLDetailsElement) {
+          hiddenDetails.open = true;
+        }
         target.scrollIntoView({ behavior: getScrollBehavior(), block: "start" });
       }
     });

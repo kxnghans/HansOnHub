@@ -118,6 +118,8 @@ export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
   let sceneCtrl = null;
   let cycleTimer = 0;
   let resumeTimer = 0;
+  let stageHasFocus = false;
+  let interactionResumeAt = 0;
 
   function isDecisionHeld() {
     return vaultState.activeKey === "approve" && vaultState.approveDecision !== "pending";
@@ -135,30 +137,46 @@ export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
   }
 
   function advanceAutoCycle() {
-    if (document.hidden || isDecisionHeld()) return;
+    if (document.hidden || isDecisionHeld() || stageHasFocus) return;
     const idx = order.indexOf(vaultState.activeKey);
     const next = order[(idx + 1) % order.length];
     selectSession(next, false);
   }
 
   function startAutoCycle() {
-    if (reducedMotion) return;
+    if (reducedMotion || stageHasFocus || isDecisionHeld()) return;
     clearCycleTimers();
     cycleTimer = window.setInterval(advanceAutoCycle, AUTO_CYCLE_MS);
   }
 
-  // Pause auto-loop temporarily on click or drag, or indefinitely while Approve/Deny is held.
-  function pauseAutoCycle() {
-    if (reducedMotion) return;
+  // Resume cycling at max(interactionResumeAt, now + AUTO_CYCLE_MS) so focusout honors the 12s click pause.
+  function scheduleAutoCycle() {
+    if (reducedMotion || isDecisionHeld() || stageHasFocus) return;
     clearCycleTimers();
-    if (isDecisionHeld()) {
+    const remaining = interactionResumeAt - Date.now();
+    if (remaining > AUTO_CYCLE_MS) {
+      resumeTimer = window.setTimeout(() => {
+        resumeTimer = 0;
+        interactionResumeAt = 0;
+        if (stageHasFocus || isDecisionHeld()) return;
+        advanceAutoCycle();
+        startAutoCycle();
+      }, remaining);
       return;
     }
-    resumeTimer = window.setTimeout(() => {
-      resumeTimer = 0;
-      advanceAutoCycle();
-      startAutoCycle();
-    }, INTERACTION_PAUSE_MS);
+    interactionResumeAt = 0;
+    startAutoCycle();
+  }
+
+  // Pause auto-loop for 12s on click or drag, or indefinitely while Approve/Deny is held or focused.
+  function pauseAutoCycle() {
+    if (reducedMotion) return;
+    interactionResumeAt = Math.max(interactionResumeAt, Date.now() + INTERACTION_PAUSE_MS);
+    clearCycleTimers();
+    if (isDecisionHeld() || stageHasFocus) {
+      return;
+    }
+    scheduleAutoCycle();
   }
 
   function selectSession(key, fromUser = true) {
@@ -225,6 +243,7 @@ export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
           clearCycleTimers();
           sceneCtrl?.triggerApproveBurst();
           sync();
+          resetBtn.focus({ preventScroll: true });
           announce("Write approved on wallet.com. Auto-cycle paused until reset.");
         },
       },
@@ -244,6 +263,7 @@ export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
           vaultState.approveDecision = "denied";
           clearCycleTimers();
           sync();
+          resetBtn.focus({ preventScroll: true });
           announce("Write denied at 127.0.0.1. Auto-cycle paused until reset.");
         },
       },
@@ -260,9 +280,11 @@ export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
       on: {
         click: () => {
           vaultState.approveDecision = "pending";
+          interactionResumeAt = Math.max(interactionResumeAt, Date.now() + INTERACTION_PAUSE_MS);
           sync();
-          startAutoCycle();
-          announce("Approval gate reset. Auto-cycle resumed.");
+          approveBtn.focus({ preventScroll: true });
+          scheduleAutoCycle();
+          announce("Approval gate reset.");
         },
       },
     },
@@ -294,6 +316,7 @@ export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
     calloutCard,
     calloutLeader
   );
+  approvalCallout.inert = true;
   overlay.append(approvalCallout);
 
   // Ultra-minimal 3-dot state indicator replacing the heavy bottom legend bar.
@@ -363,6 +386,7 @@ export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
     approvalCallout.dataset.visible = isApprove ? "true" : "false";
     approvalCallout.dataset.tone = isApprove ? tone : "warn";
     approvalCallout.setAttribute("aria-hidden", isApprove ? "false" : "true");
+    approvalCallout.inert = !isApprove;
     calloutStatusPill.hidden = isPending;
     calloutStatusText.textContent = vaultState.approveDecision === "approved" ? "Approved" : "Denied";
     approveBtn.hidden = !isPending;
@@ -404,20 +428,26 @@ export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
     }
     place(gateTag, frame.gate);
 
-    // Anchor the dotted-leader Approve/Deny callout cleanly to frame.gateTop above the central globe.
+    // Anchor the dotted-leader Approve/Deny callout cleanly where rising amber orbs arrive at frame.gateTop.
     const gateTop = frame.gateTop || {
       x: frame.gate.x,
-      y: Math.max(84, frame.gate.y - 165),
+      y: Math.max(84, frame.gate.y - 180),
       scale: frame.gate.scale,
     };
     const calloutW = approvalCallout.offsetWidth || 196;
-    const calloutH = approvalCallout.offsetHeight || 72;
+    const calloutH = approvalCallout.offsetHeight || 66;
     const minCalloutX = Math.min(stageW * 0.5, calloutW * 0.5 + 16);
     const maxCalloutX = Math.max(stageW * 0.5, stageW - calloutW * 0.5 - 16);
     const cx = Math.max(minCalloutX, Math.min(maxCalloutX, gateTop.x));
-    const cy = Math.max(calloutH + 12, Math.min(stageH - 16, gateTop.y));
+    const cy = Math.max(calloutH + 10, Math.min(stageH - 16, gateTop.y));
+    // Track exact horizontal globe position so the mobile bottom-docked leader aligns straight under the H.
+    const cardW = calloutCard.offsetWidth || 204;
+    const leaderMinX = Math.max(24, (stageW - cardW) * 0.5 + 22);
+    const leaderMaxX = Math.min(stageW - 24, (stageW + cardW) * 0.5 - 22);
+    const gx = Math.max(leaderMinX, Math.min(leaderMaxX, frame.gate.x));
     approvalCallout.style.setProperty("--vx", `${cx.toFixed(1)}px`);
     approvalCallout.style.setProperty("--vy", `${cy.toFixed(1)}px`);
+    approvalCallout.style.setProperty("--gx", `${gx.toFixed(1)}px`);
   }
 
   sceneCtrl = createWingedPortalScene({
@@ -452,6 +482,22 @@ export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
   });
   themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
 
+  // Pause auto-cycling while keyboard focus is inside the 3D stage so focused controls never vanish.
+  const onStageFocusIn = () => {
+    stageHasFocus = true;
+    clearCycleTimers();
+  };
+  const onStageFocusOut = (event) => {
+    const nextTarget = event.relatedTarget;
+    if (nextTarget instanceof Node && stageElement.contains(nextTarget)) {
+      return;
+    }
+    stageHasFocus = false;
+    scheduleAutoCycle();
+  };
+  stageElement.addEventListener("focusin", onStageFocusIn);
+  stageElement.addEventListener("focusout", onStageFocusOut);
+
   // Continuous 2.8s auto-loop cycling Claude (Read) -> Executor (Approve) -> Cursor (Blocked).
   vaultState.syncFn = sync;
   vaultState.pauseFn = pauseAutoCycle;
@@ -464,6 +510,8 @@ export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
       window.cancelAnimationFrame(scrollRaf);
       scrollRaf = 0;
     }
+    stageElement.removeEventListener("focusin", onStageFocusIn);
+    stageElement.removeEventListener("focusout", onStageFocusOut);
     window.removeEventListener("scroll", onScroll);
     themeObserver.disconnect();
     sceneCtrl?.destroy();
