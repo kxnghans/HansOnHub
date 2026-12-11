@@ -1,7 +1,7 @@
 /*
  * HansOnHub design tokens: unified Optical Gate / Signal Room palette
  * across Dark Mode (obsidian graphite + sea-glass teal) and Light Mode
- * (architectural alabaster + deep optical pine-teal).
+ * (cool mineral porcelain + luminous optical teal).
  */
 
 :root {
@@ -123,89 +123,89 @@
   --icon-bay-border: rgba(123, 232, 204, 0.22);
 }
 
-/* Explicit light mode: architectural alabaster + deep optical pine-teal. */
+/* Explicit light mode: cool mineral porcelain + luminous optical teal (>= 4.5:1 AA). */
 :root[data-theme="light"] {
   color-scheme: light;
-  --bg: #f7f6f2;
+  --bg: #f4f7f9;
   --surface: #ffffff;
-  --surface-alt: #efeee8;
+  --surface-alt: #eaf1f4;
   --surface-elevated: #ffffff;
-  --line: #dad8ce;
-  --line-strong: #bdb9a8;
-  --ink: #131c1a;
-  --ink-muted: #505e5a;
-  --accent: #15614d;
-  --accent-ink: #f7fbf9;
-  --accent-wash: rgba(21, 97, 77, 0.1);
-  --warm: #854708;
-  --warm-wash: rgba(133, 71, 8, 0.11);
-  --danger: #b83232;
-  --danger-wash: rgba(184, 50, 50, 0.1);
-  --shadow-sm: 0 1px 2px rgba(19, 28, 26, 0.06), 0 1px 3px rgba(19, 28, 26, 0.04);
-  --shadow-md: 0 14px 34px rgba(19, 28, 26, 0.12), 0 2px 6px rgba(19, 28, 26, 0.06);
-  --scene-bg: #f1f0ea;
-  --scene-grid: rgba(21, 97, 77, 0.09);
-  --scene-beam: #15614d;
-  --code-bg: #f2f1eb;
-  --code-ink: #114b3c;
-  --mark-bg: rgba(21, 97, 77, 0.16);
-  --mark-ink: #0d3f32;
-  --header-bg: rgba(247, 246, 242, 0.84);
-  --backdrop: rgba(19, 28, 26, 0.36);
+  --line: #d4e1e7;
+  --line-strong: #b4c8d1;
+  --ink: #0b1418;
+  --ink-muted: #49606a;
+  --accent: #0b756b;
+  --accent-ink: #ffffff;
+  --accent-wash: rgba(13, 148, 136, 0.11);
+  --warm: #a64b07;
+  --warm-wash: rgba(217, 119, 6, 0.11);
+  --danger: #c4143b;
+  --danger-wash: rgba(225, 29, 72, 0.1);
+  --shadow-sm: 0 1px 2px rgba(11, 20, 24, 0.06), 0 1px 3px rgba(11, 20, 24, 0.04);
+  --shadow-md: 0 14px 34px rgba(11, 20, 24, 0.11), 0 2px 6px rgba(11, 20, 24, 0.05);
+  --scene-bg: #eef4f7;
+  --scene-grid: rgba(13, 148, 136, 0.1);
+  --scene-beam: #0d9488;
+  --code-bg: #edf4f7;
+  --code-ink: #0f766e;
+  --mark-bg: rgba(13, 148, 136, 0.16);
+  --mark-ink: #0a524c;
+  --header-bg: rgba(244, 247, 249, 0.84);
+  --backdrop: rgba(11, 20, 24, 0.36);
   --glass-bg: rgba(255, 255, 255, 0.8);
   --glass-bg-dense: rgba(255, 255, 255, 0.95);
   --glass-blur: 14px;
-  --specular-border: rgba(255, 255, 255, 0.9);
+  --specular-border: rgba(11, 20, 24, 0.1);
   --specular-inset: inset 0 1px 0 rgba(255, 255, 255, 0.92), inset 1px 0 0 rgba(255, 255, 255, 0.65);
-  --well-bg: #eae8e0;
-  --well-shadow: inset 0 1px 2px rgba(19, 28, 26, 0.1), inset 0 0 0 1px rgba(19, 28, 26, 0.04);
-  --btn-press-shadow: 0 1px 2px rgba(19, 28, 26, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.85);
-  --btn-primary-shadow: 0 2px 8px rgba(21, 97, 77, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.22);
-  --icon-bay-bg: rgba(21, 97, 77, 0.07);
-  --icon-bay-border: rgba(21, 97, 77, 0.2);
+  --well-bg: #eef4f7;
+  --well-shadow: inset 0 1px 2px rgba(11, 20, 24, 0.09), inset 0 0 0 1px rgba(11, 20, 24, 0.04);
+  --btn-press-shadow: 0 1px 2px rgba(11, 20, 24, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  --btn-primary-shadow: 0 2px 8px rgba(13, 148, 136, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.26);
+  --icon-bay-bg: rgba(13, 148, 136, 0.08);
+  --icon-bay-border: rgba(13, 148, 136, 0.22);
 }
 
 /* Respect OS light preference before JS mounts or when JS is disabled. */
 @media (prefers-color-scheme: light) {
   :root:not([data-theme]) {
     color-scheme: light;
-    --bg: #f7f6f2;
+    --bg: #f4f7f9;
     --surface: #ffffff;
-    --surface-alt: #efeee8;
+    --surface-alt: #eaf1f4;
     --surface-elevated: #ffffff;
-    --line: #dad8ce;
-    --line-strong: #bdb9a8;
-    --ink: #131c1a;
-    --ink-muted: #505e5a;
-    --accent: #15614d;
-    --accent-ink: #f7fbf9;
-    --accent-wash: rgba(21, 97, 77, 0.1);
-    --warm: #854708;
-    --warm-wash: rgba(133, 71, 8, 0.11);
-    --danger: #b83232;
-    --danger-wash: rgba(184, 50, 50, 0.1);
-    --shadow-sm: 0 1px 2px rgba(19, 28, 26, 0.06), 0 1px 3px rgba(19, 28, 26, 0.04);
-    --shadow-md: 0 14px 34px rgba(19, 28, 26, 0.12), 0 2px 6px rgba(19, 28, 26, 0.06);
-    --scene-bg: #f1f0ea;
-    --scene-grid: rgba(21, 97, 77, 0.09);
-    --scene-beam: #15614d;
-    --code-bg: #f2f1eb;
-    --code-ink: #114b3c;
-    --mark-bg: rgba(21, 97, 77, 0.16);
-    --mark-ink: #0d3f32;
-    --header-bg: rgba(247, 246, 242, 0.84);
-    --backdrop: rgba(19, 28, 26, 0.36);
+    --line: #d4e1e7;
+    --line-strong: #b4c8d1;
+    --ink: #0b1418;
+    --ink-muted: #49606a;
+    --accent: #0b756b;
+    --accent-ink: #ffffff;
+    --accent-wash: rgba(13, 148, 136, 0.11);
+    --warm: #a64b07;
+    --warm-wash: rgba(217, 119, 6, 0.11);
+    --danger: #c4143b;
+    --danger-wash: rgba(225, 29, 72, 0.1);
+    --shadow-sm: 0 1px 2px rgba(11, 20, 24, 0.06), 0 1px 3px rgba(11, 20, 24, 0.04);
+    --shadow-md: 0 14px 34px rgba(11, 20, 24, 0.11), 0 2px 6px rgba(11, 20, 24, 0.05);
+    --scene-bg: #eef4f7;
+    --scene-grid: rgba(13, 148, 136, 0.1);
+    --scene-beam: #0d9488;
+    --code-bg: #edf4f7;
+    --code-ink: #0f766e;
+    --mark-bg: rgba(13, 148, 136, 0.16);
+    --mark-ink: #0a524c;
+    --header-bg: rgba(244, 247, 249, 0.84);
+    --backdrop: rgba(11, 20, 24, 0.36);
     --glass-bg: rgba(255, 255, 255, 0.8);
     --glass-bg-dense: rgba(255, 255, 255, 0.95);
     --glass-blur: 14px;
-    --specular-border: rgba(255, 255, 255, 0.9);
+    --specular-border: rgba(11, 20, 24, 0.1);
     --specular-inset: inset 0 1px 0 rgba(255, 255, 255, 0.92), inset 1px 0 0 rgba(255, 255, 255, 0.65);
-    --well-bg: #eae8e0;
-    --well-shadow: inset 0 1px 2px rgba(19, 28, 26, 0.1), inset 0 0 0 1px rgba(19, 28, 26, 0.04);
-    --btn-press-shadow: 0 1px 2px rgba(19, 28, 26, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.85);
-    --btn-primary-shadow: 0 2px 8px rgba(21, 97, 77, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.22);
-    --icon-bay-bg: rgba(21, 97, 77, 0.07);
-    --icon-bay-border: rgba(21, 97, 77, 0.2);
+    --well-bg: #eef4f7;
+    --well-shadow: inset 0 1px 2px rgba(11, 20, 24, 0.09), inset 0 0 0 1px rgba(11, 20, 24, 0.04);
+    --btn-press-shadow: 0 1px 2px rgba(11, 20, 24, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+    --btn-primary-shadow: 0 2px 8px rgba(13, 148, 136, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.26);
+    --icon-bay-bg: rgba(13, 148, 136, 0.08);
+    --icon-bay-border: rgba(13, 148, 136, 0.22);
   }
 }
 

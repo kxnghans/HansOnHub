@@ -1,7 +1,7 @@
 /*
  * Structured content, commands, interactive scenarios, recipes, security specs,
- * pricing matrix, release record, and roadmap milestones for public HansOnHub views.
- * All copy avoids em dashes and preserves verified CLI commands, MCP tool names,
+ * pricing deltas, release highlights, and roadmap phases for public HansOnHub views.
+ * All copy avoids em/en dashes and preserves verified CLI commands, MCP tool names,
  * and reconciled beta relay limits.
  */
 
@@ -171,149 +171,152 @@ export const SCENARIOS = Object.freeze({
   }),
 });
 
-/* Selectable five-stage request trace powering the #how workbench. */
+/* Five-station lit signal pipeline powering the #how workbench (concise <=12-word rules). */
 export const REQUEST_TRACE_STEPS = Object.freeze([
   {
     key: "request",
     index: "1",
-    label: "Request",
+    label: "Client",
     actor: "MCP client",
+    icon: "terminal",
     badge: "Bearer or OAuth 2.1",
     tone: "",
-    summary:
-      "Your assistant calls an MCP tool over local HTTP (127.0.0.1:4321/mcp), stdio, or the zero-retention relay.",
-    check: "Daemon validates the per-client token hash (SHA-256) before inspecting parameters.",
+    rule: "Validates per-client SHA-256 token hash over local HTTP, stdio, or relay.",
     sample: 'interact({ profileId: "vendor-portal", target: "Confirm export" })',
   },
   {
     key: "policy",
     index: "2",
-    label: "Policy gate",
+    label: "Policy Gate",
     actor: "Loopback daemon",
+    icon: "shield",
     badge: "Exact origin + approval",
     tone: "warn",
-    summary:
-      "Every request is checked against exact scheme, host, and port allowlists for that client and profile.",
-    check:
-      "Unlisted origins return ORIGIN_NOT_ALLOWED. Writes marked for review pause until you approve one matching retry.",
+    rule: "Matches exact scheme, host, and port; pauses writes for 1-click approval.",
     sample: 'allowlist("https://vendor.example") -> APPROVAL_REQUIRED',
   },
   {
     key: "isolation",
     index: "3",
-    label: "Tab isolation",
+    label: "Tab Sandbox",
     actor: "Scoped Chromium tab",
+    icon: "layers",
     badge: "Per-client tab",
     tone: "good",
-    summary:
-      "Each MCP client operates inside its own dedicated tab while sharing your signed-in local profile.",
-    check:
-      "Loads, redirects, frames, popups, and WebSockets obey the same origin rules. Workers and downloads stay blocked.",
+    rule: "Isolates each client in its own tab; workers and downloads stay blocked.",
     sample: "tab[client_claude] -> workers: blocked, downloads: blocked",
   },
   {
     key: "action",
     index: "4",
-    label: "Browser action",
+    label: "Browser",
     actor: "Local Chromium profile",
+    icon: "globe",
     badge: "Gentle pacing",
     tone: "good",
-    summary:
-      "Once allowed or approved, the daemon runs the scoped read, screenshot, or click inside your workstation browser.",
-    check:
-      "Agents never receive raw CDP access, admin controls, or raw cookies. Gentle anti-ban pacing spaces interactions.",
+    rule: "Runs scoped action with anti-ban pacing; zero raw CDP or cookie access.",
     sample: 'click("Confirm export") -> HTTP 200 on vendor.example',
   },
   {
     key: "response",
     index: "5",
-    label: "Response",
-    actor: "Bounded return + audit",
+    label: "Audit",
+    actor: "Bounded return + SQLite",
+    icon: "activity",
     badge: "Cookies stay local",
     tone: "good",
-    summary:
-      "Only bounded text, accessibility snapshots, or status output returns to the assistant.",
-    check:
-      "Local SQLite logs timestamp, IDs, canonical origin, action, decision, and reason code with zero cookies or page bodies.",
+    rule: "Returns bounded text only; SQLite logs decisions with zero cookies or bodies.",
     sample: '{ "status": "ok", "text": "Export confirmed (10:43 AM)" }',
   },
 ]);
 
-/* Exact six MCP tools exposed by the HansOnHub local daemon. */
+/* Exact six MCP tools exposed by the HansOnHub local daemon (concise <=7-word captions). */
 export const MCP_TOOLS = Object.freeze([
   {
     name: "list_profiles",
     scope: "Session",
+    filterKey: "session",
+    icon: "layers",
     tone: "",
-    summary: "Lists local Chromium profiles this client is allowed to use.",
+    summary: "List granted local Chromium profiles.",
   },
   {
     name: "session_status",
     scope: "Session",
+    filterKey: "session",
+    icon: "activity",
     tone: "",
-    summary: "Checks sign-in health and reports needs_reauth when a session expires.",
+    summary: "Check sign-in health or needs_reauth.",
   },
   {
     name: "navigate",
     scope: "Read",
+    filterKey: "read",
+    icon: "globe",
     tone: "good",
-    summary: "Opens a granted canonical origin inside the client's isolated tab.",
+    summary: "Open a granted canonical origin.",
   },
   {
     name: "read_page",
     scope: "Read",
+    filterKey: "read",
+    icon: "code",
     tone: "good",
-    summary: "Returns bounded page text and an optional accessibility snapshot.",
+    summary: "Extract bounded text and accessibility tree.",
   },
   {
     name: "screenshot",
     scope: "Read",
+    filterKey: "read",
+    icon: "eye",
     tone: "good",
-    summary: "Captures a viewport screenshot of an approved page.",
+    summary: "Capture an approved page viewport.",
   },
   {
     name: "interact",
     scope: "Write-gated",
+    filterKey: "write",
+    icon: "lock",
     tone: "warn",
-    summary: "Runs a permitted click or input, or pauses for single-use write approval.",
+    summary: "Run click or pause for approval.",
   },
 ]);
 
 /* Install options inside Step 1 of #docs with explicit current availability. */
 export const INSTALL_METHODS = Object.freeze({
+  npm: Object.freeze({
+    key: "npm",
+    label: "npx / npm",
+    badge: "Live on npm",
+    tone: "good",
+    note: "Single-command launch via @hansonhub/cli. Requires Bun >=1.2.0 and Chromium, Chrome, or Edge.",
+    commandLabel: "Run with npx",
+    command: COMMANDS.npxUp,
+    wrap: false,
+  }),
   source: Object.freeze({
     key: "source",
     label: "From source",
     badge: "Available now",
     tone: "good",
-    note: "Recommended during beta. Requires Bun and a local Chromium or Chrome install.",
+    note: "Clone and run directly with Bun and a local Chromium or Chrome install.",
     commandLabel: "Clone, install, and start daemon",
     command: COMMANDS.setup,
     wrap: true,
   }),
   exe: Object.freeze({
     key: "exe",
-    label: "Windows executable",
+    label: "Windows exe",
     badge: "Verified locally",
     tone: "good",
-    note: "Build a standalone dist/hansonhub.exe binary, or put hansonhub on PATH.",
+    note: "Compile a standalone dist/hansonhub.exe binary, or put hansonhub on PATH.",
     commandLabel: "Build and run Windows binary",
     command: COMMANDS.buildExe,
     wrap: false,
   }),
-  npm: Object.freeze({
-    key: "npm",
-    label: "npx / npm",
-    badge: "Live on npm",
-    tone: "good",
-    note: "Single-command launch via npm (@hansonhub/cli). Requires Bun >=1.2.0 and Chromium, Chrome, or Edge.",
-    commandLabel: "Run with npx",
-    command: COMMANDS.npxUp,
-    wrap: false,
-  }),
 });
 
-/* Interactive recipe catalog for the split workspace on #recipes. */
+/* Interactive recipe catalog for the Prompt -> Gate -> Outcome showcase on #recipes. */
 export const RECIPES = Object.freeze([
   {
     key: "vendor-export",
@@ -324,11 +327,11 @@ export const RECIPES = Object.freeze([
     origin: "https://vendor.example",
     tools: "navigate, read_page",
     policyMode: "Exact origin read grant",
+    gateRule: "Origin matched allowlist; write tools denied",
     prompt: "Check if today's vendor export is ready and report the timestamp.",
     outcomeLabel: "Read allowed",
     outcomeTitle: "Export ready (10:42 AM)",
-    outcomeDetail:
-      "The client navigates to https://vendor.example/exports and returns bounded status text without touching write controls.",
+    outcomeDetail: "Returns bounded status text from vendor.example without touching write controls.",
     payload: {
       origin: "https://vendor.example",
       tool: "read_page",
@@ -348,11 +351,11 @@ export const RECIPES = Object.freeze([
     origin: "https://reports.example",
     tools: "read_page, screenshot",
     policyMode: "Exact origin read grant",
+    gateRule: "Read + viewport screenshot allowed on origin",
     prompt: "Summarize the Q1 invoice total from the monthly dashboard.",
     outcomeLabel: "Read allowed",
     outcomeTitle: "Summary extracted from approved tab",
-    outcomeDetail:
-      "Combines bounded DOM text with a viewport screenshot so multimodal assistants verify chart totals accurately.",
+    outcomeDetail: "Combines bounded DOM text with a viewport capture for accurate chart totals.",
     payload: {
       origin: "https://reports.example",
       tool: "screenshot",
@@ -372,11 +375,11 @@ export const RECIPES = Object.freeze([
     origin: "https://vendor.example",
     tools: "interact",
     policyMode: "Single-use write approval",
+    gateRule: "Click paused at 127.0.0.1 for 1-click sign-off",
     prompt: "Click Confirm export once the batch shows ready.",
     outcomeLabel: "Approval required",
     outcomeTitle: "Waiting for 1-click decision",
-    outcomeDetail:
-      "Execution pauses before clicking. Approve once in the local Guest Console or Hosted Beta Console to release this exact target.",
+    outcomeDetail: "Approve once in the local Guest Console or Beta Console to release this exact click.",
     payload: {
       code: "APPROVAL_REQUIRED",
       approvalId: "apr_example_01",
@@ -397,11 +400,11 @@ export const RECIPES = Object.freeze([
     origin: "https://api.vendor.example",
     tools: "read_page",
     policyMode: "1-click companion read grant",
+    gateRule: "Companion origin allowed for GET; writes denied",
     prompt: "Load the dashboard that fetches JSON from api.vendor.example.",
-    outcomeLabel: "Companion origin allowed (read)",
+    outcomeLabel: "Companion read allowed",
     outcomeTitle: "Dashboard hydrated, writes stay blocked",
-    outcomeDetail:
-      "Unlisted companion origins block by default and surface in your console for a 1-click read-only grant while keeping MCP writes denied.",
+    outcomeDetail: "Unlisted API origins block first, then unlock with a 1-click read-only grant.",
     payload: {
       origin: "https://api.vendor.example",
       read_allowed: true,
@@ -413,7 +416,141 @@ export const RECIPES = Object.freeze([
   },
 ]);
 
-/* Compact decision matrix for #security. */
+/* Interactive boundary mode specs for #security visualizer. */
+export const SECURITY_BOUNDARY_MODES = Object.freeze({
+  guest: Object.freeze({
+    key: "guest",
+    label: "Guest (100% Offline)",
+    badge: "0 outbound calls",
+    tone: "good",
+    pipeLabel: "127.0.0.1 loopback only",
+    pipeMetric: "0 bytes leave machine",
+    localItems: [
+      { label: "Chrome profiles", detail: "HANSONHUB_HOME/profiles/" },
+      { label: "HttpOnly cookies", detail: "Sealed in OS browser profile" },
+      { label: "SQLite policy + audit", detail: "SHA-256 hashes, zero bodies" },
+    ],
+    transitTitle: "Remote relay and cloud plane",
+    transitStatus: "Off in Guest mode",
+    transitItems: [
+      { label: "Cloudflare Workers relay", value: "Disconnected" },
+      { label: "Hosted metadata plane", value: "0 outbound calls" },
+      { label: "Write approvals", value: "Local Guest Console" },
+    ],
+  }),
+  relay: Object.freeze({
+    key: "relay",
+    label: "Paired Relay (Zero-Retention)",
+    badge: "0 bytes stored",
+    tone: "good",
+    pipeLabel: "Zero-retention Workers pipe",
+    pipeMetric: "Cache-Control: no-store",
+    localItems: [
+      { label: "Chrome profiles", detail: "HANSONHUB_HOME/profiles/" },
+      { label: "HttpOnly cookies", detail: "Never traverse the relay" },
+      { label: "SQLite policy + audit", detail: "Local daemon enforces every rule" },
+    ],
+    transitTitle: "Opt-in relay + metadata plane",
+    transitStatus: "0 bytes stored",
+    transitItems: [
+      { label: "Workers edge tunnel", value: "0 KV, D1, DO, or payload logs" },
+      { label: "Supabase forced RLS", value: "Origins and approval metadata only" },
+      { label: "Data control", value: "Export or purge any time" },
+    ],
+  }),
+});
+
+/* Interactive 5-threat simulator powering #security (<=10 words per cell). */
+export const SECURITY_THREATS = Object.freeze([
+  {
+    key: "cookie-theft",
+    label: "Cookie theft",
+    icon: "key",
+    tone: "danger",
+    verdictBadge: "Blocked",
+    attempt: "Agent requests raw cookies or CDP socket",
+    gateCheck: "6 MCP tools only; raw CDP unexposed",
+    verdict: "Cookies stay sealed in local browser profile",
+    code: "CDP_UNEXPOSED",
+  },
+  {
+    key: "wrong-origin",
+    label: "Wrong origin",
+    icon: "shield",
+    tone: "danger",
+    verdictBadge: "Blocked",
+    attempt: 'navigate("https://billing.example")',
+    gateCheck: "Exact scheme, host, port allowlist check",
+    verdict: "Stopped before request leaves isolated tab",
+    code: "ORIGIN_NOT_ALLOWED",
+  },
+  {
+    key: "spa-redirect",
+    label: "SPA redirect",
+    icon: "globe",
+    tone: "good",
+    verdictBadge: "Companion read",
+    attempt: "Dashboard fetches JSON from api.vendor.example",
+    gateCheck: "Unlisted companion origins block by default",
+    verdict: "1-click read grant; MCP writes stay denied",
+    code: 'interact_mode: "deny"',
+  },
+  {
+    key: "silent-write",
+    label: "Silent write",
+    icon: "lock",
+    tone: "warn",
+    verdictBadge: "Paused",
+    attempt: 'interact("Confirm export")',
+    gateCheck: "Single-use approval bound to exact target",
+    verdict: "Execution pauses until 1-click user approval",
+    code: "APPROVAL_REQUIRED",
+  },
+  {
+    key: "relay-snooping",
+    label: "Relay snooping",
+    icon: "server",
+    tone: "good",
+    verdictBadge: "Zero retention",
+    attempt: "Inspect remote traffic on relay.hansonhub.dev",
+    gateCheck: "SHA-256 node auth; zero KV/D1/DO writes",
+    verdict: "0 bytes stored; Cache-Control: no-store",
+    code: "NO_STORE_TRANSIT",
+  },
+]);
+
+/* Tabbed technical specs inside the single #security spec drawer. */
+export const SECURITY_SPECS = Object.freeze({
+  sqlite: Object.freeze({
+    key: "sqlite",
+    label: "SQLite",
+    rows: [
+      ["Local database", "Profiles, SHA-256 client token hashes, origin grants, single-use approvals, and local settings."],
+      ["Audit log", "Timestamp, IDs, canonical origin, action, decision, and reason code. Zero cookies, full URLs, or bodies."],
+      ["Tab sandbox", "Dedicated Chromium tab per client. Workers and downloads stay blocked; zero raw CDP access."],
+    ],
+  }),
+  headers: Object.freeze({
+    key: "headers",
+    label: "Headers",
+    rows: [
+      ["Response headers", "Cache-Control: no-store, X-Content-Type-Options: nosniff, and X-Frame-Options: DENY."],
+      ["Node auth", "Outbound tunnels verify X-HansonHub-Relay-Secret by SHA-256 hash against Supabase node records."],
+      ["Relay quotas", "Free Beta: 1 node, 60 req/min, 8 MiB. Pro Connect: 240 req/min, 8 concurrent, 16 MiB."],
+    ],
+  }),
+  csp: Object.freeze({
+    key: "csp",
+    label: "CSP",
+    rows: [
+      ["Guest Console bind", "Listens strictly on 127.0.0.1 and validates Host and Origin headers on every request."],
+      ["Content Security Policy", "Serves same-origin assets under strict 'self' CSP with zero inline scripts or styles."],
+      ["Session cookie", "Authenticates local console sessions with a per-daemon HttpOnly SameSite=Strict cookie."],
+    ],
+  }),
+});
+
+/* Compact decision matrix preserved for external compatibility. */
 export const SECURITY_MATRIX = Object.freeze([
   {
     surface: "Exact canonical origins",
@@ -447,7 +584,39 @@ export const SECURITY_MATRIX = Object.freeze([
   },
 ]);
 
-/* Free vs Pro comparison rows on #pricing (reconciled with #security). */
+/* Visual metric delta bars powering the 2-column architectural split on #pricing. */
+export const PRICING_DELTAS = Object.freeze([
+  {
+    metric: "Managed relay nodes",
+    freeValue: "1 node",
+    freeFill: "q1",
+    proValue: "Multi-node",
+    proFill: "q4",
+  },
+  {
+    metric: "Relay throughput",
+    freeValue: "60 req/min",
+    freeFill: "q1",
+    proValue: "240 req/min",
+    proFill: "q4",
+  },
+  {
+    metric: "Max payload size",
+    freeValue: "8 MiB",
+    freeFill: "q2",
+    proValue: "16 MiB",
+    proFill: "q4",
+  },
+  {
+    metric: "Write approvals",
+    freeValue: "Local",
+    freeFill: "q2",
+    proValue: "Local + remote",
+    proFill: "q4",
+  },
+]);
+
+/* Full Free vs Pro comparison rows inside the collapsible spec drawer on #pricing. */
 export const PRICING_ROWS = Object.freeze([
   ["Local and Tailscale daemon", "Unlimited", "Unlimited"],
   ["6 MCP tools and origin allowlists", "Included", "Included"],
@@ -460,23 +629,25 @@ export const PRICING_ROWS = Object.freeze([
   ["Control-plane audit history", "Local SQLite audit log", "Local + 30-day hosted history"],
 ]);
 
-/* Quieter planned cloud tiers linked from #pricing to #roadmap. */
+/* Compact planned waitlist tiers for #pricing. */
 export const PLANNED_TIERS = Object.freeze([
   {
     name: "Always-On Cloud",
     price: "$29/mo",
-    badge: "Waitlist open",
+    badge: "Waitlist",
     tone: "warn",
+    shortSpec: "24/7 headed Chromium + static ISP IP",
     summary: "24/7 hosted headed Chromium with 1 dedicated static ISP IP and automated session health alerts.",
     waitlistLabel: "Join waitlist",
     waitlistHref:
       "mailto:support@hansonhub.dev?subject=HansOnHub%20Always-On%20Cloud%20Waitlist&body=Hi%20HansOnHub%2C%0A%0APlease%20add%20me%20to%20the%20Always-On%20Cloud%20(%2429%2Fmo)%20waitlist.%0A%0APrimary%20workflow%3A%20",
   },
   {
-    name: "Team Governance",
+    name: "Teams",
     price: "$25/seat/mo",
-    badge: "Waitlist open",
+    badge: "Waitlist",
     tone: "",
+    shortSpec: "SSO vaults + org policies + 1-click offboard",
     summary: "SSO, per-employee isolated browser vaults, organization-wide origin policies, and 1-click offboarding.",
     waitlistLabel: "Join waitlist",
     waitlistHref:
@@ -484,66 +655,76 @@ export const PLANNED_TIERS = Object.freeze([
   },
 ]);
 
-/* Chronological release entries for #releases. */
+/* Visual release entries for #releases. */
 export const RELEASES = Object.freeze([
   {
     version: "v0.1.0-beta.2",
     status: "Current beta",
-    verification:
-      "Published on npm as @hansonhub/cli, live at hansonhub.dev and relay.hansonhub.dev, and verified across Ubuntu, macOS, and Windows CI plus real-Chromium E2E tests.",
     platforms: [
-      { label: "Windows: Verified locally + CI", tone: "good" },
-      { label: "macOS: CI-verified", tone: "good" },
-      { label: "Linux: CI-verified + E2E", tone: "good" },
+      { label: "Win", detail: "Verified locally + CI", tone: "good" },
+      { label: "macOS", detail: "CI-verified", tone: "good" },
+      { label: "Linux", detail: "CI-verified + E2E", tone: "good" },
     ],
-    changes: [
-      "Published @hansonhub/cli on npm (npx @hansonhub/cli up) with cross-platform Node-to-Bun launcher, standalone binaries, and hansonhub.dev / relay.hansonhub.dev custom domains.",
-      "Universal per-user MCP OAuth 2.1 + PKCE endpoint (https://relay.hansonhub.dev/mcp), 1-command hansonhub login pairing, and bidirectional remote origin grants.",
-      "Exact canonical origin enforcement across loads, redirects, frames, popups, WebSockets, workers, and downloads, plus 1-click SPA companion read grants and gentle anti-ban pacing.",
+    highlights: [
+      {
+        label: "npm CLI",
+        icon: "terminal",
+        summary: "Launch via npx @hansonhub/cli up or standalone binaries on hansonhub.dev.",
+      },
+      {
+        label: "OAuth 2.1 MCP",
+        icon: "key",
+        summary: "Connect relay.hansonhub.dev/mcp with 1-command hansonhub login and remote grants.",
+      },
+      {
+        label: "Origin Guard",
+        icon: "shield",
+        summary: "Enforce exact origins, 1-click SPA companion reads, and gentle anti-ban pacing.",
+      },
     ],
   },
 ]);
 
-/* Vertical milestone phases for #roadmap. */
+/* Connected 4-phase progress track for #roadmap (concise capability chips). */
 export const ROADMAP_PHASES = Object.freeze([
   {
     phase: "Phase 1",
-    title: "Local core and onboarding",
+    title: "Local core",
     status: "Live",
     tone: "good",
-    outcome:
-      "Detached Chromium profiles, 6 MCP tools, exact origin allowlists, gentle anti-ban pacing, and hansonhub doctor --fix.",
+    active: true,
+    chips: ["Detached Chromium", "6 MCP tools", "Exact allowlists", "doctor --fix"],
     linkRoute: "docs",
     linkLabel: "Quick start",
   },
   {
     phase: "Phase 2",
-    title: "Zero-retention relay and Beta Console",
+    title: "Zero-retention relay",
     status: "Beta",
     tone: "good",
-    outcome:
-      "Cloudflare Workers zero-retention tunnel, Supabase forced-RLS metadata plane, hansonhub login pairing, and remote write approvals.",
+    active: true,
+    chips: ["Workers tunnel", "Supabase RLS", "hansonhub login", "Remote approvals"],
     linkRoute: "console",
-    linkLabel: "Open Beta Console",
+    linkLabel: "Beta Console",
   },
   {
     phase: "Phase 3",
     title: "Always-On Cloud",
     status: "Planned",
     tone: "warn",
-    outcome:
-      "Hosted 24/7 headed Chromium with 1 dedicated static ISP IP and automated session reauth alerts. Join the waitlist on Pricing.",
+    active: false,
+    chips: ["24/7 Chromium", "Static ISP IP", "Reauth alerts"],
     linkRoute: "pricing",
-    linkLabel: "Compare plans",
+    linkLabel: "Join waitlist",
   },
   {
     phase: "Phase 4",
     title: "Team Governance",
     status: "Planned",
     tone: "",
-    outcome:
-      "SSO, per-employee browser vaults, organization-wide origin policies, and 1-click employee offboarding.",
+    active: false,
+    chips: ["SSO vaults", "Org policies", "1-click offboard"],
     linkRoute: "pricing",
-    linkLabel: "Compare plans",
+    linkLabel: "Join waitlist",
   },
 ]);
