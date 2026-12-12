@@ -907,8 +907,13 @@ export class PagePolicyInterceptor {
     );
   }
 
-  // A 204 completes the navigation without replacing the document. Aborting it can leave
-  // Chromium waiting for a navigation signal on a second click on the same link.
+  // Stop the browser's provisional navigation as well as the intercepted response.
+  // Otherwise Playwright can still see the old DOM but wait forever for a new document.
+  private async finishDownload(session: CDPSession, requestId: string): Promise<void> {
+    await session.send("Page.stopLoading").catch(() => {});
+    await session.send("Fetch.failRequest", { requestId, errorReason: "Aborted" }).catch(() => {});
+  }
+
   private async captureDownloadResponse(
     session: CDPSession,
     event: PausedCdpFetchEvent
@@ -949,15 +954,13 @@ export class PagePolicyInterceptor {
         return true;
       }
       const filename = parseDownloadFilename(event.responseHeaders, event.request.url);
-      await session.send("Fetch.fulfillRequest", { requestId, responseCode: 204, body: "" });
+      await this.finishDownload(session, requestId);
       pending.resolve({
         suggestedFilename: () => filename,
         saveAs: (targetPath: string) => fs.promises.writeFile(targetPath, Buffer.concat(chunks, size)),
       });
     } catch (err) {
-      await session.send("Fetch.fulfillRequest", { requestId, responseCode: 204, body: "" })
-        .catch(() => session.send("Fetch.failRequest", { requestId, errorReason: "Aborted" }))
-        .catch(() => {});
+      await this.finishDownload(session, requestId);
       pending.reject(err instanceof Error ? err : new Error("Download capture failed"));
     } finally {
       clearTimeout(pending.timer);
