@@ -49,9 +49,8 @@ Target: months 3 to 5 (commercial Always-On Cloud $29/mo and Vault Flight hero m
 
 ### Phase 4: Teams and Scale
 
-Target: month 6 or later:
+Target: month 6 or later (commercial **Team Governance** at `$25/seat/month` is tracked in private `kxnghans/hansonhub-cloud/docs/checklist.md`):
 
-- [ ] Confirm team demand before building **Team Governance** ($25/seat/month: SSO/SAML, per-employee vaults keeping individual SaaS seats, shared service-account profiles, org-wide policies, compliance audit retention, and 1-click offboarding).
 - [ ] Evaluate an optional Go (`tsnet`) or Rust security sidecar only if enterprise scale or measured runtime profiling warrants it.
 - [ ] Revisit fundraising vs. bootstrapping when at least two CEO triggers hold: 1,500+ GitHub stars with organic external PRs/issues, 100+ weekly active nodes, and $3k to $5k+ monthly recurring revenue.
 
@@ -66,5 +65,5 @@ Target: month 6 or later:
 | Hosted Cloudflare Relay & OAuth 2.1 | Live on `https://relay.hansonhub.dev` (`/health` `200`); RFC 8414 metadata already advertises fragment-free `https://hansonhub.dev/oauth` (live HTTP `200`); capped Free Relay (`record_and_check_relay_usage`) and `503 NODES_PAUSED` verified in unit tests and `wrangler deploy --dry-run`. | Live 1-click OAuth import tests in Executor, Claude, and Cursor; live relay latency, `429 RELAY_BUSY` cap, failover reconnect, and Worker memory benchmarks. |
 | Private BYO Tunnels | Live-verified over private Tailscale Serve HTTPS (`allowedHosts`) with zero Cloudflare relay; 1-command `hansonhub up --tunnel tailscale\|cloudflared\|ngrok` and `--public-url` shipped. | 14-day dogfooding; Hybrid Always-On VPS + Tailscale Exit Node guide. |
 | Executor Integration | Persistent `HansOnHub Node` (`tools.hansonhub.node.*`) and full-admin `Tailscale` (`tools.tailscale.*`) live. | Live 1-click OAuth `apps.importCustom` verification; Cloudflare account description cleanup; official Executor catalog listing. |
-| Supabase Control Plane | `0001` through `0004_entitlements_and_relay_caps.sql` applied live on QA and Prod (0 Security Advisor ERRORs); column-protected entitlements, `set_operator_nodes_paused`, `record_and_check_relay_usage`, and public `site-assets` WebP/SVG buckets live. | Google Cloud Web OAuth Client ID/Secret to enable Google Sign-In (`external_google_enabled: true`); Stripe Checkout/webhook sync to `operator_accounts`. |
+| Supabase Control Plane | `0001` through `0004_entitlements_and_relay_caps.sql` applied live on QA and Prod (0 Security Advisor ERRORs); column-protected entitlements, `set_operator_nodes_paused`, `record_and_check_relay_usage`, and public `site-assets` WebP/SVG buckets live. | Schema, Google OAuth Web Client setup, and Stripe webhook sync are tracked in private `kxnghans/hansonhub-cloud/docs/checklist.md`. |
 | Public Site, Control Portal & Packaging | Site, 3D portal, and Supabase migrations moved to private `kxnghans/hansonhub-cloud` (`6/6` schema tests + CSS audit passing); canonical [SKILL.md](../skills/hansonhub/SKILL.md) shipped; `@hansonhub/cli@0.1.0-beta.1` live on npm (`0.1.0-beta.2` ready on `main`). | Link npm Trusted Publishing OIDC and tag `v0.1.0-beta.2`; launch guides (Hybrid VPS, T3 Code), 60s demo, and 4-wave $0 GTM (hosted site/Stripe tracked in `hansonhub-cloud`). |

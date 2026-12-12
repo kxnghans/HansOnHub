@@ -26,7 +26,7 @@ Identify which operating context applies before acting:
 
 ### 1. Setup or repair (only if HansOnHub is missing or unhealthy)
 
-- **Local zero-account setup (Guest Mode):** Run `npx @hansonhub/cli@beta init --auto` (or `hansonhub up` if installed globally). This starts `127.0.0.1:4321`, provisions a `default` profile and MCP client, detects local Claude Code/Cursor/Codex configs, and prints the Guest Console link without outbound calls or keychain prompts.
+- **Local zero-account setup (Guest Mode):** Run `npx @hansonhub/cli@beta init --auto` (or `hansonhub init --auto` if installed globally). This starts `127.0.0.1:4321`, provisions a `default` profile and MCP client, detects and wires local Claude Code, Cursor, and Codex MCP configs, and prints the Guest Console link without outbound calls or keychain prompts. Use `hansonhub up` instead when you want print-only startup without editing local client config files.
 - **Remote access (pick one):**
   - *Managed zero-retention relay:* Run `hansonhub login` to pair the node, then connect any OAuth 2.1 MCP client to `https://relay.hansonhub.dev/mcp`.
   - *BYO private tunnel:* Run `hansonhub up --tunnel tailscale` (or `cloudflared`, `ngrok`, or `--public-url https://<host>`).
