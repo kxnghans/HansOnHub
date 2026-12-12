@@ -1,6 +1,6 @@
 # HansOnHub user guide
 
-HansOnHub is a self-hosted beta (`@hansonhub/cli`: `0.1.0-beta.1` published on npm, `0.1.0-beta.2` current source candidate). It is verified locally on Windows from npm, source, and the compiled binary (`dist/hansonhub.exe`), with CI checks on Ubuntu, macOS, and Windows and a tag-triggered release workflow ([release.yml](../.github/workflows/release.yml)). Physical macOS, Linux, and fresh Windows hardware checks and the first tagged GitHub binary release remain open. Start with the [quick start](../README.md#quick-start) or check [delivery status](../docs/checklist.md).
+HansOnHub is a self-hosted beta (`@hansonhub/cli` `0.1.0-beta.2` is published on npm and GitHub Releases). It is verified locally on Windows from npm, source, and the compiled binary (`dist/hansonhub.exe`), with CI checks on Ubuntu, macOS, and Windows and a tag-triggered release workflow ([release.yml](../.github/workflows/release.yml)). Physical macOS, Linux, and fresh Windows hardware checks remain open. Start with the [quick start](../README.md#quick-start) or check [delivery status](../docs/checklist.md).
 
 The commands below use `hansonhub ...` (installed via `npm install -g @hansonhub/cli`). You can also run `npx @hansonhub/cli ...` without installing globally, substitute `bun run cli -- ...` from a source checkout, or substitute `.\dist\hansonhub.exe ...` if you built the Windows executable (`bun run build:exe`).
 
@@ -59,6 +59,11 @@ You can also override relay or Supabase values via `HANSONHUB_*` environment var
 - **Local storage and single-user workstation scope**: Cookies and site storage stay in the local profile under `HANSONHUB_HOME` (default `%LOCALAPPDATA%\HansOnHub` on Windows, `~/Library/Application Support/HansOnHub` on macOS, `~/.local/share/hansonhub` on Linux), and metadata lives in `hansonhub.db`. Detached Chromium opens an unauthenticated loopback debugging port so HansOnHub can reattach after daemon restarts, and other local processes or OS users on the same machine can reach that port. Use HansOnHub only on a single-user workstation.
 - **Assistant visibility**: Your MCP client receives only bounded page text, an optional accessibility snapshot, a viewport screenshot, or a local staging receipt from granted origins.
 - **Inspection and reset**: Use **Data & Privacy** in the Guest Console (or inside the Control Portal for cloud control-plane data) to inspect, export as JSON, or delete stored data. See [data and permissions](../docs/architecture.md#data-and-permissions).
+
+## Additional guides
+
+- [Hybrid Always-On VPS + Tailscale Exit Node](hybrid-vps-tailscale.md)
+- [T3 Code setup guide](t3-code-setup.md)
 
 ## Share a workflow
 
