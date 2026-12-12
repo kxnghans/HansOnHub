@@ -345,6 +345,34 @@ export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
   approvalCallout.inert = true;
   overlay.append(approvalCallout);
 
+  const narrow = window.matchMedia("(max-width: 640px)");
+  const fade = "650ms cubic-bezier(.33, 0, .67, 1)";
+  if (!reducedMotion) {
+    approvalCallout.style.transition = `opacity ${fade}, visibility ${fade}`;
+    for (const node of agentNodes.values()) {
+      node.style.transition = `--lift ${fade}, opacity ${fade}, box-shadow ${fade}, visibility ${fade}`;
+      node.firstElementChild.style.transition = `filter ${fade}`;
+      node.lastElementChild.style.transition = `opacity ${fade}, transform ${fade}, visibility ${fade}`;
+    }
+  }
+
+  // Keep projected positions live during fades. Transitioning transform would lag behind the camera.
+  function syncOverlayLayout() {
+    const projected = stageElement.dataset.webgl !== "off";
+    const compact = narrow.matches && projected;
+    approvalCallout.style.transform = !projected ? "" : compact
+      ? "translate3d(0, 0, 0)"
+      : "translate3d(var(--vx, 50%), var(--vy, 30%), 0) translate(-50%, -100%)";
+    for (const node of agentNodes.values()) {
+      const hidden = compact && node.dataset.active !== "true";
+      node.style.display = compact ? "inline-flex" : "";
+      node.style.opacity = hidden ? "0" : "";
+      node.style.visibility = hidden ? "hidden" : "";
+      node.inert = hidden;
+    }
+  }
+  narrow.addEventListener("change", syncOverlayLayout);
+
   // Ultra-minimal 3-dot state indicator replacing the heavy bottom legend bar.
   const dotStateLabel = (key) =>
     key === "read" ? "Read allowed" : key === "approve" ? "Approval required" : "Blocked";
@@ -407,20 +435,24 @@ export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
       }
     }
 
+    syncOverlayLayout();
     const isApprove = item.key === "approve";
     const isPending = vaultState.approveDecision === "pending";
     const showCallout = isApprove && (hasProjected || stageElement.dataset.webgl === "off");
     approvalCallout.dataset.visible = showCallout ? "true" : "false";
-    approvalCallout.dataset.tone = isApprove ? tone : "warn";
-    approvalCallout.dataset.state = vaultState.approveDecision;
     approvalCallout.setAttribute("aria-hidden", showCallout ? "false" : "true");
     approvalCallout.inert = !isApprove;
-    calloutTargetChip.hidden = !isPending;
-    calloutStatusPill.hidden = isPending;
-    calloutStatusText.textContent = vaultState.approveDecision === "approved" ? "Approved" : "Denied";
-    approveBtn.hidden = !isPending;
-    denyBtn.hidden = !isPending;
-    resetBtn.hidden = isPending;
+    // Preserve the last verdict and capsule width until its exit has finished.
+    if (isApprove) {
+      approvalCallout.dataset.tone = tone;
+      approvalCallout.dataset.state = vaultState.approveDecision;
+      calloutTargetChip.hidden = !isPending;
+      calloutStatusPill.hidden = isPending;
+      calloutStatusText.textContent = vaultState.approveDecision === "approved" ? "Approved" : "Denied";
+      approveBtn.hidden = !isPending;
+      denyBtn.hidden = !isPending;
+      resetBtn.hidden = isPending;
+    }
 
     sceneCtrl?.setState(item.key, vaultState.approveDecision);
 
@@ -557,6 +589,7 @@ export function buildSpatialSessionVault({ heroElement, onStateChange } = {}) {
     stageElement.removeEventListener("focusin", onStageFocusIn);
     stageElement.removeEventListener("focusout", onStageFocusOut);
     window.removeEventListener("scroll", onScroll);
+    narrow.removeEventListener("change", syncOverlayLayout);
     themeObserver.disconnect();
     sceneCtrl?.destroy();
     sceneCtrl = null;

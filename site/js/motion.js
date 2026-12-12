@@ -8,7 +8,7 @@
  *   - [data-sc-parallax]: subtle GPU depth shift on scroll
  *   - [data-sc-magnet]: fine-pointer magnetic pull on primary CTA buttons
  *
- * Strictly zero innerHTML, CSP-safe (Web Animations API + CSSOM only), and reduced-motion accessible.
+ * CSP-safe (Web Animations API + CSSOM only), and reduced-motion accessible.
  */
 
 const REVEAL_SPAN_PX = 300;
@@ -158,7 +158,7 @@ function collectFlowTargets(scope, entranceSet) {
   for (const node of autoCandidates) {
     if (!(node instanceof HTMLElement) || isHiddenOrOptedOut(node)) continue;
     if (entranceSet.has(node) || node.querySelector("[data-sc-enter]")) continue;
-    if (node.closest("[data-sc-in], [data-sc-stagger], [data-sc-enter]")) continue;
+    if (node.closest("[data-sc-reveal], [data-sc-in], [data-sc-stagger], [data-sc-enter]")) continue;
     // Skip very first visible section when it holds the page's immediate entrance targets.
     const containsEntrance = Array.from(entranceSet).some((entry) => node.contains(entry));
     if (containsEntrance) continue;
@@ -175,7 +175,7 @@ export function initScrollMotion(rootEl) {
   const reducedMql = window.matchMedia(REDUCED_MOTION_QUERY);
   const mobileMql = window.matchMedia(MOBILE_QUERY);
   const finePointer = window.matchMedia(FINE_POINTER_QUERY).matches;
-  const lastValues = new WeakMap();
+  const header = document.querySelector(".site-head");
   const observers = [];
   const listeners = [];
   const activeAnimations = [];
@@ -190,7 +190,11 @@ export function initScrollMotion(rootEl) {
   }
 
   // --- 0. Immediate T3-Code-style staggered page-load entrance on mount & route change ---
-  const entranceTargets = collectEntranceTargets(scope);
+  // Preserve headings with embedded controls and styled inline content.
+  for (const heading of scope.querySelectorAll("h1, h2")) {
+    if (!heading.childElementCount && !isHiddenOrOptedOut(heading)) heading.dataset.scKinetic = "lines";
+  }
+  const entranceTargets = collectEntranceTargets(scope).filter((node) => !node.dataset.scKinetic);
   const entranceSet = new Set(entranceTargets);
   entranceTargets.forEach((node, idx) => {
     node.dataset.scEntered = "true";
@@ -238,183 +242,191 @@ export function initScrollMotion(rootEl) {
     (node) => node instanceof HTMLElement
   );
 
-  // --- 1. Flow & stagger reveals ([data-sc-in], [data-sc-stagger]) with fast-scroll safety ---
-  const pendingFlow = new Set();
-  const pendingKinetic = new Set();
-
-  function revealFlow(el) {
-    if (el.classList.contains("sc-in")) {
-      pendingFlow.delete(el);
-      return;
+  // One observer per route. Collapsed details wait for a real intersection.
+  const pending = new Set([...flowTargets, ...kineticTargets, ...scope.querySelectorAll("[data-sc-reveal], [data-sc-count]")]);
+  const counts = new Map();
+  const timelines = new Map();
+  let observer;
+  function reveal(node) {
+    if (!pending.delete(node)) return;
+    observer?.unobserve(node);
+    if (node.dataset.scKinetic && !reducedMql.matches && !node.childElementCount) {
+      splitElementLines(node);
+      // Restore natural wrapping once the mask has cleared, including after rotation.
+      const restore = () => {
+        if (!node.dataset.scSplitDone) return;
+        node.textContent = node.getAttribute("aria-label");
+        node.removeAttribute("aria-label");
+        delete node.dataset.scSplitDone;
+        node.classList.remove("sc-is-split");
+      };
+      const last = node.querySelector(".sc-split-line:last-child .sc-split-inner");
+      if (last) {
+        on(last, "transitionend", restore, { once: true });
+        on(last, "transitioncancel", restore, { once: true });
+        last.getBoundingClientRect();
+      }
     }
-    el.classList.add("sc-in");
-    pendingFlow.delete(el);
-    const staggerMs = Number.parseFloat(el.dataset.scStagger || "0");
-    if (staggerMs > 0) {
-      Array.from(el.children).forEach((child, idx) => {
-        if (child instanceof HTMLElement) {
-          const delay = reducedMql.matches ? 0 : Math.min(360, Math.round(idx * staggerMs));
-          child.style.setProperty("--sc-delay", `${delay}ms`);
-          child.classList.add("sc-in");
-        }
+    node.classList.add("sc-in");
+    const stagger = Number(node.dataset.scStagger);
+    if (stagger > 0) {
+      Array.from(node.children).forEach((child, index) => {
+        child.style.setProperty("--sc-delay", Math.min(360, index * stagger) + "ms");
+        child.classList.add("sc-in");
       });
     }
-  }
-
-  let flowObserver = null;
-  if (reducedMql.matches || typeof IntersectionObserver === "undefined") {
-    flowTargets.forEach(revealFlow);
-  } else if (flowTargets.length > 0) {
-    const vh = window.innerHeight || document.documentElement.clientHeight || 800;
-    flowObserver = new IntersectionObserver(
-      (entries) => {
-        const curVh = window.innerHeight || document.documentElement.clientHeight || 800;
-        for (const entry of entries) {
-          // Reveal both intersecting targets and any target scrolled past during fast jumps.
-          if (!entry.isIntersecting && entry.boundingClientRect.top > curVh * 0.96) continue;
-          if (entry.target instanceof HTMLElement) {
-            revealFlow(entry.target);
-            flowObserver?.unobserve(entry.target);
-          }
-        }
-      },
-      { rootMargin: "0px 0px -4% 0px", threshold: 0.01 }
-    );
-    flowTargets.forEach((node) => {
-      const rect = node.getBoundingClientRect();
-      if (rect.top <= vh * 0.95) {
-        // Already in initial viewport: schedule crisp arrival on next paint frame.
-        pendingFlow.add(node);
-        window.requestAnimationFrame(() => revealFlow(node));
-      } else {
-        pendingFlow.add(node);
-        flowObserver.observe(node);
-      }
-    });
-    observers.push(flowObserver);
-  }
-
-  // --- 2. Kinetic line-masked text reveals ([data-sc-kinetic]) ---
-  let kineticObserver = null;
-  if (reducedMql.matches || typeof IntersectionObserver === "undefined") {
-    kineticTargets.forEach((node) => node.classList.add("sc-in"));
-  } else if (kineticTargets.length > 0) {
-    kineticTargets.forEach((node) => splitElementLines(node));
-    const vh = window.innerHeight || document.documentElement.clientHeight || 800;
-    kineticObserver = new IntersectionObserver(
-      (entries) => {
-        const curVh = window.innerHeight || document.documentElement.clientHeight || 800;
-        for (const entry of entries) {
-          if (!entry.isIntersecting && entry.boundingClientRect.top > curVh * 0.96) continue;
-          if (entry.target instanceof HTMLElement) {
-            entry.target.classList.add("sc-in");
-            pendingKinetic.delete(entry.target);
-            kineticObserver?.unobserve(entry.target);
-          }
-        }
-      },
-      { rootMargin: "0px 0px -6% 0px", threshold: 0.02 }
-    );
-    kineticTargets.forEach((node) => {
-      const rect = node.getBoundingClientRect();
-      if (rect.top <= vh * 0.95) {
-        window.requestAnimationFrame(() => node.classList.add("sc-in"));
-      } else {
-        pendingKinetic.add(node);
-        kineticObserver.observe(node);
-      }
-    });
-    observers.push(kineticObserver);
-  }
-
-  // --- 3. Continuous scroll-scrubbed scenes ([data-sc-scene]), parallax, & fast-scroll safety sweep ---
-  function writeProgress(scene, rawProgress) {
-    const clamped = clamp01(rawProgress);
-    const quantized = Math.round(clamped * 250) / 250;
-    if (lastValues.get(scene) === quantized) return;
-    lastValues.set(scene, quantized);
-    scene.style.setProperty("--sc-p", String(quantized));
-    scene.dataset.scState = quantized >= 0.98 ? "complete" : quantized > 0.02 ? "active" : "idle";
-  }
-
-  function sweepVisibleTargets(vh) {
-    const revealLine = vh * 0.97;
-    if (pendingFlow.size > 0) {
-      for (const node of pendingFlow) {
-        if (reducedMql.matches || node.getBoundingClientRect().top <= revealLine) {
-          revealFlow(node);
-          flowObserver?.unobserve(node);
-        }
-      }
-    }
-    if (pendingKinetic.size > 0) {
-      for (const node of pendingKinetic) {
-        if (reducedMql.matches || node.getBoundingClientRect().top <= revealLine) {
-          node.classList.add("sc-in");
-          pendingKinetic.delete(node);
-          kineticObserver?.unobserve(node);
-        }
-      }
+    if (reducedMql.matches || !node.hasAttribute("data-sc-count")) return;
+    const label = node.textContent;
+    const match = label.match(/^[0-9][0-9,]*(?=\s|$)/);
+    const end = match && Number(match[0].replaceAll(",", ""));
+    if (end > 1) {
+      counts.set(node, { label, end, suffix: label.slice(match[0].length), start: performance.now() });
+      scheduleUpdate();
     }
   }
 
-  function updateScrollDriven() {
-    frameId = null;
-    const isStatic = reducedMql.matches || mobileMql.matches;
-    const vh = window.innerHeight || document.documentElement.clientHeight || 800;
-    const startThreshold = vh * 0.88;
+  // Read bounds only on input or layout changes. Settling frames interpolate cached targets.
+  let dirty = true;
+  let previousTime = 0;
+  const numbers = new Intl.NumberFormat("en-US");
+  function aim(node, key, target) {
+    if (!node) return;
+    let channels = timelines.get(node);
+    if (!channels) {
+      channels = new Map();
+      timelines.set(node, channels);
+    }
+    if (!channels.has(key)) channels.set(key, { value: target, written: null });
+    channels.get(key).target = target;
+  }
 
-    sweepVisibleTargets(vh);
-
+  function measure() {
+    const isStatic = reducedMql.matches;
+    const vh = window.innerHeight;
+    const distance = document.documentElement.scrollHeight - vh;
+    aim(header, "--sc-page-p", isStatic || distance <= 0 ? 0 : clamp01(window.scrollY / distance));
     for (const scene of scenes) {
-      if (isStatic) {
-        writeProgress(scene, 1);
-      } else {
-        const rect = scene.getBoundingClientRect();
-        const customSpan = Number(scene.dataset.scSpan);
-        const span = Number.isFinite(customSpan) && customSpan >= 160 ? customSpan : REVEAL_SPAN_PX;
-        writeProgress(scene, (startThreshold - rect.top) / span);
+      const rect = scene.getBoundingClientRect();
+      // Above-fold features need travel even when the entire card is visible on load.
+      if (scene.dataset.scScene === "lead") {
+        const bottom = window.scrollY + rect.bottom;
+        const end = Math.min(distance, Math.max(160, bottom - vh * 0.22));
+        aim(scene, "--sc-p", isStatic || end <= 0 ? 1 : clamp01(window.scrollY / end));
+        continue;
       }
+      const track = scene.dataset.scScene === "track";
+      const span = track ? rect.height : Number(scene.dataset.scSpan) || REVEAL_SPAN_PX;
+      const start = vh * (track ? 0.68 : 0.9);
+      // Short pages still reach the end of their timeline at the footer.
+      const available = distance - window.scrollY + start - rect.top;
+      aim(scene, "--sc-p", isStatic || distance <= 0 ? 1 :
+        clamp01((start - rect.top) / Math.max(1, Math.min(span, available))));
     }
-
     for (const node of parallaxTargets) {
-      if (isStatic) {
-        node.style.setProperty("--sc-py", "0px");
-      } else {
-        const rate = Number.parseFloat(node.dataset.scParallax || "0.08");
-        const rect = node.getBoundingClientRect();
-        const centerOffset = rect.top + rect.height * 0.5 - vh * 0.5;
-        const shift = Math.max(-28, Math.min(28, -centerOffset * rate));
-        node.style.setProperty("--sc-py", `${shift.toFixed(1)}px`);
-      }
+      const rect = node.getBoundingClientRect();
+      const offset = (vh - rect.height) / 2 - rect.top;
+      const shift = Math.max(-28, Math.min(28, offset * Number(node.dataset.scParallax || 0.08)));
+      aim(node, "--sc-py", isStatic ? 0 : shift * (mobileMql.matches ? 0.45 : 1));
     }
-
-    // Editorial scroll-linked contrast illumination ([data-sc-illuminate]) driving --sc-illum (0..1).
     for (const node of illuminateTargets) {
-      if (isStatic) {
-        node.style.setProperty("--sc-illum", "1");
-      } else {
-        const rect = node.getBoundingClientRect();
-        const progress = clamp01((vh * 0.86 - rect.top) / Math.max(160, vh * 0.34));
-        const quantized = Math.round(progress * 100) / 100;
-        if (lastValues.get(node) !== quantized) {
-          lastValues.set(node, quantized);
-          node.style.setProperty("--sc-illum", String(quantized));
-        }
+      aim(node, "--sc-illum", isStatic ? 1 :
+        clamp01((vh * 0.86 - node.getBoundingClientRect().top) / Math.max(160, vh * 0.34)));
+    }
+    // Anchor jumps can skip an entire observer intersection between two frames.
+    for (const node of flowTargets) {
+      if (!pending.has(node)) continue;
+      const rect = node.getBoundingClientRect();
+      if (rect.height && rect.bottom <= 0) reveal(node);
+    }
+    header?.toggleAttribute("data-sc-scrollable", !isStatic && distance > 0);
+    dirty = false;
+  }
+
+  function updateScrollDriven(now) {
+    frameId = null;
+    if (dirty) measure();
+    const alpha = reducedMql.matches ? 1 : 1 - Math.exp(-Math.min(32, now - previousTime) / 78);
+    previousTime = now;
+    let moving = false;
+    for (const [node, channels] of timelines) {
+      for (const [key, channel] of channels) {
+        const delta = channel.target - channel.value;
+        channel.value = Math.abs(delta) < 0.0005 ? channel.target : channel.value + delta * alpha;
+        if (channel.value !== channel.target) moving = true;
+        const unit = key === "--sc-py" ? "px" : key.startsWith("--sc-tilt") ? "deg" : "";
+        const output = channel.value.toFixed(4) + unit;
+        if (output === channel.written) continue;
+        channel.written = output;
+        node.style.setProperty(key, output);
       }
     }
+    for (const [node, count] of counts) {
+      const p = reducedMql.matches ? 1 : clamp01((now - count.start) / 720);
+      const label = p === 1 ? count.label : numbers.format(Math.floor(count.end * (1 - (1 - p) ** 3))) + count.suffix;
+      if (node.textContent !== label) node.textContent = label;
+      if (p === 1) counts.delete(node);
+    }
+    if (moving || counts.size) scheduleUpdate();
   }
 
   function scheduleUpdate() {
-    if (frameId !== null) return;
-    frameId = window.requestAnimationFrame(updateScrollDriven);
+    if (frameId === null) frameId = window.requestAnimationFrame(updateScrollDriven);
+  }
+  function invalidate() {
+    dirty = true;
+    scheduleUpdate();
   }
 
-  updateScrollDriven();
-  on(window, "scroll", scheduleUpdate, { passive: true });
-  on(window, "resize", scheduleUpdate, { passive: true });
-  on(reducedMql, "change", scheduleUpdate);
-  on(mobileMql, "change", scheduleUpdate);
+  if (!reducedMql.matches && typeof IntersectionObserver !== "undefined") {
+    observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.isIntersecting || (entry.boundingClientRect.height && entry.boundingClientRect.bottom < 0)) {
+          reveal(entry.target);
+        }
+      }
+    });
+    pending.forEach((node) => observer.observe(node));
+    observers.push(observer);
+  } else {
+    pending.forEach(reveal);
+  }
+
+  if (typeof ResizeObserver !== "undefined") {
+    const resize = new ResizeObserver(invalidate);
+    resize.observe(document.body);
+    observers.push(resize);
+  }
+  on(window, "scroll", invalidate, { passive: true });
+  on(window, "resize", invalidate, { passive: true });
+  on(reducedMql, "change", () => {
+    if (reducedMql.matches) {
+      activeAnimations.forEach((animation) => animation.cancel());
+      pending.forEach(reveal);
+    }
+    invalidate();
+  });
+  invalidate();
+
+  // Tilt shares the timeline clock and springs back when the pointer leaves.
+  if (finePointer) {
+    for (const node of scope.querySelectorAll("[data-sc-tilt]")) {
+      const limit = Math.min(5, Math.abs(Number(node.dataset.scTilt)));
+      const tilt = (x, y) => {
+        aim(node, "--sc-tilt-x", x);
+        aim(node, "--sc-tilt-y", y);
+        scheduleUpdate();
+      };
+      tilt(0, 0);
+      on(node, "pointermove", (event) => {
+        if (reducedMql.matches || event.pointerType === "touch") return;
+        const rect = node.getBoundingClientRect();
+        tilt((0.5 - clamp01((event.clientY - rect.top) / rect.height)) * 2 * limit,
+          (clamp01((event.clientX - rect.left) / rect.width) - 0.5) * 2 * limit);
+      });
+      on(node, "pointerleave", () => tilt(0, 0));
+      on(reducedMql, "change", () => tilt(0, 0));
+    }
+  }
 
   // Delegate to include controls replaced by the simulator and console.
   let sheenFrame = 0;
@@ -456,10 +468,11 @@ export function initScrollMotion(rootEl) {
   }
 
   // --- 4. Fine-pointer magnetic primary CTAs ([data-sc-magnet]) ---
-  if (finePointer && !reducedMql.matches) {
+  if (finePointer) {
     for (const btn of magnetTargets) {
       const strength = Number.parseFloat(btn.dataset.scMagnet || "0.18");
       on(btn, "pointermove", (event) => {
+        if (reducedMql.matches) return;
         const rect = btn.getBoundingClientRect();
         const dx = (event.clientX - (rect.left + rect.width * 0.5)) * strength;
         const dy = (event.clientY - (rect.top + rect.height * 0.5)) * strength;
@@ -475,6 +488,9 @@ export function initScrollMotion(rootEl) {
 
   return function cleanupScrollMotion() {
     clearSheen();
+    header?.removeAttribute("data-sc-scrollable");
+    header?.style.removeProperty("--sc-page-p");
+    counts.forEach(({ label }, node) => { node.textContent = label; });
     if (frameId !== null) {
       window.cancelAnimationFrame(frameId);
       frameId = null;

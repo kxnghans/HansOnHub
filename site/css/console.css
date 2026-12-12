@@ -1041,3 +1041,9 @@
     min-height: 44px;
   }
 }
+
+/* Reserve space for the final usage totals during the count-up. */
+.portal-stat-value[data-sc-count] {
+  min-inline-size: min(100%, 12ch);
+  overflow-wrap: anywhere;
+}
