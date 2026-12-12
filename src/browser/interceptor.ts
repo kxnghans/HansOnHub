@@ -908,9 +908,9 @@ export class PagePolicyInterceptor {
   }
 
   /**
-   * Capture an armed download's body directly at the CDP response stage and answer the navigation
-   * with `204 No Content` so the page stays put. This skips Chromium's download manager, whose
-   * per-tab rate limiter can silently drop back-to-back downloads on Linux/headless.
+   * Capture an armed download's body directly at the CDP response stage and abort the pending
+   * navigation with `Aborted` (`net::ERR_ABORTED`, Chromium's own download-handoff signal) so the
+   * current document stays intact and Blink's FrameLoader resets immediately for back-to-back clicks.
    * Returns false when the response should fall back to the browser's native download path.
    */
   private async captureDownloadResponse(
@@ -929,9 +929,9 @@ export class PagePolicyInterceptor {
     try {
       const declared = Number(findHeader(event.responseHeaders, "content-length"));
       if (Number.isFinite(declared) && declared > pending.maxBytes) {
-        await session.send("Fetch.fulfillRequest", {
+        await session.send("Fetch.failRequest", {
           requestId: event.requestId,
-          responseCode: 204,
+          errorReason: "Aborted",
         });
         pending.reject(this.downloadTooLarge(declared, pending.maxBytes));
         return true;
@@ -939,9 +939,9 @@ export class PagePolicyInterceptor {
 
       const body = await session.send("Fetch.getResponseBody", { requestId: event.requestId });
       const bytes = Buffer.from(body.body, body.base64Encoded ? "base64" : "utf8");
-      await session.send("Fetch.fulfillRequest", {
+      await session.send("Fetch.failRequest", {
         requestId: event.requestId,
-        responseCode: 204,
+        errorReason: "Aborted",
       });
       if (bytes.byteLength > pending.maxBytes) {
         pending.reject(this.downloadTooLarge(bytes.byteLength, pending.maxBytes));

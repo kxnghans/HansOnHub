@@ -2186,134 +2186,142 @@
 }
 
 /* -------------------------------------------------------------------------- */
-/* #roadmap: Connected 4-Phase Horizontal/Rail Progress Track                 */
-/* -------------------------------------------------------------------------- */
-
+/* The spine belongs to the list so adjacent phase heights can vary independently. */
 .roadmap-track {
+  position: relative;
   list-style: none;
+  padding: 0;
   margin: 0;
-  padding: clamp(16px, 2.5vw, 32px);
-  border-block: 1px solid var(--line);
-  background: linear-gradient(var(--surface), var(--bg));
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 0;
+  gap: 20px;
+}
+
+.roadmap-track::before,
+.roadmap-track::after {
+  content: "";
+  position: absolute;
+  inset: 30px auto 0 11px;
+  width: 2px;
+  background: var(--line);
+}
+
+.roadmap-track::after {
+  transform-origin: top;
+  transform: scaleY(var(--sc-p, 1));
+  background: var(--portal-allow);
+  box-shadow: 0 0 9px color-mix(in srgb, var(--portal-allow) 38%, transparent);
 }
 
 .roadmap-phase {
   display: grid;
-  grid-template-rows: auto 1fr;
-  gap: var(--s-3);
-  margin: 0;
-  min-width: 0;
+  grid-template-columns: 24px minmax(0, 1fr);
+  gap: clamp(12px, 3vw, 36px);
 }
 
 .roadmap-rail-node {
+  z-index: 1;
   display: grid;
-  grid-template-columns: auto 1fr;
-  align-items: center;
-  gap: 0;
-  padding-top: 4px;
-}
-
-.roadmap-dot {
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  border: 2px solid var(--line-strong);
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin-top: 23px;
   background: var(--bg);
-  flex: none;
+  border: 2px solid var(--line-strong);
+  border-radius: 50%;
+  box-shadow: 0 0 0 5px var(--bg);
 }
 
-.roadmap-phase[data-active="true"] .roadmap-dot {
+.roadmap-phase[data-status="Live"] .roadmap-rail-node {
+  border-color: var(--portal-allow);
+  background: var(--portal-allow);
+  color: var(--bg);
+}
+
+.roadmap-phase[data-status="Active"] .roadmap-rail-node {
   border-color: var(--accent);
+}
+
+.roadmap-phase[data-status="Active"] .roadmap-rail-node::before {
+  content: "";
+  width: 10px;
+  height: 10px;
   background: var(--accent);
-  box-shadow: 0 0 0 4px var(--accent-wash);
+  border-radius: 50%;
+  animation: phase-beat 2.4s ease-in-out infinite;
 }
 
-.roadmap-phase[data-tone="warn"] .roadmap-dot {
-  border-color: var(--warm);
-  background: var(--warm-wash);
-}
-
-.roadmap-segment {
-  height: 2px;
-  background: var(--line);
-}
-
-.roadmap-phase[data-active="true"] .roadmap-segment {
-  background: var(--accent);
-}
-
-.roadmap-phase:last-child .roadmap-segment {
-  background: transparent;
+@keyframes phase-beat {
+  50% { box-shadow: 0 0 0 7px color-mix(in srgb, var(--accent) 20%, transparent); }
 }
 
 .roadmap-phase-body {
   display: grid;
-  grid-template-rows: auto auto 1fr auto;
-  gap: 10px;
-  align-content: stretch;
-  padding: 14px 18px 14px 0;
-  border-right: 1px solid var(--line);
-  margin-right: 18px;
+  grid-template-columns: minmax(145px, 28%) minmax(0, 1fr);
+  gap: 18px 30px;
+  padding: clamp(18px, 3vw, 32px);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
 }
 
-.roadmap-phase:last-child .roadmap-phase-body {
-  border-right: 0;
-  margin-right: 0;
-  padding-right: 0;
+.roadmap-phase[data-status="Live"] .roadmap-phase-body { box-shadow: var(--shadow-sm); }
+.roadmap-phase[data-status="Active"] .roadmap-phase-body {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  box-shadow: var(--shadow-sm);
 }
 
 .roadmap-phase-meta {
+  grid-row: span 3;
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  font-size: 14px;
 }
 
 .roadmap-phase-tag {
-  font-size: 11.5px;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: .08em;
+}
+
+.roadmap-status {
+  border: 1px solid var(--line-strong);
+  border-radius: 99px;
+  padding: 3px 10px;
+  font-size: 12px;
   font-weight: 600;
-  color: var(--ink-muted);
 }
 
-.roadmap-phase[data-active="true"] .roadmap-phase-tag {
-  color: var(--accent);
-}
-
-.roadmap-phase-title {
-  font-size: 18px;
-  letter-spacing: -0.025em;
-}
+.roadmap-phase[data-status="Live"] .roadmap-status { color: var(--portal-allow); }
+.roadmap-phase-title { font-size: clamp(24px, 3vw, 36px); letter-spacing: -.035em; }
 
 .roadmap-plain-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
   display: grid;
-  gap: 5px;
-  align-content: start;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr));
+  gap: 10px;
+  padding: 0;
+  margin: 0;
+  list-style: none;
 }
 
 .roadmap-plain-item {
-  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
   color: var(--ink-muted);
-  font-size: 13.5px;
-  line-height: 1.45;
 }
 
-.roadmap-phase[data-active="true"] .roadmap-plain-item {
-  color: var(--ink);
+.roadmap-phase[data-status="Live"] .roadmap-plain-item svg { color: var(--portal-allow); }
+
+@media (max-width: 640px) {
+  .roadmap-phase-body { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .roadmap-phase-meta { grid-row: auto; flex-flow: row wrap; align-items: center; gap: 8px; }
+  .roadmap-phase-meta .muted { flex-basis: 100%; }
 }
 
-.roadmap-phase-cta {
-  padding-top: 6px;
-  align-self: end;
-}
-
-/* -------------------------------------------------------------------------- */
-/* Responsive breakpoints & reduced-motion / mobile static Scrollcraft state  */
+/* Responsive breakpoints and reduced motion  */
 /* -------------------------------------------------------------------------- */
 
 @media (max-width: 1080px) {
@@ -2378,45 +2386,6 @@
     justify-items: start;
     transform: rotate(90deg);
     width: 18px;
-  }
-}
-
-@media (max-width: 900px) {
-  .roadmap-track {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 0;
-  }
-
-  .roadmap-phase {
-    grid-template-columns: 26px minmax(0, 1fr);
-    grid-template-rows: auto;
-    gap: var(--s-3);
-  }
-
-  .roadmap-rail-node {
-    grid-template-columns: 1fr;
-    grid-template-rows: auto 1fr;
-    justify-items: center;
-    padding-top: 6px;
-  }
-
-  .roadmap-segment {
-    width: 2px;
-    height: 100%;
-  }
-
-  .roadmap-phase-body {
-    border-right: 0;
-    border-bottom: 1px solid var(--line);
-    margin-right: 0;
-    padding: 0 0 18px;
-    margin-bottom: 16px;
-  }
-
-  .roadmap-phase:last-child .roadmap-phase-body {
-    border-bottom: 0;
-    margin-bottom: 0;
-    padding-bottom: 0;
   }
 }
 
@@ -2520,24 +2489,6 @@
   .home-hero-copy .lede {
     font-size: 14.5px;
     line-height: 1.45;
-  }
-
-  /* Static finished Scrollcraft Workstation Boundary inline on <= 640px mobile. */
-  .boundary-scene {
-    --sc-p: 1;
-  }
-
-  .boundary-trace-fill {
-    transform: scaleX(1);
-  }
-
-  .boundary-cookie-pill {
-    opacity: 1;
-    transform: none;
-  }
-
-  .boundary-profile-reveal {
-    clip-path: none;
   }
 
   .docs-step {
@@ -3350,7 +3301,6 @@ body {
   transition:
     transform 680ms cubic-bezier(0.23, 1, 0.32, 1) var(--sc-line-delay, 0ms),
     opacity 560ms cubic-bezier(0.23, 1, 0.32, 1) var(--sc-line-delay, 0ms);
-  will-change: transform, opacity;
 }
 
 .sc-is-split.sc-in .sc-split-inner {
@@ -3383,7 +3333,7 @@ body {
   transition: opacity 160ms var(--ease-out);
 }
 
-/* Unified #home Local Boundary Schematic (flat icon rails + SVG lanes + compact close strip). */
+/* Unified #home Local Boundary Schematic (icon rails and labeled policy lanes). */
 .home-boundary-act {
   display: grid;
   gap: clamp(22px, 3.2vw, 34px);
@@ -3435,8 +3385,9 @@ body {
 }
 
 .rail-line {
-  width: clamp(14px, 2vw, 28px);
-  height: 1.5px;
+  position: relative;
+  width: clamp(28px, 5vw, 76px);
+  height: 1px;
   background: var(--line-strong);
 }
 
@@ -3457,160 +3408,119 @@ body {
   color: var(--accent);
 }
 
+.rail-group { justify-items: center; }
+.rail-items { justify-content: center; }
+
+.rail-line::after {
+  content: "";
+  position: absolute;
+  inset: -1px auto auto 0;
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: rail-signal 2.8s ease-in-out infinite;
+}
+
+.rail-line:last-child::after { animation-delay: 1.4s; }
+@keyframes rail-signal {
+  0%, 50%, 100% { opacity: 0; }
+  22% { opacity: 1; }
+  50%, 100% { left: 100%; }
+}
+
+@media (max-width: 860px) {
+  .boundary-icon-rails { grid-template-columns: minmax(0, 1fr); justify-items: center; }
+  .rail-items { max-width: min(100%, 310px); }
+  .rail-gate-marker { flex-direction: column; }
+  .rail-line { width: 1px; height: 32px; }
+  .rail-line::after { inset: 0 auto auto -1px; animation-name: rail-down; }
+}
+
+@keyframes rail-down {
+  0%, 50%, 100% { opacity: 0; }
+  22% { opacity: 1; }
+  50%, 100% { top: 100%; }
+}
+
 .boundary-schematic-card {
-  --diagram-pad: clamp(18px, 2.5vw, 26px);
-  display: grid;
-  gap: var(--s-4);
-  padding: var(--diagram-pad) var(--diagram-pad) 0;
-  overflow: hidden;
+  --lane-pad: clamp(16px, 2.5vw, 30px);
+  border: 1px solid var(--line);
   border-radius: var(--radius-lg);
+  overflow: hidden;
+}
+
+.boundary-schematic-head,
+.boundary-flow {
+  display: grid;
+  grid-template-columns: 1fr minmax(34px, .35fr) 1.45fr minmax(34px, .35fr) 1.45fr;
+  align-items: center;
+  text-align: center;
 }
 
 .boundary-schematic-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 16px;
-  font-size: 12px;
-  color: var(--ink-muted);
-}
-
-.boundary-wall-pill {
-  padding: 3px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--line-strong);
-  background: var(--surface);
-  color: var(--ink);
-  font-size: 11.5px;
-  font-weight: 600;
-}
-
-.boundary-local-tag {
-  color: var(--ink);
-  font-weight: 600;
-}
-
-.boundary-svg {
-  width: 100%;
-  height: auto;
-  display: block;
-}
-
-.bsvg-vault-zone {
-  fill: var(--well-bg);
-  stroke: var(--line-strong);
-  stroke-width: 1.25;
-  stroke-dasharray: 5 4;
-}
-
-.bsvg-wall-line {
-  stroke: var(--line-strong);
-  stroke-width: 2;
-}
-
-.bsvg-lane-read {
-  stroke: var(--accent);
-  stroke-width: 2.25;
-}
-
-.bsvg-lane-write {
-  stroke: var(--warm);
-  stroke-width: 2.25;
-}
-
-.bsvg-lane-write-held {
-  stroke: color-mix(in srgb, var(--warm) 50%, var(--line));
-  stroke-width: 1.75;
-  stroke-dasharray: 5 5;
-}
-
-.bsvg-lane-sealed {
-  stroke: var(--line-strong);
-  stroke-width: 2;
-}
-
-.bsvg-dot-read,
-.bsvg-gate-read {
-  fill: var(--accent);
-}
-
-.bsvg-dot-write,
-.bsvg-gate-write {
-  fill: var(--warm);
-}
-
-.bsvg-dot-muted {
-  fill: var(--line-strong);
-}
-
-.bsvg-pulse-read {
-  fill: var(--accent);
-  opacity: 0.9;
-  animation: hh-schematic-pulse 3.2s var(--ease-out) infinite;
-}
-
-@keyframes hh-schematic-pulse {
-  0% {
-    transform: translateX(-120px);
-    opacity: 0;
-  }
-  20% {
-    opacity: 0.95;
-  }
-  80% {
-    opacity: 0.95;
-  }
-  100% {
-    transform: translateX(420px);
-    opacity: 0;
-  }
-}
-
-.boundary-lanes-legend {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 1px;
-  margin-inline: calc(-1 * var(--diagram-pad));
-  background: var(--line);
-  border-top: 1px solid var(--line);
-}
-
-.boundary-lane-item {
-  display: grid;
-  padding: var(--s-4) var(--diagram-pad);
   background: var(--surface-alt);
-  align-content: start;
-  grid-template-columns: 10px minmax(0, 1fr);
-  gap: 3px 10px;
-  align-items: start;
-  font-size: 13.5px;
-  line-height: 1.45;
+  color: var(--ink-muted);
+  font-size: 13px;
+  padding: 15px var(--lane-pad);
 }
 
-.boundary-lane-item strong {
-  color: var(--ink);
-  font-weight: 650;
+.boundary-schematic-head :nth-child(2) { grid-column: 3; }
+.boundary-schematic-head :last-child, .boundary-step.destination { grid-column: 5; }
+.boundary-lanes { list-style: none; margin: 0; padding: 0; }
+
+.boundary-lane {
+  --signal: var(--ink-muted);
+  position: relative;
+  display: grid;
+  gap: 14px;
+  padding: var(--lane-pad);
+  border-top: 1px solid var(--line);
+  font-size: 14px;
 }
 
-.boundary-lane-item .muted {
-  grid-column: 2;
+.boundary-lane[data-tone="good"] { --signal: var(--portal-allow); }
+.boundary-lane[data-tone="warn"] { --signal: var(--warm); }
+.boundary-lane h3 { color: var(--signal); font-size: 17px; }
+.boundary-lane::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 3px;
+  background: var(--signal);
+  transform-origin: top;
+  transform: scaleY(var(--sc-p, 1));
 }
 
-.boundary-lane-item[data-tone="local"] .boundary-lane-dot {
-  background: var(--ink-muted);
+.boundary-step, .lane-link {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  font-weight: 550;
 }
 
-.boundary-lane-dot {
-  width: 8px;
-  height: 8px;
-  margin-top: 6px;
-  border-radius: 50%;
-  background: var(--accent);
+.boundary-step svg { flex: none; }
+.boundary-step.decision, .lane-link { color: var(--signal); }
+.boundary-step.decision, .boundary-lane[data-tone="local"] .destination {
+  padding: 8px;
+  background: var(--surface);
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--signal) 38%, var(--line));
 }
 
-.boundary-lane-item[data-tone="warn"] .boundary-lane-dot {
-  background: var(--warm);
+.boundary-lane[data-tone="local"] .destination { border-style: dashed; }
+.lane-link { gap: 0; padding-inline: 4px; }
+.lane-link::before { content: ""; flex: 1; border-top: 1px solid; }
+.lane-link.is-blocked::before { border-top-style: dashed; }
+
+@media (max-width: 740px) {
+  .boundary-schematic-head { display: none; }
+  .boundary-flow { display: flex; flex-direction: column; gap: 4px; }
+  .boundary-step { border-radius: 99px; padding: 5px 12px; background: var(--surface-alt); }
+  .lane-link { transform: rotate(90deg); }
+  .lane-link::before { display: none; }
+  .boundary-lane[data-tone="local"] .destination { margin-top: 6px; }
 }
 
 /* Compact closing single-row command strip on #home. */
@@ -4218,15 +4128,6 @@ body {
     font-size: 12.5px;
   }
 
-  .boundary-icon-rails,
-  .boundary-lanes-legend {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .rail-gate-marker {
-    justify-self: start;
-  }
-
   .portal-callout-card {
     max-width: 100%;
     padding: 4px 5px 4px 10px;
@@ -4344,4 +4245,59 @@ body {
 
 @keyframes reveal-result {
   from { opacity: 0.45; translate: 0 4px; }
+}
+
+/* Only interpolate state changes. Projected coordinates must follow the canvas each frame. */
+@media (prefers-reduced-motion: no-preference) {
+  .portal-approval-callout,
+  .portal-agent-medallion,
+  .portal-agent-medallion > :first-child,
+  .portal-gate-tag,
+  .portal-tone-dot,
+  .portal-callout-card,
+  .portal-dot-pip {
+    transition-property: opacity, color, background-color, border-color, box-shadow, filter, visibility, --lift;
+    transition-duration: 420ms;
+    transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .portal-dot-pip { transition-property: width, opacity, background-color, box-shadow; }
+  .boundary-lanes > .boundary-lane.sc-in { opacity: calc(.78 + var(--sc-illum, 1) * .22); }
+
+  /* Keep scroll emphasis independent of the pipeline's interactive selection. */
+  .pipe-station:nth-child(1) { --station: 0; }
+  .pipe-station:nth-child(2) { --station: 1; }
+  .pipe-station:nth-child(3) { --station: 2; }
+  .pipe-station:nth-child(4) { --station: 3; }
+  .pipe-station:nth-child(5) { --station: 4; }
+  .pipe-station .pipe-node {
+    outline: 2px solid color-mix(in srgb, var(--accent) calc(50% * clamp(0, var(--sc-p, 1) * 5 - var(--station), 1)), transparent);
+    outline-offset: 3px;
+  }
+
+  .sec-boundary-canvas .sec-zone-col { translate: 0 calc((1 - var(--sc-p, 1)) * 12px); }
+  .sec-boundary-canvas .sec-pipe-node,
+  .docs-step-strip-num {
+    scale: calc(.84 + var(--sc-p, 1) * .16);
+    opacity: calc(.6 + var(--sc-p, 1) * .4);
+  }
+  .pricing-spec-row {
+    translate: 0 calc(9px * (1 - var(--sc-p, 1)));
+    opacity: calc(.66 + var(--sc-p, 1) * .34);
+  }
+  .release-highlights, .docs-step-strip { position: relative; }
+  .release-highlights::before, .docs-step-strip::before {
+    content: "";
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 2px;
+    background: var(--portal-allow);
+    transform-origin: top left;
+    transform: scaleY(var(--sc-p, 1));
+  }
+  .docs-step-strip::before {
+    inset: auto 0 0;
+    width: auto;
+    height: 2px;
+    transform: scaleX(var(--sc-p, 1));
+  }
 }

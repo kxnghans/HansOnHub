@@ -111,7 +111,6 @@ const RAIL_BROWSERS = Object.freeze([
   { name: "Chromium", icon: "brandChromium" },
 ]);
 
-const SVG_NS = "http://www.w3.org/2000/svg";
 const PIPELINE_STEP_MS = 2400;
 
 /* Switch active browser session stage (supports search and recipe deep-links). */
@@ -193,7 +192,7 @@ export function buildAgentPromptCard() {
     ),
     el(
       "div",
-      { className: "docs-step-strip", attrs: { role: "list", "aria-label": "Onboarding steps" } },
+      { className: "docs-step-strip", dataset: { scScene: "lead", scReveal: "left" }, attrs: { role: "list", "aria-label": "Onboarding steps" } },
       [
         { num: "01", label: "Initialize", detail: "init --auto", tone: "neutral" },
         { num: "02", label: "Verify", detail: "doctor --fix", tone: "neutral" },
@@ -293,48 +292,28 @@ function buildCopyCmdPill(command, ariaLabel) {
 /* #home: Unified Local Boundary Schematic + Compact Closing Command Strip    */
 /* -------------------------------------------------------------------------- */
 
-/* Build CSP-safe inline SVG schematic illustrating Allowed reads, Gated writes, and Sealed local data. */
-function buildBoundarySvgDiagram() {
-  const svg = document.createElementNS(SVG_NS, "svg");
-  svg.setAttribute("viewBox", "0 0 640 168");
-  svg.setAttribute("class", "boundary-svg");
-  svg.setAttribute("role", "img");
-  svg.setAttribute(
-    "aria-label",
-    "Signal diagram: allowed reads pass through 127.0.0.1, gated writes pause for 1-click approval, and cookies stay sealed locally."
+/* Keep the decision and its scope together when the flow stacks on narrow screens. */
+function buildBoundaryLane(tone, title, gate, outcome, description) {
+  const local = tone === "local";
+  const step = (symbol, label, kind) =>
+    el("span", { className: "boundary-step " + kind }, icon(symbol, { size: 16 }), el("span", { text: label }));
+  const connector = (blocked) =>
+    el("span", { className: blocked ? "lane-link is-blocked" : "lane-link", attrs: { "aria-hidden": "true" } },
+      icon(blocked ? "close" : "arrowRight", { size: 16 }));
+
+  return el(
+    "li",
+    { className: "boundary-lane", dataset: { tone, scScene: "", scIlluminate: "" } },
+    el("h3", { text: title }),
+    el("div", { className: "boundary-flow" },
+      step(local ? "ban" : "terminal", local ? "No client access" : "AI Client", "source"),
+      connector(local),
+      step(local ? "shield" : tone === "good" ? "checkCircle" : "pause", gate, "decision"),
+      local ? null : connector(tone === "warn"),
+      step(local ? "folderLock" : tone === "good" ? "monitor" : "lock", outcome, "destination")
+    ),
+    el("p", { className: "muted", text: description })
   );
-
-  const mk = (tag, attrs) => {
-    const node = document.createElementNS(SVG_NS, tag);
-    for (const [k, v] of Object.entries(attrs)) {
-      node.setAttribute(k, String(v));
-    }
-    return node;
-  };
-
-  /* Vertical 127.0.0.1 policy wall + right local workstation enclosure. */
-  svg.append(
-    mk("rect", { x: "340", y: "10", width: "292", height: "148", rx: "12", class: "bsvg-vault-zone" }),
-    mk("line", { x1: "320", y1: "8", x2: "320", y2: "160", class: "bsvg-wall-line" }),
-    /* Lane 1: Allowed reads (teal continuous line crossing 127.0.0.1). */
-    mk("line", { x1: "24", y1: "42", x2: "606", y2: "42", class: "bsvg-lane-read" }),
-    mk("circle", { cx: "24", cy: "42", r: "4", class: "bsvg-dot-read" }),
-    mk("circle", { cx: "320", cy: "42", r: "6", class: "bsvg-gate-read" }),
-    mk("circle", { cx: "606", cy: "42", r: "4", class: "bsvg-dot-read" }),
-    mk("circle", { cx: "160", cy: "42", r: "3.5", class: "bsvg-pulse-read" }),
-    /* Lane 2: Gated writes (amber line pausing at 127.0.0.1 diamond). */
-    mk("line", { x1: "24", y1: "88", x2: "312", y2: "88", class: "bsvg-lane-write" }),
-    mk("line", { x1: "328", y1: "88", x2: "606", y2: "88", class: "bsvg-lane-write-held" }),
-    mk("circle", { cx: "24", cy: "88", r: "4", class: "bsvg-dot-write" }),
-    mk("polygon", { points: "320,80 328,88 320,96 312,88", class: "bsvg-gate-write" }),
-    mk("circle", { cx: "606", cy: "88", r: "4", class: "bsvg-dot-muted" }),
-    /* Lane 3: Data held locally (sealed strictly inside right workstation box). */
-    mk("line", { x1: "358", y1: "132", x2: "606", y2: "132", class: "bsvg-lane-sealed" }),
-    mk("circle", { cx: "358", cy: "132", r: "4", class: "bsvg-dot-read" }),
-    mk("circle", { cx: "606", cy: "132", r: "4", class: "bsvg-dot-read" })
-  );
-
-  return svg;
 }
 
 function buildUnifiedBoundaryAct() {
@@ -381,39 +360,17 @@ function buildUnifiedBoundaryAct() {
 
   const schematicPanel = el(
     "div",
-    { className: "boundary-schematic-card glass-surface", dataset: { scIn: "true" } },
-    el(
-      "div",
-      { className: "boundary-schematic-head" },
-      el("span", { className: "mono", text: "AI client side" }),
-      el("code", { className: "boundary-wall-pill", text: "127.0.0.1 policy gate" }),
-      el("span", { className: "mono boundary-local-tag", text: "Sealed on workstation" })
+    { className: "boundary-schematic-card glass-surface", dataset: { scReveal: "up" } },
+    el("div", { className: "boundary-schematic-head mono" },
+      ...["AI Client", "127.0.0.1 Policy Gate", "Local Workstation"].map((text) => el("span", { text }))
     ),
-    buildBoundarySvgDiagram(),
-    el(
-      "div",
-      { className: "boundary-lanes-legend" },
-      el(
-        "div",
-        { className: "boundary-lane-item", dataset: { tone: "good" } },
-        el("span", { className: "boundary-lane-dot", attrs: { "aria-hidden": "true" } }),
-        el("strong", { text: "Allowed reads" }),
-        el("span", { className: "muted", text: "Bounded page text & screenshots on granted origins only." })
-      ),
-      el(
-        "div",
-        { className: "boundary-lane-item", dataset: { tone: "warn" } },
-        el("span", { className: "boundary-lane-dot", attrs: { "aria-hidden": "true" } }),
-        el("strong", { text: "Gated writes" }),
-        el("span", { className: "muted", text: "State-changing clicks pause at 127.0.0.1 for 1-click approval." })
-      ),
-      el(
-        "div",
-        { className: "boundary-lane-item", dataset: { tone: "local" } },
-        el("span", { className: "boundary-lane-dot", attrs: { "aria-hidden": "true" } }),
-        el("strong", { text: "Data held locally" }),
-        el("span", { className: "muted", text: "Chromium profiles, HttpOnly cookies, and SQLite stay on your machine." })
-      )
+    el("ul", { className: "boundary-lanes", dataset: { scIn: "true", scStagger: "95" } },
+      buildBoundaryLane("good", "Allowed reads", "Allow · 127.0.0.1", "Granted origin tab",
+        "Only page text and screenshots within the granted origin and size limits can return to the client."),
+      buildBoundaryLane("warn", "Gated writes", "Hold · 1-Click Approval", "Blocked until approved",
+        "Clicks that change state pause at 127.0.0.1 until you approve them."),
+      buildBoundaryLane("local", "Data held locally", "Sealed at 127.0.0.1", "Cookies · Profiles · SQLite",
+        "These stay on your workstation and never cross the 127.0.0.1 policy gate.")
     )
   );
 
@@ -426,7 +383,7 @@ function buildUnifiedBoundaryAct() {
       el("h2", {
         id: "pause-statement",
         className: "home-pause-statement",
-        dataset: { scKinetic: "true" },
+        dataset: { scKinetic: "lines" },
         text: "Your cookies never leave your machine.",
       }),
       el(
@@ -505,7 +462,7 @@ function buildResolvedCloseAct() {
       el("h2", {
         id: "close-act-heading",
         className: "close-act-title",
-        dataset: { scKinetic: "true" },
+        dataset: { scKinetic: "lines" },
         text: "Start in one line.",
       }),
       el("p", {
@@ -516,7 +473,7 @@ function buildResolvedCloseAct() {
     ),
     el(
       "div",
-      { className: "close-cmd-strip", dataset: { scIn: "true" } },
+      { className: "close-cmd-strip", dataset: { scParallax: "0.02", scReveal: "up" } },
       el(
         "div",
         { className: "close-tab-group", attrs: { role: "group", "aria-label": "Setup command mode" } },
@@ -622,7 +579,7 @@ function buildHowView() {
   const stationButtons = new Map();
   const railEl = el("div", {
     className: "pipe-rail",
-    dataset: { activeIndex: "1", playing: "false" },
+    dataset: { scScene: "lead", activeIndex: "1", playing: "false" },
     attrs: { role: "group", "aria-label": "Five-station MCP request pipeline" },
   });
   const inspectorHost = el("div", {
@@ -1400,7 +1357,7 @@ function buildDocsView() {
 function buildRecipesView({ onNavigate } = {}) {
   const listButtons = new Map();
   const showcasePane = el("section", {
-    className: "recipe-stage glass-surface",
+    className: "recipe-stage glass-surface", dataset: { scReveal: "iris" },
     attrs: { "aria-live": "polite" },
   });
 
@@ -1536,7 +1493,7 @@ function buildRecipesView({ onNavigate } = {}) {
   const recipeList = el(
     "div",
     {
-      className: "recipe-rail",
+      className: "recipe-rail", dataset: { scReveal: "left" },
       attrs: { role: "group", "aria-label": "Example recipes" },
     },
     RECIPES.map((recipe) => {
@@ -1588,7 +1545,7 @@ function buildSecurityView() {
   /* 1. Interactive Boundary Visualizer (Guest Offline vs Paired Zero-Retention Relay). */
   const boundaryModeButtons = new Map();
   const boundaryCanvas = el("div", {
-    className: "sec-boundary-canvas",
+    className: "sec-boundary-canvas", dataset: { scScene: "lead", scReveal: "iris" },
     attrs: { "aria-live": "polite" },
   });
 
@@ -1710,6 +1667,11 @@ function buildSecurityView() {
     attrs: { "aria-live": "polite" },
   });
 
+  // Keep the measured tilt surface mounted across simulator selections.
+  const verdict = el("div", {
+    className: "sec-threat-cell sec-threat-verdict",
+    dataset: { scTilt: "5" },
+  });
   const renderThreat = () => {
     const threat =
       SECURITY_THREATS.find((t) => t.key === viewState.securityThreatKey) || SECURITY_THREATS[1];
@@ -1741,18 +1703,17 @@ function buildSecurityView() {
         { className: "sec-threat-arrow", attrs: { "aria-hidden": "true" } },
         icon("arrowRight", { size: 15 })
       ),
+      verdict
+    );
+    verdict.replaceChildren(
       el(
         "div",
-        { className: "sec-threat-cell sec-threat-verdict" },
-        el(
-          "div",
-          { className: "sec-verdict-head" },
-          el("span", { className: "sec-cell-kicker mono text-shimmer", text: "Verdict" }),
-          badgeEl(threat.verdictBadge, threat.tone)
-        ),
-        el("p", { className: "sec-cell-text", text: threat.verdict }),
-        el("code", { className: "sec-verdict-code", text: threat.code })
-      )
+        { className: "sec-verdict-head" },
+        el("span", { className: "sec-cell-kicker mono text-shimmer", text: "Verdict" }),
+        badgeEl(threat.verdictBadge, threat.tone)
+      ),
+      el("p", { className: "sec-cell-text", text: threat.verdict }),
+      el("code", { className: "sec-verdict-code", text: threat.code })
     );
   };
 
@@ -1872,9 +1833,9 @@ function buildPricingView() {
   const buildSpecRow = (label, value, isPro) =>
     el(
       "div",
-      { className: "pricing-spec-row" },
+      { className: "pricing-spec-row", dataset: { scScene: "", scSpan: "180" } },
       el("span", { className: "pricing-delta-label muted", text: label }),
-      el("span", { className: isPro ? "pricing-delta-val is-pro mono" : "pricing-delta-val mono", text: value })
+      el("span", { className: isPro ? "pricing-delta-val is-pro mono" : "pricing-delta-val mono", dataset: { scCount: "" }, text: value })
     );
 
   /* Both plan prices + primary CTAs sit cleanly at the top across Desktop AND Mobile (375px). */
@@ -1898,7 +1859,7 @@ function buildPricingView() {
       ),
       el(
         "div",
-        { className: "pricing-head-cell pricing-head-pro" },
+        { className: "pricing-head-cell pricing-head-pro", dataset: { scTilt: "5" } },
         el("div", { className: "pricing-col-title" }, el("h2", { text: "HansOn Relay" }), badgeEl("Recommended", "good")),
         el("div", { className: "pricing-price-row" }, el("span", { className: "pricing-col-price", text: "$15/mo" }), el("span", { className: "pricing-value-anchor mono text-shimmer", text: "multi-node relay" })),
         el("p", { className: "pricing-one-liner muted", text: "Zero-retention edge relay across machines with 30-day audit history." }),
@@ -1969,8 +1930,8 @@ function buildPricingView() {
                 "tr",
                 null,
                 el("th", { text: feature, attrs: { scope: "row" } }),
-                el("td", { text: freeVal }),
-                el("td", { className: "is-pro-col", text: proVal })
+                el("td", { dataset: { scCount: "" }, text: freeVal }),
+                el("td", { className: "is-pro-col", dataset: { scCount: "" }, text: proVal })
               )
             )
           )
@@ -2035,7 +1996,7 @@ function buildReleasesView() {
       RELEASES.map((release) =>
         el(
           "article",
-          { className: "release-rail-stage glass-surface", dataset: { scEnter: "true" } },
+          { className: "release-rail-stage glass-surface", dataset: { scScene: "lead", scReveal: "up", scTilt: "5" } },
           el(
             "div",
             { className: "release-rail-top" },
@@ -2049,7 +2010,7 @@ function buildReleasesView() {
           ),
           el(
             "div",
-            { className: "release-platform-strip", attrs: { "aria-label": "Verified platforms" } },
+            { className: "release-platform-strip", dataset: { scParallax: "0.015" }, attrs: { "aria-label": "Verified platforms" } },
             icon("checkCircle", { size: 14, className: "release-os-check" }),
             el("span", { className: "release-platform-label mono", text: "Verified:" }),
             el("span", {
@@ -2083,7 +2044,7 @@ function buildReleasesView() {
 }
 
 /* -------------------------------------------------------------------------- */
-/* #roadmap: Connected 4-Phase Horizontal/Rail Progress Track                 */
+/* #roadmap: Scroll-linked phase timeline                 */
 /* -------------------------------------------------------------------------- */
 
 function buildRoadmapView() {
@@ -2098,7 +2059,7 @@ function buildRoadmapView() {
         "ol",
         {
           className: "roadmap-track",
-          dataset: { scIn: "true", scStagger: "75" },
+          dataset: { scScene: "track" },
           attrs: { "aria-label": "Four-phase roadmap track" },
         },
         ROADMAP_PHASES.map((item) =>
@@ -2106,28 +2067,29 @@ function buildRoadmapView() {
             "li",
             {
               className: "roadmap-phase",
-              dataset: { active: item.active ? "true" : "false", tone: item.tone || "neutral" },
+              dataset: { status: item.status },
             },
             el(
               "div",
               { className: "roadmap-rail-node", attrs: { "aria-hidden": "true" } },
-              el("span", { className: "roadmap-dot" }),
-              el("span", { className: "roadmap-segment" })
+              item.status === "Live" ? icon("check", { size: 14 }) : null
             ),
             el(
               "div",
-              { className: "roadmap-phase-body" },
+              { className: "roadmap-phase-body", dataset: { scReveal: "left" } },
               el(
                 "div",
                 { className: "roadmap-phase-meta" },
                 el("span", { className: "roadmap-phase-tag mono", text: item.phase }),
-                badgeEl(item.status, item.tone)
+                el("span", { className: item.status === "Active" ? "roadmap-status text-shimmer" : "roadmap-status", text: item.status }),
+                el("span", { className: "muted", text: item.stage })
               ),
               el("h2", { className: "roadmap-phase-title", text: item.title }),
               el(
                 "ul",
                 { className: "roadmap-plain-list" },
-                item.chips.map((chip) => el("li", { className: "roadmap-plain-item", text: chip }))
+                item.chips.map((chip) => el("li", { className: "roadmap-plain-item" },
+                  icon(item.status === "Live" ? "check" : "chevronRight", { size: 15 }), chip))
               ),
               el("div", { className: "roadmap-phase-cta" }, textLink(item.linkRoute, item.linkLabel))
             )

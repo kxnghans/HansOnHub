@@ -6,6 +6,9 @@ const locations = {
   signin: [19, 73], console: [38, -122], oauth: [60, 25],
 };
 
+const departure = 190;
+const arrival = 430;
+const duration = 620;
 const radians = Math.PI / 180;
 const smooth = (t) => {
   const u = Math.max(0, Math.min(1, t));
@@ -62,8 +65,8 @@ function globePainter(ctx, from, to, radius) {
   }
 
   return (ms) => {
-    const t = smooth((ms - 140) / 220);
-    const r = radius * (1 + 1.8 * (1 - smooth(ms / 140)) + 3 * smooth((ms - 360) / 160));
+    const t = smooth((ms - departure) / (arrival - departure));
+    const r = radius * (1 + 3 * (1 - smooth(ms / departure) + smooth((ms - arrival) / (duration - arrival))));
     const yaw = (lon + delta * t) * radians;
     const pitch = (lat + (endLat - lat) * t) * radians;
     const c = Math.cos(yaw), s = Math.sin(yaw);
@@ -94,9 +97,13 @@ function globePainter(ctx, from, to, radius) {
 
     ctx.save();
     ctx.clearRect(-ctx.canvas.width, -ctx.canvas.height, ctx.canvas.width * 2, ctx.canvas.height * 2);
-    const shade = ctx.createRadialGradient(0, 0, r * 0.65, 0, 0, r);
+    // Roll around the projected pin so both zooms stay centered on their destinations.
+    ctx.rotate((-12 + 6 * Math.sin(Math.PI * t)) * radians);
+    const shade = ctx.createRadialGradient(-r * 0.24, -r * 0.3, r * 0.16, 0, 0, r);
     shade.addColorStop(0, surface);
-    shade.addColorStop(1, line);
+    shade.addColorStop(0.76, surface);
+    shade.addColorStop(0.98, line);
+    shade.addColorStop(1, surface);
     circle(0, 0, r);
     ctx.fillStyle = shade;
     ctx.fill();
@@ -104,74 +111,119 @@ function globePainter(ctx, from, to, radius) {
     ctx.globalAlpha = 0.35;
     ctx.stroke();
     trace(grid, 0.13, 0.7);
-    trace(coast, 0.67, 1);
-    trace([route], 0.95, 1.4, 80 * smooth((ms - 115) / 210));
+    trace(coast, 0.76, 1.05);
+    ctx.strokeStyle = ctx.fillStyle = ctx.shadowColor = accent;
+    ctx.shadowBlur = 7;
+    trace([route], 0.92, 1.6, 80 * smooth((ms - 130) / 285));
 
-    const [x, y, z] = route[80];
-    const depth = x * s + z * c;
-    if (depth * a + y * b > 0) {
-      ctx.translate(r * (x * c - z * s), r * (depth * b - y * a));
-      ctx.strokeStyle = ctx.fillStyle = ctx.shadowColor = accent;
-      ctx.shadowBlur = 12;
-      ctx.globalAlpha = 0.7;
-      circle(0, 0, 10 + 16 * (1 - t));
+    for (const index of [0, 80]) {
+      const [x, y, z] = route[index];
+      const depth = x * s + z * c;
+      const front = smooth((depth * a + y * b) / 0.15);
+      if (!front) continue;
+      const px = r * (x * c - z * s);
+      const py = r * (depth * b - y * a);
+      const focus = index === 0 ? 1 - t : t;
+      ctx.globalAlpha = front * (0.32 + 0.48 * focus);
+      circle(px, py, 8 + 9 * focus);
       ctx.stroke();
-      ctx.globalAlpha = 1;
-      circle(0, 0, 3.5);
+      ctx.globalAlpha = front;
+      circle(px, py, 3.5);
       ctx.fill();
     }
     ctx.restore();
   };
 }
 
+// Clip tall documents to the visible page before tilting. Each route has its own scroll offset.
+function tiltPage(root, entering, width, height) {
+  const rect = root.getBoundingClientRect();
+  const mobile = width <= 640;
+  const tablet = width <= 1024;
+  const perspective = mobile ? 850 : tablet ? 1050 : 1200;
+  const tilt = mobile ? 16 : tablet ? 20 : 22;
+  const origin = `50% ${height / 2 - rect.top}px`;
+  const top = Math.max(0, -rect.top);
+  const bottom = Math.max(0, rect.bottom - height);
+  const frame = (x, y, scale, opacity, radius) => ({
+    transform: `perspective(${perspective}px) rotateX(${x}deg) rotateY(${y}deg) scale(${scale})`,
+    transformOrigin: origin,
+    clipPath: `inset(${top}px 0 ${bottom}px round ${radius}px)`,
+    opacity,
+    zIndex: 2,
+  });
+  const flat = frame(0, 0, 1, 1, 0);
+  return root.animate(entering
+    ? [frame(-tilt * 16 / 22, 3, 0.46, 0, 36), frame(-tilt * 0.42, 2, 0.72, 0.86, 24), flat]
+    : [flat, frame(tilt * 0.65, -3, 0.68, 0.86, 24), frame(tilt, -4, 0.38, 0, 36)], {
+    duration: entering ? duration - arrival : departure,
+    easing: entering ? "cubic-bezier(.2,.65,.35,1)" : "cubic-bezier(.5,0,.75,.55)",
+    fill: "both",
+  });
+}
+
 export function transitionGlobe(root, from, to, signal, started) {
-  // A cold module load consumes part of the flight budget. Skip a missed departure.
-  if (performance.now() - started >= 140) return Promise.resolve();
+  if (signal.aborted || performance.now() - started >= departure ||
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches ||
+      !Object.hasOwn(locations, from) || !Object.hasOwn(locations, to)) return Promise.resolve();
   const canvas = document.createElement("canvas");
   const ctx = canvas.getContext("2d");
-  if (!ctx || signal.aborted) return Promise.resolve();
+  if (!ctx) return Promise.resolve();
+  const { innerWidth: width, innerHeight: height } = window;
   const dpr = Math.min(window.devicePixelRatio, 1.5);
-  canvas.width = window.innerWidth * dpr;
-  canvas.height = window.innerHeight * dpr;
+  canvas.width = width * dpr;
+  canvas.height = height * dpr;
   canvas.className = "route-globe";
+  canvas.style.zIndex = "1";
   canvas.setAttribute("aria-hidden", "true");
   ctx.translate(canvas.width / 2, canvas.height / 2);
   ctx.scale(dpr, dpr);
-  const paint = globePainter(ctx, from, to, Math.min(window.innerWidth, window.innerHeight) * 0.41);
+  const radius = Math.min(width, height) * (width <= 640 ? 0.46 : width <= 1024 ? 0.42 : 0.44);
+  const paint = globePainter(ctx, from, to, radius);
   document.body.append(canvas);
 
-  // Swap the DOM under the opaque globe. Both animations share the same clock.
   const flight = canvas.animate([
-    { opacity: 0 }, { opacity: 1, offset: 140 / 520 },
-    { opacity: 1, offset: 360 / 520 }, { opacity: 0 },
-  ], 520);
-  const page = root.animate([
-    { transform: "scale(1)", opacity: 1 },
-    { transform: "scale(.92)", opacity: 0.45, offset: 140 / 520 },
-    { transform: "scale(1.05)", opacity: 0.5, offset: 360 / 520 },
-    { transform: "scale(1)", opacity: 1 },
-  ], 520);
-  flight.currentTime = page.currentTime = performance.now() - started;
-  let frame;
-  function draw() {
-    paint(performance.now() - started);
-    frame = requestAnimationFrame(draw);
-  }
-  draw();
+    { opacity: 0 }, { opacity: 1, offset: departure / duration },
+    { opacity: 1, offset: arrival / duration }, { opacity: 0 },
+  ], { duration, fill: "both" });
+  let page = tiltPage(root, false, width, height);
+  // The document timeline and performance.now() share an origin. Avoid a one-frame
+  // startup delay between the compositor animations and the canvas camera.
+  flight.startTime = page.startTime = started;
 
   return new Promise((resolve) => {
-    const swap = window.setTimeout(resolve, started + 140 - performance.now());
+    let frame;
+    let swapped = false;
+    let entering = false;
     function finish() {
-      window.clearTimeout(swap);
-      window.clearTimeout(deadline);
       cancelAnimationFrame(frame);
+      window.clearTimeout(deadline);
       signal.removeEventListener("abort", finish);
-      flight.cancel();
+      // Canceling removes all WAAPI overrides, including the fixed-position containing block.
       page.cancel();
+      flight.cancel();
       canvas.remove();
       resolve();
     }
-    const deadline = window.setTimeout(finish, started + 520 - performance.now());
-    signal.addEventListener("abort", finish);
+    function draw() {
+      const ms = performance.now() - started;
+      if (ms >= duration) return finish();
+      if (!swapped && ms >= departure) {
+        swapped = true;
+        page.cancel();
+        page = root.animate([{ opacity: 0 }, { opacity: 0 }], { duration, fill: "both" });
+        resolve();
+      } else if (swapped && !entering && ms >= arrival) {
+        entering = true;
+        page.cancel();
+        page = tiltPage(root, true, width, height);
+        page.startTime = started + arrival;
+      }
+      paint(ms);
+      frame = requestAnimationFrame(draw);
+    }
+    const deadline = window.setTimeout(finish, started + duration - performance.now());
+    signal.addEventListener("abort", finish, { once: true });
+    draw();
   });
 }
