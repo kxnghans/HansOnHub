@@ -480,6 +480,7 @@ export class PagePolicyInterceptor {
     reject: (err: Error) => void;
     timer: ReturnType<typeof setTimeout>;
     maxBytes: number;
+    declaredBytes?: number;
   } | null = null;
   private readonly popupSessions = new Set<CDPSession>();
   private readonly popupPages = new Set<Page>();
@@ -493,6 +494,12 @@ export class PagePolicyInterceptor {
       this.activeDownloadCapture = null;
       this.setDownloadCaptureArmed(false);
       clearTimeout(pending.timer);
+      if (pending.declaredBytes !== undefined && pending.declaredBytes > pending.maxBytes) {
+        cancelDownload(download);
+        void download.delete().catch(() => {});
+        pending.reject(this.downloadTooLarge(pending.declaredBytes, pending.maxBytes));
+        return;
+      }
       pending.resolve(download);
       return;
     }
@@ -907,13 +914,6 @@ export class PagePolicyInterceptor {
     );
   }
 
-  // Stop the browser's provisional navigation as well as the intercepted response.
-  // Otherwise Playwright can still see the old DOM but wait forever for a new document.
-  private async finishDownload(session: CDPSession, requestId: string): Promise<void> {
-    await session.send("Page.stopLoading").catch(() => {});
-    await session.send("Fetch.failRequest", { requestId, errorReason: "Aborted" }).catch(() => {});
-  }
-
   private async captureDownloadResponse(
     session: CDPSession,
     event: PausedCdpFetchEvent
@@ -926,9 +926,10 @@ export class PagePolicyInterceptor {
     // Let Chromium complete normal, bounded attachments. Its native download
     // notification also retires Playwright's pending document on Linux.
     const declared = Number(findHeader(event.responseHeaders, "content-length"));
-    if (Number.isSafeInteger(declared) && declared >= 0 && declared <= pending.maxBytes &&
+    if (Number.isSafeInteger(declared) && declared >= 0 && declared <= DEFAULT_MAX_STAGING_FILE_BYTES &&
         !findHeader(event.responseHeaders, "content-encoding") &&
         !findHeader(event.responseHeaders, "transfer-encoding")) {
+      pending.declaredBytes = declared;
       await session.send("Fetch.continueResponse", { requestId: event.requestId });
       return true;
     }
@@ -962,13 +963,13 @@ export class PagePolicyInterceptor {
         return true;
       }
       const filename = parseDownloadFilename(event.responseHeaders, event.request.url);
-      await this.finishDownload(session, requestId);
+      await session.send("Fetch.failRequest", { requestId, errorReason: "Aborted" }).catch(() => {});
       pending.resolve({
         suggestedFilename: () => filename,
         saveAs: (targetPath: string) => fs.promises.writeFile(targetPath, Buffer.concat(chunks, size)),
       });
     } catch (err) {
-      await this.finishDownload(session, requestId);
+      await session.send("Fetch.failRequest", { requestId, errorReason: "Aborted" }).catch(() => {});
       pending.reject(err instanceof Error ? err : new Error("Download capture failed"));
     } finally {
       clearTimeout(pending.timer);
