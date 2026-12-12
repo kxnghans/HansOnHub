@@ -20,6 +20,7 @@ import {
   type KeychainBackend,
   type KeychainBackendKind,
 } from "../core/index.ts";
+import { resolveCliInvocation } from "../contracts/onboarding.ts";
 import { deriveDefaultNodeId, maskPairingToken } from "./pair.ts";
 
 export const DEFAULT_CONSOLE_ORIGIN = "https://hansonhub.dev";
@@ -423,6 +424,7 @@ export function formatLoginResult(result: LoginResult, json = false): string {
     return JSON.stringify(result, null, 2);
   }
 
+  const command = resolveCliInvocation().displayCommand;
   const lines = [
     `Logged in and paired HansOnHub node "${result.nodeId}"`,
     `Supabase:    ${result.supabaseOrigin} (${result.cloudEnv})`,
@@ -431,7 +433,7 @@ export function formatLoginResult(result: LoginResult, json = false): string {
     `Token:       ${result.tokenPrefix} (stored securely in ${result.keychainBackend})`,
     `Cloud sync:  ${result.cloudAccessTokenStored ? "access token stored in keychain" : "uses the paired node credential"}`,
     `Config file: ${result.configPath}`,
-    'Next:        Run "hansonhub up" (or "hansonhub service install") to bring this node online.',
+    `Next:        If already running, run "${command} stop". Then run "${command} up" to load this pairing.`,
   ];
   return lines.join("\n");
 }

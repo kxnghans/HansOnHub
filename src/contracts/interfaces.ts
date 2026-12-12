@@ -51,6 +51,7 @@ export interface UpdateProfileParams {
 }
 
 export interface GrantPolicyParams {
+  preserveLocalRules?: boolean;
   clientId: string;
   profileId: string;
   origin: string;

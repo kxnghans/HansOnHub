@@ -1136,8 +1136,7 @@ function renderClientsAndSelectors() {
         scopeSelect.className = "client-scope-select";
         scopeSelect.setAttribute("aria-label", `Access scope for ${client.name}`);
         const scopeOptions = [
-          { value: "none", label: "Scope: None" },
-          { value: "some", label: "Scope: Some" },
+          { value: "some", label: "Site grants and profile rules" },
           { value: "all_non_protected", label: "Scope: All non-protected" },
         ];
         for (const optDef of scopeOptions) {
@@ -1146,10 +1145,9 @@ function renderClientsAndSelectors() {
           opt.textContent = optDef.label;
           scopeSelect.appendChild(opt);
         }
-        const currentScope = client.scopeMode || "some";
-        scopeSelect.value = scopeOptions.some((o) => o.value === currentScope)
-          ? currentScope
-          : "some";
+        // Legacy "none" and "some" both honor explicit grants and profile rules.
+        const currentScope = client.scopeMode === "all_non_protected" ? client.scopeMode : "some";
+        scopeSelect.value = currentScope;
         scopeSelect.addEventListener("change", async () => {
           const prevScope = currentScope;
           const nextScope = scopeSelect.value;

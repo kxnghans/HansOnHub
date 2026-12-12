@@ -420,7 +420,7 @@ export class CloudSyncCoordinator {
           profileId: profile.id,
           origin: remote.origin,
           // The portal owns the base grant. Per-action overrides stay local.
-          actionRules: existing?.actionRules,
+          preserveLocalRules: true,
           readAllowed: remote.readAllowed,
           interactMode: remote.interactMode,
           expiresAt: remote.expiresAt,

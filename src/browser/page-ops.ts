@@ -26,6 +26,7 @@ import type { OwnedClientTab } from "./tab-manager";
 const NAVIGATE_TIMEOUT_MS = 15_000;
 const SPA_SETTLE_TIMEOUT_MS = 1_200;
 const INTERACT_TIMEOUT_MS = 5_000;
+const lastCapture = new WeakMap<Page, { selector: string; at: number }>();
 const SNAPSHOT_TIMEOUT_MS = 3_000;
 const MAX_TITLE_CHARS = 512;
 const DEFAULT_MAX_TEXT_CHARS = 8_192;
@@ -1313,6 +1314,15 @@ export async function executeInteraction(params: {
   const { interceptor, clientId, profileId } = tab;
   const targetPage = resolveTargetPage(tab, action.popupIndex);
 
+  // Chromium can coalesce rapid navigations to the same download. Space repeated
+  // activations before resolving and authorizing the target, never retry a click.
+  if (action.type === "capture_download") {
+    const prior = lastCapture.get(targetPage);
+    if (prior?.selector === action.selector) {
+      const gap = 1100 - (performance.now() - prior.at);
+      if (gap > 0) await Bun.sleep(Math.min(gap, (action.timeoutMs ?? INTERACT_TIMEOUT_MS) / 2));
+    }
+  }
   const pageUrl = targetPage.url();
   const pageOrigin = safeCanonicalOrigin(pageUrl);
   if (!pageOrigin) {
@@ -1589,6 +1599,7 @@ async function authorizeAndDispatch(params: {
         if (!homeDir) {
           throw new HansonError("INTERNAL_ERROR", "Staging home directory is not configured");
         }
+        lastCapture.set(targetPage, { selector: action.selector, at: performance.now() });
         const captureWindow = interceptor.armDownloadCapture(timeoutMs, action.maxBytes);
         try {
           const [download] = await Promise.all([

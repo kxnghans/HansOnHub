@@ -851,7 +851,7 @@ export class SqliteStateStore implements IStateStore {
          ON CONFLICT(client_id, profile_id, origin) DO UPDATE SET
            read_allowed = excluded.read_allowed,
            interact_mode = excluded.interact_mode,
-           action_rules_json = excluded.action_rules_json,
+           action_rules_json = ${params.preserveLocalRules ? "origin_policies.action_rules_json" : "excluded.action_rules_json"},
            updated_at = excluded.updated_at,
            expires_at = excluded.expires_at,
            revoked_at = NULL
