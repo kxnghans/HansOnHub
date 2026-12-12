@@ -51,6 +51,7 @@ export interface UpdateProfileParams {
 }
 
 export interface GrantPolicyParams {
+  preserveLocalRules?: boolean;
   clientId: string;
   profileId: string;
   origin: string;
@@ -131,6 +132,7 @@ export interface IStateStore {
   setTelemetryEnabled(enabled: boolean): NodeSettings;
   getPaused(): boolean;
   setPaused(paused: boolean): NodeSettings;
+  setRemotePaused(paused: boolean): void;
   getDefaultActionRules(): ActionRuleMap;
   setDefaultActionRules(rules: ActionRuleMap): NodeSettings;
   exportPrivacyData(homeDir: string): PrivacyExport;

@@ -56,6 +56,7 @@ export interface DaemonStatusApiResponse extends DaemonStatusResponse {
 }
 
 export interface PauseStatusResponse {
+  remotePaused?: boolean;
   paused: boolean;
   updatedAt?: string;
 }

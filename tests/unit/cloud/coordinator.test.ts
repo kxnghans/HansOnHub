@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { detectCloudSyncGap } from "../../../src/cloud/config";
-import { CloudSyncCoordinator } from "../../../src/cloud/coordinator";
+import { CloudSyncCoordinator, resolveCloudSyncCredentials } from "../../../src/cloud/coordinator";
 import { resolveKeychainBackend, writeLocalConfig } from "../../../src/core/config-store";
 import { DaemonServer } from "../../../src/server/daemon";
 import { FakeBrowserRuntime, FakePolicyEvaluator, FakeStateStore } from "../server/fakes";
@@ -33,6 +33,44 @@ afterEach(async () => {
 });
 
 describe("CloudSyncCoordinator", () => {
+  test("a restarted hosted pairing syncs without a browser JWT and stops on revocation", async () => {
+    const secret = "hsn_node_" + "b".repeat(64);
+    const env = {
+      HANSONHUB_SUPABASE_URL: "https://mlsvewqfkhqfktwiaebn.supabase.co",
+      HANSONHUB_SUPABASE_ANON_KEY: "sb_publishable_demo_key_12345",
+      HANSONHUB_CLOUD_NODE_ID: "fixture",
+      HANSONHUB_RELAY_SECRET: secret,
+    };
+    expect(detectCloudSyncGap(env).syncGap).toBe(false);
+    expect(resolveCloudSyncCredentials({ ...env, HANSONHUB_SUPABASE_URL: "https://other.supabase.co" })).toBeNull();
+    const store = new FakeStateStore();
+    const browser = new FakeBrowserRuntime(store, new FakePolicyEvaluator(store));
+    let revoked = false;
+    const mockFetch = (async (url: string, init: RequestInit) => {
+      expect(url).toBe(env.HANSONHUB_SUPABASE_URL + "/rest/v1/rpc/sync_paired_node");
+      expect(new Headers(init.headers).has("Authorization")).toBe(false);
+      const request = JSON.parse(String(init.body));
+      expect(request.p_node_id).toBe("fixture");
+      expect(request.p_token).toBe(secret);
+      if (revoked) return Response.json({}, { status: 401 });
+      if (request.p_operation === "GET/operator_accounts") return Response.json([{ nodes_paused: true }]);
+      if (request.p_operation === "PATCH/nodes") return Response.json([{ id: "fixture", status: "online" }]);
+      return Response.json([]);
+    }) as unknown as typeof fetch;
+    function restart(token: string) {
+      const credentials = resolveCloudSyncCredentials({ ...env, HANSONHUB_ACCESS_TOKEN: token });
+      if (!credentials) throw new Error("Missing pairing");
+      return new CloudSyncCoordinator({ ...credentials, store, browser, daemonVersion: "test", fetchImpl: mockFetch });
+    }
+    expect((await restart("expired-session").syncOnce()).synced).toBe(true);
+    const coordinator = restart("");
+    expect((await coordinator.syncOnce()).remotePaused).toBe(true);
+    revoked = true;
+    expect((await coordinator.syncOnce()).synced).toBe(false);
+    expect(coordinator.getStatus().syncGap).toBe(true);
+    expect(JSON.stringify(coordinator.getStatus())).not.toContain(secret);
+  });
+
   test("stays strictly inert with zero network calls in Guest Mode or when nodeId/accessToken is missing", async () => {
     const store = new FakeStateStore();
     const policy = new FakePolicyEvaluator(store);
@@ -313,11 +351,19 @@ describe("CloudSyncCoordinator", () => {
     await coordinator.syncOnce();
     expect(observedPauseChanges).toEqual([true]);
 
-    // Resuming remotely propagates false cleanly.
+    store.setPaused(false);
+    expect(store.getPaused()).toBe(true);
+    store.setPaused(true);
+
+    // Resuming remotely must not release the local pause.
     remotePaused = false;
     const cycle3 = await coordinator.syncOnce();
     expect(cycle3.remotePaused).toBe(false);
     expect(observedPauseChanges).toEqual([true, false]);
+    await coordinator.syncOnce();
+    expect(store.getSettings()).toMatchObject({ paused: true, localPaused: true, remotePaused: false });
+    store.setPaused(false);
+    expect(store.getPaused()).toBe(false);
 
     // Sync-gap status is clearly exposed when relaySecret exists without cloudAccessToken.
     const gapCoord = new CloudSyncCoordinator({

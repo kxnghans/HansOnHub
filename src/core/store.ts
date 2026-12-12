@@ -122,6 +122,7 @@ interface AuditLogRow {
 interface NodeSettingsRow {
   telemetry_enabled: number;
   paused: number;
+  remote_paused: number;
   default_action_rules_json: string;
   updated_at: string;
 }
@@ -850,7 +851,7 @@ export class SqliteStateStore implements IStateStore {
          ON CONFLICT(client_id, profile_id, origin) DO UPDATE SET
            read_allowed = excluded.read_allowed,
            interact_mode = excluded.interact_mode,
-           action_rules_json = excluded.action_rules_json,
+           action_rules_json = ${params.preserveLocalRules ? "origin_policies.action_rules_json" : "excluded.action_rules_json"},
            updated_at = excluded.updated_at,
            expires_at = excluded.expires_at,
            revoked_at = NULL
@@ -1191,7 +1192,7 @@ export class SqliteStateStore implements IStateStore {
   public getSettings(): NodeSettings {
     const row = this.db
       .query<NodeSettingsRow, []>(
-        `SELECT telemetry_enabled, paused, default_action_rules_json, updated_at
+        `SELECT telemetry_enabled, paused, remote_paused, default_action_rules_json, updated_at
          FROM node_settings
          WHERE id = 1`
       )
@@ -1210,7 +1211,9 @@ export class SqliteStateStore implements IStateStore {
 
     return {
       telemetryEnabled: row.telemetry_enabled === 1,
-      paused: row.paused === 1,
+      paused: row.paused === 1 || row.remote_paused === 1,
+      localPaused: row.paused === 1,
+      remotePaused: row.remote_paused === 1,
       defaultActionRules: parseActionRulesJson(row.default_action_rules_json),
       updatedAt: row.updated_at,
     };
@@ -1249,7 +1252,13 @@ export class SqliteStateStore implements IStateStore {
       )
       .run(flag, updatedAt);
 
-    return { ...current, paused, updatedAt };
+    return { ...current, localPaused: paused, paused: paused || current.remotePaused === true, updatedAt };
+  }
+
+  // A hosted resume can only release a pause set by that account.
+  public setRemotePaused(paused: boolean): void {
+    this.db.query("UPDATE node_settings SET remote_paused = ?, updated_at = ? WHERE id = 1")
+      .run(paused ? 1 : 0, nowIso());
   }
 
   public getDefaultActionRules(): ActionRuleMap {

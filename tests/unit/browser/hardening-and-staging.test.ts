@@ -28,6 +28,7 @@ let originA = "";
 let originB = "";
 const siteBHits: string[] = [];
 const uploadedPayloadSizes: number[] = [];
+let downloadRequests = 0;
 
 const activeRuntimes: Array<{
   runtime: PlaywrightBrowserRuntime;
@@ -139,6 +140,7 @@ beforeAll(() => {
       }
 
       if (url.pathname === "/download-file") {
+        downloadRequests++;
         return new Response("REPORT_BYTES_1234567890", {
           headers: {
             "content-type": "application/octet-stream",
@@ -193,6 +195,7 @@ beforeAll(() => {
 afterEach(async () => {
   siteBHits.length = 0;
   uploadedPayloadSizes.length = 0;
+  downloadRequests = 0;
 
   while (activeRuntimes.length > 0) {
     const entry = activeRuntimes.pop();
@@ -441,14 +444,15 @@ describe("Browser runtime hardening, selector diagnostics, staging primitives, p
         true
       );
 
-      // Enforces maxBytes bound on capture_download.
+      // A repeated capture must dispatch one new request and preserve the live document.
+      expect(downloadRequests).toBe(1);
       await expect(
         runtime.interact(clientId, profileId, {
           type: "capture_download",
           selector: "#download-link",
           maxBytes: 5,
           timeoutMs: 5_000,
-        })
+        }).finally(() => expect(downloadRequests).toBe(2))
       ).rejects.toMatchObject({
         code: "VALIDATION_ERROR",
         details: { reasonCode: "DOWNLOAD_TOO_LARGE" },

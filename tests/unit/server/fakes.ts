@@ -254,12 +254,15 @@ export class FakeStateStore implements IStateStore {
   }
 
   public upsertPolicy(params: GrantPolicyParams): OriginPolicyRecord {
-    const existing = this.getActivePolicy(params.clientId, params.profileId, params.origin);
+    const existing = [...this.policies.values()].find((row) =>
+      row.clientId === params.clientId && row.profileId === params.profileId && row.origin === params.origin
+    );
     const now = new Date().toISOString();
     if (existing) {
       existing.readAllowed = params.readAllowed;
       existing.interactMode = params.interactMode;
-      existing.actionRules = params.actionRules ?? {};
+      existing.revokedAt = null;
+      if (!params.preserveLocalRules) existing.actionRules = params.actionRules ?? {};
       existing.expiresAt = params.expiresAt ?? null;
       existing.updatedAt = now;
       return existing;
@@ -417,10 +420,16 @@ export class FakeStateStore implements IStateStore {
   public setPaused(paused: boolean): NodeSettings {
     this.settings = {
       ...this.settings,
-      paused,
+      localPaused: paused,
+      paused: paused || this.settings.remotePaused === true,
       updatedAt: new Date().toISOString(),
     };
     return { ...this.settings };
+  }
+
+  public setRemotePaused(paused: boolean): void {
+    this.settings.remotePaused = paused;
+    this.setPaused(this.settings.localPaused === true);
   }
 
   public getDefaultActionRules(): ActionRuleMap {

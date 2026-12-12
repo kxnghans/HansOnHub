@@ -280,6 +280,8 @@ export const CloudBlockedOriginSnapshotSchema = z.object({
 });
 export type CloudBlockedOriginSnapshot = z.infer<typeof CloudBlockedOriginSnapshotSchema>;
 
+export const SNAPSHOT_LIMITS = { profiles: 100, policies: 500, approvals: 200 } as const;
+
 /** Sanitized outbound control-plane metadata snapshot permitted to leave the local node. */
 export const CloudMetadataSnapshotSchema = z.object({
   nodeId: SafeIdentifierSchema,
@@ -288,9 +290,9 @@ export const CloudMetadataSnapshotSchema = z.object({
   daemonVersion: z.string().trim().min(1).max(32),
   status: CloudNodeStatusSchema,
   syncedAt: UtcIsoTimestampSchema,
-  profiles: z.array(CloudNodeProfileSnapshotSchema).max(100),
-  policies: z.array(CloudNodePolicySnapshotSchema).max(500),
-  approvals: z.array(CloudApprovalSnapshotSchema).max(200),
+  profiles: z.array(CloudNodeProfileSnapshotSchema).max(SNAPSHOT_LIMITS.profiles),
+  policies: z.array(CloudNodePolicySnapshotSchema).max(SNAPSHOT_LIMITS.policies),
+  approvals: z.array(CloudApprovalSnapshotSchema).max(SNAPSHOT_LIMITS.approvals),
   auditEvents: z.array(CloudAuditEventSnapshotSchema).max(500),
   blockedOrigins: z.array(CloudBlockedOriginSnapshotSchema).max(200).optional(),
 });

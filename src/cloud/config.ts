@@ -85,6 +85,20 @@ export function resolveCloudConfig(env: NodeJS.ProcessEnv = process.env): CloudC
   return inspection.config;
 }
 
+// Never forward the relay credential to a custom PostgREST endpoint.
+export function pairedSyncToken(env: NodeJS.ProcessEnv): string | null {
+  const token = readTrimmedEnv(env, "HANSONHUB_RELAY_SECRET");
+  if (!isPairingToken(token)) return null;
+  const inspection = inspectCloudEnv(env);
+  if (inspection.state !== "configured" || !inspection.config.nodeId) return null;
+  if (!/^https:\/\/(apunsfabsndizoedcbuv|mlsvewqfkhqfktwiaebn)\.supabase\.co\/?$/.test(inspection.config.supabaseUrl)) return null;
+  return token;
+}
+
+export function isPairingToken(token: string): boolean {
+  return /^hsn_node_[a-f0-9]{64}$/.test(token);
+}
+
 export interface CloudSyncGapStatus {
   readonly syncGap: boolean;
   readonly relaySecretConfigured: boolean;
@@ -105,7 +119,7 @@ export function detectCloudSyncGap(env: NodeJS.ProcessEnv = process.env): CloudS
   const cloudAccessTokenConfigured =
     readTrimmedEnv(env, "HANSONHUB_ACCESS_TOKEN").length > 0 ||
     readTrimmedEnv(env, "HANSONHUB_CLOUD_ACCESS_TOKEN").length > 0;
-  const syncGap = relaySecretConfigured && !cloudAccessTokenConfigured;
+  const syncGap = relaySecretConfigured && !cloudAccessTokenConfigured && !pairedSyncToken(env);
   return {
     syncGap,
     relaySecretConfigured,

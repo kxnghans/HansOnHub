@@ -228,6 +228,7 @@ export function openDatabase(dbPath: string): Database {
 
     ensureColumn(db, "origin_policies", "action_rules_json", "TEXT NOT NULL DEFAULT '{}'");
 
+    ensureColumn(db, "node_settings", "remote_paused", "INTEGER NOT NULL DEFAULT 0 CHECK (remote_paused IN (0, 1))");
     ensureColumn(db, "node_settings", "paused", "INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1))");
     ensureColumn(db, "node_settings", "default_action_rules_json", "TEXT NOT NULL DEFAULT '{}'");
 

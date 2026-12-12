@@ -3,6 +3,7 @@ import {
   CLOUD_TARGET_SUMMARY_MAX_CHARS,
   CloudApprovalDecisionSchema,
   CloudRemotePolicySchema,
+  SNAPSHOT_LIMITS,
   validateSupabaseAnonKey,
   type CloudApprovalDecision,
   type CloudConfig,
@@ -17,7 +18,7 @@ import {
   parseCanonicalOrigin,
 } from "../contracts/schemas";
 import { redactSensitiveValue } from "../core/redaction";
-import { buildCloudStatus } from "./config";
+import { buildCloudStatus, isPairingToken } from "./config";
 import {
   buildCloudApprovalSummary,
   sanitizeBoundedText,
@@ -170,17 +171,30 @@ export class SupabaseControlPlaneClient {
       Accept: "application/json",
     };
 
-    if (init.accessToken) {
+    // Both transports use the same sanitized rows and response validators. The node
+    // RPC accepts fixed operations, never a URL, filter, or operator bearer token.
+    const paired = init.accessToken && isPairingToken(init.accessToken);
+    let body = init.body;
+    if (paired) {
+      const table = pathAndQuery.split("?")[0]?.split("/").at(-1);
+      body = {
+        p_node_id: this.requireConfiguredNodeId(),
+        p_token: init.accessToken,
+        p_operation: `${init.method}/${table}`,
+        p_data: init.body ?? null,
+      };
+      pathAndQuery = "/rest/v1/rpc/sync_paired_node";
+    } else if (init.accessToken) {
       headers.Authorization = `Bearer ${init.accessToken}`;
     }
-    if (init.prefer) {
+    if (!paired && init.prefer) {
       headers.Prefer = init.prefer;
     }
 
     let serializedBody: string | undefined;
-    if (init.body !== undefined) {
+    if (body !== undefined) {
       headers["Content-Type"] = "application/json";
-      serializedBody = JSON.stringify(init.body);
+      serializedBody = JSON.stringify(body);
     }
 
     const controller = new AbortController();
@@ -191,7 +205,7 @@ export class SupabaseControlPlaneClient {
 
     try {
       const response = await this.fetchImpl(`${this.config.supabaseUrl}${pathAndQuery}`, {
-        method: init.method,
+        method: paired ? "POST" : init.method,
         headers,
         body: serializedBody,
         redirect: "error",
@@ -386,9 +400,24 @@ export class SupabaseControlPlaneClient {
       throw new HansonError("FORBIDDEN", "Paired node not found or has been revoked");
     }
 
+    // Finish all parent pages before uploading dependent grants and approvals. Validate
+    // each overflow page with the same sanitizer and keep only one extra page in memory.
+    function* pages<K extends keyof typeof SNAPSHOT_LIMITS>(key: K): Generator<CloudMetadataSnapshot[K]> {
+      if (snapshot[key].length) yield snapshot[key];
+      const rows = rawSnapshot[key];
+      const limit: number = SNAPSHOT_LIMITS[key];
+      if (!rows) return;
+      for (let offset = limit; offset < rows.length; offset += limit) {
+        yield sanitizeControlPlaneSnapshot({
+          ...rawSnapshot, profiles: [], policies: [], approvals: [], blockedOrigins: [], auditEvents: [],
+          [key]: rows.slice(offset, offset + limit),
+        })[key];
+      }
+    }
+
     // 2. Upsert profile metadata & health states.
-    if (snapshot.profiles.length > 0) {
-      const profileRows = snapshot.profiles.map((profile) => ({
+    for (const page of pages("profiles")) {
+      const profileRows = page.map((profile) => ({
         node_id: snapshot.nodeId,
         profile_id: profile.profileId,
         display_name: profile.displayName,
@@ -409,8 +438,8 @@ export class SupabaseControlPlaneClient {
     }
 
     // 3. Upsert canonical origin policies (preserving expiry metadata).
-    if (snapshot.policies.length > 0) {
-      const policyRows = snapshot.policies.map((policy) => ({
+    for (const page of pages("policies")) {
+      const policyRows = page.map((policy) => ({
         id: policy.id,
         node_id: snapshot.nodeId,
         client_id: policy.clientId,
@@ -434,8 +463,8 @@ export class SupabaseControlPlaneClient {
     }
 
     // 4. Insert new approval requests without overwriting existing cloud decisions or consumed state.
-    if (snapshot.approvals.length > 0) {
-      const approvalRows = snapshot.approvals.map((approval) => ({
+    for (const page of pages("approvals")) {
+      const approvalRows = page.map((approval) => ({
         id: approval.id,
         node_id: snapshot.nodeId,
         client_id: approval.clientId,
@@ -513,9 +542,9 @@ export class SupabaseControlPlaneClient {
       mode: "connected",
       syncedAt: snapshot.syncedAt,
       counts: {
-        profiles: snapshot.profiles.length,
-        policies: snapshot.policies.length,
-        approvals: snapshot.approvals.length,
+        profiles: rawSnapshot.profiles?.length ?? 0,
+        policies: rawSnapshot.policies?.length ?? 0,
+        approvals: rawSnapshot.approvals?.length ?? 0,
         auditEvents: snapshot.auditEvents.length,
         ...(snapshot.blockedOrigins !== undefined
           ? { blockedOrigins: snapshot.blockedOrigins.length }
