@@ -923,10 +923,22 @@ export class PagePolicyInterceptor {
     if (!pending || !this.downloadCaptureArmed || status < 200 || status >= 300) {
       return false;
     }
+    // Reject over-limit attachments immediately at header time so zero bytes enter Chromium's
+    // download manager and repeated captures never stall waiting on a native download event.
+    const declared = Number(findHeader(event.responseHeaders, "content-length"));
+    if (Number.isSafeInteger(declared) && declared > pending.maxBytes) {
+      this.setDownloadCaptureArmed(false);
+      clearTimeout(pending.timer);
+      if (this.activeDownloadCapture === pending) {
+        this.activeDownloadCapture = null;
+      }
+      await session.send("Fetch.failRequest", { requestId: event.requestId, errorReason: "Aborted" }).catch(() => {});
+      pending.reject(this.downloadTooLarge(declared, pending.maxBytes));
+      return true;
+    }
     // Let Chromium complete normal, bounded attachments. Its native download
     // notification also retires Playwright's pending document on Linux.
-    const declared = Number(findHeader(event.responseHeaders, "content-length"));
-    if (Number.isSafeInteger(declared) && declared >= 0 && declared <= DEFAULT_MAX_STAGING_FILE_BYTES &&
+    if (Number.isSafeInteger(declared) && declared >= 0 && declared <= pending.maxBytes &&
         !findHeader(event.responseHeaders, "content-encoding") &&
         !findHeader(event.responseHeaders, "transfer-encoding")) {
       pending.declaredBytes = declared;
