@@ -181,7 +181,8 @@ describe("multi-tenant Supabase per-node relay authentication", () => {
       now: () => clockMs,
       fetchImpl: async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
         const url = String(input);
-        if (url.endsWith("/rpc/record_and_check_relay_usage")) {
+        if (url.endsWith("/rpc/release_rejected_relay_usage")) return Response.json(true);
+        if (url.endsWith("/rpc/reserve_relay_usage")) {
           return new Response(
             JSON.stringify({ allowed: true, tier: "pro", used: 1, cap: null, nodes_paused: false }),
             { status: 200, headers: { "Content-Type": "application/json" } }
@@ -533,7 +534,8 @@ describe("tier-aware fair-use quotas in NodeRelayDO", () => {
         const url = String(input);
         const body = JSON.parse(String(init?.body ?? "{}")) as { p_node_id?: string };
         const tier = tierByNode[body.p_node_id ?? ""] ?? "free";
-        if (url.endsWith("/rpc/record_and_check_relay_usage")) {
+        if (url.endsWith("/rpc/release_rejected_relay_usage")) return Response.json(true);
+        if (url.endsWith("/rpc/reserve_relay_usage")) {
           return new Response(
             JSON.stringify({
               allowed: true,
@@ -802,6 +804,41 @@ describe("tier-aware fair-use quotas in NodeRelayDO", () => {
     expect((await rejectedRes.json()).error.code).toBe("PAYLOAD_TOO_LARGE");
   });
 
+  test("releases rejected reservations once and fails closed on missing quota RPC", async () => {
+    const { env } = createMultiTenantHarness({
+      supabaseUrl: "https://control.hansonhub.supabase.co",
+      serviceRoleKey: "sb_secret_service_role_test_key_123456",
+    });
+    const outstanding = new Set<string>();
+    let missing = false;
+    const worker = createRelayWorker({
+      fetchImpl: async (input, options) => {
+        if (missing) return new Response(null, { status: 404 });
+        const { p_receipt: receipt } = JSON.parse(String(options?.body));
+        if (String(input).endsWith("/rpc/reserve_relay_usage")) {
+          outstanding.add(receipt);
+          return Response.json({ allowed: true, tier: "free" });
+        }
+        if (String(input).endsWith("/rpc/release_rejected_relay_usage")) {
+          return Response.json(outstanding.delete(receipt));
+        }
+        return new Response(null, { status: 500 });
+      },
+    });
+    const send = () => worker.fetch(new Request("https://relay.hansonhub.dev/nodes/fixture/mcp", {
+      method: "POST", headers: { Authorization: "Bearer fixture" }, body: "{}",
+    }), env);
+    expect((await send()).status).toBe(503);
+    expect(outstanding.size).toBe(0);
+    for (const status of [401, 413, 429, 200]) {
+      env.NODE_RELAY.get = () => ({ fetch: async () => new Response(null, { status }) });
+      expect((await send()).status).toBe(status);
+      expect(outstanding.size).toBe(status === 200 ? 1 : 0);
+    }
+    missing = true;
+    expect((await send()).status).toBe(503);
+  });
+
   test("enforces monthly Free Relay call cap (429 RELAY_MONTHLY_CAP_EXCEEDED) and global nodes_paused (503 NODES_PAUSED) before waking DO", async () => {
     const clockMs = Date.UTC(2026, 11, 11, 12, 0, 0);
     let usageResponse: Record<string, unknown> = {
@@ -828,7 +865,8 @@ describe("tier-aware fair-use quotas in NodeRelayDO", () => {
             { status: 200, headers: { "Content-Type": "application/json" } }
           );
         }
-        if (url.endsWith("/rpc/record_and_check_relay_usage")) {
+        if (url.endsWith("/rpc/release_rejected_relay_usage")) return Response.json(true);
+        if (url.endsWith("/rpc/reserve_relay_usage")) {
           return new Response(JSON.stringify(usageResponse), {
             status: 200,
             headers: { "Content-Type": "application/json" },
@@ -844,7 +882,7 @@ describe("tier-aware fair-use quotas in NodeRelayDO", () => {
       now: () => clockMs,
     });
 
-    // 1. Monthly cap exceeded on /nodes/:id/mcp returns 429 with Retry-After and "Get HansOn Relay" hint.
+    // 1. Monthly cap exceeded on /nodes/:id/mcp returns 429 with Retry-After and "Use a local connection or your own tunnel" hint.
     let capBodyPulled = false;
     const capStream = new ReadableStream<Uint8Array>(
       {
@@ -874,8 +912,8 @@ describe("tier-aware fair-use quotas in NodeRelayDO", () => {
       error: { code: string; message: string; upgradeHint: string; used: number; cap: number };
     };
     expect(cappedJson.error.code).toBe("RELAY_MONTHLY_CAP_EXCEEDED");
-    expect(cappedJson.error.upgradeHint).toBe("Get HansOn Relay");
-    expect(cappedJson.error.message).toContain("Get HansOn Relay");
+    expect(cappedJson.error.upgradeHint).toBe("Use a local connection or your own tunnel");
+    expect(cappedJson.error.message).toContain("Use a local connection or your own tunnel");
     expect(cappedJson.error.used).toBe(1000);
     expect(cappedJson.error.cap).toBe(1000);
     expect(capBodyPulled).toBe(false);

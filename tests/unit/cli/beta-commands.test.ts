@@ -280,8 +280,8 @@ describe("hansonhub init --auto", () => {
     expect(output).toContain("HansOnHub Init");
     expect(output).toContain("https://portal.example.com");
     expect(output).toContain("30-Second First-Read Checklist:");
-    expect(output).toContain("hanson_read_page");
-    expect(output).toContain("hansonhub service install");
+    expect(output).toContain("list_profiles, navigate, and read_page");
+    expect(output).toContain("bun run /repo/src/cli/index.ts service install");
 
     // Verify default profile, active client, and read-only policy were created in daemon store.
     expect(store.listProfiles()).toHaveLength(1);

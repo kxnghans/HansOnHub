@@ -78,7 +78,7 @@ export function formatStatus(
     ? `${status.browserDiscovery.kind} (${status.browserDiscovery.executablePath})`
     : "not found";
   const stateLabel = status.paused
-    ? "PAUSED"
+    ? status.remotePaused ? (status.localPaused ? "PAUSED locally and remotely" : "PAUSED remotely") : "PAUSED"
     : status.ok
       ? "RUNNING"
       : "DEGRADED";

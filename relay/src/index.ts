@@ -62,7 +62,7 @@ function stripInternalRelayHeaders(headers: Headers): void {
 }
 
 type RelayUsageCheckResult =
-  | { readonly ok: true; readonly relayTier?: RelayTier }
+  | { readonly ok: true; readonly relayTier?: RelayTier; readonly receipt?: string }
   | { readonly ok: false; readonly response: Response };
 
 interface ParsedRelayUsagePayload {
@@ -74,7 +74,7 @@ interface ParsedRelayUsagePayload {
   readonly periodResetAt: string | null;
 }
 
-/** Parse the JSON payload returned by `public.record_and_check_relay_usage`. */
+/** Parse the JSON payload returned by `public.reserve_relay_usage`. */
 function parseRelayUsagePayload(payload: unknown): ParsedRelayUsagePayload | null {
   if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
     return null;
@@ -347,7 +347,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
 
   /**
    * Enforce Supabase account-level `nodes_paused` kill switch and monthly Free Relay
-   * call budget via `record_and_check_relay_usage` before waking the node Durable Object.
+   * call budget via `reserve_relay_usage` before waking the node Durable Object.
    */
   async function checkRelayUsageAndPause(
     env: RelayWorkerEnv,
@@ -368,20 +368,17 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       return { ok: true };
     }
 
+    const receipt = crypto.randomUUID();
     const rpcResult = await callSupabaseRpc(
       supabase.origin,
       supabase.serviceRoleKey,
-      "record_and_check_relay_usage",
-      { p_node_id: nodeId },
+      "reserve_relay_usage",
+      { p_node_id: nodeId, p_receipt: receipt },
       supabaseAuthTimeoutMs,
       deps?.fetchImpl
     );
 
     if (!rpcResult.ok) {
-      // Allow graceful rollout if migration 0004 has not yet created the RPC on an older instance.
-      if (rpcResult.reason === "http_error" && rpcResult.status === 404) {
-        return { ok: true };
-      }
       return {
         ok: false,
         response: jsonSecurityResponse(
@@ -423,7 +420,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
             error: {
               code: "NODES_PAUSED",
               message:
-                "All nodes are paused by the operator. Resume in HansOnHub Console or run `hansonhub pause --resume`.",
+                "All nodes are paused by the operator. Resume them in the Control Portal.",
             },
           },
           503
@@ -440,8 +437,8 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
             error: {
               code: "RELAY_MONTHLY_CAP_EXCEEDED",
               message:
-                "Monthly Free Relay call limit reached. Get HansOn Relay for higher limits or use a local/BYO tunnel.",
-              upgradeHint: "Get HansOn Relay",
+                "Monthly Free Relay call limit reached. Use a local connection or your own tunnel until the monthly reset.",
+              upgradeHint: "Use a local connection or your own tunnel",
               used: parsed.used,
               cap: parsed.cap,
             },
@@ -452,7 +449,27 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       };
     }
 
-    return { ok: true, relayTier: parsed.tier };
+    return { ok: true, relayTier: parsed.tier, receipt };
+  }
+
+  // Release only explicit rejections. A timeout after forwarding can mean the action ran.
+  async function settleAdmission(
+    env: RelayWorkerEnv,
+    receipt: string | undefined,
+    response: Response
+  ): Promise<Response> {
+    if (!receipt || ![400, 401, 408, 413, 429, 503].includes(response.status)) return response;
+    const config = resolveSupabaseConfig(env);
+    if (!config.ok) return response;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const released = await callSupabaseRpc(
+        config.origin, config.serviceRoleKey, "release_rejected_relay_usage",
+        { p_receipt: receipt }, supabaseAuthTimeoutMs, deps?.fetchImpl
+      );
+      if (released.ok && released.payload === true) return response;
+    }
+    console.error("Relay quota release failed after a rejected request");
+    return response;
   }
 
   /** Authenticate and forward universal `/mcp` OAuth Bearer requests to the owner's node DO. */
@@ -519,7 +536,8 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     if (method === "POST") {
       forwardInit.body = request.body;
     }
-    return stub.fetch(new Request("https://node-relay.internal/mcp", forwardInit));
+    return settleAdmission(env, usageCheck.receipt,
+      await stub.fetch(new Request("https://node-relay.internal/mcp", forwardInit)));
   }
 
   return {
@@ -650,7 +668,8 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
         if (method === "POST") {
           forwardInit.body = request.body;
         }
-        return stub.fetch(new Request(forwardUrl, forwardInit));
+        return settleAdmission(env, usageCheck.receipt,
+          await stub.fetch(new Request(forwardUrl, forwardInit)));
       }
 
       return jsonSecurityResponse({ error: { code: "NOT_FOUND", message: "Route not found" } }, 404);

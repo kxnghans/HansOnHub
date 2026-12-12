@@ -1593,7 +1593,8 @@ async function authorizeAndDispatch(params: {
         try {
           const [download] = await Promise.all([
             captureWindow.promise,
-            handle.click({ timeout: timeoutMs }),
+            // Capture completion owns the wait. A download never commits a new document.
+            handle.click({ timeout: timeoutMs, noWaitAfter: true }),
           ]);
           downloadReceipt = await saveCapturedDownload({
             homeDir,

@@ -156,6 +156,12 @@ export async function saveCapturedDownload(params: {
   const realProfileDir = fs.realpathSync(profileStagingDir);
   const realStagingRoot = fs.realpathSync(path.resolve(getStagingRootDir(homeDir)));
 
+  if (realProfileDir !== path.join(realStagingRoot, profileId)) {
+    throw new HansonError("FORBIDDEN", "Profile staging directory is redirected", {
+      reasonCode: "STAGING_PATH_ESCAPE",
+    });
+  }
+
   const safeFilename = sanitizeDownloadFilename(download.suggestedFilename() || "download.bin");
   const stamp = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
   const storedName = `${stamp}-${safeFilename}`;

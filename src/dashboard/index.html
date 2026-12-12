@@ -143,7 +143,7 @@
               <span class="badge warn">Sync gap</span>
             </div>
             <p id="sync-gap-copy" class="muted">
-              Relay secret is active without a cloud access token. Remote console origin grants and pause toggles will not sync locally until you run <code>hansonhub login</code>.
+              Relay secret is active without cloud sync credentials. Remote Control Portal origin grants and pause toggles will not sync locally until you run <code>hansonhub login</code> (or configure an operator token manually).
             </p>
           </div>
           <div class="actions">
@@ -454,7 +454,7 @@
                   <label class="field">
                     <span class="field-label">Write policy (Auto / Ask / Block)</span>
                     <select id="policy-interact-select" name="interactMode">
-                      <option value="deny">Block (Deny writes — read only)</option>
+                      <option value="deny">Block (Deny writes, read only)</option>
                       <option value="approve" selected>Ask (1-tap human approval)</option>
                       <option value="allow">Auto (Always allow writes)</option>
                     </select>

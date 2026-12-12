@@ -218,6 +218,7 @@ describe("SupabaseControlPlaneClient", () => {
           healthStatus: "authenticated",
           lastHealthCheckAt: "2026-06-01T11:59:00.000Z",
         },
+        ...Array.from({ length: 100 }, (_, i) => ({ profileId: "extra-" + i })),
       ],
       policies: [
         {
@@ -259,11 +260,15 @@ describe("SupabaseControlPlaneClient", () => {
 
     expect(pushResult.synced).toBe(true);
     expect(pushResult.counts).toEqual({
-      profiles: 1,
+      profiles: 101,
       policies: 1,
       approvals: 1,
       auditEvents: 1,
     });
+
+    const batches = recorded.filter((r) => r.pathname === "/rest/v1/node_profiles");
+    expect(batches.map((r) => Array.isArray(r.body) && r.body.length)).toEqual([100, 1]);
+    expect(JSON.stringify(batches[1]?.body)).toContain("extra-99");
 
     // Heartbeat must filter out revoked nodes and request representation to confirm a match.
     const nodePatch = recorded.find((r) => r.method === "PATCH" && r.pathname === "/rest/v1/nodes");

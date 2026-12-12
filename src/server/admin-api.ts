@@ -65,6 +65,7 @@ export interface AdminApiOptions {
   getDashboardSessionSecret: () => string;
   store: IStateStore;
   browser: IBrowserRuntime;
+  getCloudSyncStatus?: () => DaemonStatusResponse["cloudSync"];
   getRelayStatus?: () => RelayStatusSummary;
   onRequestStop: (options?: { stopBrowsers?: boolean }) => Promise<void>;
 }
@@ -231,6 +232,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
     store,
     browser,
     getRelayStatus,
+    getCloudSyncStatus,
     onRequestStop,
   } = options;
 
@@ -397,6 +399,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const host = getHost();
         const port = getPort();
 
+        const settings = store.getSettings();
         const status: DaemonStatusResponse & { onboarding: OnboardingConfigResponse } = {
           ok: true,
           version,
@@ -412,7 +415,10 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           clientsCount: clients.length,
           activePoliciesCount: activePolicies.length,
           pendingApprovalsCount: pendingApprovals.length,
-          paused: store.getPaused(),
+          paused: settings.paused === true,
+          localPaused: settings.localPaused,
+          remotePaused: settings.remotePaused,
+          cloudSync: getCloudSyncStatus?.() ?? null,
           relay: getRelayStatus ? getRelayStatus() : createDisabledRelayStatus(),
           onboarding: buildOnboardingConfig({ host, port }),
         };
@@ -434,6 +440,8 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
 
         return jsonResponse({
           paused: settings.paused === true,
+          localPaused: settings.localPaused,
+          remotePaused: settings.remotePaused,
           updatedAt: settings.updatedAt,
         });
       }

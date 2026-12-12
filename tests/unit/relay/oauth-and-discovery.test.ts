@@ -529,8 +529,8 @@ describe("Universal /mcp OAuth routing and header spoofing prevention", () => {
           );
         }
 
-        if (url.endsWith("/rpc/record_and_check_relay_usage")) {
-          expect(body).toEqual({ p_node_id: "kobby-pc" });
+        if (url.endsWith("/rpc/reserve_relay_usage")) {
+          expect(body).toEqual({ p_node_id: "kobby-pc", p_receipt: expect.any(String) });
           return new Response(
             JSON.stringify({
               allowed: true,

@@ -3,6 +3,7 @@ import {
   CLOUD_DISPLAY_NAME_MAX_CHARS,
   CLOUD_NODE_NAME_MAX_CHARS,
   CloudMetadataSnapshotSchema,
+  SNAPSHOT_LIMITS,
   type CloudActionType,
   type CloudApprovalSnapshot,
   type CloudAuditDecision,
@@ -211,7 +212,7 @@ function normalizeRequiredIsoTimestamp(value: string): string {
 export function sanitizeControlPlaneSnapshot(
   input: RawControlPlaneSnapshotInput
 ): CloudMetadataSnapshot {
-  const profiles: CloudNodeProfileSnapshot[] = (input.profiles ?? []).slice(0, 100).map((profile) => {
+  const profiles: CloudNodeProfileSnapshot[] = (input.profiles ?? []).slice(0, SNAPSHOT_LIMITS.profiles).map((profile) => {
     const profileId = (profile.profileId ?? profile.id ?? "").trim();
     const rawDisplayName = profile.displayName ?? profile.name ?? profileId;
     return {
@@ -226,7 +227,7 @@ export function sanitizeControlPlaneSnapshot(
     };
   });
 
-  const policies: CloudNodePolicySnapshot[] = (input.policies ?? []).slice(0, 500).map((policy) => ({
+  const policies: CloudNodePolicySnapshot[] = (input.policies ?? []).slice(0, SNAPSHOT_LIMITS.policies).map((policy) => ({
     id: policy.id.trim(),
     clientId: policy.clientId.trim(),
     profileId: policy.profileId.trim(),
@@ -237,7 +238,7 @@ export function sanitizeControlPlaneSnapshot(
     revokedAt: normalizeOptionalIsoTimestamp(policy.revokedAt),
   }));
 
-  const approvals: CloudApprovalSnapshot[] = (input.approvals ?? []).slice(0, 200).map((approval) => {
+  const approvals: CloudApprovalSnapshot[] = (input.approvals ?? []).slice(0, SNAPSHOT_LIMITS.approvals).map((approval) => {
     const normalizedAction = normalizeCloudActionType(approval.actionType);
     return {
       id: approval.id.trim(),
