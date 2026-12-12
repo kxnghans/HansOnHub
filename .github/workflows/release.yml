@@ -27,7 +27,7 @@ jobs:
           version="$(node -p "require('./package.json').version")"
           test "$GITHUB_REF_NAME" = "v$version"
           bun install --frozen-lockfile
-          archive="$(npm pack --silent --pack-destination "$RUNNER_TEMP")"
+          archive="$(npm pack --silent --pack-destination "$RUNNER_TEMP" | tail -n 1)"
           cd "$(mktemp -d)"
           npm install --no-audit --no-fund "$RUNNER_TEMP/$archive"
           test "$(./node_modules/.bin/hansonhub --version)" = "$version"
