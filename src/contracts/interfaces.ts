@@ -131,6 +131,7 @@ export interface IStateStore {
   setTelemetryEnabled(enabled: boolean): NodeSettings;
   getPaused(): boolean;
   setPaused(paused: boolean): NodeSettings;
+  setRemotePaused(paused: boolean): void;
   getDefaultActionRules(): ActionRuleMap;
   setDefaultActionRules(rules: ActionRuleMap): NodeSettings;
   exportPrivacyData(homeDir: string): PrivacyExport;

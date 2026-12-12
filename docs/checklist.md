@@ -13,6 +13,13 @@ Canonical gap analysis and proposed mitigations live in [project review and open
 
 ## Active Roadmap: To-Do Items
 
+### Phase 0: QA candidate correctness
+
+- [x] HH-25 and HH-30. Installed the packed CLI in a clean Windows directory and initialized MCP offline with the generated pinned npx command. Both release jobs depend on the version and clean install check. [Release findings](review.md#qa-candidate-source-review)
+- [x] HH-26 and HH-27. Hosted sync survives browser token expiry and daemon restart. Hosted resume preserves local pause. Pairing expiration still requires login. [Pairing and pause findings](review.md#p1)
+- [x] HH-28 and HH-29. Tested refunds for rejected calls and preservation of local per-action blocks on hosted edits. [Relay and policy findings](review.md#p1)
+- [ ] HH-31. Sync metadata past each snapshot limit and verify late rows appear in the portal. [Snapshot finding](review.md#p2)
+
 ### Phase 1: Pre-Launch Blockers (Deploy, Auth, Release & Benchmarks)
 
 Finish live plumbing, external auth, npm/GitHub release automation, and baseline relay measurements (details in [review.md](review.md#open-gaps-pain-points-and-proposed-mitigations)):

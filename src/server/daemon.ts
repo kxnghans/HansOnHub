@@ -285,6 +285,10 @@ export class DaemonServer implements IDaemonServer {
       store: this.store,
       browser: this.browser,
       getRelayStatus: () => this.getRelayStatus(),
+      getCloudSyncStatus: () => {
+        const status = this.getCloudSyncStatus();
+        return status && { syncGap: status.syncGap, syncGapHint: status.syncGapHint };
+      },
       onRequestStop: (stopOpts) =>
         this.onRequestStopHook
           ? this.onRequestStopHook(stopOpts)

@@ -907,53 +907,62 @@ export class PagePolicyInterceptor {
     );
   }
 
-  /**
-   * Capture an armed download's body directly at the CDP response stage and abort the pending
-   * navigation with `Aborted` (`net::ERR_ABORTED`, Chromium's own download-handoff signal) so the
-   * current document stays intact and Blink's FrameLoader resets immediately for back-to-back clicks.
-   * Returns false when the response should fall back to the browser's native download path.
-   */
+  // A 204 completes the navigation without replacing the document. Aborting it can leave
+  // Chromium waiting for a navigation signal on a second click on the same link.
   private async captureDownloadResponse(
     session: CDPSession,
     event: PausedCdpFetchEvent
   ): Promise<boolean> {
     const pending = this.activeDownloadCapture;
     const status = event.responseStatusCode ?? 0;
-    if (!pending || status < 200 || status >= 300) {
+    if (!pending || !this.downloadCaptureArmed || status < 200 || status >= 300) {
       return false;
     }
-    this.activeDownloadCapture = null;
     this.setDownloadCaptureArmed(false);
-    clearTimeout(pending.timer);
-
+    const requestId = event.requestId;
+    let stream: string | undefined;
     try {
       const declared = Number(findHeader(event.responseHeaders, "content-length"));
       if (Number.isFinite(declared) && declared > pending.maxBytes) {
-        await session.send("Fetch.failRequest", {
-          requestId: event.requestId,
-          errorReason: "Aborted",
-        });
-        pending.reject(this.downloadTooLarge(declared, pending.maxBytes));
-        return true;
+        throw this.downloadTooLarge(declared, pending.maxBytes);
       }
 
-      const body = await session.send("Fetch.getResponseBody", { requestId: event.requestId });
-      const bytes = Buffer.from(body.body, body.base64Encoded ? "base64" : "utf8");
-      await session.send("Fetch.failRequest", {
-        requestId: event.requestId,
-        errorReason: "Aborted",
-      });
-      if (bytes.byteLength > pending.maxBytes) {
-        pending.reject(this.downloadTooLarge(bytes.byteLength, pending.maxBytes));
+      // Unknown and compressed lengths still need a bound before allocating the whole body.
+      ({ stream } = await session.send("Fetch.takeResponseBodyAsStream", { requestId }));
+      const chunks: Buffer[] = [];
+      let size = 0;
+      while (this.activeDownloadCapture === pending) {
+        const part = await session.send("IO.read", {
+          handle: stream,
+          size: Math.min(256 * 1024, pending.maxBytes - size + 1),
+        });
+        const bytes = Buffer.from(part.data, part.base64Encoded ? "base64" : "utf8");
+        size += bytes.byteLength;
+        if (size > pending.maxBytes) {
+          throw this.downloadTooLarge(size, pending.maxBytes);
+        }
+        chunks.push(bytes);
+        if (part.eof) break;
+      }
+      if (this.activeDownloadCapture !== pending) {
+        await session.send("Fetch.failRequest", { requestId, errorReason: "Aborted" });
         return true;
       }
       const filename = parseDownloadFilename(event.responseHeaders, event.request.url);
+      await session.send("Fetch.fulfillRequest", { requestId, responseCode: 204, body: "" });
       pending.resolve({
         suggestedFilename: () => filename,
-        saveAs: (targetPath: string) => fs.promises.writeFile(targetPath, bytes),
+        saveAs: (targetPath: string) => fs.promises.writeFile(targetPath, Buffer.concat(chunks, size)),
       });
     } catch (err) {
+      await session.send("Fetch.fulfillRequest", { requestId, responseCode: 204, body: "" })
+        .catch(() => session.send("Fetch.failRequest", { requestId, errorReason: "Aborted" }))
+        .catch(() => {});
       pending.reject(err instanceof Error ? err : new Error("Download capture failed"));
+    } finally {
+      clearTimeout(pending.timer);
+      if (this.activeDownloadCapture === pending) this.activeDownloadCapture = null;
+      if (stream) void session.send("IO.close", { handle: stream }).catch(() => {});
     }
     return true;
   }

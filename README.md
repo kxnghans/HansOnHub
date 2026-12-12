@@ -3,7 +3,7 @@
 Hands-off browser sessions for AI agents. Let any local or remote MCP client check websites you sign in to on your computer without handing over passwords or cookies. 1Password holds your credentials, Executor connects your APIs, and Tailscale connects your machines; HansOnHub is the browser layer for logged-in sites that have no usable API.
 
 > [!NOTE]
-> **Self-hosted beta.** HansOnHub is verified locally on Windows from source, the compiled binary (`dist/hansonhub.exe`), and the published npm package `@hansonhub/cli`, with automated CI checks across Ubuntu, macOS, and Windows ([ci.yml](.github/workflows/ci.yml)) and a tag-triggered cross-OS binary and npm OIDC release workflow ([release.yml](.github/workflows/release.yml)). Physical macOS, Linux, and fresh Windows hardware checks and hosted Always-On Cloud browsers remain open. See [delivery status](docs/checklist.md).
+> **Self-hosted beta.** `@hansonhub/cli` `0.1.0-beta.1` is published on npm, and `0.1.0-beta.2` is the current source candidate. HansOnHub is verified locally on Windows from source, the compiled binary (`dist/hansonhub.exe`), and npm, with automated CI checks on Ubuntu, macOS, and Windows ([ci.yml](.github/workflows/ci.yml)) and a tag-triggered release workflow ([release.yml](.github/workflows/release.yml)). Physical macOS, Linux, and fresh Windows hardware checks remain open. See [delivery status](docs/checklist.md).
 
 CLI command: `hansonhub` (npm package `@hansonhub/cli`; live domain [hansonhub.dev](https://hansonhub.dev)).
 
@@ -56,7 +56,7 @@ hansonhub relay status --json
 
 To build the standalone Windows executable instead of running with Bun, run `bun run build:exe`, then invoke `.\dist\hansonhub.exe up` or `.\dist\hansonhub.exe doctor --json`.
 
-Guest mode is the default, makes zero outbound network calls, and triggers zero OS keychain prompts. For cloud or remote MCP clients (Executor, Claude, Cursor, Codex), run `hansonhub login` once to pair your node through the Control Portal (`https://hansonhub.dev/console`) and standalone sign-in (`https://hansonhub.dev/signin`) into your OS keychain, then point any OAuth 2.1 MCP client at `https://relay.hansonhub.dev/mcp` (a hosted zero-retention relay bridge to your local browsers, with cookies staying on your machine) or expose your daemon directly over your own tunnel with `hansonhub up --tunnel tailscale | cloudflared | ngrok`. Optional Supabase, relay, and approval alert webhook settings live in `HANSONHUB_HOME/config.json` plus your OS keychain (managed via `hansonhub config`, `hansonhub login`, or `hansonhub pair`) or via `HANSONHUB_*` environment variables in [.env.example](.env.example).
+Guest mode is the default. It makes no outbound network calls and triggers no OS keychain prompts. For remote MCP clients (Executor, Claude, Cursor, Codex), run `hansonhub login` once to pair your node through the Control Portal (`https://hansonhub.dev/console`) and standalone sign-in (`https://hansonhub.dev/signin`). Hosted pairing stores a 30-day revocable node secret in your OS keychain for relay and cloud sync rather than an operator session; operator tokens remain supported for manual setup. After pairing, point any OAuth 2.1 MCP client at `https://relay.hansonhub.dev/mcp` (a zero-retention relay bridge while cookies stay on your machine), or expose your daemon over your own tunnel with `hansonhub up --tunnel tailscale | cloudflared | ngrok`. Optional Supabase, relay, and approval alert webhook settings live in `HANSONHUB_HOME/config.json` and your OS keychain (managed via `hansonhub config`, `hansonhub login`, or `hansonhub pair`) or via `HANSONHUB_*` environment variables in [.env.example](.env.example).
 
 ## Links
 
@@ -66,4 +66,4 @@ Guest mode is the default, makes zero outbound network calls, and triggers zero 
 - [Public site and Control Portal](https://hansonhub.dev)
 - [Universal OAuth 2.1 MCP Relay](https://relay.hansonhub.dev/health)
 
-Built by HansOnHub. Open-source MIT core (`src/`, `relay/`, `docs/`): [LICENSE](LICENSE). The hosted website (`https://hansonhub.dev`), Control Portal, and commercial cloud services live in a separate private repository.
+Built by HansOnHub. Open-source MIT core (`src/`, `relay/`, `docs/`): [LICENSE](LICENSE). The hosted website (`https://hansonhub.dev`) and Control Portal live in a separate private repository.

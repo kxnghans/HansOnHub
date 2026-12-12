@@ -162,6 +162,14 @@ describe("CLI formatters", () => {
     expect(compiledInv.command).toBe("/usr/local/bin/hansonhub");
     expect(compiledInv.baseArgs).toEqual([]);
 
+    const cached = resolveCliInvocation({
+      execPath: "C:/bun/bun.exe",
+      argv1: "C:/npm/_npx/foo/node_modules/@hansonhub/cli/dist/cli.js",
+    });
+    expect(cached.command).toBe("npx");
+    expect(cached.baseArgs[0]).toBe("--yes");
+    expect(cached.baseArgs[1]).toMatch(/^@hansonhub\/cli@\d+\./);
+
     const installedInv = resolveCliInvocation({
       execPath: "/usr/bin/bun",
       argv1: null,

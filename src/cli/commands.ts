@@ -381,8 +381,10 @@ export async function runCliCommand(
       let legacyRelayUrl = false;
 
       const gap = detectCloudSyncGap(effectiveEnv);
-      const syncGap = gap.syncGap;
-      if (syncGap) {
+      const syncGap = gap.syncGap || status.cloudSync?.syncGap === true;
+      if (status.cloudSync?.syncGapHint) {
+        warnings.push(status.cloudSync.syncGapHint);
+      } else if (syncGap) {
         warnings.push(
           'Cloud sync gap: relaySecret is configured without cloudAccessToken. Remote console grants will not sync locally; run "hansonhub login".'
         );
@@ -419,7 +421,9 @@ export async function runCliCommand(
       writeOut(
         parsed.json
           ? formatJson(result)
-          : result.paused
+          : !parsed.paused && result.remotePaused
+            ? "Local pause cleared. Resume this node in the Control Portal to restore access."
+            : result.paused
             ? "HansOnHub node PAUSED: all agent MCP requests are blocked until resumed."
             : "HansOnHub node RESUMED: authorized agent MCP requests are active."
       );

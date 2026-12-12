@@ -158,6 +158,8 @@ export interface AuditLogRecord {
 export interface NodeSettings {
   telemetryEnabled: boolean;
   paused?: boolean;
+  localPaused?: boolean;
+  remotePaused?: boolean;
   defaultActionRules?: ActionRuleMap;
   updatedAt: string;
 }
@@ -374,6 +376,9 @@ export interface DaemonStatusResponse {
   activePoliciesCount: number;
   pendingApprovalsCount: number;
   paused?: boolean;
+  localPaused?: boolean;
+  remotePaused?: boolean;
+  cloudSync?: { syncGap: boolean; syncGapHint: string | null } | null;
   relay?: RelayStatusSummary;
 }
 

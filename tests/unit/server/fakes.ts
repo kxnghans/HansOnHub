@@ -417,10 +417,16 @@ export class FakeStateStore implements IStateStore {
   public setPaused(paused: boolean): NodeSettings {
     this.settings = {
       ...this.settings,
-      paused,
+      localPaused: paused,
+      paused: paused || this.settings.remotePaused === true,
       updatedAt: new Date().toISOString(),
     };
     return { ...this.settings };
+  }
+
+  public setRemotePaused(paused: boolean): void {
+    this.settings.remotePaused = paused;
+    this.setPaused(this.settings.localPaused === true);
   }
 
   public getDefaultActionRules(): ActionRuleMap {

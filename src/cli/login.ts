@@ -327,7 +327,9 @@ export async function runLogin(options: RunLoginOptions): Promise<LoginResult> {
 
         // Persist secrets strictly in the OS Keychain, never in config.json or stdout.
         backend.setSecret("relaySecret", payload.pairingToken);
-        if (payload.accessToken) {
+        if (!payload.accessToken) {
+          backend.deleteSecret("cloudAccessToken");
+        } else {
           backend.setSecret("cloudAccessToken", payload.accessToken);
         }
       } catch (err) {
@@ -427,7 +429,7 @@ export function formatLoginResult(result: LoginResult, json = false): string {
     `Relay:       ${result.relayOrigin}`,
     `Remote MCP:  ${result.remoteMcpUrl}`,
     `Token:       ${result.tokenPrefix} (stored securely in ${result.keychainBackend})`,
-    `Cloud sync:  ${result.cloudAccessTokenStored ? "access token stored in keychain" : "not stored (relay-only)"}`,
+    `Cloud sync:  ${result.cloudAccessTokenStored ? "access token stored in keychain" : "uses the paired node credential"}`,
     `Config file: ${result.configPath}`,
     'Next:        Run "hansonhub up" (or "hansonhub service install") to bring this node online.',
   ];

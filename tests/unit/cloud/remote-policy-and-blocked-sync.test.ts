@@ -147,6 +147,15 @@ describe("Bidirectional remote policy sync and blocked companion origin sync", (
     expect(cycle.error).toBeNull();
     expect(cycle.appliedPolicies).toBe(2);
 
+    const remoteGrant = store.getActivePolicy("oauth_remote_abc123", "work", "https://docs.example.com");
+    if (!remoteGrant) throw new Error("Expected remote grant");
+    store.upsertPolicy({ ...remoteGrant, interactMode: "deny", actionRules: { click: "block" } });
+    await coordinator.syncOnce();
+    expect(store.getActivePolicy(remoteGrant.clientId, "work", remoteGrant.origin)).toMatchObject({
+      interactMode: "approve",
+      actionRules: { click: "block" },
+    });
+
     // 1. Verify blockedOrigins were upserted with canonical origin only and zero path/query leaks.
     const blockedPost = recorded.find((r) => r.pathname === "/rest/v1/node_blocked_origins");
     expect(blockedPost).toBeDefined();

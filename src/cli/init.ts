@@ -4,6 +4,7 @@ import path from "node:path";
 import {
   HANSON_DEFAULT_HOST,
   buildOnboardingConfig,
+  resolveCliInvocation,
   getAdminTokenPath,
   type CliInvocation,
   type ClientRecord,
@@ -244,11 +245,12 @@ export async function runInit(options: RunInitOptions): Promise<InitResult> {
     });
   }
 
+  const cliInvocation = options.cliInvocation ?? resolveCliInvocation();
   const onboarding = buildOnboardingConfig({
     port: options.port,
     clientId: activeClient.id,
     oneTimeToken,
-    cliInvocation: options.cliInvocation,
+    cliInvocation,
   });
 
   const detected = detectInstalledAiClients(userHome);
@@ -274,16 +276,17 @@ export async function runInit(options: RunInitOptions): Promise<InitResult> {
     ? `http://${HANSON_DEFAULT_HOST}:${options.port}/?token=${encodeURIComponent(adminToken)}`
     : `http://${HANSON_DEFAULT_HOST}:${options.port}/`;
 
+  const command = cliInvocation.displayCommand;
   const grantStep = grantedPolicy
     ? `Read-only access already granted for ${grantedPolicy.origin} on profile "${activeProfile.id}".`
-    : `Grant read-only site access: hansonhub allow ${activeClient.id} ${activeProfile.id} https://your-site.example.com`;
+    : `Grant read-only site access: ${command} allow ${activeClient.id} ${activeProfile.id} https://your-site.example.com`;
 
   const checklist = [
-    `1. Launch your browser profile and sign into your target site: hansonhub profile launch ${activeProfile.id}`,
+    `1. Launch your browser profile and sign into your target site: ${command} profile launch ${activeProfile.id}`,
     `2. ${grantStep}`,
-    "3. Restart/reload your AI client and run hanson_list_profiles -> hanson_navigate -> hanson_read_page.",
+    "3. Restart/reload your AI client and run list_profiles, navigate, and read_page.",
     `4. Open the local Dashboard (${onboarding.dashboardUrl}) to review policies, blocked origins, and approvals.`,
-    "5. Optional: keep your node online across terminal closes and reboots: hansonhub service install",
+    `5. Optional: keep your node online across terminal closes and reboots: ${command} service install`,
   ];
 
   if (options.openDashboard && env.CI !== "true" && options.openBrowser) {

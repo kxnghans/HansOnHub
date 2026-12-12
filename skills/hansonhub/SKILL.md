@@ -20,7 +20,7 @@ Identify which operating context applies before acting:
 
 - **Connected MCP client:** HansOnHub MCP tools (`list_profiles`, `session_status`, `navigate`, `read_page`, `screenshot`, `interact`) are already available locally (`http://127.0.0.1:4321/mcp` or stdio), via BYO tunnel, or via universal OAuth (`https://relay.hansonhub.dev/mcp`).
 - **Fresh host or broken setup:** No HansOnHub MCP tools are reachable yet, or CLI/daemon health checks fail. Use the `hansonhub` CLI (requires Bun >=1.2.0 and Chromium, Chrome, or Edge).
-- **Operator handoffs:** Whenever an action hits `APPROVAL_REQUIRED`, `ORIGIN_NOT_ALLOWED`, `needs_reauth`, `SSO_REDIRECT_NEEDS_REAUTH`, or `NODES_PAUSED`, pause and report the exact profile, origin, and action needed to the operator (or parent agent in headless runs) rather than retrying in a loop.
+- **Operator handoffs:** Whenever an action hits `APPROVAL_REQUIRED`, `ORIGIN_NOT_ALLOWED`, `needs_reauth`, `SSO_REDIRECT_NEEDS_REAUTH`, or `NODES_PAUSED`, pause and report the exact profile, origin, and action needed to the operator (or parent agent in headless runs) instead of retrying in a loop.
 
 ## Approach
 
@@ -28,7 +28,7 @@ Identify which operating context applies before acting:
 
 - **Local zero-account setup (Guest Mode):** Run `npx @hansonhub/cli@beta init --auto` (or `hansonhub init --auto` if installed globally). This starts `127.0.0.1:4321`, provisions a `default` profile and MCP client, detects and wires local Claude Code, Cursor, and Codex MCP configs, and prints the Guest Console link without outbound calls or keychain prompts. Use `hansonhub up` instead when you want print-only startup without editing local client config files.
 - **Remote access (pick one):**
-  - *Managed zero-retention relay:* Run `hansonhub login` to pair the node, then connect any OAuth 2.1 MCP client to `https://relay.hansonhub.dev/mcp`.
+  - *Managed zero-retention relay:* Run `hansonhub login` to pair the node (stores a 30-day revocable node secret for relay and cloud sync), then connect any OAuth 2.1 MCP client to `https://relay.hansonhub.dev/mcp`.
   - *BYO private tunnel:* Run `hansonhub up --tunnel tailscale` (or `cloudflared`, `ngrok`, or `--public-url https://<host>`).
 - **Diagnostics:** Run `hansonhub doctor --fix` to verify Chromium discovery, clear stale profile locks, probe `/health`, check relay/sync gaps, and repair broken MCP client JSON.
 
@@ -54,7 +54,7 @@ Identify which operating context applies before acting:
 - **`ORIGIN_NOT_ALLOWED` or `SSRF_BLOCKED`:** Report the exact blocked origin and reason code. Never attempt redirect tricks or loopback probes to circumvent policy.
 - **`ELEMENT_NOT_INTERACTABLE` or `SELECTOR_AMBIGUOUS`:** Call `read_page` again and narrow the selector before retrying; single-use approvals are not consumed by upfront selector validation errors.
 - **`NODES_PAUSED`:** Inform the operator that MCP traffic is globally paused (`hansonhub pause --resume` or Control Portal toggle).
-- **`429 RELAY_BUSY` / `429 RELAY_MONTHLY_CAP_EXCEEDED`:** Apply bounded backoff on `RELAY_BUSY` (respect `Retry-After`). On monthly Free cap exhaustion, note local loopback, BYO tunnels, or HansOn Relay as next options.
+- **`429 RELAY_BUSY` / `429 RELAY_MONTHLY_CAP_EXCEEDED`:** Apply bounded backoff on `RELAY_BUSY` (respect `Retry-After`). On monthly Free cap exhaustion, note local loopback or BYO tunnels as next options.
 - **Honest closeout:** Distinguish verified page/tool observations from blocked or unapproved steps, and never invent tool results.
 
 Report back concisely to the user.

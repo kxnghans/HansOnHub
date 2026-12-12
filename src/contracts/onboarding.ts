@@ -1,3 +1,4 @@
+import packageJson from "../../package.json";
 import fs from "node:fs";
 import path from "node:path";
 import { HANSON_DEFAULT_HOST } from "./paths";
@@ -39,6 +40,11 @@ export function resolveCliInvocation(options: ResolveCliInvocationOptions = {}):
 
   if (isBunRuntime && argv1) {
     const normalizedArg = argv1.replaceAll("\\", "/");
+    // An npm exec cache directory can disappear after init. Persist a reproducible launcher.
+    if (/(?:^|\/)node_modules\/@hansonhub\/cli\/dist\/cli\.js$/i.test(normalizedArg)) {
+      const baseArgs = ["--yes", `@hansonhub/cli@${packageJson.version}`];
+      return { mode: "installed_cli", command: "npx", baseArgs, displayCommand: `npx ${baseArgs.join(" ")}` };
+    }
     const isSourceCliEntry =
       /(?:^|\/)src\/cli\/index\.ts$/i.test(normalizedArg) ||
       (/\.ts$/i.test(normalizedArg) && !normalizedArg.includes("/node_modules/") && !/\.test\.ts$/i.test(normalizedArg));

@@ -748,7 +748,7 @@ function renderFirstReadChecklist() {
 
 function renderPauseAndSyncBanners() {
   const status = state.status;
-  const paused = Boolean(status && status.paused);
+  const paused = Boolean(status?.localPaused ?? status?.paused);
 
   if (els.pauseAllBtn) {
     els.pauseAllBtn.textContent = paused ? "Resume all" : "Pause all";
@@ -774,7 +774,7 @@ function renderPauseAndSyncBanners() {
     state.syncFixCommand = "hansonhub doctor --fix";
     els.syncGapTitle.textContent = "Legacy relay URL detected";
     els.syncGapCopy.textContent =
-      "This node is still pointing at hansonhub-relay.hansoncreation.workers.dev. Run `hansonhub doctor --fix` to migrate to https://relay.hansonhub.dev.";
+      "This node is still pointing at hansonhub-relay.hansoncreation.workers.dev. Run hansonhub doctor --fix to migrate to https://relay.hansonhub.dev.";
     els.copySyncFixBtn.textContent = "Copy doctor --fix";
     els.syncGapBanner.classList.remove("is-hidden");
     return;
@@ -784,7 +784,7 @@ function renderPauseAndSyncBanners() {
     state.syncFixCommand = "hansonhub login";
     els.syncGapTitle.textContent = "Cloud sync repair needed";
     els.syncGapCopy.textContent =
-      "Relay secret is active without a cloud access token. Remote console origin grants and pause toggles will not sync locally until you run `hansonhub login`.";
+      cloudSync?.syncGapHint || "Relay secret is active without cloud sync credentials. Remote Control Portal origin grants and pause toggles will not sync locally until you run hansonhub login.";
     els.copySyncFixBtn.textContent = "Copy hansonhub login";
     els.syncGapBanner.classList.remove("is-hidden");
     return;
@@ -2007,7 +2007,7 @@ function bindEvents() {
 
   if (els.pauseAllBtn) {
     els.pauseAllBtn.addEventListener("click", async () => {
-      const nextPaused = !(state.status && state.status.paused);
+      const nextPaused = !(state.status?.localPaused ?? state.status?.paused);
       els.pauseAllBtn.disabled = true;
       try {
         const res = await apiRequest("/api/pause", {
@@ -2015,13 +2015,15 @@ function bindEvents() {
           body: JSON.stringify({ paused: nextPaused }),
         });
         if (state.status) {
-          state.status.paused = Boolean(res && res.paused);
+          state.status.paused = Boolean(res.paused);
+          state.status.localPaused = res.localPaused;
+          state.status.remotePaused = res.remotePaused;
         }
         renderOverview();
         showToast(
           nextPaused
             ? "All agent access paused on this node"
-            : "Agent access resumed on this node"
+            : res.remotePaused ? "Still paused in the Control Portal" : "Agent access resumed on this node"
         );
       } catch (err) {
         showToast(err.message, true);

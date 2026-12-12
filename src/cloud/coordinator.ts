@@ -1,10 +1,10 @@
 import os from "node:os";
 import type { CloudConfig, CloudRemotePolicy } from "../contracts/cloud";
 import type { IBrowserRuntime, IStateStore } from "../contracts/interfaces";
-import { SafeIdentifierSchema } from "../contracts/schemas";
+import { HansonError, SafeIdentifierSchema } from "../contracts/schemas";
 import type { BlockedOriginSummary } from "../contracts/types";
 import { redactSensitiveValue } from "../core/redaction";
-import { CLOUD_SYNC_GAP_HINT, inspectCloudEnv } from "./config";
+import { CLOUD_SYNC_GAP_HINT, inspectCloudEnv, pairedSyncToken } from "./config";
 import type { RawControlPlaneSnapshotInput } from "./sanitizer";
 import { SupabaseControlPlaneClient } from "./sync";
 
@@ -53,7 +53,7 @@ export interface CloudCoordinatorStatus {
 
 /**
  * Resolve opt-in cloud sync credentials from a merged environment object.
- * Returns null unless Supabase URL, anon key, paired node ID, and operator access token
+ * Returns null unless Supabase URL, anon key, paired node ID, and a node or legacy operator credential
  * are ALL configured, ensuring Guest Mode remains 100% offline.
  */
 export function resolveCloudSyncCredentials(
@@ -64,6 +64,7 @@ export function resolveCloudSyncCredentials(
     return null;
   }
   const accessToken = (
+    pairedSyncToken(env) ??
     env.HANSONHUB_ACCESS_TOKEN ??
     env.HANSONHUB_CLOUD_ACCESS_TOKEN ??
     ""
@@ -72,6 +73,10 @@ export function resolveCloudSyncCredentials(
     return null;
   }
   return { config: inspection.config, accessToken };
+}
+
+function policyKey(row: Pick<CloudRemotePolicy, "clientId" | "profileId" | "origin">): string {
+  return JSON.stringify([row.clientId, row.profileId, row.origin]);
 }
 
 function scrubSyncError(err: unknown, secrets: readonly string[]): string {
@@ -110,6 +115,7 @@ export class CloudSyncCoordinator {
   private inFlight = false;
   private lastSyncedAt: string | null = null;
   private lastError: string | null = null;
+  private authRejected = false;
   private appliedDecisionsCount = 0;
   private appliedPoliciesCount = 0;
   private lastRemotePaused: boolean | null = null;
@@ -145,7 +151,7 @@ export class CloudSyncCoordinator {
 
   /** Return a secret-free status snapshot safe for diagnostics and tests. */
   public getStatus(): CloudCoordinatorStatus {
-    const syncGap = this.relaySecretConfigured && this.accessToken === null;
+    const syncGap = this.authRejected || (this.relaySecretConfigured && this.accessToken === null);
     return {
       enabled: this.enabled,
       running: this.running,
@@ -157,7 +163,9 @@ export class CloudSyncCoordinator {
       appliedPoliciesCount: this.appliedPoliciesCount,
       remotePaused: this.lastRemotePaused,
       syncGap,
-      syncGapHint: syncGap ? CLOUD_SYNC_GAP_HINT : null,
+      syncGapHint: this.authRejected
+        ? "Cloud sync authorization expired or was rejected. Run hansonhub login and restart the daemon."
+        : syncGap ? CLOUD_SYNC_GAP_HINT : null,
     };
   }
 
@@ -271,15 +279,24 @@ export class CloudSyncCoordinator {
         }
       }
 
-      const appliedPolicies = this.reconcileRemotePolicies(remotePolicies);
+      // Older portals could write multiple IDs for a tuple. Reconcile once, with a
+      // revocation winning ties, and never mirror a cloud-owned row back under a new ID.
+      const grants = new Map<string, CloudRemotePolicy>();
+      for (const row of remotePolicies) {
+        const key = policyKey(row);
+        const prior = grants.get(key);
+        if (!prior || prior.updatedAt !== row.updatedAt || row.revokedAt) grants.set(key, row);
+      }
+      const appliedPolicies = this.reconcileRemotePolicies([...grants.values()]);
 
-      const snapshot = await this.buildRawSnapshot(this.config.nodeId);
+      const snapshot = await this.buildRawSnapshot(this.config.nodeId, grants);
       const pushResult = await this.client.pushMetadataSnapshot(this.accessToken, snapshot);
 
       this.appliedDecisionsCount += applied;
       this.appliedPoliciesCount += appliedPolicies;
       this.lastSyncedAt = pushResult.syncedAt ?? new Date().toISOString();
       this.lastError = null;
+      this.authRejected = false;
 
       return {
         synced: pushResult.synced,
@@ -291,6 +308,7 @@ export class CloudSyncCoordinator {
         error: null,
       };
     } catch (err) {
+      if (err instanceof HansonError && err.code === "UNAUTHORIZED") this.authRejected = true;
       const safeError = scrubSyncError(err, secrets);
       this.lastError = safeError;
       return {
@@ -312,24 +330,11 @@ export class CloudSyncCoordinator {
    * the local state store and optional daemon pause callback whenever the state changes.
    */
   private async reconcileRemotePauseState(remotePaused: boolean): Promise<void> {
-    const storeWithPause = this.store as IStateStore & {
-      getPaused?: () => boolean;
-      setPaused?: (paused: boolean) => unknown;
-    };
-    const localPaused =
-      typeof storeWithPause.getPaused === "function" ? storeWithPause.getPaused() : null;
-    const changed =
-      this.lastRemotePaused !== remotePaused ||
-      (localPaused !== null && localPaused !== remotePaused);
-
-    this.lastRemotePaused = remotePaused;
-    if (!changed) {
+    if (this.lastRemotePaused === remotePaused) {
       return;
     }
-
-    if (typeof storeWithPause.setPaused === "function") {
-      storeWithPause.setPaused(remotePaused);
-    }
+    this.store.setRemotePaused(remotePaused);
+    this.lastRemotePaused = remotePaused;
     if (this.onRemotePauseChange) {
       await this.onRemotePauseChange(remotePaused);
     }
@@ -361,7 +366,7 @@ export class CloudSyncCoordinator {
         continue;
       }
 
-      if (remote.revokedAt !== null) {
+      if (remote.revokedAt !== null || (remote.expiresAt !== null && Date.parse(remote.expiresAt) <= nowMs)) {
         if (!client) {
           continue;
         }
@@ -381,10 +386,6 @@ export class CloudSyncCoordinator {
         } catch {
           // Ignore concurrent revocation races cleanly.
         }
-        continue;
-      }
-
-      if (remote.expiresAt !== null && Date.parse(remote.expiresAt) <= nowMs) {
         continue;
       }
 
@@ -418,6 +419,8 @@ export class CloudSyncCoordinator {
           clientId: client.id,
           profileId: profile.id,
           origin: remote.origin,
+          // The portal owns the base grant. Per-action overrides stay local.
+          actionRules: existing?.actionRules,
           readAllowed: remote.readAllowed,
           interactMode: remote.interactMode,
           expiresAt: remote.expiresAt,
@@ -439,7 +442,7 @@ export class CloudSyncCoordinator {
     return applied;
   }
 
-  private async buildRawSnapshot(nodeId: string): Promise<RawControlPlaneSnapshotInput> {
+  private async buildRawSnapshot(nodeId: string, grants: ReadonlyMap<string, CloudRemotePolicy>): Promise<RawControlPlaneSnapshotInput> {
     const activeIds = new Set(await this.browser.listActiveProfileIds());
     const nowIso = new Date().toISOString();
 
@@ -464,7 +467,7 @@ export class CloudSyncCoordinator {
       status: "online",
       syncedAt: nowIso,
       profiles,
-      policies: this.store.listPolicies({ activeOnly: false }),
+      policies: this.store.listPolicies({ activeOnly: false }).filter((row) => !grants.has(policyKey(row))),
       approvals: this.store.listApprovals(),
       auditEvents: this.store.listAudit(100),
       ...(blockedOrigins.length > 0 ? { blockedOrigins } : {}),

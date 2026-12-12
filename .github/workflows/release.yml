@@ -13,7 +13,27 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: oven-sh/setup-bun@v2
+      - name: Verify release tag and clean npm install
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          test "$GITHUB_REF_NAME" = "v$version"
+          bun install --frozen-lockfile
+          archive="$(npm pack --silent --pack-destination "$RUNNER_TEMP")"
+          cd "$(mktemp -d)"
+          npm install --no-audit --no-fund "$RUNNER_TEMP/$archive"
+          test "$(./node_modules/.bin/hansonhub --version)" = "$version"
+
   build:
+    needs: preflight
     name: Build (${{ matrix.asset_name }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -125,21 +145,8 @@ jobs:
         with:
           bun-version: latest
 
-      - name: Install dependencies and build npm bundle
-        run: |
-          bun install --frozen-lockfile
-          bun run build
-          node bin/hansonhub.cjs --version
-
-      - name: Verify tag matches package.json version
-        shell: bash
-        run: |
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
-          PKG_VERSION="$(node -p "require('./package.json').version")"
-          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
-            echo "Tag version ($TAG_VERSION) does not match package.json version ($PKG_VERSION)." >&2
-            exit 1
-          fi
+      - name: Install build dependencies
+        run: bun install --frozen-lockfile
 
       - name: Publish @hansonhub/cli with provenance
         shell: bash

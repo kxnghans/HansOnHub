@@ -11,4 +11,4 @@
 - [Agent skill (`skills/hansonhub/SKILL.md`)](../skills/hansonhub/SKILL.md)
 - [User guide](../guides/README.md)
 
-The hosted website (`https://hansonhub.dev`), Control Portal (`/signin`, `/console`, `/oauth`), Supabase control-plane schema, and commercial cloud services live in the private `kxnghans/hansonhub-cloud` repository.
+The hosted website (`https://hansonhub.dev`), Control Portal (`/signin`, `/console`, `/oauth`), and Supabase control-plane schema live in the private `kxnghans/hansonhub-cloud` repository.
