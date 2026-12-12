@@ -1,0 +1,942 @@
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import net from "node:net";
+import path from "node:path";
+import { chromium, type Browser, type BrowserContext } from "playwright-core";
+import { z } from "zod";
+import {
+  assertSafeProfileId,
+  getBrowserRuntimePath,
+  getProfileDir,
+  getProfilesRootDir,
+  HansonError,
+  parseCanonicalOrigin,
+  type BrowserRuntimeState,
+  type LaunchProfileOptions,
+} from "../contracts";
+import { discoverBrowser } from "./discovery";
+
+const CDP_HOST = "127.0.0.1";
+const CDP_PROBE_TIMEOUT_MS = 1_500;
+const CDP_LAUNCH_TIMEOUT_MS = 25_000;
+const CDP_POLL_INTERVAL_MS = 120;
+const SHUTDOWN_WAIT_MS = 3_000;
+
+const STALE_LOCK_NAMES = [
+  "SingletonLock",
+  "SingletonCookie",
+  "SingletonSocket",
+  "DevToolsActivePort",
+  "lockfile",
+] as const;
+
+const BrowserRuntimeStateSchema = z.object({
+  profileId: z.string().min(1),
+  pid: z.number().int().positive(),
+  cdpPort: z.number().int().min(1).max(65535),
+  wsEndpoint: z.string().min(1),
+  executablePath: z.string().min(1),
+  headless: z.boolean(),
+  startedAt: z.string().min(1),
+});
+
+const CdpVersionResponseSchema = z.object({
+  webSocketDebuggerUrl: z.string().min(1),
+});
+
+export interface AttachedBrowserHandle {
+  profileId: string;
+  browser: Browser;
+  context: BrowserContext;
+  state: BrowserRuntimeState;
+}
+
+/**
+ * Allocate an ephemeral free TCP port bound exclusively to IPv4 loopback.
+ */
+async function allocateFreeLoopbackPort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.unref();
+    server.once("error", reject);
+    server.listen(0, CDP_HOST, () => {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        server.close(() => reject(new Error("Failed to allocate loopback port")));
+        return;
+      }
+      const { port } = address;
+      server.close((closeErr) => {
+        if (closeErr) {
+          reject(closeErr);
+          return;
+        }
+        resolve(port);
+      });
+    });
+  });
+}
+
+/**
+ * Non-destructively check whether an OS process ID currently exists.
+ */
+export function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // EPERM indicates the process exists even when signaling is restricted.
+    if (err && typeof err === "object" && "code" in err && err.code === "EPERM") {
+      return true;
+    }
+    return false;
+  }
+}
+
+/**
+ * Probe a loopback Chromium CDP endpoint and return its live WebSocket URL.
+ * Returns `null` when the port is unreachable or does not speak CDP.
+ */
+export async function probeCdpEndpoint(
+  cdpPort: number,
+  timeoutMs: number = CDP_PROBE_TIMEOUT_MS
+): Promise<string | null> {
+  if (!Number.isInteger(cdpPort) || cdpPort < 1 || cdpPort > 65535) {
+    return null;
+  }
+
+  try {
+    const response = await fetch(`http://${CDP_HOST}:${cdpPort}/json/version`, {
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!response.ok) {
+      return null;
+    }
+    const parsed = CdpVersionResponseSchema.safeParse(await response.json());
+    if (!parsed.success) {
+      return null;
+    }
+    return parsed.data.webSocketDebuggerUrl;
+  } catch {
+    return null;
+  }
+}
+
+type OwnedCdpProbeResult =
+  | { status: "owned"; wsEndpoint: string }
+  | { status: "different_browser" }
+  | { status: "unreachable" };
+
+/**
+ * Probe a persisted runtime record and distinguish our browser (matching per-process GUID),
+ * a different browser now occupying the port, and an unreachable endpoint (dead or busy).
+ */
+async function probeOwnedCdpStatus(
+  state: BrowserRuntimeState,
+  timeoutMs?: number
+): Promise<OwnedCdpProbeResult> {
+  const ws = await probeCdpEndpoint(state.cdpPort, timeoutMs);
+  if (ws === null) {
+    return { status: "unreachable" };
+  }
+  return ws === state.wsEndpoint
+    ? { status: "owned", wsEndpoint: ws }
+    : { status: "different_browser" };
+}
+
+/**
+ * Return the live WebSocket URL only when the endpoint belongs to this exact browser process.
+ */
+async function probeOwnedCdpEndpoint(
+  state: BrowserRuntimeState,
+  timeoutMs?: number
+): Promise<string | null> {
+  const result = await probeOwnedCdpStatus(state, timeoutMs);
+  return result.status === "owned" ? result.wsEndpoint : null;
+}
+
+/**
+ * Atomically persist a profile's `.runtime.json` using a sibling temp file + rename
+ * so a crash or concurrent reader never observes partial JSON.
+ */
+function writeRuntimeStateAtomic(runtimePath: string, state: BrowserRuntimeState): void {
+  fs.mkdirSync(path.dirname(runtimePath), { recursive: true });
+  const tmpPath = `${runtimePath}.${process.pid}.${Date.now()}.tmp`;
+  const payload = `${JSON.stringify(state, null, 2)}\n`;
+  fs.writeFileSync(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
+  try {
+    fs.renameSync(tmpPath, runtimePath);
+  } catch (err) {
+    fs.rmSync(tmpPath, { force: true });
+    throw err;
+  }
+}
+
+/**
+ * Read and schema-validate a persisted `.runtime.json` file.
+ * Returns `null` when missing or corrupted.
+ */
+export function readRuntimeState(
+  profileId: string,
+  homeDir: string
+): BrowserRuntimeState | null {
+  const runtimePath = getBrowserRuntimePath(profileId, homeDir);
+  try {
+    const raw = fs.readFileSync(runtimePath, "utf8");
+    const parsed = BrowserRuntimeStateSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Force-terminate a detached Chromium process tree as a fallback when graceful
+ * CDP `Browser.close` does not exit promptly.
+ */
+async function forceKillProcessTree(pid: number): Promise<void> {
+  if (!isProcessAlive(pid)) {
+    return;
+  }
+  if (process.platform === "win32") {
+    spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    return;
+  }
+
+  // On POSIX, detached children lead their own process group (-pid).
+  const sendPosixSignal = (signal: NodeJS.Signals): boolean => {
+    try {
+      process.kill(-pid, signal);
+      return true;
+    } catch {
+      try {
+        process.kill(pid, signal);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  };
+
+  if (!sendPosixSignal("SIGTERM")) {
+    return;
+  }
+
+  const exitedGracefully = await waitForProcessExit(pid, 400);
+  if (!exitedGracefully) {
+    sendPosixSignal("SIGKILL");
+  }
+}
+
+/**
+ * Wait briefly for an exiting browser process to release profile locks on disk.
+ */
+async function waitForProcessExit(pid: number, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isProcessAlive(pid)) {
+      return true;
+    }
+    await Bun.sleep(100);
+  }
+  return !isProcessAlive(pid);
+}
+
+/**
+ * Check whether a Chromium `DevToolsActivePort` file points to a currently
+ * responsive loopback CDP instance so cleanup never deletes an active browser's locks.
+ */
+async function isDevToolsPortLive(profileDir: string): Promise<boolean> {
+  const activePortPath = path.join(profileDir, "DevToolsActivePort");
+  try {
+    const firstLine = fs.readFileSync(activePortPath, "utf8").split(/\r?\n/)[0]?.trim();
+    const port = Number(firstLine);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return false;
+    }
+    return (await probeCdpEndpoint(port, 600)) !== null;
+  } catch {
+    return false;
+  }
+}
+
+export interface StaleProfileLocksReport {
+  profileCount: number;
+  activeProfileIds: string[];
+  staleRuntimeProfileIds: string[];
+  staleLockPaths: string[];
+  cleanedProfileIds: string[];
+  cleanedLockPaths: string[];
+}
+
+/**
+ * Inspect profile `.runtime.json` files and Chromium lock indicators with conservative
+ * ownership checks, optionally removing confirmed stale files when `options.remove` is true.
+ * Shared by `cleanupStaleLocks` and `hansonhub doctor` so both make identical ownership decisions.
+ */
+export async function inspectStaleProfileLocks(
+  homeDir: string,
+  options?: { remove?: boolean }
+): Promise<StaleProfileLocksReport> {
+  const remove = options?.remove === true;
+  const profilesRoot = getProfilesRootDir(homeDir);
+  const activeProfileIds = new Set<string>();
+  const staleRuntimeProfileIds: string[] = [];
+  const staleLockPaths: string[] = [];
+  const cleanedProfileIds: string[] = [];
+  const cleanedLockPaths: string[] = [];
+  let profileCount = 0;
+
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(profilesRoot, { withFileTypes: true });
+  } catch {
+    return {
+      profileCount: 0,
+      activeProfileIds: [],
+      staleRuntimeProfileIds,
+      staleLockPaths,
+      cleanedProfileIds,
+      cleanedLockPaths,
+    };
+  }
+
+  // Step 1: Validate every persisted `.runtime.json` file against live CDP/PID ownership.
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith(".runtime.json")) {
+      continue;
+    }
+
+    const profileId = entry.name.slice(0, -".runtime.json".length);
+    const runtimePath = path.join(profilesRoot, entry.name);
+    let state: BrowserRuntimeState | null = null;
+    let salvagedPid: number | null = null;
+
+    try {
+      const raw = JSON.parse(fs.readFileSync(runtimePath, "utf8")) as unknown;
+      const parsed = BrowserRuntimeStateSchema.safeParse(raw);
+      if (parsed.success) {
+        state = parsed.data;
+      } else if (typeof raw === "object" && raw !== null) {
+        const maybePid = (raw as Record<string, unknown>).pid;
+        if (typeof maybePid === "number" && Number.isInteger(maybePid) && maybePid > 0) {
+          salvagedPid = maybePid;
+        }
+      }
+    } catch {
+      state = null;
+    }
+
+    if (state) {
+      const ws = await probeOwnedCdpEndpoint(state, 600);
+      if (ws !== null || isProcessAlive(state.pid)) {
+        activeProfileIds.add(profileId);
+        continue;
+      }
+    } else if (salvagedPid !== null && isProcessAlive(salvagedPid)) {
+      // Ambiguous/partially malformed runtime file with a live PID: treat conservatively.
+      activeProfileIds.add(profileId);
+      continue;
+    }
+
+    staleRuntimeProfileIds.push(profileId);
+    if (remove) {
+      try {
+        fs.rmSync(runtimePath, { force: true });
+        cleanedProfileIds.push(profileId);
+      } catch {
+        // Leave intact if the OS holds an active handle.
+      }
+    }
+  }
+
+  // Step 2: Inspect profile directories for orphaned Chromium lock files when no live browser owns them.
+  for (const entry of entries) {
+    if (!entry.isDirectory()) {
+      continue;
+    }
+    profileCount += 1;
+    const profileId = entry.name;
+    if (activeProfileIds.has(profileId)) {
+      continue;
+    }
+
+    const profileDir = path.join(profilesRoot, profileId);
+    if (await isDevToolsPortLive(profileDir)) {
+      activeProfileIds.add(profileId);
+      continue;
+    }
+
+    for (const lockName of STALE_LOCK_NAMES) {
+      const lockPath = path.join(profileDir, lockName);
+      if (!fs.existsSync(lockPath)) {
+        continue;
+      }
+      staleLockPaths.push(lockPath);
+      if (remove) {
+        try {
+          fs.rmSync(lockPath, { force: true });
+          cleanedLockPaths.push(lockPath);
+        } catch {
+          // File is actively locked by an OS process; leave it untouched.
+        }
+      }
+    }
+  }
+
+  return {
+    profileCount,
+    activeProfileIds: Array.from(activeProfileIds).sort(),
+    staleRuntimeProfileIds,
+    staleLockPaths,
+    cleanedProfileIds,
+    cleanedLockPaths,
+  };
+}
+
+/**
+ * Detect and clean stale `.runtime.json` files and Chromium profile lock indicators
+ * strictly when no live browser owns that profile.
+ */
+export async function cleanupStaleLocks(
+  homeDir: string
+): Promise<{ cleanedProfileIds: string[]; staleLockPaths: string[] }> {
+  const report = await inspectStaleProfileLocks(homeDir, { remove: true });
+  return {
+    cleanedProfileIds: report.cleanedProfileIds,
+    staleLockPaths: report.cleanedLockPaths,
+  };
+}
+
+/**
+ * Manages detached per-profile Chromium processes and Playwright CDP connections.
+ * Separating process ownership from CDP connections allows daemon restarts to
+ * reattach without terminating authenticated browser sessions.
+ */
+export class ProfileBrowserLauncher {
+  private readonly homeDir: string;
+  private readonly handles = new Map<string, AttachedBrowserHandle>();
+  private readonly onDisconnectCallbacks = new Set<(profileId: string) => void>();
+  private readonly inFlightLaunches = new Map<string, Promise<BrowserRuntimeState>>();
+  private readonly inFlightAttaches = new Map<string, Promise<BrowserRuntimeState | null>>();
+
+  constructor(homeDir: string) {
+    this.homeDir = path.resolve(homeDir);
+  }
+
+  public onProfileDisconnected(callback: (profileId: string) => void): () => void {
+    this.onDisconnectCallbacks.add(callback);
+    return () => {
+      this.onDisconnectCallbacks.delete(callback);
+    };
+  }
+
+  public getAttachedHandle(profileId: string): AttachedBrowserHandle | null {
+    const safeId = assertSafeProfileId(profileId);
+    const existing = this.handles.get(safeId);
+    if (!existing) {
+      return null;
+    }
+    if (!existing.browser.isConnected()) {
+      this.handles.delete(safeId);
+      return null;
+    }
+    return existing;
+  }
+
+  /**
+   * Launch a detached Chromium process dedicated to `profileId`, or seamlessly
+   * reattach if a live browser is already serving that profile.
+   * Deduplicates concurrent launches per profileId to avoid duplicate processes on one userDataDir.
+   */
+  public async launchProfile(
+    profileId: string,
+    options?: LaunchProfileOptions,
+    profileDirOverride?: string
+  ): Promise<BrowserRuntimeState> {
+    const safeId = assertSafeProfileId(profileId);
+    const pendingLaunch = this.inFlightLaunches.get(safeId);
+    if (pendingLaunch) {
+      return pendingLaunch;
+    }
+
+    const launchPromise = this.launchProfileInternal(safeId, options, profileDirOverride).finally(
+      () => {
+        if (this.inFlightLaunches.get(safeId) === launchPromise) {
+          this.inFlightLaunches.delete(safeId);
+        }
+      }
+    );
+    this.inFlightLaunches.set(safeId, launchPromise);
+    return launchPromise;
+  }
+
+  private async launchProfileInternal(
+    safeId: string,
+    options?: LaunchProfileOptions,
+    profileDirOverride?: string
+  ): Promise<BrowserRuntimeState> {
+    // Reuse an already-running browser for this profile instead of spawning duplicates.
+    const existing = await this.attachProfile(safeId);
+    if (existing) {
+      return existing;
+    }
+
+    const browserInfo = discoverBrowser();
+    if (!browserInfo) {
+      throw new HansonError(
+        "BROWSER_UNAVAILABLE",
+        "No supported Chromium, Chrome, or Edge browser binary was found"
+      );
+    }
+
+    if (options?.initialUrl) {
+      parseCanonicalOrigin(options.initialUrl);
+    }
+
+    const profileDir = profileDirOverride
+      ? path.resolve(profileDirOverride)
+      : getProfileDir(safeId, this.homeDir);
+    fs.mkdirSync(profileDir, { recursive: true });
+
+    const cdpPort = await allocateFreeLoopbackPort();
+    // Headed Chromium exits immediately on Linux without a display server, so default to
+    // headless there when the caller did not choose explicitly.
+    const displayless =
+      process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
+    const headless = options?.headless ?? displayless;
+    const args = [
+      `--user-data-dir=${profileDir}`,
+      `--remote-debugging-address=${CDP_HOST}`,
+      `--remote-debugging-port=${cdpPort}`,
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-background-networking",
+      "--disable-background-timer-throttling",
+      "--disable-backgrounding-occluded-windows",
+      "--disable-renderer-backgrounding",
+      "--disable-ipc-flooding-protection",
+      "--disable-hang-monitor",
+      "--disable-features=AvoidCorsURLLoaderRestartOnRedirect,TcpPortRandomizationWin",
+      "--disable-sync",
+      "--disable-default-apps",
+    ];
+
+    // Prevent Chrome for Testing 159+ main-thread profiler crashes and elevated-runner relaunches on Windows.
+    if (process.platform === "win32") {
+      args.push("--disable-stack-profiler", "--do-not-de-elevate");
+    }
+
+    if (headless) {
+      args.push("--headless=new", "--disable-gpu");
+      if (process.platform === "darwin") {
+        // Avoid macOS Keychain GUI prompts stalling headless browser sessions.
+        args.push("--use-mock-keychain", "--password-store=basic");
+      } else if (process.platform === "linux") {
+        // Avoid /dev/shm exhaustion and D-Bus/keyring cold-start stalls on headless Linux hosts/CI.
+        args.push("--disable-dev-shm-usage", "--password-store=basic");
+      }
+    }
+
+    // Ubuntu 24.04 AppArmor restricts unprivileged userns for Chrome for Testing in CI/containers.
+    // Keep the OS sandbox enabled by default on desktop Linux unless CI headless or explicitly opted in.
+    if (
+      process.platform === "linux" &&
+      (process.env.HANSONHUB_BROWSER_NO_SANDBOX === "1" || (headless && process.env.CI === "true"))
+    ) {
+      args.push("--no-sandbox", "--disable-setuid-sandbox");
+    }
+    args.push(options?.initialUrl ?? "about:blank");
+
+    let exitedEarly = false;
+    const child = spawn(browserInfo.executablePath, args, {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    child.once("exit", () => {
+      exitedEarly = true;
+    });
+    child.unref();
+
+    const pid = child.pid;
+    if (!pid) {
+      throw new HansonError("BROWSER_UNAVAILABLE", "Failed to spawn Chromium browser process");
+    }
+
+    const wsEndpoint = await this.waitForCdpReady(cdpPort, () => exitedEarly);
+    if (!wsEndpoint) {
+      await forceKillProcessTree(pid);
+      throw new HansonError(
+        "BROWSER_UNAVAILABLE",
+        "Timed out waiting for Chromium CDP endpoint to become ready"
+      );
+    }
+
+    const state: BrowserRuntimeState = {
+      profileId: safeId,
+      pid,
+      cdpPort,
+      wsEndpoint,
+      executablePath: browserInfo.executablePath,
+      headless,
+      startedAt: new Date().toISOString(),
+    };
+
+    const runtimePath = getBrowserRuntimePath(safeId, this.homeDir);
+    writeRuntimeStateAtomic(runtimePath, state);
+
+    await this.connectAndCache(safeId, state);
+    return state;
+  }
+
+  /**
+   * Attach to an external unmanaged Chromium instance listening on a loopback CDP URL
+   * without spawning or assuming process-kill ownership over the user's browser.
+   */
+  public async attachExternalCdp(
+    profileId: string,
+    cdpUrl: string
+  ): Promise<BrowserRuntimeState | null> {
+    const safeId = assertSafeProfileId(profileId);
+    const cached = this.getAttachedHandle(safeId);
+    if (cached) {
+      return cached.state;
+    }
+
+    let wsEndpoint = cdpUrl.trim();
+    let cdpPort = 9222;
+    try {
+      const parsed = new URL(wsEndpoint);
+      if (parsed.port) {
+        cdpPort = Number(parsed.port);
+      }
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        const probeRes = await fetch(`${wsEndpoint.replace(/\/+$/, "")}/json/version`, {
+          signal: AbortSignal.timeout(CDP_PROBE_TIMEOUT_MS),
+        });
+        if (!probeRes.ok) {
+          return null;
+        }
+        const parsedJson = CdpVersionResponseSchema.safeParse(await probeRes.json());
+        if (!parsedJson.success) {
+          return null;
+        }
+        wsEndpoint = parsedJson.data.webSocketDebuggerUrl;
+      }
+    } catch {
+      return null;
+    }
+
+    const state: BrowserRuntimeState = {
+      profileId: safeId,
+      pid: 0,
+      cdpPort,
+      wsEndpoint,
+      executablePath: "external-cdp",
+      headless: false,
+      startedAt: new Date().toISOString(),
+    };
+
+    try {
+      await this.connectAndCache(safeId, state);
+      return state;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Disconnect only this daemon's Playwright CDP client for `profileId` without terminating
+   * the underlying Chromium process (used for unlinking unmanaged external profiles).
+   */
+  public async detachProfile(profileId: string): Promise<void> {
+    const safeId = assertSafeProfileId(profileId);
+    const handle = this.handles.get(safeId);
+    this.handles.delete(safeId);
+    if (handle) {
+      try {
+        if (handle.browser.isConnected()) {
+          await handle.browser.close();
+        }
+      } catch {
+        // Ignore already-closed connections.
+      }
+    }
+    for (const cb of this.onDisconnectCallbacks) {
+      cb(safeId);
+    }
+  }
+
+  /**
+   * Reattach to a running detached Chromium instance by reading `.runtime.json`,
+   * probing its loopback CDP endpoint, and connecting via `chromium.connectOverCDP`.
+   * Deduplicates concurrent attach calls per profileId to prevent leaking CDP handles.
+   */
+  public async attachProfile(profileId: string): Promise<BrowserRuntimeState | null> {
+    const safeId = assertSafeProfileId(profileId);
+    const cached = this.getAttachedHandle(safeId);
+    if (cached) {
+      return cached.state;
+    }
+
+    const pendingAttach = this.inFlightAttaches.get(safeId);
+    if (pendingAttach) {
+      return pendingAttach;
+    }
+
+    const attachPromise = this.attachProfileInternal(safeId).finally(() => {
+      if (this.inFlightAttaches.get(safeId) === attachPromise) {
+        this.inFlightAttaches.delete(safeId);
+      }
+    });
+    this.inFlightAttaches.set(safeId, attachPromise);
+    return attachPromise;
+  }
+
+  private async attachProfileInternal(safeId: string): Promise<BrowserRuntimeState | null> {
+    const persisted = readRuntimeState(safeId, this.homeDir);
+    if (!persisted) {
+      return null;
+    }
+
+    const liveWsEndpoint = await probeOwnedCdpEndpoint(persisted);
+    if (!liveWsEndpoint) {
+      return null;
+    }
+
+    await this.connectAndCache(safeId, persisted);
+    return persisted;
+  }
+
+  /**
+   * Report whether a profile's browser is alive and whether this daemon currently holds a CDP link.
+   */
+  public async getProfileRuntimeStatus(profileId: string): Promise<{
+    running: boolean;
+    attached: boolean;
+    runtime: BrowserRuntimeState | null;
+  }> {
+    const safeId = assertSafeProfileId(profileId);
+    const cached = this.getAttachedHandle(safeId);
+    if (cached) {
+      const ws = await probeCdpEndpoint(cached.state.cdpPort, 800);
+      if (ws !== null) {
+        return { running: true, attached: true, runtime: cached.state };
+      }
+      this.handles.delete(safeId);
+    }
+
+    const persisted = readRuntimeState(safeId, this.homeDir);
+    if (!persisted) {
+      return { running: false, attached: false, runtime: null };
+    }
+
+    const ws = await probeOwnedCdpEndpoint(persisted, 800);
+    if (!ws) {
+      return { running: false, attached: false, runtime: null };
+    }
+
+    return {
+      running: true,
+      attached: false,
+      runtime: persisted,
+    };
+  }
+
+  /**
+   * Enumerate all profiles that currently have a live, CDP-reachable Chromium process.
+   */
+  public async listActiveProfileIds(): Promise<string[]> {
+    const profilesRoot = getProfilesRootDir(this.homeDir);
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(profilesRoot, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+
+    const active: string[] = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith(".runtime.json")) {
+        continue;
+      }
+      const profileId = entry.name.slice(0, -".runtime.json".length);
+      const status = await this.getProfileRuntimeStatus(profileId).catch(() => null);
+      if (status?.running) {
+        active.push(profileId);
+      }
+    }
+    return active.sort();
+  }
+
+  /**
+   * Close all Playwright CDP client connections cleanly WITHOUT killing the detached
+   * Chromium processes so authenticated user sessions survive daemon restarts.
+   */
+  public async detachAll(): Promise<void> {
+    const handles = Array.from(this.handles.values());
+    this.handles.clear();
+
+    await Promise.all(
+      handles.map(async (handle) => {
+        try {
+          if (handle.browser.isConnected()) {
+            await handle.browser.close();
+          }
+        } catch {
+          // Connection may already be closing or dropped.
+        }
+      })
+    );
+  }
+
+  /**
+   * Explicitly terminate the Chromium process owned by `profileId` and delete `.runtime.json`.
+   */
+  public async stopProfileBrowser(profileId: string): Promise<boolean> {
+    const safeId = assertSafeProfileId(profileId);
+
+    // Let any in-flight launch or attach settle first so it cannot publish a runtime record
+    // or cache a handle after this stop returns.
+    await Promise.allSettled([
+      this.inFlightLaunches.get(safeId),
+      this.inFlightAttaches.get(safeId),
+    ]);
+
+    const runtimePath = getBrowserRuntimePath(safeId, this.homeDir);
+    const cached = this.handles.get(safeId);
+    const persisted = cached?.state ?? readRuntimeState(safeId, this.homeDir);
+    this.handles.delete(safeId);
+
+    let stopped = false;
+    // Only a PID whose CDP endpoint answered with our exact browser GUID is known to be ours.
+    let verifiedLive = false;
+    let cdpStatus: OwnedCdpProbeResult["status"] = "unreachable";
+
+    // Attempt graceful shutdown over CDP first so Chromium flushes cookies/storage cleanly.
+    // Do not mark `stopped = true` until process exit is actually observed below.
+    if (cached && cached.browser.isConnected()) {
+      verifiedLive = true;
+      cdpStatus = "owned";
+      try {
+        const browserCdp = await cached.browser.newBrowserCDPSession();
+        await browserCdp.send("Browser.close");
+      } catch {
+        // Fall through to PID verification/termination below.
+      }
+      await cached.browser.close().catch(() => {});
+    } else if (persisted) {
+      const probe = await probeOwnedCdpStatus(persisted, 800);
+      cdpStatus = probe.status;
+      if (probe.status === "owned") {
+        verifiedLive = true;
+        try {
+          const tempBrowser = await chromium.connectOverCDP(probe.wsEndpoint, { timeout: 3_000 });
+          const browserCdp = await tempBrowser.newBrowserCDPSession();
+          await browserCdp.send("Browser.close");
+          await tempBrowser.close().catch(() => {});
+        } catch {
+          // Fall through to PID verification/termination below.
+        }
+      }
+    }
+
+    if (verifiedLive && persisted?.pid) {
+      const exited = await waitForProcessExit(persisted.pid, SHUTDOWN_WAIT_MS);
+      if (exited) {
+        stopped = true;
+      } else {
+        // Re-verify CDP ownership right before force-killing so a quickly recycled PID is never signaled.
+        const stillOwned = (await probeOwnedCdpEndpoint(persisted, 400)) !== null;
+        if (stillOwned) {
+          await forceKillProcessTree(persisted.pid);
+          stopped = await waitForProcessExit(persisted.pid, 2_000);
+        } else {
+          stopped = !isProcessAlive(persisted.pid);
+        }
+      }
+    }
+
+    // Keep `.runtime.json` if CDP was transiently unreachable while the PID is still alive so we
+    // don't lose track of a live browser; remove it once stopped, dead, or replaced on that port.
+    const safeToRemoveRuntime =
+      stopped ||
+      !persisted ||
+      cdpStatus === "different_browser" ||
+      !isProcessAlive(persisted.pid);
+    if (safeToRemoveRuntime && fs.existsSync(runtimePath)) {
+      fs.rmSync(runtimePath, { force: true });
+    }
+
+    for (const cb of this.onDisconnectCallbacks) {
+      cb(safeId);
+    }
+
+    if (!safeToRemoveRuntime) {
+      throw new HansonError(
+        "INTERNAL_ERROR",
+        `Unable to confirm Chromium shutdown for profile "${safeId}"`
+      );
+    }
+
+    return stopped;
+  }
+
+  public async cleanupStaleLocks(): Promise<{
+    cleanedProfileIds: string[];
+    staleLockPaths: string[];
+  }> {
+    return cleanupStaleLocks(this.homeDir);
+  }
+
+  private async waitForCdpReady(
+    cdpPort: number,
+    hasExitedEarly: () => boolean
+  ): Promise<string | null> {
+    const deadline = Date.now() + CDP_LAUNCH_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      if (hasExitedEarly()) {
+        return null;
+      }
+      const ws = await probeCdpEndpoint(cdpPort, 1_000);
+      if (ws) {
+        return ws;
+      }
+      await Bun.sleep(CDP_POLL_INTERVAL_MS);
+    }
+    return null;
+  }
+
+  private async connectAndCache(
+    profileId: string,
+    state: BrowserRuntimeState
+  ): Promise<AttachedBrowserHandle> {
+    const browser = await chromium.connectOverCDP(state.wsEndpoint, { timeout: 5_000 });
+    const context = browser.contexts()[0] ?? (await browser.newContext());
+    const handle: AttachedBrowserHandle = {
+      profileId,
+      browser,
+      context,
+      state,
+    };
+
+    this.handles.set(profileId, handle);
+    browser.once("disconnected", () => {
+      if (this.handles.get(profileId)?.browser === browser) {
+        this.handles.delete(profileId);
+        for (const cb of this.onDisconnectCallbacks) {
+          cb(profileId);
+        }
+      }
+    });
+
+    return handle;
+  }
+}

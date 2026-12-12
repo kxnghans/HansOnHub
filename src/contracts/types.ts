@@ -1,0 +1,406 @@
+import type { RelayStatusSummary } from "./relay";
+
+/**
+ * Shared domain contracts for HansOnHub Phase 1 local MVP.
+ * Keep all types strictly UI-independent and free of sensitive browser payloads
+ * (cookies, raw tokens, form secrets) unless explicitly scoped to a one-time return DTO.
+ */
+
+export type InteractMode = "deny" | "approve" | "allow";
+
+export type ProfileBrowseMode = "locked" | "open_browsing";
+
+export type ClientScopeMode = "none" | "some" | "all_non_protected";
+
+export type PermissionTier = "auto" | "ask" | "block";
+
+export type ActionCategory =
+  | "read"
+  | "click"
+  | "fill"
+  | "select"
+  | "press"
+  | "submit"
+  | "wait"
+  | "dialog"
+  | "upload"
+  | "download"
+  | "password_change"
+  | "account_delete";
+
+export type ActionRuleMap = Partial<Record<ActionCategory, PermissionTier>>;
+
+export type ApprovalStatus = "pending" | "approved" | "denied" | "consumed" | "expired";
+
+export type AuditDecision = "allow" | "deny" | "pending_approval" | "error";
+
+export type SessionHealthStatus =
+  | "authenticated"
+  | "needs_reauth"
+  | "browser_stopped"
+  | "unknown";
+
+export type InteractActionType =
+  | "click"
+  | "fill"
+  | "select"
+  | "press"
+  | "submit"
+  | "wait"
+  | "dialog"
+  | "upload_file"
+  | "capture_download";
+
+export type NetworkResourceType =
+  | "document"
+  | "sub_frame"
+  | "stylesheet"
+  | "script"
+  | "image"
+  | "font"
+  | "xhr"
+  | "fetch"
+  | "websocket"
+  | "eventsource"
+  | "media"
+  | "ping"
+  | "other";
+
+export type BrowserKind = "playwright-chromium" | "chrome" | "edge" | "chromium" | "custom";
+
+export interface ProfileRecord {
+  id: string;
+  name: string;
+  userDataDir: string;
+  createdAt: string;
+  updatedAt: string;
+  autoLaunch?: boolean;
+  isProtected?: boolean;
+  browseMode?: ProfileBrowseMode;
+  stagingEnabled?: boolean;
+  unmanaged?: boolean;
+  cdpUrl?: string | null;
+}
+
+/** Public client metadata; token hashes and plaintext tokens are never included here. */
+export interface ClientRecord {
+  id: string;
+  name: string;
+  tokenPrefix: string;
+  createdAt: string;
+  revokedAt: string | null;
+  scopeMode?: ClientScopeMode;
+}
+
+/** Returned once when creating or rotating a client token; callers must store the token securely. */
+export interface CreatedClientResult {
+  client: ClientRecord;
+  token: string;
+}
+
+export interface OriginPolicyRecord {
+  id: string;
+  clientId: string;
+  profileId: string;
+  origin: string;
+  readAllowed: boolean;
+  interactMode: InteractMode;
+  actionRules?: ActionRuleMap;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt: string | null;
+  revokedAt: string | null;
+}
+
+export interface CompanionPreset {
+  id: string;
+  name: string;
+  description: string;
+  primaryOrigin: string;
+  companionOrigins: readonly string[];
+  defaultInteractMode: InteractMode;
+}
+
+/**
+ * Single-use write approval bound to one client, profile, origin, action, and target hash.
+ * Prevents cross-client or cross-action replay once approved and consumed.
+ */
+export interface WriteApprovalRecord {
+  id: string;
+  clientId: string;
+  profileId: string;
+  origin: string;
+  actionType: InteractActionType;
+  targetSummary: string;
+  targetHash: string;
+  status: ApprovalStatus;
+  createdAt: string;
+  expiresAt: string;
+  decidedAt: string | null;
+  consumedAt: string | null;
+}
+
+/**
+ * Minimal audit record honoring the data boundary:
+ * origin is scheme+host+port only; paths, query strings, tokens, and page text are excluded.
+ */
+export interface AuditLogRecord {
+  id: string;
+  ts: string;
+  clientId: string | null;
+  profileId: string | null;
+  action: string;
+  origin: string | null;
+  decision: AuditDecision;
+  reasonCode: string;
+}
+
+export interface NodeSettings {
+  telemetryEnabled: boolean;
+  paused?: boolean;
+  defaultActionRules?: ActionRuleMap;
+  updatedAt: string;
+}
+
+export interface DaemonState {
+  pid: number;
+  host: string;
+  port: number;
+  startedAt: string;
+  version: string;
+  homeDir: string;
+}
+
+/** Persisted per-profile CDP endpoint metadata so daemon restarts can reattach to Chromium. */
+export interface BrowserRuntimeState {
+  profileId: string;
+  pid: number;
+  cdpPort: number;
+  wsEndpoint: string;
+  executablePath: string;
+  headless: boolean;
+  startedAt: string;
+}
+
+export interface DiscoveredBrowser {
+  executablePath: string;
+  kind: BrowserKind;
+  version: string | null;
+}
+
+export interface PolicyDecision {
+  allowed: boolean;
+  requiresApproval: boolean;
+  reasonCode: string;
+  policyId: string | null;
+  origin: string | null;
+}
+
+export interface LaunchProfileOptions {
+  headless?: boolean;
+  initialUrl?: string;
+}
+
+export interface NavigateResult {
+  url: string;
+  origin: string;
+  title: string;
+  httpStatus: number | null;
+  authStatus: SessionHealthStatus;
+}
+
+export interface PopupTabSummary {
+  index: number;
+  url: string;
+  origin: string;
+  title: string;
+}
+
+export interface DownloadReceipt {
+  filename: string;
+  bytes: number;
+  sha256: string;
+  stagingRelativePath: string;
+}
+
+export interface DialogReceipt {
+  action: "accept" | "dismiss";
+  handled: boolean;
+  armed: boolean;
+  dialogType?: string;
+  message?: string;
+}
+
+export interface ReadPageOptions {
+  maxTextChars?: number;
+  maxSnapshotChars?: number;
+  includeSnapshot?: boolean;
+  popupIndex?: number;
+}
+
+export interface ReadPageResult {
+  url: string;
+  origin: string;
+  title: string;
+  authStatus: SessionHealthStatus;
+  text: string;
+  accessibilitySnapshot: string | null;
+  truncated: boolean;
+  untrustedContentNotice: string;
+  openPopups?: PopupTabSummary[];
+}
+
+export interface ScreenshotOptions {
+  format?: "png" | "jpeg";
+  quality?: number;
+  maxBytes?: number;
+}
+
+export interface ScreenshotResult {
+  url: string;
+  origin: string;
+  mimeType: "image/png" | "image/jpeg";
+  base64: string;
+  byteLength: number;
+  width: number;
+  height: number;
+}
+
+export interface SessionStatusResult {
+  profileId: string;
+  browserRunning: boolean;
+  attached: boolean;
+  activeUrl: string | null;
+  activeOrigin: string | null;
+  status: SessionHealthStatus;
+  operatorMessage: string;
+}
+
+export interface InteractAction {
+  type: InteractActionType;
+  selector: string;
+  value?: string;
+  key?: string;
+  approvalId?: string;
+  timeoutMs?: number;
+  waitUntil?: "load" | "domcontentloaded" | "networkidle";
+  dialogAction?: "accept" | "dismiss";
+  stagingPath?: string;
+  maxBytes?: number;
+  popupIndex?: number;
+}
+
+export interface InteractResult {
+  executed: boolean;
+  status: "executed" | "approval_required" | "denied";
+  approvalId?: string;
+  dashboardUrl?: string;
+  url: string;
+  origin: string;
+  reasonCode: string;
+  message: string;
+  downloadReceipt?: DownloadReceipt;
+  dialogReceipt?: DialogReceipt;
+  openPopups?: PopupTabSummary[];
+}
+
+export interface ProfileVisibilitySummary {
+  profile: ProfileRecord;
+  browserRunning: boolean;
+  allowedOrigins: Array<{
+    origin: string;
+    readAllowed: boolean;
+    interactMode: InteractMode;
+  }>;
+}
+
+/** Bounded summary of a denied subresource or companion origin for operator review. */
+export interface BlockedOriginSummary {
+  clientId: string;
+  profileId: string;
+  origin: string;
+  resourceTypes: NetworkResourceType[];
+  count: number;
+  lastSeenAt: string;
+}
+
+export type DoctorCheckStatus = "ok" | "warn" | "fail";
+
+export type ScalarDetailValue = string | number | boolean | null;
+
+export interface DoctorCheck {
+  name: string;
+  status: DoctorCheckStatus;
+  summary: string;
+  details?: Record<string, ScalarDetailValue>;
+}
+
+export interface DoctorReport {
+  ok: boolean;
+  checkedAt: string;
+  runtime: {
+    bunVersion: string;
+    platform: string;
+    homeDir: string;
+  };
+  checks: DoctorCheck[];
+}
+
+export interface PrivacyExport {
+  exportedAt: string;
+  homeDir: string;
+  settings: NodeSettings;
+  profiles: ProfileRecord[];
+  clients: ClientRecord[];
+  policies: OriginPolicyRecord[];
+  approvals: WriteApprovalRecord[];
+  auditLogs: AuditLogRecord[];
+  dataBoundaryNote: string;
+}
+
+export interface DaemonStatusResponse {
+  ok: boolean;
+  version: string;
+  pid: number;
+  host: string;
+  port: number;
+  startedAt: string;
+  uptimeSeconds: number;
+  rssBytes: number;
+  browserDiscovery: DiscoveredBrowser | null;
+  profilesCount: number;
+  activeBrowsersCount: number;
+  clientsCount: number;
+  activePoliciesCount: number;
+  pendingApprovalsCount: number;
+  paused?: boolean;
+  relay?: RelayStatusSummary;
+}
+
+export type CliInvocationMode = "source_checkout" | "compiled_binary" | "installed_cli";
+
+export interface CliInvocation {
+  mode: CliInvocationMode;
+  command: string;
+  baseArgs: string[];
+  displayCommand: string;
+}
+
+export interface OnboardingConfigResponse {
+  mcpHttpUrl: string;
+  dashboardUrl: string;
+  stdioCommand: string;
+  stdioConfig: {
+    mode: CliInvocationMode;
+    command: string;
+    args: string[];
+  };
+  guidance: {
+    token: string;
+    clientId: string;
+  };
+  snippets: {
+    streamableHttpJson: string;
+    stdioJson: string;
+  };
+}

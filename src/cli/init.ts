@@ -1,0 +1,357 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  HANSON_DEFAULT_HOST,
+  buildOnboardingConfig,
+  getAdminTokenPath,
+  type CliInvocation,
+  type ClientRecord,
+  type OnboardingConfigResponse,
+  type OriginPolicyRecord,
+} from "../contracts/index.ts";
+import type { HansonAdminClient } from "./client.ts";
+
+const DEFAULT_PROFILE_ID = "default";
+const DEFAULT_PROFILE_NAME = "Default Guest Profile";
+const DEFAULT_CLIENT_NAME = "local-guest-client";
+
+export type SupportedAiClientKind = "claude_code" | "cursor" | "codex";
+
+export interface DetectedAiClient {
+  id: SupportedAiClientKind;
+  label: string;
+  configPath: string;
+  detected: boolean;
+  action: "written" | "detected_only" | "skipped_invalid";
+}
+
+export interface RunInitOptions {
+  homeDir: string;
+  port: number;
+  auto: boolean;
+  origin?: string;
+  openDashboard: boolean;
+  env?: NodeJS.ProcessEnv;
+  userHome?: string;
+  client: HansonAdminClient;
+  ensureDaemon: () => Promise<boolean>;
+  openBrowser?: (url: string) => void;
+  cliInvocation?: CliInvocation;
+}
+
+export interface InitResult {
+  daemonStarted: boolean;
+  port: number;
+  profileId: string;
+  client: ClientRecord;
+  tokenCreated: boolean;
+  oneTimeToken?: string;
+  grantedPolicy: OriginPolicyRecord | null;
+  dashboardBootstrapUrl: string;
+  onboarding: OnboardingConfigResponse;
+  aiClients: DetectedAiClient[];
+  checklist: string[];
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readAdminTokenSafe(homeDir: string): string | null {
+  const tokenPath = getAdminTokenPath(homeDir);
+  if (!fs.existsSync(tokenPath)) {
+    return null;
+  }
+  const token = fs.readFileSync(tokenPath, "utf8").trim();
+  return token.length > 0 ? token : null;
+}
+
+function quoteTomlString(value: string): string {
+  return JSON.stringify(value);
+}
+
+/** Detect locally installed AI MCP clients (Claude Code, Cursor, Codex) under `userHome`. */
+export function detectInstalledAiClients(userHome: string = os.homedir()): Array<{
+  id: SupportedAiClientKind;
+  label: string;
+  configPath: string;
+  detected: boolean;
+}> {
+  const claudeConfig = path.join(userHome, ".claude.json");
+  const claudeDir = path.join(userHome, ".claude");
+
+  const cursorConfig = path.join(userHome, ".cursor", "mcp.json");
+  const cursorDir = path.join(userHome, ".cursor");
+
+  const codexConfig = path.join(userHome, ".codex", "config.toml");
+  const codexDir = path.join(userHome, ".codex");
+
+  return [
+    {
+      id: "claude_code",
+      label: "Claude Code",
+      configPath: claudeConfig,
+      detected: fs.existsSync(claudeConfig) || fs.existsSync(claudeDir),
+    },
+    {
+      id: "cursor",
+      label: "Cursor",
+      configPath: cursorConfig,
+      detected: fs.existsSync(cursorConfig) || fs.existsSync(cursorDir),
+    },
+    {
+      id: "codex",
+      label: "Codex",
+      configPath: codexConfig,
+      detected: fs.existsSync(codexConfig) || fs.existsSync(codexDir),
+    },
+  ];
+}
+
+/**
+ * Safely merge the `hansonhub` stdio MCP server entry into a JSON client config file
+ * (`~/.claude.json` or `~/.cursor/mcp.json`) without modifying other servers or keys.
+ */
+function writeJsonMcpEntry(
+  filePath: string,
+  command: string,
+  args: readonly string[]
+): "written" | "skipped_invalid" {
+  let root: Record<string, unknown> = {};
+  if (fs.existsSync(filePath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+      if (!isPlainRecord(parsed)) {
+        return "skipped_invalid";
+      }
+      root = { ...parsed };
+    } catch {
+      return "skipped_invalid";
+    }
+  }
+
+  const existingServers = root.mcpServers;
+  if (existingServers !== undefined && !isPlainRecord(existingServers)) {
+    return "skipped_invalid";
+  }
+
+  const nextServers: Record<string, unknown> = {
+    ...(isPlainRecord(existingServers) ? existingServers : {}),
+    hansonhub: {
+      command,
+      args: [...args],
+    },
+  };
+  delete nextServers.hanson;
+
+  root.mcpServers = nextServers;
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, `${JSON.stringify(root, null, 2)}\n`, "utf8");
+  return "written";
+}
+
+/**
+ * Safely upsert the `[mcp_servers.hansonhub]` section in Codex `~/.codex/config.toml`
+ * while preserving all other TOML tables and keys untouched.
+ */
+function writeCodexTomlEntry(
+  filePath: string,
+  command: string,
+  args: readonly string[]
+): "written" | "skipped_invalid" {
+  const newSection = [
+    "[mcp_servers.hansonhub]",
+    `command = ${quoteTomlString(command)}`,
+    `args = [${args.map(quoteTomlString).join(", ")}]`,
+  ].join("\n");
+
+  let existing = "";
+  if (fs.existsSync(filePath)) {
+    try {
+      existing = fs.readFileSync(filePath, "utf8");
+    } catch {
+      return "skipped_invalid";
+    }
+  }
+
+  const lines = existing.length > 0 ? existing.split(/\r?\n/) : [];
+  const startIdx = lines.findIndex((line) => /^\s*\[mcp_servers\.hansonhub\]\s*$/.test(line));
+
+  let nextContent: string;
+  if (startIdx >= 0) {
+    let endIdx = lines.length;
+    for (let i = startIdx + 1; i < lines.length; i += 1) {
+      if (/^\s*\[/.test(lines[i] ?? "")) {
+        endIdx = i;
+        break;
+      }
+    }
+    const before = lines.slice(0, startIdx);
+    const after = lines.slice(endIdx);
+    const merged = [...before, ...newSection.split("\n"), ...after];
+    nextContent = `${merged.join("\n").replace(/\n+$/, "")}\n`;
+  } else if (existing.trim().length === 0) {
+    nextContent = `${newSection}\n`;
+  } else {
+    nextContent = `${existing.trimEnd()}\n\n${newSection}\n`;
+  }
+
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, nextContent, "utf8");
+  return "written";
+}
+
+/**
+ * Orchestrate `hansonhub init [--auto] [--origin <url>] [--port <n>] [--no-open] [--json]`:
+ * boots the daemon, ensures a default profile + active MCP client, optionally grants read-only
+ * origin access, detects/writes AI client MCP configs, and prepares the 30-second checklist.
+ */
+export async function runInit(options: RunInitOptions): Promise<InitResult> {
+  const env = options.env ?? process.env;
+  const userHome = options.userHome ?? os.homedir();
+
+  const daemonStarted = await options.ensureDaemon();
+
+  const profiles = await options.client.listProfiles();
+  const activeProfile =
+    profiles[0] ??
+    (await options.client.createProfile({
+      id: DEFAULT_PROFILE_ID,
+      name: DEFAULT_PROFILE_NAME,
+    }));
+
+  const existingClients = (await options.client.listClients()).filter((c) => c.revokedAt === null);
+  let activeClient: ClientRecord;
+  let oneTimeToken: string | undefined;
+
+  if (existingClients[0]) {
+    activeClient = existingClients[0];
+  } else {
+    const created = await options.client.createClient(DEFAULT_CLIENT_NAME);
+    activeClient = created.client;
+    oneTimeToken = created.token;
+  }
+
+  let grantedPolicy: OriginPolicyRecord | null = null;
+  if (options.origin) {
+    grantedPolicy = await options.client.grantPolicy({
+      clientId: activeClient.id,
+      profileId: activeProfile.id,
+      origin: options.origin,
+      readAllowed: true,
+      interactMode: "deny",
+    });
+  }
+
+  const onboarding = buildOnboardingConfig({
+    port: options.port,
+    clientId: activeClient.id,
+    oneTimeToken,
+    cliInvocation: options.cliInvocation,
+  });
+
+  const detected = detectInstalledAiClients(userHome);
+  const aiClients: DetectedAiClient[] = [];
+
+  for (const item of detected) {
+    if (!item.detected) {
+      continue;
+    }
+    if (!options.auto) {
+      aiClients.push({ ...item, action: "detected_only" });
+      continue;
+    }
+    const writeResult =
+      item.id === "codex"
+        ? writeCodexTomlEntry(item.configPath, onboarding.stdioConfig.command, onboarding.stdioConfig.args)
+        : writeJsonMcpEntry(item.configPath, onboarding.stdioConfig.command, onboarding.stdioConfig.args);
+    aiClients.push({ ...item, action: writeResult });
+  }
+
+  const adminToken = readAdminTokenSafe(options.homeDir);
+  const dashboardBootstrapUrl = adminToken
+    ? `http://${HANSON_DEFAULT_HOST}:${options.port}/?token=${encodeURIComponent(adminToken)}`
+    : `http://${HANSON_DEFAULT_HOST}:${options.port}/`;
+
+  const grantStep = grantedPolicy
+    ? `Read-only access already granted for ${grantedPolicy.origin} on profile "${activeProfile.id}".`
+    : `Grant read-only site access: hansonhub allow ${activeClient.id} ${activeProfile.id} https://your-site.example.com`;
+
+  const checklist = [
+    `1. Launch your browser profile and sign into your target site: hansonhub profile launch ${activeProfile.id}`,
+    `2. ${grantStep}`,
+    "3. Restart/reload your AI client and run hanson_list_profiles -> hanson_navigate -> hanson_read_page.",
+    `4. Open the local Dashboard (${onboarding.dashboardUrl}) to review policies, blocked origins, and approvals.`,
+    "5. Optional: keep your node online across terminal closes and reboots: hansonhub service install",
+  ];
+
+  if (options.openDashboard && env.CI !== "true" && options.openBrowser) {
+    options.openBrowser(dashboardBootstrapUrl);
+  }
+
+  return {
+    daemonStarted,
+    port: options.port,
+    profileId: activeProfile.id,
+    client: activeClient,
+    tokenCreated: oneTimeToken !== undefined,
+    ...(oneTimeToken !== undefined ? { oneTimeToken } : {}),
+    grantedPolicy,
+    dashboardBootstrapUrl,
+    onboarding,
+    aiClients,
+    checklist,
+  };
+}
+
+/** Render a concise human-readable `hansonhub init` summary and 30-second first-read checklist. */
+export function formatInitHuman(result: InitResult): string {
+  const lines: string[] = [
+    "HansOnHub Init — Ready",
+    `Daemon:     ${result.daemonStarted ? "started" : "already running"} on http://${HANSON_DEFAULT_HOST}:${result.port}`,
+    `Profile:    ${result.profileId}`,
+    `Client:     ${result.client.name} (${result.client.id})`,
+    `Dashboard:  ${result.dashboardBootstrapUrl}`,
+  ];
+
+  if (result.grantedPolicy) {
+    lines.push(
+      `Grant:      ${result.grantedPolicy.origin} (read=allow, interact=${result.grantedPolicy.interactMode})`
+    );
+  }
+
+  if (result.aiClients.length > 0) {
+    lines.push("", "Detected AI Clients:");
+    for (const client of result.aiClients) {
+      const statusNote =
+        client.action === "written"
+          ? "updated"
+          : client.action === "skipped_invalid"
+            ? "skipped (invalid config file)"
+            : "detected (re-run with --auto to write)";
+      lines.push(`  - ${client.label} (${client.configPath}): ${statusNote}`);
+    }
+  } else {
+    lines.push("", "Detected AI Clients: none found in home directory (copy the MCP snippet below)");
+  }
+
+  lines.push(
+    "",
+    `Stdio MCP config (${result.onboarding.stdioConfig.mode}):`,
+    result.onboarding.snippets.stdioJson,
+    "",
+    "Streamable HTTP MCP config:",
+    result.onboarding.snippets.streamableHttpJson
+  );
+
+  if (result.tokenCreated) {
+    lines.push("", "Notice: Save the new bearer token shown above. It is displayed ONCE.");
+  } else {
+    lines.push("", `Token help:  ${result.onboarding.guidance.token}`);
+    lines.push(`Client help: ${result.onboarding.guidance.clientId}`);
+  }
+
+  lines.push("", "30-Second First-Read Checklist:", ...result.checklist.map((step) => `  ${step}`));
+  return lines.join("\n");
+}

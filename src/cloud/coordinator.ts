@@ -1,0 +1,473 @@
+import os from "node:os";
+import type { CloudConfig, CloudRemotePolicy } from "../contracts/cloud";
+import type { IBrowserRuntime, IStateStore } from "../contracts/interfaces";
+import { SafeIdentifierSchema } from "../contracts/schemas";
+import type { BlockedOriginSummary } from "../contracts/types";
+import { redactSensitiveValue } from "../core/redaction";
+import { CLOUD_SYNC_GAP_HINT, inspectCloudEnv } from "./config";
+import type { RawControlPlaneSnapshotInput } from "./sanitizer";
+import { SupabaseControlPlaneClient } from "./sync";
+
+export const DEFAULT_CLOUD_SYNC_INTERVAL_MS = 30_000;
+
+export interface CloudSyncCoordinatorOptions {
+  config: CloudConfig | null;
+  accessToken?: string | null;
+  relaySecretConfigured?: boolean;
+  store: IStateStore;
+  browser: IBrowserRuntime;
+  daemonVersion: string;
+  nodeName?: string;
+  platform?: string;
+  intervalMs?: number;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+  runImmediately?: boolean;
+  getBlockedOrigins?: () => BlockedOriginSummary[];
+  onRemotePauseChange?: (paused: boolean) => void | Promise<void>;
+}
+
+export interface CloudSyncCycleResult {
+  synced: boolean;
+  skipped: boolean;
+  appliedDecisions: number;
+  appliedPolicies: number;
+  remotePaused: boolean | null;
+  syncedAt: string | null;
+  error: string | null;
+}
+
+export interface CloudCoordinatorStatus {
+  enabled: boolean;
+  running: boolean;
+  nodeId: string | null;
+  intervalMs: number;
+  lastSyncedAt: string | null;
+  lastError: string | null;
+  appliedDecisionsCount: number;
+  appliedPoliciesCount: number;
+  remotePaused: boolean | null;
+  syncGap: boolean;
+  syncGapHint: string | null;
+}
+
+/**
+ * Resolve opt-in cloud sync credentials from a merged environment object.
+ * Returns null unless Supabase URL, anon key, paired node ID, and operator access token
+ * are ALL configured, ensuring Guest Mode remains 100% offline.
+ */
+export function resolveCloudSyncCredentials(
+  env: NodeJS.ProcessEnv
+): { config: CloudConfig; accessToken: string } | null {
+  const inspection = inspectCloudEnv(env);
+  if (inspection.state !== "configured" || inspection.config.nodeId === null) {
+    return null;
+  }
+  const accessToken = (
+    env.HANSONHUB_ACCESS_TOKEN ??
+    env.HANSONHUB_CLOUD_ACCESS_TOKEN ??
+    ""
+  ).trim();
+  if (accessToken.length === 0) {
+    return null;
+  }
+  return { config: inspection.config, accessToken };
+}
+
+function scrubSyncError(err: unknown, secrets: readonly string[]): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  let cleaned = raw;
+  for (const secret of secrets) {
+    if (secret.length > 0) {
+      cleaned = cleaned.split(secret).join("[REDACTED]");
+    }
+  }
+  return redactSensitiveValue(cleaned).slice(0, 240);
+}
+
+/**
+ * Opt-in background coordinator that periodically pushes sanitized control-plane snapshots
+ * and reconciles remote cloud write-approval decisions into the local SQLite state store.
+ * Strictly inert (0 timers, 0 network calls) whenever cloud config, nodeId, or accessToken is absent.
+ */
+export class CloudSyncCoordinator {
+  private readonly config: CloudConfig | null;
+  private readonly accessToken: string | null;
+  private readonly store: IStateStore;
+  private readonly browser: IBrowserRuntime;
+  private readonly daemonVersion: string;
+  private readonly nodeName: string;
+  private readonly platform: string;
+  private readonly intervalMs: number;
+  private readonly runImmediately: boolean;
+  private readonly getBlockedOrigins?: () => BlockedOriginSummary[];
+  private readonly onRemotePauseChange?: (paused: boolean) => void | Promise<void>;
+  private readonly relaySecretConfigured: boolean;
+  private readonly client: SupabaseControlPlaneClient | null;
+
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private running = false;
+  private inFlight = false;
+  private lastSyncedAt: string | null = null;
+  private lastError: string | null = null;
+  private appliedDecisionsCount = 0;
+  private appliedPoliciesCount = 0;
+  private lastRemotePaused: boolean | null = null;
+
+  constructor(options: CloudSyncCoordinatorOptions) {
+    const trimmedToken = (options.accessToken ?? "").trim();
+    const isEnabled =
+      options.config !== null && options.config.nodeId !== null && trimmedToken.length > 0;
+
+    this.config = isEnabled ? options.config : null;
+    this.accessToken = isEnabled ? trimmedToken : null;
+    this.relaySecretConfigured = options.relaySecretConfigured === true;
+    this.store = options.store;
+    this.browser = options.browser;
+    this.daemonVersion = options.daemonVersion;
+    this.nodeName = (options.nodeName ?? os.hostname() ?? "hansonhub-node").trim() || "hansonhub-node";
+    this.platform = options.platform ?? process.platform;
+    this.intervalMs = Math.max(10, Math.floor(options.intervalMs ?? DEFAULT_CLOUD_SYNC_INTERVAL_MS));
+    this.runImmediately = options.runImmediately !== false;
+    this.getBlockedOrigins = options.getBlockedOrigins;
+    this.onRemotePauseChange = options.onRemotePauseChange;
+    this.client = isEnabled
+      ? new SupabaseControlPlaneClient(this.config, {
+          timeoutMs: options.timeoutMs,
+          fetchImpl: options.fetchImpl,
+        })
+      : null;
+  }
+
+  public get enabled(): boolean {
+    return this.config !== null && this.accessToken !== null && this.client !== null;
+  }
+
+  /** Return a secret-free status snapshot safe for diagnostics and tests. */
+  public getStatus(): CloudCoordinatorStatus {
+    const syncGap = this.relaySecretConfigured && this.accessToken === null;
+    return {
+      enabled: this.enabled,
+      running: this.running,
+      nodeId: this.config?.nodeId ?? null,
+      intervalMs: this.intervalMs,
+      lastSyncedAt: this.lastSyncedAt,
+      lastError: this.lastError,
+      appliedDecisionsCount: this.appliedDecisionsCount,
+      appliedPoliciesCount: this.appliedPoliciesCount,
+      remotePaused: this.lastRemotePaused,
+      syncGap,
+      syncGapHint: syncGap ? CLOUD_SYNC_GAP_HINT : null,
+    };
+  }
+
+  /** Start the bounded periodic sync loop (no-op in Guest Mode). */
+  public start(): void {
+    if (!this.enabled || this.running) {
+      return;
+    }
+    this.running = true;
+
+    if (this.runImmediately) {
+      void this.syncOnce();
+    }
+
+    this.timer = setInterval(() => {
+      void this.syncOnce();
+    }, this.intervalMs);
+
+    // Prevent the background timer from blocking graceful process shutdown.
+    if (typeof this.timer === "object" && this.timer !== null && "unref" in this.timer) {
+      (this.timer as NodeJS.Timeout).unref();
+    }
+  }
+
+  /** Stop the periodic sync loop immediately and cleanly. */
+  public stop(): void {
+    this.running = false;
+    if (this.timer !== null) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  /**
+   * Execute a single bounded push + pull reconciliation cycle.
+   * Never throws unhandled errors into the daemon event loop.
+   */
+  public async syncOnce(): Promise<CloudSyncCycleResult> {
+    if (!this.enabled || !this.config || !this.config.nodeId || !this.accessToken || !this.client) {
+      return {
+        synced: false,
+        skipped: true,
+        appliedDecisions: 0,
+        appliedPolicies: 0,
+        remotePaused: this.lastRemotePaused,
+        syncedAt: this.lastSyncedAt,
+        error: null,
+      };
+    }
+
+    if (this.inFlight) {
+      return {
+        synced: false,
+        skipped: true,
+        appliedDecisions: 0,
+        appliedPolicies: 0,
+        remotePaused: this.lastRemotePaused,
+        syncedAt: this.lastSyncedAt,
+        error: null,
+      };
+    }
+
+    this.inFlight = true;
+    const secrets = [this.config.supabaseAnonKey, this.accessToken];
+
+    try {
+      // Pull global account pause state, remote approval decisions, and cloud-managed policies
+      // BEFORE pushing local metadata so console revocations and global pauses apply immediately.
+      const remotePaused = await this.client.pullAccountPauseState(this.accessToken);
+      if (remotePaused !== null) {
+        await this.reconcileRemotePauseState(remotePaused);
+      }
+
+      const decisions = await this.client.pullApprovalDecisions(
+        this.accessToken,
+        this.config.nodeId
+      );
+      const remotePolicies = await this.client.pullRemotePolicies(
+        this.accessToken,
+        this.config.nodeId
+      );
+
+      let applied = 0;
+      for (const decision of decisions) {
+        const local = this.store.getApproval(decision.id);
+        if (!local || local.status !== "pending") {
+          continue;
+        }
+        // Verify exact local binding before applying a remote decision.
+        if (
+          local.clientId !== decision.clientId ||
+          local.profileId !== decision.profileId ||
+          local.origin !== decision.origin
+        ) {
+          continue;
+        }
+
+        try {
+          this.store.decideApproval(decision.id, decision.status);
+          this.store.appendAudit({
+            clientId: local.clientId,
+            profileId: local.profileId,
+            origin: local.origin,
+            action: "cloud.approval.reconcile",
+            decision: decision.status === "approved" ? "allow" : "deny",
+            reasonCode: "CLOUD_DECISION",
+          });
+          applied += 1;
+        } catch {
+          // Local approval may have expired or been decided concurrently; ignore safely.
+        }
+      }
+
+      const appliedPolicies = this.reconcileRemotePolicies(remotePolicies);
+
+      const snapshot = await this.buildRawSnapshot(this.config.nodeId);
+      const pushResult = await this.client.pushMetadataSnapshot(this.accessToken, snapshot);
+
+      this.appliedDecisionsCount += applied;
+      this.appliedPoliciesCount += appliedPolicies;
+      this.lastSyncedAt = pushResult.syncedAt ?? new Date().toISOString();
+      this.lastError = null;
+
+      return {
+        synced: pushResult.synced,
+        skipped: pushResult.skipped,
+        appliedDecisions: applied,
+        appliedPolicies,
+        remotePaused: this.lastRemotePaused,
+        syncedAt: this.lastSyncedAt,
+        error: null,
+      };
+    } catch (err) {
+      const safeError = scrubSyncError(err, secrets);
+      this.lastError = safeError;
+      return {
+        synced: false,
+        skipped: false,
+        appliedDecisions: 0,
+        appliedPolicies: 0,
+        remotePaused: this.lastRemotePaused,
+        syncedAt: this.lastSyncedAt,
+        error: safeError,
+      };
+    } finally {
+      this.inFlight = false;
+    }
+  }
+
+  /**
+   * Reconcile the Supabase `operator_accounts.nodes_paused` global kill switch down to
+   * the local state store and optional daemon pause callback whenever the state changes.
+   */
+  private async reconcileRemotePauseState(remotePaused: boolean): Promise<void> {
+    const storeWithPause = this.store as IStateStore & {
+      getPaused?: () => boolean;
+      setPaused?: (paused: boolean) => unknown;
+    };
+    const localPaused =
+      typeof storeWithPause.getPaused === "function" ? storeWithPause.getPaused() : null;
+    const changed =
+      this.lastRemotePaused !== remotePaused ||
+      (localPaused !== null && localPaused !== remotePaused);
+
+    this.lastRemotePaused = remotePaused;
+    if (!changed) {
+      return;
+    }
+
+    if (typeof storeWithPause.setPaused === "function") {
+      storeWithPause.setPaused(remotePaused);
+    }
+    if (this.onRemotePauseChange) {
+      await this.onRemotePauseChange(remotePaused);
+    }
+    this.store.appendAudit({
+      action: "cloud.pause.reconcile",
+      decision: remotePaused ? "deny" : "allow",
+      reasonCode: remotePaused ? "CLOUD_NODES_PAUSED" : "CLOUD_NODES_RESUMED",
+    });
+  }
+
+  /**
+   * Reconcile cloud-managed origin policies (`source = 'cloud'`) into local SQLite.
+   * Ensures referenced external OAuth clients exist cleanly while NEVER overwriting or
+   * reactivating locally revoked clients.
+   */
+  private reconcileRemotePolicies(remotePolicies: readonly CloudRemotePolicy[]): number {
+    let applied = 0;
+    const nowMs = Date.now();
+
+    for (const remote of remotePolicies) {
+      const profile = this.store.getProfile(remote.profileId);
+      if (!profile) {
+        continue;
+      }
+
+      let client = this.store.getClient(remote.clientId);
+      if (client && client.revokedAt !== null) {
+        // Never reactivate or grant policies to a revoked local/OAuth client.
+        continue;
+      }
+
+      if (remote.revokedAt !== null) {
+        if (!client) {
+          continue;
+        }
+        try {
+          const revoked = this.store.revokePolicy(client.id, profile.id, remote.origin);
+          if (revoked) {
+            this.store.appendAudit({
+              clientId: client.id,
+              profileId: profile.id,
+              origin: remote.origin,
+              action: "cloud.policy.revoke",
+              decision: "deny",
+              reasonCode: "CLOUD_POLICY_REVOKED",
+            });
+            applied += 1;
+          }
+        } catch {
+          // Ignore concurrent revocation races cleanly.
+        }
+        continue;
+      }
+
+      if (remote.expiresAt !== null && Date.parse(remote.expiresAt) <= nowMs) {
+        continue;
+      }
+
+      if (!client) {
+        const parsedClientId = SafeIdentifierSchema.safeParse(remote.clientId);
+        if (!parsedClientId.success) {
+          continue;
+        }
+        try {
+          client = this.store.ensureExternalClient(parsedClientId.data, parsedClientId.data);
+        } catch {
+          continue;
+        }
+        if (client.revokedAt !== null) {
+          continue;
+        }
+      }
+
+      const existing = this.store.getActivePolicy(client.id, profile.id, remote.origin);
+      const alreadyMatches =
+        existing !== null &&
+        existing.readAllowed === remote.readAllowed &&
+        existing.interactMode === remote.interactMode &&
+        (existing.expiresAt ?? null) === (remote.expiresAt ?? null);
+      if (alreadyMatches) {
+        continue;
+      }
+
+      try {
+        this.store.upsertPolicy({
+          clientId: client.id,
+          profileId: profile.id,
+          origin: remote.origin,
+          readAllowed: remote.readAllowed,
+          interactMode: remote.interactMode,
+          expiresAt: remote.expiresAt,
+        });
+        this.store.appendAudit({
+          clientId: client.id,
+          profileId: profile.id,
+          origin: remote.origin,
+          action: "cloud.policy.grant",
+          decision: "allow",
+          reasonCode: "CLOUD_POLICY_GRANTED",
+        });
+        applied += 1;
+      } catch {
+        // Skip invalid or concurrently modified rows without breaking the sync loop.
+      }
+    }
+
+    return applied;
+  }
+
+  private async buildRawSnapshot(nodeId: string): Promise<RawControlPlaneSnapshotInput> {
+    const activeIds = new Set(await this.browser.listActiveProfileIds());
+    const nowIso = new Date().toISOString();
+
+    const profiles = this.store.listProfiles().map((profile) => ({
+      profileId: profile.id,
+      displayName: profile.name,
+      healthStatus: activeIds.has(profile.id)
+        ? ("unknown" as const)
+        : ("browser_stopped" as const),
+      lastHealthCheckAt: nowIso,
+    }));
+
+    const blockedOrigins = this.getBlockedOrigins
+      ? this.getBlockedOrigins()
+      : (this.browser.listBlockedOrigins?.() ?? []);
+
+    return {
+      nodeId,
+      nodeName: this.nodeName,
+      platform: this.platform,
+      daemonVersion: this.daemonVersion,
+      status: "online",
+      syncedAt: nowIso,
+      profiles,
+      policies: this.store.listPolicies({ activeOnly: false }),
+      approvals: this.store.listApprovals(),
+      auditEvents: this.store.listAudit(100),
+      ...(blockedOrigins.length > 0 ? { blockedOrigins } : {}),
+    };
+  }
+}

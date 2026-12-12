@@ -1,0 +1,428 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import packageJson from "../../package.json";
+import {
+  CloudSyncCoordinator,
+  NodeRelayClient,
+  resolveCloudSyncCredentials,
+  type CloudCoordinatorStatus,
+} from "../cloud/index.ts";
+import {
+  HANSON_DEFAULT_HOST,
+  HANSON_DEFAULT_PORT,
+  createDisabledRelayStatus,
+  getAdminTokenPath,
+  getDaemonStatePath,
+  parseRelayConfig,
+  type CloudConfig,
+  type DaemonState,
+  type IBrowserRuntime,
+  type IDaemonServer,
+  type IPolicyEvaluator,
+  type IStateStore,
+  type RelayConfig,
+  type RelayStatusSummary,
+} from "../contracts/index.ts";
+import {
+  mergeConfigIntoEnv,
+  parseAllowedHostsList,
+  parseApprovalWebhookUrl,
+} from "../core/index.ts";
+import { createAdminApiHandler, type AdminApiHandler } from "./admin-api.ts";
+import { dispatchApprovalWebhook } from "./approval-webhook.ts";
+import {
+  assertLoopbackHost,
+  baseSecurityHeaders,
+  buildAdminSessionCookie,
+  constantTimeTokenEquals,
+  formatLoopbackBaseUrl,
+  isAllowedLoopbackHostHeader,
+  jsonResponse,
+  serveDashboardStatic,
+} from "./http.ts";
+import { createMcpHttpHandler, type McpHttpHandler } from "./mcp-http.ts";
+
+export const DAEMON_VERSION: string = packageJson.version;
+
+export interface DaemonServerOptions {
+  homeDir: string;
+  host?: string;
+  port?: number;
+  store: IStateStore;
+  policy: IPolicyEvaluator;
+  browser: IBrowserRuntime;
+  adminToken?: string;
+  version?: string;
+  env?: NodeJS.ProcessEnv;
+  relayConfig?: RelayConfig | null;
+  cloudSyncIntervalMs?: number;
+  cloudFetchImpl?: typeof fetch;
+  approvalWebhookUrl?: string | null;
+  webhookFetchImpl?: typeof fetch;
+  allowedHosts?: readonly string[];
+  onRequestStop?: (options?: { stopBrowsers?: boolean }) => Promise<void>;
+}
+
+/**
+ * Load an existing admin bootstrap token or create and persist a new random token with 0600 mode.
+ */
+function ensureAdminToken(homeDir: string, explicitToken?: string): string {
+  const provided = explicitToken?.trim();
+  if (provided) {
+    return provided;
+  }
+
+  fs.mkdirSync(homeDir, { recursive: true });
+  const tokenPath = getAdminTokenPath(homeDir);
+
+  if (fs.existsSync(tokenPath)) {
+    const existing = fs.readFileSync(tokenPath, "utf8").trim();
+    if (existing.length > 0) {
+      return existing;
+    }
+  }
+
+  const generated = crypto.randomBytes(32).toString("hex");
+  fs.writeFileSync(tokenPath, `${generated}\n`, { encoding: "utf8", mode: 0o600 });
+  return generated;
+}
+
+/**
+ * Atomically write daemon runtime state so CLI commands can discover the running loopback daemon.
+ */
+function writeDaemonState(homeDir: string, state: DaemonState): void {
+  fs.mkdirSync(homeDir, { recursive: true });
+  const statePath = getDaemonStatePath(homeDir);
+  const tempPath = path.join(homeDir, `.daemon.${process.pid}.${Date.now()}.tmp`);
+  fs.writeFileSync(tempPath, `${JSON.stringify(state, null, 2)}\n`, {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+  fs.renameSync(tempPath, statePath);
+}
+
+function removeDaemonState(homeDir: string): void {
+  const statePath = getDaemonStatePath(homeDir);
+  if (fs.existsSync(statePath)) {
+    try {
+      fs.unlinkSync(statePath);
+    } catch {
+      // Ignore race if state file was already removed.
+    }
+  }
+}
+
+/**
+ * Local loopback HTTP daemon hosting the Streamable HTTP MCP endpoint (/mcp),
+ * Admin REST API (/api/*), and static local Guest Dashboard (/).
+ */
+export class DaemonServer implements IDaemonServer {
+  public readonly host: string;
+  public readonly homeDir: string;
+  public readonly adminToken: string;
+  // Regenerated per daemon process so a leaked dashboard cookie dies with the daemon.
+  private readonly dashboardSessionSecret = crypto.randomBytes(32).toString("hex");
+
+  private readonly configuredPort: number;
+  private readonly store: IStateStore;
+  private readonly policy: IPolicyEvaluator;
+  private readonly browser: IBrowserRuntime;
+  private readonly version: string;
+  private readonly relayConfig: RelayConfig | null;
+  private readonly cloudSyncCredentials: { config: CloudConfig; accessToken: string } | null;
+  private readonly cloudSyncIntervalMs?: number;
+  private readonly cloudFetchImpl?: typeof fetch;
+  private readonly approvalWebhookUrl: string | null;
+  private readonly webhookFetchImpl?: typeof fetch;
+  private readonly allowedHosts: ReadonlySet<string>;
+  private readonly onRequestStopHook?: (options?: { stopBrowsers?: boolean }) => Promise<void>;
+
+  private boundPort: number;
+  private startedAt: string | null = null;
+  private bunServer: ReturnType<typeof Bun.serve> | null = null;
+  private mcpHandler: McpHttpHandler | null = null;
+  private adminHandler: AdminApiHandler | null = null;
+  private relayClient: NodeRelayClient | null = null;
+  private cloudSyncCoordinator: CloudSyncCoordinator | null = null;
+  private stoppingPromise: Promise<void> | null = null;
+
+  constructor(options: DaemonServerOptions) {
+    // Reject non-loopback hosts immediately before allocating any server resources.
+    this.host = assertLoopbackHost(options.host ?? HANSON_DEFAULT_HOST);
+    this.configuredPort = options.port ?? HANSON_DEFAULT_PORT;
+    this.boundPort = this.configuredPort;
+    this.homeDir = path.resolve(options.homeDir);
+    this.store = options.store;
+    this.policy = options.policy;
+    this.browser = options.browser;
+    this.version = options.version ?? DAEMON_VERSION;
+
+    // Merge local config.json + OS Keychain values when env vars are unset (0 keychain prompts in Guest Mode).
+    const effectiveEnv = mergeConfigIntoEnv(this.homeDir, options.env ?? process.env);
+
+    // Stay 100% offline in Guest Mode when relayConfig is unset and HANSONHUB_RELAY_URL is absent.
+    this.relayConfig =
+      options.relayConfig !== undefined ? options.relayConfig : parseRelayConfig(effectiveEnv);
+    this.cloudSyncCredentials = resolveCloudSyncCredentials(effectiveEnv);
+    this.cloudSyncIntervalMs = options.cloudSyncIntervalMs;
+    this.cloudFetchImpl = options.cloudFetchImpl;
+
+    const rawWebhookUrl =
+      options.approvalWebhookUrl !== undefined
+        ? (options.approvalWebhookUrl ?? "").trim()
+        : (effectiveEnv.HANSONHUB_APPROVAL_WEBHOOK_URL ?? "").trim();
+    this.approvalWebhookUrl = rawWebhookUrl.length > 0 ? parseApprovalWebhookUrl(rawWebhookUrl) : null;
+    this.webhookFetchImpl = options.webhookFetchImpl;
+
+    // Opt-in extra Host header allowlist for local reverse proxies (such as Tailscale Serve).
+    if (options.allowedHosts !== undefined) {
+      const joined = options.allowedHosts.map((h) => h.trim()).filter(Boolean).join(",");
+      this.allowedHosts = new Set(joined.length > 0 ? parseAllowedHostsList(joined) : []);
+    } else {
+      const rawAllowedHosts = (effectiveEnv.HANSONHUB_ALLOWED_HOSTS ?? "").trim();
+      this.allowedHosts = new Set(
+        rawAllowedHosts.length > 0 ? parseAllowedHostsList(rawAllowedHosts) : []
+      );
+    }
+
+    this.onRequestStopHook = options.onRequestStop;
+    this.adminToken = ensureAdminToken(this.homeDir, options.adminToken);
+  }
+
+  public get port(): number {
+    return this.boundPort;
+  }
+
+  /** Return a secret-free relay status summary for diagnostics and /api/status. */
+  public getRelayStatus(): RelayStatusSummary {
+    return this.relayClient ? this.relayClient.getStatus() : createDisabledRelayStatus();
+  }
+
+  /** Return a secret-free cloud sync coordinator status summary. */
+  public getCloudSyncStatus(): CloudCoordinatorStatus | null {
+    return this.cloudSyncCoordinator ? this.cloudSyncCoordinator.getStatus() : null;
+  }
+
+  public async start(): Promise<void> {
+    if (this.bunServer) {
+      return;
+    }
+
+    this.startedAt = new Date().toISOString();
+
+    this.bunServer = Bun.serve({
+      hostname: this.host,
+      port: this.configuredPort,
+      fetch: (request) => this.handleFetch(request),
+    });
+
+    this.boundPort = this.bunServer.port ?? this.configuredPort;
+    const dashboardBaseUrl = formatLoopbackBaseUrl(this.host, this.boundPort);
+
+    this.mcpHandler = createMcpHttpHandler({
+      store: this.store,
+      policy: this.policy,
+      browser: this.browser,
+      dashboardBaseUrl,
+      ...(this.approvalWebhookUrl
+        ? {
+            onApprovalCreated: (approval) => {
+              if (!this.approvalWebhookUrl) {
+                return;
+              }
+              void dispatchApprovalWebhook({
+                webhookUrl: this.approvalWebhookUrl,
+                approval,
+                fetchImpl: this.webhookFetchImpl,
+              });
+            },
+          }
+        : {}),
+    });
+
+    if (this.relayConfig) {
+      // Forward tunneled MCP frames straight into the local MCP handler so bearer auth,
+      // trusted relay OAuth identity, origin policies, tab ownership, and write approvals remain strictly local.
+      this.relayClient = new NodeRelayClient({
+        config: this.relayConfig,
+        dispatchLocalMcp: async (request) => {
+          if (!this.mcpHandler) {
+            return jsonResponse(
+              { error: { code: "INTERNAL_ERROR", message: "MCP handler unavailable" } },
+              503
+            );
+          }
+          return this.mcpHandler.handleRequest(request, { trustedRelayOAuth: true });
+        },
+      });
+      this.relayClient.start();
+    }
+
+    if (this.cloudSyncCredentials) {
+      // Opt-in control-plane metadata sync, blocked companion sync, & remote policy/approval reconciliation.
+      this.cloudSyncCoordinator = new CloudSyncCoordinator({
+        config: this.cloudSyncCredentials.config,
+        accessToken: this.cloudSyncCredentials.accessToken,
+        store: this.store,
+        browser: this.browser,
+        daemonVersion: this.version,
+        intervalMs: this.cloudSyncIntervalMs,
+        fetchImpl: this.cloudFetchImpl,
+        getBlockedOrigins: () => this.browser.listBlockedOrigins?.() ?? [],
+      });
+      this.cloudSyncCoordinator.start();
+    }
+
+    this.adminHandler = createAdminApiHandler({
+      homeDir: this.homeDir,
+      version: this.version,
+      getHost: () => this.host,
+      getPort: () => this.boundPort,
+      getStartedAt: () => this.startedAt ?? new Date().toISOString(),
+      getAdminToken: () => this.adminToken,
+      getDashboardSessionSecret: () => this.dashboardSessionSecret,
+      store: this.store,
+      browser: this.browser,
+      getRelayStatus: () => this.getRelayStatus(),
+      onRequestStop: (stopOpts) =>
+        this.onRequestStopHook
+          ? this.onRequestStopHook(stopOpts)
+          : this.stop({ stopBrowsers: stopOpts?.stopBrowsers ?? false }),
+    });
+
+    writeDaemonState(this.homeDir, {
+      pid: process.pid,
+      host: this.host,
+      port: this.boundPort,
+      startedAt: this.startedAt,
+      version: this.version,
+      homeDir: this.homeDir,
+    });
+  }
+
+  public async stop(options?: { stopBrowsers?: boolean }): Promise<void> {
+    if (this.stoppingPromise) {
+      return this.stoppingPromise;
+    }
+
+    this.stoppingPromise = (async () => {
+      try {
+        if (this.cloudSyncCoordinator) {
+          this.cloudSyncCoordinator.stop();
+          this.cloudSyncCoordinator = null;
+        }
+
+        if (this.relayClient) {
+          this.relayClient.stop();
+          this.relayClient = null;
+        }
+
+        if (this.mcpHandler) {
+          await this.mcpHandler.closeAll();
+          this.mcpHandler = null;
+        }
+
+        if (this.bunServer) {
+          this.bunServer.stop(true);
+          this.bunServer = null;
+        }
+
+        this.adminHandler = null;
+        removeDaemonState(this.homeDir);
+
+        if (options?.stopBrowsers) {
+          const activeIds = await this.browser.listActiveProfileIds();
+          await Promise.allSettled(
+            activeIds.map((profileId) => this.browser.stopProfileBrowser(profileId))
+          );
+        } else {
+          // Default shutdown detaches CDP clients cleanly while keeping Chromium browsers alive.
+          await this.browser.detachAll();
+        }
+      } finally {
+        this.stoppingPromise = null;
+      }
+    })();
+
+    return this.stoppingPromise;
+  }
+
+  private async handleFetch(request: Request): Promise<Response> {
+    // Reject non-loopback Host headers (unless explicitly allowlisted via allowedHosts)
+    // on every route to defend against DNS rebinding.
+    const hostHeader = request.headers.get("host");
+    if (!isAllowedLoopbackHostHeader(hostHeader, this.allowedHosts)) {
+      return jsonResponse(
+        { error: { code: "FORBIDDEN", message: "Forbidden Host header" } },
+        403
+      );
+    }
+
+    const url = new URL(request.url);
+    const pathname = url.pathname;
+
+    // Streamable HTTP MCP endpoint
+    if (pathname === "/mcp") {
+      if (!this.mcpHandler) {
+        return jsonResponse(
+          { error: { code: "INTERNAL_ERROR", message: "MCP handler unavailable" } },
+          503
+        );
+      }
+      return this.mcpHandler.handleRequest(request);
+    }
+
+    // Loopback Admin REST API
+    if (pathname.startsWith("/api/")) {
+      if (!this.adminHandler) {
+        return jsonResponse(
+          { error: { code: "INTERNAL_ERROR", message: "Admin API unavailable" } },
+          503
+        );
+      }
+      return this.adminHandler.handleRequest(request, url);
+    }
+
+    // Bootstrap ?token=... redirect: exchange token into an HttpOnly cookie and strip from URL bar.
+    if ((pathname === "/" || pathname === "/index.html") && request.method.toUpperCase() === "GET") {
+      const bootstrapToken = url.searchParams.get("token");
+      if (bootstrapToken !== null) {
+        const headers = baseSecurityHeaders({
+          Location: "/",
+          "Cache-Control": "no-store",
+        });
+
+        if (constantTimeTokenEquals(bootstrapToken.trim(), this.adminToken)) {
+          headers.set("Set-Cookie", buildAdminSessionCookie(this.dashboardSessionSecret));
+          this.store.appendAudit({
+            action: "admin.auth.bootstrap",
+            decision: "allow",
+            reasonCode: "OK",
+          });
+        } else {
+          this.store.appendAudit({
+            action: "admin.auth.bootstrap",
+            decision: "deny",
+            reasonCode: "UNAUTHORIZED",
+          });
+        }
+
+        return new Response(null, { status: 302, headers });
+      }
+    }
+
+    // Static local Guest Dashboard assets
+    if (request.method.toUpperCase() === "GET") {
+      const staticResponse = serveDashboardStatic(pathname);
+      if (staticResponse) {
+        return staticResponse;
+      }
+    }
+
+    return jsonResponse(
+      { error: { code: "VALIDATION_ERROR", message: "Not found" } },
+      404
+    );
+  }
+}

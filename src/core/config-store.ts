@@ -1,0 +1,584 @@
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { z } from "zod";
+import { CloudEnvNameSchema, SupabaseAnonKeySchema, SupabaseUrlSchema } from "../contracts/cloud";
+import { RelayNodeIdSchema, RelayOriginSchema, RelaySecretSchema } from "../contracts/relay";
+import { HansonError, SafeIdentifierSchema } from "../contracts/schemas";
+
+/**
+ * Local operator configuration (`config.json`) + OS Keychain secret adapter.
+ * Eliminates `.env` sprawl while keeping Guest Mode 100% offline by default.
+ */
+
+const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const ALLOWED_HOST_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
+const MAX_ALLOWED_HOSTS = 10;
+
+/**
+ * Parse and validate an opt-in comma-separated list of extra Host header hostnames
+ * (for example a private Tailscale Serve `*.ts.net` hostname). Rejects schemes, ports,
+ * paths, wildcards, and malformed labels so DNS-rebinding boundaries stay exact.
+ */
+export function parseAllowedHostsList(input: string): string[] {
+  const rawParts = input
+    .split(",")
+    .map((item) => item.trim().toLowerCase())
+    .filter((item) => item.length > 0);
+
+  if (rawParts.length === 0) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "allowedHosts must include at least one valid hostname (for example laptop.tailnet.ts.net)"
+    );
+  }
+  if (rawParts.length > MAX_ALLOWED_HOSTS) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      `allowedHosts supports at most ${MAX_ALLOWED_HOSTS} hostnames`
+    );
+  }
+
+  const normalized: string[] = [];
+  const seen = new Set<string>();
+  for (const host of rawParts) {
+    if (host.length > 253 || !ALLOWED_HOST_LABEL_PATTERN.test(host)) {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        `Invalid hostname "${host}" in allowedHosts (provide bare hostnames without scheme, port, path, or wildcards)`
+      );
+    }
+    if (!seen.has(host)) {
+      seen.add(host);
+      normalized.push(host);
+    }
+  }
+  return normalized;
+}
+
+/** Validate and canonicalize `allowedHosts` into a comma-separated string for config persistence. */
+export function parseAllowedHosts(input: string): string {
+  return parseAllowedHostsList(input).join(",");
+}
+
+export const AllowedHostsSchema = z
+  .string()
+  .trim()
+  .min(1, "allowedHosts must not be empty")
+  .transform((raw, ctx) => {
+    try {
+      return parseAllowedHosts(raw);
+    } catch (err) {
+      ctx.addIssue({
+        code: "custom",
+        message: err instanceof Error ? err.message : "Invalid allowedHosts",
+      });
+      return z.NEVER;
+    }
+  });
+
+/**
+ * Validate an optional approval alert webhook URL.
+ * Requires HTTPS for remote webhooks and permits HTTP strictly on loopback hosts for local tests.
+ */
+export function parseApprovalWebhookUrl(input: string): string {
+  const trimmed = input.trim();
+  if (trimmed.length === 0 || trimmed.length > 2048) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "approvalWebhookUrl must be a non-empty URL up to 2048 characters"
+    );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new HansonError("VALIDATION_ERROR", "Invalid approvalWebhookUrl format");
+  }
+  if (parsed.username || parsed.password) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "approvalWebhookUrl must not contain embedded credentials"
+    );
+  }
+  const isHttps = parsed.protocol === "https:";
+  const isLoopbackHttp =
+    parsed.protocol === "http:" && LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase());
+  if (!isHttps && !isLoopbackHttp) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "approvalWebhookUrl must use https:// (or http://127.0.0.1 / http://localhost for local tests)"
+    );
+  }
+  return parsed.toString();
+}
+
+export const ApprovalWebhookUrlSchema = z
+  .string()
+  .trim()
+  .min(1, "approvalWebhookUrl must not be empty")
+  .transform((raw, ctx) => {
+    try {
+      return parseApprovalWebhookUrl(raw);
+    } catch (err) {
+      ctx.addIssue({
+        code: "custom",
+        message: err instanceof Error ? err.message : "Invalid approvalWebhookUrl",
+      });
+      return z.NEVER;
+    }
+  });
+
+export const LOCAL_CONFIG_KEYS = [
+  "relayUrl",
+  "relayNodeId",
+  "supabaseUrl",
+  "supabaseAnonKey",
+  "cloudNodeId",
+  "cloudEnv",
+  "paceMinIntervalMs",
+  "approvalWebhookUrl",
+  "allowedHosts",
+] as const;
+export type LocalConfigKey = (typeof LOCAL_CONFIG_KEYS)[number];
+
+export const SECRET_CONFIG_KEYS = ["relaySecret", "cloudAccessToken"] as const;
+export type SecretConfigKey = (typeof SECRET_CONFIG_KEYS)[number];
+
+export const ALL_CONFIG_KEYS = [...LOCAL_CONFIG_KEYS, ...SECRET_CONFIG_KEYS] as const;
+export type AllConfigKey = LocalConfigKey | SecretConfigKey;
+
+export type KeychainBackendKind =
+  | "macos_keychain"
+  | "windows_dpapi"
+  | "linux_secret_tool"
+  | "file_0600_fallback";
+
+export const LocalConfigSchema = z
+  .object({
+    relayUrl: RelayOriginSchema.optional(),
+    relayNodeId: RelayNodeIdSchema.optional(),
+    supabaseUrl: SupabaseUrlSchema.optional(),
+    supabaseAnonKey: SupabaseAnonKeySchema.optional(),
+    cloudNodeId: SafeIdentifierSchema.optional(),
+    cloudEnv: CloudEnvNameSchema.optional(),
+    paceMinIntervalMs: z.number().int().min(0).max(10_000).optional(),
+    approvalWebhookUrl: ApprovalWebhookUrlSchema.optional(),
+    allowedHosts: AllowedHostsSchema.optional(),
+  })
+  .strict();
+
+export type LocalConfig = z.infer<typeof LocalConfigSchema>;
+
+export interface KeychainBackend {
+  readonly kind: KeychainBackendKind;
+  getSecret(key: SecretConfigKey): string | null;
+  setSecret(key: SecretConfigKey, value: string): void;
+  deleteSecret(key: SecretConfigKey): boolean;
+}
+
+const KEYCHAIN_SERVICE = "hansonhub";
+
+export function isLocalConfigKey(key: string): key is LocalConfigKey {
+  return (LOCAL_CONFIG_KEYS as readonly string[]).includes(key);
+}
+
+export function isSecretConfigKey(key: string): key is SecretConfigKey {
+  return (SECRET_CONFIG_KEYS as readonly string[]).includes(key);
+}
+
+export function isAllConfigKey(key: string): key is AllConfigKey {
+  return isLocalConfigKey(key) || isSecretConfigKey(key);
+}
+
+export function getConfigPath(homeDir: string): string {
+  return path.join(homeDir, "config.json");
+}
+
+function getSecretsDir(homeDir: string): string {
+  return path.join(homeDir, "secrets");
+}
+
+function getSecretFilePath(homeDir: string, key: SecretConfigKey, ext: string): string {
+  return path.join(getSecretsDir(homeDir), `${key}.${ext}`);
+}
+
+/** Validate a single config value before persisting it to `config.json` or Keychain. */
+export function validateConfigValue(key: AllConfigKey, rawValue: string): string | number {
+  const trimmed = rawValue.trim();
+  if (trimmed.length === 0) {
+    throw new HansonError("VALIDATION_ERROR", `Config value for "${key}" must not be empty`);
+  }
+
+  switch (key) {
+    case "relayUrl":
+      return RelayOriginSchema.parse(trimmed);
+    case "relayNodeId":
+      return RelayNodeIdSchema.parse(trimmed);
+    case "supabaseUrl":
+      return SupabaseUrlSchema.parse(trimmed);
+    case "supabaseAnonKey":
+      return SupabaseAnonKeySchema.parse(trimmed);
+    case "cloudNodeId":
+      return SafeIdentifierSchema.parse(trimmed);
+    case "cloudEnv":
+      return CloudEnvNameSchema.parse(trimmed);
+    case "paceMinIntervalMs": {
+      if (!/^\d+$/.test(trimmed)) {
+        throw new HansonError(
+          "VALIDATION_ERROR",
+          "paceMinIntervalMs must be an integer between 0 and 10000"
+        );
+      }
+      const parsed = Number(trimmed);
+      if (!Number.isInteger(parsed) || parsed < 0 || parsed > 10_000) {
+        throw new HansonError(
+          "VALIDATION_ERROR",
+          "paceMinIntervalMs must be an integer between 0 and 10000"
+        );
+      }
+      return parsed;
+    }
+    case "approvalWebhookUrl":
+      return parseApprovalWebhookUrl(trimmed);
+    case "allowedHosts":
+      return parseAllowedHosts(trimmed);
+    case "relaySecret":
+      return RelaySecretSchema.parse(trimmed);
+    case "cloudAccessToken":
+      if (trimmed.length < 16 || trimmed.length > 4096 || /\s/.test(trimmed)) {
+        throw new HansonError(
+          "VALIDATION_ERROR",
+          "cloudAccessToken must be 16-4096 non-whitespace characters"
+        );
+      }
+      return trimmed;
+  }
+}
+
+/** Read non-secret local config from `HANSONHUB_HOME/config.json`. */
+export function readLocalConfig(homeDir: string): LocalConfig {
+  const configPath = getConfigPath(homeDir);
+  if (!fs.existsSync(configPath)) {
+    return {};
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(configPath, "utf8")) as unknown;
+    const parsed = LocalConfigSchema.safeParse(raw);
+    return parsed.success ? parsed.data : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Atomically write non-secret local config to `HANSONHUB_HOME/config.json` with 0600 permissions. */
+export function writeLocalConfig(homeDir: string, config: LocalConfig): void {
+  const validated = LocalConfigSchema.parse(config);
+  fs.mkdirSync(homeDir, { recursive: true });
+  const configPath = getConfigPath(homeDir);
+  const tempPath = path.join(homeDir, `.config.${process.pid}.${Date.now()}.tmp`);
+  fs.writeFileSync(tempPath, `${JSON.stringify(validated, null, 2)}\n`, {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+  fs.renameSync(tempPath, configPath);
+}
+
+/** Strict 0600 file-based secret fallback (used in tests and headless Linux without D-Bus). */
+function createFileFallbackKeychain(homeDir: string): KeychainBackend {
+  return {
+    kind: "file_0600_fallback",
+    getSecret(key) {
+      const target = getSecretFilePath(homeDir, key, "secret");
+      if (!fs.existsSync(target)) {
+        return null;
+      }
+      const value = fs.readFileSync(target, "utf8").trim();
+      return value.length > 0 ? value : null;
+    },
+    setSecret(key, value) {
+      const dir = getSecretsDir(homeDir);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const target = getSecretFilePath(homeDir, key, "secret");
+      fs.writeFileSync(target, `${value}\n`, { encoding: "utf8", mode: 0o600 });
+    },
+    deleteSecret(key) {
+      const target = getSecretFilePath(homeDir, key, "secret");
+      if (!fs.existsSync(target)) {
+        return false;
+      }
+      fs.rmSync(target, { force: true });
+      return true;
+    },
+  };
+}
+
+/**
+ * Windows DPAPI (CurrentUser) secret store backed by PowerShell `ProtectData`/`UnprotectData`.
+ * Encrypts per-user at the OS level with zero plaintext on disk and works in headless shells.
+ */
+function createWindowsDpapiKeychain(homeDir: string): KeychainBackend {
+  return {
+    kind: "windows_dpapi",
+    getSecret(key) {
+      const target = getSecretFilePath(homeDir, key, "dpapi");
+      if (!fs.existsSync(target)) {
+        return null;
+      }
+      const protectedBlob = fs.readFileSync(target, "utf8").trim();
+      if (!protectedBlob) {
+        return null;
+      }
+      const result = spawnSync(
+        "powershell",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          "$b=[Console]::In.ReadToEnd().Trim(); $s=ConvertTo-SecureString $b; [System.Net.NetworkCredential]::new('', $s).Password",
+        ],
+        { input: protectedBlob, encoding: "utf8", timeout: 5000 }
+      );
+      if (result.status !== 0) {
+        return null;
+      }
+      const plain = result.stdout.trim();
+      return plain.length > 0 ? plain : null;
+    },
+    setSecret(key, value) {
+      const result = spawnSync(
+        "powershell",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          "$p=[Console]::In.ReadToEnd().Trim(); $s=ConvertTo-SecureString $p -AsPlainText -Force; ConvertFrom-SecureString $s",
+        ],
+        { input: value, encoding: "utf8", timeout: 5000 }
+      );
+      if (result.status !== 0 || !result.stdout.trim()) {
+        throw new HansonError("INTERNAL_ERROR", "Windows DPAPI encryption failed");
+      }
+      const dir = getSecretsDir(homeDir);
+      fs.mkdirSync(dir, { recursive: true });
+      const target = getSecretFilePath(homeDir, key, "dpapi");
+      fs.writeFileSync(target, `${result.stdout.trim()}\n`, { encoding: "utf8", mode: 0o600 });
+    },
+    deleteSecret(key) {
+      const target = getSecretFilePath(homeDir, key, "dpapi");
+      if (!fs.existsSync(target)) {
+        return false;
+      }
+      fs.rmSync(target, { force: true });
+      return true;
+    },
+  };
+}
+
+/** Quote a single argument for macOS `security -i` stdin command parsing. */
+function quoteMacOsSecurityArg(value: string): string {
+  if (/[\r\n\0]/.test(value)) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "Keychain secret values must not contain newline or NUL characters"
+    );
+  }
+  return `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
+}
+
+/** Build the `security -i` stdin line so macOS Keychain writes never expose secrets in argv (`ps`). */
+export function buildMacOsKeychainSetCommand(key: SecretConfigKey, value: string): string {
+  return `add-generic-password -U -s ${quoteMacOsSecurityArg(KEYCHAIN_SERVICE)} -a ${quoteMacOsSecurityArg(key)} -w ${quoteMacOsSecurityArg(value)}\n`;
+}
+
+/** macOS Keychain backend using the native `security` CLI (`-i` stdin for secret writes). */
+function createMacOsKeychain(spawnImpl: typeof spawnSync = spawnSync): KeychainBackend {
+  return {
+    kind: "macos_keychain",
+    getSecret(key) {
+      const res = spawnImpl(
+        "security",
+        ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", key, "-w"],
+        { encoding: "utf8", timeout: 5000 }
+      );
+      if (res.status !== 0) {
+        return null;
+      }
+      const value = res.stdout.trim();
+      return value.length > 0 ? value : null;
+    },
+    setSecret(key, value) {
+      const commandLine = buildMacOsKeychainSetCommand(key, value);
+      const res = spawnImpl("security", ["-i"], {
+        input: commandLine,
+        encoding: "utf8",
+        timeout: 5000,
+      });
+      if (res.status !== 0) {
+        throw new HansonError("INTERNAL_ERROR", "Failed to store secret in macOS Keychain");
+      }
+    },
+    deleteSecret(key) {
+      const res = spawnImpl(
+        "security",
+        ["delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", key],
+        { encoding: "utf8", timeout: 5000 }
+      );
+      return res.status === 0;
+    },
+  };
+}
+
+/** Linux libsecret (`secret-tool`) backend when desktop keyring D-Bus is active. */
+function createLinuxSecretToolKeychain(): KeychainBackend {
+  return {
+    kind: "linux_secret_tool",
+    getSecret(key) {
+      const res = spawnSync(
+        "secret-tool",
+        ["lookup", "service", KEYCHAIN_SERVICE, "key", key],
+        { encoding: "utf8", timeout: 5000 }
+      );
+      if (res.status !== 0) {
+        return null;
+      }
+      const value = res.stdout.trim();
+      return value.length > 0 ? value : null;
+    },
+    setSecret(key, value) {
+      const res = spawnSync(
+        "secret-tool",
+        ["store", `--label=HansOnHub ${key}`, "service", KEYCHAIN_SERVICE, "key", key],
+        { input: value, encoding: "utf8", timeout: 5000 }
+      );
+      if (res.status !== 0) {
+        throw new HansonError("INTERNAL_ERROR", "Failed to store secret via Linux secret-tool");
+      }
+    },
+    deleteSecret(key) {
+      const res = spawnSync(
+        "secret-tool",
+        ["clear", "service", KEYCHAIN_SERVICE, "key", key],
+        { encoding: "utf8", timeout: 5000 }
+      );
+      return res.status === 0;
+    },
+  };
+}
+
+function isSecretToolAvailable(env: NodeJS.ProcessEnv): boolean {
+  if (!env.DBUS_SESSION_BUS_ADDRESS) {
+    return false;
+  }
+  const probe = spawnSync("which", ["secret-tool"], { encoding: "utf8", timeout: 2000 });
+  return probe.status === 0;
+}
+
+/**
+ * Resolve the active Keychain backend for the current OS and environment.
+ * Honors `HANSONHUB_KEYCHAIN_MODE=file` for deterministic isolated unit tests.
+ */
+export function resolveKeychainBackend(
+  homeDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  spawnImpl: typeof spawnSync = spawnSync
+): KeychainBackend {
+  if (env.HANSONHUB_KEYCHAIN_MODE === "file") {
+    return createFileFallbackKeychain(homeDir);
+  }
+  if (platform === "darwin") {
+    return createMacOsKeychain(spawnImpl);
+  }
+  if (platform === "win32") {
+    return createWindowsDpapiKeychain(homeDir);
+  }
+  if (platform === "linux" && isSecretToolAvailable(env)) {
+    return createLinuxSecretToolKeychain();
+  }
+  return createFileFallbackKeychain(homeDir);
+}
+
+/**
+ * Return a derived env object where explicit `env` values win and unset `HANSONHUB_*`
+ * variables fall back to `HANSONHUB_HOME/config.json` and the OS Keychain.
+ */
+export function mergeConfigIntoEnv(
+  homeDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+  keychain?: KeychainBackend
+): NodeJS.ProcessEnv {
+  const config = readLocalConfig(homeDir);
+  const merged: NodeJS.ProcessEnv = { ...env };
+
+  const setIfEmpty = (envKey: string, value: string | number | undefined): void => {
+    if (value === undefined) {
+      return;
+    }
+    const existing = (merged[envKey] ?? "").trim();
+    if (existing.length === 0) {
+      merged[envKey] = String(value);
+    }
+  };
+
+  setIfEmpty("HANSONHUB_RELAY_URL", config.relayUrl);
+  setIfEmpty("HANSONHUB_RELAY_NODE_ID", config.relayNodeId);
+  setIfEmpty("HANSONHUB_SUPABASE_URL", config.supabaseUrl);
+  setIfEmpty("HANSONHUB_SUPABASE_ANON_KEY", config.supabaseAnonKey);
+  setIfEmpty("HANSONHUB_CLOUD_NODE_ID", config.cloudNodeId);
+  setIfEmpty("HANSONHUB_CLOUD_ENV", config.cloudEnv);
+  setIfEmpty("HANSONHUB_PACE_MS", config.paceMinIntervalMs);
+  setIfEmpty("HANSONHUB_APPROVAL_WEBHOOK_URL", config.approvalWebhookUrl);
+  setIfEmpty("HANSONHUB_ALLOWED_HOSTS", config.allowedHosts);
+
+  // Only hit the OS Keychain when a relay or cloud endpoint is actually configured,
+  // keeping Guest Mode 100% free of unnecessary keychain prompts.
+  const needsRelaySecret =
+    Boolean((merged.HANSONHUB_RELAY_URL ?? "").trim()) &&
+    !(merged.HANSONHUB_RELAY_SECRET ?? "").trim();
+  const needsCloudToken =
+    Boolean((merged.HANSONHUB_SUPABASE_URL ?? "").trim()) &&
+    !(merged.HANSONHUB_ACCESS_TOKEN ?? "").trim();
+
+  if (needsRelaySecret || needsCloudToken) {
+    const backend = keychain ?? resolveKeychainBackend(homeDir, env);
+    if (needsRelaySecret) {
+      const secret = backend.getSecret("relaySecret");
+      if (secret) {
+        merged.HANSONHUB_RELAY_SECRET = secret;
+      }
+    }
+    if (needsCloudToken) {
+      const token = backend.getSecret("cloudAccessToken");
+      if (token) {
+        merged.HANSONHUB_ACCESS_TOKEN = token;
+      }
+    }
+  }
+
+  return merged;
+}
+
+/** Return a secret-free summary of all local config and keychain entries for CLI display. */
+export function summarizeConfig(
+  homeDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+  keychain?: KeychainBackend
+): {
+  configPath: string;
+  keychainBackend: KeychainBackendKind;
+  values: LocalConfig;
+  secrets: Record<SecretConfigKey, boolean>;
+} {
+  const backend = keychain ?? resolveKeychainBackend(homeDir, env);
+  const values = readLocalConfig(homeDir);
+  return {
+    configPath: getConfigPath(homeDir),
+    keychainBackend: backend.kind,
+    values,
+    secrets: {
+      relaySecret: backend.getSecret("relaySecret") !== null,
+      cloudAccessToken: backend.getSecret("cloudAccessToken") !== null,
+    },
+  };
+}

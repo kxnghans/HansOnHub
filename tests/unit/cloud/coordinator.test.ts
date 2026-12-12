@@ -1,0 +1,347 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { detectCloudSyncGap } from "../../../src/cloud/config";
+import { CloudSyncCoordinator } from "../../../src/cloud/coordinator";
+import { resolveKeychainBackend, writeLocalConfig } from "../../../src/core/config-store";
+import { DaemonServer } from "../../../src/server/daemon";
+import { FakeBrowserRuntime, FakePolicyEvaluator, FakeStateStore } from "../server/fakes";
+
+const tempDirs: string[] = [];
+const activeDaemons: DaemonServer[] = [];
+
+function createTempHome(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hanson-cloud-coord-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (activeDaemons.length > 0) {
+    const daemon = activeDaemons.pop();
+    if (daemon) {
+      await daemon.stop();
+    }
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("CloudSyncCoordinator", () => {
+  test("stays strictly inert with zero network calls in Guest Mode or when nodeId/accessToken is missing", async () => {
+    const store = new FakeStateStore();
+    const policy = new FakePolicyEvaluator(store);
+    const browser = new FakeBrowserRuntime(store, policy);
+
+    let fetchCalls = 0;
+    const mockFetch = (async () => {
+      fetchCalls += 1;
+      return Response.json([]);
+    }) as unknown as typeof fetch;
+
+    const guestCoord = new CloudSyncCoordinator({
+      config: null,
+      accessToken: null,
+      store,
+      browser,
+      daemonVersion: "0.1.0",
+      intervalMs: 25,
+      fetchImpl: mockFetch,
+    });
+    expect(guestCoord.enabled).toBe(false);
+    guestCoord.start();
+    const guestCycle = await guestCoord.syncOnce();
+    expect(guestCycle.skipped).toBe(true);
+    expect(guestCoord.getStatus().running).toBe(false);
+    guestCoord.stop();
+
+    const unpairedCoord = new CloudSyncCoordinator({
+      config: {
+        supabaseUrl: "https://demo.supabase.co",
+        supabaseAnonKey: "sb_publishable_demo_key_12345",
+        nodeId: null,
+        environment: "development",
+      },
+      accessToken: "operator-jwt-token-1234567890",
+      store,
+      browser,
+      daemonVersion: "0.1.0",
+      fetchImpl: mockFetch,
+    });
+    expect(unpairedCoord.enabled).toBe(false);
+    await unpairedCoord.syncOnce();
+
+    expect(fetchCalls).toBe(0);
+  });
+
+  test("pushes sanitized snapshot, reconciles matching cloud approval decisions, and ignores mismatched scope", async () => {
+    const store = new FakeStateStore();
+    const policy = new FakePolicyEvaluator(store);
+    const browser = new FakeBrowserRuntime(store, policy);
+
+    const profile = store.createProfile({
+      id: "work-main",
+      name: "Work Main",
+      userDataDir: "/tmp/work-main",
+    });
+    const client = store.createClient("Claude Code").client;
+    store.upsertPolicy({
+      clientId: client.id,
+      profileId: profile.id,
+      origin: "https://portal.example.com",
+      readAllowed: true,
+      interactMode: "approve",
+    });
+
+    const approvalToApprove = store.createApproval({
+      clientId: client.id,
+      profileId: profile.id,
+      origin: "https://portal.example.com",
+      actionType: "click",
+      targetSummary: "click #secret-button",
+      targetHash: "private-local-hash-1",
+    });
+    const approvalWrongOrigin = store.createApproval({
+      clientId: client.id,
+      profileId: profile.id,
+      origin: "https://portal.example.com",
+      actionType: "fill",
+      targetSummary: "fill #email",
+      targetHash: "private-local-hash-2",
+    });
+
+    const requestedPaths: string[] = [];
+    const pushedBodies: string[] = [];
+    const futureExpiry = new Date(Date.now() + 120_000).toISOString();
+
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      requestedPaths.push(`${init?.method ?? "GET"} ${url.pathname}`);
+      if (init?.body) {
+        pushedBodies.push(String(init.body));
+      }
+
+      if (url.pathname === "/rest/v1/nodes" && init?.method === "PATCH") {
+        return Response.json([{ id: "node-alpha", status: "online" }]);
+      }
+      if (url.pathname === "/rest/v1/node_policies" && (init?.method ?? "GET") === "GET") {
+        return Response.json([]);
+      }
+      if (url.pathname === "/rest/v1/approval_requests" && (init?.method ?? "GET") === "GET") {
+        return Response.json([
+          {
+            id: approvalToApprove.id,
+            node_id: "node-alpha",
+            client_id: client.id,
+            profile_id: profile.id,
+            origin: "https://portal.example.com",
+            action_type: "click",
+            target_summary: "Click action on approved origin",
+            status: "approved",
+            decided_at: new Date().toISOString(),
+            expires_at: futureExpiry,
+          },
+          {
+            // Mismatched origin must be ignored safely.
+            id: approvalWrongOrigin.id,
+            node_id: "node-alpha",
+            client_id: client.id,
+            profile_id: profile.id,
+            origin: "https://evil.example.com",
+            action_type: "fill",
+            target_summary: "Fill input action on approved origin",
+            status: "approved",
+            decided_at: new Date().toISOString(),
+            expires_at: futureExpiry,
+          },
+        ]);
+      }
+      return new Response(null, { status: 201 });
+    }) as unknown as typeof fetch;
+
+    const coordinator = new CloudSyncCoordinator({
+      config: {
+        supabaseUrl: "https://demo.supabase.co",
+        supabaseAnonKey: "sb_publishable_demo_key_12345",
+        nodeId: "node-alpha",
+        environment: "development",
+      },
+      accessToken: "operator-jwt-token-1234567890",
+      store,
+      browser,
+      daemonVersion: "0.1.0",
+      fetchImpl: mockFetch,
+    });
+
+    const cycle = await coordinator.syncOnce();
+    expect(cycle.synced).toBe(true);
+    expect(cycle.error).toBeNull();
+    expect(cycle.appliedDecisions).toBe(1);
+    expect(requestedPaths).toContain("PATCH /rest/v1/nodes");
+    expect(requestedPaths).toContain("GET /rest/v1/approval_requests");
+
+    // Verify private local hash and raw selector were scrubbed before leaving the host.
+    const allPushed = pushedBodies.join("\n");
+    expect(allPushed).not.toContain("private-local-hash-1");
+    expect(allPushed).not.toContain("#secret-button");
+
+    // Verify matching approval transitioned to approved and mismatched one stayed pending.
+    expect(store.getApproval(approvalToApprove.id)?.status).toBe("approved");
+    expect(store.getApproval(approvalWrongOrigin.id)?.status).toBe("pending");
+    expect(
+      store.listAudit().some((entry) => entry.action === "cloud.approval.reconcile")
+    ).toBe(true);
+  });
+
+  test("wires into DaemonServer from config.json + file keychain and stops cleanly on daemon.stop()", async () => {
+    const homeDir = createTempHome();
+    const env: NodeJS.ProcessEnv = { HANSONHUB_KEYCHAIN_MODE: "file" };
+
+    writeLocalConfig(homeDir, {
+      supabaseUrl: "https://demo.supabase.co",
+      supabaseAnonKey: "sb_publishable_daemon_sync_key",
+      cloudNodeId: "daemon-node-1",
+    });
+    resolveKeychainBackend(homeDir, env).setSecret(
+      "cloudAccessToken",
+      "operator-daemon-jwt-token-123456"
+    );
+
+    let hits = 0;
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      hits += 1;
+      const url = new URL(String(input));
+      if (url.pathname === "/rest/v1/nodes" && init?.method === "PATCH") {
+        return Response.json([{ id: "daemon-node-1", status: "online" }]);
+      }
+      if (url.pathname === "/rest/v1/node_policies" && (init?.method ?? "GET") === "GET") {
+        return Response.json([]);
+      }
+      if (url.pathname === "/rest/v1/approval_requests" && (init?.method ?? "GET") === "GET") {
+        return Response.json([]);
+      }
+      return new Response(null, { status: 201 });
+    }) as unknown as typeof fetch;
+
+    const store = new FakeStateStore();
+    const policy = new FakePolicyEvaluator(store);
+    const browser = new FakeBrowserRuntime(store, policy);
+    const daemon = new DaemonServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      store,
+      policy,
+      browser,
+      env,
+      cloudSyncIntervalMs: 40,
+      cloudFetchImpl: mockFetch,
+    });
+    activeDaemons.push(daemon);
+
+    await daemon.start();
+    expect(daemon.getCloudSyncStatus()?.enabled).toBe(true);
+    expect(daemon.getCloudSyncStatus()?.running).toBe(true);
+
+    await Bun.sleep(90);
+    expect(hits).toBeGreaterThanOrEqual(2);
+
+    await daemon.stop();
+    const hitsAfterStop = hits;
+    expect(daemon.getCloudSyncStatus()).toBeNull();
+
+    await Bun.sleep(90);
+    expect(hits).toBe(hitsAfterStop);
+  });
+
+  test("reconciles remote nodes_paused kill switch from Supabase and exposes sync-gap status when relaySecret lacks cloudAccessToken", async () => {
+    const store = new FakeStateStore();
+    const policy = new FakePolicyEvaluator(store);
+    const browser = new FakeBrowserRuntime(store, policy);
+
+    let remotePaused = true;
+    const observedPauseChanges: boolean[] = [];
+
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/rest/v1/operator_accounts" && (init?.method ?? "GET") === "GET") {
+        return Response.json([{ nodes_paused: remotePaused }]);
+      }
+      if (url.pathname === "/rest/v1/nodes" && init?.method === "PATCH") {
+        return Response.json([{ id: "node-pause-1", status: "online" }]);
+      }
+      if (url.pathname === "/rest/v1/node_policies" && (init?.method ?? "GET") === "GET") {
+        return Response.json([]);
+      }
+      if (url.pathname === "/rest/v1/approval_requests" && (init?.method ?? "GET") === "GET") {
+        return Response.json([]);
+      }
+      return new Response(null, { status: 201 });
+    }) as unknown as typeof fetch;
+
+    const coordinator = new CloudSyncCoordinator({
+      config: {
+        supabaseUrl: "https://demo.supabase.co",
+        supabaseAnonKey: "sb_publishable_demo_key_12345",
+        nodeId: "node-pause-1",
+        environment: "production",
+      },
+      accessToken: "operator-jwt-token-1234567890",
+      store,
+      browser,
+      daemonVersion: "0.1.0-beta.2",
+      fetchImpl: mockFetch,
+      onRemotePauseChange: (paused) => {
+        observedPauseChanges.push(paused);
+      },
+    });
+
+    const cycle1 = await coordinator.syncOnce();
+    expect(cycle1.synced).toBe(true);
+    expect(cycle1.remotePaused).toBe(true);
+    expect(observedPauseChanges).toEqual([true]);
+    expect(coordinator.getStatus().remotePaused).toBe(true);
+    expect(coordinator.getStatus().syncGap).toBe(false);
+    expect(store.listAudit().some((a) => a.action === "cloud.pause.reconcile")).toBe(true);
+
+    // Repeating while unchanged does not emit duplicate callbacks.
+    await coordinator.syncOnce();
+    expect(observedPauseChanges).toEqual([true]);
+
+    // Resuming remotely propagates false cleanly.
+    remotePaused = false;
+    const cycle3 = await coordinator.syncOnce();
+    expect(cycle3.remotePaused).toBe(false);
+    expect(observedPauseChanges).toEqual([true, false]);
+
+    // Sync-gap status is clearly exposed when relaySecret exists without cloudAccessToken.
+    const gapCoord = new CloudSyncCoordinator({
+      config: null,
+      accessToken: null,
+      relaySecretConfigured: true,
+      store,
+      browser,
+      daemonVersion: "0.1.0-beta.2",
+    });
+    expect(gapCoord.getStatus().syncGap).toBe(true);
+    expect(gapCoord.getStatus().syncGapHint).toContain("hansonhub login");
+
+    const envGap = detectCloudSyncGap({
+      HANSONHUB_RELAY_SECRET: "hsn_node_secret_value_1234567890",
+    });
+    expect(envGap.syncGap).toBe(true);
+    expect(envGap.hint).toContain("hansonhub login");
+
+    const noEnvGap = detectCloudSyncGap({
+      HANSONHUB_RELAY_SECRET: "hsn_node_secret_value_1234567890",
+      HANSONHUB_ACCESS_TOKEN: "jwt_access_token_1234567890",
+    });
+    expect(noEnvGap.syncGap).toBe(false);
+    expect(noEnvGap.hint).toBeNull();
+  });
+});

@@ -1,0 +1,743 @@
+import { z } from "zod";
+import {
+  CLOUD_TARGET_SUMMARY_MAX_CHARS,
+  CloudApprovalDecisionSchema,
+  CloudRemotePolicySchema,
+  validateSupabaseAnonKey,
+  type CloudApprovalDecision,
+  type CloudConfig,
+  type CloudMetadataSnapshot,
+  type CloudRemotePolicy,
+  type CloudSyncStatus,
+} from "../contracts/cloud";
+import {
+  HansonError,
+  InteractModeSchema,
+  SafeIdentifierSchema,
+  parseCanonicalOrigin,
+} from "../contracts/schemas";
+import { redactSensitiveValue } from "../core/redaction";
+import { buildCloudStatus } from "./config";
+import {
+  buildCloudApprovalSummary,
+  sanitizeBoundedText,
+  sanitizeControlPlaneSnapshot,
+  type RawControlPlaneSnapshotInput,
+} from "./sanitizer";
+
+const DEFAULT_CLOUD_TIMEOUT_MS = 5_000;
+
+export interface SupabaseControlPlaneClientOptions {
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}
+
+export interface PushSnapshotResult {
+  synced: boolean;
+  skipped: boolean;
+  mode: "guest" | "connected";
+  syncedAt: string | null;
+  counts: {
+    profiles: number;
+    policies: number;
+    approvals: number;
+    auditEvents: number;
+    blockedOrigins?: number;
+  };
+}
+
+/** Minimal returned row shape verifying a heartbeat PATCH matched an active node. */
+const PostgrestNodeHeartbeatRowListSchema = z.array(
+  z.object({
+    id: z.string(),
+    status: z.enum(["online", "offline"]),
+  })
+);
+
+/** Raw PostgREST row shape returned by `approval_requests` queries (no local `target_hash`). */
+const PostgrestApprovalRowSchema = z.object({
+  id: z.string(),
+  node_id: z.string(),
+  client_id: z.string(),
+  profile_id: z.string(),
+  origin: z.string(),
+  action_type: z.enum(["click", "fill", "type", "press", "select"]),
+  target_summary: z.string(),
+  status: z.enum(["approved", "denied"]),
+  decided_at: z.string(),
+  expires_at: z.string(),
+});
+
+const PostgrestApprovalRowListSchema = z.array(PostgrestApprovalRowSchema);
+
+/** Raw PostgREST row shape returned by remote `node_policies` queries (`source = 'cloud'`). */
+const PostgrestRemotePolicyRowSchema = z.object({
+  id: z.string(),
+  node_id: z.string(),
+  client_id: z.string(),
+  profile_id: z.string(),
+  origin: z.string(),
+  read_allowed: z.boolean(),
+  interact_mode: InteractModeSchema,
+  expires_at: z.string().nullable().optional(),
+  revoked_at: z.string().nullable().optional(),
+  source: z.literal("cloud"),
+  updated_at: z.string().nullable().optional(),
+});
+
+const PostgrestRemotePolicyRowListSchema = z.array(PostgrestRemotePolicyRowSchema);
+
+/** Raw PostgREST row shape returned by `operator_accounts` global pause lookup. */
+const PostgrestAccountPauseRowListSchema = z.array(
+  z.object({
+    nodes_paused: z.boolean(),
+  })
+);
+
+/**
+ * Redact any network error message before surfacing it to callers or logs so
+ * Supabase anon keys, bearer JWTs, or response secrets never leak.
+ */
+function formatRedactedError(err: unknown, secretsToScrub: readonly string[]): string {
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  let scrubbed = rawMessage;
+  for (const secret of secretsToScrub) {
+    if (secret.length > 0) {
+      scrubbed = scrubbed.split(secret).join("[REDACTED]");
+    }
+  }
+  return redactSensitiveValue(scrubbed).slice(0, 240);
+}
+
+/**
+ * Lean native-fetch adapter for the opt-in Phase 2 Supabase control plane.
+ * Makes ZERO network calls when `config` is `null` (Guest Mode default) and
+ * enforces end-to-end timeouts, `redirect: "error"`, publishable-only keys,
+ * and outbound boundary sanitization.
+ */
+export class SupabaseControlPlaneClient {
+  private readonly config: CloudConfig | null;
+  private readonly timeoutMs: number;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(config: CloudConfig | null, options: SupabaseControlPlaneClientOptions = {}) {
+    if (config !== null) {
+      const keyError = validateSupabaseAnonKey(config.supabaseAnonKey);
+      if (keyError !== null) {
+        throw new HansonError("VALIDATION_ERROR", keyError);
+      }
+    }
+    this.config = config;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_CLOUD_TIMEOUT_MS;
+    this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  /** Require a unique pairing-issued node ID before pushing snapshots or pulling approvals. */
+  private requireConfiguredNodeId(): string {
+    if (this.config === null) {
+      throw new HansonError("VALIDATION_ERROR", "Cloud control plane is not configured (Guest Mode)");
+    }
+    if (this.config.nodeId === null) {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "HANSONHUB_CLOUD_NODE_ID must be set to a unique pairing-issued node ID before syncing"
+      );
+    }
+    return this.config.nodeId;
+  }
+
+  /**
+   * Execute a single bounded-timeout HTTP request with redirect following disabled.
+   * Keeps the abort deadline active through body consumption (or cancellation) so
+   * stalled response streams cannot hang callers indefinitely.
+   */
+  private async request(
+    pathAndQuery: string,
+    init: {
+      method: "GET" | "POST" | "PATCH";
+      accessToken?: string;
+      body?: unknown;
+      prefer?: string;
+      expectJson?: boolean;
+    }
+  ): Promise<{ response: Response; json?: unknown }> {
+    if (this.config === null) {
+      throw new HansonError("VALIDATION_ERROR", "Cloud control plane is not configured (Guest Mode)");
+    }
+
+    const headers: Record<string, string> = {
+      apikey: this.config.supabaseAnonKey,
+      Accept: "application/json",
+    };
+
+    if (init.accessToken) {
+      headers.Authorization = `Bearer ${init.accessToken}`;
+    }
+    if (init.prefer) {
+      headers.Prefer = init.prefer;
+    }
+
+    let serializedBody: string | undefined;
+    if (init.body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      serializedBody = JSON.stringify(init.body);
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const secrets = init.accessToken
+      ? [this.config.supabaseAnonKey, init.accessToken]
+      : [this.config.supabaseAnonKey];
+
+    try {
+      const response = await this.fetchImpl(`${this.config.supabaseUrl}${pathAndQuery}`, {
+        method: init.method,
+        headers,
+        body: serializedBody,
+        redirect: "error",
+        signal: controller.signal,
+      });
+
+      // Guard against custom fetch mocks returning manual 3xx responses.
+      if (response.status >= 300 && response.status < 400) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new HansonError("FORBIDDEN", "Unexpected HTTP redirect from cloud endpoint");
+      }
+
+      if (init.expectJson && response.ok) {
+        // Treat empty 201/204 responses without JSON bodies safely when callers inspect status.
+        const contentLength = response.headers.get("content-length");
+        const contentType = response.headers.get("content-type") ?? "";
+        if (
+          response.status === 204 ||
+          (response.status === 201 && contentLength !== "0" && !contentType.includes("json"))
+        ) {
+          await response.body?.cancel().catch(() => undefined);
+          return { response, json: undefined };
+        }
+        let parsedJson: unknown;
+        try {
+          parsedJson = await this.readJsonWithinDeadline(response, controller.signal);
+        } catch (parseErr) {
+          if (controller.signal.aborted) {
+            throw new HansonError(
+              "INTERNAL_ERROR",
+              `Cloud request timed out after ${this.timeoutMs}ms`
+            );
+          }
+          if (parseErr instanceof HansonError) {
+            throw parseErr;
+          }
+          throw new HansonError("INTERNAL_ERROR", "Invalid JSON returned from cloud endpoint");
+        }
+        return { response, json: parsedJson };
+      }
+
+      await response.body?.cancel().catch(() => undefined);
+      return { response };
+    } catch (err) {
+      if (err instanceof HansonError) {
+        throw err;
+      }
+      const isTimeout =
+        controller.signal.aborted || (err instanceof Error && err.name === "AbortError");
+      const safeDetail = isTimeout
+        ? `Cloud request timed out after ${this.timeoutMs}ms`
+        : formatRedactedError(err, secrets);
+      throw new HansonError("INTERNAL_ERROR", safeDetail);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Consume a JSON response body while racing against `signal` abort so stalled
+   * bodies still respect `timeoutMs` even when a fetch runtime ignores abort after headers.
+   */
+  private async readJsonWithinDeadline(response: Response, signal: AbortSignal): Promise<unknown> {
+    if (signal.aborted) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new HansonError("INTERNAL_ERROR", `Cloud request timed out after ${this.timeoutMs}ms`);
+    }
+
+    let onAbort: (() => void) | null = null;
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      onAbort = () => {
+        void response.body?.cancel().catch(() => undefined);
+        reject(new HansonError("INTERNAL_ERROR", `Cloud request timed out after ${this.timeoutMs}ms`));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+
+    try {
+      return await Promise.race([response.json(), abortPromise]);
+    } finally {
+      if (onAbort) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    }
+  }
+
+  /**
+   * Check reachability and publishable/anon key acceptance via Supabase's `/auth/v1/health` endpoint.
+   * Returns Guest Mode status immediately with ZERO network calls when unconfigured.
+   */
+  async healthCheck(): Promise<CloudSyncStatus> {
+    if (this.config === null) {
+      return buildCloudStatus(null);
+    }
+
+    const startedAt = Date.now();
+    try {
+      const { response } = await this.request("/auth/v1/health", { method: "GET" });
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+      if (response.ok) {
+        return buildCloudStatus(this.config, {
+          reachable: true,
+          latencyMs,
+          lastError: null,
+        });
+      }
+      return buildCloudStatus(this.config, {
+        reachable: false,
+        latencyMs,
+        lastError: `Supabase endpoint returned HTTP ${response.status}`,
+      });
+    } catch (err) {
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+      const safeError = formatRedactedError(err, [this.config.supabaseAnonKey]);
+      return buildCloudStatus(this.config, {
+        reachable: false,
+        latencyMs,
+        lastError: safeError,
+      });
+    }
+  }
+
+  /**
+   * Sanitize and push node metadata, profile health, policies, approvals, and minimal
+   * audit rows to Supabase PostgREST. No-ops with zero network calls in Guest Mode.
+   */
+  async pushMetadataSnapshot(
+    accessToken: string,
+    rawSnapshot: RawControlPlaneSnapshotInput
+  ): Promise<PushSnapshotResult> {
+    if (this.config === null) {
+      return {
+        synced: false,
+        skipped: true,
+        mode: "guest",
+        syncedAt: null,
+        counts: { profiles: 0, policies: 0, approvals: 0, auditEvents: 0 },
+      };
+    }
+
+    const configuredNodeId = this.requireConfiguredNodeId();
+
+    const trimmedToken = accessToken.trim();
+    if (trimmedToken.length === 0) {
+      throw new HansonError("UNAUTHORIZED", "Operator access token is required for cloud sync");
+    }
+
+    // Always sanitize through the strict data-boundary firewall before any outbound call.
+    const snapshot: CloudMetadataSnapshot = sanitizeControlPlaneSnapshot(rawSnapshot);
+    if (snapshot.nodeId !== configuredNodeId) {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "Snapshot nodeId does not match configured HANSONHUB_CLOUD_NODE_ID"
+      );
+    }
+
+    const assertOk = (response: Response, resourceLabel: string): void => {
+      if (!response.ok) {
+        throw new HansonError(
+          response.status === 401 || response.status === 403 ? "UNAUTHORIZED" : "INTERNAL_ERROR",
+          `Cloud sync failed for ${resourceLabel} (HTTP ${response.status})`
+        );
+      }
+    };
+
+    // 1. Heartbeat active node only (never reactivates a revoked node or touches pairing_token_hash).
+    const heartbeatStatus = snapshot.status === "offline" ? "offline" : "online";
+    const { response: nodeRes, json: nodeJson } = await this.request(
+      `/rest/v1/nodes?id=eq.${encodeURIComponent(snapshot.nodeId)}&status=neq.revoked&select=id,status`,
+      {
+        method: "PATCH",
+        accessToken: trimmedToken,
+        prefer: "return=representation",
+        expectJson: true,
+        body: {
+          name: snapshot.nodeName,
+          platform: snapshot.platform,
+          daemon_version: snapshot.daemonVersion,
+          status: heartbeatStatus,
+          last_seen_at: snapshot.syncedAt,
+        },
+      }
+    );
+    assertOk(nodeRes, "nodes");
+
+    const updatedNodes = PostgrestNodeHeartbeatRowListSchema.safeParse(nodeJson);
+    if (
+      !updatedNodes.success ||
+      updatedNodes.data.length !== 1 ||
+      updatedNodes.data[0]?.id !== snapshot.nodeId
+    ) {
+      throw new HansonError("FORBIDDEN", "Paired node not found or has been revoked");
+    }
+
+    // 2. Upsert profile metadata & health states.
+    if (snapshot.profiles.length > 0) {
+      const profileRows = snapshot.profiles.map((profile) => ({
+        node_id: snapshot.nodeId,
+        profile_id: profile.profileId,
+        display_name: profile.displayName,
+        health_status: profile.healthStatus,
+        last_health_check_at: profile.lastHealthCheckAt,
+        updated_at: snapshot.syncedAt,
+      }));
+      const { response: profilesRes } = await this.request(
+        "/rest/v1/node_profiles?on_conflict=node_id,profile_id",
+        {
+          method: "POST",
+          accessToken: trimmedToken,
+          prefer: "resolution=merge-duplicates,return=minimal",
+          body: profileRows,
+        }
+      );
+      assertOk(profilesRes, "node_profiles");
+    }
+
+    // 3. Upsert canonical origin policies (preserving expiry metadata).
+    if (snapshot.policies.length > 0) {
+      const policyRows = snapshot.policies.map((policy) => ({
+        id: policy.id,
+        node_id: snapshot.nodeId,
+        client_id: policy.clientId,
+        profile_id: policy.profileId,
+        origin: policy.origin,
+        read_allowed: policy.readAllowed,
+        interact_mode: policy.interactMode,
+        expires_at: policy.expiresAt,
+        revoked_at: policy.revokedAt,
+      }));
+      const { response: policiesRes } = await this.request(
+        "/rest/v1/node_policies?on_conflict=id",
+        {
+          method: "POST",
+          accessToken: trimmedToken,
+          prefer: "resolution=merge-duplicates,return=minimal",
+          body: policyRows,
+        }
+      );
+      assertOk(policiesRes, "node_policies");
+    }
+
+    // 4. Insert new approval requests without overwriting existing cloud decisions or consumed state.
+    if (snapshot.approvals.length > 0) {
+      const approvalRows = snapshot.approvals.map((approval) => ({
+        id: approval.id,
+        node_id: snapshot.nodeId,
+        client_id: approval.clientId,
+        profile_id: approval.profileId,
+        origin: approval.origin,
+        action_type: approval.actionType,
+        target_summary: approval.targetSummary,
+        status: approval.status,
+        expires_at: approval.expiresAt,
+        decided_at: approval.decidedAt,
+      }));
+      const { response: approvalsRes } = await this.request(
+        "/rest/v1/approval_requests?on_conflict=id",
+        {
+          method: "POST",
+          accessToken: trimmedToken,
+          prefer: "resolution=ignore-duplicates,return=minimal",
+          body: approvalRows,
+        }
+      );
+      assertOk(approvalsRes, "approval_requests");
+    }
+
+    // 5. Append minimal audit events idempotently via (node_id, local_event_id).
+    if (snapshot.auditEvents.length > 0) {
+      const auditRows = snapshot.auditEvents.map((event) => ({
+        local_event_id: event.localEventId,
+        ts: event.ts,
+        node_id: snapshot.nodeId,
+        client_id: event.clientId,
+        profile_id: event.profileId,
+        action: event.action,
+        origin: event.origin,
+        decision: event.decision,
+        reason_code: event.reasonCode,
+      }));
+      const { response: auditRes } = await this.request(
+        "/rest/v1/audit_events?on_conflict=node_id,local_event_id",
+        {
+          method: "POST",
+          accessToken: trimmedToken,
+          prefer: "resolution=ignore-duplicates,return=minimal",
+          body: auditRows,
+        }
+      );
+      assertOk(auditRes, "audit_events");
+    }
+
+    // 6. Upsert blocked companion origins when present (canonical origin + counts only, zero URLs/PII).
+    if (snapshot.blockedOrigins && snapshot.blockedOrigins.length > 0) {
+      const blockedRows = snapshot.blockedOrigins.map((entry) => ({
+        node_id: snapshot.nodeId,
+        client_id: entry.clientId,
+        profile_id: entry.profileId,
+        origin: entry.origin,
+        resource_types: entry.resourceTypes,
+        hit_count: entry.count,
+        last_seen_at: entry.lastSeenAt,
+      }));
+      const { response: blockedRes } = await this.request(
+        "/rest/v1/node_blocked_origins?on_conflict=node_id,client_id,profile_id,origin",
+        {
+          method: "POST",
+          accessToken: trimmedToken,
+          prefer: "resolution=merge-duplicates,return=minimal",
+          body: blockedRows,
+        }
+      );
+      assertOk(blockedRes, "node_blocked_origins");
+    }
+
+    return {
+      synced: true,
+      skipped: false,
+      mode: "connected",
+      syncedAt: snapshot.syncedAt,
+      counts: {
+        profiles: snapshot.profiles.length,
+        policies: snapshot.policies.length,
+        approvals: snapshot.approvals.length,
+        auditEvents: snapshot.auditEvents.length,
+        ...(snapshot.blockedOrigins !== undefined
+          ? { blockedOrigins: snapshot.blockedOrigins.length }
+          : {}),
+      },
+    };
+  }
+
+  /**
+   * Pull unexpired, timestamped (`approved` or `denied`) write approvals for the configured node.
+   * Returns an empty list with ZERO network calls in Guest Mode.
+   */
+  async pullApprovalDecisions(
+    accessToken: string,
+    nodeId?: string
+  ): Promise<CloudApprovalDecision[]> {
+    if (this.config === null) {
+      return [];
+    }
+
+    const configuredNodeId = this.requireConfiguredNodeId();
+
+    const trimmedToken = accessToken.trim();
+    if (trimmedToken.length === 0) {
+      throw new HansonError("UNAUTHORIZED", "Operator access token is required for cloud sync");
+    }
+
+    let targetNodeId = configuredNodeId;
+    if (nodeId !== undefined) {
+      const parsedNodeId = SafeIdentifierSchema.safeParse(nodeId);
+      if (!parsedNodeId.success) {
+        throw new HansonError("VALIDATION_ERROR", "Invalid nodeId for approval decision pull");
+      }
+      targetNodeId = parsedNodeId.data;
+    }
+    if (targetNodeId !== configuredNodeId) {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "Requested nodeId does not match configured HANSONHUB_CLOUD_NODE_ID"
+      );
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const selectColumns =
+      "id,node_id,client_id,profile_id,origin,action_type,target_summary,status,decided_at,expires_at";
+    const { response, json: rawJson } = await this.request(
+      `/rest/v1/approval_requests?node_id=eq.${encodeURIComponent(targetNodeId)}&status=in.(approved,denied)&decided_at=not.is.null&expires_at=gt.${encodeURIComponent(nowIso)}&select=${selectColumns}&order=decided_at.desc`,
+      {
+        method: "GET",
+        accessToken: trimmedToken,
+        expectJson: true,
+      }
+    );
+
+    if (!response.ok) {
+      throw new HansonError(
+        response.status === 401 || response.status === 403 ? "UNAUTHORIZED" : "INTERNAL_ERROR",
+        `Failed to pull cloud approval decisions (HTTP ${response.status})`
+      );
+    }
+
+    const parsedRows = PostgrestApprovalRowListSchema.safeParse(rawJson);
+    if (!parsedRows.success) {
+      throw new HansonError("VALIDATION_ERROR", "Unexpected approval decision payload from cloud");
+    }
+
+    const decisions: CloudApprovalDecision[] = [];
+    for (const row of parsedRows.data) {
+      if (row.node_id !== configuredNodeId) {
+        continue;
+      }
+      const parsedDecision = CloudApprovalDecisionSchema.parse({
+        id: row.id,
+        nodeId: row.node_id,
+        clientId: row.client_id,
+        profileId: row.profile_id,
+        origin: parseCanonicalOrigin(row.origin),
+        actionType: row.action_type,
+        targetSummary: sanitizeBoundedText(
+          row.target_summary,
+          CLOUD_TARGET_SUMMARY_MAX_CHARS,
+          buildCloudApprovalSummary(row.action_type)
+        ),
+        status: row.status,
+        decidedAt: row.decided_at,
+        expiresAt: row.expires_at,
+      });
+
+      // Enforce expiry check locally as well in case of server/mock clock drift.
+      if (Date.parse(parsedDecision.expiresAt) > Date.now()) {
+        decisions.push(parsedDecision);
+      }
+    }
+
+    return decisions;
+  }
+
+  /**
+   * Pull cloud-managed origin policies (`source = 'cloud'`) for the configured node so grants
+   * and revocations made in Beta Console reconcile down into local SQLite.
+   * Returns an empty list with ZERO network calls in Guest Mode.
+   */
+  async pullRemotePolicies(accessToken: string, nodeId?: string): Promise<CloudRemotePolicy[]> {
+    if (this.config === null) {
+      return [];
+    }
+
+    const configuredNodeId = this.requireConfiguredNodeId();
+
+    const trimmedToken = accessToken.trim();
+    if (trimmedToken.length === 0) {
+      throw new HansonError("UNAUTHORIZED", "Operator access token is required for cloud sync");
+    }
+
+    let targetNodeId = configuredNodeId;
+    if (nodeId !== undefined) {
+      const parsedNodeId = SafeIdentifierSchema.safeParse(nodeId);
+      if (!parsedNodeId.success) {
+        throw new HansonError("VALIDATION_ERROR", "Invalid nodeId for remote policy pull");
+      }
+      targetNodeId = parsedNodeId.data;
+    }
+    if (targetNodeId !== configuredNodeId) {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "Requested nodeId does not match configured HANSONHUB_CLOUD_NODE_ID"
+      );
+    }
+
+    const selectColumns =
+      "id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,expires_at,revoked_at,source,updated_at";
+    const { response, json: rawJson } = await this.request(
+      `/rest/v1/node_policies?node_id=eq.${encodeURIComponent(targetNodeId)}&source=eq.cloud&select=${selectColumns}&order=updated_at.asc`,
+      {
+        method: "GET",
+        accessToken: trimmedToken,
+        expectJson: true,
+      }
+    );
+
+    if (!response.ok) {
+      throw new HansonError(
+        response.status === 401 || response.status === 403 ? "UNAUTHORIZED" : "INTERNAL_ERROR",
+        `Failed to pull remote cloud policies (HTTP ${response.status})`
+      );
+    }
+
+    const parsedRows = PostgrestRemotePolicyRowListSchema.safeParse(rawJson);
+    if (!parsedRows.success) {
+      throw new HansonError("VALIDATION_ERROR", "Unexpected remote policy payload from cloud");
+    }
+
+    const policies: CloudRemotePolicy[] = [];
+    for (const row of parsedRows.data) {
+      if (row.node_id !== configuredNodeId) {
+        continue;
+      }
+      const parsedPolicy = CloudRemotePolicySchema.parse({
+        id: row.id,
+        nodeId: row.node_id,
+        clientId: row.client_id,
+        profileId: row.profile_id,
+        origin: parseCanonicalOrigin(row.origin),
+        readAllowed: row.read_allowed,
+        interactMode: row.interact_mode,
+        expiresAt: row.expires_at ?? null,
+        revokedAt: row.revoked_at ?? null,
+        source: row.source,
+        updatedAt: row.updated_at ?? null,
+      });
+      policies.push(parsedPolicy);
+    }
+
+    return policies;
+  }
+
+  /**
+   * Pull the operator's global `nodes_paused` kill switch from `operator_accounts`.
+   * Returns `null` with ZERO network calls in Guest Mode, or when the remote schema
+   * predates migration `0004` (HTTP 400/404).
+   */
+  async pullAccountPauseState(accessToken: string): Promise<boolean | null> {
+    if (this.config === null) {
+      return null;
+    }
+
+    const trimmedToken = accessToken.trim();
+    if (trimmedToken.length === 0) {
+      throw new HansonError("UNAUTHORIZED", "Operator access token is required for cloud sync");
+    }
+
+    const { response, json: rawJson } = await this.request(
+      "/rest/v1/operator_accounts?select=nodes_paused&limit=1",
+      {
+        method: "GET",
+        accessToken: trimmedToken,
+        expectJson: true,
+      }
+    );
+
+    if (response.status === 401 || response.status === 403) {
+      throw new HansonError(
+        "UNAUTHORIZED",
+        `Failed to pull account pause state (HTTP ${response.status})`
+      );
+    }
+    if (response.status === 400 || response.status === 404 || response.status === 201) {
+      return null;
+    }
+    if (!response.ok) {
+      throw new HansonError(
+        "INTERNAL_ERROR",
+        `Failed to pull account pause state (HTTP ${response.status})`
+      );
+    }
+
+    const parsedRows = PostgrestAccountPauseRowListSchema.safeParse(rawJson);
+    if (!parsedRows.success || parsedRows.data.length === 0) {
+      return null;
+    }
+
+    return parsedRows.data[0]?.nodes_paused ?? null;
+  }
+}

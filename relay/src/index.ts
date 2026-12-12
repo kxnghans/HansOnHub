@@ -1,0 +1,668 @@
+import { NodeRelayDO, type RelayWorkerEnv } from "./node-relay-do";
+import {
+  buildOAuthChallengeHeader,
+  callSupabaseRpc,
+  createOAuthTokenVerifier,
+  handleAuthorizationServerMetadata,
+  handleOAuthRegister,
+  handleOAuthTokenExchange,
+  handleProtectedResourceMetadata,
+  resolveSupabaseConfig,
+  type OAuthRuntimeConfig,
+  type RelayFetchFn,
+} from "./oauth";
+import {
+  RELAY_INTERNAL_TIER_HEADER,
+  RELAY_MIN_SECRET_LENGTH,
+  RELAY_OAUTH_CLIENT_ID_HEADER,
+  RELAY_OAUTH_CLIENT_NAME_HEADER,
+  RELAY_SECRET_HEADER,
+  constantTimeEqual,
+  isAllowedMcpMethod,
+  isValidNodeId,
+  jsonSecurityResponse,
+  normalizeRelayTier,
+  sha256Hex,
+  type RelayTier,
+} from "./protocol";
+
+export { NodeRelayDO };
+export type { RelayFetchFn, RelayWorkerEnv };
+
+const NODE_ROUTE_PATTERN = /^\/nodes\/([^/]+)\/(connect|status|mcp)$/;
+const BEARER_HEADER_PATTERN = /^Bearer\s+(\S+)$/i;
+const DEFAULT_AUTH_CACHE_TTL_MS = 60_000;
+const DEFAULT_AUTH_CACHE_MAX_ENTRIES = 500;
+const DEFAULT_SUPABASE_AUTH_TIMEOUT_MS = 4_000;
+
+interface CachedNodeAuth {
+  readonly authorized: true;
+  readonly relayTier: RelayTier;
+  readonly expiresAtMs: number;
+}
+
+type RelayAdminAuthResult =
+  | { readonly ok: true; readonly relayTier: RelayTier }
+  | { readonly ok: false; readonly response: Response };
+
+export interface RelayWorkerDeps {
+  fetchImpl?: RelayFetchFn;
+  now?: () => number;
+  authCacheTtlMs?: number;
+  authCacheMaxEntries?: number;
+  supabaseAuthTimeoutMs?: number;
+}
+
+/** Strip every internal relay/OAuth trust header from untrusted external ingress requests. */
+function stripInternalRelayHeaders(headers: Headers): void {
+  headers.delete(RELAY_SECRET_HEADER);
+  headers.delete(RELAY_INTERNAL_TIER_HEADER);
+  headers.delete(RELAY_OAUTH_CLIENT_ID_HEADER);
+  headers.delete(RELAY_OAUTH_CLIENT_NAME_HEADER);
+}
+
+type RelayUsageCheckResult =
+  | { readonly ok: true; readonly relayTier?: RelayTier }
+  | { readonly ok: false; readonly response: Response };
+
+interface ParsedRelayUsagePayload {
+  readonly allowed: boolean;
+  readonly tier: RelayTier;
+  readonly used: number;
+  readonly cap: number | null;
+  readonly nodesPaused: boolean;
+  readonly periodResetAt: string | null;
+}
+
+/** Parse the JSON payload returned by `public.record_and_check_relay_usage`. */
+function parseRelayUsagePayload(payload: unknown): ParsedRelayUsagePayload | null {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    return null;
+  }
+  const record = payload as Record<string, unknown>;
+  if (typeof record.allowed !== "boolean") {
+    return null;
+  }
+  const used = typeof record.used === "number" && Number.isFinite(record.used) ? record.used : 0;
+  const cap =
+    typeof record.cap === "number" && Number.isFinite(record.cap) ? record.cap : null;
+  const nodesPaused = record.nodes_paused === true;
+  const periodResetAt =
+    typeof record.period_reset_at === "string" && record.period_reset_at.trim().length > 0
+      ? record.period_reset_at.trim()
+      : null;
+
+  return {
+    allowed: record.allowed,
+    tier: normalizeRelayTier(record.tier),
+    used,
+    cap,
+    nodesPaused,
+    periodResetAt,
+  };
+}
+
+/** Compute a bounded positive Retry-After duration (seconds) until the next UTC month rollover. */
+function computeMonthlyRetryAfterSeconds(nowMs: number, periodResetAt: string | null): number {
+  if (periodResetAt) {
+    const parsed = Date.parse(periodResetAt);
+    if (Number.isFinite(parsed) && parsed > nowMs) {
+      return Math.max(60, Math.ceil((parsed - nowMs) / 1000));
+    }
+  }
+  const nowDate = new Date(nowMs);
+  const nextMonthMs = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth() + 1, 1, 0, 0, 0);
+  return Math.max(60, Math.ceil((nextMonthMs - nowMs) / 1000));
+}
+
+/** Parse the JSON payload returned by `public.verify_node_relay_token`. */
+function parseVerifyNodeTokenPayload(
+  payload: unknown
+): { authorized: boolean; relayTier: RelayTier } | null {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    return null;
+  }
+  const record = payload as Record<string, unknown>;
+  if (typeof record.authorized !== "boolean") {
+    return null;
+  }
+  return {
+    authorized: record.authorized,
+    relayTier: normalizeRelayTier(record.relay_tier),
+  };
+}
+
+/**
+ * Create a Cloudflare Worker handler with isolate-scoped bounded auth caches.
+ * Supports multi-tenant per-node Supabase RPC verification (`verify_node_relay_token`),
+ * OAuth 2.1 + PKCE discovery/registration/token exchange + universal `/mcp` routing,
+ * and single-secret fallback (`RELAY_AUTH_SECRET`) for local/self-hosted tests.
+ */
+export function createRelayWorker(deps?: RelayWorkerDeps): {
+  fetch(request: Request, env: RelayWorkerEnv): Promise<Response>;
+  clearAuthCache(): void;
+} {
+  const authCache = new Map<string, CachedNodeAuth>();
+  const now = deps?.now ?? Date.now;
+  const authCacheTtlMs = Math.max(1, deps?.authCacheTtlMs ?? DEFAULT_AUTH_CACHE_TTL_MS);
+  const authCacheMaxEntries = Math.max(1, deps?.authCacheMaxEntries ?? DEFAULT_AUTH_CACHE_MAX_ENTRIES);
+  const supabaseAuthTimeoutMs = Math.max(
+    1,
+    deps?.supabaseAuthTimeoutMs ?? DEFAULT_SUPABASE_AUTH_TIMEOUT_MS
+  );
+
+  const oauthConfig: OAuthRuntimeConfig = {
+    fetchImpl: deps?.fetchImpl,
+    now,
+    authCacheTtlMs,
+    authCacheMaxEntries,
+    supabaseAuthTimeoutMs,
+  };
+  const oauthTokenVerifier = createOAuthTokenVerifier(oauthConfig);
+
+  function getCachedAuth(cacheKey: string, nowMs: number): CachedNodeAuth | null {
+    const entry = authCache.get(cacheKey);
+    if (!entry) {
+      return null;
+    }
+    if (entry.expiresAtMs <= nowMs) {
+      authCache.delete(cacheKey);
+      return null;
+    }
+    return entry;
+  }
+
+  function setCachedAuth(cacheKey: string, relayTier: RelayTier, nowMs: number): void {
+    // Prune expired entries first, then evict the oldest entry to enforce the bounded cap.
+    for (const [key, entry] of authCache.entries()) {
+      if (entry.expiresAtMs <= nowMs) {
+        authCache.delete(key);
+      }
+    }
+    while (authCache.size >= authCacheMaxEntries) {
+      const oldestKey = authCache.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      authCache.delete(oldestKey);
+    }
+    authCache.set(cacheKey, {
+      authorized: true,
+      relayTier,
+      expiresAtMs: nowMs + authCacheTtlMs,
+    });
+  }
+
+  /**
+   * Verify per-node pairing token against Supabase `verify_node_relay_token` RPC.
+   * Uses a bounded 60s TTL isolate cache for positive matches only and fails closed on errors.
+   */
+  async function authenticateWithSupabase(
+    supabaseOrigin: string,
+    serviceRoleKey: string,
+    nodeId: string,
+    providedSecret: string
+  ): Promise<RelayAdminAuthResult> {
+    if (providedSecret.length === 0) {
+      return {
+        ok: false,
+        response: jsonSecurityResponse(
+          { error: { code: "UNAUTHORIZED", message: "Valid relay authentication secret required" } },
+          401
+        ),
+      };
+    }
+
+    const tokenHash = await sha256Hex(providedSecret);
+    const cacheKey = `${nodeId}:${tokenHash}`;
+    const cached = getCachedAuth(cacheKey, now());
+    if (cached) {
+      return { ok: true, relayTier: cached.relayTier };
+    }
+
+    const rpcResult = await callSupabaseRpc(
+      supabaseOrigin,
+      serviceRoleKey,
+      "verify_node_relay_token",
+      {
+        p_node_id: nodeId,
+        p_token_hash: tokenHash,
+      },
+      supabaseAuthTimeoutMs,
+      deps?.fetchImpl
+    );
+
+    if (!rpcResult.ok) {
+      return {
+        ok: false,
+        response: jsonSecurityResponse(
+          {
+            error: {
+              code: "RELAY_AUTH_UNAVAILABLE",
+              message:
+                rpcResult.reason === "network_error"
+                  ? "Relay credential verification timed out or failed"
+                  : "Unable to verify node relay credentials",
+            },
+          },
+          503
+        ),
+      };
+    }
+
+    const parsed = parseVerifyNodeTokenPayload(rpcResult.payload);
+    if (!parsed) {
+      return {
+        ok: false,
+        response: jsonSecurityResponse(
+          {
+            error: {
+              code: "RELAY_AUTH_UNAVAILABLE",
+              message: "Invalid response from relay credential verifier",
+            },
+          },
+          503
+        ),
+      };
+    }
+
+    if (!parsed.authorized) {
+      return {
+        ok: false,
+        response: jsonSecurityResponse(
+          { error: { code: "UNAUTHORIZED", message: "Valid relay authentication secret required" } },
+          401
+        ),
+      };
+    }
+
+    setCachedAuth(cacheKey, parsed.relayTier, now());
+    return { ok: true, relayTier: parsed.relayTier };
+  }
+
+  /**
+   * Authenticate daemon control routes (`/connect` and `/status`) via multi-tenant
+   * Supabase per-node token verification or fallback `RELAY_AUTH_SECRET`.
+   */
+  async function authenticateRelayAdminRequest(
+    request: Request,
+    env: RelayWorkerEnv,
+    nodeId: string
+  ): Promise<RelayAdminAuthResult> {
+    const providedSecret = request.headers.get(RELAY_SECRET_HEADER)?.trim() ?? "";
+    const supabase = resolveSupabaseConfig(env);
+
+    // Multi-tenant production path when Supabase credentials are present (complete or partial).
+    if (supabase.ok) {
+      return authenticateWithSupabase(supabase.origin, supabase.serviceRoleKey, nodeId, providedSecret);
+    }
+    if (supabase.configured) {
+      return {
+        ok: false,
+        response: jsonSecurityResponse(
+          { error: { code: supabase.code, message: supabase.message } },
+          503
+        ),
+      };
+    }
+
+    // Fallback path for local tests / self-hosted single-secret deployments.
+    const configuredSecret =
+      typeof env.RELAY_AUTH_SECRET === "string" ? env.RELAY_AUTH_SECRET.trim() : "";
+
+    if (configuredSecret.length < RELAY_MIN_SECRET_LENGTH) {
+      return {
+        ok: false,
+        response: jsonSecurityResponse(
+          { error: { code: "RELAY_MISCONFIGURED", message: "Relay authentication secret is not set" } },
+          503
+        ),
+      };
+    }
+
+    if (providedSecret.length === 0 || !constantTimeEqual(providedSecret, configuredSecret)) {
+      return {
+        ok: false,
+        response: jsonSecurityResponse(
+          { error: { code: "UNAUTHORIZED", message: "Valid relay authentication secret required" } },
+          401
+        ),
+      };
+    }
+
+    const allowedNodeId =
+      typeof env.RELAY_ALLOWED_NODE_ID === "string" ? env.RELAY_ALLOWED_NODE_ID.trim() : "";
+    if (allowedNodeId.length > 0 && nodeId !== allowedNodeId) {
+      return {
+        ok: false,
+        response: jsonSecurityResponse(
+          { error: { code: "FORBIDDEN", message: "Relay secret is not authorized for this node" } },
+          403
+        ),
+      };
+    }
+
+    return { ok: true, relayTier: "free" };
+  }
+
+  /**
+   * Enforce Supabase account-level `nodes_paused` kill switch and monthly Free Relay
+   * call budget via `record_and_check_relay_usage` before waking the node Durable Object.
+   */
+  async function checkRelayUsageAndPause(
+    env: RelayWorkerEnv,
+    nodeId: string
+  ): Promise<RelayUsageCheckResult> {
+    const supabase = resolveSupabaseConfig(env);
+    if (!supabase.ok) {
+      if (supabase.configured) {
+        return {
+          ok: false,
+          response: jsonSecurityResponse(
+            { error: { code: supabase.code, message: supabase.message } },
+            503
+          ),
+        };
+      }
+      // Single-secret / local dev mode without Supabase relies purely on in-memory DO quotas.
+      return { ok: true };
+    }
+
+    const rpcResult = await callSupabaseRpc(
+      supabase.origin,
+      supabase.serviceRoleKey,
+      "record_and_check_relay_usage",
+      { p_node_id: nodeId },
+      supabaseAuthTimeoutMs,
+      deps?.fetchImpl
+    );
+
+    if (!rpcResult.ok) {
+      // Allow graceful rollout if migration 0004 has not yet created the RPC on an older instance.
+      if (rpcResult.reason === "http_error" && rpcResult.status === 404) {
+        return { ok: true };
+      }
+      return {
+        ok: false,
+        response: jsonSecurityResponse(
+          {
+            error: {
+              code: "RELAY_QUOTA_UNAVAILABLE",
+              message:
+                rpcResult.reason === "network_error"
+                  ? "Relay usage check timed out or failed"
+                  : "Unable to verify relay usage quota",
+            },
+          },
+          503
+        ),
+      };
+    }
+
+    const parsed = parseRelayUsagePayload(rpcResult.payload);
+    if (!parsed) {
+      return {
+        ok: false,
+        response: jsonSecurityResponse(
+          {
+            error: {
+              code: "RELAY_QUOTA_UNAVAILABLE",
+              message: "Invalid response from relay usage quota verifier",
+            },
+          },
+          503
+        ),
+      };
+    }
+
+    if (parsed.nodesPaused) {
+      return {
+        ok: false,
+        response: jsonSecurityResponse(
+          {
+            error: {
+              code: "NODES_PAUSED",
+              message:
+                "All nodes are paused by the operator. Resume in HansOnHub Console or run `hansonhub pause --resume`.",
+            },
+          },
+          503
+        ),
+      };
+    }
+
+    if (!parsed.allowed) {
+      const retryAfterSeconds = computeMonthlyRetryAfterSeconds(now(), parsed.periodResetAt);
+      return {
+        ok: false,
+        response: jsonSecurityResponse(
+          {
+            error: {
+              code: "RELAY_MONTHLY_CAP_EXCEEDED",
+              message:
+                "Monthly Free Relay call limit reached. Get HansOn Relay for higher limits or use a local/BYO tunnel.",
+              upgradeHint: "Get HansOn Relay",
+              used: parsed.used,
+              cap: parsed.cap,
+            },
+          },
+          429,
+          { "Retry-After": String(retryAfterSeconds) }
+        ),
+      };
+    }
+
+    return { ok: true, relayTier: parsed.tier };
+  }
+
+  /** Authenticate and forward universal `/mcp` OAuth Bearer requests to the owner's node DO. */
+  async function handleUniversalOAuthMcp(
+    request: Request,
+    env: RelayWorkerEnv,
+    method: string,
+    origin: string
+  ): Promise<Response> {
+    if (!isAllowedMcpMethod(method)) {
+      return jsonSecurityResponse(
+        { error: { code: "METHOD_NOT_ALLOWED", message: "Relay supports MCP POST and DELETE" } },
+        405,
+        { Allow: "POST, DELETE" }
+      );
+    }
+
+    const authHeader = request.headers.get("authorization")?.trim() ?? "";
+    const bearerMatch = BEARER_HEADER_PATTERN.exec(authHeader);
+    const bearerToken = bearerMatch?.[1] ?? "";
+    if (bearerToken.length === 0) {
+      return jsonSecurityResponse(
+        { error: { code: "UNAUTHORIZED", message: "Valid OAuth Bearer token required" } },
+        401,
+        { "WWW-Authenticate": buildOAuthChallengeHeader(origin) }
+      );
+    }
+
+    const verified = await oauthTokenVerifier.verify(bearerToken, env);
+    if (!verified.ok) {
+      if (verified.status === 401) {
+        return jsonSecurityResponse(
+          { error: { code: "UNAUTHORIZED", message: "Invalid, expired, or revoked OAuth Bearer token" } },
+          401,
+          { "WWW-Authenticate": buildOAuthChallengeHeader(origin) }
+        );
+      }
+      return jsonSecurityResponse(
+        { error: { code: verified.code, message: verified.message } },
+        503
+      );
+    }
+
+    const usageCheck = await checkRelayUsageAndPause(env, verified.token.nodeId);
+    if (!usageCheck.ok) {
+      return usageCheck.response;
+    }
+
+    // Strip any external spoofed headers before attaching Supabase-verified OAuth identity + tier.
+    const stub = env.NODE_RELAY.get(env.NODE_RELAY.idFromName(verified.token.nodeId));
+    const forwardHeaders = new Headers(request.headers);
+    stripInternalRelayHeaders(forwardHeaders);
+    forwardHeaders.set(RELAY_OAUTH_CLIENT_ID_HEADER, verified.token.mcpClientId);
+    forwardHeaders.set(RELAY_OAUTH_CLIENT_NAME_HEADER, verified.token.clientName);
+    forwardHeaders.set(
+      RELAY_INTERNAL_TIER_HEADER,
+      usageCheck.relayTier ?? verified.token.relayTier
+    );
+
+    const forwardInit: RequestInit = {
+      method,
+      headers: forwardHeaders,
+    };
+    if (method === "POST") {
+      forwardInit.body = request.body;
+    }
+    return stub.fetch(new Request("https://node-relay.internal/mcp", forwardInit));
+  }
+
+  return {
+    clearAuthCache(): void {
+      authCache.clear();
+      oauthTokenVerifier.clear();
+    },
+
+    async fetch(request: Request, env: RelayWorkerEnv): Promise<Response> {
+      const url = new URL(request.url);
+      const method = request.method.toUpperCase();
+
+      if (url.pathname === "/health") {
+        if (method !== "GET") {
+          return jsonSecurityResponse(
+            { error: { code: "METHOD_NOT_ALLOWED", message: "GET required for /health" } },
+            405,
+            { Allow: "GET" }
+          );
+        }
+        return jsonSecurityResponse({ ok: true, service: "hansonhub-relay" }, 200, {
+          "Access-Control-Allow-Origin": "*",
+        });
+      }
+
+      // RFC 9728 protected resource metadata (supports both canonical and `/mcp`-suffixed discovery).
+      if (
+        url.pathname === "/.well-known/oauth-protected-resource" ||
+        url.pathname === "/.well-known/oauth-protected-resource/mcp"
+      ) {
+        return handleProtectedResourceMetadata(method, url.origin);
+      }
+
+      // RFC 8414 OAuth 2.1 authorization server metadata.
+      if (url.pathname === "/.well-known/oauth-authorization-server") {
+        return handleAuthorizationServerMetadata(method, url.origin);
+      }
+
+      // RFC 7591 dynamic client registration and OAuth 2.1 + PKCE token exchange.
+      if (url.pathname === "/oauth/register") {
+        return handleOAuthRegister(request, env, oauthConfig);
+      }
+      if (url.pathname === "/oauth/token") {
+        return handleOAuthTokenExchange(request, env, oauthConfig);
+      }
+
+      // Universal per-user OAuth MCP endpoint routing directly to the token's bound node DO.
+      if (url.pathname === "/mcp") {
+        return handleUniversalOAuthMcp(request, env, method, url.origin);
+      }
+
+      const match = NODE_ROUTE_PATTERN.exec(url.pathname);
+      if (!match) {
+        return jsonSecurityResponse({ error: { code: "NOT_FOUND", message: "Route not found" } }, 404);
+      }
+
+      const nodeId = match[1] ?? "";
+      const action = match[2] ?? "";
+
+      if (!isValidNodeId(nodeId)) {
+        return jsonSecurityResponse(
+          { error: { code: "VALIDATION_ERROR", message: "Invalid nodeId format" } },
+          400
+        );
+      }
+
+      if (action === "connect" || action === "status") {
+        if (method !== "GET") {
+          return jsonSecurityResponse(
+            { error: { code: "METHOD_NOT_ALLOWED", message: `GET required for /nodes/:nodeId/${action}` } },
+            405,
+            { Allow: "GET" }
+          );
+        }
+
+        const authResult = await authenticateRelayAdminRequest(request, env, nodeId);
+        if (!authResult.ok) {
+          return authResult.response;
+        }
+
+        const stub = env.NODE_RELAY.get(env.NODE_RELAY.idFromName(nodeId));
+        const forwardHeaders = new Headers(request.headers);
+        stripInternalRelayHeaders(forwardHeaders);
+        if (action === "connect") {
+          forwardHeaders.set(RELAY_INTERNAL_TIER_HEADER, authResult.relayTier);
+        }
+        const forwardUrl = `https://node-relay.internal/${action}`;
+        return stub.fetch(new Request(forwardUrl, { method: "GET", headers: forwardHeaders }));
+      }
+
+      if (action === "mcp") {
+        if (!isAllowedMcpMethod(method)) {
+          return jsonSecurityResponse(
+            { error: { code: "METHOD_NOT_ALLOWED", message: "Relay supports MCP POST and DELETE" } },
+            405,
+            { Allow: "POST, DELETE" }
+          );
+        }
+
+        // Require a syntactically present Bearer header at the edge before acquiring a DO slot
+        // or buffering request bodies, while keeping token validation strictly on the local daemon.
+        const authHeader = request.headers.get("authorization")?.trim() ?? "";
+        if (!BEARER_HEADER_PATTERN.test(authHeader)) {
+          return jsonSecurityResponse(
+            { error: { code: "UNAUTHORIZED", message: "Missing or invalid Bearer token" } },
+            401
+          );
+        }
+
+        // Enforce account-level pause kill switch and monthly relay budget before waking DO.
+        const usageCheck = await checkRelayUsageAndPause(env, nodeId);
+        if (!usageCheck.ok) {
+          return usageCheck.response;
+        }
+
+        // Strip any untrusted internal/OAuth headers before forwarding client Bearer tokens to the daemon.
+        const stub = env.NODE_RELAY.get(env.NODE_RELAY.idFromName(nodeId));
+        const forwardHeaders = new Headers(request.headers);
+        stripInternalRelayHeaders(forwardHeaders);
+        if (usageCheck.relayTier) {
+          forwardHeaders.set(RELAY_INTERNAL_TIER_HEADER, usageCheck.relayTier);
+        }
+        const forwardUrl = "https://node-relay.internal/mcp";
+        const forwardInit: RequestInit = {
+          method,
+          headers: forwardHeaders,
+        };
+        if (method === "POST") {
+          forwardInit.body = request.body;
+        }
+        return stub.fetch(new Request(forwardUrl, forwardInit));
+      }
+
+      return jsonSecurityResponse({ error: { code: "NOT_FOUND", message: "Route not found" } }, 404);
+    },
+  };
+}
+
+/**
+ * Default Cloudflare Worker entrypoint for the zero-retention HansOnHub relay.
+ * Serves OAuth 2.1 discovery/registration/token endpoints, universal `/mcp` OAuth routing,
+ * and per-node daemon tunnel control routes without persisting tokens or payloads.
+ */
+const relayWorker = createRelayWorker();
+
+export default relayWorker;

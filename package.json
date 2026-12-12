@@ -1,0 +1,54 @@
+{
+  "name": "@hansonhub/cli",
+  "version": "0.1.0-beta.2",
+  "description": "Local browser MCP gateway for policy-scoped access to authenticated browser sessions",
+  "type": "module",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "bun": ">=1.2.0",
+    "node": ">=18.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kxnghans/HansOnHub.git"
+  },
+  "homepage": "https://hansonhub.dev",
+  "files": [
+    "bin/hansonhub.cjs",
+    "dist/cli.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "bin": {
+    "hansonhub": "bin/hansonhub.cjs"
+  },
+  "scripts": {
+    "dev": "bun run src/cli/index.ts start --foreground",
+    "start": "bun run src/cli/index.ts start --foreground",
+    "cli": "bun run src/cli/index.ts",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "test:unit": "bun test tests/unit",
+    "test:e2e": "bun test tests/e2e",
+    "build": "bun build src/cli/index.ts --outfile dist/cli.js --target bun --packages external",
+    "prepack": "bun run build",
+    "build:exe": "bun build src/cli/index.ts --compile --outfile dist/hansonhub.exe"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "playwright-core": "^1.65.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.2",
+    "@types/bun": "^1.3.10",
+    "eslint": "^9.39.2",
+    "globals": "^16.5.0",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.53.1"
+  }
+}

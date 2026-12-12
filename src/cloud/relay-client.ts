@@ -1,0 +1,533 @@
+import {
+  RELAY_MAX_BASE64_CHARS,
+  RELAY_MAX_BODY_BYTES,
+  RELAY_REQUEST_HEADER_ALLOWLIST,
+  RELAY_RESPONSE_HEADER_ALLOWLIST,
+  RELAY_SECRET_HEADER,
+  RelayFrameSchema,
+  buildRelayWebSocketUrl,
+  buildRemoteMcpUrl,
+  type RelayConfig,
+  type RelayConnectionState,
+  type RelayMcpRequestFrame,
+  type RelayMcpResponseFrame,
+  type RelayStatusSummary,
+} from "../contracts/relay";
+import { redactSensitiveValue } from "../core/redaction";
+
+const DEFAULT_PING_INTERVAL_MS = 25_000;
+const DEFAULT_RECONNECT_BASE_MS = 1_000;
+const DEFAULT_RECONNECT_MAX_MS = 30_000;
+const DEFAULT_MAX_IN_FLIGHT_REQUESTS = 4;
+const LOCAL_LOOPBACK_MCP_URL = "http://127.0.0.1/mcp";
+const HEADER_CONTROL_CHAR_PATTERN = /[\r\n\0]/;
+const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+const REQUEST_HEADER_ALLOWLIST = new Set<string>(RELAY_REQUEST_HEADER_ALLOWLIST);
+const RESPONSE_HEADER_ALLOWLIST = new Set<string>(RELAY_RESPONSE_HEADER_ALLOWLIST);
+
+type BunWebSocketConstructor = new (
+  url: string | URL,
+  options?: { headers?: Record<string, string> }
+) => WebSocket;
+
+export interface NodeRelayClientOptions {
+  config: RelayConfig;
+  dispatchLocalMcp: (request: Request) => Promise<Response>;
+  onStatusChange?: (status: RelayStatusSummary) => void;
+  pingIntervalMs?: number;
+  reconnectBaseMs?: number;
+  reconnectMaxMs?: number;
+  maxInFlightRequests?: number;
+}
+
+class RelayBodyLimitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RelayBodyLimitError";
+  }
+}
+
+class RelayBodyDecodeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RelayBodyDecodeError";
+  }
+}
+
+function filterAllowedHeaders(
+  source: Headers | Record<string, string>,
+  allowlist: ReadonlySet<string>
+): Record<string, string> {
+  const result: Record<string, string> = {};
+  const recordHeader = (rawKey: string, rawValue: string): void => {
+    const key = rawKey.toLowerCase();
+    if (!allowlist.has(key) || HEADER_CONTROL_CHAR_PATTERN.test(rawValue)) {
+      return;
+    }
+    result[key] = rawValue;
+  };
+
+  if (source instanceof Headers) {
+    source.forEach((value, key) => {
+      recordHeader(key, value);
+    });
+  } else {
+    for (const [key, value] of Object.entries(source)) {
+      recordHeader(key, value);
+    }
+  }
+  return result;
+}
+
+function decodeBase64Payload(base64: string): Uint8Array<ArrayBuffer> {
+  if (base64.length > RELAY_MAX_BASE64_CHARS) {
+    throw new RelayBodyLimitError("MCP request body exceeds 8 MiB relay limit");
+  }
+  if (base64.length === 0) {
+    return new Uint8Array(new ArrayBuffer(0));
+  }
+  if (base64.length % 4 !== 0 || !BASE64_PATTERN.test(base64)) {
+    throw new RelayBodyDecodeError("Malformed base64 request body");
+  }
+
+  const decoded = Buffer.from(base64, "base64");
+  if (decoded.byteLength > RELAY_MAX_BODY_BYTES) {
+    throw new RelayBodyLimitError("MCP request body exceeds 8 MiB relay limit");
+  }
+
+  const buffer = new ArrayBuffer(decoded.byteLength);
+  const bytes = new Uint8Array(buffer);
+  bytes.set(decoded);
+  return bytes;
+}
+
+async function readBoundedResponseBytes(response: Response): Promise<Uint8Array<ArrayBuffer>> {
+  const rawLength = response.headers.get("content-length");
+  if (rawLength !== null) {
+    const parsedLength = Number(rawLength);
+    if (Number.isFinite(parsedLength) && parsedLength > RELAY_MAX_BODY_BYTES) {
+      throw new RelayBodyLimitError("Local MCP response exceeds 8 MiB relay limit");
+    }
+  }
+
+  if (!response.body) {
+    return new Uint8Array(new ArrayBuffer(0));
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (!value || value.byteLength === 0) {
+        continue;
+      }
+      totalBytes += value.byteLength;
+      if (totalBytes > RELAY_MAX_BODY_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        throw new RelayBodyLimitError("Local MCP response exceeds 8 MiB relay limit");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const buffer = new ArrayBuffer(totalBytes);
+  const combined = new Uint8Array(buffer);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
+}
+
+async function messageDataToText(data: unknown): Promise<string | null> {
+  if (typeof data === "string") {
+    return data;
+  }
+  if (data instanceof ArrayBuffer) {
+    return new TextDecoder().decode(new Uint8Array(data));
+  }
+  if (ArrayBuffer.isView(data)) {
+    return new TextDecoder().decode(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+  }
+  if (data instanceof Blob) {
+    return data.text();
+  }
+  return null;
+}
+
+function buildJsonErrorFrame(
+  id: string,
+  status: number,
+  code: string,
+  message: string,
+  extraHeaders?: Record<string, string>
+): RelayMcpResponseFrame {
+  const payload = JSON.stringify({ error: { code, message } });
+  return {
+    type: "mcp_response",
+    id,
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", ...extraHeaders },
+    bodyBase64: Buffer.from(payload, "utf8").toString("base64"),
+  };
+}
+
+/**
+ * Outbound WebSocket tunnel client running inside the local HansOnHub daemon.
+ * Connects to the Cloudflare relay, dispatches tunneled MCP requests into the local
+ * MCP HTTP handler so bearer auth, policies, and browser sessions never leave the host,
+ * and automatically reconnects with exponential backoff until `stop()` is called.
+ */
+export class NodeRelayClient {
+  private readonly config: RelayConfig;
+  private readonly dispatchLocalMcp: (request: Request) => Promise<Response>;
+  private readonly onStatusChange?: (status: RelayStatusSummary) => void;
+  private readonly pingIntervalMs: number;
+  private readonly reconnectBaseMs: number;
+  private readonly reconnectMaxMs: number;
+  private readonly maxInFlightRequests: number;
+  private readonly wsUrl: string;
+  private readonly remoteMcpUrl: string;
+
+  private state: RelayConnectionState = "disconnected";
+  private lastConnectedAt: string | null = null;
+  private lastError: string | null = null;
+  private socket: WebSocket | null = null;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private pendingPingTs: number | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempt = 0;
+  private inFlightMcpRequests = 0;
+  private stopped = true;
+
+  constructor(options: NodeRelayClientOptions) {
+    this.config = options.config;
+    this.dispatchLocalMcp = options.dispatchLocalMcp;
+    this.onStatusChange = options.onStatusChange;
+    this.pingIntervalMs = Math.max(100, options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS);
+    this.reconnectBaseMs = Math.max(10, options.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS);
+    this.reconnectMaxMs = Math.max(
+      this.reconnectBaseMs,
+      options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS
+    );
+    this.maxInFlightRequests = Math.max(
+      1,
+      Math.floor(options.maxInFlightRequests ?? DEFAULT_MAX_IN_FLIGHT_REQUESTS)
+    );
+    this.wsUrl = buildRelayWebSocketUrl(this.config.relayUrl, this.config.nodeId);
+    this.remoteMcpUrl = buildRemoteMcpUrl(this.config.relayUrl, this.config.nodeId);
+  }
+
+  /** Begin maintaining the outbound relay tunnel; safe to call more than once. */
+  public start(): void {
+    if (!this.stopped) {
+      return;
+    }
+    this.stopped = false;
+    this.reconnectAttempt = 0;
+    this.connect();
+  }
+
+  /** Permanently stop reconnecting, clear all timers, and close the active WebSocket cleanly. */
+  public stop(): void {
+    this.stopped = true;
+    this.clearTimers();
+
+    const activeSocket = this.socket;
+    this.socket = null;
+    if (activeSocket) {
+      try {
+        activeSocket.close(1000, "Daemon stopping");
+      } catch {
+        // Ignore close errors when the socket is already terminated.
+      }
+    }
+
+    this.updateStatus("disconnected", this.lastError);
+  }
+
+  /** Return a secret-free status snapshot; never includes `relaySecret`. */
+  public getStatus(): RelayStatusSummary {
+    return {
+      enabled: true,
+      state: this.state,
+      relayOrigin: this.config.relayUrl,
+      nodeId: this.config.nodeId,
+      remoteMcpUrl: this.remoteMcpUrl,
+      lastConnectedAt: this.lastConnectedAt,
+      lastError: this.lastError,
+    };
+  }
+
+  private sanitizeError(raw: string): string {
+    const withoutSecret = raw.split(this.config.relaySecret).join("[REDACTED]");
+    const redacted = redactSensitiveValue(withoutSecret).trim();
+    return (redacted || "Relay connection error").slice(0, 300);
+  }
+
+  private updateStatus(nextState: RelayConnectionState, nextError: string | null): void {
+    const changed = this.state !== nextState || this.lastError !== nextError;
+    this.state = nextState;
+    this.lastError = nextError;
+    if (changed && this.onStatusChange) {
+      try {
+        this.onStatusChange(this.getStatus());
+      } catch {
+        // Isolate observer callback failures from tunnel lifecycle stability.
+      }
+    }
+  }
+
+  private clearTimers(): void {
+    this.pendingPingTs = null;
+    if (this.pingTimer !== null) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private connect(): void {
+    if (this.stopped) {
+      return;
+    }
+    this.clearTimers();
+    this.updateStatus("connecting", this.lastError);
+
+    let ws: WebSocket;
+    try {
+      // Bun's native WebSocket constructor accepts `{ headers }` for upgrade authentication.
+      const BunWebSocket = WebSocket as unknown as BunWebSocketConstructor;
+      ws = new BunWebSocket(this.wsUrl, {
+        headers: {
+          [RELAY_SECRET_HEADER]: this.config.relaySecret,
+        },
+      });
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : "Failed to initiate relay WebSocket";
+      this.updateStatus("error", this.sanitizeError(reason));
+      this.scheduleReconnect();
+      return;
+    }
+
+    this.socket = ws;
+
+    ws.addEventListener("open", () => {
+      if (this.stopped || this.socket !== ws) {
+        return;
+      }
+      this.reconnectAttempt = 0;
+      this.lastConnectedAt = new Date().toISOString();
+      this.updateStatus("connected", null);
+      this.startPingLoop(ws);
+    });
+
+    ws.addEventListener("message", (event) => {
+      if (this.stopped || this.socket !== ws) {
+        return;
+      }
+      void this.handleMessageEvent(ws, event.data);
+    });
+
+    ws.addEventListener("error", (event) => {
+      if (this.stopped || this.socket !== ws) {
+        return;
+      }
+      const eventMessage =
+        "message" in event && typeof event.message === "string" && event.message.length > 0
+          ? event.message
+          : "Relay WebSocket error";
+      this.updateStatus("error", this.sanitizeError(eventMessage));
+    });
+
+    ws.addEventListener("close", (event) => {
+      if (this.stopped || this.socket !== ws) {
+        return;
+      }
+      this.socket = null;
+      this.clearTimers();
+
+      const closeReason = event.reason ? ` (${event.reason})` : "";
+      const nextError =
+        this.lastError ?? this.sanitizeError(`Relay connection closed: code ${event.code}${closeReason}`);
+      this.updateStatus("disconnected", nextError);
+      this.scheduleReconnect();
+    });
+  }
+
+  private startPingLoop(ws: WebSocket): void {
+    this.pendingPingTs = null;
+    if (this.pingTimer !== null) {
+      clearInterval(this.pingTimer);
+    }
+    this.pingTimer = setInterval(() => {
+      if (this.stopped || this.socket !== ws || ws.readyState !== WebSocket.OPEN) {
+        return;
+      }
+      if (this.pendingPingTs !== null) {
+        this.socket = null;
+        this.clearTimers();
+        this.updateStatus("disconnected", "Relay heartbeat timed out");
+        this.scheduleReconnect();
+        try {
+          ws.close(4000, "Relay heartbeat timed out");
+        } catch {
+          // Ignore close errors on stalled sockets.
+        }
+        return;
+      }
+
+      this.pendingPingTs = Date.now();
+      this.safeSend(ws, { type: "ping", ts: this.pendingPingTs });
+    }, this.pingIntervalMs);
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped || this.reconnectTimer !== null) {
+      return;
+    }
+    const delayMs = Math.min(
+      this.reconnectMaxMs,
+      this.reconnectBaseMs * Math.pow(2, this.reconnectAttempt)
+    );
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connect();
+    }, delayMs);
+  }
+
+  private safeSend(ws: WebSocket, payload: unknown): void {
+    if (this.stopped || this.socket !== ws || ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    try {
+      ws.send(JSON.stringify(payload));
+    } catch {
+      // Let the close/error lifecycle handle broken sockets without throwing unhandled rejections.
+    }
+  }
+
+  private async handleMessageEvent(ws: WebSocket, rawData: unknown): Promise<void> {
+    const text = await messageDataToText(rawData);
+    if (!text || this.stopped || this.socket !== ws) {
+      return;
+    }
+
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(text);
+    } catch {
+      return;
+    }
+
+    const parsedFrame = RelayFrameSchema.safeParse(parsedJson);
+    if (!parsedFrame.success) {
+      return;
+    }
+
+    const frame = parsedFrame.data;
+    if (frame.type === "ping") {
+      this.safeSend(ws, { type: "pong", ts: frame.ts });
+      return;
+    }
+
+    if (frame.type === "pong") {
+      if (this.pendingPingTs === frame.ts) {
+        this.pendingPingTs = null;
+      }
+      return;
+    }
+
+    if (frame.type === "mcp_request") {
+      await this.handleMcpRequest(ws, frame);
+    }
+  }
+
+  /**
+   * Reconstruct a synthetic loopback Request for `/mcp`, invoke the local MCP handler,
+   * and frame the allowlisted HTTP response back over the relay WebSocket.
+   */
+  private async handleMcpRequest(ws: WebSocket, frame: RelayMcpRequestFrame): Promise<void> {
+    if (this.inFlightMcpRequests >= this.maxInFlightRequests) {
+      this.safeSend(
+        ws,
+        buildJsonErrorFrame(frame.id, 429, "RELAY_BUSY", "Too many in-flight local MCP requests", {
+          "retry-after": "1",
+        })
+      );
+      return;
+    }
+
+    this.inFlightMcpRequests += 1;
+    try {
+      const filteredRequestHeaders = filterAllowedHeaders(frame.headers, REQUEST_HEADER_ALLOWLIST);
+
+      let decodedBody: Uint8Array<ArrayBuffer> | undefined;
+      if (frame.method === "POST" && frame.bodyBase64 !== null) {
+        try {
+          decodedBody = decodeBase64Payload(frame.bodyBase64);
+        } catch (err) {
+          if (err instanceof RelayBodyLimitError) {
+            this.safeSend(ws, buildJsonErrorFrame(frame.id, 413, "PAYLOAD_TOO_LARGE", err.message));
+            return;
+          }
+          this.safeSend(
+            ws,
+            buildJsonErrorFrame(frame.id, 400, "BAD_REQUEST", "Invalid relay request body encoding")
+          );
+          return;
+        }
+      }
+
+      const requestInit: RequestInit = {
+        method: frame.method,
+        headers: filteredRequestHeaders,
+      };
+      if (decodedBody !== undefined && decodedBody.byteLength > 0) {
+        requestInit.body = decodedBody;
+      }
+
+      const syntheticRequest = new Request(LOCAL_LOOPBACK_MCP_URL, requestInit);
+
+      try {
+        const localResponse = await this.dispatchLocalMcp(syntheticRequest);
+        const responseBytes = await readBoundedResponseBytes(localResponse);
+        const responseHeaders = filterAllowedHeaders(localResponse.headers, RESPONSE_HEADER_ALLOWLIST);
+        const responseFrame: RelayMcpResponseFrame = {
+          type: "mcp_response",
+          id: frame.id,
+          status: localResponse.status,
+          headers: responseHeaders,
+          bodyBase64: Buffer.from(responseBytes).toString("base64"),
+        };
+        this.safeSend(ws, responseFrame);
+      } catch (err) {
+        if (err instanceof RelayBodyLimitError) {
+          this.safeSend(ws, buildJsonErrorFrame(frame.id, 502, "PAYLOAD_TOO_LARGE", err.message));
+          return;
+        }
+        // Return a static error message so internal paths, tokens, or stack details never leak.
+        this.safeSend(
+          ws,
+          buildJsonErrorFrame(frame.id, 500, "INTERNAL_ERROR", "Local MCP dispatch failed")
+        );
+      }
+    } finally {
+      this.inFlightMcpRequests -= 1;
+    }
+  }
+}

@@ -1,0 +1,1311 @@
+import type { Database } from "bun:sqlite";
+import { createHash, timingSafeEqual } from "node:crypto";
+import type {
+  AppendAuditParams,
+  CreateApprovalParams,
+  CreateProfileParams,
+  GrantPolicyParams,
+  IStateStore,
+  UpdateProfileParams,
+} from "../contracts/interfaces";
+import {
+  ActionRuleMapSchema,
+  ClientScopeModeSchema,
+  DisplayNameSchema,
+  HansonError,
+  InteractActionTypeSchema,
+  InteractModeSchema,
+  ProfileBrowseModeSchema,
+  SafeIdentifierSchema,
+  parseCanonicalOrigin,
+  parseLoopbackCdpUrl,
+} from "../contracts/schemas";
+import type {
+  ActionRuleMap,
+  ApprovalStatus,
+  AuditDecision,
+  AuditLogRecord,
+  ClientRecord,
+  ClientScopeMode,
+  CreatedClientResult,
+  InteractActionType,
+  InteractMode,
+  NodeSettings,
+  OriginPolicyRecord,
+  PrivacyExport,
+  ProfileBrowseMode,
+  ProfileRecord,
+  WriteApprovalRecord,
+} from "../contracts/types";
+import { openDatabase } from "./db";
+import { redactSensitiveValue } from "./redaction";
+
+const DEFAULT_APPROVAL_TTL_SECONDS = 300;
+const MAX_APPROVAL_TTL_SECONDS = 86_400;
+const MAX_TARGET_SUMMARY_LENGTH = 240;
+const MAX_AUDIT_FIELD_LENGTH = 128;
+const TOKEN_PREFIX_SEGMENT = "hsn_";
+const TOKEN_RANDOM_BYTES = 32;
+const TOKEN_DISPLAY_PREFIX_LENGTH = 12;
+
+const DATA_BOUNDARY_NOTE =
+  "Local control metadata only. Browser session cookies, plaintext client tokens, token hashes, " +
+  "vault credentials, full URL paths/queries, page content, screenshots, and form inputs are excluded.";
+
+interface ProfileRow {
+  id: string;
+  name: string;
+  user_data_dir: string;
+  created_at: string;
+  updated_at: string;
+  auto_launch: number;
+  is_protected: number;
+  browse_mode: ProfileBrowseMode;
+  staging_enabled: number;
+  unmanaged: number;
+  cdp_url: string | null;
+}
+
+interface ClientRow {
+  id: string;
+  name: string;
+  token_prefix: string;
+  created_at: string;
+  revoked_at: string | null;
+  scope_mode: ClientScopeMode;
+}
+
+interface ClientAuthRow extends ClientRow {
+  token_hash: string;
+}
+
+interface OriginPolicyRow {
+  id: string;
+  client_id: string;
+  profile_id: string;
+  origin: string;
+  read_allowed: number;
+  interact_mode: InteractMode;
+  action_rules_json: string;
+  created_at: string;
+  updated_at: string;
+  expires_at: string | null;
+  revoked_at: string | null;
+}
+
+interface WriteApprovalRow {
+  id: string;
+  client_id: string;
+  profile_id: string;
+  origin: string;
+  action_type: InteractActionType;
+  target_summary: string;
+  target_hash: string;
+  status: ApprovalStatus;
+  created_at: string;
+  expires_at: string;
+  decided_at: string | null;
+  consumed_at: string | null;
+}
+
+interface AuditLogRow {
+  id: string;
+  ts: string;
+  client_id: string | null;
+  profile_id: string | null;
+  action: string;
+  origin: string | null;
+  decision: AuditDecision;
+  reason_code: string;
+}
+
+interface NodeSettingsRow {
+  telemetry_enabled: number;
+  paused: number;
+  default_action_rules_json: string;
+  updated_at: string;
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function randomHex(byteCount: number): string {
+  const bytes = new Uint8Array(byteCount);
+  crypto.getRandomValues(bytes);
+  return Buffer.from(bytes).toString("hex");
+}
+
+/** Generate a cryptographically strong bearer token with the `hsn_` prefix. */
+function generateClientToken(): string {
+  const bytes = new Uint8Array(TOKEN_RANDOM_BYTES);
+  crypto.getRandomValues(bytes);
+  const encoded = Buffer.from(bytes).toString("base64url");
+  return `${TOKEN_PREFIX_SEGMENT}${encoded}`;
+}
+
+function sha256Hex(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function safeOriginOrNull(rawOrigin: string | null | undefined): string | null {
+  if (!rawOrigin || !rawOrigin.trim()) {
+    return null;
+  }
+  try {
+    return parseCanonicalOrigin(rawOrigin);
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeAuditField(value: string, fallback: string): string {
+  const scrubbed = redactSensitiveValue(value).trim();
+  if (!scrubbed) {
+    return fallback;
+  }
+  return scrubbed.slice(0, MAX_AUDIT_FIELD_LENGTH);
+}
+
+function parseActionRulesJson(raw: string | null | undefined): ActionRuleMap {
+  if (!raw || raw.trim() === "" || raw.trim() === "{}") {
+    return {};
+  }
+  try {
+    const parsed = ActionRuleMapSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : {};
+  } catch {
+    return {};
+  }
+}
+
+function mapProfileRow(row: ProfileRow): ProfileRecord {
+  return {
+    id: row.id,
+    name: row.name,
+    userDataDir: row.user_data_dir,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    autoLaunch: row.auto_launch === 1,
+    isProtected: row.is_protected === 1,
+    browseMode: row.browse_mode,
+    stagingEnabled: row.staging_enabled === 1,
+    unmanaged: row.unmanaged === 1,
+    cdpUrl: row.cdp_url,
+  };
+}
+
+function mapClientRow(row: ClientRow): ClientRecord {
+  return {
+    id: row.id,
+    name: row.name,
+    tokenPrefix: row.token_prefix,
+    createdAt: row.created_at,
+    revokedAt: row.revoked_at,
+    scopeMode: row.scope_mode,
+  };
+}
+
+function mapPolicyRow(row: OriginPolicyRow): OriginPolicyRecord {
+  return {
+    id: row.id,
+    clientId: row.client_id,
+    profileId: row.profile_id,
+    origin: row.origin,
+    readAllowed: row.read_allowed === 1,
+    interactMode: row.interact_mode,
+    actionRules: parseActionRulesJson(row.action_rules_json),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    expiresAt: row.expires_at,
+    revokedAt: row.revoked_at,
+  };
+}
+
+function mapApprovalRow(row: WriteApprovalRow): WriteApprovalRecord {
+  return {
+    id: row.id,
+    clientId: row.client_id,
+    profileId: row.profile_id,
+    origin: row.origin,
+    actionType: row.action_type,
+    targetSummary: row.target_summary,
+    targetHash: row.target_hash,
+    status: row.status,
+    createdAt: row.created_at,
+    expiresAt: row.expires_at,
+    decidedAt: row.decided_at,
+    consumedAt: row.consumed_at,
+  };
+}
+
+function mapAuditRow(row: AuditLogRow): AuditLogRecord {
+  return {
+    id: row.id,
+    ts: row.ts,
+    clientId: row.client_id,
+    profileId: row.profile_id,
+    action: row.action,
+    origin: row.origin,
+    decision: row.decision,
+    reasonCode: row.reason_code,
+  };
+}
+
+/**
+ * SQLite-backed implementation of IStateStore for local control metadata.
+ * Enforces hashed-only client credentials, atomic single-use write approvals,
+ * and strict minimal-metadata audit hygiene.
+ */
+export class SqliteStateStore implements IStateStore {
+  private readonly db: Database;
+
+  constructor(dbPath: string) {
+    this.db = openDatabase(dbPath);
+  }
+
+  public close(): void {
+    this.db.close();
+  }
+
+  // --- Profiles ---
+
+  public listProfiles(): ProfileRecord[] {
+    const rows = this.db
+      .query<ProfileRow, []>(
+        `SELECT id, name, user_data_dir, created_at, updated_at,
+                auto_launch, is_protected, browse_mode, staging_enabled, unmanaged, cdp_url
+         FROM profiles
+         ORDER BY created_at ASC`
+      )
+      .all();
+    return rows.map(mapProfileRow);
+  }
+
+  public getProfile(profileId: string): ProfileRecord | null {
+    // Prefer exact primary-key match; fall back to case-insensitive lookup for legacy mixed-case rows.
+    const exact = this.db
+      .query<ProfileRow, [string]>(
+        `SELECT id, name, user_data_dir, created_at, updated_at,
+                auto_launch, is_protected, browse_mode, staging_enabled, unmanaged, cdp_url
+         FROM profiles
+         WHERE id = ?`
+      )
+      .get(profileId);
+    if (exact) {
+      return mapProfileRow(exact);
+    }
+
+    const caseFolded = this.db
+      .query<ProfileRow, [string]>(
+        `SELECT id, name, user_data_dir, created_at, updated_at,
+                auto_launch, is_protected, browse_mode, staging_enabled, unmanaged, cdp_url
+         FROM profiles
+         WHERE lower(id) = lower(?)
+         ORDER BY id ASC
+         LIMIT 1`
+      )
+      .get(profileId);
+    return caseFolded ? mapProfileRow(caseFolded) : null;
+  }
+
+  public createProfile(params: CreateProfileParams): ProfileRecord {
+    const parsedName = DisplayNameSchema.safeParse(params.name);
+    if (!parsedName.success) {
+      throw new HansonError("VALIDATION_ERROR", "Profile name must be 1-80 characters");
+    }
+
+    const userDataDir = params.userDataDir.trim();
+    if (!userDataDir) {
+      throw new HansonError("VALIDATION_ERROR", "Profile userDataDir is required");
+    }
+
+    const id = params.id ? params.id.trim() : `prof_${randomHex(6)}`;
+    const parsedId = SafeIdentifierSchema.safeParse(id);
+    if (!parsedId.success) {
+      throw new HansonError("VALIDATION_ERROR", "Profile id contains invalid characters");
+    }
+
+    const parsedBrowseMode = ProfileBrowseModeSchema.safeParse(params.browseMode ?? "locked");
+    if (!parsedBrowseMode.success) {
+      throw new HansonError("VALIDATION_ERROR", "Invalid browseMode value");
+    }
+
+    const isProtected = params.isProtected === true;
+    if (isProtected && parsedBrowseMode.data === "open_browsing") {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "Protected profiles cannot enable open_browsing mode"
+      );
+    }
+
+    const normalizedCdpUrl =
+      params.cdpUrl !== undefined && params.cdpUrl !== null && params.cdpUrl.trim().length > 0
+        ? parseLoopbackCdpUrl(params.cdpUrl)
+        : null;
+
+    if (this.getProfile(parsedId.data)) {
+      throw new HansonError("PROFILE_ALREADY_EXISTS", `Profile '${parsedId.data}' already exists`);
+    }
+
+    const dirCollision = this.db
+      .query<{ id: string }, [string]>(
+        `SELECT id FROM profiles WHERE lower(user_data_dir) = lower(?) LIMIT 1`
+      )
+      .get(userDataDir);
+    if (dirCollision) {
+      throw new HansonError(
+        "PROFILE_ALREADY_EXISTS",
+        `Profile directory already belongs to '${dirCollision.id}'`
+      );
+    }
+
+    const now = nowIso();
+    const autoLaunch = params.autoLaunch === true;
+    const stagingEnabled = params.stagingEnabled === true;
+    const unmanaged = params.unmanaged === true;
+
+    try {
+      this.db
+        .query(
+          `INSERT INTO profiles
+            (id, name, user_data_dir, created_at, updated_at,
+             auto_launch, is_protected, browse_mode, staging_enabled, unmanaged, cdp_url)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          parsedId.data,
+          parsedName.data,
+          userDataDir,
+          now,
+          now,
+          autoLaunch ? 1 : 0,
+          isProtected ? 1 : 0,
+          parsedBrowseMode.data,
+          stagingEnabled ? 1 : 0,
+          unmanaged ? 1 : 0,
+          normalizedCdpUrl
+        );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      if (msg.includes("UNIQUE") || msg.includes("PRIMARY KEY")) {
+        throw new HansonError("PROFILE_ALREADY_EXISTS", `Profile '${parsedId.data}' already exists`);
+      }
+      throw err;
+    }
+
+    return {
+      id: parsedId.data,
+      name: parsedName.data,
+      userDataDir,
+      createdAt: now,
+      updatedAt: now,
+      autoLaunch,
+      isProtected,
+      browseMode: parsedBrowseMode.data,
+      stagingEnabled,
+      unmanaged,
+      cdpUrl: normalizedCdpUrl,
+    };
+  }
+
+  public updateProfile(profileId: string, patch: UpdateProfileParams): ProfileRecord {
+    const existing = this.getProfile(profileId);
+    if (!existing) {
+      throw new HansonError("PROFILE_NOT_FOUND", `Profile '${profileId}' not found`);
+    }
+
+    let nextName = existing.name;
+    if (patch.name !== undefined) {
+      const parsedName = DisplayNameSchema.safeParse(patch.name);
+      if (!parsedName.success) {
+        throw new HansonError("VALIDATION_ERROR", "Profile name must be 1-80 characters");
+      }
+      nextName = parsedName.data;
+    }
+
+    const nextAutoLaunch =
+      patch.autoLaunch !== undefined ? patch.autoLaunch : (existing.autoLaunch ?? false);
+    const nextProtected =
+      patch.isProtected !== undefined ? patch.isProtected : (existing.isProtected ?? false);
+    const nextStagingEnabled =
+      patch.stagingEnabled !== undefined
+        ? patch.stagingEnabled
+        : (existing.stagingEnabled ?? false);
+
+    let nextBrowseMode: ProfileBrowseMode = existing.browseMode ?? "locked";
+    if (patch.browseMode !== undefined) {
+      const parsedBrowseMode = ProfileBrowseModeSchema.safeParse(patch.browseMode);
+      if (!parsedBrowseMode.success) {
+        throw new HansonError("VALIDATION_ERROR", "Invalid browseMode value");
+      }
+      nextBrowseMode = parsedBrowseMode.data;
+    }
+
+    if (nextProtected && nextBrowseMode === "open_browsing") {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "Protected profiles cannot enable open_browsing mode"
+      );
+    }
+
+    const updatedAt = nowIso();
+    this.db
+      .query(
+        `UPDATE profiles
+         SET name = ?, auto_launch = ?, is_protected = ?, browse_mode = ?, staging_enabled = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        nextName,
+        nextAutoLaunch ? 1 : 0,
+        nextProtected ? 1 : 0,
+        nextBrowseMode,
+        nextStagingEnabled ? 1 : 0,
+        updatedAt,
+        existing.id
+      );
+
+    return {
+      ...existing,
+      name: nextName,
+      autoLaunch: nextAutoLaunch,
+      isProtected: nextProtected,
+      browseMode: nextBrowseMode,
+      stagingEnabled: nextStagingEnabled,
+      updatedAt,
+    };
+  }
+
+  public deleteProfile(profileId: string): boolean {
+    const existing = this.getProfile(profileId);
+    if (!existing) {
+      return false;
+    }
+    // Always delete by exact primary key so legacy case-colliding rows are never bulk-deleted.
+    const result = this.db.query(`DELETE FROM profiles WHERE id = ?`).run(existing.id);
+    return result.changes > 0;
+  }
+
+  // --- Clients & Hashed Bearer Tokens ---
+
+  public listClients(): ClientRecord[] {
+    const rows = this.db
+      .query<ClientRow, []>(
+        `SELECT id, name, token_prefix, created_at, revoked_at, scope_mode
+         FROM clients
+         ORDER BY created_at ASC`
+      )
+      .all();
+    return rows.map(mapClientRow);
+  }
+
+  public getClient(clientId: string): ClientRecord | null {
+    const row = this.db
+      .query<ClientRow, [string]>(
+        `SELECT id, name, token_prefix, created_at, revoked_at, scope_mode
+         FROM clients
+         WHERE id = ?`
+      )
+      .get(clientId);
+    return row ? mapClientRow(row) : null;
+  }
+
+  public createClient(name: string, scopeMode: ClientScopeMode = "none"): CreatedClientResult {
+    const parsedName = DisplayNameSchema.safeParse(name);
+    if (!parsedName.success) {
+      throw new HansonError("VALIDATION_ERROR", "Client name must be 1-80 characters");
+    }
+
+    const parsedScope = ClientScopeModeSchema.safeParse(scopeMode);
+    if (!parsedScope.success) {
+      throw new HansonError("VALIDATION_ERROR", "Invalid client scopeMode value");
+    }
+
+    const id = `cli_${randomHex(8)}`;
+    const token = generateClientToken();
+    const tokenPrefix = token.slice(0, TOKEN_DISPLAY_PREFIX_LENGTH);
+    const tokenHash = sha256Hex(token);
+    const createdAt = nowIso();
+
+    this.db
+      .query(
+        `INSERT INTO clients (id, name, token_prefix, token_hash, created_at, revoked_at, scope_mode)
+         VALUES (?, ?, ?, ?, ?, NULL, ?)`
+      )
+      .run(id, parsedName.data, tokenPrefix, tokenHash, createdAt, parsedScope.data);
+
+    return {
+      client: {
+        id,
+        name: parsedName.data,
+        tokenPrefix,
+        createdAt,
+        revokedAt: null,
+        scopeMode: parsedScope.data,
+      },
+      token,
+    };
+  }
+
+  /**
+   * Rotate a local client's SHA-256 bearer token hash in place, immediately invalidating the
+   * prior token while preserving existing origin policies, client scope, and audit continuity.
+   */
+  public rotateClientToken(clientId: string): CreatedClientResult {
+    const existing = this.getClient(clientId);
+    if (!existing) {
+      throw new HansonError("CLIENT_NOT_FOUND", `Client '${clientId}' not found`);
+    }
+    if (existing.revokedAt !== null) {
+      throw new HansonError(
+        "FORBIDDEN",
+        `Client '${clientId}' is revoked and cannot rotate tokens`
+      );
+    }
+    if (existing.tokenPrefix === "oauth") {
+      throw new HansonError(
+        "FORBIDDEN",
+        "OAuth-managed external clients cannot rotate local bearer tokens"
+      );
+    }
+
+    const token = generateClientToken();
+    const tokenPrefix = token.slice(0, TOKEN_DISPLAY_PREFIX_LENGTH);
+    const tokenHash = sha256Hex(token);
+
+    this.db
+      .query(
+        `UPDATE clients
+         SET token_prefix = ?, token_hash = ?
+         WHERE id = ? AND revoked_at IS NULL`
+      )
+      .run(tokenPrefix, tokenHash, existing.id);
+
+    return {
+      client: {
+        ...existing,
+        tokenPrefix,
+      },
+      token,
+    };
+  }
+
+  /**
+   * Update a client's profile scope mode (`none` | `some` | `all_non_protected`).
+   */
+  public setClientScope(clientId: string, scopeMode: ClientScopeMode): ClientRecord {
+    const parsedScope = ClientScopeModeSchema.safeParse(scopeMode);
+    if (!parsedScope.success) {
+      throw new HansonError("VALIDATION_ERROR", "Invalid client scopeMode value");
+    }
+
+    const existing = this.getClient(clientId);
+    if (!existing) {
+      throw new HansonError("CLIENT_NOT_FOUND", `Client '${clientId}' not found`);
+    }
+    if (existing.revokedAt !== null) {
+      throw new HansonError("FORBIDDEN", `Client '${clientId}' is revoked`);
+    }
+
+    this.db
+      .query(`UPDATE clients SET scope_mode = ? WHERE id = ?`)
+      .run(parsedScope.data, existing.id);
+
+    return {
+      ...existing,
+      scopeMode: parsedScope.data,
+    };
+  }
+
+  /**
+   * Idempotently ensure an external (OAuth-managed) client row exists with ZERO origin policies.
+   * Preserves any existing row (including `revokedAt`) and uses a non-matchable placeholder hash
+   * so external clients can never authenticate via direct loopback `Bearer hsn_...` tokens.
+   */
+  public ensureExternalClient(clientId: string, name: string): ClientRecord {
+    const parsedId = SafeIdentifierSchema.safeParse(clientId);
+    if (!parsedId.success) {
+      throw new HansonError("VALIDATION_ERROR", "External clientId contains invalid characters");
+    }
+
+    const existing = this.getClient(parsedId.data);
+    if (existing) {
+      return existing;
+    }
+
+    const trimmedName = name.trim().slice(0, 80) || parsedId.data;
+    const parsedName = DisplayNameSchema.safeParse(trimmedName);
+    const safeName = parsedName.success ? parsedName.data : parsedId.data;
+    const createdAt = nowIso();
+    const placeholderHash = `oauth-managed:${sha256Hex(parsedId.data)}`;
+
+    // INSERT OR IGNORE avoids concurrent first-request races and never overwrites a revoked row.
+    this.db
+      .query(
+        `INSERT OR IGNORE INTO clients (id, name, token_prefix, token_hash, created_at, revoked_at, scope_mode)
+         VALUES (?, ?, 'oauth', ?, ?, NULL, 'none')`
+      )
+      .run(parsedId.data, safeName, placeholderHash, createdAt);
+
+    const record = this.getClient(parsedId.data);
+    if (!record) {
+      throw new HansonError("INTERNAL_ERROR", "Failed to provision external OAuth client");
+    }
+    return record;
+  }
+
+  /**
+   * Verify a bearer token against stored SHA-256 digests using constant-time comparison.
+   * Rejects empty, malformed, unknown, or revoked client tokens.
+   */
+  public verifyClientToken(bearerToken: string): ClientRecord | null {
+    const trimmed = bearerToken.trim();
+    const rawToken = trimmed.replace(/^Bearer\s+/i, "").trim();
+
+    if (!rawToken.startsWith(TOKEN_PREFIX_SEGMENT) || rawToken.length < TOKEN_DISPLAY_PREFIX_LENGTH) {
+      return null;
+    }
+
+    const candidatePrefix = rawToken.slice(0, TOKEN_DISPLAY_PREFIX_LENGTH);
+    const candidateHashBuf = createHash("sha256").update(rawToken, "utf8").digest();
+
+    // Narrow candidate rows by indexed prefix, then verify digest in constant time.
+    const candidates = this.db
+      .query<ClientAuthRow, [string]>(
+        `SELECT id, name, token_prefix, token_hash, created_at, revoked_at, scope_mode
+         FROM clients
+         WHERE token_prefix = ? AND revoked_at IS NULL`
+      )
+      .all(candidatePrefix);
+
+    for (const row of candidates) {
+      const storedHashBuf = Buffer.from(row.token_hash, "hex");
+      if (
+        storedHashBuf.length === candidateHashBuf.length &&
+        timingSafeEqual(candidateHashBuf, storedHashBuf)
+      ) {
+        return mapClientRow(row);
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Transactionally revoke a client along with its active origin policies and pending approvals
+   * so mid-session tokens/stdio connections immediately lose all capabilities.
+   */
+  public revokeClient(clientId: string): boolean {
+    const revokeTx = this.db.transaction((targetClientId: string): boolean => {
+      const now = nowIso();
+      const result = this.db
+        .query(
+          `UPDATE clients
+           SET revoked_at = ?
+           WHERE id = ? AND revoked_at IS NULL`
+        )
+        .run(now, targetClientId);
+
+      if (result.changes === 0) {
+        return false;
+      }
+
+      this.db
+        .query(
+          `UPDATE origin_policies
+           SET revoked_at = ?, updated_at = ?
+           WHERE client_id = ? AND revoked_at IS NULL`
+        )
+        .run(now, now, targetClientId);
+
+      this.db
+        .query(
+          `UPDATE write_approvals
+           SET status = 'denied', decided_at = ?
+           WHERE client_id = ? AND status = 'pending'`
+        )
+        .run(now, targetClientId);
+
+      return true;
+    });
+
+    return revokeTx(clientId);
+  }
+
+  // --- Origin Policies ---
+
+  public listPolicies(filter?: {
+    clientId?: string;
+    profileId?: string;
+    activeOnly?: boolean;
+  }): OriginPolicyRecord[] {
+    const conditions: string[] = [];
+    const params: string[] = [];
+
+    if (filter?.clientId) {
+      conditions.push("p.client_id = ?");
+      params.push(filter.clientId);
+    }
+    if (filter?.profileId) {
+      conditions.push("p.profile_id = ?");
+      params.push(filter.profileId);
+    }
+    if (filter?.activeOnly) {
+      conditions.push("p.revoked_at IS NULL");
+      conditions.push("c.revoked_at IS NULL");
+      conditions.push("(p.expires_at IS NULL OR p.expires_at > ?)");
+      params.push(nowIso());
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const rows = this.db
+      .query<OriginPolicyRow, string[]>(
+        `SELECT p.id, p.client_id, p.profile_id, p.origin, p.read_allowed, p.interact_mode,
+                p.action_rules_json, p.created_at, p.updated_at, p.expires_at, p.revoked_at
+         FROM origin_policies p
+         INNER JOIN clients c ON c.id = p.client_id
+         ${whereClause}
+         ORDER BY p.created_at ASC`
+      )
+      .all(...params);
+
+    return rows.map(mapPolicyRow);
+  }
+
+  public getActivePolicy(
+    clientId: string,
+    profileId: string,
+    origin: string
+  ): OriginPolicyRecord | null {
+    const canonicalOrigin = safeOriginOrNull(origin);
+    if (!canonicalOrigin) {
+      return null;
+    }
+
+    const row = this.db
+      .query<OriginPolicyRow, [string, string, string, string]>(
+        `SELECT id, client_id, profile_id, origin, read_allowed, interact_mode,
+                action_rules_json, created_at, updated_at, expires_at, revoked_at
+         FROM origin_policies
+         WHERE client_id = ?
+           AND profile_id = ?
+           AND origin = ?
+           AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > ?)`
+      )
+      .get(clientId, profileId, canonicalOrigin, nowIso());
+
+    return row ? mapPolicyRow(row) : null;
+  }
+
+  public upsertPolicy(params: GrantPolicyParams): OriginPolicyRecord {
+    const client = this.getClient(params.clientId);
+    if (!client) {
+      throw new HansonError("CLIENT_NOT_FOUND", `Client '${params.clientId}' not found`);
+    }
+
+    const profile = this.getProfile(params.profileId);
+    if (!profile) {
+      throw new HansonError("PROFILE_NOT_FOUND", `Profile '${params.profileId}' not found`);
+    }
+
+    const canonicalOrigin = parseCanonicalOrigin(params.origin);
+    const parsedMode = InteractModeSchema.safeParse(params.interactMode);
+    if (!parsedMode.success) {
+      throw new HansonError("VALIDATION_ERROR", "Invalid interactMode value");
+    }
+
+    let actionRulesJson = "{}";
+    if (params.actionRules !== undefined) {
+      const parsedRules = ActionRuleMapSchema.safeParse(params.actionRules);
+      if (!parsedRules.success) {
+        throw new HansonError("VALIDATION_ERROR", "Invalid actionRules map");
+      }
+      actionRulesJson = JSON.stringify(parsedRules.data);
+    }
+
+    let expiresAt: string | null = null;
+    if (params.expiresAt !== undefined && params.expiresAt !== null) {
+      const parsedDate = new Date(params.expiresAt);
+      if (Number.isNaN(parsedDate.getTime())) {
+        throw new HansonError("VALIDATION_ERROR", "Invalid expiresAt timestamp");
+      }
+      expiresAt = parsedDate.toISOString();
+    }
+
+    const now = nowIso();
+    const readInt = params.readAllowed ? 1 : 0;
+    const candidateId = `pol_${randomHex(8)}`;
+
+    // Atomic upsert avoids check-then-insert races and clears revoked_at when re-granting an origin.
+    const row = this.db
+      .query<
+        OriginPolicyRow,
+        [string, string, string, string, number, string, string, string, string, string | null]
+      >(
+        `INSERT INTO origin_policies
+          (id, client_id, profile_id, origin, read_allowed, interact_mode, action_rules_json, created_at, updated_at, expires_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+         ON CONFLICT(client_id, profile_id, origin) DO UPDATE SET
+           read_allowed = excluded.read_allowed,
+           interact_mode = excluded.interact_mode,
+           action_rules_json = excluded.action_rules_json,
+           updated_at = excluded.updated_at,
+           expires_at = excluded.expires_at,
+           revoked_at = NULL
+         RETURNING id, client_id, profile_id, origin, read_allowed, interact_mode,
+                   action_rules_json, created_at, updated_at, expires_at, revoked_at`
+      )
+      .get(
+        candidateId,
+        params.clientId,
+        profile.id,
+        canonicalOrigin,
+        readInt,
+        parsedMode.data,
+        actionRulesJson,
+        now,
+        now,
+        expiresAt
+      );
+
+    if (!row) {
+      throw new HansonError("INTERNAL_ERROR", "Failed to persist origin policy");
+    }
+
+    return mapPolicyRow(row);
+  }
+
+  public revokePolicy(clientId: string, profileId: string, origin: string): boolean {
+    const canonicalOrigin = safeOriginOrNull(origin);
+    if (!canonicalOrigin) {
+      return false;
+    }
+    return this.revokePolicyWhere(
+      "client_id = ? AND profile_id = ? AND origin = ?",
+      [clientId, profileId, canonicalOrigin]
+    );
+  }
+
+  public revokePolicyById(policyId: string): boolean {
+    return this.revokePolicyWhere("id = ?", [policyId]);
+  }
+
+  /**
+   * Revoke one active grant and, in the same transaction, deny its outstanding pending or
+   * approved write approvals so a later re-grant of the same origin cannot replay them.
+   */
+  private revokePolicyWhere(condition: string, params: string[]): boolean {
+    const revokeTx = this.db.transaction((): boolean => {
+      const now = nowIso();
+      const revoked = this.db
+        .query<{ client_id: string; profile_id: string; origin: string }, string[]>(
+          `UPDATE origin_policies
+           SET revoked_at = ?, updated_at = ?
+           WHERE ${condition} AND revoked_at IS NULL
+           RETURNING client_id, profile_id, origin`
+        )
+        .get(now, now, ...params);
+
+      if (!revoked) {
+        return false;
+      }
+
+      this.db
+        .query(
+          `UPDATE write_approvals
+           SET status = 'denied', decided_at = ?
+           WHERE client_id = ? AND profile_id = ? AND origin = ?
+             AND status IN ('pending', 'approved')`
+        )
+        .run(now, revoked.client_id, revoked.profile_id, revoked.origin);
+
+      return true;
+    });
+
+    return revokeTx();
+  }
+
+  // --- Single-use Write Approvals ---
+
+  /** Mark past-due pending or approved write approvals as expired before reading or deciding. */
+  private expireStaleApprovals(now: string): void {
+    this.db
+      .query(
+        `UPDATE write_approvals
+         SET status = 'expired'
+         WHERE status IN ('pending', 'approved') AND expires_at <= ?`
+      )
+      .run(now);
+  }
+
+  public listApprovals(filter?: {
+    status?: WriteApprovalRecord["status"];
+    clientId?: string;
+  }): WriteApprovalRecord[] {
+    this.expireStaleApprovals(nowIso());
+
+    const conditions: string[] = [];
+    const params: string[] = [];
+
+    if (filter?.status) {
+      conditions.push("status = ?");
+      params.push(filter.status);
+    }
+    if (filter?.clientId) {
+      conditions.push("client_id = ?");
+      params.push(filter.clientId);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const rows = this.db
+      .query<WriteApprovalRow, string[]>(
+        `SELECT id, client_id, profile_id, origin, action_type, target_summary, target_hash,
+                status, created_at, expires_at, decided_at, consumed_at
+         FROM write_approvals
+         ${whereClause}
+         ORDER BY created_at DESC`
+      )
+      .all(...params);
+
+    return rows.map(mapApprovalRow);
+  }
+
+  public getApproval(approvalId: string): WriteApprovalRecord | null {
+    this.expireStaleApprovals(nowIso());
+
+    const row = this.db
+      .query<WriteApprovalRow, [string]>(
+        `SELECT id, client_id, profile_id, origin, action_type, target_summary, target_hash,
+                status, created_at, expires_at, decided_at, consumed_at
+         FROM write_approvals
+         WHERE id = ?`
+      )
+      .get(approvalId);
+
+    return row ? mapApprovalRow(row) : null;
+  }
+
+  public createApproval(params: CreateApprovalParams): WriteApprovalRecord {
+    const client = this.getClient(params.clientId);
+    if (!client) {
+      throw new HansonError("CLIENT_NOT_FOUND", `Client '${params.clientId}' not found`);
+    }
+
+    const profile = this.getProfile(params.profileId);
+    if (!profile) {
+      throw new HansonError("PROFILE_NOT_FOUND", `Profile '${params.profileId}' not found`);
+    }
+
+    const canonicalOrigin = parseCanonicalOrigin(params.origin);
+    const parsedAction = InteractActionTypeSchema.safeParse(params.actionType);
+    if (!parsedAction.success) {
+      throw new HansonError("VALIDATION_ERROR", "Invalid interaction actionType");
+    }
+
+    const targetHash = params.targetHash.trim();
+    if (!targetHash) {
+      throw new HansonError("VALIDATION_ERROR", "Approval targetHash is required");
+    }
+
+    const ttlSeconds = params.ttlSeconds ?? DEFAULT_APPROVAL_TTL_SECONDS;
+    if (!Number.isFinite(ttlSeconds) || ttlSeconds <= 0 || ttlSeconds > MAX_APPROVAL_TTL_SECONDS) {
+      throw new HansonError("VALIDATION_ERROR", "Approval ttlSeconds must be between 1 and 86400");
+    }
+
+    // Redact and bound target summaries so operator queues never store raw secrets or large payloads.
+    const sanitizedSummary =
+      redactSensitiveValue(params.targetSummary).trim().slice(0, MAX_TARGET_SUMMARY_LENGTH) ||
+      parsedAction.data;
+
+    const nowMs = Date.now();
+    const createdAt = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + ttlSeconds * 1000).toISOString();
+    const id = `apr_${randomHex(8)}`;
+
+    this.db
+      .query(
+        `INSERT INTO write_approvals
+          (id, client_id, profile_id, origin, action_type, target_summary, target_hash,
+           status, created_at, expires_at, decided_at, consumed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL, NULL)`
+      )
+      .run(
+        id,
+        params.clientId,
+        profile.id,
+        canonicalOrigin,
+        parsedAction.data,
+        sanitizedSummary,
+        targetHash,
+        createdAt,
+        expiresAt
+      );
+
+    return {
+      id,
+      clientId: params.clientId,
+      profileId: profile.id,
+      origin: canonicalOrigin,
+      actionType: parsedAction.data,
+      targetSummary: sanitizedSummary,
+      targetHash,
+      status: "pending",
+      createdAt,
+      expiresAt,
+      decidedAt: null,
+      consumedAt: null,
+    };
+  }
+
+  public decideApproval(approvalId: string, decision: "approved" | "denied"): WriteApprovalRecord {
+    const now = nowIso();
+    this.expireStaleApprovals(now);
+
+    const result = this.db
+      .query(
+        `UPDATE write_approvals
+         SET status = ?, decided_at = ?
+         WHERE id = ? AND status = 'pending' AND expires_at > ?`
+      )
+      .run(decision, now, approvalId, now);
+
+    const updated = this.getApproval(approvalId);
+    if (result.changes === 0) {
+      if (!updated) {
+        throw new HansonError("APPROVAL_INVALID", `Approval '${approvalId}' not found`);
+      }
+      throw new HansonError(
+        "APPROVAL_INVALID",
+        `Approval '${approvalId}' cannot be decided in status '${updated.status}'`
+      );
+    }
+
+    if (!updated) {
+      throw new HansonError("INTERNAL_ERROR", "Approval disappeared after update");
+    }
+    return updated;
+  }
+
+  /**
+   * Atomically consume a single-use approved write request.
+   * Binds execution to exact client, profile, origin, actionType, targetHash, and unexpired window
+   * in one conditional SQL UPDATE so concurrent or repeated replays always return null.
+   */
+  public consumeApproval(params: {
+    approvalId: string;
+    clientId: string;
+    profileId: string;
+    origin: string;
+    actionType: InteractActionType;
+    targetHash: string;
+  }): WriteApprovalRecord | null {
+    const canonicalOrigin = safeOriginOrNull(params.origin);
+    if (!canonicalOrigin) {
+      return null;
+    }
+
+    const now = nowIso();
+    const result = this.db
+      .query(
+        `UPDATE write_approvals
+         SET status = 'consumed', consumed_at = ?
+         WHERE id = ?
+           AND status = 'approved'
+           AND client_id = ?
+           AND profile_id = ?
+           AND origin = ?
+           AND action_type = ?
+           AND target_hash = ?
+           AND expires_at > ?`
+      )
+      .run(
+        now,
+        params.approvalId,
+        params.clientId,
+        params.profileId,
+        canonicalOrigin,
+        params.actionType,
+        params.targetHash,
+        now
+      );
+
+    if (result.changes !== 1) {
+      return null;
+    }
+
+    return this.getApproval(params.approvalId);
+  }
+
+  // --- Minimal Audit Metadata & Privacy Controls ---
+
+  /**
+   * Persist minimal audit metadata only.
+   * Strips any URL path, query string, or credentials down to canonical origin (or null)
+   * and scrubs action/reason fields against accidental secret leakage.
+   */
+  public appendAudit(params: AppendAuditParams): AuditLogRecord {
+    const id = `aud_${randomHex(8)}`;
+    const ts = nowIso();
+    const clientId = params.clientId ?? null;
+    const profileId = params.profileId ?? null;
+    const origin = safeOriginOrNull(params.origin);
+    const action = sanitizeAuditField(params.action, "unknown");
+    const reasonCode = sanitizeAuditField(params.reasonCode, "UNKNOWN");
+
+    this.db
+      .query(
+        `INSERT INTO audit_logs (id, ts, client_id, profile_id, action, origin, decision, reason_code)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(id, ts, clientId, profileId, action, origin, params.decision, reasonCode);
+
+    return {
+      id,
+      ts,
+      clientId,
+      profileId,
+      action,
+      origin,
+      decision: params.decision,
+      reasonCode,
+    };
+  }
+
+  public listAudit(limit = 100): AuditLogRecord[] {
+    const safeLimit = Number.isFinite(limit) ? limit : 100;
+    const boundedLimit = Math.max(1, Math.min(1000, Math.floor(safeLimit)));
+    const rows = this.db
+      .query<AuditLogRow, [number]>(
+        `SELECT id, ts, client_id, profile_id, action, origin, decision, reason_code
+         FROM audit_logs
+         ORDER BY ts DESC, rowid DESC
+         LIMIT ?`
+      )
+      .all(boundedLimit);
+
+    return rows.map(mapAuditRow);
+  }
+
+  public getSettings(): NodeSettings {
+    const row = this.db
+      .query<NodeSettingsRow, []>(
+        `SELECT telemetry_enabled, paused, default_action_rules_json, updated_at
+         FROM node_settings
+         WHERE id = 1`
+      )
+      .get();
+
+    if (!row) {
+      const updatedAt = nowIso();
+      this.db
+        .query(
+          `INSERT OR IGNORE INTO node_settings (id, telemetry_enabled, paused, default_action_rules_json, updated_at)
+           VALUES (1, 0, 0, '{}', ?)`
+        )
+        .run(updatedAt);
+      return { telemetryEnabled: false, paused: false, defaultActionRules: {}, updatedAt };
+    }
+
+    return {
+      telemetryEnabled: row.telemetry_enabled === 1,
+      paused: row.paused === 1,
+      defaultActionRules: parseActionRulesJson(row.default_action_rules_json),
+      updatedAt: row.updated_at,
+    };
+  }
+
+  public setTelemetryEnabled(enabled: boolean): NodeSettings {
+    const current = this.getSettings();
+    const updatedAt = nowIso();
+    const flag = enabled ? 1 : 0;
+
+    this.db
+      .query(
+        `UPDATE node_settings
+         SET telemetry_enabled = ?, updated_at = ?
+         WHERE id = 1`
+      )
+      .run(flag, updatedAt);
+
+    return { ...current, telemetryEnabled: enabled, updatedAt };
+  }
+
+  public getPaused(): boolean {
+    return this.getSettings().paused === true;
+  }
+
+  public setPaused(paused: boolean): NodeSettings {
+    const current = this.getSettings();
+    const updatedAt = nowIso();
+    const flag = paused ? 1 : 0;
+
+    this.db
+      .query(
+        `UPDATE node_settings
+         SET paused = ?, updated_at = ?
+         WHERE id = 1`
+      )
+      .run(flag, updatedAt);
+
+    return { ...current, paused, updatedAt };
+  }
+
+  public getDefaultActionRules(): ActionRuleMap {
+    return this.getSettings().defaultActionRules ?? {};
+  }
+
+  public setDefaultActionRules(rules: ActionRuleMap): NodeSettings {
+    const parsed = ActionRuleMapSchema.safeParse(rules);
+    if (!parsed.success) {
+      throw new HansonError("VALIDATION_ERROR", "Invalid defaultActionRules map");
+    }
+
+    const current = this.getSettings();
+    const updatedAt = nowIso();
+
+    this.db
+      .query(
+        `UPDATE node_settings
+         SET default_action_rules_json = ?, updated_at = ?
+         WHERE id = 1`
+      )
+      .run(JSON.stringify(parsed.data), updatedAt);
+
+    return { ...current, defaultActionRules: parsed.data, updatedAt };
+  }
+
+  public exportPrivacyData(homeDir: string): PrivacyExport {
+    return {
+      exportedAt: nowIso(),
+      homeDir,
+      settings: this.getSettings(),
+      profiles: this.listProfiles(),
+      clients: this.listClients(),
+      policies: this.listPolicies(),
+      approvals: this.listApprovals(),
+      auditLogs: this.listAudit(1000),
+      dataBoundaryNote: DATA_BOUNDARY_NOTE,
+    };
+  }
+
+  public resetGuestData(): void {
+    const resetTx = this.db.transaction(() => {
+      this.db.exec("DELETE FROM write_approvals;");
+      this.db.exec("DELETE FROM origin_policies;");
+      this.db.exec("DELETE FROM audit_logs;");
+      this.db.exec("DELETE FROM clients;");
+      this.db.exec("DELETE FROM profiles;");
+      this.db
+        .query(
+          `UPDATE node_settings
+           SET telemetry_enabled = 0, paused = 0, default_action_rules_json = '{}', updated_at = ?
+           WHERE id = 1`
+        )
+        .run(nowIso());
+    });
+
+    resetTx();
+  }
+}
