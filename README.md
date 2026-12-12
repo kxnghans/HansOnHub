@@ -60,6 +60,7 @@ Guest mode is the default, makes zero outbound network calls, and triggers zero 
 
 ## Links
 
+- [Agent skill (`SKILL.md`)](skills/hansonhub/SKILL.md) (`npx skills add kxnghans/HansOnHub`)
 - [User guide](guides/README.md)
 - [Developer docs](docs/README.md)
 - [Public site and Control Portal](https://hansonhub.dev)
