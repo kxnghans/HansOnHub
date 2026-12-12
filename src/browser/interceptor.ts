@@ -923,11 +923,19 @@ export class PagePolicyInterceptor {
     if (!pending || !this.downloadCaptureArmed || status < 200 || status >= 300) {
       return false;
     }
+    // Let Chromium complete normal, bounded attachments. Its native download
+    // notification also retires Playwright's pending document on Linux.
+    const declared = Number(findHeader(event.responseHeaders, "content-length"));
+    if (Number.isSafeInteger(declared) && declared >= 0 && declared <= pending.maxBytes &&
+        !findHeader(event.responseHeaders, "content-encoding") &&
+        !findHeader(event.responseHeaders, "transfer-encoding")) {
+      await session.send("Fetch.continueResponse", { requestId: event.requestId });
+      return true;
+    }
     this.setDownloadCaptureArmed(false);
     const requestId = event.requestId;
     let stream: string | undefined;
     try {
-      const declared = Number(findHeader(event.responseHeaders, "content-length"));
       if (Number.isFinite(declared) && declared > pending.maxBytes) {
         throw this.downloadTooLarge(declared, pending.maxBytes);
       }
