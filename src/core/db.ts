@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 /**
  * Core SQLite DDL for HansOnHub local control metadata.
@@ -233,6 +233,42 @@ export function openDatabase(dbPath: string): Database {
     ensureColumn(db, "node_settings", "default_action_rules_json", "TEXT NOT NULL DEFAULT '{}'");
 
     upgradeWriteApprovalsActionTypeCheck(db);
+
+    // Schema v3: 5-level deny-wins policy cascade rules and out-of-band policy change proposals.
+    db.exec(`CREATE TABLE IF NOT EXISTS policy_cascade_rules (
+      id TEXT PRIMARY KEY,
+      scope_level TEXT NOT NULL CHECK (scope_level IN ('global_org', 'node', 'profile', 'origin', 'action')),
+      node_id TEXT,
+      profile_id TEXT,
+      origin TEXT,
+      action_category TEXT,
+      tier TEXT NOT NULL CHECK (tier IN ('auto', 'ask', 'block')),
+      locked INTEGER NOT NULL DEFAULT 0 CHECK (locked IN (0, 1)),
+      note TEXT,
+      updated_at TEXT NOT NULL,
+      revoked_at TEXT
+    );`);
+
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_policy_cascade_active
+      ON policy_cascade_rules (scope_level, revoked_at);`);
+
+    db.exec(`CREATE TABLE IF NOT EXISTS policy_change_requests (
+      id TEXT PRIMARY KEY,
+      node_id TEXT,
+      client_id TEXT NOT NULL,
+      profile_id TEXT NOT NULL,
+      origin TEXT NOT NULL,
+      action_category TEXT,
+      requested_tier TEXT NOT NULL CHECK (requested_tier IN ('auto', 'ask', 'block')),
+      reason TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied', 'expired')),
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      decided_at TEXT
+    );`);
+
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_policy_change_status
+      ON policy_change_requests (status, expires_at);`);
 
     // Telemetry and pause state default to off (0) on every fresh local node.
     db.query(

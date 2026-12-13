@@ -25,6 +25,8 @@ export interface CloudSyncCoordinatorOptions {
   runImmediately?: boolean;
   getBlockedOrigins?: () => BlockedOriginSummary[];
   onRemotePauseChange?: (paused: boolean) => void | Promise<void>;
+  onSecretRotated?: (newSecret: string, expiresAt: string | null) => void | Promise<void>;
+  rotationWindowMs?: number;
 }
 
 export interface CloudSyncCycleResult {
@@ -97,7 +99,7 @@ function scrubSyncError(err: unknown, secrets: readonly string[]): string {
  */
 export class CloudSyncCoordinator {
   private readonly config: CloudConfig | null;
-  private readonly accessToken: string | null;
+  private accessToken: string | null;
   private readonly store: IStateStore;
   private readonly browser: IBrowserRuntime;
   private readonly daemonVersion: string;
@@ -107,6 +109,11 @@ export class CloudSyncCoordinator {
   private readonly runImmediately: boolean;
   private readonly getBlockedOrigins?: () => BlockedOriginSummary[];
   private readonly onRemotePauseChange?: (paused: boolean) => void | Promise<void>;
+  private readonly onSecretRotated?: (
+    newSecret: string,
+    expiresAt: string | null
+  ) => void | Promise<void>;
+  private readonly rotationWindowMs: number;
   private readonly relaySecretConfigured: boolean;
   private readonly client: SupabaseControlPlaneClient | null;
 
@@ -137,6 +144,8 @@ export class CloudSyncCoordinator {
     this.runImmediately = options.runImmediately !== false;
     this.getBlockedOrigins = options.getBlockedOrigins;
     this.onRemotePauseChange = options.onRemotePauseChange;
+    this.onSecretRotated = options.onSecretRotated;
+    this.rotationWindowMs = options.rotationWindowMs ?? 7 * 24 * 60 * 60 * 1000;
     this.client = isEnabled
       ? new SupabaseControlPlaneClient(this.config, {
           timeoutMs: options.timeoutMs,
@@ -232,11 +241,29 @@ export class CloudSyncCoordinator {
     const secrets = [this.config.supabaseAnonKey, this.accessToken];
 
     try {
-      // Pull global account pause state, remote approval decisions, and cloud-managed policies
+      // Pull global account pause state (+ pairing expiry), remote approval decisions, and cloud-managed policies
       // BEFORE pushing local metadata so console revocations and global pauses apply immediately.
-      const remotePaused = await this.client.pullAccountPauseState(this.accessToken);
-      if (remotePaused !== null) {
-        await this.reconcileRemotePauseState(remotePaused);
+      const accountState = await this.client.pullAccountSyncState(this.accessToken);
+      if (accountState.nodesPaused !== null) {
+        await this.reconcileRemotePauseState(accountState.nodesPaused);
+      }
+
+      // Sliding-window pairing-secret rotation when active, unrevoked, and < 7 days remain.
+      if (accountState.pairingTokenExpiresAt) {
+        const expMs = Date.parse(accountState.pairingTokenExpiresAt);
+        if (Number.isFinite(expMs) && expMs - Date.now() <= this.rotationWindowMs) {
+          const rotated = await this.client.rotatePairingSecret(this.accessToken);
+          if (rotated?.rotated && rotated.relaySecret) {
+            this.accessToken = rotated.relaySecret;
+            secrets.push(rotated.relaySecret);
+            await this.onSecretRotated?.(rotated.relaySecret, rotated.expiresAt ?? null);
+            this.store.appendAudit({
+              action: "cloud.pairing.auto_rotate",
+              decision: "allow",
+              reasonCode: "SLIDING_WINDOW_ROTATED",
+            });
+          }
+        }
       }
 
       const decisions = await this.client.pullApprovalDecisions(
@@ -290,7 +317,10 @@ export class CloudSyncCoordinator {
       const appliedPolicies = this.reconcileRemotePolicies([...grants.values()]);
 
       const snapshot = await this.buildRawSnapshot(this.config.nodeId, grants);
-      const pushResult = await this.client.pushMetadataSnapshot(this.accessToken, snapshot);
+      const pushResult = await this.client.pushPaginatedMetadataSnapshots(
+        this.accessToken,
+        snapshot
+      );
 
       this.appliedDecisionsCount += applied;
       this.appliedPoliciesCount += appliedPolicies;

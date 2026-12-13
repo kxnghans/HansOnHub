@@ -21,6 +21,13 @@ import {
   parseLoopbackCdpUrl,
 } from "../contracts/schemas";
 import type {
+  PolicyCascadeLevel,
+  PolicyCascadeRule,
+  PolicyChangeRequestRecord,
+  PolicyChangeRequestStatus,
+} from "../contracts/policy-cascade";
+import type {
+  ActionCategory,
   ActionRuleMap,
   ApprovalStatus,
   AuditDecision,
@@ -32,6 +39,7 @@ import type {
   InteractMode,
   NodeSettings,
   OriginPolicyRecord,
+  PermissionTier,
   PrivacyExport,
   ProfileBrowseMode,
   ProfileRecord,
@@ -1301,6 +1309,8 @@ export class SqliteStateStore implements IStateStore {
 
   public resetGuestData(): void {
     const resetTx = this.db.transaction(() => {
+      this.db.exec("DELETE FROM policy_change_requests;");
+      this.db.exec("DELETE FROM policy_cascade_rules;");
       this.db.exec("DELETE FROM write_approvals;");
       this.db.exec("DELETE FROM origin_policies;");
       this.db.exec("DELETE FROM audit_logs;");
@@ -1316,5 +1326,349 @@ export class SqliteStateStore implements IStateStore {
     });
 
     resetTx();
+  }
+
+  // --- 5-Level Deny-Wins Policy Cascade & Out-of-Band Policy Change Proposals ---
+
+  public listPolicyCascadeRules(filter?: { activeOnly?: boolean }): PolicyCascadeRule[] {
+    const where = filter?.activeOnly ? "WHERE revoked_at IS NULL" : "";
+    const rows = this.db
+      .query<
+        {
+          id: string;
+          scope_level: PolicyCascadeLevel;
+          node_id: string | null;
+          profile_id: string | null;
+          origin: string | null;
+          action_category: ActionCategory | null;
+          tier: PermissionTier;
+          locked: number;
+          note: string | null;
+          updated_at: string;
+          revoked_at: string | null;
+        },
+        []
+      >(
+        `SELECT id, scope_level, node_id, profile_id, origin, action_category,
+                tier, locked, note, updated_at, revoked_at
+         FROM policy_cascade_rules
+         ${where}
+         ORDER BY updated_at ASC, id ASC`
+      )
+      .all();
+
+    return rows.map((row) => ({
+      id: row.id,
+      scopeLevel: row.scope_level,
+      nodeId: row.node_id,
+      profileId: row.profile_id,
+      origin: row.origin,
+      actionCategory: row.action_category,
+      tier: row.tier,
+      locked: row.locked === 1,
+      note: row.note,
+      updatedAt: row.updated_at,
+      revokedAt: row.revoked_at,
+    }));
+  }
+
+  public upsertPolicyCascadeRule(params: {
+    id?: string;
+    scopeLevel: PolicyCascadeLevel;
+    nodeId?: string | null;
+    profileId?: string | null;
+    origin?: string | null;
+    actionCategory?: ActionCategory | null;
+    tier: PermissionTier;
+    locked?: boolean;
+    note?: string | null;
+  }): PolicyCascadeRule {
+    const id = params.id?.trim() || `cas_${randomHex(8)}`;
+    const origin = params.origin ? parseCanonicalOrigin(params.origin) : null;
+    const now = nowIso();
+    const lockedInt = params.locked ? 1 : 0;
+
+    this.db
+      .query(
+        `INSERT INTO policy_cascade_rules
+          (id, scope_level, node_id, profile_id, origin, action_category, tier, locked, note, updated_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+         ON CONFLICT(id) DO UPDATE SET
+           scope_level = excluded.scope_level,
+           node_id = excluded.node_id,
+           profile_id = excluded.profile_id,
+           origin = excluded.origin,
+           action_category = excluded.action_category,
+           tier = excluded.tier,
+           locked = excluded.locked,
+           note = excluded.note,
+           updated_at = excluded.updated_at,
+           revoked_at = NULL`
+      )
+      .run(
+        id,
+        params.scopeLevel,
+        params.nodeId ?? null,
+        params.profileId ?? null,
+        origin,
+        params.actionCategory ?? null,
+        params.tier,
+        lockedInt,
+        params.note ?? null,
+        now
+      );
+
+    return {
+      id,
+      scopeLevel: params.scopeLevel,
+      nodeId: params.nodeId ?? null,
+      profileId: params.profileId ?? null,
+      origin,
+      actionCategory: params.actionCategory ?? null,
+      tier: params.tier,
+      locked: params.locked === true,
+      note: params.note ?? null,
+      updatedAt: now,
+      revokedAt: null,
+    };
+  }
+
+  public revokePolicyCascadeRule(ruleId: string): boolean {
+    const res = this.db
+      .query(
+        `UPDATE policy_cascade_rules
+         SET revoked_at = ?, updated_at = ?
+         WHERE id = ? AND revoked_at IS NULL`
+      )
+      .run(nowIso(), nowIso(), ruleId);
+    return res.changes > 0;
+  }
+
+  public listPolicyChangeRequests(filter?: {
+    status?: PolicyChangeRequestStatus;
+  }): PolicyChangeRequestRecord[] {
+    const now = nowIso();
+    this.db
+      .query(
+        `UPDATE policy_change_requests
+         SET status = 'expired'
+         WHERE status = 'pending' AND expires_at <= ?`
+      )
+      .run(now);
+
+    const where = filter?.status ? "WHERE status = ?" : "";
+    const params = filter?.status ? [filter.status] : [];
+    const rows = this.db
+      .query<
+        {
+          id: string;
+          node_id: string | null;
+          client_id: string;
+          profile_id: string;
+          origin: string;
+          action_category: ActionCategory | null;
+          requested_tier: PermissionTier;
+          reason: string;
+          status: PolicyChangeRequestStatus;
+          created_at: string;
+          expires_at: string;
+          decided_at: string | null;
+        },
+        string[]
+      >(
+        `SELECT id, node_id, client_id, profile_id, origin, action_category,
+                requested_tier, reason, status, created_at, expires_at, decided_at
+         FROM policy_change_requests
+         ${where}
+         ORDER BY created_at DESC`
+      )
+      .all(...params);
+
+    return rows.map((row) => ({
+      id: row.id,
+      nodeId: row.node_id,
+      clientId: row.client_id,
+      profileId: row.profile_id,
+      origin: row.origin,
+      actionCategory: row.action_category,
+      requestedTier: row.requested_tier,
+      reason: row.reason,
+      status: row.status,
+      createdAt: row.created_at,
+      expiresAt: row.expires_at,
+      decidedAt: row.decided_at,
+    }));
+  }
+
+  public createPolicyChangeRequest(params: {
+    clientId: string;
+    profileId: string;
+    origin: string;
+    actionCategory?: ActionCategory | null;
+    requestedTier: PermissionTier;
+    reason: string;
+    ttlSeconds?: number;
+    nodeId?: string | null;
+  }): PolicyChangeRequestRecord {
+    const client = this.getClient(params.clientId);
+    if (!client) {
+      throw new HansonError("CLIENT_NOT_FOUND", `Client '${params.clientId}' not found`);
+    }
+    const profile = this.getProfile(params.profileId);
+    if (!profile) {
+      throw new HansonError("PROFILE_NOT_FOUND", `Profile '${params.profileId}' not found`);
+    }
+    const canonicalOrigin = parseCanonicalOrigin(params.origin);
+    const id = `pcr_${randomHex(8)}`;
+    const nowMs = Date.now();
+    const createdAt = new Date(nowMs).toISOString();
+    const ttlMs = Math.max(60, Math.min(3600, params.ttlSeconds ?? 900)) * 1000;
+    const expiresAt = new Date(nowMs + ttlMs).toISOString();
+    const cleanReason = params.reason.trim().slice(0, 240);
+
+    this.db
+      .query(
+        `INSERT INTO policy_change_requests
+          (id, node_id, client_id, profile_id, origin, action_category, requested_tier, reason, status, created_at, expires_at, decided_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL)`
+      )
+      .run(
+        id,
+        params.nodeId ?? null,
+        client.id,
+        profile.id,
+        canonicalOrigin,
+        params.actionCategory ?? null,
+        params.requestedTier,
+        cleanReason,
+        createdAt,
+        expiresAt
+      );
+
+    return {
+      id,
+      nodeId: params.nodeId ?? null,
+      clientId: client.id,
+      profileId: profile.id,
+      origin: canonicalOrigin,
+      actionCategory: params.actionCategory ?? null,
+      requestedTier: params.requestedTier,
+      reason: cleanReason,
+      status: "pending",
+      createdAt,
+      expiresAt,
+      decidedAt: null,
+    };
+  }
+
+  public decidePolicyChangeRequest(
+    requestId: string,
+    decision: "approved" | "denied"
+  ): PolicyChangeRequestRecord {
+    const decideTx = this.db.transaction((): PolicyChangeRequestRecord => {
+      const now = nowIso();
+      this.db
+        .query(
+          `UPDATE policy_change_requests
+           SET status = 'expired'
+           WHERE id = ? AND status = 'pending' AND expires_at <= ?`
+        )
+        .run(requestId, now);
+
+      const row = this.db
+        .query<
+          {
+            id: string;
+            node_id: string | null;
+            client_id: string;
+            profile_id: string;
+            origin: string;
+            action_category: ActionCategory | null;
+            requested_tier: PermissionTier;
+            reason: string;
+            status: PolicyChangeRequestStatus;
+            created_at: string;
+            expires_at: string;
+            decided_at: string | null;
+          },
+          [string]
+        >(
+          `SELECT id, node_id, client_id, profile_id, origin, action_category,
+                  requested_tier, reason, status, created_at, expires_at, decided_at
+           FROM policy_change_requests WHERE id = ?`
+        )
+        .get(requestId);
+
+      if (!row) {
+        throw new HansonError("POLICY_NOT_FOUND", `Policy change request '${requestId}' not found`);
+      }
+      if (row.status !== "pending") {
+        throw new HansonError(
+          "VALIDATION_ERROR",
+          `Policy change request '${requestId}' is already '${row.status}'`
+        );
+      }
+
+      this.db
+        .query(
+          `UPDATE policy_change_requests
+           SET status = ?, decided_at = ?
+           WHERE id = ? AND status = 'pending'`
+        )
+        .run(decision, now, requestId);
+
+      // Apply the requested policy change only after explicit out-of-band human approval.
+      if (decision === "approved") {
+        const existing = this.getActivePolicy(row.client_id, row.profile_id, row.origin);
+        if (row.action_category) {
+          const mergedRules: ActionRuleMap = {
+            ...(existing?.actionRules ?? {}),
+            [row.action_category]: row.requested_tier,
+          };
+          this.upsertPolicy({
+            clientId: row.client_id,
+            profileId: row.profile_id,
+            origin: row.origin,
+            readAllowed: existing ? existing.readAllowed : true,
+            interactMode: existing?.interactMode ?? "approve",
+            actionRules: mergedRules,
+            expiresAt: existing?.expiresAt ?? null,
+          });
+        } else {
+          const interactMode: InteractMode =
+            row.requested_tier === "auto"
+              ? "allow"
+              : row.requested_tier === "ask"
+                ? "approve"
+                : "deny";
+          this.upsertPolicy({
+            clientId: row.client_id,
+            profileId: row.profile_id,
+            origin: row.origin,
+            readAllowed: row.requested_tier !== "block",
+            interactMode,
+            actionRules: existing?.actionRules,
+            expiresAt: existing?.expiresAt ?? null,
+          });
+        }
+      }
+
+      return {
+        id: row.id,
+        nodeId: row.node_id,
+        clientId: row.client_id,
+        profileId: row.profile_id,
+        origin: row.origin,
+        actionCategory: row.action_category,
+        requestedTier: row.requested_tier,
+        reason: row.reason,
+        status: decision,
+        createdAt: row.created_at,
+        expiresAt: row.expires_at,
+        decidedAt: now,
+      };
+    });
+
+    return decideTx();
   }
 }

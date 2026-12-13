@@ -6,6 +6,7 @@ import {
   InteractToolInputShape,
   NavigateInputSchema,
   ReadPageInputSchema,
+  RequestPolicyChangeInputSchema,
   ScreenshotInputSchema,
   SessionStatusInputSchema,
   isHansonError,
@@ -731,6 +732,70 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           profileId: args.profileId,
           action: `mcp.interact.${normalizedType}`,
           origin: null,
+        });
+      }
+    }
+  );
+
+  // Prompt-injection-safe policy proposal tool: agents can ONLY submit a pending request;
+  // allowlists and Ask->Auto upgrades still require out-of-band 1-tap human confirmation.
+  server.registerTool(
+    "request_policy_change",
+    {
+      title: "Request Policy Change",
+      description:
+        "Submit a pending policy change proposal for out-of-band human confirmation in HansOnHub. Never modifies allowlists or escalates permissions directly.",
+      inputSchema: RequestPolicyChangeInputSchema.shape,
+    },
+    async (args) => {
+      try {
+        assertActiveClient();
+        const parsed = RequestPolicyChangeInputSchema.parse(args);
+        const proposal = store.createPolicyChangeRequest?.({
+          clientId,
+          profileId: parsed.profileId,
+          origin: parsed.origin,
+          actionCategory: parsed.actionCategory ?? null,
+          requestedTier: parsed.requestedTier,
+          reason: parsed.reason,
+          ttlSeconds: parsed.ttlSeconds,
+        });
+
+        if (!proposal) {
+          throw new HansonError("INTERNAL_ERROR", "Policy proposal store is unavailable");
+        }
+
+        store.appendAudit({
+          clientId,
+          profileId: proposal.profileId,
+          origin: proposal.origin,
+          action: "mcp.request_policy_change",
+          decision: "pending_approval",
+          reasonCode: "POLICY_PROPOSAL_CREATED",
+        });
+
+        return jsonTextResult({
+          proposalId: proposal.id,
+          status: proposal.status,
+          profileId: proposal.profileId,
+          origin: proposal.origin,
+          actionCategory: proposal.actionCategory,
+          requestedTier: proposal.requestedTier,
+          expiresAt: proposal.expiresAt,
+          approvalUrl: options.dashboardBaseUrl
+            ? `${options.dashboardBaseUrl}/?proposal=${encodeURIComponent(proposal.id)}`
+            : "https://hansonhub.dev/portal",
+          message:
+            "Policy change proposal created. A human operator must approve or deny it out-of-band before any permission changes.",
+        });
+      } catch (err) {
+        return handleToolError({
+          err,
+          store,
+          clientId,
+          profileId: typeof args.profileId === "string" ? args.profileId : null,
+          action: "mcp.request_policy_change",
+          origin: safeOriginFromUrl(typeof args.origin === "string" ? args.origin : null),
         });
       }
     }

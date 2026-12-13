@@ -197,7 +197,7 @@ describe("OAuth 2.1 RFC 9728 / RFC 8414 discovery & CORS preflight", () => {
       token_endpoint: "https://relay.hansonhub.dev/oauth/token",
       registration_endpoint: "https://relay.hansonhub.dev/oauth/register",
       response_types_supported: ["code"],
-      grant_types_supported: ["authorization_code"],
+      grant_types_supported: ["authorization_code", "refresh_token"],
       code_challenge_methods_supported: ["S256"],
       token_endpoint_auth_methods_supported: ["none"],
     });
@@ -273,7 +273,7 @@ describe("OAuth 2.1 dynamic client registration and PKCE token exchange", () => 
       client_name: "Claude Desktop",
       redirect_uris: ["http://127.0.0.1:43210/callback", "https://claude.ai/api/mcp/callback"],
       token_endpoint_auth_method: "none",
-      grant_types: ["authorization_code"],
+      grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
     });
     expect(rpcCalls).toHaveLength(1);

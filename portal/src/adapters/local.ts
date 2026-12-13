@@ -1,0 +1,238 @@
+import type {
+  CascadeLevel,
+  ClientScopeMode,
+  PermissionTier,
+  PortalAdapter,
+  PortalApproval,
+  PortalAuditEvent,
+  PortalBlockedOrigin,
+  PortalCascadeRule,
+  PortalClient,
+  PortalOriginPolicy,
+  PortalPolicyProposal,
+  PortalProfile,
+  PortalSnapshot,
+} from "../types";
+
+async function localFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    credentials: "same-origin",
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+    ...init,
+  });
+  const text = await res.text();
+  const data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  if (!res.ok) {
+    const errObj = data.error as { message?: string } | undefined;
+    throw new Error(errObj?.message || `Local daemon request failed (${res.status})`);
+  }
+  return data as T;
+}
+
+export class LocalDaemonAdapter implements PortalAdapter {
+  public readonly mode = "local" as const;
+
+  public async loadSnapshot(): Promise<PortalSnapshot> {
+    const [
+      statusRes,
+      profilesRes,
+      clientsRes,
+      policiesRes,
+      cascadeRes,
+      approvalsRes,
+      proposalsRes,
+      blockedRes,
+      auditRes,
+    ] = await Promise.all([
+      localFetch<{
+        version: string;
+        host: string;
+        port: number;
+        settings: { paused?: boolean; telemetryEnabled?: boolean };
+      }>("/api/status"),
+      localFetch<{ profiles: Array<{ id: string; name: string; isProtected?: boolean; browseMode?: string; running?: boolean }> }>("/api/profiles"),
+      localFetch<{ clients: Array<{ id: string; name: string; tokenPrefix?: string; scopeMode?: ClientScopeMode; revokedAt: string | null }> }>("/api/clients"),
+      localFetch<{ policies: PortalOriginPolicy[] }>("/api/policies"),
+      localFetch<{ rules: PortalCascadeRule[] }>("/api/policy-cascade").catch(() => ({ rules: [] })),
+      localFetch<{ approvals: PortalApproval[] }>("/api/approvals"),
+      localFetch<{ proposals: PortalPolicyProposal[] }>("/api/policy-proposals").catch(() => ({ proposals: [] })),
+      localFetch<{ blockedOrigins: PortalBlockedOrigin[] }>("/api/blocked-origins").catch(() => ({ blockedOrigins: [] })),
+      localFetch<{ auditLogs: PortalAuditEvent[] }>("/api/privacy/audit?limit=40").catch(() => ({ auditLogs: [] })),
+    ]);
+
+    const endpoint = `http://${statusRes.host}:${statusRes.port}/mcp`;
+
+    const profiles: PortalProfile[] = (profilesRes.profiles ?? []).map((p) => ({
+      id: p.id,
+      name: p.name,
+      healthStatus: p.running ? "authenticated" : "browser_stopped",
+      isProtected: p.isProtected,
+      browseMode: p.browseMode,
+    }));
+
+    const clients: PortalClient[] = (clientsRes.clients ?? []).map((c) => ({
+      id: c.id,
+      name: c.name,
+      tokenPrefix: c.tokenPrefix,
+      scopeMode: c.scopeMode ?? "none",
+      revokedAt: c.revokedAt,
+    }));
+
+    return {
+      status: {
+        connected: true,
+        mode: "local",
+        version: statusRes.version,
+        endpoint,
+        paused: statusRes.settings?.paused === true,
+        telemetryEnabled: statusRes.settings?.telemetryEnabled === true,
+      },
+      auth: {
+        requiresSignIn: false,
+        email: null,
+        env: "prod",
+        googleEnabled: false,
+        githubEnabled: false,
+      },
+      nodes: [
+        {
+          id: "local-node",
+          name: "This Machine (Guest Mode)",
+          platform: "local",
+          daemonVersion: statusRes.version,
+          status: statusRes.settings?.paused ? "paused" : "online",
+          transport: "Local Loopback",
+          lastSeenAt: new Date().toISOString(),
+        },
+      ],
+      profiles,
+      clients,
+      policies: policiesRes.policies ?? [],
+      cascadeRules: cascadeRes.rules ?? [],
+      approvals: approvalsRes.approvals ?? [],
+      proposals: proposalsRes.proposals ?? [],
+      blockedOrigins: blockedRes.blockedOrigins ?? [],
+      audit: auditRes.auditLogs ?? [],
+    };
+  }
+
+  public async setPaused(paused: boolean): Promise<void> {
+    await localFetch("/api/pause", {
+      method: "POST",
+      body: JSON.stringify({ paused }),
+    });
+  }
+
+  public async setTelemetryEnabled(enabled: boolean): Promise<void> {
+    await localFetch("/api/privacy/settings", {
+      method: "PATCH",
+      body: JSON.stringify({ telemetryEnabled: enabled }),
+    });
+  }
+
+  public async createProfile(name: string): Promise<void> {
+    await localFetch("/api/profiles", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    });
+  }
+
+  public async createClient(name: string): Promise<{ token?: string }> {
+    const res = await localFetch<{ token?: string }>("/api/clients", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    });
+    return { token: res.token };
+  }
+
+  public async setClientScope(clientId: string, scopeMode: ClientScopeMode): Promise<void> {
+    await localFetch(`/api/clients/${encodeURIComponent(clientId)}/scope`, {
+      method: "PATCH",
+      body: JSON.stringify({ scopeMode }),
+    });
+  }
+
+  public async revokeClient(clientId: string): Promise<void> {
+    await localFetch(`/api/clients/${encodeURIComponent(clientId)}/revoke`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  }
+
+  public async grantOrigin(params: {
+    clientId: string;
+    profileId: string;
+    origin: string;
+    interactMode: "deny" | "approve" | "allow";
+  }): Promise<void> {
+    await localFetch("/api/policies", {
+      method: "POST",
+      body: JSON.stringify({
+        clientId: params.clientId,
+        profileId: params.profileId,
+        origin: params.origin,
+        readAllowed: true,
+        interactMode: params.interactMode,
+      }),
+    });
+  }
+
+  public async revokePolicy(policyId: string): Promise<void> {
+    await localFetch("/api/policies/revoke", {
+      method: "POST",
+      body: JSON.stringify({ policyId }),
+    });
+  }
+
+  public async upsertCascadeRule(input: {
+    scopeLevel: CascadeLevel;
+    nodeId?: string | null;
+    profileId?: string | null;
+    origin?: string | null;
+    actionCategory?: string | null;
+    tier: PermissionTier;
+    locked: boolean;
+    note?: string | null;
+  }): Promise<void> {
+    await localFetch("/api/policy-cascade", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  public async revokeCascadeRule(ruleId: string): Promise<void> {
+    await localFetch(`/api/policy-cascade/${encodeURIComponent(ruleId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  public async decideApproval(approvalId: string, decision: "approved" | "denied"): Promise<void> {
+    const verb = decision === "approved" ? "approve" : "deny";
+    await localFetch(`/api/approvals/${encodeURIComponent(approvalId)}/${verb}`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  }
+
+  public async decideProposal(proposalId: string, decision: "approved" | "denied"): Promise<void> {
+    const verb = decision === "approved" ? "approve" : "deny";
+    await localFetch(`/api/policy-proposals/${encodeURIComponent(proposalId)}/${verb}`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  }
+
+  public async exportPrivacyData(): Promise<unknown> {
+    return localFetch("/api/privacy/export");
+  }
+
+  public async purgeOrResetData(): Promise<void> {
+    await localFetch("/api/privacy/reset", {
+      method: "POST",
+      body: JSON.stringify({ confirm: true }),
+    });
+  }
+}

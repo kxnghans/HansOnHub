@@ -242,7 +242,7 @@ export function handleAuthorizationServerMetadata(method: string, origin: string
       token_endpoint: `${origin}/oauth/token`,
       registration_endpoint: `${origin}/oauth/register`,
       response_types_supported: ["code"],
-      grant_types_supported: ["authorization_code"],
+      grant_types_supported: ["authorization_code", "refresh_token"],
       code_challenge_methods_supported: ["S256"],
       token_endpoint_auth_methods_supported: ["none"],
     },
@@ -439,7 +439,7 @@ export async function handleOAuthRegister(
       client_name: clientName,
       redirect_uris: redirectUris,
       token_endpoint_auth_method: "none",
-      grant_types: ["authorization_code"],
+      grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
     },
     201
@@ -449,6 +449,7 @@ export async function handleOAuthRegister(
 interface ParsedTokenRequest {
   readonly grantType: string;
   readonly code: string;
+  readonly refreshToken: string;
   readonly clientId: string;
   readonly redirectUri: string;
   readonly codeVerifier: string;
@@ -472,6 +473,7 @@ function parseTokenRequestBody(rawText: string, contentType: string): ParsedToke
     return {
       grantType: typeof record.grant_type === "string" ? record.grant_type.trim() : "",
       code: typeof record.code === "string" ? record.code.trim() : "",
+      refreshToken: typeof record.refresh_token === "string" ? record.refresh_token.trim() : "",
       clientId: typeof record.client_id === "string" ? record.client_id.trim() : "",
       redirectUri: typeof record.redirect_uri === "string" ? record.redirect_uri.trim() : "",
       codeVerifier: typeof record.code_verifier === "string" ? record.code_verifier.trim() : "",
@@ -484,6 +486,7 @@ function parseTokenRequestBody(rawText: string, contentType: string): ParsedToke
     return {
       grantType: params.get("grant_type")?.trim() ?? "",
       code: params.get("code")?.trim() ?? "",
+      refreshToken: params.get("refresh_token")?.trim() ?? "",
       clientId: params.get("client_id")?.trim() ?? "",
       redirectUri: params.get("redirect_uri")?.trim() ?? "",
       codeVerifier: params.get("code_verifier")?.trim() ?? "",
@@ -503,6 +506,7 @@ function parseTokenRequestBody(rawText: string, contentType: string): ParsedToke
   return {
     grantType: typeof record.grant_type === "string" ? record.grant_type.trim() : "",
     code: typeof record.code === "string" ? record.code.trim() : "",
+    refreshToken: typeof record.refresh_token === "string" ? record.refresh_token.trim() : "",
     clientId: typeof record.client_id === "string" ? record.client_id.trim() : "",
     redirectUri: typeof record.redirect_uri === "string" ? record.redirect_uri.trim() : "",
     codeVerifier: typeof record.code_verifier === "string" ? record.code_verifier.trim() : "",
@@ -563,9 +567,97 @@ export async function handleOAuthTokenExchange(
     );
   }
 
+  if (parsed.grantType === "refresh_token") {
+    if (parsed.refreshToken.length === 0 || parsed.clientId.length === 0) {
+      return oauthJsonResponse(
+        {
+          error: "invalid_grant",
+          error_description: "Missing refresh_token or client_id",
+        },
+        400
+      );
+    }
+
+    const supabase = resolveSupabaseConfig(env);
+    if (!supabase.ok) {
+      return oauthJsonResponse(
+        { error: "temporarily_unavailable", error_description: supabase.message },
+        503
+      );
+    }
+
+    const refreshTokenHash = await sha256Hex(parsed.refreshToken);
+    const rpcResult = await callSupabaseRpc(
+      supabase.origin,
+      supabase.serviceRoleKey,
+      "rotate_oauth_refresh_token",
+      {
+        p_refresh_token_hash: refreshTokenHash,
+        p_oauth_client_id: parsed.clientId,
+      },
+      config.supabaseAuthTimeoutMs,
+      config.fetchImpl
+    );
+
+    if (!rpcResult.ok) {
+      return oauthJsonResponse(
+        { error: "temporarily_unavailable", error_description: "Unable to rotate refresh token" },
+        503
+      );
+    }
+
+    const record = asRecord(rpcResult.payload);
+    if (!record || typeof record.authorized !== "boolean") {
+      return oauthJsonResponse(
+        { error: "temporarily_unavailable", error_description: "Invalid refresh token response" },
+        503
+      );
+    }
+
+    if (!record.authorized) {
+      const reason = typeof record.reason === "string" ? record.reason : "invalid_grant";
+      return oauthJsonResponse(
+        {
+          error: "invalid_grant",
+          error_description:
+            reason === "refresh_token_reuse"
+              ? "Refresh token reuse detected; token family revoked"
+              : "Invalid, expired, or revoked refresh token",
+        },
+        400
+      );
+    }
+
+    const accessToken = typeof record.access_token === "string" ? record.access_token : "";
+    const nextRefresh = typeof record.refresh_token === "string" ? record.refresh_token : "";
+    const expiresIn = typeof record.expires_in === "number" ? record.expires_in : 3_600;
+    const scope = typeof record.scope === "string" ? record.scope : "mcp";
+    if (accessToken.length === 0 || nextRefresh.length === 0) {
+      return oauthJsonResponse(
+        { error: "temporarily_unavailable", error_description: "Incomplete rotated token payload" },
+        503
+      );
+    }
+
+    return oauthJsonResponse(
+      {
+        access_token: accessToken,
+        token_type: "Bearer",
+        expires_in: expiresIn,
+        scope,
+        refresh_token: nextRefresh,
+      },
+      200,
+      { Pragma: "no-cache" }
+    );
+  }
+
   if (parsed.grantType !== "authorization_code") {
     return oauthJsonResponse(
-      { error: "unsupported_grant_type", error_description: "Only authorization_code is supported" },
+      {
+        error: "unsupported_grant_type",
+        error_description: "Only authorization_code and refresh_token are supported",
+      },
       400
     );
   }
@@ -639,6 +731,10 @@ export async function handleOAuthTokenExchange(
   const tokenType = typeof record.token_type === "string" ? record.token_type : "Bearer";
   const expiresIn = typeof record.expires_in === "number" ? record.expires_in : 2_592_000;
   const scope = typeof record.scope === "string" ? record.scope : "mcp";
+  const refreshToken =
+    typeof record.refresh_token === "string" && record.refresh_token.length > 0
+      ? record.refresh_token
+      : undefined;
 
   if (accessToken.length === 0) {
     return oauthJsonResponse(
@@ -653,6 +749,7 @@ export async function handleOAuthTokenExchange(
       token_type: tokenType,
       expires_in: expiresIn,
       scope,
+      ...(refreshToken ? { refresh_token: refreshToken } : {}),
     },
     200,
     { Pragma: "no-cache" }

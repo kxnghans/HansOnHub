@@ -1,0 +1,176 @@
+export type PortalMode = "local" | "cloud";
+export type CloudEnvKey = "prod" | "qa";
+export type PermissionTier = "auto" | "ask" | "block";
+export type CascadeLevel = "global_org" | "node" | "profile" | "origin" | "action";
+export type ClientScopeMode = "none" | "some" | "all_non_protected";
+
+export interface PortalStatusSummary {
+  connected: boolean;
+  mode: PortalMode;
+  version: string;
+  endpoint: string;
+  paused: boolean;
+  telemetryEnabled: boolean;
+  rssMb?: number;
+  planTier?: string;
+  monthlyCallsUsed?: number;
+  monthlyCallCap?: number;
+  stripeStatus?: string | null;
+}
+
+export interface PortalNode {
+  id: string;
+  name: string;
+  platform: string;
+  daemonVersion: string;
+  status: string;
+  transport: string;
+  lastSeenAt: string | null;
+}
+
+export interface PortalProfile {
+  id: string;
+  nodeId?: string;
+  name: string;
+  healthStatus: string;
+  isProtected?: boolean;
+  browseMode?: string;
+}
+
+export interface PortalClient {
+  id: string;
+  nodeId?: string;
+  name: string;
+  tokenPrefix?: string;
+  scopeMode: ClientScopeMode;
+  revokedAt: string | null;
+}
+
+export interface PortalOriginPolicy {
+  id: string;
+  nodeId?: string;
+  clientId: string;
+  profileId: string;
+  origin: string;
+  readAllowed: boolean;
+  interactMode: "deny" | "approve" | "allow";
+  revokedAt: string | null;
+}
+
+export interface PortalCascadeRule {
+  id: string;
+  scopeLevel: CascadeLevel;
+  nodeId: string | null;
+  profileId: string | null;
+  origin: string | null;
+  actionCategory: string | null;
+  tier: PermissionTier;
+  locked: boolean;
+  note: string | null;
+}
+
+export interface PortalApproval {
+  id: string;
+  nodeId?: string;
+  clientId: string;
+  profileId: string;
+  origin: string;
+  actionType: string;
+  targetSummary: string;
+  status: string;
+  expiresAt: string;
+}
+
+export interface PortalPolicyProposal {
+  id: string;
+  nodeId?: string | null;
+  clientId: string;
+  profileId: string;
+  origin: string;
+  actionCategory: string | null;
+  requestedTier: PermissionTier;
+  reason: string;
+  status: string;
+  expiresAt: string;
+}
+
+export interface PortalBlockedOrigin {
+  nodeId?: string;
+  clientId: string;
+  profileId: string;
+  origin: string;
+  count: number;
+  lastSeenAt: string;
+}
+
+export interface PortalAuditEvent {
+  id: string;
+  ts: string;
+  action: string;
+  origin: string | null;
+  decision: string;
+  reasonCode: string;
+}
+
+export interface PortalAuthState {
+  requiresSignIn: boolean;
+  email: string | null;
+  env: CloudEnvKey;
+  googleEnabled: boolean;
+  githubEnabled: boolean;
+}
+
+export interface PortalSnapshot {
+  status: PortalStatusSummary;
+  auth: PortalAuthState;
+  nodes: PortalNode[];
+  profiles: PortalProfile[];
+  clients: PortalClient[];
+  policies: PortalOriginPolicy[];
+  cascadeRules: PortalCascadeRule[];
+  approvals: PortalApproval[];
+  proposals: PortalPolicyProposal[];
+  blockedOrigins: PortalBlockedOrigin[];
+  audit: PortalAuditEvent[];
+}
+
+export interface PortalAdapter {
+  readonly mode: PortalMode;
+  loadSnapshot(): Promise<PortalSnapshot>;
+  setPaused(paused: boolean): Promise<void>;
+  setTelemetryEnabled(enabled: boolean): Promise<void>;
+  createProfile?(name: string): Promise<void>;
+  createClient?(name: string): Promise<{ token?: string }>;
+  setClientScope(clientId: string, scopeMode: ClientScopeMode, nodeId?: string): Promise<void>;
+  revokeClient(clientId: string, nodeId?: string): Promise<void>;
+  grantOrigin(params: {
+    clientId: string;
+    profileId: string;
+    origin: string;
+    interactMode: "deny" | "approve" | "allow";
+    nodeId?: string;
+  }): Promise<void>;
+  revokePolicy(policyId: string): Promise<void>;
+  upsertCascadeRule(input: {
+    scopeLevel: CascadeLevel;
+    nodeId?: string | null;
+    profileId?: string | null;
+    origin?: string | null;
+    actionCategory?: string | null;
+    tier: PermissionTier;
+    locked: boolean;
+    note?: string | null;
+  }): Promise<void>;
+  revokeCascadeRule(ruleId: string): Promise<void>;
+  decideApproval(approvalId: string, decision: "approved" | "denied"): Promise<void>;
+  decideProposal(proposalId: string, decision: "approved" | "denied"): Promise<void>;
+  exportPrivacyData(): Promise<unknown>;
+  purgeOrResetData(): Promise<void>;
+  // Cloud-only auth & billing hooks
+  signInWithPassword?(email: string, password: string): Promise<void>;
+  startOAuth?(provider: "google" | "github"): void;
+  signOut?(): Promise<void>;
+  switchEnv?(env: CloudEnvKey): void;
+  openBillingCheckout?(): Promise<string>;
+  openBillingPortal?(): Promise<string>;
+}

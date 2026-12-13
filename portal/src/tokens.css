@@ -1,0 +1,47 @@
+/* Dec 13 Brand Identity Tokens for standalone local Guest Console (127.0.0.1:4321). */
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0b0c0e;
+  --surface: #14161a;
+  --surface-alt: #1c1f24;
+  --surface-elevated: #22262d;
+  --line: #272b32;
+  --line-strong: #3c424c;
+  --ink: #f4f6f8;
+  --ink-muted: #98a2ad;
+  --accent: #68ebd0;
+  --accent-ink: #042f2e;
+  --accent-wash: rgba(104, 235, 208, 0.12);
+  --good: #34d399;
+  --good-wash: rgba(52, 211, 153, 0.14);
+  --warm: #fbbf24;
+  --warm-wash: rgba(251, 191, 36, 0.14);
+  --danger: #f87171;
+  --danger-wash: rgba(248, 113, 113, 0.14);
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Mono", "SFMono-Regular", Consolas, ui-monospace, monospace;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f5f4ef;
+  --surface: #ffffff;
+  --surface-alt: #ecebe4;
+  --surface-elevated: #e2e0d7;
+  --line: #dad9d0;
+  --line-strong: #b9b7ac;
+  --ink: #141917;
+  --ink-muted: #555f5b;
+  --accent: #0d9488;
+  --accent-ink: #ffffff;
+  --accent-wash: rgba(13, 148, 136, 0.12);
+  --good: #16a34a;
+  --good-wash: rgba(22, 163, 74, 0.12);
+  --warm: #d97706;
+  --warm-wash: rgba(217, 119, 6, 0.12);
+  --danger: #dc2626;
+  --danger-wash: rgba(220, 38, 38, 0.12);
+}

@@ -312,3 +312,64 @@ export function sanitizeControlPlaneSnapshot(
 
   return parsed.data;
 }
+
+/** Split an array into deterministic bounded pages so late rows are never dropped (HH-31). */
+export function chunkSnapshotItems<T>(items: readonly T[] | undefined, pageSize: number): T[][] {
+  if (!items || items.length === 0) {
+    return [];
+  }
+  const safeSize = Math.max(1, Math.floor(pageSize));
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += safeSize) {
+    chunks.push(items.slice(i, i + safeSize));
+  }
+  return chunks;
+}
+
+/**
+ * Build one or more bounded `CloudMetadataSnapshot` pages covering EVERY profile, policy,
+ * approval, audit event, and blocked origin without silent prefix truncation (`HH-31`).
+ */
+export function buildPaginatedCloudSnapshots(
+  input: RawControlPlaneSnapshotInput
+): CloudMetadataSnapshot[] {
+  const profilePages = chunkSnapshotItems(input.profiles, SNAPSHOT_LIMITS.profiles);
+  const policyPages = chunkSnapshotItems(input.policies, SNAPSHOT_LIMITS.policies);
+  const approvalPages = chunkSnapshotItems(input.approvals, SNAPSHOT_LIMITS.approvals);
+  const auditPages = chunkSnapshotItems(input.auditEvents, 500);
+  const blockedPages =
+    input.blockedOrigins !== undefined
+      ? chunkSnapshotItems(input.blockedOrigins, 200)
+      : [];
+
+  const totalPages = Math.max(
+    1,
+    profilePages.length,
+    policyPages.length,
+    approvalPages.length,
+    auditPages.length,
+    blockedPages.length
+  );
+
+  const snapshots: CloudMetadataSnapshot[] = [];
+  for (let page = 0; page < totalPages; page += 1) {
+    snapshots.push(
+      sanitizeControlPlaneSnapshot({
+        nodeId: input.nodeId,
+        nodeName: input.nodeName,
+        platform: input.platform,
+        daemonVersion: input.daemonVersion,
+        status: input.status,
+        syncedAt: input.syncedAt,
+        profiles: profilePages[page] ?? [],
+        policies: policyPages[page] ?? [],
+        approvals: approvalPages[page] ?? [],
+        auditEvents: auditPages[page] ?? [],
+        ...(input.blockedOrigins !== undefined
+          ? { blockedOrigins: blockedPages[page] ?? [] }
+          : {}),
+      })
+    );
+  }
+  return snapshots;
+}

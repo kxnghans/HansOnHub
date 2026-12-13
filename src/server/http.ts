@@ -5,6 +5,7 @@ import { HansonError, formatLoopbackUrl, isHansonError } from "../contracts/inde
 import embeddedIndexHtml from "../dashboard/index.html" with { type: "text" };
 import embeddedStylesCss from "../dashboard/styles.css" with { type: "text" };
 import embeddedAppJs from "../dashboard/app.js" with { type: "text" };
+import embeddedLogoSvg from "../dashboard/logo.svg" with { type: "text" };
 
 export const ADMIN_COOKIE_NAME = "hansonhub_admin";
 export const ADMIN_TOKEN_HEADER = "x-hansonhub-admin-token";
@@ -47,6 +48,16 @@ const STATIC_DASHBOARD_FILES: Record<
     fileName: "app.js",
     contentType: "application/javascript; charset=utf-8",
     embedded: coerceEmbeddedAssetText(embeddedAppJs),
+  },
+  "/artwork/logo.svg": {
+    fileName: "logo.svg",
+    contentType: "image/svg+xml; charset=utf-8",
+    embedded: coerceEmbeddedAssetText(embeddedLogoSvg),
+  },
+  "/favicon.ico": {
+    fileName: "logo.svg",
+    contentType: "image/svg+xml; charset=utf-8",
+    embedded: coerceEmbeddedAssetText(embeddedLogoSvg),
   },
 };
 

@@ -21,6 +21,7 @@ import { redactSensitiveValue } from "../core/redaction";
 import { buildCloudStatus, isPairingToken } from "./config";
 import {
   buildCloudApprovalSummary,
+  buildPaginatedCloudSnapshots,
   sanitizeBoundedText,
   sanitizeControlPlaneSnapshot,
   type RawControlPlaneSnapshotInput,
@@ -554,6 +555,57 @@ export class SupabaseControlPlaneClient {
   }
 
   /**
+   * Push full control-plane metadata across bounded paginated snapshots (`HH-31`)
+   * so nodes with >100 profiles, >500 policies, or >200 approvals never silently drop late rows.
+   */
+  async pushPaginatedMetadataSnapshots(
+    accessToken: string,
+    rawSnapshot: RawControlPlaneSnapshotInput
+  ): Promise<PushSnapshotResult> {
+    const emptyCounts = { profiles: 0, policies: 0, approvals: 0, auditEvents: 0 };
+    if (this.config === null) {
+      return { synced: false, skipped: true, mode: "guest", syncedAt: null, counts: emptyCounts };
+    }
+    const pages = buildPaginatedCloudSnapshots(rawSnapshot);
+    let lastResult: PushSnapshotResult = {
+      synced: false,
+      skipped: true,
+      mode: "connected",
+      syncedAt: null,
+      counts: emptyCounts,
+    };
+    const totals = {
+      profiles: 0,
+      policies: 0,
+      approvals: 0,
+      auditEvents: 0,
+      blockedOrigins: 0,
+    };
+
+    for (const page of pages) {
+      lastResult = await this.pushMetadataSnapshot(accessToken, page);
+      totals.profiles += page.profiles.length;
+      totals.policies += page.policies.length;
+      totals.approvals += page.approvals.length;
+      totals.auditEvents += page.auditEvents.length;
+      totals.blockedOrigins += page.blockedOrigins?.length ?? 0;
+    }
+
+    return {
+      ...lastResult,
+      counts: {
+        profiles: totals.profiles,
+        policies: totals.policies,
+        approvals: totals.approvals,
+        auditEvents: totals.auditEvents,
+        ...(rawSnapshot.blockedOrigins !== undefined
+          ? { blockedOrigins: totals.blockedOrigins }
+          : {}),
+      },
+    };
+  }
+
+  /**
    * Pull unexpired, timestamped (`approved` or `denied`) write approvals for the configured node.
    * Returns an empty list with ZERO network calls in Guest Mode.
    */
@@ -727,9 +779,11 @@ export class SupabaseControlPlaneClient {
    * Returns `null` with ZERO network calls in Guest Mode, or when the remote schema
    * predates migration `0004` (HTTP 400/404).
    */
-  async pullAccountPauseState(accessToken: string): Promise<boolean | null> {
+  async pullAccountSyncState(
+    accessToken: string
+  ): Promise<{ nodesPaused: boolean | null; pairingTokenExpiresAt: string | null }> {
     if (this.config === null) {
-      return null;
+      return { nodesPaused: null, pairingTokenExpiresAt: null };
     }
 
     const trimmedToken = accessToken.trim();
@@ -753,7 +807,7 @@ export class SupabaseControlPlaneClient {
       );
     }
     if (response.status === 400 || response.status === 404 || response.status === 201) {
-      return null;
+      return { nodesPaused: null, pairingTokenExpiresAt: null };
     }
     if (!response.ok) {
       throw new HansonError(
@@ -764,9 +818,60 @@ export class SupabaseControlPlaneClient {
 
     const parsedRows = PostgrestAccountPauseRowListSchema.safeParse(rawJson);
     if (!parsedRows.success || parsedRows.data.length === 0) {
+      return { nodesPaused: null, pairingTokenExpiresAt: null };
+    }
+
+    const firstRaw = Array.isArray(rawJson)
+      ? (rawJson[0] as Record<string, unknown> | undefined)
+      : undefined;
+    const pairingTokenExpiresAt =
+      typeof firstRaw?.pairing_token_expires_at === "string"
+        ? firstRaw.pairing_token_expires_at
+        : null;
+
+    return {
+      nodesPaused: parsedRows.data[0]?.nodes_paused ?? null,
+      pairingTokenExpiresAt,
+    };
+  }
+
+  async pullAccountPauseState(accessToken: string): Promise<boolean | null> {
+    const state = await this.pullAccountSyncState(accessToken);
+    return state.nodesPaused;
+  }
+
+  /**
+   * Request sliding-window rotation for a paired node secret when `< 7 days` remain (migration `0011`).
+   * No-op for legacy operator JWTs or Guest Mode.
+   */
+  async rotatePairingSecret(
+    pairingSecret: string
+  ): Promise<{ rotated: boolean; relaySecret?: string; expiresAt?: string } | null> {
+    if (this.config === null || !isPairingToken(pairingSecret.trim())) {
       return null;
     }
 
-    return parsedRows.data[0]?.nodes_paused ?? null;
+    const { response, json: rawJson } = await this.request("/rest/v1/rotate_pairing_secret", {
+      method: "POST",
+      accessToken: pairingSecret.trim(),
+      expectJson: true,
+    });
+
+    if (!response.ok || !rawJson || typeof rawJson !== "object") {
+      return null;
+    }
+
+    const record = rawJson as Record<string, unknown>;
+    const rotated = record.rotated === true;
+    const relaySecret =
+      typeof record.relay_secret === "string" && isPairingToken(record.relay_secret)
+        ? record.relay_secret
+        : undefined;
+    const expiresAt =
+      typeof record.pairing_token_expires_at === "string"
+        ? record.pairing_token_expires_at
+        : undefined;
+
+    return { rotated, relaySecret, expiresAt };
   }
 }

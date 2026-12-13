@@ -38,7 +38,7 @@ describe("openDatabase", () => {
       expect(journalMode?.journal_mode.toLowerCase()).toBe("wal");
       expect(foreignKeys?.foreign_keys).toBe(1);
       expect(busyTimeout?.timeout).toBe(5000);
-      expect(userVersion?.user_version).toBe(2);
+      expect(userVersion?.user_version).toBe(3);
 
       const tables = db
         .query<{ name: string }, []>(
@@ -53,6 +53,8 @@ describe("openDatabase", () => {
       expect(tables).toContain("write_approvals");
       expect(tables).toContain("audit_logs");
       expect(tables).toContain("node_settings");
+      expect(tables).toContain("policy_cascade_rules");
+      expect(tables).toContain("policy_change_requests");
     } finally {
       db.close();
     }

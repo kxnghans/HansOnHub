@@ -113,13 +113,14 @@ describe("Phase 1 & 2 Admin REST endpoints, pause kill-switch, token rotate, and
     };
 
     const mcpBeforeRotate = await connectMcp(baseUrl, created.token);
-    // Non-escalation invariant: only the 6 lean browser tools are exposed; zero policy mutation tools.
+    // Non-escalation invariant: lean browser tools + pending-only proposal tool; zero direct policy mutation tools.
     const toolsList = await mcpBeforeRotate.listTools();
     expect(toolsList.tools.map((t) => t.name).sort()).toEqual([
       "interact",
       "list_profiles",
       "navigate",
       "read_page",
+      "request_policy_change",
       "screenshot",
       "session_status",
     ]);
