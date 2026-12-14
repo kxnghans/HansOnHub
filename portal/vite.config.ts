@@ -14,7 +14,7 @@ function portalHtmlPlugin(isCloud: boolean): Plugin {
         if (isCloud) {
           next = next.replace(
             "</head>",
-            '    <link rel="stylesheet" href="/css/tokens.css" />\n  </head>'
+            '    <script src="/js/theme-boot.js"></script>\n    <link rel="stylesheet" href="/css/tokens.css" />\n  </head>'
           );
         }
         return next;

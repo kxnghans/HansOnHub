@@ -1,8 +1,11 @@
 export type PortalMode = "local" | "cloud";
 export type CloudEnvKey = "prod" | "qa";
+export type PortalPage = "profiles" | "policies" | "billing" | "privacy" | "account";
+export type ThemeMode = "system" | "light" | "dark";
 export type PermissionTier = "auto" | "ask" | "block";
 export type CascadeLevel = "global_org" | "node" | "profile" | "origin" | "action";
 export type ClientScopeMode = "none" | "some" | "all_non_protected";
+export type DomainAuthState = "signed_in" | "signed_out" | "unknown";
 
 export interface PortalStatusSummary {
   connected: boolean;
@@ -13,9 +16,55 @@ export interface PortalStatusSummary {
   telemetryEnabled: boolean;
   rssMb?: number;
   planTier?: string;
+  maxActiveNodes?: number;
+  maxProfilesPerNode?: number;
   monthlyCallsUsed?: number;
   monthlyCallCap?: number;
+  relayPeriodStart?: string | null;
   stripeStatus?: string | null;
+}
+
+export interface PortalAccountInfo {
+  id: string | null;
+  email: string | null;
+  displayName: string;
+  username: string;
+  providers: string[];
+  hasPassword: boolean;
+  createdAt: string | null;
+}
+
+export interface PortalSubscriptionInfo {
+  active: boolean;
+  status: string | null;
+  currentPeriodEnd: string | null;
+  cancelAtPeriodEnd: boolean;
+  pauseResumesAt: string | null;
+}
+
+export interface PortalWaitlistEntry {
+  planTier: string;
+  createdAt: string;
+}
+
+export interface UsageDayBucket {
+  dayIndex: number;
+  date: string;
+  prevDate: string;
+  currentCalls: number;
+  prevCalls: number;
+}
+
+export interface PortalUsageAnalytics {
+  days: number;
+  daily: UsageDayBucket[];
+  decisions: {
+    autoReads: number;
+    approvedWrites: number;
+    blocked: number;
+  };
+  topClients: Array<{ clientId: string; calls: number }>;
+  topOrigins: Array<{ origin: string; calls: number }>;
 }
 
 export interface PortalNode {
@@ -35,6 +84,14 @@ export interface PortalProfile {
   healthStatus: string;
   isProtected?: boolean;
   browseMode?: string;
+}
+
+export interface PortalProfileDomain {
+  nodeId?: string;
+  profileId: string;
+  origin: string;
+  authState: DomainAuthState;
+  lastSeenAt: string | null;
 }
 
 export interface PortalClient {
@@ -110,6 +167,7 @@ export interface PortalAuditEvent {
   origin: string | null;
   decision: string;
   reasonCode: string;
+  clientId?: string | null;
 }
 
 export interface PortalAuthState {
@@ -123,8 +181,13 @@ export interface PortalAuthState {
 export interface PortalSnapshot {
   status: PortalStatusSummary;
   auth: PortalAuthState;
+  account: PortalAccountInfo;
+  subscription: PortalSubscriptionInfo;
+  waitlist: PortalWaitlistEntry[];
+  usageAnalytics: PortalUsageAnalytics;
   nodes: PortalNode[];
   profiles: PortalProfile[];
+  profileDomains: PortalProfileDomain[];
   clients: PortalClient[];
   policies: PortalOriginPolicy[];
   cascadeRules: PortalCascadeRule[];
@@ -166,11 +229,20 @@ export interface PortalAdapter {
   decideProposal(proposalId: string, decision: "approved" | "denied"): Promise<void>;
   exportPrivacyData(): Promise<unknown>;
   purgeOrResetData(): Promise<void>;
-  // Cloud-only auth & billing hooks
+  // Cloud-only account, waitlist, auth, and billing hooks
   signInWithPassword?(email: string, password: string): Promise<void>;
   startOAuth?(provider: "google" | "github"): void;
   signOut?(): Promise<void>;
   switchEnv?(env: CloudEnvKey): void;
+  updateAccountProfile?(input: { displayName: string; username: string }): Promise<void>;
+  updatePassword?(newPassword: string): Promise<void>;
+  joinWaitlist?(planTier: "cloud" | "team", note?: string): Promise<void>;
+  leaveWaitlist?(planTier: "cloud" | "team"): Promise<void>;
   openBillingCheckout?(): Promise<string>;
   openBillingPortal?(): Promise<string>;
+  manageSubscription?(input: {
+    action: "pause" | "cancel" | "resume";
+    reason?: string;
+    pauseDays?: number;
+  }): Promise<PortalSubscriptionInfo>;
 }

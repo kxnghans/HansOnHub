@@ -13,6 +13,7 @@ import type {
   PortalProfile,
   PortalSnapshot,
 } from "../types";
+import { buildAnalyticsFromAudit } from "./cloud";
 
 async function localFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
@@ -53,20 +54,25 @@ export class LocalDaemonAdapter implements PortalAdapter {
         port: number;
         settings: { paused?: boolean; telemetryEnabled?: boolean };
       }>("/api/status"),
-      localFetch<{ profiles: Array<{ id: string; name: string; isProtected?: boolean; browseMode?: string; running?: boolean }> }>("/api/profiles"),
-      localFetch<{ clients: Array<{ id: string; name: string; tokenPrefix?: string; scopeMode?: ClientScopeMode; revokedAt: string | null }> }>("/api/clients"),
+      localFetch<{
+        profiles: Array<{ id: string; name: string; isProtected?: boolean; browseMode?: string; running?: boolean }>;
+      }>("/api/profiles"),
+      localFetch<{
+        clients: Array<{ id: string; name: string; tokenPrefix?: string; scopeMode?: ClientScopeMode; revokedAt: string | null }>;
+      }>("/api/clients"),
       localFetch<{ policies: PortalOriginPolicy[] }>("/api/policies"),
       localFetch<{ rules: PortalCascadeRule[] }>("/api/policy-cascade").catch(() => ({ rules: [] })),
       localFetch<{ approvals: PortalApproval[] }>("/api/approvals"),
       localFetch<{ proposals: PortalPolicyProposal[] }>("/api/policy-proposals").catch(() => ({ proposals: [] })),
       localFetch<{ blockedOrigins: PortalBlockedOrigin[] }>("/api/blocked-origins").catch(() => ({ blockedOrigins: [] })),
-      localFetch<{ auditLogs: PortalAuditEvent[] }>("/api/privacy/audit?limit=40").catch(() => ({ auditLogs: [] })),
+      localFetch<{ auditLogs: PortalAuditEvent[] }>("/api/privacy/audit?limit=100").catch(() => ({ auditLogs: [] })),
     ]);
 
     const endpoint = `http://${statusRes.host}:${statusRes.port}/mcp`;
 
     const profiles: PortalProfile[] = (profilesRes.profiles ?? []).map((p) => ({
       id: p.id,
+      nodeId: "local-node",
       name: p.name,
       healthStatus: p.running ? "authenticated" : "browser_stopped",
       isProtected: p.isProtected,
@@ -75,11 +81,14 @@ export class LocalDaemonAdapter implements PortalAdapter {
 
     const clients: PortalClient[] = (clientsRes.clients ?? []).map((c) => ({
       id: c.id,
+      nodeId: "local-node",
       name: c.name,
       tokenPrefix: c.tokenPrefix,
       scopeMode: c.scopeMode ?? "none",
       revokedAt: c.revokedAt,
     }));
+
+    const audit = auditRes.auditLogs ?? [];
 
     return {
       status: {
@@ -89,6 +98,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
         endpoint,
         paused: statusRes.settings?.paused === true,
         telemetryEnabled: statusRes.settings?.telemetryEnabled === true,
+        planTier: "local",
       },
       auth: {
         requiresSignIn: false,
@@ -97,6 +107,24 @@ export class LocalDaemonAdapter implements PortalAdapter {
         googleEnabled: false,
         githubEnabled: false,
       },
+      account: {
+        id: "local-guest",
+        email: null,
+        displayName: "Local Guest Operator",
+        username: "localhost",
+        providers: [],
+        hasPassword: false,
+        createdAt: null,
+      },
+      subscription: {
+        active: false,
+        status: null,
+        currentPeriodEnd: null,
+        cancelAtPeriodEnd: false,
+        pauseResumesAt: null,
+      },
+      waitlist: [],
+      usageAnalytics: buildAnalyticsFromAudit(audit, 14),
       nodes: [
         {
           id: "local-node",
@@ -109,13 +137,14 @@ export class LocalDaemonAdapter implements PortalAdapter {
         },
       ],
       profiles,
+      profileDomains: [],
       clients,
       policies: policiesRes.policies ?? [],
       cascadeRules: cascadeRes.rules ?? [],
       approvals: approvalsRes.approvals ?? [],
       proposals: proposalsRes.proposals ?? [],
       blockedOrigins: blockedRes.blockedOrigins ?? [],
-      audit: auditRes.auditLogs ?? [],
+      audit,
     };
   }
 

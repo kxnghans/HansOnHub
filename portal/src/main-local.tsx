@@ -2,8 +2,11 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { LocalDaemonAdapter } from "./adapters/local";
+import { applyThemeMode, readStoredThemeMode } from "./theme";
 import "./tokens.css";
 import "./styles.css";
+
+applyThemeMode(readStoredThemeMode());
 
 const rootEl = document.getElementById("root");
 if (rootEl) {

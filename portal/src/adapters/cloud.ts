@@ -2,9 +2,13 @@ import type {
   CascadeLevel,
   ClientScopeMode,
   CloudEnvKey,
+  DomainAuthState,
   PermissionTier,
   PortalAdapter,
+  PortalAuditEvent,
   PortalSnapshot,
+  PortalSubscriptionInfo,
+  PortalUsageAnalytics,
 } from "../types";
 
 const CLOUD_ENVIRONMENTS: Record<CloudEnvKey, { url: string; publishableKey: string }> = {
@@ -20,11 +24,57 @@ const CLOUD_ENVIRONMENTS: Record<CloudEnvKey, { url: string; publishableKey: str
 
 const ENV_KEY = "hansonhub.portal.env";
 const SESSION_PREFIX = "hansonhub.portal.session.";
+const ACCOUNTS_KEY = "hansonhub.portal.accounts";
+const WAITLIST_CACHE_KEY = "hansonhub.portal.waitlist";
+
+function readCachedWaitlist(email: string | null): Array<{ planTier: string; createdAt: string }> {
+  if (!email) return [];
+  try {
+    const raw = window.localStorage.getItem(WAITLIST_CACHE_KEY);
+    if (!raw) return [];
+    const map = JSON.parse(raw) as Record<string, Array<{ planTier: string; createdAt: string }>>;
+    const rows = map[email.toLowerCase()];
+    return Array.isArray(rows) ? rows : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeCachedWaitlist(
+  email: string | null,
+  planTier: string,
+  action: "join" | "leave"
+): void {
+  if (!email) return;
+  try {
+    const raw = window.localStorage.getItem(WAITLIST_CACHE_KEY);
+    const map = raw
+      ? (JSON.parse(raw) as Record<string, Array<{ planTier: string; createdAt: string }>>)
+      : {};
+    const key = email.toLowerCase();
+    const existing = Array.isArray(map[key]) ? map[key] : [];
+    const filtered = existing.filter((entry) => entry.planTier !== planTier);
+    if (action === "join") {
+      filtered.push({ planTier, createdAt: new Date().toISOString() });
+    }
+    map[key] = filtered;
+    window.localStorage.setItem(WAITLIST_CACHE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage restrictions.
+  }
+}
 
 interface StoredSession {
   access_token: string;
   refresh_token?: string;
-  user?: { id?: string; email?: string };
+  user?: {
+    id?: string;
+    email?: string;
+    created_at?: string;
+    app_metadata?: { provider?: string; providers?: string[] };
+    user_metadata?: { username?: string; display_name?: string; full_name?: string };
+    identities?: Array<{ provider?: string }>;
+  };
 }
 
 function getEnvKey(): CloudEnvKey {
@@ -66,6 +116,22 @@ function saveStoredSession(env: CloudEnvKey, session: StoredSession | null): voi
   }
 }
 
+/* Keep the lightweight non-secret account directory synced for the hansonhub.dev merged navbar picker. */
+function rememberAccountDirectory(email: string, username: string, label: string): void {
+  if (!email) return;
+  try {
+    const raw = window.localStorage.getItem(ACCOUNTS_KEY);
+    const parsed = raw ? (JSON.parse(raw) as Array<{ email: string; username?: string; label?: string }>) : [];
+    const list = Array.isArray(parsed) ? parsed : [];
+    const key = email.trim().toLowerCase();
+    const next = list.filter((entry) => entry?.email?.toLowerCase() !== key);
+    next.unshift({ email: email.trim(), username: username.trim(), label: label.trim() });
+    window.localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(next.slice(0, 6)));
+  } catch {
+    // Ignore storage restrictions.
+  }
+}
+
 function emitPortalEvent(event: string, properties: Record<string, string | boolean>): void {
   const host = window.location.hostname.toLowerCase();
   if (host === "127.0.0.1" || host === "localhost" || host === "::1") return;
@@ -80,6 +146,82 @@ function emitPortalEvent(event: string, properties: Record<string, string | bool
     body: JSON.stringify({ event, surface: "portal", properties }),
     keepalive: true,
   }).catch(() => undefined);
+}
+
+/* Build fallback metadata-only analytics directly from audit rows if migration 0014 RPC is not yet live. */
+export function buildAnalyticsFromAudit(audit: PortalAuditEvent[], days = 14): PortalUsageAnalytics {
+  const now = new Date();
+  const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const dayMs = 86_400_000;
+  const currStart = todayUtc - (days - 1) * dayMs;
+  const prevStart = currStart - days * dayMs;
+
+  const currCounts = new Array<number>(days).fill(0);
+  const prevCounts = new Array<number>(days).fill(0);
+  let autoReads = 0;
+  let approvedWrites = 0;
+  let blocked = 0;
+  const clientMap = new Map<string, number>();
+  const originMap = new Map<string, number>();
+  const readActions = new Set(["navigate", "read_page", "screenshot", "list_profiles", "session_status"]);
+
+  for (const row of audit) {
+    const tsMs = Date.parse(row.ts);
+    if (!Number.isFinite(tsMs)) continue;
+    if (tsMs >= currStart) {
+      const idx = Math.min(days - 1, Math.max(0, Math.floor((tsMs - currStart) / dayMs)));
+      currCounts[idx] = (currCounts[idx] ?? 0) + 1;
+      if (row.decision === "allow" && readActions.has(row.action)) {
+        autoReads += 1;
+      } else if (row.decision === "allow" || row.decision === "pending_approval") {
+        approvedWrites += 1;
+      } else {
+        blocked += 1;
+      }
+      if (row.clientId) {
+        clientMap.set(row.clientId, (clientMap.get(row.clientId) ?? 0) + 1);
+      }
+      if (row.origin) {
+        originMap.set(row.origin, (originMap.get(row.origin) ?? 0) + 1);
+      }
+    } else if (tsMs >= prevStart) {
+      const idx = Math.min(days - 1, Math.max(0, Math.floor((tsMs - prevStart) / dayMs)));
+      prevCounts[idx] = (prevCounts[idx] ?? 0) + 1;
+    }
+  }
+
+  const fmt = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+  const daily = Array.from({ length: days }, (_, idx) => ({
+    dayIndex: idx + 1,
+    date: fmt.format(new Date(currStart + idx * dayMs)),
+    prevDate: fmt.format(new Date(prevStart + idx * dayMs)),
+    currentCalls: currCounts[idx] ?? 0,
+    prevCalls: prevCounts[idx] ?? 0,
+  }));
+
+  return {
+    days,
+    daily,
+    decisions: { autoReads, approvedWrites, blocked },
+    topClients: Array.from(clientMap.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([clientId, calls]) => ({ clientId, calls })),
+    topOrigins: Array.from(originMap.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([origin, calls]) => ({ origin, calls })),
+  };
+}
+
+function emptySubscription(): PortalSubscriptionInfo {
+  return {
+    active: false,
+    status: null,
+    currentPeriodEnd: null,
+    cancelAtPeriodEnd: false,
+    pauseResumesAt: null,
+  };
 }
 
 export class CloudSupabaseAdapter implements PortalAdapter {
@@ -109,10 +251,10 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       },
     });
     if (userRes.ok) {
-      const user = (await userRes.json()) as { id?: string; email?: string };
+      const user = (await userRes.json()) as StoredSession["user"];
       this.session = { access_token: accessToken, refresh_token: refreshToken, user };
       saveStoredSession(this.env, this.session);
-      window.history.replaceState(null, "", window.location.pathname);
+      window.history.replaceState(null, "", `${window.location.pathname}#profiles`);
     }
   }
 
@@ -223,8 +365,21 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           googleEnabled: providers.googleEnabled,
           githubEnabled: providers.githubEnabled,
         },
+        account: {
+          id: null,
+          email: null,
+          displayName: "",
+          username: "",
+          providers: [],
+          hasPassword: false,
+          createdAt: null,
+        },
+        subscription: emptySubscription(),
+        waitlist: [],
+        usageAnalytics: buildAnalyticsFromAudit([], 14),
         nodes: [],
         profiles: [],
+        profileDomains: [],
         clients: [],
         policies: [],
         cascadeRules: [],
@@ -236,9 +391,11 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     }
 
     const [
+      authUser,
       accounts,
       nodes,
       profiles,
+      profileDomains,
       clients,
       policies,
       cascadeRules,
@@ -246,15 +403,26 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       proposals,
       blocked,
       audit,
+      waitlistRaw,
+      analyticsRaw,
+      subRaw,
     ] = await Promise.all([
+      this.supa<StoredSession["user"]>("/auth/v1/user").catch(() => this.session?.user),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/operator_accounts?select=plan_tier,monthly_relay_call_cap,monthly_relay_calls_used,nodes_paused,telemetry_enabled,stripe_subscription_status&limit=1"
-      ).catch(() => []),
+        "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,stripe_subscription_status,created_at&limit=1"
+      ).catch(() =>
+        this.supa<Array<Record<string, unknown>>>(
+          "/rest/v1/operator_accounts?select=id,display_name,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,stripe_subscription_status,created_at&limit=1"
+        ).catch(() => [])
+      ),
       this.supa<Array<Record<string, unknown>>>(
         "/rest/v1/nodes?select=id,name,platform,daemon_version,status,last_seen_at&order=created_at.desc"
       ).catch(() => []),
       this.supa<Array<Record<string, unknown>>>(
         "/rest/v1/node_profiles?select=node_id,profile_id,display_name,health_status&order=updated_at.desc"
+      ).catch(() => []),
+      this.supa<Array<Record<string, unknown>>>(
+        "/rest/v1/node_profile_domains?select=node_id,profile_id,origin,auth_state,last_seen_at&order=updated_at.desc&limit=200"
       ).catch(() => []),
       this.supa<Array<Record<string, unknown>>>(
         "/rest/v1/node_clients?select=node_id,client_id,name,scope_mode,revoked_at&order=updated_at.desc"
@@ -275,12 +443,94 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,hit_count,last_seen_at&order=last_seen_at.desc&limit=50"
       ).catch(() => []),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/audit_events?select=id,ts,action,origin,decision,reason_code&order=ts.desc&limit=40"
+        "/rest/v1/audit_events?select=id,ts,action,origin,decision,reason_code,client_id&order=ts.desc&limit=100"
       ).catch(() => []),
+      this.supa<Array<{ plan_tier?: string; created_at?: string }>>(
+        "/rest/v1/rpc/get_my_waitlist_status",
+        { method: "POST", body: JSON.stringify({}) }
+      ).catch(() => []),
+      this.supa<{
+        days?: number;
+        daily?: Array<{
+          day_index?: number;
+          date?: string;
+          prev_date?: string;
+          current_calls?: number;
+          prev_calls?: number;
+        }>;
+        decisions?: { auto_reads?: number; approved_writes?: number; blocked?: number };
+        top_clients?: Array<{ client_id?: string; calls?: number }>;
+        top_origins?: Array<{ origin?: string; calls?: number }>;
+      }>("/rest/v1/rpc/get_usage_analytics", {
+        method: "POST",
+        body: JSON.stringify({ p_days: 14 }),
+      }).catch(() => null),
+      fetch("/api/billing/subscription", {
+        headers: { Authorization: `Bearer ${this.session.access_token}` },
+      })
+        .then((r) => (r.ok ? (r.json() as Promise<PortalSubscriptionInfo>) : null))
+        .catch(() => null),
     ]);
 
     const account = accounts[0] ?? {};
     const anyOnline = nodes.some((n) => n.status === "online");
+    const email = authUser?.email ?? this.session.user?.email ?? null;
+    const identityProviders = Array.from(
+      new Set([
+        ...(authUser?.app_metadata?.providers ?? []),
+        ...(authUser?.identities?.map((i) => i.provider).filter((p): p is string => Boolean(p)) ?? []),
+        ...(authUser?.app_metadata?.provider ? [authUser.app_metadata.provider] : []),
+      ])
+    );
+
+    const displayName = String(
+      account.display_name ||
+        authUser?.user_metadata?.display_name ||
+        authUser?.user_metadata?.full_name ||
+        ""
+    );
+    const fallbackHandle = email ? (email.split("@")[0] ?? "") : "";
+    const username = String(account.username || authUser?.user_metadata?.username || fallbackHandle);
+    const planTier = String(account.plan_tier ?? "free");
+    if (email) {
+      rememberAccountDirectory(email, username, planTier === "relay" ? "HansOn Relay" : "Personal Workspace");
+    }
+
+    const mappedAudit: PortalAuditEvent[] = audit.map((e) => ({
+      id: String(e.id),
+      ts: String(e.ts),
+      action: String(e.action),
+      origin: typeof e.origin === "string" ? e.origin : null,
+      decision: String(e.decision),
+      reasonCode: String(e.reason_code),
+      clientId: typeof e.client_id === "string" ? e.client_id : null,
+    }));
+
+    const usageAnalytics: PortalUsageAnalytics = analyticsRaw?.daily?.length
+      ? {
+          days: Number(analyticsRaw.days ?? 14),
+          daily: analyticsRaw.daily.map((d, idx) => ({
+            dayIndex: Number(d.day_index ?? idx + 1),
+            date: String(d.date ?? `D${idx + 1}`),
+            prevDate: String(d.prev_date ?? `P${idx + 1}`),
+            currentCalls: Number(d.current_calls ?? 0),
+            prevCalls: Number(d.prev_calls ?? 0),
+          })),
+          decisions: {
+            autoReads: Number(analyticsRaw.decisions?.auto_reads ?? 0),
+            approvedWrites: Number(analyticsRaw.decisions?.approved_writes ?? 0),
+            blocked: Number(analyticsRaw.decisions?.blocked ?? 0),
+          },
+          topClients: (analyticsRaw.top_clients ?? []).map((c) => ({
+            clientId: String(c.client_id ?? "unknown"),
+            calls: Number(c.calls ?? 0),
+          })),
+          topOrigins: (analyticsRaw.top_origins ?? []).map((o) => ({
+            origin: String(o.origin ?? ""),
+            calls: Number(o.calls ?? 0),
+          })),
+        }
+      : buildAnalyticsFromAudit(mappedAudit, 14);
 
     return {
       status: {
@@ -290,9 +540,15 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         endpoint: "https://relay.hansonhub.dev/mcp",
         paused: account.nodes_paused === true,
         telemetryEnabled: account.telemetry_enabled !== false,
-        planTier: String(account.plan_tier ?? "free"),
+        planTier,
+        maxActiveNodes: Number(account.max_active_nodes ?? (planTier === "relay" ? 10 : 1)),
+        maxProfilesPerNode: Number(account.max_profiles_per_node ?? (planTier === "relay" ? 20 : 2)),
         monthlyCallsUsed: Number(account.monthly_relay_calls_used ?? 0),
         monthlyCallCap: Number(account.monthly_relay_call_cap ?? 1000),
+        relayPeriodStart:
+          typeof account.relay_usage_period_start === "string"
+            ? account.relay_usage_period_start
+            : null,
         stripeStatus:
           typeof account.stripe_subscription_status === "string"
             ? account.stripe_subscription_status
@@ -300,11 +556,45 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       },
       auth: {
         requiresSignIn: false,
-        email: this.session.user?.email ?? "Operator",
+        email,
         env: this.env,
         googleEnabled: providers.googleEnabled,
         githubEnabled: providers.githubEnabled,
       },
+      account: {
+        id: typeof account.id === "string" ? account.id : authUser?.id ?? null,
+        email,
+        displayName,
+        username,
+        providers: identityProviders,
+        hasPassword: identityProviders.includes("email"),
+        createdAt: typeof account.created_at === "string" ? account.created_at : authUser?.created_at ?? null,
+      },
+      subscription: subRaw ?? {
+        active:
+          account.stripe_subscription_status === "active" ||
+          account.stripe_subscription_status === "trialing",
+        status:
+          typeof account.stripe_subscription_status === "string"
+            ? account.stripe_subscription_status
+            : null,
+        currentPeriodEnd: null,
+        cancelAtPeriodEnd: false,
+        pauseResumesAt: null,
+      },
+      waitlist: (() => {
+        const remoteRows = (Array.isArray(waitlistRaw) ? waitlistRaw : [])
+          .filter((w) => typeof w.plan_tier === "string")
+          .map((w) => ({
+            planTier: String(w.plan_tier),
+            createdAt: String(w.created_at ?? ""),
+          }));
+        if (remoteRows.length > 0) {
+          return remoteRows;
+        }
+        return readCachedWaitlist(email);
+      })(),
+      usageAnalytics,
       nodes: nodes.map((n) => ({
         id: String(n.id),
         name: String(n.name || n.id),
@@ -319,6 +609,13 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         nodeId: String(p.node_id),
         name: String(p.display_name || p.profile_id),
         healthStatus: String(p.health_status || "unknown"),
+      })),
+      profileDomains: profileDomains.map((d) => ({
+        nodeId: String(d.node_id),
+        profileId: String(d.profile_id),
+        origin: String(d.origin),
+        authState: (d.auth_state as DomainAuthState) || "unknown",
+        lastSeenAt: typeof d.last_seen_at === "string" ? d.last_seen_at : null,
       })),
       clients: clients.map((c) => ({
         id: String(c.client_id),
@@ -379,14 +676,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         count: Number(b.hit_count ?? 1),
         lastSeenAt: String(b.last_seen_at),
       })),
-      audit: audit.map((e) => ({
-        id: String(e.id),
-        ts: String(e.ts),
-        action: String(e.action),
-        origin: typeof e.origin === "string" ? e.origin : null,
-        decision: String(e.decision),
-        reasonCode: String(e.reason_code),
-      })),
+      audit: mappedAudit,
     };
   }
 
@@ -412,6 +702,77 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     } catch {
       // Ignore.
     }
+  }
+
+  public async updateAccountProfile(input: { displayName: string; username: string }): Promise<void> {
+    const cleanUser = input.username.trim().replace(/^@+/, "").toLowerCase();
+    const cleanName = input.displayName.trim();
+    const userId = this.session?.user?.id;
+    if (!userId) throw new Error("Sign in required.");
+
+    const patch: Record<string, unknown> = {
+      display_name: cleanName || null,
+      updated_at: new Date().toISOString(),
+    };
+    if (cleanUser) {
+      patch.username = cleanUser;
+    }
+
+    await this.supa(`/rest/v1/operator_accounts?id=eq.${encodeURIComponent(userId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }).catch(async () => {
+      // Fall back cleanly if migration 0014 username column is not applied yet.
+      await this.supa(`/rest/v1/operator_accounts?id=eq.${encodeURIComponent(userId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ display_name: cleanName || null, updated_at: new Date().toISOString() }),
+      });
+    });
+
+    await this.supa("/auth/v1/user", {
+      method: "PUT",
+      body: JSON.stringify({
+        data: { display_name: cleanName, username: cleanUser },
+      }),
+    }).catch(() => undefined);
+
+    if (this.session?.user?.email) {
+      rememberAccountDirectory(this.session.user.email, cleanUser, "Personal Workspace");
+    }
+  }
+
+  public async updatePassword(newPassword: string): Promise<void> {
+    if (newPassword.length < 8) {
+      throw new Error("Password must be at least 8 characters.");
+    }
+    await this.supa("/auth/v1/user", {
+      method: "PUT",
+      body: JSON.stringify({ password: newPassword }),
+    });
+  }
+
+  public async joinWaitlist(planTier: "cloud" | "team", note?: string): Promise<void> {
+    const email = this.session?.user?.email;
+    if (!email) throw new Error("Sign in required.");
+    await this.supa("/rest/v1/rpc/join_waitlist", {
+      method: "POST",
+      body: JSON.stringify({
+        p_email: email,
+        p_plan_tier: planTier,
+        p_note: note ?? null,
+      }),
+    });
+    writeCachedWaitlist(email, planTier, "join");
+    emitPortalEvent("portal_waitlist_joined", { plan_tier: planTier });
+  }
+
+  public async leaveWaitlist(planTier: "cloud" | "team"): Promise<void> {
+    const email = this.session?.user?.email ?? null;
+    await this.supa("/rest/v1/rpc/leave_waitlist", {
+      method: "POST",
+      body: JSON.stringify({ p_plan_tier: planTier }),
+    }).catch(() => undefined);
+    writeCachedWaitlist(email, planTier, "leave");
   }
 
   public async setClientScope(
@@ -447,7 +808,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     interactMode: "deny" | "approve" | "allow";
     nodeId?: string;
   }): Promise<void> {
-    if (!params.nodeId) throw new Error("Select a node before granting an origin.");
+    if (!params.nodeId) throw new Error("Select a paired machine before granting an origin.");
     const id = `cloud_${crypto.randomUUID().slice(0, 12)}`;
     await this.supa("/rest/v1/node_policies", {
       method: "POST",
@@ -510,10 +871,14 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   }
 
   public async decideApproval(approvalId: string, decision: "approved" | "denied"): Promise<void> {
-    await this.supa(`/rest/v1/approval_requests?id=eq.${encodeURIComponent(approvalId)}&status=eq.pending`, {
-      method: "PATCH",
-      body: JSON.stringify({ status: decision, decided_at: new Date().toISOString() }),
-    });
+    const nowIso = new Date().toISOString();
+    await this.supa(
+      `/rest/v1/approval_requests?id=eq.${encodeURIComponent(approvalId)}&status=eq.pending&expires_at=gt.${encodeURIComponent(nowIso)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ status: decision, decided_at: nowIso }),
+      }
+    );
     emitPortalEvent("portal_approval_decided", { decision });
   }
 
@@ -571,5 +936,25 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     const data = (await res.json()) as { url?: string; error?: string };
     if (!res.ok || !data.url) throw new Error(data.error || "Unable to open Billing Portal.");
     return data.url;
+  }
+
+  public async manageSubscription(input: {
+    action: "pause" | "cancel" | "resume";
+    reason?: string;
+    pauseDays?: number;
+  }): Promise<PortalSubscriptionInfo> {
+    if (!this.session?.access_token) throw new Error("Sign in required.");
+    const res = await fetch("/api/billing/subscription", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${this.session.access_token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(input),
+    });
+    const data = (await res.json()) as PortalSubscriptionInfo & { error?: string };
+    if (!res.ok) throw new Error(data.error || "Unable to update subscription.");
+    emitPortalEvent("portal_subscription_updated", { action: input.action });
+    return data;
   }
 }

@@ -245,17 +245,30 @@ describe("CLI reliability, token rotate, BYO tunnels, profile attach/clear-cooki
   test("Local Console HTML and React Portal source stay CSP-clean and expose pause, scope, cascade, proposal, and privacy controls", () => {
     const repoRoot = path.resolve(import.meta.dir, "../../..");
     const html = fs.readFileSync(path.join(repoRoot, "src", "dashboard", "index.html"), "utf8");
-    const appSrc = fs.readFileSync(path.join(repoRoot, "portal", "src", "App.tsx"), "utf8");
+    const portalSrcDir = path.join(repoRoot, "portal", "src");
+    const readTree = (dir: string): string => {
+      const chunks: string[] = [];
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          chunks.push(readTree(full));
+        } else if (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx")) {
+          chunks.push(fs.readFileSync(full, "utf8"));
+        }
+      }
+      return chunks.join("\n");
+    };
+    const portalSrc = readTree(portalSrcDir);
     const localAdapterSrc = fs.readFileSync(
-      path.join(repoRoot, "portal", "src", "adapters", "local.ts"),
+      path.join(portalSrcDir, "adapters", "local.ts"),
       "utf8"
     );
 
     // Strict CSP compliance: no inline event handlers, no inline script bodies, no raw HTML injection.
     expect(html).not.toMatch(/\son[a-z]+\s*=/i);
     expect(html).not.toMatch(/<script(?![^>]*\bsrc=)/i);
-    expect(appSrc).not.toContain("dangerouslySetInnerHTML");
-    expect(appSrc).not.toContain("innerHTML");
+    expect(portalSrc).not.toContain("dangerouslySetInnerHTML");
+    expect(portalSrc).not.toContain("innerHTML");
 
     // Production polish (no Beta framing) + required unified Control Portal controls.
     expect(html).not.toMatch(/\bBeta\b/);
@@ -264,9 +277,9 @@ describe("CLI reliability, token rotate, BYO tunnels, profile attach/clear-cooki
     expect(localAdapterSrc).toContain("/api/policy-cascade");
     expect(localAdapterSrc).toContain("/api/policy-proposals");
     expect(localAdapterSrc).toContain("/api/privacy/export");
-    expect(appSrc).toContain("Pause All Nodes");
-    expect(appSrc).toContain("5-level deny-wins policy cascade");
-    expect(appSrc).toContain("Allow domain");
-    expect(appSrc).toContain("all_non_protected");
+    expect(portalSrc).toContain("Pause All Nodes");
+    expect(portalSrc).toContain("5-Level Deny-Wins Cascade");
+    expect(portalSrc).toContain("Allow telemetry");
+    expect(portalSrc).toContain("all_non_protected");
   });
 });
