@@ -32,10 +32,151 @@ const BYO_TUNNELS = [
   { name: "ngrok", cmd: "hansonhub up --tunnel ngrok" },
 ];
 
+function readInitialPortalTheme(): "dark" | "light" {
+  try {
+    const saved = window.localStorage.getItem("hansonhub.theme");
+    if (saved === "light" || saved === "dark") return saved;
+  } catch {
+    // Ignore restricted storage environments.
+  }
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  }
+  return "dark";
+}
+
+function PortalIcon({
+  name,
+  size = 15,
+}: {
+  name:
+    | "github"
+    | "google"
+    | "mail"
+    | "sun"
+    | "moon"
+    | "pause"
+    | "play"
+    | "logout"
+    | "globe"
+    | "layers"
+    | "terminal"
+    | "shield"
+    | "lock";
+  size?: number;
+}) {
+  if (name === "github") {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+        <path d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.19-3.37-1.19-.45-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.61.07-.61 1 .07 1.53 1.03 1.53 1.03.89 1.53 2.34 1.09 2.91.83.09-.65.35-1.09.63-1.34-2.22-.25-4.56-1.11-4.56-4.95 0-1.09.39-1.99 1.03-2.69-.1-.25-.45-1.27.1-2.65 0 0 .84-.27 2.75 1.02A9.6 9.6 0 0 1 12 6.84a9.6 9.6 0 0 1 2.5.34c1.91-1.29 2.75-1.02 2.75-1.02.55 1.38.2 2.4.1 2.65.64.7 1.03 1.6 1.03 2.69 0 3.85-2.34 4.7-4.57 4.95.36.31.68.92.68 1.85v2.75c0 .27.18.58.69.48A10 10 0 0 0 12 2Z" />
+      </svg>
+    );
+  }
+  if (name === "google") {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+        <path d="M21.8 12.23c0-.72-.06-1.41-.18-2.08H12v3.94h5.5a4.7 4.7 0 0 1-2.04 3.08v2.56h3.3c1.93-1.78 3.04-4.4 3.04-7.5Z" />
+        <path d="M12 22c2.76 0 5.07-.91 6.76-2.47l-3.3-2.56c-.91.61-2.08.97-3.46.97-2.66 0-4.91-1.8-5.71-4.21H2.88v2.64A10 10 0 0 0 12 22Z" opacity="0.88" />
+        <path d="M6.29 13.73a6.03 6.03 0 0 1 0-3.46V7.63H2.88a10 10 0 0 0 0 8.74l3.41-2.64Z" opacity="0.72" />
+        <path d="M12 6.06c1.5 0 2.85.52 3.91 1.53l2.93-2.93C17.06 3.01 14.76 2 12 2A10 10 0 0 0 2.88 7.63l3.41 2.64C7.09 7.86 9.34 6.06 12 6.06Z" opacity="0.95" />
+      </svg>
+    );
+  }
+  const common = {
+    width: size,
+    height: size,
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 1.85,
+    strokeLinecap: "round" as const,
+    strokeLinejoin: "round" as const,
+    "aria-hidden": true,
+  };
+  switch (name) {
+    case "mail":
+      return (
+        <svg {...common}>
+          <rect x="3" y="5" width="18" height="14" rx="2" />
+          <path d="m3 7 9 6 9-6" />
+        </svg>
+      );
+    case "sun":
+      return (
+        <svg {...common}>
+          <circle cx="12" cy="12" r="4" />
+          <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41" />
+        </svg>
+      );
+    case "moon":
+      return (
+        <svg {...common}>
+          <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+        </svg>
+      );
+    case "pause":
+      return (
+        <svg {...common}>
+          <rect x="6" y="4" width="4" height="16" rx="1" />
+          <rect x="14" y="4" width="4" height="16" rx="1" />
+        </svg>
+      );
+    case "play":
+      return (
+        <svg {...common}>
+          <polygon points="6 4 20 12 6 20 6 4" />
+        </svg>
+      );
+    case "logout":
+      return (
+        <svg {...common}>
+          <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+          <polyline points="16 17 21 12 16 7" />
+          <line x1="21" y1="12" x2="9" y2="12" />
+        </svg>
+      );
+    case "globe":
+      return (
+        <svg {...common}>
+          <circle cx="12" cy="12" r="9" />
+          <path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" />
+        </svg>
+      );
+    case "layers":
+      return (
+        <svg {...common}>
+          <polygon points="12 2 2 7 12 12 22 7 12 2" />
+          <polyline points="2 12 12 17 22 12" />
+          <polyline points="2 17 12 22 22 17" />
+        </svg>
+      );
+    case "terminal":
+      return (
+        <svg {...common}>
+          <polyline points="4 17 10 11 4 5" />
+          <line x1="12" y1="19" x2="20" y2="19" />
+        </svg>
+      );
+    case "shield":
+      return (
+        <svg {...common}>
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
+        </svg>
+      );
+    case "lock":
+      return (
+        <svg {...common}>
+          <rect x="5" y="11" width="14" height="10" rx="2" />
+          <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+        </svg>
+      );
+  }
+}
+
 export function App({ adapter }: { adapter: PortalAdapter }) {
   const [snapshot, setSnapshot] = useState<PortalSnapshot | null>(null);
   const [tab, setTab] = useState<string>("sites");
-  const [theme, setTheme] = useState<"dark" | "light">("dark");
+  const [theme, setTheme] = useState<"dark" | "light">(readInitialPortalTheme);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<boolean>(false);
@@ -57,6 +198,11 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
+    try {
+      window.localStorage.setItem("hansonhub.theme", theme);
+    } catch {
+      // Ignore storage restrictions.
+    }
   }, [theme]);
 
   const refresh = useCallback(async () => {
@@ -156,7 +302,17 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                   )
                 }
               >
-                {snapshot.status.paused ? "Resume All Nodes" : "Pause All Nodes"}
+                {snapshot.status.paused ? (
+                  <>
+                    <PortalIcon name="play" size={14} />
+                    <span>Resume All Nodes</span>
+                  </>
+                ) : (
+                  <>
+                    <PortalIcon name="pause" size={14} />
+                    <span>Pause All Nodes</span>
+                  </>
+                )}
               </button>
             )}
 
@@ -165,7 +321,8 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
               className="btn"
               onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
             >
-              {theme === "dark" ? "Light mode" : "Dark mode"}
+              <PortalIcon name={theme === "dark" ? "sun" : "moon"} size={14} />
+              <span>{theme === "dark" ? "Light mode" : "Dark mode"}</span>
             </button>
 
             {adapter.mode === "cloud" && !snapshot.auth.requiresSignIn && adapter.signOut && (
@@ -174,7 +331,8 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                 className="btn"
                 onClick={() => void runAction(() => adapter.signOut!(), "Signed out.")}
               >
-                Sign out
+                <PortalIcon name="logout" size={14} />
+                <span>Sign out</span>
               </button>
             )}
           </div>
@@ -223,7 +381,8 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                   className="btn primary"
                   onClick={() => adapter.startOAuth!("github")}
                 >
-                  Continue with GitHub
+                  <PortalIcon name="github" size={16} />
+                  <span>Continue with GitHub</span>
                 </button>
               )}
               {snapshot.auth.googleEnabled && adapter.startOAuth && (
@@ -232,7 +391,8 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                   className="btn"
                   onClick={() => adapter.startOAuth!("google")}
                 >
-                  Continue with Google
+                  <PortalIcon name="google" size={15} />
+                  <span>Continue with Google</span>
                 </button>
               )}
             </div>
@@ -270,7 +430,8 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                 />
               </div>
               <button type="submit" className="btn primary" disabled={busy}>
-                Sign in with Email
+                <PortalIcon name="mail" size={15} />
+                <span>Sign in with Email</span>
               </button>
             </form>
           </section>
@@ -278,19 +439,24 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
           <Tabs.Root value={tab} onValueChange={setTab}>
             <Tabs.List className="portal-tabs-list" aria-label="Control Portal sections">
               <Tabs.Trigger className="portal-tab-trigger" value="sites">
-                Sites &amp; Nodes ({snapshot.profiles.length})
+                <PortalIcon name="globe" size={14} />
+                <span>Sites &amp; Nodes ({snapshot.profiles.length})</span>
               </Tabs.Trigger>
               <Tabs.Trigger className="portal-tab-trigger" value="cascade">
-                5-Level Policy Cascade ({snapshot.cascadeRules.length})
+                <PortalIcon name="layers" size={14} />
+                <span>5-Level Policy Cascade ({snapshot.cascadeRules.length})</span>
               </Tabs.Trigger>
               <Tabs.Trigger className="portal-tab-trigger" value="clients">
-                AI Clients &amp; MCP ({snapshot.clients.length})
+                <PortalIcon name="terminal" size={14} />
+                <span>AI Clients &amp; MCP ({snapshot.clients.length})</span>
               </Tabs.Trigger>
               <Tabs.Trigger className="portal-tab-trigger" value="approvals">
-                Approvals &amp; Proposals {pendingTotal > 0 ? `(${pendingTotal})` : ""}
+                <PortalIcon name="shield" size={14} />
+                <span>Approvals &amp; Proposals {pendingTotal > 0 ? `(${pendingTotal})` : ""}</span>
               </Tabs.Trigger>
               <Tabs.Trigger className="portal-tab-trigger" value="privacy">
-                Data &amp; Privacy
+                <PortalIcon name="lock" size={14} />
+                <span>Data &amp; Privacy</span>
               </Tabs.Trigger>
             </Tabs.List>
 

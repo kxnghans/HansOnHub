@@ -130,6 +130,9 @@ pre,
 
 .portal-tab-trigger {
   appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
   border: 1px solid var(--line);
   background: var(--surface);
   color: var(--ink-muted);
