@@ -83,6 +83,7 @@ export interface PolicyCascadeEvaluation {
 
 const ActionCategoryEnum = z.enum([
   "read",
+  "scroll",
   "click",
   "fill",
   "select",
@@ -98,6 +99,7 @@ const ActionCategoryEnum = z.enum([
 
 const ProposableActionCategoryEnum = z.enum([
   "read",
+  "scroll",
   "click",
   "fill",
   "select",
@@ -132,7 +134,7 @@ export const RequestPolicyChangeInputSchema = z.object({
   actionCategory: ProposableActionCategoryEnum.nullable().optional(),
   requestedTier: z.enum(["auto", "ask", "block"]),
   reason: z.string().trim().min(3).max(240),
-  ttlSeconds: z.number().int().min(60).max(3600).optional(),
+  ttlSeconds: z.number().int().min(60).max(86_400).optional(),
 });
 
 export const SETTING_CHANGE_TARGETS = [
@@ -162,7 +164,7 @@ export const RequestSettingChangeInputSchema = z
     profileId: z.string().trim().min(1).max(120).nullable().optional(),
     requestedValue: z.boolean(),
     reason: z.string().trim().min(3).max(240),
-    ttlSeconds: z.number().int().min(60).max(3600).optional(),
+    ttlSeconds: z.number().int().min(60).max(86_400).optional(),
   })
   .superRefine((val, ctx) => {
     if (

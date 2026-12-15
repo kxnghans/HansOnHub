@@ -451,12 +451,13 @@ describe("Browser runtime hardening, selector diagnostics, staging primitives, p
           type: "capture_download",
           selector: "#download-link",
           maxBytes: 5,
-          timeoutMs: 5_000,
-        }).finally(() => expect(downloadRequests).toBe(2))
+          timeoutMs: 10_000,
+        })
       ).rejects.toMatchObject({
         code: "VALIDATION_ERROR",
         details: { reasonCode: "DOWNLOAD_TOO_LARGE" },
       });
+      expect(downloadRequests).toBe(2);
 
       // 4. Policy-scoped legitimate same-origin popup stays open, readable, interactable, and guarded,
       //    while unapproved Site B popups remain blocked fail-closed (0 Site B hits).

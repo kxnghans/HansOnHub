@@ -10,7 +10,62 @@ import {
 } from "../contracts";
 
 export const DEFAULT_MAX_STAGING_FILE_BYTES = 100 * 1024 * 1024;
+export const MAX_STAGED_CHUNK_BYTES = 1_572_864; // 1.5 MiB raw (~2 MiB base64)
+const MAX_LISTED_STAGED_FILES = 100;
 const MAX_DOWNLOAD_FILENAME_CHARS = 120;
+
+export interface StagedFileEntry {
+  filename: string;
+  stagingRelativePath: string;
+  bytes: number;
+  modifiedAt: string;
+}
+
+export interface StagedFileChunk {
+  filename: string;
+  stagingRelativePath: string;
+  mimeType: string;
+  totalBytes: number;
+  offsetBytes: number;
+  chunkBytes: number;
+  hasMore: boolean;
+  nextOffsetBytes: number | null;
+  base64: string;
+}
+
+function guessMimeTypeFromFilename(filename: string): string {
+  const ext = path.extname(filename).toLowerCase();
+  switch (ext) {
+    case ".mp4":
+      return "video/mp4";
+    case ".webm":
+      return "video/webm";
+    case ".mov":
+      return "video/quicktime";
+    case ".png":
+      return "image/png";
+    case ".jpg":
+    case ".jpeg":
+      return "image/jpeg";
+    case ".webp":
+      return "image/webp";
+    case ".gif":
+      return "image/gif";
+    case ".pdf":
+      return "application/pdf";
+    case ".json":
+      return "application/json";
+    case ".csv":
+      return "text/csv";
+    case ".txt":
+    case ".md":
+      return "text/plain";
+    case ".zip":
+      return "application/zip";
+    default:
+      return "application/octet-stream";
+  }
+}
 
 export interface ResolvedStagedUpload {
   absolutePath: string;
@@ -198,5 +253,142 @@ export async function saveCapturedDownload(params: {
     bytes: stat.size,
     sha256,
     stagingRelativePath,
+  };
+}
+
+/**
+ * List regular files inside `HANSONHUB_HOME/staging/<profileId>/` newest-first without
+ * following symlinks outside the profile staging directory.
+ */
+export function listProfileStagedFiles(homeDir: string, profileId: string): StagedFileEntry[] {
+  const stagingRoot = path.resolve(getStagingRootDir(homeDir));
+  const profileDir = path.resolve(getProfileStagingDir(profileId, homeDir));
+  if (!fs.existsSync(stagingRoot) || !fs.existsSync(profileDir)) {
+    return [];
+  }
+
+  const realRoot = fs.realpathSync(stagingRoot);
+  const realProfileDir = fs.realpathSync(profileDir);
+  if (realProfileDir !== path.join(realRoot, profileId)) {
+    throw new HansonError("FORBIDDEN", "Profile staging directory is redirected", {
+      reasonCode: "STAGING_PATH_ESCAPE",
+    });
+  }
+
+  const entries: StagedFileEntry[] = [];
+  for (const dirent of fs.readdirSync(realProfileDir, { withFileTypes: true })) {
+    const candidate = path.join(realProfileDir, dirent.name);
+    let realTarget: string;
+    try {
+      realTarget = fs.realpathSync(candidate);
+    } catch {
+      continue;
+    }
+    const relToProfile = path.relative(realProfileDir, realTarget);
+    if (!relToProfile || relToProfile.startsWith("..") || path.isAbsolute(relToProfile)) {
+      continue;
+    }
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(realTarget);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile()) {
+      continue;
+    }
+    entries.push({
+      filename: dirent.name,
+      stagingRelativePath: path.relative(realRoot, realTarget).replace(/\\/g, "/"),
+      bytes: stat.size,
+      modifiedAt: stat.mtime.toISOString(),
+    });
+  }
+
+  entries.sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
+  return entries.slice(0, MAX_LISTED_STAGED_FILES);
+}
+
+/**
+ * Read a bounded byte slice from a staged file strictly inside `HANSONHUB_HOME/staging/<profileId>/`
+ * so MCP clients can stream captured downloads to external APIs without loading whole videos into memory.
+ */
+export function readProfileStagedFileChunk(params: {
+  homeDir: string;
+  profileId: string;
+  stagingPath: string;
+  offsetBytes?: number;
+  maxBytes?: number;
+}): StagedFileChunk {
+  const { homeDir, profileId, stagingPath } = params;
+  const normalizedInput = stagingPath.trim().replace(/\\/g, "/");
+  // Allow either `<profileId>/<file>` or bare `<file>` relative to the profile's own staging folder.
+  const candidateRelative = normalizedInput.startsWith(`${profileId}/`)
+    ? normalizedInput
+    : `${profileId}/${normalizedInput}`;
+
+  const resolved = resolveStagedUploadFile(homeDir, candidateRelative, DEFAULT_MAX_STAGING_FILE_BYTES);
+  const expectedPrefix = `${profileId}/`;
+  if (!resolved.stagingRelativePath.startsWith(expectedPrefix)) {
+    throw new HansonError(
+      "FORBIDDEN",
+      "Staged file does not belong to the requested profile staging directory",
+      { reasonCode: "STAGING_PROFILE_MISMATCH" }
+    );
+  }
+
+  const totalBytes = resolved.bytes;
+  const offsetBytes = Math.max(0, Math.floor(params.offsetBytes ?? 0));
+  if (offsetBytes > totalBytes) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "offsetBytes exceeds staged file length",
+      { reasonCode: "INVALID_OFFSET", offsetBytes, totalBytes }
+    );
+  }
+
+  const maxBytes = Math.max(
+    1,
+    Math.min(MAX_STAGED_CHUNK_BYTES, Math.floor(params.maxBytes ?? MAX_STAGED_CHUNK_BYTES))
+  );
+  const toRead = Math.max(0, Math.min(maxBytes, totalBytes - offsetBytes));
+  const buffer = Buffer.alloc(toRead);
+
+  if (toRead > 0) {
+    const fd = fs.openSync(resolved.absolutePath, "r");
+    try {
+      let bytesReadTotal = 0;
+      while (bytesReadTotal < toRead) {
+        const readNow = fs.readSync(
+          fd,
+          buffer,
+          bytesReadTotal,
+          toRead - bytesReadTotal,
+          offsetBytes + bytesReadTotal
+        );
+        if (readNow <= 0) {
+          break;
+        }
+        bytesReadTotal += readNow;
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  const nextOffset = offsetBytes + toRead;
+  const hasMore = nextOffset < totalBytes;
+  const filename = path.basename(resolved.stagingRelativePath);
+
+  return {
+    filename,
+    stagingRelativePath: resolved.stagingRelativePath,
+    mimeType: guessMimeTypeFromFilename(filename),
+    totalBytes,
+    offsetBytes,
+    chunkBytes: toRead,
+    hasMore,
+    nextOffsetBytes: hasMore ? nextOffset : null,
+    base64: buffer.toString("base64"),
   };
 }

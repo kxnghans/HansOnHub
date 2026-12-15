@@ -117,6 +117,7 @@ export function buildBlockedRedirectError(params: {
   if (canonicalOrigin && isLikelySsoTarget(canonicalOrigin, matchingRedirectUrl)) {
     return new HansonError("ORIGIN_NOT_ALLOWED", params.message, {
       origin: canonicalOrigin,
+      redirectTargetOrigin: canonicalOrigin,
       reasonCode: "SSO_REDIRECT_NEEDS_REAUTH",
       authStatus: "needs_reauth",
       operatorMessage: `Site redirected to sign-in origin ${canonicalOrigin}. Complete sign-in in the local Chromium profile window and retry.`,
@@ -125,6 +126,12 @@ export function buildBlockedRedirectError(params: {
 
   return new HansonError("ORIGIN_NOT_ALLOWED", params.message, {
     origin: canonicalOrigin ?? params.blockedOrigin,
+    ...(canonicalOrigin
+      ? {
+          redirectTargetOrigin: canonicalOrigin,
+          operatorHint: `Site redirected to ${canonicalOrigin}. Request or allow ${canonicalOrigin} to follow this redirect.`,
+        }
+      : {}),
     reasonCode: params.fallbackReasonCode,
   });
 }
@@ -163,6 +170,15 @@ function summarizeActionTarget(action: InteractAction): string {
   if (action.type === "press" && action.key) {
     return `${action.type}(${selectorSnippet}, key=${action.key.slice(0, 32)})`;
   }
+  if (action.type === "fill" && action.redact) {
+    return `fill(${selectorSnippet}, [redacted])`;
+  }
+  if (action.type === "upload_file") {
+    const count = action.stagingPaths?.length ?? (action.stagingPath ? 1 : 0);
+    return count > 1
+      ? `upload_file(${selectorSnippet}, ${count} files)`
+      : `upload_file(${selectorSnippet})`;
+  }
   return `${action.type}(${selectorSnippet})`;
 }
 
@@ -181,7 +197,13 @@ function detectSensitiveActionCategory(
   actionType: InteractActionType,
   selector: string
 ): ActionCategory | undefined {
-  if (actionType === "wait" || actionType === "dialog" || actionType === "upload_file" || actionType === "capture_download") {
+  if (
+    actionType === "wait" ||
+    actionType === "scroll" ||
+    actionType === "dialog" ||
+    actionType === "upload_file" ||
+    actionType === "capture_download"
+  ) {
     return undefined;
   }
   if (PASSWORD_CHANGE_SELECTOR_PATTERN.test(selector)) {
@@ -324,8 +346,61 @@ export async function detectPageAuthStatus(
           document.querySelectorAll("a[href], button, input, select, textarea, table, article, main").length >
           0;
 
+        const isVisibleEl = (el: Element): boolean => {
+          const htmlEl = el as HTMLElement;
+          const style = window.getComputedStyle(htmlEl);
+          return (
+            style.display !== "none" &&
+            style.visibility !== "hidden" &&
+            (htmlEl.offsetWidth > 0 || htmlEl.offsetHeight > 0 || htmlEl.getClientRects().length > 0)
+          );
+        };
+
+        // Detect authenticated session markers before checking header sign-in links.
+        const hasExplicitAuthSignal =
+          Boolean(
+            document.querySelector(
+              'meta[name="user-login"][content]:not([content=""]), a[href*="/logout"], a[href*="/signout"], a[href*="/sign-out"], form[action*="logout"], form[action*="signout"]'
+            )
+          ) ||
+          Array.from(document.querySelectorAll("a, button")).some(
+            (el) =>
+              isVisibleEl(el) &&
+              /^(?:sign out|log out)$/i.test((el.textContent ?? "").replace(/\s+/g, " ").trim())
+          );
+
+        // Detect logged-out landing pages (e.g. GitHub home) showing prominent header Sign in / Log in CTAs.
+        const headerScope = document.querySelectorAll('header, nav, [role="banner"]');
+        let hasHeaderLoginCta = false;
+        if (!hasExplicitAuthSignal && headerScope.length > 0) {
+          for (const container of Array.from(headerScope)) {
+            const links = Array.from(container.querySelectorAll("a[href], button"));
+            for (const el of links) {
+              if (!isVisibleEl(el)) continue;
+              const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+              if (/^(?:sign in|log in|login)$/i.test(text)) {
+                hasHeaderLoginCta = true;
+                break;
+              }
+              if (el.tagName === "A") {
+                const href = (el.getAttribute("href") ?? "").toLowerCase();
+                if (
+                  /(?:^|\/)(?:login|signin|sign-in|log-in)(?:[/?#]|$)/.test(href) &&
+                  text.length > 0 &&
+                  text.length <= 24 &&
+                  /(?:sign|log)/i.test(text)
+                ) {
+                  hasHeaderLoginCta = true;
+                  break;
+                }
+              }
+            }
+            if (hasHeaderLoginCta) break;
+          }
+        }
+
         return {
-          hasLoginSignals: hasVisiblePassword || hasLoginForm,
+          hasLoginSignals: hasVisiblePassword || hasLoginForm || hasHeaderLoginCta,
           trimmedText: trimmedText.slice(0, 120),
           bodyTextLength: trimmedText.length,
           hasInteractiveContent,
@@ -1095,6 +1170,14 @@ function classifyPlaywrightInteractionError(
     );
   }
 
+  if (lower.includes("filechooser") && (lower.includes("timeout") || lower.includes("exceeded"))) {
+    return new HansonError(
+      "ELEMENT_NOT_INTERACTABLE",
+      "Clicked upload trigger did not open a file chooser dialog before timeout",
+      { origin, actionType, reasonCode: "FILE_CHOOSER_TIMEOUT" }
+    );
+  }
+
   if (lower.includes("timeout") || lower.includes("exceeded")) {
     return new HansonError(
       "ELEMENT_NOT_INTERACTABLE",
@@ -1219,10 +1302,13 @@ function enforceInteractionPolicy(params: {
     actionCategory,
   } = params;
 
+  const stagingHashValue = action.stagingPaths?.length
+    ? action.stagingPaths.join("|")
+    : action.stagingPath;
   const targetHash = policy.hashActionTarget(
     action.type,
     action.selector,
-    action.value ?? action.stagingPath,
+    action.value ?? stagingHashValue,
     action.key ?? action.dialogAction
   );
 
@@ -1376,6 +1462,112 @@ export async function executeInteraction(params: {
     };
   }
 
+  // Page-level read-only `scroll` primitive (direction/delta or scroll selector into view).
+  if (action.type === "scroll") {
+    const { reasonCode } = enforceInteractionPolicy({
+      policy,
+      store,
+      clientId,
+      profileId,
+      currentUrl: pageUrl,
+      currentOrigin: pageOrigin,
+      action,
+      dashboardBaseUrl,
+    });
+
+    try {
+      if (action.selector.trim().length > 0) {
+        await targetPage
+          .locator(action.selector.trim())
+          .first()
+          .scrollIntoViewIfNeeded({ timeout: timeoutMs });
+      } else {
+        await targetPage.evaluate(
+          ({
+            direction,
+            deltaY,
+            deltaX,
+          }: {
+            direction?: "down" | "up" | "top" | "bottom";
+            deltaY?: number;
+            deltaX?: number;
+          }) => {
+            if (direction === "top") {
+              window.scrollTo({ top: 0, behavior: "instant" });
+              return;
+            }
+            if (direction === "bottom") {
+              window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "instant" });
+              return;
+            }
+            const step = Math.max(240, Math.round(window.innerHeight * 0.75));
+            const dy =
+              typeof deltaY === "number"
+                ? deltaY
+                : direction === "up"
+                  ? -step
+                  : step;
+            const dx = typeof deltaX === "number" ? deltaX : 0;
+            window.scrollBy({ top: dy, left: dx, behavior: "instant" });
+          },
+          {
+            direction: action.direction,
+            deltaY: action.deltaY,
+            deltaX: action.deltaX,
+          }
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    } catch (err) {
+      throw classifyPlaywrightInteractionError(err, pageOrigin, action.type);
+    }
+
+    const metrics = await retryOnContextDestroyed(targetPage, () =>
+      targetPage.evaluate(() => {
+        const scrollY = Math.round(window.scrollY || document.documentElement.scrollTop || 0);
+        const scrollX = Math.round(window.scrollX || document.documentElement.scrollLeft || 0);
+        const scrollHeight = Math.round(
+          Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight ?? 0)
+        );
+        const viewportHeight = Math.round(window.innerHeight || 0);
+        return {
+          scrollX,
+          scrollY,
+          scrollHeight,
+          viewportHeight,
+          atTop: scrollY <= 2,
+          atBottom: scrollY + viewportHeight >= scrollHeight - 2,
+        };
+      })
+    ).catch(() => ({
+      scrollX: 0,
+      scrollY: 0,
+      scrollHeight: 0,
+      viewportHeight: 0,
+      atTop: true,
+      atBottom: false,
+    }));
+
+    const finalUrl = targetPage.url();
+    const finalOrigin = safeCanonicalOrigin(finalUrl);
+    if (!finalOrigin || !policy.evaluateNavigation(clientId, profileId, finalUrl).allowed) {
+      await resetPageToBlank(targetPage);
+      throw new HansonError("ORIGIN_NOT_ALLOWED", "Page navigated to a disallowed origin during scroll", {
+        origin: finalOrigin,
+      });
+    }
+
+    return {
+      executed: true,
+      status: "executed",
+      url: finalUrl,
+      origin: finalOrigin,
+      reasonCode,
+      message: `Scrolled to y=${metrics.scrollY}/${metrics.scrollHeight}`,
+      scrollReceipt: metrics,
+    };
+  }
+
   // Page-level native JS `dialog` primitive (handles pending alert/confirm/prompt or arms next dialog).
   if (action.type === "dialog") {
     const { reasonCode } = enforceInteractionPolicy({
@@ -1458,12 +1650,27 @@ export async function executeInteraction(params: {
     }
   }
 
-  // Validate staged upload path before resolving/consuming any approval so bad paths never burn approvals.
-  let resolvedUploadPath: string | null = null;
+  // Validate staged upload path(s) before resolving/consuming any approval so bad paths never burn approvals.
+  let resolvedUploads: Array<{ absolutePath: string; stagingRelativePath: string; bytes: number }> = [];
   if (action.type === "upload_file" && homeDir) {
-    const rawStagingPath = action.stagingPath ?? action.value ?? "";
-    const staged = resolveStagedUploadFile(homeDir, rawStagingPath, action.maxBytes);
-    resolvedUploadPath = staged.absolutePath;
+    const rawPaths =
+      action.stagingPaths && action.stagingPaths.length > 0
+        ? action.stagingPaths
+        : [action.stagingPath ?? action.value ?? ""];
+    let combinedBytes = 0;
+    const maxBudget = action.maxBytes;
+    resolvedUploads = rawPaths.map((rawPath) => {
+      const staged = resolveStagedUploadFile(homeDir, rawPath, maxBudget);
+      combinedBytes += staged.bytes;
+      if (maxBudget !== undefined && combinedBytes > maxBudget) {
+        throw new HansonError(
+          "VALIDATION_ERROR",
+          "Combined staged upload files exceed maximum allowed upload size",
+          { reasonCode: "STAGING_FILE_TOO_LARGE", bytes: combinedBytes, maxBytes: maxBudget }
+        );
+      }
+      return staged;
+    });
   }
 
   const { handle, targetUrl } = await resolveInteractionTarget(
@@ -1484,7 +1691,7 @@ export async function executeInteraction(params: {
       handle,
       targetUrl,
       timeoutMs,
-      resolvedUploadPath,
+      resolvedUploads,
     });
   } finally {
     await handle.dispose().catch(() => {});
@@ -1502,7 +1709,7 @@ async function authorizeAndDispatch(params: {
   handle: TargetHandle;
   targetUrl: string;
   timeoutMs: number;
-  resolvedUploadPath: string | null;
+  resolvedUploads: Array<{ absolutePath: string; stagingRelativePath: string; bytes: number }>;
 }): Promise<InteractResult> {
   const {
     tab,
@@ -1515,7 +1722,7 @@ async function authorizeAndDispatch(params: {
     handle,
     targetUrl,
     timeoutMs,
-    resolvedUploadPath,
+    resolvedUploads,
   } = params;
   const { interceptor, clientId, profileId } = tab;
 
@@ -1527,7 +1734,26 @@ async function authorizeAndDispatch(params: {
   }
   const currentUrl = targetUrl;
 
-  const sensitiveCategory = detectSensitiveActionCategory(action.type, action.selector);
+  // Automatically treat password inputs as redacted so approval cards/summaries never expose secrets.
+  let effectiveAction = action;
+  if (action.type === "fill" && !action.redact) {
+    const isPasswordTarget = await handle
+      .evaluate((el) => {
+        if (!(el instanceof HTMLInputElement)) return false;
+        const t = el.type.toLowerCase();
+        const ac = (el.getAttribute("autocomplete") ?? "").toLowerCase();
+        return t === "password" || ac.includes("password");
+      })
+      .catch(() => false);
+    if (isPasswordTarget) {
+      effectiveAction = { ...action, redact: true };
+    }
+  }
+
+  const sensitiveCategory = detectSensitiveActionCategory(
+    effectiveAction.type,
+    effectiveAction.selector
+  );
   const { reasonCode } = enforceInteractionPolicy({
     policy,
     store,
@@ -1535,7 +1761,7 @@ async function authorizeAndDispatch(params: {
     profileId,
     currentUrl,
     currentOrigin,
-    action,
+    action: effectiveAction,
     dashboardBaseUrl,
     actionCategory: sensitiveCategory,
   });
@@ -1543,20 +1769,21 @@ async function authorizeAndDispatch(params: {
   interceptor.clearLastBlocked();
 
   let downloadReceipt: InteractResult["downloadReceipt"];
+  let uploadReceipt: InteractResult["uploadReceipt"];
 
   try {
-    switch (action.type) {
+    switch (effectiveAction.type) {
       case "click":
         await handle.click({ timeout: timeoutMs });
         break;
       case "fill":
-        await handle.fill(action.value ?? "", { timeout: timeoutMs });
+        await handle.fill(effectiveAction.value ?? "", { timeout: timeoutMs });
         break;
       case "select":
-        await handle.selectOption(action.value ?? "", { timeout: timeoutMs });
+        await handle.selectOption(effectiveAction.value ?? "", { timeout: timeoutMs });
         break;
       case "press":
-        await handle.press(action.key ?? action.value ?? "Enter", {
+        await handle.press(effectiveAction.key ?? effectiveAction.value ?? "Enter", {
           timeout: timeoutMs,
         });
         break;
@@ -1579,17 +1806,56 @@ async function authorizeAndDispatch(params: {
         break;
       }
       case "upload_file": {
-        if (!resolvedUploadPath) {
+        if (resolvedUploads.length === 0) {
           throw new HansonError("VALIDATION_ERROR", "Missing staged upload path");
         }
-        await handle.setInputFiles(resolvedUploadPath);
+        const absolutePaths = resolvedUploads.map((item) => item.absolutePath);
+        const filePayload = absolutePaths.length === 1 ? absolutePaths[0]! : absolutePaths;
+        const isFileInput = await handle
+          .evaluate(
+            (el) => el instanceof HTMLInputElement && el.type.toLowerCase() === "file"
+          )
+          .catch(() => false);
+
+        if (isFileInput) {
+          await handle.setInputFiles(filePayload);
+          uploadReceipt = {
+            files: resolvedUploads.map(({ stagingRelativePath, bytes }) => ({
+              stagingRelativePath,
+              bytes,
+            })),
+            method: "input_files",
+          };
+        } else {
+          // Modern SPA triggers (e.g. Google Drive "New -> File upload") open a native FileChooser on click.
+          const visible = await handle.isVisible().catch(() => false);
+          if (!visible) {
+            throw new HansonError(
+              "ELEMENT_NOT_INTERACTABLE",
+              "Upload trigger element is hidden or not visible in the current viewport",
+              { origin: currentOrigin, actionType: "upload_file", reasonCode: "ELEMENT_HIDDEN" }
+            );
+          }
+          const [chooser] = await Promise.all([
+            targetPage.waitForEvent("filechooser", { timeout: timeoutMs }),
+            handle.click({ timeout: timeoutMs }),
+          ]);
+          await chooser.setFiles(filePayload);
+          uploadReceipt = {
+            files: resolvedUploads.map(({ stagingRelativePath, bytes }) => ({
+              stagingRelativePath,
+              bytes,
+            })),
+            method: "file_chooser",
+          };
+        }
         break;
       }
       case "capture_download": {
         if (!homeDir) {
           throw new HansonError("INTERNAL_ERROR", "Staging home directory is not configured");
         }
-        const captureWindow = interceptor.armDownloadCapture(timeoutMs, action.maxBytes);
+        const captureWindow = interceptor.armDownloadCapture(timeoutMs, effectiveAction.maxBytes);
         try {
           const [download] = await Promise.all([
             captureWindow.promise,
@@ -1600,7 +1866,7 @@ async function authorizeAndDispatch(params: {
             homeDir,
             profileId,
             download,
-            maxBytes: action.maxBytes,
+            maxBytes: effectiveAction.maxBytes,
           });
         } finally {
           captureWindow.disarm();
@@ -1608,10 +1874,14 @@ async function authorizeAndDispatch(params: {
         break;
       }
       case "wait":
+      case "scroll":
       case "dialog":
         break;
     }
   } catch (err) {
+    if (isHansonError(err)) {
+      throw err;
+    }
     const blocked = interceptor.getLastBlocked();
     if (blocked) {
       throw new HansonError("ORIGIN_NOT_ALLOWED", "Interaction triggered a blocked origin request", {
@@ -1619,7 +1889,7 @@ async function authorizeAndDispatch(params: {
         reasonCode: blocked.reasonCode,
       });
     }
-    throw classifyPlaywrightInteractionError(err, currentOrigin, action.type);
+    throw classifyPlaywrightInteractionError(err, currentOrigin, effectiveAction.type);
   }
 
   // Re-verify the active page origin after the interaction completes.
@@ -1628,7 +1898,7 @@ async function authorizeAndDispatch(params: {
   const postNav = policy.evaluateNavigation(clientId, profileId, finalUrl);
   if (!finalOrigin || !postNav.allowed) {
     await targetPage.goto("about:blank").catch(() => {});
-    if (action.popupIndex === undefined) {
+    if (effectiveAction.popupIndex === undefined) {
       tab.lastHttpStatus = null;
     }
     throw new HansonError("ORIGIN_NOT_ALLOWED", "Interaction navigated to a disallowed origin", {
@@ -1653,14 +1923,19 @@ async function authorizeAndDispatch(params: {
   return {
     executed: true,
     status: "executed",
-    ...(action.approvalId ? { approvalId: action.approvalId } : {}),
+    ...(effectiveAction.approvalId ? { approvalId: effectiveAction.approvalId } : {}),
     url: finalUrl,
     origin: finalOrigin,
     reasonCode,
     message: downloadReceipt
       ? `Captured download '${downloadReceipt.filename}' (${downloadReceipt.bytes} bytes)`
-      : "Interaction executed successfully",
+      : uploadReceipt
+        ? `Uploaded ${uploadReceipt.files.length} staged ${uploadReceipt.files.length === 1 ? "file" : "files"} via ${uploadReceipt.method}`
+        : effectiveAction.redact
+          ? "Redacted interaction executed successfully"
+          : "Interaction executed successfully",
     ...(downloadReceipt ? { downloadReceipt } : {}),
+    ...(uploadReceipt ? { uploadReceipt } : {}),
     ...(dialogReceipt ? { dialogReceipt } : {}),
     ...(openPopups.length > 0 ? { openPopups } : {}),
   };

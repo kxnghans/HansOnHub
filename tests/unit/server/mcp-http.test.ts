@@ -150,6 +150,7 @@ describe("Live MCP Streamable HTTP roundtrip against DaemonServer", () => {
         "navigate",
         "node_diagnostics",
         "read_page",
+        "read_staged_file",
         "request_policy_change",
         "request_setting_change",
         "screenshot",

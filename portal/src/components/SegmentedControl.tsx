@@ -209,6 +209,8 @@ export function SegmentedControl<T extends string>({
       title={title}
       data-active-tone={activeTone}
       data-has-selection={hasSelection ? "true" : "false"}
+      data-dividers={options.length >= 3 ? "true" : undefined}
+      data-four-col={options.length >= 4 && !mobileCollapse ? "true" : undefined}
     >
       <span className="seg-pill-thumb" aria-hidden="true" />
       {options.map((opt, idx) => {

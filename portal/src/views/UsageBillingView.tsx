@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { PLAN_COMPARISON_ROWS, RELAY_HIGHLIGHTS, WAITLIST_TIERS } from "../data/catalog";
 import type {
+  PortalClient,
   PortalMode,
   PortalNode,
   PortalStatusSummary,
@@ -19,6 +20,7 @@ interface UsageBillingViewProps {
   waitlist: PortalWaitlistEntry[];
   analytics: PortalUsageAnalytics;
   nodes: PortalNode[];
+  clients: PortalClient[];
   busy: boolean;
   onUpgradeRelay?: () => Promise<void>;
   onOpenStripePortal?: () => Promise<void>;
@@ -51,6 +53,7 @@ export function UsageBillingView({
   waitlist,
   analytics,
   nodes,
+  clients,
   busy,
   onUpgradeRelay,
   onOpenStripePortal,
@@ -157,7 +160,7 @@ export function UsageBillingView({
               {!isCanceling && onManageSubscription && (
                 <button
                   type="button"
-                  className="btn-ghost"
+                  className="btn-danger-outline plan-cancel"
                   disabled={busy}
                   onClick={() => setCancelOpen(true)}
                 >
@@ -231,6 +234,7 @@ export function UsageBillingView({
         analytics={analytics}
         status={status}
         mode={mode}
+        clients={clients}
         onCopyCommand={onCopyCommand}
         onOpenWorkspace={onOpenWorkspace}
       />

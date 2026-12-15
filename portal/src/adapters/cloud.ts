@@ -80,6 +80,11 @@ interface StoredSession {
 
 function getEnvKey(): CloudEnvKey {
   try {
+    const queryEnv = new URLSearchParams(window.location.search).get("env")?.trim().toLowerCase();
+    if (queryEnv === "qa" || queryEnv === "prod") {
+      window.sessionStorage.setItem(ENV_KEY, queryEnv);
+      return queryEnv;
+    }
     const stored = window.sessionStorage.getItem(ENV_KEY);
     if (stored === "qa" || stored === "prod") {
       return stored;
@@ -88,7 +93,12 @@ function getEnvKey(): CloudEnvKey {
     // Ignore storage restriction.
   }
   const host = window.location.hostname.toLowerCase();
-  if (host.startsWith("qa.") || host.includes("pages.dev")) {
+  if (
+    host.startsWith("qa.") ||
+    host.includes("pages.dev") ||
+    host === "localhost" ||
+    host === "127.0.0.1"
+  ) {
     return "qa";
   }
   return "prod";
@@ -582,7 +592,9 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   }
 
   public startOAuth(provider: "google" | "github"): void {
-    const redirectTo = `${window.location.origin}/portal/`;
+    const host = window.location.hostname.toLowerCase();
+    const envSuffix = host === "hansonhub.dev" ? "" : `?env=${encodeURIComponent(this.env)}`;
+    const redirectTo = `${window.location.origin}/portal/${envSuffix}`;
     const url = new URL(`${this.cfg().url}/auth/v1/authorize`);
     url.searchParams.set("provider", provider);
     url.searchParams.set("redirect_to", redirectTo);
@@ -606,7 +618,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       status: {
         connected: false,
         mode: "cloud",
-        version: "0.1.0-beta.4",
+        version: "0.1.0-beta.5",
         endpoint: "https://relay.hansonhub.dev/mcp",
         paused: false,
         telemetryEnabled: true,
@@ -757,8 +769,12 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         "/rest/v1/setting_change_requests?select=id,node_id,client_id,setting,profile_id,requested_value,reason,status,expires_at&status=neq.pending&order=created_at.desc&limit=50"
       ).catch(() => []),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,hit_count,last_seen_at&order=last_seen_at.desc&limit=50"
-      ).catch(() => []),
+        "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,resource_types,hit_count,last_seen_at&order=last_seen_at.desc&limit=50"
+      ).catch(() =>
+        this.supa<Array<Record<string, unknown>>>(
+          "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,hit_count,last_seen_at&order=last_seen_at.desc&limit=50"
+        ).catch(() => [])
+      ),
       this.supa<Array<Record<string, unknown>>>(
         "/rest/v1/audit_events?select=id,ts,action,origin,decision,reason_code,client_id&order=ts.desc&limit=100"
       ).catch(() => []),
@@ -869,7 +885,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       status: {
         connected: anyOnline,
         mode: "cloud",
-        version: "0.1.0-beta.4",
+        version: "0.1.0-beta.5",
         endpoint: "https://relay.hansonhub.dev/mcp",
         paused: account.nodes_paused === true,
         telemetryEnabled: account.telemetry_enabled !== false,
@@ -1025,6 +1041,9 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         clientId: String(b.client_id),
         profileId: String(b.profile_id),
         origin: String(b.origin),
+        resourceTypes: Array.isArray(b.resource_types)
+          ? b.resource_types.filter((t): t is string => typeof t === "string")
+          : undefined,
         count: Number(b.hit_count ?? 1),
         lastSeenAt: String(b.last_seen_at),
       })),

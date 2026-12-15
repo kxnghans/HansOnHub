@@ -133,7 +133,7 @@ export function DataPrivacyView({
 
           <div className="boundary-ledger">
             <div className="boundary-col">
-              <span className="badge is-good">Stays on 127.0.0.1</span>
+              <span className="badge is-good">Stays on localhost</span>
               <p className="card-sub">
                 Browser cookies, signed-in session tokens, autofill credentials, page HTML, and screenshots.
               </p>

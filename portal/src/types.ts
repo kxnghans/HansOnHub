@@ -173,6 +173,7 @@ export interface PortalBlockedOrigin {
   clientId: string;
   profileId: string;
   origin: string;
+  resourceTypes?: string[];
   count: number;
   lastSeenAt: string;
 }

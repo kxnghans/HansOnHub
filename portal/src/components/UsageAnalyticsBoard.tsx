@@ -1,12 +1,14 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { LAUNCH_COMMAND, LAUNCH_COMMAND_LABEL } from "../data/catalog";
-import type { PortalMode, PortalStatusSummary, PortalUsageAnalytics } from "../types";
+import type { PortalClient, PortalMode, PortalStatusSummary, PortalUsageAnalytics } from "../types";
+import { formatClientAnalyticsLabel, formatHost } from "../utils/workspace";
 import { PortalIcon } from "./Icons";
 
 interface UsageAnalyticsBoardProps {
   analytics: PortalUsageAnalytics;
   status: PortalStatusSummary;
   mode: PortalMode;
+  clients: PortalClient[];
   onCopyCommand: (command: string, label: string) => void;
   onOpenWorkspace: () => void;
 }
@@ -41,6 +43,7 @@ export function UsageAnalyticsBoard({
   analytics,
   status,
   mode,
+  clients,
   onCopyCommand,
   onOpenWorkspace,
 }: UsageAnalyticsBoardProps) {
@@ -82,8 +85,41 @@ export function UsageAnalyticsBoard({
   const slotW = PLOT_W / Math.max(1, daily.length);
   const barW = Math.max(6, Math.floor((slotW - 10) / 2));
 
-  const maxClientCalls = analytics.topClients.reduce((max, row) => Math.max(max, row.calls), 1);
+  /* Resolve audit client IDs to friendly client names (including revoked clients for historical rows). */
+  const clientNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const client of clients) {
+      const name = client.name.trim();
+      if (name) {
+        map.set(client.id, name);
+      }
+    }
+    return map;
+  }, [clients]);
+
+  const { rankedClients, unattributedCalls } = useMemo(() => {
+    const ranked: Array<{ key: string; label: string; rawId: string; calls: number; isUnresolved: boolean }> = [];
+    let unattributed = 0;
+    for (const row of analytics.topClients) {
+      const display = formatClientAnalyticsLabel(row.clientId, clientNameById);
+      if (display.isUnattributed) {
+        unattributed += row.calls;
+      } else {
+        ranked.push({
+          key: row.clientId,
+          label: display.label,
+          rawId: row.clientId,
+          calls: row.calls,
+          isUnresolved: display.isUnresolved,
+        });
+      }
+    }
+    return { rankedClients: ranked, unattributedCalls: unattributed };
+  }, [analytics.topClients, clientNameById]);
+
+  const maxClientCalls = rankedClients.reduce((max, row) => Math.max(max, row.calls), 1);
   const maxOriginCalls = analytics.topOrigins.reduce((max, row) => Math.max(max, row.calls), 1);
+  const windowTag = `${analytics.days}d`;
 
   return (
     <div className="analytics-stack">
@@ -408,52 +444,76 @@ export function UsageAnalyticsBoard({
         <article className="panel-card compact-card">
           <div className="card-head-inline">
             <h3 className="card-title">Top AI Clients</h3>
-            <span className="muted-tag">30d</span>
+            <span className="muted-tag">{windowTag}</span>
           </div>
-          {analytics.topClients.length === 0 ? (
+          {rankedClients.length === 0 && unattributedCalls === 0 ? (
             <p className="empty-inline">No AI clients have sent requests in this window.</p>
           ) : (
-            <div className="proportion-list">
-              {analytics.topClients.map((row) => {
-                const widthPct = Math.max(6, Math.round((row.calls / maxClientCalls) * 100));
-                return (
-                  <div key={row.clientId} className="proportion-row">
-                    <div className="proportion-meta">
-                      <span className="mono-truncate">{row.clientId}</span>
-                      <strong className="tabular-nums">{row.calls.toLocaleString()}</strong>
+            <>
+              {rankedClients.length > 0 && (
+                <div className="proportion-list">
+                  {rankedClients.map((row) => (
+                    <div key={row.key} className="proportion-row">
+                      <div className="proportion-meta">
+                        <span
+                          className={row.isUnresolved ? "client-analytics-label is-muted" : "client-analytics-label"}
+                          title={row.rawId}
+                        >
+                          {row.label}
+                        </span>
+                        <strong className="tabular-nums">{row.calls.toLocaleString()}</strong>
+                      </div>
+                      <progress
+                        className="proportion-progress"
+                        value={row.calls}
+                        max={maxClientCalls}
+                        aria-hidden="true"
+                      />
                     </div>
-                    <svg className="proportion-bar" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true">
-                      <rect x="0" y="0" width="100" height="6" rx="3" className="proportion-track" />
-                      <rect x="0" y="0" width={widthPct} height="6" rx="3" className="proportion-fill" />
-                    </svg>
-                  </div>
-                );
-              })}
-            </div>
+                  ))}
+                </div>
+              )}
+              {unattributedCalls > 0 && (
+                <div className="analytics-unattributed-foot">
+                  <span>Unattributed activity</span>
+                  <span className="tabular-nums">
+                    {unattributedCalls.toLocaleString()} {unattributedCalls === 1 ? "call" : "calls"}
+                  </span>
+                </div>
+              )}
+            </>
           )}
         </article>
 
         <article className="panel-card compact-card">
           <div className="card-head-inline">
             <h3 className="card-title">Top Origins</h3>
-            <span className="muted-tag">30d</span>
+            <span className="muted-tag">{windowTag}</span>
           </div>
           {analytics.topOrigins.length === 0 ? (
             <p className="empty-inline">No site origins have been reached in this window.</p>
           ) : (
             <div className="proportion-list">
               {analytics.topOrigins.map((row) => {
-                const widthPct = Math.max(6, Math.round((row.calls / maxOriginCalls) * 100));
+                const displayHost = formatHost(row.origin);
                 return (
                   <div key={row.origin} className="proportion-row">
                     <div className="proportion-meta">
-                      <span className="mono-truncate">{row.origin}</span>
+                      <span
+                        className="mono-truncate"
+                        title={row.origin}
+                        aria-label={row.origin}
+                      >
+                        {displayHost}
+                      </span>
                       <strong className="tabular-nums">{row.calls.toLocaleString()}</strong>
                     </div>
-                    <svg className="proportion-bar" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true">
-                      <rect x="0" y="0" width="100" height="6" rx="3" className="proportion-track" />
-                      <rect x="0" y="0" width={widthPct} height="6" rx="3" className="proportion-fill" />
-                    </svg>
+                    <progress
+                      className="proportion-progress"
+                      value={row.calls}
+                      max={maxOriginCalls}
+                      aria-hidden="true"
+                    />
                   </div>
                 );
               })}

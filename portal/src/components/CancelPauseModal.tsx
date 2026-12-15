@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { EXIT_SURVEY_OPTIONS } from "../data/catalog";
 import type { PortalSubscriptionInfo } from "../types";
 import { PortalIcon } from "./Icons";
@@ -43,11 +43,13 @@ export function CancelPauseModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [resultText, setResultText] = useState<string>("");
+  const returnFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (!open) {
       return;
     }
+    returnFocusRef.current = document.activeElement as HTMLElement | null;
     setStep("survey");
     setError(null);
     setSubmitting(false);
@@ -57,7 +59,10 @@ export function CancelPauseModal({
       }
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      returnFocusRef.current?.focus?.();
+    };
   }, [open, onClose]);
 
   if (!open) {
@@ -125,11 +130,16 @@ export function CancelPauseModal({
         onClick={(event) => event.stopPropagation()}
       >
         <div className="modal-header">
-          <h3 id="cancel-modal-title" className="card-title">
-            {step === "survey" && "Pause or cancel HansOn Relay"}
-            {step === "confirm" && "Confirm cancellation"}
-            {step === "done" && "Subscription updated"}
-          </h3>
+          <div className="modal-title-group">
+            <span className="modal-icon-bay" aria-hidden="true">
+              <PortalIcon name="creditCard" size={15} />
+            </span>
+            <h3 id="cancel-modal-title" className="card-title">
+              {step === "survey" && "Pause or cancel HansOn Relay"}
+              {step === "confirm" && "Confirm cancellation"}
+              {step === "done" && "Subscription updated"}
+            </h3>
+          </div>
           <button type="button" className="icon-btn" aria-label="Close dialog" onClick={onClose}>
             <PortalIcon name="close" size={16} />
           </button>

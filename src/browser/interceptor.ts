@@ -16,6 +16,57 @@ const MAX_TRACKED_CDP_TARGETS = 2_000;
 const MAX_OPENER_CHAIN_DEPTH = 16;
 const CDP_TARGET_LOOKUP_TIMEOUT_MS = 5_000;
 
+/**
+ * Well-known ad, analytics, and telemetry tracker base domains.
+ * Requests to these origins remain hard-blocked with zero network traffic,
+ * and are silently omitted from BlockedOriginTracker so they never flood operator queues.
+ */
+const SILENT_TRACKER_SUFFIXES: readonly string[] = [
+  "doubleclick.net",
+  "google-analytics.com",
+  "analytics.google.com",
+  "googletagmanager.com",
+  "googlesyndication.com",
+  "googleadservices.com",
+  "adservice.google.com",
+  "facebook.net",
+  "scorecardresearch.com",
+  "quantserve.com",
+  "hotjar.com",
+  "clarity.ms",
+  "segment.io",
+  "segment.com",
+  "mixpanel.com",
+  "fullstory.com",
+  "amplitude.com",
+  "newrelic.com",
+  "nr-data.net",
+  "datadoghq.com",
+  "sentry.io",
+  "bugsnag.com",
+  "criteo.com",
+  "taboola.com",
+  "outbrain.com",
+  "amazon-adsystem.com",
+  "ads-twitter.com",
+  "ogads-pa.clients6.google.com",
+  "collector.github.com",
+  "csp.withgoogle.com",
+];
+
+/** Return true when `originOrUrl` belongs to a known ad/analytics/telemetry tracker domain. */
+export function isSilentTrackerOrigin(originOrUrl: string): boolean {
+  let host: string;
+  try {
+    host = new URL(originOrUrl).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  return SILENT_TRACKER_SUFFIXES.some(
+    (suffix) => host === suffix || host.endsWith(`.${suffix}`)
+  );
+}
+
 interface CdpTargetMetadata {
   targetId: string;
   openerId?: string;
@@ -743,7 +794,11 @@ export class PagePolicyInterceptor {
         resourceType,
         timestamp: Date.now(),
       });
-      if (resourceType !== "document") {
+      if (
+        resourceType !== "document" &&
+        resourceType !== "ping" &&
+        !isSilentTrackerOrigin(requestUrl)
+      ) {
         this.blockedOrigins?.record({
           clientId: this.clientId,
           profileId: this.profileId,

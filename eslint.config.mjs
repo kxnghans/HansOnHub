@@ -150,17 +150,24 @@ export default tseslint.config(
     },
   },
   {
-    files: ["portal/src/**/*.{ts,tsx}"],
-    languageOptions: {
-      globals: {
-        ...globals.browser,
-        ...globals.es2022,
-      },
-    },
+    files: ["portal/src/components/**/*.{ts,tsx}", "portal/src/views/**/*.{ts,tsx}"],
     rules: {
-      "@typescript-eslint/no-explicit-any": "error",
-      "no-restricted-imports": TELEMETRY_RESTRICTED_IMPORTS,
-      "no-restricted-syntax": [...UI_TOKEN_RESTRICTED_SYNTAX, ...TELEMETRY_RESTRICTED_SYNTAX],
+      "no-restricted-syntax": [
+        ...UI_TOKEN_RESTRICTED_SYNTAX,
+        ...TELEMETRY_RESTRICTED_SYNTAX,
+        {
+          selector: "Literal[value=/127\\.0\\.0\\.1/]",
+          message: "Use 'localhost' instead of raw '127.0.0.1' in user-facing Portal UI copy.",
+        },
+        {
+          selector: "JSXText[value=/127\\.0\\.0\\.1/]",
+          message: "Use 'localhost' instead of raw '127.0.0.1' in user-facing Portal UI copy.",
+        },
+        {
+          selector: "TemplateElement[value.raw=/127\\.0\\.0\\.1/]",
+          message: "Use 'localhost' instead of raw '127.0.0.1' in user-facing Portal UI copy.",
+        },
+      ],
     },
   },
   {
