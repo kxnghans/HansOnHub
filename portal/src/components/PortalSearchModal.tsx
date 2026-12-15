@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   PortalApproval,
   PortalBlockedOrigin,
+  PortalMode,
   PortalNode,
   PortalOriginPolicy,
   PortalPolicyProposal,
@@ -21,8 +22,10 @@ import {
   type WorkspaceJumpTarget,
 } from "../utils/workspace";
 import { PortalIcon, type IconName } from "./Icons";
+import { SiteFavicon } from "./SiteFavicon";
 
 interface PortalSearchModalProps {
+  mode: PortalMode;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   nodes: PortalNode[];
@@ -47,6 +50,7 @@ interface SearchResultItem {
   id: string;
   group: SearchGroup;
   icon: IconName;
+  origin?: string;
   title: string;
   breadcrumb: string;
   badgeLabel: string;
@@ -73,6 +77,7 @@ function highlightMatches(text: string, terms: readonly string[]) {
 
 /* Unified inline header search pill + anchored dropdown (and mobile top-bar sheet) matching hansonhub.dev. */
 export function PortalSearchModal({
+  mode,
   open,
   onOpenChange,
   nodes,
@@ -156,6 +161,7 @@ export function PortalSearchModal({
         id: `pending-proposal-${pr.id}`,
         group: "Pending",
         icon: "alert",
+        origin: pr.origin,
         title: host,
         breadcrumb: crumb || pr.profileId,
         badgeLabel: "Pending",
@@ -202,6 +208,7 @@ export function PortalSearchModal({
         id: `pending-approval-${ap.id}`,
         group: "Pending",
         icon: "alert",
+        origin: ap.origin,
         title: host,
         breadcrumb: `${crumb ? `${crumb} · ` : ""}${ap.actionType}`,
         badgeLabel: "Pending",
@@ -215,8 +222,9 @@ export function PortalSearchModal({
       });
     }
 
-    // Blocked origins needing review
+    // Blocked functional origins needing review (keep hidden trackers out of search noise)
     for (const blocked of blockedOrigins) {
+      if (blocked.isTracker) continue;
       const key = makeBlockedKey(blocked);
       if (resolvedBlockedKeys.has(key) || isBlockedAlreadyCovered(blocked, policies)) continue;
       const host = formatHost(blocked.origin);
@@ -225,6 +233,7 @@ export function PortalSearchModal({
         id: `pending-blocked-${key}`,
         group: "Pending",
         icon: "lock",
+        origin: blocked.origin,
         title: host,
         breadcrumb: crumb || blocked.profileId,
         badgeLabel: "Blocked",
@@ -257,11 +266,13 @@ export function PortalSearchModal({
       });
     }
 
-    // Browser profiles
+    // Browser profiles & sites computed in a single pass per profile
     for (const profile of profiles) {
       const pKey = makeProfileKey(profile.nodeId, profile.id);
       const nodeName = profile.nodeId ? (nodeNameById.get(profile.nodeId) ?? "") : "";
-      const siteCount = buildProfileSiteRows(profile, profileDomains, policies, optimisticSiteModes).length;
+      const crumb = makeBreadcrumb(profile.nodeId, profile.id);
+      const rows = buildProfileSiteRows(profile, profileDomains, policies, optimisticSiteModes);
+      const siteCount = rows.length;
       items.push({
         id: `profile-${pKey}`,
         group: "Profiles",
@@ -277,13 +288,6 @@ export function PortalSearchModal({
           focusId: `profile:${pKey}`,
         },
       });
-    }
-
-    // Sites across all profiles
-    for (const profile of profiles) {
-      const pKey = makeProfileKey(profile.nodeId, profile.id);
-      const crumb = makeBreadcrumb(profile.nodeId, profile.id);
-      const rows = buildProfileSiteRows(profile, profileDomains, policies, optimisticSiteModes);
       for (const row of rows) {
         const host = formatHost(row.origin);
         const tierLabel = formatTierLabel(row.interactMode);
@@ -297,6 +301,7 @@ export function PortalSearchModal({
           id: `site-${row.key}`,
           group: "Sites",
           icon: "globe",
+          origin: row.origin,
           title: host,
           breadcrumb: crumb || profile.name,
           badgeLabel: tierLabel,
@@ -552,9 +557,18 @@ export function PortalSearchModal({
                           closeSearch(false);
                         }}
                       >
-                        <span className="hh-search-item-icon" aria-hidden="true">
-                          <PortalIcon name={item.icon} size={13} />
-                        </span>
+                        {item.origin ? (
+                          <SiteFavicon
+                            originOrHost={item.origin}
+                            mode={mode}
+                            size={14}
+                            className="hh-search-item-icon"
+                          />
+                        ) : (
+                          <span className="hh-search-item-icon" aria-hidden="true">
+                            <PortalIcon name={item.icon} size={13} />
+                          </span>
+                        )}
                         <span className="hh-search-item-body">
                           <span
                             className={`hh-search-item-title${
@@ -591,7 +605,7 @@ export function PortalSearchModal({
               <kbd>Esc</kbd> close
             </span>
           </div>
-          <span>Nodes · Profiles · Sites</span>
+          <span>Machines · Profiles · Sites</span>
         </div>
       </div>
     </div>

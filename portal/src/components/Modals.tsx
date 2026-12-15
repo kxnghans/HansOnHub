@@ -9,7 +9,8 @@ import type {
   PortalProfile,
 } from "../types";
 import { formatPortalError } from "../utils/errors";
-import { normalizeSiteOriginInput } from "../utils/workspace";
+import { deriveWildcardBaseOrigin, formatSiteDisplayHost } from "../utils/origin-scope";
+import { getActiveHubClients, normalizeSiteOriginInput } from "../utils/workspace";
 import { PortalIcon, type IconName } from "./Icons";
 import { McpConnectBox } from "./McpConnectBox";
 import { SegmentedControl } from "./SegmentedControl";
@@ -99,7 +100,7 @@ export function AddSiteModal({
   clients: PortalClient[];
   defaultProfileKey: string;
   onSubmit: (input: {
-    clientId: string;
+    clientIds: string[];
     profileId: string;
     origin: string;
     interactMode: "deny" | "approve" | "allow";
@@ -109,8 +110,9 @@ export function AddSiteModal({
   const firstProfileKey = profiles[0] ? `${profiles[0].nodeId ?? ""}::${profiles[0].id}` : "";
   const [profileKey, setProfileKey] = useState(defaultProfileKey || firstProfileKey);
   const [changingProfile, setChangingProfile] = useState(false);
-  const [clientId, setClientId] = useState("default");
+  const [clientSelection, setClientSelection] = useState("__all__");
   const [hostInput, setHostInput] = useState("");
+  const [scopeMode, setScopeMode] = useState<"exact" | "wildcard">("exact");
   const [interactMode, setInteractMode] = useState<"allow" | "approve" | "deny">("approve");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -122,42 +124,49 @@ export function AddSiteModal({
     [profiles, profileKey]
   );
 
-  /* Scope AI clients strictly to the selected profile's machine when node IDs are present. */
-  const scopedClients = useMemo(() => {
-    const active = clients.filter((c) => !c.revokedAt);
-    if (!selectedProfile?.nodeId) return active;
-    const nodeMatched = active.filter((c) => !c.nodeId || c.nodeId === selectedProfile.nodeId);
-    return nodeMatched.length > 0 ? nodeMatched : active;
-  }, [clients, selectedProfile]);
+  /* Active non-revoked real AI clients scoped to the selected profile's machine. */
+  const scopedClients = useMemo(
+    () => getActiveHubClients(clients, selectedProfile?.nodeId),
+    [clients, selectedProfile]
+  );
 
   useEffect(() => {
     if (!open) return;
     const nextKey = defaultProfileKey || firstProfileKey;
     setProfileKey(nextKey);
     setChangingProfile(false);
+    setClientSelection("__all__");
     setHostInput("");
+    setScopeMode("exact");
     setInteractMode("approve");
     setError(null);
     const timer = window.setTimeout(() => originInputRef.current?.focus(), 40);
     return () => window.clearTimeout(timer);
   }, [open, defaultProfileKey, firstProfileKey]);
 
-  /* Revalidate selected AI client whenever the owning profile/machine changes. */
+  /* Keep explicit single-client selections valid if the owning machine changes. */
   useEffect(() => {
-    if (!open) return;
-    if (scopedClients.length === 0) {
-      setClientId("default");
-      return;
+    if (!open || clientSelection === "__all__") return;
+    if (!scopedClients.some((c) => c.id === clientSelection)) {
+      setClientSelection("__all__");
     }
-    if (!scopedClients.some((c) => c.id === clientId)) {
-      setClientId(scopedClients[0].id);
-    }
-  }, [open, scopedClients, clientId]);
+  }, [open, scopedClients, clientSelection]);
 
   const parsedPreview = useMemo(() => {
     if (!hostInput.trim()) return null;
     return normalizeSiteOriginInput(hostInput);
   }, [hostInput]);
+
+  const wildcardSuggestion = useMemo(() => {
+    if (!parsedPreview?.ok || parsedPreview.isWildcard) return null;
+    return deriveWildcardBaseOrigin(parsedPreview.origin);
+  }, [parsedPreview]);
+
+  useEffect(() => {
+    if (!wildcardSuggestion && scopeMode === "wildcard") {
+      setScopeMode("exact");
+    }
+  }, [wildcardSuggestion, scopeMode]);
 
   const hasTypedScheme = /^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(hostInput.trim());
 
@@ -173,13 +182,24 @@ export function AddSiteModal({
       originInputRef.current?.focus();
       return;
     }
+    const targetOrigin =
+      !parsed.isWildcard && scopeMode === "wildcard" && wildcardSuggestion
+        ? wildcardSuggestion
+        : parsed.origin;
+    const targetClientIds =
+      clientSelection === "__all__"
+        ? scopedClients.length > 0
+          ? scopedClients.map((c) => c.id)
+          : ["default"]
+        : [clientSelection];
+
     setError(null);
     setSaving(true);
     try {
       await onSubmit({
-        clientId: clientId || "default",
+        clientIds: targetClientIds,
         profileId: selectedProfile.id,
-        origin: parsed.origin,
+        origin: targetOrigin,
         interactMode,
         nodeId: selectedProfile.nodeId,
       });
@@ -200,7 +220,7 @@ export function AddSiteModal({
       <form className="modal-body" onSubmit={handleSave} noValidate>
         <div className="field-group">
           <label className="field-label" htmlFor="add-site-origin-input">
-            Site origin
+            Site or domain
           </label>
           <div className={error ? "origin-well has-error" : "origin-well"}>
             {!hasTypedScheme && (
@@ -217,7 +237,7 @@ export function AddSiteModal({
               autoCapitalize="none"
               autoCorrect="off"
               spellCheck={false}
-              placeholder="github.com"
+              placeholder="github.com or *.google.com"
               value={hostInput}
               onChange={(e) => {
                 setHostInput(e.target.value);
@@ -231,6 +251,25 @@ export function AddSiteModal({
             </span>
           )}
         </div>
+
+        {wildcardSuggestion && parsedPreview?.ok && (
+          <div className="field-group">
+            <span className="field-label">Domain scope</span>
+            <SegmentedControl
+              ariaLabel="Domain scope"
+              role="radiogroup"
+              display="text-only"
+              size="sm"
+              equalWidth
+              value={scopeMode}
+              onChange={setScopeMode}
+              options={[
+                { value: "exact", label: parsedPreview.host, tone: "accent" },
+                { value: "wildcard", label: formatSiteDisplayHost(wildcardSuggestion), tone: "accent" },
+              ]}
+            />
+          </div>
+        )}
 
         <div className="field-group">
           <span className="field-label">Browser profile</span>
@@ -279,22 +318,23 @@ export function AddSiteModal({
         </div>
 
         <label className="field-group">
-          <span className="field-label">AI client</span>
+          <span className="field-label">AI clients</span>
           <div className="styled-select-shell">
             <select
               className="select-input"
-              value={clientId}
-              onChange={(e) => setClientId(e.target.value)}
+              value={clientSelection}
+              onChange={(e) => setClientSelection(e.target.value)}
             >
-              {scopedClients.length === 0 ? (
-                <option value="default">All connected clients</option>
-              ) : (
-                scopedClients.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))
-              )}
+              <option value="__all__">
+                {scopedClients.length > 1
+                  ? `All AI clients (${scopedClients.length})`
+                  : "All AI clients"}
+              </option>
+              {scopedClients.map((c) => (
+                <option key={c.id} value={c.id}>
+                  Only {c.name}
+                </option>
+              ))}
             </select>
             <PortalIcon name="chevronDown" size={14} className="select-chevron" />
           </div>

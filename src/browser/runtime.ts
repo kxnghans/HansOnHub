@@ -271,6 +271,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   public listBlockedOrigins(filter?: {
     clientId?: string;
     profileId?: string;
+    includeTrackers?: boolean;
   }): BlockedOriginSummary[] {
     return this.blockedOrigins.list(filter);
   }

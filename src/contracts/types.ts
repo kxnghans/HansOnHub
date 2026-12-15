@@ -17,6 +17,7 @@ export type PermissionTier = "auto" | "ask" | "block";
 export type ActionCategory =
   | "read"
   | "scroll"
+  | "screenshot"
   | "click"
   | "fill"
   | "select"
@@ -357,6 +358,8 @@ export interface BlockedOriginSummary {
   resourceTypes: NetworkResourceType[];
   count: number;
   lastSeenAt: string;
+  /** True when matched by silent ad/analytics tracker heuristics (hidden by default in Portal). */
+  isTracker?: boolean;
 }
 
 export type DoctorCheckStatus = "ok" | "warn" | "fail";

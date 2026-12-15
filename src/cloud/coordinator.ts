@@ -620,6 +620,10 @@ export class CloudSyncCoordinator {
       if (!local) {
         continue;
       }
+      // Never enable automated launch or file staging on protected profiles via remote Hub defaults (HC-19).
+      if (local.isProtected === true && (remote.autoLaunch || remote.stagingEnabled)) {
+        continue;
+      }
       const alreadyMatches =
         (local.autoLaunch === true) === remote.autoLaunch &&
         (local.stagingEnabled === true) === remote.stagingEnabled;
@@ -757,11 +761,17 @@ export class CloudSyncCoordinator {
       }
 
       const existing = this.store.getActivePolicy(client.id, profile.id, remote.origin);
+      // Treat an explicit empty `{}` from migration 0018 as clearing cloud-owned overrides; preserve local rules only when omitted (`undefined`) (HC-20).
+      const remoteHasActionRules = remote.actionRules !== undefined;
+      const existingRulesJson = JSON.stringify(existing?.actionRules ?? {});
+      const remoteRulesJson = JSON.stringify(remote.actionRules ?? {});
       const alreadyMatches =
         existing !== null &&
+        existing.origin === remote.origin &&
         existing.readAllowed === remote.readAllowed &&
         existing.interactMode === remote.interactMode &&
-        (existing.expiresAt ?? null) === (remote.expiresAt ?? null);
+        (existing.expiresAt ?? null) === (remote.expiresAt ?? null) &&
+        (!remoteHasActionRules || existingRulesJson === remoteRulesJson);
       if (alreadyMatches) {
         continue;
       }
@@ -771,8 +781,9 @@ export class CloudSyncCoordinator {
           clientId: client.id,
           profileId: profile.id,
           origin: remote.origin,
-          // The portal owns the base grant. Per-action overrides stay local.
-          preserveLocalRules: true,
+          // Preserve local per-action overrides unless the Control Portal explicitly sent capability rules.
+          preserveLocalRules: !remoteHasActionRules,
+          ...(remoteHasActionRules ? { actionRules: remote.actionRules } : {}),
           readAllowed: remote.readAllowed,
           interactMode: remote.interactMode,
           expiresAt: remote.expiresAt,

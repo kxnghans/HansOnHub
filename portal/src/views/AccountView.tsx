@@ -13,6 +13,7 @@ import { PortalIcon } from "../components/Icons";
 import { McpConnectBox } from "../components/McpConnectBox";
 import { ByoTunnelPanel } from "../components/Modals";
 import { OperatorPassCard } from "../components/OperatorPassCard";
+import { getActiveHubClients } from "../utils/workspace";
 
 interface AccountViewProps {
   mode: PortalMode;
@@ -89,7 +90,7 @@ export function AccountView({
     setUsername(account.username);
   }, [account.displayName, account.username]);
 
-  const activeClients = clients.filter((c) => !c.revokedAt);
+  const activeClients = getActiveHubClients(clients);
   const teamsWaitlisted = waitlist.some((entry) => entry.planTier === "team");
   const workspaceHandle = username.trim().replace(/^@+/, "") || account.email?.split("@")[0] || "personal";
 
@@ -386,7 +387,7 @@ export function AccountView({
                   </span>
                   <div>
                     <strong>{displayName.trim() || `@${workspaceHandle}`} Workspace</strong>
-                    <span className="card-sub mono">@{workspaceHandle}, 1 member</span>
+                    <span className="card-sub mono">@{workspaceHandle} · 1 member</span>
                   </div>
                 </div>
 
@@ -462,7 +463,7 @@ export function AccountView({
                         </span>
                       </div>
                       <span className="card-sub mono">
-                        {node.platform}, v{node.daemonVersion}, {node.transport},{" "}
+                        {node.platform} · v{node.daemonVersion} · {node.transport} ·{" "}
                         {formatLastSeen(node.lastSeenAt)}
                       </span>
                     </div>

@@ -26,7 +26,9 @@ import {
   type PolicyChangeRequestRecord,
   type SettingChangeRequestRecord,
 } from "../contracts/policy-cascade";
+import { parsePolicyOrigin } from "../contracts/origin-scope";
 import {
+  ActionRuleMapSchema,
   ClientScopeModeSchema,
   HansonError,
   InteractModeSchema,
@@ -102,6 +104,7 @@ const PostgrestRemotePolicyRowSchema = z.object({
   origin: z.string(),
   read_allowed: z.boolean(),
   interact_mode: InteractModeSchema,
+  action_rules: ActionRuleMapSchema.nullable().optional(),
   expires_at: z.string().nullable().optional(),
   revoked_at: z.string().nullable().optional(),
   source: z.literal("cloud"),
@@ -577,6 +580,7 @@ export class SupabaseControlPlaneClient {
         origin: policy.origin,
         read_allowed: policy.readAllowed,
         interact_mode: policy.interactMode,
+        ...(policy.actionRules ? { action_rules: policy.actionRules } : {}),
         expires_at: policy.expiresAt,
         revoked_at: policy.revokedAt,
       }));
@@ -655,6 +659,7 @@ export class SupabaseControlPlaneClient {
         resource_types: entry.resourceTypes,
         hit_count: entry.count,
         last_seen_at: entry.lastSeenAt,
+        ...(entry.isTracker === true ? { is_tracker: true } : {}),
       }));
       const { response: blockedRes } = await this.request(
         "/rest/v1/node_blocked_origins?on_conflict=node_id,client_id,profile_id,origin",
@@ -859,7 +864,7 @@ export class SupabaseControlPlaneClient {
     }
 
     const selectColumns =
-      "id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,expires_at,revoked_at,source,updated_at";
+      "id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,action_rules,expires_at,revoked_at,source,updated_at";
     const { response, json: rawJson } = await this.request(
       `/rest/v1/node_policies?node_id=eq.${encodeURIComponent(targetNodeId)}&source=eq.cloud&select=${selectColumns}&order=updated_at.asc`,
       {
@@ -891,9 +896,12 @@ export class SupabaseControlPlaneClient {
         nodeId: row.node_id,
         clientId: row.client_id,
         profileId: row.profile_id,
-        origin: parseCanonicalOrigin(row.origin),
+        origin: parsePolicyOrigin(row.origin),
         readAllowed: row.read_allowed,
         interactMode: row.interact_mode,
+        ...(row.action_rules !== undefined && row.action_rules !== null
+          ? { actionRules: row.action_rules }
+          : {}),
         expiresAt: row.expires_at ?? null,
         revokedAt: row.revoked_at ?? null,
         source: row.source,
@@ -1153,12 +1161,12 @@ export class SupabaseControlPlaneClient {
         `Cloud control plane rejected credentials during policy_change_requests sync (HTTP ${response.status})`
       );
     }
-    if (response.status === 400 || response.status === 404) {
+    if (response.status === 404) {
       return 0;
     }
     if (!response.ok) {
       throw new HansonError(
-        "INTERNAL_ERROR",
+        response.status === 400 ? "VALIDATION_ERROR" : "INTERNAL_ERROR",
         `Cloud control plane policy_change_requests sync failed (HTTP ${response.status})`
       );
     }

@@ -58,6 +58,12 @@ const ApprovalStatusQuerySchema = z.enum(["pending", "approved", "denied", "cons
 const AuthSessionInputSchema = z.object({
   token: z.string().trim().min(1).optional(),
 });
+const ConvertPolicyScopeInputSchema = z.object({
+  profileId: SafeIdentifierSchema,
+  fromOrigin: z.string().trim().min(1).max(320),
+  toOrigin: z.string().trim().min(1).max(320),
+  clientIds: z.array(SafeIdentifierSchema).max(64).optional(),
+});
 const PrivacySettingsUpdateInputSchema = z
   .object({
     telemetryEnabled: z.boolean().optional(),
@@ -128,6 +134,7 @@ const JSON_MUTATION_ROUTES = new Set([
   "POST /api/clients",
   "POST /api/policies",
   "PATCH /api/policies",
+  "POST /api/policies/convert-scope",
   "POST /api/policies/apply-preset",
   "POST /api/policy-cascade",
   "POST /api/policy-proposals",
@@ -971,6 +978,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           origin: parsed.origin,
           readAllowed: parsed.readAllowed,
           interactMode: parsed.interactMode,
+          ...(parsed.actionRules !== undefined ? { actionRules: parsed.actionRules } : {}),
         });
 
         if (parsed.readAllowed) {
@@ -991,6 +999,37 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         });
 
         return jsonResponse({ policy }, 200);
+      }
+
+      if (pathname === "/api/policies/convert-scope" && method === "POST") {
+        const rawBody = await readJsonBody(request);
+        const parsed = parseInput(ConvertPolicyScopeInputSchema, rawBody);
+        if (!store.convertPolicyScope) {
+          throw new HansonError("INTERNAL_ERROR", "Policy scope conversion is unavailable");
+        }
+        const policies = store.convertPolicyScope({
+          profileId: parsed.profileId,
+          fromOrigin: parsed.fromOrigin,
+          toOrigin: parsed.toOrigin,
+          clientIds: parsed.clientIds,
+        });
+        for (const pol of policies) {
+          if (pol.readAllowed) {
+            browser.clearBlockedOrigins?.({
+              clientId: pol.clientId,
+              profileId: pol.profileId,
+              origin: pol.origin,
+            });
+          }
+        }
+        store.appendAudit({
+          profileId: parsed.profileId,
+          action: "admin.policy.convert_scope",
+          origin: parsed.toOrigin,
+          decision: "allow",
+          reasonCode: "OK",
+        });
+        return jsonResponse({ policies }, 200);
       }
 
       const policyIdMatch = /^\/api\/policies\/([^/]+)$/.exec(pathname);
@@ -1016,6 +1055,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           origin: existing.origin,
           readAllowed: nextReadAllowed,
           interactMode: parsed.interactMode,
+          ...(parsed.actionRules !== undefined ? { actionRules: parsed.actionRules } : {}),
         });
 
         if (nextReadAllowed) {
@@ -1084,7 +1124,9 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
       if (pathname === "/api/blocked-origins" && method === "GET") {
         const clientId = url.searchParams.get("clientId")?.trim() || undefined;
         const profileId = url.searchParams.get("profileId")?.trim() || undefined;
-        const blockedOrigins = browser.listBlockedOrigins?.({ clientId, profileId }) ?? [];
+        const includeTrackers = url.searchParams.get("includeTrackers") === "1";
+        const blockedOrigins =
+          browser.listBlockedOrigins?.({ clientId, profileId, includeTrackers }) ?? [];
         return jsonResponse({ blockedOrigins });
       }
 

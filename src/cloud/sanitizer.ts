@@ -23,8 +23,10 @@ import type {
   SettingChangeTarget,
 } from "../contracts/policy-cascade";
 import { HansonError, SafeIdentifierSchema, parseCanonicalOrigin } from "../contracts/schemas";
+import { parsePolicyOrigin } from "../contracts/origin-scope";
 import type {
   ActionCategory,
+  ActionRuleMap,
   ApprovalStatus,
   AuditDecision,
   ClientScopeMode,
@@ -67,6 +69,7 @@ export interface RawCloudPolicyInput {
   origin: string;
   readAllowed: boolean;
   interactMode: InteractMode;
+  actionRules?: ActionRuleMap;
   expiresAt?: string | null;
   revokedAt?: string | null;
 }
@@ -140,6 +143,7 @@ export interface RawCloudBlockedOriginInput {
   resourceTypes: readonly string[];
   count: number;
   lastSeenAt: string;
+  isTracker?: boolean;
 }
 
 export interface RawControlPlaneSnapshotInput {
@@ -441,9 +445,12 @@ export function sanitizeControlPlaneSnapshot(
     id: policy.id.trim(),
     clientId: policy.clientId.trim(),
     profileId: policy.profileId.trim(),
-    origin: parseCanonicalOrigin(policy.origin),
+    origin: parsePolicyOrigin(policy.origin),
     readAllowed: Boolean(policy.readAllowed),
     interactMode: policy.interactMode,
+    ...(policy.actionRules && Object.keys(policy.actionRules).length > 0
+      ? { actionRules: policy.actionRules }
+      : {}),
     expiresAt: normalizeOptionalIsoTimestamp(policy.expiresAt),
     revokedAt: normalizeOptionalIsoTimestamp(policy.revokedAt),
   }));
@@ -488,6 +495,7 @@ export function sanitizeControlPlaneSnapshot(
             resourceTypes: uniqueTypes,
             count: Math.max(1, Math.floor(Number.isFinite(entry.count) ? entry.count : 1)),
             lastSeenAt: normalizeRequiredIsoTimestamp(entry.lastSeenAt),
+            ...(entry.isTracker === true ? { isTracker: true } : {}),
           };
         })
       : undefined;

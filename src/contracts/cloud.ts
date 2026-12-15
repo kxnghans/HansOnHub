@@ -1,11 +1,13 @@
 import { z } from "zod";
 import { POLICY_CASCADE_LEVELS, SETTING_CHANGE_TARGETS } from "./policy-cascade";
 import {
+  ActionRuleMapSchema,
   ClientScopeModeSchema,
   DisplayNameSchema,
   HansonError,
   InteractModeSchema,
   OriginInputSchema,
+  PolicyOriginInputSchema,
   SafeIdentifierSchema,
 } from "./schemas";
 
@@ -252,9 +254,10 @@ export const CloudNodePolicySnapshotSchema = z.object({
   id: z.string().trim().min(1).max(128),
   clientId: z.string().trim().min(1).max(128),
   profileId: SafeIdentifierSchema,
-  origin: OriginInputSchema,
+  origin: PolicyOriginInputSchema,
   readAllowed: z.boolean(),
   interactMode: InteractModeSchema,
+  actionRules: ActionRuleMapSchema.optional(),
   expiresAt: UtcIsoTimestampSchema.nullable(),
   revokedAt: UtcIsoTimestampSchema.nullable(),
 });
@@ -293,6 +296,7 @@ export const CloudBlockedOriginSnapshotSchema = z.object({
   resourceTypes: z.array(z.string().trim().min(1).max(32)).max(20),
   count: z.number().int().min(1),
   lastSeenAt: UtcIsoTimestampSchema,
+  isTracker: z.boolean().optional(),
 });
 export type CloudBlockedOriginSnapshot = z.infer<typeof CloudBlockedOriginSnapshotSchema>;
 
@@ -320,9 +324,10 @@ export const CloudRemotePolicySchema = z.object({
   nodeId: SafeIdentifierSchema,
   clientId: z.string().trim().min(1).max(128),
   profileId: SafeIdentifierSchema,
-  origin: OriginInputSchema,
+  origin: PolicyOriginInputSchema,
   readAllowed: z.boolean(),
   interactMode: InteractModeSchema,
+  actionRules: ActionRuleMapSchema.optional(),
   expiresAt: UtcIsoTimestampSchema.nullable(),
   revokedAt: UtcIsoTimestampSchema.nullable(),
   source: z.literal("cloud"),

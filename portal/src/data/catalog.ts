@@ -47,23 +47,17 @@ export const SAMPLE_PREVIEW_SITES = [
   {
     origin: "https://github.com",
     host: "github.com",
-    glyph: "G",
     defaultMode: "approve" as const,
-    note: "Signed-in repo access, writes wait for tap",
   },
   {
     origin: "https://linear.app",
     host: "linear.app",
-    glyph: "L",
     defaultMode: "allow" as const,
-    note: "Read issues and update sprint status",
   },
   {
     origin: "https://mail.google.com",
     host: "mail.google.com",
-    glyph: "M",
     defaultMode: "deny" as const,
-    note: "Blocked until you explicitly enable access",
   },
 ] as const;
 
@@ -100,10 +94,10 @@ export const WAITLIST_TIERS = [
 
 export const PLAN_COMPARISON_ROWS: ReadonlyArray<readonly [string, string, string]> = [
   ["Where Chrome runs", "Your machine (local)", "Your machines (local)"],
-  ["Local daemon & 9 MCP tools", "Uncapped", "Uncapped"],
+  ["Local daemon & all MCP tools", "Uncapped", "Uncapped"],
   ["BYO tunnels (tailscale, cloudflared, ngrok)", "Uncapped", "Uncapped"],
   ["5-level deny-wins policy cascade", "Included", "Included"],
-  ["Hosted relay machines & profiles", "1 machine, 2 profiles", "Up to 10 nodes, 20 profiles"],
+  ["Hosted relay machines & profiles", "1 machine, 2 profiles", "Up to 10 machines, 20 profiles"],
   ["Monthly hosted relay budget", "1,000 calls/mo", "Fair-use quota"],
   ["Rate limit & concurrency", "60 req/min, 4 concurrent", "240 req/min, 8 concurrent"],
   ["Mobile 1-tap approvals & vault autofill", "Starter remote", "Full mobile + autofill"],
@@ -136,14 +130,14 @@ export const EXIT_SURVEY_OPTIONS = [
     key: "budget",
     label: "It doesn't fit my budget right now",
     saveTitle: "Switch back to Free Starter instead?",
-    saveBody: "Your local daemon, 9 MCP tools, and BYO tunnels stay free forever. You keep 1,000 hosted relay calls per month.",
+    saveBody: "Your local daemon, MCP tools, and BYO tunnels stay free forever. You keep 1,000 hosted relay calls per month.",
     saveKind: "downgrade" as const,
   },
   {
     key: "break",
     label: "I'm taking a break or have low usage",
     saveTitle: "Pause HansOn Relay for 1 month?",
-    saveBody: "Pause billing for 30 days with zero charges. Your paired nodes and policy cascade stay ready and resume automatically.",
+    saveBody: "Pause billing for 30 days with zero charges. Your paired machines and policy cascade stay ready and resume automatically.",
     saveKind: "pause" as const,
   },
   {

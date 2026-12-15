@@ -1,16 +1,26 @@
+import { useEffect, useMemo, useState } from "react";
 import type {
   DomainAuthState,
+  PermissionTier,
   PortalApproval,
   PortalBlockedOrigin,
+  PortalClient,
+  PortalMode,
+  PortalOriginPolicy,
   PortalPolicyProposal,
   PortalProfile,
 } from "../types";
+import {
+  deriveWildcardBaseOrigin,
+  formatSiteDisplayHost,
+  unwrapWildcardOrigin,
+} from "../utils/origin-scope";
 import {
   formatActionCategoryLabel,
   formatExpiry,
   formatHost,
   formatTierLabel,
-  hostGlyph,
+  getActiveHubClients,
   makeBlockedKey,
   type ResolvedBlockedEntry,
   type ResolvedProposalEntry,
@@ -18,10 +28,22 @@ import {
 } from "../utils/workspace";
 import { PortalIcon } from "./Icons";
 import { SegmentedControl, type SegmentedOption } from "./SegmentedControl";
+import { SiteFavicon } from "./SiteFavicon";
+
+export interface SiteCustomizePayload {
+  row: SiteRow;
+  kind: "capabilities" | "client" | "scope";
+  capabilityPatch?: Record<string, PermissionTier | null>;
+  clientId?: string;
+  clientEnabled?: boolean;
+  targetOrigin?: string;
+}
 
 export interface ProfilePoliciesProps {
+  mode: PortalMode;
   profile: PortalProfile;
   profileKey: string;
+  clients: PortalClient[];
   activeTab: "pending" | "reviewed";
   onSelectTab: (tab: "pending" | "reviewed") => void;
   unresolvedPendingCount: number;
@@ -43,9 +65,17 @@ export interface ProfilePoliciesProps {
     interactMode: "allow" | "approve" | "deny";
     nodeId?: string;
     clientId?: string;
+    clientIds?: string[];
+    policies?: PortalOriginPolicy[];
+    actionRules?: Record<string, PermissionTier>;
     existingPolicyId?: string;
   }) => void;
-  onDecideProposalTier: (proposal: PortalPolicyProposal, mode: "allow" | "approve" | "deny") => void;
+  onCustomizeSite: (payload: SiteCustomizePayload) => void;
+  onDecideProposalTier: (
+    proposal: PortalPolicyProposal,
+    mode: "allow" | "approve" | "deny",
+    options?: { useWildcard?: boolean }
+  ) => void;
   onDecideBlockedOrigin: (item: PortalBlockedOrigin, mode: "allow" | "approve" | "deny") => void;
   onDecideApproval: (approvalId: string, decision: "approved" | "denied") => Promise<void>;
   onOpenAddSite: (profileKey: string) => void;
@@ -63,6 +93,61 @@ const PENDING_TIER_OPTIONS: ReadonlyArray<SegmentedOption<"allow" | "approve" | 
   { value: "pending", label: "Pending", tone: "pending" },
   { value: "deny", label: "Deny", tone: "deny" },
 ];
+
+interface CapabilityGroup {
+  id: string;
+  label: string;
+  shortBlockedLabel: string;
+  categories: readonly string[];
+}
+
+const CAPABILITY_GROUPS: ReadonlyArray<CapabilityGroup> = [
+  {
+    id: "read",
+    label: "Read & scroll",
+    shortBlockedLabel: "no read",
+    categories: ["read"],
+  },
+  {
+    id: "screenshot",
+    label: "Screenshots",
+    shortBlockedLabel: "no screenshots",
+    categories: ["screenshot"],
+  },
+  {
+    id: "interact",
+    label: "Click, fill & submit",
+    shortBlockedLabel: "no writes",
+    categories: ["click", "fill", "select", "press", "submit", "dialog"],
+  },
+  {
+    id: "files",
+    label: "File upload & download",
+    shortBlockedLabel: "no files",
+    categories: ["upload", "download"],
+  },
+];
+
+function isCapabilityEnabled(
+  group: CapabilityGroup,
+  actionRules: Record<string, PermissionTier> | undefined,
+  interactMode: "allow" | "approve" | "deny"
+): boolean {
+  if (interactMode === "deny") return false;
+  if (!actionRules) return true;
+  return !group.categories.some((cat) => actionRules[cat] === "block");
+}
+
+function buildCapabilityPatch(
+  group: CapabilityGroup,
+  nextEnabled: boolean
+): Record<string, PermissionTier | null> {
+  const patch: Record<string, PermissionTier | null> = {};
+  for (const cat of group.categories) {
+    patch[cat] = nextEnabled ? null : "block";
+  }
+  return patch;
+}
 
 function authBadgeLabel(state: DomainAuthState, isProtected?: boolean): { label: string; tone: string } {
   if (isProtected) return { label: "Protected", tone: "warn" };
@@ -86,10 +171,20 @@ function renderInlineStatus(state: "saving" | "saved" | undefined) {
   return null;
 }
 
+function formatResourceTypesLabel(types: string[]): string {
+  if (types.length === 0) return "asset";
+  return types
+    .slice(0, 2)
+    .map((t) => t.replace(/_/g, " "))
+    .join(" · ");
+}
+
 /* Embedded Policies & Approvals panel scoped directly to the active selected profile. */
 export function ProfilePolicies({
+  mode,
   profile,
   profileKey,
+  clients,
   activeTab,
   onSelectTab,
   unresolvedPendingCount,
@@ -106,26 +201,143 @@ export function ProfilePolicies({
   formatClientName,
   onClearResolved,
   onSelectSiteMode,
+  onCustomizeSite,
   onDecideProposalTier,
   onDecideBlockedOrigin,
   onDecideApproval,
   onOpenAddSite,
 }: ProfilePoliciesProps) {
+  const [expandedSiteKey, setExpandedSiteKey] = useState<string | null>(null);
+  const [wildcardProposalIds, setWildcardProposalIds] = useState<Record<string, boolean>>({});
+  const [showHiddenTrackers, setShowHiddenTrackers] = useState(false);
+  // Latch blocked disclosure open when jumped from search so highlight expiry never steals focus (HH-50).
+  const [blockedOpen, setBlockedOpen] = useState(false);
+
+  useEffect(() => {
+    if (highlightId && highlightId.startsWith("blocked:")) {
+      setBlockedOpen(true);
+    }
+  }, [highlightId]);
+
+  const hubClients = useMemo(
+    () => getActiveHubClients(clients, profile.nodeId),
+    [clients, profile.nodeId]
+  );
+
+  const { functionalBlocked, trackerBlocked } = useMemo(() => {
+    const functional: PortalBlockedOrigin[] = [];
+    const trackers: PortalBlockedOrigin[] = [];
+    for (const item of visibleBlockedOrigins) {
+      if (item.isTracker) trackers.push(item);
+      else functional.push(item);
+    }
+    return { functionalBlocked: functional, trackerBlocked: trackers };
+  }, [visibleBlockedOrigins]);
+
   const totalPendingVisible = pendingApprovals.length + visibleProposals.length;
-  const unresolvedBlockedCount = visibleBlockedOrigins.filter(
-    (b) => !resolvedBlocked[makeBlockedKey(b)]
-  ).length;
+  const unresolvedFunctionalBlockedCount = useMemo(
+    () => functionalBlocked.filter((b) => !resolvedBlocked[makeBlockedKey(b)]).length,
+    [functionalBlocked, resolvedBlocked]
+  );
   const isEmptyReviewed = activeTab === "reviewed" && siteRows.length === 0;
 
-  const formatCapabilitySummary = (interactMode: "allow" | "approve" | "deny"): string => {
-    if (interactMode === "allow") return "Read & writes auto";
-    if (interactMode === "approve") return "Read auto · writes ask";
-    return "Blocked";
+  const formatSiteSummary = (row: SiteRow): string => {
+    const base =
+      row.interactMode === "allow"
+        ? "Auto"
+        : row.interactMode === "approve"
+          ? "Reads auto · writes ask"
+          : "Blocked";
+
+    const parts = [base];
+    if (row.interactMode !== "deny" && row.actionRules) {
+      const blockedCaps = CAPABILITY_GROUPS.filter(
+        (g) => !isCapabilityEnabled(g, row.actionRules, row.interactMode)
+      ).map((g) => g.shortBlockedLabel);
+      if (blockedCaps.length > 0) {
+        parts.push(blockedCaps.join(", "));
+      }
+    }
+    if (hubClients.length > 1 && row.clientIds.length > 0) {
+      const coveredRealCount = hubClients.filter((c) => row.clientIds.includes(c.id)).length;
+      if (coveredRealCount > 0 && coveredRealCount < hubClients.length) {
+        parts.push(`${coveredRealCount} of ${hubClients.length} clients`);
+      }
+    }
+    if (row.hasMixedModes) {
+      parts.push("mixed client rules");
+    }
+    if (row.expiresAt && !row.isExpired) {
+      parts.push(formatExpiry(row.expiresAt));
+    }
+    return parts.join(" · ");
   };
 
-  const formatResourceTypesLabel = (types: string[]): string => {
-    if (types.length === 0) return "asset";
-    return types.slice(0, 2).map((t) => t.replace(/_/g, " ")).join(" · ");
+  const renderBlockedRow = (item: PortalBlockedOrigin, isTrackerRow = false) => {
+    const key = makeBlockedKey(item);
+    const focusId = `blocked:${key}`;
+    const resolved = resolvedBlocked[key];
+
+    return (
+      <div
+        key={key}
+        data-focus-id={focusId}
+        role="listitem"
+        className={[
+          "pending-row",
+          resolved ? "is-resolved" : "",
+          highlightId === focusId ? "is-search-highlight" : "",
+        ]
+          .filter(Boolean)
+          .join(" ")}
+      >
+        <div className="pending-row-info">
+          <div className="site-origin-line">
+            <SiteFavicon originOrHost={item.origin} mode={mode} size={15} className="icon-bay is-sm" />
+            <strong className="mono">{formatHost(item.origin)}</strong>
+            {renderInlineStatus(resolved?.state)}
+            {isTrackerRow ? (
+              <span className="badge is-muted">Tracker</span>
+            ) : (
+              <span className="badge is-muted">
+                {formatResourceTypesLabel(item.resourceTypes ?? [])}
+              </span>
+            )}
+            <span className="badge is-muted">Blocked {item.count}×</span>
+          </div>
+        </div>
+
+        {resolved ? (
+          <SegmentedControl
+            className="tier-control"
+            ariaLabel={`Set permission for ${formatHost(item.origin)}`}
+            role="radiogroup"
+            display="text-only"
+            size="sm"
+            equalWidth
+            value={resolved.mode}
+            onChange={(nextMode) => onDecideBlockedOrigin(item, nextMode)}
+            options={TIER_OPTIONS}
+          />
+        ) : (
+          <SegmentedControl
+            className="tier-control is-pending-tier"
+            ariaLabel={`Set permission for ${formatHost(item.origin)}`}
+            role="radiogroup"
+            display="text-only"
+            size="sm"
+            equalWidth
+            value="pending"
+            onChange={(nextMode) => {
+              if (nextMode !== "pending") {
+                onDecideBlockedOrigin(item, nextMode);
+              }
+            }}
+            options={PENDING_TIER_OPTIONS}
+          />
+        )}
+      </div>
+    );
   };
 
   return (
@@ -134,11 +346,7 @@ export function ProfilePolicies({
         <div className="profile-policies-title-row">
           <h2 className="profile-policies-heading">Policies &amp; Approvals</h2>
           {activeTab === "pending" && resolvedInProfileCount > 0 && (
-            <button
-              type="button"
-              className="profile-clear-link"
-              onClick={onClearResolved}
-            >
+            <button type="button" className="profile-clear-link" onClick={onClearResolved}>
               Clear resolved ({resolvedInProfileCount})
             </button>
           )}
@@ -190,7 +398,7 @@ export function ProfilePolicies({
           </div>
         ) : (
           <div className="pending-list" role="list">
-            {/* 1. Live Write Approvals (final once executed, no Undo) */}
+            {/* 1. Live Write Approvals (final once executed) */}
             {pendingApprovals.map((item) => {
               const focusId = `approval:${item.id}`;
               const expiry = formatExpiry(item.expiresAt);
@@ -202,13 +410,12 @@ export function ProfilePolicies({
                   data-focus-id={focusId}
                   role="listitem"
                   className={
-                    highlightId === focusId
-                      ? "pending-row is-search-highlight"
-                      : "pending-row"
+                    highlightId === focusId ? "pending-row is-search-highlight" : "pending-row"
                   }
                 >
                   <div className="pending-row-info">
                     <div className="site-origin-line">
+                      <SiteFavicon originOrHost={item.origin} mode={mode} size={15} className="icon-bay is-sm" />
                       <strong className="mono">{formatHost(item.origin)}</strong>
                       <span className="badge is-warn">{item.actionType}</span>
                       {expiry && <span className="muted-tag">{expiry}</span>}
@@ -246,6 +453,9 @@ export function ProfilePolicies({
               const resolved = resolvedProposals[item.id];
               const expiry = !resolved ? formatExpiry(item.expiresAt) : "";
               const isScoped = Boolean(item.actionCategory);
+              const wildcardOrigin =
+                !resolved && !isScoped ? deriveWildcardBaseOrigin(item.origin) : null;
+              const useWildcard = Boolean(wildcardOrigin && wildcardProposalIds[item.id]);
 
               return (
                 <div
@@ -262,7 +472,12 @@ export function ProfilePolicies({
                 >
                   <div className="pending-row-info" title={item.reason || undefined}>
                     <div className="site-origin-line">
-                      <strong className="mono">{formatHost(item.origin)}</strong>
+                      <SiteFavicon originOrHost={item.origin} mode={mode} size={15} className="icon-bay is-sm" />
+                      <strong className="mono">
+                        {useWildcard && wildcardOrigin
+                          ? formatSiteDisplayHost(wildcardOrigin)
+                          : formatHost(item.origin)}
+                      </strong>
                       {renderInlineStatus(resolved?.state)}
                       {item.actionCategory && (
                         <span className="badge is-warn">
@@ -274,6 +489,21 @@ export function ProfilePolicies({
                       </span>
                       {expiry && <span className="muted-tag">{expiry}</span>}
                     </div>
+                    {wildcardOrigin && (
+                      <label className="wildcard-optin-chip">
+                        <input
+                          type="checkbox"
+                          checked={useWildcard}
+                          onChange={(e) =>
+                            setWildcardProposalIds((prev) => ({
+                              ...prev,
+                              [item.id]: e.target.checked,
+                            }))
+                          }
+                        />
+                        <span>Apply to {formatSiteDisplayHost(wildcardOrigin)}</span>
+                      </label>
+                    )}
                   </div>
 
                   {resolved ? (
@@ -305,7 +535,7 @@ export function ProfilePolicies({
                       value="pending"
                       onChange={(nextMode) => {
                         if (nextMode !== "pending") {
-                          onDecideProposalTier(item, nextMode);
+                          onDecideProposalTier(item, nextMode, { useWildcard });
                         }
                       }}
                       options={PENDING_TIER_OPTIONS}
@@ -320,7 +550,7 @@ export function ProfilePolicies({
         <div className="profile-empty-reviewed">
           <button
             type="button"
-            className="btn-secondary btn-sm"
+            className="empty-dashed-cta"
             onClick={() => onOpenAddSite(profileKey)}
           >
             <PortalIcon name="plus" size={14} />
@@ -332,137 +562,236 @@ export function ProfilePolicies({
           {siteRows.map((row) => {
             const authBadge = authBadgeLabel(row.authState, profile.isProtected);
             const saveState = rowSaveStates[`site:${row.key}`];
+            const isExpanded = expandedSiteKey === row.key;
+            const wildcardCandidate = !row.isWildcard
+              ? deriveWildcardBaseOrigin(row.origin)
+              : null;
+            const unwrappedOrigin = row.isWildcard ? unwrapWildcardOrigin(row.origin) : null;
+            const drawerClients = hubClients.length > 0 ? hubClients : [];
 
             return (
               <div
                 key={row.key}
                 data-focus-id={row.focusId}
-                className={
-                  highlightId === row.focusId
-                    ? "site-row is-search-highlight"
-                    : "site-row"
-                }
+                className={[
+                  "site-row-card",
+                  isExpanded ? "is-expanded" : "",
+                  highlightId === row.focusId ? "is-search-highlight" : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ")}
                 role="listitem"
               >
-                <div className="site-identity">
-                  <span className="icon-bay" aria-hidden="true">
-                    {hostGlyph(row.origin)}
-                  </span>
-                  <div className="site-meta">
-                    <div className="site-origin-line">
-                      <strong className="mono">{formatHost(row.origin)}</strong>
-                      <span className={`badge is-${authBadge.tone}`}>{authBadge.label}</span>
-                      {renderInlineStatus(saveState)}
+                <div className="site-row">
+                  <div className="site-identity">
+                    <SiteFavicon originOrHost={row.origin} mode={mode} size={16} className="icon-bay" />
+                    <div className="site-meta">
+                      <div className="site-origin-line">
+                        <strong className="mono">{formatHost(row.origin)}</strong>
+                        {row.isWildcard && <span className="badge is-muted">Wildcard</span>}
+                        {row.isExpired && <span className="badge is-danger">Expired</span>}
+                        {row.hasCustomRules && <span className="badge is-warn">Custom</span>}
+                        <span className={`badge is-${authBadge.tone}`}>{authBadge.label}</span>
+                        {renderInlineStatus(saveState)}
+                      </div>
+                      <span className="site-cap-sub">{formatSiteSummary(row)}</span>
                     </div>
-                    <span className="site-cap-sub">
-                      {formatCapabilitySummary(row.interactMode)}
-                    </span>
+                  </div>
+
+                  <div className="site-row-controls">
+                    <button
+                      type="button"
+                      className={
+                        isExpanded || row.hasCustomRules
+                          ? "site-customize-btn is-active"
+                          : "site-customize-btn"
+                      }
+                      aria-expanded={isExpanded}
+                      aria-label={`Customize ${formatHost(row.origin)}`}
+                      title="Customize capabilities, AI clients, and domain scope"
+                      onClick={() =>
+                        setExpandedSiteKey((prev) => (prev === row.key ? null : row.key))
+                      }
+                    >
+                      <PortalIcon name="sliders" size={14} />
+                    </button>
+
+                    <SegmentedControl
+                      className="tier-control"
+                      ariaLabel={`Permission mode for ${formatHost(row.origin)}`}
+                      role="radiogroup"
+                      display="text-only"
+                      size="sm"
+                      equalWidth
+                      value={row.interactMode}
+                      onChange={(nextMode) =>
+                        onSelectSiteMode({
+                          profileId: row.profileId,
+                          origin: row.origin,
+                          interactMode: nextMode,
+                          nodeId: row.nodeId,
+                          clientId: row.clientId,
+                          clientIds: row.clientIds,
+                          policies: row.policies,
+                          actionRules: row.actionRules,
+                          existingPolicyId: row.policyId,
+                        })
+                      }
+                      options={TIER_OPTIONS}
+                    />
                   </div>
                 </div>
 
-                <SegmentedControl
-                  className="tier-control"
-                  ariaLabel={`Permission mode for ${formatHost(row.origin)}`}
-                  role="radiogroup"
-                  display="text-only"
-                  size="sm"
-                  equalWidth
-                  value={row.interactMode}
-                  onChange={(nextMode) =>
-                    onSelectSiteMode({
-                      profileId: row.profileId,
-                      origin: row.origin,
-                      interactMode: nextMode,
-                      nodeId: row.nodeId,
-                      clientId: row.clientId,
-                      existingPolicyId: row.policyId,
-                    })
-                  }
-                  options={TIER_OPTIONS}
-                />
+                {isExpanded && (
+                  <div className="site-customize-drawer" aria-label={`Customize ${formatHost(row.origin)}`}>
+                    <div className="customize-section">
+                      <span className="customize-heading">Capabilities</span>
+                      <div className="customize-checks">
+                        {CAPABILITY_GROUPS.map((group) => {
+                          const enabled = isCapabilityEnabled(
+                            group,
+                            row.actionRules,
+                            row.interactMode
+                          );
+                          return (
+                            <label key={group.id} className="customize-check-item">
+                              <input
+                                type="checkbox"
+                                checked={enabled}
+                                disabled={row.interactMode === "deny"}
+                                onChange={(e) =>
+                                  onCustomizeSite({
+                                    row,
+                                    kind: "capabilities",
+                                    capabilityPatch: buildCapabilityPatch(group, e.target.checked),
+                                  })
+                                }
+                              />
+                              <span>{group.label}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {drawerClients.length > 0 && (
+                      <div className="customize-section">
+                        <span className="customize-heading">AI clients</span>
+                        <div className="customize-checks">
+                          {drawerClients.map((client) => {
+                            const hasPolicy = row.clientIds.includes(client.id);
+                            const isOnlyRemaining = hasPolicy && row.clientIds.length <= 1;
+                            return (
+                              <label key={client.id} className="customize-check-item">
+                                <input
+                                  type="checkbox"
+                                  checked={hasPolicy}
+                                  disabled={isOnlyRemaining}
+                                  title={
+                                    isOnlyRemaining
+                                      ? "Use Deny above to block this site for all clients"
+                                      : undefined
+                                  }
+                                  onChange={(e) =>
+                                    onCustomizeSite({
+                                      row,
+                                      kind: "client",
+                                      clientId: client.id,
+                                      clientEnabled: e.target.checked,
+                                    })
+                                  }
+                                />
+                                <span>{client.name}</span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {(wildcardCandidate || unwrappedOrigin) && (
+                      <div className="customize-scope-bar">
+                        <span className="customize-heading">Domain scope</span>
+                        {wildcardCandidate ? (
+                          <button
+                            type="button"
+                            className="btn-secondary btn-sm"
+                            onClick={() =>
+                              onCustomizeSite({
+                                row,
+                                kind: "scope",
+                                targetOrigin: wildcardCandidate,
+                              })
+                            }
+                          >
+                            <span>Expand to {formatSiteDisplayHost(wildcardCandidate)}</span>
+                          </button>
+                        ) : (
+                          unwrappedOrigin && (
+                            <button
+                              type="button"
+                              className="btn-secondary btn-sm"
+                              onClick={() =>
+                                onCustomizeSite({
+                                  row,
+                                  kind: "scope",
+                                  targetOrigin: unwrappedOrigin,
+                                })
+                              }
+                            >
+                              <span>Narrow to {formatHost(unwrappedOrigin)}</span>
+                            </button>
+                          )
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             );
           })}
         </div>
       )}
 
-      {visibleBlockedOrigins.length > 0 && (
+      {(functionalBlocked.length > 0 || trackerBlocked.length > 0) && (
         <details
           className="blocked-assets-disclosure"
-          open={Boolean(highlightId && highlightId.startsWith("blocked:"))}
+          open={blockedOpen}
+          onToggle={(e) => setBlockedOpen(e.currentTarget.open)}
         >
           <summary className="blocked-assets-summary">
             <span className="disclosure-title-inline">
               <span>Background assets blocked</span>
               <span className="badge is-muted tabular-nums">
-                {unresolvedBlockedCount > 0 ? unresolvedBlockedCount : visibleBlockedOrigins.length}
+                {unresolvedFunctionalBlockedCount > 0
+                  ? unresolvedFunctionalBlockedCount
+                  : functionalBlocked.length}
               </span>
             </span>
             <PortalIcon name="chevronDown" size={14} className="disclosure-caret" />
           </summary>
 
           <div className="pending-list" role="list">
-            {visibleBlockedOrigins.map((item) => {
-              const key = makeBlockedKey(item);
-              const focusId = `blocked:${key}`;
-              const resolved = resolvedBlocked[key];
+            {functionalBlocked.map((item) => renderBlockedRow(item, false))}
 
-              return (
-                <div
-                  key={key}
-                  data-focus-id={focusId}
-                  role="listitem"
-                  className={[
-                    "pending-row",
-                    resolved ? "is-resolved" : "",
-                    highlightId === focusId ? "is-search-highlight" : "",
-                  ]
-                    .filter(Boolean)
-                    .join(" ")}
+            {trackerBlocked.length > 0 && (
+              <div className="blocked-trackers-footer">
+                <span className="muted-tag">
+                  {trackerBlocked.length}{" "}
+                  {trackerBlocked.length === 1 ? "tracker" : "trackers"} hidden
+                </span>
+                <button
+                  type="button"
+                  className="profile-clear-link"
+                  onClick={() => setShowHiddenTrackers((prev) => !prev)}
                 >
-                  <div className="pending-row-info">
-                    <div className="site-origin-line">
-                      <strong className="mono">{formatHost(item.origin)}</strong>
-                      {renderInlineStatus(resolved?.state)}
-                      <span className="badge is-muted">
-                        {formatResourceTypesLabel(item.resourceTypes ?? [])}
-                      </span>
-                      <span className="badge is-muted">Blocked {item.count}×</span>
-                    </div>
-                  </div>
+                  {showHiddenTrackers ? "Hide" : "Show"}
+                </button>
+              </div>
+            )}
 
-                  {resolved ? (
-                    <SegmentedControl
-                      className="tier-control"
-                      ariaLabel={`Set permission for ${formatHost(item.origin)}`}
-                      role="radiogroup"
-                      display="text-only"
-                      size="sm"
-                      equalWidth
-                      value={resolved.mode}
-                      onChange={(nextMode) => onDecideBlockedOrigin(item, nextMode)}
-                      options={TIER_OPTIONS}
-                    />
-                  ) : (
-                    <SegmentedControl
-                      className="tier-control is-pending-tier"
-                      ariaLabel={`Set permission for ${formatHost(item.origin)}`}
-                      role="radiogroup"
-                      display="text-only"
-                      size="sm"
-                      equalWidth
-                      value="pending"
-                      onChange={(nextMode) => {
-                        if (nextMode !== "pending") {
-                          onDecideBlockedOrigin(item, nextMode);
-                        }
-                      }}
-                      options={PENDING_TIER_OPTIONS}
-                    />
-                  )}
-                </div>
-              );
-            })}
+            {showHiddenTrackers &&
+              trackerBlocked.map((item) => renderBlockedRow(item, true))}
           </div>
         </details>
       )}

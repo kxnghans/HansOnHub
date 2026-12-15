@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
+  resolveHansonHome,
   HansonError,
   type IBrowserRuntime,
   type IPolicyEvaluator,
@@ -13,6 +14,7 @@ export interface StdioMcpServerOptions {
   store: IStateStore;
   policy: IPolicyEvaluator;
   browser: IBrowserRuntime;
+  homeDir?: string;
   dashboardBaseUrl?: string;
   onClose?: () => void;
   onError?: (err: Error) => void;
@@ -39,7 +41,10 @@ export async function startStdioMcpServer(
     );
   }
 
-  const server = createMcpServerForClient(options);
+  const server = createMcpServerForClient({
+    ...options,
+    homeDir: options.homeDir ?? resolveHansonHome(),
+  });
   const transport = new StdioServerTransport();
 
   if (options.onClose) {

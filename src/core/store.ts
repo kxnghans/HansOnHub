@@ -21,6 +21,7 @@ import {
   parseCanonicalOrigin,
   parseLoopbackCdpUrl,
 } from "../contracts/schemas";
+import { matchesPolicyOrigin, parsePolicyOrigin } from "../contracts/origin-scope";
 import type {
   PolicyCascadeLevel,
   PolicyCascadeRule,
@@ -807,11 +808,17 @@ export class SqliteStateStore implements IStateStore {
     profileId: string,
     origin: string
   ): OriginPolicyRecord | null {
-    const canonicalOrigin = safeOriginOrNull(origin);
+    let canonicalOrigin: string | null = null;
+    try {
+      canonicalOrigin = parsePolicyOrigin(origin);
+    } catch {
+      canonicalOrigin = null;
+    }
     if (!canonicalOrigin) {
       return null;
     }
 
+    const now = nowIso();
     const row = this.db
       .query<OriginPolicyRow, [string, string, string, string]>(
         `SELECT id, client_id, profile_id, origin, read_allowed, interact_mode,
@@ -823,9 +830,35 @@ export class SqliteStateStore implements IStateStore {
            AND revoked_at IS NULL
            AND (expires_at IS NULL OR expires_at > ?)`
       )
-      .get(clientId, profileId, canonicalOrigin, nowIso());
+      .get(clientId, profileId, canonicalOrigin, now);
 
-    return row ? mapPolicyRow(row) : null;
+    if (row) {
+      return mapPolicyRow(row);
+    }
+
+    // Fall back to active wildcard base-domain grants (`https://*.google.com`) when exact match is absent.
+    // Order by specificity first (longer suffix wins, e.g. *.sub.example.com beats *.example.com), then newest update (HH-43).
+    const wildcardRows = this.db
+      .query<OriginPolicyRow, [string, string, string]>(
+        `SELECT id, client_id, profile_id, origin, read_allowed, interact_mode,
+                action_rules_json, created_at, updated_at, expires_at, revoked_at
+         FROM origin_policies
+         WHERE client_id = ?
+           AND profile_id = ?
+           AND origin LIKE 'http%://*.%'
+           AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > ?)
+         ORDER BY LENGTH(origin) DESC, updated_at DESC`
+      )
+      .all(clientId, profileId, now);
+
+    for (const candidate of wildcardRows) {
+      if (matchesPolicyOrigin(candidate.origin, canonicalOrigin)) {
+        return mapPolicyRow(candidate);
+      }
+    }
+
+    return null;
   }
 
   public upsertPolicy(params: GrantPolicyParams): OriginPolicyRecord {
@@ -842,7 +875,7 @@ export class SqliteStateStore implements IStateStore {
       throw new HansonError("PROFILE_NOT_FOUND", `Profile '${params.profileId}' not found`);
     }
 
-    const canonicalOrigin = parseCanonicalOrigin(params.origin);
+    const canonicalOrigin = parsePolicyOrigin(params.origin);
     const parsedMode = InteractModeSchema.safeParse(params.interactMode);
     if (!parsedMode.success) {
       throw new HansonError("VALIDATION_ERROR", "Invalid interactMode value");
@@ -934,30 +967,56 @@ export class SqliteStateStore implements IStateStore {
       throw new HansonError("PROFILE_NOT_FOUND", `Profile '${params.profileId}' not found`);
     }
 
-    const canonicalOrigin = parseCanonicalOrigin(params.origin);
+    const canonicalOrigin = parsePolicyOrigin(params.origin);
     const parsedMode = InteractModeSchema.safeParse(params.interactMode);
     if (!parsedMode.success) {
       throw new HansonError("VALIDATION_ERROR", "Invalid interactMode value");
     }
 
+    let actionRulesJson: string | null = null;
+    if (params.actionRules !== undefined) {
+      const parsedRules = ActionRuleMapSchema.safeParse(params.actionRules);
+      if (!parsedRules.success) {
+        throw new HansonError("VALIDATION_ERROR", "Invalid actionRules map");
+      }
+      actionRulesJson = JSON.stringify(parsedRules.data);
+    }
+
     const now = nowIso();
     const readInt = params.readAllowed ? 1 : 0;
 
-    const updated = this.db
-      .query<OriginPolicyRow, [number, string, string, string, string, string, string]>(
-        `UPDATE origin_policies
-         SET read_allowed = ?,
-             interact_mode = ?,
-             updated_at = ?
-         WHERE client_id = ?
-           AND profile_id = ?
-           AND origin = ?
-           AND revoked_at IS NULL
-           AND (expires_at IS NULL OR expires_at > ?)
-         RETURNING id, client_id, profile_id, origin, read_allowed, interact_mode,
-                   action_rules_json, created_at, updated_at, expires_at, revoked_at`
-      )
-      .get(readInt, parsedMode.data, now, params.clientId, profile.id, canonicalOrigin, now);
+    const updated = actionRulesJson !== null
+      ? this.db
+          .query<OriginPolicyRow, [number, string, string, string, string, string, string, string]>(
+            `UPDATE origin_policies
+             SET read_allowed = ?,
+                 interact_mode = ?,
+                 action_rules_json = ?,
+                 updated_at = ?
+             WHERE client_id = ?
+               AND profile_id = ?
+               AND origin = ?
+               AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at > ?)
+             RETURNING id, client_id, profile_id, origin, read_allowed, interact_mode,
+                       action_rules_json, created_at, updated_at, expires_at, revoked_at`
+          )
+          .get(readInt, parsedMode.data, actionRulesJson, now, params.clientId, profile.id, canonicalOrigin, now)
+      : this.db
+          .query<OriginPolicyRow, [number, string, string, string, string, string, string]>(
+            `UPDATE origin_policies
+             SET read_allowed = ?,
+                 interact_mode = ?,
+                 updated_at = ?
+             WHERE client_id = ?
+               AND profile_id = ?
+               AND origin = ?
+               AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at > ?)
+             RETURNING id, client_id, profile_id, origin, read_allowed, interact_mode,
+                       action_rules_json, created_at, updated_at, expires_at, revoked_at`
+          )
+          .get(readInt, parsedMode.data, now, params.clientId, profile.id, canonicalOrigin, now);
 
     if (updated) {
       return mapPolicyRow(updated);
@@ -969,11 +1028,119 @@ export class SqliteStateStore implements IStateStore {
       origin: canonicalOrigin,
       readAllowed: params.readAllowed,
       interactMode: parsedMode.data,
+      actionRules: params.actionRules,
     });
   }
 
+  /**
+   * Transactionally convert active policies between exact and wildcard origins while preserving
+   * each row's `read_allowed`, `interact_mode`, `action_rules_json`, and `expires_at` (`HH-43`).
+   */
+  public convertPolicyScope(params: {
+    profileId: string;
+    fromOrigin: string;
+    toOrigin: string;
+    clientIds?: string[];
+  }): OriginPolicyRecord[] {
+    const profile = this.getProfile(params.profileId);
+    if (!profile) {
+      throw new HansonError("PROFILE_NOT_FOUND", `Profile '${params.profileId}' not found`);
+    }
+    const canonicalFrom = parsePolicyOrigin(params.fromOrigin);
+    const canonicalTo = parsePolicyOrigin(params.toOrigin);
+    if (canonicalFrom === canonicalTo) {
+      throw new HansonError("VALIDATION_ERROR", "Source and target origins must be distinct");
+    }
+    const allowedClients = params.clientIds ? new Set(params.clientIds) : null;
+
+    const convertTx = this.db.transaction((): OriginPolicyRecord[] => {
+      const now = nowIso();
+      const sourceRows = this.db
+        .query<OriginPolicyRow, [string, string, string]>(
+          `SELECT p.id, p.client_id, p.profile_id, p.origin, p.read_allowed, p.interact_mode,
+                  p.action_rules_json, p.created_at, p.updated_at, p.expires_at, p.revoked_at
+           FROM origin_policies p
+           INNER JOIN clients c ON c.id = p.client_id
+           WHERE p.profile_id = ?
+             AND p.origin = ?
+             AND p.revoked_at IS NULL
+             AND c.revoked_at IS NULL
+             AND (p.expires_at IS NULL OR p.expires_at > ?)`
+        )
+        .all(profile.id, canonicalFrom, now)
+        .filter((row) => !allowedClients || allowedClients.has(row.client_id));
+
+      const converted: OriginPolicyRecord[] = [];
+      for (const src of sourceRows) {
+        const candidateId = `pol_${randomHex(8)}`;
+        const upserted = this.db
+          .query<
+            OriginPolicyRow,
+            [string, string, string, string, number, string, string, string, string, string | null]
+          >(
+            `INSERT INTO origin_policies
+              (id, client_id, profile_id, origin, read_allowed, interact_mode, action_rules_json, created_at, updated_at, expires_at, revoked_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+             ON CONFLICT(client_id, profile_id, origin) DO UPDATE SET
+               read_allowed = excluded.read_allowed,
+               interact_mode = excluded.interact_mode,
+               action_rules_json = excluded.action_rules_json,
+               updated_at = excluded.updated_at,
+               expires_at = excluded.expires_at,
+               revoked_at = NULL
+             RETURNING id, client_id, profile_id, origin, read_allowed, interact_mode,
+                       action_rules_json, created_at, updated_at, expires_at, revoked_at`
+          )
+          .get(
+            candidateId,
+            src.client_id,
+            profile.id,
+            canonicalTo,
+            src.read_allowed,
+            src.interact_mode,
+            src.action_rules_json,
+            now,
+            now,
+            src.expires_at
+          );
+
+        if (!upserted) {
+          throw new HansonError("INTERNAL_ERROR", "Failed to convert origin policy scope");
+        }
+
+        this.db
+          .query(
+            `UPDATE origin_policies
+             SET revoked_at = ?, updated_at = ?
+             WHERE id = ? AND revoked_at IS NULL`
+          )
+          .run(now, now, src.id);
+
+        this.db
+          .query(
+            `UPDATE write_approvals
+             SET status = 'denied', decided_at = ?
+             WHERE client_id = ? AND profile_id = ? AND origin = ?
+               AND status IN ('pending', 'approved')`
+          )
+          .run(now, src.client_id, src.profile_id, src.origin);
+
+        converted.push(mapPolicyRow(upserted));
+      }
+
+      return converted;
+    });
+
+    return convertTx();
+  }
+
   public revokePolicy(clientId: string, profileId: string, origin: string): boolean {
-    const canonicalOrigin = safeOriginOrNull(origin);
+    let canonicalOrigin: string | null = null;
+    try {
+      canonicalOrigin = parsePolicyOrigin(origin);
+    } catch {
+      canonicalOrigin = null;
+    }
     if (!canonicalOrigin) {
       return false;
     }
@@ -1501,7 +1668,7 @@ export class SqliteStateStore implements IStateStore {
     note?: string | null;
   }): PolicyCascadeRule {
     const id = params.id?.trim() || `cas_${randomHex(8)}`;
-    const origin = params.origin ? parseCanonicalOrigin(params.origin) : null;
+    const origin = params.origin ? parsePolicyOrigin(params.origin) : null;
     const now = nowIso();
     const lockedInt = params.locked ? 1 : 0;
 
