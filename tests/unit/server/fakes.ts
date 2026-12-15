@@ -50,6 +50,7 @@ export class FakeStateStore implements IStateStore {
   private audits: AuditLogRecord[] = [];
   private settings: NodeSettings = {
     telemetryEnabled: false,
+    keepAwake: false,
     paused: false,
     defaultActionRules: {},
     updatedAt: new Date().toISOString(),
@@ -413,6 +414,19 @@ export class FakeStateStore implements IStateStore {
     return { ...this.settings };
   }
 
+  public getKeepAwake(): boolean {
+    return this.settings.keepAwake === true;
+  }
+
+  public setKeepAwake(enabled: boolean): NodeSettings {
+    this.settings = {
+      ...this.settings,
+      keepAwake: enabled,
+      updatedAt: new Date().toISOString(),
+    };
+    return { ...this.settings };
+  }
+
   public getPaused(): boolean {
     return this.settings.paused === true;
   }
@@ -468,6 +482,7 @@ export class FakeStateStore implements IStateStore {
     this.audits = [];
     this.settings = {
       telemetryEnabled: false,
+      keepAwake: false,
       paused: false,
       defaultActionRules: {},
       updatedAt: new Date().toISOString(),

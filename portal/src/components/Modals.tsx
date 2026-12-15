@@ -64,16 +64,18 @@ export function PortalModal({
 export function AddSiteModal({
   open,
   onClose,
+  nodes,
   profiles,
   clients,
-  defaultProfileId,
+  defaultProfileKey,
   onSubmit,
 }: {
   open: boolean;
   onClose: () => void;
+  nodes: PortalNode[];
   profiles: PortalProfile[];
   clients: PortalClient[];
-  defaultProfileId: string;
+  defaultProfileKey: string;
   onSubmit: (input: {
     clientId: string;
     profileId: string;
@@ -83,7 +85,8 @@ export function AddSiteModal({
   }) => Promise<void>;
 }) {
   const activeClients = clients.filter((c) => !c.revokedAt);
-  const [profileId, setProfileId] = useState(defaultProfileId);
+  const firstProfileKey = profiles[0] ? `${profiles[0].nodeId ?? ""}::${profiles[0].id}` : "";
+  const [profileKey, setProfileKey] = useState(defaultProfileKey || firstProfileKey);
   const [clientId, setClientId] = useState(activeClients[0]?.id ?? "default");
   const [origin, setOrigin] = useState("https://");
   const [interactMode, setInteractMode] = useState<"allow" | "approve" | "deny">("approve");
@@ -91,28 +94,35 @@ export function AddSiteModal({
 
   useEffect(() => {
     if (open) {
-      setProfileId(defaultProfileId || profiles[0]?.id || "");
-      setClientId(activeClients[0]?.id ?? "default");
+      const nextKey = defaultProfileKey || firstProfileKey;
+      setProfileKey(nextKey);
+      const selected = profiles.find((p) => `${p.nodeId ?? ""}::${p.id}` === nextKey);
+      const matchingClient =
+        activeClients.find((c) => !selected?.nodeId || c.nodeId === selected.nodeId) ??
+        activeClients[0];
+      setClientId(matchingClient?.id ?? "default");
       setOrigin("https://");
       setInteractMode("approve");
     }
-  }, [open, defaultProfileId, profiles, activeClients]);
+  }, [open, defaultProfileKey, firstProfileKey]);
+
+  const nodeNameById = new Map(nodes.map((n) => [n.id, n.name]));
 
   const handleSave = async (event: React.FormEvent) => {
     event.preventDefault();
     const trimmed = origin.trim();
-    if (!trimmed || trimmed === "https://" || !profileId) {
+    const selectedProfile = profiles.find((p) => `${p.nodeId ?? ""}::${p.id}` === profileKey);
+    if (!trimmed || trimmed === "https://" || !selectedProfile) {
       return;
     }
-    const profile = profiles.find((p) => p.id === profileId);
     setSaving(true);
     try {
       await onSubmit({
         clientId: clientId || "default",
-        profileId,
+        profileId: selectedProfile.id,
         origin: trimmed,
         interactMode,
-        nodeId: profile?.nodeId,
+        nodeId: selectedProfile.nodeId,
       });
       onClose();
     } finally {
@@ -140,14 +150,18 @@ export function AddSiteModal({
             <span className="field-label">Browser profile</span>
             <select
               className="select-input"
-              value={profileId}
-              onChange={(e) => setProfileId(e.target.value)}
+              value={profileKey}
+              onChange={(e) => setProfileKey(e.target.value)}
             >
-              {profiles.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
+              {profiles.map((p) => {
+                const key = `${p.nodeId ?? ""}::${p.id}`;
+                const machineName = p.nodeId ? nodeNameById.get(p.nodeId) : null;
+                return (
+                  <option key={key} value={key}>
+                    {machineName && nodes.length > 1 ? `${p.name} (${machineName})` : p.name}
+                  </option>
+                );
+              })}
             </select>
           </label>
 

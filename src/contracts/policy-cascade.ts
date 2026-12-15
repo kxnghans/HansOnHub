@@ -135,7 +135,12 @@ export const RequestPolicyChangeInputSchema = z.object({
   ttlSeconds: z.number().int().min(60).max(3600).optional(),
 });
 
-export const SETTING_CHANGE_TARGETS = ["autoLaunch", "telemetry_enabled"] as const;
+export const SETTING_CHANGE_TARGETS = [
+  "autoLaunch",
+  "stagingEnabled",
+  "keepAwake",
+  "telemetry_enabled",
+] as const;
 export type SettingChangeTarget = (typeof SETTING_CHANGE_TARGETS)[number];
 
 export interface SettingChangeRequestRecord {
@@ -160,11 +165,14 @@ export const RequestSettingChangeInputSchema = z
     ttlSeconds: z.number().int().min(60).max(3600).optional(),
   })
   .superRefine((val, ctx) => {
-    if (val.setting === "autoLaunch" && (!val.profileId || val.profileId.trim().length === 0)) {
+    if (
+      (val.setting === "autoLaunch" || val.setting === "stagingEnabled") &&
+      (!val.profileId || val.profileId.trim().length === 0)
+    ) {
       ctx.addIssue({
         code: "custom",
         path: ["profileId"],
-        message: "profileId is required when proposing an autoLaunch setting change",
+        message: `profileId is required when proposing a ${val.setting} setting change`,
       });
     }
   });

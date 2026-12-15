@@ -43,6 +43,8 @@ export interface RawCloudProfileInput {
   name?: string;
   healthStatus?: CloudProfileHealthStatus;
   lastHealthCheckAt?: string | null;
+  autoLaunch?: boolean;
+  stagingEnabled?: boolean;
 }
 
 export interface RawCloudPolicyInput {
@@ -224,6 +226,8 @@ export function sanitizeControlPlaneSnapshot(
       ),
       healthStatus: profile.healthStatus ?? "unknown",
       lastHealthCheckAt: normalizeOptionalIsoTimestamp(profile.lastHealthCheckAt),
+      autoLaunch: profile.autoLaunch === true,
+      stagingEnabled: profile.stagingEnabled === true,
     };
   });
 

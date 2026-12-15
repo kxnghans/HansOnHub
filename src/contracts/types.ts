@@ -157,11 +157,18 @@ export interface AuditLogRecord {
 
 export interface NodeSettings {
   telemetryEnabled: boolean;
+  keepAwake: boolean;
   paused?: boolean;
   localPaused?: boolean;
   remotePaused?: boolean;
   defaultActionRules?: ActionRuleMap;
   updatedAt: string;
+}
+
+export interface KeepAwakeStatusSummary {
+  enabled: boolean;
+  active: boolean;
+  backend: "windows_execution_state" | "macos_caffeinate" | "linux_systemd_inhibit" | "unsupported";
 }
 
 export interface DaemonState {
@@ -378,6 +385,8 @@ export interface DaemonStatusResponse {
   paused?: boolean;
   localPaused?: boolean;
   remotePaused?: boolean;
+  keepAwake?: boolean;
+  keepAwakeStatus?: KeepAwakeStatusSummary;
   cloudSync?: { syncGap: boolean; syncGapHint: string | null } | null;
   relay?: RelayStatusSummary;
 }

@@ -131,6 +131,7 @@ interface AuditLogRow {
 
 interface NodeSettingsRow {
   telemetry_enabled: number;
+  keep_awake: number;
   paused: number;
   remote_paused: number;
   default_action_rules_json: string;
@@ -1224,7 +1225,7 @@ export class SqliteStateStore implements IStateStore {
   public getSettings(): NodeSettings {
     const row = this.db
       .query<NodeSettingsRow, []>(
-        `SELECT telemetry_enabled, paused, remote_paused, default_action_rules_json, updated_at
+        `SELECT telemetry_enabled, keep_awake, paused, remote_paused, default_action_rules_json, updated_at
          FROM node_settings
          WHERE id = 1`
       )
@@ -1234,15 +1235,22 @@ export class SqliteStateStore implements IStateStore {
       const updatedAt = nowIso();
       this.db
         .query(
-          `INSERT OR IGNORE INTO node_settings (id, telemetry_enabled, paused, default_action_rules_json, updated_at)
-           VALUES (1, 0, 0, '{}', ?)`
+          `INSERT OR IGNORE INTO node_settings (id, telemetry_enabled, keep_awake, paused, default_action_rules_json, updated_at)
+           VALUES (1, 0, 0, 0, '{}', ?)`
         )
         .run(updatedAt);
-      return { telemetryEnabled: false, paused: false, defaultActionRules: {}, updatedAt };
+      return {
+        telemetryEnabled: false,
+        keepAwake: false,
+        paused: false,
+        defaultActionRules: {},
+        updatedAt,
+      };
     }
 
     return {
       telemetryEnabled: row.telemetry_enabled === 1,
+      keepAwake: row.keep_awake === 1,
       paused: row.paused === 1 || row.remote_paused === 1,
       localPaused: row.paused === 1,
       remotePaused: row.remote_paused === 1,
@@ -1265,6 +1273,26 @@ export class SqliteStateStore implements IStateStore {
       .run(flag, updatedAt);
 
     return { ...current, telemetryEnabled: enabled, updatedAt };
+  }
+
+  public getKeepAwake(): boolean {
+    return this.getSettings().keepAwake === true;
+  }
+
+  public setKeepAwake(enabled: boolean): NodeSettings {
+    const current = this.getSettings();
+    const updatedAt = nowIso();
+    const flag = enabled ? 1 : 0;
+
+    this.db
+      .query(
+        `UPDATE node_settings
+         SET keep_awake = ?, updated_at = ?
+         WHERE id = 1`
+      )
+      .run(flag, updatedAt);
+
+    return { ...current, keepAwake: enabled, updatedAt };
   }
 
   public getPaused(): boolean {
@@ -1344,7 +1372,7 @@ export class SqliteStateStore implements IStateStore {
       this.db
         .query(
           `UPDATE node_settings
-           SET telemetry_enabled = 0, paused = 0, default_action_rules_json = '{}', updated_at = ?
+           SET telemetry_enabled = 0, keep_awake = 0, paused = 0, default_action_rules_json = '{}', updated_at = ?
            WHERE id = 1`
         )
         .run(nowIso());
@@ -1591,7 +1619,8 @@ export class SqliteStateStore implements IStateStore {
 
   public decidePolicyChangeRequest(
     requestId: string,
-    decision: "approved" | "denied"
+    decision: "approved" | "denied",
+    grantedTier?: PermissionTier
   ): PolicyChangeRequestRecord {
     const decideTx = this.db.transaction((): PolicyChangeRequestRecord => {
       const now = nowIso();
@@ -1652,35 +1681,36 @@ export class SqliteStateStore implements IStateStore {
         )
         .run(decision, now, requestId);
 
-      // Apply the requested policy change only after explicit out-of-band human approval.
+      // Apply the requested policy change (or explicit operator grantedTier override) only after out-of-band human approval.
       if (decision === "approved") {
+        const effectiveTier: PermissionTier = grantedTier ?? row.requested_tier;
         const existing = this.getActivePolicy(row.client_id, row.profile_id, row.origin);
         if (row.action_category) {
           const mergedRules: ActionRuleMap = {
             ...(existing?.actionRules ?? {}),
-            [row.action_category]: row.requested_tier,
+            [row.action_category]: effectiveTier,
           };
           this.upsertPolicy({
             clientId: row.client_id,
             profileId: row.profile_id,
             origin: row.origin,
-            readAllowed: existing ? existing.readAllowed : true,
+            readAllowed: existing ? existing.readAllowed : effectiveTier !== "block",
             interactMode: existing?.interactMode ?? "approve",
             actionRules: mergedRules,
             expiresAt: existing?.expiresAt ?? null,
           });
         } else {
           const interactMode: InteractMode =
-            row.requested_tier === "auto"
+            effectiveTier === "auto"
               ? "allow"
-              : row.requested_tier === "ask"
+              : effectiveTier === "ask"
                 ? "approve"
                 : "deny";
           this.upsertPolicy({
             clientId: row.client_id,
             profileId: row.profile_id,
             origin: row.origin,
-            readAllowed: row.requested_tier !== "block",
+            readAllowed: effectiveTier !== "block",
             interactMode,
             actionRules: existing?.actionRules,
             expiresAt: existing?.expiresAt ?? null,
@@ -1776,11 +1806,11 @@ export class SqliteStateStore implements IStateStore {
     }
 
     let resolvedProfileId: string | null = null;
-    if (params.setting === "autoLaunch") {
+    if (params.setting === "autoLaunch" || params.setting === "stagingEnabled") {
       if (!params.profileId || params.profileId.trim().length === 0) {
         throw new HansonError(
           "VALIDATION_ERROR",
-          "profileId is required when proposing an autoLaunch setting change"
+          `profileId is required when proposing a ${params.setting} setting change`
         );
       }
       const profile = this.getProfile(params.profileId);
@@ -1892,14 +1922,21 @@ export class SqliteStateStore implements IStateStore {
       const requestedBool = row.requested_value === 1;
       // Apply node/profile settings strictly after explicit out-of-band human approval.
       if (decision === "approved") {
-        if (row.setting === "autoLaunch") {
+        if (row.setting === "autoLaunch" || row.setting === "stagingEnabled") {
           if (!row.profile_id) {
             throw new HansonError(
               "VALIDATION_ERROR",
               `Setting change request '${requestId}' is missing profile_id`
             );
           }
-          this.updateProfile(row.profile_id, { autoLaunch: requestedBool });
+          this.updateProfile(
+            row.profile_id,
+            row.setting === "autoLaunch"
+              ? { autoLaunch: requestedBool }
+              : { stagingEnabled: requestedBool }
+          );
+        } else if (row.setting === "keepAwake") {
+          this.setKeepAwake(requestedBool);
         } else {
           this.setTelemetryEnabled(requestedBool);
         }

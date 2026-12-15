@@ -25,6 +25,7 @@ import {
   type RelayStatusSummary,
 } from "../contracts/index.ts";
 import {
+  KeepAwakeController,
   mergeConfigIntoEnv,
   parseAllowedHostsList,
   parseApprovalWebhookUrl,
@@ -152,6 +153,7 @@ export class DaemonServer implements IDaemonServer {
   private relayClient: NodeRelayClient | null = null;
   private cloudSyncCoordinator: CloudSyncCoordinator | null = null;
   private rssWatchdog: IdleRssWatchdog | null = null;
+  private readonly keepAwake = new KeepAwakeController();
   private inFlightRequests = 0;
   private readonly enableRssWatchdog: boolean;
   private readonly rssWatchdogThresholdBytes?: number;
@@ -220,12 +222,17 @@ export class DaemonServer implements IDaemonServer {
     return this.cloudSyncCoordinator ? this.cloudSyncCoordinator.getStatus() : null;
   }
 
+  private syncKeepAwake(): void {
+    this.keepAwake.sync(this.store.getKeepAwake(), this.store.getPaused());
+  }
+
   public async start(): Promise<void> {
     if (this.bunServer) {
       return;
     }
 
     this.startedAt = new Date().toISOString();
+    this.syncKeepAwake();
 
     this.bunServer = Bun.serve({
       hostname: this.host,
@@ -306,6 +313,12 @@ export class DaemonServer implements IDaemonServer {
         intervalMs: this.cloudSyncIntervalMs,
         fetchImpl: this.cloudFetchImpl,
         getBlockedOrigins: () => this.browser.listBlockedOrigins?.() ?? [],
+        onRemotePauseChange: () => {
+          this.syncKeepAwake();
+        },
+        onRemoteKeepAwakeChange: () => {
+          this.syncKeepAwake();
+        },
         onSecretRotated: async (newSecret) => {
           try {
             const backend = resolveKeychainBackend(this.homeDir);
@@ -329,6 +342,13 @@ export class DaemonServer implements IDaemonServer {
       store: this.store,
       browser: this.browser,
       getRelayStatus: () => this.getRelayStatus(),
+      getKeepAwakeStatus: () => this.keepAwake.getStatus(),
+      onKeepAwakeChange: () => {
+        this.syncKeepAwake();
+      },
+      onPauseChange: () => {
+        this.syncKeepAwake();
+      },
       getCloudSyncStatus: () => {
         const status = this.getCloudSyncStatus();
         return status && { syncGap: status.syncGap, syncGapHint: status.syncGapHint };
@@ -417,6 +437,7 @@ export class DaemonServer implements IDaemonServer {
           await this.browser.detachAll();
         }
       } finally {
+        this.keepAwake.release();
         this.stoppingPromise = null;
       }
     })();

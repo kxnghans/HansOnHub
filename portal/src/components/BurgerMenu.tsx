@@ -33,8 +33,7 @@ interface BurgerMenuProps {
 }
 
 const PORTAL_NAV_ITEMS: ReadonlyArray<{ id: PortalPage; label: string; icon: IconName }> = [
-  { id: "profiles", label: "Profiles", icon: "globe" },
-  { id: "policies", label: "Policies", icon: "layers" },
+  { id: "workspace", label: "Workspace", icon: "layers" },
   { id: "billing", label: "Usage & Billing", icon: "creditCard" },
   { id: "privacy", label: "Data & Privacy", icon: "shield" },
   { id: "account", label: "Account", icon: "user" },
@@ -152,7 +151,7 @@ export function BurgerMenu({
                     >
                       <PortalIcon name={item.icon} size={16} />
                       <span className="burger-item-label">{item.label}</span>
-                      {item.id === "policies" && pendingCount > 0 && (
+                      {item.id === "workspace" && pendingCount > 0 && (
                         <span className="portal-nav-count">{pendingCount}</span>
                       )}
                     </button>

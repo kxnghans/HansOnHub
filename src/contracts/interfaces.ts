@@ -26,6 +26,7 @@ import type {
   NetworkResourceType,
   NodeSettings,
   OriginPolicyRecord,
+  PermissionTier,
   PolicyDecision,
   PrivacyExport,
   ProfileBrowseMode,
@@ -138,6 +139,8 @@ export interface IStateStore {
   listAudit(limit?: number): AuditLogRecord[];
   getSettings(): NodeSettings;
   setTelemetryEnabled(enabled: boolean): NodeSettings;
+  getKeepAwake(): boolean;
+  setKeepAwake(enabled: boolean): NodeSettings;
   getPaused(): boolean;
   setPaused(paused: boolean): NodeSettings;
   setRemotePaused(paused: boolean): void;
@@ -173,7 +176,8 @@ export interface IStateStore {
   }): PolicyChangeRequestRecord;
   decidePolicyChangeRequest?(
     requestId: string,
-    decision: "approved" | "denied"
+    decision: "approved" | "denied",
+    grantedTier?: PermissionTier
   ): PolicyChangeRequestRecord;
   listSettingChangeRequests?(filter?: { status?: PolicyChangeRequestStatus }): SettingChangeRequestRecord[];
   createSettingChangeRequest?(params: {

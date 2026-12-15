@@ -1,5 +1,10 @@
 import os from "node:os";
-import type { CloudCascadeRule, CloudConfig, CloudRemotePolicy } from "../contracts/cloud";
+import type {
+  CloudCascadeRule,
+  CloudConfig,
+  CloudRemotePolicy,
+  CloudRemoteProfileControl,
+} from "../contracts/cloud";
 import type { IBrowserRuntime, IStateStore } from "../contracts/interfaces";
 import { HansonError, SafeIdentifierSchema } from "../contracts/schemas";
 import type { BlockedOriginSummary } from "../contracts/types";
@@ -25,6 +30,7 @@ export interface CloudSyncCoordinatorOptions {
   runImmediately?: boolean;
   getBlockedOrigins?: () => BlockedOriginSummary[];
   onRemotePauseChange?: (paused: boolean) => void | Promise<void>;
+  onRemoteKeepAwakeChange?: (keepAwake: boolean) => void | Promise<void>;
   onSecretRotated?: (newSecret: string, expiresAt: string | null) => void | Promise<void>;
   rotationWindowMs?: number;
 }
@@ -109,6 +115,7 @@ export class CloudSyncCoordinator {
   private readonly runImmediately: boolean;
   private readonly getBlockedOrigins?: () => BlockedOriginSummary[];
   private readonly onRemotePauseChange?: (paused: boolean) => void | Promise<void>;
+  private readonly onRemoteKeepAwakeChange?: (keepAwake: boolean) => void | Promise<void>;
   private readonly onSecretRotated?: (
     newSecret: string,
     expiresAt: string | null
@@ -126,6 +133,7 @@ export class CloudSyncCoordinator {
   private appliedDecisionsCount = 0;
   private appliedPoliciesCount = 0;
   private lastRemotePaused: boolean | null = null;
+  private lastRemoteKeepAwake: boolean | null = null;
 
   constructor(options: CloudSyncCoordinatorOptions) {
     const trimmedToken = (options.accessToken ?? "").trim();
@@ -144,6 +152,7 @@ export class CloudSyncCoordinator {
     this.runImmediately = options.runImmediately !== false;
     this.getBlockedOrigins = options.getBlockedOrigins;
     this.onRemotePauseChange = options.onRemotePauseChange;
+    this.onRemoteKeepAwakeChange = options.onRemoteKeepAwakeChange;
     this.onSecretRotated = options.onSecretRotated;
     this.rotationWindowMs = options.rotationWindowMs ?? 7 * 24 * 60 * 60 * 1000;
     this.client = isEnabled
@@ -247,6 +256,9 @@ export class CloudSyncCoordinator {
       if (accountState.nodesPaused !== null) {
         await this.reconcileRemotePauseState(accountState.nodesPaused);
       }
+      if (accountState.keepAwake !== null) {
+        await this.reconcileRemoteKeepAwake(accountState.keepAwake);
+      }
 
       // Sliding-window pairing-secret rotation when active, unrevoked, and < 7 days remain.
       if (accountState.pairingTokenExpiresAt) {
@@ -275,6 +287,14 @@ export class CloudSyncCoordinator {
         this.config.nodeId
       );
       const proposalDecisions = await this.client.pullPolicyProposalDecisions(
+        this.accessToken,
+        this.config.nodeId
+      );
+      const settingProposalDecisions = await this.client.pullSettingProposalDecisions(
+        this.accessToken,
+        this.config.nodeId
+      );
+      const remoteProfileControls = await this.client.pullRemoteProfileControls(
         this.accessToken,
         this.config.nodeId
       );
@@ -332,7 +352,11 @@ export class CloudSyncCoordinator {
             continue;
           }
           try {
-            this.store.decidePolicyChangeRequest(proposalDecision.id, proposalDecision.status);
+            this.store.decidePolicyChangeRequest(
+              proposalDecision.id,
+              proposalDecision.status,
+              proposalDecision.decidedTier ?? undefined
+            );
             this.store.appendAudit({
               clientId: localProposal.clientId,
               profileId: localProposal.profileId,
@@ -359,6 +383,60 @@ export class CloudSyncCoordinator {
           );
         }
       }
+
+      // Reconcile out-of-band cloud setting proposal decisions before pushing local pending/expired proposals.
+      if (this.store.listSettingChangeRequests && this.store.decideSettingChangeRequest) {
+        const pendingSettingsById = new Map(
+          this.store.listSettingChangeRequests({ status: "pending" }).map((item) => [item.id, item])
+        );
+        for (const settingDecision of settingProposalDecisions) {
+          const localSettingProposal = pendingSettingsById.get(settingDecision.id);
+          if (!localSettingProposal) {
+            continue;
+          }
+          if (
+            localSettingProposal.clientId !== settingDecision.clientId ||
+            localSettingProposal.setting !== settingDecision.setting ||
+            (localSettingProposal.profileId ?? null) !== (settingDecision.profileId ?? null) ||
+            localSettingProposal.requestedValue !== settingDecision.requestedValue
+          ) {
+            continue;
+          }
+          try {
+            this.store.decideSettingChangeRequest(settingDecision.id, settingDecision.status);
+            if (settingDecision.status === "approved" && localSettingProposal.setting === "keepAwake") {
+              this.lastRemoteKeepAwake = localSettingProposal.requestedValue;
+              await this.onRemoteKeepAwakeChange?.(localSettingProposal.requestedValue);
+            }
+            this.store.appendAudit({
+              clientId: localSettingProposal.clientId,
+              profileId: localSettingProposal.profileId,
+              origin: null,
+              action: "cloud.setting_proposal.reconcile",
+              decision: settingDecision.status === "approved" ? "allow" : "deny",
+              reasonCode: "CLOUD_SETTING_PROPOSAL_DECIDED",
+            });
+            applied += 1;
+          } catch {
+            // Setting proposal may have expired or been decided concurrently; ignore safely.
+          }
+        }
+
+        const localSettingProposals = this.store.listSettingChangeRequests();
+        const pushableSettings = localSettingProposals.filter(
+          (item) => item.status === "pending" || item.status === "expired"
+        );
+        if (pushableSettings.length > 0) {
+          await this.client.pushSettingChangeRequests(
+            this.accessToken,
+            pushableSettings,
+            this.config.nodeId
+          );
+        }
+      }
+
+      // Reconcile cloud-updated profile controls (autoLaunch / stagingEnabled) before snapshot upload.
+      this.reconcileRemoteProfileControls(remoteProfileControls);
 
       // Older portals could write multiple IDs for a tuple. Reconcile once, with a
       // revocation winning ties, and never mirror a cloud-owned row back under a new ID.
@@ -429,6 +507,64 @@ export class CloudSyncCoordinator {
       decision: remotePaused ? "deny" : "allow",
       reasonCode: remotePaused ? "CLOUD_NODES_PAUSED" : "CLOUD_NODES_RESUMED",
     });
+  }
+
+  /**
+   * Reconcile the node's cloud `keep_awake` preference down to local SQLite and notify the daemon.
+   */
+  private async reconcileRemoteKeepAwake(remoteKeepAwake: boolean): Promise<void> {
+    if (this.lastRemoteKeepAwake === remoteKeepAwake) {
+      return;
+    }
+    this.lastRemoteKeepAwake = remoteKeepAwake;
+    if (this.store.getKeepAwake() === remoteKeepAwake) {
+      return;
+    }
+    this.store.setKeepAwake(remoteKeepAwake);
+    if (this.onRemoteKeepAwakeChange) {
+      await this.onRemoteKeepAwakeChange(remoteKeepAwake);
+    }
+    this.store.appendAudit({
+      action: "cloud.keep_awake.reconcile",
+      decision: "allow",
+      reasonCode: remoteKeepAwake ? "CLOUD_KEEP_AWAKE_ENABLED" : "CLOUD_KEEP_AWAKE_DISABLED",
+    });
+  }
+
+  /**
+   * Reconcile cloud-managed browser profile control flags (`auto_launch` / `staging_enabled`)
+   * onto existing local profiles without modifying local-only profile fields.
+   */
+  private reconcileRemoteProfileControls(controls: readonly CloudRemoteProfileControl[]): number {
+    let applied = 0;
+    for (const remote of controls) {
+      const local = this.store.getProfile(remote.profileId);
+      if (!local) {
+        continue;
+      }
+      const alreadyMatches =
+        (local.autoLaunch === true) === remote.autoLaunch &&
+        (local.stagingEnabled === true) === remote.stagingEnabled;
+      if (alreadyMatches) {
+        continue;
+      }
+      try {
+        this.store.updateProfile(local.id, {
+          autoLaunch: remote.autoLaunch,
+          stagingEnabled: remote.stagingEnabled,
+        });
+        this.store.appendAudit({
+          profileId: local.id,
+          action: "cloud.profile_controls.reconcile",
+          decision: "allow",
+          reasonCode: "CLOUD_PROFILE_CONTROLS_SYNCED",
+        });
+        applied += 1;
+      } catch {
+        // Ignore concurrent profile updates or removals safely.
+      }
+    }
+    return applied;
   }
 
   /**
@@ -610,6 +746,8 @@ export class CloudSyncCoordinator {
         ? ("unknown" as const)
         : ("browser_stopped" as const),
       lastHealthCheckAt: nowIso,
+      autoLaunch: profile.autoLaunch === true,
+      stagingEnabled: profile.stagingEnabled === true,
     }));
 
     const blockedOrigins = this.getBlockedOrigins

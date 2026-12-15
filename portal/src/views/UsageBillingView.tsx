@@ -30,7 +30,7 @@ interface UsageBillingViewProps {
   onJoinWaitlist?: (tier: "cloud" | "team") => Promise<void>;
   onLeaveWaitlist?: (tier: "cloud" | "team") => Promise<void>;
   onCopyCommand: (command: string, label: string) => void;
-  onOpenProfiles: () => void;
+  onOpenWorkspace: () => void;
 }
 
 function formatDate(iso: string | null): string {
@@ -58,7 +58,7 @@ export function UsageBillingView({
   onJoinWaitlist,
   onLeaveWaitlist,
   onCopyCommand,
-  onOpenProfiles,
+  onOpenWorkspace,
 }: UsageBillingViewProps) {
   const [cancelOpen, setCancelOpen] = useState(false);
 
@@ -232,7 +232,7 @@ export function UsageBillingView({
         status={status}
         mode={mode}
         onCopyCommand={onCopyCommand}
-        onOpenProfiles={onOpenProfiles}
+        onOpenWorkspace={onOpenWorkspace}
       />
 
       {mode === "cloud" && !isPaidRelay && (

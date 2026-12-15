@@ -17,7 +17,7 @@ export interface SegmentedOption<T extends string = string> {
 
 interface SegmentedControlProps<T extends string> {
   options: ReadonlyArray<SegmentedOption<T>>;
-  value: T;
+  value: T | null;
   onChange: (value: T) => void;
   ariaLabel: string;
   role?: "tablist" | "radiogroup";
@@ -29,7 +29,7 @@ interface SegmentedControlProps<T extends string> {
   className?: string;
 }
 
-/* Pill-shaped recessed track with a morphing elevated thumb modeled on unpack's SegmentedControl. */
+/* Pill-shaped recessed track with a morphing elevated thumb supporting an unselected (null) pending state. */
 export function SegmentedControl<T extends string>({
   options,
   value,
@@ -46,22 +46,51 @@ export function SegmentedControl<T extends string>({
   const trackRef = useRef<HTMLDivElement | null>(null);
   const btnRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
   const mountedRef = useRef(false);
+  const prevValueRef = useRef<T | null>(value);
 
-  const activeOption = options.find((opt) => opt.value === value);
-  const activeTone: SegmentedTone = activeOption?.tone ?? "default";
+  const hasSelection = value !== null;
+  const activeOption = hasSelection ? options.find((opt) => opt.value === value) : undefined;
+  const activeTone: SegmentedTone | "none" = activeOption ? (activeOption.tone ?? "default") : "none";
 
-  /* Measure the active button inside the recessed track so variable-width and collapsed pills morph smoothly. */
+  /* Position the elevated thumb over the selected option, or hide it cleanly when value is null. */
   const syncThumb = useCallback(
-    (instant: boolean) => {
+    (instantPosition: boolean, revealFromNull: boolean) => {
       const track = trackRef.current;
-      const activeBtn = btnRefs.current.get(value);
-      if (!track || !activeBtn || activeBtn.offsetWidth <= 0) {
-        if (track) track.dataset.thumbReady = "false";
+      if (!track) return;
+
+      if (value === null) {
+        track.dataset.thumbReady = "false";
+        delete track.dataset.thumbAppear;
+        delete track.dataset.thumbInstant;
         return;
       }
 
-      if (instant) {
+      const activeBtn = btnRefs.current.get(value);
+      if (!activeBtn || activeBtn.offsetWidth <= 0) {
+        track.dataset.thumbReady = "false";
+        return;
+      }
+
+      if (instantPosition) {
         track.dataset.thumbInstant = "true";
+      }
+
+      if (revealFromNull) {
+        // Snap thumb coordinates under the tapped option before fading it in over 180ms.
+        track.dataset.thumbAppear = "true";
+        track.style.setProperty("--seg-x", `${activeBtn.offsetLeft}px`);
+        track.style.setProperty("--seg-y", `${activeBtn.offsetTop}px`);
+        track.style.setProperty("--seg-w", `${activeBtn.offsetWidth}px`);
+        track.style.setProperty("--seg-h", `${activeBtn.offsetHeight}px`);
+        // Force style commit at opacity 0 before toggling thumbReady on the next frame.
+        void track.offsetWidth;
+        track.dataset.thumbReady = "true";
+        window.setTimeout(() => {
+          if (track.isConnected) {
+            delete track.dataset.thumbAppear;
+          }
+        }, 200);
+        return;
       }
 
       track.style.setProperty("--seg-x", `${activeBtn.offsetLeft}px`);
@@ -70,7 +99,7 @@ export function SegmentedControl<T extends string>({
       track.style.setProperty("--seg-h", `${activeBtn.offsetHeight}px`);
       track.dataset.thumbReady = "true";
 
-      if (instant) {
+      if (instantPosition) {
         window.requestAnimationFrame(() => {
           if (track.isConnected) {
             delete track.dataset.thumbInstant;
@@ -83,11 +112,19 @@ export function SegmentedControl<T extends string>({
 
   useLayoutEffect(() => {
     const isInitial = !mountedRef.current;
+    const wasNull = prevValueRef.current === null;
     mountedRef.current = true;
-    syncThumb(isInitial);
+    prevValueRef.current = value;
+
+    const revealFromNull = !isInitial && wasNull && value !== null;
+    syncThumb(isInitial, revealFromNull);
 
     // Re-measure one frame later when mobile collapse or flex-grow settles.
-    const raf = window.requestAnimationFrame(() => syncThumb(isInitial));
+    const raf = window.requestAnimationFrame(() => {
+      if (!revealFromNull) {
+        syncThumb(isInitial, false);
+      }
+    });
 
     const track = trackRef.current;
     if (!track || typeof ResizeObserver === "undefined") {
@@ -101,7 +138,7 @@ export function SegmentedControl<T extends string>({
       if (track.offsetWidth !== lastTrackW || track.offsetHeight !== lastTrackH) {
         lastTrackW = track.offsetWidth;
         lastTrackH = track.offsetHeight;
-        syncThumb(true);
+        syncThumb(true, false);
       }
     });
     ro.observe(track);
@@ -110,13 +147,18 @@ export function SegmentedControl<T extends string>({
       window.cancelAnimationFrame(raf);
       ro.disconnect();
     };
-  }, [syncThumb, options.length, display, mobileCollapse, size]);
+  }, [syncThumb, options.length, display, mobileCollapse, size, value]);
 
   const itemRole = role === "radiogroup" ? "radio" : "tab";
   const iconSize = size === "sm" ? 13 : 14;
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
-    if (event.key !== "ArrowRight" && event.key !== "ArrowLeft" && event.key !== "Home" && event.key !== "End") {
+    if (
+      event.key !== "ArrowRight" &&
+      event.key !== "ArrowLeft" &&
+      event.key !== "Home" &&
+      event.key !== "End"
+    ) {
       return;
     }
     const enabled = options
@@ -150,6 +192,7 @@ export function SegmentedControl<T extends string>({
     `is-display-${display}`,
     equalWidth ? "is-equal" : "",
     mobileCollapse ? "is-mobile-collapse" : "",
+    !hasSelection ? "is-unselected" : "",
     className,
   ]
     .filter(Boolean)
@@ -162,10 +205,11 @@ export function SegmentedControl<T extends string>({
       role={role}
       aria-label={ariaLabel}
       data-active-tone={activeTone}
+      data-has-selection={hasSelection ? "true" : "false"}
     >
       <span className="seg-pill-thumb" aria-hidden="true" />
       {options.map((opt, idx) => {
-        const active = opt.value === value;
+        const active = hasSelection && opt.value === value;
         const isDisabled = disabled || Boolean(opt.disabled);
         const showIcon = Boolean(opt.icon) && display !== "text-only";
         const showLabel = display !== "icon-only";

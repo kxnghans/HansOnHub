@@ -6,6 +6,7 @@ import type {
   PermissionTier,
   PortalAdapter,
   PortalAuditEvent,
+  PortalSettingKey,
   PortalSnapshot,
   PortalSubscriptionInfo,
   PortalUsageAnalytics,
@@ -254,7 +255,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       const user = (await userRes.json()) as StoredSession["user"];
       this.session = { access_token: accessToken, refresh_token: refreshToken, user };
       saveStoredSession(this.env, this.session);
-      window.history.replaceState(null, "", `${window.location.pathname}#profiles`);
+      window.history.replaceState(null, "", `${window.location.pathname}#workspace`);
     }
   }
 
@@ -353,7 +354,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         status: {
           connected: false,
           mode: "cloud",
-          version: "0.1.0-beta.2",
+          version: "0.1.0-beta.3",
           endpoint: "https://relay.hansonhub.dev/mcp",
           paused: false,
           telemetryEnabled: true,
@@ -385,6 +386,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         cascadeRules: [],
         approvals: [],
         proposals: [],
+        settingProposals: [],
         blockedOrigins: [],
         audit: [],
       };
@@ -401,6 +403,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       cascadeRules,
       approvals,
       proposals,
+      settingProposals,
       blocked,
       audit,
       waitlistRaw,
@@ -416,19 +419,27 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         ).catch(() => [])
       ),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/nodes?select=id,name,platform,daemon_version,status,last_seen_at&order=created_at.desc"
-      ).catch(() => []),
+        "/rest/v1/nodes?select=id,name,platform,daemon_version,status,last_seen_at,keep_awake&order=created_at.desc"
+      ).catch(() =>
+        this.supa<Array<Record<string, unknown>>>(
+          "/rest/v1/nodes?select=id,name,platform,daemon_version,status,last_seen_at&order=created_at.desc"
+        ).catch(() => [])
+      ),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/node_profiles?select=node_id,profile_id,display_name,health_status&order=updated_at.desc"
-      ).catch(() => []),
+        "/rest/v1/node_profiles?select=node_id,profile_id,display_name,health_status,auto_launch,staging_enabled&order=updated_at.desc"
+      ).catch(() =>
+        this.supa<Array<Record<string, unknown>>>(
+          "/rest/v1/node_profiles?select=node_id,profile_id,display_name,health_status&order=updated_at.desc"
+        ).catch(() => [])
+      ),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/node_profile_domains?select=node_id,profile_id,origin,auth_state,last_seen_at&order=updated_at.desc&limit=200"
+        "/rest/v1/node_profile_domains?select=node_id,profile_id,origin,auth_state,last_seen_at&order=updated_at.desc&limit=500"
       ).catch(() => []),
       this.supa<Array<Record<string, unknown>>>(
         "/rest/v1/node_clients?select=node_id,client_id,name,scope_mode,revoked_at&order=updated_at.desc"
       ).catch(() => []),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/node_policies?select=id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,revoked_at&order=updated_at.desc&limit=200"
+        "/rest/v1/node_policies?select=id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,revoked_at&order=updated_at.desc&limit=500"
       ).catch(() => []),
       this.supa<Array<Record<string, unknown>>>(
         "/rest/v1/policy_cascade_rules?select=id,scope_level,node_id,profile_id,origin,action_category,tier,locked,note,revoked_at&revoked_at=is.null&order=updated_at.desc"
@@ -437,7 +448,14 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         "/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,expires_at&order=created_at.desc&limit=50"
       ).catch(() => []),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,reason,status,expires_at&order=created_at.desc&limit=50"
+        "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,decided_tier,reason,status,expires_at&order=created_at.desc&limit=50"
+      ).catch(() =>
+        this.supa<Array<Record<string, unknown>>>(
+          "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,reason,status,expires_at&order=created_at.desc&limit=50"
+        ).catch(() => [])
+      ),
+      this.supa<Array<Record<string, unknown>>>(
+        "/rest/v1/setting_change_requests?select=id,node_id,client_id,setting,profile_id,requested_value,reason,status,expires_at&order=created_at.desc&limit=50"
       ).catch(() => []),
       this.supa<Array<Record<string, unknown>>>(
         "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,hit_count,last_seen_at&order=last_seen_at.desc&limit=50"
@@ -536,7 +554,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       status: {
         connected: anyOnline,
         mode: "cloud",
-        version: "0.1.0-beta.2",
+        version: "0.1.0-beta.3",
         endpoint: "https://relay.hansonhub.dev/mcp",
         paused: account.nodes_paused === true,
         telemetryEnabled: account.telemetry_enabled !== false,
@@ -603,12 +621,15 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         status: String(n.status || "offline"),
         transport: "HansOn Relay",
         lastSeenAt: typeof n.last_seen_at === "string" ? n.last_seen_at : null,
+        keepAwake: n.keep_awake === true,
       })),
       profiles: profiles.map((p) => ({
         id: String(p.profile_id),
         nodeId: String(p.node_id),
         name: String(p.display_name || p.profile_id),
         healthStatus: String(p.health_status || "unknown"),
+        autoLaunch: p.auto_launch === true,
+        stagingEnabled: p.staging_enabled === true,
       })),
       profileDomains: profileDomains.map((d) => ({
         nodeId: String(d.node_id),
@@ -664,9 +685,24 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         origin: String(pr.origin),
         actionCategory: typeof pr.action_category === "string" ? pr.action_category : null,
         requestedTier: pr.requested_tier as PermissionTier,
+        decidedTier:
+          pr.decided_tier === "auto" || pr.decided_tier === "ask" || pr.decided_tier === "block"
+            ? pr.decided_tier
+            : null,
         reason: String(pr.reason),
         status: String(pr.status),
         expiresAt: String(pr.expires_at),
+      })),
+      settingProposals: settingProposals.map((sp) => ({
+        id: String(sp.id),
+        nodeId: typeof sp.node_id === "string" ? sp.node_id : null,
+        clientId: String(sp.client_id),
+        setting: sp.setting as PortalSettingKey,
+        profileId: typeof sp.profile_id === "string" ? sp.profile_id : null,
+        requestedValue: sp.requested_value === true,
+        reason: String(sp.reason ?? ""),
+        status: String(sp.status),
+        expiresAt: String(sp.expires_at),
       })),
       blockedOrigins: blocked.map((b) => ({
         nodeId: String(b.node_id),
@@ -809,20 +845,15 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     nodeId?: string;
   }): Promise<void> {
     if (!params.nodeId) throw new Error("Select a paired machine before granting an origin.");
-    const id = `cloud_${crypto.randomUUID().slice(0, 12)}`;
-    await this.supa("/rest/v1/node_policies", {
+    await this.supa("/rest/v1/rpc/upsert_node_policy_tier", {
       method: "POST",
-      headers: { Prefer: "resolution=merge-duplicates" },
       body: JSON.stringify({
-        id,
-        node_id: params.nodeId,
-        client_id: params.clientId,
-        profile_id: params.profileId,
-        origin: params.origin,
-        read_allowed: true,
-        interact_mode: params.interactMode,
-        source: "cloud",
-        revoked_at: null,
+        p_node_id: params.nodeId,
+        p_client_id: params.clientId,
+        p_profile_id: params.profileId,
+        p_origin: params.origin,
+        p_interact_mode: params.interactMode,
+        p_read_allowed: params.interactMode !== "deny",
       }),
     });
     emitPortalEvent("portal_policy_saved", { scope_level: "origin", tier: params.interactMode });
@@ -882,12 +913,61 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     emitPortalEvent("portal_approval_decided", { decision });
   }
 
-  public async decideProposal(proposalId: string, decision: "approved" | "denied"): Promise<void> {
+  public async decideProposal(
+    proposalId: string,
+    decision: "approved" | "denied",
+    grantedTier?: PermissionTier
+  ): Promise<void> {
     await this.supa("/rest/v1/rpc/decide_policy_change_request", {
       method: "POST",
-      body: JSON.stringify({ p_request_id: proposalId, p_decision: decision }),
+      body: JSON.stringify({
+        p_request_id: proposalId,
+        p_decision: decision,
+        p_granted_tier: grantedTier ?? null,
+      }),
     });
     emitPortalEvent("portal_proposal_decided", { decision });
+  }
+
+  public async decideSettingProposal(
+    proposalId: string,
+    decision: "approved" | "denied"
+  ): Promise<void> {
+    await this.supa("/rest/v1/rpc/decide_setting_change_request", {
+      method: "POST",
+      body: JSON.stringify({
+        p_request_id: proposalId,
+        p_decision: decision,
+      }),
+    });
+    emitPortalEvent("portal_setting_proposal_decided", { decision });
+  }
+
+  public async setProfileControls(
+    nodeId: string | undefined,
+    profileId: string,
+    patch: { autoLaunch?: boolean; stagingEnabled?: boolean }
+  ): Promise<void> {
+    if (!nodeId) throw new Error("Paired machine not found.");
+    await this.supa("/rest/v1/rpc/set_profile_controls", {
+      method: "POST",
+      body: JSON.stringify({
+        p_node_id: nodeId,
+        p_profile_id: profileId,
+        p_auto_launch: patch.autoLaunch ?? null,
+        p_staging_enabled: patch.stagingEnabled ?? null,
+      }),
+    });
+  }
+
+  public async setNodeKeepAwake(nodeId: string, keepAwake: boolean): Promise<void> {
+    await this.supa("/rest/v1/rpc/set_node_keep_awake", {
+      method: "POST",
+      body: JSON.stringify({
+        p_node_id: nodeId,
+        p_keep_awake: keepAwake,
+      }),
+    });
   }
 
   public async exportPrivacyData(): Promise<unknown> {
