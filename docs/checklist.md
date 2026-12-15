@@ -20,6 +20,9 @@ Canonical gap analysis and proposed mitigations live in [project review and open
 
 Finish live external client verification and remaining load/failover measurements:
 
+- [ ] **HH-32** Update the active relay credential during rotation. Verify recovery after a disconnect, lost rotation response, and failed local persistence. [Review](review.md#hh-32--pairing-rotation-leaves-the-running-relay-on-the-old-credential)
+- [ ] **HH-33 and HH-34** Restore session refresh, environment isolation, and affected-row approval checks in the shipped React portal. Exercise both adapters' portal bundles and validate retired responses and approval conflicts. [Session review](review.md#hh-33--hosted-portal-drops-sessions-and-accepts-stale-refresh-results) · [Approval review](review.md#hh-34--hosted-approval-can-report-a-save-after-a-lost-race)
+- [ ] **HH-35** Preserve action rules and expiry on local base-tier edits and keep action-specific proposal decisions scoped. Verify consistency with the hosted policy decision once both changes are ready. [Review](review.md#hh-35--editing-a-local-policy-can-drop-its-action-rules-and-expiry)
 - [ ] Verify live 1-click OAuth import + silent `refresh_token` rotation against `https://relay.hansonhub.dev/mcp` in Executor (`apps.importCustom`), Claude (Custom Connector), and Cursor (consent screen, zero initial origin grants, and 1-click remote revoke).
 - [ ] Verify live WebSocket Hibernation behavior on `NodeRelayDO` and complete the remaining live `https://relay.hansonhub.dev` benchmarks (6 parallel Free calls verifying 4 succeed and 2 return `429 RELAY_BUSY`, failover reconnect time across `wrangler deploy`, and peak Worker memory), recording measured numbers in [review.md](review.md#auth-live-oauth-verification-relay-deploy-and-benchmarks).
 
@@ -27,6 +30,8 @@ Finish live external client verification and remaining load/failover measurement
 
 Validate real-world hardware and daily ergonomics and run early builder onboarding tests:
 
+- [ ] **HH-36 and HH-37** Restart the daemon when the RSS watchdog recycles it and preserve Unicode paths in the Windows login launcher. Verify standalone and service startup, an operator stop, and a login launch on Windows. [Watchdog review](review.md#hh-36--the-rss-watchdog-exits-successfully-and-leaves-the-node-offline) · [Windows launcher review](review.md#hh-37--the-windows-login-launcher-corrupts-non-ascii-paths)
+- [ ] **HH-40** Make Windows SPA/relay E2E teardown wait for browser exit and handle transient locks. Verify with repeated full-suite runs. [Review](review.md#hh-40--windows-e2e-teardown-can-fail-on-a-transient-file-lock)
 - [ ] Dogfood HansOnHub daily for 14 days across both `https://relay.hansonhub.dev` and private Tailscale Serve, logging friction and testing opt-in 1Password (`op`) and Bitwarden (`bw`) CLI handoffs (locked vaults, user presence) on non-CAPTCHA TOTP portals while verifying headed human sign-in for CAPTCHA/passkey portals.
 - [ ] Run clean hardware installs (`npx @hansonhub/cli@beta init --auto` and tagged binary) + `hansonhub doctor --fix` on physical macOS (Chrome discovery, Keychain/Touch ID prompts, `LaunchAgent` Aqua session, stale lock cleanup), Linux desktop/headless (`systemd --user`, `secret-tool`, missing-Chrome recovery), and a fresh Windows host beyond CI.
 - [ ] Run 10 to 15 live onboarding sessions with multi-machine/VPS builders, measuring time-to-first-read against the 1-minute target and recording pricing and workflow feedback.
@@ -44,6 +49,7 @@ Target: 50+ weekly active nodes on a $0 GTM rollout with zero CLI telemetry at v
 
 Target: months 3 to 5 (commercial **HansOn Cloud** $29/mo and Vault Flight hero mini-game live in private `kxnghans/hansonhub-cloud/docs/checklist.md`):
 
+- [ ] **HH-38** Apply request retention during daemon uptime and exclude pruned history from sync. Verify the cutoff across a local sweep and a hosted heartbeat. [Review](review.md#hh-38--always-on-nodes-retain-request-history-past-14-days)
 - [ ] Add proactive session-health heartbeats (`Healthy` / `Expiring` / `Needs Auth` with silent opt-in `op`/`bw` self-heal) and community auth/allowlist recipes.
 - [ ] Evaluate authenticated local browser control (replacing the unauthenticated loopback CDP port) before supporting shared multi-user hosts.
 
