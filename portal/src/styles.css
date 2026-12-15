@@ -930,10 +930,6 @@ summary:focus-visible,
   height: 14px;
 }
 
-.seg-pill-track[data-grid="true"] {
-  width: 100%;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .seg-pill-thumb,
   .seg-pill-btn {
@@ -4889,31 +4885,6 @@ summary:focus-visible,
 
   .seg-pill-track[data-four-col="true"] .seg-pill-btn {
     padding: 0 4px;
-    font-size: 12.5px;
-  }
-
-  /* Readable 3x2 labelled grid for 6-item cascade filter on mobile (no icon-only guessing). */
-  .seg-pill-track[data-grid="true"] {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 4px;
-    padding: 4px;
-    border-radius: 14px;
-  }
-
-  .seg-pill-track[data-grid="true"] > .seg-pill-btn::before {
-    display: none;
-  }
-
-  .seg-pill-track[data-grid="true"] .seg-pill-thumb {
-    border-radius: 10px;
-  }
-
-  .seg-pill-track[data-grid="true"] .seg-pill-btn {
-    height: 36px;
-    min-height: 36px;
-    padding: 0 8px;
-    border-radius: 10px;
     font-size: 12.5px;
   }
 

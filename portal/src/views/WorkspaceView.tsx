@@ -104,24 +104,26 @@ interface WorkspaceViewProps {
 
 const CASCADE_STEPS: ReadonlyArray<{
   level: CascadeLevel;
+  num: string;
   label: string;
   icon: IconName;
 }> = [
-  { level: "global_org", label: "Global", icon: "shield" },
-  { level: "node", label: "Machine", icon: "laptop" },
-  { level: "profile", label: "Profile", icon: "user" },
-  { level: "origin", label: "Site", icon: "globe" },
-  { level: "action", label: "Action", icon: "zap" },
+  { level: "global_org", num: "1", label: "Global", icon: "shield" },
+  { level: "node", num: "2", label: "Machine", icon: "laptop" },
+  { level: "profile", num: "3", label: "Profile", icon: "user" },
+  { level: "origin", num: "4", label: "Site", icon: "globe" },
+  { level: "action", num: "5", label: "Action", icon: "zap" },
 ];
 
 const AUDIT_FILTERS: ReadonlyArray<{
   id: "all" | "allowed" | "pending" | "blocked";
   label: string;
+  icon: IconName;
 }> = [
-  { id: "all", label: "All" },
-  { id: "allowed", label: "Allowed" },
-  { id: "pending", label: "Pending" },
-  { id: "blocked", label: "Blocked" },
+  { id: "all", label: "All", icon: "layers" },
+  { id: "allowed", label: "Allowed", icon: "check" },
+  { id: "pending", label: "Pending", icon: "alert" },
+  { id: "blocked", label: "Blocked", icon: "lock" },
 ];
 
 const LEVEL_LABELS: Record<CascadeLevel, string> = {
@@ -1299,16 +1301,18 @@ export function WorkspaceView({
               className="cascade-level-seg"
               ariaLabel="Filter by rule level"
               role="tablist"
-              display="text-only"
+              display="icon-text"
               size="sm"
               equalWidth
-              gridLayout
+              mobileCollapse
               value={levelFilter}
               onChange={setLevelFilter}
               options={[
                 {
                   value: "all" as const,
                   label: "All",
+                  icon: "layers",
+                  count: totalAdvancedRules,
                   title: "All levels",
                   ariaLabel: `All rule levels (${totalAdvancedRules})`,
                   tone: "accent",
@@ -1322,7 +1326,9 @@ export function WorkspaceView({
                   return {
                     value: step.level,
                     label: step.label,
-                    title: step.label,
+                    icon: step.icon,
+                    count,
+                    title: `${step.num}. ${step.label}`,
                     ariaLabel: `${step.label} rules (${count})`,
                     tone: "accent",
                   };
@@ -1438,14 +1444,16 @@ export function WorkspaceView({
               className="is-audit-seg"
               ariaLabel="Filter audit events"
               role="tablist"
-              display="text-only"
+              display="icon-text"
               size="sm"
               equalWidth
+              mobileCollapse
               value={auditFilter}
               onChange={setAuditFilter}
               options={AUDIT_FILTERS.map((tab) => ({
                 value: tab.id,
                 label: tab.label,
+                icon: tab.icon,
                 title: tab.label,
                 ariaLabel: `Show ${tab.label.toLowerCase()} audit events`,
                 tone:
