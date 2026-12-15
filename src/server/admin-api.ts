@@ -113,6 +113,7 @@ const JSON_MUTATION_ROUTES = new Set([
   "POST /api/policies/apply-preset",
   "POST /api/policy-cascade",
   "POST /api/policy-proposals",
+  "POST /api/setting-proposals",
   "PATCH /api/policies/defaults",
   "POST /api/pause",
   "PATCH /api/privacy/settings",
@@ -1134,7 +1135,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
 
       const cascadeDeleteMatch = /^\/api\/policy-cascade\/([^/]+)$/.exec(pathname);
       if (cascadeDeleteMatch && method === "DELETE") {
-        const ruleId = decodeURIComponent(cascadeDeleteMatch[1] ?? "");
+        const ruleId = safeDecodePathParam(cascadeDeleteMatch[1], "policy cascade rule ID");
         const revoked = store.revokePolicyCascadeRule?.(ruleId) ?? false;
         if (!revoked) {
           throw new HansonError("POLICY_NOT_FOUND", `Policy cascade rule '${ruleId}' not found`);
@@ -1188,7 +1189,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         pathname
       );
       if (proposalDecisionMatch && method === "POST") {
-        const proposalId = decodeURIComponent(proposalDecisionMatch[1] ?? "");
+        const proposalId = safeDecodePathParam(proposalDecisionMatch[1], "policy proposal ID");
         const decision = proposalDecisionMatch[2] === "approve" ? "approved" : "denied";
         const proposal = store.decidePolicyChangeRequest?.(proposalId, decision);
         if (!proposal) {
@@ -1245,7 +1246,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         pathname
       );
       if (settingDecisionMatch && method === "POST") {
-        const proposalId = decodeURIComponent(settingDecisionMatch[1] ?? "");
+        const proposalId = safeDecodePathParam(settingDecisionMatch[1], "setting proposal ID");
         const decision = settingDecisionMatch[2] === "approve" ? "approved" : "denied";
         const proposal = store.decideSettingChangeRequest?.(proposalId, decision);
         if (!proposal) {

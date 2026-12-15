@@ -96,6 +96,19 @@ function truncateText(value: string, maxChars: number): { text: string; truncate
   return { text: value.slice(0, maxChars), truncated: true };
 }
 
+function parseToolInput<T>(schema: z.ZodType<T>, raw: unknown): T {
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) {
+    const firstIssue = parsed.error.issues[0];
+    const field = firstIssue?.path.length ? `${firstIssue.path.join(".")}: ` : "";
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      `${field}${firstIssue?.message ?? "Invalid tool arguments"}`
+    );
+  }
+  return parsed.data;
+}
+
 /**
  * Safely map any thrown error into a structured MCP tool error response and minimal audit entry.
  * Never leaks stack traces, tokens, cookies, raw SQLite errors, or page payloads.
@@ -794,7 +807,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     async (args) => {
       try {
         assertActiveClient();
-        const parsed = RequestPolicyChangeInputSchema.parse(args);
+        const parsed = parseToolInput(RequestPolicyChangeInputSchema, args);
         const diag = getDiagnosticsContext?.();
         const proposal = store.createPolicyChangeRequest?.({
           clientId,
@@ -905,7 +918,11 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           }));
 
         const cascadeRules = (store.listPolicyCascadeRules?.({ activeOnly: true }) ?? [])
-          .filter((rule) => rule.nodeId === null || rule.nodeId === (diag?.nodeId ?? null))
+          .filter(
+            (rule) =>
+              (rule.nodeId === null || rule.nodeId === (diag?.nodeId ?? null)) &&
+              (rule.profileId === null || visibleProfileIds.has(rule.profileId))
+          )
           .map((rule) => ({
             id: rule.id,
             scopeLevel: rule.scopeLevel,
@@ -933,9 +950,15 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           store.listSettingChangeRequests?.({ status: "pending" }) ?? []
         ).filter((item) => item.clientId === clientId);
 
+        // Expose strictly this client's audit events plus unscoped system/daemon state transitions
+        // (never admin profile/origin/cascade entries for hidden or protected profiles).
         const recentAudit = store
           .listAudit(50)
-          .filter((entry) => entry.clientId === clientId || entry.clientId === null)
+          .filter(
+            (entry) =>
+              entry.clientId === clientId ||
+              (entry.clientId === null && entry.profileId === null && entry.origin === null)
+          )
           .slice(0, auditLimit)
           .map((entry) => ({
             id: entry.id,
@@ -1016,7 +1039,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     async (args) => {
       try {
         assertActiveClient();
-        const parsed = RequestSettingChangeInputSchema.parse(args);
+        const parsed = parseToolInput(RequestSettingChangeInputSchema, args);
         const proposal = store.createSettingChangeRequest?.({
           clientId,
           setting: parsed.setting,

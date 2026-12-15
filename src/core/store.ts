@@ -738,6 +738,22 @@ export class SqliteStateStore implements IStateStore {
         )
         .run(now, targetClientId);
 
+      this.db
+        .query(
+          `UPDATE policy_change_requests
+           SET status = 'denied', decided_at = ?
+           WHERE client_id = ? AND status = 'pending'`
+        )
+        .run(now, targetClientId);
+
+      this.db
+        .query(
+          `UPDATE setting_change_requests
+           SET status = 'denied', decided_at = ?
+           WHERE client_id = ? AND status = 'pending'`
+        )
+        .run(now, targetClientId);
+
       return true;
     });
 
@@ -814,6 +830,9 @@ export class SqliteStateStore implements IStateStore {
     const client = this.getClient(params.clientId);
     if (!client) {
       throw new HansonError("CLIENT_NOT_FOUND", `Client '${params.clientId}' not found`);
+    }
+    if (client.revokedAt !== null) {
+      throw new HansonError("UNAUTHORIZED", `Client '${params.clientId}' has been revoked`);
     }
 
     const profile = this.getProfile(params.profileId);
@@ -1002,6 +1021,9 @@ export class SqliteStateStore implements IStateStore {
     const client = this.getClient(params.clientId);
     if (!client) {
       throw new HansonError("CLIENT_NOT_FOUND", `Client '${params.clientId}' not found`);
+    }
+    if (client.revokedAt !== null) {
+      throw new HansonError("UNAUTHORIZED", `Client '${params.clientId}' has been revoked`);
     }
 
     const profile = this.getProfile(params.profileId);
@@ -1311,6 +1333,7 @@ export class SqliteStateStore implements IStateStore {
 
   public resetGuestData(): void {
     const resetTx = this.db.transaction(() => {
+      this.db.exec("DELETE FROM setting_change_requests;");
       this.db.exec("DELETE FROM policy_change_requests;");
       this.db.exec("DELETE FROM policy_cascade_rules;");
       this.db.exec("DELETE FROM write_approvals;");
@@ -1516,6 +1539,9 @@ export class SqliteStateStore implements IStateStore {
     if (!client) {
       throw new HansonError("CLIENT_NOT_FOUND", `Client '${params.clientId}' not found`);
     }
+    if (client.revokedAt !== null) {
+      throw new HansonError("UNAUTHORIZED", `Client '${params.clientId}' has been revoked`);
+    }
     const profile = this.getProfile(params.profileId);
     if (!profile) {
       throw new HansonError("PROFILE_NOT_FOUND", `Profile '${params.profileId}' not found`);
@@ -1609,6 +1635,13 @@ export class SqliteStateStore implements IStateStore {
           "VALIDATION_ERROR",
           `Policy change request '${requestId}' is already '${row.status}'`
         );
+      }
+
+      if (decision === "approved") {
+        const client = this.getClient(row.client_id);
+        if (!client || client.revokedAt !== null) {
+          throw new HansonError("UNAUTHORIZED", "Proposing client has been revoked or removed");
+        }
       }
 
       this.db
@@ -1738,6 +1771,9 @@ export class SqliteStateStore implements IStateStore {
     if (!client) {
       throw new HansonError("CLIENT_NOT_FOUND", `Client '${params.clientId}' not found`);
     }
+    if (client.revokedAt !== null) {
+      throw new HansonError("UNAUTHORIZED", `Client '${params.clientId}' has been revoked`);
+    }
 
     let resolvedProfileId: string | null = null;
     if (params.setting === "autoLaunch") {
@@ -1836,6 +1872,13 @@ export class SqliteStateStore implements IStateStore {
           "VALIDATION_ERROR",
           `Setting change request '${requestId}' is already '${row.status}'`
         );
+      }
+
+      if (decision === "approved") {
+        const client = this.getClient(row.client_id);
+        if (!client || client.revokedAt !== null) {
+          throw new HansonError("UNAUTHORIZED", "Proposing client has been revoked or removed");
+        }
       }
 
       this.db

@@ -293,7 +293,7 @@ export class SupabaseControlPlaneClient {
         const contentType = response.headers.get("content-type") ?? "";
         if (
           response.status === 204 ||
-          (response.status === 201 && contentLength !== "0" && !contentType.includes("json"))
+          (response.status === 201 && (contentLength === "0" || !contentType.includes("json")))
         ) {
           await response.body?.cancel().catch(() => undefined);
           return { response, json: undefined };

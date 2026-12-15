@@ -101,6 +101,23 @@ describe("Control Portal MCP tools (node_diagnostics, request_setting_change, re
       locked: true,
       note: "Org block",
     });
+    store.upsertPolicyCascadeRule({
+      id: "cas_vault_secret",
+      scopeLevel: "profile",
+      profileId: "vault",
+      origin: "https://bank.example.test",
+      tier: "block",
+      locked: false,
+      note: "Hidden protected profile cascade rule",
+    });
+    store.appendAudit({
+      clientId: null,
+      profileId: "vault",
+      action: "admin.profile.clear_cookies",
+      origin: "https://bank.example.test",
+      decision: "allow",
+      reasonCode: "OK",
+    });
     store.appendAudit({
       clientId: other.client.id,
       profileId: "vault",
@@ -154,7 +171,7 @@ describe("Control Portal MCP tools (node_diagnostics, request_setting_change, re
       expect(settingProposal.approvalUrl).toBe("https://hansonhub.dev/portal/");
       expect(store.getSettings().telemetryEnabled).toBe(false);
 
-      // Proposing autoLaunch without profileId must fail validation.
+      // Proposing autoLaunch without profileId must fail cleanly with VALIDATION_ERROR.
       const badAutoLaunch = await client.callTool({
         name: "request_setting_change",
         arguments: {
@@ -164,6 +181,7 @@ describe("Control Portal MCP tools (node_diagnostics, request_setting_change, re
         },
       });
       expect(badAutoLaunch.isError).toBe(true);
+      expect(extractFirstTextJson(badAutoLaunch).code).toBe("VALIDATION_ERROR");
 
       // Proposing autoLaunch=true for "work" creates a pending request without changing profile yet.
       const autoLaunchRes = await client.callTool({
@@ -188,11 +206,12 @@ describe("Control Portal MCP tools (node_diagnostics, request_setting_change, re
       expect(serialized).not.toContain(primary.token);
       expect(serialized).not.toContain(daemon.adminToken);
       expect(serialized).not.toContain("Secret Vault");
+      expect(serialized).not.toContain("cas_vault_secret");
       expect(serialized).not.toContain("bank.example.test");
       expect(diag.portalUrl).toBe("https://hansonhub.dev/portal/");
       expect((diag.node as { nodeId: string | null }).nodeId).toBe("node-diag-1");
       expect((diag.profiles as Array<{ profileId: string }>).map((p) => p.profileId)).toEqual(["work"]);
-      expect((diag.cascadeRules as Array<{ id: string }>).map((r) => r.id)).toContain("cas_lock_1");
+      expect((diag.cascadeRules as Array<{ id: string }>).map((r) => r.id)).toEqual(["cas_lock_1"]);
       const pending = diag.pendingProposals as {
         policyChanges: unknown[];
         settingChanges: unknown[];
@@ -220,6 +239,20 @@ describe("Control Portal MCP tools (node_diagnostics, request_setting_change, re
       );
       expect(denyRes.status).toBe(200);
       expect(store.getProfile("work")?.autoLaunch).toBe(false);
+
+      // Revoking a client denies its pending setting/policy proposals and Guest reset wipes them.
+      const pendingBeforeRevoke = store.createSettingChangeRequest({
+        clientId: primary.client.id,
+        setting: "telemetry_enabled",
+        requestedValue: false,
+        reason: "Disable telemetry",
+      });
+      expect(store.revokeClient(primary.client.id)).toBe(true);
+      expect(store.listSettingChangeRequests({ status: "denied" }).map((p) => p.id)).toContain(
+        pendingBeforeRevoke.id
+      );
+      store.resetGuestData();
+      expect(store.listSettingChangeRequests()).toHaveLength(0);
     } finally {
       await client.close();
     }
