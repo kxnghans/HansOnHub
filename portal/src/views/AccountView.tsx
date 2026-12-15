@@ -150,7 +150,7 @@ export function AccountView({
           <h1 className="page-title">Account &amp; Devices</h1>
           <p className="page-sub">
             {mode === "cloud"
-              ? "Personal identity, sign-in security, workspace membership, paired machines, and connected AI clients."
+              ? "Profile details, sign-in security, paired machines, and connected AI clients."
               : "Local machine status, connected AI clients, and self-hosted BYO tunnel options."}
           </p>
         </div>
@@ -184,7 +184,7 @@ export function AccountView({
                     <input
                       className="text-input"
                       value={displayName}
-                      placeholder="Kobby Hanson"
+                      placeholder="Your name"
                       onChange={(e) => setDisplayName(e.target.value)}
                     />
                   </label>
@@ -196,7 +196,7 @@ export function AccountView({
                       <input
                         className="text-input mono"
                         value={username}
-                        placeholder="hansoncreation"
+                        placeholder="username"
                         onChange={(e) => setUsername(e.target.value)}
                       />
                     </div>
@@ -374,7 +374,7 @@ export function AccountView({
               <div className="card-head-inline">
                 <div>
                   <h2 className="card-title">Team &amp; Workspace</h2>
-                  <p className="card-sub">Personal workspace today, ready for HansOn Teams SSO &amp; shared policies</p>
+                  <p className="card-sub">Personal workspace. Team SSO and shared policies arrive with HansOn Teams.</p>
                 </div>
                 <span className="badge is-muted">Owner</span>
               </div>
@@ -430,7 +430,7 @@ export function AccountView({
         {nodes.length === 0 ? (
           <div className="empty-well">
             <p className="card-sub">
-              No machines paired yet. Run the launch command below on your Mac, Windows, or Linux machine.
+              No machines paired yet. Run this command on macOS, Windows, or Linux.
             </p>
             <div className="cmd-well">
               <code>{LAUNCH_COMMAND}</code>
@@ -489,7 +489,7 @@ export function AccountView({
           <div>
             <h2 className="card-title">Connected AI Clients</h2>
             <p className="card-sub">
-              Control which MCP clients can reach your browser profiles and set their default scope
+              Choose which MCP clients can reach your browser profiles and set their default scope.
             </p>
           </div>
           <button type="button" className="btn-primary btn-sm" onClick={onOpenConnectClient}>

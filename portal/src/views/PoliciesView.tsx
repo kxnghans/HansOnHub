@@ -122,7 +122,7 @@ export function PoliciesView({
         <div>
           <h1 className="page-title">Policies &amp; Approvals</h1>
           <p className="page-sub">
-            Approve agent actions in one tap and enforce a 5-level deny-wins safety cascade.
+            Approve agent actions in one tap and manage your 5-level deny-wins policy cascade.
           </p>
         </div>
         <button type="button" className="btn-primary" disabled={busy} onClick={onOpenAddRule}>
@@ -136,7 +136,7 @@ export function PoliciesView({
           <div className="sync-ready-copy">
             <PortalIcon name="sliders" size={15} className="accent-icon" />
             <span>
-              You can configure cascade rules now. They sync to your local daemon as soon as you launch HansOnHub.
+              Configure cascade rules now. They sync automatically once your local daemon connects.
             </span>
           </div>
           <button
@@ -216,7 +216,7 @@ export function PoliciesView({
           {pendingProposals.length === 0 ? (
             <div className="all-clear-row">
               <PortalIcon name="check" size={16} className="good-icon" />
-              <span>No pending policy change proposals from AI clients.</span>
+              <span>No pending policy proposals.</span>
             </div>
           ) : (
             <div className="receipt-list">
@@ -259,7 +259,7 @@ export function PoliciesView({
           <div>
             <h2 className="card-title">5-Level Deny-Wins Cascade</h2>
             <p className="card-sub">
-              Higher locked blocks cannot be overridden by lower levels. Filter by scope below.
+              Locked rules at higher levels cannot be overridden below.
             </p>
           </div>
           <button type="button" className="btn-secondary btn-sm" onClick={onOpenAddRule}>
@@ -376,7 +376,7 @@ export function PoliciesView({
           {filteredRules.length === 0 && levelFilter !== "all" && levelFilter !== "global_org" && (
             <div className="empty-well">
               <p className="card-sub">
-                No custom {LEVEL_LABELS[levelFilter].toLowerCase()}-level rules configured yet.
+                No {LEVEL_LABELS[levelFilter].toLowerCase()}-level rules yet.
               </p>
               <button type="button" className="btn-secondary btn-sm" onClick={onOpenAddRule}>
                 <PortalIcon name="plus" size={13} />

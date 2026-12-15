@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { SITE_NAV_LINKS } from "../data/catalog";
 import type {
+  CloudEnvKey,
   PortalAccountInfo,
   PortalMode,
   PortalPage,
@@ -22,6 +23,8 @@ interface BurgerMenuProps {
   pendingCount: number;
   themeMode: ThemeMode;
   onSelectTheme: (mode: ThemeMode) => void;
+  env?: CloudEnvKey;
+  onSwitchEnv?: (env: CloudEnvKey) => void;
   onTogglePause: () => void;
   onRefresh: () => void;
   onOpenConnectClient: () => void;
@@ -64,6 +67,8 @@ export function BurgerMenu({
   pendingCount,
   themeMode,
   onSelectTheme,
+  env,
+  onSwitchEnv,
   onTogglePause,
   onRefresh,
   onOpenConnectClient,
@@ -262,6 +267,25 @@ export function BurgerMenu({
         </div>
 
         <div className="burger-footer">
+          {onSwitchEnv && env && (
+            <div className="env-switch-row">
+              <span className="burger-section-label">Environment</span>
+              <SegmentedControl
+                className="compact-seg"
+                ariaLabel="Cloud environment"
+                role="radiogroup"
+                display="text-only"
+                size="sm"
+                equalWidth
+                value={env}
+                onChange={onSwitchEnv}
+                options={[
+                  { value: "prod" as CloudEnvKey, label: "PROD", tone: "accent" },
+                  { value: "qa" as CloudEnvKey, label: "QA", tone: "accent" },
+                ]}
+              />
+            </div>
+          )}
           <div className="burger-section-label">Appearance</div>
           <SegmentedControl
             ariaLabel="Theme preference"

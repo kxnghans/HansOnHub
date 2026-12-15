@@ -29,39 +29,43 @@ async function removeDirWithRetry(dir: string): Promise<void> {
 }
 
 let sites: ControlledTestSites;
-const activeRuntimes: Array<{
-  runtime: PlaywrightBrowserRuntime;
-  profileIds: string[];
-  store: SqliteStateStore;
-}> = [];
 const tempHomeDirs: string[] = [];
 
-function createRealStack(profileId: string): {
-  homeDir: string;
+// Shared Chromium stack across the real-Chromium SPA tests; each test allocates
+// a distinct clientId (isolated tab + fresh policies) and clears cookies/state in afterEach.
+const SHARED_SPA_PROFILE = "spa-shared-prof";
+let sharedStore: SqliteStateStore | null = null;
+let sharedRuntime: PlaywrightBrowserRuntime | null = null;
+
+async function ensureSharedSpaStack(): Promise<{
   store: SqliteStateStore;
-  policy: PolicyEvaluator;
   runtime: PlaywrightBrowserRuntime;
+  profileId: string;
   clientId: string;
-} {
-  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hanson-spa-test-"));
-  tempHomeDirs.push(homeDir);
-
-  const store = new SqliteStateStore(path.join(homeDir, "hansonhub.db"));
-  store.createProfile({
-    id: profileId,
-    name: "SPA Profile",
-    userDataDir: path.join(homeDir, "profiles", profileId),
-  });
-  const createdClient = store.createClient("SPA Agent");
-  const policy = new PolicyEvaluator(store);
-  const runtime = new PlaywrightBrowserRuntime({ homeDir, policy, store });
-  activeRuntimes.push({ runtime, profileIds: [profileId], store });
-
+}> {
+  if (!sharedStore || !sharedRuntime) {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hanson-spa-test-"));
+    tempHomeDirs.push(homeDir);
+    sharedStore = new SqliteStateStore(path.join(homeDir, "hansonhub.db"));
+    sharedStore.createProfile({
+      id: SHARED_SPA_PROFILE,
+      name: "SPA Profile",
+      userDataDir: path.join(homeDir, "profiles", SHARED_SPA_PROFILE),
+    });
+    const policy = new PolicyEvaluator(sharedStore);
+    sharedRuntime = new PlaywrightBrowserRuntime({
+      homeDir,
+      policy,
+      store: sharedStore,
+      paceMinIntervalMs: 0,
+    });
+    await sharedRuntime.launchProfile(SHARED_SPA_PROFILE, { headless: true });
+  }
+  const createdClient = sharedStore.createClient("SPA Agent");
   return {
-    homeDir,
-    store,
-    policy,
-    runtime,
+    store: sharedStore,
+    runtime: sharedRuntime,
+    profileId: SHARED_SPA_PROFILE,
     clientId: createdClient.client.id,
   };
 }
@@ -79,23 +83,22 @@ afterEach(async () => {
   sites.resetSiteApiHits();
   sites.expireSession();
 
-  while (activeRuntimes.length > 0) {
-    const entry = activeRuntimes.pop();
-    if (!entry) {
-      continue;
-    }
-    for (const profileId of entry.profileIds) {
-      await entry.runtime.stopProfileBrowser(profileId).catch(() => {});
-    }
-    await entry.runtime.detachAll().catch(() => {});
-    entry.store.close();
+  if (sharedRuntime) {
+    sharedRuntime.clearBlockedOrigins({ profileId: SHARED_SPA_PROFILE });
+    await sharedRuntime.clearOriginStorage(SHARED_SPA_PROFILE, sites.siteAOrigin).catch(() => {});
   }
-
-  // Clean up temp home directories in afterAll so Windows Chromium file-lock retries
-  // cannot trip Bun's default 5s per-test afterEach hook timeout.
 });
 
 afterAll(async () => {
+  if (sharedRuntime) {
+    await sharedRuntime.stopProfileBrowser(SHARED_SPA_PROFILE).catch(() => {});
+    await sharedRuntime.detachAll().catch(() => {});
+    sharedRuntime = null;
+  }
+  if (sharedStore) {
+    sharedStore.close();
+    sharedStore = null;
+  }
   if (prevAllowLoopback === undefined) {
     delete process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS;
   } else {
@@ -211,8 +214,7 @@ describe("Multi-origin SPA auth detection and companion origin tracking (real Ch
   test(
     "detects needs_reauth on HTTP 200 SPA shell immediately on navigate when unauthenticated",
     async () => {
-      const profileId = "spa-unauth-prof";
-      const { store, runtime, clientId } = createRealStack(profileId);
+      const { store, runtime, profileId, clientId } = await ensureSharedSpaStack();
       store.upsertPolicy({
         clientId,
         profileId,
@@ -220,8 +222,6 @@ describe("Multi-origin SPA auth detection and companion origin tracking (real Ch
         readAllowed: true,
         interactMode: "deny",
       });
-
-      await runtime.launchProfile(profileId, { headless: true });
 
       const nav = await runtime.navigate(clientId, profileId, `${sites.siteAOrigin}/spa`);
       expect(nav.httpStatus).toBe(200);
@@ -239,8 +239,7 @@ describe("Multi-origin SPA auth detection and companion origin tracking (real Ch
   test(
     "tracks blocked companion origin, emits canonical rate-limited audit, and succeeds after read-only grant while keeping writes denied",
     async () => {
-      const profileId = "spa-companion-prof";
-      const { store, runtime, clientId } = createRealStack(profileId);
+      const { store, runtime, profileId, clientId } = await ensureSharedSpaStack();
       store.upsertPolicy({
         clientId,
         profileId,
@@ -248,8 +247,6 @@ describe("Multi-origin SPA auth detection and companion origin tracking (real Ch
         readAllowed: true,
         interactMode: "allow",
       });
-
-      await runtime.launchProfile(profileId, { headless: true });
 
       // Authenticate inside the dedicated profile via Site A's login form.
       await runtime.navigate(clientId, profileId, `${sites.siteAOrigin}/`);
@@ -304,7 +301,7 @@ describe("Multi-origin SPA auth detection and companion origin tracking (real Ch
 
       const subresourceAudits = store
         .listAudit(50)
-        .filter((row) => row.action === "network.subresource");
+        .filter((row) => row.action === "network.subresource" && row.clientId === clientId);
       expect(subresourceAudits).toHaveLength(1);
       expect(subresourceAudits[0]?.clientId).toBe(clientId);
       expect(subresourceAudits[0]?.profileId).toBe(profileId);
@@ -319,7 +316,7 @@ describe("Multi-origin SPA auth detection and companion origin tracking (real Ch
       expect(blockedTwice[0]?.count).toBeGreaterThan(blocked[0]?.count ?? 0);
       const subresourceAuditsAfterRetry = store
         .listAudit(50)
-        .filter((row) => row.action === "network.subresource");
+        .filter((row) => row.action === "network.subresource" && row.clientId === clientId);
       expect(subresourceAuditsAfterRetry).toHaveLength(1);
 
       // Grant Site API read-only (interactMode: "deny") and clear its blocked entry.
@@ -366,8 +363,7 @@ describe("Multi-origin SPA auth detection and companion origin tracking (real Ch
   test(
     "blocks delayed SPA client-side redirect to denied origin, resets to about:blank, and leaks zero Site B hits",
     async () => {
-      const profileId = "spa-redirect-prof";
-      const { store, runtime, clientId } = createRealStack(profileId);
+      const { store, runtime, profileId, clientId } = await ensureSharedSpaStack();
       store.upsertPolicy({
         clientId,
         profileId,
@@ -375,8 +371,6 @@ describe("Multi-origin SPA auth detection and companion origin tracking (real Ch
         readAllowed: true,
         interactMode: "deny",
       });
-
-      await runtime.launchProfile(profileId, { headless: true });
 
       let redirectErr: unknown = null;
       try {
@@ -398,8 +392,7 @@ describe("Multi-origin SPA auth detection and companion origin tracking (real Ch
   test(
     "updates httpStatus and authStatus when a 200 SPA shell redirects to an allowed 401 document",
     async () => {
-      const profileId = "spa-redirect-401-prof";
-      const { store, runtime, clientId } = createRealStack(profileId);
+      const { store, runtime, profileId, clientId } = await ensureSharedSpaStack();
 
       // Host a deterministic SPA shell that hydrates via an in-flight /api/session check before
       // redirecting to /restricted-401. This avoids the 40ms blind setTimeout race where cold
@@ -467,7 +460,6 @@ describe("Multi-origin SPA auth detection and companion origin tracking (real Ch
           interactMode: "deny",
         });
 
-        await runtime.launchProfile(profileId, { headless: true });
         // Warm the tab renderer once so initial CDP/V8 startup cannot skew hydration timing.
         await runtime.navigate(clientId, profileId, `${spaOrigin}/ready`);
 

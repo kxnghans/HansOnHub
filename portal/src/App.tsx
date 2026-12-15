@@ -12,12 +12,10 @@ import type {
   PortalSubscriptionInfo,
   ThemeMode,
 } from "./types";
-import { BrandLogo } from "./components/BrandLogo";
 import { BurgerMenu } from "./components/BurgerMenu";
 import { PortalIcon } from "./components/Icons";
 import { AddCascadeRuleModal, AddSiteModal, ConnectClientModal } from "./components/Modals";
 import { PortalHeader } from "./components/PortalHeader";
-import { SegmentedControl } from "./components/SegmentedControl";
 import { AccountView } from "./views/AccountView";
 import { DataPrivacyView } from "./views/DataPrivacyView";
 import { PoliciesView } from "./views/PoliciesView";
@@ -403,6 +401,15 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
         pendingCount={pendingCount}
         themeMode={themeMode}
         onSelectTheme={setThemeMode}
+        env={snapshot.auth.env}
+        onSwitchEnv={
+          adapter.switchEnv
+            ? (envKey: CloudEnvKey) => {
+                adapter.switchEnv?.(envKey);
+                void refresh();
+              }
+            : undefined
+        }
         onTogglePause={() =>
           void runAction(
             () => adapter.setPaused(!snapshot.status.paused),
@@ -433,18 +440,10 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
           <section className="signin-stage">
             <div className="panel-card signin-card">
               <div className="signin-brand-row">
-                <BrandLogo
-                  mode={adapter.mode}
-                  env={snapshot.auth.env}
-                  resolvedTheme={resolvedTheme}
-                  size={36}
-                />
-                <div>
-                  <h1 className="signin-title">Sign in to HansOnHub</h1>
-                  <p className="card-sub">
-                    Manage synced browser profiles, approval rules, and billing.
-                  </p>
-                </div>
+                <h1 className="signin-title">Sign in to HansOnHub</h1>
+                <p className="card-sub">
+                  Manage paired machines, site rules, write approvals, and billing.
+                </p>
               </div>
 
               {authError && <div className="inline-alert is-danger">{authError}</div>}
@@ -507,29 +506,6 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                   <span>{signingIn ? "Signing in..." : "Sign in with email"}</span>
                 </button>
               </form>
-
-              {adapter.switchEnv && (
-                <div className="env-switch-row">
-                  <span className="card-sub">Environment</span>
-                  <SegmentedControl
-                    className="compact-seg"
-                    ariaLabel="Cloud environment"
-                    role="radiogroup"
-                    display="text-only"
-                    size="sm"
-                    equalWidth
-                    value={snapshot.auth.env}
-                    onChange={(envKey) => {
-                      adapter.switchEnv?.(envKey);
-                      void refresh();
-                    }}
-                    options={[
-                      { value: "prod" as CloudEnvKey, label: "PROD", tone: "accent" },
-                      { value: "qa" as CloudEnvKey, label: "QA", tone: "accent" },
-                    ]}
-                  />
-                </div>
-              )}
             </div>
           </section>
         ) : (

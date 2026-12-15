@@ -615,11 +615,11 @@ describe("tier-aware fair-use quotas in NodeRelayDO", () => {
     expect(proOversizedRes.status).toBe(413);
     expect((await proOversizedRes.json()).error.code).toBe("PAYLOAD_TOO_LARGE");
 
-    // Pro node accepts a 9 MiB body cleanly.
+    // Pro node accepts a payload strictly exceeding the 2 MiB free cap.
     const proEntry = getDO("node-pro-tier");
     const proSocket = proEntry.serverSockets[0]!;
-    const nineMiB = new Uint8Array(9 * 1024 * 1024);
-    nineMiB.fill(65);
+    const aboveFreeCap = new Uint8Array(RELAY_FREE_MAX_BODY_BYTES + 4096);
+    aboveFreeCap.fill(65);
     const proLargePromise = worker.fetch(
       new Request("https://relay.hansonhub.dev/nodes/node-pro-tier/mcp", {
         method: "POST",
@@ -627,11 +627,11 @@ describe("tier-aware fair-use quotas in NodeRelayDO", () => {
           Authorization: "Bearer hsn_client_token",
           "Content-Type": "application/octet-stream",
         },
-        body: nineMiB,
+        body: aboveFreeCap,
       }),
       env
     );
-    await Bun.sleep(40);
+    await Bun.sleep(20);
     expect(proSocket.sent).toHaveLength(1);
     respondToLatestMcpFrame(proEntry.doInstance, proSocket);
     expect((await proLargePromise).status).toBe(200);
@@ -720,9 +720,9 @@ describe("tier-aware fair-use quotas in NodeRelayDO", () => {
     // 2. Simulate DO hibernation wakeup: fresh NodeRelayDO with empty WeakMap and existing socket.
     const wokenDO = new NodeRelayDO(state, env, { requestTimeoutMs: 400 });
 
-    // Woken DO must still accept a 9 MiB payload (exceeds free 8 MiB cap, within pro 16 MiB cap).
-    const nineMiB = new Uint8Array(9 * 1024 * 1024);
-    nineMiB.fill(66);
+    // Woken DO must still accept a payload exceeding the 2 MiB free cap (within pro 16 MiB cap).
+    const aboveFreeCap = new Uint8Array(RELAY_FREE_MAX_BODY_BYTES + 4096);
+    aboveFreeCap.fill(66);
     const largePromise = wokenDO.fetch(
       new Request("https://do.internal/mcp", {
         method: "POST",
@@ -730,10 +730,10 @@ describe("tier-aware fair-use quotas in NodeRelayDO", () => {
           Authorization: "Bearer hsn_client_token",
           "Content-Type": "application/octet-stream",
         },
-        body: nineMiB,
+        body: aboveFreeCap,
       })
     );
-    await Bun.sleep(40);
+    await Bun.sleep(20);
     expect(hibernatedSocket.sent).toHaveLength(1);
     respondToLatestMcpFrame(wokenDO, hibernatedSocket);
     expect((await largePromise).status).toBe(200);

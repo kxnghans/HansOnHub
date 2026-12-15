@@ -405,16 +405,9 @@ afterEach(async () => {
     }
     await entry.runtime.detachAll().catch(() => {});
   }
-
-  while (tempHomeDirs.length > 0) {
-    const dir = tempHomeDirs.pop();
-    if (dir) {
-      await removeDirWithRetry(dir);
-    }
-  }
 });
 
-afterAll(() => {
+afterAll(async () => {
   if (prevAllowLoopback === undefined) {
     delete process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS;
   } else {
@@ -422,6 +415,13 @@ afterAll(() => {
   }
   siteA.stop(true);
   siteB.stop(true);
+
+  while (tempHomeDirs.length > 0) {
+    const dir = tempHomeDirs.pop();
+    if (dir) {
+      await removeDirWithRetry(dir);
+    }
+  }
 });
 
 describe("CDP opener tracking and runtime interaction pacing (real Chromium)", () => {

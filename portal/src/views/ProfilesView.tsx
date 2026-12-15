@@ -213,7 +213,7 @@ export function ProfilesView({
         <div>
           <h1 className="page-title">Browser Profiles &amp; Sites</h1>
           <p className="page-sub">
-            Synced Chrome domains default to Ask until you approve them once or block them.
+            Synced browser domains default to Ask until you switch them to Auto or Deny.
           </p>
         </div>
         {activeProfile && (
@@ -312,7 +312,7 @@ export function ProfilesView({
                   </h2>
                   <p className="card-sub">
                     {mode === "cloud"
-                      ? "Your account is ready. Run the CLI on your computer to sync Chrome profiles while cookies stay on 127.0.0.1."
+                      ? "Run the CLI on your machine to sync browser profiles while cookies stay on 127.0.0.1."
                       : "Create or load a local browser profile to manage domain permissions."}
                   </p>
                 </div>
@@ -450,7 +450,7 @@ export function ProfilesView({
                   <span className="badge is-muted">Interactive preview</span>
                 </div>
                 <p className="card-sub">
-                  Try toggling Auto, Ask, or Deny below. Your real Chrome profiles and domains appear here as soon as you run HansOnHub locally.
+                  Try switching Auto, Ask, or Deny below. Your real browser profiles appear here once you run HansOnHub locally.
                 </p>
               </div>
               <button
@@ -516,7 +516,7 @@ export function ProfilesView({
                     <span>Setup progress</span>
                     <strong className="tabular-nums">{completedSteps * 25}%</strong>
                   </div>
-                  <p className="card-sub">Finish these steps to bridge your browser sessions safely.</p>
+                  <p className="card-sub">Finish setup to connect your browser sessions.</p>
                 </div>
                 <button
                   type="button"

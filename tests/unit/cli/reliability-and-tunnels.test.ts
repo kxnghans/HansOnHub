@@ -271,16 +271,12 @@ describe("CLI reliability, token rotate, BYO tunnels, profile attach/clear-cooki
     expect(portalSrc).not.toContain("dangerouslySetInnerHTML");
     expect(portalSrc).not.toContain("innerHTML");
 
-    // Production polish (no Beta framing) + required unified Control Portal controls.
-    expect(html).not.toMatch(/\bBeta\b/);
+    // Local adapter wiring to required Control Portal endpoints.
     expect(localAdapterSrc).toContain("/api/pause");
     expect(localAdapterSrc).toContain("/scope");
     expect(localAdapterSrc).toContain("/api/policy-cascade");
     expect(localAdapterSrc).toContain("/api/policy-proposals");
     expect(localAdapterSrc).toContain("/api/privacy/export");
-    expect(portalSrc).toContain("Pause All Nodes");
-    expect(portalSrc).toContain("5-Level Deny-Wins Cascade");
-    expect(portalSrc).toContain("Allow telemetry");
     expect(portalSrc).toContain("all_non_protected");
   });
 

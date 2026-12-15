@@ -564,16 +564,21 @@ summary:focus-visible,
   height: 38px;
   padding: 0 12px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--line);
+  border: 1px solid var(--input-border, var(--line-strong));
   background: var(--well-bg);
   color: var(--ink);
   box-shadow: var(--well-shadow);
   transition: border-color var(--dur-fast) var(--ease-out);
 }
 
+.text-input::placeholder {
+  color: var(--ink-muted);
+  opacity: 1;
+}
+
 .text-input:focus,
 .select-input:focus {
-  border-color: var(--line-strong);
+  border-color: var(--accent);
 }
 
 .select-sm {
@@ -2399,9 +2404,8 @@ summary:focus-visible,
 }
 
 .signin-brand-row {
-  display: flex;
-  align-items: center;
-  gap: 14px;
+  display: grid;
+  gap: 4px;
 }
 
 .signin-title {

@@ -144,8 +144,18 @@ describe("Phase 1 Local MVP End-to-End Proof", () => {
       sites = null;
     }
 
-    await Bun.sleep(250);
-    fs.rmSync(tempHome, { recursive: true, force: true });
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      try {
+        fs.rmSync(tempHome, { recursive: true, force: true });
+        break;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (attempt === 7 || (code !== "EBUSY" && code !== "EPERM" && code !== "ENOTEMPTY")) {
+          throw err;
+        }
+        await Bun.sleep(250);
+      }
+    }
   });
 
   it(

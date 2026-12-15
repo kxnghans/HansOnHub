@@ -104,7 +104,7 @@ export function DataPrivacyView({
         <div>
           <h1 className="page-title">Data &amp; Privacy</h1>
           <p className="page-sub">
-            Plain-English controls over what stays on your machine, what syncs, and what you can export or wipe.
+            See what stays local, what syncs to the cloud, and export or wipe your data.
           </p>
         </div>
       </div>
@@ -126,7 +126,7 @@ export function DataPrivacyView({
             <div>
               <h2 className="card-title">Local-first data boundary</h2>
               <p className="card-sub">
-                Your Chrome cookies, passwords, form contents, and page DOM stay strictly on your machine.
+                Browser cookies, passwords, form inputs, and page HTML stay on your machine.
               </p>
             </div>
           </div>
@@ -180,8 +180,8 @@ export function DataPrivacyView({
             </button>
           </div>
           <p className="card-sub">
-            Share anonymous performance and crash diagnostics so we can spot broken browser flows
-            faster. Turning this off never hides your own Usage &amp; Billing charts.
+            Share cookieless usage and error events (no IP addresses) to help catch broken flows.
+            Turning this off keeps your Usage &amp; Billing charts intact.
           </p>
           <div className="pill-meta-group">
             <div className="pill-meta-row">
