@@ -2,9 +2,83 @@
 
 Verified fixes (`HH-01` through `HH-30`), open technical gaps, brand alignment gaps, and proposed mitigations across the HansOnHub CLI (`hansonhub`), local daemon, browser runtime, Cloudflare relay, Supabase control plane, Guest Console, Executor bridge, and BYO tunnels. Actionable tasks live in [delivery checklist](checklist.md).
 
+## December 15 sibling audit
+
+Reviewed the `feat/hub-global-controls-and-icons` working copy at `b9bdfe1` alongside the cloud working copy at `9930123`. The review included uncommitted Hub controls, wildcard policies, capability rules, and the rebuilt portals. [Active roadmap](checklist.md#active-roadmap-to-do-items)
+
+### P1
+
+#### HH-42 · Proposal decisions change permissions and settings outside the request
+
+The shared portal commits a site decision for the requesting client, then writes the chosen tier for other clients. Its setting handler commits a profile or machine decision and follows it with a Hub-wide update. A failure in the second write leaves the first decision committed while the UI reports a failed save. Keep each decision within its requested scope and make any broader change a separate, explicit operation. Regression coverage should include another client on the same site, another profile, and another machine. [Site decision](../portal/src/App.tsx#L817) · [Setting decision](../portal/src/App.tsx#L876) · [Guest bulk change](../portal/src/adapters/local.ts#L351)
+
+```diff
+  await adapter.decideSettingProposal(proposal.id, decision);
+- if (decision === "approved") {
+-   if (proposal.setting === "autoLaunch") {
+-     await adapter.setHubControls({ autoLaunch: proposal.requestedValue });
+-   } else if (proposal.setting === "stagingEnabled") {
+-     await adapter.setHubControls({ fileStaging: proposal.requestedValue });
+-   } else if (proposal.setting === "keepAwake") {
+-     await adapter.setHubControls({ keepAwake: proposal.requestedValue });
+-   }
+- }
+```
+
+#### HH-43 · Grouped policy edits overwrite individual client rules
+
+Reviewed rows combine multiple clients' modes and capability rules. The capability editor writes the combined mode and rules to each client, so a scoped edit can change another client's base mode and exceptions. Domain conversion reuses that combined grant, drops expiry, and commits the replacement and source revocations separately. Wildcard lookups also sort overlapping matches by modification time, so editing a broader rule can change which restriction applies. Patch each policy's selected fields, preserve expiry, convert scopes transactionally, and resolve wildcards by documented specificity. [Row aggregation](../portal/src/utils/workspace.ts#L172) · [Capability save and scope conversion](../portal/src/App.tsx#L704) · [Wildcard lookup](../src/core/store.ts#L839)
+
+```diff
+- interactMode: row.interactMode,
+- actionRules: payload.actionRules,
++ interactMode: matched.interactMode,
++ actionRules: applyCapabilityPatch(matched.actionRules, changedCategories),
+```
+
+#### HH-44 · Staged reads differ across transports and lack capture ownership
+
+A real stdio MCP call with a staged fixture returned `INTERNAL_ERROR` because the stdio constructor has no staging home. The maximum raw chunk also fills the Free Relay response budget in base64 before MCP adds JSON framing. The read tool authorizes profile visibility, while staged captures carry no client or origin provenance for applying a narrower read decision. Thread the existing home into stdio, size chunks for the serialized transport envelope, and authorize listing and reads against stored provenance. Exercise the same fixture through stdio, HTTP, and Free Relay. [Stdio constructor](../src/server/mcp-stdio.ts#L11) · [Read tool](../src/server/mcp-tools.ts#L1118) · [Capture storage](../src/browser/staging.ts#L194) · [Chunk size](../src/browser/staging.ts#L350) · [Relay response cap](../relay/src/node-relay-do.ts#L471)
+
+#### HH-45 · Upload approval and execution use different file inputs
+
+Approval hashing and execution use different precedence for legacy and multi-file upload arguments. An approval therefore may bind a different input from the ordered file list used by execution. Normalize upload arguments once, reject conflicting forms, and use the same structured file list for authorization and execution. Cover single-file and multi-file approvals and preserve legacy callers that send one valid form. [Approval binding](../src/browser/page-ops.ts#L1313) · [File selection](../src/browser/page-ops.ts#L1661)
+
+#### HH-46 · Portal identity changes can skip their first refresh
+
+Sign-in and the authenticated environment switch use a refresh that returns early if a load is already in flight. The adapter correctly retires the older response, but that can leave the portal displaying the previous environment or staying on sign-in with no automatic polling. Invalidate the old generation on identity change, start a forced load, and reset stale identity-specific UI state. Cover sign-in and QA/production switching with a delayed preceding load. [Refresh guard](../portal/src/App.tsx#L382) · [Sign-in](../portal/src/App.tsx#L589) · [Environment switch](../portal/src/App.tsx#L1136)
+
+### P2
+
+#### HH-47 · Service-manager behavior differs from CLI stop semantics
+
+The macOS agent uses unconditional `KeepAlive`, so it can restart after a successful operator stop. The Linux unit leaves systemd's default control-group shutdown behavior in effect. Chromium is detached by the launcher but remains in the service group, so stopping the unit can terminate browsers that the daemon expects to reattach. Align launchd's restart condition with the watchdog exit and give managed browsers an explicit lifetime outside the daemon unit. Verify installed stop and recycle on macOS and Linux. [Service templates](../src/cli/service.ts#L117) · [Chromium launcher](../src/browser/launcher.ts#L559) · [Apple launchd](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html) · [systemd KillMode](https://www.freedesktop.org/software/systemd/man/latest/systemd.kill.html)
+
+#### HH-48 · Chromium download size rejection timed out in the full suite
+
+The full Windows suite observed a timeout waiting for a download where the test expected `DOWNLOAD_TOO_LARGE`. The same file passed in isolation. The failing path waits for the response-stage CDP interceptor or native download notification. Instrument those outcomes and confirm repeated small and oversized captures under each CI browser before tuning timeouts. This differs from the prior teardown lock. [Size assertion](../tests/unit/browser/hardening-and-staging.test.ts#L451) · [Response-stage capture](../src/browser/interceptor.ts#L995)
+
+#### HH-49 · Portal polling reloads the full account bundle
+
+A visible signed-in tab can refresh every five seconds. One hosted snapshot requests auth settings, account and machine state, policies, request lists, analytics, and a retention sweep before optional fallback requests. This can reach about 250 requests per minute per tab. Give requests and node status their own polling path, refresh slower resources on demand, and bound and cancel superseded loads. [Poll schedule](../portal/src/App.tsx#L417) · [Hosted snapshot](../portal/src/adapters/cloud.ts#L679)
+
+### P3
+
+#### HH-50 · A blocked search result loses focus when its highlight ends
+
+Selecting a blocked result opens its disclosure via a transient highlight. Clearing that highlight closes the disclosure and can hide the focused result. Keep the disclosure open after keyboard navigation until the user closes it. [Highlight timer](../portal/src/App.tsx#L543) · [Blocked disclosure](../portal/src/components/ProfilePolicies.tsx#L752)
+
+### Verification and prior findings
+
+Lint, root, portal and relay type checks, CLI bundle, standalone Windows executable, npm pack manifest, and Wrangler dry run passed. Fresh Guest and hosted builds matched all six portal files. Both real Chromium E2E tests passed. The first full suite passed 209 of 210 tests after the download timeout. The affected file passed in isolation, and the second full run passed all 210 tests.
+
+The direct policy PATCH, adapter refresh and approval checks, Pending tab behavior, and combobox improvements from the first audit are present. HH-42, HH-43, HH-46, and HH-50 cover distinct paths introduced or exposed by the current UI. Windows Script Host preserved both Unicode fixture paths and forwarded the watchdog exit code. The original Windows SPA teardown ran successfully in this pass.
+
+Executor confirmed the existing beta.5 connection and live relay synchronization. It had zero visible profiles for that client, so authenticated site use, fresh OAuth consent, and full hardware onboarding remain open. Recovery after a lost pairing rotation response or keychain failure also remains open in the [rollout checklist](checklist.md#phase-1-pre-launch-blockers-live-oauth-verification-and-relay-benchmarks).
+
 ## Sibling project audit (Resolved in `v0.1.0-beta.4`)
 
-All 10 findings from the sibling project audit (`HH-32` through `HH-41`) have been implemented and verified (`197/197` unit tests, `2/2` real-Chromium E2E tests, `eslint`, `tsc --noEmit`, `portal` + `relay` typechecks, and CLI + Portal builds).
+The beta.4 changes below addressed the original reports `HH-32` through `HH-41`. Follow-up findings and remaining verification are in the [December 15 audit](#december-15-sibling-audit).
 
 - **HH-32 (Live relay credential rotation)**: Added `NodeRelayClient.replacePairingSecret` with cumulative redaction and reconnect, called from `DaemonServer` `onSecretRotated` only after keychain persistence succeeds, with scrubbed error auditing on persistence failure.
 - **HH-33 (Portal single-flight refresh & generation guards)**: Added `StaleSessionError`, monotonic `sessionGeneration` in [cloud.ts](../portal/src/adapters/cloud.ts), single-flight `refreshSessionOnce` retry on `401`, and `refreshSeqRef` commit guards in [App.tsx](../portal/src/App.tsx).
