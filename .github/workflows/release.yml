@@ -27,6 +27,7 @@ jobs:
           version="$(node -p "require('./package.json').version")"
           test "$GITHUB_REF_NAME" = "v$version"
           bun install --frozen-lockfile
+          bun install --frozen-lockfile --cwd portal
           archive="$(npm pack --silent --pack-destination "$RUNNER_TEMP" | tail -n 1)"
           cd "$(mktemp -d)"
           npm install --no-audit --no-fund "$RUNNER_TEMP/$archive"
@@ -57,11 +58,15 @@ jobs:
           bun-version: latest
 
       - name: Install dependencies
-        run: bun install --frozen-lockfile
+        shell: bash
+        run: |
+          bun install --frozen-lockfile
+          bun install --frozen-lockfile --cwd portal
 
       - name: Compile standalone binary
         shell: bash
         run: |
+          bun run build:portal
           mkdir -p release-artifacts
           bun build src/cli/index.ts --compile --outfile "release-artifacts/${{ matrix.asset_name }}"
 
@@ -146,7 +151,10 @@ jobs:
           bun-version: latest
 
       - name: Install build dependencies
-        run: bun install --frozen-lockfile
+        shell: bash
+        run: |
+          bun install --frozen-lockfile
+          bun install --frozen-lockfile --cwd portal
 
       - name: Publish @hansonhub/cli with provenance
         shell: bash
