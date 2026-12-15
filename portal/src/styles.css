@@ -3218,15 +3218,20 @@ summary:focus-visible,
   position: relative;
   overflow: hidden;
   border-radius: var(--radius-md);
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-strong);
   background:
     radial-gradient(
-      color-mix(in srgb, var(--ink) 4.5%, transparent) 1px,
+      circle at 100% 0%,
+      color-mix(in srgb, var(--accent) 12%, transparent) 0%,
+      transparent 52%
+    ),
+    radial-gradient(
+      color-mix(in srgb, var(--ink) 7%, transparent) 1px,
       transparent 1px
     ),
-    linear-gradient(160deg, var(--surface) 0%, var(--well-bg) 100%);
-  background-size: 14px 14px, 100% 100%;
-  box-shadow: var(--shadow-sm), var(--specular-inset);
+    linear-gradient(155deg, var(--surface-elevated), var(--surface) 58%, var(--well-bg));
+  background-size: 100% 100%, 14px 14px, 100% 100%;
+  box-shadow: var(--shadow-md), var(--specular-inset);
   padding: 20px;
   display: flex;
   flex-direction: column;
@@ -3240,9 +3245,9 @@ summary:focus-visible,
   top: 0;
   left: 14%;
   right: 14%;
-  height: 1px;
-  background: linear-gradient(90deg, transparent, var(--specular-rim), transparent);
-  opacity: 0.65;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  opacity: 0.78;
   pointer-events: none;
 }
 
@@ -3283,8 +3288,8 @@ summary:focus-visible,
   color: var(--ink);
   padding: 3px 9px;
   border-radius: 999px;
-  border: 1px solid var(--line-strong);
-  background: var(--surface-alt);
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--line));
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface-alt));
 }
 
 .pass-serial {
@@ -3304,8 +3309,12 @@ summary:focus-visible,
   width: 52px;
   height: 52px;
   border-radius: 12px;
-  border: 1px solid var(--line-strong);
-  background: var(--surface-alt);
+  border: 1px solid color-mix(in srgb, var(--accent) 38%, var(--line-strong));
+  background: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--accent) 16%, var(--surface-elevated)),
+    var(--surface-alt)
+  );
   display: inline-flex;
   align-items: center;
   justify-content: center;
