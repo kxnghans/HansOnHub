@@ -270,6 +270,22 @@ export function openDatabase(dbPath: string): Database {
     db.exec(`CREATE INDEX IF NOT EXISTS idx_policy_change_status
       ON policy_change_requests (status, expires_at);`);
 
+    db.exec(`CREATE TABLE IF NOT EXISTS setting_change_requests (
+      id TEXT PRIMARY KEY,
+      client_id TEXT NOT NULL,
+      setting TEXT NOT NULL CHECK (setting IN ('autoLaunch', 'telemetry_enabled')),
+      profile_id TEXT,
+      requested_value INTEGER NOT NULL CHECK (requested_value IN (0, 1)),
+      reason TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied', 'expired')),
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      decided_at TEXT
+    );`);
+
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_setting_change_status
+      ON setting_change_requests (status, expires_at);`);
+
     // Telemetry and pause state default to off (0) on every fresh local node.
     db.query(
       `INSERT OR IGNORE INTO node_settings (id, telemetry_enabled, paused, default_action_rules_json, updated_at)

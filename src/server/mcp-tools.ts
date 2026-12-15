@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { z } from "zod";
 import packageJson from "../../package.json";
 import {
   HansonError,
@@ -7,6 +8,8 @@ import {
   NavigateInputSchema,
   ReadPageInputSchema,
   RequestPolicyChangeInputSchema,
+  RequestSettingChangeInputSchema,
+  SETTING_CHANGE_TARGETS,
   ScreenshotInputSchema,
   SessionStatusInputSchema,
   isHansonError,
@@ -18,6 +21,7 @@ import {
   type IStateStore,
   type InteractAction,
   type InteractActionType,
+  type RelayStatusSummary,
   type WriteApprovalRecord,
 } from "../contracts/index.ts";
 
@@ -25,12 +29,28 @@ const DEFAULT_MAX_TEXT_CHARS = 16_384;
 const DEFAULT_MAX_SNAPSHOT_CHARS = 16_384;
 const MCP_SERVER_VERSION: string = packageJson.version;
 
+export interface McpDiagnosticsContext {
+  nodeId: string | null;
+  startedAt: string | null;
+  relayStatus: RelayStatusSummary;
+  cloudSync: {
+    enabled: boolean;
+    running: boolean;
+    nodeId: string | null;
+    lastSyncedAt: string | null;
+    lastError: string | null;
+    syncGap: boolean;
+    syncGapHint: string | null;
+  } | null;
+}
+
 export interface McpToolsOptions {
   clientId: string;
   store: IStateStore;
   policy: IPolicyEvaluator;
   browser: IBrowserRuntime;
   dashboardBaseUrl?: string;
+  getDiagnosticsContext?: () => McpDiagnosticsContext;
   onApprovalCreated?: (approval: WriteApprovalRecord) => void;
 }
 
@@ -164,7 +184,27 @@ function handleToolError(params: {
  * Build a client-scoped MCP server exposing only the 6 lean, policy-enforced browser tools.
  */
 export function createMcpServerForClient(options: McpToolsOptions): McpServer {
-  const { clientId, store, policy, browser, dashboardBaseUrl, onApprovalCreated } = options;
+  const {
+    clientId,
+    store,
+    policy,
+    browser,
+    dashboardBaseUrl,
+    getDiagnosticsContext,
+    onApprovalCreated,
+  } = options;
+
+  const resolveProposalUrl = (kind: "policy" | "setting", proposalId: string): string => {
+    const cloudEnabled = getDiagnosticsContext?.().cloudSync?.enabled === true;
+    if (cloudEnabled) {
+      return "https://hansonhub.dev/portal/";
+    }
+    if (dashboardBaseUrl) {
+      const param = kind === "policy" ? "proposal" : "settingProposal";
+      return `${dashboardBaseUrl}/?${param}=${encodeURIComponent(proposalId)}`;
+    }
+    return "https://hansonhub.dev/portal/";
+  };
 
   /** Emit a non-blocking notification when a pending write approval is created. */
   const notifyApprovalCreated = (approvalId: string | null | undefined): void => {
@@ -243,6 +283,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       description:
         "List dedicated browser profiles visible to this MCP client with granted origins and running state.",
       inputSchema: {},
+      annotations: { readOnlyHint: true },
     },
     async () => {
       try {
@@ -358,6 +399,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       description:
         "Check whether a dedicated browser profile session is authenticated, needs re-authentication, or is stopped.",
       inputSchema: SessionStatusInputSchema.shape,
+      annotations: { readOnlyHint: true },
     },
     async (args) => {
       const originHint = args.origin ?? null;
@@ -477,6 +519,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       description:
         "Return bounded text and optional accessibility snapshot from this client's current approved page.",
       inputSchema: ReadPageInputSchema.shape,
+      annotations: { readOnlyHint: true },
     },
     async (args) => {
       try {
@@ -546,6 +589,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       description:
         "Capture a bounded screenshot of this client's current approved browser tab.",
       inputSchema: ScreenshotInputSchema.shape,
+      annotations: { readOnlyHint: true },
     },
     async (args) => {
       try {
@@ -751,6 +795,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       try {
         assertActiveClient();
         const parsed = RequestPolicyChangeInputSchema.parse(args);
+        const diag = getDiagnosticsContext?.();
         const proposal = store.createPolicyChangeRequest?.({
           clientId,
           profileId: parsed.profileId,
@@ -759,6 +804,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           requestedTier: parsed.requestedTier,
           reason: parsed.reason,
           ttlSeconds: parsed.ttlSeconds,
+          nodeId: diag?.nodeId ?? null,
         });
 
         if (!proposal) {
@@ -782,9 +828,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           actionCategory: proposal.actionCategory,
           requestedTier: proposal.requestedTier,
           expiresAt: proposal.expiresAt,
-          approvalUrl: options.dashboardBaseUrl
-            ? `${options.dashboardBaseUrl}/?proposal=${encodeURIComponent(proposal.id)}`
-            : "https://hansonhub.dev/portal",
+          approvalUrl: resolveProposalUrl("policy", proposal.id),
           message:
             "Policy change proposal created. A human operator must approve or deny it out-of-band before any permission changes.",
         });
@@ -796,6 +840,224 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           profileId: typeof args.profileId === "string" ? args.profileId : null,
           action: "mcp.request_policy_change",
           origin: safeOriginFromUrl(typeof args.origin === "string" ? args.origin : null),
+        });
+      }
+    }
+  );
+
+  // Read-only Control Portal diagnostics advisor: sanitized runtime, profile, cascade, blocked-origin,
+  // and pending proposal view scoped strictly to this client with zero tokens, cookies, or local paths.
+  server.registerTool(
+    "node_diagnostics",
+    {
+      title: "Node Diagnostics",
+      description:
+        "Inspect sanitized node health, relay/cloud sync status, client-visible profiles, blocked companion origins, active policy cascade rules, pending proposals, and recent client-scoped audit entries.",
+      inputSchema: {
+        auditLimit: z.number().int().min(1).max(50).optional(),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async (args) => {
+      try {
+        const client = assertActiveClient();
+        const auditLimit =
+          typeof args.auditLimit === "number" && Number.isFinite(args.auditLimit)
+            ? Math.max(1, Math.min(50, Math.floor(args.auditLimit)))
+            : 20;
+
+        const diag = getDiagnosticsContext?.() ?? null;
+        const settings = store.getSettings();
+        const policies = store.listPolicies({ clientId, activeOnly: true });
+        const activeIds = new Set(await browser.listActiveProfileIds());
+
+        const policyOriginsByProfile = new Map<string, string[]>();
+        for (const grant of policies) {
+          if (!grant.readAllowed && grant.interactMode === "deny") {
+            continue;
+          }
+          const list = policyOriginsByProfile.get(grant.profileId) ?? [];
+          list.push(grant.origin);
+          policyOriginsByProfile.set(grant.profileId, list);
+        }
+
+        const visibleProfileIds = new Set<string>(policyOriginsByProfile.keys());
+        if (client.scopeMode === "all_non_protected") {
+          for (const candidate of store.listProfiles()) {
+            if (candidate.isProtected !== true) {
+              visibleProfileIds.add(candidate.id);
+            }
+          }
+        }
+
+        const profiles = [...visibleProfileIds]
+          .map((profileId) => store.getProfile(profileId))
+          .filter((profile): profile is NonNullable<typeof profile> => profile !== null)
+          .map((profile) => ({
+            profileId: profile.id,
+            name: profile.name,
+            browserRunning: activeIds.has(profile.id),
+            autoLaunch: profile.autoLaunch === true,
+            isProtected: profile.isProtected === true,
+            browseMode: profile.browseMode ?? "locked",
+            stagingEnabled: profile.stagingEnabled === true,
+            grantedOriginsCount: policyOriginsByProfile.get(profile.id)?.length ?? 0,
+          }));
+
+        const cascadeRules = (store.listPolicyCascadeRules?.({ activeOnly: true }) ?? [])
+          .filter((rule) => rule.nodeId === null || rule.nodeId === (diag?.nodeId ?? null))
+          .map((rule) => ({
+            id: rule.id,
+            scopeLevel: rule.scopeLevel,
+            nodeId: rule.nodeId,
+            profileId: rule.profileId,
+            origin: rule.origin,
+            actionCategory: rule.actionCategory,
+            tier: rule.tier,
+            locked: rule.locked,
+            note: rule.note,
+          }));
+
+        const blockedOrigins = (browser.listBlockedOrigins?.({ clientId }) ?? []).map((entry) => ({
+          profileId: entry.profileId,
+          origin: entry.origin,
+          resourceTypes: entry.resourceTypes,
+          count: entry.count,
+          lastSeenAt: entry.lastSeenAt,
+        }));
+
+        const pendingPolicyProposals = (
+          store.listPolicyChangeRequests?.({ status: "pending" }) ?? []
+        ).filter((item) => item.clientId === clientId);
+        const pendingSettingProposals = (
+          store.listSettingChangeRequests?.({ status: "pending" }) ?? []
+        ).filter((item) => item.clientId === clientId);
+
+        const recentAudit = store
+          .listAudit(50)
+          .filter((entry) => entry.clientId === clientId || entry.clientId === null)
+          .slice(0, auditLimit)
+          .map((entry) => ({
+            id: entry.id,
+            ts: entry.ts,
+            profileId: entry.profileId,
+            action: entry.action,
+            origin: entry.origin,
+            decision: entry.decision,
+            reasonCode: entry.reasonCode,
+          }));
+
+        store.appendAudit({
+          clientId,
+          profileId: null,
+          action: "mcp.node_diagnostics",
+          origin: null,
+          decision: "allow",
+          reasonCode: "OK",
+        });
+
+        return jsonTextResult({
+          client: {
+            id: client.id,
+            name: client.name,
+            scopeMode: client.scopeMode ?? "none",
+          },
+          node: {
+            nodeId: diag?.nodeId ?? null,
+            version: MCP_SERVER_VERSION,
+            startedAt: diag?.startedAt ?? null,
+            telemetryEnabled: settings.telemetryEnabled,
+            paused: settings.paused,
+            defaultActionRules: settings.defaultActionRules,
+          },
+          relay: diag?.relayStatus ?? null,
+          cloudSync: diag?.cloudSync ?? { enabled: false },
+          profiles,
+          cascadeRules,
+          blockedOrigins,
+          pendingProposals: {
+            policyChanges: pendingPolicyProposals,
+            settingChanges: pendingSettingProposals,
+          },
+          recentAudit,
+          portalUrl: diag?.cloudSync?.enabled
+            ? "https://hansonhub.dev/portal/"
+            : (dashboardBaseUrl ?? "http://127.0.0.1:4321"),
+        });
+      } catch (err) {
+        return handleToolError({
+          err,
+          store,
+          clientId,
+          profileId: null,
+          action: "mcp.node_diagnostics",
+          origin: null,
+        });
+      }
+    }
+  );
+
+  // Propose-only node/profile setting change (autoLaunch, telemetry_enabled).
+  // Never mutates settings directly; a human operator must approve in Portal or Local Console.
+  server.registerTool(
+    "request_setting_change",
+    {
+      title: "Request Setting Change",
+      description:
+        "Submit a pending node/profile setting change proposal (autoLaunch or telemetry_enabled) for out-of-band human confirmation. Never modifies settings directly.",
+      inputSchema: {
+        setting: z.enum(SETTING_CHANGE_TARGETS),
+        profileId: z.string().trim().min(1).max(120).nullable().optional(),
+        requestedValue: z.boolean(),
+        reason: z.string().trim().min(3).max(240),
+        ttlSeconds: z.number().int().min(60).max(3600).optional(),
+      },
+    },
+    async (args) => {
+      try {
+        assertActiveClient();
+        const parsed = RequestSettingChangeInputSchema.parse(args);
+        const proposal = store.createSettingChangeRequest?.({
+          clientId,
+          setting: parsed.setting,
+          profileId: parsed.profileId ?? null,
+          requestedValue: parsed.requestedValue,
+          reason: parsed.reason,
+          ttlSeconds: parsed.ttlSeconds,
+        });
+
+        if (!proposal) {
+          throw new HansonError("INTERNAL_ERROR", "Setting proposal store is unavailable");
+        }
+
+        store.appendAudit({
+          clientId,
+          profileId: proposal.profileId,
+          origin: null,
+          action: "mcp.request_setting_change",
+          decision: "pending_approval",
+          reasonCode: "SETTING_PROPOSAL_CREATED",
+        });
+
+        return jsonTextResult({
+          proposalId: proposal.id,
+          status: proposal.status,
+          setting: proposal.setting,
+          profileId: proposal.profileId,
+          requestedValue: proposal.requestedValue,
+          expiresAt: proposal.expiresAt,
+          approvalUrl: resolveProposalUrl("setting", proposal.id),
+          message:
+            "Setting change proposal created. A human operator must approve or deny it out-of-band before any setting changes.",
+        });
+      } catch (err) {
+        return handleToolError({
+          err,
+          store,
+          clientId,
+          profileId: typeof args.profileId === "string" ? args.profileId : null,
+          action: "mcp.request_setting_change",
+          origin: null,
         });
       }
     }

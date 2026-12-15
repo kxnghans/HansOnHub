@@ -12,7 +12,7 @@ import {
   type WriteApprovalRecord,
 } from "../contracts/index.ts";
 import { extractBearerToken, jsonResponse } from "./http.ts";
-import { createMcpServerForClient } from "./mcp-tools.ts";
+import { createMcpServerForClient, type McpDiagnosticsContext } from "./mcp-tools.ts";
 
 const MCP_SESSION_HEADER = "mcp-session-id";
 const ALLOWED_MCP_METHODS = new Set(["POST", "GET", "DELETE"]);
@@ -32,6 +32,7 @@ export interface McpHttpHandlerOptions {
   policy: IPolicyEvaluator;
   browser: IBrowserRuntime;
   dashboardBaseUrl?: string;
+  getDiagnosticsContext?: () => McpDiagnosticsContext;
   onApprovalCreated?: (approval: WriteApprovalRecord) => void;
 }
 
@@ -92,7 +93,8 @@ function withImmediateSseFlush(response: Response): Response {
 }
 
 export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHandler {
-  const { store, policy, browser, dashboardBaseUrl, onApprovalCreated } = options;
+  const { store, policy, browser, dashboardBaseUrl, getDiagnosticsContext, onApprovalCreated } =
+    options;
   const sessions = new Map<string, BoundMcpSession>();
 
   const closeSessionResources = async (session: BoundMcpSession): Promise<void> => {
@@ -268,6 +270,7 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       policy,
       browser,
       dashboardBaseUrl,
+      getDiagnosticsContext,
       onApprovalCreated,
     });
 

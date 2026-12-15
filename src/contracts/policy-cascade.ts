@@ -135,6 +135,40 @@ export const RequestPolicyChangeInputSchema = z.object({
   ttlSeconds: z.number().int().min(60).max(3600).optional(),
 });
 
+export const SETTING_CHANGE_TARGETS = ["autoLaunch", "telemetry_enabled"] as const;
+export type SettingChangeTarget = (typeof SETTING_CHANGE_TARGETS)[number];
+
+export interface SettingChangeRequestRecord {
+  id: string;
+  clientId: string;
+  setting: SettingChangeTarget;
+  profileId: string | null;
+  requestedValue: boolean;
+  reason: string;
+  status: PolicyChangeRequestStatus;
+  createdAt: string;
+  expiresAt: string;
+  decidedAt: string | null;
+}
+
+export const RequestSettingChangeInputSchema = z
+  .object({
+    setting: z.enum(SETTING_CHANGE_TARGETS),
+    profileId: z.string().trim().min(1).max(120).nullable().optional(),
+    requestedValue: z.boolean(),
+    reason: z.string().trim().min(3).max(240),
+    ttlSeconds: z.number().int().min(60).max(3600).optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.setting === "autoLaunch" && (!val.profileId || val.profileId.trim().length === 0)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["profileId"],
+        message: "profileId is required when proposing an autoLaunch setting change",
+      });
+    }
+  });
+
 function ruleMatchesContext(rule: PolicyCascadeRule, ctx: PolicyCascadeContext): boolean {
   if (rule.revokedAt !== null) {
     return false;

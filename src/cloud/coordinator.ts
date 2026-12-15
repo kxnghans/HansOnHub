@@ -1,5 +1,5 @@
 import os from "node:os";
-import type { CloudConfig, CloudRemotePolicy } from "../contracts/cloud";
+import type { CloudCascadeRule, CloudConfig, CloudRemotePolicy } from "../contracts/cloud";
 import type { IBrowserRuntime, IStateStore } from "../contracts/interfaces";
 import { HansonError, SafeIdentifierSchema } from "../contracts/schemas";
 import type { BlockedOriginSummary } from "../contracts/types";
@@ -274,6 +274,14 @@ export class CloudSyncCoordinator {
         this.accessToken,
         this.config.nodeId
       );
+      const proposalDecisions = await this.client.pullPolicyProposalDecisions(
+        this.accessToken,
+        this.config.nodeId
+      );
+      const cascadeRules = await this.client.pullPolicyCascadeRules(
+        this.accessToken,
+        this.config.nodeId
+      );
 
       let applied = 0;
       for (const decision of decisions) {
@@ -306,6 +314,52 @@ export class CloudSyncCoordinator {
         }
       }
 
+      // Reconcile out-of-band cloud policy proposal decisions before pushing local pending/expired proposals.
+      if (this.store.listPolicyChangeRequests && this.store.decidePolicyChangeRequest) {
+        const pendingById = new Map(
+          this.store.listPolicyChangeRequests({ status: "pending" }).map((item) => [item.id, item])
+        );
+        for (const proposalDecision of proposalDecisions) {
+          const localProposal = pendingById.get(proposalDecision.id);
+          if (!localProposal) {
+            continue;
+          }
+          if (
+            localProposal.clientId !== proposalDecision.clientId ||
+            localProposal.profileId !== proposalDecision.profileId ||
+            localProposal.origin !== proposalDecision.origin
+          ) {
+            continue;
+          }
+          try {
+            this.store.decidePolicyChangeRequest(proposalDecision.id, proposalDecision.status);
+            this.store.appendAudit({
+              clientId: localProposal.clientId,
+              profileId: localProposal.profileId,
+              origin: localProposal.origin,
+              action: "cloud.policy_proposal.reconcile",
+              decision: proposalDecision.status === "approved" ? "allow" : "deny",
+              reasonCode: "CLOUD_PROPOSAL_DECIDED",
+            });
+            applied += 1;
+          } catch {
+            // Proposal may have expired or been decided concurrently; ignore safely.
+          }
+        }
+
+        const localProposals = this.store.listPolicyChangeRequests();
+        const pushable = localProposals.filter(
+          (item) => item.status === "pending" || item.status === "expired"
+        );
+        if (pushable.length > 0) {
+          await this.client.pushPolicyChangeRequests(
+            this.accessToken,
+            pushable,
+            this.config.nodeId
+          );
+        }
+      }
+
       // Older portals could write multiple IDs for a tuple. Reconcile once, with a
       // revocation winning ties, and never mirror a cloud-owned row back under a new ID.
       const grants = new Map<string, CloudRemotePolicy>();
@@ -314,7 +368,9 @@ export class CloudSyncCoordinator {
         const prior = grants.get(key);
         if (!prior || prior.updatedAt !== row.updatedAt || row.revokedAt) grants.set(key, row);
       }
-      const appliedPolicies = this.reconcileRemotePolicies([...grants.values()]);
+      const appliedPolicies =
+        this.reconcileRemotePolicies([...grants.values()]) +
+        this.reconcilePolicyCascadeRules(cascadeRules);
 
       const snapshot = await this.buildRawSnapshot(this.config.nodeId, grants);
       const pushResult = await this.client.pushPaginatedMetadataSnapshots(
@@ -466,6 +522,77 @@ export class CloudSyncCoordinator {
         applied += 1;
       } catch {
         // Skip invalid or concurrently modified rows without breaking the sync loop.
+      }
+    }
+
+    return applied;
+  }
+
+  /**
+   * Reconcile 5-level deny-wins policy cascade rules from the cloud control plane into local SQLite.
+   */
+  private reconcilePolicyCascadeRules(rules: readonly CloudCascadeRule[]): number {
+    if (!this.store.listPolicyCascadeRules || !this.store.upsertPolicyCascadeRule || !this.store.revokePolicyCascadeRule) {
+      return 0;
+    }
+
+    const existingActiveById = new Map(
+      this.store.listPolicyCascadeRules({ activeOnly: true }).map((rule) => [rule.id, rule])
+    );
+    let applied = 0;
+
+    for (const remote of rules) {
+      const existing = existingActiveById.get(remote.id);
+      if (remote.revokedAt !== null) {
+        if (existing && this.store.revokePolicyCascadeRule(remote.id)) {
+          this.store.appendAudit({
+            profileId: remote.profileId ?? undefined,
+            origin: remote.origin ?? undefined,
+            action: "cloud.cascade_rule.revoke",
+            decision: "allow",
+            reasonCode: "CLOUD_CASCADE_REVOKED",
+          });
+          applied += 1;
+        }
+        continue;
+      }
+
+      const alreadyMatches =
+        existing !== undefined &&
+        existing.scopeLevel === remote.scopeLevel &&
+        existing.nodeId === remote.nodeId &&
+        existing.profileId === remote.profileId &&
+        existing.origin === remote.origin &&
+        existing.actionCategory === remote.actionCategory &&
+        existing.tier === remote.tier &&
+        existing.locked === remote.locked &&
+        (existing.note ?? null) === (remote.note ?? null);
+      if (alreadyMatches) {
+        continue;
+      }
+
+      try {
+        this.store.upsertPolicyCascadeRule({
+          id: remote.id,
+          scopeLevel: remote.scopeLevel,
+          nodeId: remote.nodeId,
+          profileId: remote.profileId,
+          origin: remote.origin,
+          actionCategory: remote.actionCategory,
+          tier: remote.tier,
+          locked: remote.locked,
+          note: remote.note ?? null,
+        });
+        this.store.appendAudit({
+          profileId: remote.profileId ?? undefined,
+          origin: remote.origin ?? undefined,
+          action: "cloud.cascade_rule.upsert",
+          decision: "allow",
+          reasonCode: "CLOUD_CASCADE_SYNCED",
+        });
+        applied += 1;
+      } catch {
+        // Ignore invalid/out-of-scope cascade rows without breaking sync cadence.
       }
     }
 

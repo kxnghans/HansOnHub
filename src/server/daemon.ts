@@ -241,6 +241,26 @@ export class DaemonServer implements IDaemonServer {
       policy: this.policy,
       browser: this.browser,
       dashboardBaseUrl,
+      getDiagnosticsContext: () => {
+        const relayStatus = this.getRelayStatus();
+        const cloudStatus = this.getCloudSyncStatus();
+        return {
+          nodeId: cloudStatus?.nodeId ?? relayStatus.nodeId,
+          startedAt: this.startedAt,
+          relayStatus,
+          cloudSync: cloudStatus
+            ? {
+                enabled: cloudStatus.enabled,
+                running: cloudStatus.running,
+                nodeId: cloudStatus.nodeId,
+                lastSyncedAt: cloudStatus.lastSyncedAt,
+                lastError: cloudStatus.lastError,
+                syncGap: cloudStatus.syncGap,
+                syncGapHint: cloudStatus.syncGapHint,
+              }
+            : null,
+        };
+      },
       ...(this.approvalWebhookUrl
         ? {
             onApprovalCreated: (approval) => {

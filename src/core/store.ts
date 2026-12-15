@@ -25,6 +25,8 @@ import type {
   PolicyCascadeRule,
   PolicyChangeRequestRecord,
   PolicyChangeRequestStatus,
+  SettingChangeRequestRecord,
+  SettingChangeTarget,
 } from "../contracts/policy-cascade";
 import type {
   ActionCategory,
@@ -1661,6 +1663,211 @@ export class SqliteStateStore implements IStateStore {
         origin: row.origin,
         actionCategory: row.action_category,
         requestedTier: row.requested_tier,
+        reason: row.reason,
+        status: decision,
+        createdAt: row.created_at,
+        expiresAt: row.expires_at,
+        decidedAt: now,
+      };
+    });
+
+    return decideTx();
+  }
+
+  public listSettingChangeRequests(filter?: {
+    status?: PolicyChangeRequestStatus;
+  }): SettingChangeRequestRecord[] {
+    const now = nowIso();
+    this.db
+      .query(
+        `UPDATE setting_change_requests
+         SET status = 'expired'
+         WHERE status = 'pending' AND expires_at <= ?`
+      )
+      .run(now);
+
+    const where = filter?.status ? "WHERE status = ?" : "";
+    const params = filter?.status ? [filter.status] : [];
+    const rows = this.db
+      .query<
+        {
+          id: string;
+          client_id: string;
+          setting: SettingChangeTarget;
+          profile_id: string | null;
+          requested_value: number;
+          reason: string;
+          status: PolicyChangeRequestStatus;
+          created_at: string;
+          expires_at: string;
+          decided_at: string | null;
+        },
+        string[]
+      >(
+        `SELECT id, client_id, setting, profile_id, requested_value,
+                reason, status, created_at, expires_at, decided_at
+         FROM setting_change_requests
+         ${where}
+         ORDER BY created_at DESC`
+      )
+      .all(...params);
+
+    return rows.map((row) => ({
+      id: row.id,
+      clientId: row.client_id,
+      setting: row.setting,
+      profileId: row.profile_id,
+      requestedValue: row.requested_value === 1,
+      reason: row.reason,
+      status: row.status,
+      createdAt: row.created_at,
+      expiresAt: row.expires_at,
+      decidedAt: row.decided_at,
+    }));
+  }
+
+  public createSettingChangeRequest(params: {
+    clientId: string;
+    setting: SettingChangeTarget;
+    profileId?: string | null;
+    requestedValue: boolean;
+    reason: string;
+    ttlSeconds?: number;
+  }): SettingChangeRequestRecord {
+    const client = this.getClient(params.clientId);
+    if (!client) {
+      throw new HansonError("CLIENT_NOT_FOUND", `Client '${params.clientId}' not found`);
+    }
+
+    let resolvedProfileId: string | null = null;
+    if (params.setting === "autoLaunch") {
+      if (!params.profileId || params.profileId.trim().length === 0) {
+        throw new HansonError(
+          "VALIDATION_ERROR",
+          "profileId is required when proposing an autoLaunch setting change"
+        );
+      }
+      const profile = this.getProfile(params.profileId);
+      if (!profile) {
+        throw new HansonError("PROFILE_NOT_FOUND", `Profile '${params.profileId}' not found`);
+      }
+      resolvedProfileId = profile.id;
+    }
+
+    const id = `scr_${randomHex(8)}`;
+    const nowMs = Date.now();
+    const createdAt = new Date(nowMs).toISOString();
+    const ttlMs = Math.max(60, Math.min(3600, params.ttlSeconds ?? 900)) * 1000;
+    const expiresAt = new Date(nowMs + ttlMs).toISOString();
+    const cleanReason = params.reason.trim().slice(0, 240);
+
+    this.db
+      .query(
+        `INSERT INTO setting_change_requests
+          (id, client_id, setting, profile_id, requested_value, reason, status, created_at, expires_at, decided_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL)`
+      )
+      .run(
+        id,
+        client.id,
+        params.setting,
+        resolvedProfileId,
+        params.requestedValue ? 1 : 0,
+        cleanReason,
+        createdAt,
+        expiresAt
+      );
+
+    return {
+      id,
+      clientId: client.id,
+      setting: params.setting,
+      profileId: resolvedProfileId,
+      requestedValue: params.requestedValue,
+      reason: cleanReason,
+      status: "pending",
+      createdAt,
+      expiresAt,
+      decidedAt: null,
+    };
+  }
+
+  public decideSettingChangeRequest(
+    requestId: string,
+    decision: "approved" | "denied"
+  ): SettingChangeRequestRecord {
+    const decideTx = this.db.transaction((): SettingChangeRequestRecord => {
+      const now = nowIso();
+      this.db
+        .query(
+          `UPDATE setting_change_requests
+           SET status = 'expired'
+           WHERE id = ? AND status = 'pending' AND expires_at <= ?`
+        )
+        .run(requestId, now);
+
+      const row = this.db
+        .query<
+          {
+            id: string;
+            client_id: string;
+            setting: SettingChangeTarget;
+            profile_id: string | null;
+            requested_value: number;
+            reason: string;
+            status: PolicyChangeRequestStatus;
+            created_at: string;
+            expires_at: string;
+            decided_at: string | null;
+          },
+          [string]
+        >(
+          `SELECT id, client_id, setting, profile_id, requested_value,
+                  reason, status, created_at, expires_at, decided_at
+           FROM setting_change_requests WHERE id = ?`
+        )
+        .get(requestId);
+
+      if (!row) {
+        throw new HansonError("POLICY_NOT_FOUND", `Setting change request '${requestId}' not found`);
+      }
+      if (row.status !== "pending") {
+        throw new HansonError(
+          "VALIDATION_ERROR",
+          `Setting change request '${requestId}' is already '${row.status}'`
+        );
+      }
+
+      this.db
+        .query(
+          `UPDATE setting_change_requests
+           SET status = ?, decided_at = ?
+           WHERE id = ? AND status = 'pending'`
+        )
+        .run(decision, now, requestId);
+
+      const requestedBool = row.requested_value === 1;
+      // Apply node/profile settings strictly after explicit out-of-band human approval.
+      if (decision === "approved") {
+        if (row.setting === "autoLaunch") {
+          if (!row.profile_id) {
+            throw new HansonError(
+              "VALIDATION_ERROR",
+              `Setting change request '${requestId}' is missing profile_id`
+            );
+          }
+          this.updateProfile(row.profile_id, { autoLaunch: requestedBool });
+        } else {
+          this.setTelemetryEnabled(requestedBool);
+        }
+      }
+
+      return {
+        id: row.id,
+        clientId: row.client_id,
+        setting: row.setting,
+        profileId: row.profile_id,
+        requestedValue: requestedBool,
         reason: row.reason,
         status: decision,
         createdAt: row.created_at,

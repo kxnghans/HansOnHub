@@ -3,6 +3,8 @@ import type {
   PolicyCascadeRule,
   PolicyChangeRequestRecord,
   PolicyChangeRequestStatus,
+  SettingChangeRequestRecord,
+  SettingChangeTarget,
 } from "./policy-cascade";
 import type {
   ActionCategory,
@@ -173,6 +175,19 @@ export interface IStateStore {
     requestId: string,
     decision: "approved" | "denied"
   ): PolicyChangeRequestRecord;
+  listSettingChangeRequests?(filter?: { status?: PolicyChangeRequestStatus }): SettingChangeRequestRecord[];
+  createSettingChangeRequest?(params: {
+    clientId: string;
+    setting: SettingChangeTarget;
+    profileId?: string | null;
+    requestedValue: boolean;
+    reason: string;
+    ttlSeconds?: number;
+  }): SettingChangeRequestRecord;
+  decideSettingChangeRequest?(
+    requestId: string,
+    decision: "approved" | "denied"
+  ): SettingChangeRequestRecord;
 }
 
 /**

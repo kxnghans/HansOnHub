@@ -14,6 +14,7 @@ import {
   LaunchProfileInputSchema,
   PauseNodesInputSchema,
   RequestPolicyChangeInputSchema,
+  RequestSettingChangeInputSchema,
   ResetGuestDataInputSchema,
   RevokePolicyInputSchema,
   SafeIdentifierSchema,
@@ -1200,6 +1201,63 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           action: `admin.policy_proposal.${decision}`,
           decision: decision === "approved" ? "allow" : "deny",
           reasonCode: decision === "approved" ? "PROPOSAL_APPROVED" : "PROPOSAL_DENIED",
+        });
+        return jsonResponse({ proposal });
+      }
+
+      // --- Out-of-Band `request_setting_change` Proposals (autoLaunch / telemetry_enabled) ---
+      if (pathname === "/api/setting-proposals" && method === "GET") {
+        const statusParam = url.searchParams.get("status");
+        const proposals = store.listSettingChangeRequests?.(
+          statusParam === "pending" ||
+            statusParam === "approved" ||
+            statusParam === "denied" ||
+            statusParam === "expired"
+            ? { status: statusParam }
+            : undefined
+        ) ?? [];
+        return jsonResponse({ proposals });
+      }
+
+      if (pathname === "/api/setting-proposals" && method === "POST") {
+        const rawBody = await readJsonBody(request);
+        const bodyObj = (rawBody ?? {}) as Record<string, unknown>;
+        const clientId = typeof bodyObj.clientId === "string" ? bodyObj.clientId.trim() : "";
+        if (!clientId) {
+          throw new HansonError("VALIDATION_ERROR", "clientId is required");
+        }
+        const input = parseInput(RequestSettingChangeInputSchema, bodyObj);
+        const proposal = store.createSettingChangeRequest?.({
+          clientId,
+          setting: input.setting,
+          profileId: input.profileId ?? null,
+          requestedValue: input.requestedValue,
+          reason: input.reason,
+          ttlSeconds: input.ttlSeconds,
+        });
+        if (!proposal) {
+          throw new HansonError("INTERNAL_ERROR", "Setting proposal store unavailable");
+        }
+        return jsonResponse({ proposal }, 201);
+      }
+
+      const settingDecisionMatch = /^\/api\/setting-proposals\/([^/]+)\/(approve|deny)$/.exec(
+        pathname
+      );
+      if (settingDecisionMatch && method === "POST") {
+        const proposalId = decodeURIComponent(settingDecisionMatch[1] ?? "");
+        const decision = settingDecisionMatch[2] === "approve" ? "approved" : "denied";
+        const proposal = store.decideSettingChangeRequest?.(proposalId, decision);
+        if (!proposal) {
+          throw new HansonError("INTERNAL_ERROR", "Setting proposal store unavailable");
+        }
+        store.appendAudit({
+          clientId: proposal.clientId,
+          profileId: proposal.profileId,
+          origin: null,
+          action: `admin.setting_proposal.${decision}`,
+          decision: decision === "approved" ? "allow" : "deny",
+          reasonCode: decision === "approved" ? "SETTING_PROPOSAL_APPROVED" : "SETTING_PROPOSAL_DENIED",
         });
         return jsonResponse({ proposal });
       }

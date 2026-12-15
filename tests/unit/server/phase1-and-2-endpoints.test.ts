@@ -119,8 +119,10 @@ describe("Phase 1 & 2 Admin REST endpoints, pause kill-switch, token rotate, and
       "interact",
       "list_profiles",
       "navigate",
+      "node_diagnostics",
       "read_page",
       "request_policy_change",
+      "request_setting_change",
       "screenshot",
       "session_status",
     ]);

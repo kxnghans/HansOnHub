@@ -5,6 +5,7 @@ import path from "node:path";
 import { parseCliArgs } from "../../../src/cli/args";
 import { runCliCommand } from "../../../src/cli/commands";
 import { prepareByoTunnelPlan } from "../../../src/cli/tunnel";
+import { buildServicePlan } from "../../../src/cli/service";
 import { getAdminTokenPath } from "../../../src/contracts/paths";
 
 const tempDirs: string[] = [];
@@ -281,5 +282,22 @@ describe("CLI reliability, token rotate, BYO tunnels, profile attach/clear-cooki
     expect(portalSrc).toContain("5-Level Deny-Wins Cascade");
     expect(portalSrc).toContain("Allow telemetry");
     expect(portalSrc).toContain("all_non_protected");
+  });
+
+  test("buildServicePlan includes explicit <UserId> in Windows LogonTrigger XML for non-elevated schtasks registration", () => {
+    const homeDir = createTempHome();
+    const plan = buildServicePlan({
+      platform: "win32",
+      homeDir,
+      port: 4321,
+      execPath: "C:\\Program Files\\nodejs\\node.exe",
+      scriptPath: "C:\\snapshot\\cli.js",
+      windowsUserId: "LAPTOP\\kobby&test",
+    });
+
+    expect(plan.manager).toBe("windows_task_scheduler");
+    expect(plan.serviceName).toBe("HansOnHubDaemon");
+    expect(plan.content).toContain("<LogonTrigger>");
+    expect(plan.content).toContain("<UserId>LAPTOP\\kobby&amp;test</UserId>");
   });
 });

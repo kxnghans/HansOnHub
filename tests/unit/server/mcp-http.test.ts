@@ -146,8 +146,10 @@ describe("Live MCP Streamable HTTP roundtrip against DaemonServer", () => {
         "interact",
         "list_profiles",
         "navigate",
+        "node_diagnostics",
         "read_page",
         "request_policy_change",
+        "request_setting_change",
         "screenshot",
         "session_status",
       ]);
