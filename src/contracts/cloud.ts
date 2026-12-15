@@ -1,6 +1,7 @@
 import { z } from "zod";
-import { POLICY_CASCADE_LEVELS } from "./policy-cascade";
+import { POLICY_CASCADE_LEVELS, SETTING_CHANGE_TARGETS } from "./policy-cascade";
 import {
+  ClientScopeModeSchema,
   DisplayNameSchema,
   HansonError,
   InteractModeSchema,
@@ -230,8 +231,22 @@ export const CloudNodeProfileSnapshotSchema = z.object({
   displayName: DisplayNameSchema,
   healthStatus: CloudProfileHealthStatusSchema,
   lastHealthCheckAt: UtcIsoTimestampSchema.nullable(),
+  autoLaunch: z.boolean().optional(),
+  stagingEnabled: z.boolean().optional(),
 });
 export type CloudNodeProfileSnapshot = z.infer<typeof CloudNodeProfileSnapshotSchema>;
+
+/** Inbound cloud-managed profile control flags (`settings_source = "cloud"`). */
+export const CloudRemoteProfileControlSchema = z.object({
+  nodeId: SafeIdentifierSchema,
+  profileId: SafeIdentifierSchema,
+  displayName: DisplayNameSchema.optional(),
+  autoLaunch: z.boolean(),
+  stagingEnabled: z.boolean(),
+  settingsSource: z.literal("cloud"),
+  updatedAt: UtcIsoTimestampSchema.nullable().optional(),
+});
+export type CloudRemoteProfileControl = z.infer<typeof CloudRemoteProfileControlSchema>;
 
 export const CloudNodePolicySnapshotSchema = z.object({
   id: z.string().trim().min(1).max(128),
@@ -353,12 +368,28 @@ export const CloudPolicyProposalDecisionSchema = z.object({
     .nullable()
     .optional(),
   requestedTier: z.enum(["auto", "ask", "block"]),
+  decidedTier: z.enum(["auto", "ask", "block"]).nullable().optional(),
   reason: z.string().trim().min(1).max(240),
   status: z.enum(["approved", "denied"]),
   decidedAt: UtcIsoTimestampSchema,
   expiresAt: UtcIsoTimestampSchema,
 });
 export type CloudPolicyProposalDecision = z.infer<typeof CloudPolicyProposalDecisionSchema>;
+
+/** Inbound operator decision pulled from the cloud `setting_change_requests` queue. */
+export const CloudSettingProposalDecisionSchema = z.object({
+  id: z.string().trim().min(1).max(128),
+  nodeId: SafeIdentifierSchema,
+  clientId: z.string().trim().min(1).max(128),
+  setting: z.enum(SETTING_CHANGE_TARGETS),
+  profileId: SafeIdentifierSchema.nullable(),
+  requestedValue: z.boolean(),
+  reason: z.string().trim().min(1).max(240),
+  status: z.enum(["approved", "denied"]),
+  decidedAt: UtcIsoTimestampSchema,
+  expiresAt: UtcIsoTimestampSchema,
+});
+export type CloudSettingProposalDecision = z.infer<typeof CloudSettingProposalDecisionSchema>;
 
 /** Inbound 5-level deny-wins policy cascade rule pulled from the control plane. */
 export const CloudCascadeRuleSchema = z.object({
@@ -390,3 +421,25 @@ export const CloudCascadeRuleSchema = z.object({
   revokedAt: UtcIsoTimestampSchema.nullable(),
 });
 export type CloudCascadeRule = z.infer<typeof CloudCascadeRuleSchema>;
+
+/** Sanitized outbound client metadata row for `POST/node_clients` (never carries token hashes or secrets). */
+export const CloudNodeClientSnapshotSchema = z.object({
+  node_id: SafeIdentifierSchema,
+  client_id: z.string().trim().min(1).max(128),
+  name: DisplayNameSchema,
+  scope_mode: ClientScopeModeSchema,
+  revoked_at: UtcIsoTimestampSchema.nullable(),
+});
+export type CloudNodeClientSnapshot = z.infer<typeof CloudNodeClientSnapshotSchema>;
+
+/** Inbound cloud-owned client control row (`source = "cloud"`) pulled via `GET/node_clients`. */
+export const CloudRemoteClientSchema = z.object({
+  nodeId: SafeIdentifierSchema,
+  clientId: z.string().trim().min(1).max(128),
+  name: DisplayNameSchema.optional(),
+  scopeMode: ClientScopeModeSchema,
+  source: z.literal("cloud"),
+  revokedAt: UtcIsoTimestampSchema.nullable(),
+  updatedAt: UtcIsoTimestampSchema.nullable().optional(),
+});
+export type CloudRemoteClient = z.infer<typeof CloudRemoteClientSchema>;

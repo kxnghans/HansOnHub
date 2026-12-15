@@ -11,7 +11,7 @@ import {
   type RelayConfig,
 } from "./contracts/index.ts";
 import { PolicyEvaluator, SqliteStateStore } from "./core/index.ts";
-import { DaemonServer } from "./server/index.ts";
+import { DaemonServer, type DaemonStopReason } from "./server/index.ts";
 
 export interface LocalRuntimeBundle {
   readonly homeDir: string;
@@ -40,7 +40,13 @@ export interface StartLocalDaemonOptions {
   adminToken?: string;
   relayConfig?: RelayConfig | null;
   installSignalHandlers?: boolean;
-  onStopped?: () => void;
+  onStopped?: (reason?: DaemonStopReason) => void;
+  env?: NodeJS.ProcessEnv;
+  enableRssWatchdog?: boolean;
+  rssWatchdogThresholdBytes?: number;
+  rssWatchdogIntervalMs?: number;
+  getRssBytes?: () => number;
+  pruneIntervalMs?: number;
 }
 
 /**
@@ -104,10 +110,14 @@ export async function startLocalDaemon(
   let stopPromise: Promise<void> | null = null;
   const cleanupSignals: Array<() => void> = [];
 
-  const stop = async (stopOptions?: { stopBrowsers?: boolean }): Promise<void> => {
+  const stop = async (stopOptions?: {
+    stopBrowsers?: boolean;
+    reason?: DaemonStopReason;
+  }): Promise<void> => {
     if (stopPromise) {
       return stopPromise;
     }
+    const reason: DaemonStopReason = stopOptions?.reason ?? "operator";
     stopPromise = (async () => {
       for (const removeListener of cleanupSignals) {
         removeListener();
@@ -118,7 +128,7 @@ export async function startLocalDaemon(
         await daemon.stop({ stopBrowsers: stopOptions?.stopBrowsers ?? false });
       } finally {
         runtime.store.close();
-        options.onStopped?.();
+        options.onStopped?.(reason);
       }
     })();
 
@@ -134,6 +144,12 @@ export async function startLocalDaemon(
     browser: runtime.browser,
     adminToken: options.adminToken,
     relayConfig: runtime.relayConfig,
+    env: options.env,
+    enableRssWatchdog: options.enableRssWatchdog,
+    rssWatchdogThresholdBytes: options.rssWatchdogThresholdBytes,
+    rssWatchdogIntervalMs: options.rssWatchdogIntervalMs,
+    getRssBytes: options.getRssBytes,
+    pruneIntervalMs: options.pruneIntervalMs,
     onRequestStop: (stopOpts) => stop(stopOpts),
   });
 

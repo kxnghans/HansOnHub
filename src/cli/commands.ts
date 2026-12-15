@@ -1,7 +1,11 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { createLocalRuntime, startLocalDaemon } from "../bootstrap.ts";
+import {
+  createLocalRuntime,
+  startLocalDaemon,
+  type StartLocalDaemonOptions,
+} from "../bootstrap.ts";
 import {
   SupabaseControlPlaneClient,
   buildCloudStatus,
@@ -33,7 +37,7 @@ import {
   writeLocalConfig,
   type LocalConfig,
 } from "../core/index.ts";
-import { startStdioMcpServer } from "../server/index.ts";
+import { startStdioMcpServer, type DaemonStopReason } from "../server/index.ts";
 import { CLI_VERSION, formatHelp, type ParsedCliCommand } from "./args.ts";
 import { HansonAdminClient } from "./client.ts";
 import {
@@ -93,6 +97,19 @@ export interface CliExecutionContext {
   openBrowser?: (url: string) => void;
   onLoginListening?: (info: LoginListeningInfo) => void;
   detectTailscaleHostFn?: () => string | null;
+  daemonOptions?: Pick<
+    StartLocalDaemonOptions,
+    | "enableRssWatchdog"
+    | "rssWatchdogThresholdBytes"
+    | "rssWatchdogIntervalMs"
+    | "getRssBytes"
+    | "pruneIntervalMs"
+  >;
+  onWatchdogRespawn?: (params: {
+    port: number;
+    homeDir: string;
+    env: NodeJS.ProcessEnv;
+  }) => Promise<void>;
 }
 
 /**
@@ -133,6 +150,7 @@ function openDashboardInBrowser(url: string): void {
       const child = spawn("rundll32.exe", ["url.dll,FileProtocolHandler", safeUrl], {
         detached: true,
         stdio: "ignore",
+        windowsHide: true,
       });
       child.unref();
       return;
@@ -154,8 +172,21 @@ async function isDaemonHealthy(client: HansonAdminClient): Promise<boolean> {
   }
 }
 
+function appendDaemonLogLines(homeDir: string, lines: readonly string[]): void {
+  try {
+    const logDir = path.join(homeDir, "logs");
+    fs.mkdirSync(logDir, { recursive: true });
+    const logPath = path.join(logDir, "daemon.log");
+    const ts = new Date().toISOString();
+    const formatted = lines.map((line) => `[${ts}] ${line}`).join("\n") + "\n";
+    fs.appendFileSync(logPath, formatted, "utf8");
+  } catch {
+    // Non-fatal: daemon operation continues even if log directory is read-only.
+  }
+}
+
 /**
- * Spawn the daemon in the background and wait until its loopback `/api/health` responds.
+ * Spawn the daemon silently in the background (hidden console on Windows) and wait until `/api/health` responds.
  */
 async function ensureDaemonRunning(params: {
   client: HansonAdminClient;
@@ -168,15 +199,32 @@ async function ensureDaemonRunning(params: {
   }
 
   const { command, args } = resolveSelfSpawnCommand(params.port);
+  let logFd: number | null = null;
+  try {
+    const logDir = path.join(params.homeDir, "logs");
+    fs.mkdirSync(logDir, { recursive: true });
+    logFd = fs.openSync(path.join(logDir, "daemon.log"), "a");
+  } catch {
+    logFd = null;
+  }
+
   const child = spawn(command, args, {
     detached: true,
-    stdio: "ignore",
+    stdio: logFd !== null ? ["ignore", logFd, logFd] : "ignore",
+    windowsHide: true,
     env: {
       ...params.env,
       HANSONHUB_HOME: params.homeDir,
       HANSONHUB_PORT: String(params.port),
     },
   });
+  if (logFd !== null) {
+    try {
+      fs.closeSync(logFd);
+    } catch {
+      // Ignore close errors.
+    }
+  }
   child.unref();
 
   const deadline = Date.now() + DAEMON_BOOT_TIMEOUT_MS;
@@ -259,16 +307,39 @@ export async function runCliCommand(
       const port = resolvePort(parsed.port);
       const effectiveEnv = mergeConfigIntoEnv(homeDir, env);
       const relayEnv: NodeJS.ProcessEnv = { ...effectiveEnv };
+      // Keep spawned/recycled children free of keychain-loaded secrets so they always read rotated secrets fresh from Keychain.
+      const childSpawnEnv: NodeJS.ProcessEnv = { ...env };
       if (parsed.relayUrl !== undefined) {
         relayEnv.HANSONHUB_RELAY_URL = parsed.relayUrl;
+        childSpawnEnv.HANSONHUB_RELAY_URL = parsed.relayUrl;
       }
       if (parsed.nodeId !== undefined) {
         relayEnv.HANSONHUB_RELAY_NODE_ID = parsed.nodeId;
+        childSpawnEnv.HANSONHUB_RELAY_NODE_ID = parsed.nodeId;
       }
       const relayConfig = parseRelayConfig(relayEnv);
 
-      let resolveStopped: (() => void) | null = null;
-      const stoppedPromise = new Promise<void>((resolve) => {
+      // Default `hansonhub start` launches silently in the background unless `--foreground` is passed.
+      if (!parsed.foreground) {
+        const client = createClient(port);
+        const started = await ensureDaemonRunning({
+          client,
+          port,
+          homeDir,
+          env: childSpawnEnv,
+        });
+        const logPath = path.join(homeDir, "logs", "daemon.log");
+        writeOut(
+          started
+            ? `HansOnHub daemon started silently in background on http://${HANSON_DEFAULT_HOST}:${port}`
+            : `HansOnHub daemon is already running on http://${HANSON_DEFAULT_HOST}:${port}`
+        );
+        writeOut(`Logs: ${logPath}`);
+        return 0;
+      }
+
+      let resolveStopped: ((reason: DaemonStopReason) => void) | null = null;
+      const stoppedPromise = new Promise<DaemonStopReason>((resolve) => {
         resolveStopped = resolve;
       });
 
@@ -277,21 +348,57 @@ export async function runCliCommand(
         host: HANSON_DEFAULT_HOST,
         port,
         relayConfig,
+        env: relayEnv,
         installSignalHandlers: true,
-        onStopped: () => resolveStopped?.(),
+        onStopped: (reason) => {
+          resolveStopped?.(reason ?? "operator");
+        },
+        ...context.daemonOptions,
       });
 
-      writeOut(
-        `HansOnHub daemon v${CLI_VERSION} listening on http://${handle.daemon.host}:${handle.daemon.port} (PID ${process.pid})`
-      );
-      writeOut(`MCP endpoint: http://${handle.daemon.host}:${handle.daemon.port}/mcp`);
-      if (relayConfig) {
-        writeOut(`Remote MCP:   ${buildRemoteMcpUrl(relayConfig.relayUrl, relayConfig.nodeId)}`);
+      const boundPort = handle.daemon.port;
+      const startupLines = [
+        `HansOnHub daemon v${CLI_VERSION} listening on http://${handle.daemon.host}:${boundPort} (PID ${process.pid})`,
+        `MCP endpoint: http://${handle.daemon.host}:${boundPort}/mcp`,
+        ...(relayConfig
+          ? [`Remote MCP:   ${buildRemoteMcpUrl(relayConfig.relayUrl, relayConfig.nodeId)}`]
+          : []),
+        `Home dir:     ${handle.runtime.homeDir}`,
+      ];
+      appendDaemonLogLines(homeDir, startupLines);
+      for (const line of startupLines) {
+        writeOut(line);
       }
-      writeOut(`Home dir:     ${handle.runtime.homeDir}`);
 
-      // Keep foreground daemon process alive until interrupted or stopped via API.
-      await stoppedPromise;
+      // Keep foreground daemon process alive until interrupted, stopped via API, or recycled by RSS watchdog.
+      const stopReason = await stoppedPromise;
+
+      if (stopReason === "watchdog") {
+        // Under an OS service supervisor, exit non-zero (EX_TEMPFAIL = 75) so Task Scheduler / systemd / launchd restarts immediately.
+        if (env.HANSONHUB_SERVICE === "1") {
+          appendDaemonLogLines(homeDir, [
+            "RSS watchdog recycled daemon in service mode; exiting with code 75 for supervisor restart.",
+          ]);
+          return 75;
+        }
+        // Standalone unsupervised foreground/background daemon: respawn a fresh hidden child after port release.
+        appendDaemonLogLines(homeDir, [
+          `RSS watchdog recycling standalone daemon on http://${HANSON_DEFAULT_HOST}:${boundPort}.`,
+        ]);
+        if (context.onWatchdogRespawn) {
+          await context.onWatchdogRespawn({ port: boundPort, homeDir, env: childSpawnEnv });
+        } else {
+          const client = createClient(boundPort);
+          await ensureDaemonRunning({
+            client,
+            port: boundPort,
+            homeDir,
+            env: childSpawnEnv,
+          });
+        }
+        return 0;
+      }
+
       return 0;
     }
 
@@ -299,11 +406,14 @@ export async function runCliCommand(
       const port = resolvePort(parsed.port);
       const effectiveEnv = mergeConfigIntoEnv(homeDir, env);
       const relayEnv: NodeJS.ProcessEnv = { ...effectiveEnv };
+      const childSpawnEnv: NodeJS.ProcessEnv = { ...env };
       if (parsed.relayUrl !== undefined) {
         relayEnv.HANSONHUB_RELAY_URL = parsed.relayUrl;
+        childSpawnEnv.HANSONHUB_RELAY_URL = parsed.relayUrl;
       }
       if (parsed.nodeId !== undefined) {
         relayEnv.HANSONHUB_RELAY_NODE_ID = parsed.nodeId;
+        childSpawnEnv.HANSONHUB_RELAY_NODE_ID = parsed.nodeId;
       }
       // Validate relay env upfront so missing HANSONHUB_RELAY_SECRET fails fast before spawning.
       parseRelayConfig(relayEnv);
@@ -320,11 +430,12 @@ export async function runCliCommand(
         });
         if (tunnelPlan.allowedHostsValue) {
           relayEnv.HANSONHUB_ALLOWED_HOSTS = tunnelPlan.allowedHostsValue;
+          childSpawnEnv.HANSONHUB_ALLOWED_HOSTS = tunnelPlan.allowedHostsValue;
         }
       }
 
       const client = createClient(port);
-      await ensureDaemonRunning({ client, port, homeDir, env: relayEnv });
+      await ensureDaemonRunning({ client, port, homeDir, env: childSpawnEnv });
 
       // Ensure at least one guest browser profile exists.
       const profiles = await client.listProfiles();

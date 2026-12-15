@@ -208,16 +208,9 @@ afterEach(async () => {
     await entry.runtime.detachAll().catch(() => {});
     entry.store.close();
   }
-
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) {
-      await removeDirWithRetry(dir);
-    }
-  }
 });
 
-afterAll(() => {
+afterAll(async () => {
   if (prevAllowLoopback === undefined) {
     delete process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS;
   } else {
@@ -225,6 +218,13 @@ afterAll(() => {
   }
   siteA.stop(true);
   siteB.stop(true);
+
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      await removeDirWithRetry(dir);
+    }
+  }
 });
 
 describe("Staging path containment unit invariants", () => {

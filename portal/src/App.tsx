@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { applyThemeMode, readStoredThemeMode, resolveTheme } from "./theme";
 import type {
   CascadeLevel,
@@ -7,44 +7,55 @@ import type {
   PermissionTier,
   PortalAdapter,
   PortalBlockedOrigin,
+  PortalNode,
   PortalPage,
+  PortalPolicyProposal,
+  PortalProfile,
+  PortalSettingProposal,
   PortalSnapshot,
   PortalSubscriptionInfo,
   ThemeMode,
 } from "./types";
-import { BrandLogo } from "./components/BrandLogo";
+import { formatAuthError, formatPortalError } from "./utils/errors";
+import {
+  interactModeToTier,
+  isBlockedAlreadyCovered,
+  isNotExpired,
+  makeBlockedKey,
+  makeProfileKey,
+  makeSiteKey,
+  pickDefaultProfileKey,
+  type ResolvedBlockedEntry,
+  type ResolvedProposalEntry,
+  type ResolvedSettingEntry,
+  type WorkspaceJumpTarget,
+} from "./utils/workspace";
 import { BurgerMenu } from "./components/BurgerMenu";
 import { PortalIcon } from "./components/Icons";
 import { AddCascadeRuleModal, AddSiteModal, ConnectClientModal } from "./components/Modals";
 import { PortalHeader } from "./components/PortalHeader";
-import { SegmentedControl } from "./components/SegmentedControl";
+import { PortalSearchModal } from "./components/PortalSearchModal";
 import { AccountView } from "./views/AccountView";
 import { DataPrivacyView } from "./views/DataPrivacyView";
-import { PoliciesView } from "./views/PoliciesView";
-import { ProfilesView } from "./views/ProfilesView";
 import { UsageBillingView } from "./views/UsageBillingView";
+import { WorkspaceView } from "./views/WorkspaceView";
 
 interface ToastState {
   message: string;
   tone: "info" | "good" | "danger";
-  undoLabel?: string;
-  onUndo?: () => Promise<void>;
 }
 
-const VALID_PAGES: ReadonlyArray<PortalPage> = [
-  "profiles",
-  "policies",
-  "billing",
-  "privacy",
-  "account",
-];
+const VALID_PAGES: ReadonlyArray<PortalPage> = ["workspace", "billing", "privacy", "account"];
 
 function readPageFromHash(): PortalPage {
   const hash = window.location.hash.replace(/^#/, "").trim().toLowerCase();
+  if (hash === "profiles" || hash === "policies") {
+    return "workspace";
+  }
   if (VALID_PAGES.includes(hash as PortalPage)) {
     return hash as PortalPage;
   }
-  return "profiles";
+  return "workspace";
 }
 
 function createInitialSnapshot(mode: PortalAdapter["mode"]): PortalSnapshot {
@@ -101,6 +112,7 @@ function createInitialSnapshot(mode: PortalAdapter["mode"]): PortalSnapshot {
     cascadeRules: [],
     approvals: [],
     proposals: [],
+    settingProposals: [],
     blockedOrigins: [],
     audit: [],
   };
@@ -112,6 +124,8 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
   const [busy, setBusy] = useState(false);
   const [activePage, setActivePage] = useState<PortalPage>(() => readPageFromHash());
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [nowTick, setNowTick] = useState(() => Date.now());
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => readStoredThemeMode());
@@ -119,7 +133,41 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     resolveTheme(readStoredThemeMode())
   );
 
-  const [addSiteProfileId, setAddSiteProfileId] = useState<string | null>(null);
+  // Workspace selection & tab state (preserved across 15s polling refreshes)
+  const [selectedProfileKey, setSelectedProfileKey] = useState<string>("");
+  const manualProfileRef = useRef(false);
+  const [workspaceTab, setWorkspaceTab] = useState<"pending" | "reviewed">("reviewed");
+  const userTouchedTabRef = useRef(false);
+  const [highlightId, setHighlightId] = useState<string | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+
+  // Optimistic UI and deferred-removal maps
+  const [optimisticSiteModes, setOptimisticSiteModes] = useState<
+    Record<string, "allow" | "approve" | "deny">
+  >({});
+  const [rowSaveStates, setRowSaveStates] = useState<Record<string, "saving" | "saved">>({});
+  const [resolvedProposals, setResolvedProposals] = useState<
+    Record<string, ResolvedProposalEntry>
+  >({});
+  const [resolvedSettings, setResolvedSettings] = useState<
+    Record<string, ResolvedSettingEntry>
+  >({});
+  const [resolvedBlocked, setResolvedBlocked] = useState<
+    Record<string, ResolvedBlockedEntry>
+  >({});
+  const [decidingApprovals, setDecidingApprovals] = useState<Record<string, boolean>>({});
+  const [optimisticProfileControls, setOptimisticProfileControls] = useState<
+    Record<string, { autoLaunch?: boolean; stagingEnabled?: boolean }>
+  >({});
+  const [optimisticKeepAwake, setOptimisticKeepAwake] = useState<Record<string, boolean>>({});
+
+  // Per-key serialized save queues so rapid edits on one row never race or freeze other rows.
+  const saveQueuesRef = useRef<Map<string, Promise<void>>>(new Map());
+  const saveTokensRef = useRef<Map<string, number>>(new Map());
+  const savedBadgeTimersRef = useRef<Map<string, number>>(new Map());
+  const refreshSeqRef = useRef(0);
+
+  const [addSiteProfileKey, setAddSiteProfileKey] = useState<string | null>(null);
   const [addRuleOpen, setAddRuleOpen] = useState(false);
   const [connectModalOpen, setConnectModalOpen] = useState(false);
 
@@ -132,11 +180,51 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     setToast(next);
   }, []);
 
+  const clearResolvedPending = useCallback(() => {
+    setResolvedProposals({});
+    setResolvedSettings({});
+    setResolvedBlocked({});
+  }, []);
+
+  const setTransientSaved = useCallback((badgeKey: string) => {
+    const existing = savedBadgeTimersRef.current.get(badgeKey);
+    if (existing) window.clearTimeout(existing);
+    setRowSaveStates((prev) => ({ ...prev, [badgeKey]: "saved" }));
+    const timer = window.setTimeout(() => {
+      savedBadgeTimersRef.current.delete(badgeKey);
+      setRowSaveStates((prev) => {
+        if (prev[badgeKey] !== "saved") return prev;
+        const next = { ...prev };
+        delete next[badgeKey];
+        return next;
+      });
+    }, 2400);
+    savedBadgeTimersRef.current.set(badgeKey, timer);
+  }, []);
+
+  /* Serialize async writes per logical key while leaving unrelated rows responsive. */
+  const enqueueKeyedSave = useCallback(
+    (queueKey: string, task: (token: number) => Promise<void>): number => {
+      const nextToken = (saveTokensRef.current.get(queueKey) ?? 0) + 1;
+      saveTokensRef.current.set(queueKey, nextToken);
+      const prevChain = saveQueuesRef.current.get(queueKey) ?? Promise.resolve();
+      const nextChain = prevChain
+        .catch(() => undefined)
+        .then(() => task(nextToken));
+      saveQueuesRef.current.set(queueKey, nextChain);
+      void nextChain.finally(() => {
+        if (saveQueuesRef.current.get(queueKey) === nextChain) {
+          saveQueuesRef.current.delete(queueKey);
+        }
+      });
+      return nextToken;
+    },
+    []
+  );
+
   useEffect(() => {
-    if (!toast) {
-      return;
-    }
-    const timer = window.setTimeout(() => setToast(null), toast.onUndo ? 6000 : 3200);
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 3600);
     return () => window.clearTimeout(timer);
   }, [toast]);
 
@@ -145,40 +233,108 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
   }, [themeMode]);
 
   useEffect(() => {
-    if (themeMode !== "system" || typeof window.matchMedia !== "function") {
-      return;
-    }
+    if (themeMode !== "system" || typeof window.matchMedia !== "function") return;
     const media = window.matchMedia("(prefers-color-scheme: light)");
     const onChange = () => setResolvedTheme(applyThemeMode("system"));
     media.addEventListener("change", onChange);
     return () => media.removeEventListener("change", onChange);
   }, [themeMode]);
 
+  // Normalize legacy #profiles / #policies bookmarks cleanly to #workspace.
   useEffect(() => {
-    const onHashChange = () => setActivePage(readPageFromHash());
+    const rawHash = window.location.hash.replace(/^#/, "").trim().toLowerCase();
+    if (rawHash === "profiles" || rawHash === "policies") {
+      window.history.replaceState(null, "", "#workspace");
+    }
+    const onHashChange = () => {
+      const nextPage = readPageFromHash();
+      if (nextPage !== "workspace") {
+        clearResolvedPending();
+      }
+      setActivePage(nextPage);
+    };
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
-  }, []);
+  }, [clearResolvedPending]);
 
-  const selectPage = useCallback((page: PortalPage) => {
-    setActivePage(page);
-    if (window.location.hash !== `#${page}`) {
-      window.history.replaceState(null, "", `#${page}`);
+  // Global Cmd+K / Ctrl+K shortcut for unified workspace search.
+  useEffect(() => {
+    if (snapshot.auth.requiresSignIn) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        const target = event.target as HTMLElement | null;
+        const tag = target?.tagName?.toLowerCase();
+        const isEditable =
+          tag === "input" ||
+          tag === "textarea" ||
+          tag === "select" ||
+          target?.isContentEditable === true;
+        if (isEditable && !searchOpen) return;
+        event.preventDefault();
+        setDrawerOpen(false);
+        setSearchOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [snapshot.auth.requiresSignIn, searchOpen]);
+
+  const selectPage = useCallback(
+    (page: PortalPage) => {
+      if (activePage === "workspace" && page !== "workspace") {
+        clearResolvedPending();
+      }
+      setActivePage(page);
+      if (window.location.hash !== `#${page}`) {
+        window.history.replaceState(null, "", `#${page}`);
+      }
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    },
+    [activePage, clearResolvedPending]
+  );
+
+  const handleBrandClick = useCallback(() => {
+    setDrawerOpen(false);
+    if (snapshot.auth.requiresSignIn) {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      return;
     }
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    selectPage("workspace");
+  }, [snapshot.auth.requiresSignIn, selectPage]);
+
+  const handleSelectWorkspaceTab = useCallback(
+    (tab: "pending" | "reviewed") => {
+      userTouchedTabRef.current = true;
+      if (tab === "reviewed") {
+        clearResolvedPending();
+      }
+      setWorkspaceTab(tab);
+    },
+    [clearResolvedPending]
+  );
+
+  const handleSelectProfileKey = useCallback((key: string) => {
+    manualProfileRef.current = true;
+    setSelectedProfileKey(key);
   }, []);
 
   const refresh = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     try {
       const next = await adapter.loadSnapshot();
+      if (seq !== refreshSeqRef.current) return;
       setSnapshot(next);
     } catch (err) {
+      if (seq !== refreshSeqRef.current) return;
+      if (err instanceof Error && err.name === "StaleSessionError") return;
       showToast({
-        message: err instanceof Error ? err.message : "Could not sync control portal",
+        message: formatPortalError(err),
         tone: "danger",
       });
     } finally {
-      setLoading(false);
+      if (seq === refreshSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [adapter, showToast]);
 
@@ -188,16 +344,144 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
 
   /* Auto-poll gently when signed in and visible so approvals and node presence stay live. */
   useEffect(() => {
-    if (snapshot.auth.requiresSignIn) {
-      return;
-    }
+    if (snapshot.auth.requiresSignIn) return;
     const timer = window.setInterval(() => {
+      setNowTick(Date.now());
       if (document.visibilityState === "visible") {
         void refresh();
       }
     }, 15_000);
     return () => window.clearInterval(timer);
   }, [snapshot.auth.requiresSignIn, refresh]);
+
+  const resolvedProposalIds = useMemo(
+    () => new Set(Object.keys(resolvedProposals)),
+    [resolvedProposals]
+  );
+  const resolvedSettingIds = useMemo(
+    () => new Set(Object.keys(resolvedSettings)),
+    [resolvedSettings]
+  );
+  const resolvedBlockedKeys = useMemo(
+    () => new Set(Object.keys(resolvedBlocked)),
+    [resolvedBlocked]
+  );
+  const totalResolvedCount =
+    Object.keys(resolvedProposals).length +
+    Object.keys(resolvedSettings).length +
+    Object.keys(resolvedBlocked).length;
+
+  const appliedPrefillRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!snapshot.auth.requiresSignIn) {
+      appliedPrefillRef.current = null;
+      return;
+    }
+    const nextPrefill = snapshot.auth.prefillEmail ?? null;
+    if (nextPrefill && appliedPrefillRef.current !== nextPrefill) {
+      appliedPrefillRef.current = nextPrefill;
+      setEmailInput(nextPrefill);
+    }
+  }, [snapshot.auth.requiresSignIn, snapshot.auth.prefillEmail]);
+
+  const unresolvedPendingCount = useMemo(() => {
+    void nowTick;
+    const approvalCount = snapshot.approvals.filter(
+      (a) => a.status === "pending" && isNotExpired(a.expiresAt)
+    ).length;
+    const proposalCount = snapshot.proposals.filter(
+      (p) => p.status === "pending" && isNotExpired(p.expiresAt) && !resolvedProposalIds.has(p.id)
+    ).length;
+    const settingCount = snapshot.settingProposals.filter(
+      (sp) => sp.status === "pending" && isNotExpired(sp.expiresAt) && !resolvedSettingIds.has(sp.id)
+    ).length;
+    const blockedCount = snapshot.blockedOrigins.filter(
+      (b) =>
+        !resolvedBlockedKeys.has(makeBlockedKey(b)) &&
+        !isBlockedAlreadyCovered(b, snapshot.policies)
+    ).length;
+    return approvalCount + proposalCount + settingCount + blockedCount;
+  }, [
+    snapshot.approvals,
+    snapshot.proposals,
+    snapshot.settingProposals,
+    snapshot.blockedOrigins,
+    snapshot.policies,
+    resolvedProposalIds,
+    resolvedSettingIds,
+    resolvedBlockedKeys,
+    nowTick,
+  ]);
+
+  /* Auto-select default profile once profiles load, while preserving any manual selection across refreshes. */
+  useEffect(() => {
+    if (snapshot.profiles.length === 0) {
+      if (selectedProfileKey) setSelectedProfileKey("");
+      manualProfileRef.current = false;
+      return;
+    }
+    const stillExists = snapshot.profiles.some(
+      (p) => makeProfileKey(p.nodeId, p.id) === selectedProfileKey
+    );
+    if (!stillExists) {
+      manualProfileRef.current = false;
+      const defaultKey = pickDefaultProfileKey(
+        snapshot.profiles,
+        snapshot.profileDomains,
+        snapshot.policies,
+        snapshot.proposals,
+        snapshot.settingProposals,
+        snapshot.approvals,
+        snapshot.blockedOrigins
+      );
+      setSelectedProfileKey(defaultKey);
+    }
+  }, [
+    snapshot.profiles,
+    snapshot.profileDomains,
+    snapshot.policies,
+    snapshot.proposals,
+    snapshot.settingProposals,
+    snapshot.approvals,
+    snapshot.blockedOrigins,
+    selectedProfileKey,
+  ]);
+
+  /* Auto-select Pending when actionable items exist, otherwise Reviewed, until the user acts or switches tabs. */
+  useEffect(() => {
+    if (loading || userTouchedTabRef.current) return;
+    if (unresolvedPendingCount > 0) {
+      setWorkspaceTab("pending");
+    } else if (totalResolvedCount === 0) {
+      setWorkspaceTab("reviewed");
+    }
+  }, [loading, unresolvedPendingCount, totalResolvedCount]);
+
+  const handleSearchJump = useCallback(
+    (target: WorkspaceJumpTarget) => {
+      if (target.profileKey) {
+        manualProfileRef.current = true;
+        setSelectedProfileKey(target.profileKey);
+      }
+      userTouchedTabRef.current = true;
+      if (target.tab === "reviewed") {
+        clearResolvedPending();
+      }
+      setWorkspaceTab(target.tab);
+      setActivePage("workspace");
+      if (window.location.hash !== "#workspace") {
+        window.history.replaceState(null, "", "#workspace");
+      }
+      if (highlightTimerRef.current) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+      setHighlightId(target.focusId);
+      highlightTimerRef.current = window.setTimeout(() => {
+        setHighlightId(null);
+      }, 2200);
+    },
+    [clearResolvedPending]
+  );
 
   const runAction = useCallback(
     async (work: () => Promise<void>, successMessage?: string) => {
@@ -210,7 +494,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
         }
       } catch (err) {
         showToast({
-          message: err instanceof Error ? err.message : "Action failed",
+          message: formatPortalError(err),
           tone: "danger",
         });
       } finally {
@@ -236,9 +520,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
 
   const handlePasswordSignIn = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!adapter.signInWithPassword) {
-      return;
-    }
+    if (!adapter.signInWithPassword) return;
     setAuthError(null);
     setSigningIn(true);
     try {
@@ -246,83 +528,360 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
       setPasswordInput("");
       await refresh();
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : "Sign-in failed");
+      setAuthError(formatAuthError(err));
     } finally {
       setSigningIn(false);
     }
   };
 
-  const handleSelectSiteMode = async (params: {
-    profileId: string;
-    origin: string;
-    interactMode: "allow" | "approve" | "deny";
-    nodeId?: string;
-    existingPolicyId?: string;
-  }) => {
-    const activeClient =
-      snapshot.clients.find((c) => !c.revokedAt && (!params.nodeId || c.nodeId === params.nodeId)) ??
-      snapshot.clients.find((c) => !c.revokedAt);
-    const clientId = activeClient?.id ?? "default";
-    const previousPolicy = params.existingPolicyId
-      ? snapshot.policies.find((p) => p.id === params.existingPolicyId)
-      : null;
+  /* Optimistic, per-row serialized site permission save (preserves existing clientId and rolls back cleanly). */
+  const handleSelectSiteMode = useCallback(
+    (params: {
+      profileId: string;
+      origin: string;
+      interactMode: "allow" | "approve" | "deny";
+      nodeId?: string;
+      clientId?: string;
+      existingPolicyId?: string;
+    }) => {
+      const activeClient =
+        snapshot.clients.find((c) => !c.revokedAt && (!params.nodeId || c.nodeId === params.nodeId)) ??
+        snapshot.clients.find((c) => !c.revokedAt);
+      const clientId = params.clientId ?? activeClient?.id ?? "default";
+      const siteKey = makeSiteKey(params.nodeId, params.profileId, params.origin);
+      const badgeKey = `site:${siteKey}`;
+      const queueKey = `policy::${siteKey}::${clientId}`;
 
-    setBusy(true);
-    try {
-      await adapter.grantOrigin({
-        clientId,
-        profileId: params.profileId,
-        origin: params.origin,
-        interactMode: params.interactMode,
-        nodeId: params.nodeId,
-      });
-      await refresh();
-      const label =
-        params.interactMode === "allow"
-          ? "Auto"
-          : params.interactMode === "deny"
-            ? "Deny"
-            : "Ask";
-      showToast({
-        message: `${params.origin} set to ${label}`,
-        tone: "good",
-        undoLabel: previousPolicy ? "Undo" : undefined,
-        onUndo: previousPolicy
-          ? async () => {
-              await adapter.grantOrigin({
-                clientId: previousPolicy.clientId,
-                profileId: previousPolicy.profileId,
-                origin: previousPolicy.origin,
-                interactMode: previousPolicy.interactMode,
-                nodeId: previousPolicy.nodeId,
-              });
-              await refresh();
-            }
-          : undefined,
-      });
-    } catch (err) {
-      showToast({
-        message: err instanceof Error ? err.message : "Could not update site rule",
-        tone: "danger",
-      });
-    } finally {
-      setBusy(false);
-    }
-  };
+      setOptimisticSiteModes((prev) => ({ ...prev, [siteKey]: params.interactMode }));
+      setRowSaveStates((prev) => ({ ...prev, [badgeKey]: "saving" }));
 
-  const handleApproveBlocked = async (item: PortalBlockedOrigin) => {
-    await runAction(
-      () =>
-        adapter.grantOrigin({
-          clientId: item.clientId,
-          profileId: item.profileId,
-          origin: item.origin,
-          interactMode: "approve",
-          nodeId: item.nodeId,
-        }),
-      `${item.origin} moved to Ask mode`
-    );
-  };
+      enqueueKeyedSave(queueKey, async (token) => {
+        try {
+          await adapter.updatePolicyTier({
+            clientId,
+            profileId: params.profileId,
+            origin: params.origin,
+            interactMode: params.interactMode,
+            nodeId: params.nodeId,
+            existingPolicyId: params.existingPolicyId,
+          });
+          if (saveTokensRef.current.get(queueKey) === token) {
+            setTransientSaved(badgeKey);
+            void refresh().then(() => {
+              if (saveTokensRef.current.get(queueKey) === token) {
+                setOptimisticSiteModes((prev) => {
+                  if (!(siteKey in prev)) return prev;
+                  const next = { ...prev };
+                  delete next[siteKey];
+                  return next;
+                });
+              }
+            });
+          }
+        } catch (err) {
+          if (saveTokensRef.current.get(queueKey) === token) {
+            setOptimisticSiteModes((prev) => {
+              const next = { ...prev };
+              delete next[siteKey];
+              return next;
+            });
+            setRowSaveStates((prev) => {
+              const next = { ...prev };
+              delete next[badgeKey];
+              return next;
+            });
+            showToast({ message: formatPortalError(err), tone: "danger" });
+            void refresh();
+          }
+        }
+      });
+    },
+    [adapter, snapshot.clients, enqueueKeyedSave, setTransientSaved, refresh, showToast]
+  );
+
+  /* Optimistic, deferred-removal decision on Site Policy Proposals with explicit Auto/Ask/Deny tier. */
+  const handleDecideProposalTier = useCallback(
+    (proposal: PortalPolicyProposal, mode: "allow" | "approve" | "deny") => {
+      const wasAlreadyResolved = Boolean(resolvedProposals[proposal.id]);
+      if (wasAlreadyResolved && proposal.actionCategory != null) {
+        return;
+      }
+      userTouchedTabRef.current = true;
+      const queueKey = `proposal::${proposal.id}`;
+      const decision: "approved" | "denied" = mode === "deny" ? "denied" : "approved";
+      const grantedTier: PermissionTier = interactModeToTier(mode);
+
+      setResolvedProposals((prev) => ({
+        ...prev,
+        [proposal.id]: { item: proposal, mode, state: "saving" },
+      }));
+
+      enqueueKeyedSave(queueKey, async (token) => {
+        try {
+          if (adapter.mode === "local" && wasAlreadyResolved) {
+            // Local store marks proposals terminal on first decision; subsequent tier edits update the policy tier directly.
+            const existingPolicy = snapshot.policies.find(
+              (p) =>
+                !p.revokedAt &&
+                p.clientId === proposal.clientId &&
+                p.profileId === proposal.profileId &&
+                p.origin === proposal.origin &&
+                (!proposal.nodeId || !p.nodeId || p.nodeId === proposal.nodeId)
+            );
+            await adapter.updatePolicyTier({
+              clientId: proposal.clientId,
+              profileId: proposal.profileId,
+              origin: proposal.origin,
+              interactMode: mode,
+              nodeId: proposal.nodeId ?? undefined,
+              existingPolicyId: existingPolicy?.id,
+            });
+          } else {
+            await adapter.decideProposal(proposal.id, decision, grantedTier);
+          }
+
+          if (saveTokensRef.current.get(queueKey) === token) {
+            setResolvedProposals((prev) => {
+              const current = prev[proposal.id];
+              if (!current) return prev;
+              return { ...prev, [proposal.id]: { ...current, state: "saved" } };
+            });
+            void refresh();
+          }
+        } catch (err) {
+          if (saveTokensRef.current.get(queueKey) === token) {
+            setResolvedProposals((prev) => {
+              const next = { ...prev };
+              delete next[proposal.id];
+              return next;
+            });
+            showToast({ message: formatPortalError(err), tone: "danger" });
+            void refresh();
+          }
+        }
+      });
+    },
+    [adapter, snapshot.policies, resolvedProposals, enqueueKeyedSave, refresh, showToast]
+  );
+
+  /* Optimistic, deferred-removal decision on Setting Proposals (autoLaunch, stagingEnabled, keepAwake, telemetry_enabled). */
+  const handleDecideSettingProposal = useCallback(
+    (proposal: PortalSettingProposal, decision: "approved" | "denied") => {
+      userTouchedTabRef.current = true;
+      const queueKey = `setting::${proposal.id}`;
+
+      setResolvedSettings((prev) => ({
+        ...prev,
+        [proposal.id]: { item: proposal, decision, state: "saving" },
+      }));
+
+      enqueueKeyedSave(queueKey, async (token) => {
+        try {
+          await adapter.decideSettingProposal(proposal.id, decision);
+          if (saveTokensRef.current.get(queueKey) === token) {
+            setResolvedSettings((prev) => {
+              const current = prev[proposal.id];
+              if (!current) return prev;
+              return { ...prev, [proposal.id]: { ...current, state: "saved" } };
+            });
+            void refresh();
+          }
+        } catch (err) {
+          if (saveTokensRef.current.get(queueKey) === token) {
+            setResolvedSettings((prev) => {
+              const next = { ...prev };
+              delete next[proposal.id];
+              return next;
+            });
+            showToast({ message: formatPortalError(err), tone: "danger" });
+            void refresh();
+          }
+        }
+      });
+    },
+    [adapter, enqueueKeyedSave, refresh, showToast]
+  );
+
+  /* Optimistic, deferred-removal Auto/Ask/Deny decision on Blocked Origin Suggestions. */
+  const handleDecideBlockedOrigin = useCallback(
+    (item: PortalBlockedOrigin, mode: "allow" | "approve" | "deny") => {
+      userTouchedTabRef.current = true;
+      const key = makeBlockedKey(item);
+      const queueKey = `blocked::${key}`;
+
+      setResolvedBlocked((prev) => ({
+        ...prev,
+        [key]: { item, mode, state: "saving" },
+      }));
+
+      enqueueKeyedSave(queueKey, async (token) => {
+        try {
+          await adapter.grantOrigin({
+            clientId: item.clientId,
+            profileId: item.profileId,
+            origin: item.origin,
+            interactMode: mode,
+            nodeId: item.nodeId,
+          });
+          if (saveTokensRef.current.get(queueKey) === token) {
+            setResolvedBlocked((prev) => {
+              const current = prev[key];
+              if (!current) return prev;
+              return { ...prev, [key]: { ...current, state: "saved" } };
+            });
+            void refresh();
+          }
+        } catch (err) {
+          if (saveTokensRef.current.get(queueKey) === token) {
+            setResolvedBlocked((prev) => {
+              const next = { ...prev };
+              delete next[key];
+              return next;
+            });
+            showToast({ message: formatPortalError(err), tone: "danger" });
+            void refresh();
+          }
+        }
+      });
+    },
+    [adapter, enqueueKeyedSave, refresh, showToast]
+  );
+
+  /* Live write approvals are final once executed and never offer Undo. */
+  const handleDecideApproval = useCallback(
+    async (approvalId: string, decision: "approved" | "denied") => {
+      userTouchedTabRef.current = true;
+      setDecidingApprovals((prev) => ({ ...prev, [approvalId]: true }));
+      try {
+        await adapter.decideApproval(approvalId, decision);
+        await refresh();
+        showToast({
+          message: decision === "approved" ? "Write approved once" : "Write denied",
+          tone: "good",
+        });
+      } catch (err) {
+        showToast({ message: formatPortalError(err), tone: "danger" });
+        void refresh();
+      } finally {
+        setDecidingApprovals((prev) => {
+          const next = { ...prev };
+          delete next[approvalId];
+          return next;
+        });
+      }
+    },
+    [adapter, refresh, showToast]
+  );
+
+  /* Optimistic profile-level quick controls (Auto-launch & File staging). */
+  const handleToggleProfileControl = useCallback(
+    (profile: PortalProfile, field: "autoLaunch" | "stagingEnabled", nextValue: boolean) => {
+      const pKey = makeProfileKey(profile.nodeId, profile.id);
+      const badgeKey = `profile:${pKey}:${field}`;
+      const queueKey = `profile-ctrl::${pKey}::${field}`;
+
+      setOptimisticProfileControls((prev) => ({
+        ...prev,
+        [pKey]: { ...(prev[pKey] ?? {}), [field]: nextValue },
+      }));
+      setRowSaveStates((prev) => ({ ...prev, [badgeKey]: "saving" }));
+
+      enqueueKeyedSave(queueKey, async (token) => {
+        try {
+          await adapter.setProfileControls(profile.nodeId, profile.id, {
+            [field]: nextValue,
+          });
+          if (saveTokensRef.current.get(queueKey) === token) {
+            setTransientSaved(badgeKey);
+            void refresh().then(() => {
+              if (saveTokensRef.current.get(queueKey) === token) {
+                setOptimisticProfileControls((prev) => {
+                  const cur = prev[pKey];
+                  if (!cur || !(field in cur)) return prev;
+                  const nextEntry = { ...cur };
+                  delete nextEntry[field];
+                  const next = { ...prev };
+                  if (Object.keys(nextEntry).length === 0) {
+                    delete next[pKey];
+                  } else {
+                    next[pKey] = nextEntry;
+                  }
+                  return next;
+                });
+              }
+            });
+          }
+        } catch (err) {
+          if (saveTokensRef.current.get(queueKey) === token) {
+            setOptimisticProfileControls((prev) => {
+              const cur = prev[pKey];
+              if (!cur) return prev;
+              const nextEntry = { ...cur };
+              delete nextEntry[field];
+              const next = { ...prev };
+              if (Object.keys(nextEntry).length === 0) delete next[pKey];
+              else next[pKey] = nextEntry;
+              return next;
+            });
+            setRowSaveStates((prev) => {
+              const next = { ...prev };
+              delete next[badgeKey];
+              return next;
+            });
+            showToast({ message: formatPortalError(err), tone: "danger" });
+            void refresh();
+          }
+        }
+      });
+    },
+    [adapter, enqueueKeyedSave, setTransientSaved, refresh, showToast]
+  );
+
+  /* Optimistic node-level Keep awake toggle. */
+  const handleToggleNodeKeepAwake = useCallback(
+    (node: PortalNode, nextValue: boolean) => {
+      const badgeKey = `keepAwake:${node.id}`;
+      const queueKey = `keep-awake::${node.id}`;
+
+      setOptimisticKeepAwake((prev) => ({ ...prev, [node.id]: nextValue }));
+      setRowSaveStates((prev) => ({ ...prev, [badgeKey]: "saving" }));
+
+      enqueueKeyedSave(queueKey, async (token) => {
+        try {
+          await adapter.setNodeKeepAwake(node.id, nextValue);
+          if (saveTokensRef.current.get(queueKey) === token) {
+            setTransientSaved(badgeKey);
+            void refresh().then(() => {
+              if (saveTokensRef.current.get(queueKey) === token) {
+                setOptimisticKeepAwake((prev) => {
+                  if (!(node.id in prev)) return prev;
+                  const next = { ...prev };
+                  delete next[node.id];
+                  return next;
+                });
+              }
+            });
+          }
+        } catch (err) {
+          if (saveTokensRef.current.get(queueKey) === token) {
+            setOptimisticKeepAwake((prev) => {
+              const next = { ...prev };
+              delete next[node.id];
+              return next;
+            });
+            setRowSaveStates((prev) => {
+              const next = { ...prev };
+              delete next[badgeKey];
+              return next;
+            });
+            showToast({ message: formatPortalError(err), tone: "danger" });
+            void refresh();
+          }
+        }
+      });
+    },
+    [adapter, enqueueKeyedSave, setTransientSaved, refresh, showToast]
+  );
 
   const handleExportData = async () => {
     setBusy(true);
@@ -339,10 +898,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
       URL.revokeObjectURL(url);
       showToast({ message: "Exported privacy bundle", tone: "good" });
     } catch (err) {
-      showToast({
-        message: err instanceof Error ? err.message : "Export failed",
-        tone: "danger",
-      });
+      showToast({ message: formatPortalError(err), tone: "danger" });
     } finally {
       setBusy(false);
     }
@@ -353,9 +909,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     reason?: string;
     pauseDays?: number;
   }): Promise<PortalSubscriptionInfo | undefined> => {
-    if (!adapter.manageSubscription) {
-      return undefined;
-    }
+    if (!adapter.manageSubscription) return undefined;
     setBusy(true);
     try {
       const updated = await adapter.manageSubscription(input);
@@ -369,10 +923,6 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     }
   };
 
-  const pendingCount =
-    snapshot.approvals.filter((a) => a.status === "pending").length +
-    snapshot.proposals.filter((p) => p.status === "pending").length;
-
   const showSignIn = snapshot.auth.requiresSignIn && !loading;
 
   return (
@@ -384,9 +934,35 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
         requiresSignIn={snapshot.auth.requiresSignIn}
         activePage={activePage}
         onSelectPage={selectPage}
+        onBrandClick={handleBrandClick}
+        searchSlot={
+          !snapshot.auth.requiresSignIn ? (
+            <PortalSearchModal
+              open={searchOpen}
+              onOpenChange={(nextOpen) => {
+                if (nextOpen) setDrawerOpen(false);
+                setSearchOpen(nextOpen);
+              }}
+              nodes={snapshot.nodes}
+              profiles={snapshot.profiles}
+              profileDomains={snapshot.profileDomains}
+              policies={snapshot.policies}
+              proposals={snapshot.proposals}
+              settingProposals={snapshot.settingProposals}
+              approvals={snapshot.approvals}
+              blockedOrigins={snapshot.blockedOrigins}
+              resolvedProposalIds={resolvedProposalIds}
+              resolvedSettingIds={resolvedSettingIds}
+              resolvedBlockedKeys={resolvedBlockedKeys}
+              optimisticSiteModes={optimisticSiteModes}
+              nowTick={nowTick}
+              onSelectResult={handleSearchJump}
+            />
+          ) : undefined
+        }
         status={snapshot.status}
         nodes={snapshot.nodes}
-        pendingCount={pendingCount}
+        pendingCount={unresolvedPendingCount}
         drawerOpen={drawerOpen}
         onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
       />
@@ -400,9 +976,18 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
         onSelectPage={selectPage}
         account={snapshot.account}
         status={snapshot.status}
-        pendingCount={pendingCount}
+        pendingCount={unresolvedPendingCount}
         themeMode={themeMode}
         onSelectTheme={setThemeMode}
+        env={snapshot.auth.env}
+        onSwitchEnv={
+          adapter.switchEnv
+            ? (envKey: CloudEnvKey) => {
+                adapter.switchEnv?.(envKey);
+                void refresh();
+              }
+            : undefined
+        }
         onTogglePause={() =>
           void runAction(
             () => adapter.setPaused(!snapshot.status.paused),
@@ -433,18 +1018,10 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
           <section className="signin-stage">
             <div className="panel-card signin-card">
               <div className="signin-brand-row">
-                <BrandLogo
-                  mode={adapter.mode}
-                  env={snapshot.auth.env}
-                  resolvedTheme={resolvedTheme}
-                  size={36}
-                />
-                <div>
-                  <h1 className="signin-title">Sign in to HansOnHub</h1>
-                  <p className="card-sub">
-                    Manage synced browser profiles, approval rules, and billing.
-                  </p>
-                </div>
+                <h1 className="signin-title">Sign in to HansOnHub</h1>
+                <p className="card-sub">
+                  Manage paired machines, site rules, write approvals, and billing.
+                </p>
               </div>
 
               {authError && <div className="inline-alert is-danger">{authError}</div>}
@@ -507,35 +1084,12 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                   <span>{signingIn ? "Signing in..." : "Sign in with email"}</span>
                 </button>
               </form>
-
-              {adapter.switchEnv && (
-                <div className="env-switch-row">
-                  <span className="card-sub">Environment</span>
-                  <SegmentedControl
-                    className="compact-seg"
-                    ariaLabel="Cloud environment"
-                    role="radiogroup"
-                    display="text-only"
-                    size="sm"
-                    equalWidth
-                    value={snapshot.auth.env}
-                    onChange={(envKey) => {
-                      adapter.switchEnv?.(envKey);
-                      void refresh();
-                    }}
-                    options={[
-                      { value: "prod" as CloudEnvKey, label: "PROD", tone: "accent" },
-                      { value: "qa" as CloudEnvKey, label: "QA", tone: "accent" },
-                    ]}
-                  />
-                </div>
-              )}
             </div>
           </section>
         ) : (
           <div key={activePage} className="page-transition">
-            {activePage === "profiles" && (
-              <ProfilesView
+            {activePage === "workspace" && (
+              <WorkspaceView
                 mode={adapter.mode}
                 account={snapshot.account}
                 status={snapshot.status}
@@ -544,11 +1098,41 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                 profileDomains={snapshot.profileDomains}
                 clients={snapshot.clients}
                 policies={snapshot.policies}
+                cascadeRules={snapshot.cascadeRules}
                 approvals={snapshot.approvals}
+                proposals={snapshot.proposals}
+                settingProposals={snapshot.settingProposals}
                 blockedOrigins={snapshot.blockedOrigins}
+                audit={snapshot.audit}
                 busy={busy}
+                selectedProfileKey={selectedProfileKey}
+                onSelectProfileKey={handleSelectProfileKey}
+                activeTab={workspaceTab}
+                onSelectTab={handleSelectWorkspaceTab}
+                unresolvedPendingCount={unresolvedPendingCount}
+                nowTick={nowTick}
+                highlightId={highlightId}
+                optimisticSiteModes={optimisticSiteModes}
+                rowSaveStates={rowSaveStates}
+                resolvedProposals={resolvedProposals}
+                resolvedSettings={resolvedSettings}
+                resolvedBlocked={resolvedBlocked}
+                decidingApprovals={decidingApprovals}
+                optimisticProfileControls={optimisticProfileControls}
+                optimisticKeepAwake={optimisticKeepAwake}
+                onClearResolved={clearResolvedPending}
                 onSelectSiteMode={handleSelectSiteMode}
-                onOpenAddSite={(profileId) => setAddSiteProfileId(profileId)}
+                onDecideProposalTier={handleDecideProposalTier}
+                onDecideSettingProposal={handleDecideSettingProposal}
+                onDecideBlockedOrigin={handleDecideBlockedOrigin}
+                onDecideApproval={handleDecideApproval}
+                onToggleProfileControl={handleToggleProfileControl}
+                onToggleNodeKeepAwake={handleToggleNodeKeepAwake}
+                onOpenAddSite={(profileKey) => setAddSiteProfileKey(profileKey)}
+                onOpenAddRule={() => setAddRuleOpen(true)}
+                onRevokeCascadeRule={(id) =>
+                  runAction(() => adapter.revokeCascadeRule(id), "Cascade rule removed")
+                }
                 onCreateLocalProfile={
                   adapter.createProfile
                     ? (name) =>
@@ -557,44 +1141,8 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                         }, `Created profile "${name}"`)
                     : undefined
                 }
-                onDecideApproval={(id, decision) =>
-                  runAction(
-                    () => adapter.decideApproval(id, decision),
-                    decision === "approved" ? "Action approved" : "Action denied"
-                  )
-                }
-                onApproveBlockedOrigin={handleApproveBlocked}
                 onOpenConnectClient={() => setConnectModalOpen(true)}
                 onOpenAccount={() => selectPage("account")}
-                onCopyCommand={handleCopy}
-              />
-            )}
-
-            {activePage === "policies" && (
-              <PoliciesView
-                mode={adapter.mode}
-                nodes={snapshot.nodes}
-                approvals={snapshot.approvals}
-                proposals={snapshot.proposals}
-                cascadeRules={snapshot.cascadeRules}
-                audit={snapshot.audit}
-                busy={busy}
-                onDecideApproval={(id, decision) =>
-                  runAction(
-                    () => adapter.decideApproval(id, decision),
-                    decision === "approved" ? "Write approved" : "Write denied"
-                  )
-                }
-                onDecideProposal={(id, decision) =>
-                  runAction(
-                    () => adapter.decideProposal(id, decision),
-                    decision === "approved" ? "Policy proposal approved" : "Policy proposal declined"
-                  )
-                }
-                onOpenAddRule={() => setAddRuleOpen(true)}
-                onRevokeCascadeRule={(id) =>
-                  runAction(() => adapter.revokeCascadeRule(id), "Cascade rule removed")
-                }
                 onCopyCommand={handleCopy}
               />
             )}
@@ -619,7 +1167,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                           }
                         } catch (err) {
                           showToast({
-                            message: err instanceof Error ? err.message : "Could not start checkout",
+                            message: formatPortalError(err),
                             tone: "danger",
                           });
                         } finally {
@@ -639,7 +1187,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                           }
                         } catch (err) {
                           showToast({
-                            message: err instanceof Error ? err.message : "Could not open billing portal",
+                            message: formatPortalError(err),
                             tone: "danger",
                           });
                         } finally {
@@ -666,7 +1214,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                     : undefined
                 }
                 onCopyCommand={handleCopy}
-                onOpenProfiles={() => selectPage("profiles")}
+                onOpenWorkspace={() => selectPage("workspace")}
               />
             )}
 
@@ -751,11 +1299,12 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
       </main>
 
       <AddSiteModal
-        open={addSiteProfileId !== null}
-        onClose={() => setAddSiteProfileId(null)}
+        open={addSiteProfileKey !== null}
+        onClose={() => setAddSiteProfileKey(null)}
+        nodes={snapshot.nodes}
         profiles={snapshot.profiles}
         clients={snapshot.clients}
-        defaultProfileId={addSiteProfileId ?? snapshot.profiles[0]?.id ?? ""}
+        defaultProfileKey={addSiteProfileKey ?? selectedProfileKey}
         onSubmit={(input) =>
           runAction(() => adapter.grantOrigin(input), `Added rule for ${input.origin}`)
         }
@@ -799,21 +1348,6 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
       {toast && (
         <div className={`toast-bar is-${toast.tone}`} role="status" aria-live="polite">
           <span>{toast.message}</span>
-          {toast.undoLabel && toast.onUndo && (
-            <button
-              type="button"
-              className="toast-undo"
-              onClick={() => {
-                const fn = toast.onUndo;
-                setToast(null);
-                if (fn) {
-                  void fn();
-                }
-              }}
-            >
-              {toast.undoLabel}
-            </button>
-          )}
         </div>
       )}
     </div>

@@ -100,7 +100,7 @@ export const WAITLIST_TIERS = [
 
 export const PLAN_COMPARISON_ROWS: ReadonlyArray<readonly [string, string, string]> = [
   ["Where Chrome runs", "Your machine (local)", "Your machines (local)"],
-  ["Local daemon & 7 MCP tools", "Uncapped", "Uncapped"],
+  ["Local daemon & 9 MCP tools", "Uncapped", "Uncapped"],
   ["BYO tunnels (tailscale, cloudflared, ngrok)", "Uncapped", "Uncapped"],
   ["5-level deny-wins policy cascade", "Included", "Included"],
   ["Hosted relay machines & profiles", "1 machine, 2 profiles", "Up to 10 nodes, 20 profiles"],
@@ -136,7 +136,7 @@ export const EXIT_SURVEY_OPTIONS = [
     key: "budget",
     label: "It doesn't fit my budget right now",
     saveTitle: "Switch back to Free Starter instead?",
-    saveBody: "Your local daemon, 7 MCP tools, and BYO tunnels stay free forever. You keep 1,000 hosted relay calls per month.",
+    saveBody: "Your local daemon, 9 MCP tools, and BYO tunnels stay free forever. You keep 1,000 hosted relay calls per month.",
     saveKind: "downgrade" as const,
   },
   {

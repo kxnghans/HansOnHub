@@ -1,11 +1,12 @@
 export type PortalMode = "local" | "cloud";
 export type CloudEnvKey = "prod" | "qa";
-export type PortalPage = "profiles" | "policies" | "billing" | "privacy" | "account";
+export type PortalPage = "workspace" | "billing" | "privacy" | "account";
 export type ThemeMode = "system" | "light" | "dark";
 export type PermissionTier = "auto" | "ask" | "block";
 export type CascadeLevel = "global_org" | "node" | "profile" | "origin" | "action";
 export type ClientScopeMode = "none" | "some" | "all_non_protected";
 export type DomainAuthState = "signed_in" | "signed_out" | "unknown";
+export type PortalSettingKey = "autoLaunch" | "stagingEnabled" | "keepAwake" | "telemetry_enabled";
 
 export interface PortalStatusSummary {
   connected: boolean;
@@ -75,6 +76,7 @@ export interface PortalNode {
   status: string;
   transport: string;
   lastSeenAt: string | null;
+  keepAwake?: boolean;
 }
 
 export interface PortalProfile {
@@ -84,6 +86,8 @@ export interface PortalProfile {
   healthStatus: string;
   isProtected?: boolean;
   browseMode?: string;
+  autoLaunch?: boolean;
+  stagingEnabled?: boolean;
 }
 
 export interface PortalProfileDomain {
@@ -146,6 +150,19 @@ export interface PortalPolicyProposal {
   origin: string;
   actionCategory: string | null;
   requestedTier: PermissionTier;
+  decidedTier?: PermissionTier | null;
+  reason: string;
+  status: string;
+  expiresAt: string;
+}
+
+export interface PortalSettingProposal {
+  id: string;
+  nodeId?: string | null;
+  clientId: string;
+  setting: PortalSettingKey;
+  profileId: string | null;
+  requestedValue: boolean;
   reason: string;
   status: string;
   expiresAt: string;
@@ -173,6 +190,7 @@ export interface PortalAuditEvent {
 export interface PortalAuthState {
   requiresSignIn: boolean;
   email: string | null;
+  prefillEmail?: string | null;
   env: CloudEnvKey;
   googleEnabled: boolean;
   githubEnabled: boolean;
@@ -193,6 +211,7 @@ export interface PortalSnapshot {
   cascadeRules: PortalCascadeRule[];
   approvals: PortalApproval[];
   proposals: PortalPolicyProposal[];
+  settingProposals: PortalSettingProposal[];
   blockedOrigins: PortalBlockedOrigin[];
   audit: PortalAuditEvent[];
 }
@@ -213,6 +232,14 @@ export interface PortalAdapter {
     interactMode: "deny" | "approve" | "allow";
     nodeId?: string;
   }): Promise<void>;
+  updatePolicyTier(params: {
+    clientId: string;
+    profileId: string;
+    origin: string;
+    interactMode: "deny" | "approve" | "allow";
+    nodeId?: string;
+    existingPolicyId?: string;
+  }): Promise<void>;
   revokePolicy(policyId: string): Promise<void>;
   upsertCascadeRule(input: {
     scopeLevel: CascadeLevel;
@@ -226,7 +253,18 @@ export interface PortalAdapter {
   }): Promise<void>;
   revokeCascadeRule(ruleId: string): Promise<void>;
   decideApproval(approvalId: string, decision: "approved" | "denied"): Promise<void>;
-  decideProposal(proposalId: string, decision: "approved" | "denied"): Promise<void>;
+  decideProposal(
+    proposalId: string,
+    decision: "approved" | "denied",
+    grantedTier?: PermissionTier
+  ): Promise<void>;
+  decideSettingProposal(proposalId: string, decision: "approved" | "denied"): Promise<void>;
+  setProfileControls(
+    nodeId: string | undefined,
+    profileId: string,
+    patch: { autoLaunch?: boolean; stagingEnabled?: boolean }
+  ): Promise<void>;
+  setNodeKeepAwake(nodeId: string, keepAwake: boolean): Promise<void>;
   exportPrivacyData(): Promise<unknown>;
   purgeOrResetData(): Promise<void>;
   // Cloud-only account, waitlist, auth, and billing hooks

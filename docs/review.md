@@ -2,6 +2,21 @@
 
 Verified fixes (`HH-01` through `HH-30`), open technical gaps, brand alignment gaps, and proposed mitigations across the HansOnHub CLI (`hansonhub`), local daemon, browser runtime, Cloudflare relay, Supabase control plane, Guest Console, Executor bridge, and BYO tunnels. Actionable tasks live in [delivery checklist](checklist.md).
 
+## Sibling project audit (Resolved in `v0.1.0-beta.4`)
+
+All 10 findings from the sibling project audit (`HH-32` through `HH-41`) have been implemented and verified (`197/197` unit tests, `2/2` real-Chromium E2E tests, `eslint`, `tsc --noEmit`, `portal` + `relay` typechecks, and CLI + Portal builds).
+
+- **HH-32 (Live relay credential rotation)**: Added `NodeRelayClient.replacePairingSecret` with cumulative redaction and reconnect, called from `DaemonServer` `onSecretRotated` only after keychain persistence succeeds, with scrubbed error auditing on persistence failure.
+- **HH-33 (Portal single-flight refresh & generation guards)**: Added `StaleSessionError`, monotonic `sessionGeneration` in [cloud.ts](../portal/src/adapters/cloud.ts), single-flight `refreshSessionOnce` retry on `401`, and `refreshSeqRef` commit guards in [App.tsx](../portal/src/App.tsx).
+- **HH-34 (Approval race verification)**: `decideApproval` now sends `&select=id,status` + `Prefer: return=representation`, validates single-row ID/status before emitting telemetry, and triggers a refresh on conflict.
+- **HH-35 (Preserve local action rules & expiry)**: Added `SqliteStateStore.updatePolicyTier` + `PATCH /api/policies/:id` preserving existing `actionRules` and `expiresAt`, wired `adapter.updatePolicyTier` into reviewed site edits, displayed `Action: <category>` on scoped proposals, and locked resolved scoped proposal edits.
+- **HH-36 (RSS watchdog recycle)**: Propagated `reason: "watchdog"` through daemon shutdown; `HANSONHUB_SERVICE=1` exits with code `75` for OS supervisor restarts while standalone mode respawns cleanly after releasing the port.
+- **HH-37 (Windows VBS Unicode launcher)**: Encodes `HansOnHubDaemon.vbs` with UTF-16LE BOM via `encodeServiceDefinition` so non-ASCII paths round-trip cleanly under Windows Script Host.
+- **HH-38 (Periodic 14-day history pruning & upload cutoff)**: Scheduled an `.unref()` periodic `pruneExpiredRequests(14)` timer in `DaemonServer` (cleared on stop) and filtered terminal records older than 14 days from cloud upload snapshots.
+- **HH-39 (Freeze Pending auto-switch)**: Operator decisions freeze automatic tab switching (`userTouchedTabRef.current = true`), and Pending stays open while resolved rows remain visible.
+- **HH-40 (Windows E2E teardown hardening)**: Surfacing daemon stop failures, waiting for test-owned Chromium processes, and retrying transient Windows `EBUSY`/`EPERM`/`ENOTEMPTY` directory removals in [mvp.test.ts](../tests/e2e/mvp.test.ts).
+- **HH-41 (Search combobox & focus management)**: Added `role="combobox"`, `aria-activedescendant`, active option `scrollIntoView`, mobile trigger focus restoration in [PortalSearchModal.tsx](../portal/src/components/PortalSearchModal.tsx), and destination focus in [WorkspaceView.tsx](../portal/src/views/WorkspaceView.tsx).
+
 ## Resolved findings
 
 ### HH-01 through HH-24 (MVP core, relay, OAuth 2.1, staging, and 2-repo split)

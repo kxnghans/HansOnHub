@@ -990,6 +990,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
             version: MCP_SERVER_VERSION,
             startedAt: diag?.startedAt ?? null,
             telemetryEnabled: settings.telemetryEnabled,
+            keepAwake: store.getKeepAwake?.() ?? settings.keepAwake ?? false,
             paused: settings.paused,
             defaultActionRules: settings.defaultActionRules,
           },
@@ -1020,14 +1021,14 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     }
   );
 
-  // Propose-only node/profile setting change (autoLaunch, telemetry_enabled).
+  // Propose-only node/profile setting change (autoLaunch, stagingEnabled, keepAwake, telemetry_enabled).
   // Never mutates settings directly; a human operator must approve in Portal or Local Console.
   server.registerTool(
     "request_setting_change",
     {
       title: "Request Setting Change",
       description:
-        "Submit a pending node/profile setting change proposal (autoLaunch or telemetry_enabled) for out-of-band human confirmation. Never modifies settings directly.",
+        "Submit a pending node/profile setting change proposal (autoLaunch, stagingEnabled, keepAwake, or telemetry_enabled) for out-of-band human confirmation. Never modifies settings directly.",
       inputSchema: {
         setting: z.enum(SETTING_CHANGE_TARGETS),
         profileId: z.string().trim().min(1).max(120).nullable().optional(),
