@@ -1,7 +1,11 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { createLocalRuntime, startLocalDaemon } from "../bootstrap.ts";
+import {
+  createLocalRuntime,
+  startLocalDaemon,
+  type StartLocalDaemonOptions,
+} from "../bootstrap.ts";
 import {
   SupabaseControlPlaneClient,
   buildCloudStatus,
@@ -33,7 +37,7 @@ import {
   writeLocalConfig,
   type LocalConfig,
 } from "../core/index.ts";
-import { startStdioMcpServer } from "../server/index.ts";
+import { startStdioMcpServer, type DaemonStopReason } from "../server/index.ts";
 import { CLI_VERSION, formatHelp, type ParsedCliCommand } from "./args.ts";
 import { HansonAdminClient } from "./client.ts";
 import {
@@ -93,6 +97,19 @@ export interface CliExecutionContext {
   openBrowser?: (url: string) => void;
   onLoginListening?: (info: LoginListeningInfo) => void;
   detectTailscaleHostFn?: () => string | null;
+  daemonOptions?: Pick<
+    StartLocalDaemonOptions,
+    | "enableRssWatchdog"
+    | "rssWatchdogThresholdBytes"
+    | "rssWatchdogIntervalMs"
+    | "getRssBytes"
+    | "pruneIntervalMs"
+  >;
+  onWatchdogRespawn?: (params: {
+    port: number;
+    homeDir: string;
+    env: NodeJS.ProcessEnv;
+  }) => Promise<void>;
 }
 
 /**
@@ -317,8 +334,8 @@ export async function runCliCommand(
         return 0;
       }
 
-      let resolveStopped: (() => void) | null = null;
-      const stoppedPromise = new Promise<void>((resolve) => {
+      let resolveStopped: ((reason: DaemonStopReason) => void) | null = null;
+      const stoppedPromise = new Promise<DaemonStopReason>((resolve) => {
         resolveStopped = resolve;
       });
 
@@ -327,13 +344,18 @@ export async function runCliCommand(
         host: HANSON_DEFAULT_HOST,
         port,
         relayConfig,
+        env: relayEnv,
         installSignalHandlers: true,
-        onStopped: () => resolveStopped?.(),
+        onStopped: (reason) => {
+          resolveStopped?.(reason ?? "operator");
+        },
+        ...context.daemonOptions,
       });
 
+      const boundPort = handle.daemon.port;
       const startupLines = [
-        `HansOnHub daemon v${CLI_VERSION} listening on http://${handle.daemon.host}:${handle.daemon.port} (PID ${process.pid})`,
-        `MCP endpoint: http://${handle.daemon.host}:${handle.daemon.port}/mcp`,
+        `HansOnHub daemon v${CLI_VERSION} listening on http://${handle.daemon.host}:${boundPort} (PID ${process.pid})`,
+        `MCP endpoint: http://${handle.daemon.host}:${boundPort}/mcp`,
         ...(relayConfig
           ? [`Remote MCP:   ${buildRemoteMcpUrl(relayConfig.relayUrl, relayConfig.nodeId)}`]
           : []),
@@ -344,8 +366,35 @@ export async function runCliCommand(
         writeOut(line);
       }
 
-      // Keep foreground daemon process alive until interrupted or stopped via API.
-      await stoppedPromise;
+      // Keep foreground daemon process alive until interrupted, stopped via API, or recycled by RSS watchdog.
+      const stopReason = await stoppedPromise;
+
+      if (stopReason === "watchdog") {
+        // Under an OS service supervisor, exit non-zero (EX_TEMPFAIL = 75) so Task Scheduler / systemd / launchd restarts immediately.
+        if (env.HANSONHUB_SERVICE === "1") {
+          appendDaemonLogLines(homeDir, [
+            "RSS watchdog recycled daemon in service mode; exiting with code 75 for supervisor restart.",
+          ]);
+          return 75;
+        }
+        // Standalone unsupervised foreground/background daemon: respawn a fresh hidden child after port release.
+        appendDaemonLogLines(homeDir, [
+          `RSS watchdog recycling standalone daemon on http://${HANSON_DEFAULT_HOST}:${boundPort}.`,
+        ]);
+        if (context.onWatchdogRespawn) {
+          await context.onWatchdogRespawn({ port: boundPort, homeDir, env: relayEnv });
+        } else {
+          const client = createClient(boundPort);
+          await ensureDaemonRunning({
+            client,
+            port: boundPort,
+            homeDir,
+            env: relayEnv,
+          });
+        }
+        return 0;
+      }
+
       return 0;
     }
 

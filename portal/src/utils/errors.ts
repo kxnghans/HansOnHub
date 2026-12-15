@@ -31,7 +31,8 @@ export function formatPortalError(err: unknown): string {
     msg.includes("expired") ||
     msg.includes("already decided") ||
     msg.includes("already handled") ||
-    msg.includes("missing or expired")
+    msg.includes("missing or expired") ||
+    msg.includes("no longer pending")
   ) {
     return "This request has expired or was already handled.";
   }

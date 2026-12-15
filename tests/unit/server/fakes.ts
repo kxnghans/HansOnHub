@@ -34,6 +34,7 @@ import {
   type ScreenshotOptions,
   type ScreenshotResult,
   type SessionStatusResult,
+  type UpdatePolicyTierParams,
   type UpdateProfileParams,
   type WriteApprovalRecord,
 } from "../../../src/contracts/index.ts";
@@ -260,11 +261,18 @@ export class FakeStateStore implements IStateStore {
     );
     const now = new Date().toISOString();
     if (existing) {
+      const wasActive =
+        existing.revokedAt === null &&
+        (existing.expiresAt === null || Date.parse(existing.expiresAt) > Date.now());
       existing.readAllowed = params.readAllowed;
       existing.interactMode = params.interactMode;
       existing.revokedAt = null;
-      if (!params.preserveLocalRules) existing.actionRules = params.actionRules ?? {};
-      existing.expiresAt = params.expiresAt ?? null;
+      if (!params.preserveLocalRules && !params.preserveActionRules) {
+        existing.actionRules = params.actionRules ?? {};
+      }
+      if (!params.preserveExpiresAt || !wasActive) {
+        existing.expiresAt = params.expiresAt ?? null;
+      }
       existing.updatedAt = now;
       return existing;
     }
@@ -284,6 +292,23 @@ export class FakeStateStore implements IStateStore {
     };
     this.policies.set(record.id, record);
     return record;
+  }
+
+  public updatePolicyTier(params: UpdatePolicyTierParams): OriginPolicyRecord {
+    const existing = this.getActivePolicy(params.clientId, params.profileId, params.origin);
+    if (existing) {
+      existing.readAllowed = params.readAllowed;
+      existing.interactMode = params.interactMode;
+      existing.updatedAt = new Date().toISOString();
+      return existing;
+    }
+    return this.upsertPolicy({
+      clientId: params.clientId,
+      profileId: params.profileId,
+      origin: params.origin,
+      readAllowed: params.readAllowed,
+      interactMode: params.interactMode,
+    });
   }
 
   public revokePolicy(clientId: string, profileId: string, origin: string): boolean {
@@ -487,6 +512,10 @@ export class FakeStateStore implements IStateStore {
       defaultActionRules: {},
       updatedAt: new Date().toISOString(),
     };
+  }
+
+  public pruneExpiredRequests(_retentionDays = 14): { expiredCount: number; prunedCount: number } {
+    return { expiredCount: 0, prunedCount: 0 };
   }
 }
 

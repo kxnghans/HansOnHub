@@ -190,6 +190,7 @@ export interface PortalAuditEvent {
 export interface PortalAuthState {
   requiresSignIn: boolean;
   email: string | null;
+  prefillEmail?: string | null;
   env: CloudEnvKey;
   googleEnabled: boolean;
   githubEnabled: boolean;
@@ -230,6 +231,14 @@ export interface PortalAdapter {
     origin: string;
     interactMode: "deny" | "approve" | "allow";
     nodeId?: string;
+  }): Promise<void>;
+  updatePolicyTier(params: {
+    clientId: string;
+    profileId: string;
+    origin: string;
+    interactMode: "deny" | "approve" | "allow";
+    nodeId?: string;
+    existingPolicyId?: string;
   }): Promise<void>;
   revokePolicy(policyId: string): Promise<void>;
   upsertCascadeRule(input: {

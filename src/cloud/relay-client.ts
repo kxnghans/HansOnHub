@@ -198,7 +198,9 @@ export class NodeRelayClient {
   private readonly maxInFlightRequests: number;
   private readonly wsUrl: string;
   private readonly remoteMcpUrl: string;
+  private readonly redactedSecrets: Set<string>;
 
+  private relaySecret: string;
   private state: RelayConnectionState = "disconnected";
   private lastConnectedAt: string | null = null;
   private lastError: string | null = null;
@@ -226,6 +228,8 @@ export class NodeRelayClient {
     );
     this.wsUrl = buildRelayWebSocketUrl(this.config.relayUrl, this.config.nodeId);
     this.remoteMcpUrl = buildRemoteMcpUrl(this.config.relayUrl, this.config.nodeId);
+    this.relaySecret = this.config.relaySecret;
+    this.redactedSecrets = new Set<string>(this.relaySecret ? [this.relaySecret] : []);
   }
 
   /** Begin maintaining the outbound relay tunnel; safe to call more than once. */
@@ -256,6 +260,42 @@ export class NodeRelayClient {
     this.updateStatus("disconnected", this.lastError);
   }
 
+  /**
+   * Swap the active pairing secret used for relay WebSocket upgrades and redaction.
+   * When the tunnel is running, closes the existing socket and reconnects immediately with the new credential.
+   */
+  public replacePairingSecret(newSecret: string): void {
+    const trimmed = newSecret.trim();
+    if (trimmed.length === 0) {
+      return;
+    }
+
+    this.redactedSecrets.add(trimmed);
+    if (trimmed === this.relaySecret) {
+      return;
+    }
+
+    this.relaySecret = trimmed;
+    if (this.stopped) {
+      return;
+    }
+
+    this.clearTimers();
+    this.reconnectAttempt = 0;
+
+    const previousSocket = this.socket;
+    this.socket = null;
+    if (previousSocket) {
+      try {
+        previousSocket.close(1000, "Pairing secret rotated");
+      } catch {
+        // Ignore close errors when the prior socket is already terminated.
+      }
+    }
+
+    this.connect();
+  }
+
   /** Return a secret-free status snapshot; never includes `relaySecret`. */
   public getStatus(): RelayStatusSummary {
     return {
@@ -270,7 +310,12 @@ export class NodeRelayClient {
   }
 
   private sanitizeError(raw: string): string {
-    const withoutSecret = raw.split(this.config.relaySecret).join("[REDACTED]");
+    let withoutSecret = raw;
+    for (const secret of this.redactedSecrets) {
+      if (secret.length > 0) {
+        withoutSecret = withoutSecret.split(secret).join("[REDACTED]");
+      }
+    }
     const redacted = redactSensitiveValue(withoutSecret).trim();
     return (redacted || "Relay connection error").slice(0, 300);
   }
@@ -313,7 +358,7 @@ export class NodeRelayClient {
       const BunWebSocket = WebSocket as unknown as BunWebSocketConstructor;
       ws = new BunWebSocket(this.wsUrl, {
         headers: {
-          [RELAY_SECRET_HEADER]: this.config.relaySecret,
+          [RELAY_SECRET_HEADER]: this.relaySecret,
         },
       });
     } catch (err) {

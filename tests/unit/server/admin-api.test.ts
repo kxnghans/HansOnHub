@@ -1032,4 +1032,94 @@ describe("Admin REST extensions, pause kill-switch, token rotate, and unmanaged 
     expect(browser.detachedProfiles).toContain("my-chrome");
     expect(browser.stoppedProfiles).not.toContain("my-chrome");
   });
+
+  it("PATCH /api/policies and PATCH /api/policies/:id update base tier without dropping actionRules or expiresAt (HH-35)", async () => {
+    const { baseUrl, adminHeaders } = await startTestDaemon();
+
+    const profileRes = await fetch(`${baseUrl}/api/profiles`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ id: "work", name: "Work" }),
+    });
+    expect(profileRes.status).toBe(201);
+
+    const clientRes = await fetch(`${baseUrl}/api/clients`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({ name: "Claude" }),
+    });
+    expect(clientRes.status).toBe(201);
+    const createdClient = (await clientRes.json()) as { client: { id: string } };
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+
+    const grantRes = await fetch(`${baseUrl}/api/policies`, {
+      method: "POST",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        clientId: createdClient.client.id,
+        profileId: "work",
+        origin: "https://app.example.com",
+        readAllowed: true,
+        interactMode: "approve",
+        actionRules: { click: "auto", submit: "block" },
+        expiresAt,
+      }),
+    });
+    expect(grantRes.status).toBe(201);
+    const granted = (await grantRes.json()) as {
+      policy: {
+        id: string;
+        interactMode: string;
+        actionRules: Record<string, string>;
+        expiresAt: string | null;
+      };
+    };
+
+    // PATCH /api/policies updates base tier while preserving actionRules and expiresAt.
+    const patchRes = await fetch(`${baseUrl}/api/policies`, {
+      method: "PATCH",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        clientId: createdClient.client.id,
+        profileId: "work",
+        origin: "https://app.example.com",
+        readAllowed: true,
+        interactMode: "allow",
+      }),
+    });
+    expect(patchRes.status).toBe(200);
+    const patched = (await patchRes.json()) as {
+      policy: {
+        id: string;
+        interactMode: string;
+        actionRules: Record<string, string>;
+        expiresAt: string | null;
+      };
+    };
+    expect(patched.policy.id).toBe(granted.policy.id);
+    expect(patched.policy.interactMode).toBe("allow");
+    expect(patched.policy.actionRules).toEqual({ click: "auto", submit: "block" });
+    expect(patched.policy.expiresAt).toBe(expiresAt);
+
+    // PATCH /api/policies/:id also preserves actionRules and expiresAt.
+    const patchByIdRes = await fetch(`${baseUrl}/api/policies/${granted.policy.id}`, {
+      method: "PATCH",
+      headers: adminHeaders,
+      body: JSON.stringify({ interactMode: "deny" }),
+    });
+    expect(patchByIdRes.status).toBe(200);
+    const patchedById = (await patchByIdRes.json()) as {
+      policy: {
+        id: string;
+        readAllowed: boolean;
+        interactMode: string;
+        actionRules: Record<string, string>;
+        expiresAt: string | null;
+      };
+    };
+    expect(patchedById.policy.readAllowed).toBe(true);
+    expect(patchedById.policy.interactMode).toBe("deny");
+    expect(patchedById.policy.actionRules).toEqual({ click: "auto", submit: "block" });
+    expect(patchedById.policy.expiresAt).toBe(expiresAt);
+  });
 });

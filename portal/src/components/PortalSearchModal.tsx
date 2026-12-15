@@ -94,6 +94,8 @@ export function PortalSearchModal({
   const [activeIndex, setActiveIndex] = useState(0);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const mobileTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const optionRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
 
   const isMac =
     typeof navigator !== "undefined" &&
@@ -353,9 +355,39 @@ export function PortalSearchModal({
     [filtered]
   );
 
+  const activeItem = open && flatResults.length > 0 ? (flatResults[activeIndex] ?? null) : null;
+
   useEffect(() => {
     setActiveIndex(0);
   }, [query]);
+
+  useEffect(() => {
+    if (activeIndex >= flatResults.length) {
+      setActiveIndex(0);
+    }
+  }, [flatResults.length, activeIndex]);
+
+  useEffect(() => {
+    if (!open || !activeItem) return;
+    const el = optionRefs.current.get(activeItem.id);
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "nearest" });
+    }
+  }, [open, activeItem]);
+
+  const closeSearch = (restoreMobileTrigger: boolean) => {
+    onOpenChange(false);
+    if (restoreMobileTrigger && mobileTriggerRef.current) {
+      const display = window.getComputedStyle(mobileTriggerRef.current).display;
+      if (display !== "none") {
+        window.requestAnimationFrame(() => {
+          mobileTriggerRef.current?.focus();
+        });
+        return;
+      }
+    }
+    inputRef.current?.blur();
+  };
 
   const handleInputKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "Escape") {
@@ -363,8 +395,7 @@ export function PortalSearchModal({
       if (query) {
         setQuery("");
       } else {
-        onOpenChange(false);
-        inputRef.current?.blur();
+        closeSearch(true);
       }
       return;
     }
@@ -381,8 +412,7 @@ export function PortalSearchModal({
         event.preventDefault();
         onSelectResult(chosen.target);
         setQuery("");
-        onOpenChange(false);
-        inputRef.current?.blur();
+        closeSearch(false);
       }
     }
   };
@@ -400,6 +430,7 @@ export function PortalSearchModal({
         .join(" ")}
     >
       <button
+        ref={mobileTriggerRef}
         type="button"
         className="hh-search-mobile-trigger"
         aria-label="Search workspace"
@@ -416,6 +447,8 @@ export function PortalSearchModal({
         <input
           ref={inputRef}
           type="search"
+          role="combobox"
+          aria-autocomplete="list"
           className="hh-search-input"
           placeholder="Search workspace..."
           value={query}
@@ -428,6 +461,7 @@ export function PortalSearchModal({
           aria-label="Search sites, profiles, machines, or pending requests"
           aria-expanded={open}
           aria-controls="portal-search-dropdown"
+          aria-activedescendant={activeItem ? `portal-search-opt-${activeItem.id}` : undefined}
           autoComplete="off"
           spellCheck={false}
         />
@@ -456,7 +490,7 @@ export function PortalSearchModal({
         aria-label="Close search"
         onClick={() => {
           setQuery("");
-          onOpenChange(false);
+          closeSearch(true);
         }}
       >
         <PortalIcon name="close" size={16} />
@@ -498,6 +532,14 @@ export function PortalSearchModal({
                     return (
                       <button
                         key={item.id}
+                        id={`portal-search-opt-${item.id}`}
+                        ref={(el) => {
+                          if (el) {
+                            optionRefs.current.set(item.id, el);
+                          } else {
+                            optionRefs.current.delete(item.id);
+                          }
+                        }}
                         type="button"
                         role="option"
                         aria-selected={active}
@@ -507,8 +549,7 @@ export function PortalSearchModal({
                         onClick={() => {
                           onSelectResult(item.target);
                           setQuery("");
-                          onOpenChange(false);
-                          inputRef.current?.blur();
+                          closeSearch(false);
                         }}
                       >
                         <span className="hh-search-item-icon" aria-hidden="true">

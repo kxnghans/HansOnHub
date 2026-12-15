@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { POLICY_CASCADE_LEVELS, SETTING_CHANGE_TARGETS } from "./policy-cascade";
 import {
+  ClientScopeModeSchema,
   DisplayNameSchema,
   HansonError,
   InteractModeSchema,
@@ -420,3 +421,25 @@ export const CloudCascadeRuleSchema = z.object({
   revokedAt: UtcIsoTimestampSchema.nullable(),
 });
 export type CloudCascadeRule = z.infer<typeof CloudCascadeRuleSchema>;
+
+/** Sanitized outbound client metadata row for `POST/node_clients` (never carries token hashes or secrets). */
+export const CloudNodeClientSnapshotSchema = z.object({
+  node_id: SafeIdentifierSchema,
+  client_id: z.string().trim().min(1).max(128),
+  name: DisplayNameSchema,
+  scope_mode: ClientScopeModeSchema,
+  revoked_at: UtcIsoTimestampSchema.nullable(),
+});
+export type CloudNodeClientSnapshot = z.infer<typeof CloudNodeClientSnapshotSchema>;
+
+/** Inbound cloud-owned client control row (`source = "cloud"`) pulled via `GET/node_clients`. */
+export const CloudRemoteClientSchema = z.object({
+  nodeId: SafeIdentifierSchema,
+  clientId: z.string().trim().min(1).max(128),
+  name: DisplayNameSchema.optional(),
+  scopeMode: ClientScopeModeSchema,
+  source: z.literal("cloud"),
+  revokedAt: UtcIsoTimestampSchema.nullable(),
+  updatedAt: UtcIsoTimestampSchema.nullable().optional(),
+});
+export type CloudRemoteClient = z.infer<typeof CloudRemoteClientSchema>;

@@ -256,6 +256,10 @@ export function WorkspaceView({
       const el = document.querySelector(`[data-focus-id="${escaped}"]`);
       if (el instanceof HTMLElement) {
         el.scrollIntoView({ behavior: "smooth", block: "center" });
+        if (!el.hasAttribute("tabindex") && el.tabIndex < 0) {
+          el.tabIndex = -1;
+        }
+        el.focus({ preventScroll: true });
       }
     });
     return () => window.cancelAnimationFrame(raf);
@@ -1068,6 +1072,9 @@ export function WorkspaceView({
                           <span className="badge is-muted">
                             Requested: {formatTierLabel(item.requestedTier)}
                           </span>
+                          {item.actionCategory && (
+                            <span className="badge is-warn">Action: {item.actionCategory}</span>
+                          )}
                           {expiry && <span className="muted-tag">{expiry}</span>}
                         </div>
                         {owner && <span className="pending-crumb">{owner}</span>}
@@ -1085,6 +1092,12 @@ export function WorkspaceView({
                           display="text-only"
                           size="sm"
                           equalWidth
+                          disabled={item.actionCategory != null}
+                          title={
+                            item.actionCategory != null
+                              ? `Scoped to ${item.actionCategory}. Edit category rules under Advanced rules.`
+                              : undefined
+                          }
                           value={resolved.mode}
                           onChange={(nextMode) => onDecideProposalTier(item, nextMode)}
                           options={TIER_OPTIONS}

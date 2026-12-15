@@ -61,6 +61,8 @@ export interface UpdateProfileParams {
 
 export interface GrantPolicyParams {
   preserveLocalRules?: boolean;
+  preserveActionRules?: boolean;
+  preserveExpiresAt?: boolean;
   clientId: string;
   profileId: string;
   origin: string;
@@ -68,6 +70,14 @@ export interface GrantPolicyParams {
   interactMode: InteractMode;
   actionRules?: ActionRuleMap;
   expiresAt?: string | null;
+}
+
+export interface UpdatePolicyTierParams {
+  clientId: string;
+  profileId: string;
+  origin: string;
+  readAllowed: boolean;
+  interactMode: InteractMode;
 }
 
 export interface CreateApprovalParams {
@@ -117,6 +127,7 @@ export interface IStateStore {
   listPolicies(filter?: { clientId?: string; profileId?: string; activeOnly?: boolean }): OriginPolicyRecord[];
   getActivePolicy(clientId: string, profileId: string, origin: string): OriginPolicyRecord | null;
   upsertPolicy(params: GrantPolicyParams): OriginPolicyRecord;
+  updatePolicyTier(params: UpdatePolicyTierParams): OriginPolicyRecord;
   revokePolicy(clientId: string, profileId: string, origin: string): boolean;
   revokePolicyById(policyId: string): boolean;
 

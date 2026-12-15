@@ -6,6 +6,7 @@ import type {
   CreateProfileParams,
   GrantPolicyParams,
   IStateStore,
+  UpdatePolicyTierParams,
   UpdateProfileParams,
 } from "../contracts/interfaces";
 import {
@@ -868,6 +869,12 @@ export class SqliteStateStore implements IStateStore {
     const now = nowIso();
     const readInt = params.readAllowed ? 1 : 0;
     const candidateId = `pol_${randomHex(8)}`;
+    const preserveActionRules =
+      params.preserveActionRules === true || params.preserveLocalRules === true;
+    const preserveExpiresAt = params.preserveExpiresAt === true;
+    const expiresAtUpdateExpr = preserveExpiresAt
+      ? "CASE WHEN origin_policies.revoked_at IS NULL AND (origin_policies.expires_at IS NULL OR origin_policies.expires_at > excluded.updated_at) THEN origin_policies.expires_at ELSE excluded.expires_at END"
+      : "excluded.expires_at";
 
     // Atomic upsert avoids check-then-insert races and clears revoked_at when re-granting an origin.
     const row = this.db
@@ -881,9 +888,9 @@ export class SqliteStateStore implements IStateStore {
          ON CONFLICT(client_id, profile_id, origin) DO UPDATE SET
            read_allowed = excluded.read_allowed,
            interact_mode = excluded.interact_mode,
-           action_rules_json = ${params.preserveLocalRules ? "origin_policies.action_rules_json" : "excluded.action_rules_json"},
+           action_rules_json = ${preserveActionRules ? "origin_policies.action_rules_json" : "excluded.action_rules_json"},
            updated_at = excluded.updated_at,
-           expires_at = excluded.expires_at,
+           expires_at = ${expiresAtUpdateExpr},
            revoked_at = NULL
          RETURNING id, client_id, profile_id, origin, read_allowed, interact_mode,
                    action_rules_json, created_at, updated_at, expires_at, revoked_at`
@@ -906,6 +913,63 @@ export class SqliteStateStore implements IStateStore {
     }
 
     return mapPolicyRow(row);
+  }
+
+  /**
+   * Update only the base tier (`read_allowed`, `interact_mode`, `updated_at`) of an existing active
+   * policy while preserving its per-action rules and expiry timestamp (`HH-35`).
+   * Falls back to `upsertPolicy` with defaults when no active policy exists yet.
+   */
+  public updatePolicyTier(params: UpdatePolicyTierParams): OriginPolicyRecord {
+    const client = this.getClient(params.clientId);
+    if (!client) {
+      throw new HansonError("CLIENT_NOT_FOUND", `Client '${params.clientId}' not found`);
+    }
+    if (client.revokedAt !== null) {
+      throw new HansonError("UNAUTHORIZED", `Client '${params.clientId}' has been revoked`);
+    }
+
+    const profile = this.getProfile(params.profileId);
+    if (!profile) {
+      throw new HansonError("PROFILE_NOT_FOUND", `Profile '${params.profileId}' not found`);
+    }
+
+    const canonicalOrigin = parseCanonicalOrigin(params.origin);
+    const parsedMode = InteractModeSchema.safeParse(params.interactMode);
+    if (!parsedMode.success) {
+      throw new HansonError("VALIDATION_ERROR", "Invalid interactMode value");
+    }
+
+    const now = nowIso();
+    const readInt = params.readAllowed ? 1 : 0;
+
+    const updated = this.db
+      .query<OriginPolicyRow, [number, string, string, string, string, string, string]>(
+        `UPDATE origin_policies
+         SET read_allowed = ?,
+             interact_mode = ?,
+             updated_at = ?
+         WHERE client_id = ?
+           AND profile_id = ?
+           AND origin = ?
+           AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > ?)
+         RETURNING id, client_id, profile_id, origin, read_allowed, interact_mode,
+                   action_rules_json, created_at, updated_at, expires_at, revoked_at`
+      )
+      .get(readInt, parsedMode.data, now, params.clientId, profile.id, canonicalOrigin, now);
+
+    if (updated) {
+      return mapPolicyRow(updated);
+    }
+
+    return this.upsertPolicy({
+      clientId: params.clientId,
+      profileId: profile.id,
+      origin: canonicalOrigin,
+      readAllowed: params.readAllowed,
+      interactMode: parsedMode.data,
+    });
   }
 
   public revokePolicy(clientId: string, profileId: string, origin: string): boolean {

@@ -2,6 +2,7 @@ import os from "node:os";
 import type {
   CloudCascadeRule,
   CloudConfig,
+  CloudRemoteClient,
   CloudRemotePolicy,
   CloudRemoteProfileControl,
 } from "../contracts/cloud";
@@ -10,7 +11,7 @@ import { HansonError, SafeIdentifierSchema } from "../contracts/schemas";
 import type { BlockedOriginSummary } from "../contracts/types";
 import { redactSensitiveValue } from "../core/redaction";
 import { CLOUD_SYNC_GAP_HINT, inspectCloudEnv, pairedSyncToken } from "./config";
-import type { RawControlPlaneSnapshotInput } from "./sanitizer";
+import { isWithinCloudHistoryRetention, type RawControlPlaneSnapshotInput } from "./sanitizer";
 import { SupabaseControlPlaneClient } from "./sync";
 
 export const DEFAULT_CLOUD_SYNC_INTERVAL_MS = 30_000;
@@ -33,6 +34,7 @@ export interface CloudSyncCoordinatorOptions {
   onRemoteKeepAwakeChange?: (keepAwake: boolean) => void | Promise<void>;
   onSecretRotated?: (newSecret: string, expiresAt: string | null) => void | Promise<void>;
   rotationWindowMs?: number;
+  now?: () => number;
 }
 
 export interface CloudSyncCycleResult {
@@ -121,6 +123,7 @@ export class CloudSyncCoordinator {
     expiresAt: string | null
   ) => void | Promise<void>;
   private readonly rotationWindowMs: number;
+  private readonly now: () => number;
   private readonly relaySecretConfigured: boolean;
   private readonly client: SupabaseControlPlaneClient | null;
 
@@ -155,6 +158,7 @@ export class CloudSyncCoordinator {
     this.onRemoteKeepAwakeChange = options.onRemoteKeepAwakeChange;
     this.onSecretRotated = options.onSecretRotated;
     this.rotationWindowMs = options.rotationWindowMs ?? 7 * 24 * 60 * 60 * 1000;
+    this.now = options.now ?? (() => Date.now());
     this.client = isEnabled
       ? new SupabaseControlPlaneClient(this.config, {
           timeoutMs: options.timeoutMs,
@@ -248,6 +252,8 @@ export class CloudSyncCoordinator {
 
     this.inFlight = true;
     const secrets = [this.config.supabaseAnonKey, this.accessToken];
+    const cycleNowMs = this.now();
+    let rotationPersistError: string | null = null;
 
     try {
       // Pull global account pause state (+ pairing expiry), remote approval decisions, and cloud-managed policies
@@ -263,17 +269,33 @@ export class CloudSyncCoordinator {
       // Sliding-window pairing-secret rotation when active, unrevoked, and < 7 days remain.
       if (accountState.pairingTokenExpiresAt) {
         const expMs = Date.parse(accountState.pairingTokenExpiresAt);
-        if (Number.isFinite(expMs) && expMs - Date.now() <= this.rotationWindowMs) {
+        if (Number.isFinite(expMs) && expMs - cycleNowMs <= this.rotationWindowMs) {
           const rotated = await this.client.rotatePairingSecret(this.accessToken);
           if (rotated?.rotated && rotated.relaySecret) {
-            this.accessToken = rotated.relaySecret;
             secrets.push(rotated.relaySecret);
-            await this.onSecretRotated?.(rotated.relaySecret, rotated.expiresAt ?? null);
-            this.store.appendAudit({
-              action: "cloud.pairing.auto_rotate",
-              decision: "allow",
-              reasonCode: "SLIDING_WINDOW_ROTATED",
-            });
+            // The control plane has already committed the new hash; adopt it in memory so
+            // subsequent sync requests keep working even if local persistence fails.
+            this.accessToken = rotated.relaySecret;
+            try {
+              await this.onSecretRotated?.(rotated.relaySecret, rotated.expiresAt ?? null);
+              this.store.appendAudit({
+                action: "cloud.pairing.auto_rotate",
+                decision: "allow",
+                reasonCode: "SLIDING_WINDOW_ROTATED",
+              });
+            } catch (rotateErr) {
+              const safeRotateError = scrubSyncError(rotateErr, secrets);
+              rotationPersistError = `Rotated pairing secret persistence failed: ${safeRotateError}`.slice(
+                0,
+                240
+              );
+              console.error(`[hansonhub] ${rotationPersistError}`);
+              this.store.appendAudit({
+                action: "cloud.pairing.auto_rotate",
+                decision: "error",
+                reasonCode: "SECRET_PERSIST_FAILED",
+              });
+            }
           }
         }
       }
@@ -295,6 +317,10 @@ export class CloudSyncCoordinator {
         this.config.nodeId
       );
       const remoteProfileControls = await this.client.pullRemoteProfileControls(
+        this.accessToken,
+        this.config.nodeId
+      );
+      const remoteClients = await this.client.pullCloudClients(
         this.accessToken,
         this.config.nodeId
       );
@@ -373,13 +399,16 @@ export class CloudSyncCoordinator {
 
         const localProposals = this.store.listPolicyChangeRequests();
         const pushable = localProposals.filter(
-          (item) => item.status === "pending" || item.status === "expired"
+          (item) =>
+            (item.status === "pending" || item.status === "expired") &&
+            isWithinCloudHistoryRetention(item, { nowMs: cycleNowMs })
         );
         if (pushable.length > 0) {
           await this.client.pushPolicyChangeRequests(
             this.accessToken,
             pushable,
-            this.config.nodeId
+            this.config.nodeId,
+            cycleNowMs
           );
         }
       }
@@ -424,19 +453,24 @@ export class CloudSyncCoordinator {
 
         const localSettingProposals = this.store.listSettingChangeRequests();
         const pushableSettings = localSettingProposals.filter(
-          (item) => item.status === "pending" || item.status === "expired"
+          (item) =>
+            (item.status === "pending" || item.status === "expired") &&
+            isWithinCloudHistoryRetention(item, { nowMs: cycleNowMs })
         );
         if (pushableSettings.length > 0) {
           await this.client.pushSettingChangeRequests(
             this.accessToken,
             pushableSettings,
-            this.config.nodeId
+            this.config.nodeId,
+            cycleNowMs
           );
         }
       }
 
-      // Reconcile cloud-updated profile controls (autoLaunch / stagingEnabled) before snapshot upload.
+      // Reconcile cloud-updated profile controls (autoLaunch / stagingEnabled) and client controls
+      // (scope_mode / monotonic revoked_at) before applying policies or pushing local metadata.
       this.reconcileRemoteProfileControls(remoteProfileControls);
+      this.reconcileRemoteClients(remoteClients);
 
       // Older portals could write multiple IDs for a tuple. Reconcile once, with a
       // revocation winning ties, and never mirror a cloud-owned row back under a new ID.
@@ -450,16 +484,23 @@ export class CloudSyncCoordinator {
         this.reconcileRemotePolicies([...grants.values()]) +
         this.reconcilePolicyCascadeRules(cascadeRules);
 
-      const snapshot = await this.buildRawSnapshot(this.config.nodeId, grants);
+      const snapshot = await this.buildRawSnapshot(this.config.nodeId, grants, cycleNowMs);
       const pushResult = await this.client.pushPaginatedMetadataSnapshots(
         this.accessToken,
         snapshot
       );
 
+      // Push sanitized local client metadata after heartbeat + cloud client reconciliation succeed
+      // so locally revoked clients propagate and cloud-revoked clients are never un-revoked.
+      const localClients = this.store.listClients();
+      if (localClients.length > 0) {
+        await this.client.pushClients(this.accessToken, localClients, this.config.nodeId);
+      }
+
       this.appliedDecisionsCount += applied;
       this.appliedPoliciesCount += appliedPolicies;
-      this.lastSyncedAt = pushResult.syncedAt ?? new Date().toISOString();
-      this.lastError = null;
+      this.lastSyncedAt = pushResult.syncedAt ?? new Date(cycleNowMs).toISOString();
+      this.lastError = rotationPersistError;
       this.authRejected = false;
 
       return {
@@ -469,7 +510,7 @@ export class CloudSyncCoordinator {
         appliedPolicies,
         remotePaused: this.lastRemotePaused,
         syncedAt: this.lastSyncedAt,
-        error: null,
+        error: rotationPersistError,
       };
     } catch (err) {
       if (err instanceof HansonError && err.code === "UNAUTHORIZED") this.authRejected = true;
@@ -562,6 +603,58 @@ export class CloudSyncCoordinator {
         applied += 1;
       } catch {
         // Ignore concurrent profile updates or removals safely.
+      }
+    }
+    return applied;
+  }
+
+  /**
+   * Reconcile cloud-owned `node_clients` rows (`source = 'cloud'`) into local SQLite (`HC-15`).
+   * Applies scope edits and monotonic revocations; NEVER un-revokes a locally revoked client.
+   */
+  private reconcileRemoteClients(remoteClients: readonly CloudRemoteClient[]): number {
+    let applied = 0;
+    for (const remote of remoteClients) {
+      const local = this.store.getClient(remote.clientId);
+      if (!local) {
+        continue;
+      }
+      // Monotonic revocation: once locally revoked, never reactivate or alter scope.
+      if (local.revokedAt !== null) {
+        continue;
+      }
+
+      if (remote.revokedAt !== null) {
+        try {
+          const revoked = this.store.revokeClient(local.id);
+          if (revoked) {
+            this.store.appendAudit({
+              clientId: local.id,
+              action: "cloud.client.revoke",
+              decision: "deny",
+              reasonCode: "CLOUD_CLIENT_REVOKED",
+            });
+            applied += 1;
+          }
+        } catch {
+          // Ignore concurrent client revocation races safely.
+        }
+        continue;
+      }
+
+      if ((local.scopeMode ?? "none") !== remote.scopeMode) {
+        try {
+          this.store.setClientScope(local.id, remote.scopeMode);
+          this.store.appendAudit({
+            clientId: local.id,
+            action: "cloud.client.scope",
+            decision: "allow",
+            reasonCode: "CLOUD_CLIENT_SCOPE_SYNCED",
+          });
+          applied += 1;
+        } catch {
+          // Ignore concurrent client updates or revocations safely.
+        }
       }
     }
     return applied;
@@ -735,9 +828,13 @@ export class CloudSyncCoordinator {
     return applied;
   }
 
-  private async buildRawSnapshot(nodeId: string, grants: ReadonlyMap<string, CloudRemotePolicy>): Promise<RawControlPlaneSnapshotInput> {
+  private async buildRawSnapshot(
+    nodeId: string,
+    grants: ReadonlyMap<string, CloudRemotePolicy>,
+    nowMs = Date.now()
+  ): Promise<RawControlPlaneSnapshotInput> {
     const activeIds = new Set(await this.browser.listActiveProfileIds());
-    const nowIso = new Date().toISOString();
+    const nowIso = new Date(nowMs).toISOString();
 
     const profiles = this.store.listProfiles().map((profile) => ({
       profileId: profile.id,
@@ -754,6 +851,10 @@ export class CloudSyncCoordinator {
       ? this.getBlockedOrigins()
       : (this.browser.listBlockedOrigins?.() ?? []);
 
+    const approvals = this.store
+      .listApprovals()
+      .filter((approval) => isWithinCloudHistoryRetention(approval, { nowMs }));
+
     return {
       nodeId,
       nodeName: this.nodeName,
@@ -763,7 +864,7 @@ export class CloudSyncCoordinator {
       syncedAt: nowIso,
       profiles,
       policies: this.store.listPolicies({ activeOnly: false }).filter((row) => !grants.has(policyKey(row))),
-      approvals: this.store.listApprovals(),
+      approvals,
       auditEvents: this.store.listAudit(100),
       ...(blockedOrigins.length > 0 ? { blockedOrigins } : {}),
     };

@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import {
+  buildPaginatedCloudSnapshots,
+  buildSanitizedApprovals,
+  buildSanitizedNodeClients,
+  buildSanitizedPolicyChangeRequests,
+  buildSanitizedSettingChangeRequests,
   sanitizeControlPlaneSnapshot,
   type RawControlPlaneSnapshotInput,
 } from "../../../src/cloud/sanitizer";
@@ -150,5 +155,230 @@ describe("sanitizeControlPlaneSnapshot", () => {
       expect(caught).toBeInstanceOf(HansonError);
       expect((caught as HansonError).code).toBe("VALIDATION_ERROR");
     }
+  });
+
+  test("excludes terminal approvals, policy proposals, and setting proposals older than 14 days at fixed boundary (HH-38 / HC-16)", () => {
+    const fixedNowMs = Date.parse("2026-12-15T00:00:00.000Z");
+    const dayMs = 86_400_000;
+    const justInsideIso = new Date(fixedNowMs - 14 * dayMs + 1_000).toISOString();
+    const exactBoundaryIso = new Date(fixedNowMs - 14 * dayMs).toISOString();
+    const justOutsideIso = new Date(fixedNowMs - 14 * dayMs - 1_000).toISOString();
+
+    const approvals = buildSanitizedApprovals(
+      [
+        {
+          id: "apr_pending_old",
+          clientId: "cli_1",
+          profileId: "default",
+          origin: "https://example.com",
+          actionType: "click",
+          status: "pending",
+          expiresAt: justOutsideIso,
+        },
+        {
+          id: "apr_exact_boundary",
+          clientId: "cli_1",
+          profileId: "default",
+          origin: "https://example.com",
+          actionType: "click",
+          status: "expired",
+          expiresAt: exactBoundaryIso,
+        },
+        {
+          id: "apr_recent_denied",
+          clientId: "cli_1",
+          profileId: "default",
+          origin: "https://example.com",
+          actionType: "click",
+          status: "denied",
+          expiresAt: justOutsideIso,
+          decidedAt: justInsideIso,
+        },
+        {
+          id: "apr_stale_expired",
+          clientId: "cli_1",
+          profileId: "default",
+          origin: "https://example.com",
+          actionType: "click",
+          status: "expired",
+          expiresAt: justOutsideIso,
+        },
+        {
+          id: "apr_stale_approved",
+          clientId: "cli_1",
+          profileId: "default",
+          origin: "https://example.com",
+          actionType: "click",
+          status: "approved",
+          expiresAt: justInsideIso,
+          decidedAt: justOutsideIso,
+        },
+      ],
+      { nowMs: fixedNowMs }
+    );
+
+    expect(approvals.map((a) => a.id)).toEqual([
+      "apr_pending_old",
+      "apr_exact_boundary",
+      "apr_recent_denied",
+    ]);
+
+    const pages = buildPaginatedCloudSnapshots({
+      nodeId: "node-1",
+      nodeName: "Node 1",
+      platform: "linux",
+      daemonVersion: "0.1.0",
+      syncedAt: new Date(fixedNowMs).toISOString(),
+      approvals: [
+        {
+          id: "apr_old_terminal",
+          clientId: "cli_1",
+          profileId: "default",
+          origin: "https://example.com",
+          actionType: "click",
+          status: "expired",
+          expiresAt: justOutsideIso,
+        },
+        {
+          id: "apr_keep",
+          clientId: "cli_1",
+          profileId: "default",
+          origin: "https://example.com",
+          actionType: "click",
+          status: "expired",
+          expiresAt: justInsideIso,
+        },
+      ],
+    });
+    expect(pages).toHaveLength(1);
+    expect(pages[0]?.approvals.map((a) => a.id)).toEqual(["apr_keep"]);
+
+    const policyRows = buildSanitizedPolicyChangeRequests(
+      [
+        {
+          id: "pcr_pending",
+          nodeId: "node-1",
+          clientId: "cli_1",
+          profileId: "default",
+          origin: "https://example.com",
+          actionCategory: null,
+          requestedTier: "ask",
+          reason: "Pending request",
+          status: "pending",
+          createdAt: justOutsideIso,
+          expiresAt: justOutsideIso,
+          decidedAt: null,
+        },
+        {
+          id: "pcr_recent_expired",
+          nodeId: "node-1",
+          clientId: "cli_1",
+          profileId: "default",
+          origin: "https://example.com",
+          actionCategory: "click",
+          requestedTier: "auto",
+          reason: "Within 14d",
+          status: "expired",
+          createdAt: justOutsideIso,
+          expiresAt: justInsideIso,
+          decidedAt: null,
+        },
+        {
+          id: "pcr_stale_expired",
+          nodeId: "node-1",
+          clientId: "cli_1",
+          profileId: "default",
+          origin: "https://example.com",
+          actionCategory: "click",
+          requestedTier: "auto",
+          reason: "Past 14d",
+          status: "expired",
+          createdAt: justOutsideIso,
+          expiresAt: justOutsideIso,
+          decidedAt: null,
+        },
+      ],
+      "node-1",
+      { nowMs: fixedNowMs }
+    );
+    expect(policyRows.map((row) => row.id)).toEqual(["pcr_pending", "pcr_recent_expired"]);
+
+    const settingRows = buildSanitizedSettingChangeRequests(
+      [
+        {
+          id: "scr_pending",
+          clientId: "cli_1",
+          setting: "keepAwake",
+          profileId: null,
+          requestedValue: true,
+          reason: "Pending setting",
+          status: "pending",
+          createdAt: justOutsideIso,
+          expiresAt: justOutsideIso,
+          decidedAt: null,
+        },
+        {
+          id: "scr_recent_expired",
+          clientId: "cli_1",
+          setting: "keepAwake",
+          profileId: null,
+          requestedValue: true,
+          reason: "Within 14d",
+          status: "expired",
+          createdAt: justOutsideIso,
+          expiresAt: exactBoundaryIso,
+          decidedAt: null,
+        },
+        {
+          id: "scr_stale_expired",
+          clientId: "cli_1",
+          setting: "keepAwake",
+          profileId: null,
+          requestedValue: true,
+          reason: "Past 14d",
+          status: "expired",
+          createdAt: justOutsideIso,
+          expiresAt: justOutsideIso,
+          decidedAt: null,
+        },
+      ],
+      "node-1",
+      { nowMs: fixedNowMs }
+    );
+    expect(settingRows.map((row) => row.id)).toEqual(["scr_pending", "scr_recent_expired"]);
+  });
+
+  test("buildSanitizedNodeClients emits strictly safe metadata and drops token hashes/secrets (HC-15)", () => {
+    const dirtyClient = {
+      id: "cli_abc123",
+      name: "Claude Desktop hsn_secret_token_99887766",
+      scopeMode: "all_non_protected" as const,
+      revokedAt: null,
+      tokenHash: "deadbeef1234567890abcdef",
+      token_hash: "deadbeef1234567890abcdef",
+      tokenPrefix: "hsn_abc123",
+      token: "hsn_plaintext_bearer_must_not_leak",
+    };
+
+    const sanitized = buildSanitizedNodeClients([dirtyClient], "Node-Main");
+    expect(sanitized).toHaveLength(1);
+    expect(Object.keys(sanitized[0] ?? {}).sort()).toEqual([
+      "client_id",
+      "name",
+      "node_id",
+      "revoked_at",
+      "scope_mode",
+    ]);
+    expect(sanitized[0]?.node_id).toBe("node-main");
+    expect(sanitized[0]?.client_id).toBe("cli_abc123");
+    expect(sanitized[0]?.scope_mode).toBe("all_non_protected");
+    expect(sanitized[0]?.revoked_at).toBeNull();
+
+    const serialized = JSON.stringify(sanitized);
+    expect(serialized).not.toContain("tokenHash");
+    expect(serialized).not.toContain("token_hash");
+    expect(serialized).not.toContain("deadbeef1234567890abcdef");
+    expect(serialized).not.toContain("hsn_plaintext_bearer_must_not_leak");
+    expect(serialized).not.toContain("hsn_secret_token_99887766");
   });
 });

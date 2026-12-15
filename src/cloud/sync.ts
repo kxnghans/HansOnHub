@@ -4,6 +4,7 @@ import {
   CloudApprovalDecisionSchema,
   CloudCascadeRuleSchema,
   CloudPolicyProposalDecisionSchema,
+  CloudRemoteClientSchema,
   CloudRemotePolicySchema,
   CloudRemoteProfileControlSchema,
   CloudSettingProposalDecisionSchema,
@@ -14,6 +15,7 @@ import {
   type CloudConfig,
   type CloudMetadataSnapshot,
   type CloudPolicyProposalDecision,
+  type CloudRemoteClient,
   type CloudRemotePolicy,
   type CloudRemoteProfileControl,
   type CloudSettingProposalDecision,
@@ -25,6 +27,7 @@ import {
   type SettingChangeRequestRecord,
 } from "../contracts/policy-cascade";
 import {
+  ClientScopeModeSchema,
   HansonError,
   InteractModeSchema,
   SafeIdentifierSchema,
@@ -35,8 +38,13 @@ import { buildCloudStatus, isPairingToken } from "./config";
 import {
   buildCloudApprovalSummary,
   buildPaginatedCloudSnapshots,
+  buildSanitizedNodeClients,
+  buildSanitizedPolicyChangeRequests,
+  buildSanitizedSettingChangeRequests,
+  chunkSnapshotItems,
   sanitizeBoundedText,
   sanitizeControlPlaneSnapshot,
+  type RawCloudClientInput,
   type RawControlPlaneSnapshotInput,
 } from "./sanitizer";
 
@@ -114,6 +122,19 @@ const PostgrestRemoteProfileControlRowSchema = z.object({
 });
 
 const PostgrestRemoteProfileControlRowListSchema = z.array(PostgrestRemoteProfileControlRowSchema);
+
+/** Raw PostgREST row shape returned by cloud-owned `node_clients` queries (`source = 'cloud'`). */
+const PostgrestRemoteClientRowSchema = z.object({
+  node_id: z.string(),
+  client_id: z.string(),
+  name: z.string().nullable().optional(),
+  scope_mode: ClientScopeModeSchema,
+  source: z.literal("cloud"),
+  revoked_at: z.string().nullable().optional(),
+  updated_at: z.string().nullable().optional(),
+});
+
+const PostgrestRemoteClientRowListSchema = z.array(PostgrestRemoteClientRowSchema);
 
 /** Raw PostgREST row shape returned by `operator_accounts` global pause lookup. */
 const PostgrestAccountPauseRowListSchema = z.array(
@@ -572,7 +593,9 @@ export class SupabaseControlPlaneClient {
     }
 
     // 4. Insert new approval requests without overwriting existing cloud decisions or consumed state.
+    let uploadedApprovals = 0;
     for (const page of pages("approvals")) {
+      uploadedApprovals += page.length;
       const approvalRows = page.map((approval) => ({
         id: approval.id,
         node_id: snapshot.nodeId,
@@ -653,7 +676,7 @@ export class SupabaseControlPlaneClient {
       counts: {
         profiles: rawSnapshot.profiles?.length ?? 0,
         policies: rawSnapshot.policies?.length ?? 0,
-        approvals: rawSnapshot.approvals?.length ?? 0,
+        approvals: uploadedApprovals,
         auditEvents: snapshot.auditEvents.length,
         ...(snapshot.blockedOrigins !== undefined
           ? { blockedOrigins: snapshot.blockedOrigins.length }
@@ -1079,13 +1102,14 @@ export class SupabaseControlPlaneClient {
   }
 
   /**
-   * Push pending or newly expired local policy change proposals to `policy_change_requests`
+   * Push pending or within-retention expired local policy change proposals to `policy_change_requests`
    * so operators can review and approve/deny them in the Control Portal.
    */
   async pushPolicyChangeRequests(
     accessToken: string,
     proposals: readonly PolicyChangeRequestRecord[],
-    nodeId?: string
+    nodeId?: string,
+    nowMs?: number
   ): Promise<number> {
     if (this.config === null) {
       return 0;
@@ -1105,26 +1129,13 @@ export class SupabaseControlPlaneClient {
       );
     }
 
-    const batch = proposals
-      .filter((proposal) => proposal.status === "pending" || proposal.status === "expired")
-      .slice(0, 200);
-    if (batch.length === 0) {
+    const rows = buildSanitizedPolicyChangeRequests(proposals, targetNodeId, {
+      nowMs,
+      limit: 200,
+    });
+    if (rows.length === 0) {
       return 0;
     }
-
-    const rows = batch.map((proposal) => ({
-      id: proposal.id,
-      node_id: targetNodeId,
-      client_id: proposal.clientId,
-      profile_id: proposal.profileId,
-      origin: parseCanonicalOrigin(proposal.origin),
-      action_category: proposal.actionCategory,
-      requested_tier: proposal.requestedTier,
-      reason: sanitizeBoundedText(proposal.reason, 240, "Agent policy change request"),
-      status: proposal.status,
-      expires_at: proposal.expiresAt,
-      decided_at: null,
-    }));
 
     const { response } = await this.request(
       "/rest/v1/policy_change_requests?on_conflict=id",
@@ -1242,13 +1253,14 @@ export class SupabaseControlPlaneClient {
   }
 
   /**
-   * Push pending or newly expired local setting change proposals to `setting_change_requests`
+   * Push pending or within-retention expired local setting change proposals to `setting_change_requests`
    * so operators can review and approve/deny them in the Control Portal.
    */
   async pushSettingChangeRequests(
     accessToken: string,
     proposals: readonly SettingChangeRequestRecord[],
-    nodeId?: string
+    nodeId?: string,
+    nowMs?: number
   ): Promise<number> {
     if (this.config === null) {
       return 0;
@@ -1268,25 +1280,13 @@ export class SupabaseControlPlaneClient {
       );
     }
 
-    const batch = proposals
-      .filter((proposal) => proposal.status === "pending" || proposal.status === "expired")
-      .slice(0, 200);
-    if (batch.length === 0) {
+    const rows = buildSanitizedSettingChangeRequests(proposals, targetNodeId, {
+      nowMs,
+      limit: 200,
+    });
+    if (rows.length === 0) {
       return 0;
     }
-
-    const rows = batch.map((proposal) => ({
-      id: proposal.id,
-      node_id: targetNodeId,
-      client_id: proposal.clientId,
-      setting: proposal.setting,
-      profile_id: proposal.profileId ?? null,
-      requested_value: proposal.requestedValue,
-      reason: sanitizeBoundedText(proposal.reason, 240, "Agent setting change request"),
-      status: proposal.status,
-      expires_at: proposal.expiresAt,
-      decided_at: null,
-    }));
 
     const { response } = await this.request(
       "/rest/v1/setting_change_requests?on_conflict=id",
@@ -1482,5 +1482,151 @@ export class SupabaseControlPlaneClient {
     }
 
     return rules;
+  }
+
+  /**
+   * Push strictly sanitized local client metadata (`node_id`, `client_id`, `name`, `scope_mode`, `revoked_at`)
+   * via `POST/node_clients` (`HC-15`). Never sends `token_hash` or bearer credentials.
+   */
+  async pushClients(
+    accessToken: string,
+    clients: readonly RawCloudClientInput[],
+    nodeId?: string
+  ): Promise<number> {
+    if (this.config === null) {
+      return 0;
+    }
+
+    const configuredNodeId = this.requireConfiguredNodeId();
+    const trimmedToken = accessToken.trim();
+    if (trimmedToken.length === 0) {
+      throw new HansonError("UNAUTHORIZED", "Operator access token is required for cloud sync");
+    }
+
+    const targetNodeId = nodeId ?? configuredNodeId;
+    if (targetNodeId !== configuredNodeId) {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "Requested nodeId does not match configured HANSONHUB_CLOUD_NODE_ID"
+      );
+    }
+
+    const sanitized = buildSanitizedNodeClients(clients, targetNodeId, {
+      limit: Math.max(clients.length, 1),
+    });
+    if (sanitized.length === 0) {
+      return 0;
+    }
+
+    let uploaded = 0;
+    for (const batch of chunkSnapshotItems(sanitized, 200)) {
+      const { response } = await this.request("/rest/v1/node_clients?on_conflict=node_id,client_id", {
+        method: "POST",
+        accessToken: trimmedToken,
+        prefer: "resolution=merge-duplicates,return=minimal",
+        body: batch,
+      });
+
+      if (response.status === 401 || response.status === 403) {
+        throw new HansonError(
+          "UNAUTHORIZED",
+          `Cloud control plane rejected credentials during node_clients sync (HTTP ${response.status})`
+        );
+      }
+      if (response.status === 400 || response.status === 404) {
+        return uploaded;
+      }
+      if (!response.ok) {
+        throw new HansonError(
+          "INTERNAL_ERROR",
+          `Cloud control plane node_clients sync failed (HTTP ${response.status})`
+        );
+      }
+      uploaded += batch.length;
+    }
+
+    return uploaded;
+  }
+
+  /**
+   * Pull cloud-owned `node_clients` rows (`source = 'cloud'`) for the configured node so hosted
+   * scope edits and client revocations reconcile down into local SQLite (`HC-15`).
+   */
+  async pullCloudClients(accessToken: string, nodeId?: string): Promise<CloudRemoteClient[]> {
+    if (this.config === null) {
+      return [];
+    }
+
+    const configuredNodeId = this.requireConfiguredNodeId();
+    const trimmedToken = accessToken.trim();
+    if (trimmedToken.length === 0) {
+      throw new HansonError("UNAUTHORIZED", "Operator access token is required for cloud sync");
+    }
+
+    let targetNodeId = configuredNodeId;
+    if (nodeId !== undefined) {
+      const parsedNodeId = SafeIdentifierSchema.safeParse(nodeId);
+      if (!parsedNodeId.success) {
+        throw new HansonError("VALIDATION_ERROR", "Invalid nodeId for remote client pull");
+      }
+      targetNodeId = parsedNodeId.data;
+    }
+    if (targetNodeId !== configuredNodeId) {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "Requested nodeId does not match configured HANSONHUB_CLOUD_NODE_ID"
+      );
+    }
+
+    const selectColumns = "node_id,client_id,name,scope_mode,source,revoked_at,updated_at";
+    const { response, json: rawJson } = await this.request(
+      `/rest/v1/node_clients?node_id=eq.${encodeURIComponent(targetNodeId)}&source=eq.cloud&select=${selectColumns}&order=updated_at.asc`,
+      {
+        method: "GET",
+        accessToken: trimmedToken,
+        expectJson: true,
+      }
+    );
+
+    if (response.status === 401 || response.status === 403) {
+      throw new HansonError(
+        "UNAUTHORIZED",
+        `Failed to pull cloud client controls (HTTP ${response.status})`
+      );
+    }
+    if (response.status === 400 || response.status === 404 || response.status === 201) {
+      return [];
+    }
+    if (!response.ok) {
+      throw new HansonError(
+        "INTERNAL_ERROR",
+        `Failed to pull cloud client controls (HTTP ${response.status})`
+      );
+    }
+
+    const parsedRows = PostgrestRemoteClientRowListSchema.safeParse(rawJson);
+    if (!parsedRows.success) {
+      throw new HansonError("VALIDATION_ERROR", "Unexpected cloud client controls payload from cloud");
+    }
+
+    const remoteClients: CloudRemoteClient[] = [];
+    for (const row of parsedRows.data) {
+      if (row.node_id !== configuredNodeId) {
+        continue;
+      }
+      remoteClients.push(
+        CloudRemoteClientSchema.parse({
+          nodeId: row.node_id,
+          clientId: row.client_id,
+          ...(row.name ? { name: row.name } : {}),
+          scopeMode: row.scope_mode,
+          source: row.source,
+          revokedAt: row.revoked_at ?? null,
+          updatedAt: row.updated_at ?? null,
+        })
+      );
+    }
+
+    return remoteClients;
   }
 }

@@ -12,6 +12,7 @@ import {
   GrantPolicyInputSchema,
   HansonError,
   LaunchProfileInputSchema,
+  PatchPolicyByIdInputSchema,
   PauseNodesInputSchema,
   RequestPolicyChangeInputSchema,
   RequestSettingChangeInputSchema,
@@ -20,6 +21,7 @@ import {
   SafeIdentifierSchema,
   UpdateClientScopeInputSchema,
   UpdateDefaultActionRulesInputSchema,
+  UpdatePolicyTierInputSchema,
   UpdateProfileInputSchema,
   UpsertPolicyCascadeRuleInputSchema,
   buildOnboardingConfig,
@@ -125,6 +127,7 @@ const JSON_MUTATION_ROUTES = new Set([
   "POST /api/profiles/attach",
   "POST /api/clients",
   "POST /api/policies",
+  "PATCH /api/policies",
   "POST /api/policies/apply-preset",
   "POST /api/policy-cascade",
   "POST /api/policy-proposals",
@@ -948,7 +951,93 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         return jsonResponse({ policy }, 201);
       }
 
+      if (pathname === "/api/policies" && method === "PATCH") {
+        const rawBody = await readJsonBody(request);
+        const parsed = parseInput(UpdatePolicyTierInputSchema, rawBody);
+
+        const client = store.getClient(parsed.clientId);
+        if (!client || client.revokedAt !== null) {
+          throw new HansonError("CLIENT_NOT_FOUND", `Active client "${parsed.clientId}" not found`);
+        }
+
+        const profile = store.getProfile(parsed.profileId);
+        if (!profile) {
+          throw new HansonError("PROFILE_NOT_FOUND", `Profile "${parsed.profileId}" not found`);
+        }
+
+        const policy = store.updatePolicyTier({
+          clientId: parsed.clientId,
+          profileId: parsed.profileId,
+          origin: parsed.origin,
+          readAllowed: parsed.readAllowed,
+          interactMode: parsed.interactMode,
+        });
+
+        if (parsed.readAllowed) {
+          browser.clearBlockedOrigins?.({
+            clientId: parsed.clientId,
+            profileId: parsed.profileId,
+            origin: parsed.origin,
+          });
+        }
+
+        store.appendAudit({
+          clientId: parsed.clientId,
+          profileId: parsed.profileId,
+          action: "admin.policy.update_tier",
+          origin: parsed.origin,
+          decision: "allow",
+          reasonCode: "OK",
+        });
+
+        return jsonResponse({ policy }, 200);
+      }
+
       const policyIdMatch = /^\/api\/policies\/([^/]+)$/.exec(pathname);
+      if (policyIdMatch && method === "PATCH") {
+        const policyId = safeDecodePathParam(policyIdMatch[1], "policyId").trim();
+        if (!policyId) {
+          throw new HansonError("VALIDATION_ERROR", "Policy ID is required");
+        }
+        const rawBody = await readJsonBody(request);
+        const parsed = parseInput(PatchPolicyByIdInputSchema, rawBody);
+
+        const existing = store
+          .listPolicies({ activeOnly: true })
+          .find((item) => item.id === policyId);
+        if (!existing) {
+          throw new HansonError("POLICY_NOT_FOUND", `Active policy "${policyId}" not found`);
+        }
+
+        const nextReadAllowed = parsed.readAllowed ?? existing.readAllowed;
+        const policy = store.updatePolicyTier({
+          clientId: existing.clientId,
+          profileId: existing.profileId,
+          origin: existing.origin,
+          readAllowed: nextReadAllowed,
+          interactMode: parsed.interactMode,
+        });
+
+        if (nextReadAllowed) {
+          browser.clearBlockedOrigins?.({
+            clientId: existing.clientId,
+            profileId: existing.profileId,
+            origin: existing.origin,
+          });
+        }
+
+        store.appendAudit({
+          clientId: existing.clientId,
+          profileId: existing.profileId,
+          action: "admin.policy.update_tier",
+          origin: existing.origin,
+          decision: "allow",
+          reasonCode: "OK",
+        });
+
+        return jsonResponse({ policy }, 200);
+      }
+
       if (policyIdMatch && method === "DELETE") {
         const policyId = safeDecodePathParam(policyIdMatch[1], "policyId").trim();
         if (!policyId) {

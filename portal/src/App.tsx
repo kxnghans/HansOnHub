@@ -165,6 +165,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
   const saveQueuesRef = useRef<Map<string, Promise<void>>>(new Map());
   const saveTokensRef = useRef<Map<string, number>>(new Map());
   const savedBadgeTimersRef = useRef<Map<string, number>>(new Map());
+  const refreshSeqRef = useRef(0);
 
   const [addSiteProfileKey, setAddSiteProfileKey] = useState<string | null>(null);
   const [addRuleOpen, setAddRuleOpen] = useState(false);
@@ -318,16 +319,22 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
   }, []);
 
   const refresh = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     try {
       const next = await adapter.loadSnapshot();
+      if (seq !== refreshSeqRef.current) return;
       setSnapshot(next);
     } catch (err) {
+      if (seq !== refreshSeqRef.current) return;
+      if (err instanceof Error && err.name === "StaleSessionError") return;
       showToast({
         message: formatPortalError(err),
         tone: "danger",
       });
     } finally {
-      setLoading(false);
+      if (seq === refreshSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [adapter, showToast]);
 
@@ -359,6 +366,16 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     () => new Set(Object.keys(resolvedBlocked)),
     [resolvedBlocked]
   );
+  const totalResolvedCount =
+    Object.keys(resolvedProposals).length +
+    Object.keys(resolvedSettings).length +
+    Object.keys(resolvedBlocked).length;
+
+  useEffect(() => {
+    if (snapshot.auth.requiresSignIn && snapshot.auth.prefillEmail && !emailInput) {
+      setEmailInput(snapshot.auth.prefillEmail);
+    }
+  }, [snapshot.auth.requiresSignIn, snapshot.auth.prefillEmail, emailInput]);
 
   const unresolvedPendingCount = useMemo(() => {
     void nowTick;
@@ -423,11 +440,15 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     selectedProfileKey,
   ]);
 
-  /* Auto-select Pending when actionable items exist, otherwise Reviewed, until the user manually switches tabs. */
+  /* Auto-select Pending when actionable items exist, otherwise Reviewed, until the user acts or switches tabs. */
   useEffect(() => {
     if (loading || userTouchedTabRef.current) return;
-    setWorkspaceTab(unresolvedPendingCount > 0 ? "pending" : "reviewed");
-  }, [loading, unresolvedPendingCount]);
+    if (unresolvedPendingCount > 0) {
+      setWorkspaceTab("pending");
+    } else if (totalResolvedCount === 0) {
+      setWorkspaceTab("reviewed");
+    }
+  }, [loading, unresolvedPendingCount, totalResolvedCount]);
 
   const handleSearchJump = useCallback(
     (target: WorkspaceJumpTarget) => {
@@ -529,12 +550,13 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
 
       enqueueKeyedSave(queueKey, async (token) => {
         try {
-          await adapter.grantOrigin({
+          await adapter.updatePolicyTier({
             clientId,
             profileId: params.profileId,
             origin: params.origin,
             interactMode: params.interactMode,
             nodeId: params.nodeId,
+            existingPolicyId: params.existingPolicyId,
           });
           if (saveTokensRef.current.get(queueKey) === token) {
             setTransientSaved(badgeKey);
@@ -573,8 +595,12 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
   /* Optimistic, deferred-removal decision on Site Policy Proposals with explicit Auto/Ask/Deny tier. */
   const handleDecideProposalTier = useCallback(
     (proposal: PortalPolicyProposal, mode: "allow" | "approve" | "deny") => {
-      const queueKey = `proposal::${proposal.id}`;
       const wasAlreadyResolved = Boolean(resolvedProposals[proposal.id]);
+      if (wasAlreadyResolved && proposal.actionCategory != null) {
+        return;
+      }
+      userTouchedTabRef.current = true;
+      const queueKey = `proposal::${proposal.id}`;
       const decision: "approved" | "denied" = mode === "deny" ? "denied" : "approved";
       const grantedTier: PermissionTier = interactModeToTier(mode);
 
@@ -586,13 +612,22 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
       enqueueKeyedSave(queueKey, async (token) => {
         try {
           if (adapter.mode === "local" && wasAlreadyResolved) {
-            // Local store marks proposals terminal on first decision; subsequent tier edits update the policy directly.
-            await adapter.grantOrigin({
+            // Local store marks proposals terminal on first decision; subsequent tier edits update the policy tier directly.
+            const existingPolicy = snapshot.policies.find(
+              (p) =>
+                !p.revokedAt &&
+                p.clientId === proposal.clientId &&
+                p.profileId === proposal.profileId &&
+                p.origin === proposal.origin &&
+                (!proposal.nodeId || !p.nodeId || p.nodeId === proposal.nodeId)
+            );
+            await adapter.updatePolicyTier({
               clientId: proposal.clientId,
               profileId: proposal.profileId,
               origin: proposal.origin,
               interactMode: mode,
               nodeId: proposal.nodeId ?? undefined,
+              existingPolicyId: existingPolicy?.id,
             });
           } else {
             await adapter.decideProposal(proposal.id, decision, grantedTier);
@@ -619,12 +654,13 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
         }
       });
     },
-    [adapter, resolvedProposals, enqueueKeyedSave, refresh, showToast]
+    [adapter, snapshot.policies, resolvedProposals, enqueueKeyedSave, refresh, showToast]
   );
 
   /* Optimistic, deferred-removal decision on Setting Proposals (autoLaunch, stagingEnabled, keepAwake, telemetry_enabled). */
   const handleDecideSettingProposal = useCallback(
     (proposal: PortalSettingProposal, decision: "approved" | "denied") => {
+      userTouchedTabRef.current = true;
       const queueKey = `setting::${proposal.id}`;
 
       setResolvedSettings((prev) => ({
@@ -662,6 +698,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
   /* Optimistic, deferred-removal Auto/Ask/Deny decision on Blocked Origin Suggestions. */
   const handleDecideBlockedOrigin = useCallback(
     (item: PortalBlockedOrigin, mode: "allow" | "approve" | "deny") => {
+      userTouchedTabRef.current = true;
       const key = makeBlockedKey(item);
       const queueKey = `blocked::${key}`;
 
@@ -706,6 +743,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
   /* Live write approvals are final once executed and never offer Undo. */
   const handleDecideApproval = useCallback(
     async (approvalId: string, decision: "approved" | "denied") => {
+      userTouchedTabRef.current = true;
       setDecidingApprovals((prev) => ({ ...prev, [approvalId]: true }));
       try {
         await adapter.decideApproval(approvalId, decision);

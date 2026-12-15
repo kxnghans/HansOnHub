@@ -60,7 +60,7 @@ function quoteWinArg(value: string): string {
   return `"${value.replaceAll('"', '\\"')}"`;
 }
 
-/** Encode OS service definition bytes (UTF-16LE with BOM for Windows Task Scheduler XML). */
+/** Encode OS service definition bytes (UTF-16LE with BOM for Windows Task Scheduler XML and VBS launchers). */
 export function encodeServiceDefinition(plan: Pick<ServicePlan, "platform" | "content">): Buffer {
   if (plan.platform === "win32") {
     return Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(plan.content, "utf16le")]);
@@ -114,6 +114,8 @@ export function buildServicePlan(options: ServiceInstallOptions): ServicePlan {
       `    <string>${escapeXml(options.homeDir)}</string>`,
       `    <key>HANSONHUB_PORT</key>`,
       `    <string>${options.port}</string>`,
+      `    <key>HANSONHUB_SERVICE</key>`,
+      `    <string>1</string>`,
       `  </dict>`,
       `  <key>RunAtLoad</key>`,
       `  <true/>`,
@@ -155,6 +157,7 @@ export function buildServicePlan(options: ServiceInstallOptions): ServicePlan {
       `Set env = sh.Environment("PROCESS")`,
       `env("HANSONHUB_HOME") = "${escapeVbsString(options.homeDir)}"`,
       `env("HANSONHUB_PORT") = "${escapeVbsString(String(options.port))}"`,
+      `env("HANSONHUB_SERVICE") = "1"`,
       `cmd = "${escapeVbsString(childCommandLine)}"`,
       `code = sh.Run(cmd, 0, True)`,
       `WScript.Quit code`,
@@ -222,6 +225,7 @@ export function buildServicePlan(options: ServiceInstallOptions): ServicePlan {
     `ExecStart=${execStart}`,
     `Environment="HANSONHUB_HOME=${escapeSystemdQuotedValue(options.homeDir)}"`,
     `Environment=HANSONHUB_PORT=${options.port}`,
+    `Environment=HANSONHUB_SERVICE=1`,
     `Restart=on-failure`,
     `RestartSec=1`,
     `MemoryHigh=250M`,
@@ -261,7 +265,11 @@ export function installOsService(options: ServiceInstallOptions): {
   fs.mkdirSync(path.dirname(plan.definitionPath), { recursive: true });
   fs.mkdirSync(path.join(options.homeDir, "logs"), { recursive: true });
   if (plan.launcherPath && plan.launcherContent !== undefined) {
-    fs.writeFileSync(plan.launcherPath, plan.launcherContent, { encoding: "utf8", mode: 0o600 });
+    fs.writeFileSync(
+      plan.launcherPath,
+      encodeServiceDefinition({ platform: "win32", content: plan.launcherContent }),
+      { mode: 0o600 }
+    );
   }
   fs.writeFileSync(plan.definitionPath, encodeServiceDefinition(plan), { mode: 0o600 });
 

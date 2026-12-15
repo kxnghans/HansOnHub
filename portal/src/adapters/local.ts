@@ -16,6 +16,16 @@ import type {
 } from "../types";
 import { buildAnalyticsFromAudit } from "./cloud";
 
+class LocalFetchError extends Error {
+  public readonly status: number;
+
+  public constructor(message: string, status: number) {
+    super(message);
+    this.name = "LocalFetchError";
+    this.status = status;
+  }
+}
+
 async function localFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     credentials: "same-origin",
@@ -29,7 +39,10 @@ async function localFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
   if (!res.ok) {
     const errObj = data.error as { message?: string } | undefined;
-    throw new Error(errObj?.message || `Local daemon request failed (${res.status})`);
+    throw new LocalFetchError(
+      errObj?.message || `Local daemon request failed (${res.status})`,
+      res.status
+    );
   }
   return data as T;
 }
@@ -229,6 +242,34 @@ export class LocalDaemonAdapter implements PortalAdapter {
         interactMode: params.interactMode,
       }),
     });
+  }
+
+  /* Partially update an existing local policy tier to preserve action rules and expiry. */
+  public async updatePolicyTier(params: {
+    clientId: string;
+    profileId: string;
+    origin: string;
+    interactMode: "deny" | "approve" | "allow";
+    nodeId?: string;
+    existingPolicyId?: string;
+  }): Promise<void> {
+    if (params.existingPolicyId) {
+      try {
+        await localFetch(`/api/policies/${encodeURIComponent(params.existingPolicyId)}`, {
+          method: "PATCH",
+          body: JSON.stringify({
+            interactMode: params.interactMode,
+            readAllowed: params.interactMode !== "deny",
+          }),
+        });
+        return;
+      } catch (err) {
+        if (!(err instanceof LocalFetchError) || (err.status !== 404 && err.status !== 405)) {
+          throw err;
+        }
+      }
+    }
+    await this.grantOrigin(params);
   }
 
   public async revokePolicy(policyId: string): Promise<void> {

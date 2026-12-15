@@ -479,4 +479,113 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
     gates.shift()?.();
     expect((await req4).status).toBe(200);
   });
+
+  test("replacePairingSecret rotates handshake credential live, redacts old and new secrets, and resumes MCP traffic (HH-32)", async () => {
+    const oldSecret = `hsn_node_${"1".repeat(64)}`;
+    const newSecret = `hsn_node_${"2".repeat(64)}`;
+    let expectedSecret = oldSecret;
+    const upgradeSecrets: Array<string | null> = [];
+    let openCount = 0;
+    let activeSocket: ServerWebSocket<MockRelaySocketData> | null = null;
+    const pendingResponses = new Map<string, (frame: RelayMcpResponseFrame) => void>();
+
+    const server = Bun.serve<MockRelaySocketData>({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request, bunServer) {
+        const providedSecret = request.headers.get(RELAY_SECRET_HEADER);
+        upgradeSecrets.push(providedSecret);
+        if (providedSecret !== expectedSecret) {
+          return new Response(`Rejected credential ${providedSecret ?? ""}`, { status: 401 });
+        }
+        const upgraded = bunServer.upgrade(request, { data: { nodeId: "node-rotate" } });
+        return upgraded ? undefined : new Response("Upgrade failed", { status: 400 });
+      },
+      websocket: {
+        open(ws) {
+          activeSocket = ws;
+          openCount += 1;
+        },
+        message(_ws, raw) {
+          const text =
+            typeof raw === "string" ? raw : new TextDecoder().decode(new Uint8Array(raw));
+          const frame = JSON.parse(text) as RelayMcpResponseFrame | { type: string };
+          if (frame.type === "mcp_response" && "id" in frame) {
+            const resolver = pendingResponses.get(frame.id);
+            if (resolver) {
+              pendingResponses.delete(frame.id);
+              resolver(frame);
+            }
+          }
+        },
+        close(ws) {
+          if (activeSocket === ws) {
+            activeSocket = null;
+          }
+        },
+      },
+    });
+    activeServers.push(server);
+
+    const statusHistory: RelayStatusSummary[] = [];
+    const client = new NodeRelayClient({
+      config: {
+        relayUrl: `http://127.0.0.1:${server.port}`,
+        nodeId: "node-rotate",
+        relaySecret: oldSecret,
+      },
+      pingIntervalMs: 500,
+      reconnectBaseMs: 25,
+      reconnectMaxMs: 100,
+      onStatusChange: (status) => statusHistory.push(status),
+      dispatchLocalMcp: async () =>
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+        }),
+    });
+    activeClients.push(client);
+    client.start();
+
+    await waitUntil(() => openCount >= 1 && client.getStatus().state === "connected");
+    expect(upgradeSecrets).toEqual([oldSecret]);
+
+    // Control plane rotates the accepted secret; live relay client swaps credential and reconnects cleanly.
+    expectedSecret = newSecret;
+    client.replacePairingSecret(newSecret);
+
+    await waitUntil(() => openCount >= 2 && client.getStatus().state === "connected");
+    expect(upgradeSecrets.at(-1)).toBe(newSecret);
+
+    // MCP traffic succeeds over the replacement socket authenticated with the rotated secret.
+    const responsePromise = new Promise<RelayMcpResponseFrame>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Timed out waiting for rotated response")), 3_000);
+      pendingResponses.set("req-after-rotate", (frame) => {
+        clearTimeout(timer);
+        resolve(frame);
+      });
+    });
+    activeSocket!.send(
+      JSON.stringify({
+        type: "mcp_request",
+        id: "req-after-rotate",
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        bodyBase64: Buffer.from("{}").toString("base64"),
+      })
+    );
+    const rotatedResponse = await responsePromise;
+    expect(rotatedResponse.status).toBe(200);
+
+    // Trigger a close carrying both old and new secrets in the close reason to verify redaction.
+    activeSocket!.close(4001, `bad ${oldSecret} and ${newSecret}`);
+    await waitUntil(() =>
+      statusHistory.some(
+        (entry) => entry.lastError !== null && entry.lastError.includes("[REDACTED]")
+      )
+    );
+    const serializedStatuses = JSON.stringify(statusHistory);
+    expect(serializedStatuses).not.toContain(oldSecret);
+    expect(serializedStatuses).not.toContain(newSecret);
+  });
 });

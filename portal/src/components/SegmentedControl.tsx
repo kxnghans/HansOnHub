@@ -26,6 +26,7 @@ interface SegmentedControlProps<T extends string> {
   equalWidth?: boolean;
   mobileCollapse?: boolean;
   disabled?: boolean;
+  title?: string;
   className?: string;
 }
 
@@ -41,6 +42,7 @@ export function SegmentedControl<T extends string>({
   equalWidth = false,
   mobileCollapse = false,
   disabled = false,
+  title,
   className = "",
 }: SegmentedControlProps<T>) {
   const trackRef = useRef<HTMLDivElement | null>(null);
@@ -204,6 +206,7 @@ export function SegmentedControl<T extends string>({
       className={trackClasses}
       role={role}
       aria-label={ariaLabel}
+      title={title}
       data-active-tone={activeTone}
       data-has-selection={hasSelection ? "true" : "false"}
     >
@@ -226,7 +229,7 @@ export function SegmentedControl<T extends string>({
             aria-selected={itemRole === "tab" ? active : undefined}
             aria-checked={itemRole === "radio" ? active : undefined}
             aria-label={opt.ariaLabel ?? (display === "icon-only" ? opt.label : undefined)}
-            title={opt.title ?? opt.label}
+            title={disabled && title ? title : (opt.title ?? opt.label)}
             disabled={isDisabled}
             className={active ? `seg-pill-btn is-active is-tone-${tone}` : "seg-pill-btn"}
             onClick={() => {
