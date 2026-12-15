@@ -32,11 +32,41 @@ const UI_TOKEN_RESTRICTED_SYNTAX = [
   },
 ];
 
+/* Single-file global telemetry guardrails banning direct PostHog calls outside src/contracts/telemetry.ts. */
+const TELEMETRY_RESTRICTED_IMPORTS = [
+  "error",
+  {
+    paths: [
+      {
+        name: "posthog-js",
+        message: "Direct posthog-js imports are forbidden. Use src/contracts/telemetry.ts instead.",
+      },
+      {
+        name: "posthog-node",
+        message: "Direct posthog-node imports are forbidden. Use src/contracts/telemetry.ts instead.",
+      },
+    ],
+  },
+];
+
+const TELEMETRY_RESTRICTED_SYNTAX = [
+  {
+    selector: "MemberExpression[object.name='posthog'][property.name=/^(capture|identify|startSessionRecording)$/]",
+    message: "Raw posthog.* calls are forbidden outside src/contracts/telemetry.ts.",
+  },
+  {
+    selector: "Literal[value=/posthog\\.com/i]",
+    message: "Direct posthog.com URLs are forbidden outside src/contracts/telemetry.ts.",
+  },
+];
+
 export default tseslint.config(
   {
     ignores: [
       "dist/**",
       "node_modules/**",
+      "portal/node_modules/**",
+      "src/dashboard/app.js",
       "coverage/**",
       ".hanson-test-*/**",
       "**/.wrangler/**",
@@ -82,6 +112,20 @@ export default tseslint.config(
     },
   },
   {
+    files: ["portal/src/**/*.{ts,tsx}"],
+    languageOptions: {
+      globals: {
+        ...globals.browser,
+        ...globals.es2022,
+      },
+    },
+    rules: {
+      "@typescript-eslint/no-explicit-any": "error",
+      "no-restricted-imports": TELEMETRY_RESTRICTED_IMPORTS,
+      "no-restricted-syntax": [...UI_TOKEN_RESTRICTED_SYNTAX, ...TELEMETRY_RESTRICTED_SYNTAX],
+    },
+  },
+  {
     files: ["src/dashboard/**/*.js"],
     languageOptions: {
       globals: {
@@ -98,9 +142,32 @@ export default tseslint.config(
     },
   },
   {
+    files: ["src/**/*.ts", "relay/src/**/*.ts"],
+    ignores: ["src/contracts/telemetry.ts"],
+    rules: {
+      "no-restricted-imports": TELEMETRY_RESTRICTED_IMPORTS,
+      "no-restricted-syntax": ["error", ...TELEMETRY_RESTRICTED_SYNTAX],
+    },
+  },
+  {
+    files: ["portal/src/**/*.{ts,tsx}"],
+    languageOptions: {
+      globals: {
+        ...globals.browser,
+        ...globals.es2022,
+      },
+    },
+    rules: {
+      "@typescript-eslint/no-explicit-any": "error",
+      "no-restricted-imports": TELEMETRY_RESTRICTED_IMPORTS,
+      "no-restricted-syntax": [...UI_TOKEN_RESTRICTED_SYNTAX, ...TELEMETRY_RESTRICTED_SYNTAX],
+    },
+  },
+  {
     files: ["src/dashboard/**/*.js"],
     rules: {
-      "no-restricted-syntax": UI_TOKEN_RESTRICTED_SYNTAX,
+      "no-restricted-imports": TELEMETRY_RESTRICTED_IMPORTS,
+      "no-restricted-syntax": [...UI_TOKEN_RESTRICTED_SYNTAX, ...TELEMETRY_RESTRICTED_SYNTAX],
     },
   },
   {
@@ -111,7 +178,7 @@ export default tseslint.config(
       "**/assets*.{js,mjs,cjs,ts,tsx}",
     ],
     rules: {
-      "no-restricted-syntax": "off",
+      "no-restricted-syntax": ["error", ...TELEMETRY_RESTRICTED_SYNTAX],
     },
   }
 );

@@ -1,5 +1,5 @@
 import os from "node:os";
-import type { CloudConfig, CloudRemotePolicy } from "../contracts/cloud";
+import type { CloudCascadeRule, CloudConfig, CloudRemotePolicy } from "../contracts/cloud";
 import type { IBrowserRuntime, IStateStore } from "../contracts/interfaces";
 import { HansonError, SafeIdentifierSchema } from "../contracts/schemas";
 import type { BlockedOriginSummary } from "../contracts/types";
@@ -25,6 +25,8 @@ export interface CloudSyncCoordinatorOptions {
   runImmediately?: boolean;
   getBlockedOrigins?: () => BlockedOriginSummary[];
   onRemotePauseChange?: (paused: boolean) => void | Promise<void>;
+  onSecretRotated?: (newSecret: string, expiresAt: string | null) => void | Promise<void>;
+  rotationWindowMs?: number;
 }
 
 export interface CloudSyncCycleResult {
@@ -97,7 +99,7 @@ function scrubSyncError(err: unknown, secrets: readonly string[]): string {
  */
 export class CloudSyncCoordinator {
   private readonly config: CloudConfig | null;
-  private readonly accessToken: string | null;
+  private accessToken: string | null;
   private readonly store: IStateStore;
   private readonly browser: IBrowserRuntime;
   private readonly daemonVersion: string;
@@ -107,6 +109,11 @@ export class CloudSyncCoordinator {
   private readonly runImmediately: boolean;
   private readonly getBlockedOrigins?: () => BlockedOriginSummary[];
   private readonly onRemotePauseChange?: (paused: boolean) => void | Promise<void>;
+  private readonly onSecretRotated?: (
+    newSecret: string,
+    expiresAt: string | null
+  ) => void | Promise<void>;
+  private readonly rotationWindowMs: number;
   private readonly relaySecretConfigured: boolean;
   private readonly client: SupabaseControlPlaneClient | null;
 
@@ -137,6 +144,8 @@ export class CloudSyncCoordinator {
     this.runImmediately = options.runImmediately !== false;
     this.getBlockedOrigins = options.getBlockedOrigins;
     this.onRemotePauseChange = options.onRemotePauseChange;
+    this.onSecretRotated = options.onSecretRotated;
+    this.rotationWindowMs = options.rotationWindowMs ?? 7 * 24 * 60 * 60 * 1000;
     this.client = isEnabled
       ? new SupabaseControlPlaneClient(this.config, {
           timeoutMs: options.timeoutMs,
@@ -232,11 +241,29 @@ export class CloudSyncCoordinator {
     const secrets = [this.config.supabaseAnonKey, this.accessToken];
 
     try {
-      // Pull global account pause state, remote approval decisions, and cloud-managed policies
+      // Pull global account pause state (+ pairing expiry), remote approval decisions, and cloud-managed policies
       // BEFORE pushing local metadata so console revocations and global pauses apply immediately.
-      const remotePaused = await this.client.pullAccountPauseState(this.accessToken);
-      if (remotePaused !== null) {
-        await this.reconcileRemotePauseState(remotePaused);
+      const accountState = await this.client.pullAccountSyncState(this.accessToken);
+      if (accountState.nodesPaused !== null) {
+        await this.reconcileRemotePauseState(accountState.nodesPaused);
+      }
+
+      // Sliding-window pairing-secret rotation when active, unrevoked, and < 7 days remain.
+      if (accountState.pairingTokenExpiresAt) {
+        const expMs = Date.parse(accountState.pairingTokenExpiresAt);
+        if (Number.isFinite(expMs) && expMs - Date.now() <= this.rotationWindowMs) {
+          const rotated = await this.client.rotatePairingSecret(this.accessToken);
+          if (rotated?.rotated && rotated.relaySecret) {
+            this.accessToken = rotated.relaySecret;
+            secrets.push(rotated.relaySecret);
+            await this.onSecretRotated?.(rotated.relaySecret, rotated.expiresAt ?? null);
+            this.store.appendAudit({
+              action: "cloud.pairing.auto_rotate",
+              decision: "allow",
+              reasonCode: "SLIDING_WINDOW_ROTATED",
+            });
+          }
+        }
       }
 
       const decisions = await this.client.pullApprovalDecisions(
@@ -244,6 +271,14 @@ export class CloudSyncCoordinator {
         this.config.nodeId
       );
       const remotePolicies = await this.client.pullRemotePolicies(
+        this.accessToken,
+        this.config.nodeId
+      );
+      const proposalDecisions = await this.client.pullPolicyProposalDecisions(
+        this.accessToken,
+        this.config.nodeId
+      );
+      const cascadeRules = await this.client.pullPolicyCascadeRules(
         this.accessToken,
         this.config.nodeId
       );
@@ -279,6 +314,52 @@ export class CloudSyncCoordinator {
         }
       }
 
+      // Reconcile out-of-band cloud policy proposal decisions before pushing local pending/expired proposals.
+      if (this.store.listPolicyChangeRequests && this.store.decidePolicyChangeRequest) {
+        const pendingById = new Map(
+          this.store.listPolicyChangeRequests({ status: "pending" }).map((item) => [item.id, item])
+        );
+        for (const proposalDecision of proposalDecisions) {
+          const localProposal = pendingById.get(proposalDecision.id);
+          if (!localProposal) {
+            continue;
+          }
+          if (
+            localProposal.clientId !== proposalDecision.clientId ||
+            localProposal.profileId !== proposalDecision.profileId ||
+            localProposal.origin !== proposalDecision.origin
+          ) {
+            continue;
+          }
+          try {
+            this.store.decidePolicyChangeRequest(proposalDecision.id, proposalDecision.status);
+            this.store.appendAudit({
+              clientId: localProposal.clientId,
+              profileId: localProposal.profileId,
+              origin: localProposal.origin,
+              action: "cloud.policy_proposal.reconcile",
+              decision: proposalDecision.status === "approved" ? "allow" : "deny",
+              reasonCode: "CLOUD_PROPOSAL_DECIDED",
+            });
+            applied += 1;
+          } catch {
+            // Proposal may have expired or been decided concurrently; ignore safely.
+          }
+        }
+
+        const localProposals = this.store.listPolicyChangeRequests();
+        const pushable = localProposals.filter(
+          (item) => item.status === "pending" || item.status === "expired"
+        );
+        if (pushable.length > 0) {
+          await this.client.pushPolicyChangeRequests(
+            this.accessToken,
+            pushable,
+            this.config.nodeId
+          );
+        }
+      }
+
       // Older portals could write multiple IDs for a tuple. Reconcile once, with a
       // revocation winning ties, and never mirror a cloud-owned row back under a new ID.
       const grants = new Map<string, CloudRemotePolicy>();
@@ -287,10 +368,15 @@ export class CloudSyncCoordinator {
         const prior = grants.get(key);
         if (!prior || prior.updatedAt !== row.updatedAt || row.revokedAt) grants.set(key, row);
       }
-      const appliedPolicies = this.reconcileRemotePolicies([...grants.values()]);
+      const appliedPolicies =
+        this.reconcileRemotePolicies([...grants.values()]) +
+        this.reconcilePolicyCascadeRules(cascadeRules);
 
       const snapshot = await this.buildRawSnapshot(this.config.nodeId, grants);
-      const pushResult = await this.client.pushMetadataSnapshot(this.accessToken, snapshot);
+      const pushResult = await this.client.pushPaginatedMetadataSnapshots(
+        this.accessToken,
+        snapshot
+      );
 
       this.appliedDecisionsCount += applied;
       this.appliedPoliciesCount += appliedPolicies;
@@ -436,6 +522,77 @@ export class CloudSyncCoordinator {
         applied += 1;
       } catch {
         // Skip invalid or concurrently modified rows without breaking the sync loop.
+      }
+    }
+
+    return applied;
+  }
+
+  /**
+   * Reconcile 5-level deny-wins policy cascade rules from the cloud control plane into local SQLite.
+   */
+  private reconcilePolicyCascadeRules(rules: readonly CloudCascadeRule[]): number {
+    if (!this.store.listPolicyCascadeRules || !this.store.upsertPolicyCascadeRule || !this.store.revokePolicyCascadeRule) {
+      return 0;
+    }
+
+    const existingActiveById = new Map(
+      this.store.listPolicyCascadeRules({ activeOnly: true }).map((rule) => [rule.id, rule])
+    );
+    let applied = 0;
+
+    for (const remote of rules) {
+      const existing = existingActiveById.get(remote.id);
+      if (remote.revokedAt !== null) {
+        if (existing && this.store.revokePolicyCascadeRule(remote.id)) {
+          this.store.appendAudit({
+            profileId: remote.profileId ?? undefined,
+            origin: remote.origin ?? undefined,
+            action: "cloud.cascade_rule.revoke",
+            decision: "allow",
+            reasonCode: "CLOUD_CASCADE_REVOKED",
+          });
+          applied += 1;
+        }
+        continue;
+      }
+
+      const alreadyMatches =
+        existing !== undefined &&
+        existing.scopeLevel === remote.scopeLevel &&
+        existing.nodeId === remote.nodeId &&
+        existing.profileId === remote.profileId &&
+        existing.origin === remote.origin &&
+        existing.actionCategory === remote.actionCategory &&
+        existing.tier === remote.tier &&
+        existing.locked === remote.locked &&
+        (existing.note ?? null) === (remote.note ?? null);
+      if (alreadyMatches) {
+        continue;
+      }
+
+      try {
+        this.store.upsertPolicyCascadeRule({
+          id: remote.id,
+          scopeLevel: remote.scopeLevel,
+          nodeId: remote.nodeId,
+          profileId: remote.profileId,
+          origin: remote.origin,
+          actionCategory: remote.actionCategory,
+          tier: remote.tier,
+          locked: remote.locked,
+          note: remote.note ?? null,
+        });
+        this.store.appendAudit({
+          profileId: remote.profileId ?? undefined,
+          origin: remote.origin ?? undefined,
+          action: "cloud.cascade_rule.upsert",
+          decision: "allow",
+          reasonCode: "CLOUD_CASCADE_SYNCED",
+        });
+        applied += 1;
+      } catch {
+        // Ignore invalid/out-of-scope cascade rows without breaking sync cadence.
       }
     }
 

@@ -1,0 +1,960 @@
+import type {
+  CascadeLevel,
+  ClientScopeMode,
+  CloudEnvKey,
+  DomainAuthState,
+  PermissionTier,
+  PortalAdapter,
+  PortalAuditEvent,
+  PortalSnapshot,
+  PortalSubscriptionInfo,
+  PortalUsageAnalytics,
+} from "../types";
+
+const CLOUD_ENVIRONMENTS: Record<CloudEnvKey, { url: string; publishableKey: string }> = {
+  prod: {
+    url: "https://apunsfabsndizoedcbuv.supabase.co",
+    publishableKey: "sb_publishable_rbvVPVOsVbUpLjIfhznhhQ_uQ0EalDq",
+  },
+  qa: {
+    url: "https://mlsvewqfkhqfktwiaebn.supabase.co",
+    publishableKey: "sb_publishable_fKBS3o9pxugot8RflQRfZw_LeLlo4kq",
+  },
+};
+
+const ENV_KEY = "hansonhub.portal.env";
+const SESSION_PREFIX = "hansonhub.portal.session.";
+const ACCOUNTS_KEY = "hansonhub.portal.accounts";
+const WAITLIST_CACHE_KEY = "hansonhub.portal.waitlist";
+
+function readCachedWaitlist(email: string | null): Array<{ planTier: string; createdAt: string }> {
+  if (!email) return [];
+  try {
+    const raw = window.localStorage.getItem(WAITLIST_CACHE_KEY);
+    if (!raw) return [];
+    const map = JSON.parse(raw) as Record<string, Array<{ planTier: string; createdAt: string }>>;
+    const rows = map[email.toLowerCase()];
+    return Array.isArray(rows) ? rows : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeCachedWaitlist(
+  email: string | null,
+  planTier: string,
+  action: "join" | "leave"
+): void {
+  if (!email) return;
+  try {
+    const raw = window.localStorage.getItem(WAITLIST_CACHE_KEY);
+    const map = raw
+      ? (JSON.parse(raw) as Record<string, Array<{ planTier: string; createdAt: string }>>)
+      : {};
+    const key = email.toLowerCase();
+    const existing = Array.isArray(map[key]) ? map[key] : [];
+    const filtered = existing.filter((entry) => entry.planTier !== planTier);
+    if (action === "join") {
+      filtered.push({ planTier, createdAt: new Date().toISOString() });
+    }
+    map[key] = filtered;
+    window.localStorage.setItem(WAITLIST_CACHE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage restrictions.
+  }
+}
+
+interface StoredSession {
+  access_token: string;
+  refresh_token?: string;
+  user?: {
+    id?: string;
+    email?: string;
+    created_at?: string;
+    app_metadata?: { provider?: string; providers?: string[] };
+    user_metadata?: { username?: string; display_name?: string; full_name?: string };
+    identities?: Array<{ provider?: string }>;
+  };
+}
+
+function getEnvKey(): CloudEnvKey {
+  try {
+    const stored = window.sessionStorage.getItem(ENV_KEY);
+    if (stored === "qa" || stored === "prod") {
+      return stored;
+    }
+  } catch {
+    // Ignore storage restriction.
+  }
+  const host = window.location.hostname.toLowerCase();
+  if (host.startsWith("qa.") || host.includes("pages.dev")) {
+    return "qa";
+  }
+  return "prod";
+}
+
+function loadStoredSession(env: CloudEnvKey): StoredSession | null {
+  try {
+    const raw = window.sessionStorage.getItem(`${SESSION_PREFIX}${env}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as StoredSession;
+    return parsed?.access_token ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveStoredSession(env: CloudEnvKey, session: StoredSession | null): void {
+  try {
+    if (!session) {
+      window.sessionStorage.removeItem(`${SESSION_PREFIX}${env}`);
+    } else {
+      window.sessionStorage.setItem(`${SESSION_PREFIX}${env}`, JSON.stringify(session));
+    }
+  } catch {
+    // Ignore storage restriction.
+  }
+}
+
+/* Keep the lightweight non-secret account directory synced for the hansonhub.dev merged navbar picker. */
+function rememberAccountDirectory(email: string, username: string, label: string): void {
+  if (!email) return;
+  try {
+    const raw = window.localStorage.getItem(ACCOUNTS_KEY);
+    const parsed = raw ? (JSON.parse(raw) as Array<{ email: string; username?: string; label?: string }>) : [];
+    const list = Array.isArray(parsed) ? parsed : [];
+    const key = email.trim().toLowerCase();
+    const next = list.filter((entry) => entry?.email?.toLowerCase() !== key);
+    next.unshift({ email: email.trim(), username: username.trim(), label: label.trim() });
+    window.localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(next.slice(0, 6)));
+  } catch {
+    // Ignore storage restrictions.
+  }
+}
+
+function emitPortalEvent(event: string, properties: Record<string, string | boolean>): void {
+  const host = window.location.hostname.toLowerCase();
+  if (host === "127.0.0.1" || host === "localhost" || host === "::1") return;
+  try {
+    if (window.localStorage.getItem("hansonhub.telemetry.opt_out") === "1") return;
+  } catch {
+    return;
+  }
+  void fetch("/api/t", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ event, surface: "portal", properties }),
+    keepalive: true,
+  }).catch(() => undefined);
+}
+
+/* Build fallback metadata-only analytics directly from audit rows if migration 0014 RPC is not yet live. */
+export function buildAnalyticsFromAudit(audit: PortalAuditEvent[], days = 14): PortalUsageAnalytics {
+  const now = new Date();
+  const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const dayMs = 86_400_000;
+  const currStart = todayUtc - (days - 1) * dayMs;
+  const prevStart = currStart - days * dayMs;
+
+  const currCounts = new Array<number>(days).fill(0);
+  const prevCounts = new Array<number>(days).fill(0);
+  let autoReads = 0;
+  let approvedWrites = 0;
+  let blocked = 0;
+  const clientMap = new Map<string, number>();
+  const originMap = new Map<string, number>();
+  const readActions = new Set(["navigate", "read_page", "screenshot", "list_profiles", "session_status"]);
+
+  for (const row of audit) {
+    const tsMs = Date.parse(row.ts);
+    if (!Number.isFinite(tsMs)) continue;
+    if (tsMs >= currStart) {
+      const idx = Math.min(days - 1, Math.max(0, Math.floor((tsMs - currStart) / dayMs)));
+      currCounts[idx] = (currCounts[idx] ?? 0) + 1;
+      if (row.decision === "allow" && readActions.has(row.action)) {
+        autoReads += 1;
+      } else if (row.decision === "allow" || row.decision === "pending_approval") {
+        approvedWrites += 1;
+      } else {
+        blocked += 1;
+      }
+      if (row.clientId) {
+        clientMap.set(row.clientId, (clientMap.get(row.clientId) ?? 0) + 1);
+      }
+      if (row.origin) {
+        originMap.set(row.origin, (originMap.get(row.origin) ?? 0) + 1);
+      }
+    } else if (tsMs >= prevStart) {
+      const idx = Math.min(days - 1, Math.max(0, Math.floor((tsMs - prevStart) / dayMs)));
+      prevCounts[idx] = (prevCounts[idx] ?? 0) + 1;
+    }
+  }
+
+  const fmt = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+  const daily = Array.from({ length: days }, (_, idx) => ({
+    dayIndex: idx + 1,
+    date: fmt.format(new Date(currStart + idx * dayMs)),
+    prevDate: fmt.format(new Date(prevStart + idx * dayMs)),
+    currentCalls: currCounts[idx] ?? 0,
+    prevCalls: prevCounts[idx] ?? 0,
+  }));
+
+  return {
+    days,
+    daily,
+    decisions: { autoReads, approvedWrites, blocked },
+    topClients: Array.from(clientMap.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([clientId, calls]) => ({ clientId, calls })),
+    topOrigins: Array.from(originMap.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([origin, calls]) => ({ origin, calls })),
+  };
+}
+
+function emptySubscription(): PortalSubscriptionInfo {
+  return {
+    active: false,
+    status: null,
+    currentPeriodEnd: null,
+    cancelAtPeriodEnd: false,
+    pauseResumesAt: null,
+  };
+}
+
+export class CloudSupabaseAdapter implements PortalAdapter {
+  public readonly mode = "cloud" as const;
+  private env: CloudEnvKey = getEnvKey();
+  private session: StoredSession | null = loadStoredSession(this.env);
+
+  private cfg() {
+    return CLOUD_ENVIRONMENTS[this.env];
+  }
+
+  private async hydrateOAuthHashIfPresent(): Promise<void> {
+    const hash = window.location.hash.replace(/^#/, "");
+    if (!hash.includes("access_token=")) {
+      return;
+    }
+    const params = new URLSearchParams(hash);
+    const accessToken = params.get("access_token");
+    if (!accessToken) {
+      return;
+    }
+    const refreshToken = params.get("refresh_token") || undefined;
+    const userRes = await fetch(`${this.cfg().url}/auth/v1/user`, {
+      headers: {
+        apikey: this.cfg().publishableKey,
+        Authorization: `Bearer ${accessToken}`,
+      },
+    });
+    if (userRes.ok) {
+      const user = (await userRes.json()) as StoredSession["user"];
+      this.session = { access_token: accessToken, refresh_token: refreshToken, user };
+      saveStoredSession(this.env, this.session);
+      window.history.replaceState(null, "", `${window.location.pathname}#profiles`);
+    }
+  }
+
+  private async supa<T>(path: string, init?: RequestInit): Promise<T> {
+    if (!this.session?.access_token) {
+      throw new Error("Sign in required.");
+    }
+    const res = await fetch(`${this.cfg().url}${path}`, {
+      ...init,
+      headers: {
+        apikey: this.cfg().publishableKey,
+        Authorization: `Bearer ${this.session.access_token}`,
+        "Content-Type": "application/json",
+        ...(init?.headers ?? {}),
+      },
+    });
+    const text = await res.text();
+    const data = text ? (JSON.parse(text) as unknown) : null;
+    if (!res.ok) {
+      if (res.status === 401) {
+        this.session = null;
+        saveStoredSession(this.env, null);
+      }
+      const msg =
+        data && typeof data === "object" && "message" in data
+          ? String((data as { message: unknown }).message)
+          : `Control plane request failed (${res.status})`;
+      throw new Error(msg);
+    }
+    return data as T;
+  }
+
+  private async detectAuthProviders(): Promise<{ googleEnabled: boolean; githubEnabled: boolean }> {
+    try {
+      const res = await fetch(`${this.cfg().url}/auth/v1/settings`, {
+        headers: { apikey: this.cfg().publishableKey },
+      });
+      if (!res.ok) return { googleEnabled: false, githubEnabled: false };
+      const settings = (await res.json()) as { external?: { google?: boolean; github?: boolean } };
+      return {
+        googleEnabled: settings.external?.google === true,
+        githubEnabled: settings.external?.github === true,
+      };
+    } catch {
+      return { googleEnabled: false, githubEnabled: false };
+    }
+  }
+
+  public switchEnv(env: CloudEnvKey): void {
+    this.env = env;
+    try {
+      window.sessionStorage.setItem(ENV_KEY, env);
+    } catch {
+      // Ignore.
+    }
+    this.session = loadStoredSession(env);
+  }
+
+  public async signInWithPassword(email: string, password: string): Promise<void> {
+    const res = await fetch(`${this.cfg().url}/auth/v1/token?grant_type=password`, {
+      method: "POST",
+      headers: {
+        apikey: this.cfg().publishableKey,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ email, password }),
+    });
+    const data = (await res.json()) as StoredSession & { error_description?: string; msg?: string };
+    if (!res.ok || !data.access_token) {
+      throw new Error(data.error_description || data.msg || "Sign-in failed.");
+    }
+    this.session = data;
+    saveStoredSession(this.env, data);
+    emitPortalEvent("portal_signed_in", { provider: "email" });
+  }
+
+  public startOAuth(provider: "google" | "github"): void {
+    const redirectTo = `${window.location.origin}/portal/`;
+    const url = new URL(`${this.cfg().url}/auth/v1/authorize`);
+    url.searchParams.set("provider", provider);
+    url.searchParams.set("redirect_to", redirectTo);
+    window.location.assign(url.toString());
+  }
+
+  public async signOut(): Promise<void> {
+    this.session = null;
+    saveStoredSession(this.env, null);
+  }
+
+  public async loadSnapshot(): Promise<PortalSnapshot> {
+    await this.hydrateOAuthHashIfPresent();
+    const providers = await this.detectAuthProviders();
+
+    if (!this.session?.access_token) {
+      return {
+        status: {
+          connected: false,
+          mode: "cloud",
+          version: "0.1.0-beta.2",
+          endpoint: "https://relay.hansonhub.dev/mcp",
+          paused: false,
+          telemetryEnabled: true,
+        },
+        auth: {
+          requiresSignIn: true,
+          email: null,
+          env: this.env,
+          googleEnabled: providers.googleEnabled,
+          githubEnabled: providers.githubEnabled,
+        },
+        account: {
+          id: null,
+          email: null,
+          displayName: "",
+          username: "",
+          providers: [],
+          hasPassword: false,
+          createdAt: null,
+        },
+        subscription: emptySubscription(),
+        waitlist: [],
+        usageAnalytics: buildAnalyticsFromAudit([], 14),
+        nodes: [],
+        profiles: [],
+        profileDomains: [],
+        clients: [],
+        policies: [],
+        cascadeRules: [],
+        approvals: [],
+        proposals: [],
+        blockedOrigins: [],
+        audit: [],
+      };
+    }
+
+    const [
+      authUser,
+      accounts,
+      nodes,
+      profiles,
+      profileDomains,
+      clients,
+      policies,
+      cascadeRules,
+      approvals,
+      proposals,
+      blocked,
+      audit,
+      waitlistRaw,
+      analyticsRaw,
+      subRaw,
+    ] = await Promise.all([
+      this.supa<StoredSession["user"]>("/auth/v1/user").catch(() => this.session?.user),
+      this.supa<Array<Record<string, unknown>>>(
+        "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,stripe_subscription_status,created_at&limit=1"
+      ).catch(() =>
+        this.supa<Array<Record<string, unknown>>>(
+          "/rest/v1/operator_accounts?select=id,display_name,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,stripe_subscription_status,created_at&limit=1"
+        ).catch(() => [])
+      ),
+      this.supa<Array<Record<string, unknown>>>(
+        "/rest/v1/nodes?select=id,name,platform,daemon_version,status,last_seen_at&order=created_at.desc"
+      ).catch(() => []),
+      this.supa<Array<Record<string, unknown>>>(
+        "/rest/v1/node_profiles?select=node_id,profile_id,display_name,health_status&order=updated_at.desc"
+      ).catch(() => []),
+      this.supa<Array<Record<string, unknown>>>(
+        "/rest/v1/node_profile_domains?select=node_id,profile_id,origin,auth_state,last_seen_at&order=updated_at.desc&limit=200"
+      ).catch(() => []),
+      this.supa<Array<Record<string, unknown>>>(
+        "/rest/v1/node_clients?select=node_id,client_id,name,scope_mode,revoked_at&order=updated_at.desc"
+      ).catch(() => []),
+      this.supa<Array<Record<string, unknown>>>(
+        "/rest/v1/node_policies?select=id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,revoked_at&order=updated_at.desc&limit=200"
+      ).catch(() => []),
+      this.supa<Array<Record<string, unknown>>>(
+        "/rest/v1/policy_cascade_rules?select=id,scope_level,node_id,profile_id,origin,action_category,tier,locked,note,revoked_at&revoked_at=is.null&order=updated_at.desc"
+      ).catch(() => []),
+      this.supa<Array<Record<string, unknown>>>(
+        "/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,expires_at&order=created_at.desc&limit=50"
+      ).catch(() => []),
+      this.supa<Array<Record<string, unknown>>>(
+        "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,reason,status,expires_at&order=created_at.desc&limit=50"
+      ).catch(() => []),
+      this.supa<Array<Record<string, unknown>>>(
+        "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,hit_count,last_seen_at&order=last_seen_at.desc&limit=50"
+      ).catch(() => []),
+      this.supa<Array<Record<string, unknown>>>(
+        "/rest/v1/audit_events?select=id,ts,action,origin,decision,reason_code,client_id&order=ts.desc&limit=100"
+      ).catch(() => []),
+      this.supa<Array<{ plan_tier?: string; created_at?: string }>>(
+        "/rest/v1/rpc/get_my_waitlist_status",
+        { method: "POST", body: JSON.stringify({}) }
+      ).catch(() => []),
+      this.supa<{
+        days?: number;
+        daily?: Array<{
+          day_index?: number;
+          date?: string;
+          prev_date?: string;
+          current_calls?: number;
+          prev_calls?: number;
+        }>;
+        decisions?: { auto_reads?: number; approved_writes?: number; blocked?: number };
+        top_clients?: Array<{ client_id?: string; calls?: number }>;
+        top_origins?: Array<{ origin?: string; calls?: number }>;
+      }>("/rest/v1/rpc/get_usage_analytics", {
+        method: "POST",
+        body: JSON.stringify({ p_days: 14 }),
+      }).catch(() => null),
+      fetch("/api/billing/subscription", {
+        headers: { Authorization: `Bearer ${this.session.access_token}` },
+      })
+        .then((r) => (r.ok ? (r.json() as Promise<PortalSubscriptionInfo>) : null))
+        .catch(() => null),
+    ]);
+
+    const account = accounts[0] ?? {};
+    const anyOnline = nodes.some((n) => n.status === "online");
+    const email = authUser?.email ?? this.session.user?.email ?? null;
+    const identityProviders = Array.from(
+      new Set([
+        ...(authUser?.app_metadata?.providers ?? []),
+        ...(authUser?.identities?.map((i) => i.provider).filter((p): p is string => Boolean(p)) ?? []),
+        ...(authUser?.app_metadata?.provider ? [authUser.app_metadata.provider] : []),
+      ])
+    );
+
+    const displayName = String(
+      account.display_name ||
+        authUser?.user_metadata?.display_name ||
+        authUser?.user_metadata?.full_name ||
+        ""
+    );
+    const fallbackHandle = email ? (email.split("@")[0] ?? "") : "";
+    const username = String(account.username || authUser?.user_metadata?.username || fallbackHandle);
+    const planTier = String(account.plan_tier ?? "free");
+    if (email) {
+      rememberAccountDirectory(email, username, planTier === "relay" ? "HansOn Relay" : "Personal Workspace");
+    }
+
+    const mappedAudit: PortalAuditEvent[] = audit.map((e) => ({
+      id: String(e.id),
+      ts: String(e.ts),
+      action: String(e.action),
+      origin: typeof e.origin === "string" ? e.origin : null,
+      decision: String(e.decision),
+      reasonCode: String(e.reason_code),
+      clientId: typeof e.client_id === "string" ? e.client_id : null,
+    }));
+
+    const usageAnalytics: PortalUsageAnalytics = analyticsRaw?.daily?.length
+      ? {
+          days: Number(analyticsRaw.days ?? 14),
+          daily: analyticsRaw.daily.map((d, idx) => ({
+            dayIndex: Number(d.day_index ?? idx + 1),
+            date: String(d.date ?? `D${idx + 1}`),
+            prevDate: String(d.prev_date ?? `P${idx + 1}`),
+            currentCalls: Number(d.current_calls ?? 0),
+            prevCalls: Number(d.prev_calls ?? 0),
+          })),
+          decisions: {
+            autoReads: Number(analyticsRaw.decisions?.auto_reads ?? 0),
+            approvedWrites: Number(analyticsRaw.decisions?.approved_writes ?? 0),
+            blocked: Number(analyticsRaw.decisions?.blocked ?? 0),
+          },
+          topClients: (analyticsRaw.top_clients ?? []).map((c) => ({
+            clientId: String(c.client_id ?? "unknown"),
+            calls: Number(c.calls ?? 0),
+          })),
+          topOrigins: (analyticsRaw.top_origins ?? []).map((o) => ({
+            origin: String(o.origin ?? ""),
+            calls: Number(o.calls ?? 0),
+          })),
+        }
+      : buildAnalyticsFromAudit(mappedAudit, 14);
+
+    return {
+      status: {
+        connected: anyOnline,
+        mode: "cloud",
+        version: "0.1.0-beta.2",
+        endpoint: "https://relay.hansonhub.dev/mcp",
+        paused: account.nodes_paused === true,
+        telemetryEnabled: account.telemetry_enabled !== false,
+        planTier,
+        maxActiveNodes: Number(account.max_active_nodes ?? (planTier === "relay" ? 10 : 1)),
+        maxProfilesPerNode: Number(account.max_profiles_per_node ?? (planTier === "relay" ? 20 : 2)),
+        monthlyCallsUsed: Number(account.monthly_relay_calls_used ?? 0),
+        monthlyCallCap: Number(account.monthly_relay_call_cap ?? 1000),
+        relayPeriodStart:
+          typeof account.relay_usage_period_start === "string"
+            ? account.relay_usage_period_start
+            : null,
+        stripeStatus:
+          typeof account.stripe_subscription_status === "string"
+            ? account.stripe_subscription_status
+            : null,
+      },
+      auth: {
+        requiresSignIn: false,
+        email,
+        env: this.env,
+        googleEnabled: providers.googleEnabled,
+        githubEnabled: providers.githubEnabled,
+      },
+      account: {
+        id: typeof account.id === "string" ? account.id : authUser?.id ?? null,
+        email,
+        displayName,
+        username,
+        providers: identityProviders,
+        hasPassword: identityProviders.includes("email"),
+        createdAt: typeof account.created_at === "string" ? account.created_at : authUser?.created_at ?? null,
+      },
+      subscription: subRaw ?? {
+        active:
+          account.stripe_subscription_status === "active" ||
+          account.stripe_subscription_status === "trialing",
+        status:
+          typeof account.stripe_subscription_status === "string"
+            ? account.stripe_subscription_status
+            : null,
+        currentPeriodEnd: null,
+        cancelAtPeriodEnd: false,
+        pauseResumesAt: null,
+      },
+      waitlist: (() => {
+        const remoteRows = (Array.isArray(waitlistRaw) ? waitlistRaw : [])
+          .filter((w) => typeof w.plan_tier === "string")
+          .map((w) => ({
+            planTier: String(w.plan_tier),
+            createdAt: String(w.created_at ?? ""),
+          }));
+        if (remoteRows.length > 0) {
+          return remoteRows;
+        }
+        return readCachedWaitlist(email);
+      })(),
+      usageAnalytics,
+      nodes: nodes.map((n) => ({
+        id: String(n.id),
+        name: String(n.name || n.id),
+        platform: String(n.platform || "unknown"),
+        daemonVersion: String(n.daemon_version || ""),
+        status: String(n.status || "offline"),
+        transport: "HansOn Relay",
+        lastSeenAt: typeof n.last_seen_at === "string" ? n.last_seen_at : null,
+      })),
+      profiles: profiles.map((p) => ({
+        id: String(p.profile_id),
+        nodeId: String(p.node_id),
+        name: String(p.display_name || p.profile_id),
+        healthStatus: String(p.health_status || "unknown"),
+      })),
+      profileDomains: profileDomains.map((d) => ({
+        nodeId: String(d.node_id),
+        profileId: String(d.profile_id),
+        origin: String(d.origin),
+        authState: (d.auth_state as DomainAuthState) || "unknown",
+        lastSeenAt: typeof d.last_seen_at === "string" ? d.last_seen_at : null,
+      })),
+      clients: clients.map((c) => ({
+        id: String(c.client_id),
+        nodeId: String(c.node_id),
+        name: String(c.name || c.client_id),
+        scopeMode: (c.scope_mode as ClientScopeMode) || "some",
+        revokedAt: typeof c.revoked_at === "string" ? c.revoked_at : null,
+      })),
+      policies: policies.map((p) => ({
+        id: String(p.id),
+        nodeId: String(p.node_id),
+        clientId: String(p.client_id),
+        profileId: String(p.profile_id),
+        origin: String(p.origin),
+        readAllowed: p.read_allowed !== false,
+        interactMode: (p.interact_mode as "deny" | "approve" | "allow") || "approve",
+        revokedAt: typeof p.revoked_at === "string" ? p.revoked_at : null,
+      })),
+      cascadeRules: cascadeRules.map((r) => ({
+        id: String(r.id),
+        scopeLevel: r.scope_level as CascadeLevel,
+        nodeId: typeof r.node_id === "string" ? r.node_id : null,
+        profileId: typeof r.profile_id === "string" ? r.profile_id : null,
+        origin: typeof r.origin === "string" ? r.origin : null,
+        actionCategory: typeof r.action_category === "string" ? r.action_category : null,
+        tier: r.tier as PermissionTier,
+        locked: r.locked === true,
+        note: typeof r.note === "string" ? r.note : null,
+      })),
+      approvals: approvals.map((a) => ({
+        id: String(a.id),
+        nodeId: String(a.node_id),
+        clientId: String(a.client_id),
+        profileId: String(a.profile_id),
+        origin: String(a.origin),
+        actionType: String(a.action_type),
+        targetSummary: String(a.target_summary),
+        status: String(a.status),
+        expiresAt: String(a.expires_at),
+      })),
+      proposals: proposals.map((pr) => ({
+        id: String(pr.id),
+        nodeId: String(pr.node_id),
+        clientId: String(pr.client_id),
+        profileId: String(pr.profile_id),
+        origin: String(pr.origin),
+        actionCategory: typeof pr.action_category === "string" ? pr.action_category : null,
+        requestedTier: pr.requested_tier as PermissionTier,
+        reason: String(pr.reason),
+        status: String(pr.status),
+        expiresAt: String(pr.expires_at),
+      })),
+      blockedOrigins: blocked.map((b) => ({
+        nodeId: String(b.node_id),
+        clientId: String(b.client_id),
+        profileId: String(b.profile_id),
+        origin: String(b.origin),
+        count: Number(b.hit_count ?? 1),
+        lastSeenAt: String(b.last_seen_at),
+      })),
+      audit: mappedAudit,
+    };
+  }
+
+  public async setPaused(paused: boolean): Promise<void> {
+    await this.supa("/rest/v1/rpc/set_operator_nodes_paused", {
+      method: "POST",
+      body: JSON.stringify({ p_paused: paused }),
+    });
+    emitPortalEvent("portal_pause_toggled", { paused });
+  }
+
+  public async setTelemetryEnabled(enabled: boolean): Promise<void> {
+    await this.supa("/rest/v1/rpc/set_operator_telemetry_enabled", {
+      method: "POST",
+      body: JSON.stringify({ p_enabled: enabled }),
+    });
+    try {
+      if (!enabled) {
+        window.localStorage.setItem("hansonhub.telemetry.opt_out", "1");
+      } else {
+        window.localStorage.removeItem("hansonhub.telemetry.opt_out");
+      }
+    } catch {
+      // Ignore.
+    }
+  }
+
+  public async updateAccountProfile(input: { displayName: string; username: string }): Promise<void> {
+    const cleanUser = input.username.trim().replace(/^@+/, "").toLowerCase();
+    const cleanName = input.displayName.trim();
+    const userId = this.session?.user?.id;
+    if (!userId) throw new Error("Sign in required.");
+
+    const patch: Record<string, unknown> = {
+      display_name: cleanName || null,
+      updated_at: new Date().toISOString(),
+    };
+    if (cleanUser) {
+      patch.username = cleanUser;
+    }
+
+    await this.supa(`/rest/v1/operator_accounts?id=eq.${encodeURIComponent(userId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }).catch(async () => {
+      // Fall back cleanly if migration 0014 username column is not applied yet.
+      await this.supa(`/rest/v1/operator_accounts?id=eq.${encodeURIComponent(userId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ display_name: cleanName || null, updated_at: new Date().toISOString() }),
+      });
+    });
+
+    await this.supa("/auth/v1/user", {
+      method: "PUT",
+      body: JSON.stringify({
+        data: { display_name: cleanName, username: cleanUser },
+      }),
+    }).catch(() => undefined);
+
+    if (this.session?.user?.email) {
+      rememberAccountDirectory(this.session.user.email, cleanUser, "Personal Workspace");
+    }
+  }
+
+  public async updatePassword(newPassword: string): Promise<void> {
+    if (newPassword.length < 8) {
+      throw new Error("Password must be at least 8 characters.");
+    }
+    await this.supa("/auth/v1/user", {
+      method: "PUT",
+      body: JSON.stringify({ password: newPassword }),
+    });
+  }
+
+  public async joinWaitlist(planTier: "cloud" | "team", note?: string): Promise<void> {
+    const email = this.session?.user?.email;
+    if (!email) throw new Error("Sign in required.");
+    await this.supa("/rest/v1/rpc/join_waitlist", {
+      method: "POST",
+      body: JSON.stringify({
+        p_email: email,
+        p_plan_tier: planTier,
+        p_note: note ?? null,
+      }),
+    });
+    writeCachedWaitlist(email, planTier, "join");
+    emitPortalEvent("portal_waitlist_joined", { plan_tier: planTier });
+  }
+
+  public async leaveWaitlist(planTier: "cloud" | "team"): Promise<void> {
+    const email = this.session?.user?.email ?? null;
+    await this.supa("/rest/v1/rpc/leave_waitlist", {
+      method: "POST",
+      body: JSON.stringify({ p_plan_tier: planTier }),
+    }).catch(() => undefined);
+    writeCachedWaitlist(email, planTier, "leave");
+  }
+
+  public async setClientScope(
+    clientId: string,
+    scopeMode: ClientScopeMode,
+    nodeId?: string
+  ): Promise<void> {
+    if (!nodeId) throw new Error("nodeId is required for cloud client scope updates.");
+    await this.supa(
+      `/rest/v1/node_clients?node_id=eq.${encodeURIComponent(nodeId)}&client_id=eq.${encodeURIComponent(clientId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ scope_mode: scopeMode, source: "cloud" }),
+      }
+    );
+  }
+
+  public async revokeClient(clientId: string, nodeId?: string): Promise<void> {
+    if (!nodeId) return;
+    await this.supa(
+      `/rest/v1/node_clients?node_id=eq.${encodeURIComponent(nodeId)}&client_id=eq.${encodeURIComponent(clientId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ revoked_at: new Date().toISOString(), source: "cloud" }),
+      }
+    );
+  }
+
+  public async grantOrigin(params: {
+    clientId: string;
+    profileId: string;
+    origin: string;
+    interactMode: "deny" | "approve" | "allow";
+    nodeId?: string;
+  }): Promise<void> {
+    if (!params.nodeId) throw new Error("Select a paired machine before granting an origin.");
+    const id = `cloud_${crypto.randomUUID().slice(0, 12)}`;
+    await this.supa("/rest/v1/node_policies", {
+      method: "POST",
+      headers: { Prefer: "resolution=merge-duplicates" },
+      body: JSON.stringify({
+        id,
+        node_id: params.nodeId,
+        client_id: params.clientId,
+        profile_id: params.profileId,
+        origin: params.origin,
+        read_allowed: true,
+        interact_mode: params.interactMode,
+        source: "cloud",
+        revoked_at: null,
+      }),
+    });
+    emitPortalEvent("portal_policy_saved", { scope_level: "origin", tier: params.interactMode });
+  }
+
+  public async revokePolicy(policyId: string): Promise<void> {
+    await this.supa(`/rest/v1/node_policies?id=eq.${encodeURIComponent(policyId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ revoked_at: new Date().toISOString(), source: "cloud" }),
+    });
+  }
+
+  public async upsertCascadeRule(input: {
+    scopeLevel: CascadeLevel;
+    nodeId?: string | null;
+    profileId?: string | null;
+    origin?: string | null;
+    actionCategory?: string | null;
+    tier: PermissionTier;
+    locked: boolean;
+    note?: string | null;
+  }): Promise<void> {
+    const id = `cas_${crypto.randomUUID().slice(0, 12)}`;
+    await this.supa("/rest/v1/policy_cascade_rules", {
+      method: "POST",
+      body: JSON.stringify({
+        id,
+        scope_level: input.scopeLevel,
+        node_id: input.nodeId || null,
+        profile_id: input.profileId || null,
+        origin: input.origin || null,
+        action_category: input.actionCategory || null,
+        tier: input.tier,
+        locked: input.locked,
+        note: input.note || null,
+      }),
+    });
+    emitPortalEvent("portal_policy_saved", { scope_level: input.scopeLevel, tier: input.tier });
+  }
+
+  public async revokeCascadeRule(ruleId: string): Promise<void> {
+    await this.supa(`/rest/v1/policy_cascade_rules?id=eq.${encodeURIComponent(ruleId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ revoked_at: new Date().toISOString() }),
+    });
+  }
+
+  public async decideApproval(approvalId: string, decision: "approved" | "denied"): Promise<void> {
+    const nowIso = new Date().toISOString();
+    await this.supa(
+      `/rest/v1/approval_requests?id=eq.${encodeURIComponent(approvalId)}&status=eq.pending&expires_at=gt.${encodeURIComponent(nowIso)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ status: decision, decided_at: nowIso }),
+      }
+    );
+    emitPortalEvent("portal_approval_decided", { decision });
+  }
+
+  public async decideProposal(proposalId: string, decision: "approved" | "denied"): Promise<void> {
+    await this.supa("/rest/v1/rpc/decide_policy_change_request", {
+      method: "POST",
+      body: JSON.stringify({ p_request_id: proposalId, p_decision: decision }),
+    });
+    emitPortalEvent("portal_proposal_decided", { decision });
+  }
+
+  public async exportPrivacyData(): Promise<unknown> {
+    const res = await this.supa("/rest/v1/rpc/export_operator_privacy_data", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    emitPortalEvent("portal_privacy_exported", {});
+    return res;
+  }
+
+  public async purgeOrResetData(): Promise<void> {
+    await this.supa("/rest/v1/rpc/purge_operator_control_data", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    emitPortalEvent("portal_privacy_purged", {});
+  }
+
+  public async openBillingCheckout(): Promise<string> {
+    if (!this.session?.access_token) throw new Error("Sign in required.");
+    const res = await fetch("/api/billing/checkout", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${this.session.access_token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({}),
+    });
+    const data = (await res.json()) as { url?: string; error?: string };
+    if (!res.ok || !data.url) throw new Error(data.error || "Unable to open Stripe Checkout.");
+    emitPortalEvent("portal_billing_started", { plan_tier: "relay" });
+    return data.url;
+  }
+
+  public async openBillingPortal(): Promise<string> {
+    if (!this.session?.access_token) throw new Error("Sign in required.");
+    const res = await fetch("/api/billing/portal", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${this.session.access_token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({}),
+    });
+    const data = (await res.json()) as { url?: string; error?: string };
+    if (!res.ok || !data.url) throw new Error(data.error || "Unable to open Billing Portal.");
+    return data.url;
+  }
+
+  public async manageSubscription(input: {
+    action: "pause" | "cancel" | "resume";
+    reason?: string;
+    pauseDays?: number;
+  }): Promise<PortalSubscriptionInfo> {
+    if (!this.session?.access_token) throw new Error("Sign in required.");
+    const res = await fetch("/api/billing/subscription", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${this.session.access_token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(input),
+    });
+    const data = (await res.json()) as PortalSubscriptionInfo & { error?: string };
+    if (!res.ok) throw new Error(data.error || "Unable to update subscription.");
+    emitPortalEvent("portal_subscription_updated", { action: input.action });
+    return data;
+  }
+}

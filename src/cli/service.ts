@@ -29,6 +29,7 @@ export interface ServiceInstallOptions {
   scriptPath?: string | null;
   platform?: NodeJS.Platform;
   userHome?: string;
+  windowsUserId?: string;
   dryRun?: boolean;
   spawnImpl?: typeof spawnSync;
 }
@@ -131,6 +132,11 @@ export function buildServicePlan(options: ServiceInstallOptions): ServicePlan {
     const serviceName = "HansOnHubDaemon";
     const definitionPath = path.join(options.homeDir, "service", `${serviceName}.xml`);
     const joinedArgs = args.map((item) => (item.includes(" ") ? `"${item}"` : item)).join(" ");
+    const resolvedUser =
+      options.windowsUserId?.trim() ||
+      (process.env.USERDOMAIN
+        ? `${process.env.USERDOMAIN}\\${os.userInfo().username}`
+        : os.userInfo().username);
     const content = [
       `<?xml version="1.0" encoding="UTF-16"?>`,
       `<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">`,
@@ -138,7 +144,7 @@ export function buildServicePlan(options: ServiceInstallOptions): ServicePlan {
       `    <Description>HansOnHub local browser MCP daemon</Description>`,
       `  </RegistrationInfo>`,
       `  <Triggers>`,
-      `    <LogonTrigger><Enabled>true</Enabled></LogonTrigger>`,
+      `    <LogonTrigger><Enabled>true</Enabled><UserId>${escapeXml(resolvedUser)}</UserId></LogonTrigger>`,
       `  </Triggers>`,
       `  <Settings>`,
       `    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>`,

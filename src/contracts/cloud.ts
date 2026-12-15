@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { POLICY_CASCADE_LEVELS } from "./policy-cascade";
 import {
   DisplayNameSchema,
   HansonError,
@@ -328,3 +329,64 @@ export const CloudApprovalDecisionSchema = z.object({
   expiresAt: UtcIsoTimestampSchema,
 });
 export type CloudApprovalDecision = z.infer<typeof CloudApprovalDecisionSchema>;
+
+/** Inbound operator decision pulled from the cloud `policy_change_requests` queue. */
+export const CloudPolicyProposalDecisionSchema = z.object({
+  id: z.string().trim().min(1).max(128),
+  nodeId: SafeIdentifierSchema,
+  clientId: z.string().trim().min(1).max(128),
+  profileId: SafeIdentifierSchema,
+  origin: OriginInputSchema,
+  actionCategory: z
+    .enum([
+      "read",
+      "click",
+      "fill",
+      "select",
+      "press",
+      "submit",
+      "wait",
+      "dialog",
+      "upload",
+      "download",
+    ])
+    .nullable()
+    .optional(),
+  requestedTier: z.enum(["auto", "ask", "block"]),
+  reason: z.string().trim().min(1).max(240),
+  status: z.enum(["approved", "denied"]),
+  decidedAt: UtcIsoTimestampSchema,
+  expiresAt: UtcIsoTimestampSchema,
+});
+export type CloudPolicyProposalDecision = z.infer<typeof CloudPolicyProposalDecisionSchema>;
+
+/** Inbound 5-level deny-wins policy cascade rule pulled from the control plane. */
+export const CloudCascadeRuleSchema = z.object({
+  id: z.string().trim().min(1).max(128),
+  scopeLevel: z.enum(POLICY_CASCADE_LEVELS),
+  nodeId: SafeIdentifierSchema.nullable(),
+  profileId: SafeIdentifierSchema.nullable(),
+  origin: OriginInputSchema.nullable(),
+  actionCategory: z
+    .enum([
+      "read",
+      "click",
+      "fill",
+      "select",
+      "press",
+      "submit",
+      "wait",
+      "dialog",
+      "upload",
+      "download",
+      "password_change",
+      "account_delete",
+    ])
+    .nullable(),
+  tier: z.enum(["auto", "ask", "block"]),
+  locked: z.boolean(),
+  note: z.string().trim().max(200).nullable().optional(),
+  updatedAt: UtcIsoTimestampSchema,
+  revokedAt: UtcIsoTimestampSchema.nullable(),
+});
+export type CloudCascadeRule = z.infer<typeof CloudCascadeRuleSchema>;
