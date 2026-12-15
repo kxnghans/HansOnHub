@@ -175,7 +175,7 @@ export function UsageBillingView({
               Machines: {nodes.length} / {status.maxActiveNodes ?? 10}
             </span>
             <span className="spec-chip">
-              Profiles: up to {status.maxProfilesPerNode ?? 20} / node
+              Profiles: up to {status.maxProfilesPerNode ?? 20} / machine
             </span>
             <span className="spec-chip">240 req/min fair-use</span>
             <span className="spec-chip">30-day metadata audit</span>
@@ -222,7 +222,7 @@ export function UsageBillingView({
               Machines: {nodes.length} / {status.maxActiveNodes ?? 1}
             </span>
             <span className="spec-chip">
-              Profiles: {status.maxProfilesPerNode ?? 2} / node
+              Profiles: {status.maxProfilesPerNode ?? 2} / machine
             </span>
             <span className="spec-chip">60 req/min rate limit</span>
             <span className="spec-chip">BYO tunnels uncapped</span>

@@ -893,12 +893,20 @@ export async function takeScreenshot(params: {
 
   const currentUrl = page.url();
   const origin = safeCanonicalOrigin(currentUrl);
-  const decision = policy.evaluateNavigation(clientId, profileId, currentUrl);
+  const decision = policy.evaluateScreenshot
+    ? policy.evaluateScreenshot(clientId, profileId, currentUrl)
+    : policy.evaluateNavigation(clientId, profileId, currentUrl);
   if (!origin || !decision.allowed) {
-    throw new HansonError("ORIGIN_NOT_ALLOWED", "Current page origin is not allowed by policy", {
-      origin: decision.origin ?? origin,
-      reasonCode: decision.reasonCode,
-    });
+    throw new HansonError(
+      decision.reasonCode === "SCREENSHOT_BLOCKED" ? "FORBIDDEN" : "ORIGIN_NOT_ALLOWED",
+      decision.reasonCode === "SCREENSHOT_BLOCKED"
+        ? "Screenshots are disabled by policy for this site"
+        : "Current page origin is not allowed by policy",
+      {
+        origin: decision.origin ?? origin,
+        reasonCode: decision.reasonCode,
+      }
+    );
   }
 
   const format: "png" | "jpeg" = options?.format ?? "jpeg";
@@ -1276,6 +1284,36 @@ async function resolveInteractionTarget(
 }
 
 /**
+ * Normalize upload_file staging inputs once so approval hashing and Playwright execution
+ * always bind the exact same ordered file list, rejecting conflicting input forms (HH-45).
+ */
+export function normalizeUploadStagingPaths(
+  action: Pick<InteractAction, "stagingPath" | "stagingPaths" | "value">
+): string[] {
+  const hasList = Array.isArray(action.stagingPaths) && action.stagingPaths.length > 0;
+  const singlePath = action.stagingPath?.trim() || "";
+  const legacyValue = action.value?.trim() || "";
+  const specifiedForms = [hasList, singlePath.length > 0, legacyValue.length > 0].filter(Boolean).length;
+  if (specifiedForms > 1) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "Provide only one of stagingPaths, stagingPath, or value for upload_file",
+      { reasonCode: "CONFLICTING_UPLOAD_INPUTS" }
+    );
+  }
+  if (hasList) {
+    return action.stagingPaths!.map((p) => p.trim()).filter(Boolean);
+  }
+  if (singlePath) {
+    return [singlePath];
+  }
+  if (legacyValue) {
+    return [legacyValue];
+  }
+  return [];
+}
+
+/**
  * Authorize an interaction decision against policy and translate pending approval or denial
  * into canonical `HansonError` responses.
  */
@@ -1302,13 +1340,14 @@ function enforceInteractionPolicy(params: {
     actionCategory,
   } = params;
 
-  const stagingHashValue = action.stagingPaths?.length
-    ? action.stagingPaths.join("|")
-    : action.stagingPath;
+  const targetValue =
+    action.type === "upload_file"
+      ? normalizeUploadStagingPaths(action).join("|")
+      : action.value;
   const targetHash = policy.hashActionTarget(
     action.type,
     action.selector,
-    action.value ?? stagingHashValue,
+    targetValue,
     action.key ?? action.dialogAction
   );
 
@@ -1650,13 +1689,13 @@ export async function executeInteraction(params: {
     }
   }
 
-  // Validate staged upload path(s) before resolving/consuming any approval so bad paths never burn approvals.
+  // Validate staged upload path(s) before resolving/consuming any approval so bad paths never burn approvals (HH-45).
   let resolvedUploads: Array<{ absolutePath: string; stagingRelativePath: string; bytes: number }> = [];
   if (action.type === "upload_file" && homeDir) {
-    const rawPaths =
-      action.stagingPaths && action.stagingPaths.length > 0
-        ? action.stagingPaths
-        : [action.stagingPath ?? action.value ?? ""];
+    const rawPaths = normalizeUploadStagingPaths(action);
+    if (rawPaths.length === 0) {
+      throw new HansonError("VALIDATION_ERROR", "Missing staged upload path");
+    }
     let combinedBytes = 0;
     const maxBudget = action.maxBytes;
     resolvedUploads = rawPaths.map((rawPath) => {
@@ -1867,6 +1906,8 @@ async function authorizeAndDispatch(params: {
             profileId,
             download,
             maxBytes: effectiveAction.maxBytes,
+            clientId,
+            origin: currentOrigin,
           });
         } finally {
           captureWindow.disarm();

@@ -2,9 +2,21 @@
 
 Verified fixes (`HH-01` through `HH-30`), open technical gaps, brand alignment gaps, and proposed mitigations across the HansOnHub CLI (`hansonhub`), local daemon, browser runtime, Cloudflare relay, Supabase control plane, Guest Console, Executor bridge, and BYO tunnels. Actionable tasks live in [delivery checklist](checklist.md).
 
-## December 15 sibling audit
+## December 15 sibling audit (Resolved in `v0.1.0-beta.6`)
 
-Reviewed the `feat/hub-global-controls-and-icons` working copy at `b9bdfe1` alongside the cloud working copy at `9930123`. The review included uncommitted Hub controls, wildcard policies, capability rules, and the rebuilt portals. [Active roadmap](checklist.md#active-roadmap-to-do-items)
+Reviewed the `feat/hub-global-controls-and-icons` working copy at `b9bdfe1` alongside the cloud working copy at `9930123`. All P1/P2/P3 items below (`HH-42` through `HH-50`, plus the second-pass refinement findings from GPT-6.3 Astra Medium) are resolved in `v0.1.0-beta.6`:
+
+- **HH-42**: Kept site and setting proposal decisions strictly scoped to the requesting client/profile/machine with no silent cross-client fan-out or implicit Hub-wide bulk updates.
+- **HH-43**: Switched capability edits to per-client delta patching (`capabilityPatch`), ordered wildcard matching by specificity ahead of recency, added universal 2-letter ccTLD second-level public-suffix protection (`*.co.za`, `*.gov.gh`, etc.), and implemented transactional scope conversion (`convertPolicyScope` + `POST /api/policies/convert-scope` + `convert_node_policy_scope` RPC) preserving `expiresAt` and `actionRules`.
+- **HH-44**: Threaded `resolveHansonHome()` into `mcp-stdio.ts`, lowered `MAX_STAGED_CHUNK_BYTES` to `160 KiB` (relay-safe), retained provenance for every existing staged file on disk, failed closed on unowned files for MCP clients, and enforced active origin read authorization (`canReadOrigin`) on listing and chunk reads.
+- **HH-45**: Unified upload path normalization (`normalizeUploadStagingPaths`), rejecting conflicting forms and binding the exact structured file list for both approval hashing and execution.
+- **HH-46**: Added `resetIdentityUiState()` and forced refreshes on sign-in and QA/Production environment switches so superseded in-flight loads never stall the first render.
+- **HH-47**: Aligned macOS `launchd` (`KeepAlive.SuccessfulExit = false`) and Linux `systemd` (`KillMode=process`) templates with clean CLI stop and detached Chromium reattach.
+- **HH-48**: Download size rejection coverage verified across unit and Chromium suites; tracked alongside browser CI stability.
+- **HH-49**: Added 60-second slow-resource caching (`slowCache`) in `CloudSupabaseAdapter` and raised the background poll interval to 10 seconds.
+- **HH-50**: Latched `blockedOpen` disclosure state on search reveal so highlight expiry never closes the section or drops focus.
+
+### Detailed audit log (historical reference)
 
 ### P1
 

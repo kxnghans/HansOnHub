@@ -345,7 +345,7 @@ export class DaemonServer implements IDaemonServer {
         daemonVersion: this.version,
         intervalMs: this.cloudSyncIntervalMs,
         fetchImpl: this.cloudFetchImpl,
-        getBlockedOrigins: () => this.browser.listBlockedOrigins?.() ?? [],
+        getBlockedOrigins: () => this.browser.listBlockedOrigins?.({ includeTrackers: true }) ?? [],
         onRemotePauseChange: () => {
           this.syncKeepAwake();
         },

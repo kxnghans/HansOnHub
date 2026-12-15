@@ -2,6 +2,7 @@ export * from "./paths";
 export * from "./types";
 export * from "./presets";
 export * from "./schemas";
+export * from "./origin-scope";
 export * from "./policy-cascade";
 export * from "./telemetry";
 export * from "./interfaces";

@@ -3,6 +3,7 @@ import { LAUNCH_COMMAND, LAUNCH_COMMAND_LABEL } from "../data/catalog";
 import type { PortalClient, PortalMode, PortalStatusSummary, PortalUsageAnalytics } from "../types";
 import { formatClientAnalyticsLabel, formatHost } from "../utils/workspace";
 import { PortalIcon } from "./Icons";
+import { SiteFavicon } from "./SiteFavicon";
 
 interface UsageAnalyticsBoardProps {
   analytics: PortalUsageAnalytics;
@@ -499,12 +500,14 @@ export function UsageAnalyticsBoard({
                 return (
                   <div key={row.origin} className="proportion-row">
                     <div className="proportion-meta">
-                      <span
-                        className="mono-truncate"
-                        title={row.origin}
-                        aria-label={row.origin}
-                      >
-                        {displayHost}
+                      <span className="analytics-origin-label" title={row.origin} aria-label={row.origin}>
+                        <SiteFavicon
+                          originOrHost={row.origin}
+                          mode={mode}
+                          size={14}
+                          className="analytics-origin-favicon"
+                        />
+                        <span className="mono-truncate">{displayHost}</span>
                       </span>
                       <strong className="tabular-nums">{row.calls.toLocaleString()}</strong>
                     </div>

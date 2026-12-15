@@ -86,7 +86,7 @@ export function DataPrivacyView({
   const telemetryOn = snapshot.status.telemetryEnabled;
 
   const stats: ReadonlyArray<{ label: string; value: number; art: StatArtworkKind }> = [
-    { label: "Paired Nodes", value: snapshot.nodes.length, art: "nodes" },
+    { label: "Paired Machines", value: snapshot.nodes.length, art: "nodes" },
     { label: "Browser Profiles", value: snapshot.profiles.length, art: "profiles" },
     { label: "Site Policies", value: snapshot.policies.filter((p) => !p.revokedAt).length, art: "policies" },
     { label: "Cascade Rules", value: snapshot.cascadeRules.length, art: "cascade" },
@@ -231,7 +231,7 @@ export function DataPrivacyView({
             <h2 className="card-title">Danger Zone</h2>
             <p className="card-sub">
               {mode === "cloud"
-                ? "Wipe all synced nodes, profiles, policies, and audit rows stored in your cloud control plane. Your local browser stays untouched."
+                ? "Wipe all synced machines, profiles, policies, and audit rows stored in your cloud control plane. Your local browser stays untouched."
                 : "Reset local Guest Console policies, paired clients, and audit history on this machine."}
             </p>
           </div>

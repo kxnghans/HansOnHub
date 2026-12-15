@@ -78,6 +78,14 @@ export interface UpdatePolicyTierParams {
   origin: string;
   readAllowed: boolean;
   interactMode: InteractMode;
+  actionRules?: ActionRuleMap;
+}
+
+export interface ConvertPolicyScopeParams {
+  profileId: string;
+  fromOrigin: string;
+  toOrigin: string;
+  clientIds?: string[];
 }
 
 export interface CreateApprovalParams {
@@ -128,6 +136,7 @@ export interface IStateStore {
   getActivePolicy(clientId: string, profileId: string, origin: string): OriginPolicyRecord | null;
   upsertPolicy(params: GrantPolicyParams): OriginPolicyRecord;
   updatePolicyTier(params: UpdatePolicyTierParams): OriginPolicyRecord;
+  convertPolicyScope?(params: ConvertPolicyScopeParams): OriginPolicyRecord[];
   revokePolicy(clientId: string, profileId: string, origin: string): boolean;
   revokePolicyById(policyId: string): boolean;
 
@@ -214,6 +223,7 @@ export interface IPolicyEvaluator {
   normalizeOrigin(urlOrOrigin: string): string | null;
   hashActionTarget(actionType: InteractActionType, selector: string, value?: string, key?: string): string;
   evaluateNavigation(clientId: string, profileId: string, targetUrl: string): PolicyDecision;
+  evaluateScreenshot?(clientId: string, profileId: string, currentUrl: string): PolicyDecision;
   evaluateNetworkRequest(
     clientId: string,
     profileId: string,
@@ -273,7 +283,7 @@ export interface IBrowserRuntime {
   ): Promise<InteractResult>;
 
   /** Return recently blocked subresource/companion origins for operator visibility. */
-  listBlockedOrigins?(filter?: { clientId?: string; profileId?: string }): BlockedOriginSummary[];
+  listBlockedOrigins?(filter?: { clientId?: string; profileId?: string; includeTrackers?: boolean }): BlockedOriginSummary[];
   /** Clear tracked blocked subresource/companion origins matching optional scope filters. */
   clearBlockedOrigins?(filter?: { clientId?: string; profileId?: string; origin?: string }): void;
   /** Clear cookies and site storage for one canonical origin via CDP `Storage.clearDataForOrigin`. */
