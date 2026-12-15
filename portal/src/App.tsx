@@ -25,6 +25,7 @@ import {
   makeProfileKey,
   makeSiteKey,
   pickDefaultProfileKey,
+  resolveOwningProfileKey,
   type ResolvedBlockedEntry,
   type ResolvedProposalEntry,
   type ResolvedSettingEntry,
@@ -313,10 +314,70 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     [clearResolvedPending]
   );
 
-  const handleSelectProfileKey = useCallback((key: string) => {
-    manualProfileRef.current = true;
-    setSelectedProfileKey(key);
-  }, []);
+  const resolvedProposalIds = useMemo(
+    () => new Set(Object.keys(resolvedProposals)),
+    [resolvedProposals]
+  );
+  const resolvedSettingIds = useMemo(
+    () => new Set(Object.keys(resolvedSettings)),
+    [resolvedSettings]
+  );
+  const resolvedBlockedKeys = useMemo(
+    () => new Set(Object.keys(resolvedBlocked)),
+    [resolvedBlocked]
+  );
+  const totalResolvedCount =
+    Object.keys(resolvedProposals).length +
+    Object.keys(resolvedSettings).length +
+    Object.keys(resolvedBlocked).length;
+
+  const countProfilePolicyPending = useCallback(
+    (profileKey: string, ignoreResolved = false): number => {
+      if (!profileKey) return 0;
+      const approvalCount = snapshot.approvals.filter(
+        (a) =>
+          a.status === "pending" &&
+          isNotExpired(a.expiresAt) &&
+          resolveOwningProfileKey(snapshot.profiles, a.nodeId, a.profileId) === profileKey
+      ).length;
+      const proposalCount = snapshot.proposals.filter(
+        (p) =>
+          p.status === "pending" &&
+          isNotExpired(p.expiresAt) &&
+          (ignoreResolved || !resolvedProposalIds.has(p.id)) &&
+          resolveOwningProfileKey(snapshot.profiles, p.nodeId, p.profileId) === profileKey
+      ).length;
+      const blockedCount = snapshot.blockedOrigins.filter(
+        (b) =>
+          (ignoreResolved || !resolvedBlockedKeys.has(makeBlockedKey(b))) &&
+          !isBlockedAlreadyCovered(b, snapshot.policies) &&
+          resolveOwningProfileKey(snapshot.profiles, b.nodeId, b.profileId) === profileKey
+      ).length;
+      return approvalCount + proposalCount + blockedCount;
+    },
+    [
+      snapshot.approvals,
+      snapshot.proposals,
+      snapshot.blockedOrigins,
+      snapshot.policies,
+      snapshot.profiles,
+      resolvedProposalIds,
+      resolvedBlockedKeys,
+    ]
+  );
+
+  const handleSelectProfileKey = useCallback(
+    (key: string) => {
+      manualProfileRef.current = true;
+      if (key !== selectedProfileKey) {
+        clearResolvedPending();
+        const nextPending = countProfilePolicyPending(key, true);
+        setWorkspaceTab(nextPending > 0 ? "pending" : "reviewed");
+      }
+      setSelectedProfileKey(key);
+    },
+    [selectedProfileKey, clearResolvedPending, countProfilePolicyPending]
+  );
 
   const refresh = useCallback(async () => {
     const seq = ++refreshSeqRef.current;
@@ -353,23 +414,6 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     }, 15_000);
     return () => window.clearInterval(timer);
   }, [snapshot.auth.requiresSignIn, refresh]);
-
-  const resolvedProposalIds = useMemo(
-    () => new Set(Object.keys(resolvedProposals)),
-    [resolvedProposals]
-  );
-  const resolvedSettingIds = useMemo(
-    () => new Set(Object.keys(resolvedSettings)),
-    [resolvedSettings]
-  );
-  const resolvedBlockedKeys = useMemo(
-    () => new Set(Object.keys(resolvedBlocked)),
-    [resolvedBlocked]
-  );
-  const totalResolvedCount =
-    Object.keys(resolvedProposals).length +
-    Object.keys(resolvedSettings).length +
-    Object.keys(resolvedBlocked).length;
 
   const appliedPrefillRef = useRef<string | null>(null);
   useEffect(() => {
@@ -447,15 +491,20 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     selectedProfileKey,
   ]);
 
-  /* Auto-select Pending when actionable items exist, otherwise Reviewed, until the user acts or switches tabs. */
+  const activeProfilePendingCount = useMemo(() => {
+    void nowTick;
+    return countProfilePolicyPending(selectedProfileKey);
+  }, [countProfilePolicyPending, selectedProfileKey, nowTick]);
+
+  /* Auto-select Pending when the active profile has waiting items, otherwise Reviewed, until the user acts or switches tabs. */
   useEffect(() => {
     if (loading || userTouchedTabRef.current) return;
-    if (unresolvedPendingCount > 0) {
+    if (activeProfilePendingCount > 0) {
       setWorkspaceTab("pending");
     } else if (totalResolvedCount === 0) {
       setWorkspaceTab("reviewed");
     }
-  }, [loading, unresolvedPendingCount, totalResolvedCount]);
+  }, [loading, activeProfilePendingCount, totalResolvedCount]);
 
   const handleSearchJump = useCallback(
     (target: WorkspaceJumpTarget) => {
@@ -484,7 +533,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
   );
 
   const runAction = useCallback(
-    async (work: () => Promise<void>, successMessage?: string) => {
+    async (work: () => Promise<void>, successMessage?: string, options?: { rethrow?: boolean }) => {
       setBusy(true);
       try {
         await work();
@@ -493,6 +542,9 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
           showToast({ message: successMessage, tone: "good" });
         }
       } catch (err) {
+        if (options?.rethrow) {
+          throw err;
+        }
         showToast({
           message: formatPortalError(err),
           tone: "danger",
@@ -1109,7 +1161,6 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                 onSelectProfileKey={handleSelectProfileKey}
                 activeTab={workspaceTab}
                 onSelectTab={handleSelectWorkspaceTab}
-                unresolvedPendingCount={unresolvedPendingCount}
                 nowTick={nowTick}
                 highlightId={highlightId}
                 optimisticSiteModes={optimisticSiteModes}
@@ -1155,6 +1206,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                 waitlist={snapshot.waitlist}
                 analytics={snapshot.usageAnalytics}
                 nodes={snapshot.nodes}
+                clients={snapshot.clients}
                 busy={busy}
                 onUpgradeRelay={
                   adapter.openBillingCheckout
@@ -1306,7 +1358,9 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
         clients={snapshot.clients}
         defaultProfileKey={addSiteProfileKey ?? selectedProfileKey}
         onSubmit={(input) =>
-          runAction(() => adapter.grantOrigin(input), `Added rule for ${input.origin}`)
+          runAction(() => adapter.grantOrigin(input), `Added rule for ${input.origin}`, {
+            rethrow: true,
+          })
         }
       />
 
@@ -1324,7 +1378,11 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
           tier: PermissionTier;
           locked: boolean;
           note?: string | null;
-        }) => runAction(() => adapter.upsertCascadeRule(input), "Cascade rule added")}
+        }) =>
+          runAction(() => adapter.upsertCascadeRule(input), "Cascade rule added", {
+            rethrow: true,
+          })
+        }
       />
 
       <ConnectClientModal

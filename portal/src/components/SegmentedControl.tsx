@@ -25,6 +25,7 @@ interface SegmentedControlProps<T extends string> {
   size?: "sm" | "md";
   equalWidth?: boolean;
   mobileCollapse?: boolean;
+  gridLayout?: boolean;
   disabled?: boolean;
   title?: string;
   className?: string;
@@ -41,6 +42,7 @@ export function SegmentedControl<T extends string>({
   size = "md",
   equalWidth = false,
   mobileCollapse = false,
+  gridLayout = false,
   disabled = false,
   title,
   className = "",
@@ -194,6 +196,7 @@ export function SegmentedControl<T extends string>({
     `is-display-${display}`,
     equalWidth ? "is-equal" : "",
     mobileCollapse ? "is-mobile-collapse" : "",
+    gridLayout ? "is-grid-layout" : "",
     !hasSelection ? "is-unselected" : "",
     className,
   ]
@@ -209,6 +212,9 @@ export function SegmentedControl<T extends string>({
       title={title}
       data-active-tone={activeTone}
       data-has-selection={hasSelection ? "true" : "false"}
+      data-dividers={options.length >= 3 ? "true" : undefined}
+      data-four-col={options.length >= 4 && !gridLayout ? "true" : undefined}
+      data-grid={gridLayout ? "true" : undefined}
     >
       <span className="seg-pill-thumb" aria-hidden="true" />
       {options.map((opt, idx) => {

@@ -299,3 +299,104 @@ export function pickDefaultProfileKey(
 
   return bestKey;
 }
+
+/* Resolve an item's owning profile key strictly by (nodeId, profileId), falling back to a unique profileId match. */
+export function resolveOwningProfileKey(
+  profiles: PortalProfile[],
+  nodeId: string | null | undefined,
+  profileId: string | null | undefined
+): string | null {
+  if (!profileId) return null;
+  if (nodeId) {
+    const exactKey = makeProfileKey(nodeId, profileId);
+    if (profiles.some((p) => makeProfileKey(p.nodeId, p.id) === exactKey)) {
+      return exactKey;
+    }
+  }
+  const byId = profiles.filter((p) => p.id === profileId);
+  if (byId.length === 1 && (!nodeId || !byId[0].nodeId || byId[0].nodeId === nodeId)) {
+    return makeProfileKey(byId[0].nodeId, byId[0].id);
+  }
+  return null;
+}
+
+/* Humanize action category identifiers for readable Advanced rules display. */
+export function formatActionCategoryLabel(category: string): string {
+  const normalized = category.trim().toLowerCase();
+  if (normalized === "password_change") return "Password changes";
+  if (normalized === "account_delete") return "Account deletion";
+  if (normalized === "file_upload" || normalized === "upload") return "File uploads";
+  if (normalized === "file_download" || normalized === "download") return "File downloads";
+  const words = normalized.split(/[_\s-]+/).filter(Boolean);
+  if (words.length === 0) return category;
+  return words.map((w, i) => (i === 0 ? w[0].toUpperCase() + w.slice(1) : w)).join(" ");
+}
+
+export type ParsedOriginResult =
+  | { ok: true; origin: string; host: string; hadPath: boolean; isHttp: boolean }
+  | { ok: false; error: string };
+
+/* Parse bare hosts ("github.com") or pasted URLs into canonical HTTP(S) origins while rejecting credentials/invalid schemes. */
+export function normalizeSiteOriginInput(raw: string): ParsedOriginResult {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: "Enter a site domain such as github.com." };
+  }
+  const hasScheme = /^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(trimmed);
+  const candidate = hasScheme ? trimmed : `https://${trimmed}`;
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return { ok: false, error: "Enter a valid site domain (for example, github.com)." };
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return { ok: false, error: "Only http:// and https:// sites are supported." };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: "Remove embedded credentials from the URL." };
+  }
+  if (!parsed.hostname || (!parsed.hostname.includes(".") && parsed.hostname !== "localhost")) {
+    return { ok: false, error: "Enter a full domain name such as github.com." };
+  }
+  const hadPath =
+    (parsed.pathname !== "/" && parsed.pathname !== "") ||
+    Boolean(parsed.search) ||
+    Boolean(parsed.hash);
+  return {
+    ok: true,
+    origin: parsed.origin,
+    host: parsed.host,
+    hadPath,
+    isHttp: parsed.protocol === "http:",
+  };
+}
+
+export interface ClientAnalyticsDisplay {
+  label: string;
+  isUnattributed: boolean;
+  isUnresolved: boolean;
+}
+
+/* Resolve raw audit client_id into a human-friendly client label, separating unattributed daemon activity. */
+export function formatClientAnalyticsLabel(
+  clientId: string,
+  clientNameById: ReadonlyMap<string, string>
+): ClientAnalyticsDisplay {
+  const trimmed = clientId.trim();
+  if (!trimmed || trimmed.toLowerCase() === "unknown") {
+    return { label: "Unattributed activity", isUnattributed: true, isUnresolved: false };
+  }
+  const matched = clientNameById.get(trimmed)?.trim();
+  if (matched && matched.toLowerCase() !== trimmed.toLowerCase()) {
+    return { label: matched, isUnattributed: false, isUnresolved: false };
+  }
+  if (/^cli_[a-f0-9]{8,}$/i.test(trimmed)) {
+    return {
+      label: `Unnamed client · ${trimmed.slice(-4)}`,
+      isUnattributed: false,
+      isUnresolved: true,
+    };
+  }
+  return { label: trimmed, isUnattributed: false, isUnresolved: false };
+}
