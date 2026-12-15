@@ -295,5 +295,11 @@ describe("CLI reliability, token rotate, BYO tunnels, profile attach/clear-cooki
     expect(plan.serviceName).toBe("HansOnHubDaemon");
     expect(plan.content).toContain("<LogonTrigger>");
     expect(plan.content).toContain("<UserId>LAPTOP\\kobby&amp;test</UserId>");
+    expect(plan.content).toContain("<Hidden>true</Hidden>");
+    expect(plan.content).toContain("<Command>wscript.exe</Command>");
+    expect(plan.content).toContain("//B //Nologo");
+    expect(plan.launcherPath).toBe(path.join(homeDir, "service", "HansOnHubDaemon.vbs"));
+    expect(plan.launcherContent).toContain("sh.Run(cmd, 0, True)");
+    expect(plan.launcherContent).toContain('env("HANSONHUB_PORT") = "4321"');
   });
 });

@@ -981,7 +981,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
       return {
         command: "start",
         port: parseOptionalPort(flags),
-        foreground: true,
+        foreground: getBooleanFlag(flags, "--foreground"),
         ...(relayUrl !== undefined ? { relayUrl } : {}),
         ...(nodeId !== undefined ? { nodeId } : {}),
       };
@@ -1289,7 +1289,7 @@ export function formatHelp(): string {
     "Setup & Daemon:",
     "  hansonhub init [--auto] [--origin <url>] [--port <n>] [--no-open] [--json]",
     "  hansonhub up [--port <n>] [--no-open] [--relay-url <url>] [--node-id <id>] [--tunnel tailscale|cloudflared|ngrok] [--public-url <https-url>]",
-    "  hansonhub start [--port <n>] [--relay-url <url>] [--node-id <id>]",
+    "  hansonhub start [--port <n>] [--foreground] [--relay-url <url>] [--node-id <id>]",
     "  hansonhub status [--json]                        Show daemon status, RSS memory, and counts",
     "  hansonhub pause [--resume] [--json]              Pause or resume all agent access on this node",
     "  hansonhub stop [--with-browsers]                 Stop daemon (browsers stay open by default)",

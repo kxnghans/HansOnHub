@@ -148,6 +148,7 @@ export interface IStateStore {
   setDefaultActionRules(rules: ActionRuleMap): NodeSettings;
   exportPrivacyData(homeDir: string): PrivacyExport;
   resetGuestData(): void;
+  pruneExpiredRequests?(retentionDays?: number): { expiredCount: number; prunedCount: number };
 
   // 5-level deny-wins policy cascade & out-of-band proposals
   listPolicyCascadeRules?(filter?: { activeOnly?: boolean }): PolicyCascadeRule[];

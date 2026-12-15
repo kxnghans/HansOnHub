@@ -327,7 +327,7 @@ describe("parseCliArgs", () => {
     ).toEqual({
       command: "start",
       port: 4322,
-      foreground: true,
+      foreground: false,
       relayUrl: "https://hansonhub-relay.example.workers.dev",
       nodeId: "win-node-01",
     });

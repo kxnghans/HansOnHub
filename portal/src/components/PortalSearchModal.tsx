@@ -15,15 +15,16 @@ import {
   formatSettingLabel,
   formatTierLabel,
   isBlockedAlreadyCovered,
+  isNotExpired,
   makeBlockedKey,
   makeProfileKey,
   type WorkspaceJumpTarget,
 } from "../utils/workspace";
-import { PortalIcon } from "./Icons";
+import { PortalIcon, type IconName } from "./Icons";
 
 interface PortalSearchModalProps {
   open: boolean;
-  onClose: () => void;
+  onOpenChange: (open: boolean) => void;
   nodes: PortalNode[];
   profiles: PortalProfile[];
   profileDomains: PortalProfileDomain[];
@@ -36,6 +37,7 @@ interface PortalSearchModalProps {
   resolvedSettingIds: Set<string>;
   resolvedBlockedKeys: Set<string>;
   optimisticSiteModes: Record<string, "allow" | "approve" | "deny">;
+  nowTick: number;
   onSelectResult: (target: WorkspaceJumpTarget) => void;
 }
 
@@ -44,6 +46,7 @@ type SearchGroup = "Pending" | "Machines" | "Profiles" | "Sites";
 interface SearchResultItem {
   id: string;
   group: SearchGroup;
+  icon: IconName;
   title: string;
   breadcrumb: string;
   badgeLabel: string;
@@ -54,9 +57,24 @@ interface SearchResultItem {
 
 const GROUP_ORDER: ReadonlyArray<SearchGroup> = ["Pending", "Machines", "Profiles", "Sites"];
 
+/* Render safe inline <mark> highlights matching the main hansonhub.dev search widget. */
+function highlightMatches(text: string, terms: readonly string[]) {
+  if (!text || terms.length === 0) return text;
+  const escaped = terms
+    .map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .filter(Boolean);
+  if (escaped.length === 0) return text;
+  const regex = new RegExp(`(${escaped.join("|")})`, "gi");
+  const parts = text.split(regex);
+  return parts.map((part, idx) =>
+    idx % 2 === 1 ? <mark key={idx}>{part}</mark> : <span key={idx}>{part}</span>
+  );
+}
+
+/* Unified inline header search pill + anchored dropdown (and mobile top-bar sheet) matching hansonhub.dev. */
 export function PortalSearchModal({
   open,
-  onClose,
+  onOpenChange,
   nodes,
   profiles,
   profileDomains,
@@ -69,21 +87,41 @@ export function PortalSearchModal({
   resolvedSettingIds,
   resolvedBlockedKeys,
   optimisticSiteModes,
+  nowTick,
   onSelectResult,
 }: PortalSearchModalProps) {
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
+  const isMac =
+    typeof navigator !== "undefined" &&
+    /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+
+  // Focus input when opened programmatically (Ctrl/Cmd+K or mobile trigger).
   useEffect(() => {
     if (!open) return;
-    setQuery("");
-    setActiveIndex(0);
-    const raf = window.requestAnimationFrame(() => inputRef.current?.focus());
+    const raf = window.requestAnimationFrame(() => {
+      inputRef.current?.focus();
+    });
     return () => window.cancelAnimationFrame(raf);
   }, [open]);
 
+  // Close anchored popover when clicking outside.
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
+        onOpenChange(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    return () => document.removeEventListener("mousedown", onPointerDown);
+  }, [open, onOpenChange]);
+
   const allItems = useMemo<SearchResultItem[]>(() => {
+    void nowTick;
     const nodeNameById = new Map(nodes.map((n) => [n.id, n.name]));
     const profileByKey = new Map(
       profiles.map((p) => [makeProfileKey(p.nodeId, p.id), p])
@@ -105,14 +143,17 @@ export function PortalSearchModal({
 
     const items: SearchResultItem[] = [];
 
-    // Pending policy proposals
+    // Pending policy proposals (unexpired only)
     for (const pr of proposals) {
-      if (pr.status !== "pending" || resolvedProposalIds.has(pr.id)) continue;
+      if (pr.status !== "pending" || !isNotExpired(pr.expiresAt) || resolvedProposalIds.has(pr.id)) {
+        continue;
+      }
       const host = formatHost(pr.origin);
       const crumb = makeBreadcrumb(pr.nodeId, pr.profileId);
       items.push({
         id: `pending-proposal-${pr.id}`,
         group: "Pending",
+        icon: "alert",
         title: host,
         breadcrumb: crumb || pr.profileId,
         badgeLabel: "Pending",
@@ -126,14 +167,17 @@ export function PortalSearchModal({
       });
     }
 
-    // Pending setting proposals
+    // Pending setting proposals (unexpired only)
     for (const sp of settingProposals) {
-      if (sp.status !== "pending" || resolvedSettingIds.has(sp.id)) continue;
+      if (sp.status !== "pending" || !isNotExpired(sp.expiresAt) || resolvedSettingIds.has(sp.id)) {
+        continue;
+      }
       const label = formatSettingLabel(sp.setting);
       const crumb = makeBreadcrumb(sp.nodeId, sp.profileId);
       items.push({
         id: `pending-setting-${sp.id}`,
         group: "Pending",
+        icon: "alert",
         title: `${label} (${sp.requestedValue ? "On" : "Off"})`,
         breadcrumb: crumb || sp.clientId,
         badgeLabel: "Pending",
@@ -147,19 +191,20 @@ export function PortalSearchModal({
       });
     }
 
-    // Pending write approvals
+    // Pending write approvals (unexpired only)
     for (const ap of approvals) {
-      if (ap.status !== "pending") continue;
+      if (ap.status !== "pending" || !isNotExpired(ap.expiresAt)) continue;
       const host = formatHost(ap.origin);
       const crumb = makeBreadcrumb(ap.nodeId, ap.profileId);
       items.push({
         id: `pending-approval-${ap.id}`,
         group: "Pending",
+        icon: "alert",
         title: host,
         breadcrumb: `${crumb ? `${crumb} · ` : ""}${ap.actionType}`,
         badgeLabel: "Pending",
         badgeTone: "warn",
-        searchText: `${host} ${ap.origin} ${crumb} ${ap.actionType} ${ap.targetSummary} ${ap.clientId} pending approval`.toLowerCase(),
+        searchText: `${host} ${ap.origin} ${crumb} ${ap.actionType} ${ap.targetSummary} pending approval`.toLowerCase(),
         target: {
           tab: "pending",
           profileKey: makeProfileKey(ap.nodeId, ap.profileId),
@@ -168,60 +213,62 @@ export function PortalSearchModal({
       });
     }
 
-    // Pending blocked origin suggestions
-    for (const item of blockedOrigins) {
-      const key = makeBlockedKey(item);
-      if (resolvedBlockedKeys.has(key) || isBlockedAlreadyCovered(item, policies)) continue;
-      const host = formatHost(item.origin);
-      const crumb = makeBreadcrumb(item.nodeId, item.profileId);
+    // Blocked origins needing review
+    for (const blocked of blockedOrigins) {
+      const key = makeBlockedKey(blocked);
+      if (resolvedBlockedKeys.has(key) || isBlockedAlreadyCovered(blocked, policies)) continue;
+      const host = formatHost(blocked.origin);
+      const crumb = makeBreadcrumb(blocked.nodeId, blocked.profileId);
       items.push({
         id: `pending-blocked-${key}`,
         group: "Pending",
+        icon: "lock",
         title: host,
-        breadcrumb: crumb || item.profileId,
-        badgeLabel: "Pending",
-        badgeTone: "warn",
-        searchText: `${host} ${item.origin} ${crumb} ${item.clientId} blocked pending`.toLowerCase(),
+        breadcrumb: crumb || blocked.profileId,
+        badgeLabel: "Blocked",
+        badgeTone: "danger",
+        searchText: `${host} ${blocked.origin} ${crumb} ${blocked.clientId} blocked pending`.toLowerCase(),
         target: {
           tab: "pending",
-          profileKey: makeProfileKey(item.nodeId, item.profileId),
+          profileKey: makeProfileKey(blocked.nodeId, blocked.profileId),
           focusId: `blocked:${key}`,
         },
       });
     }
 
-    // Machines
+    // Machines (Nodes)
     for (const node of nodes) {
-      const firstProfile = profiles.find((p) => p.nodeId === node.id);
+      const profileCount = profiles.filter((p) => (p.nodeId ?? "local-node") === node.id).length;
       items.push({
-        id: `machine-${node.id}`,
+        id: `node-${node.id}`,
         group: "Machines",
+        icon: "laptop",
         title: node.name,
-        breadcrumb: `${node.platform} · ${node.transport}`,
+        breadcrumb: `${node.platform} · ${profileCount} ${profileCount === 1 ? "profile" : "profiles"}`,
         badgeLabel: node.status === "online" ? "Online" : node.status === "paused" ? "Paused" : "Offline",
-        badgeTone: node.status === "online" ? "good" : "muted",
-        searchText: `${node.name} ${node.platform} ${node.status} machine node`.toLowerCase(),
+        badgeTone: node.status === "online" ? "good" : node.status === "paused" ? "warn" : "muted",
+        searchText: `${node.name} ${node.id} ${node.platform} ${node.status} machine node`.toLowerCase(),
         target: {
           tab: "reviewed",
-          profileKey: firstProfile ? makeProfileKey(firstProfile.nodeId, firstProfile.id) : undefined,
           focusId: `node:${node.id}`,
         },
       });
     }
 
-    // Profiles
+    // Browser profiles
     for (const profile of profiles) {
       const pKey = makeProfileKey(profile.nodeId, profile.id);
-      const nodeName = profile.nodeId ? nodeNameById.get(profile.nodeId) : null;
+      const nodeName = profile.nodeId ? (nodeNameById.get(profile.nodeId) ?? "") : "";
       const siteCount = buildProfileSiteRows(profile, profileDomains, policies, optimisticSiteModes).length;
       items.push({
         id: `profile-${pKey}`,
         group: "Profiles",
+        icon: "user",
         title: profile.name,
-        breadcrumb: nodeName ? `${nodeName} · ${siteCount} ${siteCount === 1 ? "site" : "sites"}` : `${siteCount} ${siteCount === 1 ? "site" : "sites"}`,
+        breadcrumb: nodeName ? `${nodeName} · ${siteCount} sites` : `${siteCount} sites`,
         badgeLabel: profile.isProtected ? "Protected" : "Profile",
         badgeTone: profile.isProtected ? "warn" : "muted",
-        searchText: `${profile.name} ${profile.id} ${nodeName ?? ""} profile`.toLowerCase(),
+        searchText: `${profile.name} ${profile.id} ${nodeName} profile`.toLowerCase(),
         target: {
           tab: "reviewed",
           profileKey: pKey,
@@ -247,6 +294,7 @@ export function PortalSearchModal({
         items.push({
           id: `site-${row.key}`,
           group: "Sites",
+          icon: "globe",
           title: host,
           breadcrumb: crumb || profile.name,
           badgeLabel: tierLabel,
@@ -275,17 +323,21 @@ export function PortalSearchModal({
     resolvedSettingIds,
     resolvedBlockedKeys,
     optimisticSiteModes,
+    nowTick,
   ]);
 
-  const filtered = useMemo(() => {
-    const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const matching =
-      terms.length === 0
-        ? allItems
-        : allItems.filter((item) => terms.every((term) => item.searchText.includes(term)));
+  const queryTerms = useMemo(
+    () => query.trim().toLowerCase().split(/\s+/).filter(Boolean),
+    [query]
+  );
 
-    // Cap per group when query is empty so the sheet opens clean and fast.
-    const cap = terms.length === 0 ? 6 : 25;
+  const filtered = useMemo(() => {
+    const matching =
+      queryTerms.length === 0
+        ? allItems
+        : allItems.filter((item) => queryTerms.every((term) => item.searchText.includes(term)));
+
+    const cap = queryTerms.length === 0 ? 4 : 25;
     const grouped: Array<{ group: SearchGroup; items: SearchResultItem[] }> = [];
     for (const group of GROUP_ORDER) {
       const list = matching.filter((item) => item.group === group).slice(0, cap);
@@ -294,7 +346,7 @@ export function PortalSearchModal({
       }
     }
     return grouped;
-  }, [allItems, query]);
+  }, [allItems, queryTerms]);
 
   const flatResults = useMemo(
     () => filtered.flatMap((section) => section.items),
@@ -305,84 +357,140 @@ export function PortalSearchModal({
     setActiveIndex(0);
   }, [query]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onClose();
-        return;
+  const handleInputKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      if (query) {
+        setQuery("");
+      } else {
+        onOpenChange(false);
+        inputRef.current?.blur();
       }
-      if (flatResults.length === 0) return;
-      if (event.key === "ArrowDown") {
+      return;
+    }
+    if (flatResults.length === 0) return;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      setActiveIndex((prev) => (prev + 1) % flatResults.length);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      setActiveIndex((prev) => (prev - 1 + flatResults.length) % flatResults.length);
+    } else if (event.key === "Enter") {
+      const chosen = flatResults[activeIndex];
+      if (chosen) {
         event.preventDefault();
-        setActiveIndex((prev) => (prev + 1) % flatResults.length);
-      } else if (event.key === "ArrowUp") {
-        event.preventDefault();
-        setActiveIndex((prev) => (prev - 1 + flatResults.length) % flatResults.length);
-      } else if (event.key === "Enter") {
-        const chosen = flatResults[activeIndex];
-        if (chosen) {
-          event.preventDefault();
-          onSelectResult(chosen.target);
-          onClose();
-        }
+        onSelectResult(chosen.target);
+        setQuery("");
+        onOpenChange(false);
+        inputRef.current?.blur();
       }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, flatResults, activeIndex, onClose, onSelectResult]);
-
-  if (!open) {
-    return null;
-  }
+    }
+  };
 
   let runningIndex = -1;
 
   return (
-    <div className="modal-backdrop search-backdrop" onClick={onClose} role="presentation">
-      <div
-        className="search-modal"
-        role="dialog"
-        aria-modal="true"
+    <div
+      ref={rootRef}
+      className={[
+        "hh-search",
+        open ? "is-open is-mobile-open" : "",
+      ]
+        .filter(Boolean)
+        .join(" ")}
+    >
+      <button
+        type="button"
+        className="hh-search-mobile-trigger"
         aria-label="Search workspace"
-        onClick={(event) => event.stopPropagation()}
+        aria-expanded={open}
+        onClick={() => onOpenChange(true)}
       >
-        <div className="search-modal-bar">
-          <PortalIcon name="search" size={17} className="muted-icon" />
-          <input
-            ref={inputRef}
-            type="search"
-            className="search-modal-input"
-            placeholder="Search sites, profiles, machines, or pending..."
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            aria-label="Search sites, profiles, machines, or pending requests"
-          />
+        <PortalIcon name="search" size={16} />
+      </button>
+
+      <div className="hh-search-shell">
+        <span className="hh-search-icon" aria-hidden="true">
+          <PortalIcon name="search" size={14} />
+        </span>
+        <input
+          ref={inputRef}
+          type="search"
+          className="hh-search-input"
+          placeholder="Search workspace..."
+          value={query}
+          onFocus={() => onOpenChange(true)}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            if (!open) onOpenChange(true);
+          }}
+          onKeyDown={handleInputKeyDown}
+          aria-label="Search sites, profiles, machines, or pending requests"
+          aria-expanded={open}
+          aria-controls="portal-search-dropdown"
+          autoComplete="off"
+          spellCheck={false}
+        />
+        {query ? (
           <button
             type="button"
-            className="icon-btn search-close-btn"
-            aria-label="Close search"
-            onClick={onClose}
+            className="hh-search-clear"
+            aria-label="Clear search"
+            onClick={() => {
+              setQuery("");
+              inputRef.current?.focus();
+            }}
           >
-            <PortalIcon name="close" size={16} />
+            <PortalIcon name="close" size={13} />
           </button>
+        ) : (
+          <kbd className="hh-search-kbd" aria-hidden="true">
+            {isMac ? "⌘K" : "Ctrl K"}
+          </kbd>
+        )}
+      </div>
+
+      <button
+        type="button"
+        className="hh-search-mobile-close"
+        aria-label="Close search"
+        onClick={() => {
+          setQuery("");
+          onOpenChange(false);
+        }}
+      >
+        <PortalIcon name="close" size={16} />
+      </button>
+
+      <div
+        id="portal-search-dropdown"
+        className={`hh-search-dropdown${queryTerms.length === 0 ? " is-recommended" : ""}`}
+        hidden={!open}
+        role="listbox"
+        aria-label="Workspace search results"
+      >
+        <div className="hh-search-header">
+          <span>{queryTerms.length === 0 ? "Workspace" : `Results for "${query.trim()}"`}</span>
+          <span>
+            {flatResults.length} {flatResults.length === 1 ? "item" : "items"}
+          </span>
         </div>
 
-        <div className="search-modal-results" role="listbox" aria-label="Search results">
-          {filtered.length === 0 ? (
-            <div className="search-empty">
-              <p className="card-sub">
-                {query.trim()
-                  ? `No matches for "${query.trim()}".`
-                  : "Pair a machine or add a site to search your workspace."}
-              </p>
-            </div>
-          ) : (
-            filtered.map((section) => (
-              <div key={section.group} className="search-group">
-                <div className="search-group-label">{section.group}</div>
-                <div className="search-group-list">
+        <div className="hh-search-list-wrap">
+          <div className="hh-search-list">
+            {filtered.length === 0 ? (
+              <div className="hh-search-empty">
+                <strong>No matches</strong>
+                <span>
+                  {query.trim()
+                    ? `Nothing matched "${query.trim()}" across your machines, profiles, or sites.`
+                    : "Pair a machine or add a site to search your workspace."}
+                </span>
+              </div>
+            ) : (
+              filtered.map((section) => (
+                <div key={section.group} className="hh-search-group">
+                  <div className="hh-search-group-label">{section.group}</div>
                   {section.items.map((item) => {
                     runningIndex += 1;
                     const idx = runningIndex;
@@ -393,34 +501,56 @@ export function PortalSearchModal({
                         type="button"
                         role="option"
                         aria-selected={active}
-                        className={active ? "search-result-row is-active" : "search-result-row"}
+                        className={active ? "hh-search-item is-active" : "hh-search-item"}
                         onMouseEnter={() => setActiveIndex(idx)}
+                        onMouseDown={(event) => event.preventDefault()}
                         onClick={() => {
                           onSelectResult(item.target);
-                          onClose();
+                          setQuery("");
+                          onOpenChange(false);
+                          inputRef.current?.blur();
                         }}
                       >
-                        <div className="search-result-main">
-                          <strong className={item.group === "Sites" || item.group === "Pending" ? "mono" : ""}>
-                            {item.title}
-                          </strong>
+                        <span className="hh-search-item-icon" aria-hidden="true">
+                          <PortalIcon name={item.icon} size={13} />
+                        </span>
+                        <span className="hh-search-item-body">
+                          <span
+                            className={`hh-search-item-title${
+                              item.group === "Sites" || item.group === "Pending" ? " mono" : ""
+                            }`}
+                          >
+                            {highlightMatches(item.title, queryTerms)}
+                          </span>
                           {item.breadcrumb && (
-                            <span className="search-result-crumb">{item.breadcrumb}</span>
+                            <span className="hh-search-item-snippet">
+                              {highlightMatches(item.breadcrumb, queryTerms)}
+                            </span>
                           )}
-                        </div>
+                        </span>
                         <span className={`badge is-${item.badgeTone}`}>{item.badgeLabel}</span>
                       </button>
                     );
                   })}
                 </div>
-              </div>
-            ))
-          )}
+              ))
+            )}
+          </div>
         </div>
 
-        <div className="search-modal-foot">
-          <span>Use arrows and Enter to jump directly to a rule.</span>
-          <span className="mono">Esc</span>
+        <div className="hh-search-footer">
+          <div className="hh-search-hints">
+            <span className="hh-search-hint">
+              <kbd>↑↓</kbd> navigate
+            </span>
+            <span className="hh-search-hint">
+              <kbd>↵</kbd> open
+            </span>
+            <span className="hh-search-hint">
+              <kbd>Esc</kbd> close
+            </span>
+          </div>
+          <span>Nodes · Profiles · Sites</span>
         </div>
       </div>
     </div>

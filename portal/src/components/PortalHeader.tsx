@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import type { CloudEnvKey, PortalMode, PortalNode, PortalPage, PortalStatusSummary } from "../types";
 import { BrandLogo } from "./BrandLogo";
 import { PortalIcon } from "./Icons";
@@ -10,7 +11,7 @@ interface PortalHeaderProps {
   activePage: PortalPage;
   onSelectPage: (page: PortalPage) => void;
   onBrandClick: () => void;
-  onOpenSearch: () => void;
+  searchSlot?: ReactNode;
   status: PortalStatusSummary;
   nodes: PortalNode[];
   pendingCount: number;
@@ -56,7 +57,7 @@ export function PortalHeader({
   activePage,
   onSelectPage,
   onBrandClick,
-  onOpenSearch,
+  searchSlot,
   status,
   nodes,
   pendingCount,
@@ -64,8 +65,6 @@ export function PortalHeader({
   onToggleDrawer,
 }: PortalHeaderProps) {
   const badge = computeStatusBadge(mode, status, nodes);
-  const isMac =
-    typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
 
   return (
     <header className="portal-header">
@@ -108,17 +107,7 @@ export function PortalHeader({
         <div className="portal-header-right">
           {!requiresSignIn && (
             <>
-              <button
-                type="button"
-                className="header-search-btn"
-                onClick={onOpenSearch}
-                aria-label="Search workspace"
-                title={`Search workspace (${isMac ? "⌘K" : "Ctrl+K"})`}
-              >
-                <PortalIcon name="search" size={15} />
-                <span className="header-search-label">Search</span>
-                <kbd className="header-search-kbd">{isMac ? "⌘K" : "Ctrl K"}</kbd>
-              </button>
+              {searchSlot}
 
               <button
                 type="button"

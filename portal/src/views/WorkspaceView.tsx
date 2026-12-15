@@ -33,6 +33,7 @@ import {
   formatTierLabel,
   hostGlyph,
   isBlockedAlreadyCovered,
+  isNotExpired,
   makeBlockedKey,
   makeProfileKey,
   type ResolvedBlockedEntry,
@@ -64,6 +65,7 @@ interface WorkspaceViewProps {
   activeTab: "pending" | "reviewed";
   onSelectTab: (tab: "pending" | "reviewed") => void;
   unresolvedPendingCount: number;
+  nowTick: number;
   highlightId: string | null;
   optimisticSiteModes: Record<string, "allow" | "approve" | "deny">;
   rowSaveStates: Record<string, "saving" | "saved">;
@@ -139,8 +141,21 @@ const TIER_OPTIONS: ReadonlyArray<SegmentedOption<"allow" | "approve" | "deny">>
   { value: "deny", label: "Deny", tone: "deny" },
 ];
 
+const PENDING_TIER_OPTIONS: ReadonlyArray<SegmentedOption<"allow" | "approve" | "pending" | "deny">> = [
+  { value: "allow", label: "Auto", tone: "allow" },
+  { value: "approve", label: "Ask", tone: "approve" },
+  { value: "pending", label: "Pending", tone: "pending" },
+  { value: "deny", label: "Deny", tone: "deny" },
+];
+
 const SETTING_DECISION_OPTIONS: ReadonlyArray<SegmentedOption<"approved" | "denied">> = [
   { value: "approved", label: "Allow", tone: "allow" },
+  { value: "denied", label: "Decline", tone: "deny" },
+];
+
+const PENDING_SETTING_OPTIONS: ReadonlyArray<SegmentedOption<"approved" | "pending" | "denied">> = [
+  { value: "approved", label: "Allow", tone: "allow" },
+  { value: "pending", label: "Pending", tone: "pending" },
   { value: "denied", label: "Decline", tone: "deny" },
 ];
 
@@ -197,6 +212,7 @@ export function WorkspaceView({
   activeTab,
   onSelectTab,
   unresolvedPendingCount,
+  nowTick,
   highlightId,
   optimisticSiteModes,
   rowSaveStates,
@@ -315,16 +331,20 @@ export function WorkspaceView({
     return buildProfileSiteRows(activeProfile, profileDomains, policies, optimisticSiteModes);
   }, [activeProfile, profileDomains, policies, optimisticSiteModes]);
 
-  /* Build unified Pending lists combining live pending items with deferred-removal resolved rows. */
+  /* Build unified Pending lists combining live unexpired items with deferred-removal resolved rows. */
   const pendingApprovals = useMemo(
-    () => approvals.filter((a) => a.status === "pending"),
-    [approvals]
+    () => {
+      void nowTick;
+      return approvals.filter((a) => a.status === "pending" && isNotExpired(a.expiresAt));
+    },
+    [approvals, nowTick]
   );
 
   const visibleProposals = useMemo(() => {
+    void nowTick;
     const map = new Map<string, PortalPolicyProposal>();
     for (const pr of proposals) {
-      if (pr.status === "pending") {
+      if (pr.status === "pending" && isNotExpired(pr.expiresAt)) {
         map.set(pr.id, pr);
       }
     }
@@ -334,12 +354,13 @@ export function WorkspaceView({
       }
     }
     return [...map.values()];
-  }, [proposals, resolvedProposals]);
+  }, [proposals, resolvedProposals, nowTick]);
 
   const visibleSettingProposals = useMemo(() => {
+    void nowTick;
     const map = new Map<string, PortalSettingProposal>();
     for (const sp of settingProposals) {
-      if (sp.status === "pending") {
+      if (sp.status === "pending" && isNotExpired(sp.expiresAt)) {
         map.set(sp.id, sp);
       }
     }
@@ -349,7 +370,7 @@ export function WorkspaceView({
       }
     }
     return [...map.values()];
-  }, [settingProposals, resolvedSettings]);
+  }, [settingProposals, resolvedSettings, nowTick]);
 
   const visibleBlockedOrigins = useMemo(() => {
     const map = new Map<string, PortalBlockedOrigin>();
@@ -1020,11 +1041,12 @@ export function WorkspaceView({
                   );
                 })}
 
-                {/* 2. Site Policy Proposals (unselected Auto | Ask | Deny with deferred removal) */}
+                {/* 2. Site Policy Proposals (Pending default collapses cleanly to Auto | Ask | Deny once decided) */}
                 {visibleProposals.map((item) => {
                   const focusId = `proposal:${item.id}`;
                   const resolved = resolvedProposals[item.id];
                   const owner = formatOwnership(item.nodeId, item.profileId);
+                  const expiry = !resolved ? formatExpiry(item.expiresAt) : "";
 
                   return (
                     <div
@@ -1042,10 +1064,11 @@ export function WorkspaceView({
                       <div className="pending-row-info">
                         <div className="site-origin-line">
                           <strong className="mono">{formatHost(item.origin)}</strong>
-                          {renderInlineStatus(resolved?.state, true)}
+                          {renderInlineStatus(resolved?.state)}
                           <span className="badge is-muted">
                             Requested: {formatTierLabel(item.requestedTier)}
                           </span>
+                          {expiry && <span className="muted-tag">{expiry}</span>}
                         </div>
                         {owner && <span className="pending-crumb">{owner}</span>}
                         <p className="pending-reason">
@@ -1054,27 +1077,46 @@ export function WorkspaceView({
                         </p>
                       </div>
 
-                      <SegmentedControl
-                        className="tier-control"
-                        ariaLabel={`Choose permission for ${formatHost(item.origin)}`}
-                        role="radiogroup"
-                        display="text-only"
-                        size="sm"
-                        equalWidth
-                        value={resolved?.mode ?? null}
-                        onChange={(nextMode) => onDecideProposalTier(item, nextMode)}
-                        options={TIER_OPTIONS}
-                      />
+                      {resolved ? (
+                        <SegmentedControl
+                          className="tier-control"
+                          ariaLabel={`Choose permission for ${formatHost(item.origin)}`}
+                          role="radiogroup"
+                          display="text-only"
+                          size="sm"
+                          equalWidth
+                          value={resolved.mode}
+                          onChange={(nextMode) => onDecideProposalTier(item, nextMode)}
+                          options={TIER_OPTIONS}
+                        />
+                      ) : (
+                        <SegmentedControl
+                          className="tier-control is-pending-tier"
+                          ariaLabel={`Choose permission for ${formatHost(item.origin)}`}
+                          role="radiogroup"
+                          display="text-only"
+                          size="sm"
+                          equalWidth
+                          value="pending"
+                          onChange={(nextMode) => {
+                            if (nextMode !== "pending") {
+                              onDecideProposalTier(item, nextMode);
+                            }
+                          }}
+                          options={PENDING_TIER_OPTIONS}
+                        />
+                      )}
                     </div>
                   );
                 })}
 
-                {/* 3. Setting Proposals (unselected Allow | Decline with deferred removal) */}
+                {/* 3. Setting Proposals (Allow | Pending | Decline collapses cleanly to Allow | Decline once decided) */}
                 {visibleSettingProposals.map((item) => {
                   const focusId = `setting:${item.id}`;
                   const resolved = resolvedSettings[item.id];
                   const owner = formatOwnership(item.nodeId, item.profileId);
                   const settingLabel = formatSettingLabel(item.setting);
+                  const expiry = !resolved ? formatExpiry(item.expiresAt) : "";
 
                   return (
                     <div
@@ -1092,10 +1134,11 @@ export function WorkspaceView({
                       <div className="pending-row-info">
                         <div className="site-origin-line">
                           <strong>{settingLabel}</strong>
-                          {renderInlineStatus(resolved?.state, true)}
+                          {renderInlineStatus(resolved?.state)}
                           <span className="badge is-muted">
                             Turn {item.requestedValue ? "On" : "Off"}
                           </span>
+                          {expiry && <span className="muted-tag">{expiry}</span>}
                         </div>
                         {owner && <span className="pending-crumb">{owner}</span>}
                         <p className="pending-reason">
@@ -1104,22 +1147,40 @@ export function WorkspaceView({
                         </p>
                       </div>
 
-                      <SegmentedControl
-                        className="decision-control"
-                        ariaLabel={`Allow or decline ${settingLabel}`}
-                        role="radiogroup"
-                        display="text-only"
-                        size="sm"
-                        equalWidth
-                        value={resolved?.decision ?? null}
-                        onChange={(decision) => onDecideSettingProposal(item, decision)}
-                        options={SETTING_DECISION_OPTIONS}
-                      />
+                      {resolved ? (
+                        <SegmentedControl
+                          className="decision-control"
+                          ariaLabel={`Allow or decline ${settingLabel}`}
+                          role="radiogroup"
+                          display="text-only"
+                          size="sm"
+                          equalWidth
+                          value={resolved.decision}
+                          onChange={(decision) => onDecideSettingProposal(item, decision)}
+                          options={SETTING_DECISION_OPTIONS}
+                        />
+                      ) : (
+                        <SegmentedControl
+                          className="decision-control is-pending-decision"
+                          ariaLabel={`Allow or decline ${settingLabel}`}
+                          role="radiogroup"
+                          display="text-only"
+                          size="sm"
+                          equalWidth
+                          value="pending"
+                          onChange={(decision) => {
+                            if (decision !== "pending") {
+                              onDecideSettingProposal(item, decision);
+                            }
+                          }}
+                          options={PENDING_SETTING_OPTIONS}
+                        />
+                      )}
                     </div>
                   );
                 })}
 
-                {/* 4. Blocked Origin Suggestions (unselected Auto | Ask | Deny with deferred removal) */}
+                {/* 4. Blocked Origin Suggestions (Pending default collapses cleanly to Auto | Ask | Deny once decided) */}
                 {visibleBlockedOrigins.map((item) => {
                   const key = makeBlockedKey(item);
                   const focusId = `blocked:${key}`;
@@ -1142,7 +1203,7 @@ export function WorkspaceView({
                       <div className="pending-row-info">
                         <div className="site-origin-line">
                           <strong className="mono">{formatHost(item.origin)}</strong>
-                          {renderInlineStatus(resolved?.state, true)}
+                          {renderInlineStatus(resolved?.state)}
                           <span className="badge is-muted">Blocked {item.count}×</span>
                         </div>
                         {owner && <span className="pending-crumb">{owner}</span>}
@@ -1151,17 +1212,35 @@ export function WorkspaceView({
                         </p>
                       </div>
 
-                      <SegmentedControl
-                        className="tier-control"
-                        ariaLabel={`Set permission for ${formatHost(item.origin)}`}
-                        role="radiogroup"
-                        display="text-only"
-                        size="sm"
-                        equalWidth
-                        value={resolved?.mode ?? null}
-                        onChange={(nextMode) => onDecideBlockedOrigin(item, nextMode)}
-                        options={TIER_OPTIONS}
-                      />
+                      {resolved ? (
+                        <SegmentedControl
+                          className="tier-control"
+                          ariaLabel={`Set permission for ${formatHost(item.origin)}`}
+                          role="radiogroup"
+                          display="text-only"
+                          size="sm"
+                          equalWidth
+                          value={resolved.mode}
+                          onChange={(nextMode) => onDecideBlockedOrigin(item, nextMode)}
+                          options={TIER_OPTIONS}
+                        />
+                      ) : (
+                        <SegmentedControl
+                          className="tier-control is-pending-tier"
+                          ariaLabel={`Set permission for ${formatHost(item.origin)}`}
+                          role="radiogroup"
+                          display="text-only"
+                          size="sm"
+                          equalWidth
+                          value="pending"
+                          onChange={(nextMode) => {
+                            if (nextMode !== "pending") {
+                              onDecideBlockedOrigin(item, nextMode);
+                            }
+                          }}
+                          options={PENDING_TIER_OPTIONS}
+                        />
+                      )}
                     </div>
                   );
                 })}

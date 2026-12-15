@@ -18,6 +18,8 @@ export interface ServicePlan {
   serviceName: string;
   definitionPath: string;
   content: string;
+  launcherPath?: string;
+  launcherContent?: string;
   activateCommand: string[];
   deactivateCommand: string[];
 }
@@ -45,6 +47,17 @@ function escapeXml(value: string): string {
 
 function escapeSystemdQuotedValue(value: string): string {
   return value.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+}
+
+function escapeVbsString(value: string): string {
+  return value.replaceAll("\r", "").replaceAll("\n", "").replaceAll('"', '""');
+}
+
+function quoteWinArg(value: string): string {
+  if (!/[\s"&|<>^]/.test(value)) {
+    return value;
+  }
+  return `"${value.replaceAll('"', '\\"')}"`;
 }
 
 /** Encode OS service definition bytes (UTF-16LE with BOM for Windows Task Scheduler XML). */
@@ -130,8 +143,24 @@ export function buildServicePlan(options: ServiceInstallOptions): ServicePlan {
 
   if (platform === "win32") {
     const serviceName = "HansOnHubDaemon";
-    const definitionPath = path.join(options.homeDir, "service", `${serviceName}.xml`);
-    const joinedArgs = args.map((item) => (item.includes(" ") ? `"${item}"` : item)).join(" ");
+    const serviceDir = path.join(options.homeDir, "service");
+    const definitionPath = path.join(serviceDir, `${serviceName}.xml`);
+    const launcherPath = path.join(serviceDir, `${serviceName}.vbs`);
+    const childCommandLine = [program, ...args].map(quoteWinArg).join(" ");
+    const launcherContent = [
+      `' HansOnHub silent background launcher (zero console window flash).`,
+      `Option Explicit`,
+      `Dim sh, env, cmd, code`,
+      `Set sh = CreateObject("WScript.Shell")`,
+      `Set env = sh.Environment("PROCESS")`,
+      `env("HANSONHUB_HOME") = "${escapeVbsString(options.homeDir)}"`,
+      `env("HANSONHUB_PORT") = "${escapeVbsString(String(options.port))}"`,
+      `cmd = "${escapeVbsString(childCommandLine)}"`,
+      `code = sh.Run(cmd, 0, True)`,
+      `WScript.Quit code`,
+      "",
+    ].join("\r\n");
+    const wscriptArgs = `//B //Nologo ${quoteWinArg(launcherPath)}`;
     const resolvedUser =
       options.windowsUserId?.trim() ||
       (process.env.USERDOMAIN
@@ -147,6 +176,7 @@ export function buildServicePlan(options: ServiceInstallOptions): ServicePlan {
       `    <LogonTrigger><Enabled>true</Enabled><UserId>${escapeXml(resolvedUser)}</UserId></LogonTrigger>`,
       `  </Triggers>`,
       `  <Settings>`,
+      `    <Hidden>true</Hidden>`,
       `    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>`,
       `    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>`,
       `    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>`,
@@ -155,8 +185,8 @@ export function buildServicePlan(options: ServiceInstallOptions): ServicePlan {
       `  </Settings>`,
       `  <Actions Context="Author">`,
       `    <Exec>`,
-      `      <Command>${escapeXml(program)}</Command>`,
-      `      <Arguments>${escapeXml(joinedArgs)}</Arguments>`,
+      `      <Command>wscript.exe</Command>`,
+      `      <Arguments>${escapeXml(wscriptArgs)}</Arguments>`,
       `    </Exec>`,
       `  </Actions>`,
       `</Task>`,
@@ -169,6 +199,8 @@ export function buildServicePlan(options: ServiceInstallOptions): ServicePlan {
       serviceName,
       definitionPath,
       content,
+      launcherPath,
+      launcherContent,
       activateCommand: ["schtasks", "/Create", "/TN", serviceName, "/XML", definitionPath, "/F"],
       deactivateCommand: ["schtasks", "/Delete", "/TN", serviceName, "/F"],
     };
@@ -228,6 +260,9 @@ export function installOsService(options: ServiceInstallOptions): {
 
   fs.mkdirSync(path.dirname(plan.definitionPath), { recursive: true });
   fs.mkdirSync(path.join(options.homeDir, "logs"), { recursive: true });
+  if (plan.launcherPath && plan.launcherContent !== undefined) {
+    fs.writeFileSync(plan.launcherPath, plan.launcherContent, { encoding: "utf8", mode: 0o600 });
+  }
   fs.writeFileSync(plan.definitionPath, encodeServiceDefinition(plan), { mode: 0o600 });
 
   const [cmd, ...cmdArgs] = plan.activateCommand;
@@ -274,6 +309,9 @@ export function uninstallOsService(options: ServiceInstallOptions): {
   if (cmd) {
     const runSpawn = options.spawnImpl ?? spawnSync;
     runSpawn(cmd, cmdArgs, { encoding: "utf8", timeout: 10_000 });
+  }
+  if (plan.launcherPath && fs.existsSync(plan.launcherPath)) {
+    fs.rmSync(plan.launcherPath, { force: true });
   }
   if (fs.existsSync(plan.definitionPath)) {
     fs.rmSync(plan.definitionPath, { force: true });

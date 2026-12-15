@@ -232,6 +232,7 @@ export class DaemonServer implements IDaemonServer {
     }
 
     this.startedAt = new Date().toISOString();
+    this.store.pruneExpiredRequests?.(14);
     this.syncKeepAwake();
 
     this.bunServer = Bun.serve({

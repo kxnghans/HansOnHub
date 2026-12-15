@@ -392,6 +392,12 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       };
     }
 
+    // Non-fatally transition past-due pending rows to `expired` and prune >14d history before reading.
+    await this.supa("/rest/v1/rpc/sweep_expired_requests", {
+      method: "POST",
+      body: JSON.stringify({ p_retention_days: 14 }),
+    }).catch(() => undefined);
+
     const [
       authUser,
       accounts,

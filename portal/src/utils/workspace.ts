@@ -222,17 +222,27 @@ export function countProfilePending(
 
   let count = 0;
   for (const pr of proposals) {
-    if (pr.status === "pending" && !resolvedProposalIds.has(pr.id) && matchesProfile(pr.nodeId, pr.profileId)) {
+    if (
+      pr.status === "pending" &&
+      isNotExpired(pr.expiresAt) &&
+      !resolvedProposalIds.has(pr.id) &&
+      matchesProfile(pr.nodeId, pr.profileId)
+    ) {
       count += 1;
     }
   }
   for (const sp of settingProposals) {
-    if (sp.status === "pending" && !resolvedSettingIds.has(sp.id) && matchesProfile(sp.nodeId, sp.profileId)) {
+    if (
+      sp.status === "pending" &&
+      isNotExpired(sp.expiresAt) &&
+      !resolvedSettingIds.has(sp.id) &&
+      matchesProfile(sp.nodeId, sp.profileId)
+    ) {
       count += 1;
     }
   }
   for (const ap of approvals) {
-    if (ap.status === "pending" && matchesProfile(ap.nodeId, ap.profileId)) {
+    if (ap.status === "pending" && isNotExpired(ap.expiresAt) && matchesProfile(ap.nodeId, ap.profileId)) {
       count += 1;
     }
   }

@@ -1958,4 +1958,64 @@ export class SqliteStateStore implements IStateStore {
 
     return decideTx();
   }
+
+  /**
+   * Mark overdue pending requests as `expired` and prune decided/expired history older than `retentionDays`.
+   * Keeps recent expired audit history visible while preventing unbounded table growth.
+   */
+  public pruneExpiredRequests(retentionDays = 14): {
+    expiredCount: number;
+    prunedCount: number;
+  } {
+    const now = nowIso();
+    const safeDays = Math.max(1, Math.min(Math.floor(retentionDays), 90));
+    const cutoff = new Date(Date.now() - safeDays * 86_400_000).toISOString();
+
+    const sweepTx = this.db.transaction(() => {
+      const expA = this.db
+        .query(
+          `UPDATE write_approvals SET status = 'expired'
+           WHERE status IN ('pending', 'approved') AND expires_at <= ?`
+        )
+        .run(now).changes;
+      const expP = this.db
+        .query(
+          `UPDATE policy_change_requests SET status = 'expired'
+           WHERE status = 'pending' AND expires_at <= ?`
+        )
+        .run(now).changes;
+      const expS = this.db
+        .query(
+          `UPDATE setting_change_requests SET status = 'expired'
+           WHERE status = 'pending' AND expires_at <= ?`
+        )
+        .run(now).changes;
+
+      const delA = this.db
+        .query(
+          `DELETE FROM write_approvals
+           WHERE status <> 'pending' AND COALESCE(decided_at, expires_at, created_at) < ?`
+        )
+        .run(cutoff).changes;
+      const delP = this.db
+        .query(
+          `DELETE FROM policy_change_requests
+           WHERE status <> 'pending' AND COALESCE(decided_at, expires_at, created_at) < ?`
+        )
+        .run(cutoff).changes;
+      const delS = this.db
+        .query(
+          `DELETE FROM setting_change_requests
+           WHERE status <> 'pending' AND COALESCE(decided_at, expires_at, created_at) < ?`
+        )
+        .run(cutoff).changes;
+
+      return {
+        expiredCount: expA + expP + expS,
+        prunedCount: delA + delP + delS,
+      };
+    });
+
+    return sweepTx();
+  }
 }

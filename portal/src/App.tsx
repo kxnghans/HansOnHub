@@ -20,6 +20,7 @@ import { formatAuthError, formatPortalError } from "./utils/errors";
 import {
   interactModeToTier,
   isBlockedAlreadyCovered,
+  isNotExpired,
   makeBlockedKey,
   makeProfileKey,
   makeSiteKey,
@@ -124,6 +125,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
   const [activePage, setActivePage] = useState<PortalPage>(() => readPageFromHash());
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [nowTick, setNowTick] = useState(() => Date.now());
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => readStoredThemeMode());
@@ -337,6 +339,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
   useEffect(() => {
     if (snapshot.auth.requiresSignIn) return;
     const timer = window.setInterval(() => {
+      setNowTick(Date.now());
       if (document.visibilityState === "visible") {
         void refresh();
       }
@@ -358,12 +361,15 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
   );
 
   const unresolvedPendingCount = useMemo(() => {
-    const approvalCount = snapshot.approvals.filter((a) => a.status === "pending").length;
+    void nowTick;
+    const approvalCount = snapshot.approvals.filter(
+      (a) => a.status === "pending" && isNotExpired(a.expiresAt)
+    ).length;
     const proposalCount = snapshot.proposals.filter(
-      (p) => p.status === "pending" && !resolvedProposalIds.has(p.id)
+      (p) => p.status === "pending" && isNotExpired(p.expiresAt) && !resolvedProposalIds.has(p.id)
     ).length;
     const settingCount = snapshot.settingProposals.filter(
-      (sp) => sp.status === "pending" && !resolvedSettingIds.has(sp.id)
+      (sp) => sp.status === "pending" && isNotExpired(sp.expiresAt) && !resolvedSettingIds.has(sp.id)
     ).length;
     const blockedCount = snapshot.blockedOrigins.filter(
       (b) =>
@@ -380,6 +386,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     resolvedProposalIds,
     resolvedSettingIds,
     resolvedBlockedKeys,
+    nowTick,
   ]);
 
   /* Auto-select default profile once profiles load, while preserving any manual selection across refreshes. */
@@ -883,10 +890,31 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
         activePage={activePage}
         onSelectPage={selectPage}
         onBrandClick={handleBrandClick}
-        onOpenSearch={() => {
-          setDrawerOpen(false);
-          setSearchOpen(true);
-        }}
+        searchSlot={
+          !snapshot.auth.requiresSignIn ? (
+            <PortalSearchModal
+              open={searchOpen}
+              onOpenChange={(nextOpen) => {
+                if (nextOpen) setDrawerOpen(false);
+                setSearchOpen(nextOpen);
+              }}
+              nodes={snapshot.nodes}
+              profiles={snapshot.profiles}
+              profileDomains={snapshot.profileDomains}
+              policies={snapshot.policies}
+              proposals={snapshot.proposals}
+              settingProposals={snapshot.settingProposals}
+              approvals={snapshot.approvals}
+              blockedOrigins={snapshot.blockedOrigins}
+              resolvedProposalIds={resolvedProposalIds}
+              resolvedSettingIds={resolvedSettingIds}
+              resolvedBlockedKeys={resolvedBlockedKeys}
+              optimisticSiteModes={optimisticSiteModes}
+              nowTick={nowTick}
+              onSelectResult={handleSearchJump}
+            />
+          ) : undefined
+        }
         status={snapshot.status}
         nodes={snapshot.nodes}
         pendingCount={unresolvedPendingCount}
@@ -1037,6 +1065,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                 activeTab={workspaceTab}
                 onSelectTab={handleSelectWorkspaceTab}
                 unresolvedPendingCount={unresolvedPendingCount}
+                nowTick={nowTick}
                 highlightId={highlightId}
                 optimisticSiteModes={optimisticSiteModes}
                 rowSaveStates={rowSaveStates}
@@ -1223,24 +1252,6 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
           </div>
         )}
       </main>
-
-      <PortalSearchModal
-        open={searchOpen}
-        onClose={() => setSearchOpen(false)}
-        nodes={snapshot.nodes}
-        profiles={snapshot.profiles}
-        profileDomains={snapshot.profileDomains}
-        policies={snapshot.policies}
-        proposals={snapshot.proposals}
-        settingProposals={snapshot.settingProposals}
-        approvals={snapshot.approvals}
-        blockedOrigins={snapshot.blockedOrigins}
-        resolvedProposalIds={resolvedProposalIds}
-        resolvedSettingIds={resolvedSettingIds}
-        resolvedBlockedKeys={resolvedBlockedKeys}
-        optimisticSiteModes={optimisticSiteModes}
-        onSelectResult={handleSearchJump}
-      />
 
       <AddSiteModal
         open={addSiteProfileKey !== null}

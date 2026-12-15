@@ -1,7 +1,7 @@
 import { useCallback, useLayoutEffect, useRef } from "react";
 import { PortalIcon, type IconName } from "./Icons";
 
-export type SegmentedTone = "default" | "accent" | "allow" | "approve" | "deny";
+export type SegmentedTone = "default" | "accent" | "allow" | "approve" | "deny" | "pending";
 export type SegmentedDisplay = "text-only" | "icon-text" | "icon-only";
 
 export interface SegmentedOption<T extends string = string> {

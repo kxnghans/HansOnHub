@@ -133,6 +133,7 @@ function openDashboardInBrowser(url: string): void {
       const child = spawn("rundll32.exe", ["url.dll,FileProtocolHandler", safeUrl], {
         detached: true,
         stdio: "ignore",
+        windowsHide: true,
       });
       child.unref();
       return;
@@ -154,8 +155,21 @@ async function isDaemonHealthy(client: HansonAdminClient): Promise<boolean> {
   }
 }
 
+function appendDaemonLogLines(homeDir: string, lines: readonly string[]): void {
+  try {
+    const logDir = path.join(homeDir, "logs");
+    fs.mkdirSync(logDir, { recursive: true });
+    const logPath = path.join(logDir, "daemon.log");
+    const ts = new Date().toISOString();
+    const formatted = lines.map((line) => `[${ts}] ${line}`).join("\n") + "\n";
+    fs.appendFileSync(logPath, formatted, "utf8");
+  } catch {
+    // Non-fatal: daemon operation continues even if log directory is read-only.
+  }
+}
+
 /**
- * Spawn the daemon in the background and wait until its loopback `/api/health` responds.
+ * Spawn the daemon silently in the background (hidden console on Windows) and wait until `/api/health` responds.
  */
 async function ensureDaemonRunning(params: {
   client: HansonAdminClient;
@@ -168,15 +182,32 @@ async function ensureDaemonRunning(params: {
   }
 
   const { command, args } = resolveSelfSpawnCommand(params.port);
+  let logFd: number | null = null;
+  try {
+    const logDir = path.join(params.homeDir, "logs");
+    fs.mkdirSync(logDir, { recursive: true });
+    logFd = fs.openSync(path.join(logDir, "daemon.log"), "a");
+  } catch {
+    logFd = null;
+  }
+
   const child = spawn(command, args, {
     detached: true,
-    stdio: "ignore",
+    stdio: logFd !== null ? ["ignore", logFd, logFd] : "ignore",
+    windowsHide: true,
     env: {
       ...params.env,
       HANSONHUB_HOME: params.homeDir,
       HANSONHUB_PORT: String(params.port),
     },
   });
+  if (logFd !== null) {
+    try {
+      fs.closeSync(logFd);
+    } catch {
+      // Ignore close errors.
+    }
+  }
   child.unref();
 
   const deadline = Date.now() + DAEMON_BOOT_TIMEOUT_MS;
@@ -267,6 +298,25 @@ export async function runCliCommand(
       }
       const relayConfig = parseRelayConfig(relayEnv);
 
+      // Default `hansonhub start` launches silently in the background unless `--foreground` is passed.
+      if (!parsed.foreground) {
+        const client = createClient(port);
+        const started = await ensureDaemonRunning({
+          client,
+          port,
+          homeDir,
+          env: relayEnv,
+        });
+        const logPath = path.join(homeDir, "logs", "daemon.log");
+        writeOut(
+          started
+            ? `HansOnHub daemon started silently in background on http://${HANSON_DEFAULT_HOST}:${port}`
+            : `HansOnHub daemon is already running on http://${HANSON_DEFAULT_HOST}:${port}`
+        );
+        writeOut(`Logs: ${logPath}`);
+        return 0;
+      }
+
       let resolveStopped: (() => void) | null = null;
       const stoppedPromise = new Promise<void>((resolve) => {
         resolveStopped = resolve;
@@ -281,14 +331,18 @@ export async function runCliCommand(
         onStopped: () => resolveStopped?.(),
       });
 
-      writeOut(
-        `HansOnHub daemon v${CLI_VERSION} listening on http://${handle.daemon.host}:${handle.daemon.port} (PID ${process.pid})`
-      );
-      writeOut(`MCP endpoint: http://${handle.daemon.host}:${handle.daemon.port}/mcp`);
-      if (relayConfig) {
-        writeOut(`Remote MCP:   ${buildRemoteMcpUrl(relayConfig.relayUrl, relayConfig.nodeId)}`);
+      const startupLines = [
+        `HansOnHub daemon v${CLI_VERSION} listening on http://${handle.daemon.host}:${handle.daemon.port} (PID ${process.pid})`,
+        `MCP endpoint: http://${handle.daemon.host}:${handle.daemon.port}/mcp`,
+        ...(relayConfig
+          ? [`Remote MCP:   ${buildRemoteMcpUrl(relayConfig.relayUrl, relayConfig.nodeId)}`]
+          : []),
+        `Home dir:     ${handle.runtime.homeDir}`,
+      ];
+      appendDaemonLogLines(homeDir, startupLines);
+      for (const line of startupLines) {
+        writeOut(line);
       }
-      writeOut(`Home dir:     ${handle.runtime.homeDir}`);
 
       // Keep foreground daemon process alive until interrupted or stopped via API.
       await stoppedPromise;
