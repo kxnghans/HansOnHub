@@ -1,4 +1,9 @@
-export { DaemonServer, type DaemonServerOptions } from "./daemon.ts";
+export {
+  DEFAULT_PRUNE_INTERVAL_MS,
+  DaemonServer,
+  type DaemonServerOptions,
+  type DaemonStopReason,
+} from "./daemon.ts";
 export { createMcpServerForClient, type McpToolsOptions } from "./mcp-tools.ts";
 export {
   startStdioMcpServer,

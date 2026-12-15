@@ -25,10 +25,12 @@ import {
   type RelayStatusSummary,
 } from "../contracts/index.ts";
 import {
+  KeepAwakeController,
   mergeConfigIntoEnv,
   parseAllowedHostsList,
   parseApprovalWebhookUrl,
   resolveKeychainBackend,
+  type KeychainBackend,
 } from "../core/index.ts";
 import { createAdminApiHandler, type AdminApiHandler } from "./admin-api.ts";
 import { dispatchApprovalWebhook } from "./approval-webhook.ts";
@@ -46,6 +48,9 @@ import { createMcpHttpHandler, type McpHttpHandler } from "./mcp-http.ts";
 import { IdleRssWatchdog } from "./watchdog.ts";
 
 export const DAEMON_VERSION: string = packageJson.version;
+export const DEFAULT_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+export type DaemonStopReason = "operator" | "watchdog";
 
 export interface DaemonServerOptions {
   homeDir: string;
@@ -57,17 +62,19 @@ export interface DaemonServerOptions {
   adminToken?: string;
   version?: string;
   env?: NodeJS.ProcessEnv;
+  keychainBackend?: KeychainBackend;
   relayConfig?: RelayConfig | null;
   cloudSyncIntervalMs?: number;
   cloudFetchImpl?: typeof fetch;
   approvalWebhookUrl?: string | null;
   webhookFetchImpl?: typeof fetch;
   allowedHosts?: readonly string[];
-  onRequestStop?: (options?: { stopBrowsers?: boolean }) => Promise<void>;
+  onRequestStop?: (options?: { stopBrowsers?: boolean; reason?: DaemonStopReason }) => Promise<void>;
   enableRssWatchdog?: boolean;
   rssWatchdogThresholdBytes?: number;
   rssWatchdogIntervalMs?: number;
   getRssBytes?: () => number;
+  pruneIntervalMs?: number;
 }
 
 /**
@@ -135,6 +142,8 @@ export class DaemonServer implements IDaemonServer {
   private readonly policy: IPolicyEvaluator;
   private readonly browser: IBrowserRuntime;
   private readonly version: string;
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly keychainBackend?: KeychainBackend;
   private readonly relayConfig: RelayConfig | null;
   private readonly cloudSyncCredentials: { config: CloudConfig; accessToken: string } | null;
   private readonly cloudSyncIntervalMs?: number;
@@ -142,7 +151,10 @@ export class DaemonServer implements IDaemonServer {
   private readonly approvalWebhookUrl: string | null;
   private readonly webhookFetchImpl?: typeof fetch;
   private readonly allowedHosts: ReadonlySet<string>;
-  private readonly onRequestStopHook?: (options?: { stopBrowsers?: boolean }) => Promise<void>;
+  private readonly onRequestStopHook?: (options?: {
+    stopBrowsers?: boolean;
+    reason?: DaemonStopReason;
+  }) => Promise<void>;
 
   private boundPort: number;
   private startedAt: string | null = null;
@@ -152,11 +164,14 @@ export class DaemonServer implements IDaemonServer {
   private relayClient: NodeRelayClient | null = null;
   private cloudSyncCoordinator: CloudSyncCoordinator | null = null;
   private rssWatchdog: IdleRssWatchdog | null = null;
+  private pruneTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly keepAwake = new KeepAwakeController();
   private inFlightRequests = 0;
   private readonly enableRssWatchdog: boolean;
   private readonly rssWatchdogThresholdBytes?: number;
   private readonly rssWatchdogIntervalMs?: number;
   private readonly getRssBytes?: () => number;
+  private readonly pruneIntervalMs: number;
   private stoppingPromise: Promise<void> | null = null;
 
   constructor(options: DaemonServerOptions) {
@@ -169,9 +184,11 @@ export class DaemonServer implements IDaemonServer {
     this.policy = options.policy;
     this.browser = options.browser;
     this.version = options.version ?? DAEMON_VERSION;
+    this.env = options.env ?? process.env;
+    this.keychainBackend = options.keychainBackend;
 
     // Merge local config.json + OS Keychain values when env vars are unset (0 keychain prompts in Guest Mode).
-    const effectiveEnv = mergeConfigIntoEnv(this.homeDir, options.env ?? process.env);
+    const effectiveEnv = mergeConfigIntoEnv(this.homeDir, this.env, this.keychainBackend);
 
     // Stay 100% offline in Guest Mode when relayConfig is unset and HANSONHUB_RELAY_URL is absent.
     this.relayConfig =
@@ -203,6 +220,7 @@ export class DaemonServer implements IDaemonServer {
     this.rssWatchdogThresholdBytes = options.rssWatchdogThresholdBytes;
     this.rssWatchdogIntervalMs = options.rssWatchdogIntervalMs;
     this.getRssBytes = options.getRssBytes;
+    this.pruneIntervalMs = Math.max(10, Math.floor(options.pruneIntervalMs ?? DEFAULT_PRUNE_INTERVAL_MS));
     this.adminToken = ensureAdminToken(this.homeDir, options.adminToken);
   }
 
@@ -220,12 +238,30 @@ export class DaemonServer implements IDaemonServer {
     return this.cloudSyncCoordinator ? this.cloudSyncCoordinator.getStatus() : null;
   }
 
+  private syncKeepAwake(): void {
+    this.keepAwake.sync(this.store.getKeepAwake(), this.store.getPaused());
+  }
+
   public async start(): Promise<void> {
     if (this.bunServer) {
       return;
     }
 
     this.startedAt = new Date().toISOString();
+    this.store.pruneExpiredRequests?.(14);
+    if (this.store.pruneExpiredRequests) {
+      this.pruneTimer = setInterval(() => {
+        try {
+          this.store.pruneExpiredRequests?.(14);
+        } catch {
+          // Keep background retention sweeps non-fatal to the live daemon.
+        }
+      }, this.pruneIntervalMs);
+      if (typeof this.pruneTimer === "object" && this.pruneTimer !== null && "unref" in this.pruneTimer) {
+        (this.pruneTimer as NodeJS.Timeout).unref();
+      }
+    }
+    this.syncKeepAwake();
 
     this.bunServer = Bun.serve({
       hostname: this.host,
@@ -306,13 +342,18 @@ export class DaemonServer implements IDaemonServer {
         intervalMs: this.cloudSyncIntervalMs,
         fetchImpl: this.cloudFetchImpl,
         getBlockedOrigins: () => this.browser.listBlockedOrigins?.() ?? [],
+        onRemotePauseChange: () => {
+          this.syncKeepAwake();
+        },
+        onRemoteKeepAwakeChange: () => {
+          this.syncKeepAwake();
+        },
         onSecretRotated: async (newSecret) => {
-          try {
-            const backend = resolveKeychainBackend(this.homeDir);
-            backend.setSecret("relaySecret", newSecret);
-          } catch {
-            // Non-fatal if OS keychain is unavailable in headless/CI tests.
-          }
+          // Persist the rotated secret before rotating the live relay socket so a failed
+          // keychain write never leaves the relay silently diverged from persisted credentials.
+          const backend = this.keychainBackend ?? resolveKeychainBackend(this.homeDir, this.env);
+          backend.setSecret("relaySecret", newSecret);
+          this.relayClient?.replacePairingSecret(newSecret);
         },
       });
       this.cloudSyncCoordinator.start();
@@ -329,13 +370,20 @@ export class DaemonServer implements IDaemonServer {
       store: this.store,
       browser: this.browser,
       getRelayStatus: () => this.getRelayStatus(),
+      getKeepAwakeStatus: () => this.keepAwake.getStatus(),
+      onKeepAwakeChange: () => {
+        this.syncKeepAwake();
+      },
+      onPauseChange: () => {
+        this.syncKeepAwake();
+      },
       getCloudSyncStatus: () => {
         const status = this.getCloudSyncStatus();
         return status && { syncGap: status.syncGap, syncGapHint: status.syncGapHint };
       },
       onRequestStop: (stopOpts) =>
         this.onRequestStopHook
-          ? this.onRequestStopHook(stopOpts)
+          ? this.onRequestStopHook({ ...stopOpts, reason: "operator" })
           : this.stop({ stopBrowsers: stopOpts?.stopBrowsers ?? false }),
     });
 
@@ -351,9 +399,9 @@ export class DaemonServer implements IDaemonServer {
             decision: "allow",
             reasonCode: "IDLE_RSS_THRESHOLD",
           });
-          // Preserve detached Chromium processes so service supervision restarts the daemon in <100ms.
+          // Preserve detached Chromium processes so service supervision or standalone recycle restarts quickly.
           if (this.onRequestStopHook) {
-            await this.onRequestStopHook({ stopBrowsers: false });
+            await this.onRequestStopHook({ stopBrowsers: false, reason: "watchdog" });
           } else {
             await this.stop({ stopBrowsers: false });
           }
@@ -379,6 +427,11 @@ export class DaemonServer implements IDaemonServer {
 
     this.stoppingPromise = (async () => {
       try {
+        if (this.pruneTimer !== null) {
+          clearInterval(this.pruneTimer);
+          this.pruneTimer = null;
+        }
+
         if (this.rssWatchdog) {
           this.rssWatchdog.stop();
           this.rssWatchdog = null;
@@ -417,6 +470,7 @@ export class DaemonServer implements IDaemonServer {
           await this.browser.detachAll();
         }
       } finally {
+        this.keepAwake.release();
         this.stoppingPromise = null;
       }
     })();

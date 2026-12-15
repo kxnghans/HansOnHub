@@ -6,6 +6,7 @@ import type {
   PermissionTier,
   PortalAdapter,
   PortalAuditEvent,
+  PortalSettingKey,
   PortalSnapshot,
   PortalSubscriptionInfo,
   PortalUsageAnalytics,
@@ -132,7 +133,57 @@ function rememberAccountDirectory(email: string, username: string, label: string
   }
 }
 
-function emitPortalEvent(event: string, properties: Record<string, string | boolean>): void {
+type PortalTelemetryEvent =
+  | "portal_signed_in"
+  | "portal_tab_viewed"
+  | "portal_policy_saved"
+  | "portal_approval_decided"
+  | "portal_proposal_decided"
+  | "portal_pause_toggled"
+  | "portal_privacy_exported"
+  | "portal_privacy_purged"
+  | "portal_billing_started"
+  | "site_waitlist_submitted";
+
+export class StaleSessionError extends Error {
+  public readonly isStaleSession = true;
+
+  public constructor(message = "Session changed before request completed.") {
+    super(message);
+    this.name = "StaleSessionError";
+  }
+}
+
+function safeJsonParse(text: string): unknown {
+  if (!text) return null;
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+function mergeUniqueById(
+  primary: Array<Record<string, unknown>>,
+  secondary: Array<Record<string, unknown>>
+): Array<Record<string, unknown>> {
+  const seen = new Set<string>();
+  const out: Array<Record<string, unknown>> = [];
+  for (const row of [...primary, ...secondary]) {
+    const id = String(row.id ?? "");
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(row);
+  }
+  return out;
+}
+
+function emitPortalEvent(
+  event: PortalTelemetryEvent,
+  properties: Record<string, string | boolean>,
+  accountTelemetryEnabled: boolean | null
+): void {
+  if (accountTelemetryEnabled !== true) return;
   const host = window.location.hostname.toLowerCase();
   if (host === "127.0.0.1" || host === "localhost" || host === "::1") return;
   try {
@@ -228,9 +279,69 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   public readonly mode = "cloud" as const;
   private env: CloudEnvKey = getEnvKey();
   private session: StoredSession | null = loadStoredSession(this.env);
+  private sessionGeneration = 0;
+  private refreshPromises = new Map<number, Promise<StoredSession | null>>();
+  private accountTelemetryEnabled: boolean | null = null;
+  private prefillEmail: string | null = null;
 
-  private cfg() {
-    return CLOUD_ENVIRONMENTS[this.env];
+  public constructor() {
+    this.consumeAccountSwitchParams();
+  }
+
+  public getPrefillEmail(): string | null {
+    return this.prefillEmail;
+  }
+
+  private cfg(env: CloudEnvKey = this.env) {
+    return CLOUD_ENVIRONMENTS[env];
+  }
+
+  private emitEvent(
+    event: PortalTelemetryEvent,
+    properties: Record<string, string | boolean>
+  ): void {
+    emitPortalEvent(event, properties, this.accountTelemetryEnabled);
+  }
+
+  /* Honor ?switch=1 and ?account=<email> links from the marketing site account picker. */
+  private consumeAccountSwitchParams(): void {
+    const search = window.location?.search;
+    if (!search) return;
+    const params = new URLSearchParams(search);
+    const hasSwitch = params.get("switch") === "1" || params.get("switch") === "true";
+    const requestedAccount = params.get("account")?.trim() || null;
+    if (!hasSwitch && !requestedAccount) return;
+
+    if (hasSwitch) {
+      this.sessionGeneration += 1;
+      this.refreshPromises.clear();
+      this.accountTelemetryEnabled = null;
+      this.session = null;
+      saveStoredSession(this.env, null);
+      this.prefillEmail = requestedAccount;
+    } else if (requestedAccount) {
+      const currentEmail = this.session?.user?.email?.trim().toLowerCase() ?? null;
+      if (this.session && currentEmail !== requestedAccount.toLowerCase()) {
+        this.sessionGeneration += 1;
+        this.refreshPromises.clear();
+        this.accountTelemetryEnabled = null;
+        this.session = null;
+        saveStoredSession(this.env, null);
+      }
+      if (!this.session) {
+        this.prefillEmail = requestedAccount;
+      }
+    }
+
+    params.delete("switch");
+    params.delete("account");
+    const nextSearch = params.toString();
+    const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash || ""}`;
+    try {
+      window.history?.replaceState?.(null, "", nextUrl);
+    } catch {
+      // Ignore history restrictions.
+    }
   }
 
   private async hydrateOAuthHashIfPresent(): Promise<void> {
@@ -244,39 +355,163 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       return;
     }
     const refreshToken = params.get("refresh_token") || undefined;
-    const userRes = await fetch(`${this.cfg().url}/auth/v1/user`, {
+    const env = this.env;
+    const gen = this.sessionGeneration;
+    const cfg = this.cfg(env);
+    const userRes = await fetch(`${cfg.url}/auth/v1/user`, {
       headers: {
-        apikey: this.cfg().publishableKey,
+        apikey: cfg.publishableKey,
         Authorization: `Bearer ${accessToken}`,
       },
     });
+    if (this.sessionGeneration !== gen) {
+      return;
+    }
     if (userRes.ok) {
       const user = (await userRes.json()) as StoredSession["user"];
+      if (this.sessionGeneration !== gen) {
+        return;
+      }
+      this.sessionGeneration += 1;
+      this.refreshPromises.clear();
+      this.accountTelemetryEnabled = null;
+      this.prefillEmail = null;
       this.session = { access_token: accessToken, refresh_token: refreshToken, user };
-      saveStoredSession(this.env, this.session);
-      window.history.replaceState(null, "", `${window.location.pathname}#profiles`);
+      saveStoredSession(env, this.session);
+      window.history.replaceState(null, "", `${window.location.pathname}#workspace`);
     }
   }
 
-  private async supa<T>(path: string, init?: RequestInit): Promise<T> {
-    if (!this.session?.access_token) {
+  /* Single-flight refresh per session generation so concurrent 401s rotate once and retired envs never clobber active state. */
+  private refreshSessionOnce(
+    env: CloudEnvKey,
+    gen: number,
+    refreshToken: string
+  ): Promise<StoredSession | null> {
+    const existing = this.refreshPromises.get(gen);
+    if (existing) {
+      return existing;
+    }
+
+    const cfg = this.cfg(env);
+    const runRefresh = async (): Promise<StoredSession | null> => {
+      try {
+        const res = await fetch(`${cfg.url}/auth/v1/token?grant_type=refresh_token`, {
+          method: "POST",
+          headers: {
+            apikey: cfg.publishableKey,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ refresh_token: refreshToken }),
+        });
+        if (!res.ok) {
+          if (this.sessionGeneration === gen && this.session?.refresh_token === refreshToken) {
+            this.session = null;
+            this.accountTelemetryEnabled = null;
+            saveStoredSession(env, null);
+          }
+          return null;
+        }
+        const refreshed = (await res.json()) as StoredSession;
+        if (!refreshed?.access_token) {
+          if (this.sessionGeneration === gen && this.session?.refresh_token === refreshToken) {
+            this.session = null;
+            this.accountTelemetryEnabled = null;
+            saveStoredSession(env, null);
+          }
+          return null;
+        }
+        if (this.sessionGeneration !== gen) {
+          return null;
+        }
+        const merged: StoredSession = {
+          access_token: refreshed.access_token,
+          refresh_token: refreshed.refresh_token ?? refreshToken,
+          user: refreshed.user ?? this.session?.user,
+        };
+        this.session = merged;
+        saveStoredSession(env, merged);
+        return merged;
+      } catch {
+        return null;
+      }
+    };
+
+    const promise = runRefresh().finally(() => {
+      if (this.refreshPromises.get(gen) === promise) {
+        this.refreshPromises.delete(gen);
+      }
+    });
+
+    this.refreshPromises.set(gen, promise);
+    return promise;
+  }
+
+  private async supa<T>(
+    path: string,
+    init?: RequestInit,
+    hasRetried = false,
+    overrideSession?: StoredSession
+  ): Promise<T> {
+    const env = this.env;
+    const gen = this.sessionGeneration;
+    const session = overrideSession ?? this.session;
+    if (!session?.access_token) {
       throw new Error("Sign in required.");
     }
-    const res = await fetch(`${this.cfg().url}${path}`, {
+    const cfg = this.cfg(env);
+    const res = await fetch(`${cfg.url}${path}`, {
       ...init,
       headers: {
-        apikey: this.cfg().publishableKey,
-        Authorization: `Bearer ${this.session.access_token}`,
+        apikey: cfg.publishableKey,
+        Authorization: `Bearer ${session.access_token}`,
         "Content-Type": "application/json",
         ...(init?.headers ?? {}),
       },
     });
+    if (this.sessionGeneration !== gen) {
+      throw new StaleSessionError();
+    }
     const text = await res.text();
-    const data = text ? (JSON.parse(text) as unknown) : null;
+    if (this.sessionGeneration !== gen) {
+      throw new StaleSessionError();
+    }
+    const data = safeJsonParse(text);
     if (!res.ok) {
       if (res.status === 401) {
-        this.session = null;
-        saveStoredSession(this.env, null);
+        if (!hasRetried) {
+          // If a peer request already rotated the access token for this generation, retry directly without reusing the old refresh_token.
+          if (
+            this.sessionGeneration === gen &&
+            this.session?.access_token &&
+            this.session.access_token !== session.access_token
+          ) {
+            return this.supa<T>(path, init, true, this.session);
+          }
+          if (session.refresh_token) {
+            const refreshed = await this.refreshSessionOnce(env, gen, session.refresh_token);
+            if (this.sessionGeneration !== gen) {
+              throw new StaleSessionError();
+            }
+            if (refreshed?.access_token) {
+              return this.supa<T>(path, init, true, refreshed);
+            }
+          } else if (
+            this.sessionGeneration === gen &&
+            this.session?.access_token === session.access_token
+          ) {
+            this.session = null;
+            this.accountTelemetryEnabled = null;
+            saveStoredSession(env, null);
+          }
+        } else if (
+          this.sessionGeneration === gen &&
+          this.session?.access_token === session.access_token
+        ) {
+          this.session = null;
+          this.accountTelemetryEnabled = null;
+          saveStoredSession(env, null);
+        }
       }
       const msg =
         data && typeof data === "object" && "message" in data
@@ -287,10 +522,13 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     return data as T;
   }
 
-  private async detectAuthProviders(): Promise<{ googleEnabled: boolean; githubEnabled: boolean }> {
+  private async detectAuthProviders(
+    env: CloudEnvKey = this.env
+  ): Promise<{ googleEnabled: boolean; githubEnabled: boolean }> {
     try {
-      const res = await fetch(`${this.cfg().url}/auth/v1/settings`, {
-        headers: { apikey: this.cfg().publishableKey },
+      const cfg = this.cfg(env);
+      const res = await fetch(`${cfg.url}/auth/v1/settings`, {
+        headers: { apikey: cfg.publishableKey },
       });
       if (!res.ok) return { googleEnabled: false, githubEnabled: false };
       const settings = (await res.json()) as { external?: { google?: boolean; github?: boolean } };
@@ -304,6 +542,9 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   }
 
   public switchEnv(env: CloudEnvKey): void {
+    this.sessionGeneration += 1;
+    this.refreshPromises.clear();
+    this.accountTelemetryEnabled = null;
     this.env = env;
     try {
       window.sessionStorage.setItem(ENV_KEY, env);
@@ -314,21 +555,30 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   }
 
   public async signInWithPassword(email: string, password: string): Promise<void> {
-    const res = await fetch(`${this.cfg().url}/auth/v1/token?grant_type=password`, {
+    const env = this.env;
+    const gen = this.sessionGeneration;
+    const cfg = this.cfg(env);
+    const res = await fetch(`${cfg.url}/auth/v1/token?grant_type=password`, {
       method: "POST",
       headers: {
-        apikey: this.cfg().publishableKey,
+        apikey: cfg.publishableKey,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ email, password }),
     });
     const data = (await res.json()) as StoredSession & { error_description?: string; msg?: string };
+    if (this.sessionGeneration !== gen) {
+      throw new StaleSessionError();
+    }
     if (!res.ok || !data.access_token) {
       throw new Error(data.error_description || data.msg || "Sign-in failed.");
     }
+    this.sessionGeneration += 1;
+    this.refreshPromises.clear();
+    this.accountTelemetryEnabled = null;
+    this.prefillEmail = null;
     this.session = data;
-    saveStoredSession(this.env, data);
-    emitPortalEvent("portal_signed_in", { provider: "email" });
+    saveStoredSession(env, data);
   }
 
   public startOAuth(provider: "google" | "github"): void {
@@ -340,55 +590,89 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   }
 
   public async signOut(): Promise<void> {
+    this.sessionGeneration += 1;
+    this.refreshPromises.clear();
+    this.accountTelemetryEnabled = null;
+    this.prefillEmail = null;
     this.session = null;
     saveStoredSession(this.env, null);
   }
 
+  private signedOutSnapshot(
+    env: CloudEnvKey,
+    providers: { googleEnabled: boolean; githubEnabled: boolean }
+  ): PortalSnapshot {
+    return {
+      status: {
+        connected: false,
+        mode: "cloud",
+        version: "0.1.0-beta.4",
+        endpoint: "https://relay.hansonhub.dev/mcp",
+        paused: false,
+        telemetryEnabled: true,
+      },
+      auth: {
+        requiresSignIn: true,
+        email: null,
+        prefillEmail: this.prefillEmail,
+        env,
+        googleEnabled: providers.googleEnabled,
+        githubEnabled: providers.githubEnabled,
+      },
+      account: {
+        id: null,
+        email: null,
+        displayName: "",
+        username: "",
+        providers: [],
+        hasPassword: false,
+        createdAt: null,
+      },
+      subscription: emptySubscription(),
+      waitlist: [],
+      usageAnalytics: buildAnalyticsFromAudit([], 14),
+      nodes: [],
+      profiles: [],
+      profileDomains: [],
+      clients: [],
+      policies: [],
+      cascadeRules: [],
+      approvals: [],
+      proposals: [],
+      settingProposals: [],
+      blockedOrigins: [],
+      audit: [],
+    };
+  }
+
   public async loadSnapshot(): Promise<PortalSnapshot> {
     await this.hydrateOAuthHashIfPresent();
-    const providers = await this.detectAuthProviders();
+    const env = this.env;
+    const gen = this.sessionGeneration;
+    const providers = await this.detectAuthProviders(env);
+    if (this.sessionGeneration !== gen) {
+      throw new StaleSessionError();
+    }
 
     if (!this.session?.access_token) {
-      return {
-        status: {
-          connected: false,
-          mode: "cloud",
-          version: "0.1.0-beta.2",
-          endpoint: "https://relay.hansonhub.dev/mcp",
-          paused: false,
-          telemetryEnabled: true,
-        },
-        auth: {
-          requiresSignIn: true,
-          email: null,
-          env: this.env,
-          googleEnabled: providers.googleEnabled,
-          githubEnabled: providers.githubEnabled,
-        },
-        account: {
-          id: null,
-          email: null,
-          displayName: "",
-          username: "",
-          providers: [],
-          hasPassword: false,
-          createdAt: null,
-        },
-        subscription: emptySubscription(),
-        waitlist: [],
-        usageAnalytics: buildAnalyticsFromAudit([], 14),
-        nodes: [],
-        profiles: [],
-        profileDomains: [],
-        clients: [],
-        policies: [],
-        cascadeRules: [],
-        approvals: [],
-        proposals: [],
-        blockedOrigins: [],
-        audit: [],
-      };
+      return this.signedOutSnapshot(env, providers);
     }
+
+    // Non-fatally transition past-due pending rows to `expired` and prune >14d history before reading.
+    await this.supa("/rest/v1/rpc/sweep_expired_requests", {
+      method: "POST",
+      body: JSON.stringify({ p_retention_days: 14 }),
+    }).catch(() => undefined);
+
+    if (this.sessionGeneration !== gen) {
+      throw new StaleSessionError();
+    }
+    if (!this.session?.access_token) {
+      return this.signedOutSnapshot(env, providers);
+    }
+
+    const nowIsoEncoded = encodeURIComponent(new Date().toISOString());
+    const activeToken = this.session.access_token;
 
     const [
       authUser,
@@ -399,8 +683,12 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       clients,
       policies,
       cascadeRules,
-      approvals,
-      proposals,
+      pendingApprovalsRaw,
+      reviewedApprovalsRaw,
+      pendingProposalsRaw,
+      reviewedProposalsRaw,
+      pendingSettingProposalsRaw,
+      reviewedSettingProposalsRaw,
       blocked,
       audit,
       waitlistRaw,
@@ -416,28 +704,57 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         ).catch(() => [])
       ),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/nodes?select=id,name,platform,daemon_version,status,last_seen_at&order=created_at.desc"
-      ).catch(() => []),
+        "/rest/v1/nodes?select=id,name,platform,daemon_version,status,last_seen_at,keep_awake&order=created_at.desc"
+      ).catch(() =>
+        this.supa<Array<Record<string, unknown>>>(
+          "/rest/v1/nodes?select=id,name,platform,daemon_version,status,last_seen_at&order=created_at.desc"
+        ).catch(() => [])
+      ),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/node_profiles?select=node_id,profile_id,display_name,health_status&order=updated_at.desc"
-      ).catch(() => []),
+        "/rest/v1/node_profiles?select=node_id,profile_id,display_name,health_status,auto_launch,staging_enabled&order=updated_at.desc"
+      ).catch(() =>
+        this.supa<Array<Record<string, unknown>>>(
+          "/rest/v1/node_profiles?select=node_id,profile_id,display_name,health_status&order=updated_at.desc"
+        ).catch(() => [])
+      ),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/node_profile_domains?select=node_id,profile_id,origin,auth_state,last_seen_at&order=updated_at.desc&limit=200"
+        "/rest/v1/node_profile_domains?select=node_id,profile_id,origin,auth_state,last_seen_at&order=updated_at.desc&limit=500"
       ).catch(() => []),
       this.supa<Array<Record<string, unknown>>>(
         "/rest/v1/node_clients?select=node_id,client_id,name,scope_mode,revoked_at&order=updated_at.desc"
       ).catch(() => []),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/node_policies?select=id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,revoked_at&order=updated_at.desc&limit=200"
+        "/rest/v1/node_policies?select=id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,revoked_at&order=updated_at.desc&limit=500"
       ).catch(() => []),
       this.supa<Array<Record<string, unknown>>>(
         "/rest/v1/policy_cascade_rules?select=id,scope_level,node_id,profile_id,origin,action_category,tier,locked,note,revoked_at&revoked_at=is.null&order=updated_at.desc"
       ).catch(() => []),
+      // Query unexpired pending rows separately so newer reviewed history never crowds them out.
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,expires_at&order=created_at.desc&limit=50"
+        `/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
       ).catch(() => []),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,reason,status,expires_at&order=created_at.desc&limit=50"
+        "/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,expires_at&status=neq.pending&order=created_at.desc&limit=50"
+      ).catch(() => []),
+      this.supa<Array<Record<string, unknown>>>(
+        `/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,decided_tier,reason,status,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
+      ).catch(() =>
+        this.supa<Array<Record<string, unknown>>>(
+          `/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,reason,status,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
+        ).catch(() => [])
+      ),
+      this.supa<Array<Record<string, unknown>>>(
+        "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,decided_tier,reason,status,expires_at&status=neq.pending&order=created_at.desc&limit=50"
+      ).catch(() =>
+        this.supa<Array<Record<string, unknown>>>(
+          "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,reason,status,expires_at&status=neq.pending&order=created_at.desc&limit=50"
+        ).catch(() => [])
+      ),
+      this.supa<Array<Record<string, unknown>>>(
+        `/rest/v1/setting_change_requests?select=id,node_id,client_id,setting,profile_id,requested_value,reason,status,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
+      ).catch(() => []),
+      this.supa<Array<Record<string, unknown>>>(
+        "/rest/v1/setting_change_requests?select=id,node_id,client_id,setting,profile_id,requested_value,reason,status,expires_at&status=neq.pending&order=created_at.desc&limit=50"
       ).catch(() => []),
       this.supa<Array<Record<string, unknown>>>(
         "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,hit_count,last_seen_at&order=last_seen_at.desc&limit=50"
@@ -466,13 +783,29 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         body: JSON.stringify({ p_days: 14 }),
       }).catch(() => null),
       fetch("/api/billing/subscription", {
-        headers: { Authorization: `Bearer ${this.session.access_token}` },
+        headers: { Authorization: `Bearer ${activeToken}` },
       })
         .then((r) => (r.ok ? (r.json() as Promise<PortalSubscriptionInfo>) : null))
         .catch(() => null),
     ]);
 
-    const account = accounts[0] ?? {};
+    if (this.sessionGeneration !== gen) {
+      throw new StaleSessionError();
+    }
+    if (!this.session?.access_token) {
+      return this.signedOutSnapshot(env, providers);
+    }
+
+    const approvals = mergeUniqueById(pendingApprovalsRaw, reviewedApprovalsRaw);
+    const proposals = mergeUniqueById(pendingProposalsRaw, reviewedProposalsRaw);
+    const settingProposals = mergeUniqueById(pendingSettingProposalsRaw, reviewedSettingProposalsRaw);
+
+    const accountRow = accounts[0];
+    this.accountTelemetryEnabled =
+      accountRow && typeof accountRow.telemetry_enabled === "boolean"
+        ? accountRow.telemetry_enabled
+        : null;
+    const account = accountRow ?? {};
     const anyOnline = nodes.some((n) => n.status === "online");
     const email = authUser?.email ?? this.session.user?.email ?? null;
     const identityProviders = Array.from(
@@ -536,7 +869,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       status: {
         connected: anyOnline,
         mode: "cloud",
-        version: "0.1.0-beta.2",
+        version: "0.1.0-beta.4",
         endpoint: "https://relay.hansonhub.dev/mcp",
         paused: account.nodes_paused === true,
         telemetryEnabled: account.telemetry_enabled !== false,
@@ -557,7 +890,8 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       auth: {
         requiresSignIn: false,
         email,
-        env: this.env,
+        prefillEmail: null,
+        env,
         googleEnabled: providers.googleEnabled,
         githubEnabled: providers.githubEnabled,
       },
@@ -603,12 +937,15 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         status: String(n.status || "offline"),
         transport: "HansOn Relay",
         lastSeenAt: typeof n.last_seen_at === "string" ? n.last_seen_at : null,
+        keepAwake: n.keep_awake === true,
       })),
       profiles: profiles.map((p) => ({
         id: String(p.profile_id),
         nodeId: String(p.node_id),
         name: String(p.display_name || p.profile_id),
         healthStatus: String(p.health_status || "unknown"),
+        autoLaunch: p.auto_launch === true,
+        stagingEnabled: p.staging_enabled === true,
       })),
       profileDomains: profileDomains.map((d) => ({
         nodeId: String(d.node_id),
@@ -664,9 +1001,24 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         origin: String(pr.origin),
         actionCategory: typeof pr.action_category === "string" ? pr.action_category : null,
         requestedTier: pr.requested_tier as PermissionTier,
+        decidedTier:
+          pr.decided_tier === "auto" || pr.decided_tier === "ask" || pr.decided_tier === "block"
+            ? pr.decided_tier
+            : null,
         reason: String(pr.reason),
         status: String(pr.status),
         expiresAt: String(pr.expires_at),
+      })),
+      settingProposals: settingProposals.map((sp) => ({
+        id: String(sp.id),
+        nodeId: typeof sp.node_id === "string" ? sp.node_id : null,
+        clientId: String(sp.client_id),
+        setting: sp.setting as PortalSettingKey,
+        profileId: typeof sp.profile_id === "string" ? sp.profile_id : null,
+        requestedValue: sp.requested_value === true,
+        reason: String(sp.reason ?? ""),
+        status: String(sp.status),
+        expiresAt: String(sp.expires_at),
       })),
       blockedOrigins: blocked.map((b) => ({
         nodeId: String(b.node_id),
@@ -685,14 +1037,18 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       method: "POST",
       body: JSON.stringify({ p_paused: paused }),
     });
-    emitPortalEvent("portal_pause_toggled", { paused });
+    this.emitEvent("portal_pause_toggled", { paused });
   }
 
   public async setTelemetryEnabled(enabled: boolean): Promise<void> {
+    const gen = this.sessionGeneration;
     await this.supa("/rest/v1/rpc/set_operator_telemetry_enabled", {
       method: "POST",
       body: JSON.stringify({ p_enabled: enabled }),
     });
+    if (this.sessionGeneration === gen) {
+      this.accountTelemetryEnabled = enabled;
+    }
     try {
       if (!enabled) {
         window.localStorage.setItem("hansonhub.telemetry.opt_out", "1");
@@ -763,7 +1119,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       }),
     });
     writeCachedWaitlist(email, planTier, "join");
-    emitPortalEvent("portal_waitlist_joined", { plan_tier: planTier });
+    this.emitEvent("site_waitlist_submitted", { plan_tier: planTier });
   }
 
   public async leaveWaitlist(planTier: "cloud" | "team"): Promise<void> {
@@ -809,23 +1165,29 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     nodeId?: string;
   }): Promise<void> {
     if (!params.nodeId) throw new Error("Select a paired machine before granting an origin.");
-    const id = `cloud_${crypto.randomUUID().slice(0, 12)}`;
-    await this.supa("/rest/v1/node_policies", {
+    await this.supa("/rest/v1/rpc/upsert_node_policy_tier", {
       method: "POST",
-      headers: { Prefer: "resolution=merge-duplicates" },
       body: JSON.stringify({
-        id,
-        node_id: params.nodeId,
-        client_id: params.clientId,
-        profile_id: params.profileId,
-        origin: params.origin,
-        read_allowed: true,
-        interact_mode: params.interactMode,
-        source: "cloud",
-        revoked_at: null,
+        p_node_id: params.nodeId,
+        p_client_id: params.clientId,
+        p_profile_id: params.profileId,
+        p_origin: params.origin,
+        p_interact_mode: params.interactMode,
+        p_read_allowed: params.interactMode !== "deny",
       }),
     });
-    emitPortalEvent("portal_policy_saved", { scope_level: "origin", tier: params.interactMode });
+    this.emitEvent("portal_policy_saved", { scope_level: "origin", tier: params.interactMode });
+  }
+
+  public async updatePolicyTier(params: {
+    clientId: string;
+    profileId: string;
+    origin: string;
+    interactMode: "deny" | "approve" | "allow";
+    nodeId?: string;
+    existingPolicyId?: string;
+  }): Promise<void> {
+    await this.grantOrigin(params);
   }
 
   public async revokePolicy(policyId: string): Promise<void> {
@@ -860,7 +1222,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         note: input.note || null,
       }),
     });
-    emitPortalEvent("portal_policy_saved", { scope_level: input.scopeLevel, tier: input.tier });
+    this.emitEvent("portal_policy_saved", { scope_level: input.scopeLevel, tier: input.tier });
   }
 
   public async revokeCascadeRule(ruleId: string): Promise<void> {
@@ -872,22 +1234,80 @@ export class CloudSupabaseAdapter implements PortalAdapter {
 
   public async decideApproval(approvalId: string, decision: "approved" | "denied"): Promise<void> {
     const nowIso = new Date().toISOString();
-    await this.supa(
-      `/rest/v1/approval_requests?id=eq.${encodeURIComponent(approvalId)}&status=eq.pending&expires_at=gt.${encodeURIComponent(nowIso)}`,
+    const rows = await this.supa<Array<{ id?: string; status?: string }>>(
+      `/rest/v1/approval_requests?id=eq.${encodeURIComponent(approvalId)}&status=eq.pending&expires_at=gt.${encodeURIComponent(nowIso)}&select=id,status`,
       {
         method: "PATCH",
+        headers: { Prefer: "return=representation" },
         body: JSON.stringify({ status: decision, decided_at: nowIso }),
       }
     );
-    emitPortalEvent("portal_approval_decided", { decision });
+    if (
+      !Array.isArray(rows) ||
+      rows.length !== 1 ||
+      rows[0]?.id !== approvalId ||
+      rows[0]?.status !== decision
+    ) {
+      throw new Error("This approval is no longer pending.");
+    }
+    this.emitEvent("portal_approval_decided", { decision });
   }
 
-  public async decideProposal(proposalId: string, decision: "approved" | "denied"): Promise<void> {
+  public async decideProposal(
+    proposalId: string,
+    decision: "approved" | "denied",
+    grantedTier?: PermissionTier
+  ): Promise<void> {
     await this.supa("/rest/v1/rpc/decide_policy_change_request", {
       method: "POST",
-      body: JSON.stringify({ p_request_id: proposalId, p_decision: decision }),
+      body: JSON.stringify({
+        p_request_id: proposalId,
+        p_decision: decision,
+        p_granted_tier: grantedTier ?? null,
+      }),
     });
-    emitPortalEvent("portal_proposal_decided", { decision });
+    this.emitEvent("portal_proposal_decided", { decision });
+  }
+
+  public async decideSettingProposal(
+    proposalId: string,
+    decision: "approved" | "denied"
+  ): Promise<void> {
+    await this.supa("/rest/v1/rpc/decide_setting_change_request", {
+      method: "POST",
+      body: JSON.stringify({
+        p_request_id: proposalId,
+        p_decision: decision,
+      }),
+    });
+    this.emitEvent("portal_proposal_decided", { decision });
+  }
+
+  public async setProfileControls(
+    nodeId: string | undefined,
+    profileId: string,
+    patch: { autoLaunch?: boolean; stagingEnabled?: boolean }
+  ): Promise<void> {
+    if (!nodeId) throw new Error("Paired machine not found.");
+    await this.supa("/rest/v1/rpc/set_profile_controls", {
+      method: "POST",
+      body: JSON.stringify({
+        p_node_id: nodeId,
+        p_profile_id: profileId,
+        p_auto_launch: patch.autoLaunch ?? null,
+        p_staging_enabled: patch.stagingEnabled ?? null,
+      }),
+    });
+  }
+
+  public async setNodeKeepAwake(nodeId: string, keepAwake: boolean): Promise<void> {
+    await this.supa("/rest/v1/rpc/set_node_keep_awake", {
+      method: "POST",
+      body: JSON.stringify({
+        p_node_id: nodeId,
+        p_keep_awake: keepAwake,
+      }),
+    });
   }
 
   public async exportPrivacyData(): Promise<unknown> {
@@ -895,7 +1315,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       method: "POST",
       body: JSON.stringify({}),
     });
-    emitPortalEvent("portal_privacy_exported", {});
+    this.emitEvent("portal_privacy_exported", {});
     return res;
   }
 
@@ -904,7 +1324,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       method: "POST",
       body: JSON.stringify({}),
     });
-    emitPortalEvent("portal_privacy_purged", {});
+    this.emitEvent("portal_privacy_purged", {});
   }
 
   public async openBillingCheckout(): Promise<string> {
@@ -919,7 +1339,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     });
     const data = (await res.json()) as { url?: string; error?: string };
     if (!res.ok || !data.url) throw new Error(data.error || "Unable to open Stripe Checkout.");
-    emitPortalEvent("portal_billing_started", { plan_tier: "relay" });
+    this.emitEvent("portal_billing_started", { plan_tier: "relay" });
     return data.url;
   }
 
@@ -954,7 +1374,6 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     });
     const data = (await res.json()) as PortalSubscriptionInfo & { error?: string };
     if (!res.ok) throw new Error(data.error || "Unable to update subscription.");
-    emitPortalEvent("portal_subscription_updated", { action: input.action });
     return data;
   }
 }

@@ -3,6 +3,7 @@ import {
   CLOUD_DISPLAY_NAME_MAX_CHARS,
   CLOUD_NODE_NAME_MAX_CHARS,
   CloudMetadataSnapshotSchema,
+  CloudNodeClientSnapshotSchema,
   SNAPSHOT_LIMITS,
   type CloudActionType,
   type CloudApprovalSnapshot,
@@ -10,19 +11,31 @@ import {
   type CloudAuditEventSnapshot,
   type CloudBlockedOriginSnapshot,
   type CloudMetadataSnapshot,
+  type CloudNodeClientSnapshot,
   type CloudNodePolicySnapshot,
   type CloudNodeProfileSnapshot,
   type CloudNodeStatus,
   type CloudProfileHealthStatus,
 } from "../contracts/cloud";
-import { HansonError, parseCanonicalOrigin } from "../contracts/schemas";
 import type {
+  PolicyChangeRequestRecord,
+  SettingChangeRequestRecord,
+  SettingChangeTarget,
+} from "../contracts/policy-cascade";
+import { HansonError, SafeIdentifierSchema, parseCanonicalOrigin } from "../contracts/schemas";
+import type {
+  ActionCategory,
   ApprovalStatus,
   AuditDecision,
+  ClientScopeMode,
   InteractActionType,
   InteractMode,
+  PermissionTier,
 } from "../contracts/types";
 import { redactSensitiveValue } from "../core/redaction";
+
+export const CLOUD_HISTORY_RETENTION_DAYS = 14;
+const MS_PER_DAY = 86_400_000;
 
 const EMBEDDED_URL_PATTERN = /\b(?:https?|wss?):\/\/[^\s"'<>]+/gi;
 
@@ -43,6 +56,8 @@ export interface RawCloudProfileInput {
   name?: string;
   healthStatus?: CloudProfileHealthStatus;
   lastHealthCheckAt?: string | null;
+  autoLaunch?: boolean;
+  stagingEnabled?: boolean;
 }
 
 export interface RawCloudPolicyInput {
@@ -67,8 +82,43 @@ export interface RawCloudApprovalInput {
   /** Accepted for local compatibility; replaced with a fixed action label before cloud upload. */
   targetSummary?: string;
   status: ApprovalStatus;
+  createdAt?: string | null;
   expiresAt: string;
   decidedAt?: string | null;
+}
+
+export interface RawCloudClientInput {
+  id: string;
+  name: string;
+  scopeMode?: ClientScopeMode;
+  revokedAt?: string | null;
+}
+
+export interface SanitizedPolicyChangeRequestRow {
+  id: string;
+  node_id: string;
+  client_id: string;
+  profile_id: string;
+  origin: string;
+  action_category: ActionCategory | null;
+  requested_tier: PermissionTier;
+  reason: string;
+  status: "pending" | "expired";
+  expires_at: string;
+  decided_at: null;
+}
+
+export interface SanitizedSettingChangeRequestRow {
+  id: string;
+  node_id: string;
+  client_id: string;
+  setting: SettingChangeTarget;
+  profile_id: string | null;
+  requested_value: boolean;
+  reason: string;
+  status: "pending" | "expired";
+  expires_at: string;
+  decided_at: null;
 }
 
 export interface RawCloudAuditEventInput {
@@ -202,6 +252,164 @@ function normalizeRequiredIsoTimestamp(value: string): string {
 }
 
 /**
+ * Match the 14-day retention boundary used by local SQLite pruning and hosted `sweep_node_expired_requests`:
+ * pending rows are always eligible; terminal rows older than `retentionDays` are excluded so a long-running
+ * node never re-publishes pruned history (`HH-38` / `HC-16`).
+ */
+export function isWithinCloudHistoryRetention(
+  record: {
+    status: string;
+    decidedAt?: string | null;
+    expiresAt?: string | null;
+    createdAt?: string | null;
+  },
+  options?: { nowMs?: number; retentionDays?: number }
+): boolean {
+  if (record.status === "pending") {
+    return true;
+  }
+  const referenceTimestamp = record.decidedAt ?? record.expiresAt ?? record.createdAt ?? null;
+  if (!referenceTimestamp) {
+    return false;
+  }
+  const referenceMs = Date.parse(referenceTimestamp);
+  if (!Number.isFinite(referenceMs)) {
+    return false;
+  }
+  const safeDays = Math.max(
+    1,
+    Math.min(Math.floor(options?.retentionDays ?? CLOUD_HISTORY_RETENTION_DAYS), 90)
+  );
+  const cutoffMs = (options?.nowMs ?? Date.now()) - safeDays * MS_PER_DAY;
+  return referenceMs >= cutoffMs;
+}
+
+/**
+ * Filter out terminal approvals past the 14-day retention cutoff and build whitelisted,
+ * fixed-summary `CloudApprovalSnapshot` rows with zero selectors or action hashes.
+ */
+export function buildSanitizedApprovals(
+  approvals: readonly RawCloudApprovalInput[],
+  options?: { nowMs?: number; retentionDays?: number; limit?: number }
+): CloudApprovalSnapshot[] {
+  const limit = Math.max(1, Math.floor(options?.limit ?? SNAPSHOT_LIMITS.approvals));
+  return approvals
+    .filter((approval) => isWithinCloudHistoryRetention(approval, options))
+    .slice(0, limit)
+    .map((approval) => {
+      const normalizedAction = normalizeCloudActionType(approval.actionType);
+      return {
+        id: approval.id.trim(),
+        clientId: approval.clientId.trim(),
+        profileId: approval.profileId.trim(),
+        origin: parseCanonicalOrigin(approval.origin),
+        actionType: normalizedAction,
+        // Never forward raw CSS selectors, form values, or unkeyed action hashes to cloud storage.
+        targetSummary: buildCloudApprovalSummary(normalizedAction),
+        status: approval.status,
+        expiresAt: normalizeRequiredIsoTimestamp(approval.expiresAt),
+        decidedAt: normalizeOptionalIsoTimestamp(approval.decidedAt),
+      };
+    });
+}
+
+/**
+ * Filter pending or within-retention expired policy change requests and return sanitized
+ * PostgREST rows for `POST/policy_change_requests` (`HH-38` / `HC-16`).
+ */
+export function buildSanitizedPolicyChangeRequests(
+  proposals: readonly PolicyChangeRequestRecord[],
+  nodeId: string,
+  options?: { nowMs?: number; retentionDays?: number; limit?: number }
+): SanitizedPolicyChangeRequestRow[] {
+  const safeNodeId = SafeIdentifierSchema.parse(nodeId);
+  const limit = Math.max(1, Math.floor(options?.limit ?? 200));
+  return proposals
+    .filter(
+      (proposal): proposal is PolicyChangeRequestRecord & { status: "pending" | "expired" } =>
+        (proposal.status === "pending" || proposal.status === "expired") &&
+        isWithinCloudHistoryRetention(proposal, options)
+    )
+    .slice(0, limit)
+    .map((proposal) => ({
+      id: proposal.id.trim(),
+      node_id: safeNodeId,
+      client_id: proposal.clientId.trim(),
+      profile_id: proposal.profileId.trim(),
+      origin: parseCanonicalOrigin(proposal.origin),
+      action_category: proposal.actionCategory,
+      requested_tier: proposal.requestedTier,
+      reason: sanitizeBoundedText(proposal.reason, 240, "Agent policy change request"),
+      status: proposal.status,
+      expires_at: normalizeRequiredIsoTimestamp(proposal.expiresAt),
+      decided_at: null,
+    }));
+}
+
+/**
+ * Filter pending or within-retention expired setting change requests and return sanitized
+ * PostgREST rows for `POST/setting_change_requests` (`HH-38` / `HC-16`).
+ */
+export function buildSanitizedSettingChangeRequests(
+  proposals: readonly SettingChangeRequestRecord[],
+  nodeId: string,
+  options?: { nowMs?: number; retentionDays?: number; limit?: number }
+): SanitizedSettingChangeRequestRow[] {
+  const safeNodeId = SafeIdentifierSchema.parse(nodeId);
+  const limit = Math.max(1, Math.floor(options?.limit ?? 200));
+  return proposals
+    .filter(
+      (proposal): proposal is SettingChangeRequestRecord & { status: "pending" | "expired" } =>
+        (proposal.status === "pending" || proposal.status === "expired") &&
+        isWithinCloudHistoryRetention(proposal, options)
+    )
+    .slice(0, limit)
+    .map((proposal) => ({
+      id: proposal.id.trim(),
+      node_id: safeNodeId,
+      client_id: proposal.clientId.trim(),
+      setting: proposal.setting,
+      profile_id: proposal.profileId ? proposal.profileId.trim() : null,
+      requested_value: Boolean(proposal.requestedValue),
+      reason: sanitizeBoundedText(proposal.reason, 240, "Agent setting change request"),
+      status: proposal.status,
+      expires_at: normalizeRequiredIsoTimestamp(proposal.expiresAt),
+      decided_at: null,
+    }));
+}
+
+/**
+ * Build strictly whitelisted client metadata rows for `POST/node_clients` (`HC-15`).
+ * Emits ONLY `node_id`, `client_id`, `name`, `scope_mode`, and `revoked_at` — never token hashes or bearer secrets.
+ */
+export function buildSanitizedNodeClients(
+  clients: readonly RawCloudClientInput[],
+  nodeId: string,
+  options?: { limit?: number }
+): CloudNodeClientSnapshot[] {
+  const safeNodeId = SafeIdentifierSchema.parse(nodeId);
+  const limit = Math.max(1, Math.floor(options?.limit ?? 500));
+  return clients.slice(0, limit).map((client) => {
+    const clientId = client.id.trim();
+    const candidate = {
+      node_id: safeNodeId,
+      client_id: clientId,
+      name: sanitizeBoundedText(client.name, CLOUD_DISPLAY_NAME_MAX_CHARS, clientId || "client"),
+      scope_mode: client.scopeMode ?? "none",
+      revoked_at: normalizeOptionalIsoTimestamp(client.revokedAt),
+    };
+    const parsed = CloudNodeClientSnapshotSchema.safeParse(candidate);
+    if (!parsed.success) {
+      const firstIssue = parsed.error.issues[0];
+      const pathLabel = firstIssue?.path.join(".") || "client";
+      const reason = firstIssue?.message ?? "Invalid cloud client snapshot";
+      throw new HansonError("VALIDATION_ERROR", redactSensitiveValue(`${pathLabel}: ${reason}`));
+    }
+    return parsed.data;
+  });
+}
+
+/**
  * Outbound data-boundary firewall for Phase 2 cloud synchronization.
  * Constructs a brand-new whitelisted `CloudMetadataSnapshot` containing ONLY:
  * - canonical origins (paths, queries, fragments stripped; credentials rejected)
@@ -224,6 +432,8 @@ export function sanitizeControlPlaneSnapshot(
       ),
       healthStatus: profile.healthStatus ?? "unknown",
       lastHealthCheckAt: normalizeOptionalIsoTimestamp(profile.lastHealthCheckAt),
+      autoLaunch: profile.autoLaunch === true,
+      stagingEnabled: profile.stagingEnabled === true,
     };
   });
 
@@ -238,20 +448,14 @@ export function sanitizeControlPlaneSnapshot(
     revokedAt: normalizeOptionalIsoTimestamp(policy.revokedAt),
   }));
 
-  const approvals: CloudApprovalSnapshot[] = (input.approvals ?? []).slice(0, SNAPSHOT_LIMITS.approvals).map((approval) => {
-    const normalizedAction = normalizeCloudActionType(approval.actionType);
-    return {
-      id: approval.id.trim(),
-      clientId: approval.clientId.trim(),
-      profileId: approval.profileId.trim(),
-      origin: parseCanonicalOrigin(approval.origin),
-      actionType: normalizedAction,
-      // Never forward raw CSS selectors, form values, or unkeyed action hashes to cloud storage.
-      targetSummary: buildCloudApprovalSummary(normalizedAction),
-      status: approval.status,
-      expiresAt: normalizeRequiredIsoTimestamp(approval.expiresAt),
-      decidedAt: normalizeOptionalIsoTimestamp(approval.decidedAt),
-    };
+  const syncedAt = input.syncedAt
+    ? normalizeRequiredIsoTimestamp(input.syncedAt)
+    : new Date().toISOString();
+  const referenceNowMs = Date.parse(syncedAt);
+
+  const approvals: CloudApprovalSnapshot[] = buildSanitizedApprovals(input.approvals ?? [], {
+    nowMs: referenceNowMs,
+    limit: SNAPSHOT_LIMITS.approvals,
   });
 
   const auditEvents: CloudAuditEventSnapshot[] = (input.auditEvents ?? [])
@@ -294,7 +498,7 @@ export function sanitizeControlPlaneSnapshot(
     platform: sanitizeBoundedText(input.platform, 32, process.platform),
     daemonVersion: sanitizeBoundedText(input.daemonVersion, 32, "0.1.0"),
     status: input.status ?? "online",
-    syncedAt: input.syncedAt ? normalizeRequiredIsoTimestamp(input.syncedAt) : new Date().toISOString(),
+    syncedAt,
     profiles,
     policies,
     approvals,
@@ -333,9 +537,17 @@ export function chunkSnapshotItems<T>(items: readonly T[] | undefined, pageSize:
 export function buildPaginatedCloudSnapshots(
   input: RawControlPlaneSnapshotInput
 ): CloudMetadataSnapshot[] {
+  const syncedAt = input.syncedAt
+    ? normalizeRequiredIsoTimestamp(input.syncedAt)
+    : new Date().toISOString();
+  const referenceNowMs = Date.parse(syncedAt);
+  const eligibleApprovals = (input.approvals ?? []).filter((approval) =>
+    isWithinCloudHistoryRetention(approval, { nowMs: referenceNowMs })
+  );
+
   const profilePages = chunkSnapshotItems(input.profiles, SNAPSHOT_LIMITS.profiles);
   const policyPages = chunkSnapshotItems(input.policies, SNAPSHOT_LIMITS.policies);
-  const approvalPages = chunkSnapshotItems(input.approvals, SNAPSHOT_LIMITS.approvals);
+  const approvalPages = chunkSnapshotItems(eligibleApprovals, SNAPSHOT_LIMITS.approvals);
   const auditPages = chunkSnapshotItems(input.auditEvents, 500);
   const blockedPages =
     input.blockedOrigins !== undefined
@@ -360,7 +572,7 @@ export function buildPaginatedCloudSnapshots(
         platform: input.platform,
         daemonVersion: input.daemonVersion,
         status: input.status,
-        syncedAt: input.syncedAt,
+        syncedAt,
         profiles: profilePages[page] ?? [],
         policies: policyPages[page] ?? [],
         approvals: approvalPages[page] ?? [],

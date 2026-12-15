@@ -1,4 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { formatHelp, parseCliArgs } from "../../../src/cli/args";
+import { runCliCommand } from "../../../src/cli/commands";
 import { formatCloudStatus } from "../../../src/cli/format";
 import {
   buildCloudStatus,
@@ -6,6 +11,27 @@ import {
   resolveCloudConfig,
 } from "../../../src/cloud/config";
 import { HansonError } from "../../../src/contracts/schemas";
+
+const tempDirs: string[] = [];
+const activeServers: Array<{ stop(closeActiveConnections?: boolean): void }> = [];
+
+function createTempHome(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hanson-cloud-cli-test-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (activeServers.length > 0) {
+    activeServers.pop()?.stop(true);
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
 
 function buildFakeJwt(payload: Record<string, unknown>): string {
   const encode = (obj: Record<string, unknown>): string =>
@@ -187,5 +213,134 @@ describe("cloud config resolution", () => {
     expect(humanOutput).not.toContain(anonKeySentinel);
     expect(humanOutput).not.toContain("\u2014");
     expect(guestHuman).not.toContain("\u2014");
+  });
+
+  test("parses hansonhub cloud status flags and enforces zero-network boundaries for Guest Mode and non-check Connected Mode", async () => {
+    expect(parseCliArgs(["cloud", "status"])).toEqual({
+      command: "cloud",
+      subcommand: "status",
+      json: false,
+      check: false,
+    });
+    expect(parseCliArgs(["cloud", "status", "--json", "--check"])).toEqual({
+      command: "cloud",
+      subcommand: "status",
+      json: true,
+      check: true,
+    });
+    expect(parseCliArgs(["cloud", "--help"])).toEqual({ command: "help" });
+    expect(formatHelp()).toContain("hansonhub cloud status");
+
+    for (const invalid of [
+      ["cloud", "unknown"],
+      ["cloud", "status", "extra"],
+      ["cloud", "status", "--bad-flag"],
+    ]) {
+      let caught: unknown = null;
+      try {
+        parseCliArgs(invalid);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(HansonError);
+      expect((caught as HansonError).code).toBe("VALIDATION_ERROR");
+    }
+
+    const homeDir = createTempHome();
+    let serverHits = 0;
+    let respondHealthy = true;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        serverHits += 1;
+        if (new URL(request.url).pathname === "/auth/v1/health") {
+          if (respondHealthy) {
+            return Response.json({ name: "GoTrue", version: "v2.199.0" });
+          }
+          return new Response("Service Unavailable", { status: 503 });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+    activeServers.push(server);
+
+    // Guest Mode even with --check must make zero outbound requests and exit 0.
+    const guestLines: string[] = [];
+    const guestExit = await runCliCommand(parseCliArgs(["cloud", "status", "--json", "--check"]), {
+      homeDir,
+      env: {},
+      stdout: (line) => guestLines.push(line),
+    });
+    expect(guestExit).toBe(0);
+    expect(serverHits).toBe(0);
+    expect(JSON.parse(guestLines.join("\n"))).toMatchObject({
+      mode: "guest",
+      configured: false,
+      anonKeyConfigured: false,
+      reachable: null,
+    });
+
+    const anonKeySentinel = "sb_publishable_CLI_SECRET_SENTINEL_112233";
+    const connectedEnv: NodeJS.ProcessEnv = {
+      HANSONHUB_SUPABASE_URL: `http://127.0.0.1:${server.port}`,
+      HANSONHUB_SUPABASE_ANON_KEY: anonKeySentinel,
+      HANSONHUB_CLOUD_NODE_ID: "node-cli-test",
+    };
+
+    // Connected Mode WITHOUT --check must make zero outbound requests and report reachable: null.
+    const noCheckLines: string[] = [];
+    const noCheckExit = await runCliCommand(parseCliArgs(["cloud", "status", "--json"]), {
+      homeDir,
+      env: connectedEnv,
+      stdout: (line) => noCheckLines.push(line),
+    });
+    expect(noCheckExit).toBe(0);
+    expect(serverHits).toBe(0);
+    expect(JSON.parse(noCheckLines.join("\n"))).toMatchObject({
+      mode: "connected",
+      reachable: null,
+    });
+
+    // Connected Mode WITH --check probes endpoint once, exits 0, and never leaks anon key.
+    const connectedLines: string[] = [];
+    const connectedExit = await runCliCommand(
+      parseCliArgs(["cloud", "status", "--json", "--check"]),
+      {
+        homeDir,
+        env: connectedEnv,
+        stdout: (line) => connectedLines.push(line),
+      }
+    );
+    expect(connectedExit).toBe(0);
+    expect(serverHits).toBe(1);
+    const connectedRaw = connectedLines.join("\n");
+    expect(connectedRaw).not.toContain(anonKeySentinel);
+    expect(JSON.parse(connectedRaw)).toMatchObject({
+      mode: "connected",
+      supabaseOrigin: `http://127.0.0.1:${server.port}`,
+      anonKeyConfigured: true,
+      reachable: true,
+      nodeId: "node-cli-test",
+    });
+
+    // Failed connected probe must exit 1 with reachable: false and zero key leakage.
+    respondHealthy = false;
+    const failedLines: string[] = [];
+    const failedExit = await runCliCommand(
+      parseCliArgs(["cloud", "status", "--json", "--check"]),
+      {
+        homeDir,
+        env: connectedEnv,
+        stdout: (line) => failedLines.push(line),
+      }
+    );
+    expect(failedExit).toBe(1);
+    expect(serverHits).toBe(2);
+    const failedRaw = failedLines.join("\n");
+    expect(failedRaw).not.toContain(anonKeySentinel);
+    const failedPayload = JSON.parse(failedRaw) as { reachable: boolean; lastError: string | null };
+    expect(failedPayload.reachable).toBe(false);
+    expect(failedPayload.lastError).toContain("HTTP 503");
   });
 });

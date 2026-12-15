@@ -1,0 +1,614 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { CloudSupabaseAdapter, StaleSessionError } from "../../../portal/src/adapters/cloud";
+import { LocalDaemonAdapter } from "../../../portal/src/adapters/local";
+
+interface MockStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+  clear(): void;
+}
+
+function createMemoryStorage(initial?: Record<string, string>): MockStorage {
+  const store = new Map<string, string>(Object.entries(initial ?? {}));
+  return {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      store.set(key, value);
+    },
+    removeItem: (key: string) => {
+      store.delete(key);
+    },
+    clear: () => {
+      store.clear();
+    },
+  };
+}
+
+interface MockBrowserEnv {
+  sessionStorage: MockStorage;
+  localStorage: MockStorage;
+  replacedUrls: string[];
+  location: {
+    hostname: string;
+    origin: string;
+    pathname: string;
+    search: string;
+    hash: string;
+    assign: (url: string) => void;
+  };
+}
+
+const originalWindow = globalThis.window;
+const originalFetch = globalThis.fetch;
+
+function installMockWindow(options?: {
+  hostname?: string;
+  search?: string;
+  hash?: string;
+  sessionStorage?: Record<string, string>;
+  localStorage?: Record<string, string>;
+}): MockBrowserEnv {
+  const sessionStorage = createMemoryStorage(options?.sessionStorage);
+  const localStorage = createMemoryStorage(options?.localStorage);
+  const replacedUrls: string[] = [];
+  const location = {
+    hostname: options?.hostname ?? "hansonhub.dev",
+    origin: `https://${options?.hostname ?? "hansonhub.dev"}`,
+    pathname: "/portal/",
+    search: options?.search ?? "",
+    hash: options?.hash ?? "",
+    assign: () => undefined,
+  };
+
+  const mockWindow = {
+    location,
+    sessionStorage,
+    localStorage,
+    history: {
+      replaceState: (_data: unknown, _unused: string, url?: string | URL | null) => {
+        if (typeof url === "string") {
+          replacedUrls.push(url);
+          const parsed = new URL(url, location.origin);
+          location.pathname = parsed.pathname;
+          location.search = parsed.search;
+          location.hash = parsed.hash;
+        }
+      },
+    },
+  };
+
+  Object.defineProperty(globalThis, "window", {
+    value: mockWindow,
+    configurable: true,
+    writable: true,
+  });
+
+  return { sessionStorage, localStorage, replacedUrls, location };
+}
+
+function makeSession(overrides?: {
+  access_token?: string;
+  refresh_token?: string;
+  email?: string;
+  id?: string;
+}) {
+  return {
+    access_token: overrides?.access_token ?? "tok_active",
+    refresh_token: overrides?.refresh_token ?? "rt_active",
+    user: {
+      id: overrides?.id ?? "usr_1",
+      email: overrides?.email ?? "alice@example.com",
+    },
+  };
+}
+
+function jsonRes(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function setMockFetch(handler: (url: string, init?: RequestInit) => Promise<Response>): void {
+  globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    return handler(url, init);
+  }) as typeof fetch;
+}
+
+function getHeader(init: RequestInit | undefined, name: string): string | null {
+  if (!init?.headers) return null;
+  if (init.headers instanceof Headers) return init.headers.get(name);
+  if (Array.isArray(init.headers)) {
+    const found = init.headers.find(([k]) => k.toLowerCase() === name.toLowerCase());
+    return found ? found[1] : null;
+  }
+  const record = init.headers as Record<string, string>;
+  const key = Object.keys(record).find((k) => k.toLowerCase() === name.toLowerCase());
+  return key ? (record[key] ?? null) : null;
+}
+
+describe("CloudSupabaseAdapter", () => {
+  beforeEach(() => {
+    installMockWindow();
+  });
+
+  afterEach(() => {
+    Object.defineProperty(globalThis, "window", {
+      value: originalWindow,
+      configurable: true,
+      writable: true,
+    });
+    globalThis.fetch = originalFetch;
+  });
+
+  test("HH-33: concurrent 401s perform a single-flight refresh and retry once with the fresh token", async () => {
+    const env = installMockWindow({
+      sessionStorage: {
+        "hansonhub.portal.session.prod": JSON.stringify(
+          makeSession({ access_token: "expired_tok", refresh_token: "rt_1" })
+        ),
+      },
+    });
+
+    let refreshCalls = 0;
+    const refreshDeferred = Promise.withResolvers<Response>();
+    const retryTokens: string[] = [];
+
+    setMockFetch(async (url, init) => {
+      if (url.includes("/auth/v1/token?grant_type=refresh_token")) {
+        refreshCalls += 1;
+        return refreshDeferred.promise;
+      }
+      const auth = getHeader(init, "Authorization");
+      if (auth === "Bearer expired_tok") {
+        return jsonRes({ message: "JWT expired" }, 401);
+      }
+      if (auth === "Bearer fresh_tok") {
+        retryTokens.push(auth);
+        return jsonRes({ ok: true }, 200);
+      }
+      return jsonRes({ message: "Unexpected token" }, 500);
+    });
+
+    const adapter = new CloudSupabaseAdapter();
+    const p1 = adapter.setPaused(true);
+    const p2 = adapter.setPaused(false);
+
+    // Give both calls a tick to hit 401 and coalesce on the shared refresh promise.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(refreshCalls).toBe(1);
+
+    refreshDeferred.resolve(
+      jsonRes({
+        access_token: "fresh_tok",
+        refresh_token: "rt_2",
+        user: { id: "usr_1", email: "alice@example.com" },
+      })
+    );
+
+    await Promise.all([p1, p2]);
+    expect(refreshCalls).toBe(1);
+    expect(retryTokens).toEqual(["Bearer fresh_tok", "Bearer fresh_tok"]);
+
+    const persisted = JSON.parse(
+      env.sessionStorage.getItem("hansonhub.portal.session.prod") ?? "null"
+    ) as { access_token?: string; refresh_token?: string } | null;
+    expect(persisted?.access_token).toBe("fresh_tok");
+    expect(persisted?.refresh_token).toBe("rt_2");
+  });
+
+  test("HH-33: staggered late 401 after refresh already rotated reuses fresh token without re-submitting old refresh_token", async () => {
+    const env = installMockWindow({
+      sessionStorage: {
+        "hansonhub.portal.session.prod": JSON.stringify(
+          makeSession({ access_token: "expired_tok", refresh_token: "rt_1" })
+        ),
+      },
+    });
+
+    let refreshCalls = 0;
+    let resolveSlowSecond401!: (res: Response) => void;
+    const slowSecond401 = new Promise<Response>((resolve) => {
+      resolveSlowSecond401 = resolve;
+    });
+    let first401Sent = false;
+
+    setMockFetch(async (url, init) => {
+      if (url.includes("/auth/v1/token?grant_type=refresh_token")) {
+        refreshCalls += 1;
+        return jsonRes({
+          access_token: "fresh_tok",
+          refresh_token: "rt_2",
+          user: { id: "usr_1", email: "alice@example.com" },
+        });
+      }
+      const auth = getHeader(init, "Authorization");
+      if (auth === "Bearer expired_tok") {
+        if (!first401Sent) {
+          first401Sent = true;
+          return jsonRes({ message: "JWT expired" }, 401);
+        }
+        return slowSecond401;
+      }
+      if (auth === "Bearer fresh_tok") {
+        return jsonRes({ ok: true }, 200);
+      }
+      return jsonRes({ message: "Unexpected" }, 500);
+    });
+
+    const adapter = new CloudSupabaseAdapter();
+    const p1 = adapter.setPaused(true);
+    const p2 = adapter.setPaused(false);
+
+    // Wait for p1 to refresh and finish completely so refreshPromises map is cleared.
+    await p1;
+    expect(refreshCalls).toBe(1);
+
+    // Now p2's stale 401 finally returns; it must retry directly with fresh_tok, NOT call refresh again.
+    resolveSlowSecond401(jsonRes({ message: "JWT expired" }, 401));
+    await p2;
+
+    expect(refreshCalls).toBe(1);
+    const persisted = JSON.parse(
+      env.sessionStorage.getItem("hansonhub.portal.session.prod") ?? "null"
+    ) as { access_token?: string; refresh_token?: string } | null;
+    expect(persisted?.access_token).toBe("fresh_tok");
+    expect(persisted?.refresh_token).toBe("rt_2");
+  });
+
+  test("HH-33: retired environment 401 response throws StaleSessionError without clearing the active session", async () => {
+    const prodSession = makeSession({ access_token: "prod_tok", email: "prod@example.com" });
+    const qaSession = makeSession({ access_token: "qa_tok", email: "qa@example.com" });
+    const env = installMockWindow({
+      sessionStorage: {
+        "hansonhub.portal.session.prod": JSON.stringify(prodSession),
+        "hansonhub.portal.session.qa": JSON.stringify(qaSession),
+      },
+    });
+
+    const prodStarted = Promise.withResolvers<void>();
+    const prodRelease = Promise.withResolvers<Response>();
+
+    setMockFetch(async (url) => {
+      if (url.includes("/rest/v1/rpc/set_operator_nodes_paused")) {
+        prodStarted.resolve();
+        return prodRelease.promise;
+      }
+      return jsonRes([]);
+    });
+
+    const adapter = new CloudSupabaseAdapter();
+    const inflightProd = adapter.setPaused(true);
+    await prodStarted.promise;
+
+    // Switch to QA before the prod response arrives.
+    adapter.switchEnv("qa");
+    prodRelease.resolve(jsonRes({ message: "Unauthorized" }, 401));
+
+    await expect(inflightProd).rejects.toBeInstanceOf(StaleSessionError);
+
+    // Both QA active session and retired prod stored session remain untouched.
+    const storedQa = JSON.parse(
+      env.sessionStorage.getItem("hansonhub.portal.session.qa") ?? "null"
+    ) as { access_token?: string } | null;
+    const storedProd = JSON.parse(
+      env.sessionStorage.getItem("hansonhub.portal.session.prod") ?? "null"
+    ) as { access_token?: string } | null;
+    expect(storedQa?.access_token).toBe("qa_tok");
+    expect(storedProd?.access_token).toBe("prod_tok");
+  });
+
+  test("HH-34: lost approval race throws and emits zero telemetry; winning update validates representation", async () => {
+    installMockWindow({
+      sessionStorage: {
+        "hansonhub.portal.session.prod": JSON.stringify(makeSession()),
+      },
+    });
+
+    const telemetryEvents: Array<{ event: string }> = [];
+    const patchCalls: Array<{ url: string; prefer: string | null }> = [];
+    let patchResponse: unknown = [];
+
+    setMockFetch(async (url, init) => {
+      if (url === "/api/t") {
+        telemetryEvents.push(JSON.parse(String(init?.body ?? "{}")) as { event: string });
+        return new Response(null, { status: 204 });
+      }
+      if (url.includes("/auth/v1/settings")) {
+        return jsonRes({ external: { google: true, github: false } });
+      }
+      if (url.includes("/rest/v1/operator_accounts")) {
+        return jsonRes([{ id: "usr_1", telemetry_enabled: true }]);
+      }
+      if (url.includes("/rest/v1/approval_requests") && init?.method === "PATCH") {
+        patchCalls.push({ url, prefer: getHeader(init, "Prefer") });
+        return jsonRes(patchResponse);
+      }
+      return jsonRes([]);
+    });
+
+    const adapter = new CloudSupabaseAdapter();
+    await adapter.loadSnapshot();
+
+    // Lost race: PATCH updates zero rows -> must throw and emit zero telemetry.
+    patchResponse = [];
+    await expect(adapter.decideApproval("apr_1", "approved")).rejects.toThrow(
+      "This approval is no longer pending."
+    );
+    expect(patchCalls).toHaveLength(1);
+    expect(patchCalls[0]?.url).toContain("status=eq.pending");
+    expect(patchCalls[0]?.url).toContain("expires_at=gt.");
+    expect(patchCalls[0]?.url).toContain("select=id,status");
+    expect(patchCalls[0]?.prefer).toBe("return=representation");
+    expect(telemetryEvents).toHaveLength(0);
+
+    // Winning race: exact row returned -> succeeds and emits allowlisted telemetry once.
+    patchResponse = [{ id: "apr_1", status: "approved" }];
+    await adapter.decideApproval("apr_1", "approved");
+    expect(telemetryEvents).toHaveLength(1);
+    expect(telemetryEvents[0]?.event).toBe("portal_approval_decided");
+  });
+
+  test("HC-14: telemetry is suppressed when account preference is unknown or false and emits only allowlisted events", async () => {
+    installMockWindow({
+      sessionStorage: {
+        "hansonhub.portal.session.prod": JSON.stringify(makeSession()),
+      },
+    });
+
+    const telemetryEvents: Array<{ event: string }> = [];
+    let accountTelemetryEnabled = false;
+
+    setMockFetch(async (url, init) => {
+      if (url === "/api/t") {
+        telemetryEvents.push(JSON.parse(String(init?.body ?? "{}")) as { event: string });
+        return new Response(null, { status: 204 });
+      }
+      if (url.includes("/auth/v1/settings")) {
+        return jsonRes({ external: {} });
+      }
+      if (url.includes("/rest/v1/operator_accounts")) {
+        return jsonRes([{ id: "usr_1", telemetry_enabled: accountTelemetryEnabled }]);
+      }
+      return jsonRes([]);
+    });
+
+    const adapter = new CloudSupabaseAdapter();
+
+    // 1. Before loadSnapshot(), account preference is unknown (null) -> suppressed.
+    await adapter.setPaused(true);
+    expect(telemetryEvents).toHaveLength(0);
+
+    // 2. Account preference is explicitly false -> suppressed even without browser opt-out.
+    accountTelemetryEnabled = false;
+    await adapter.loadSnapshot();
+    await adapter.setPaused(false);
+    expect(telemetryEvents).toHaveLength(0);
+
+    // 3. Opting in updates accountTelemetryEnabled immediately and allows canonical events.
+    await adapter.setTelemetryEnabled(true);
+    await adapter.decideSettingProposal("sp_1", "approved");
+    await adapter.joinWaitlist("cloud");
+    expect(telemetryEvents.map((e) => e.event)).toEqual([
+      "portal_proposal_decided",
+      "site_waitlist_submitted",
+    ]);
+
+    // 4. Opting out suppresses again immediately.
+    await adapter.setTelemetryEnabled(false);
+    await adapter.setPaused(true);
+    expect(telemetryEvents).toHaveLength(2);
+  });
+
+  test("HC-17: loadSnapshot queries unexpired pending items separately from reviewed rows", async () => {
+    installMockWindow({
+      sessionStorage: {
+        "hansonhub.portal.session.prod": JSON.stringify(makeSession()),
+      },
+    });
+
+    const requestedUrls: string[] = [];
+    const futureIso = new Date(Date.now() + 60_000).toISOString();
+
+    setMockFetch(async (url) => {
+      requestedUrls.push(url);
+      if (url.includes("/rest/v1/approval_requests") && url.includes("status=eq.pending")) {
+        return jsonRes([
+          {
+            id: "apr_pending",
+            node_id: "node_1",
+            client_id: "cli_1",
+            profile_id: "work",
+            origin: "https://example.com",
+            action_type: "click",
+            target_summary: "Submit",
+            status: "pending",
+            expires_at: futureIso,
+          },
+        ]);
+      }
+      if (url.includes("/rest/v1/approval_requests") && url.includes("status=neq.pending")) {
+        return jsonRes(
+          Array.from({ length: 50 }, (_, idx) => ({
+            id: `apr_done_${idx}`,
+            node_id: "node_1",
+            client_id: "cli_1",
+            profile_id: "work",
+            origin: "https://example.com",
+            action_type: "click",
+            target_summary: "Old",
+            status: "approved",
+            expires_at: futureIso,
+          }))
+        );
+      }
+      if (url.includes("/rest/v1/policy_change_requests") && url.includes("status=eq.pending")) {
+        return jsonRes([
+          {
+            id: "prop_pending",
+            node_id: "node_1",
+            client_id: "cli_1",
+            profile_id: "work",
+            origin: "https://example.com",
+            action_category: "submit",
+            requested_tier: "auto",
+            reason: "Needed",
+            status: "pending",
+            expires_at: futureIso,
+          },
+        ]);
+      }
+      if (url.includes("/rest/v1/setting_change_requests") && url.includes("status=eq.pending")) {
+        return jsonRes([
+          {
+            id: "set_pending",
+            node_id: "node_1",
+            client_id: "cli_1",
+            setting: "keepAwake",
+            profile_id: null,
+            requested_value: true,
+            reason: "Long job",
+            status: "pending",
+            expires_at: futureIso,
+          },
+        ]);
+      }
+      if (url.includes("/rest/v1/operator_accounts")) {
+        return jsonRes([{ id: "usr_1", telemetry_enabled: false }]);
+      }
+      return jsonRes([]);
+    });
+
+    const adapter = new CloudSupabaseAdapter();
+    const snapshot = await adapter.loadSnapshot();
+
+    const pendingApprovalUrl = requestedUrls.find(
+      (u) => u.includes("/rest/v1/approval_requests") && u.includes("status=eq.pending")
+    );
+    const pendingProposalUrl = requestedUrls.find(
+      (u) => u.includes("/rest/v1/policy_change_requests") && u.includes("status=eq.pending")
+    );
+    const pendingSettingUrl = requestedUrls.find(
+      (u) => u.includes("/rest/v1/setting_change_requests") && u.includes("status=eq.pending")
+    );
+
+    expect(pendingApprovalUrl).toContain("expires_at=gt.");
+    expect(pendingApprovalUrl).toContain("limit=50");
+    expect(pendingProposalUrl).toContain("expires_at=gt.");
+    expect(pendingProposalUrl).toContain("limit=50");
+    expect(pendingSettingUrl).toContain("expires_at=gt.");
+    expect(pendingSettingUrl).toContain("limit=50");
+
+    // Pending approval is preserved behind 50 newer reviewed approvals.
+    expect(snapshot.approvals.some((a) => a.id === "apr_pending")).toBe(true);
+    expect(snapshot.proposals.some((p) => p.id === "prop_pending")).toBe(true);
+    expect(snapshot.settingProposals.some((sp) => sp.id === "set_pending")).toBe(true);
+  });
+
+  test("HC-18: ?switch=1 and ?account=other@example.com clear mismatched sessions and strip query params", async () => {
+    // Case 1: ?switch=1 clears active session
+    const switchEnv = installMockWindow({
+      search: "?switch=1",
+      sessionStorage: {
+        "hansonhub.portal.session.prod": JSON.stringify(makeSession({ email: "alice@example.com" })),
+      },
+    });
+    setMockFetch(async () => jsonRes({ external: {} }));
+
+    const switchAdapter = new CloudSupabaseAdapter();
+    expect(switchEnv.sessionStorage.getItem("hansonhub.portal.session.prod")).toBeNull();
+    expect(switchEnv.location.search).toBe("");
+    const switchSnap = await switchAdapter.loadSnapshot();
+    expect(switchSnap.auth.requiresSignIn).toBe(true);
+
+    // Case 2: ?account=other@example.com clears mismatched session and exposes prefillEmail
+    const mismatchEnv = installMockWindow({
+      search: "?account=other%40example.com",
+      sessionStorage: {
+        "hansonhub.portal.session.prod": JSON.stringify(makeSession({ email: "alice@example.com" })),
+      },
+    });
+    const mismatchAdapter = new CloudSupabaseAdapter();
+    expect(mismatchEnv.sessionStorage.getItem("hansonhub.portal.session.prod")).toBeNull();
+    expect(mismatchAdapter.getPrefillEmail()).toBe("other@example.com");
+    expect(mismatchEnv.location.search).toBe("");
+    const mismatchSnap = await mismatchAdapter.loadSnapshot();
+    expect(mismatchSnap.auth.requiresSignIn).toBe(true);
+    expect(mismatchSnap.auth.prefillEmail).toBe("other@example.com");
+
+    // Case 3: ?account matching current email (case-insensitive) keeps session and strips param
+    const matchEnv = installMockWindow({
+      search: "?account=ALICE%40example.com",
+      sessionStorage: {
+        "hansonhub.portal.session.prod": JSON.stringify(makeSession({ email: "alice@example.com" })),
+      },
+    });
+    const matchAdapter = new CloudSupabaseAdapter();
+    expect(matchEnv.sessionStorage.getItem("hansonhub.portal.session.prod")).not.toBeNull();
+    expect(matchAdapter.getPrefillEmail()).toBeNull();
+    expect(matchEnv.location.search).toBe("");
+  });
+
+  test("HH-35: LocalDaemonAdapter.updatePolicyTier uses PATCH when existingPolicyId is present and falls back on 404", async () => {
+    const calls: Array<{ url: string; method: string; body: Record<string, unknown> }> = [];
+    let patchStatus = 200;
+
+    setMockFetch(async (url, init) => {
+      calls.push({
+        url,
+        method: init?.method ?? "GET",
+        body: init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {},
+      });
+      if (init?.method === "PATCH") {
+        return jsonRes(patchStatus === 200 ? { policy: {} } : { error: { message: "Not found" } }, patchStatus);
+      }
+      return jsonRes({ policy: {} }, 201);
+    });
+
+    const local = new LocalDaemonAdapter();
+    await local.updatePolicyTier({
+      clientId: "cli_1",
+      profileId: "work",
+      origin: "https://example.com",
+      interactMode: "allow",
+      existingPolicyId: "pol_42",
+    });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toEqual({
+      url: "/api/policies/pol_42",
+      method: "PATCH",
+      body: { interactMode: "allow", readAllowed: true },
+    });
+
+    // Fallback to POST /api/policies when PATCH returns 404.
+    calls.length = 0;
+    patchStatus = 404;
+    await local.updatePolicyTier({
+      clientId: "cli_1",
+      profileId: "work",
+      origin: "https://example.com",
+      interactMode: "deny",
+      existingPolicyId: "pol_missing",
+    });
+
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      "PATCH /api/policies/pol_missing",
+      "POST /api/policies",
+    ]);
+    expect(calls[1]?.body).toEqual({
+      clientId: "cli_1",
+      profileId: "work",
+      origin: "https://example.com",
+      readAllowed: false,
+      interactMode: "deny",
+    });
+  });
+});

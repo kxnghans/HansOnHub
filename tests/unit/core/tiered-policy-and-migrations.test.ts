@@ -401,4 +401,88 @@ describe("Tiered permissions, client scopes, profile modes, and non-escalation i
       store.close();
     }
   });
+
+  it("preserves actionRules and expiresAt when editing base tier via updatePolicyTier, upsertPolicy preserve flags, or policy proposals (HH-35)", () => {
+    const store = new SqliteStateStore(":memory:");
+    try {
+      const profile = store.createProfile({
+        id: "work",
+        name: "Work",
+        userDataDir: "/tmp/work",
+      });
+      const { client } = store.createClient("Claude");
+      const expiresAt = new Date(Date.now() + 7 * 86_400_000).toISOString();
+
+      const granted = store.upsertPolicy({
+        clientId: client.id,
+        profileId: profile.id,
+        origin: "https://portal.example.com",
+        readAllowed: true,
+        interactMode: "approve",
+        actionRules: {
+          click: "auto",
+          submit: "block",
+        },
+        expiresAt,
+      });
+      expect(granted.actionRules).toEqual({ click: "auto", submit: "block" });
+      expect(granted.expiresAt).toBe(expiresAt);
+
+      // 1. updatePolicyTier updates ONLY readAllowed + interactMode while preserving actionRules and expiresAt.
+      const updatedTier = store.updatePolicyTier({
+        clientId: client.id,
+        profileId: profile.id,
+        origin: "https://portal.example.com",
+        readAllowed: true,
+        interactMode: "allow",
+      });
+      expect(updatedTier.id).toBe(granted.id);
+      expect(updatedTier.interactMode).toBe("allow");
+      expect(updatedTier.actionRules).toEqual({ click: "auto", submit: "block" });
+      expect(updatedTier.expiresAt).toBe(expiresAt);
+
+      // 2. upsertPolicy with preserveActionRules + preserveExpiresAt preserves both fields too.
+      const preservedUpsert = store.upsertPolicy({
+        clientId: client.id,
+        profileId: profile.id,
+        origin: "https://portal.example.com",
+        readAllowed: true,
+        interactMode: "deny",
+        preserveActionRules: true,
+        preserveExpiresAt: true,
+      });
+      expect(preservedUpsert.interactMode).toBe("deny");
+      expect(preservedUpsert.actionRules).toEqual({ click: "auto", submit: "block" });
+      expect(preservedUpsert.expiresAt).toBe(expiresAt);
+
+      // 3. Approving an action-specific policy proposal preserves base interactMode and expiresAt.
+      const scopedProposal = store.createPolicyChangeRequest({
+        clientId: client.id,
+        profileId: profile.id,
+        origin: "https://portal.example.com",
+        actionCategory: "fill",
+        requestedTier: "ask",
+        reason: "Need to fill search form",
+      });
+      store.decidePolicyChangeRequest(scopedProposal.id, "approved");
+      const afterScoped = store.getActivePolicy(client.id, profile.id, "https://portal.example.com");
+      expect(afterScoped?.interactMode).toBe("deny");
+      expect(afterScoped?.actionRules).toEqual({ click: "auto", submit: "block", fill: "ask" });
+      expect(afterScoped?.expiresAt).toBe(expiresAt);
+
+      // 4. updatePolicyTier falls back to creating a default policy when no active policy exists yet.
+      const createdFallback = store.updatePolicyTier({
+        clientId: client.id,
+        profileId: profile.id,
+        origin: "https://new-site.example.com",
+        readAllowed: true,
+        interactMode: "approve",
+      });
+      expect(createdFallback.interactMode).toBe("approve");
+      expect(createdFallback.actionRules).toEqual({});
+      expect(createdFallback.expiresAt).toBeNull();
+    } finally {
+      store.close();
+    }
+  });
 });

@@ -1,4 +1,5 @@
-import type { PortalMode, PortalNode, PortalPage, PortalStatusSummary, CloudEnvKey } from "../types";
+import type { ReactNode } from "react";
+import type { CloudEnvKey, PortalMode, PortalNode, PortalPage, PortalStatusSummary } from "../types";
 import { BrandLogo } from "./BrandLogo";
 import { PortalIcon } from "./Icons";
 
@@ -9,6 +10,8 @@ interface PortalHeaderProps {
   requiresSignIn: boolean;
   activePage: PortalPage;
   onSelectPage: (page: PortalPage) => void;
+  onBrandClick: () => void;
+  searchSlot?: ReactNode;
   status: PortalStatusSummary;
   nodes: PortalNode[];
   pendingCount: number;
@@ -17,8 +20,7 @@ interface PortalHeaderProps {
 }
 
 const NAV_ITEMS: ReadonlyArray<{ id: PortalPage; label: string }> = [
-  { id: "profiles", label: "Profiles" },
-  { id: "policies", label: "Policies" },
+  { id: "workspace", label: "Workspace" },
   { id: "billing", label: "Usage & Billing" },
   { id: "privacy", label: "Data & Privacy" },
   { id: "account", label: "Account" },
@@ -54,6 +56,8 @@ export function PortalHeader({
   requiresSignIn,
   activePage,
   onSelectPage,
+  onBrandClick,
+  searchSlot,
   status,
   nodes,
   pendingCount,
@@ -68,8 +72,8 @@ export function PortalHeader({
         <button
           type="button"
           className="portal-brand"
-          onClick={() => onSelectPage("profiles")}
-          aria-label="HansOnHub Control Portal"
+          onClick={onBrandClick}
+          aria-label="HansOnHub Workspace"
         >
           <BrandLogo mode={mode} env={env} resolvedTheme={resolvedTheme} size={28} />
           <span className="portal-brand-name">HansOnHub</span>
@@ -89,7 +93,7 @@ export function PortalHeader({
                   onClick={() => onSelectPage(item.id)}
                 >
                   <span>{item.label}</span>
-                  {item.id === "policies" && pendingCount > 0 && (
+                  {item.id === "workspace" && pendingCount > 0 && (
                     <span className="portal-nav-count" aria-label={`${pendingCount} pending`}>
                       {pendingCount}
                     </span>
@@ -102,15 +106,19 @@ export function PortalHeader({
 
         <div className="portal-header-right">
           {!requiresSignIn && (
-            <button
-              type="button"
-              className={`status-pill is-${badge.tone}`}
-              onClick={() => onSelectPage("account")}
-              title="View paired machines and connection status"
-            >
-              <span className="status-dot" aria-hidden="true" />
-              <span>{badge.label}</span>
-            </button>
+            <>
+              {searchSlot}
+
+              <button
+                type="button"
+                className={`status-pill is-${badge.tone}`}
+                onClick={() => onSelectPage("account")}
+                title="View paired machines and connection status"
+              >
+                <span className="status-dot" aria-hidden="true" />
+                <span>{badge.label}</span>
+              </button>
+            </>
           )}
 
           <button

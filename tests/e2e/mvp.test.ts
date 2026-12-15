@@ -60,6 +60,55 @@ async function connectMcpClient(mcpUrl: string, bearerToken: string): Promise<{
 }
 
 /**
+ * Wait for a test-owned browser process to exit after daemon shutdown, falling back to
+ * termination if it outlives graceful stop so Windows releases Chromium user-data file locks.
+ */
+async function ensureProcessExited(pid: number | null, timeoutMs = 5_000): Promise<void> {
+  if (!pid || !isProcessAlive(pid)) {
+    return;
+  }
+  const gracefulDeadline = Date.now() + Math.min(1_500, timeoutMs);
+  while (Date.now() < gracefulDeadline && isProcessAlive(pid)) {
+    await Bun.sleep(50);
+  }
+  if (isProcessAlive(pid)) {
+    try {
+      process.kill(pid);
+    } catch {
+      // Process may have exited between the liveness probe and signal delivery.
+    }
+    const hardDeadline = Date.now() + timeoutMs;
+    while (Date.now() < hardDeadline && isProcessAlive(pid)) {
+      await Bun.sleep(50);
+    }
+  }
+}
+
+/**
+ * Retry transient Windows file-lock errors (`EBUSY`, `EPERM`, `ENOTEMPTY`) within a short bound
+ * while removing a test home directory after Chromium and SQLite handles close (`HH-40`).
+ */
+async function removeDirWithRetry(
+  targetDir: string,
+  maxAttempts = 12,
+  delayMs = 250
+): Promise<void> {
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      fs.rmSync(targetDir, { recursive: true, force: true });
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      const isTransientLock = code === "EBUSY" || code === "EPERM" || code === "ENOTEMPTY";
+      if (attempt === maxAttempts - 1 || !isTransientLock) {
+        throw err;
+      }
+      await Bun.sleep(delayMs);
+    }
+  }
+}
+
+/**
  * Simulate an operator manually signing in inside the dedicated Chromium profile
  * without ever passing credentials through HansOnHub's MCP or SQLite boundaries.
  */
@@ -119,20 +168,21 @@ describe("Phase 1 Local MVP End-to-End Proof", () => {
   };
 
   afterAll(async () => {
+    const teardownErrors: unknown[] = [];
+
     await closeAllMcpClients();
 
     if (activeDaemon) {
-      await activeDaemon.stop({ stopBrowsers: true }).catch(() => {});
-      activeDaemon = null;
-    }
-
-    if (launchedBrowserPid && isProcessAlive(launchedBrowserPid)) {
       try {
-        process.kill(launchedBrowserPid);
-      } catch {
-        // Ignore if Chromium already exited.
+        await activeDaemon.stop({ stopBrowsers: true });
+      } catch (err) {
+        teardownErrors.push(err);
+      } finally {
+        activeDaemon = null;
       }
     }
+
+    await ensureProcessExited(launchedBrowserPid);
 
     if (prevAllowLoopback === undefined) {
       delete process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS;
@@ -144,8 +194,15 @@ describe("Phase 1 Local MVP End-to-End Proof", () => {
       sites = null;
     }
 
-    await Bun.sleep(250);
-    fs.rmSync(tempHome, { recursive: true, force: true });
+    try {
+      await removeDirWithRetry(tempHome);
+    } catch (err) {
+      teardownErrors.push(err);
+    }
+
+    if (teardownErrors.length > 0) {
+      throw teardownErrors[0];
+    }
   });
 
   it(
@@ -579,6 +636,7 @@ describe("Phase 1 Local MVP End-to-End Proof", () => {
       const localClients: Array<{ client: Client; transport: StreamableHTTPClientTransport }> = [];
       let spaSites: ControlledTestSites | null = null;
       let spaDaemon: LocalDaemonHandle | null = null;
+      let spaBrowserPid: number | null = null;
       let relayServer: Server<{ nodeId: string }> | null = null;
 
       interface LocalRelaySocketData {
@@ -587,6 +645,7 @@ describe("Phase 1 Local MVP End-to-End Proof", () => {
 
       const pendingRelay = new Map<string, (frame: RelayMcpResponseFrame) => void>();
       let nodeSocket: ServerWebSocket<LocalRelaySocketData> | null = null;
+      let teardownError: unknown = null;
 
       try {
         // 1. Start a lightweight local loopback WebSocket relay mirroring the Cloudflare Worker contract.
@@ -766,6 +825,7 @@ describe("Phase 1 Local MVP End-to-End Proof", () => {
           name: "SPA Portal Profile",
         });
         const launched = await admin.launchProfile(profile.id, { headless: true });
+        spaBrowserPid = launched.pid;
 
         const createdClient = await admin.createClient("remote-relay-agent");
         const clientId = createdClient.client.id;
@@ -929,6 +989,8 @@ describe("Phase 1 Local MVP End-to-End Proof", () => {
         expect(remoteMcp.transport.sessionId).toBeTruthy();
         await remoteMcp.transport.terminateSession();
       } finally {
+        const teardownErrors: unknown[] = [];
+
         while (localClients.length > 0) {
           const entry = localClients.pop();
           if (entry) {
@@ -937,16 +999,33 @@ describe("Phase 1 Local MVP End-to-End Proof", () => {
           }
         }
         if (spaDaemon) {
-          await spaDaemon.stop({ stopBrowsers: true }).catch(() => {});
+          try {
+            await spaDaemon.stop({ stopBrowsers: true });
+          } catch (err) {
+            teardownErrors.push(err);
+          } finally {
+            spaDaemon = null;
+          }
         }
+        await ensureProcessExited(spaBrowserPid);
         if (relayServer) {
           relayServer.stop(true);
         }
         if (spaSites) {
           spaSites.close();
         }
-        await Bun.sleep(200);
-        fs.rmSync(spaHome, { recursive: true, force: true });
+        try {
+          await removeDirWithRetry(spaHome);
+        } catch (err) {
+          teardownErrors.push(err);
+        }
+
+        if (teardownErrors.length > 0) {
+          teardownError = teardownErrors[0];
+        }
+      }
+      if (teardownError) {
+        throw teardownError;
       }
     },
     45_000

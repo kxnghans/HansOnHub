@@ -6,6 +6,7 @@ import type {
   CreateProfileParams,
   GrantPolicyParams,
   IStateStore,
+  UpdatePolicyTierParams,
   UpdateProfileParams,
 } from "../contracts/interfaces";
 import {
@@ -131,6 +132,7 @@ interface AuditLogRow {
 
 interface NodeSettingsRow {
   telemetry_enabled: number;
+  keep_awake: number;
   paused: number;
   remote_paused: number;
   default_action_rules_json: string;
@@ -867,6 +869,12 @@ export class SqliteStateStore implements IStateStore {
     const now = nowIso();
     const readInt = params.readAllowed ? 1 : 0;
     const candidateId = `pol_${randomHex(8)}`;
+    const preserveActionRules =
+      params.preserveActionRules === true || params.preserveLocalRules === true;
+    const preserveExpiresAt = params.preserveExpiresAt === true;
+    const expiresAtUpdateExpr = preserveExpiresAt
+      ? "CASE WHEN origin_policies.revoked_at IS NULL AND (origin_policies.expires_at IS NULL OR origin_policies.expires_at > excluded.updated_at) THEN origin_policies.expires_at ELSE excluded.expires_at END"
+      : "excluded.expires_at";
 
     // Atomic upsert avoids check-then-insert races and clears revoked_at when re-granting an origin.
     const row = this.db
@@ -880,9 +888,9 @@ export class SqliteStateStore implements IStateStore {
          ON CONFLICT(client_id, profile_id, origin) DO UPDATE SET
            read_allowed = excluded.read_allowed,
            interact_mode = excluded.interact_mode,
-           action_rules_json = ${params.preserveLocalRules ? "origin_policies.action_rules_json" : "excluded.action_rules_json"},
+           action_rules_json = ${preserveActionRules ? "origin_policies.action_rules_json" : "excluded.action_rules_json"},
            updated_at = excluded.updated_at,
-           expires_at = excluded.expires_at,
+           expires_at = ${expiresAtUpdateExpr},
            revoked_at = NULL
          RETURNING id, client_id, profile_id, origin, read_allowed, interact_mode,
                    action_rules_json, created_at, updated_at, expires_at, revoked_at`
@@ -905,6 +913,63 @@ export class SqliteStateStore implements IStateStore {
     }
 
     return mapPolicyRow(row);
+  }
+
+  /**
+   * Update only the base tier (`read_allowed`, `interact_mode`, `updated_at`) of an existing active
+   * policy while preserving its per-action rules and expiry timestamp (`HH-35`).
+   * Falls back to `upsertPolicy` with defaults when no active policy exists yet.
+   */
+  public updatePolicyTier(params: UpdatePolicyTierParams): OriginPolicyRecord {
+    const client = this.getClient(params.clientId);
+    if (!client) {
+      throw new HansonError("CLIENT_NOT_FOUND", `Client '${params.clientId}' not found`);
+    }
+    if (client.revokedAt !== null) {
+      throw new HansonError("UNAUTHORIZED", `Client '${params.clientId}' has been revoked`);
+    }
+
+    const profile = this.getProfile(params.profileId);
+    if (!profile) {
+      throw new HansonError("PROFILE_NOT_FOUND", `Profile '${params.profileId}' not found`);
+    }
+
+    const canonicalOrigin = parseCanonicalOrigin(params.origin);
+    const parsedMode = InteractModeSchema.safeParse(params.interactMode);
+    if (!parsedMode.success) {
+      throw new HansonError("VALIDATION_ERROR", "Invalid interactMode value");
+    }
+
+    const now = nowIso();
+    const readInt = params.readAllowed ? 1 : 0;
+
+    const updated = this.db
+      .query<OriginPolicyRow, [number, string, string, string, string, string, string]>(
+        `UPDATE origin_policies
+         SET read_allowed = ?,
+             interact_mode = ?,
+             updated_at = ?
+         WHERE client_id = ?
+           AND profile_id = ?
+           AND origin = ?
+           AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > ?)
+         RETURNING id, client_id, profile_id, origin, read_allowed, interact_mode,
+                   action_rules_json, created_at, updated_at, expires_at, revoked_at`
+      )
+      .get(readInt, parsedMode.data, now, params.clientId, profile.id, canonicalOrigin, now);
+
+    if (updated) {
+      return mapPolicyRow(updated);
+    }
+
+    return this.upsertPolicy({
+      clientId: params.clientId,
+      profileId: profile.id,
+      origin: canonicalOrigin,
+      readAllowed: params.readAllowed,
+      interactMode: parsedMode.data,
+    });
   }
 
   public revokePolicy(clientId: string, profileId: string, origin: string): boolean {
@@ -1224,7 +1289,7 @@ export class SqliteStateStore implements IStateStore {
   public getSettings(): NodeSettings {
     const row = this.db
       .query<NodeSettingsRow, []>(
-        `SELECT telemetry_enabled, paused, remote_paused, default_action_rules_json, updated_at
+        `SELECT telemetry_enabled, keep_awake, paused, remote_paused, default_action_rules_json, updated_at
          FROM node_settings
          WHERE id = 1`
       )
@@ -1234,15 +1299,22 @@ export class SqliteStateStore implements IStateStore {
       const updatedAt = nowIso();
       this.db
         .query(
-          `INSERT OR IGNORE INTO node_settings (id, telemetry_enabled, paused, default_action_rules_json, updated_at)
-           VALUES (1, 0, 0, '{}', ?)`
+          `INSERT OR IGNORE INTO node_settings (id, telemetry_enabled, keep_awake, paused, default_action_rules_json, updated_at)
+           VALUES (1, 0, 0, 0, '{}', ?)`
         )
         .run(updatedAt);
-      return { telemetryEnabled: false, paused: false, defaultActionRules: {}, updatedAt };
+      return {
+        telemetryEnabled: false,
+        keepAwake: false,
+        paused: false,
+        defaultActionRules: {},
+        updatedAt,
+      };
     }
 
     return {
       telemetryEnabled: row.telemetry_enabled === 1,
+      keepAwake: row.keep_awake === 1,
       paused: row.paused === 1 || row.remote_paused === 1,
       localPaused: row.paused === 1,
       remotePaused: row.remote_paused === 1,
@@ -1265,6 +1337,26 @@ export class SqliteStateStore implements IStateStore {
       .run(flag, updatedAt);
 
     return { ...current, telemetryEnabled: enabled, updatedAt };
+  }
+
+  public getKeepAwake(): boolean {
+    return this.getSettings().keepAwake === true;
+  }
+
+  public setKeepAwake(enabled: boolean): NodeSettings {
+    const current = this.getSettings();
+    const updatedAt = nowIso();
+    const flag = enabled ? 1 : 0;
+
+    this.db
+      .query(
+        `UPDATE node_settings
+         SET keep_awake = ?, updated_at = ?
+         WHERE id = 1`
+      )
+      .run(flag, updatedAt);
+
+    return { ...current, keepAwake: enabled, updatedAt };
   }
 
   public getPaused(): boolean {
@@ -1344,7 +1436,7 @@ export class SqliteStateStore implements IStateStore {
       this.db
         .query(
           `UPDATE node_settings
-           SET telemetry_enabled = 0, paused = 0, default_action_rules_json = '{}', updated_at = ?
+           SET telemetry_enabled = 0, keep_awake = 0, paused = 0, default_action_rules_json = '{}', updated_at = ?
            WHERE id = 1`
         )
         .run(nowIso());
@@ -1591,7 +1683,8 @@ export class SqliteStateStore implements IStateStore {
 
   public decidePolicyChangeRequest(
     requestId: string,
-    decision: "approved" | "denied"
+    decision: "approved" | "denied",
+    grantedTier?: PermissionTier
   ): PolicyChangeRequestRecord {
     const decideTx = this.db.transaction((): PolicyChangeRequestRecord => {
       const now = nowIso();
@@ -1652,35 +1745,36 @@ export class SqliteStateStore implements IStateStore {
         )
         .run(decision, now, requestId);
 
-      // Apply the requested policy change only after explicit out-of-band human approval.
+      // Apply the requested policy change (or explicit operator grantedTier override) only after out-of-band human approval.
       if (decision === "approved") {
+        const effectiveTier: PermissionTier = grantedTier ?? row.requested_tier;
         const existing = this.getActivePolicy(row.client_id, row.profile_id, row.origin);
         if (row.action_category) {
           const mergedRules: ActionRuleMap = {
             ...(existing?.actionRules ?? {}),
-            [row.action_category]: row.requested_tier,
+            [row.action_category]: effectiveTier,
           };
           this.upsertPolicy({
             clientId: row.client_id,
             profileId: row.profile_id,
             origin: row.origin,
-            readAllowed: existing ? existing.readAllowed : true,
+            readAllowed: existing ? existing.readAllowed : effectiveTier !== "block",
             interactMode: existing?.interactMode ?? "approve",
             actionRules: mergedRules,
             expiresAt: existing?.expiresAt ?? null,
           });
         } else {
           const interactMode: InteractMode =
-            row.requested_tier === "auto"
+            effectiveTier === "auto"
               ? "allow"
-              : row.requested_tier === "ask"
+              : effectiveTier === "ask"
                 ? "approve"
                 : "deny";
           this.upsertPolicy({
             clientId: row.client_id,
             profileId: row.profile_id,
             origin: row.origin,
-            readAllowed: row.requested_tier !== "block",
+            readAllowed: effectiveTier !== "block",
             interactMode,
             actionRules: existing?.actionRules,
             expiresAt: existing?.expiresAt ?? null,
@@ -1776,11 +1870,11 @@ export class SqliteStateStore implements IStateStore {
     }
 
     let resolvedProfileId: string | null = null;
-    if (params.setting === "autoLaunch") {
+    if (params.setting === "autoLaunch" || params.setting === "stagingEnabled") {
       if (!params.profileId || params.profileId.trim().length === 0) {
         throw new HansonError(
           "VALIDATION_ERROR",
-          "profileId is required when proposing an autoLaunch setting change"
+          `profileId is required when proposing a ${params.setting} setting change`
         );
       }
       const profile = this.getProfile(params.profileId);
@@ -1892,14 +1986,21 @@ export class SqliteStateStore implements IStateStore {
       const requestedBool = row.requested_value === 1;
       // Apply node/profile settings strictly after explicit out-of-band human approval.
       if (decision === "approved") {
-        if (row.setting === "autoLaunch") {
+        if (row.setting === "autoLaunch" || row.setting === "stagingEnabled") {
           if (!row.profile_id) {
             throw new HansonError(
               "VALIDATION_ERROR",
               `Setting change request '${requestId}' is missing profile_id`
             );
           }
-          this.updateProfile(row.profile_id, { autoLaunch: requestedBool });
+          this.updateProfile(
+            row.profile_id,
+            row.setting === "autoLaunch"
+              ? { autoLaunch: requestedBool }
+              : { stagingEnabled: requestedBool }
+          );
+        } else if (row.setting === "keepAwake") {
+          this.setKeepAwake(requestedBool);
         } else {
           this.setTelemetryEnabled(requestedBool);
         }
@@ -1920,5 +2021,65 @@ export class SqliteStateStore implements IStateStore {
     });
 
     return decideTx();
+  }
+
+  /**
+   * Mark overdue pending requests as `expired` and prune decided/expired history older than `retentionDays`.
+   * Keeps recent expired audit history visible while preventing unbounded table growth.
+   */
+  public pruneExpiredRequests(retentionDays = 14): {
+    expiredCount: number;
+    prunedCount: number;
+  } {
+    const now = nowIso();
+    const safeDays = Math.max(1, Math.min(Math.floor(retentionDays), 90));
+    const cutoff = new Date(Date.now() - safeDays * 86_400_000).toISOString();
+
+    const sweepTx = this.db.transaction(() => {
+      const expA = this.db
+        .query(
+          `UPDATE write_approvals SET status = 'expired'
+           WHERE status IN ('pending', 'approved') AND expires_at <= ?`
+        )
+        .run(now).changes;
+      const expP = this.db
+        .query(
+          `UPDATE policy_change_requests SET status = 'expired'
+           WHERE status = 'pending' AND expires_at <= ?`
+        )
+        .run(now).changes;
+      const expS = this.db
+        .query(
+          `UPDATE setting_change_requests SET status = 'expired'
+           WHERE status = 'pending' AND expires_at <= ?`
+        )
+        .run(now).changes;
+
+      const delA = this.db
+        .query(
+          `DELETE FROM write_approvals
+           WHERE status <> 'pending' AND COALESCE(decided_at, expires_at, created_at) < ?`
+        )
+        .run(cutoff).changes;
+      const delP = this.db
+        .query(
+          `DELETE FROM policy_change_requests
+           WHERE status <> 'pending' AND COALESCE(decided_at, expires_at, created_at) < ?`
+        )
+        .run(cutoff).changes;
+      const delS = this.db
+        .query(
+          `DELETE FROM setting_change_requests
+           WHERE status <> 'pending' AND COALESCE(decided_at, expires_at, created_at) < ?`
+        )
+        .run(cutoff).changes;
+
+      return {
+        expiredCount: expA + expP + expS,
+        prunedCount: delA + delP + delS,
+      };
+    });
+
+    return sweepTx();
   }
 }

@@ -31,11 +31,17 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Install portal dependencies
+        run: bun install --cwd portal --frozen-lockfile
+
       - name: Lint
         run: bun run lint
 
       - name: Typecheck root project
         run: bun run typecheck
+
+      - name: Typecheck portal UI
+        run: bun run --cwd portal typecheck
 
       - name: Typecheck Cloudflare relay
         run: bunx tsc -p relay/tsconfig.json --noEmit

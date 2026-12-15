@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { SITE_NAV_LINKS } from "../data/catalog";
 import type {
+  CloudEnvKey,
   PortalAccountInfo,
   PortalMode,
   PortalPage,
@@ -22,6 +23,8 @@ interface BurgerMenuProps {
   pendingCount: number;
   themeMode: ThemeMode;
   onSelectTheme: (mode: ThemeMode) => void;
+  env?: CloudEnvKey;
+  onSwitchEnv?: (env: CloudEnvKey) => void;
   onTogglePause: () => void;
   onRefresh: () => void;
   onOpenConnectClient: () => void;
@@ -30,8 +33,7 @@ interface BurgerMenuProps {
 }
 
 const PORTAL_NAV_ITEMS: ReadonlyArray<{ id: PortalPage; label: string; icon: IconName }> = [
-  { id: "profiles", label: "Profiles", icon: "globe" },
-  { id: "policies", label: "Policies", icon: "layers" },
+  { id: "workspace", label: "Workspace", icon: "layers" },
   { id: "billing", label: "Usage & Billing", icon: "creditCard" },
   { id: "privacy", label: "Data & Privacy", icon: "shield" },
   { id: "account", label: "Account", icon: "user" },
@@ -64,6 +66,8 @@ export function BurgerMenu({
   pendingCount,
   themeMode,
   onSelectTheme,
+  env,
+  onSwitchEnv,
   onTogglePause,
   onRefresh,
   onOpenConnectClient,
@@ -147,7 +151,7 @@ export function BurgerMenu({
                     >
                       <PortalIcon name={item.icon} size={16} />
                       <span className="burger-item-label">{item.label}</span>
-                      {item.id === "policies" && pendingCount > 0 && (
+                      {item.id === "workspace" && pendingCount > 0 && (
                         <span className="portal-nav-count">{pendingCount}</span>
                       )}
                     </button>
@@ -262,6 +266,25 @@ export function BurgerMenu({
         </div>
 
         <div className="burger-footer">
+          {onSwitchEnv && env && (
+            <div className="env-switch-row">
+              <span className="burger-section-label">Environment</span>
+              <SegmentedControl
+                className="compact-seg"
+                ariaLabel="Cloud environment"
+                role="radiogroup"
+                display="text-only"
+                size="sm"
+                equalWidth
+                value={env}
+                onChange={onSwitchEnv}
+                options={[
+                  { value: "prod" as CloudEnvKey, label: "PROD", tone: "accent" },
+                  { value: "qa" as CloudEnvKey, label: "QA", tone: "accent" },
+                ]}
+              />
+            </div>
+          )}
           <div className="burger-section-label">Appearance</div>
           <SegmentedControl
             ariaLabel="Theme preference"

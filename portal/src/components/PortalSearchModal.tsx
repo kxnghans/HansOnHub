@@ -1,0 +1,599 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import type {
+  PortalApproval,
+  PortalBlockedOrigin,
+  PortalNode,
+  PortalOriginPolicy,
+  PortalPolicyProposal,
+  PortalProfile,
+  PortalProfileDomain,
+  PortalSettingProposal,
+} from "../types";
+import {
+  buildProfileSiteRows,
+  formatHost,
+  formatSettingLabel,
+  formatTierLabel,
+  isBlockedAlreadyCovered,
+  isNotExpired,
+  makeBlockedKey,
+  makeProfileKey,
+  type WorkspaceJumpTarget,
+} from "../utils/workspace";
+import { PortalIcon, type IconName } from "./Icons";
+
+interface PortalSearchModalProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  nodes: PortalNode[];
+  profiles: PortalProfile[];
+  profileDomains: PortalProfileDomain[];
+  policies: PortalOriginPolicy[];
+  proposals: PortalPolicyProposal[];
+  settingProposals: PortalSettingProposal[];
+  approvals: PortalApproval[];
+  blockedOrigins: PortalBlockedOrigin[];
+  resolvedProposalIds: Set<string>;
+  resolvedSettingIds: Set<string>;
+  resolvedBlockedKeys: Set<string>;
+  optimisticSiteModes: Record<string, "allow" | "approve" | "deny">;
+  nowTick: number;
+  onSelectResult: (target: WorkspaceJumpTarget) => void;
+}
+
+type SearchGroup = "Pending" | "Machines" | "Profiles" | "Sites";
+
+interface SearchResultItem {
+  id: string;
+  group: SearchGroup;
+  icon: IconName;
+  title: string;
+  breadcrumb: string;
+  badgeLabel: string;
+  badgeTone: "good" | "warn" | "danger" | "muted";
+  searchText: string;
+  target: WorkspaceJumpTarget;
+}
+
+const GROUP_ORDER: ReadonlyArray<SearchGroup> = ["Pending", "Machines", "Profiles", "Sites"];
+
+/* Render safe inline <mark> highlights matching the main hansonhub.dev search widget. */
+function highlightMatches(text: string, terms: readonly string[]) {
+  if (!text || terms.length === 0) return text;
+  const escaped = terms
+    .map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .filter(Boolean);
+  if (escaped.length === 0) return text;
+  const regex = new RegExp(`(${escaped.join("|")})`, "gi");
+  const parts = text.split(regex);
+  return parts.map((part, idx) =>
+    idx % 2 === 1 ? <mark key={idx}>{part}</mark> : <span key={idx}>{part}</span>
+  );
+}
+
+/* Unified inline header search pill + anchored dropdown (and mobile top-bar sheet) matching hansonhub.dev. */
+export function PortalSearchModal({
+  open,
+  onOpenChange,
+  nodes,
+  profiles,
+  profileDomains,
+  policies,
+  proposals,
+  settingProposals,
+  approvals,
+  blockedOrigins,
+  resolvedProposalIds,
+  resolvedSettingIds,
+  resolvedBlockedKeys,
+  optimisticSiteModes,
+  nowTick,
+  onSelectResult,
+}: PortalSearchModalProps) {
+  const [query, setQuery] = useState("");
+  const [activeIndex, setActiveIndex] = useState(0);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const mobileTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const optionRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
+
+  const isMac =
+    typeof navigator !== "undefined" &&
+    /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+
+  // Focus input when opened programmatically (Ctrl/Cmd+K or mobile trigger).
+  useEffect(() => {
+    if (!open) return;
+    const raf = window.requestAnimationFrame(() => {
+      inputRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [open]);
+
+  // Close anchored popover when clicking outside.
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
+        onOpenChange(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    return () => document.removeEventListener("mousedown", onPointerDown);
+  }, [open, onOpenChange]);
+
+  const allItems = useMemo<SearchResultItem[]>(() => {
+    void nowTick;
+    const nodeNameById = new Map(nodes.map((n) => [n.id, n.name]));
+    const profileByKey = new Map(
+      profiles.map((p) => [makeProfileKey(p.nodeId, p.id), p])
+    );
+    const findProfileName = (nodeId: string | null | undefined, profileId: string | null) => {
+      if (!profileId) return null;
+      const exact = profileByKey.get(makeProfileKey(nodeId, profileId));
+      if (exact) return exact.name;
+      return profiles.find((p) => p.id === profileId)?.name ?? profileId;
+    };
+    const makeBreadcrumb = (nodeId: string | null | undefined, profileId: string | null) => {
+      const parts: string[] = [];
+      const nodeName = nodeId ? nodeNameById.get(nodeId) : null;
+      const profileName = findProfileName(nodeId, profileId);
+      if (nodeName) parts.push(nodeName);
+      if (profileName) parts.push(profileName);
+      return parts.join(" › ");
+    };
+
+    const items: SearchResultItem[] = [];
+
+    // Pending policy proposals (unexpired only)
+    for (const pr of proposals) {
+      if (pr.status !== "pending" || !isNotExpired(pr.expiresAt) || resolvedProposalIds.has(pr.id)) {
+        continue;
+      }
+      const host = formatHost(pr.origin);
+      const crumb = makeBreadcrumb(pr.nodeId, pr.profileId);
+      items.push({
+        id: `pending-proposal-${pr.id}`,
+        group: "Pending",
+        icon: "alert",
+        title: host,
+        breadcrumb: crumb || pr.profileId,
+        badgeLabel: "Pending",
+        badgeTone: "warn",
+        searchText: `${host} ${pr.origin} ${crumb} ${pr.clientId} ${pr.reason} pending proposal`.toLowerCase(),
+        target: {
+          tab: "pending",
+          profileKey: makeProfileKey(pr.nodeId, pr.profileId),
+          focusId: `proposal:${pr.id}`,
+        },
+      });
+    }
+
+    // Pending setting proposals (unexpired only)
+    for (const sp of settingProposals) {
+      if (sp.status !== "pending" || !isNotExpired(sp.expiresAt) || resolvedSettingIds.has(sp.id)) {
+        continue;
+      }
+      const label = formatSettingLabel(sp.setting);
+      const crumb = makeBreadcrumb(sp.nodeId, sp.profileId);
+      items.push({
+        id: `pending-setting-${sp.id}`,
+        group: "Pending",
+        icon: "alert",
+        title: `${label} (${sp.requestedValue ? "On" : "Off"})`,
+        breadcrumb: crumb || sp.clientId,
+        badgeLabel: "Pending",
+        badgeTone: "warn",
+        searchText: `${label} ${sp.setting} ${crumb} ${sp.clientId} ${sp.reason} pending setting`.toLowerCase(),
+        target: {
+          tab: "pending",
+          profileKey: sp.profileId ? makeProfileKey(sp.nodeId, sp.profileId) : undefined,
+          focusId: `setting:${sp.id}`,
+        },
+      });
+    }
+
+    // Pending write approvals (unexpired only)
+    for (const ap of approvals) {
+      if (ap.status !== "pending" || !isNotExpired(ap.expiresAt)) continue;
+      const host = formatHost(ap.origin);
+      const crumb = makeBreadcrumb(ap.nodeId, ap.profileId);
+      items.push({
+        id: `pending-approval-${ap.id}`,
+        group: "Pending",
+        icon: "alert",
+        title: host,
+        breadcrumb: `${crumb ? `${crumb} · ` : ""}${ap.actionType}`,
+        badgeLabel: "Pending",
+        badgeTone: "warn",
+        searchText: `${host} ${ap.origin} ${crumb} ${ap.actionType} ${ap.targetSummary} pending approval`.toLowerCase(),
+        target: {
+          tab: "pending",
+          profileKey: makeProfileKey(ap.nodeId, ap.profileId),
+          focusId: `approval:${ap.id}`,
+        },
+      });
+    }
+
+    // Blocked origins needing review
+    for (const blocked of blockedOrigins) {
+      const key = makeBlockedKey(blocked);
+      if (resolvedBlockedKeys.has(key) || isBlockedAlreadyCovered(blocked, policies)) continue;
+      const host = formatHost(blocked.origin);
+      const crumb = makeBreadcrumb(blocked.nodeId, blocked.profileId);
+      items.push({
+        id: `pending-blocked-${key}`,
+        group: "Pending",
+        icon: "lock",
+        title: host,
+        breadcrumb: crumb || blocked.profileId,
+        badgeLabel: "Blocked",
+        badgeTone: "danger",
+        searchText: `${host} ${blocked.origin} ${crumb} ${blocked.clientId} blocked pending`.toLowerCase(),
+        target: {
+          tab: "pending",
+          profileKey: makeProfileKey(blocked.nodeId, blocked.profileId),
+          focusId: `blocked:${key}`,
+        },
+      });
+    }
+
+    // Machines (Nodes)
+    for (const node of nodes) {
+      const profileCount = profiles.filter((p) => (p.nodeId ?? "local-node") === node.id).length;
+      items.push({
+        id: `node-${node.id}`,
+        group: "Machines",
+        icon: "laptop",
+        title: node.name,
+        breadcrumb: `${node.platform} · ${profileCount} ${profileCount === 1 ? "profile" : "profiles"}`,
+        badgeLabel: node.status === "online" ? "Online" : node.status === "paused" ? "Paused" : "Offline",
+        badgeTone: node.status === "online" ? "good" : node.status === "paused" ? "warn" : "muted",
+        searchText: `${node.name} ${node.id} ${node.platform} ${node.status} machine node`.toLowerCase(),
+        target: {
+          tab: "reviewed",
+          focusId: `node:${node.id}`,
+        },
+      });
+    }
+
+    // Browser profiles
+    for (const profile of profiles) {
+      const pKey = makeProfileKey(profile.nodeId, profile.id);
+      const nodeName = profile.nodeId ? (nodeNameById.get(profile.nodeId) ?? "") : "";
+      const siteCount = buildProfileSiteRows(profile, profileDomains, policies, optimisticSiteModes).length;
+      items.push({
+        id: `profile-${pKey}`,
+        group: "Profiles",
+        icon: "user",
+        title: profile.name,
+        breadcrumb: nodeName ? `${nodeName} · ${siteCount} sites` : `${siteCount} sites`,
+        badgeLabel: profile.isProtected ? "Protected" : "Profile",
+        badgeTone: profile.isProtected ? "warn" : "muted",
+        searchText: `${profile.name} ${profile.id} ${nodeName} profile`.toLowerCase(),
+        target: {
+          tab: "reviewed",
+          profileKey: pKey,
+          focusId: `profile:${pKey}`,
+        },
+      });
+    }
+
+    // Sites across all profiles
+    for (const profile of profiles) {
+      const pKey = makeProfileKey(profile.nodeId, profile.id);
+      const crumb = makeBreadcrumb(profile.nodeId, profile.id);
+      const rows = buildProfileSiteRows(profile, profileDomains, policies, optimisticSiteModes);
+      for (const row of rows) {
+        const host = formatHost(row.origin);
+        const tierLabel = formatTierLabel(row.interactMode);
+        const badgeTone =
+          row.interactMode === "allow"
+            ? "good"
+            : row.interactMode === "deny"
+              ? "danger"
+              : "warn";
+        items.push({
+          id: `site-${row.key}`,
+          group: "Sites",
+          icon: "globe",
+          title: host,
+          breadcrumb: crumb || profile.name,
+          badgeLabel: tierLabel,
+          badgeTone,
+          searchText: `${host} ${row.origin} ${crumb} ${tierLabel}`.toLowerCase(),
+          target: {
+            tab: "reviewed",
+            profileKey: pKey,
+            focusId: row.focusId,
+          },
+        });
+      }
+    }
+
+    return items;
+  }, [
+    nodes,
+    profiles,
+    profileDomains,
+    policies,
+    proposals,
+    settingProposals,
+    approvals,
+    blockedOrigins,
+    resolvedProposalIds,
+    resolvedSettingIds,
+    resolvedBlockedKeys,
+    optimisticSiteModes,
+    nowTick,
+  ]);
+
+  const queryTerms = useMemo(
+    () => query.trim().toLowerCase().split(/\s+/).filter(Boolean),
+    [query]
+  );
+
+  const filtered = useMemo(() => {
+    const matching =
+      queryTerms.length === 0
+        ? allItems
+        : allItems.filter((item) => queryTerms.every((term) => item.searchText.includes(term)));
+
+    const cap = queryTerms.length === 0 ? 4 : 25;
+    const grouped: Array<{ group: SearchGroup; items: SearchResultItem[] }> = [];
+    for (const group of GROUP_ORDER) {
+      const list = matching.filter((item) => item.group === group).slice(0, cap);
+      if (list.length > 0) {
+        grouped.push({ group, items: list });
+      }
+    }
+    return grouped;
+  }, [allItems, queryTerms]);
+
+  const flatResults = useMemo(
+    () => filtered.flatMap((section) => section.items),
+    [filtered]
+  );
+
+  const activeItem = open && flatResults.length > 0 ? (flatResults[activeIndex] ?? null) : null;
+
+  useEffect(() => {
+    setActiveIndex(0);
+  }, [query]);
+
+  useEffect(() => {
+    if (activeIndex >= flatResults.length) {
+      setActiveIndex(0);
+    }
+  }, [flatResults.length, activeIndex]);
+
+  useEffect(() => {
+    if (!open || !activeItem) return;
+    const el = optionRefs.current.get(activeItem.id);
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "nearest" });
+    }
+  }, [open, activeItem]);
+
+  const closeSearch = (restoreMobileTrigger: boolean) => {
+    onOpenChange(false);
+    if (restoreMobileTrigger && mobileTriggerRef.current) {
+      const display = window.getComputedStyle(mobileTriggerRef.current).display;
+      if (display !== "none") {
+        window.requestAnimationFrame(() => {
+          mobileTriggerRef.current?.focus();
+        });
+        return;
+      }
+    }
+    inputRef.current?.blur();
+  };
+
+  const handleInputKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      if (query) {
+        setQuery("");
+      } else {
+        closeSearch(true);
+      }
+      return;
+    }
+    if (flatResults.length === 0) return;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      setActiveIndex((prev) => (prev + 1) % flatResults.length);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      setActiveIndex((prev) => (prev - 1 + flatResults.length) % flatResults.length);
+    } else if (event.key === "Enter") {
+      const chosen = flatResults[activeIndex];
+      if (chosen) {
+        event.preventDefault();
+        onSelectResult(chosen.target);
+        setQuery("");
+        closeSearch(false);
+      }
+    }
+  };
+
+  let runningIndex = -1;
+
+  return (
+    <div
+      ref={rootRef}
+      className={[
+        "hh-search",
+        open ? "is-open is-mobile-open" : "",
+      ]
+        .filter(Boolean)
+        .join(" ")}
+    >
+      <button
+        ref={mobileTriggerRef}
+        type="button"
+        className="hh-search-mobile-trigger"
+        aria-label="Search workspace"
+        aria-expanded={open}
+        onClick={() => onOpenChange(true)}
+      >
+        <PortalIcon name="search" size={16} />
+      </button>
+
+      <div className="hh-search-shell">
+        <span className="hh-search-icon" aria-hidden="true">
+          <PortalIcon name="search" size={14} />
+        </span>
+        <input
+          ref={inputRef}
+          type="search"
+          role="combobox"
+          aria-autocomplete="list"
+          className="hh-search-input"
+          placeholder="Search workspace..."
+          value={query}
+          onFocus={() => onOpenChange(true)}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            if (!open) onOpenChange(true);
+          }}
+          onKeyDown={handleInputKeyDown}
+          aria-label="Search sites, profiles, machines, or pending requests"
+          aria-expanded={open}
+          aria-controls="portal-search-dropdown"
+          aria-activedescendant={activeItem ? `portal-search-opt-${activeItem.id}` : undefined}
+          autoComplete="off"
+          spellCheck={false}
+        />
+        {query ? (
+          <button
+            type="button"
+            className="hh-search-clear"
+            aria-label="Clear search"
+            onClick={() => {
+              setQuery("");
+              inputRef.current?.focus();
+            }}
+          >
+            <PortalIcon name="close" size={13} />
+          </button>
+        ) : (
+          <kbd className="hh-search-kbd" aria-hidden="true">
+            {isMac ? "⌘K" : "Ctrl K"}
+          </kbd>
+        )}
+      </div>
+
+      <button
+        type="button"
+        className="hh-search-mobile-close"
+        aria-label="Close search"
+        onClick={() => {
+          setQuery("");
+          closeSearch(true);
+        }}
+      >
+        <PortalIcon name="close" size={16} />
+      </button>
+
+      <div
+        id="portal-search-dropdown"
+        className={`hh-search-dropdown${queryTerms.length === 0 ? " is-recommended" : ""}`}
+        hidden={!open}
+        role="listbox"
+        aria-label="Workspace search results"
+      >
+        <div className="hh-search-header">
+          <span>{queryTerms.length === 0 ? "Workspace" : `Results for "${query.trim()}"`}</span>
+          <span>
+            {flatResults.length} {flatResults.length === 1 ? "item" : "items"}
+          </span>
+        </div>
+
+        <div className="hh-search-list-wrap">
+          <div className="hh-search-list">
+            {filtered.length === 0 ? (
+              <div className="hh-search-empty">
+                <strong>No matches</strong>
+                <span>
+                  {query.trim()
+                    ? `Nothing matched "${query.trim()}" across your machines, profiles, or sites.`
+                    : "Pair a machine or add a site to search your workspace."}
+                </span>
+              </div>
+            ) : (
+              filtered.map((section) => (
+                <div key={section.group} className="hh-search-group">
+                  <div className="hh-search-group-label">{section.group}</div>
+                  {section.items.map((item) => {
+                    runningIndex += 1;
+                    const idx = runningIndex;
+                    const active = idx === activeIndex;
+                    return (
+                      <button
+                        key={item.id}
+                        id={`portal-search-opt-${item.id}`}
+                        ref={(el) => {
+                          if (el) {
+                            optionRefs.current.set(item.id, el);
+                          } else {
+                            optionRefs.current.delete(item.id);
+                          }
+                        }}
+                        type="button"
+                        role="option"
+                        aria-selected={active}
+                        className={active ? "hh-search-item is-active" : "hh-search-item"}
+                        onMouseEnter={() => setActiveIndex(idx)}
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => {
+                          onSelectResult(item.target);
+                          setQuery("");
+                          closeSearch(false);
+                        }}
+                      >
+                        <span className="hh-search-item-icon" aria-hidden="true">
+                          <PortalIcon name={item.icon} size={13} />
+                        </span>
+                        <span className="hh-search-item-body">
+                          <span
+                            className={`hh-search-item-title${
+                              item.group === "Sites" || item.group === "Pending" ? " mono" : ""
+                            }`}
+                          >
+                            {highlightMatches(item.title, queryTerms)}
+                          </span>
+                          {item.breadcrumb && (
+                            <span className="hh-search-item-snippet">
+                              {highlightMatches(item.breadcrumb, queryTerms)}
+                            </span>
+                          )}
+                        </span>
+                        <span className={`badge is-${item.badgeTone}`}>{item.badgeLabel}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+
+        <div className="hh-search-footer">
+          <div className="hh-search-hints">
+            <span className="hh-search-hint">
+              <kbd>↑↓</kbd> navigate
+            </span>
+            <span className="hh-search-hint">
+              <kbd>↵</kbd> open
+            </span>
+            <span className="hh-search-hint">
+              <kbd>Esc</kbd> close
+            </span>
+          </div>
+          <span>Nodes · Profiles · Sites</span>
+        </div>
+      </div>
+    </div>
+  );
+}

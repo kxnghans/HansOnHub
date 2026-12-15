@@ -101,6 +101,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS node_settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     telemetry_enabled INTEGER NOT NULL DEFAULT 0 CHECK (telemetry_enabled IN (0, 1)),
+    keep_awake INTEGER NOT NULL DEFAULT 0 CHECK (keep_awake IN (0, 1)),
     paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
     default_action_rules_json TEXT NOT NULL DEFAULT '{}',
     updated_at TEXT NOT NULL
@@ -175,6 +176,46 @@ function upgradeWriteApprovalsActionTypeCheck(db: Database): void {
 }
 
 /**
+ * Upgrade pre-existing `setting_change_requests` tables whose CHECK constraint only allowed
+ * `('autoLaunch', 'telemetry_enabled')` so `stagingEnabled` and `keepAwake` persist cleanly.
+ */
+function upgradeSettingChangeRequestsCheck(db: Database): void {
+  const meta = db
+    .query<{ sql: string | null }, []>(
+      `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'setting_change_requests'`
+    )
+    .get();
+
+  if (!meta?.sql || (meta.sql.includes("'stagingEnabled'") && meta.sql.includes("'keepAwake'"))) {
+    return;
+  }
+
+  db.exec(`CREATE TABLE setting_change_requests_v2 (
+    id TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL,
+    setting TEXT NOT NULL CHECK (setting IN ('autoLaunch', 'stagingEnabled', 'keepAwake', 'telemetry_enabled')),
+    profile_id TEXT,
+    requested_value INTEGER NOT NULL CHECK (requested_value IN (0, 1)),
+    reason TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied', 'expired')),
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    decided_at TEXT
+  );`);
+
+  db.exec(`INSERT INTO setting_change_requests_v2
+    (id, client_id, setting, profile_id, requested_value, reason, status, created_at, expires_at, decided_at)
+    SELECT id, client_id, setting, profile_id, requested_value, reason, status, created_at, expires_at, decided_at
+    FROM setting_change_requests;`);
+
+  db.exec("DROP TABLE setting_change_requests;");
+  db.exec("ALTER TABLE setting_change_requests_v2 RENAME TO setting_change_requests;");
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_setting_change_status ON setting_change_requests (status, expires_at);"
+  );
+}
+
+/**
  * Open and initialize a local SQLite database for HansOnHub.
  * Creates parent directories for file-backed paths, enables WAL and foreign keys,
  * and applies idempotent schema migrations and default settings.
@@ -230,6 +271,7 @@ export function openDatabase(dbPath: string): Database {
 
     ensureColumn(db, "node_settings", "remote_paused", "INTEGER NOT NULL DEFAULT 0 CHECK (remote_paused IN (0, 1))");
     ensureColumn(db, "node_settings", "paused", "INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1))");
+    ensureColumn(db, "node_settings", "keep_awake", "INTEGER NOT NULL DEFAULT 0 CHECK (keep_awake IN (0, 1))");
     ensureColumn(db, "node_settings", "default_action_rules_json", "TEXT NOT NULL DEFAULT '{}'");
 
     upgradeWriteApprovalsActionTypeCheck(db);
@@ -273,7 +315,7 @@ export function openDatabase(dbPath: string): Database {
     db.exec(`CREATE TABLE IF NOT EXISTS setting_change_requests (
       id TEXT PRIMARY KEY,
       client_id TEXT NOT NULL,
-      setting TEXT NOT NULL CHECK (setting IN ('autoLaunch', 'telemetry_enabled')),
+      setting TEXT NOT NULL CHECK (setting IN ('autoLaunch', 'stagingEnabled', 'keepAwake', 'telemetry_enabled')),
       profile_id TEXT,
       requested_value INTEGER NOT NULL CHECK (requested_value IN (0, 1)),
       reason TEXT NOT NULL,
@@ -282,6 +324,8 @@ export function openDatabase(dbPath: string): Database {
       expires_at TEXT NOT NULL,
       decided_at TEXT
     );`);
+
+    upgradeSettingChangeRequestsCheck(db);
 
     db.exec(`CREATE INDEX IF NOT EXISTS idx_setting_change_status
       ON setting_change_requests (status, expires_at);`);

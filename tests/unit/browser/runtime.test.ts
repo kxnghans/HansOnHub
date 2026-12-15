@@ -255,6 +255,36 @@ let siteBFrameWriteCount = 0;
 const activeRuntimes: Array<{ runtime: PlaywrightBrowserRuntime; profileIds: string[] }> = [];
 const tempHomeDirs: string[] = [];
 
+// Shared Chromium stack across isolated-client browser enforcement tests.
+const SHARED_RUNTIME_PROFILE = "shared-runtime-profile";
+let sharedPolicy: MockPolicyEvaluator | null = null;
+let sharedRuntime: PlaywrightBrowserRuntime | null = null;
+let sharedApprovalStub: ReturnType<typeof createApprovalStoreStub> | null = null;
+
+async function ensureSharedRuntime(): Promise<{
+  profileId: string;
+  policy: MockPolicyEvaluator;
+  runtime: PlaywrightBrowserRuntime;
+}> {
+  if (!sharedRuntime || !sharedPolicy) {
+    const homeDir = createTestHomeDir();
+    sharedPolicy = new MockPolicyEvaluator();
+    sharedApprovalStub = createApprovalStoreStub();
+    sharedRuntime = new PlaywrightBrowserRuntime({
+      homeDir,
+      policy: sharedPolicy,
+      store: sharedApprovalStub.store,
+      paceMinIntervalMs: 0,
+    });
+    await sharedRuntime.launchProfile(SHARED_RUNTIME_PROFILE, { headless: true });
+  }
+  return {
+    profileId: SHARED_RUNTIME_PROFILE,
+    policy: sharedPolicy,
+    runtime: sharedRuntime,
+  };
+}
+
 function createTestHomeDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hanson-browser-test-"));
   tempHomeDirs.push(dir);
@@ -436,15 +466,22 @@ afterEach(async () => {
     await entry.runtime.detachAll().catch(() => {});
   }
 
-  while (tempHomeDirs.length > 0) {
-    const dir = tempHomeDirs.pop();
-    if (dir) {
-      await removeDirWithRetry(dir);
-    }
+  if (sharedPolicy) {
+    sharedPolicy.clearGrants();
+  }
+  if (sharedRuntime) {
+    await sharedRuntime.clearOriginStorage(SHARED_RUNTIME_PROFILE, originA).catch(() => {});
   }
 });
 
-afterAll(() => {
+afterAll(async () => {
+  if (sharedRuntime) {
+    await sharedRuntime.stopProfileBrowser(SHARED_RUNTIME_PROFILE).catch(() => {});
+    await sharedRuntime.detachAll().catch(() => {});
+    sharedRuntime = null;
+    sharedPolicy = null;
+    sharedApprovalStub = null;
+  }
   if (prevAllowLoopback === undefined) {
     delete process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS;
   } else {
@@ -452,6 +489,13 @@ afterAll(() => {
   }
   siteA.stop(true);
   siteB.stop(true);
+
+  while (tempHomeDirs.length > 0) {
+    const dir = tempHomeDirs.pop();
+    if (dir) {
+      await removeDirWithRetry(dir);
+    }
+  }
 });
 
 describe("PlaywrightBrowserRuntime lifecycle and reattach", () => {
@@ -465,7 +509,7 @@ describe("PlaywrightBrowserRuntime lifecycle and reattach", () => {
       policy.grant(clientId, profileId, originA, { readAllowed: true });
 
       const runtime1 = registerRuntime(
-        new PlaywrightBrowserRuntime({ homeDir, policy }),
+        new PlaywrightBrowserRuntime({ homeDir, policy, paceMinIntervalMs: 0 }),
         profileId
       );
 
@@ -500,7 +544,7 @@ describe("PlaywrightBrowserRuntime lifecycle and reattach", () => {
 
       // Reattach from a fresh runtime instance and prove the session cookie persisted.
       const runtime2 = registerRuntime(
-        new PlaywrightBrowserRuntime({ homeDir, policy }),
+        new PlaywrightBrowserRuntime({ homeDir, policy, paceMinIntervalMs: 0 }),
         profileId
       );
       const reattached = await runtime2.attachProfile(profileId);
@@ -578,14 +622,9 @@ describe("Default-deny network, redirect, iframe, and popup enforcement", () => 
   test(
     "blocks direct navigation, 302 redirect, JS redirect, iframe, and popups with zero Site B hits",
     async () => {
-      const homeDir = createTestHomeDir();
-      const policy = new MockPolicyEvaluator();
-      const profileId = "policy-profile";
-      const clientId = "client-a";
+      const { profileId, policy, runtime } = await ensureSharedRuntime();
+      const clientId = "policy-client-a";
       policy.grant(clientId, profileId, originA, { readAllowed: true, interactMode: "allow" });
-
-      const runtime = registerRuntime(new PlaywrightBrowserRuntime({ homeDir, policy }), profileId);
-      await runtime.launchProfile(profileId, { headless: true });
 
       // 1. Direct navigation to denied Site B must fail pre-flight with 0 hits.
       let directError: unknown = null;
@@ -654,17 +693,12 @@ describe("Per-client tab isolation and page operations", () => {
   test(
     "isolates two clients into separate tabs on the same profile and enforces ownership checks",
     async () => {
-      const homeDir = createTestHomeDir();
-      const policy = new MockPolicyEvaluator();
-      const profileId = "shared-profile";
+      const { profileId, policy, runtime } = await ensureSharedRuntime();
       const clientA = "agent-alpha";
       const clientB = "agent-beta";
 
       policy.grant(clientA, profileId, originA, { readAllowed: true });
       policy.grant(clientB, profileId, originB, { readAllowed: true });
-
-      const runtime = registerRuntime(new PlaywrightBrowserRuntime({ homeDir, policy }), profileId);
-      await runtime.launchProfile(profileId, { headless: true });
 
       await runtime.navigate(clientA, profileId, `${originA}/alpha-only`);
       await runtime.navigate(clientB, profileId, `${originB}/beta-only`);
@@ -703,25 +737,15 @@ describe("Per-client tab isolation and page operations", () => {
   test(
     "supports bounded readPage, screenshot, sessionStatus auth checks, and approval-gated interact",
     async () => {
-      const homeDir = createTestHomeDir();
-      const policy = new MockPolicyEvaluator();
-      const { store } = createApprovalStoreStub();
-      const profileId = "ops-profile";
+      const { profileId, policy, runtime } = await ensureSharedRuntime();
       const clientId = "ops-client";
 
       policy.grant(clientId, profileId, originA, { readAllowed: true, interactMode: "approve" });
 
-      const runtime = registerRuntime(
-        new PlaywrightBrowserRuntime({ homeDir, policy, store }),
-        profileId
-      );
-
       // Stopped browser reports `browser_stopped`.
-      const stoppedStatus = await runtime.sessionStatus(clientId, profileId);
+      const stoppedStatus = await runtime.sessionStatus(clientId, "stopped-ops-profile");
       expect(stoppedStatus.browserRunning).toBe(false);
       expect(stoppedStatus.status).toBe("browser_stopped");
-
-      await runtime.launchProfile(profileId, { headless: true });
 
       // Unauthenticated `/dashboard` returns HTTP 401 + password form -> `needs_reauth`.
       const unauthNav = await runtime.navigate(clientId, profileId, `${originA}/dashboard`);
@@ -799,16 +823,12 @@ describe("Per-client tab isolation and page operations", () => {
   test(
     "authorizes interactions against the target element's own frame origin",
     async () => {
-      const homeDir = createTestHomeDir();
-      const policy = new MockPolicyEvaluator();
-      const profileId = "frame-profile";
+      const { profileId, policy, runtime } = await ensureSharedRuntime();
       const clientId = "frame-client";
       // Writes are allowed on the top page (originA) but the embedded origin (originB) is read-only.
       policy.grant(clientId, profileId, originA, { readAllowed: true, interactMode: "allow" });
       policy.grant(clientId, profileId, originB, { readAllowed: true, interactMode: "deny" });
 
-      const runtime = registerRuntime(new PlaywrightBrowserRuntime({ homeDir, policy }), profileId);
-      await runtime.launchProfile(profileId, { headless: true });
       await runtime.navigate(clientId, profileId, `${originA}/frame-host`);
       const tab = runtime.getClientTabManager().getExistingTab(profileId, clientId);
       await tab?.page.frameLocator("iframe").locator("#inner-btn").waitFor();
@@ -834,14 +854,10 @@ describe("Per-client tab isolation and page operations", () => {
   test(
     "blocks downloads on agent tabs without affecting operator tabs and blocks redirected workers",
     async () => {
-      const homeDir = createTestHomeDir();
-      const policy = new MockPolicyEvaluator();
-      const profileId = "download-profile";
+      const { profileId, policy, runtime } = await ensureSharedRuntime();
       const clientId = "download-client";
       policy.grant(clientId, profileId, originA, { readAllowed: true });
 
-      const runtime = registerRuntime(new PlaywrightBrowserRuntime({ homeDir, policy }), profileId);
-      await runtime.launchProfile(profileId, { headless: true });
       await runtime.navigate(clientId, profileId, `${originA}/dashboard`);
       const tab = runtime.getClientTabManager().getExistingTab(profileId, clientId);
       expect(tab).not.toBeNull();

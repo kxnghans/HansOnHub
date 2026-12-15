@@ -517,6 +517,19 @@ export const GrantPolicyInputSchema = z.object({
   expiresAt: z.string().datetime().nullable().optional(),
 });
 
+export const UpdatePolicyTierInputSchema = z.object({
+  clientId: z.string().trim().min(1),
+  profileId: SafeIdentifierSchema,
+  origin: OriginInputSchema,
+  readAllowed: z.boolean().default(true),
+  interactMode: InteractModeSchema,
+});
+
+export const PatchPolicyByIdInputSchema = z.object({
+  readAllowed: z.boolean().optional(),
+  interactMode: InteractModeSchema,
+});
+
 export const ApplyCompanionPresetInputSchema = z.object({
   clientId: z.string().trim().min(1),
   profileId: SafeIdentifierSchema,

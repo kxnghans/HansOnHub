@@ -8,7 +8,7 @@ interface UsageAnalyticsBoardProps {
   status: PortalStatusSummary;
   mode: PortalMode;
   onCopyCommand: (command: string, label: string) => void;
-  onOpenProfiles: () => void;
+  onOpenWorkspace: () => void;
 }
 
 const CHART_W = 560;
@@ -42,7 +42,7 @@ export function UsageAnalyticsBoard({
   status,
   mode,
   onCopyCommand,
-  onOpenProfiles,
+  onOpenWorkspace,
 }: UsageAnalyticsBoardProps) {
   const [selectedDay, setSelectedDay] = useState<number | null>(null);
 
@@ -265,8 +265,8 @@ export function UsageAnalyticsBoard({
                     <PortalIcon name="copy" size={14} />
                     <span>{LAUNCH_COMMAND_LABEL}</span>
                   </button>
-                  <button type="button" className="btn-ghost btn-sm" onClick={onOpenProfiles}>
-                    <span>Review Profiles</span>
+                  <button type="button" className="btn-ghost btn-sm" onClick={onOpenWorkspace}>
+                    <span>Open Workspace</span>
                   </button>
                 </div>
               </div>
@@ -395,8 +395,8 @@ export function UsageAnalyticsBoard({
             ) : (
               <div className="donut-armed-copy">
                 <p>Built-in blocks on password changes and account deletions are active.</p>
-                <button type="button" className="btn-secondary btn-sm" onClick={onOpenProfiles}>
-                  <span>Review Profiles</span>
+                <button type="button" className="btn-secondary btn-sm" onClick={onOpenWorkspace}>
+                  <span>Open Workspace</span>
                 </button>
               </div>
             )}

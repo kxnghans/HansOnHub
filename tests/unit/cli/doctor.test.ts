@@ -27,6 +27,14 @@ function getFreeLoopbackPort(): Promise<number> {
 }
 
 const tempDirs: string[] = [];
+const fastDoctorStubs = {
+  discoverBrowserFn: () => ({
+    executablePath: "/usr/bin/chromium",
+    kind: "chromium" as const,
+    version: "130.0.0.0",
+  }),
+  commandExistsFn: () => false,
+};
 
 function createTempHome(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hanson-doctor-test-"));
@@ -48,7 +56,12 @@ describe("runDoctor", () => {
     const homeDir = createTempHome();
     const freePort = await getFreeLoopbackPort();
 
-    const report = await runDoctor({ homeDir, port: freePort });
+    const report = await runDoctor({
+      homeDir,
+      port: freePort,
+      userHome: homeDir,
+      ...fastDoctorStubs,
+    });
     expect(report.runtime.bunVersion).toBe(Bun.version);
     expect(report.runtime.homeDir).toBe(homeDir);
 
@@ -99,18 +112,33 @@ describe("runDoctor", () => {
     const rawTcpPort = typeof rawTcpAddr === "object" && rawTcpAddr ? rawTcpAddr.port : 0;
 
     try {
-      const healthyReport = await runDoctor({ homeDir, port: healthyServer.port });
+      const healthyReport = await runDoctor({
+        homeDir,
+        port: healthyServer.port,
+        userHome: homeDir,
+        ...fastDoctorStubs,
+      });
       const healthyPortCheck = healthyReport.checks.find((c) => c.name === "port");
       expect(healthyPortCheck?.status).toBe("ok");
       expect(healthyPortCheck?.details?.state).toBe("hanson_running");
 
-      const conflictHttpReport = await runDoctor({ homeDir, port: foreignHttpServer.port });
+      const conflictHttpReport = await runDoctor({
+        homeDir,
+        port: foreignHttpServer.port,
+        userHome: homeDir,
+        ...fastDoctorStubs,
+      });
       const conflictHttpCheck = conflictHttpReport.checks.find((c) => c.name === "port");
       expect(conflictHttpReport.ok).toBe(false);
       expect(conflictHttpCheck?.status).toBe("fail");
       expect(conflictHttpCheck?.details?.state).toBe("port_conflict");
 
-      const conflictTcpReport = await runDoctor({ homeDir, port: rawTcpPort });
+      const conflictTcpReport = await runDoctor({
+        homeDir,
+        port: rawTcpPort,
+        userHome: homeDir,
+        ...fastDoctorStubs,
+      });
       const conflictTcpCheck = conflictTcpReport.checks.find((c) => c.name === "port");
       expect(conflictTcpReport.ok).toBe(false);
       expect(conflictTcpCheck?.status).toBe("fail");
@@ -165,6 +193,7 @@ describe("runDoctor", () => {
       fix: false,
       userHome: homeDir,
       env: { HANSONHUB_KEYCHAIN_MODE: "file" },
+      ...fastDoctorStubs,
     });
     const daemonBefore = beforeFix.checks.find((c) => c.name === "daemon_state");
     const profilesBefore = beforeFix.checks.find((c) => c.name === "browser_profiles");
@@ -180,6 +209,7 @@ describe("runDoctor", () => {
       fix: true,
       userHome: homeDir,
       env: { HANSONHUB_KEYCHAIN_MODE: "file" },
+      ...fastDoctorStubs,
     });
     const daemonAfter = afterFix.checks.find((c) => c.name === "daemon_state");
     const profilesAfter = afterFix.checks.find((c) => c.name === "browser_profiles");
@@ -292,7 +322,7 @@ describe("runDoctor", () => {
       userHome,
       fix: false,
       env: { HANSONHUB_KEYCHAIN_MODE: "file" },
-      commandExistsFn: () => false,
+      ...fastDoctorStubs,
     });
     const mcpBefore = before.checks.find((c) => c.name === "mcp_clients");
     expect(mcpBefore?.status).toBe("warn");
@@ -306,7 +336,7 @@ describe("runDoctor", () => {
       userHome,
       fix: true,
       env: { HANSONHUB_KEYCHAIN_MODE: "file" },
-      commandExistsFn: () => false,
+      ...fastDoctorStubs,
     });
     const mcpAfter = after.checks.find((c) => c.name === "mcp_clients");
     expect(mcpAfter?.status).toBe("ok");
@@ -344,6 +374,7 @@ describe("runDoctor", () => {
       userHome: homeDir,
       platform: "win32",
       env: {},
+      discoverBrowserFn: fastDoctorStubs.discoverBrowserFn,
       commandExistsFn: (cmd) => cmd === "op",
     });
     const keychainCheck = report.checks.find((c) => c.name === "keychain");
@@ -384,7 +415,12 @@ describe("runDoctor", () => {
     fs.mkdirSync(profileDir, { recursive: true });
     fs.writeFileSync(path.join(profileDir, "Cookies"), cookieSecret, "utf8");
 
-    const report = await runDoctor({ homeDir, port: freePort });
+    const report = await runDoctor({
+      homeDir,
+      port: freePort,
+      userHome: homeDir,
+      ...fastDoctorStubs,
+    });
     const mcpCheck = report.checks.find((c) => c.name === "mcp_config");
     expect(mcpCheck?.status).toBe("ok");
     expect(mcpCheck?.details?.activeClientsCount).toBe(1);
@@ -402,7 +438,13 @@ describe("runDoctor", () => {
     const homeDir = createTempHome();
     const freePort = await getFreeLoopbackPort();
 
-    const localReport = await runDoctor({ homeDir, port: freePort, env: {} });
+    const localReport = await runDoctor({
+      homeDir,
+      port: freePort,
+      userHome: homeDir,
+      env: {},
+      ...fastDoctorStubs,
+    });
     const localRelay = localReport.checks.find((c) => c.name === "relay");
     expect(localRelay?.status).toBe("ok");
     expect(localRelay?.details?.state).toBe("local_only");
@@ -415,6 +457,7 @@ describe("runDoctor", () => {
     const configuredReport = await runDoctor({
       homeDir,
       port: freePort,
+      userHome: homeDir,
       env: {
         HANSONHUB_RELAY_URL: "https://relay.hansonhub.dev",
         HANSONHUB_RELAY_NODE_ID: "workstation-01",
@@ -422,6 +465,7 @@ describe("runDoctor", () => {
         HANSONHUB_CLOUD_ACCESS_TOKEN: cloudToken,
       },
       fetchImpl: healthyFetch,
+      ...fastDoctorStubs,
     });
     const configuredRelay = configuredReport.checks.find((c) => c.name === "relay");
     expect(configuredRelay?.status).toBe("ok");
@@ -439,12 +483,14 @@ describe("runDoctor", () => {
     const syncGapReport = await runDoctor({
       homeDir,
       port: freePort,
+      userHome: homeDir,
       env: {
         HANSONHUB_RELAY_URL: "https://relay.hansonhub.dev",
         HANSONHUB_RELAY_NODE_ID: "workstation-01",
         HANSONHUB_RELAY_SECRET: relaySecret,
       },
       fetchImpl: healthyFetch,
+      ...fastDoctorStubs,
     });
     const syncGapRelay = syncGapReport.checks.find((c) => c.name === "relay");
     expect(syncGapRelay?.status).toBe("warn");
@@ -463,6 +509,7 @@ describe("runDoctor", () => {
     const legacyBefore = await runDoctor({
       homeDir,
       port: freePort,
+      userHome: homeDir,
       fix: false,
       env: {
         HANSONHUB_KEYCHAIN_MODE: "file",
@@ -475,6 +522,7 @@ describe("runDoctor", () => {
         }
         return Response.json({ ok: true, service: "hansonhub-relay" });
       }) as unknown as typeof fetch,
+      ...fastDoctorStubs,
     });
     const legacyRelayBefore = legacyBefore.checks.find((c) => c.name === "relay");
     expect(legacyRelayBefore?.status).toBe("warn");
@@ -484,6 +532,7 @@ describe("runDoctor", () => {
     const legacyAfter = await runDoctor({
       homeDir,
       port: freePort,
+      userHome: homeDir,
       fix: true,
       env: {
         HANSONHUB_KEYCHAIN_MODE: "file",
@@ -491,6 +540,7 @@ describe("runDoctor", () => {
         HANSONHUB_CLOUD_ACCESS_TOKEN: cloudToken,
       },
       fetchImpl: healthyFetch,
+      ...fastDoctorStubs,
     });
     const legacyRelayAfter = legacyAfter.checks.find((c) => c.name === "relay");
     expect(legacyRelayAfter?.status).toBe("ok");
@@ -506,16 +556,107 @@ describe("runDoctor", () => {
     const invalidReport = await runDoctor({
       homeDir,
       port: freePort,
+      userHome: homeDir,
       env: {
         HANSONHUB_RELAY_URL: "http://insecure.example.com",
         HANSONHUB_RELAY_NODE_ID: "workstation-01",
         HANSONHUB_RELAY_SECRET: relaySecret,
       },
+      ...fastDoctorStubs,
     });
     const invalidRelay = invalidReport.checks.find((c) => c.name === "relay");
     expect(invalidRelay?.status).toBe("fail");
     expect(invalidRelay?.details?.state).toBe("invalid_config");
     expect(JSON.stringify(invalidReport)).not.toContain(relaySecret);
     expect(formatDoctorHuman(invalidReport)).not.toContain(relaySecret);
+  });
+
+  test("cloud_sync check makes zero network calls and rejects invalid or privileged keys without leaks", async () => {
+    const homeDir = createTempHome();
+    const freePort = await getFreeLoopbackPort();
+
+    let doctorHits = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        doctorHits += 1;
+        return Response.json({ openapi: "3.0.0" });
+      },
+    });
+
+    try {
+      const guestReport = await runDoctor({
+        homeDir,
+        port: freePort,
+        userHome: homeDir,
+        env: {},
+        ...fastDoctorStubs,
+      });
+      const guestCheck = guestReport.checks.find((c) => c.name === "cloud_sync");
+      expect(guestCheck?.status).toBe("ok");
+      expect(guestCheck?.details?.state).toBe("guest_mode");
+      expect(guestCheck?.details?.mode).toBe("guest");
+
+      const anonSecret = "sb_publishable_DOCTOR_SECRET_445566";
+      const configuredReport = await runDoctor({
+        homeDir,
+        port: freePort,
+        userHome: homeDir,
+        env: {
+          HANSONHUB_SUPABASE_URL: `http://127.0.0.1:${server.port}`,
+          HANSONHUB_SUPABASE_ANON_KEY: anonSecret,
+          HANSONHUB_CLOUD_NODE_ID: "node-doctor",
+        },
+        ...fastDoctorStubs,
+      });
+      expect(doctorHits).toBe(0);
+      const configuredCheck = configuredReport.checks.find((c) => c.name === "cloud_sync");
+      expect(configuredCheck?.status).toBe("ok");
+      expect(configuredCheck?.details?.state).toBe("configured");
+      expect(configuredCheck?.details?.supabaseOrigin).toBe(`http://127.0.0.1:${server.port}`);
+      expect(configuredCheck?.details?.anonKeyConfigured).toBe(true);
+      expect(JSON.stringify(configuredReport)).not.toContain(anonSecret);
+      expect(formatDoctorHuman(configuredReport)).not.toContain(anonSecret);
+
+      const privilegedSecret = "sb_secret_DOCTOR_PRIVILEGED_LEAK_GUARD_999";
+      const privilegedReport = await runDoctor({
+        homeDir,
+        port: freePort,
+        userHome: homeDir,
+        env: {
+          HANSONHUB_SUPABASE_URL: `http://127.0.0.1:${server.port}`,
+          HANSONHUB_SUPABASE_ANON_KEY: privilegedSecret,
+        },
+        ...fastDoctorStubs,
+      });
+      expect(doctorHits).toBe(0);
+      const privilegedCheck = privilegedReport.checks.find((c) => c.name === "cloud_sync");
+      expect(privilegedCheck?.status).toBe("fail");
+      expect(privilegedCheck?.details?.state).toBe("invalid_config");
+      expect(privilegedReport.ok).toBe(false);
+      expect(JSON.stringify(privilegedReport)).not.toContain(privilegedSecret);
+      expect(formatDoctorHuman(privilegedReport)).not.toContain(privilegedSecret);
+
+      const badSecret = "sb_publishable_BAD_KEY_SECRET_778899";
+      const invalidReport = await runDoctor({
+        homeDir,
+        port: freePort,
+        userHome: homeDir,
+        env: {
+          HANSONHUB_SUPABASE_URL: "http://insecure-remote.example.com",
+          HANSONHUB_SUPABASE_ANON_KEY: badSecret,
+        },
+        ...fastDoctorStubs,
+      });
+      const invalidCheck = invalidReport.checks.find((c) => c.name === "cloud_sync");
+      expect(invalidCheck?.status).toBe("fail");
+      expect(invalidCheck?.details?.state).toBe("invalid_config");
+      expect(invalidReport.ok).toBe(false);
+      expect(JSON.stringify(invalidReport)).not.toContain(badSecret);
+      expect(formatDoctorHuman(invalidReport)).not.toContain(badSecret);
+    } finally {
+      server.stop(true);
+    }
   });
 });

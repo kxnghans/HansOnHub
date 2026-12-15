@@ -26,6 +26,7 @@ import type {
   NetworkResourceType,
   NodeSettings,
   OriginPolicyRecord,
+  PermissionTier,
   PolicyDecision,
   PrivacyExport,
   ProfileBrowseMode,
@@ -60,6 +61,8 @@ export interface UpdateProfileParams {
 
 export interface GrantPolicyParams {
   preserveLocalRules?: boolean;
+  preserveActionRules?: boolean;
+  preserveExpiresAt?: boolean;
   clientId: string;
   profileId: string;
   origin: string;
@@ -67,6 +70,14 @@ export interface GrantPolicyParams {
   interactMode: InteractMode;
   actionRules?: ActionRuleMap;
   expiresAt?: string | null;
+}
+
+export interface UpdatePolicyTierParams {
+  clientId: string;
+  profileId: string;
+  origin: string;
+  readAllowed: boolean;
+  interactMode: InteractMode;
 }
 
 export interface CreateApprovalParams {
@@ -116,6 +127,7 @@ export interface IStateStore {
   listPolicies(filter?: { clientId?: string; profileId?: string; activeOnly?: boolean }): OriginPolicyRecord[];
   getActivePolicy(clientId: string, profileId: string, origin: string): OriginPolicyRecord | null;
   upsertPolicy(params: GrantPolicyParams): OriginPolicyRecord;
+  updatePolicyTier(params: UpdatePolicyTierParams): OriginPolicyRecord;
   revokePolicy(clientId: string, profileId: string, origin: string): boolean;
   revokePolicyById(policyId: string): boolean;
 
@@ -138,6 +150,8 @@ export interface IStateStore {
   listAudit(limit?: number): AuditLogRecord[];
   getSettings(): NodeSettings;
   setTelemetryEnabled(enabled: boolean): NodeSettings;
+  getKeepAwake(): boolean;
+  setKeepAwake(enabled: boolean): NodeSettings;
   getPaused(): boolean;
   setPaused(paused: boolean): NodeSettings;
   setRemotePaused(paused: boolean): void;
@@ -145,6 +159,7 @@ export interface IStateStore {
   setDefaultActionRules(rules: ActionRuleMap): NodeSettings;
   exportPrivacyData(homeDir: string): PrivacyExport;
   resetGuestData(): void;
+  pruneExpiredRequests?(retentionDays?: number): { expiredCount: number; prunedCount: number };
 
   // 5-level deny-wins policy cascade & out-of-band proposals
   listPolicyCascadeRules?(filter?: { activeOnly?: boolean }): PolicyCascadeRule[];
@@ -173,7 +188,8 @@ export interface IStateStore {
   }): PolicyChangeRequestRecord;
   decidePolicyChangeRequest?(
     requestId: string,
-    decision: "approved" | "denied"
+    decision: "approved" | "denied",
+    grantedTier?: PermissionTier
   ): PolicyChangeRequestRecord;
   listSettingChangeRequests?(filter?: { status?: PolicyChangeRequestStatus }): SettingChangeRequestRecord[];
   createSettingChangeRequest?(params: {

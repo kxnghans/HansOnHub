@@ -30,7 +30,7 @@ interface UsageBillingViewProps {
   onJoinWaitlist?: (tier: "cloud" | "team") => Promise<void>;
   onLeaveWaitlist?: (tier: "cloud" | "team") => Promise<void>;
   onCopyCommand: (command: string, label: string) => void;
-  onOpenProfiles: () => void;
+  onOpenWorkspace: () => void;
 }
 
 function formatDate(iso: string | null): string {
@@ -58,7 +58,7 @@ export function UsageBillingView({
   onJoinWaitlist,
   onLeaveWaitlist,
   onCopyCommand,
-  onOpenProfiles,
+  onOpenWorkspace,
 }: UsageBillingViewProps) {
   const [cancelOpen, setCancelOpen] = useState(false);
 
@@ -80,7 +80,7 @@ export function UsageBillingView({
         <div>
           <h1 className="page-title">Usage &amp; Billing</h1>
           <p className="page-sub">
-            Private relay activity, safety gate telemetry, and transparent plan controls.
+            Relay activity, policy gate outcomes, and plan settings.
           </p>
         </div>
       </div>
@@ -232,7 +232,7 @@ export function UsageBillingView({
         status={status}
         mode={mode}
         onCopyCommand={onCopyCommand}
-        onOpenProfiles={onOpenProfiles}
+        onOpenWorkspace={onOpenWorkspace}
       />
 
       {mode === "cloud" && !isPaidRelay && (
@@ -243,7 +243,7 @@ export function UsageBillingView({
               <span className="badge is-muted">$15/mo · $0.50/day</span>
             </div>
             <p className="card-sub">
-              Scale across all your work machines without configuring tunnels or hitting starter caps.
+              Connect up to 10 machines and 20 profiles without configuring tunnels or hitting starter caps.
             </p>
             <ul className="check-list">
               {RELAY_HIGHLIGHTS.map((item) => (
@@ -328,7 +328,7 @@ export function UsageBillingView({
           <div>
             <strong>Compare full plan breakdown</strong>
             <span className="card-sub">
-              Feature-by-feature comparison between Free Starter and HansOn Relay
+              Free Starter vs. HansOn Relay
             </span>
           </div>
           <PortalIcon name="chevronDown" size={16} className="disclosure-caret" />

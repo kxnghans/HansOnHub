@@ -5,5 +5,6 @@ export {
   PolicyEvaluator,
   mapInteractActionToCategory,
 } from "./policy";
+export { KeepAwakeController, type KeepAwakeStatus } from "./keep-awake";
 export { redactSensitiveValue, redactRecord } from "./redaction";
 export * from "./config-store";

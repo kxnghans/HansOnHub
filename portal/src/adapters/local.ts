@@ -11,9 +11,20 @@ import type {
   PortalOriginPolicy,
   PortalPolicyProposal,
   PortalProfile,
+  PortalSettingProposal,
   PortalSnapshot,
 } from "../types";
 import { buildAnalyticsFromAudit } from "./cloud";
+
+class LocalFetchError extends Error {
+  public readonly status: number;
+
+  public constructor(message: string, status: number) {
+    super(message);
+    this.name = "LocalFetchError";
+    this.status = status;
+  }
+}
 
 async function localFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
@@ -28,7 +39,10 @@ async function localFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
   if (!res.ok) {
     const errObj = data.error as { message?: string } | undefined;
-    throw new Error(errObj?.message || `Local daemon request failed (${res.status})`);
+    throw new LocalFetchError(
+      errObj?.message || `Local daemon request failed (${res.status})`,
+      res.status
+    );
   }
   return data as T;
 }
@@ -45,6 +59,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
       cascadeRes,
       approvalsRes,
       proposalsRes,
+      settingProposalsRes,
       blockedRes,
       auditRes,
     ] = await Promise.all([
@@ -52,10 +67,19 @@ export class LocalDaemonAdapter implements PortalAdapter {
         version: string;
         host: string;
         port: number;
-        settings: { paused?: boolean; telemetryEnabled?: boolean };
+        settings: { paused?: boolean; telemetryEnabled?: boolean; keepAwake?: boolean };
       }>("/api/status"),
       localFetch<{
-        profiles: Array<{ id: string; name: string; isProtected?: boolean; browseMode?: string; running?: boolean }>;
+        profiles: Array<{
+          id: string;
+          name: string;
+          isProtected?: boolean;
+          browseMode?: string;
+          running?: boolean;
+          browserRunning?: boolean;
+          autoLaunch?: boolean;
+          stagingEnabled?: boolean;
+        }>;
       }>("/api/profiles"),
       localFetch<{
         clients: Array<{ id: string; name: string; tokenPrefix?: string; scopeMode?: ClientScopeMode; revokedAt: string | null }>;
@@ -64,6 +88,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
       localFetch<{ rules: PortalCascadeRule[] }>("/api/policy-cascade").catch(() => ({ rules: [] })),
       localFetch<{ approvals: PortalApproval[] }>("/api/approvals"),
       localFetch<{ proposals: PortalPolicyProposal[] }>("/api/policy-proposals").catch(() => ({ proposals: [] })),
+      localFetch<{ proposals: PortalSettingProposal[] }>("/api/setting-proposals").catch(() => ({ proposals: [] })),
       localFetch<{ blockedOrigins: PortalBlockedOrigin[] }>("/api/blocked-origins").catch(() => ({ blockedOrigins: [] })),
       localFetch<{ auditLogs: PortalAuditEvent[] }>("/api/privacy/audit?limit=100").catch(() => ({ auditLogs: [] })),
     ]);
@@ -74,9 +99,11 @@ export class LocalDaemonAdapter implements PortalAdapter {
       id: p.id,
       nodeId: "local-node",
       name: p.name,
-      healthStatus: p.running ? "authenticated" : "browser_stopped",
+      healthStatus: p.running || p.browserRunning ? "authenticated" : "browser_stopped",
       isProtected: p.isProtected,
       browseMode: p.browseMode,
+      autoLaunch: p.autoLaunch === true,
+      stagingEnabled: p.stagingEnabled === true,
     }));
 
     const clients: PortalClient[] = (clientsRes.clients ?? []).map((c) => ({
@@ -134,16 +161,24 @@ export class LocalDaemonAdapter implements PortalAdapter {
           status: statusRes.settings?.paused ? "paused" : "online",
           transport: "Local Loopback",
           lastSeenAt: new Date().toISOString(),
+          keepAwake: statusRes.settings?.keepAwake === true,
         },
       ],
       profiles,
       profileDomains: [],
       clients,
-      policies: policiesRes.policies ?? [],
+      policies: (policiesRes.policies ?? []).map((p) => ({ ...p, nodeId: p.nodeId ?? "local-node" })),
       cascadeRules: cascadeRes.rules ?? [],
-      approvals: approvalsRes.approvals ?? [],
-      proposals: proposalsRes.proposals ?? [],
-      blockedOrigins: blockedRes.blockedOrigins ?? [],
+      approvals: (approvalsRes.approvals ?? []).map((a) => ({ ...a, nodeId: a.nodeId ?? "local-node" })),
+      proposals: (proposalsRes.proposals ?? []).map((pr) => ({ ...pr, nodeId: pr.nodeId ?? "local-node" })),
+      settingProposals: (settingProposalsRes.proposals ?? []).map((sp) => ({
+        ...sp,
+        nodeId: sp.nodeId ?? "local-node",
+      })),
+      blockedOrigins: (blockedRes.blockedOrigins ?? []).map((b) => ({
+        ...b,
+        nodeId: b.nodeId ?? "local-node",
+      })),
       audit,
     };
   }
@@ -203,10 +238,38 @@ export class LocalDaemonAdapter implements PortalAdapter {
         clientId: params.clientId,
         profileId: params.profileId,
         origin: params.origin,
-        readAllowed: true,
+        readAllowed: params.interactMode !== "deny",
         interactMode: params.interactMode,
       }),
     });
+  }
+
+  /* Partially update an existing local policy tier to preserve action rules and expiry. */
+  public async updatePolicyTier(params: {
+    clientId: string;
+    profileId: string;
+    origin: string;
+    interactMode: "deny" | "approve" | "allow";
+    nodeId?: string;
+    existingPolicyId?: string;
+  }): Promise<void> {
+    if (params.existingPolicyId) {
+      try {
+        await localFetch(`/api/policies/${encodeURIComponent(params.existingPolicyId)}`, {
+          method: "PATCH",
+          body: JSON.stringify({
+            interactMode: params.interactMode,
+            readAllowed: params.interactMode !== "deny",
+          }),
+        });
+        return;
+      } catch (err) {
+        if (!(err instanceof LocalFetchError) || (err.status !== 404 && err.status !== 405)) {
+          throw err;
+        }
+      }
+    }
+    await this.grantOrigin(params);
   }
 
   public async revokePolicy(policyId: string): Promise<void> {
@@ -246,11 +309,44 @@ export class LocalDaemonAdapter implements PortalAdapter {
     });
   }
 
-  public async decideProposal(proposalId: string, decision: "approved" | "denied"): Promise<void> {
+  public async decideProposal(
+    proposalId: string,
+    decision: "approved" | "denied",
+    grantedTier?: PermissionTier
+  ): Promise<void> {
     const verb = decision === "approved" ? "approve" : "deny";
     await localFetch(`/api/policy-proposals/${encodeURIComponent(proposalId)}/${verb}`, {
       method: "POST",
+      body: JSON.stringify(grantedTier ? { grantedTier } : {}),
+    });
+  }
+
+  public async decideSettingProposal(
+    proposalId: string,
+    decision: "approved" | "denied"
+  ): Promise<void> {
+    const verb = decision === "approved" ? "approve" : "deny";
+    await localFetch(`/api/setting-proposals/${encodeURIComponent(proposalId)}/${verb}`, {
+      method: "POST",
       body: JSON.stringify({}),
+    });
+  }
+
+  public async setProfileControls(
+    _nodeId: string | undefined,
+    profileId: string,
+    patch: { autoLaunch?: boolean; stagingEnabled?: boolean }
+  ): Promise<void> {
+    await localFetch(`/api/profiles/${encodeURIComponent(profileId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  }
+
+  public async setNodeKeepAwake(_nodeId: string, keepAwake: boolean): Promise<void> {
+    await localFetch("/api/privacy/settings", {
+      method: "PATCH",
+      body: JSON.stringify({ keepAwake }),
     });
   }
 

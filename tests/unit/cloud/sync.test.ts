@@ -48,6 +48,7 @@ describe("SupabaseControlPlaneClient", () => {
 
     const approvals = await client.pullApprovalDecisions("token-unused", "node-guest");
     expect(approvals).toEqual([]);
+    expect(await client.pullRemotePolicies("token-unused", "node-guest")).toEqual([]);
     expect(fetchCallCount).toBe(0);
   });
 

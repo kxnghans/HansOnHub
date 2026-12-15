@@ -12,15 +12,16 @@ import {
   GrantPolicyInputSchema,
   HansonError,
   LaunchProfileInputSchema,
+  PatchPolicyByIdInputSchema,
   PauseNodesInputSchema,
   RequestPolicyChangeInputSchema,
   RequestSettingChangeInputSchema,
   ResetGuestDataInputSchema,
   RevokePolicyInputSchema,
   SafeIdentifierSchema,
-  TelemetryUpdateInputSchema,
   UpdateClientScopeInputSchema,
   UpdateDefaultActionRulesInputSchema,
+  UpdatePolicyTierInputSchema,
   UpdateProfileInputSchema,
   UpsertPolicyCascadeRuleInputSchema,
   buildOnboardingConfig,
@@ -32,6 +33,7 @@ import {
   type DaemonStatusResponse,
   type IBrowserRuntime,
   type IStateStore,
+  type KeepAwakeStatusSummary,
   type OnboardingConfigResponse,
   type OriginPolicyRecord,
   type RelayStatusSummary,
@@ -56,6 +58,18 @@ const ApprovalStatusQuerySchema = z.enum(["pending", "approved", "denied", "cons
 const AuthSessionInputSchema = z.object({
   token: z.string().trim().min(1).optional(),
 });
+const PrivacySettingsUpdateInputSchema = z
+  .object({
+    telemetryEnabled: z.boolean().optional(),
+    keepAwake: z.boolean().optional(),
+  })
+  .refine(
+    (val) => val.telemetryEnabled !== undefined || val.keepAwake !== undefined,
+    "At least one setting (telemetryEnabled or keepAwake) must be provided"
+  );
+const PolicyProposalDecisionInputSchema = z.object({
+  grantedTier: z.enum(["auto", "ask", "block"]).optional(),
+});
 
 export interface AdminApiOptions {
   homeDir: string;
@@ -70,6 +84,9 @@ export interface AdminApiOptions {
   browser: IBrowserRuntime;
   getCloudSyncStatus?: () => DaemonStatusResponse["cloudSync"];
   getRelayStatus?: () => RelayStatusSummary;
+  getKeepAwakeStatus?: () => KeepAwakeStatusSummary;
+  onKeepAwakeChange?: () => void;
+  onPauseChange?: () => void;
   onRequestStop: (options?: { stopBrowsers?: boolean }) => Promise<void>;
 }
 
@@ -110,6 +127,7 @@ const JSON_MUTATION_ROUTES = new Set([
   "POST /api/profiles/attach",
   "POST /api/clients",
   "POST /api/policies",
+  "PATCH /api/policies",
   "POST /api/policies/apply-preset",
   "POST /api/policy-cascade",
   "POST /api/policy-proposals",
@@ -239,6 +257,9 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
     browser,
     getRelayStatus,
     getCloudSyncStatus,
+    getKeepAwakeStatus,
+    onKeepAwakeChange,
+    onPauseChange,
     onRequestStop,
   } = options;
 
@@ -424,6 +445,8 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           paused: settings.paused === true,
           localPaused: settings.localPaused,
           remotePaused: settings.remotePaused,
+          keepAwake: store.getKeepAwake(),
+          ...(getKeepAwakeStatus ? { keepAwakeStatus: getKeepAwakeStatus() } : {}),
           cloudSync: getCloudSyncStatus?.() ?? null,
           relay: getRelayStatus ? getRelayStatus() : createDisabledRelayStatus(),
           onboarding: buildOnboardingConfig({ host, port }),
@@ -437,6 +460,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const rawBody = await readJsonBody(request);
         const parsed = parseInput(PauseNodesInputSchema, rawBody);
         const settings = store.setPaused(parsed.paused);
+        onPauseChange?.();
 
         store.appendAudit({
           action: "admin.nodes.pause",
@@ -927,7 +951,93 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         return jsonResponse({ policy }, 201);
       }
 
+      if (pathname === "/api/policies" && method === "PATCH") {
+        const rawBody = await readJsonBody(request);
+        const parsed = parseInput(UpdatePolicyTierInputSchema, rawBody);
+
+        const client = store.getClient(parsed.clientId);
+        if (!client || client.revokedAt !== null) {
+          throw new HansonError("CLIENT_NOT_FOUND", `Active client "${parsed.clientId}" not found`);
+        }
+
+        const profile = store.getProfile(parsed.profileId);
+        if (!profile) {
+          throw new HansonError("PROFILE_NOT_FOUND", `Profile "${parsed.profileId}" not found`);
+        }
+
+        const policy = store.updatePolicyTier({
+          clientId: parsed.clientId,
+          profileId: parsed.profileId,
+          origin: parsed.origin,
+          readAllowed: parsed.readAllowed,
+          interactMode: parsed.interactMode,
+        });
+
+        if (parsed.readAllowed) {
+          browser.clearBlockedOrigins?.({
+            clientId: parsed.clientId,
+            profileId: parsed.profileId,
+            origin: parsed.origin,
+          });
+        }
+
+        store.appendAudit({
+          clientId: parsed.clientId,
+          profileId: parsed.profileId,
+          action: "admin.policy.update_tier",
+          origin: parsed.origin,
+          decision: "allow",
+          reasonCode: "OK",
+        });
+
+        return jsonResponse({ policy }, 200);
+      }
+
       const policyIdMatch = /^\/api\/policies\/([^/]+)$/.exec(pathname);
+      if (policyIdMatch && method === "PATCH") {
+        const policyId = safeDecodePathParam(policyIdMatch[1], "policyId").trim();
+        if (!policyId) {
+          throw new HansonError("VALIDATION_ERROR", "Policy ID is required");
+        }
+        const rawBody = await readJsonBody(request);
+        const parsed = parseInput(PatchPolicyByIdInputSchema, rawBody);
+
+        const existing = store
+          .listPolicies({ activeOnly: true })
+          .find((item) => item.id === policyId);
+        if (!existing) {
+          throw new HansonError("POLICY_NOT_FOUND", `Active policy "${policyId}" not found`);
+        }
+
+        const nextReadAllowed = parsed.readAllowed ?? existing.readAllowed;
+        const policy = store.updatePolicyTier({
+          clientId: existing.clientId,
+          profileId: existing.profileId,
+          origin: existing.origin,
+          readAllowed: nextReadAllowed,
+          interactMode: parsed.interactMode,
+        });
+
+        if (nextReadAllowed) {
+          browser.clearBlockedOrigins?.({
+            clientId: existing.clientId,
+            profileId: existing.profileId,
+            origin: existing.origin,
+          });
+        }
+
+        store.appendAudit({
+          clientId: existing.clientId,
+          profileId: existing.profileId,
+          action: "admin.policy.update_tier",
+          origin: existing.origin,
+          decision: "allow",
+          reasonCode: "OK",
+        });
+
+        return jsonResponse({ policy }, 200);
+      }
+
       if (policyIdMatch && method === "DELETE") {
         const policyId = safeDecodePathParam(policyIdMatch[1], "policyId").trim();
         if (!policyId) {
@@ -1046,16 +1156,28 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
 
       if (pathname === "/api/privacy/settings" && method === "PATCH") {
         const rawBody = await readJsonBody(request);
-        const parsed = parseInput(TelemetryUpdateInputSchema, rawBody);
-        const settings = store.setTelemetryEnabled(parsed.telemetryEnabled);
+        const parsed = parseInput(PrivacySettingsUpdateInputSchema, rawBody);
 
-        store.appendAudit({
-          action: "admin.privacy.telemetry_update",
-          decision: "allow",
-          reasonCode: settings.telemetryEnabled ? "TELEMETRY_ENABLED" : "TELEMETRY_DISABLED",
-        });
+        if (parsed.telemetryEnabled !== undefined) {
+          const updated = store.setTelemetryEnabled(parsed.telemetryEnabled);
+          store.appendAudit({
+            action: "admin.privacy.telemetry_update",
+            decision: "allow",
+            reasonCode: updated.telemetryEnabled ? "TELEMETRY_ENABLED" : "TELEMETRY_DISABLED",
+          });
+        }
 
-        return jsonResponse({ settings });
+        if (parsed.keepAwake !== undefined) {
+          const updated = store.setKeepAwake(parsed.keepAwake);
+          onKeepAwakeChange?.();
+          store.appendAudit({
+            action: "admin.privacy.keep_awake_update",
+            decision: "allow",
+            reasonCode: updated.keepAwake ? "KEEP_AWAKE_ENABLED" : "KEEP_AWAKE_DISABLED",
+          });
+        }
+
+        return jsonResponse({ settings: store.getSettings() });
       }
 
       if (pathname === "/api/privacy/export" && method === "GET") {
@@ -1107,6 +1229,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
 
           browser.clearBlockedOrigins?.();
           store.resetGuestData();
+          onKeepAwakeChange?.();
           return jsonResponse({ ok: true, reset: true });
         });
       }
@@ -1191,7 +1314,13 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
       if (proposalDecisionMatch && method === "POST") {
         const proposalId = safeDecodePathParam(proposalDecisionMatch[1], "policy proposal ID");
         const decision = proposalDecisionMatch[2] === "approve" ? "approved" : "denied";
-        const proposal = store.decidePolicyChangeRequest?.(proposalId, decision);
+        const rawBody = await readJsonBody(request, { allowEmpty: true });
+        const parsedBody = parseInput(PolicyProposalDecisionInputSchema, rawBody);
+        const proposal = store.decidePolicyChangeRequest?.(
+          proposalId,
+          decision,
+          parsedBody.grantedTier
+        );
         if (!proposal) {
           throw new HansonError("INTERNAL_ERROR", "Policy proposal store unavailable");
         }
@@ -1206,7 +1335,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         return jsonResponse({ proposal });
       }
 
-      // --- Out-of-Band `request_setting_change` Proposals (autoLaunch / telemetry_enabled) ---
+      // --- Out-of-Band `request_setting_change` Proposals ---
       if (pathname === "/api/setting-proposals" && method === "GET") {
         const statusParam = url.searchParams.get("status");
         const proposals = store.listSettingChangeRequests?.(
@@ -1251,6 +1380,9 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const proposal = store.decideSettingChangeRequest?.(proposalId, decision);
         if (!proposal) {
           throw new HansonError("INTERNAL_ERROR", "Setting proposal store unavailable");
+        }
+        if (proposal.setting === "keepAwake" && decision === "approved") {
+          onKeepAwakeChange?.();
         }
         store.appendAudit({
           clientId: proposal.clientId,
