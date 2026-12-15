@@ -139,14 +139,17 @@ describe("Live MCP Streamable HTTP roundtrip against DaemonServer", () => {
     await client.connect(transport);
 
     try {
-      // Verify 6 registered tools
+      // Verify lean MCP tools + prompt-injection-safe pending proposal tool
       const listedTools = await client.listTools();
       const toolNames = listedTools.tools.map((t) => t.name).sort();
       expect(toolNames).toEqual([
         "interact",
         "list_profiles",
         "navigate",
+        "node_diagnostics",
         "read_page",
+        "request_policy_change",
+        "request_setting_change",
         "screenshot",
         "session_status",
       ]);

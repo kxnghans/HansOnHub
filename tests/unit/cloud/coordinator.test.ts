@@ -5,6 +5,8 @@ import path from "node:path";
 import { detectCloudSyncGap } from "../../../src/cloud/config";
 import { CloudSyncCoordinator, resolveCloudSyncCredentials } from "../../../src/cloud/coordinator";
 import { resolveKeychainBackend, writeLocalConfig } from "../../../src/core/config-store";
+import { PolicyEvaluator } from "../../../src/core/policy";
+import { SqliteStateStore } from "../../../src/core/store";
 import { DaemonServer } from "../../../src/server/daemon";
 import { FakeBrowserRuntime, FakePolicyEvaluator, FakeStateStore } from "../server/fakes";
 
@@ -389,5 +391,115 @@ describe("CloudSyncCoordinator", () => {
     });
     expect(noEnvGap.syncGap).toBe(false);
     expect(noEnvGap.hint).toBeNull();
+  });
+
+  test("reconciles cloud policy proposals, pushes pending local proposals, and syncs 5-level cascade rules", async () => {
+    const store = new SqliteStateStore(":memory:");
+    const policy = new PolicyEvaluator(store);
+    const browser = new FakeBrowserRuntime(store, policy);
+    store.createProfile({ id: "prof-p", name: "Portal Profile", userDataDir: "/tmp/hanson-prof-p" });
+    const client = store.createClient("Portal Agent").client;
+
+    const approvedProposal = store.createPolicyChangeRequest({
+      nodeId: "node-cascade-1",
+      clientId: client.id,
+      profileId: "prof-p",
+      origin: "https://github.com",
+      requestedTier: "auto",
+      reason: "Inspect PR checks",
+    });
+    const pendingProposal = store.createPolicyChangeRequest({
+      nodeId: "node-cascade-1",
+      clientId: client.id,
+      profileId: "prof-p",
+      origin: "https://gitlab.com",
+      actionCategory: "click",
+      requestedTier: "ask",
+      reason: "Review merge request",
+    });
+
+    const pushedProposalIds: string[] = [];
+    let revokeCascade = false;
+
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes("/rest/v1/policy_change_requests") && method === "GET") {
+        return Response.json([
+          {
+            id: approvedProposal.id,
+            node_id: "node-cascade-1",
+            client_id: client.id,
+            profile_id: "prof-p",
+            origin: "https://github.com",
+            action_category: null,
+            requested_tier: "auto",
+            reason: "Inspect PR checks",
+            status: "approved",
+            decided_at: new Date().toISOString(),
+            expires_at: new Date(Date.now() + 60_000).toISOString(),
+          },
+        ]);
+      }
+      if (url.includes("/rest/v1/policy_change_requests") && method === "POST") {
+        const rows = JSON.parse(String(init?.body ?? "[]")) as Array<{ id: string }>;
+        for (const row of rows) {
+          pushedProposalIds.push(row.id);
+        }
+        return new Response(null, { status: 201 });
+      }
+      if (url.includes("/rest/v1/policy_cascade_rules") && method === "GET") {
+        return Response.json([
+          {
+            id: "cas_global_block",
+            scope_level: "global_org",
+            node_id: null,
+            profile_id: null,
+            origin: "https://evil.example",
+            action_category: null,
+            tier: "block",
+            locked: true,
+            note: "Blocked org-wide",
+            updated_at: "2026-12-14T12:00:00.000Z",
+            revoked_at: revokeCascade ? "2026-12-14T12:05:00.000Z" : null,
+          },
+        ]);
+      }
+      if (url.includes("/rest/v1/nodes")) {
+        return Response.json([{ id: "node-cascade-1", status: "online" }]);
+      }
+      if (url.includes("/rest/v1/") && method === "GET") {
+        return Response.json([]);
+      }
+      return new Response(null, { status: 201 });
+    }) as unknown as typeof fetch;
+
+    const coordinator = new CloudSyncCoordinator({
+      config: {
+        supabaseUrl: "https://demo.supabase.co",
+        supabaseAnonKey: "sb_publishable_demo_key_12345",
+        nodeId: "node-cascade-1",
+        environment: "production",
+      },
+      accessToken: "operator-jwt-token-1234567890",
+      store,
+      browser,
+      daemonVersion: "0.1.0-beta.3",
+      fetchImpl: mockFetch,
+    });
+
+    const res1 = await coordinator.syncOnce();
+    expect(res1.synced).toBe(true);
+    expect(res1.appliedDecisions).toBe(1);
+    expect(res1.appliedPolicies).toBe(1);
+    expect(pushedProposalIds).toEqual([pendingProposal.id]);
+    expect(store.getActivePolicy(client.id, "prof-p", "https://github.com")?.interactMode).toBe("allow");
+    expect(store.listPolicyCascadeRules({ activeOnly: true }).map((r) => r.id)).toContain("cas_global_block");
+
+    revokeCascade = true;
+    const res2 = await coordinator.syncOnce();
+    expect(res2.appliedPolicies).toBe(1);
+    expect(store.listPolicyCascadeRules({ activeOnly: true })).toHaveLength(0);
+    store.close();
   });
 });

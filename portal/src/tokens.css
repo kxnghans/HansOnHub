@@ -1,0 +1,130 @@
+/* Canonical Monochrome + Surgical Teal brand tokens matching origin/main (standalone local Guest Console). */
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #09090b;
+  --surface: #111113;
+  --surface-alt: #161619;
+  --surface-elevated: #1c1c20;
+  --surface-hover: #222227;
+  --line: #27272a;
+  --line-strong: #3f3f46;
+  --ink: #fafafa;
+  --ink-muted: #a1a1aa;
+  --accent: #68ebd0;
+  --accent-ink: #042f2e;
+  --accent-wash: rgba(255, 255, 255, 0.055);
+  --good: #55dca5;
+  --good-wash: rgba(85, 220, 165, 0.12);
+  --warm: #f5b971;
+  --warm-wash: rgba(245, 185, 113, 0.12);
+  --danger: #f87171;
+  --danger-wash: rgba(248, 113, 113, 0.12);
+  --bar-prev: rgba(255, 255, 255, 0.08);
+  --bar-prev-border: rgba(255, 255, 255, 0.22);
+  --header-bg: rgba(9, 9, 11, 0.84);
+  --drawer-bg: rgba(17, 17, 19, 0.96);
+  --backdrop: rgba(0, 0, 0, 0.68);
+  --glass-bg: rgba(17, 17, 19, 0.84);
+  --glass-bg-dense: rgba(17, 17, 19, 0.96);
+  --glass-blur: 14px;
+  --specular-border: rgba(255, 255, 255, 0.09);
+  --specular-inset: inset 0 1px 0 rgba(255, 255, 255, 0.07), inset 1px 0 0 rgba(255, 255, 255, 0.03);
+  --well-bg: #0c0c0e;
+  --well-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.54), inset 0 0 0 1px rgba(0, 0, 0, 0.24);
+  --icon-bay-bg: #161619;
+  --icon-bay-border: #27272a;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.48), 0 1px 0 rgba(255, 255, 255, 0.03) inset;
+  --shadow-md: 0 16px 40px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --header-h: 64px;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 140ms;
+  --dur-med: 220ms;
+  --font-display: "Segoe UI Variable Display", "Bahnschrift", "DIN Alternate", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Mono", "SFMono-Regular", Consolas, ui-monospace, monospace;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #ffffff;
+  --surface: #fafafa;
+  --surface-alt: #f4f4f5;
+  --surface-elevated: #ffffff;
+  --surface-hover: #ececef;
+  --line: #e4e4e7;
+  --line-strong: #d4d4d8;
+  --ink: #09090b;
+  --ink-muted: #52525b;
+  --accent: #0f766e;
+  --accent-ink: #ffffff;
+  --accent-wash: rgba(24, 24, 27, 0.045);
+  --good: #087451;
+  --good-wash: rgba(8, 116, 81, 0.1);
+  --warm: #b45309;
+  --warm-wash: rgba(217, 119, 6, 0.1);
+  --danger: #dc2626;
+  --danger-wash: rgba(220, 38, 38, 0.09);
+  --bar-prev: rgba(24, 24, 27, 0.08);
+  --bar-prev-border: rgba(24, 24, 27, 0.24);
+  --header-bg: rgba(255, 255, 255, 0.86);
+  --drawer-bg: rgba(250, 250, 250, 0.96);
+  --backdrop: rgba(9, 9, 11, 0.36);
+  --glass-bg: rgba(255, 255, 255, 0.86);
+  --glass-bg-dense: rgba(255, 255, 255, 0.96);
+  --glass-blur: 14px;
+  --specular-border: rgba(9, 9, 11, 0.08);
+  --specular-inset: inset 0 1px 0 rgba(255, 255, 255, 0.92), inset 1px 0 0 rgba(255, 255, 255, 0.65);
+  --well-bg: #f4f4f5;
+  --well-shadow: inset 0 1px 2px rgba(9, 9, 11, 0.07), inset 0 0 0 1px rgba(9, 9, 11, 0.04);
+  --icon-bay-bg: #f4f4f5;
+  --icon-bay-border: #e4e4e7;
+  --shadow-sm: 0 1px 2px rgba(9, 9, 11, 0.05), 0 1px 3px rgba(9, 9, 11, 0.03);
+  --shadow-md: 0 14px 34px rgba(9, 9, 11, 0.09), 0 2px 6px rgba(9, 9, 11, 0.04);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) {
+    color-scheme: light;
+    --bg: #ffffff;
+    --surface: #fafafa;
+    --surface-alt: #f4f4f5;
+    --surface-elevated: #ffffff;
+    --surface-hover: #ececef;
+    --line: #e4e4e7;
+    --line-strong: #d4d4d8;
+    --ink: #09090b;
+    --ink-muted: #52525b;
+    --accent: #0f766e;
+    --accent-ink: #ffffff;
+    --accent-wash: rgba(24, 24, 27, 0.045);
+    --good: #087451;
+    --good-wash: rgba(8, 116, 81, 0.1);
+    --warm: #b45309;
+    --warm-wash: rgba(217, 119, 6, 0.1);
+    --danger: #dc2626;
+    --danger-wash: rgba(220, 38, 38, 0.09);
+    --bar-prev: rgba(24, 24, 27, 0.08);
+    --bar-prev-border: rgba(24, 24, 27, 0.24);
+    --header-bg: rgba(255, 255, 255, 0.86);
+    --drawer-bg: rgba(250, 250, 250, 0.96);
+    --backdrop: rgba(9, 9, 11, 0.36);
+    --glass-bg: rgba(255, 255, 255, 0.86);
+    --glass-bg-dense: rgba(255, 255, 255, 0.96);
+    --well-bg: #f4f4f5;
+    --icon-bay-bg: #f4f4f5;
+    --icon-bay-border: #e4e4e7;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -1,6 +1,6 @@
 {
   "name": "@hansonhub/cli",
-  "version": "0.1.0-beta.2",
+  "version": "0.1.0-beta.3",
   "description": "Local browser MCP gateway for policy-scoped access to authenticated browser sessions",
   "type": "module",
   "license": "MIT",
@@ -34,7 +34,9 @@
     "test": "bun test",
     "test:unit": "bun test tests/unit",
     "test:e2e": "bun test tests/e2e",
-    "build": "bun build src/cli/index.ts --outfile dist/cli.js --target bun --packages external",
+    "build:portal": "bun run --cwd portal build:local",
+    "build:portal-cloud": "bun run --cwd portal build:cloud",
+    "build": "bun run build:portal && bun build src/cli/index.ts --outfile dist/cli.js --target bun --packages external",
     "prepack": "bun run build",
     "build:exe": "bun build src/cli/index.ts --compile --outfile dist/hansonhub.exe"
   },

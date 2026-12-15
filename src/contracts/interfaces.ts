@@ -1,4 +1,12 @@
 import type {
+  PolicyCascadeLevel,
+  PolicyCascadeRule,
+  PolicyChangeRequestRecord,
+  PolicyChangeRequestStatus,
+  SettingChangeRequestRecord,
+  SettingChangeTarget,
+} from "./policy-cascade";
+import type {
   ActionCategory,
   ActionRuleMap,
   AuditDecision,
@@ -137,6 +145,49 @@ export interface IStateStore {
   setDefaultActionRules(rules: ActionRuleMap): NodeSettings;
   exportPrivacyData(homeDir: string): PrivacyExport;
   resetGuestData(): void;
+
+  // 5-level deny-wins policy cascade & out-of-band proposals
+  listPolicyCascadeRules?(filter?: { activeOnly?: boolean }): PolicyCascadeRule[];
+  upsertPolicyCascadeRule?(params: {
+    id?: string;
+    scopeLevel: PolicyCascadeLevel;
+    nodeId?: string | null;
+    profileId?: string | null;
+    origin?: string | null;
+    actionCategory?: ActionCategory | null;
+    tier: "auto" | "ask" | "block";
+    locked?: boolean;
+    note?: string | null;
+  }): PolicyCascadeRule;
+  revokePolicyCascadeRule?(ruleId: string): boolean;
+  listPolicyChangeRequests?(filter?: { status?: PolicyChangeRequestStatus }): PolicyChangeRequestRecord[];
+  createPolicyChangeRequest?(params: {
+    clientId: string;
+    profileId: string;
+    origin: string;
+    actionCategory?: ActionCategory | null;
+    requestedTier: "auto" | "ask" | "block";
+    reason: string;
+    ttlSeconds?: number;
+    nodeId?: string | null;
+  }): PolicyChangeRequestRecord;
+  decidePolicyChangeRequest?(
+    requestId: string,
+    decision: "approved" | "denied"
+  ): PolicyChangeRequestRecord;
+  listSettingChangeRequests?(filter?: { status?: PolicyChangeRequestStatus }): SettingChangeRequestRecord[];
+  createSettingChangeRequest?(params: {
+    clientId: string;
+    setting: SettingChangeTarget;
+    profileId?: string | null;
+    requestedValue: boolean;
+    reason: string;
+    ttlSeconds?: number;
+  }): SettingChangeRequestRecord;
+  decideSettingChangeRequest?(
+    requestId: string,
+    decision: "approved" | "denied"
+  ): SettingChangeRequestRecord;
 }
 
 /**

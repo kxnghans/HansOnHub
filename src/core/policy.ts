@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { IPolicyEvaluator, IStateStore } from "../contracts/interfaces";
+import { evaluatePolicyCascade } from "../contracts/policy-cascade";
 import {
   isSsrfBlockedHostname,
   parseCanonicalOrigin,
@@ -247,6 +248,29 @@ export class PolicyEvaluator implements IPolicyEvaluator {
     }
 
     const globalDefaults = this.store.getDefaultActionRules();
+
+    // Evaluate 5-level deny-wins policy cascade first; any locked parent `block` cannot be loosened.
+    const cascadeRules = this.store.listPolicyCascadeRules?.({ activeOnly: true }) ?? [];
+    if (cascadeRules.length > 0) {
+      const readCascade = evaluatePolicyCascade(cascadeRules, {
+        profileId: profile.id,
+        origin,
+        actionCategory: "read",
+      });
+      if (readCascade.lockedByRuleId !== null && readCascade.tier === "block") {
+        return {
+          ok: false,
+          decision: {
+            allowed: false,
+            requiresApproval: false,
+            reasonCode: "CASCADE_BLOCKED",
+            policyId: readCascade.lockedByRuleId,
+            origin,
+          },
+        };
+      }
+    }
+
     const policy = this.store.getActivePolicy(clientId, profileId, origin);
     if (policy) {
       const readBlockedByRule = policy.actionRules?.read === "block";
@@ -389,7 +413,29 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       };
     }
 
-    const tier = resolveActionPermissionTier({ policy, category, globalDefaults });
+    let tier = resolveActionPermissionTier({ policy, category, globalDefaults });
+
+    // Apply 5-level deny-wins cascade rules: locked blocks override everything; narrower rules refine unlocked tiers.
+    const cascadeRules = this.store.listPolicyCascadeRules?.({ activeOnly: true }) ?? [];
+    if (cascadeRules.length > 0) {
+      const actionCascade = evaluatePolicyCascade(cascadeRules, {
+        profileId: params.profileId,
+        origin,
+        actionCategory: category,
+      });
+      if (actionCascade.lockedByRuleId !== null && actionCascade.tier === "block") {
+        return {
+          allowed: false,
+          requiresApproval: false,
+          reasonCode: "CASCADE_BLOCKED",
+          policyId: actionCascade.lockedByRuleId,
+          origin,
+        };
+      }
+      if (actionCascade.tier !== null && !policy.actionRules?.[category]) {
+        tier = actionCascade.tier;
+      }
+    }
 
     switch (tier) {
       case "block":

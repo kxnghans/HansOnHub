@@ -2,15 +2,20 @@ import { z } from "zod";
 import {
   CLOUD_TARGET_SUMMARY_MAX_CHARS,
   CloudApprovalDecisionSchema,
+  CloudCascadeRuleSchema,
+  CloudPolicyProposalDecisionSchema,
   CloudRemotePolicySchema,
   SNAPSHOT_LIMITS,
   validateSupabaseAnonKey,
   type CloudApprovalDecision,
+  type CloudCascadeRule,
   type CloudConfig,
   type CloudMetadataSnapshot,
+  type CloudPolicyProposalDecision,
   type CloudRemotePolicy,
   type CloudSyncStatus,
 } from "../contracts/cloud";
+import type { PolicyChangeRequestRecord } from "../contracts/policy-cascade";
 import {
   HansonError,
   InteractModeSchema,
@@ -21,6 +26,7 @@ import { redactSensitiveValue } from "../core/redaction";
 import { buildCloudStatus, isPairingToken } from "./config";
 import {
   buildCloudApprovalSummary,
+  buildPaginatedCloudSnapshots,
   sanitizeBoundedText,
   sanitizeControlPlaneSnapshot,
   type RawControlPlaneSnapshotInput,
@@ -94,6 +100,69 @@ const PostgrestAccountPauseRowListSchema = z.array(
     nodes_paused: z.boolean(),
   })
 );
+
+/** Raw PostgREST row shape returned by `policy_change_requests` queries. */
+const PostgrestPolicyProposalRowSchema = z.object({
+  id: z.string(),
+  node_id: z.string(),
+  client_id: z.string(),
+  profile_id: z.string(),
+  origin: z.string(),
+  action_category: z
+    .enum([
+      "read",
+      "click",
+      "fill",
+      "select",
+      "press",
+      "submit",
+      "wait",
+      "dialog",
+      "upload",
+      "download",
+    ])
+    .nullable()
+    .optional(),
+  requested_tier: z.enum(["auto", "ask", "block"]),
+  reason: z.string(),
+  status: z.enum(["approved", "denied"]),
+  decided_at: z.string(),
+  expires_at: z.string(),
+});
+
+const PostgrestPolicyProposalRowListSchema = z.array(PostgrestPolicyProposalRowSchema);
+
+/** Raw PostgREST row shape returned by `policy_cascade_rules` queries. */
+const PostgrestCascadeRuleRowSchema = z.object({
+  id: z.string(),
+  scope_level: z.enum(["global_org", "node", "profile", "origin", "action"]),
+  node_id: z.string().nullable(),
+  profile_id: z.string().nullable(),
+  origin: z.string().nullable(),
+  action_category: z
+    .enum([
+      "read",
+      "click",
+      "fill",
+      "select",
+      "press",
+      "submit",
+      "wait",
+      "dialog",
+      "upload",
+      "download",
+      "password_change",
+      "account_delete",
+    ])
+    .nullable(),
+  tier: z.enum(["auto", "ask", "block"]),
+  locked: z.boolean(),
+  note: z.string().nullable().optional(),
+  updated_at: z.string(),
+  revoked_at: z.string().nullable(),
+});
+
+const PostgrestCascadeRuleRowListSchema = z.array(PostgrestCascadeRuleRowSchema);
 
 /**
  * Redact any network error message before surfacing it to callers or logs so
@@ -224,7 +293,7 @@ export class SupabaseControlPlaneClient {
         const contentType = response.headers.get("content-type") ?? "";
         if (
           response.status === 204 ||
-          (response.status === 201 && contentLength !== "0" && !contentType.includes("json"))
+          (response.status === 201 && (contentLength === "0" || !contentType.includes("json")))
         ) {
           await response.body?.cancel().catch(() => undefined);
           return { response, json: undefined };
@@ -554,6 +623,57 @@ export class SupabaseControlPlaneClient {
   }
 
   /**
+   * Push full control-plane metadata across bounded paginated snapshots (`HH-31`)
+   * so nodes with >100 profiles, >500 policies, or >200 approvals never silently drop late rows.
+   */
+  async pushPaginatedMetadataSnapshots(
+    accessToken: string,
+    rawSnapshot: RawControlPlaneSnapshotInput
+  ): Promise<PushSnapshotResult> {
+    const emptyCounts = { profiles: 0, policies: 0, approvals: 0, auditEvents: 0 };
+    if (this.config === null) {
+      return { synced: false, skipped: true, mode: "guest", syncedAt: null, counts: emptyCounts };
+    }
+    const pages = buildPaginatedCloudSnapshots(rawSnapshot);
+    let lastResult: PushSnapshotResult = {
+      synced: false,
+      skipped: true,
+      mode: "connected",
+      syncedAt: null,
+      counts: emptyCounts,
+    };
+    const totals = {
+      profiles: 0,
+      policies: 0,
+      approvals: 0,
+      auditEvents: 0,
+      blockedOrigins: 0,
+    };
+
+    for (const page of pages) {
+      lastResult = await this.pushMetadataSnapshot(accessToken, page);
+      totals.profiles += page.profiles.length;
+      totals.policies += page.policies.length;
+      totals.approvals += page.approvals.length;
+      totals.auditEvents += page.auditEvents.length;
+      totals.blockedOrigins += page.blockedOrigins?.length ?? 0;
+    }
+
+    return {
+      ...lastResult,
+      counts: {
+        profiles: totals.profiles,
+        policies: totals.policies,
+        approvals: totals.approvals,
+        auditEvents: totals.auditEvents,
+        ...(rawSnapshot.blockedOrigins !== undefined
+          ? { blockedOrigins: totals.blockedOrigins }
+          : {}),
+      },
+    };
+  }
+
+  /**
    * Pull unexpired, timestamped (`approved` or `denied`) write approvals for the configured node.
    * Returns an empty list with ZERO network calls in Guest Mode.
    */
@@ -727,9 +847,11 @@ export class SupabaseControlPlaneClient {
    * Returns `null` with ZERO network calls in Guest Mode, or when the remote schema
    * predates migration `0004` (HTTP 400/404).
    */
-  async pullAccountPauseState(accessToken: string): Promise<boolean | null> {
+  async pullAccountSyncState(
+    accessToken: string
+  ): Promise<{ nodesPaused: boolean | null; pairingTokenExpiresAt: string | null }> {
     if (this.config === null) {
-      return null;
+      return { nodesPaused: null, pairingTokenExpiresAt: null };
     }
 
     const trimmedToken = accessToken.trim();
@@ -753,7 +875,7 @@ export class SupabaseControlPlaneClient {
       );
     }
     if (response.status === 400 || response.status === 404 || response.status === 201) {
-      return null;
+      return { nodesPaused: null, pairingTokenExpiresAt: null };
     }
     if (!response.ok) {
       throw new HansonError(
@@ -764,9 +886,305 @@ export class SupabaseControlPlaneClient {
 
     const parsedRows = PostgrestAccountPauseRowListSchema.safeParse(rawJson);
     if (!parsedRows.success || parsedRows.data.length === 0) {
+      return { nodesPaused: null, pairingTokenExpiresAt: null };
+    }
+
+    const firstRaw = Array.isArray(rawJson)
+      ? (rawJson[0] as Record<string, unknown> | undefined)
+      : undefined;
+    const pairingTokenExpiresAt =
+      typeof firstRaw?.pairing_token_expires_at === "string"
+        ? firstRaw.pairing_token_expires_at
+        : null;
+
+    return {
+      nodesPaused: parsedRows.data[0]?.nodes_paused ?? null,
+      pairingTokenExpiresAt,
+    };
+  }
+
+  async pullAccountPauseState(accessToken: string): Promise<boolean | null> {
+    const state = await this.pullAccountSyncState(accessToken);
+    return state.nodesPaused;
+  }
+
+  /**
+   * Request sliding-window rotation for a paired node secret when `< 7 days` remain (migration `0011`).
+   * No-op for legacy operator JWTs or Guest Mode.
+   */
+  async rotatePairingSecret(
+    pairingSecret: string
+  ): Promise<{ rotated: boolean; relaySecret?: string; expiresAt?: string } | null> {
+    if (this.config === null || !isPairingToken(pairingSecret.trim())) {
       return null;
     }
 
-    return parsedRows.data[0]?.nodes_paused ?? null;
+    const { response, json: rawJson } = await this.request("/rest/v1/rotate_pairing_secret", {
+      method: "POST",
+      accessToken: pairingSecret.trim(),
+      expectJson: true,
+    });
+
+    if (!response.ok || !rawJson || typeof rawJson !== "object") {
+      return null;
+    }
+
+    const record = rawJson as Record<string, unknown>;
+    const rotated = record.rotated === true;
+    const relaySecret =
+      typeof record.relay_secret === "string" && isPairingToken(record.relay_secret)
+        ? record.relay_secret
+        : undefined;
+    const expiresAt =
+      typeof record.pairing_token_expires_at === "string"
+        ? record.pairing_token_expires_at
+        : undefined;
+
+    return { rotated, relaySecret, expiresAt };
+  }
+
+  /**
+   * Push pending or newly expired local policy change proposals to `policy_change_requests`
+   * so operators can review and approve/deny them in the Control Portal.
+   */
+  async pushPolicyChangeRequests(
+    accessToken: string,
+    proposals: readonly PolicyChangeRequestRecord[],
+    nodeId?: string
+  ): Promise<number> {
+    if (this.config === null) {
+      return 0;
+    }
+
+    const configuredNodeId = this.requireConfiguredNodeId();
+    const trimmedToken = accessToken.trim();
+    if (trimmedToken.length === 0) {
+      throw new HansonError("UNAUTHORIZED", "Operator access token is required for cloud sync");
+    }
+
+    const targetNodeId = nodeId ?? configuredNodeId;
+    if (targetNodeId !== configuredNodeId) {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "Requested nodeId does not match configured HANSONHUB_CLOUD_NODE_ID"
+      );
+    }
+
+    const batch = proposals
+      .filter((proposal) => proposal.status === "pending" || proposal.status === "expired")
+      .slice(0, 200);
+    if (batch.length === 0) {
+      return 0;
+    }
+
+    const rows = batch.map((proposal) => ({
+      id: proposal.id,
+      node_id: targetNodeId,
+      client_id: proposal.clientId,
+      profile_id: proposal.profileId,
+      origin: parseCanonicalOrigin(proposal.origin),
+      action_category: proposal.actionCategory,
+      requested_tier: proposal.requestedTier,
+      reason: sanitizeBoundedText(proposal.reason, 240, "Agent policy change request"),
+      status: proposal.status,
+      expires_at: proposal.expiresAt,
+      decided_at: null,
+    }));
+
+    const { response } = await this.request(
+      "/rest/v1/policy_change_requests?on_conflict=id",
+      {
+        method: "POST",
+        accessToken: trimmedToken,
+        prefer: "resolution=merge-duplicates,return=minimal",
+        body: rows,
+      }
+    );
+
+    if (response.status === 401 || response.status === 403) {
+      throw new HansonError(
+        "UNAUTHORIZED",
+        `Cloud control plane rejected credentials during policy_change_requests sync (HTTP ${response.status})`
+      );
+    }
+    if (response.status === 400 || response.status === 404) {
+      return 0;
+    }
+    if (!response.ok) {
+      throw new HansonError(
+        "INTERNAL_ERROR",
+        `Cloud control plane policy_change_requests sync failed (HTTP ${response.status})`
+      );
+    }
+
+    return rows.length;
+  }
+
+  /**
+   * Pull decided (`approved` / `denied`) policy change proposals from `policy_change_requests`.
+   * Returns `[]` cleanly when the remote schema predates migration `0013` or a mock returns 201.
+   */
+  async pullPolicyProposalDecisions(
+    accessToken: string,
+    nodeId?: string
+  ): Promise<CloudPolicyProposalDecision[]> {
+    if (this.config === null) {
+      return [];
+    }
+
+    const configuredNodeId = this.requireConfiguredNodeId();
+    const trimmedToken = accessToken.trim();
+    if (trimmedToken.length === 0) {
+      throw new HansonError("UNAUTHORIZED", "Operator access token is required for cloud sync");
+    }
+
+    const targetNodeId = nodeId ?? configuredNodeId;
+    if (targetNodeId !== configuredNodeId) {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "Requested nodeId does not match configured HANSONHUB_CLOUD_NODE_ID"
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const selectColumns =
+      "id,node_id,client_id,profile_id,origin,action_category,requested_tier,reason,status,decided_at,expires_at";
+    const { response, json: rawJson } = await this.request(
+      `/rest/v1/policy_change_requests?node_id=eq.${encodeURIComponent(targetNodeId)}&status=in.(approved,denied)&decided_at=not.is.null&expires_at=gt.${encodeURIComponent(nowIso)}&select=${selectColumns}&order=decided_at.desc`,
+      {
+        method: "GET",
+        accessToken: trimmedToken,
+        expectJson: true,
+      }
+    );
+
+    if (response.status === 401 || response.status === 403) {
+      throw new HansonError(
+        "UNAUTHORIZED",
+        `Failed to pull cloud policy proposal decisions (HTTP ${response.status})`
+      );
+    }
+    if (response.status === 400 || response.status === 404 || response.status === 201) {
+      return [];
+    }
+    if (!response.ok) {
+      throw new HansonError(
+        "INTERNAL_ERROR",
+        `Failed to pull cloud policy proposal decisions (HTTP ${response.status})`
+      );
+    }
+
+    const parsedRows = PostgrestPolicyProposalRowListSchema.safeParse(rawJson);
+    if (!parsedRows.success) {
+      throw new HansonError("VALIDATION_ERROR", "Unexpected policy proposal payload from cloud");
+    }
+
+    const decisions: CloudPolicyProposalDecision[] = [];
+    for (const row of parsedRows.data) {
+      if (row.node_id !== configuredNodeId) {
+        continue;
+      }
+      const parsed = CloudPolicyProposalDecisionSchema.parse({
+        id: row.id,
+        nodeId: row.node_id,
+        clientId: row.client_id,
+        profileId: row.profile_id,
+        origin: parseCanonicalOrigin(row.origin),
+        actionCategory: row.action_category ?? null,
+        requestedTier: row.requested_tier,
+        reason: sanitizeBoundedText(row.reason, 240, "Policy change proposal"),
+        status: row.status,
+        decidedAt: row.decided_at,
+        expiresAt: row.expires_at,
+      });
+      if (Date.parse(parsed.expiresAt) > Date.now()) {
+        decisions.push(parsed);
+      }
+    }
+
+    return decisions;
+  }
+
+  /**
+   * Pull 5-level deny-wins `policy_cascade_rules` for this operator and node.
+   * Returns `[]` cleanly when the remote schema predates migration `0013` or a mock returns 201.
+   */
+  async pullPolicyCascadeRules(
+    accessToken: string,
+    nodeId?: string
+  ): Promise<CloudCascadeRule[]> {
+    if (this.config === null) {
+      return [];
+    }
+
+    const configuredNodeId = this.requireConfiguredNodeId();
+    const trimmedToken = accessToken.trim();
+    if (trimmedToken.length === 0) {
+      throw new HansonError("UNAUTHORIZED", "Operator access token is required for cloud sync");
+    }
+
+    const targetNodeId = nodeId ?? configuredNodeId;
+    if (targetNodeId !== configuredNodeId) {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "Requested nodeId does not match configured HANSONHUB_CLOUD_NODE_ID"
+      );
+    }
+
+    const selectColumns =
+      "id,scope_level,node_id,profile_id,origin,action_category,tier,locked,note,updated_at,revoked_at";
+    const { response, json: rawJson } = await this.request(
+      `/rest/v1/policy_cascade_rules?or=(node_id.is.null,node_id.eq.${encodeURIComponent(targetNodeId)})&select=${selectColumns}&order=updated_at.asc`,
+      {
+        method: "GET",
+        accessToken: trimmedToken,
+        expectJson: true,
+      }
+    );
+
+    if (response.status === 401 || response.status === 403) {
+      throw new HansonError(
+        "UNAUTHORIZED",
+        `Failed to pull cloud policy cascade rules (HTTP ${response.status})`
+      );
+    }
+    if (response.status === 400 || response.status === 404 || response.status === 201) {
+      return [];
+    }
+    if (!response.ok) {
+      throw new HansonError(
+        "INTERNAL_ERROR",
+        `Failed to pull cloud policy cascade rules (HTTP ${response.status})`
+      );
+    }
+
+    const parsedRows = PostgrestCascadeRuleRowListSchema.safeParse(rawJson);
+    if (!parsedRows.success) {
+      throw new HansonError("VALIDATION_ERROR", "Unexpected policy cascade payload from cloud");
+    }
+
+    const rules: CloudCascadeRule[] = [];
+    for (const row of parsedRows.data) {
+      if (row.node_id !== null && row.node_id !== configuredNodeId) {
+        continue;
+      }
+      rules.push(
+        CloudCascadeRuleSchema.parse({
+          id: row.id,
+          scopeLevel: row.scope_level,
+          nodeId: row.node_id,
+          profileId: row.profile_id,
+          origin: row.origin !== null ? parseCanonicalOrigin(row.origin) : null,
+          actionCategory: row.action_category,
+          tier: row.tier,
+          locked: row.locked,
+          note: row.note !== undefined && row.note !== null ? row.note.slice(0, 200) : null,
+          updatedAt: row.updated_at,
+          revokedAt: row.revoked_at,
+        })
+      );
+    }
+
+    return rules;
   }
 }

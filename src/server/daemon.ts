@@ -28,6 +28,7 @@ import {
   mergeConfigIntoEnv,
   parseAllowedHostsList,
   parseApprovalWebhookUrl,
+  resolveKeychainBackend,
 } from "../core/index.ts";
 import { createAdminApiHandler, type AdminApiHandler } from "./admin-api.ts";
 import { dispatchApprovalWebhook } from "./approval-webhook.ts";
@@ -42,6 +43,7 @@ import {
   serveDashboardStatic,
 } from "./http.ts";
 import { createMcpHttpHandler, type McpHttpHandler } from "./mcp-http.ts";
+import { IdleRssWatchdog } from "./watchdog.ts";
 
 export const DAEMON_VERSION: string = packageJson.version;
 
@@ -62,6 +64,10 @@ export interface DaemonServerOptions {
   webhookFetchImpl?: typeof fetch;
   allowedHosts?: readonly string[];
   onRequestStop?: (options?: { stopBrowsers?: boolean }) => Promise<void>;
+  enableRssWatchdog?: boolean;
+  rssWatchdogThresholdBytes?: number;
+  rssWatchdogIntervalMs?: number;
+  getRssBytes?: () => number;
 }
 
 /**
@@ -145,6 +151,12 @@ export class DaemonServer implements IDaemonServer {
   private adminHandler: AdminApiHandler | null = null;
   private relayClient: NodeRelayClient | null = null;
   private cloudSyncCoordinator: CloudSyncCoordinator | null = null;
+  private rssWatchdog: IdleRssWatchdog | null = null;
+  private inFlightRequests = 0;
+  private readonly enableRssWatchdog: boolean;
+  private readonly rssWatchdogThresholdBytes?: number;
+  private readonly rssWatchdogIntervalMs?: number;
+  private readonly getRssBytes?: () => number;
   private stoppingPromise: Promise<void> | null = null;
 
   constructor(options: DaemonServerOptions) {
@@ -187,6 +199,10 @@ export class DaemonServer implements IDaemonServer {
     }
 
     this.onRequestStopHook = options.onRequestStop;
+    this.enableRssWatchdog = options.enableRssWatchdog ?? true;
+    this.rssWatchdogThresholdBytes = options.rssWatchdogThresholdBytes;
+    this.rssWatchdogIntervalMs = options.rssWatchdogIntervalMs;
+    this.getRssBytes = options.getRssBytes;
     this.adminToken = ensureAdminToken(this.homeDir, options.adminToken);
   }
 
@@ -225,6 +241,26 @@ export class DaemonServer implements IDaemonServer {
       policy: this.policy,
       browser: this.browser,
       dashboardBaseUrl,
+      getDiagnosticsContext: () => {
+        const relayStatus = this.getRelayStatus();
+        const cloudStatus = this.getCloudSyncStatus();
+        return {
+          nodeId: cloudStatus?.nodeId ?? relayStatus.nodeId,
+          startedAt: this.startedAt,
+          relayStatus,
+          cloudSync: cloudStatus
+            ? {
+                enabled: cloudStatus.enabled,
+                running: cloudStatus.running,
+                nodeId: cloudStatus.nodeId,
+                lastSyncedAt: cloudStatus.lastSyncedAt,
+                lastError: cloudStatus.lastError,
+                syncGap: cloudStatus.syncGap,
+                syncGapHint: cloudStatus.syncGapHint,
+              }
+            : null,
+        };
+      },
       ...(this.approvalWebhookUrl
         ? {
             onApprovalCreated: (approval) => {
@@ -270,6 +306,14 @@ export class DaemonServer implements IDaemonServer {
         intervalMs: this.cloudSyncIntervalMs,
         fetchImpl: this.cloudFetchImpl,
         getBlockedOrigins: () => this.browser.listBlockedOrigins?.() ?? [],
+        onSecretRotated: async (newSecret) => {
+          try {
+            const backend = resolveKeychainBackend(this.homeDir);
+            backend.setSecret("relaySecret", newSecret);
+          } catch {
+            // Non-fatal if OS keychain is unavailable in headless/CI tests.
+          }
+        },
       });
       this.cloudSyncCoordinator.start();
     }
@@ -295,6 +339,29 @@ export class DaemonServer implements IDaemonServer {
           : this.stop({ stopBrowsers: stopOpts?.stopBrowsers ?? false }),
     });
 
+    if (this.enableRssWatchdog) {
+      this.rssWatchdog = new IdleRssWatchdog({
+        thresholdBytes: this.rssWatchdogThresholdBytes,
+        checkIntervalMs: this.rssWatchdogIntervalMs,
+        getRssBytes: this.getRssBytes,
+        isIdle: () => this.inFlightRequests === 0,
+        onTrigger: async () => {
+          this.store.appendAudit({
+            action: "daemon.watchdog.restart",
+            decision: "allow",
+            reasonCode: "IDLE_RSS_THRESHOLD",
+          });
+          // Preserve detached Chromium processes so service supervision restarts the daemon in <100ms.
+          if (this.onRequestStopHook) {
+            await this.onRequestStopHook({ stopBrowsers: false });
+          } else {
+            await this.stop({ stopBrowsers: false });
+          }
+        },
+      });
+      this.rssWatchdog.start();
+    }
+
     writeDaemonState(this.homeDir, {
       pid: process.pid,
       host: this.host,
@@ -312,6 +379,11 @@ export class DaemonServer implements IDaemonServer {
 
     this.stoppingPromise = (async () => {
       try {
+        if (this.rssWatchdog) {
+          this.rssWatchdog.stop();
+          this.rssWatchdog = null;
+        }
+
         if (this.cloudSyncCoordinator) {
           this.cloudSyncCoordinator.stop();
           this.cloudSyncCoordinator = null;
@@ -353,6 +425,15 @@ export class DaemonServer implements IDaemonServer {
   }
 
   private async handleFetch(request: Request): Promise<Response> {
+    this.inFlightRequests += 1;
+    try {
+      return await this.handleFetchInner(request);
+    } finally {
+      this.inFlightRequests = Math.max(0, this.inFlightRequests - 1);
+    }
+  }
+
+  private async handleFetchInner(request: Request): Promise<Response> {
     // Reject non-loopback Host headers (unless explicitly allowlisted via allowedHosts)
     // on every route to defend against DNS rebinding.
     const hostHeader = request.headers.get("host");

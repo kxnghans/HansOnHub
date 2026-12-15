@@ -13,6 +13,8 @@ import {
   HansonError,
   LaunchProfileInputSchema,
   PauseNodesInputSchema,
+  RequestPolicyChangeInputSchema,
+  RequestSettingChangeInputSchema,
   ResetGuestDataInputSchema,
   RevokePolicyInputSchema,
   SafeIdentifierSchema,
@@ -20,6 +22,7 @@ import {
   UpdateClientScopeInputSchema,
   UpdateDefaultActionRulesInputSchema,
   UpdateProfileInputSchema,
+  UpsertPolicyCascadeRuleInputSchema,
   buildOnboardingConfig,
   createDisabledRelayStatus,
   getCompanionPresetById,
@@ -108,6 +111,9 @@ const JSON_MUTATION_ROUTES = new Set([
   "POST /api/clients",
   "POST /api/policies",
   "POST /api/policies/apply-preset",
+  "POST /api/policy-cascade",
+  "POST /api/policy-proposals",
+  "POST /api/setting-proposals",
   "PATCH /api/policies/defaults",
   "POST /api/pause",
   "PATCH /api/privacy/settings",
@@ -1103,6 +1109,158 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           store.resetGuestData();
           return jsonResponse({ ok: true, reset: true });
         });
+      }
+
+      // --- 5-Level Deny-Wins Policy Cascade Rules ---
+      if (pathname === "/api/policy-cascade" && method === "GET") {
+        const activeOnly = url.searchParams.get("activeOnly") !== "false";
+        return jsonResponse({ rules: store.listPolicyCascadeRules?.({ activeOnly }) ?? [] });
+      }
+
+      if (pathname === "/api/policy-cascade" && method === "POST") {
+        const rawBody = await readJsonBody(request);
+        const input = parseInput(UpsertPolicyCascadeRuleInputSchema, rawBody);
+        const rule = store.upsertPolicyCascadeRule?.(input);
+        if (!rule) {
+          throw new HansonError("INTERNAL_ERROR", "Policy cascade store unavailable");
+        }
+        store.appendAudit({
+          action: "admin.policy_cascade.upsert",
+          origin: rule.origin,
+          decision: "allow",
+          reasonCode: `${rule.scopeLevel.toUpperCase()}_${rule.tier.toUpperCase()}`,
+        });
+        return jsonResponse({ rule }, 201);
+      }
+
+      const cascadeDeleteMatch = /^\/api\/policy-cascade\/([^/]+)$/.exec(pathname);
+      if (cascadeDeleteMatch && method === "DELETE") {
+        const ruleId = safeDecodePathParam(cascadeDeleteMatch[1], "policy cascade rule ID");
+        const revoked = store.revokePolicyCascadeRule?.(ruleId) ?? false;
+        if (!revoked) {
+          throw new HansonError("POLICY_NOT_FOUND", `Policy cascade rule '${ruleId}' not found`);
+        }
+        store.appendAudit({
+          action: "admin.policy_cascade.revoke",
+          decision: "allow",
+          reasonCode: "OK",
+        });
+        return jsonResponse({ revoked: true, id: ruleId });
+      }
+
+      // --- Out-of-Band `request_policy_change` Proposals ---
+      if (pathname === "/api/policy-proposals" && method === "GET") {
+        const statusParam = url.searchParams.get("status");
+        const proposals = store.listPolicyChangeRequests?.(
+          statusParam === "pending" ||
+            statusParam === "approved" ||
+            statusParam === "denied" ||
+            statusParam === "expired"
+            ? { status: statusParam }
+            : undefined
+        ) ?? [];
+        return jsonResponse({ proposals });
+      }
+
+      if (pathname === "/api/policy-proposals" && method === "POST") {
+        const rawBody = await readJsonBody(request);
+        const bodyObj = (rawBody ?? {}) as Record<string, unknown>;
+        const clientId = typeof bodyObj.clientId === "string" ? bodyObj.clientId.trim() : "";
+        if (!clientId) {
+          throw new HansonError("VALIDATION_ERROR", "clientId is required");
+        }
+        const input = parseInput(RequestPolicyChangeInputSchema, bodyObj);
+        const proposal = store.createPolicyChangeRequest?.({
+          clientId,
+          profileId: input.profileId,
+          origin: input.origin,
+          actionCategory: input.actionCategory ?? null,
+          requestedTier: input.requestedTier,
+          reason: input.reason,
+          ttlSeconds: input.ttlSeconds,
+        });
+        if (!proposal) {
+          throw new HansonError("INTERNAL_ERROR", "Policy proposal store unavailable");
+        }
+        return jsonResponse({ proposal }, 201);
+      }
+
+      const proposalDecisionMatch = /^\/api\/policy-proposals\/([^/]+)\/(approve|deny)$/.exec(
+        pathname
+      );
+      if (proposalDecisionMatch && method === "POST") {
+        const proposalId = safeDecodePathParam(proposalDecisionMatch[1], "policy proposal ID");
+        const decision = proposalDecisionMatch[2] === "approve" ? "approved" : "denied";
+        const proposal = store.decidePolicyChangeRequest?.(proposalId, decision);
+        if (!proposal) {
+          throw new HansonError("INTERNAL_ERROR", "Policy proposal store unavailable");
+        }
+        store.appendAudit({
+          clientId: proposal.clientId,
+          profileId: proposal.profileId,
+          origin: proposal.origin,
+          action: `admin.policy_proposal.${decision}`,
+          decision: decision === "approved" ? "allow" : "deny",
+          reasonCode: decision === "approved" ? "PROPOSAL_APPROVED" : "PROPOSAL_DENIED",
+        });
+        return jsonResponse({ proposal });
+      }
+
+      // --- Out-of-Band `request_setting_change` Proposals (autoLaunch / telemetry_enabled) ---
+      if (pathname === "/api/setting-proposals" && method === "GET") {
+        const statusParam = url.searchParams.get("status");
+        const proposals = store.listSettingChangeRequests?.(
+          statusParam === "pending" ||
+            statusParam === "approved" ||
+            statusParam === "denied" ||
+            statusParam === "expired"
+            ? { status: statusParam }
+            : undefined
+        ) ?? [];
+        return jsonResponse({ proposals });
+      }
+
+      if (pathname === "/api/setting-proposals" && method === "POST") {
+        const rawBody = await readJsonBody(request);
+        const bodyObj = (rawBody ?? {}) as Record<string, unknown>;
+        const clientId = typeof bodyObj.clientId === "string" ? bodyObj.clientId.trim() : "";
+        if (!clientId) {
+          throw new HansonError("VALIDATION_ERROR", "clientId is required");
+        }
+        const input = parseInput(RequestSettingChangeInputSchema, bodyObj);
+        const proposal = store.createSettingChangeRequest?.({
+          clientId,
+          setting: input.setting,
+          profileId: input.profileId ?? null,
+          requestedValue: input.requestedValue,
+          reason: input.reason,
+          ttlSeconds: input.ttlSeconds,
+        });
+        if (!proposal) {
+          throw new HansonError("INTERNAL_ERROR", "Setting proposal store unavailable");
+        }
+        return jsonResponse({ proposal }, 201);
+      }
+
+      const settingDecisionMatch = /^\/api\/setting-proposals\/([^/]+)\/(approve|deny)$/.exec(
+        pathname
+      );
+      if (settingDecisionMatch && method === "POST") {
+        const proposalId = safeDecodePathParam(settingDecisionMatch[1], "setting proposal ID");
+        const decision = settingDecisionMatch[2] === "approve" ? "approved" : "denied";
+        const proposal = store.decideSettingChangeRequest?.(proposalId, decision);
+        if (!proposal) {
+          throw new HansonError("INTERNAL_ERROR", "Setting proposal store unavailable");
+        }
+        store.appendAudit({
+          clientId: proposal.clientId,
+          profileId: proposal.profileId,
+          origin: null,
+          action: `admin.setting_proposal.${decision}`,
+          decision: decision === "approved" ? "allow" : "deny",
+          reasonCode: decision === "approved" ? "SETTING_PROPOSAL_APPROVED" : "SETTING_PROPOSAL_DENIED",
+        });
+        return jsonResponse({ proposal });
       }
 
       // --- Graceful Daemon Stop (preserves detached Chromium sessions by default) ---
