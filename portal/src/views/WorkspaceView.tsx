@@ -100,6 +100,8 @@ interface WorkspaceViewProps {
   onOpenConnectClient: () => void;
   onOpenAccount: () => void;
   onCopyCommand: (cmd: string, label: string) => void;
+  refreshing: boolean;
+  onRefresh: () => void;
 }
 
 const CASCADE_STEPS: ReadonlyArray<{
@@ -225,6 +227,8 @@ export function WorkspaceView({
   onOpenConnectClient,
   onOpenAccount,
   onCopyCommand,
+  refreshing,
+  onRefresh,
 }: WorkspaceViewProps) {
   const [newProfileName, setNewProfileName] = useState("");
   const [cmdVariant, setCmdVariant] = useState<"pair" | "npx">("pair");
@@ -419,15 +423,12 @@ export function WorkspaceView({
     const prs = (ownershipBuckets.proposalsByProfile.get(pKey) ?? []).filter(
       (pr) => !resolvedProposals[pr.id]
     );
-    const blks = (ownershipBuckets.blockedByProfile.get(pKey) ?? []).filter(
-      (b) => !resolvedBlocked[makeBlockedKey(b)]
-    );
     let swCount = 0;
     const autoProp = ownershipBuckets.profileSwitchProposals.get(`${pKey}::autoLaunch`);
     if (autoProp && !resolvedSettings[autoProp.id]) swCount += 1;
     const stageProp = ownershipBuckets.profileSwitchProposals.get(`${pKey}::stagingEnabled`);
     if (stageProp && !resolvedSettings[stageProp.id]) swCount += 1;
-    return aps.length + prs.length + blks.length + swCount;
+    return aps.length + prs.length + swCount;
   };
 
   const countPoliciesTabUnresolved = (pKey: string): number => {
@@ -435,33 +436,25 @@ export function WorkspaceView({
     const prs = (ownershipBuckets.proposalsByProfile.get(pKey) ?? []).filter(
       (pr) => !resolvedProposals[pr.id]
     );
-    const blks = (ownershipBuckets.blockedByProfile.get(pKey) ?? []).filter(
-      (b) => !resolvedBlocked[makeBlockedKey(b)]
-    );
-    return aps.length + prs.length + blks.length;
+    return aps.length + prs.length;
   };
 
   const countResolvedInProfile = (pKey: string): number => {
     const prs = (ownershipBuckets.proposalsByProfile.get(pKey) ?? []).filter((pr) =>
       Boolean(resolvedProposals[pr.id])
     );
-    const blks = (ownershipBuckets.blockedByProfile.get(pKey) ?? []).filter((b) =>
-      Boolean(resolvedBlocked[makeBlockedKey(b)])
-    );
-    return prs.length + blks.length;
+    return prs.length;
   };
 
   const otherUnresolvedCount =
     ownershipBuckets.otherApprovals.length +
     ownershipBuckets.otherProposals.filter((p) => !resolvedProposals[p.id]).length +
-    ownershipBuckets.otherSettings.filter((s) => !resolvedSettings[s.id]).length +
-    ownershipBuckets.otherBlocked.filter((b) => !resolvedBlocked[makeBlockedKey(b)]).length;
+    ownershipBuckets.otherSettings.filter((s) => !resolvedSettings[s.id]).length;
 
   const otherVisibleCount =
     ownershipBuckets.otherApprovals.length +
     ownershipBuckets.otherProposals.length +
-    ownershipBuckets.otherSettings.length +
-    ownershipBuckets.otherBlocked.length;
+    ownershipBuckets.otherSettings.length;
 
   const filteredRules = useMemo(() => {
     if (levelFilter === "all") return cascadeRules;
@@ -518,18 +511,13 @@ export function WorkspaceView({
           .filter(Boolean)
           .join(" ")}
       >
-        <div className="pending-row-info">
+        <div className="pending-row-info" title={item.reason || undefined}>
           <div className="site-origin-line">
             <strong>{settingLabel}</strong>
             {renderInlineStatus(resolved?.state)}
             <span className="badge is-muted">Turn {item.requestedValue ? "On" : "Off"}</span>
             {expiry && <span className="muted-tag">{expiry}</span>}
           </div>
-          {item.reason && (
-            <p className="pending-reason">
-              {formatClientName(item.clientId)}: {item.reason}
-            </p>
-          )}
         </div>
 
         {resolved ? (
@@ -750,7 +738,7 @@ export function WorkspaceView({
                 </h2>
                 <p className="card-sub">
                   {mode === "cloud"
-                    ? "Run the CLI on your machine to sync browser profiles while cookies stay on 127.0.0.1."
+                    ? "Run the CLI on your machine to sync browser profiles while cookies stay on localhost."
                     : "Create or load a local browser profile to manage domain permissions."}
                 </p>
               </div>
@@ -955,20 +943,35 @@ export function WorkspaceView({
       <section className="workspace-section" aria-label="Machines and profiles">
         <div className="section-head-row">
           <h1 className="section-heading">Machines &amp; Profiles</h1>
-          {mode === "local" && onCreateLocalProfile && (
-            <form className="inline-form local-profile-inline" onSubmit={handleCreateProfile}>
-              <input
-                className="text-input text-input-sm"
-                placeholder="New local profile..."
-                value={newProfileName}
-                onChange={(e) => setNewProfileName(e.target.value)}
+          <div className="section-head-actions">
+            <button
+              type="button"
+              className="btn-secondary btn-sm mobile-refresh-btn"
+              disabled={refreshing}
+              onClick={onRefresh}
+            >
+              <PortalIcon
+                name="refresh"
+                size={13}
+                className={refreshing ? "is-spinning" : undefined}
               />
-              <button type="submit" className="btn-secondary btn-sm" disabled={busy}>
-                <PortalIcon name="plus" size={14} />
-                <span>Add</span>
-              </button>
-            </form>
-          )}
+              <span>{refreshing ? "Syncing" : "Refresh"}</span>
+            </button>
+            {mode === "local" && onCreateLocalProfile && (
+              <form className="inline-form local-profile-inline" onSubmit={handleCreateProfile}>
+                <input
+                  className="text-input text-input-sm"
+                  placeholder="New local profile..."
+                  value={newProfileName}
+                  onChange={(e) => setNewProfileName(e.target.value)}
+                />
+                <button type="submit" className="btn-secondary btn-sm" disabled={busy}>
+                  <PortalIcon name="plus" size={14} />
+                  <span>Add</span>
+                </button>
+              </form>
+            )}
+          </div>
         </div>
 
         <div className="node-card-stack">

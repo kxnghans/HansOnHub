@@ -31,9 +31,11 @@ export interface McpHttpHandlerOptions {
   store: IStateStore;
   policy: IPolicyEvaluator;
   browser: IBrowserRuntime;
+  homeDir?: string;
   dashboardBaseUrl?: string;
   getDiagnosticsContext?: () => McpDiagnosticsContext;
   onApprovalCreated?: (approval: WriteApprovalRecord) => void;
+  onPendingRequestCreated?: () => void;
 }
 
 export interface McpHandleRequestOptions {
@@ -93,8 +95,16 @@ function withImmediateSseFlush(response: Response): Response {
 }
 
 export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHandler {
-  const { store, policy, browser, dashboardBaseUrl, getDiagnosticsContext, onApprovalCreated } =
-    options;
+  const {
+    store,
+    policy,
+    browser,
+    homeDir,
+    dashboardBaseUrl,
+    getDiagnosticsContext,
+    onApprovalCreated,
+    onPendingRequestCreated,
+  } = options;
   const sessions = new Map<string, BoundMcpSession>();
 
   const closeSessionResources = async (session: BoundMcpSession): Promise<void> => {
@@ -269,9 +279,11 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       store,
       policy,
       browser,
+      homeDir,
       dashboardBaseUrl,
       getDiagnosticsContext,
       onApprovalCreated,
+      onPendingRequestCreated,
     });
 
     let capacityRejected = false;

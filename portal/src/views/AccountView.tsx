@@ -407,7 +407,7 @@ export function AccountView({
               </div>
 
               <div className="workspace-notes">
-                <span className="spec-chip">127.0.0.1 local vault</span>
+                <span className="spec-chip">Localhost vault</span>
                 <span className="spec-chip">5-level deny-wins policies</span>
                 <span className="spec-chip">Audit metadata ready</span>
               </div>

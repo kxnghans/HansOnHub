@@ -276,7 +276,11 @@ export class DaemonServer implements IDaemonServer {
       store: this.store,
       policy: this.policy,
       browser: this.browser,
+      homeDir: this.homeDir,
       dashboardBaseUrl,
+      onPendingRequestCreated: () => {
+        this.cloudSyncCoordinator?.nudgeSync();
+      },
       getDiagnosticsContext: () => {
         const relayStatus = this.getRelayStatus();
         const cloudStatus = this.getCloudSyncStatus();

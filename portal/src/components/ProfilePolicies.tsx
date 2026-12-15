@@ -111,9 +111,22 @@ export function ProfilePolicies({
   onDecideApproval,
   onOpenAddSite,
 }: ProfilePoliciesProps) {
-  const totalPendingVisible =
-    pendingApprovals.length + visibleProposals.length + visibleBlockedOrigins.length;
+  const totalPendingVisible = pendingApprovals.length + visibleProposals.length;
+  const unresolvedBlockedCount = visibleBlockedOrigins.filter(
+    (b) => !resolvedBlocked[makeBlockedKey(b)]
+  ).length;
   const isEmptyReviewed = activeTab === "reviewed" && siteRows.length === 0;
+
+  const formatCapabilitySummary = (interactMode: "allow" | "approve" | "deny"): string => {
+    if (interactMode === "allow") return "Read & writes auto";
+    if (interactMode === "approve") return "Read auto · writes ask";
+    return "Blocked";
+  };
+
+  const formatResourceTypesLabel = (types: string[]): string => {
+    if (types.length === 0) return "asset";
+    return types.slice(0, 2).map((t) => t.replace(/_/g, " ")).join(" · ");
+  };
 
   return (
     <div className="profile-policies-wrap" aria-label={`Policies and approvals for ${profile.name}`}>
@@ -247,7 +260,7 @@ export function ProfilePolicies({
                     .filter(Boolean)
                     .join(" ")}
                 >
-                  <div className="pending-row-info">
+                  <div className="pending-row-info" title={item.reason || undefined}>
                     <div className="site-origin-line">
                       <strong className="mono">{formatHost(item.origin)}</strong>
                       {renderInlineStatus(resolved?.state)}
@@ -261,11 +274,6 @@ export function ProfilePolicies({
                       </span>
                       {expiry && <span className="muted-tag">{expiry}</span>}
                     </div>
-                    {item.reason && (
-                      <p className="pending-reason">
-                        {formatClientName(item.clientId)}: {item.reason}
-                      </p>
-                    )}
                   </div>
 
                   {resolved ? (
@@ -298,69 +306,6 @@ export function ProfilePolicies({
                       onChange={(nextMode) => {
                         if (nextMode !== "pending") {
                           onDecideProposalTier(item, nextMode);
-                        }
-                      }}
-                      options={PENDING_TIER_OPTIONS}
-                    />
-                  )}
-                </div>
-              );
-            })}
-
-            {/* 3. Blocked Origin Suggestions */}
-            {visibleBlockedOrigins.map((item) => {
-              const key = makeBlockedKey(item);
-              const focusId = `blocked:${key}`;
-              const resolved = resolvedBlocked[key];
-
-              return (
-                <div
-                  key={key}
-                  data-focus-id={focusId}
-                  role="listitem"
-                  className={[
-                    "pending-row",
-                    resolved ? "is-resolved" : "",
-                    highlightId === focusId ? "is-search-highlight" : "",
-                  ]
-                    .filter(Boolean)
-                    .join(" ")}
-                >
-                  <div className="pending-row-info">
-                    <div className="site-origin-line">
-                      <strong className="mono">{formatHost(item.origin)}</strong>
-                      {renderInlineStatus(resolved?.state)}
-                      <span className="badge is-muted">Blocked {item.count}×</span>
-                    </div>
-                    <p className="pending-reason">
-                      {formatClientName(item.clientId)} tried to open this blocked site.
-                    </p>
-                  </div>
-
-                  {resolved ? (
-                    <SegmentedControl
-                      className="tier-control"
-                      ariaLabel={`Set permission for ${formatHost(item.origin)}`}
-                      role="radiogroup"
-                      display="text-only"
-                      size="sm"
-                      equalWidth
-                      value={resolved.mode}
-                      onChange={(nextMode) => onDecideBlockedOrigin(item, nextMode)}
-                      options={TIER_OPTIONS}
-                    />
-                  ) : (
-                    <SegmentedControl
-                      className="tier-control is-pending-tier"
-                      ariaLabel={`Set permission for ${formatHost(item.origin)}`}
-                      role="radiogroup"
-                      display="text-only"
-                      size="sm"
-                      equalWidth
-                      value="pending"
-                      onChange={(nextMode) => {
-                        if (nextMode !== "pending") {
-                          onDecideBlockedOrigin(item, nextMode);
                         }
                       }}
                       options={PENDING_TIER_OPTIONS}
@@ -409,6 +354,9 @@ export function ProfilePolicies({
                       <span className={`badge is-${authBadge.tone}`}>{authBadge.label}</span>
                       {renderInlineStatus(saveState)}
                     </div>
+                    <span className="site-cap-sub">
+                      {formatCapabilitySummary(row.interactMode)}
+                    </span>
                   </div>
                 </div>
 
@@ -436,6 +384,87 @@ export function ProfilePolicies({
             );
           })}
         </div>
+      )}
+
+      {visibleBlockedOrigins.length > 0 && (
+        <details
+          className="blocked-assets-disclosure"
+          open={Boolean(highlightId && highlightId.startsWith("blocked:"))}
+        >
+          <summary className="blocked-assets-summary">
+            <span className="disclosure-title-inline">
+              <span>Background assets blocked</span>
+              <span className="badge is-muted tabular-nums">
+                {unresolvedBlockedCount > 0 ? unresolvedBlockedCount : visibleBlockedOrigins.length}
+              </span>
+            </span>
+            <PortalIcon name="chevronDown" size={14} className="disclosure-caret" />
+          </summary>
+
+          <div className="pending-list" role="list">
+            {visibleBlockedOrigins.map((item) => {
+              const key = makeBlockedKey(item);
+              const focusId = `blocked:${key}`;
+              const resolved = resolvedBlocked[key];
+
+              return (
+                <div
+                  key={key}
+                  data-focus-id={focusId}
+                  role="listitem"
+                  className={[
+                    "pending-row",
+                    resolved ? "is-resolved" : "",
+                    highlightId === focusId ? "is-search-highlight" : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
+                >
+                  <div className="pending-row-info">
+                    <div className="site-origin-line">
+                      <strong className="mono">{formatHost(item.origin)}</strong>
+                      {renderInlineStatus(resolved?.state)}
+                      <span className="badge is-muted">
+                        {formatResourceTypesLabel(item.resourceTypes ?? [])}
+                      </span>
+                      <span className="badge is-muted">Blocked {item.count}×</span>
+                    </div>
+                  </div>
+
+                  {resolved ? (
+                    <SegmentedControl
+                      className="tier-control"
+                      ariaLabel={`Set permission for ${formatHost(item.origin)}`}
+                      role="radiogroup"
+                      display="text-only"
+                      size="sm"
+                      equalWidth
+                      value={resolved.mode}
+                      onChange={(nextMode) => onDecideBlockedOrigin(item, nextMode)}
+                      options={TIER_OPTIONS}
+                    />
+                  ) : (
+                    <SegmentedControl
+                      className="tier-control is-pending-tier"
+                      ariaLabel={`Set permission for ${formatHost(item.origin)}`}
+                      role="radiogroup"
+                      display="text-only"
+                      size="sm"
+                      equalWidth
+                      value="pending"
+                      onChange={(nextMode) => {
+                        if (nextMode !== "pending") {
+                          onDecideBlockedOrigin(item, nextMode);
+                        }
+                      }}
+                      options={PENDING_TIER_OPTIONS}
+                    />
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </details>
       )}
     </div>
   );

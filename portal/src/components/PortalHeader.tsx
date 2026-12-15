@@ -15,6 +15,8 @@ interface PortalHeaderProps {
   status: PortalStatusSummary;
   nodes: PortalNode[];
   pendingCount: number;
+  refreshing: boolean;
+  onRefresh: () => void;
   drawerOpen: boolean;
   onToggleDrawer: () => void;
 }
@@ -61,6 +63,8 @@ export function PortalHeader({
   status,
   nodes,
   pendingCount,
+  refreshing,
+  onRefresh,
   drawerOpen,
   onToggleDrawer,
 }: PortalHeaderProps) {
@@ -108,6 +112,21 @@ export function PortalHeader({
           {!requiresSignIn && (
             <>
               {searchSlot}
+
+              <button
+                type="button"
+                className="icon-btn header-refresh-btn"
+                aria-label="Refresh workspace"
+                title="Refresh now"
+                disabled={refreshing}
+                onClick={onRefresh}
+              >
+                <PortalIcon
+                  name="refresh"
+                  size={15}
+                  className={refreshing ? "is-spinning" : undefined}
+                />
+              </button>
 
               <button
                 type="button"

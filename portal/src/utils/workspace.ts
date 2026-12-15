@@ -246,16 +246,9 @@ export function countProfilePending(
       count += 1;
     }
   }
-  for (const b of blockedOrigins) {
-    const key = makeBlockedKey(b);
-    if (
-      !resolvedBlockedKeys.has(key) &&
-      !isBlockedAlreadyCovered(b, policies) &&
-      matchesProfile(b.nodeId, b.profileId)
-    ) {
-      count += 1;
-    }
-  }
+  void blockedOrigins;
+  void policies;
+  void resolvedBlockedKeys;
   return count;
 }
 
@@ -325,6 +318,7 @@ export function formatActionCategoryLabel(category: string): string {
   const normalized = category.trim().toLowerCase();
   if (normalized === "password_change") return "Password changes";
   if (normalized === "account_delete") return "Account deletion";
+  if (normalized === "scroll") return "Scrolling";
   if (normalized === "file_upload" || normalized === "upload") return "File uploads";
   if (normalized === "file_download" || normalized === "download") return "File downloads";
   const words = normalized.split(/[_\s-]+/).filter(Boolean);

@@ -3,6 +3,11 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import packageJson from "../../package.json";
 import {
+  listProfileStagedFiles,
+  MAX_STAGED_CHUNK_BYTES,
+  readProfileStagedFileChunk,
+} from "../browser/staging.ts";
+import {
   HansonError,
   InteractToolInputShape,
   NavigateInputSchema,
@@ -10,6 +15,7 @@ import {
   RequestPolicyChangeInputSchema,
   RequestSettingChangeInputSchema,
   SETTING_CHANGE_TARGETS,
+  SafeIdentifierSchema,
   ScreenshotInputSchema,
   SessionStatusInputSchema,
   isHansonError,
@@ -49,9 +55,11 @@ export interface McpToolsOptions {
   store: IStateStore;
   policy: IPolicyEvaluator;
   browser: IBrowserRuntime;
+  homeDir?: string;
   dashboardBaseUrl?: string;
   getDiagnosticsContext?: () => McpDiagnosticsContext;
   onApprovalCreated?: (approval: WriteApprovalRecord) => void;
+  onPendingRequestCreated?: () => void;
 }
 
 function safeOriginFromUrl(url: string | null | undefined): string | null {
@@ -81,6 +89,7 @@ function normalizeInteractType(
     | "press"
     | "submit"
     | "wait"
+    | "scroll"
     | "dialog"
     | "upload_file"
     | "capture_download"
@@ -202,9 +211,11 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     store,
     policy,
     browser,
+    homeDir,
     dashboardBaseUrl,
     getDiagnosticsContext,
     onApprovalCreated,
+    onPendingRequestCreated,
   } = options;
 
   const resolveProposalUrl = (kind: "policy" | "setting", proposalId: string): string => {
@@ -680,7 +691,12 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         assertProfileVisible(args.profileId, false);
 
         const selector = args.selector?.trim() ?? "";
-        if (normalizedType !== "wait" && normalizedType !== "dialog" && selector.length === 0) {
+        if (
+          normalizedType !== "wait" &&
+          normalizedType !== "scroll" &&
+          normalizedType !== "dialog" &&
+          selector.length === 0
+        ) {
           throw new HansonError(
             "VALIDATION_ERROR",
             `Action "${normalizedType}" requires a non-empty CSS selector`
@@ -697,8 +713,13 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           waitUntil: args.waitUntil,
           dialogAction: args.dialogAction,
           stagingPath: args.stagingPath,
+          stagingPaths: args.stagingPaths,
           maxBytes: args.maxBytes,
           popupIndex: args.popupIndex,
+          direction: args.direction,
+          deltaY: args.deltaY,
+          deltaX: args.deltaX,
+          redact: args.redact,
         };
 
         const result = await browser.interact(
@@ -731,6 +752,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
             reasonCode: "APPROVAL_REQUIRED",
           });
           notifyApprovalCreated(result.approvalId);
+          onPendingRequestCreated?.();
 
           return jsonTextResult(
             {
@@ -781,6 +803,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           const approvalId =
             typeof err.details?.approvalId === "string" ? err.details.approvalId : null;
           notifyApprovalCreated(approvalId);
+          onPendingRequestCreated?.();
         }
         return handleToolError({
           err,
@@ -832,6 +855,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           decision: "pending_approval",
           reasonCode: "POLICY_PROPOSAL_CREATED",
         });
+        onPendingRequestCreated?.();
 
         return jsonTextResult({
           proposalId: proposal.id,
@@ -1034,7 +1058,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         profileId: z.string().trim().min(1).max(120).nullable().optional(),
         requestedValue: z.boolean(),
         reason: z.string().trim().min(3).max(240),
-        ttlSeconds: z.number().int().min(60).max(3600).optional(),
+        ttlSeconds: z.number().int().min(60).max(86_400).optional(),
       },
     },
     async (args) => {
@@ -1062,6 +1086,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           decision: "pending_approval",
           reasonCode: "SETTING_PROPOSAL_CREATED",
         });
+        onPendingRequestCreated?.();
 
         return jsonTextResult({
           proposalId: proposal.id,
@@ -1081,6 +1106,80 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           clientId,
           profileId: typeof args.profileId === "string" ? args.profileId : null,
           action: "mcp.request_setting_change",
+          origin: null,
+        });
+      }
+    }
+  );
+
+  // Bounded read-only staged-file bridge: lets authorized clients list or chunk-read files inside
+  // `HANSONHUB_HOME/staging/<profileId>/` when `stagingEnabled` is active (zero arbitrary filesystem access).
+  server.registerTool(
+    "read_staged_file",
+    {
+      title: "Read Staged File",
+      description:
+        "List files in a profile's sandboxed staging directory or read a bounded base64 byte chunk (up to 1.5 MiB per call) when stagingEnabled is true.",
+      inputSchema: {
+        profileId: SafeIdentifierSchema,
+        stagingPath: z.string().trim().min(1).max(512).optional(),
+        offsetBytes: z.number().int().min(0).optional(),
+        maxBytes: z.number().int().min(1).max(MAX_STAGED_CHUNK_BYTES).optional(),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async (args) => {
+      try {
+        const { profile } = assertProfileVisible(args.profileId, true);
+        if (profile.stagingEnabled !== true) {
+          throw new HansonError(
+            "FORBIDDEN",
+            "Local staging is disabled for this profile. Enable stagingEnabled before reading staged files.",
+            { reasonCode: "STAGING_DISABLED" }
+          );
+        }
+        if (!homeDir) {
+          throw new HansonError("INTERNAL_ERROR", "Staging home directory is not configured");
+        }
+
+        if (!args.stagingPath) {
+          const files = listProfileStagedFiles(homeDir, profile.id);
+          store.appendAudit({
+            clientId,
+            profileId: profile.id,
+            action: "mcp.read_staged_file.list",
+            origin: null,
+            decision: "allow",
+            reasonCode: "OK",
+          });
+          return jsonTextResult({ profileId: profile.id, files });
+        }
+
+        const chunk = readProfileStagedFileChunk({
+          homeDir,
+          profileId: profile.id,
+          stagingPath: args.stagingPath,
+          offsetBytes: args.offsetBytes,
+          maxBytes: args.maxBytes,
+        });
+
+        store.appendAudit({
+          clientId,
+          profileId: profile.id,
+          action: "mcp.read_staged_file",
+          origin: null,
+          decision: "allow",
+          reasonCode: "OK",
+        });
+
+        return jsonTextResult({ profileId: profile.id, ...chunk });
+      } catch (err) {
+        return handleToolError({
+          err,
+          store,
+          clientId,
+          profileId: typeof args.profileId === "string" ? args.profileId : null,
+          action: "mcp.read_staged_file",
           origin: null,
         });
       }

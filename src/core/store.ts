@@ -1642,7 +1642,7 @@ export class SqliteStateStore implements IStateStore {
     const id = `pcr_${randomHex(8)}`;
     const nowMs = Date.now();
     const createdAt = new Date(nowMs).toISOString();
-    const ttlMs = Math.max(60, Math.min(3600, params.ttlSeconds ?? 900)) * 1000;
+    const ttlMs = Math.max(60, Math.min(86_400, params.ttlSeconds ?? 3600)) * 1000;
     const expiresAt = new Date(nowMs + ttlMs).toISOString();
     const cleanReason = params.reason.trim().slice(0, 240);
 
@@ -1887,7 +1887,7 @@ export class SqliteStateStore implements IStateStore {
     const id = `scr_${randomHex(8)}`;
     const nowMs = Date.now();
     const createdAt = new Date(nowMs).toISOString();
-    const ttlMs = Math.max(60, Math.min(3600, params.ttlSeconds ?? 900)) * 1000;
+    const ttlMs = Math.max(60, Math.min(86_400, params.ttlSeconds ?? 3600)) * 1000;
     const expiresAt = new Date(nowMs + ttlMs).toISOString();
     const cleanReason = params.reason.trim().slice(0, 240);
 

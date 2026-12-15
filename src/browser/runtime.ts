@@ -306,7 +306,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       return null;
     }
 
-    if (action.type === "wait" || action.type === "dialog") {
+    if (action.type === "wait" || action.type === "scroll" || action.type === "dialog") {
       return null;
     }
 

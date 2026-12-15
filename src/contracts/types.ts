@@ -16,6 +16,7 @@ export type PermissionTier = "auto" | "ask" | "block";
 
 export type ActionCategory =
   | "read"
+  | "scroll"
   | "click"
   | "fill"
   | "select"
@@ -47,6 +48,7 @@ export type InteractActionType =
   | "press"
   | "submit"
   | "wait"
+  | "scroll"
   | "dialog"
   | "upload_file"
   | "capture_download";
@@ -285,6 +287,23 @@ export interface SessionStatusResult {
   operatorMessage: string;
 }
 
+export interface ScrollReceipt {
+  scrollX: number;
+  scrollY: number;
+  scrollHeight: number;
+  viewportHeight: number;
+  atTop: boolean;
+  atBottom: boolean;
+}
+
+export interface UploadReceipt {
+  files: Array<{
+    stagingRelativePath: string;
+    bytes: number;
+  }>;
+  method: "input_files" | "file_chooser";
+}
+
 export interface InteractAction {
   type: InteractActionType;
   selector: string;
@@ -295,8 +314,13 @@ export interface InteractAction {
   waitUntil?: "load" | "domcontentloaded" | "networkidle";
   dialogAction?: "accept" | "dismiss";
   stagingPath?: string;
+  stagingPaths?: string[];
   maxBytes?: number;
   popupIndex?: number;
+  direction?: "down" | "up" | "top" | "bottom";
+  deltaY?: number;
+  deltaX?: number;
+  redact?: boolean;
 }
 
 export interface InteractResult {
@@ -310,6 +334,8 @@ export interface InteractResult {
   message: string;
   downloadReceipt?: DownloadReceipt;
   dialogReceipt?: DialogReceipt;
+  scrollReceipt?: ScrollReceipt;
+  uploadReceipt?: UploadReceipt;
   openPopups?: PopupTabSummary[];
 }
 
