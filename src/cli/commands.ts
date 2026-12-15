@@ -307,11 +307,15 @@ export async function runCliCommand(
       const port = resolvePort(parsed.port);
       const effectiveEnv = mergeConfigIntoEnv(homeDir, env);
       const relayEnv: NodeJS.ProcessEnv = { ...effectiveEnv };
+      // Keep spawned/recycled children free of keychain-loaded secrets so they always read rotated secrets fresh from Keychain.
+      const childSpawnEnv: NodeJS.ProcessEnv = { ...env };
       if (parsed.relayUrl !== undefined) {
         relayEnv.HANSONHUB_RELAY_URL = parsed.relayUrl;
+        childSpawnEnv.HANSONHUB_RELAY_URL = parsed.relayUrl;
       }
       if (parsed.nodeId !== undefined) {
         relayEnv.HANSONHUB_RELAY_NODE_ID = parsed.nodeId;
+        childSpawnEnv.HANSONHUB_RELAY_NODE_ID = parsed.nodeId;
       }
       const relayConfig = parseRelayConfig(relayEnv);
 
@@ -322,7 +326,7 @@ export async function runCliCommand(
           client,
           port,
           homeDir,
-          env: relayEnv,
+          env: childSpawnEnv,
         });
         const logPath = path.join(homeDir, "logs", "daemon.log");
         writeOut(
@@ -382,14 +386,14 @@ export async function runCliCommand(
           `RSS watchdog recycling standalone daemon on http://${HANSON_DEFAULT_HOST}:${boundPort}.`,
         ]);
         if (context.onWatchdogRespawn) {
-          await context.onWatchdogRespawn({ port: boundPort, homeDir, env: relayEnv });
+          await context.onWatchdogRespawn({ port: boundPort, homeDir, env: childSpawnEnv });
         } else {
           const client = createClient(boundPort);
           await ensureDaemonRunning({
             client,
             port: boundPort,
             homeDir,
-            env: relayEnv,
+            env: childSpawnEnv,
           });
         }
         return 0;
@@ -402,11 +406,14 @@ export async function runCliCommand(
       const port = resolvePort(parsed.port);
       const effectiveEnv = mergeConfigIntoEnv(homeDir, env);
       const relayEnv: NodeJS.ProcessEnv = { ...effectiveEnv };
+      const childSpawnEnv: NodeJS.ProcessEnv = { ...env };
       if (parsed.relayUrl !== undefined) {
         relayEnv.HANSONHUB_RELAY_URL = parsed.relayUrl;
+        childSpawnEnv.HANSONHUB_RELAY_URL = parsed.relayUrl;
       }
       if (parsed.nodeId !== undefined) {
         relayEnv.HANSONHUB_RELAY_NODE_ID = parsed.nodeId;
+        childSpawnEnv.HANSONHUB_RELAY_NODE_ID = parsed.nodeId;
       }
       // Validate relay env upfront so missing HANSONHUB_RELAY_SECRET fails fast before spawning.
       parseRelayConfig(relayEnv);
@@ -423,11 +430,12 @@ export async function runCliCommand(
         });
         if (tunnelPlan.allowedHostsValue) {
           relayEnv.HANSONHUB_ALLOWED_HOSTS = tunnelPlan.allowedHostsValue;
+          childSpawnEnv.HANSONHUB_ALLOWED_HOSTS = tunnelPlan.allowedHostsValue;
         }
       }
 
       const client = createClient(port);
-      await ensureDaemonRunning({ client, port, homeDir, env: relayEnv });
+      await ensureDaemonRunning({ client, port, homeDir, env: childSpawnEnv });
 
       // Ensure at least one guest browser profile exists.
       const profiles = await client.listProfiles();

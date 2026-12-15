@@ -405,7 +405,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           body: JSON.stringify({ refresh_token: refreshToken }),
         });
         if (!res.ok) {
-          if (this.sessionGeneration === gen) {
+          if (this.sessionGeneration === gen && this.session?.refresh_token === refreshToken) {
             this.session = null;
             this.accountTelemetryEnabled = null;
             saveStoredSession(env, null);
@@ -414,7 +414,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         }
         const refreshed = (await res.json()) as StoredSession;
         if (!refreshed?.access_token) {
-          if (this.sessionGeneration === gen) {
+          if (this.sessionGeneration === gen && this.session?.refresh_token === refreshToken) {
             this.session = null;
             this.accountTelemetryEnabled = null;
             saveStoredSession(env, null);
@@ -479,15 +479,35 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     const data = safeJsonParse(text);
     if (!res.ok) {
       if (res.status === 401) {
-        if (!hasRetried && session.refresh_token) {
-          const refreshed = await this.refreshSessionOnce(env, gen, session.refresh_token);
-          if (this.sessionGeneration !== gen) {
-            throw new StaleSessionError();
+        if (!hasRetried) {
+          // If a peer request already rotated the access token for this generation, retry directly without reusing the old refresh_token.
+          if (
+            this.sessionGeneration === gen &&
+            this.session?.access_token &&
+            this.session.access_token !== session.access_token
+          ) {
+            return this.supa<T>(path, init, true, this.session);
           }
-          if (refreshed?.access_token) {
-            return this.supa<T>(path, init, true, refreshed);
+          if (session.refresh_token) {
+            const refreshed = await this.refreshSessionOnce(env, gen, session.refresh_token);
+            if (this.sessionGeneration !== gen) {
+              throw new StaleSessionError();
+            }
+            if (refreshed?.access_token) {
+              return this.supa<T>(path, init, true, refreshed);
+            }
+          } else if (
+            this.sessionGeneration === gen &&
+            this.session?.access_token === session.access_token
+          ) {
+            this.session = null;
+            this.accountTelemetryEnabled = null;
+            saveStoredSession(env, null);
           }
-        } else if (this.sessionGeneration === gen) {
+        } else if (
+          this.sessionGeneration === gen &&
+          this.session?.access_token === session.access_token
+        ) {
           this.session = null;
           this.accountTelemetryEnabled = null;
           saveStoredSession(env, null);
@@ -559,7 +579,6 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     this.prefillEmail = null;
     this.session = data;
     saveStoredSession(env, data);
-    this.emitEvent("portal_signed_in", { provider: "email" });
   }
 
   public startOAuth(provider: "google" | "github"): void {

@@ -371,11 +371,18 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     Object.keys(resolvedSettings).length +
     Object.keys(resolvedBlocked).length;
 
+  const appliedPrefillRef = useRef<string | null>(null);
   useEffect(() => {
-    if (snapshot.auth.requiresSignIn && snapshot.auth.prefillEmail && !emailInput) {
-      setEmailInput(snapshot.auth.prefillEmail);
+    if (!snapshot.auth.requiresSignIn) {
+      appliedPrefillRef.current = null;
+      return;
     }
-  }, [snapshot.auth.requiresSignIn, snapshot.auth.prefillEmail, emailInput]);
+    const nextPrefill = snapshot.auth.prefillEmail ?? null;
+    if (nextPrefill && appliedPrefillRef.current !== nextPrefill) {
+      appliedPrefillRef.current = nextPrefill;
+      setEmailInput(nextPrefill);
+    }
+  }, [snapshot.auth.requiresSignIn, snapshot.auth.prefillEmail]);
 
   const unresolvedPendingCount = useMemo(() => {
     void nowTick;

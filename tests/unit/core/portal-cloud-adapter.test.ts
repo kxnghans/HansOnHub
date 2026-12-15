@@ -204,6 +204,65 @@ describe("CloudSupabaseAdapter", () => {
     expect(persisted?.refresh_token).toBe("rt_2");
   });
 
+  test("HH-33: staggered late 401 after refresh already rotated reuses fresh token without re-submitting old refresh_token", async () => {
+    const env = installMockWindow({
+      sessionStorage: {
+        "hansonhub.portal.session.prod": JSON.stringify(
+          makeSession({ access_token: "expired_tok", refresh_token: "rt_1" })
+        ),
+      },
+    });
+
+    let refreshCalls = 0;
+    let resolveSlowSecond401!: (res: Response) => void;
+    const slowSecond401 = new Promise<Response>((resolve) => {
+      resolveSlowSecond401 = resolve;
+    });
+    let first401Sent = false;
+
+    setMockFetch(async (url, init) => {
+      if (url.includes("/auth/v1/token?grant_type=refresh_token")) {
+        refreshCalls += 1;
+        return jsonRes({
+          access_token: "fresh_tok",
+          refresh_token: "rt_2",
+          user: { id: "usr_1", email: "alice@example.com" },
+        });
+      }
+      const auth = getHeader(init, "Authorization");
+      if (auth === "Bearer expired_tok") {
+        if (!first401Sent) {
+          first401Sent = true;
+          return jsonRes({ message: "JWT expired" }, 401);
+        }
+        return slowSecond401;
+      }
+      if (auth === "Bearer fresh_tok") {
+        return jsonRes({ ok: true }, 200);
+      }
+      return jsonRes({ message: "Unexpected" }, 500);
+    });
+
+    const adapter = new CloudSupabaseAdapter();
+    const p1 = adapter.setPaused(true);
+    const p2 = adapter.setPaused(false);
+
+    // Wait for p1 to refresh and finish completely so refreshPromises map is cleared.
+    await p1;
+    expect(refreshCalls).toBe(1);
+
+    // Now p2's stale 401 finally returns; it must retry directly with fresh_tok, NOT call refresh again.
+    resolveSlowSecond401(jsonRes({ message: "JWT expired" }, 401));
+    await p2;
+
+    expect(refreshCalls).toBe(1);
+    const persisted = JSON.parse(
+      env.sessionStorage.getItem("hansonhub.portal.session.prod") ?? "null"
+    ) as { access_token?: string; refresh_token?: string } | null;
+    expect(persisted?.access_token).toBe("fresh_tok");
+    expect(persisted?.refresh_token).toBe("rt_2");
+  });
+
   test("HH-33: retired environment 401 response throws StaleSessionError without clearing the active session", async () => {
     const prodSession = makeSession({ access_token: "prod_tok", email: "prod@example.com" });
     const qaSession = makeSession({ access_token: "qa_tok", email: "qa@example.com" });
