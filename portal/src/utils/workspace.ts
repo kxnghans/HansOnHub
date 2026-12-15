@@ -3,6 +3,7 @@ import type {
   PermissionTier,
   PortalApproval,
   PortalBlockedOrigin,
+  PortalClient,
   PortalOriginPolicy,
   PortalPolicyProposal,
   PortalProfile,
@@ -10,6 +11,12 @@ import type {
   PortalSettingKey,
   PortalSettingProposal,
 } from "../types";
+import {
+  formatSiteDisplayHost,
+  isMultiTenantBaseDomain,
+  isWildcardOrigin,
+  matchesPolicyOrigin,
+} from "./origin-scope";
 
 export interface WorkspaceJumpTarget {
   tab: "pending" | "reviewed";
@@ -24,8 +31,16 @@ export interface SiteRow {
   profileId: string;
   nodeId?: string;
   clientId?: string;
+  clientIds: string[];
+  policies: PortalOriginPolicy[];
   authState: DomainAuthState;
   interactMode: "allow" | "approve" | "deny";
+  actionRules?: Record<string, PermissionTier>;
+  hasCustomRules: boolean;
+  hasMixedModes: boolean;
+  isWildcard: boolean;
+  isExpired: boolean;
+  expiresAt?: string | null;
   policyId?: string;
   isDefaultAsk: boolean;
 }
@@ -67,16 +82,18 @@ export function makeBlockedKey(
 }
 
 export function formatHost(origin: string): string {
-  try {
-    return new URL(origin).host || origin;
-  } catch {
-    return origin.replace(/^https?:\/\//i, "");
-  }
+  return formatSiteDisplayHost(origin);
 }
 
-export function hostGlyph(origin: string): string {
-  const host = formatHost(origin).replace(/^www\./i, "");
-  return (host[0] ?? "S").toUpperCase();
+/* Return active non-revoked real AI clients for a machine, hiding legacy "default" when real clients exist. */
+export function getActiveHubClients(clients: PortalClient[], nodeId?: string): PortalClient[] {
+  const active = clients.filter((c) => !c.revokedAt);
+  const scoped = nodeId
+    ? active.filter((c) => !c.nodeId || c.nodeId === nodeId)
+    : active;
+  const pool = scoped.length > 0 ? scoped : active;
+  const realClients = pool.filter((c) => c.id !== "default");
+  return realClients.length > 0 ? realClients : pool;
 }
 
 export function interactModeToTier(mode: "allow" | "approve" | "deny"): PermissionTier {
@@ -104,7 +121,7 @@ export function formatSettingLabel(setting: PortalSettingKey): string {
     case "stagingEnabled":
       return "File staging";
     case "keepAwake":
-      return "Keep machine awake";
+      return "Keep awake";
     case "telemetry_enabled":
       return "Anonymous telemetry";
   }
@@ -149,61 +166,134 @@ export function isBlockedAlreadyCovered(
     (p) =>
       !p.revokedAt &&
       p.profileId === item.profileId &&
-      p.origin === item.origin &&
+      matchesPolicyOrigin(p.origin, item.origin) &&
       (!item.nodeId || !p.nodeId || p.nodeId === item.nodeId) &&
       (p.clientId === item.clientId || p.clientId === "default")
   );
 }
 
-/* Build deduplicated site rows for a specific (nodeId, profileId) pair, merging synced domains and policies. */
+function mergePolicyActionRules(
+  policies: PortalOriginPolicy[]
+): Record<string, PermissionTier> | undefined {
+  const merged: Record<string, PermissionTier> = {};
+  for (const policy of policies) {
+    if (!policy.actionRules) continue;
+    for (const [category, tier] of Object.entries(policy.actionRules)) {
+      if (tier === "block" || !merged[category]) {
+        merged[category] = tier;
+      }
+    }
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+function pickGroupInteractMode(policies: PortalOriginPolicy[]): "allow" | "approve" | "deny" {
+  let sawApprove = false;
+  for (const policy of policies) {
+    const mode: "allow" | "approve" | "deny" =
+      policy.readAllowed === false ? "deny" : policy.interactMode;
+    if (mode === "allow") return "allow";
+    if (mode === "approve") sawApprove = true;
+  }
+  return sawApprove ? "approve" : "deny";
+}
+
+/* Build deduplicated Hub-grouped site rows for a specific (nodeId, profileId) pair, merging synced domains and multi-client policies. */
 export function buildProfileSiteRows(
   profile: PortalProfile,
   profileDomains: PortalProfileDomain[],
   policies: PortalOriginPolicy[],
   optimisticSiteModes?: Record<string, "allow" | "approve" | "deny">
 ): SiteRow[] {
-  const map = new Map<string, SiteRow>();
-
+  const domainByOrigin = new Map<string, PortalProfileDomain>();
   for (const domain of profileDomains) {
     if (domain.profileId !== profile.id) continue;
     if (profile.nodeId && domain.nodeId && domain.nodeId !== profile.nodeId) continue;
-    const siteKey = makeSiteKey(profile.nodeId, profile.id, domain.origin);
-    map.set(domain.origin, {
-      key: siteKey,
-      focusId: `site:${siteKey}`,
-      origin: domain.origin,
-      profileId: profile.id,
-      nodeId: domain.nodeId ?? profile.nodeId,
-      authState: domain.authState,
-      interactMode: optimisticSiteModes?.[siteKey] ?? "approve",
-      isDefaultAsk: !optimisticSiteModes?.[siteKey],
-    });
+    domainByOrigin.set(domain.origin, domain);
   }
 
+  const policiesByOrigin = new Map<string, PortalOriginPolicy[]>();
   for (const policy of policies) {
     if (policy.revokedAt || policy.profileId !== profile.id) continue;
     if (profile.nodeId && policy.nodeId && policy.nodeId !== profile.nodeId) continue;
-    const existing = map.get(policy.origin);
-    const siteKey = makeSiteKey(profile.nodeId, profile.id, policy.origin);
-    const serverMode: "allow" | "approve" | "deny" =
-      policy.readAllowed === false ? "deny" : policy.interactMode;
-    map.set(policy.origin, {
+    const list = policiesByOrigin.get(policy.origin);
+    if (list) list.push(policy);
+    else policiesByOrigin.set(policy.origin, [policy]);
+  }
+
+  const allOrigins = new Set<string>([...domainByOrigin.keys(), ...policiesByOrigin.keys()]);
+  const rows: SiteRow[] = [];
+
+  for (const origin of allOrigins) {
+    const domain = domainByOrigin.get(origin);
+    const originPolicies = policiesByOrigin.get(origin) ?? [];
+    const siteKey = makeSiteKey(profile.nodeId, profile.id, origin);
+    const optimistic = optimisticSiteModes?.[siteKey];
+
+    if (originPolicies.length === 0 && domain) {
+      rows.push({
+        key: siteKey,
+        focusId: `site:${siteKey}`,
+        origin,
+        profileId: profile.id,
+        nodeId: domain.nodeId ?? profile.nodeId,
+        clientIds: [],
+        policies: [],
+        authState: domain.authState,
+        interactMode: optimistic ?? "approve",
+        hasCustomRules: false,
+        hasMixedModes: false,
+        isWildcard: isWildcardOrigin(origin),
+        isExpired: false,
+        expiresAt: null,
+        isDefaultAsk: !optimistic,
+      });
+      continue;
+    }
+
+    const activePolicies = originPolicies.filter(
+      (p) => !p.expiresAt || isNotExpired(p.expiresAt)
+    );
+    const effectivePolicies = activePolicies.length > 0 ? activePolicies : originPolicies;
+    const isExpired = activePolicies.length === 0 && originPolicies.some((p) => Boolean(p.expiresAt));
+    const primary =
+      effectivePolicies.find((p) => p.clientId !== "default") ?? effectivePolicies[0];
+    const clientIds = Array.from(new Set(effectivePolicies.map((p) => p.clientId)));
+    const actionRules = mergePolicyActionRules(effectivePolicies);
+    const hasCustomRules = Boolean(
+      actionRules && Object.values(actionRules).some((tier) => tier === "block")
+    );
+    const distinctModes = new Set(
+      effectivePolicies.map((p) => (p.readAllowed === false ? "deny" : p.interactMode))
+    );
+    const soonestExpiry = effectivePolicies
+      .map((p) => p.expiresAt)
+      .filter((ts): ts is string => typeof ts === "string" && ts.length > 0)
+      .sort()[0] ?? null;
+
+    rows.push({
       key: siteKey,
       focusId: `site:${siteKey}`,
-      origin: policy.origin,
+      origin,
       profileId: profile.id,
-      nodeId: policy.nodeId ?? existing?.nodeId ?? profile.nodeId,
-      clientId: policy.clientId,
-      authState: existing?.authState ?? "unknown",
-      interactMode: optimisticSiteModes?.[siteKey] ?? serverMode,
-      policyId: policy.id,
+      nodeId: primary?.nodeId ?? domain?.nodeId ?? profile.nodeId,
+      clientId: primary?.clientId,
+      clientIds,
+      policies: effectivePolicies,
+      authState: domain?.authState ?? "unknown",
+      interactMode: optimistic ?? pickGroupInteractMode(effectivePolicies),
+      actionRules,
+      hasCustomRules,
+      hasMixedModes: distinctModes.size > 1,
+      isWildcard: isWildcardOrigin(origin),
+      isExpired,
+      expiresAt: soonestExpiry,
+      policyId: primary?.id,
       isDefaultAsk: false,
     });
   }
 
-  return [...map.values()].sort((a, b) =>
-    formatHost(a.origin).localeCompare(formatHost(b.origin))
-  );
+  return rows.sort((a, b) => formatHost(a.origin).localeCompare(formatHost(b.origin)));
 }
 
 export function countProfilePending(
@@ -319,6 +409,7 @@ export function formatActionCategoryLabel(category: string): string {
   if (normalized === "password_change") return "Password changes";
   if (normalized === "account_delete") return "Account deletion";
   if (normalized === "scroll") return "Scrolling";
+  if (normalized === "screenshot") return "Screenshots";
   if (normalized === "file_upload" || normalized === "upload") return "File uploads";
   if (normalized === "file_download" || normalized === "download") return "File downloads";
   const words = normalized.split(/[_\s-]+/).filter(Boolean);
@@ -327,15 +418,49 @@ export function formatActionCategoryLabel(category: string): string {
 }
 
 export type ParsedOriginResult =
-  | { ok: true; origin: string; host: string; hadPath: boolean; isHttp: boolean }
+  | { ok: true; origin: string; host: string; hadPath: boolean; isHttp: boolean; isWildcard: boolean }
   | { ok: false; error: string };
 
-/* Parse bare hosts ("github.com") or pasted URLs into canonical HTTP(S) origins while rejecting credentials/invalid schemes. */
+const WILDCARD_INPUT_RE = /^(?:(https?):\/\/)?\*\.([a-z0-9.-]+)(?:\/.*)?$/i;
+
+/* Parse bare hosts ("github.com"), wildcard base domains ("*.google.com"), or pasted URLs into canonical HTTP(S) origins. */
 export function normalizeSiteOriginInput(raw: string): ParsedOriginResult {
   const trimmed = raw.trim();
   if (!trimmed) {
     return { ok: false, error: "Enter a site domain such as github.com." };
   }
+  const wildcardMatch = WILDCARD_INPUT_RE.exec(trimmed);
+  if (wildcardMatch) {
+    const scheme = (wildcardMatch[1] ?? "https").toLowerCase();
+    const rawHost = (wildcardMatch[2] ?? "").toLowerCase();
+    if (!rawHost || !rawHost.includes(".") || rawHost.startsWith(".") || rawHost.endsWith(".")) {
+      return { ok: false, error: "Enter a valid wildcard domain such as *.google.com." };
+    }
+    if (isMultiTenantBaseDomain(rawHost)) {
+      return {
+        ok: false,
+        error: `Wildcard grouping is disabled for shared host ${rawHost}.`,
+      };
+    }
+    let parsedBase: URL;
+    try {
+      parsedBase = new URL(`${scheme}://${rawHost}`);
+    } catch {
+      return { ok: false, error: "Enter a valid wildcard domain such as *.google.com." };
+    }
+    if (parsedBase.port) {
+      return { ok: false, error: "Wildcard rules cannot include a port number." };
+    }
+    return {
+      ok: true,
+      origin: `${scheme}://*.${parsedBase.hostname}`,
+      host: `*.${parsedBase.hostname}`,
+      hadPath: false,
+      isHttp: scheme === "http",
+      isWildcard: true,
+    };
+  }
+
   const hasScheme = /^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(trimmed);
   const candidate = hasScheme ? trimmed : `https://${trimmed}`;
   let parsed: URL;
@@ -363,6 +488,7 @@ export function normalizeSiteOriginInput(raw: string): ParsedOriginResult {
     host: parsed.host,
     hadPath,
     isHttp: parsed.protocol === "http:",
+    isWildcard: false,
   };
 }
 

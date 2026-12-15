@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { matchesPolicyOrigin, parsePolicyOrigin } from "./origin-scope";
 import { parseCanonicalOrigin } from "./schemas";
 import type { ActionCategory, PermissionTier } from "./types";
 
@@ -84,6 +85,7 @@ export interface PolicyCascadeEvaluation {
 const ActionCategoryEnum = z.enum([
   "read",
   "scroll",
+  "screenshot",
   "click",
   "fill",
   "select",
@@ -100,6 +102,7 @@ const ActionCategoryEnum = z.enum([
 const ProposableActionCategoryEnum = z.enum([
   "read",
   "scroll",
+  "screenshot",
   "click",
   "fill",
   "select",
@@ -119,7 +122,7 @@ export const UpsertPolicyCascadeRuleInputSchema = z.object({
   origin: z
     .string()
     .trim()
-    .transform((v) => parseCanonicalOrigin(v))
+    .transform((v) => parsePolicyOrigin(v))
     .nullable()
     .optional(),
   actionCategory: ActionCategoryEnum.nullable().optional(),
@@ -189,7 +192,7 @@ function ruleMatchesContext(rule: PolicyCascadeRule, ctx: PolicyCascadeContext):
   if (rule.profileId !== null && rule.profileId !== ctx.profileId) {
     return false;
   }
-  if (rule.origin !== null && rule.origin !== ctx.origin) {
+  if (rule.origin !== null && (!ctx.origin || !matchesPolicyOrigin(rule.origin, ctx.origin))) {
     return false;
   }
   if (rule.actionCategory !== null && rule.actionCategory !== ctx.actionCategory) {

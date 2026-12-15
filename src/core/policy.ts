@@ -343,6 +343,53 @@ export class PolicyEvaluator implements IPolicyEvaluator {
   }
 
   /**
+   * Gate viewport screenshots against read authorization, per-site `actionRules.screenshot`,
+   * and 5-level cascade rules so operators can allow reading a site while opting out of screenshots.
+   */
+  public evaluateScreenshot(clientId: string, profileId: string, currentUrl: string): PolicyDecision {
+    const lookup = this.resolveAuthorizedReadPolicy(clientId, profileId, currentUrl);
+    if (!lookup.ok) {
+      return lookup.decision;
+    }
+
+    if (lookup.policy?.actionRules?.screenshot === "block") {
+      return {
+        allowed: false,
+        requiresApproval: false,
+        reasonCode: "SCREENSHOT_BLOCKED",
+        policyId: lookup.policy.id,
+        origin: lookup.origin,
+      };
+    }
+
+    const cascadeRules = this.store.listPolicyCascadeRules?.({ activeOnly: true }) ?? [];
+    if (cascadeRules.length > 0) {
+      const cascade = evaluatePolicyCascade(cascadeRules, {
+        profileId,
+        origin: lookup.origin,
+        actionCategory: "screenshot",
+      });
+      if (cascade.tier === "block") {
+        return {
+          allowed: false,
+          requiresApproval: false,
+          reasonCode: "SCREENSHOT_BLOCKED",
+          policyId: cascade.lockedByRuleId ?? lookup.policy?.id ?? null,
+          origin: lookup.origin,
+        };
+      }
+    }
+
+    return {
+      allowed: true,
+      requiresApproval: false,
+      reasonCode: "ALLOWED",
+      policyId: lookup.policy?.id ?? null,
+      origin: lookup.origin,
+    };
+  }
+
+  /**
    * Default-deny gate for every browser network request (main document, redirects,
    * subframes, XHR/fetch, scripts, images, etc.) so unapproved origins receive zero hits.
    */

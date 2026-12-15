@@ -8,6 +8,12 @@ export type ClientScopeMode = "none" | "some" | "all_non_protected";
 export type DomainAuthState = "signed_in" | "signed_out" | "unknown";
 export type PortalSettingKey = "autoLaunch" | "stagingEnabled" | "keepAwake" | "telemetry_enabled";
 
+export interface PortalHubControls {
+  autoLaunch: boolean;
+  fileStaging: boolean;
+  keepAwake: boolean;
+}
+
 export interface PortalStatusSummary {
   connected: boolean;
   mode: PortalMode;
@@ -115,6 +121,8 @@ export interface PortalOriginPolicy {
   origin: string;
   readAllowed: boolean;
   interactMode: "deny" | "approve" | "allow";
+  actionRules?: Record<string, PermissionTier>;
+  expiresAt?: string | null;
   revokedAt: string | null;
 }
 
@@ -174,6 +182,7 @@ export interface PortalBlockedOrigin {
   profileId: string;
   origin: string;
   resourceTypes?: string[];
+  isTracker?: boolean;
   count: number;
   lastSeenAt: string;
 }
@@ -199,6 +208,7 @@ export interface PortalAuthState {
 
 export interface PortalSnapshot {
   status: PortalStatusSummary;
+  hubControls: PortalHubControls;
   auth: PortalAuthState;
   account: PortalAccountInfo;
   subscription: PortalSubscriptionInfo;
@@ -219,7 +229,7 @@ export interface PortalSnapshot {
 
 export interface PortalAdapter {
   readonly mode: PortalMode;
-  loadSnapshot(): Promise<PortalSnapshot>;
+  loadSnapshot(options?: { force?: boolean }): Promise<PortalSnapshot>;
   setPaused(paused: boolean): Promise<void>;
   setTelemetryEnabled(enabled: boolean): Promise<void>;
   createProfile?(name: string): Promise<void>;
@@ -231,6 +241,7 @@ export interface PortalAdapter {
     profileId: string;
     origin: string;
     interactMode: "deny" | "approve" | "allow";
+    actionRules?: Record<string, PermissionTier>;
     nodeId?: string;
   }): Promise<void>;
   updatePolicyTier(params: {
@@ -238,10 +249,18 @@ export interface PortalAdapter {
     profileId: string;
     origin: string;
     interactMode: "deny" | "approve" | "allow";
+    actionRules?: Record<string, PermissionTier>;
     nodeId?: string;
     existingPolicyId?: string;
   }): Promise<void>;
   revokePolicy(policyId: string): Promise<void>;
+  convertPolicyScope(params: {
+    nodeId?: string;
+    profileId: string;
+    fromOrigin: string;
+    toOrigin: string;
+    clientIds?: string[];
+  }): Promise<void>;
   upsertCascadeRule(input: {
     scopeLevel: CascadeLevel;
     nodeId?: string | null;
@@ -260,6 +279,7 @@ export interface PortalAdapter {
     grantedTier?: PermissionTier
   ): Promise<void>;
   decideSettingProposal(proposalId: string, decision: "approved" | "denied"): Promise<void>;
+  setHubControls(patch: Partial<PortalHubControls>): Promise<void>;
   setProfileControls(
     nodeId: string | undefined,
     profileId: string,

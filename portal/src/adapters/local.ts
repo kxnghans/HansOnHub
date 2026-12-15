@@ -8,6 +8,7 @@ import type {
   PortalBlockedOrigin,
   PortalCascadeRule,
   PortalClient,
+  PortalHubControls,
   PortalOriginPolicy,
   PortalPolicyProposal,
   PortalProfile,
@@ -49,6 +50,7 @@ async function localFetch<T>(path: string, init?: RequestInit): Promise<T> {
 
 export class LocalDaemonAdapter implements PortalAdapter {
   public readonly mode = "local" as const;
+  private lastKnownProfileIds: string[] = [];
 
   public async loadSnapshot(): Promise<PortalSnapshot> {
     const [
@@ -89,7 +91,9 @@ export class LocalDaemonAdapter implements PortalAdapter {
       localFetch<{ approvals: PortalApproval[] }>("/api/approvals"),
       localFetch<{ proposals: PortalPolicyProposal[] }>("/api/policy-proposals").catch(() => ({ proposals: [] })),
       localFetch<{ proposals: PortalSettingProposal[] }>("/api/setting-proposals").catch(() => ({ proposals: [] })),
-      localFetch<{ blockedOrigins: PortalBlockedOrigin[] }>("/api/blocked-origins").catch(() => ({ blockedOrigins: [] })),
+      localFetch<{ blockedOrigins: PortalBlockedOrigin[] }>(
+        "/api/blocked-origins?includeTrackers=1"
+      ).catch(() => ({ blockedOrigins: [] })),
       localFetch<{ auditLogs: PortalAuditEvent[] }>("/api/privacy/audit?limit=100").catch(() => ({ auditLogs: [] })),
     ]);
 
@@ -116,6 +120,13 @@ export class LocalDaemonAdapter implements PortalAdapter {
     }));
 
     const audit = auditRes.auditLogs ?? [];
+    this.lastKnownProfileIds = profiles.map((p) => p.id);
+
+    const hubControls: PortalHubControls = {
+      autoLaunch: profiles.some((p) => p.autoLaunch === true),
+      fileStaging: profiles.some((p) => p.stagingEnabled === true),
+      keepAwake: statusRes.settings?.keepAwake === true,
+    };
 
     return {
       status: {
@@ -127,6 +138,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
         telemetryEnabled: statusRes.settings?.telemetryEnabled === true,
         planTier: "local",
       },
+      hubControls,
       auth: {
         requiresSignIn: false,
         email: null,
@@ -231,6 +243,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
     profileId: string;
     origin: string;
     interactMode: "deny" | "approve" | "allow";
+    actionRules?: Record<string, PermissionTier>;
   }): Promise<void> {
     await localFetch("/api/policies", {
       method: "POST",
@@ -240,6 +253,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
         origin: params.origin,
         readAllowed: params.interactMode !== "deny",
         interactMode: params.interactMode,
+        ...(params.actionRules !== undefined ? { actionRules: params.actionRules } : {}),
       }),
     });
   }
@@ -250,6 +264,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
     profileId: string;
     origin: string;
     interactMode: "deny" | "approve" | "allow";
+    actionRules?: Record<string, PermissionTier>;
     nodeId?: string;
     existingPolicyId?: string;
   }): Promise<void> {
@@ -260,6 +275,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
           body: JSON.stringify({
             interactMode: params.interactMode,
             readAllowed: params.interactMode !== "deny",
+            ...(params.actionRules !== undefined ? { actionRules: params.actionRules } : {}),
           }),
         });
         return;
@@ -276,6 +292,24 @@ export class LocalDaemonAdapter implements PortalAdapter {
     await localFetch("/api/policies/revoke", {
       method: "POST",
       body: JSON.stringify({ policyId }),
+    });
+  }
+
+  public async convertPolicyScope(params: {
+    nodeId?: string;
+    profileId: string;
+    fromOrigin: string;
+    toOrigin: string;
+    clientIds?: string[];
+  }): Promise<void> {
+    await localFetch("/api/policies/convert-scope", {
+      method: "POST",
+      body: JSON.stringify({
+        profileId: params.profileId,
+        fromOrigin: params.fromOrigin,
+        toOrigin: params.toOrigin,
+        ...(params.clientIds ? { clientIds: params.clientIds } : {}),
+      }),
     });
   }
 
@@ -330,6 +364,26 @@ export class LocalDaemonAdapter implements PortalAdapter {
       method: "POST",
       body: JSON.stringify({}),
     });
+  }
+
+  public async setHubControls(patch: Partial<PortalHubControls>): Promise<void> {
+    const tasks: Array<Promise<void>> = [];
+    if (patch.autoLaunch !== undefined || patch.fileStaging !== undefined) {
+      for (const profileId of this.lastKnownProfileIds) {
+        tasks.push(
+          this.setProfileControls("local-node", profileId, {
+            autoLaunch: patch.autoLaunch,
+            stagingEnabled: patch.fileStaging,
+          })
+        );
+      }
+    }
+    if (patch.keepAwake !== undefined) {
+      tasks.push(this.setNodeKeepAwake("local-node", patch.keepAwake));
+    }
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
   }
 
   public async setProfileControls(

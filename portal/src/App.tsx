@@ -7,17 +7,20 @@ import type {
   PermissionTier,
   PortalAdapter,
   PortalBlockedOrigin,
-  PortalNode,
+  PortalHubControls,
+  PortalOriginPolicy,
   PortalPage,
   PortalPolicyProposal,
-  PortalProfile,
   PortalSettingProposal,
   PortalSnapshot,
   PortalSubscriptionInfo,
   ThemeMode,
 } from "./types";
 import { formatAuthError, formatPortalError } from "./utils/errors";
+import { deriveWildcardBaseOrigin } from "./utils/origin-scope";
 import {
+  formatHost,
+  getActiveHubClients,
   interactModeToTier,
   isNotExpired,
   makeBlockedKey,
@@ -35,6 +38,7 @@ import { PortalIcon } from "./components/Icons";
 import { AddCascadeRuleModal, AddSiteModal, ConnectClientModal } from "./components/Modals";
 import { PortalHeader } from "./components/PortalHeader";
 import { PortalSearchModal } from "./components/PortalSearchModal";
+import type { SiteCustomizePayload } from "./components/ProfilePolicies";
 import { SegmentedControl } from "./components/SegmentedControl";
 import { AccountView } from "./views/AccountView";
 import { DataPrivacyView } from "./views/DataPrivacyView";
@@ -65,7 +69,7 @@ function createInitialSnapshot(mode: PortalAdapter["mode"]): PortalSnapshot {
       connected: false,
       mode,
       version: "0.0.0",
-      endpoint: mode === "local" ? "http://127.0.0.1:4321/mcp" : "https://relay.hansonhub.dev/mcp",
+      endpoint: mode === "local" ? "http://localhost:4321/mcp" : "https://relay.hansonhub.dev/mcp",
       paused: false,
       telemetryEnabled: true,
       planTier: "free",
@@ -73,6 +77,11 @@ function createInitialSnapshot(mode: PortalAdapter["mode"]): PortalSnapshot {
       maxProfilesPerNode: 2,
       monthlyCallsUsed: 0,
       monthlyCallCap: 1000,
+    },
+    hubControls: {
+      autoLaunch: false,
+      fileStaging: false,
+      keepAwake: false,
     },
     auth: {
       requiresSignIn: mode === "cloud",
@@ -158,10 +167,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     Record<string, ResolvedBlockedEntry>
   >({});
   const [decidingApprovals, setDecidingApprovals] = useState<Record<string, boolean>>({});
-  const [optimisticProfileControls, setOptimisticProfileControls] = useState<
-    Record<string, { autoLaunch?: boolean; stagingEnabled?: boolean }>
-  >({});
-  const [optimisticKeepAwake, setOptimisticKeepAwake] = useState<Record<string, boolean>>({});
+  const [optimisticHubControls, setOptimisticHubControls] = useState<Partial<PortalHubControls>>({});
 
   // Per-key serialized save queues so rapid edits on one row never race or freeze other rows.
   const saveQueuesRef = useRef<Map<string, Promise<void>>>(new Map());
@@ -384,7 +390,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
       setRefreshing(true);
     }
     try {
-      const next = await adapter.loadSnapshot();
+      const next = await adapter.loadSnapshot({ force });
       if (seq !== refreshSeqRef.current) return;
       setSnapshot(next);
       setNowTick(Date.now());
@@ -408,7 +414,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     void refresh(true);
   }, [refresh]);
 
-  /* Live 5s polling while visible plus immediate refresh on tab focus, visibility return, or reconnect. */
+  /* Live 10s polling while visible plus immediate refresh on tab focus, visibility return, or reconnect (HH-49). */
   useEffect(() => {
     if (snapshot.auth.requiresSignIn) return;
     const triggerImmediateRefresh = () => {
@@ -421,7 +427,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
       if (document.visibilityState === "visible") {
         void refresh();
       }
-    }, 5_000);
+    }, 10_000);
     document.addEventListener("visibilitychange", triggerImmediateRefresh);
     window.addEventListener("focus", triggerImmediateRefresh);
     window.addEventListener("online", triggerImmediateRefresh);
@@ -580,6 +586,17 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     [showToast]
   );
 
+  /* Reset stale identity-specific UI state whenever signing in or switching environments (HH-46). */
+  const resetIdentityUiState = useCallback(() => {
+    clearResolvedPending();
+    setOptimisticSiteModes({});
+    setOptimisticHubControls({});
+    setRowSaveStates({});
+    setSelectedProfileKey("");
+    manualProfileRef.current = false;
+    userTouchedTabRef.current = false;
+  }, [clearResolvedPending]);
+
   const handlePasswordSignIn = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!adapter.signInWithPassword) return;
@@ -588,7 +605,8 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     try {
       await adapter.signInWithPassword(emailInput.trim(), passwordInput);
       setPasswordInput("");
-      await refresh();
+      resetIdentityUiState();
+      await refresh(true);
     } catch (err) {
       setAuthError(formatAuthError(err));
     } finally {
@@ -596,7 +614,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     }
   };
 
-  /* Optimistic, per-row serialized site permission save (preserves existing clientId and rolls back cleanly). */
+  /* Optimistic, per-row serialized site permission save fanning across all Hub-grouped clients cleanly. */
   const handleSelectSiteMode = useCallback(
     (params: {
       profileId: string;
@@ -604,29 +622,44 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
       interactMode: "allow" | "approve" | "deny";
       nodeId?: string;
       clientId?: string;
+      clientIds?: string[];
+      policies?: PortalOriginPolicy[];
+      actionRules?: Record<string, PermissionTier>;
       existingPolicyId?: string;
     }) => {
-      const activeClient =
-        snapshot.clients.find((c) => !c.revokedAt && (!params.nodeId || c.nodeId === params.nodeId)) ??
-        snapshot.clients.find((c) => !c.revokedAt);
-      const clientId = params.clientId ?? activeClient?.id ?? "default";
+      const activeHubClients = getActiveHubClients(snapshot.clients, params.nodeId);
+      const targetClientIds =
+        params.clientIds && params.clientIds.length > 0
+          ? params.clientIds
+          : params.clientId
+            ? [params.clientId]
+            : activeHubClients.length > 0
+              ? activeHubClients.map((c) => c.id)
+              : ["default"];
+
       const siteKey = makeSiteKey(params.nodeId, params.profileId, params.origin);
       const badgeKey = `site:${siteKey}`;
-      const queueKey = `policy::${siteKey}::${clientId}`;
+      const queueKey = `policy::${siteKey}`;
 
       setOptimisticSiteModes((prev) => ({ ...prev, [siteKey]: params.interactMode }));
       setRowSaveStates((prev) => ({ ...prev, [badgeKey]: "saving" }));
 
       enqueueKeyedSave(queueKey, async (token) => {
         try {
-          await adapter.updatePolicyTier({
-            clientId,
-            profileId: params.profileId,
-            origin: params.origin,
-            interactMode: params.interactMode,
-            nodeId: params.nodeId,
-            existingPolicyId: params.existingPolicyId,
-          });
+          await Promise.all(
+            targetClientIds.map((cid) => {
+              const matched = params.policies?.find((p) => p.clientId === cid);
+              return adapter.updatePolicyTier({
+                clientId: cid,
+                profileId: params.profileId,
+                origin: params.origin,
+                interactMode: params.interactMode,
+                actionRules: params.actionRules ?? matched?.actionRules,
+                nodeId: params.nodeId,
+                existingPolicyId: matched?.id ?? (cid === params.clientId ? params.existingPolicyId : undefined),
+              });
+            })
+          );
           if (saveTokensRef.current.get(queueKey) === token) {
             setTransientSaved(badgeKey);
             void refresh().then(() => {
@@ -661,9 +694,110 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     [adapter, snapshot.clients, enqueueKeyedSave, setTransientSaved, refresh, showToast]
   );
 
-  /* Optimistic, deferred-removal decision on Site Policy Proposals with explicit Auto/Ask/Deny tier. */
+  /* Customize capabilities, AI client opt-outs, or exact <-> wildcard domain scope for a grouped site row. */
+  const handleCustomizeSite = useCallback(
+    (payload: SiteCustomizePayload) => {
+      const { row } = payload;
+      const siteKey = row.key;
+      const badgeKey = `site:${siteKey}`;
+      const queueKey = `policy::${siteKey}`;
+      const activeHubClients = getActiveHubClients(snapshot.clients, row.nodeId);
+      const targetClientIds =
+        row.clientIds.length > 0
+          ? row.clientIds
+          : activeHubClients.length > 0
+            ? activeHubClients.map((c) => c.id)
+            : ["default"];
+
+      setRowSaveStates((prev) => ({ ...prev, [badgeKey]: "saving" }));
+
+      enqueueKeyedSave(queueKey, async (token) => {
+        try {
+          if (payload.kind === "capabilities" && payload.capabilityPatch) {
+            // Patch only the toggled capability categories on each client policy while preserving its own base mode & exceptions (HH-43).
+            const patch = payload.capabilityPatch;
+            await Promise.all(
+              targetClientIds.map((cid) => {
+                const matched = row.policies.find((p) => p.clientId === cid);
+                const clientMode: "allow" | "approve" | "deny" = matched
+                  ? matched.readAllowed === false
+                    ? "deny"
+                    : matched.interactMode
+                  : row.interactMode;
+                const nextRules: Record<string, PermissionTier> = {
+                  ...(matched?.actionRules ?? {}),
+                };
+                for (const [cat, val] of Object.entries(patch)) {
+                  if (val === null) {
+                    delete nextRules[cat];
+                  } else {
+                    nextRules[cat] = val;
+                  }
+                }
+                return adapter.updatePolicyTier({
+                  clientId: cid,
+                  profileId: row.profileId,
+                  origin: row.origin,
+                  interactMode: clientMode,
+                  actionRules: nextRules,
+                  nodeId: row.nodeId,
+                  existingPolicyId: matched?.id,
+                });
+              })
+            );
+          } else if (payload.kind === "client" && payload.clientId) {
+            if (payload.clientEnabled) {
+              await adapter.grantOrigin({
+                clientId: payload.clientId,
+                profileId: row.profileId,
+                origin: row.origin,
+                interactMode: row.interactMode,
+                actionRules: row.actionRules,
+                nodeId: row.nodeId,
+              });
+            } else {
+              const existing = row.policies.find((p) => p.clientId === payload.clientId);
+              if (existing) {
+                await adapter.revokePolicy(existing.id);
+              }
+            }
+          } else if (payload.kind === "scope" && payload.targetOrigin) {
+            await adapter.convertPolicyScope({
+              nodeId: row.nodeId,
+              profileId: row.profileId,
+              fromOrigin: row.origin,
+              toOrigin: payload.targetOrigin,
+              clientIds: targetClientIds,
+            });
+          }
+
+          if (saveTokensRef.current.get(queueKey) === token) {
+            setTransientSaved(badgeKey);
+            void refresh();
+          }
+        } catch (err) {
+          if (saveTokensRef.current.get(queueKey) === token) {
+            setRowSaveStates((prev) => {
+              const next = { ...prev };
+              delete next[badgeKey];
+              return next;
+            });
+            showToast({ message: formatPortalError(err), tone: "danger" });
+            void refresh();
+          }
+        }
+      });
+    },
+    [adapter, snapshot.clients, enqueueKeyedSave, setTransientSaved, refresh, showToast]
+  );
+
+  /* Optimistic, deferred-removal decision on Site Policy Proposals with optional wildcard & Hub-wide propagation. */
   const handleDecideProposalTier = useCallback(
-    (proposal: PortalPolicyProposal, mode: "allow" | "approve" | "deny") => {
+    (
+      proposal: PortalPolicyProposal,
+      mode: "allow" | "approve" | "deny",
+      options?: { useWildcard?: boolean }
+    ) => {
       const wasAlreadyResolved = Boolean(resolvedProposals[proposal.id]);
       if (wasAlreadyResolved && proposal.actionCategory != null) {
         return;
@@ -672,6 +806,10 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
       const queueKey = `proposal::${proposal.id}`;
       const decision: "approved" | "denied" = mode === "deny" ? "denied" : "approved";
       const grantedTier: PermissionTier = interactModeToTier(mode);
+      const wildcardOrigin =
+        options?.useWildcard && proposal.actionCategory == null
+          ? deriveWildcardBaseOrigin(proposal.origin)
+          : null;
 
       setResolvedProposals((prev) => ({
         ...prev,
@@ -681,25 +819,35 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
       enqueueKeyedSave(queueKey, async (token) => {
         try {
           if (adapter.mode === "local" && wasAlreadyResolved) {
-            // Local store marks proposals terminal on first decision; subsequent tier edits update the policy tier directly.
+            const targetOrigin = wildcardOrigin ?? proposal.origin;
             const existingPolicy = snapshot.policies.find(
               (p) =>
                 !p.revokedAt &&
                 p.clientId === proposal.clientId &&
                 p.profileId === proposal.profileId &&
-                p.origin === proposal.origin &&
+                p.origin === targetOrigin &&
                 (!proposal.nodeId || !p.nodeId || p.nodeId === proposal.nodeId)
             );
             await adapter.updatePolicyTier({
               clientId: proposal.clientId,
               profileId: proposal.profileId,
-              origin: proposal.origin,
+              origin: targetOrigin,
               interactMode: mode,
               nodeId: proposal.nodeId ?? undefined,
               existingPolicyId: existingPolicy?.id,
             });
           } else {
             await adapter.decideProposal(proposal.id, decision, grantedTier);
+            // Keep decisions strictly scoped to the requesting client; only grant wildcard when explicitly opted in (HH-42).
+            if (wildcardOrigin && proposal.actionCategory == null) {
+              await adapter.grantOrigin({
+                clientId: proposal.clientId,
+                profileId: proposal.profileId,
+                origin: wildcardOrigin,
+                interactMode: mode,
+                nodeId: proposal.nodeId ?? undefined,
+              });
+            }
           }
 
           if (saveTokensRef.current.get(queueKey) === token) {
@@ -723,7 +871,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
         }
       });
     },
-    [adapter, snapshot.policies, resolvedProposals, enqueueKeyedSave, refresh, showToast]
+    [adapter, snapshot.clients, snapshot.policies, resolvedProposals, enqueueKeyedSave, refresh, showToast]
   );
 
   /* Optimistic, deferred-removal decision on Setting Proposals (autoLaunch, stagingEnabled, keepAwake, telemetry_enabled). */
@@ -739,6 +887,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
 
       enqueueKeyedSave(queueKey, async (token) => {
         try {
+          // Keep setting proposal decisions strictly within their requested scope without implicit bulk writes (HH-42).
           await adapter.decideSettingProposal(proposal.id, decision);
           if (saveTokensRef.current.get(queueKey) === token) {
             setResolvedSettings((prev) => {
@@ -835,39 +984,26 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     [adapter, refresh, showToast]
   );
 
-  /* Optimistic profile-level quick controls (Auto-launch & File staging). */
-  const handleToggleProfileControl = useCallback(
-    (profile: PortalProfile, field: "autoLaunch" | "stagingEnabled", nextValue: boolean) => {
-      const pKey = makeProfileKey(profile.nodeId, profile.id);
-      const badgeKey = `profile:${pKey}:${field}`;
-      const queueKey = `profile-ctrl::${pKey}::${field}`;
+  /* Optimistic global Hub Controls toggle (Auto-launch, File staging, Keep awake). */
+  const handleToggleHubControl = useCallback(
+    (field: keyof PortalHubControls, nextValue: boolean) => {
+      const badgeKey = `hub:${field}`;
+      const queueKey = `hub-ctrl::${field}`;
 
-      setOptimisticProfileControls((prev) => ({
-        ...prev,
-        [pKey]: { ...(prev[pKey] ?? {}), [field]: nextValue },
-      }));
+      setOptimisticHubControls((prev) => ({ ...prev, [field]: nextValue }));
       setRowSaveStates((prev) => ({ ...prev, [badgeKey]: "saving" }));
 
       enqueueKeyedSave(queueKey, async (token) => {
         try {
-          await adapter.setProfileControls(profile.nodeId, profile.id, {
-            [field]: nextValue,
-          });
+          await adapter.setHubControls({ [field]: nextValue });
           if (saveTokensRef.current.get(queueKey) === token) {
             setTransientSaved(badgeKey);
             void refresh().then(() => {
               if (saveTokensRef.current.get(queueKey) === token) {
-                setOptimisticProfileControls((prev) => {
-                  const cur = prev[pKey];
-                  if (!cur || !(field in cur)) return prev;
-                  const nextEntry = { ...cur };
-                  delete nextEntry[field];
+                setOptimisticHubControls((prev) => {
+                  if (!(field in prev)) return prev;
                   const next = { ...prev };
-                  if (Object.keys(nextEntry).length === 0) {
-                    delete next[pKey];
-                  } else {
-                    next[pKey] = nextEntry;
-                  }
+                  delete next[field];
                   return next;
                 });
               }
@@ -875,14 +1011,9 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
           }
         } catch (err) {
           if (saveTokensRef.current.get(queueKey) === token) {
-            setOptimisticProfileControls((prev) => {
-              const cur = prev[pKey];
-              if (!cur) return prev;
-              const nextEntry = { ...cur };
-              delete nextEntry[field];
+            setOptimisticHubControls((prev) => {
               const next = { ...prev };
-              if (Object.keys(nextEntry).length === 0) delete next[pKey];
-              else next[pKey] = nextEntry;
+              delete next[field];
               return next;
             });
             setRowSaveStates((prev) => {
@@ -899,51 +1030,12 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     [adapter, enqueueKeyedSave, setTransientSaved, refresh, showToast]
   );
 
-  /* Optimistic node-level Keep awake toggle. */
-  const handleToggleNodeKeepAwake = useCallback(
-    (node: PortalNode, nextValue: boolean) => {
-      const badgeKey = `keepAwake:${node.id}`;
-      const queueKey = `keep-awake::${node.id}`;
-
-      setOptimisticKeepAwake((prev) => ({ ...prev, [node.id]: nextValue }));
-      setRowSaveStates((prev) => ({ ...prev, [badgeKey]: "saving" }));
-
-      enqueueKeyedSave(queueKey, async (token) => {
-        try {
-          await adapter.setNodeKeepAwake(node.id, nextValue);
-          if (saveTokensRef.current.get(queueKey) === token) {
-            setTransientSaved(badgeKey);
-            void refresh().then(() => {
-              if (saveTokensRef.current.get(queueKey) === token) {
-                setOptimisticKeepAwake((prev) => {
-                  if (!(node.id in prev)) return prev;
-                  const next = { ...prev };
-                  delete next[node.id];
-                  return next;
-                });
-              }
-            });
-          }
-        } catch (err) {
-          if (saveTokensRef.current.get(queueKey) === token) {
-            setOptimisticKeepAwake((prev) => {
-              const next = { ...prev };
-              delete next[node.id];
-              return next;
-            });
-            setRowSaveStates((prev) => {
-              const next = { ...prev };
-              delete next[badgeKey];
-              return next;
-            });
-            showToast({ message: formatPortalError(err), tone: "danger" });
-            void refresh();
-          }
-        }
-      });
-    },
-    [adapter, enqueueKeyedSave, setTransientSaved, refresh, showToast]
-  );
+  const handleTogglePause = useCallback(() => {
+    void runAction(
+      () => adapter.setPaused(!snapshot.status.paused),
+      snapshot.status.paused ? "Resumed all machines" : "Paused all machines"
+    );
+  }, [adapter, snapshot.status.paused, runAction]);
 
   const handleExportData = async () => {
     setBusy(true);
@@ -1000,6 +1092,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
         searchSlot={
           !snapshot.auth.requiresSignIn ? (
             <PortalSearchModal
+              mode={adapter.mode}
               open={searchOpen}
               onOpenChange={(nextOpen) => {
                 if (nextOpen) setDrawerOpen(false);
@@ -1048,16 +1141,12 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
           adapter.switchEnv
             ? (envKey: CloudEnvKey) => {
                 adapter.switchEnv?.(envKey);
-                void refresh();
+                resetIdentityUiState();
+                void refresh(true);
               }
             : undefined
         }
-        onTogglePause={() =>
-          void runAction(
-            () => adapter.setPaused(!snapshot.status.paused),
-            snapshot.status.paused ? "Resumed all nodes" : "Paused all nodes"
-          )
-        }
+        onTogglePause={handleTogglePause}
         onRefresh={() => void refresh(true)}
         onOpenConnectClient={() => setConnectModalOpen(true)}
         onSignOut={
@@ -1182,6 +1271,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                 mode={adapter.mode}
                 account={snapshot.account}
                 status={snapshot.status}
+                hubControls={snapshot.hubControls}
                 nodes={snapshot.nodes}
                 profiles={snapshot.profiles}
                 profileDomains={snapshot.profileDomains}
@@ -1201,21 +1291,21 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                 nowTick={nowTick}
                 highlightId={highlightId}
                 optimisticSiteModes={optimisticSiteModes}
+                optimisticHubControls={optimisticHubControls}
                 rowSaveStates={rowSaveStates}
                 resolvedProposals={resolvedProposals}
                 resolvedSettings={resolvedSettings}
                 resolvedBlocked={resolvedBlocked}
                 decidingApprovals={decidingApprovals}
-                optimisticProfileControls={optimisticProfileControls}
-                optimisticKeepAwake={optimisticKeepAwake}
                 onClearResolved={clearResolvedPending}
                 onSelectSiteMode={handleSelectSiteMode}
+                onCustomizeSite={handleCustomizeSite}
                 onDecideProposalTier={handleDecideProposalTier}
                 onDecideSettingProposal={handleDecideSettingProposal}
                 onDecideBlockedOrigin={handleDecideBlockedOrigin}
                 onDecideApproval={handleDecideApproval}
-                onToggleProfileControl={handleToggleProfileControl}
-                onToggleNodeKeepAwake={handleToggleNodeKeepAwake}
+                onToggleHubControl={handleToggleHubControl}
+                onTogglePause={handleTogglePause}
                 onOpenAddSite={(profileKey) => setAddSiteProfileKey(profileKey)}
                 onOpenAddRule={() => setAddRuleOpen(true)}
                 onRevokeCascadeRule={(id) =>
@@ -1397,9 +1487,23 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
         clients={snapshot.clients}
         defaultProfileKey={addSiteProfileKey ?? selectedProfileKey}
         onSubmit={(input) =>
-          runAction(() => adapter.grantOrigin(input), `Added rule for ${input.origin}`, {
-            rethrow: true,
-          })
+          runAction(
+            async () => {
+              await Promise.all(
+                input.clientIds.map((clientId) =>
+                  adapter.grantOrigin({
+                    clientId,
+                    profileId: input.profileId,
+                    origin: input.origin,
+                    interactMode: input.interactMode,
+                    nodeId: input.nodeId,
+                  })
+                )
+              );
+            },
+            `Added rule for ${formatHost(input.origin)}`,
+            { rethrow: true }
+          )
         }
       />
 

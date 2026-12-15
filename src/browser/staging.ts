@@ -10,9 +10,51 @@ import {
 } from "../contracts";
 
 export const DEFAULT_MAX_STAGING_FILE_BYTES = 100 * 1024 * 1024;
-export const MAX_STAGED_CHUNK_BYTES = 1_572_864; // 1.5 MiB raw (~2 MiB base64)
+// Sized so base64 + JSON-RPC MCP envelope stays comfortably under the 256 KiB Free Relay response cap (HH-44).
+export const MAX_STAGED_CHUNK_BYTES = 160 * 1024;
 const MAX_LISTED_STAGED_FILES = 100;
 const MAX_DOWNLOAD_FILENAME_CHARS = 120;
+const PROVENANCE_MANIFEST_FILENAME = ".hansonhub-provenance.json";
+
+interface StagedFileProvenance {
+  clientId?: string;
+  origin?: string;
+  capturedAt?: string;
+}
+
+function readProvenanceManifest(realProfileDir: string): Record<string, StagedFileProvenance> {
+  const manifestPath = path.join(realProfileDir, PROVENANCE_MANIFEST_FILENAME);
+  if (!fs.existsSync(manifestPath)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, StagedFileProvenance>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function recordFileProvenance(
+  realProfileDir: string,
+  filename: string,
+  meta: StagedFileProvenance
+): void {
+  if (!meta.clientId && !meta.origin) return;
+  const manifest = readProvenanceManifest(realProfileDir);
+  manifest[filename] = {
+    ...meta,
+    capturedAt: meta.capturedAt ?? new Date().toISOString(),
+  };
+  // Prune only stale manifest entries whose files were removed from disk; never drop metadata for existing files (HH-44).
+  for (const existingKey of Object.keys(manifest)) {
+    if (existingKey !== filename && !fs.existsSync(path.join(realProfileDir, existingKey))) {
+      delete manifest[existingKey];
+    }
+  }
+  const manifestPath = path.join(realProfileDir, PROVENANCE_MANIFEST_FILENAME);
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), { mode: 0o600 });
+}
 
 export interface StagedFileEntry {
   filename: string;
@@ -196,6 +238,8 @@ export async function saveCapturedDownload(params: {
   profileId: string;
   download: Pick<Download, "suggestedFilename" | "saveAs">;
   maxBytes?: number;
+  clientId?: string;
+  origin?: string;
 }): Promise<DownloadReceipt> {
   const { homeDir, profileId, download } = params;
   const maxBytes = Math.max(
@@ -247,6 +291,12 @@ export async function saveCapturedDownload(params: {
 
   const sha256 = await sha256File(targetPath);
   const stagingRelativePath = path.relative(realStagingRoot, targetPath).replace(/\\/g, "/");
+  if (params.clientId || params.origin) {
+    recordFileProvenance(realProfileDir, storedName, {
+      clientId: params.clientId,
+      origin: params.origin,
+    });
+  }
 
   return {
     filename: safeFilename,
@@ -260,7 +310,12 @@ export async function saveCapturedDownload(params: {
  * List regular files inside `HANSONHUB_HOME/staging/<profileId>/` newest-first without
  * following symlinks outside the profile staging directory.
  */
-export function listProfileStagedFiles(homeDir: string, profileId: string): StagedFileEntry[] {
+export function listProfileStagedFiles(
+  homeDir: string,
+  profileId: string,
+  clientId?: string,
+  canReadOrigin?: (origin: string) => boolean
+): StagedFileEntry[] {
   const stagingRoot = path.resolve(getStagingRootDir(homeDir));
   const profileDir = path.resolve(getProfileStagingDir(profileId, homeDir));
   if (!fs.existsSync(stagingRoot) || !fs.existsSync(profileDir)) {
@@ -275,8 +330,20 @@ export function listProfileStagedFiles(homeDir: string, profileId: string): Stag
     });
   }
 
+  const provenance = readProvenanceManifest(realProfileDir);
   const entries: StagedFileEntry[] = [];
   for (const dirent of fs.readdirSync(realProfileDir, { withFileTypes: true })) {
+    if (dirent.name === PROVENANCE_MANIFEST_FILENAME) {
+      continue;
+    }
+    const meta = provenance[dirent.name];
+    // Fail closed for MCP clients: require explicit matching client ownership and active origin read authorization (HH-44).
+    if (clientId && meta?.clientId !== clientId) {
+      continue;
+    }
+    if (canReadOrigin && (!meta?.origin || !canReadOrigin(meta.origin))) {
+      continue;
+    }
     const candidate = path.join(realProfileDir, dirent.name);
     let realTarget: string;
     try {
@@ -317,10 +384,12 @@ export function readProfileStagedFileChunk(params: {
   homeDir: string;
   profileId: string;
   stagingPath: string;
+  clientId?: string;
+  canReadOrigin?: (origin: string) => boolean;
   offsetBytes?: number;
   maxBytes?: number;
 }): StagedFileChunk {
-  const { homeDir, profileId, stagingPath } = params;
+  const { homeDir, profileId, stagingPath, clientId, canReadOrigin } = params;
   const normalizedInput = stagingPath.trim().replace(/\\/g, "/");
   // Allow either `<profileId>/<file>` or bare `<file>` relative to the profile's own staging folder.
   const candidateRelative = normalizedInput.startsWith(`${profileId}/`)
@@ -335,6 +404,30 @@ export function readProfileStagedFileChunk(params: {
       "Staged file does not belong to the requested profile staging directory",
       { reasonCode: "STAGING_PROFILE_MISMATCH" }
     );
+  }
+  const baseName = path.basename(resolved.stagingRelativePath);
+  if (baseName === PROVENANCE_MANIFEST_FILENAME) {
+    throw new HansonError("FORBIDDEN", "Internal staging metadata cannot be read directly", {
+      reasonCode: "STAGING_PATH_ESCAPE",
+    });
+  }
+  if (clientId || canReadOrigin) {
+    const provenance = readProvenanceManifest(path.dirname(resolved.absolutePath));
+    const meta = provenance[baseName];
+    if (clientId && meta?.clientId !== clientId) {
+      throw new HansonError(
+        "FORBIDDEN",
+        "Staged file is not owned by this MCP client",
+        { reasonCode: "STAGING_CLIENT_MISMATCH" }
+      );
+    }
+    if (canReadOrigin && (!meta?.origin || !canReadOrigin(meta.origin))) {
+      throw new HansonError(
+        "ORIGIN_NOT_ALLOWED",
+        "Current site policy does not allow reading files captured from this origin",
+        { reasonCode: "STAGING_ORIGIN_DENIED" }
+      );
+    }
   }
 
   const totalBytes = resolved.bytes;

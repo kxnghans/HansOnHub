@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { parsePolicyOrigin } from "./origin-scope";
 import type { ScalarDetailValue } from "./types";
 
 /**
@@ -382,6 +383,7 @@ export const PermissionTierSchema = z.enum(["auto", "ask", "block"]);
 export const ActionCategorySchema = z.enum([
   "read",
   "scroll",
+  "screenshot",
   "click",
   "fill",
   "select",
@@ -417,6 +419,19 @@ export const OriginInputSchema = z.string().trim().min(1).transform((raw, ctx) =
     ctx.addIssue({
       code: "custom",
       message: err instanceof Error ? err.message : "Invalid origin",
+    });
+    return z.NEVER;
+  }
+});
+
+/** Accepts exact canonical origins or canonical wildcard base-domain origins (`https://*.example.com`). */
+export const PolicyOriginInputSchema = z.string().trim().min(1).transform((raw, ctx) => {
+  try {
+    return parsePolicyOrigin(raw);
+  } catch (err) {
+    ctx.addIssue({
+      code: "custom",
+      message: err instanceof Error ? err.message : "Invalid policy origin",
     });
     return z.NEVER;
   }
@@ -512,7 +527,7 @@ export const PauseNodesInputSchema = z.object({
 export const GrantPolicyInputSchema = z.object({
   clientId: z.string().trim().min(1),
   profileId: SafeIdentifierSchema,
-  origin: OriginInputSchema,
+  origin: PolicyOriginInputSchema,
   readAllowed: z.boolean().default(true),
   interactMode: InteractModeSchema.default("deny"),
   actionRules: ActionRuleMapSchema.optional(),
@@ -522,14 +537,16 @@ export const GrantPolicyInputSchema = z.object({
 export const UpdatePolicyTierInputSchema = z.object({
   clientId: z.string().trim().min(1),
   profileId: SafeIdentifierSchema,
-  origin: OriginInputSchema,
+  origin: PolicyOriginInputSchema,
   readAllowed: z.boolean().default(true),
   interactMode: InteractModeSchema,
+  actionRules: ActionRuleMapSchema.optional(),
 });
 
 export const PatchPolicyByIdInputSchema = z.object({
   readAllowed: z.boolean().optional(),
   interactMode: InteractModeSchema,
+  actionRules: ActionRuleMapSchema.optional(),
 });
 
 export const ApplyCompanionPresetInputSchema = z.object({
@@ -549,7 +566,7 @@ export const UpdateDefaultActionRulesInputSchema = z.object({
 export const RevokePolicyInputSchema = z.object({
   clientId: z.string().trim().min(1),
   profileId: SafeIdentifierSchema,
-  origin: OriginInputSchema,
+  origin: PolicyOriginInputSchema,
 });
 
 export const TelemetryUpdateInputSchema = z.object({

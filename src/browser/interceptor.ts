@@ -11,6 +11,7 @@ import {
 import { DEFAULT_MAX_STAGING_FILE_BYTES } from "./staging";
 
 const DEFAULT_MAX_BLOCKED_ORIGINS = 200;
+const DEFAULT_MAX_HIDDEN_TRACKERS = 100;
 const DEFAULT_SUBRESOURCE_AUDIT_COOLDOWN_MS = 30_000;
 const MAX_TRACKED_CDP_TARGETS = 2_000;
 const MAX_OPENER_CHAIN_DEPTH = 16;
@@ -112,6 +113,7 @@ export class BlockedOriginTracker {
   private readonly maxEntries: number;
   private readonly auditCooldownMs: number;
   private readonly entries = new Map<string, TrackedBlockedOrigin>();
+  private readonly trackerEntries = new Map<string, TrackedBlockedOrigin>();
   private readonly lastAuditAtByKey = new Map<string, number>();
 
   constructor(options: {
@@ -133,33 +135,40 @@ export class BlockedOriginTracker {
     requestUrl: string;
     resourceType: NetworkResourceType;
     nowMs?: number;
+    isTracker?: boolean;
   }): BlockedOriginSummary | null {
     const origin = canonicalizeCompanionOrigin(params.requestUrl);
     if (!origin) {
       return null;
     }
 
+    const isTracker = params.isTracker === true;
+    const bucket = isTracker ? this.trackerEntries : this.entries;
+    const cap = isTracker ? DEFAULT_MAX_HIDDEN_TRACKERS : this.maxEntries;
+
     const nowMs = params.nowMs ?? Date.now();
     const lastSeenAt = new Date(nowMs).toISOString();
     const key = `${params.clientId}:${params.profileId}:${origin}`;
-    const existing = this.entries.get(key);
+    const existing = bucket.get(key);
 
     let entry: TrackedBlockedOrigin;
     if (existing) {
       // Refresh LRU position so recently hit companion origins stay at the front.
-      this.entries.delete(key);
+      bucket.delete(key);
       existing.resourceTypes.add(params.resourceType);
       existing.count += 1;
       existing.lastSeenAt = lastSeenAt;
       entry = existing;
     } else {
-      while (this.entries.size >= this.maxEntries) {
-        const oldestKey = this.entries.keys().next().value;
+      while (bucket.size >= cap) {
+        const oldestKey = bucket.keys().next().value;
         if (oldestKey === undefined) {
           break;
         }
-        this.entries.delete(oldestKey);
-        this.lastAuditAtByKey.delete(oldestKey);
+        bucket.delete(oldestKey);
+        if (!isTracker) {
+          this.lastAuditAtByKey.delete(oldestKey);
+        }
       }
       entry = {
         clientId: params.clientId,
@@ -171,8 +180,10 @@ export class BlockedOriginTracker {
       };
     }
 
-    this.entries.set(key, entry);
-    this.maybeAppendAudit(key, params.clientId, params.profileId, origin, nowMs);
+    bucket.set(key, entry);
+    if (!isTracker) {
+      this.maybeAppendAudit(key, params.clientId, params.profileId, origin, nowMs);
+    }
 
     return {
       clientId: entry.clientId,
@@ -181,26 +192,38 @@ export class BlockedOriginTracker {
       resourceTypes: Array.from(entry.resourceTypes),
       count: entry.count,
       lastSeenAt: entry.lastSeenAt,
+      ...(isTracker ? { isTracker: true } : {}),
     };
   }
 
-  public list(filter?: { clientId?: string; profileId?: string }): BlockedOriginSummary[] {
+  public list(filter?: {
+    clientId?: string;
+    profileId?: string;
+    includeTrackers?: boolean;
+  }): BlockedOriginSummary[] {
     const results: BlockedOriginSummary[] = [];
-    for (const entry of this.entries.values()) {
-      if (filter?.clientId && entry.clientId !== filter.clientId) {
-        continue;
+    const appendFrom = (map: Map<string, TrackedBlockedOrigin>, isTracker: boolean) => {
+      for (const entry of map.values()) {
+        if (filter?.clientId && entry.clientId !== filter.clientId) {
+          continue;
+        }
+        if (filter?.profileId && entry.profileId !== filter.profileId) {
+          continue;
+        }
+        results.push({
+          clientId: entry.clientId,
+          profileId: entry.profileId,
+          origin: entry.origin,
+          resourceTypes: Array.from(entry.resourceTypes),
+          count: entry.count,
+          lastSeenAt: entry.lastSeenAt,
+          ...(isTracker ? { isTracker: true } : {}),
+        });
       }
-      if (filter?.profileId && entry.profileId !== filter.profileId) {
-        continue;
-      }
-      results.push({
-        clientId: entry.clientId,
-        profileId: entry.profileId,
-        origin: entry.origin,
-        resourceTypes: Array.from(entry.resourceTypes),
-        count: entry.count,
-        lastSeenAt: entry.lastSeenAt,
-      });
+    };
+    appendFrom(this.entries, false);
+    if (filter?.includeTrackers) {
+      appendFrom(this.trackerEntries, true);
     }
     // Most recently observed blocked origins appear first.
     return results.reverse();
@@ -210,6 +233,7 @@ export class BlockedOriginTracker {
     const hasFilter = Boolean(filter?.clientId || filter?.profileId || filter?.origin);
     if (!hasFilter) {
       this.entries.clear();
+      this.trackerEntries.clear();
       this.lastAuditAtByKey.clear();
       return;
     }
@@ -218,18 +242,20 @@ export class BlockedOriginTracker {
       ? (canonicalizeCompanionOrigin(filter.origin) ?? filter.origin)
       : undefined;
 
-    for (const [key, entry] of this.entries.entries()) {
-      if (filter?.clientId && entry.clientId !== filter.clientId) {
-        continue;
+    for (const map of [this.entries, this.trackerEntries]) {
+      for (const [key, entry] of map.entries()) {
+        if (filter?.clientId && entry.clientId !== filter.clientId) {
+          continue;
+        }
+        if (filter?.profileId && entry.profileId !== filter.profileId) {
+          continue;
+        }
+        if (normalizedOrigin && entry.origin !== normalizedOrigin) {
+          continue;
+        }
+        map.delete(key);
+        this.lastAuditAtByKey.delete(key);
       }
-      if (filter?.profileId && entry.profileId !== filter.profileId) {
-        continue;
-      }
-      if (normalizedOrigin && entry.origin !== normalizedOrigin) {
-        continue;
-      }
-      this.entries.delete(key);
-      this.lastAuditAtByKey.delete(key);
     }
   }
 
@@ -794,16 +820,13 @@ export class PagePolicyInterceptor {
         resourceType,
         timestamp: Date.now(),
       });
-      if (
-        resourceType !== "document" &&
-        resourceType !== "ping" &&
-        !isSilentTrackerOrigin(requestUrl)
-      ) {
+      if (resourceType !== "document" && resourceType !== "ping") {
         this.blockedOrigins?.record({
           clientId: this.clientId,
           profileId: this.profileId,
           requestUrl,
           resourceType,
+          isTracker: isSilentTrackerOrigin(requestUrl),
         });
       }
     }

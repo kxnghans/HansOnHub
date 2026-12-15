@@ -1119,7 +1119,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     {
       title: "Read Staged File",
       description:
-        "List files in a profile's sandboxed staging directory or read a bounded base64 byte chunk (up to 1.5 MiB per call) when stagingEnabled is true.",
+        "List files in a profile's sandboxed staging directory or read a bounded base64 byte chunk (up to 160 KiB raw per call, relay-safe) when stagingEnabled is true.",
       inputSchema: {
         profileId: SafeIdentifierSchema,
         stagingPath: z.string().trim().min(1).max(512).optional(),
@@ -1142,8 +1142,11 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           throw new HansonError("INTERNAL_ERROR", "Staging home directory is not configured");
         }
 
+        const canReadOrigin = (origin: string): boolean =>
+          policy.evaluateNavigation(clientId, profile.id, origin).allowed;
+
         if (!args.stagingPath) {
-          const files = listProfileStagedFiles(homeDir, profile.id);
+          const files = listProfileStagedFiles(homeDir, profile.id, clientId, canReadOrigin);
           store.appendAudit({
             clientId,
             profileId: profile.id,
@@ -1159,6 +1162,8 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           homeDir,
           profileId: profile.id,
           stagingPath: args.stagingPath,
+          clientId,
+          canReadOrigin,
           offsetBytes: args.offsetBytes,
           maxBytes: args.maxBytes,
         });
