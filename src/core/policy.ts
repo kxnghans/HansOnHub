@@ -18,10 +18,11 @@ import type {
 
 const ACTION_HASH_DOMAIN = "hansonhub:action:v1";
 
-/** Built-in baseline defaults: read/wait auto, sensitive credential/account mutations hard-blocked. */
+/** Built-in baseline defaults: read/wait/scroll auto, sensitive credential/account mutations hard-blocked. */
 export const DEFAULT_GLOBAL_ACTION_RULES: Readonly<ActionRuleMap> = {
   read: "auto",
   wait: "auto",
+  scroll: "auto",
   password_change: "block",
   account_delete: "block",
 };
@@ -101,9 +102,9 @@ function resolveActionPermissionTier(params: {
     return globalDefaults[category] ?? "block";
   }
 
-  // 3. Passive `wait` is read-only observation unless explicitly restricted.
-  if (category === "wait") {
-    return globalDefaults.wait ?? "auto";
+  // 3. Passive `wait` and `scroll` are read-only observations unless explicitly restricted.
+  if (category === "wait" || category === "scroll") {
+    return globalDefaults[category] ?? "auto";
   }
 
   // 4. Derive base tier from origin `interactMode`, then apply stricter global defaults if configured.
@@ -393,9 +394,9 @@ export class PolicyEvaluator implements IPolicyEvaluator {
     const category = params.actionCategory ?? mapInteractActionToCategory(params.actionType);
     const globalDefaults = this.store.getDefaultActionRules();
 
-    // Scope-wide and open-browsing grants are strictly read-only (passive `wait` only).
+    // Scope-wide and open-browsing grants are strictly read-only (passive `wait` and `scroll` only).
     if (!policy) {
-      if (category === "wait" && (globalDefaults.wait ?? "auto") === "auto") {
+      if ((category === "wait" || category === "scroll") && (globalDefaults[category] ?? "auto") === "auto") {
         return {
           allowed: true,
           requiresApproval: false,

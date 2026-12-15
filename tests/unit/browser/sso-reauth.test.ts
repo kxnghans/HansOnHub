@@ -149,6 +149,7 @@ describe("SSO redirect detection and needs_reauth operator hint", () => {
     expect(err.code).toBe("ORIGIN_NOT_ALLOWED");
     expect(err.details).toEqual({
       origin: "https://accounts.google.com",
+      redirectTargetOrigin: "https://accounts.google.com",
       reasonCode: "SSO_REDIRECT_NEEDS_REAUTH",
       authStatus: "needs_reauth",
       operatorMessage:
@@ -256,6 +257,9 @@ describe("SSO redirect detection and needs_reauth operator hint", () => {
     expect(nonSsoErr.code).toBe("ORIGIN_NOT_ALLOWED");
     expect(nonSsoErr.details).toEqual({
       origin: "https://evil.example.com",
+      redirectTargetOrigin: "https://evil.example.com",
+      operatorHint:
+        "Site redirected to https://evil.example.com. Request or allow https://evil.example.com to follow this redirect.",
       reasonCode: "REDIRECT_BLOCKED",
     });
   });

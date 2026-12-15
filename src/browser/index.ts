@@ -13,6 +13,7 @@ export {
   BlockedOriginTracker,
   canonicalizeCompanionOrigin,
   ContextPolicyCoordinator,
+  isSilentTrackerOrigin,
   mapCdpResourceType,
   mapPlaywrightResourceType,
   PagePolicyInterceptor,
@@ -39,8 +40,13 @@ export {
 } from "./runtime";
 export {
   DEFAULT_MAX_STAGING_FILE_BYTES,
+  listProfileStagedFiles,
+  MAX_STAGED_CHUNK_BYTES,
+  readProfileStagedFileChunk,
   resolveStagedUploadFile,
   sanitizeDownloadFilename,
   saveCapturedDownload,
   type ResolvedStagedUpload,
+  type StagedFileChunk,
+  type StagedFileEntry,
 } from "./staging";

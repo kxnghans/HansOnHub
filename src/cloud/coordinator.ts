@@ -14,7 +14,7 @@ import { CLOUD_SYNC_GAP_HINT, inspectCloudEnv, pairedSyncToken } from "./config"
 import { isWithinCloudHistoryRetention, type RawControlPlaneSnapshotInput } from "./sanitizer";
 import { SupabaseControlPlaneClient } from "./sync";
 
-export const DEFAULT_CLOUD_SYNC_INTERVAL_MS = 30_000;
+export const DEFAULT_CLOUD_SYNC_INTERVAL_MS = 10_000;
 
 export interface CloudSyncCoordinatorOptions {
   config: CloudConfig | null;
@@ -128,6 +128,8 @@ export class CloudSyncCoordinator {
   private readonly client: SupabaseControlPlaneClient | null;
 
   private timer: ReturnType<typeof setInterval> | null = null;
+  private nudgeTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingNudge = false;
   private running = false;
   private inFlight = false;
   private lastSyncedAt: string | null = null;
@@ -215,9 +217,40 @@ export class CloudSyncCoordinator {
   /** Stop the periodic sync loop immediately and cleanly. */
   public stop(): void {
     this.running = false;
+    this.pendingNudge = false;
     if (this.timer !== null) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    if (this.nudgeTimer !== null) {
+      clearTimeout(this.nudgeTimer);
+      this.nudgeTimer = null;
+    }
+  }
+
+  /**
+   * Schedule a coalesced near-immediate sync cycle (e.g. right after an agent submits a
+   * proposal or approval request) so pending items reach the Control Portal within ~250ms.
+   */
+  public nudgeSync(delayMs = 250): void {
+    if (!this.enabled || !this.running) {
+      return;
+    }
+    if (this.inFlight) {
+      this.pendingNudge = true;
+      return;
+    }
+    if (this.nudgeTimer !== null) {
+      return;
+    }
+    this.nudgeTimer = setTimeout(() => {
+      this.nudgeTimer = null;
+      if (this.running) {
+        void this.syncOnce();
+      }
+    }, Math.max(0, delayMs));
+    if (typeof this.nudgeTimer === "object" && this.nudgeTimer !== null && "unref" in this.nudgeTimer) {
+      (this.nudgeTimer as NodeJS.Timeout).unref();
     }
   }
 
@@ -527,6 +560,10 @@ export class CloudSyncCoordinator {
       };
     } finally {
       this.inFlight = false;
+      if (this.pendingNudge && this.running) {
+        this.pendingNudge = false;
+        this.nudgeSync(150);
+      }
     }
   }
 

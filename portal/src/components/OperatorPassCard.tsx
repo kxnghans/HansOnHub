@@ -59,7 +59,7 @@ export function OperatorPassCard({
     ? `@${account.username}`
     : account.email
       ? `@${account.email.split("@")[0]}`
-      : "127.0.0.1";
+      : "localhost";
   const planLabel = formatPlanLabel(mode, status.planTier);
   const shortId = account.id ? account.id.slice(0, 8).toUpperCase() : "LOCAL-01";
   const providerLabel = account.providers.includes("google")
@@ -113,7 +113,7 @@ export function OperatorPassCard({
       <div className="pass-telemetry">
         <div className="pass-cell">
           <span className="pass-cell-label">Boundary</span>
-          <strong className="pass-cell-value mono">127.0.0.1 local</strong>
+          <strong className="pass-cell-value mono">localhost</strong>
         </div>
         <div className="pass-cell">
           <span className="pass-cell-label">Machines</span>

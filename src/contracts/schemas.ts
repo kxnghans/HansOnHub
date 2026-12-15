@@ -381,6 +381,7 @@ export const PermissionTierSchema = z.enum(["auto", "ask", "block"]);
 
 export const ActionCategorySchema = z.enum([
   "read",
+  "scroll",
   "click",
   "fill",
   "select",
@@ -403,6 +404,7 @@ export const InteractActionTypeSchema = z.enum([
   "press",
   "submit",
   "wait",
+  "scroll",
   "dialog",
   "upload_file",
   "capture_download",
@@ -599,6 +601,7 @@ export const InteractToolInputShape = {
     "press",
     "submit",
     "wait",
+    "scroll",
     "dialog",
     "upload_file",
     "capture_download",
@@ -611,8 +614,13 @@ export const InteractToolInputShape = {
   waitUntil: z.enum(["load", "domcontentloaded", "networkidle"]).optional(),
   dialogAction: z.enum(["accept", "dismiss"]).optional(),
   stagingPath: z.string().trim().min(1).max(512).optional(),
+  stagingPaths: z.array(z.string().trim().min(1).max(512)).min(1).max(20).optional(),
   maxBytes: z.number().int().min(1).max(100 * 1024 * 1024).optional(),
   popupIndex: z.number().int().min(0).max(16).optional(),
+  direction: z.enum(["down", "up", "top", "bottom"]).optional(),
+  deltaY: z.number().int().min(-20_000).max(20_000).optional(),
+  deltaX: z.number().int().min(-20_000).max(20_000).optional(),
+  redact: z.boolean().optional(),
 };
 
 export const InteractInputSchema = z.object(InteractToolInputShape);
