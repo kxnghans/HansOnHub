@@ -6,7 +6,7 @@ import path from "node:path";
 import { parseCliArgs } from "../../../src/cli/args";
 import { runCliCommand } from "../../../src/cli/commands";
 import { prepareByoTunnelPlan } from "../../../src/cli/tunnel";
-import { buildServicePlan, installOsService } from "../../../src/cli/service";
+import { buildServicePlan, installOsService, runMatchingWindowsTask, encodeServiceDefinition } from "../../../src/cli/service";
 import { getAdminTokenPath } from "../../../src/contracts/paths";
 import { DaemonServer, type DaemonStopReason } from "../../../src/server/daemon";
 import { FakeBrowserRuntime, FakePolicyEvaluator, FakeStateStore } from "../server/fakes";
@@ -494,4 +494,24 @@ describe("CLI reliability, token rotate, BYO tunnels, profile attach/clear-cooki
     expect(await operatorPromise).toBe(0);
     expect(respawnCalledOnOperatorStop).toBe(false);
   });
+});
+
+test("Windows start uses only a registered matching launcher and never creates a task", () => {
+  const homeDir = createTempHome();
+  const calls: string[] = [];
+  const options = { platform: "win32" as const, homeDir, port: 4321, execPath: "hansonhub.exe" };
+  const plan = buildServicePlan(options);
+  let xml = plan.content;
+  const spawnImpl = ((_cmd: string, args: string[]) => {
+    calls.push(args[0]!);
+    return { status: 0, stdout: Buffer.from(xml, "utf16le") };
+  }) as unknown as typeof spawnSync;
+  expect(runMatchingWindowsTask({ ...options, spawnImpl })).toBe(false);
+  fs.mkdirSync(path.dirname(plan.launcherPath!), { recursive: true });
+  fs.writeFileSync(plan.launcherPath!, encodeServiceDefinition({ platform: "win32", content: plan.launcherContent! }));
+  expect(runMatchingWindowsTask({ ...options, port: 4322, spawnImpl })).toBe(false);
+  expect(runMatchingWindowsTask({ ...options, spawnImpl })).toBe(true);
+  xml = xml.replace("wscript.exe", "wrong.exe");
+  expect(runMatchingWindowsTask({ ...options, spawnImpl })).toBe(false);
+  expect(calls).toEqual(["/Query", "/Run", "/Query"]);
 });

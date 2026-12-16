@@ -1,3 +1,4 @@
+import { COMPANION_ORIGIN_PRESETS } from "../../../src/contracts/presets";
 import type {
   CascadeLevel,
   ClientScopeMode,
@@ -11,6 +12,7 @@ import type {
   PortalSnapshot,
   PortalSubscriptionInfo,
   PortalUsageAnalytics,
+  PresetSelection,
 } from "../types";
 
 const CLOUD_ENVIRONMENTS: Record<CloudEnvKey, { url: string; publishableKey: string }> = {
@@ -23,6 +25,14 @@ const CLOUD_ENVIRONMENTS: Record<CloudEnvKey, { url: string; publishableKey: str
     publishableKey: "sb_publishable_fKBS3o9pxugot8RflQRfZw_LeLlo4kq",
   },
 };
+
+// A fresh sync alone does not mean the relay is connected.
+export function nodePresence(status: unknown, seen: unknown, paused: boolean, now: number) {
+  if (status === "revoked") return "revoked";
+  if (paused || status === "paused") return "paused";
+  const age = typeof seen === "string" ? now - Date.parse(seen) : NaN;
+  return status === "online" && age >= -45_000 && age <= 45_000 ? "online" : "offline";
+}
 
 const ENV_KEY = "hansonhub.portal.env";
 const SESSION_PREFIX = "hansonhub.portal.session.";
@@ -423,7 +433,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       this.prefillEmail = null;
       this.session = { access_token: accessToken, refresh_token: refreshToken, user };
       saveStoredSession(env, this.session);
-      window.history.replaceState(null, "", `${window.location.pathname}#workspace`);
+      window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}#workspace`);
     }
   }
 
@@ -632,7 +642,10 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     const redirectTo = `${window.location.origin}/portal/${envSuffix}`;
     const url = new URL(`${this.cfg().url}/auth/v1/authorize`);
     url.searchParams.set("provider", provider);
-    url.searchParams.set("redirect_to", redirectTo);
+    const destination = new URL(redirectTo);
+    const focus = new URLSearchParams(window.location.search).get("focus");
+    if (focus) destination.searchParams.set("focus", focus);
+    url.searchParams.set("redirect_to", destination.href);
     window.location.assign(url.toString());
   }
 
@@ -662,6 +675,8 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         autoLaunch: false,
         fileStaging: false,
         keepAwake: false,
+        agentAutoApprove: false,
+        agentAutoApproveExpiresAt: null,
       },
       auth: {
         requiresSignIn: true,
@@ -760,7 +775,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     ] = await Promise.all([
       this.supa<StoredSession["user"]>("/auth/v1/user").catch(() => this.session?.user),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,hub_auto_launch,hub_file_staging,hub_keep_awake,stripe_subscription_status,created_at&limit=1"
+        "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,hub_auto_launch,hub_file_staging,hub_keep_awake,hub_agent_auto_approve,hub_agent_auto_approve_expires_at,stripe_subscription_status,created_at&limit=1"
       ).catch(() =>
         this.supa<Array<Record<string, unknown>>>(
           "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,stripe_subscription_status,created_at&limit=1"
@@ -791,11 +806,15 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         "/rest/v1/node_clients?select=node_id,client_id,name,scope_mode,revoked_at&order=updated_at.desc"
       ).catch(() => []),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/node_policies?select=id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,action_rules,expires_at,revoked_at&order=updated_at.desc&limit=500"
+        "/rest/v1/node_policies?select=id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,action_rules,granted_by,expires_at,revoked_at&order=updated_at.desc&limit=500"
       ).catch(() =>
         this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/node_policies?select=id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,expires_at,revoked_at&order=updated_at.desc&limit=500"
-        ).catch(() => [])
+          "/rest/v1/node_policies?select=id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,action_rules,expires_at,revoked_at&order=updated_at.desc&limit=500"
+        ).catch(() =>
+          this.supa<Array<Record<string, unknown>>>(
+            "/rest/v1/node_policies?select=id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,expires_at,revoked_at&order=updated_at.desc&limit=500"
+          ).catch(() => [])
+        )
       ),
       this.supa<Array<Record<string, unknown>>>(
         "/rest/v1/policy_cascade_rules?select=id,scope_level,node_id,profile_id,origin,action_category,tier,locked,note,revoked_at&revoked_at=is.null&order=updated_at.desc"
@@ -902,7 +921,17 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         ? accountRow.telemetry_enabled
         : null;
     const account = accountRow ?? {};
-    const anyOnline = nodes.some((n) => n.status === "online");
+    const now = Date.now();
+    const portalNodes = nodes.map((n) => ({
+      id: String(n.id),
+      name: String(n.name || n.id),
+      platform: String(n.platform || "unknown"),
+      daemonVersion: String(n.daemon_version || ""),
+      status: nodePresence(n.status, n.last_seen_at, account.nodes_paused === true, now),
+      transport: "HansOn Relay",
+      lastSeenAt: typeof n.last_seen_at === "string" ? n.last_seen_at : null,
+      keepAwake: n.keep_awake === true,
+    }));
     const email = authUser?.email ?? this.session.user?.email ?? null;
     const identityProviders = Array.from(
       new Set([
@@ -968,6 +997,9 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     }));
 
     const hubControls: PortalHubControls = {
+      agentAutoApprove: account.hub_agent_auto_approve === true,
+      agentAutoApproveExpiresAt: typeof account.hub_agent_auto_approve_expires_at === "string"
+        ? account.hub_agent_auto_approve_expires_at : null,
       autoLaunch:
         typeof account.hub_auto_launch === "boolean"
           ? account.hub_auto_launch
@@ -984,7 +1016,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
 
     return {
       status: {
-        connected: anyOnline,
+        connected: portalNodes.some((node) => node.status === "online"),
         mode: "cloud",
         version: "0.1.0-beta.6",
         endpoint: "https://relay.hansonhub.dev/mcp",
@@ -1047,16 +1079,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         return readCachedWaitlist(email);
       })(),
       usageAnalytics,
-      nodes: nodes.map((n) => ({
-        id: String(n.id),
-        name: String(n.name || n.id),
-        platform: String(n.platform || "unknown"),
-        daemonVersion: String(n.daemon_version || ""),
-        status: String(n.status || "offline"),
-        transport: "HansOn Relay",
-        lastSeenAt: typeof n.last_seen_at === "string" ? n.last_seen_at : null,
-        keepAwake: n.keep_awake === true,
-      })),
+      nodes: portalNodes,
       profiles: profiles.map((p) => ({
         id: String(p.profile_id),
         nodeId: String(p.node_id),
@@ -1085,6 +1108,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         clientId: String(p.client_id),
         profileId: String(p.profile_id),
         origin: String(p.origin),
+        grantedBy: p.granted_by === "agent" ? "agent" : "operator",
         readAllowed: p.read_allowed !== false,
         interactMode: (p.interact_mode as "deny" | "approve" | "allow") || "approve",
         actionRules: parseActionRules(p.action_rules),
@@ -1281,6 +1305,24 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     );
   }
 
+  public async listPresets() {
+    return COMPANION_ORIGIN_PRESETS;
+  }
+
+  public async applyPreset({ nodeId, clientIds, profileId, preset, interactMode }: PresetSelection) {
+    if (!nodeId) throw new Error("Select a machine first.");
+    await this.supa("/rest/v1/rpc/upsert_node_policies_batch", {
+      method: "POST",
+      body: JSON.stringify({
+        p_node_id: nodeId,
+        p_client_ids: clientIds,
+        p_profile_id: profileId,
+        p_origins: [preset.primaryOrigin, ...preset.companionOrigins],
+        p_interact_mode: interactMode,
+      }),
+    });
+  }
+
   public async grantOrigin(params: {
     clientId: string;
     profileId: string;
@@ -1455,6 +1497,10 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           p_auto_launch: patch.autoLaunch ?? null,
           p_file_staging: patch.fileStaging ?? null,
           p_keep_awake: patch.keepAwake ?? null,
+          p_agent_auto_approve: patch.agentAutoApprove,
+          p_agent_auto_approve_expires_at: patch.agentAutoApproveExpiresAt,
+          p_clear_agent_auto_approve_expiry: patch.agentAutoApproveExpiresAt === undefined
+            ? undefined : patch.agentAutoApproveExpiresAt === null,
         }),
       });
     } catch (err) {
@@ -1462,7 +1508,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       const message = err instanceof Error ? err.message : "";
       const isMissingRpc =
         /could not find the function|PGRST202|404|does not exist/i.test(message);
-      if (!isMissingRpc) {
+      if (!isMissingRpc || patch.agentAutoApprove !== undefined || patch.agentAutoApproveExpiresAt !== undefined) {
         throw err;
       }
       const tasks: Array<Promise<void>> = [];

@@ -34,6 +34,7 @@ export const RELAY_RESPONSE_HEADER_ALLOWLIST = [
   "mcp-session-id",
   "mcp-protocol-version",
   "www-authenticate",
+  "retry-after",
 ] as const;
 
 /** Strict lowercase node identifier compatible with Durable Object routing and URLs. */

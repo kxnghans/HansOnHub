@@ -217,30 +217,38 @@ export function sanitizeDownloadFilename(suggestedFilename: string): string {
 }
 
 /**
- * Stream-hash a local file with SHA-256 without loading large media/PDF payloads into memory.
- */
-async function sha256File(filePath: string): Promise<string> {
-  return new Promise<string>((resolve, reject) => {
-    const hash = crypto.createHash("sha256");
-    const stream = fs.createReadStream(filePath);
-    stream.on("data", (chunk) => hash.update(chunk));
-    stream.on("error", reject);
-    stream.on("end", () => resolve(hash.digest("hex")));
-  });
-}
-
-/**
  * Save a captured Playwright download strictly inside `HANSONHUB_HOME/staging/<profileId>/`,
  * enforce byte bounds, compute its SHA-256 digest, and return a compact secret-free receipt.
  */
-export async function saveCapturedDownload(params: {
+export type CapturedDownload = Pick<Download, "suggestedFilename" | "createReadStream" | "cancel" | "delete">;
+
+interface CaptureOptions {
   homeDir: string;
   profileId: string;
-  download: Pick<Download, "suggestedFilename" | "saveAs">;
+  download: CapturedDownload;
+  signal?: AbortSignal;
+  stillAuthorized?: () => boolean;
   maxBytes?: number;
   clientId?: string;
   origin?: string;
-}): Promise<DownloadReceipt> {
+}
+
+export async function saveCapturedDownload(params: CaptureOptions): Promise<DownloadReceipt> {
+  // Also release browser resources when staging validation fails before the stream opens.
+  const cancel = () => { void params.download.cancel().catch(() => {}); };
+  params.signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    return await stageDownload(params);
+  } catch (error) {
+    cancel();
+    throw error;
+  } finally {
+    params.signal?.removeEventListener("abort", cancel);
+    await params.download.delete().catch(() => {});
+  }
+}
+
+async function stageDownload(params: CaptureOptions): Promise<DownloadReceipt> {
   const { homeDir, profileId, download } = params;
   const maxBytes = Math.max(
     1,
@@ -273,37 +281,45 @@ export async function saveCapturedDownload(params: {
     });
   }
 
-  await download.saveAs(targetPath);
-
-  const stat = fs.statSync(targetPath);
-  if (stat.size > maxBytes) {
-    fs.rmSync(targetPath, { force: true });
-    throw new HansonError(
-      "VALIDATION_ERROR",
-      "Captured download exceeds maximum allowed size",
-      {
-        reasonCode: "DOWNLOAD_TOO_LARGE",
-        bytes: stat.size,
-        maxBytes,
+  // Publish only a complete file. The temporary name has no client provenance.
+  const tempPath = path.join(realProfileDir, `.capture-${crypto.randomUUID()}.part`);
+  const hash = crypto.createHash("sha256");
+  let bytes = 0;
+  let published = false;
+  try {
+    params.signal?.throwIfAborted();
+    const stream = await download.createReadStream();
+    const file = await fs.promises.open(tempPath, "wx", 0o600);
+    try {
+      for await (const data of stream) {
+        params.signal?.throwIfAborted();
+        const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
+        bytes += chunk.byteLength;
+        if (bytes > maxBytes) {
+          throw new HansonError("VALIDATION_ERROR", "Captured download exceeds maximum allowed size",
+            { reasonCode: "DOWNLOAD_TOO_LARGE", bytes, maxBytes });
+        }
+        hash.update(chunk);
+        await file.writeFile(chunk);
       }
-    );
+    } finally {
+      await file.close();
+    }
+    params.signal?.throwIfAborted();
+    if (params.stillAuthorized && !params.stillAuthorized()) {
+      throw new HansonError("FORBIDDEN", "Download authorization revoked");
+    }
+    fs.renameSync(tempPath, targetPath);
+    published = true;
+    recordFileProvenance(realProfileDir, storedName, { clientId: params.clientId, origin: params.origin });
+    return {
+      filename: safeFilename, bytes, sha256: hash.digest("hex"),
+      stagingRelativePath: path.relative(realStagingRoot, targetPath).replace(/\\/g, "/"),
+    };
+  } catch (err) {
+    fs.rmSync(published ? targetPath : tempPath, { force: true });
+    throw err;
   }
-
-  const sha256 = await sha256File(targetPath);
-  const stagingRelativePath = path.relative(realStagingRoot, targetPath).replace(/\\/g, "/");
-  if (params.clientId || params.origin) {
-    recordFileProvenance(realProfileDir, storedName, {
-      clientId: params.clientId,
-      origin: params.origin,
-    });
-  }
-
-  return {
-    filename: safeFilename,
-    bytes: stat.size,
-    sha256,
-    stagingRelativePath,
-  };
 }
 
 /**
@@ -333,7 +349,7 @@ export function listProfileStagedFiles(
   const provenance = readProvenanceManifest(realProfileDir);
   const entries: StagedFileEntry[] = [];
   for (const dirent of fs.readdirSync(realProfileDir, { withFileTypes: true })) {
-    if (dirent.name === PROVENANCE_MANIFEST_FILENAME) {
+    if (dirent.name === PROVENANCE_MANIFEST_FILENAME || dirent.name.startsWith(".capture-")) {
       continue;
     }
     const meta = provenance[dirent.name];

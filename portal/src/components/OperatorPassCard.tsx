@@ -70,8 +70,9 @@ export function OperatorPassCard({
         ? "Loopback session"
         : "Email verified";
 
-  const nodeState =
-    onlineNodes.length > 0
+  const nodeState = status.paused
+    ? { tone: "warn", label: "Machines paused" }
+    : onlineNodes.length > 0
       ? {
           tone: "good",
           label: onlineNodes.length === 1 ? `${onlineNodes[0].name} online` : `${onlineNodes.length} machines online`,

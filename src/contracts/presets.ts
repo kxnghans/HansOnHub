@@ -1,11 +1,52 @@
-import type { CompanionPreset } from "./types";
+export type InteractMode = "deny" | "approve" | "allow";
+
+export interface CompanionPreset {
+  id: string;
+  name: string;
+  description: string;
+  primaryOrigin: string;
+  companionOrigins: readonly string[];
+  defaultInteractMode: InteractMode;
+}
 
 /**
  * Curated SPA companion-origin presets for common authenticated web apps.
  * Primary origins carry the requested interaction policy, while companion CDN/API origins
- * default to read-only ("deny" interaction) unless explicitly widened by the operator.
+ * default to read-only for legacy exact presets and Ask for wildcard ecosystems.
  */
 export const COMPANION_ORIGIN_PRESETS: readonly CompanionPreset[] = [
+  {
+    id: "google-apps",
+    name: "Google Apps",
+    description: "Google apps, user content, static assets and APIs across subdomains.",
+    primaryOrigin: "https://*.google.com",
+    companionOrigins: ["https://*.googleusercontent.com", "https://*.gstatic.com", "https://*.googleapis.com"],
+    defaultInteractMode: "approve",
+  },
+  {
+    id: "microsoft-365",
+    name: "Microsoft 365",
+    description: "Office, Microsoft 365, sign-in and shared assets across subdomains.",
+    primaryOrigin: "https://*.office.com",
+    companionOrigins: ["https://*.office365.com", "https://*.office.net", "https://*.microsoftonline.com", "https://graph.microsoft.com"],
+    defaultInteractMode: "approve",
+  },
+  {
+    id: "github-apps",
+    name: "GitHub ecosystem",
+    description: "GitHub, APIs, user content and assets across subdomains.",
+    primaryOrigin: "https://*.github.com",
+    companionOrigins: ["https://*.githubassets.com", "https://*.githubusercontent.com"],
+    defaultInteractMode: "approve",
+  },
+  {
+    id: "notion-apps",
+    name: "Notion ecosystem",
+    description: "Notion workspaces and uploaded content across subdomains.",
+    primaryOrigin: "https://*.notion.so",
+    companionOrigins: ["https://*.notionusercontent.com"],
+    defaultInteractMode: "approve",
+  },
   {
     id: "google-drive",
     name: "Google Drive",

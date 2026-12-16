@@ -20,6 +20,7 @@ import {
   type SessionStatusResult,
 } from "../contracts";
 import type { BlockedRequestRecord } from "./interceptor";
+import { startDownloadJob } from "./download-jobs";
 import { resolveStagedUploadFile, saveCapturedDownload } from "./staging";
 import type { OwnedClientTab } from "./tab-manager";
 
@@ -1894,23 +1895,38 @@ async function authorizeAndDispatch(params: {
         if (!homeDir) {
           throw new HansonError("INTERNAL_ERROR", "Staging home directory is not configured");
         }
-        const captureWindow = interceptor.armDownloadCapture(timeoutMs, effectiveAction.maxBytes);
+        const owner = { homeDir, clientId, profileId, origin: currentOrigin };
+        const capture = interceptor.armDownloadCapture(timeoutMs, effectiveAction.maxBytes);
+        // The tab stays serialized through the click. Only the transfer may outlive the call.
+        const transfer = async (signal: AbortSignal) => {
+          signal.addEventListener("abort", capture.disarm, { once: true });
+          try {
+            const download = await capture.promise;
+            return await saveCapturedDownload({
+              ...owner, download, signal, maxBytes: effectiveAction.maxBytes,
+              stillAuthorized: () => store?.getProfile(profileId)?.stagingEnabled === true &&
+                !store.getPaused() && policy.evaluateNavigation(clientId, profileId, currentOrigin).allowed,
+            });
+          } finally {
+            signal.removeEventListener("abort", capture.disarm);
+            capture.disarm();
+          }
+        };
         try {
-          const [download] = await Promise.all([
-            captureWindow.promise,
-            // Capture completion owns the wait. A download never commits a new document.
+          if (effectiveAction.async) {
+            const downloadId = startDownloadJob(owner, transfer);
+            await handle.click({ timeout: timeoutMs, noWaitAfter: true });
+            return { status: "executed", executed: true, url: currentUrl, origin: currentOrigin,
+              message: "Poll read_staged_file with this downloadId.", downloadId, reasonCode };
+          }
+          [downloadReceipt] = await Promise.all([
+            transfer(AbortSignal.timeout(120_000)),
             handle.click({ timeout: timeoutMs, noWaitAfter: true }),
           ]);
-          downloadReceipt = await saveCapturedDownload({
-            homeDir,
-            profileId,
-            download,
-            maxBytes: effectiveAction.maxBytes,
-            clientId,
-            origin: currentOrigin,
-          });
-        } finally {
-          captureWindow.disarm();
+        } catch (err) {
+          void capture.promise.catch(() => {});
+          capture.disarm();
+          throw err;
         }
         break;
       }

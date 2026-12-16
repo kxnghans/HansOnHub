@@ -210,6 +210,11 @@ export class NodeRelayClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
   private inFlightMcpRequests = 0;
+  private readonly waiting: Array<{
+    ws: WebSocket;
+    frame: RelayMcpRequestFrame;
+    timer: ReturnType<typeof setTimeout>;
+  }> = [];
   private stopped = true;
 
   constructor(options: NodeRelayClientOptions) {
@@ -334,6 +339,8 @@ export class NodeRelayClient {
   }
 
   private clearTimers(): void {
+    // Queued calls belong to this socket only. Never replay them after a reconnect.
+    for (const item of this.waiting.splice(0)) clearTimeout(item.timer);
     this.pendingPingTs = null;
     if (this.pingTimer !== null) {
       clearInterval(this.pingTimer);
@@ -508,12 +515,20 @@ export class NodeRelayClient {
    */
   private async handleMcpRequest(ws: WebSocket, frame: RelayMcpRequestFrame): Promise<void> {
     if (this.inFlightMcpRequests >= this.maxInFlightRequests) {
-      this.safeSend(
-        ws,
-        buildJsonErrorFrame(frame.id, 429, "RELAY_BUSY", "Too many in-flight local MCP requests", {
-          "retry-after": "1",
-        })
-      );
+      const busy = () => this.safeSend(ws, buildJsonErrorFrame(
+        frame.id, 429, "RELAY_BUSY", "Local request queue full or timed out", { "retry-after": "1" }
+      ));
+      if (this.waiting.length >= 8) {
+        busy();
+        return;
+      }
+      const timer = setTimeout(() => {
+        const index = this.waiting.findIndex((entry) => entry.timer === timer);
+        if (index < 0) return;
+        this.waiting.splice(index, 1);
+        if (this.socket === ws) busy();
+      }, 2500);
+      this.waiting.push({ ws, frame, timer });
       return;
     }
 
@@ -573,6 +588,11 @@ export class NodeRelayClient {
       }
     } finally {
       this.inFlightMcpRequests -= 1;
+      const next = this.waiting.shift();
+      if (next) {
+        clearTimeout(next.timer);
+        if (this.socket === next.ws && !this.stopped) void this.handleMcpRequest(next.ws, next.frame);
+      }
     }
   }
 }

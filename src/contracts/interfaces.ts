@@ -60,6 +60,7 @@ export interface UpdateProfileParams {
 }
 
 export interface GrantPolicyParams {
+  grantedBy?: "agent" | "operator";
   preserveLocalRules?: boolean;
   preserveActionRules?: boolean;
   preserveExpiresAt?: boolean;
@@ -158,6 +159,10 @@ export interface IStateStore {
   appendAudit(params: AppendAuditParams): AuditLogRecord;
   listAudit(limit?: number): AuditLogRecord[];
   getSettings(): NodeSettings;
+  setAgentControls?(enabled: boolean, expiresAt: string | null): NodeSettings;
+  applyPolicyPreset(policies: GrantPolicyParams[]): OriginPolicyRecord[];
+  tryGrantAgentSite?(clientId: string, profileId: string, origin: string): OriginPolicyRecord | null;
+  quarantineProposal?(kind: "policy" | "setting", id: string, reason: string): void;
   setTelemetryEnabled(enabled: boolean): NodeSettings;
   getKeepAwake(): boolean;
   setKeepAwake(enabled: boolean): NodeSettings;
@@ -184,7 +189,7 @@ export interface IStateStore {
     note?: string | null;
   }): PolicyCascadeRule;
   revokePolicyCascadeRule?(ruleId: string): boolean;
-  listPolicyChangeRequests?(filter?: { status?: PolicyChangeRequestStatus }): PolicyChangeRequestRecord[];
+  listPolicyChangeRequests?(filter?: { status?: PolicyChangeRequestStatus; forUpload?: boolean }): PolicyChangeRequestRecord[];
   createPolicyChangeRequest?(params: {
     clientId: string;
     profileId: string;
@@ -198,9 +203,10 @@ export interface IStateStore {
   decidePolicyChangeRequest?(
     requestId: string,
     decision: "approved" | "denied",
-    grantedTier?: PermissionTier
+    grantedTier?: PermissionTier,
+    source?: "elicitation"
   ): PolicyChangeRequestRecord;
-  listSettingChangeRequests?(filter?: { status?: PolicyChangeRequestStatus }): SettingChangeRequestRecord[];
+  listSettingChangeRequests?(filter?: { status?: PolicyChangeRequestStatus; forUpload?: boolean }): SettingChangeRequestRecord[];
   createSettingChangeRequest?(params: {
     clientId: string;
     setting: SettingChangeTarget;

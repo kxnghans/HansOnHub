@@ -1284,3 +1284,98 @@ describe("CloudSyncCoordinator", () => {
     expect(pushedOps.some((entry) => entry.op === "POST/approval_requests")).toBe(false);
   });
 });
+
+test("paired quarantine persists across restarts, while transient setting failures retry and presence stays accurate", async () => {
+  const db = path.join(createTempHome(), "stage.db");
+  let store = new SqliteStateStore(db);
+  store.createProfile({ id: "work", name: "Work", userDataDir: "work" });
+  const clientId = store.createClient("Agent").client.id;
+  const base = { profileId: "work", clientId, reason: "test", requestedTier: "ask" as const };
+  const bad = store.createPolicyChangeRequest({ ...base, origin: "https://*.example.org", actionCategory: "scroll" });
+  for (let i = 0; i < 201; i++) {
+    store.createPolicyChangeRequest({ ...base, origin: `https://site${i}.test`, actionCategory: "screenshot" });
+  }
+  store.createSettingChangeRequest({ clientId, setting: "keepAwake", requestedValue: true, reason: "test" });
+  let connected = false;
+  const pages: number[] = [];
+  const presence: string[] = [];
+  let settingCalls = 0;
+  const expiry = new Date(Date.now() + 30_000).toISOString();
+  const mockFetch = (async (_url: string, init: RequestInit) => {
+    const { p_operation: op, p_data: data } = JSON.parse(String(init.body));
+    if (op === "GET/operator_accounts") return Response.json([{
+      nodes_paused: false, hub_agent_auto_approve: true, hub_agent_auto_approve_expires_at: expiry,
+    }]);
+    if (op === "GET/policy_cascade_rules") return Response.json([{
+      id: "guard", scope_level: "action", node_id: null, profile_id: null, origin: "https://*.example.org",
+      action_category: "screenshot", tier: "block", locked: true, updated_at: expiry, revoked_at: null,
+    }]);
+    if (op === "POST/policy_change_requests") {
+      expect(store.getSettings().agentAutoApproveExpiresAt).toBe(expiry);
+      expect(store.listPolicyCascadeRules()[0]?.locked).toBe(true);
+      pages.push(data.length);
+      return Response.json({ rejected_policy_proposals: data.some((r: { id: string }) => r.id === bad.id)
+        ? [{ id: bad.id, reason: "invalid_origin" }] : [] });
+    }
+    if (op === "POST/setting_change_requests" && ++settingCalls === 1) return new Response(null, { status: 429 });
+    if (op === "PATCH/nodes") {
+      presence.push(data.status);
+      return Response.json([{ id: "node", status: data.status }]);
+    }
+    return Response.json([]);
+  }) as typeof fetch;
+  const restart = () => new CloudSyncCoordinator({
+    store, browser: new FakeBrowserRuntime(store, new PolicyEvaluator(store)), daemonVersion: "test",
+    config: { supabaseUrl: "https://demo.supabase.co", supabaseAnonKey: "sb_publishable_demo_key_12345",
+      nodeId: "node", environment: "production" },
+    accessToken: "hsn_node_" + "b".repeat(64), fetchImpl: mockFetch, isRelayConnected: () => connected,
+  });
+  const first = await restart().syncOnce();
+  expect(first.synced).toBe(true);
+  expect(first.error).toContain("1 rejected");
+  expect(first.error).toContain("429");
+  expect(first.syncedAt).toBeTruthy();
+  store.close();
+  store = new SqliteStateStore(db);
+  activeStores.push(store);
+  expect(store.listPolicyChangeRequests().find((p) => p.id === bad.id)?.status).toBe("pending");
+  connected = true;
+  const second = await restart().syncOnce();
+  expect(second.error).toBeNull();
+  expect(pages).toEqual([200, 2, 200, 1]);
+  expect(settingCalls).toBe(2);
+  expect(presence).toEqual(["offline", "online"]);
+});
+
+test("manual bearer isolates HTTP 400 rows, preserves other settings and never quarantines 503", async () => {
+  const store = new SqliteStateStore(":memory:");
+  activeStores.push(store);
+  const clientId = store.createClient("Manual").client.id;
+  const requests = [true, false].map((requestedValue) => store.createSettingChangeRequest({
+    clientId, setting: "keepAwake", requestedValue, reason: "test",
+  }));
+  let transient = true;
+  const sent: number[] = [];
+  const mockFetch = (async (url: string, init: RequestInit) => {
+    expect(new Headers(init.headers).get("Authorization")).toBe("Bearer manual-token");
+    if (init.method === "PATCH") return Response.json([{ id: "node", status: "online" }]);
+    if (init.method === "POST" && url.includes("setting_change_requests")) {
+      const rows = JSON.parse(String(init.body)) as Array<{ id: string }>;
+      sent.push(rows.length);
+      return new Response(null, { status: transient ? 503 : rows.some((r) => r.id === requests[0]?.id) ? 400 : 201 });
+    }
+    return Response.json([]);
+  }) as typeof fetch;
+  const coord = new CloudSyncCoordinator({
+    store, browser: new FakeBrowserRuntime(store, new PolicyEvaluator(store)), daemonVersion: "test",
+    config: { supabaseUrl: "https://demo.supabase.co", supabaseAnonKey: "sb_publishable_demo_key_12345",
+      nodeId: "node", environment: "production" },
+    accessToken: "manual-token", fetchImpl: mockFetch,
+  });
+  expect((await coord.syncOnce()).error).toContain("503");
+  transient = false;
+  expect((await coord.syncOnce()).error).toContain("1 rejected");
+  expect((await coord.syncOnce()).error).toBeNull();
+  expect(sent).toEqual([2, 2, 1, 1, 1]);
+  expect(store.listSettingChangeRequests({ forUpload: true }).map((row) => row.id)).toEqual([requests[1]!.id]);
+});

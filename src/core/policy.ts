@@ -485,6 +485,11 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       }
     }
 
+    // Cascade defaults may restrict an agent grant but cannot turn a write into unattended access.
+    if (policy.grantedBy === "agent" && tier === "auto" && category !== "wait" && category !== "scroll") {
+      tier = "ask";
+    }
+
     switch (tier) {
       case "block":
         return {
