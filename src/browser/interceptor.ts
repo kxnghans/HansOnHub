@@ -15,7 +15,7 @@ const DEFAULT_MAX_HIDDEN_TRACKERS = 100;
 const DEFAULT_SUBRESOURCE_AUDIT_COOLDOWN_MS = 30_000;
 const MAX_TRACKED_CDP_TARGETS = 2_000;
 const MAX_OPENER_CHAIN_DEPTH = 16;
-const CDP_TARGET_LOOKUP_TIMEOUT_MS = 5_000;
+const CDP_TARGET_LOOKUP_TIMEOUT_MS = 1_000;
 
 /**
  * Well-known ad, analytics, and telemetry tracker base domains.
