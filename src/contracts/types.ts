@@ -156,6 +156,7 @@ export interface AuditLogRecord {
 export interface NodeSettings {
   agentAutoApprove?: boolean;
   agentAutoApproveExpiresAt?: string | null;
+  headlessMode?: boolean;
   telemetryEnabled: boolean;
   keepAwake: boolean;
   paused?: boolean;

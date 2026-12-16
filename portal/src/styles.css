@@ -726,6 +726,17 @@ summary:focus-visible,
   max-width: 440px;
 }
 
+.seg-pill-track.byo-tunnel-seg {
+  align-self: flex-start;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.seg-pill-track.byo-tunnel-seg::-webkit-scrollbar {
+  display: none;
+}
+
 /* Smoothly gliding & width-morphing outset pill thumb inside the recessed track. */
 .seg-pill-thumb {
   position: absolute;
@@ -2522,6 +2533,237 @@ summary:focus-visible,
   gap: 10px;
   font-size: 13px;
   color: var(--ink-muted);
+}
+
+.privacy-bullets {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+.privacy-bullets li {
+  position: relative;
+  padding-left: 14px;
+  line-height: 1.45;
+}
+
+.privacy-bullets li::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 0.58em;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--ink-dim);
+}
+
+/* Setup Wizard Modal */
+.wizard-card {
+  max-width: 460px;
+  gap: 18px;
+}
+
+.wizard-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.wizard-steps {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.wizard-step-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--line-strong);
+  transition: width 220ms var(--ease-out), background-color 220ms var(--ease-out);
+}
+
+.wizard-step-dot.is-done {
+  background: color-mix(in srgb, var(--accent) 55%, var(--line-strong));
+}
+
+.wizard-step-dot.is-active {
+  width: 24px;
+  background: var(--accent);
+}
+
+.wizard-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.wizard-pass-preview {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  background: var(--well-bg);
+}
+
+.wizard-avatar {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line));
+  background: var(--accent-wash);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.wizard-pass-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.wizard-pass-meta strong {
+  font-size: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wizard-switch-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wizard-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  text-align: left;
+  padding: 11px 13px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  background: var(--surface-alt);
+  color: var(--ink);
+  cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
+}
+
+.wizard-switch-row:hover {
+  border-color: var(--line-strong);
+}
+
+.wizard-switch-row.is-on .control-switch-track {
+  background: color-mix(in srgb, var(--accent) 26%, var(--well-bg));
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+}
+
+.wizard-switch-row.is-on .control-switch-thumb {
+  transform: translateX(16px);
+  background: var(--accent);
+}
+
+.wizard-switch-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.wizard-switch-copy strong {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.wizard-switch-copy .card-sub {
+  font-size: 12px;
+}
+
+.wizard-policy-demo {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  background: var(--well-bg);
+}
+
+.wizard-policy-demo-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.wizard-policy-demo .seg-pill-track.is-equal.tier-control {
+  width: 100%;
+  min-width: 0;
+}
+
+.wizard-tier-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wizard-tier-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 13px;
+  cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+
+.wizard-tier-row.is-active {
+  border-color: var(--line-strong);
+  background: var(--surface-alt);
+  color: var(--ink);
+}
+
+.wizard-tier-row .badge {
+  min-width: 48px;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.wizard-footnote {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-dim);
+}
+
+.wizard-footer {
+  justify-content: space-between;
 }
 
 .card-spacer-foot {
@@ -5315,7 +5557,12 @@ summary:focus-visible,
 
   .control-switch {
     min-height: 44px;
-    padding: 6px 12px;
+    padding: 6px 10px;
+  }
+
+  .hub-controls-grid .control-switch-label {
+    font-size: 12.5px;
+    white-space: nowrap;
   }
 
   .seg-pill-track.is-size-sm .seg-pill-btn {
@@ -5333,9 +5580,28 @@ summary:focus-visible,
     font-size: 12.5px;
   }
 
+  .seg-pill-track.byo-tunnel-seg {
+    align-self: stretch;
+    display: flex;
+    width: 100%;
+    padding: 3px;
+  }
+
+  .seg-pill-track.byo-tunnel-seg .seg-pill-btn {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 0 7px;
+    font-size: 12px;
+  }
+
   .agent-control {
     grid-column: 1 / -1;
     order: 1;
+  }
+
+  .pause-control {
+    grid-column: 1 / -1;
+    order: 2;
   }
 
   .modal-body .seg-pill-track.is-size-sm .seg-pill-btn {

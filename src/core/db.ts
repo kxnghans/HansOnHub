@@ -335,6 +335,7 @@ export function openDatabase(dbPath: string): Database {
     ensureColumn(db, "origin_policies", "granted_by", "TEXT NOT NULL DEFAULT 'operator' CHECK (granted_by IN ('operator','agent'))");
     ensureColumn(db, "node_settings", "agent_auto_approve", "INTEGER NOT NULL DEFAULT 0 CHECK (agent_auto_approve IN (0,1))");
     ensureColumn(db, "node_settings", "agent_auto_approve_expires_at", "TEXT");
+    ensureColumn(db, "node_settings", "headless_mode", "INTEGER NOT NULL DEFAULT 1 CHECK (headless_mode IN (0,1))");
 
     db.exec(`CREATE INDEX IF NOT EXISTS idx_setting_change_status
       ON setting_change_requests (status, expires_at);`);

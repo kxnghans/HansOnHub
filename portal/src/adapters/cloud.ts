@@ -666,13 +666,14 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       status: {
         connected: false,
         mode: "cloud",
-        version: "0.1.0-beta.5",
+        version: "0.1.0-beta.9",
         endpoint: "https://relay.hansonhub.dev/mcp",
         paused: false,
         telemetryEnabled: true,
       },
       hubControls: {
         autoLaunch: false,
+        headlessMode: true,
         fileStaging: false,
         keepAwake: false,
         agentAutoApprove: false,
@@ -775,14 +776,18 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     ] = await Promise.all([
       this.supa<StoredSession["user"]>("/auth/v1/user").catch(() => this.session?.user),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,hub_auto_launch,hub_file_staging,hub_keep_awake,hub_agent_auto_approve,hub_agent_auto_approve_expires_at,stripe_subscription_status,created_at&limit=1"
+        "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,hub_auto_launch,hub_file_staging,hub_keep_awake,hub_headless_mode,hub_agent_auto_approve,hub_agent_auto_approve_expires_at,stripe_subscription_status,created_at&limit=1"
       ).catch(() =>
         this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,stripe_subscription_status,created_at&limit=1"
+          "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,hub_auto_launch,hub_file_staging,hub_keep_awake,hub_agent_auto_approve,hub_agent_auto_approve_expires_at,stripe_subscription_status,created_at&limit=1"
         ).catch(() =>
           this.supa<Array<Record<string, unknown>>>(
-            "/rest/v1/operator_accounts?select=id,display_name,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,stripe_subscription_status,created_at&limit=1"
-          ).catch(() => [])
+            "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,stripe_subscription_status,created_at&limit=1"
+          ).catch(() =>
+            this.supa<Array<Record<string, unknown>>>(
+              "/rest/v1/operator_accounts?select=id,display_name,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,stripe_subscription_status,created_at&limit=1"
+            ).catch(() => [])
+          )
         )
       ),
       this.supa<Array<Record<string, unknown>>>(
@@ -1004,6 +1009,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         typeof account.hub_auto_launch === "boolean"
           ? account.hub_auto_launch
           : profiles.some((p) => p.auto_launch === true),
+      headlessMode: account.hub_headless_mode !== false,
       fileStaging:
         typeof account.hub_file_staging === "boolean"
           ? account.hub_file_staging
@@ -1018,7 +1024,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       status: {
         connected: portalNodes.some((node) => node.status === "online"),
         mode: "cloud",
-        version: "0.1.0-beta.6",
+        version: "0.1.0-beta.9",
         endpoint: "https://relay.hansonhub.dev/mcp",
         paused: account.nodes_paused === true,
         telemetryEnabled: account.telemetry_enabled !== false,
@@ -1501,6 +1507,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           p_agent_auto_approve_expires_at: patch.agentAutoApproveExpiresAt,
           p_clear_agent_auto_approve_expiry: patch.agentAutoApproveExpiresAt === undefined
             ? undefined : patch.agentAutoApproveExpiresAt === null,
+          p_headless_mode: patch.headlessMode ?? null,
         }),
       });
     } catch (err) {
