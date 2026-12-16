@@ -74,7 +74,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
         port: number;
         settings: { paused?: boolean; telemetryEnabled?: boolean; keepAwake?: boolean };
       }>("/api/status"),
-      localFetch<Pick<PortalHubControls, "agentAutoApprove" | "agentAutoApproveExpiresAt">>(
+      localFetch<Pick<PortalHubControls, "agentAutoApprove" | "agentAutoApproveExpiresAt" | "headlessMode">>(
         "/api/hub-controls"
       ),
       localFetch<{
@@ -138,6 +138,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
       agentAutoApprove: agentControls.agentAutoApprove === true,
       agentAutoApproveExpiresAt: agentControls.agentAutoApproveExpiresAt ?? null,
       autoLaunch: profiles.some((p) => p.autoLaunch === true),
+      headlessMode: agentControls.headlessMode !== false,
       fileStaging: profiles.some((p) => p.stagingEnabled === true),
       keepAwake: statusRes.settings?.keepAwake === true,
     };
@@ -394,11 +395,15 @@ export class LocalDaemonAdapter implements PortalAdapter {
 
   public async setHubControls(patch: Partial<PortalHubControls>): Promise<void> {
     const tasks: Array<Promise<void>> = [];
-    const { agentAutoApprove, agentAutoApproveExpiresAt } = patch;
-    if (agentAutoApprove !== undefined || agentAutoApproveExpiresAt !== undefined) {
+    const { agentAutoApprove, agentAutoApproveExpiresAt, headlessMode } = patch;
+    if (
+      agentAutoApprove !== undefined ||
+      agentAutoApproveExpiresAt !== undefined ||
+      headlessMode !== undefined
+    ) {
       tasks.push(localFetch<void>("/api/hub-controls", {
         method: "PATCH",
-        body: JSON.stringify({ agentAutoApprove, agentAutoApproveExpiresAt }),
+        body: JSON.stringify({ agentAutoApprove, agentAutoApproveExpiresAt, headlessMode }),
       }));
     }
     if (patch.autoLaunch !== undefined || patch.fileStaging !== undefined) {

@@ -808,7 +808,11 @@ describe("Admin REST extensions, pause kill-switch, token rotate, and unmanaged 
       method: "PATCH", headers: adminHeaders, body: JSON.stringify(body),
     });
     expect(await (await fetch(`${baseUrl}/api/hub-controls`, { headers: adminHeaders })).json())
-      .toEqual({ agentAutoApprove: false, agentAutoApproveExpiresAt: null });
+      .toEqual({ agentAutoApprove: false, agentAutoApproveExpiresAt: null, headlessMode: true });
+    expect((await control({ headlessMode: false })).status).toBe(200);
+    expect(store.getSettings().headlessMode).toBe(false);
+    expect((await control({ headlessMode: true })).status).toBe(200);
+    expect(store.getSettings().headlessMode).toBe(true);
     expect((await control({ agentAutoApprove: "true" })).status).toBe(400);
     expect((await control({ agentAutoApproveExpiresAt: "never" })).status).toBe(400);
     const { client, token } = store.createClient("Scoped");

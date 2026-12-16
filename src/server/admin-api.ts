@@ -813,24 +813,32 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           const patch = parseInput(z.strictObject({
             agentAutoApprove: z.boolean().optional(),
             agentAutoApproveExpiresAt: z.iso.datetime({ offset: true }).nullable().optional(),
+            headlessMode: z.boolean().optional(),
           }).refine((body) => Object.keys(body).length > 0), await readJsonBody(request));
-          if (!store.setAgentControls) throw new HansonError("INTERNAL_ERROR", "Hub controls unavailable");
           const controls = store.getSettings();
-          const nextEnabled = patch.agentAutoApprove ?? controls.agentAutoApprove ?? false;
-          if (nextEnabled && controls.paused) {
-            throw new HansonError("FORBIDDEN", "Resume the hub before allowing agents to add sites");
+          if (patch.agentAutoApprove !== undefined || patch.agentAutoApproveExpiresAt !== undefined) {
+            if (!store.setAgentControls) throw new HansonError("INTERNAL_ERROR", "Hub controls unavailable");
+            const nextEnabled = patch.agentAutoApprove ?? controls.agentAutoApprove ?? false;
+            if (nextEnabled && controls.paused) {
+              throw new HansonError("FORBIDDEN", "Resume the hub before allowing agents to add sites");
+            }
+            store.setAgentControls(
+              nextEnabled,
+              patch.agentAutoApproveExpiresAt === undefined
+                ? controls.agentAutoApproveExpiresAt ?? null : patch.agentAutoApproveExpiresAt
+            );
           }
-          store.setAgentControls(
-            nextEnabled,
-            patch.agentAutoApproveExpiresAt === undefined
-              ? controls.agentAutoApproveExpiresAt ?? null : patch.agentAutoApproveExpiresAt
-          );
+          if (patch.headlessMode !== undefined) {
+            if (!store.setHeadlessMode) throw new HansonError("INTERNAL_ERROR", "Hub controls unavailable");
+            store.setHeadlessMode(patch.headlessMode);
+          }
           store.appendAudit({ action: "admin.hub_controls.update", decision: "allow", reasonCode: "OK" });
         }
         const controls = store.getSettings();
         return jsonResponse({
           agentAutoApprove: controls.agentAutoApprove ?? false,
           agentAutoApproveExpiresAt: controls.agentAutoApproveExpiresAt ?? null,
+          headlessMode: controls.headlessMode !== false,
         });
       }
 

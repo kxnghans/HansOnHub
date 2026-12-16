@@ -22,6 +22,7 @@ export interface PortalHubControls {
   agentAutoApprove: boolean;
   agentAutoApproveExpiresAt: string | null;
   autoLaunch: boolean;
+  headlessMode: boolean;
   fileStaging: boolean;
   keepAwake: boolean;
 }

@@ -41,6 +41,7 @@ import { PortalHeader } from "./components/PortalHeader";
 import { PortalSearchModal } from "./components/PortalSearchModal";
 import type { SiteCustomizePayload } from "./components/ProfilePolicies";
 import { SegmentedControl } from "./components/SegmentedControl";
+import { SetupWizardModal } from "./components/SetupWizardModal";
 import { AccountView } from "./views/AccountView";
 import { DataPrivacyView } from "./views/DataPrivacyView";
 import { UsageBillingView } from "./views/UsageBillingView";
@@ -81,6 +82,7 @@ function createInitialSnapshot(mode: PortalAdapter["mode"]): PortalSnapshot {
     },
     hubControls: {
       autoLaunch: false,
+      headlessMode: true,
       fileStaging: false,
       keepAwake: false,
       agentAutoApprove: false,
@@ -188,6 +190,49 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
   const [passwordInput, setPasswordInput] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
   const [signingIn, setSigningIn] = useState(false);
+  const [setupWizardOpen, setSetupWizardOpen] = useState(false);
+  const wizardCheckedAccountRef = useRef<string | null>(null);
+
+  const markSetupWizardSeen = useCallback((accountId: string | null) => {
+    if (!accountId) return;
+    try {
+      window.localStorage.setItem(`hansonhub.portal.onboarding.v1:${accountId}`, "1");
+    } catch {
+      // Ignore storage restrictions.
+    }
+  }, []);
+
+  /* Open Quick Setup once for brand-new cloud sign-ups without stalling established accounts. */
+  useEffect(() => {
+    if (adapter.mode !== "cloud" || loading || snapshot.auth.requiresSignIn) return;
+    const accountId = snapshot.account.id;
+    if (!accountId || wizardCheckedAccountRef.current === accountId) return;
+    wizardCheckedAccountRef.current = accountId;
+
+    let seen = false;
+    try {
+      seen = window.localStorage.getItem(`hansonhub.portal.onboarding.v1:${accountId}`) === "1";
+    } catch {
+      seen = true;
+    }
+    if (seen) return;
+
+    const needsSetup =
+      snapshot.nodes.length === 0 || !snapshot.account.displayName.trim();
+    if (needsSetup) {
+      setSetupWizardOpen(true);
+    } else {
+      markSetupWizardSeen(accountId);
+    }
+  }, [
+    adapter.mode,
+    loading,
+    snapshot.auth.requiresSignIn,
+    snapshot.account.id,
+    snapshot.account.displayName,
+    snapshot.nodes.length,
+    markSetupWizardSeen,
+  ]);
 
   const showToast = useCallback((next: ToastState) => {
     setToast(next);
@@ -1492,6 +1537,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                   runAction(() => adapter.revokeClient(clientId, nodeId), "AI client revoked")
                 }
                 onOpenConnectClient={() => setConnectModalOpen(true)}
+                onOpenSetupWizard={() => setSetupWizardOpen(true)}
                 onJoinTeamsWaitlist={
                   adapter.joinWaitlist
                     ? () =>
@@ -1586,6 +1632,34 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
               }
             : undefined
         }
+      />
+
+      <SetupWizardModal
+        open={setupWizardOpen}
+        mode={adapter.mode}
+        account={snapshot.account}
+        hubControls={snapshot.hubControls}
+        onSaveProfile={
+          adapter.updateAccountProfile
+            ? async (input) => {
+                await adapter.updateAccountProfile?.(input);
+                await refresh(true);
+              }
+            : undefined
+        }
+        onSaveHubControls={async (patch) => {
+          await adapter.setHubControls(patch);
+          await refresh(true);
+        }}
+        onComplete={() => {
+          markSetupWizardSeen(snapshot.account.id);
+          setSetupWizardOpen(false);
+          showToast({ message: "Setup complete", tone: "good" });
+        }}
+        onSkip={() => {
+          markSetupWizardSeen(snapshot.account.id);
+          setSetupWizardOpen(false);
+        }}
       />
 
       {toast && (

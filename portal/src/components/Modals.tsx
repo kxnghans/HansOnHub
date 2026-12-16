@@ -752,6 +752,7 @@ export function ByoTunnelPanel({
       </summary>
       <div className="disclosure-body">
         <SegmentedControl
+          className="byo-tunnel-seg"
           ariaLabel="BYO tunnel providers"
           role="tablist"
           display="text-only"
@@ -760,7 +761,9 @@ export function ByoTunnelPanel({
           onChange={setSelectedId}
           options={BYO_TUNNELS.map((tunnel) => ({
             value: tunnel.id,
-            label: tunnel.name,
+            label: tunnel.shortLabel,
+            title: tunnel.name,
+            ariaLabel: tunnel.name,
             tone: "accent",
           }))}
         />

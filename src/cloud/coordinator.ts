@@ -307,6 +307,9 @@ export class CloudSyncCoordinator {
       if (accountState.keepAwake !== null) {
         await this.reconcileRemoteKeepAwake(accountState.keepAwake);
       }
+      if (accountState.headlessMode !== undefined) {
+        this.store.setHeadlessMode?.(accountState.headlessMode);
+      }
 
       // Sliding-window pairing-secret rotation when active, unrevoked, and < 7 days remain.
       if (accountState.pairingTokenExpiresAt) {

@@ -1020,6 +1020,23 @@ export function WorkspaceView({
             <button
               type="button"
               role="switch"
+              aria-checked={controls.headlessMode}
+              className={controls.headlessMode ? "control-switch is-on" : "control-switch"}
+              title="Run auto-launched browsers invisibly in the background (manual launches stay visible for sign-ins)"
+              onClick={() => onToggleHubControl("headlessMode", !controls.headlessMode)}
+            >
+              <span className="control-switch-label">Headless mode</span>
+              <span className="control-switch-track" aria-hidden="true">
+                <span className="control-switch-thumb" />
+              </span>
+            </button>
+            {renderInlineStatus(rowSaveStates["hub:headlessMode"])}
+          </div>
+
+          <div className="quick-control-item">
+            <button
+              type="button"
+              role="switch"
               aria-checked={controls.fileStaging}
               className={controls.fileStaging ? "control-switch is-on" : "control-switch"}
               title="Allow sandboxed file uploads and downloads across profiles"
@@ -1059,7 +1076,7 @@ export function WorkspaceView({
             onChange={(enabled, until) => onToggleHubControl("agentAutoApprove", enabled, until)}
           />
 
-          <div className="quick-control-item">
+          <div className="quick-control-item pause-control">
             <button
               type="button"
               role="switch"
