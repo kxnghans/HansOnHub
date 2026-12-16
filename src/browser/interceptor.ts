@@ -605,8 +605,9 @@ export class PagePolicyInterceptor {
     this.lastBlocked = record;
     if (record.resourceType === "document") {
       this.lastBlockedDocument = record;
-      // A blocked top-level navigation never emits a browser download event.
-      if (this.downloadCaptureArmed && this.activeDownloadCapture) {
+      // A blocked top-level navigation to a real origin never emits a browser download event.
+      // Ignore transient blank/internal scheme frames (origin === null) from closing popups.
+      if (record.origin !== null && this.downloadCaptureArmed && this.activeDownloadCapture) {
         this.disarmDownloadCapture(new HansonError("ORIGIN_NOT_ALLOWED", "Download origin blocked", {
           origin: record.origin, reasonCode: record.reasonCode,
         }));
@@ -1720,6 +1721,10 @@ export class ContextPolicyCoordinator {
     // If client tabs are active and an unattributed non-operator popup opens to an external URL,
     // fail closed by closing it so `noopener` popups cannot escape policy.
     if (this.ownedPages.size > 0 && !isBlankUrl(newPage.url())) {
+      const armedOwners = Array.from(this.ownedPages.values()).filter((tab) => tab.awaitingDownload);
+      if (armedOwners.length === 1) {
+        armedOwners[0]!.evaluateRequest(newPage.url(), "document");
+      }
       await newPage.close().catch(() => {});
     }
   }
@@ -1780,6 +1785,14 @@ export class ContextPolicyCoordinator {
       }
 
       // Default-deny unattributed popups/subrequests while client tabs are active.
+      // If a single client tab is actively awaiting a download capture, surface a blocked
+      // top-level origin immediately (still aborting fail-closed) instead of hanging to timeout.
+      if (resourceType === "document") {
+        const armedOwners = Array.from(this.ownedPages.values()).filter((tab) => tab.awaitingDownload);
+        if (armedOwners.length === 1) {
+          armedOwners[0]!.evaluateRequest(requestUrl, "document");
+        }
+      }
       await route.abort("blockedbyclient").catch(() => {});
       if (reqPage && !this.ownedPages.has(reqPage) && !reqPage.isClosed()) {
         await reqPage.close().catch(() => {});
