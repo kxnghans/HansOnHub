@@ -153,6 +153,20 @@ export function formatExpiry(iso: string): string {
   return `Expires ${d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
 }
 
+/** Compact relative expiry for tight mobile rows and inline control chips (e.g. "in 45m", "in 4h", "in 5d"). */
+export function formatShortExpiry(iso: string): string {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "";
+  const diffMs = ts - Date.now();
+  if (diffMs <= 0) return "Expired";
+  const diffMin = Math.ceil(diffMs / 60_000);
+  if (diffMin < 60) return `in ${diffMin}m`;
+  const diffHr = Math.round(diffMs / 3_600_000);
+  if (diffHr < 48) return `in ${diffHr}h`;
+  const diffDay = Math.round(diffMs / 86_400_000);
+  return `in ${diffDay}d`;
+}
+
 export function isNotExpired(iso: string): boolean {
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return true;
