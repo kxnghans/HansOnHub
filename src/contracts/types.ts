@@ -78,6 +78,8 @@ export interface ProfileRecord {
   userDataDir: string;
   createdAt: string;
   updatedAt: string;
+  headlessMode?: boolean;
+  groupSubdomains?: boolean;
   autoLaunch?: boolean;
   isProtected?: boolean;
   browseMode?: ProfileBrowseMode;
@@ -227,6 +229,7 @@ export interface PopupTabSummary {
 }
 
 export interface DownloadReceipt {
+  delivery?: {provider:string;name:string;verified:"local"|"remote"};
   filename: string;
   bytes: number;
   sha256: string;
@@ -249,6 +252,8 @@ export interface ReadPageOptions {
 }
 
 export interface ReadPageResult {
+  refs?: Array<{ref:string; role:string; name:string}>;
+  classification?: "blocked_companion" | "sign_in_wall" | "empty_dom" | "ready";
   url: string;
   origin: string;
   title: string;
@@ -304,6 +309,8 @@ export interface UploadReceipt {
 }
 
 export interface InteractAction {
+  destination?:string;
+  destinationBinding?:string;
   async?: boolean;
   type: InteractActionType;
   selector: string;

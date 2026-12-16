@@ -1,3 +1,4 @@
+import { controlsSchema, type Controls } from "../contracts/controls";
 import { z } from "zod";
 import {
   CLOUD_TARGET_SUMMARY_MAX_CHARS,
@@ -992,6 +993,7 @@ export class SupabaseControlPlaneClient {
   async pullAccountSyncState(
     accessToken: string
   ): Promise<{
+    controlState?: {controls:Controls; revision:number; applied:number};
     nodesPaused: boolean | null;
     pairingTokenExpiresAt: string | null;
     keepAwake: boolean | null;
@@ -1071,7 +1073,9 @@ export class SupabaseControlPlaneClient {
     const keepAwake = typeof firstRaw?.keep_awake === "boolean" ? firstRaw.keep_awake : null;
     const headlessMode = typeof firstRaw?.hub_headless_mode === "boolean" ? firstRaw.hub_headless_mode : undefined;
 
+    const state=z.object({controls:controlsSchema,revision:z.number().int(),applied:z.number().int()}).safeParse(firstRaw?.control_state);
     return {
+      ...(state.success ? {controlState:state.data} : {}),
       nodesPaused: parsedRows.data[0]?.nodes_paused ?? null,
       agentAutoApprove: firstRaw?.hub_agent_auto_approve === true && expiry.success,
       agentAutoApproveExpiresAt: expiry.success ? expiry.data : null,
@@ -1079,6 +1083,12 @@ export class SupabaseControlPlaneClient {
       pairingTokenExpiresAt,
       keepAwake,
     };
+  }
+
+  async acknowledgeControls(accessToken:string,revision:number) {
+    const {response,json}=await this.request("/rest/v1/controls_ack",{method:"POST",accessToken,body:{revision},expectJson:true});
+    if (!response.ok || !z.object({applied:z.literal(true)}).safeParse(json).success)
+      throw new HansonError("INTERNAL_ERROR","Control revision changed during sync");
   }
 
   async pullAccountPauseState(accessToken: string): Promise<boolean | null> {

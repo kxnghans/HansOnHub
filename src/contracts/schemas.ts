@@ -7,6 +7,7 @@ import type { ScalarDetailValue } from "./types";
  * HTTP API responses, MCP tool errors, and CLI diagnostics.
  */
 export type HansonErrorCode =
+  | "UNKNOWN_OUTCOME" | "STALE_REF" | "FEATURE_DISABLED" | "PROFILE_PAUSED"
   | "UNAUTHORIZED"
   | "FORBIDDEN"
   | "ORIGIN_NOT_ALLOWED"
@@ -25,6 +26,7 @@ export type HansonErrorCode =
   | "INTERNAL_ERROR";
 
 const ERROR_HTTP_STATUS: Record<HansonErrorCode, number> = {
+  UNKNOWN_OUTCOME: 409, STALE_REF: 409, FEATURE_DISABLED: 403, PROFILE_PAUSED: 409,
   UNAUTHORIZED: 401,
   FORBIDDEN: 403,
   ORIGIN_NOT_ALLOWED: 403,
@@ -614,6 +616,7 @@ export const ScreenshotInputSchema = z.object({
  * alongside real-world `wait`, `dialog`, `upload_file`, and `capture_download` primitives).
  */
 export const InteractToolInputShape = {
+  destination:SafeIdentifierSchema.optional(),
   async: z.boolean().optional(),
   profileId: SafeIdentifierSchema,
   type: z.enum([
@@ -629,6 +632,7 @@ export const InteractToolInputShape = {
     "upload_file",
     "capture_download",
   ]),
+  ref: z.string().regex(/^@e[0-9]+$/).optional(),
   selector: z.string().trim().max(512).optional(),
   value: z.string().max(4096).optional(),
   key: z.string().max(64).optional(),

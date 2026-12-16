@@ -15,7 +15,7 @@ const DEFAULT_MAX_HIDDEN_TRACKERS = 100;
 const DEFAULT_SUBRESOURCE_AUDIT_COOLDOWN_MS = 30_000;
 const MAX_TRACKED_CDP_TARGETS = 2_000;
 const MAX_OPENER_CHAIN_DEPTH = 16;
-const CDP_TARGET_LOOKUP_TIMEOUT_MS = 5_000;
+const CDP_TARGET_LOOKUP_TIMEOUT_MS = 1_000;
 
 /**
  * Well-known ad, analytics, and telemetry tracker base domains.
@@ -645,13 +645,14 @@ export class PagePolicyInterceptor {
     timeoutMs: number,
     maxBytes?: number
   ): {
+    ready: Promise<void>;
     promise: Promise<CapturedDownload>;
     disarm: () => void;
   } {
     if (this.activeDownloadCapture) {
       throw new HansonError("FORBIDDEN", "Another download capture is pending on this tab");
     }
-    this.setDownloadCaptureArmed(true);
+    const ready=this.setDownloadCaptureArmed(true);
 
     let resolveFn!: (download: CapturedDownload) => void;
     let rejectFn!: (err: Error) => void;
@@ -682,6 +683,7 @@ export class PagePolicyInterceptor {
     };
 
     return {
+      ready,
       promise,
       disarm: () => {
         if (this.activeDownloadCapture?.reject === rejectFn) this.disarmDownloadCapture();
@@ -694,12 +696,12 @@ export class PagePolicyInterceptor {
    * back-to-back clicks on the same URL always reach CDP `Fetch.requestPaused` instead of being
    * served from cache. Cache behavior is restored as soon as the window closes.
    */
-  private setDownloadCaptureArmed(armed: boolean): void {
+  private async setDownloadCaptureArmed(armed: boolean): Promise<void> {
     if (this.downloadCaptureArmed === armed) {
       return;
     }
     this.downloadCaptureArmed = armed;
-    this.cdpSession
+    await this.cdpSession
       ?.send("Network.setCacheDisabled", { cacheDisabled: armed })
       .catch(() => {
         // Session already closed; nothing to restore.
@@ -841,7 +843,7 @@ export class PagePolicyInterceptor {
         resourceType,
         timestamp: Date.now(),
       });
-      if (resourceType !== "document" && resourceType !== "ping") {
+      if (resourceType !== "ping") {
         this.blockedOrigins?.record({
           clientId: this.clientId,
           profileId: this.profileId,
@@ -1028,18 +1030,29 @@ export class PagePolicyInterceptor {
     // Reject over-limit attachments immediately at header time so zero bytes enter Chromium's
     // download manager and repeated captures never stall waiting on a native download event.
     const declared = Number(findHeader(event.responseHeaders, "content-length"));
+    const retireAsNoContent = async (requestId: string) => {
+      // HTTP 204 retires the navigation without leaving the live page or showing chrome-error://.
+      await session
+        .send("Fetch.fulfillRequest", { requestId, responseCode: 204, responseHeaders: [] })
+        .catch(() =>
+          session
+            .send("Fetch.failRequest", { requestId, errorReason: "Aborted" })
+            .catch(() => {})
+        );
+    };
     if (Number.isSafeInteger(declared) && declared > pending.maxBytes) {
-      this.setDownloadCaptureArmed(false);
+      this.downloadCaptureArmed = false;
       clearTimeout(pending.timer);
       if (this.activeDownloadCapture === pending) {
         this.activeDownloadCapture = null;
       }
-      await session.send("Fetch.failRequest", { requestId: event.requestId, errorReason: "Aborted" }).catch(() => {});
+      await retireAsNoContent(event.requestId);
+      void this.cdpSession?.send("Network.setCacheDisabled", { cacheDisabled: false }).catch(() => {});
       pending.reject(this.downloadTooLarge(declared, pending.maxBytes));
       return true;
     }
     // Let Chromium complete normal, bounded attachments. Its native download
-    // notification also retires Playwright's pending document on Linux.
+    // notification retires Playwright's pending navigation cleanly across all platforms.
     if (Number.isSafeInteger(declared) && declared >= 0 && declared <= pending.maxBytes &&
         !findHeader(event.responseHeaders, "content-encoding") &&
         !findHeader(event.responseHeaders, "transfer-encoding")) {
@@ -1047,7 +1060,7 @@ export class PagePolicyInterceptor {
       await session.send("Fetch.continueResponse", { requestId: event.requestId });
       return true;
     }
-    this.setDownloadCaptureArmed(false);
+    this.downloadCaptureArmed = false;
     const requestId = event.requestId;
     // Keep CDP backpressure all the way to the staging file, including unknown/compressed lengths.
     let stream: string | undefined;
@@ -1056,7 +1069,8 @@ export class PagePolicyInterceptor {
       if (released) return;
       released = true;
       if (stream) await session.send("IO.close", { handle: stream }).catch(() => {});
-      await session.send("Fetch.failRequest", { requestId, errorReason: "Aborted" }).catch(() => {});
+      await retireAsNoContent(requestId);
+      void this.cdpSession?.send("Network.setCacheDisabled", { cacheDisabled: false }).catch(() => {});
     };
     try {
       const result = await session.send("Fetch.takeResponseBodyAsStream", { requestId });

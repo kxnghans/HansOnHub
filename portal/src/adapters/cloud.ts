@@ -308,6 +308,16 @@ function parseActionRules(raw: unknown): Record<string, PermissionTier> | undefi
 }
 
 export class CloudSupabaseAdapter implements PortalAdapter {
+  async readControls(node:string) {
+    const [row]=await this.supa<Array<{desired_controls:import("../types").ControlState["controls"]|null;
+      controls_applied:number;controls_revision:number}>>("/rest/v1/nodes?select=desired_controls,controls_revision,controls_applied&id=eq."+encodeURIComponent(node));
+    return row?.desired_controls ? {controls:row.desired_controls,revision:row.controls_revision,applied:row.controls_applied} : null;
+  }
+  saveControls(node:string,state:import("../types").ControlState) {
+    return this.supa("/rest/v1/rpc/save_node_controls",{method:"POST",body:JSON.stringify({
+      p_node:node,p_revision:state.revision,p_controls:state.controls
+    })});
+  }
   public readonly mode = "cloud" as const;
   private env: CloudEnvKey = getEnvKey();
   private session: StoredSession | null = loadStoredSession(this.env);
@@ -666,7 +676,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       status: {
         connected: false,
         mode: "cloud",
-        version: "0.1.0-beta.9",
+        version: "0.1.0-beta.10",
         endpoint: "https://relay.hansonhub.dev/mcp",
         paused: false,
         telemetryEnabled: true,
@@ -1024,7 +1034,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       status: {
         connected: portalNodes.some((node) => node.status === "online"),
         mode: "cloud",
-        version: "0.1.0-beta.9",
+        version: "0.1.0-beta.10",
         endpoint: "https://relay.hansonhub.dev/mcp",
         paused: account.nodes_paused === true,
         telemetryEnabled: account.telemetry_enabled !== false,

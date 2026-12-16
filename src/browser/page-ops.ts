@@ -1,3 +1,5 @@
+import { deliver,resolveDestination } from "./delivery";
+import { snapshotRefs, resolveRef } from "./element-refs";
 import type { ElementHandle, Page } from "playwright-core";
 import {
   HansonError,
@@ -20,7 +22,7 @@ import {
   type SessionStatusResult,
 } from "../contracts";
 import type { BlockedRequestRecord } from "./interceptor";
-import { startDownloadJob } from "./download-jobs";
+import { registerActiveDownload, startDownloadJob } from "./download-jobs";
 import { resolveStagedUploadFile, saveCapturedDownload } from "./staging";
 import type { OwnedClientTab } from "./tab-manager";
 
@@ -168,6 +170,7 @@ function safeCanonicalOrigin(url: string): string | null {
  */
 function summarizeActionTarget(action: InteractAction): string {
   const selectorSnippet = action.selector.trim().slice(0, 120);
+  if (action.type === "capture_download") return "Download to "+(action.destination??"local staging")+" via "+selectorSnippet;
   if (action.type === "press" && action.key) {
     return `${action.type}(${selectorSnippet}, key=${action.key.slice(0, 32)})`;
   }
@@ -836,12 +839,17 @@ export async function readPage(params: {
   const { value: title } = truncateText(rawTitle.trim(), MAX_TITLE_CHARS);
 
   // Bound innerText transfer inside the browser context to avoid serializing huge DOM trees over CDP.
-  const rawText = await retryOnContextDestroyed(targetPage, () =>
+  const extractText = () => retryOnContextDestroyed(targetPage, () =>
     targetPage.evaluate(
       (limit: number) => (document.body?.innerText ?? "").trim().slice(0, limit + 1),
       maxTextChars
     )
   ).catch(() => "");
+  let rawText = await extractText();
+  if (!rawText) {
+    await new Promise(resolve => setTimeout(resolve,250));
+    rawText = await extractText();
+  }
   const textSlice = truncateText(rawText, maxTextChars);
 
   let accessibilitySnapshot: string | null = null;
@@ -873,6 +881,10 @@ export async function readPage(params: {
     origin,
     title,
     authStatus,
+    refs: await snapshotRefs(targetPage, url => policy.evaluateNavigation(clientId, profileId, url).allowed),
+    classification: !rawText && interceptor.getRecentBlocked().some(r => !["image","font","stylesheet"].includes(r.resourceType))
+      ? "blocked_companion" : authStatus === "needs_reauth" ? "sign_in_wall" :
+        !rawText && !accessibilitySnapshot ? "empty_dom" : "ready",
     text: textSlice.value,
     accessibilitySnapshot,
     truncated: textSlice.truncated || snapshotTruncated,
@@ -1212,6 +1224,20 @@ async function resolveInteractionTarget(
   actionType: InteractActionType,
   timeoutMs: number
 ): Promise<{ handle: TargetHandle; targetUrl: string }> {
+  if (/^@e[0-9]+$/.test(selector)) {
+    const resolved = await resolveRef(page, selector);
+    if (actionType !== "upload_file") {
+      const visible = await resolved.handle.isVisible().catch(() => false);
+      if (!visible) {
+        throw new HansonError(
+          "ELEMENT_NOT_INTERACTABLE",
+          "Target element is hidden or not visible in the current viewport",
+          { actionType, reasonCode: "ELEMENT_HIDDEN" }
+        );
+      }
+    }
+    return resolved;
+  }
   const locator = page.locator(selector);
   let matchCount = await locator.count().catch(() => 0);
 
@@ -1348,7 +1374,7 @@ function enforceInteractionPolicy(params: {
   const targetHash = policy.hashActionTarget(
     action.type,
     action.selector,
-    targetValue,
+    action.type==="capture_download" ? action.destinationBinding : targetValue,
     action.key ?? action.dialogAction
   );
 
@@ -1734,7 +1760,7 @@ export async function executeInteraction(params: {
       resolvedUploads,
     });
   } finally {
-    await handle.dispose().catch(() => {});
+    if (!action.selector.startsWith("@e")) await handle.dispose().catch(() => {});
   }
 }
 
@@ -1790,9 +1816,17 @@ async function authorizeAndDispatch(params: {
     }
   }
 
+  const target = await handle.evaluate(el => [el.id, el.getAttribute("name"), el.getAttribute("aria-label"),
+    el.tagName === "BUTTON" ? el.textContent?.slice(0,100) : ""].join(" ")).catch(() => "");
+  const destination=action.type==="capture_download" && action.destination && homeDir
+    ? resolveDestination(homeDir,action.destination,profileId,clientId,currentOrigin) : undefined;
+  if (destination) effectiveAction={...effectiveAction,destinationBinding:JSON.stringify(destination)};
+  const implicitSubmit=(action.type==="click" || (action.type==="press" && (action.key??action.value??"Enter")==="Enter")) &&
+    await handle.evaluate(el=>el instanceof HTMLButtonElement || el instanceof HTMLInputElement
+      ? !!el.form && (el.type==="submit" || el.type==="image" || el.type==="text") : false).catch(()=>false);
   const sensitiveCategory = detectSensitiveActionCategory(
     effectiveAction.type,
-    effectiveAction.selector
+    effectiveAction.selector + " " + target
   );
   const { reasonCode } = enforceInteractionPolicy({
     policy,
@@ -1803,7 +1837,7 @@ async function authorizeAndDispatch(params: {
     currentOrigin,
     action: effectiveAction,
     dashboardBaseUrl,
-    actionCategory: sensitiveCategory,
+    actionCategory: sensitiveCategory ?? (implicitSubmit ? "submit" : undefined),
   });
 
   interceptor.clearLastBlocked();
@@ -1811,6 +1845,8 @@ async function authorizeAndDispatch(params: {
   let downloadReceipt: InteractResult["downloadReceipt"];
   let uploadReceipt: InteractResult["uploadReceipt"];
 
+  const dispatch = store?.recovery?.begin(profileId,clientId,currentOrigin);
+  const complete = () => { if (dispatch) store?.recovery?.finish(profileId,dispatch); };
   try {
     switch (effectiveAction.type) {
       case "click":
@@ -1857,6 +1893,12 @@ async function authorizeAndDispatch(params: {
           )
           .catch(() => false);
 
+        const checkUpload=()=>{
+          if (!store?.getProfile(profileId)?.stagingEnabled || store.getPaused() || store.recovery?.state(profileId).paused ||
+              !policy.evaluateNavigation(clientId,profileId,currentOrigin).allowed)
+            throw new HansonError("FEATURE_DISABLED","Upload revoked.");
+        };
+        checkUpload();
         if (isFileInput) {
           await handle.setInputFiles(filePayload);
           uploadReceipt = {
@@ -1880,6 +1922,7 @@ async function authorizeAndDispatch(params: {
             targetPage.waitForEvent("filechooser", { timeout: timeoutMs }),
             handle.click({ timeout: timeoutMs }),
           ]);
+          checkUpload();
           await chooser.setFiles(filePayload);
           uploadReceipt = {
             files: resolvedUploads.map(({ stagingRelativePath, bytes }) => ({
@@ -1895,6 +1938,22 @@ async function authorizeAndDispatch(params: {
         if (!homeDir) {
           throw new HansonError("INTERNAL_ERROR", "Staging home directory is not configured");
         }
+        // Fail closed before clicking if the target link directly points to an unapproved origin.
+        const directHref = await handle
+          .evaluate((el) => {
+            const anchor = el instanceof HTMLAnchorElement ? el : el.closest("a[href]");
+            return anchor instanceof HTMLAnchorElement ? anchor.href : "";
+          })
+          .catch(() => "");
+        if (/^https?:\/\//i.test(directHref)) {
+          const hrefDecision = policy.evaluateNavigation(clientId, profileId, directHref);
+          if (!hrefDecision.allowed) {
+            throw new HansonError("ORIGIN_NOT_ALLOWED", "Download origin blocked", {
+              origin: hrefDecision.origin,
+              reasonCode: hrefDecision.reasonCode,
+            });
+          }
+        }
         const owner = { homeDir, clientId, profileId, origin: currentOrigin };
         const capture = interceptor.armDownloadCapture(timeoutMs, effectiveAction.maxBytes);
         // The tab stays serialized through the click. Only the transfer may outlive the call.
@@ -1902,27 +1961,45 @@ async function authorizeAndDispatch(params: {
           signal.addEventListener("abort", capture.disarm, { once: true });
           try {
             const download = await capture.promise;
-            return await saveCapturedDownload({
+            const authorized = () => store?.getProfile(profileId)?.stagingEnabled === true &&
+              !store.getPaused() && !store.recovery?.state(profileId).paused &&
+              policy.evaluateNavigation(clientId, profileId, currentOrigin).allowed;
+            const receipt=await saveCapturedDownload({
               ...owner, download, signal, maxBytes: effectiveAction.maxBytes,
-              stillAuthorized: () => store?.getProfile(profileId)?.stagingEnabled === true &&
-                !store.getPaused() && policy.evaluateNavigation(clientId, profileId, currentOrigin).allowed,
+              stillAuthorized:authorized,
             });
+            if(!destination)return receipt;
+            const delivery=await deliver(homeDir,receipt,destination,signal,authorized);
+            return {...receipt,delivery};
           } finally {
             signal.removeEventListener("abort", capture.disarm);
             capture.disarm();
           }
         };
         try {
+          // The cache command must reach CDP before a repeated download can dispatch.
+          void capture.promise.catch(()=>{});
+          await capture.ready;
+          if(!store?.getProfile(profileId)?.stagingEnabled || store.getPaused() || store.recovery?.state(profileId).paused)
+            throw new HansonError("FEATURE_DISABLED","Capture revoked.");
           if (effectiveAction.async) {
             const downloadId = startDownloadJob(owner, transfer);
             await handle.click({ timeout: timeoutMs, noWaitAfter: true });
+            complete();
             return { status: "executed", executed: true, url: currentUrl, origin: currentOrigin,
               message: "Poll read_staged_file with this downloadId.", downloadId, reasonCode };
           }
-          [downloadReceipt] = await Promise.all([
-            transfer(AbortSignal.timeout(120_000)),
-            handle.click({ timeout: timeoutMs, noWaitAfter: true }),
-          ]);
+          const controller = new AbortController();
+          const unregister = registerActiveDownload(owner, controller);
+          const syncSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(120_000)]);
+          try {
+            [downloadReceipt] = await Promise.all([
+              transfer(syncSignal),
+              handle.click({ timeout: timeoutMs, noWaitAfter: true }),
+            ]);
+          } finally {
+            unregister();
+          }
         } catch (err) {
           void capture.promise.catch(() => {});
           capture.disarm();
@@ -1937,18 +2014,25 @@ async function authorizeAndDispatch(params: {
     }
   } catch (err) {
     if (isHansonError(err)) {
+      if (err.code!=="UNKNOWN_OUTCOME") complete();
       throw err;
     }
     const blocked = interceptor.getLastBlocked();
     if (blocked) {
+      complete();
       throw new HansonError("ORIGIN_NOT_ALLOWED", "Interaction triggered a blocked origin request", {
         origin: blocked.origin,
         reasonCode: blocked.reasonCode,
       });
     }
+    if (targetPage.isClosed() || /disconnected|target closed|browser has been closed|timeout/i.test(String(err))) {
+      throw new HansonError("UNKNOWN_OUTCOME","Check the page before retrying.",{operationId:dispatch ?? null});
+    }
+    complete();
     throw classifyPlaywrightInteractionError(err, currentOrigin, effectiveAction.type);
   }
 
+  complete();
   // Re-verify the active page origin after the interaction completes.
   const finalUrl = targetPage.url();
   const finalOrigin = safeCanonicalOrigin(finalUrl);

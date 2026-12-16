@@ -1,3 +1,4 @@
+import {resolveControls} from "../contracts/controls";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -238,8 +239,14 @@ export class DaemonServer implements IDaemonServer {
     return this.cloudSyncCoordinator ? this.cloudSyncCoordinator.getStatus() : null;
   }
 
+  private activeJob=false;
+  private unwatchControls?:()=>void;
   private syncKeepAwake(): void {
-    this.keepAwake.sync(this.store.getKeepAwake(), this.store.getPaused());
+    const state=this.store.controls?.read().controls;
+    const mode=state && resolveControls(state).awake;
+    const enabled=mode==="always" || (mode==="job" && this.activeJob) ||
+      (!state?.hub.awake && !state?.node.awake && this.store.getKeepAwake());
+    this.keepAwake.sync(enabled,this.store.getPaused());
   }
 
   public async start(): Promise<void> {
@@ -247,6 +254,8 @@ export class DaemonServer implements IDaemonServer {
       return;
     }
 
+    this.browser.onActivity=active=>{this.activeJob=active;this.syncKeepAwake();};
+    this.unwatchControls=this.store.controls?.subscribe(()=>this.syncKeepAwake());
     this.startedAt = new Date().toISOString();
     this.store.pruneExpiredRequests?.(14);
     if (this.store.pruneExpiredRequests) {
@@ -479,6 +488,8 @@ export class DaemonServer implements IDaemonServer {
           await this.browser.detachAll();
         }
       } finally {
+        this.unwatchControls?.();
+        this.browser.onActivity=undefined;
         this.keepAwake.release();
         this.stoppingPromise = null;
       }

@@ -147,7 +147,7 @@ describe("relay contracts and config parsing", () => {
   });
 
   test("validates discriminated relay frames and keeps RelayStatusSummary strictly secret-free", () => {
-    expect(RELAY_MAX_BODY_BYTES).toBe(8 * 1024 * 1024);
+    expect(RELAY_MAX_BODY_BYTES).toBe(1024 * 1024);
 
     const requestFrame = RelayFrameSchema.parse({
       type: "mcp_request",

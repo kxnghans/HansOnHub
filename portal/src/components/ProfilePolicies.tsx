@@ -78,7 +78,7 @@ export interface ProfilePoliciesProps {
     options?: { useWildcard?: boolean }
   ) => void;
   onDecideBlockedOrigin: (item: PortalBlockedOrigin, mode: "allow" | "approve" | "deny") => void;
-  onDecideApproval: (approvalId: string, decision: "approved" | "denied") => Promise<void>;
+  onDecideApproval: (approvalId: string, decision: "approved" | "denied", remember?: boolean) => Promise<void>;
   onOpenAddSite: (profileKey: string) => void;
 }
 
@@ -195,11 +195,11 @@ function renderInlineStatus(state: "saving" | "saved" | undefined) {
 }
 
 function formatResourceTypesLabel(types: string[]): string {
-  if (types.length === 0) return "asset";
-  return types
-    .slice(0, 2)
-    .map((t) => t.replace(/_/g, " "))
-    .join(" · ");
+  const groups=[];
+  if(types.some(t=>["image","font","stylesheet"].includes(t)))groups.push("Static assets");
+  if(types.some(t=>["script","xhr","fetch"].includes(t)))groups.push("Scripts and requests");
+  if(types.includes("document"))groups.push("Sign-in or consent page");
+  return groups.join(" / ")||"Other resource";
 }
 
 /* Embedded Policies & Approvals panel scoped directly to the active selected profile. */
@@ -293,6 +293,9 @@ export function ProfilePolicies({
     const key = makeBlockedKey(item);
     const focusId = `blocked:${key}`;
     const resolved = resolvedBlocked[key];
+    const wildcard=item.resourceTypes?.includes("document")?deriveWildcardBaseOrigin(item.origin):null;
+    const sameSite=wildcard && siteRows.some(row=>row.clientIds.includes(item.clientId) &&
+      deriveWildcardBaseOrigin(row.origin)===wildcard && row.origin!==item.origin);
 
     return (
       <div
@@ -319,6 +322,8 @@ export function ProfilePolicies({
                 {formatResourceTypesLabel(item.resourceTypes ?? [])}
               </span>
             )}
+            {sameSite&&wildcard&&<button className="btn-secondary btn-sm" onClick={()=>
+              onDecideBlockedOrigin({...item,origin:wildcard},"approve")}>Include {formatSiteDisplayHost(wildcard)} subdomains</button>}
             <span className="badge is-muted">Blocked {item.count}×</span>
           </div>
         </div>
@@ -437,7 +442,7 @@ export function ProfilePolicies({
                       {expiry && <span className="muted-tag">{expiry}</span>}
                     </div>
                     <p className="pending-reason">
-                      {formatClientName(item.clientId)}: {item.targetSummary}
+                      Allow this workflow for {formatClientName(item.clientId)} on {item.profileId}? {item.targetSummary}
                     </p>
                   </div>
 
@@ -456,8 +461,12 @@ export function ProfilePolicies({
                       disabled={isWorking}
                       onClick={() => void onDecideApproval(item.id, "approved")}
                     >
-                      Approve once
+                      This run only
                     </button>
+                    {mode==="local" && ["capture_download","upload_file","select","fill"].includes(item.actionType) &&
+                      !item.targetSummary.includes("[redacted]") && !item.targetSummary.includes("@e") &&
+                      <button className="btn-secondary btn-sm" disabled={isWorking}
+                        onClick={()=>void onDecideApproval(item.id,"approved",true)}>Remember this workflow</button>}
                   </div>
                 </div>
               );

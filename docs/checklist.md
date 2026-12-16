@@ -4,6 +4,10 @@ Canonical gap analysis and proposed mitigations live in [project review and open
 
 ## Summary of All Completed Milestones
 
+- beta.10 inherited controls, revision conflicts, scoped export approval, verified local handoff, resource-only access, stale references and SQLite recovery after a lost response passed local regression checks. Guest Portal settings persisted across reload at mobile, tablet and desktop sizes.
+
+- beta.10 local MCP tier checks, cached Advanced denial and bounded site grants passed the server tests. Browser recovery and element references passed the initial regression suite.
+
 - **Local runtime, SSRF guardrails, tiered permissions, and browser hardening (`HH-01`, `HH-05`, `HH-09`, `HH-10`, `HH-14`, `HH-16`, `HH-17`, `HH-19` through `HH-22`)**: Shipped `hansonhub` CLI, loopback `DaemonServer` (`DAEMON_VERSION` from `package.json`), v2 `bun:sqlite` store with idempotent migrations, default SSRF hard-blocking (`SSRF_BLOCKED` + opt-in `HANSONHUB_ALLOW_LOOPBACK_ORIGINS=1`), tiered `Auto`/`Ask`/`Block` per-domain and per-action rules with `password_change`/`account_delete` hard-blocks and non-escalation invariant, `None`/`Some`/`All non-protected` client scopes, `Protected` lock and `Locked`/`Open Browsing` profile modes, curated SPA companion presets, empty `list_profiles` grant hint, `token rotate`, `pause [--resume]` global kill switch (`NODES_PAUSED`), 1-command BYO tunnel wrappers (`up --tunnel tailscale|cloudflared|ngrok` and `--public-url`), `doctor --fix` and `status` `/health` probing with legacy `workers.dev` migration and cloud sync-gap warnings, opt-in per-profile `autoLaunch`, upfront `ELEMENT_NOT_INTERACTABLE`/`SELECTOR_AMBIGUOUS` diagnostics, SPA settle retry and blocked-auth shell `needs_reauth` detection, CDP `Storage.clearDataForOrigin` (`profile clear-cookies`), unlink-safe unmanaged Chrome attach (`profile attach`), sandboxed local staging (`HANSONHUB_HOME/staging/` with `upload_file`, header-stage size rejection, and `capture_download` SHA-256 receipts), native JS dialogs, waits, and policy-scoped popups. Verified with 165 unit tests (2,257 assertions across 34 files) in `HansOnHub`, 19 tests (337 assertions across 4 files) in `hansonhub-cloud`, 2 real-Chromium E2E tests (243 assertions), strict TypeScript checks, `dist/hansonhub.exe`, and `npm pack --dry-run`.
 - **Multi-tenant Cloudflare relay, Supabase `0001` through `0007` wire contracts, and npm OIDC release (`HH-02` through `HH-04`, `HH-06`, `HH-07`, `HH-11` through `HH-15`, `HH-18`, `HH-25` through `HH-30`)**: Deployed custom domains `https://hansonhub.dev` and `https://relay.hansonhub.dev` (zero-retention SQLite Durable Objects relay with WebSocket Hibernation); live-verified `/health` baseline latency (`24ms` min, `35ms` p50, `48ms` p90, `57ms` p95, `364ms` cold max), RFC 8414 fragment-free `https://hansonhub.dev/oauth`, and HTTP `200` SPA fallback; shipped revocable node-secret `sync_paired_node` surviving browser token expiry and daemon restart (`HH-26`), independent local vs. hosted pause flags (`HH-27`), idempotent `reserve_relay_usage` / `release_rejected_relay_usage` accounting (`HH-28`), local per-action block preservation on hosted edits (`HH-29`), version-pinned `npx` MCP onboarding (`HH-25`), and shared release preflight + clean-install checks (`HH-30`); linked npm Trusted Publishing OIDC and shipped `@hansonhub/cli@0.1.0-beta.2` on npm with Sigstore provenance plus cross-OS GitHub Release binaries and `SHA256SUMS.txt`.
 - **Open-core 2-repo split, canonical agent skill, and launch guides (`HH-08`, `HH-23`, `HH-24`)**: Established the clean MIT (`kxnghans/HansOnHub`) vs. commercial (`kxnghans/hansonhub-cloud`) repository split with zero-raw-color ESLint enforcement across both repos, shipped [skills/hansonhub/SKILL.md](../skills/hansonhub/SKILL.md) for `npx skills add kxnghans/HansOnHub`, and published [Hybrid Always-On VPS + Tailscale Exit Node](../guides/hybrid-vps-tailscale.md) and [T3 Code setup](../guides/t3-code-setup.md) guides in `guides/`.
@@ -15,6 +19,13 @@ Canonical gap analysis and proposed mitigations live in [project review and open
 ---
 
 ## Active Roadmap: To-Do Items
+
+### Phase 0.1: beta.10
+
+- [ ] Live cross-client takeover, crash reconciliation and relay disconnect verification.
+- [ ] Scoped workflows, file handoff and local vault pilot.
+- [ ] Tier enforcement, inherited controls, companion review and first-task onboarding.
+- [ ] Live gates: fresh OAuth refresh, authenticated refs, expired-login takeover, media export, Workday stop, interrupted write, revocation across clients, file delivery and vault autofill.
 
 ### Phase 1: Pre-Launch Blockers (Live OAuth Verification and Relay Benchmarks)
 
