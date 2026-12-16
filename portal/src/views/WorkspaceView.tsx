@@ -42,17 +42,17 @@ import {
   type ResolvedSettingEntry,
 } from "../utils/workspace";
 import { PortalIcon, type IconName } from "../components/Icons";
-import { AgentSiteControl } from "../components/AgentSiteControl";
+import { ScopedControls } from "../components/ScopedControls";
 import { OperatorPassCard } from "../components/OperatorPassCard";
 import { ProfilePolicies, type SiteCustomizePayload } from "../components/ProfilePolicies";
 import { SegmentedControl, type SegmentedOption } from "../components/SegmentedControl";
 import { SiteFavicon } from "../components/SiteFavicon";
 
 interface WorkspaceViewProps {
+  adapter: import("../types").PortalAdapter;
   mode: PortalMode;
   account: PortalAccountInfo;
   status: PortalStatusSummary;
-  hubControls: PortalHubControls;
   nodes: PortalNode[];
   profiles: PortalProfile[];
   profileDomains: PortalProfileDomain[];
@@ -72,7 +72,6 @@ interface WorkspaceViewProps {
   nowTick: number;
   highlightId: string | null;
   optimisticSiteModes: Record<string, "allow" | "approve" | "deny">;
-  optimisticHubControls: Partial<PortalHubControls>;
   rowSaveStates: Record<string, "saving" | "saved">;
   resolvedProposals: Record<string, ResolvedProposalEntry>;
   resolvedSettings: Record<string, ResolvedSettingEntry>;
@@ -98,12 +97,7 @@ interface WorkspaceViewProps {
   ) => void;
   onDecideSettingProposal: (proposal: PortalSettingProposal, decision: "approved" | "denied") => void;
   onDecideBlockedOrigin: (item: PortalBlockedOrigin, mode: "allow" | "approve" | "deny") => void;
-  onDecideApproval: (approvalId: string, decision: "approved" | "denied") => Promise<void>;
-  onToggleHubControl: (
-    field: Exclude<keyof PortalHubControls, "agentAutoApproveExpiresAt">,
-    nextValue: boolean,
-    expiry?: string | null
-  ) => void;
+  onDecideApproval: (approvalId: string, decision: "approved" | "denied", remember?: boolean) => Promise<void>;
   onTogglePause: () => void;
   onOpenAddSite: (profileKey: string) => void;
   onOpenAddRule: () => void;
@@ -198,7 +192,7 @@ export function WorkspaceView({
   mode,
   account,
   status,
-  hubControls,
+  adapter,
   nodes,
   profiles,
   profileDomains,
@@ -218,7 +212,6 @@ export function WorkspaceView({
   nowTick,
   highlightId,
   optimisticSiteModes,
-  optimisticHubControls,
   rowSaveStates,
   resolvedProposals,
   resolvedSettings,
@@ -231,7 +224,6 @@ export function WorkspaceView({
   onDecideSettingProposal,
   onDecideBlockedOrigin,
   onDecideApproval,
-  onToggleHubControl,
   onTogglePause,
   onOpenAddSite,
   onOpenAddRule,
@@ -247,7 +239,6 @@ export function WorkspaceView({
   const [cmdVariant, setCmdVariant] = useState<"pair" | "npx">("pair");
   const [levelFilter, setLevelFilter] = useState<CascadeLevel | "all">("all");
   const [auditFilter, setAuditFilter] = useState<"all" | "allowed" | "pending" | "blocked">("all");
-  const [expandedSwitchProposalId, setExpandedSwitchProposalId] = useState<string | null>(null);
   const [previewModes, setPreviewModes] = useState<Record<string, "allow" | "approve" | "deny">>(
     () => Object.fromEntries(SAMPLE_PREVIEW_SITES.map((item) => [item.origin, item.defaultMode]))
   );
@@ -940,40 +931,14 @@ export function WorkspaceView({
     );
   }
 
-  const controls = { ...hubControls, ...optimisticHubControls };
-
   const autoLaunchProp = ownershipBuckets.hubSettingProposals.get("autoLaunch");
   const fileStagingProp = ownershipBuckets.hubSettingProposals.get("fileStaging");
   const keepAwakeProp = ownershipBuckets.hubSettingProposals.get("keepAwake");
 
-  const renderHubProposalBadge = (prop: PortalSettingProposal | undefined) => {
-    if (!prop) return null;
-    const resolved = resolvedSettings[prop.id];
-    if (resolved) {
-      return renderInlineStatus(resolved.state);
-    }
-    const isExpanded =
-      expandedSwitchProposalId === prop.id || highlightId === `setting:${prop.id}`;
-    return (
-      <button
-        type="button"
-        className="switch-proposal-pill"
-        aria-expanded={isExpanded}
-        onClick={() =>
-          setExpandedSwitchProposalId((prev) => (prev === prop.id ? null : prop.id))
-        }
-      >
-        <span>Requested {prop.requestedValue ? "On" : "Off"}</span>
-        <PortalIcon name="chevronDown" size={11} />
-      </button>
-    );
-  };
-
   const activeHubSwitchProps = [autoLaunchProp, fileStagingProp, keepAwakeProp].filter(
     (p): p is PortalSettingProposal =>
       Boolean(p) &&
-      !resolvedSettings[p!.id] &&
-      (expandedSwitchProposalId === p!.id || highlightId === `setting:${p!.id}`)
+      !resolvedSettings[p!.id]
   );
 
   return (
@@ -993,89 +958,12 @@ export function WorkspaceView({
         <div className="hub-controls-head">
           <div className="hub-controls-title">
             <strong>Hub controls</strong>
-            <span className="muted-tag">Applies across all machines and profiles</span>
+            <span className="muted-tag">Choose a scope to review effective access</span>
           </div>
         </div>
 
-        <div className="hub-controls-grid">
-          <div className="quick-control-item">
-            <button
-              type="button"
-              role="switch"
-              aria-checked={controls.autoLaunch}
-              className={controls.autoLaunch ? "control-switch is-on" : "control-switch"}
-              title="Open Chrome automatically when an authorized client navigates a profile"
-              onClick={() => onToggleHubControl("autoLaunch", !controls.autoLaunch)}
-            >
-              <span className="control-switch-label">Auto-launch</span>
-              <span className="control-switch-track" aria-hidden="true">
-                <span className="control-switch-thumb" />
-              </span>
-            </button>
-            {renderInlineStatus(rowSaveStates["hub:autoLaunch"])}
-            {renderHubProposalBadge(autoLaunchProp)}
-          </div>
-
-          <div className="quick-control-item">
-            <button
-              type="button"
-              role="switch"
-              aria-checked={controls.headlessMode}
-              className={controls.headlessMode ? "control-switch is-on" : "control-switch"}
-              title="Run auto-launched browsers invisibly in the background (manual launches stay visible for sign-ins)"
-              onClick={() => onToggleHubControl("headlessMode", !controls.headlessMode)}
-            >
-              <span className="control-switch-label">Headless mode</span>
-              <span className="control-switch-track" aria-hidden="true">
-                <span className="control-switch-thumb" />
-              </span>
-            </button>
-            {renderInlineStatus(rowSaveStates["hub:headlessMode"])}
-          </div>
-
-          <div className="quick-control-item">
-            <button
-              type="button"
-              role="switch"
-              aria-checked={controls.fileStaging}
-              className={controls.fileStaging ? "control-switch is-on" : "control-switch"}
-              title="Allow sandboxed file uploads and downloads across profiles"
-              onClick={() => onToggleHubControl("fileStaging", !controls.fileStaging)}
-            >
-              <span className="control-switch-label">File staging</span>
-              <span className="control-switch-track" aria-hidden="true">
-                <span className="control-switch-thumb" />
-              </span>
-            </button>
-            {renderInlineStatus(rowSaveStates["hub:fileStaging"])}
-            {renderHubProposalBadge(fileStagingProp)}
-          </div>
-
-          <div className="quick-control-item">
-            <button
-              type="button"
-              role="switch"
-              aria-checked={controls.keepAwake}
-              className={controls.keepAwake ? "control-switch is-on" : "control-switch"}
-              title="Prevent idle sleep while active and release automatically when paused"
-              onClick={() => onToggleHubControl("keepAwake", !controls.keepAwake)}
-            >
-              <span className="control-switch-label">Keep awake</span>
-              <span className="control-switch-track" aria-hidden="true">
-                <span className="control-switch-thumb" />
-              </span>
-            </button>
-            {renderInlineStatus(rowSaveStates["hub:keepAwake"])}
-            {renderHubProposalBadge(keepAwakeProp)}
-          </div>
-
-          <AgentSiteControl
-            controls={controls}
-            paused={status.paused}
-            saving={rowSaveStates["hub:agentAutoApprove"] === "saving"}
-            onChange={(enabled, until) => onToggleHubControl("agentAutoApprove", enabled, until)}
-          />
-
+        <div className="hub-controls-body">
+          <ScopedControls {...{adapter,nodes,profiles,clients,policies,cascadeRules,status}} refresh={onRefresh}/>
           <div className="quick-control-item pause-control">
             <button
               type="button"
@@ -1148,8 +1036,8 @@ export function WorkspaceView({
               : isOnline
                 ? "Online"
                 : node?.lastSeenAt
-                  ? `Offline · ${formatRelativeTime(node.lastSeenAt)}`
-                  : "Offline";
+                  ? `Node offline · ${formatRelativeTime(node.lastSeenAt)}`
+                  : "Node offline";
 
             return (
               <article
@@ -1227,6 +1115,13 @@ export function WorkspaceView({
                               <span>{profile.name}</span>
                               {profile.isProtected && (
                                 <PortalIcon name="lock" size={12} className="muted-icon" />
+                              )}
+                              {profile.recovery?.pending ? (
+                                <span className="badge is-warn">Unknown outcome</span>
+                              ) : (profile.recovery?.paused ||
+                                  profile.healthStatus === "waiting_for_login" ||
+                                  profile.healthStatus === "needs_reauth") && (
+                                <span className="badge is-warn">Waiting for login</span>
                               )}
                             </span>
                             <span className="node-profile-counts tabular-nums">

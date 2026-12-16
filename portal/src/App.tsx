@@ -4,10 +4,10 @@ import type {
   CascadeLevel,
   ClientScopeMode,
   CloudEnvKey,
+  ControlState,
   PermissionTier,
   PortalAdapter,
   PortalBlockedOrigin,
-  PortalHubControls,
   PortalOriginPolicy,
   PortalPage,
   PortalPolicyProposal,
@@ -172,7 +172,6 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     Record<string, ResolvedBlockedEntry>
   >({});
   const [decidingApprovals, setDecidingApprovals] = useState<Record<string, boolean>>({});
-  const [optimisticHubControls, setOptimisticHubControls] = useState<Partial<PortalHubControls>>({});
 
   // Per-key serialized save queues so rapid edits on one row never race or freeze other rows.
   const saveQueuesRef = useRef<Map<string, Promise<void>>>(new Map());
@@ -204,7 +203,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
 
   /* Open Quick Setup once for brand-new cloud sign-ups without stalling established accounts. */
   useEffect(() => {
-    if (adapter.mode !== "cloud" || loading || snapshot.auth.requiresSignIn) return;
+    if (loading || snapshot.auth.requiresSignIn) return;
     const accountId = snapshot.account.id;
     if (!accountId || wizardCheckedAccountRef.current === accountId) return;
     wizardCheckedAccountRef.current = accountId;
@@ -218,7 +217,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     if (seen) return;
 
     const needsSetup =
-      snapshot.nodes.length === 0 || !snapshot.account.displayName.trim();
+      snapshot.nodes.length === 0 || snapshot.profiles.length === 0 || !snapshot.account.displayName.trim();
     if (needsSetup) {
       setSetupWizardOpen(true);
     } else {
@@ -668,7 +667,6 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
   const resetIdentityUiState = useCallback(() => {
     clearResolvedPending();
     setOptimisticSiteModes({});
-    setOptimisticHubControls({});
     setRowSaveStates({});
     setSelectedProfileKey("");
     manualProfileRef.current = false;
@@ -1008,7 +1006,29 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
 
       enqueueKeyedSave(queueKey, async (token) => {
         try {
-          await adapter.grantOrigin({
+          const resources=(item.resourceTypes??[]).filter((r):r is "image"|"stylesheet"|"font"|"script"|"xhr"|"fetch" =>
+            ["image","stylesheet","font","script","xhr","fetch"].includes(r));
+          if (resources.length && !item.resourceTypes?.includes("document") && item.nodeId) {
+            if (!adapter.saveControls) throw new Error("Machine controls unavailable.");
+            const state: ControlState = (await adapter.readControls?.(item.nodeId)) ?? {
+              revision: 0,
+              controls: {
+                hub: {},
+                node: {},
+                advanced: [],
+                grants: [],
+                profiles: Object.fromEntries(
+                  snapshot.profiles
+                    .filter((p) => p.nodeId === item.nodeId)
+                    .map((p) => [p.id, { autoLaunch: !!p.autoLaunch, stagingEnabled: !!p.stagingEnabled }])
+                ),
+              },
+            };
+            const existing=(state.controls.companions??[]).filter(c=>c.clientId!==item.clientId||
+              c.profileId!==item.profileId||c.origin!==item.origin);
+            if(mode!=="deny")existing.push({clientId:item.clientId,profileId:item.profileId,origin:item.origin,resources});
+            await adapter.saveControls(item.nodeId,{...state,controls:{...state.controls,companions:existing}});
+          } else await adapter.grantOrigin({
             clientId: item.clientId,
             profileId: item.profileId,
             origin: item.origin,
@@ -1036,19 +1056,19 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
         }
       });
     },
-    [adapter, enqueueKeyedSave, refresh, showToast]
+    [adapter, enqueueKeyedSave, refresh, showToast, snapshot.profiles]
   );
 
   /* Live write approvals are final once executed and never offer Undo. */
   const handleDecideApproval = useCallback(
-    async (approvalId: string, decision: "approved" | "denied") => {
+    async (approvalId: string, decision: "approved" | "denied", remember?: boolean) => {
       userTouchedTabRef.current = true;
       setDecidingApprovals((prev) => ({ ...prev, [approvalId]: true }));
       try {
-        await adapter.decideApproval(approvalId, decision);
+        await adapter.decideApproval(approvalId, decision, remember);
         await refresh();
         showToast({
-          message: decision === "approved" ? "Write approved once" : "Write denied",
+          message: remember ? "Workflow remembered" : decision === "approved" ? "Write approved once" : "Write denied",
           tone: "good",
         });
       } catch (err) {
@@ -1063,52 +1083,6 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
       }
     },
     [adapter, refresh, showToast]
-  );
-
-  /* Queue the opt-in and its lifetime together so a stale response cannot extend access. */
-  const handleToggleHubControl = useCallback(
-    (field: Exclude<keyof PortalHubControls, "agentAutoApproveExpiresAt">, nextValue: boolean, expiry?: string | null) => {
-      const patch: Partial<PortalHubControls> = field === "agentAutoApprove"
-        ? { agentAutoApprove: nextValue, agentAutoApproveExpiresAt: expiry ?? null }
-        : { [field]: nextValue };
-      const badgeKey = `hub:${field}`;
-      const queueKey = `hub-ctrl::${field}`;
-
-      const clearPatch = (prev: Partial<PortalHubControls>) => {
-        const next = { ...prev };
-        delete next[field];
-        if (field === "agentAutoApprove") delete next.agentAutoApproveExpiresAt;
-        return next;
-      };
-      setOptimisticHubControls((prev) => ({ ...prev, ...patch }));
-      setRowSaveStates((prev) => ({ ...prev, [badgeKey]: "saving" }));
-
-      enqueueKeyedSave(queueKey, async (token) => {
-        try {
-          await adapter.setHubControls(patch);
-          if (saveTokensRef.current.get(queueKey) === token) {
-            setTransientSaved(badgeKey);
-            void refresh().then(() => {
-              if (saveTokensRef.current.get(queueKey) === token) {
-                setOptimisticHubControls(clearPatch);
-              }
-            });
-          }
-        } catch (err) {
-          if (saveTokensRef.current.get(queueKey) === token) {
-            setOptimisticHubControls(clearPatch);
-            setRowSaveStates((prev) => {
-              const next = { ...prev };
-              delete next[badgeKey];
-              return next;
-            });
-            showToast({ message: formatPortalError(err), tone: "danger" });
-            void refresh();
-          }
-        }
-      });
-    },
-    [adapter, enqueueKeyedSave, setTransientSaved, refresh, showToast]
   );
 
   const handleTogglePause = useCallback(() => {
@@ -1348,11 +1322,10 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
         ) : (
           <div key={activePage} className="page-transition">
             {activePage === "workspace" && (
-              <WorkspaceView
+              <WorkspaceView adapter={adapter}
                 mode={adapter.mode}
                 account={snapshot.account}
                 status={snapshot.status}
-                hubControls={snapshot.hubControls}
                 nodes={snapshot.nodes}
                 profiles={snapshot.profiles}
                 profileDomains={snapshot.profileDomains}
@@ -1372,7 +1345,6 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                 nowTick={nowTick}
                 highlightId={highlightId}
                 optimisticSiteModes={optimisticSiteModes}
-                optimisticHubControls={optimisticHubControls}
                 rowSaveStates={rowSaveStates}
                 resolvedProposals={resolvedProposals}
                 resolvedSettings={resolvedSettings}
@@ -1385,7 +1357,6 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                 onDecideSettingProposal={handleDecideSettingProposal}
                 onDecideBlockedOrigin={handleDecideBlockedOrigin}
                 onDecideApproval={handleDecideApproval}
-                onToggleHubControl={handleToggleHubControl}
                 onTogglePause={handleTogglePause}
                 onOpenAddSite={(profileKey) => setAddSiteProfileKey(profileKey)}
                 onOpenAddRule={() => setAddRuleOpen(true)}
@@ -1568,12 +1539,6 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
         profiles={snapshot.profiles}
         clients={snapshot.clients}
         defaultProfileKey={addSiteProfileKey ?? selectedProfileKey}
-        adapter={adapter}
-        onApplyPreset={(input) => runAction(
-          () => adapter.applyPreset(input),
-          "Applied " + input.preset.name,
-          { rethrow: true }
-        )}
         onSubmit={(input) =>
           runAction(
             async () => {
@@ -1634,33 +1599,9 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
         }
       />
 
-      <SetupWizardModal
-        open={setupWizardOpen}
-        mode={adapter.mode}
-        account={snapshot.account}
-        hubControls={snapshot.hubControls}
-        onSaveProfile={
-          adapter.updateAccountProfile
-            ? async (input) => {
-                await adapter.updateAccountProfile?.(input);
-                await refresh(true);
-              }
-            : undefined
-        }
-        onSaveHubControls={async (patch) => {
-          await adapter.setHubControls(patch);
-          await refresh(true);
-        }}
-        onComplete={() => {
-          markSetupWizardSeen(snapshot.account.id);
-          setSetupWizardOpen(false);
-          showToast({ message: "Setup complete", tone: "good" });
-        }}
-        onSkip={() => {
-          markSetupWizardSeen(snapshot.account.id);
-          setSetupWizardOpen(false);
-        }}
-      />
+      {setupWizardOpen && !connectModalOpen && <SetupWizardModal adapter={adapter} snapshot={snapshot}
+        connect={()=>setConnectModalOpen(true)} refresh={()=>refresh(true)}
+        close={()=>{markSetupWizardSeen(snapshot.account.id);setSetupWizardOpen(false);}}/>}
 
       {toast && (
         <div className={`toast-bar is-${toast.tone}`} role="status" aria-live="polite">

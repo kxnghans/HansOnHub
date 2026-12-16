@@ -829,9 +829,10 @@ describe("Admin REST extensions, pause kill-switch, token rotate, and unmanaged 
     for (const profileId of ["work", "vault"]) {
       store.upsertPolicy({ ...base, profileId, origin: "https://known.test", readAllowed: true, interactMode: "approve" });
     }
-    expect((await request("https://off.test")).status).toBe("pending");
+    expect((await request("https://off.test")).code).toBe("FEATURE_DISABLED");
     const expiry = new Date(Date.now() + 60_000).toISOString();
-    expect((await control({ agentAutoApprove: true, agentAutoApproveExpiresAt: expiry })).status).toBe(200);
+    const config=store.controls.read();
+    store.controls.save(config.revision,{...config.controls,advanced:[client.id],grants:[{...base,until:expiry,remaining:1}]});
     expect((await request("https://new.test", { profileId: "hidden" })).code).toBe("ORIGIN_NOT_ALLOWED");
     expect((await request("https://new.test", { profileId: "vault" })).code).toBe("FORBIDDEN");
     for (const origin of ["http://unsafe.test", "https://*.wild.test", "https://known.test"]) {
@@ -863,7 +864,7 @@ describe("Admin REST extensions, pause kill-switch, token rotate, and unmanaged 
     expect(store.getSettings().agentAutoApprove).toBe(false);
   });
 
-  it("applies wildcard presets atomically without renewing or widening existing grants", async () => {
+  it("rejects retired presets and keeps batch grants atomic", async () => {
     const { baseUrl, adminHeaders, store } = await startTestDaemon();
     const clientId = store.createClient("Preset").client.id;
     store.createProfile({ id: "work", name: "Work", userDataDir: "work" });
@@ -873,23 +874,11 @@ describe("Admin REST extensions, pause kill-switch, token rotate, and unmanaged 
     const response = await fetch(`${baseUrl}/api/policies/apply-preset`, {
       method: "POST", headers: adminHeaders, body: JSON.stringify({ ...base, presetId: "google-apps" }),
     });
-    expect(response.status).toBe(201);
-    expect(store.listPolicies()).toContainEqual(deny);
-    expect(store.listPolicies({ activeOnly: true }).map((row) => row.interactMode)).toEqual(["approve", "approve", "approve"]);
+    expect(response.ok).toBe(false);
+    expect(store.listPolicies()).toEqual([deny]);
     const row = { ...base, readAllowed: true, interactMode: "approve" as const };
     expect(() => store.applyPolicyPreset([{ ...row, origin: "https://first.test" }, { ...row, origin: "bad" }])).toThrow();
-    expect(store.listPolicies()).toHaveLength(4);
-
-    const second = store.createClient("Second").client.id;
-    const apply = (clientIds: string[]) => fetch(baseUrl + "/api/policies/apply-preset", {
-      method: "POST", headers: adminHeaders,
-      body: JSON.stringify({ clientIds, profileId: "work", presetId: "github-apps" }),
-    });
-    expect((await apply([second, "missing"])).ok).toBe(false);
-    expect(store.listPolicies({ clientId: second })).toHaveLength(0);
-    expect((await apply([clientId, second])).status).toBe(201);
-    expect(store.listPolicies({ clientId: second })).toHaveLength(3);
-    expect(store.listPolicies()).toHaveLength(10);
+    expect(store.listPolicies()).toEqual([deny]);
   });
 
   it("sources DAEMON_VERSION from package.json, supports token rotation, and enforces global pause kill-switch on MCP", async () => {
@@ -1013,10 +1002,8 @@ describe("Admin REST extensions, pause kill-switch, token rotate, and unmanaged 
     expect(presetsRes.status).toBe(200);
     const presetsJson = (await presetsRes.json()) as { presets: Array<{ id: string }> };
     const presetIds = presetsJson.presets.map((p) => p.id);
-    expect(presetIds).toContain("google-drive");
-    expect(presetIds).toContain("outlook-m365");
-    expect(presetIds).toContain("github");
-    expect(presetIds).toContain("notion");
+    expect(presetIds).toEqual([]);
+
 
     await fetch(`${baseUrl}/api/profiles`, {
       method: "POST",
@@ -1069,19 +1056,7 @@ describe("Admin REST extensions, pause kill-switch, token rotate, and unmanaged 
         interactMode: "approve",
       }),
     });
-    expect(applyPresetRes.status).toBe(201);
-    const applied = (await applyPresetRes.json()) as {
-      presetId: string;
-      policies: Array<{ origin: string; interactMode: string }>;
-    };
-    expect(applied.presetId).toBe("github");
-    expect(applied.policies.find((p) => p.origin === "https://github.com")?.interactMode).toBe(
-      "approve"
-    );
-    expect(applied.policies.find((p) => p.origin === "https://api.github.com")?.interactMode).toBe(
-      "deny"
-    );
-
+    expect(applyPresetRes.ok).toBe(false);
     await browser.launchProfile("main");
     const clearCookiesRes = await fetch(`${baseUrl}/api/profiles/main/clear-cookies`, {
       method: "POST",

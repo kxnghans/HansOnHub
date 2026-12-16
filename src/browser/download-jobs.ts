@@ -13,7 +13,17 @@ type CaptureStatus =
   | { status: "completed"; downloadReceipt: DownloadReceipt }
   | { status: "failed"; reasonCode: string; origin?: string };
 
-const jobs = new Map<string, { owner: CaptureOwner; result: CaptureStatus }>();
+const jobs = new Map<string, { owner: CaptureOwner; controller: AbortController; result: CaptureStatus }>();
+const activeTransfers = new Set<{ owner: CaptureOwner; controller: AbortController }>();
+
+/** Register an in-flight synchronous capture so pause, takeover, or policy revocation aborts it immediately. */
+export function registerActiveDownload(owner: CaptureOwner, controller: AbortController): () => void {
+  const entry = { owner, controller };
+  activeTransfers.add(entry);
+  return () => {
+    activeTransfers.delete(entry);
+  };
+}
 
 /** Bound concurrent transfers and retained receipts independently of MCP session lifetime. */
 export function startDownloadJob(
@@ -27,15 +37,17 @@ export function startDownloadJob(
     throw new HansonError("FORBIDDEN", "Download capture capacity reached", { reasonCode: "DOWNLOAD_BUSY" });
   }
   const id = randomUUID();
-  const job: { owner: CaptureOwner; result: CaptureStatus } = { owner, result: { status: "pending" } };
-  jobs.set(id, job);
   const controller = new AbortController();
+  const job: { owner: CaptureOwner; controller:AbortController; result: CaptureStatus } = { owner, controller, result: { status: "pending" } };
+  jobs.set(id, job);
   const timeout = setTimeout(() => controller.abort(), 120_000);
   timeout.unref();
   void transfer(controller.signal).then((downloadReceipt) => {
+    if (controller.signal.aborted) return;
     job.result = { status: "completed", downloadReceipt };
   }).catch((err: unknown) => {
     // Never expose browser paths, document URLs, or raw transport errors.
+    if (job.result.status !== "pending") return;
     const detail = err instanceof HansonError ? err.details : undefined;
     job.result = {
       status: "failed",
@@ -59,4 +71,18 @@ export function downloadStatus(
     throw new HansonError("FORBIDDEN", "Download unavailable");
   }
   return job.result;
+}
+
+export function cancelDownloads(revoked: (owner: CaptureOwner) => boolean) {
+  for (const job of jobs.values()) {
+    if (job.result.status === "pending" && revoked(job.owner)) {
+      job.controller.abort();
+      job.result = { status: "failed", reasonCode: "FEATURE_DISABLED" };
+    }
+  }
+  for (const active of activeTransfers) {
+    if (revoked(active.owner)) {
+      active.controller.abort();
+    }
+  }
 }

@@ -1,12 +1,12 @@
 /**
  * Zero-dependency protocol helpers for the HansOnHub Cloudflare relay.
  * Enforces strict node ID syntax, header allowlists, tier-aware payload caps
- * up to the 16 MiB protocol ceiling, constant-time secret comparison, SHA-256
+ * up to the 1 MiB protocol ceiling, constant-time secret comparison, SHA-256
  * token hashing, and mandatory no-store security headers.
  */
 
-export const RELAY_FREE_MAX_BODY_BYTES = 2 * 1024 * 1024;
-export const RELAY_MAX_BODY_BYTES = 16 * 1024 * 1024;
+export const RELAY_FREE_MAX_BODY_BYTES = 512 * 1024;
+export const RELAY_MAX_BODY_BYTES = 1024 * 1024;
 export const RELAY_FREE_MONTHLY_CALL_CAP = 1_000;
 export const RELAY_MAX_BASE64_CHARS = Math.ceil(RELAY_MAX_BODY_BYTES / 3) * 4;
 export const RELAY_REQUEST_TIMEOUT_MS = 30_000;

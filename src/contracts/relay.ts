@@ -10,7 +10,7 @@ import { HansonError } from "./schemas";
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const RELAY_NODE_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
-export const RELAY_MAX_BODY_BYTES = 8 * 1024 * 1024;
+export const RELAY_MAX_BODY_BYTES = 1024 * 1024;
 export const RELAY_MAX_BASE64_CHARS = Math.ceil(RELAY_MAX_BODY_BYTES / 3) * 4;
 export const RELAY_SECRET_HEADER = "X-HansonHub-Relay-Secret";
 export const RELAY_OAUTH_CLIENT_ID_HEADER = "x-hansonhub-oauth-client-id";

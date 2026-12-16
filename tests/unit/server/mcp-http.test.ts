@@ -149,14 +149,22 @@ describe("Live MCP Streamable HTTP roundtrip against DaemonServer", () => {
         "interact",
         "list_profiles",
         "navigate",
-        "node_diagnostics",
         "read_page",
-        "read_staged_file",
-        "request_policy_change",
-        "request_setting_change",
         "screenshot",
         "session_status",
       ]);
+
+      store.updateProfile("work",{stagingEnabled:true});
+      expect((await client.listTools()).tools.some(t=>t.name==="read_staged_file")).toBe(true);
+      store.updateProfile("work",{stagingEnabled:false});
+      expect((await client.listTools()).tools.some(t=>t.name==="read_staged_file")).toBe(false);
+      for(const input of [
+        {name:"read_staged_file",arguments:{profileId:"work"}},
+        {name:"interact",arguments:{profileId:"work",type:"capture_download",selector:"#file"}}
+      ]) {
+        const denied=extractFirstTextJson(await client.callTool(input));
+        expect(denied.code).toBe("FEATURE_DISABLED");
+      }
 
       // 1. list_profiles — sees only "work", never "personal", never userDataDir or tokens
       const profilesResult = await client.callTool({ name: "list_profiles", arguments: {} });
@@ -562,6 +570,7 @@ describe("Control Portal MCP tools (node_diagnostics, request_setting_change, re
       await client.connect(transport);
 
       try {
+        store.controls.save(store.controls.read().revision,{...store.controls.read().controls,advanced:[primary.client.id]});
         const listed = await client.listTools();
         const byName = new Map(listed.tools.map((tool) => [tool.name, tool]));
         expect(byName.get("list_profiles")?.annotations?.readOnlyHint).toBe(true);
@@ -585,46 +594,7 @@ describe("Control Portal MCP tools (node_diagnostics, request_setting_change, re
         expect(pendingPolicy.approvalUrl).toBe("https://hansonhub.dev/portal/");
         expect(pendingPolicy.portalUrl).toBe("https://hansonhub.dev/portal/?focus=proposal:" + String(pendingPolicy.proposalId));
 
-        // Proposing telemetry_enabled=true must NOT enable telemetry before approval.
-        const settingRes = await client.callTool({
-          name: "request_setting_change",
-          arguments: {
-            setting: "telemetry_enabled",
-            requestedValue: true,
-            reason: "Enable opt-in health telemetry",
-          },
-        });
-        expect(settingRes.isError).toBeFalsy();
-        const settingProposal = extractFirstTextJson(settingRes);
-        expect(settingProposal.status).toBe("pending");
-        expect(settingProposal.approvalUrl).toBe("https://hansonhub.dev/portal/");
-        expect(store.getSettings().telemetryEnabled).toBe(false);
-
-        // Proposing autoLaunch without profileId must fail cleanly with VALIDATION_ERROR.
-        const badAutoLaunch = await client.callTool({
-          name: "request_setting_change",
-          arguments: {
-            setting: "autoLaunch",
-            requestedValue: true,
-            reason: "Auto launch on wake",
-          },
-        });
-        expect(badAutoLaunch.isError).toBe(true);
-        expect(extractFirstTextJson(badAutoLaunch).code).toBe("VALIDATION_ERROR");
-
-        // Proposing autoLaunch=true for "work" creates a pending request without changing profile yet.
-        const autoLaunchRes = await client.callTool({
-          name: "request_setting_change",
-          arguments: {
-            setting: "autoLaunch",
-            profileId: "work",
-            requestedValue: true,
-            reason: "Keep work profile ready",
-          },
-        });
-        const autoLaunchProposal = extractFirstTextJson(autoLaunchRes);
-        expect(store.getProfile("work")?.autoLaunch).toBe(false);
-
+        expect(byName.has("request_setting_change")).toBe(false);
         const diagRes = await client.callTool({
           name: "node_diagnostics",
           arguments: { auditLimit: 25 },
@@ -646,28 +616,10 @@ describe("Control Portal MCP tools (node_diagnostics, request_setting_change, re
           settingChanges: unknown[];
         };
         expect(pending.policyChanges).toHaveLength(1);
-        expect(pending.settingChanges).toHaveLength(2);
-
-        // Approve telemetry_enabled and deny autoLaunch out-of-band via Admin API.
-        const approveRes = await fetch(
-          `${baseUrl}/api/setting-proposals/${String(settingProposal.proposalId)}/approve`,
-          {
-            method: "POST",
-            headers: { "X-HansonHub-Admin-Token": daemon.adminToken },
-          }
-        );
-        expect(approveRes.status).toBe(200);
-        expect(store.getSettings().telemetryEnabled).toBe(true);
-
-        const denyRes = await fetch(
-          `${baseUrl}/api/setting-proposals/${String(autoLaunchProposal.proposalId)}/deny`,
-          {
-            method: "POST",
-            headers: { "X-HansonHub-Admin-Token": daemon.adminToken },
-          }
-        );
-        expect(denyRes.status).toBe(200);
-        expect(store.getProfile("work")?.autoLaunch).toBe(false);
+        expect(pending.settingChanges).toHaveLength(0);
+        store.controls.save(store.controls.read().revision,{...store.controls.read().controls,advanced:[]});
+        expect((await client.listTools()).tools.some(t=>t.name==="node_diagnostics")).toBe(false);
+        expect(extractFirstTextJson(await client.callTool({name:"node_diagnostics",arguments:{}})).code).toBe("FEATURE_DISABLED");
 
         // Revoking a client denies its pending setting/policy proposals and Guest reset wipes them.
         const pendingBeforeRevoke = store.createSettingChangeRequest({
@@ -704,6 +656,7 @@ describe("Native policy review over stateful MCP", () => {
     const store = new SqliteStateStore(":memory:");
     const policy = new PolicyEvaluator(store);
     const { client, token } = store.createClient("Chat", "all_non_protected");
+    store.controls.save(store.controls.read().revision,{...store.controls.read().controls,advanced:[client.id]});
     const daemon = new DaemonServer({
       homeDir, host: "127.0.0.1", port: 0, store, policy,
       browser: new FakeBrowserRuntime(store, policy),

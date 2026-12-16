@@ -40,19 +40,20 @@ Identify which operating context applies before acting:
 
 ### 3. Read before writing
 
-1. Call `navigate` to open the target URL inside the isolated client tab, then `read_page` to inspect bounded text or accessibility structure. Use `screenshot` only when visual layout is required.
-2. If an approved SPA renders blank or fails API calls due to a companion API origin, inspect `hansonhub blocked --json` (if CLI access is available) or inform the operator so they can apply a companion preset or read-only grant.
+1. Call `navigate` to open the target URL inside the isolated client tab, then `read_page` to inspect bounded text, document-bound `@e1` element references, page classification (`ready`, `blocked_companion`, `sign_in_wall`, `empty_dom`), or accessibility structure. Use `screenshot` only when visual layout is required.
+2. If an approved SPA renders blank or fails API calls due to a companion origin, inspect `hansonhub blocked --json` (if CLI access is available) or inform the operator so they can review the exact blocked companion host (static assets, scripts/XHR, or sign-in/consent page) in the Portal.
 
 ### 4. Scoped writes, dialogs, popups, and files
 
-1. Use `interact` for `click`, `fill` (or `type`), `select`, `press`, `submit`, `wait`, `dialog`, `upload_file`, `capture_download`, or scoped `popupIndex` actions.
-2. If `interact` returns `status: "approval_required"` with an `approvalId` and `dashboardUrl`, do not guess or retry blindly. Ask the operator to approve that specific action in the Guest Console or Control Portal, then re-run the exact `interact` call once with that `approvalId`.
+1. Use `interact` with a fresh `@e1` `ref` (from `read_page`) or narrow `selector` for `click`, `fill` (or `type`), `select`, `press`, `submit`, `wait`, `dialog`, `upload_file`, `capture_download`, or scoped `popupIndex` actions.
+2. If `interact` returns `status: "approval_required"` with an `approvalId` and `dashboardUrl`, do not guess or retry blindly. Ask the operator to approve that workflow (once or remembered) in the Guest Console or Control Portal, then re-run the exact `interact` call once with that `approvalId`.
 
 ## Recovery and completion
 
-- **`needs_reauth` or `SSO_REDIRECT_NEEDS_REAUTH`:** Do not attempt headless password replay on CAPTCHA/passkey/SSO portals. Ask the operator to sign in inside the headed Chromium profile, then verify with `session_status`.
-- **`ORIGIN_NOT_ALLOWED` or `SSRF_BLOCKED`:** Report the exact blocked origin and reason code. Never attempt redirect tricks or loopback probes to circumvent policy.
-- **`ELEMENT_NOT_INTERACTABLE` or `SELECTOR_AMBIGUOUS`:** Call `read_page` again and narrow the selector before retrying; single-use approvals are not consumed by upfront selector validation errors.
+- **`needs_reauth`, `sign_in_wall`, or `SSO_REDIRECT_NEEDS_REAUTH`:** Do not attempt headless password replay on CAPTCHA/passkey/SSO portals. Share the returned `takeoverUrl` so the operator can pause agents, sign in visibly on the browser machine, and click Done.
+- **`UNKNOWN_OUTCOME`:** Never replay an interrupted write automatically. Share the returned `resumeUrl` and check current page state after the operator reconciles the operation.
+- **`STALE_REF`, `ELEMENT_NOT_INTERACTABLE`, or `SELECTOR_AMBIGUOUS`:** Call `read_page` again to obtain fresh `@e1` refs or narrow the selector before retrying; single-use approvals are not consumed by upfront validation errors.
+- **`FEATURE_DISABLED`:** File staging or Advanced tools are off for this profile/client. Share the returned Hub controls link rather than retrying.
 - **`NODES_PAUSED`:** Inform the operator that MCP traffic is globally paused (`hansonhub pause --resume` or Control Portal toggle).
 - **`429 RELAY_BUSY` / `429 RELAY_MONTHLY_CAP_EXCEEDED`:** Apply bounded backoff on `RELAY_BUSY` (respect `Retry-After`). On monthly Free cap exhaustion, note local loopback or BYO tunnels as next options.
 - **Honest closeout:** Distinguish verified page/tool observations from blocked or unapproved steps, and never invent tool results.
