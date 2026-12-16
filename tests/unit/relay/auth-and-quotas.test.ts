@@ -583,7 +583,7 @@ describe("tier-aware fair-use quotas in NodeRelayDO", () => {
       ).status
     ).toBe(200);
 
-    // Payload cap: 9 MiB (between 1 MiB and 1 MiB) is rejected on free (413) but accepted on pro.
+    // Payload cap: >512 KiB (between 512 KiB and 1 MiB) is rejected on free (413) but accepted on pro.
     const freeOversizedRes = await worker.fetch(
       new Request("https://relay.hansonhub.dev/nodes/node-free-tier/mcp", {
         method: "POST",

@@ -1,4 +1,4 @@
-import {parseCanonicalOrigin} from "../contracts";
+import {matchesPolicyOrigin, parseCanonicalOrigin} from "../contracts";
 import {loginSite} from "../browser/local-login";
 import { controlsSchema } from "../contracts/controls";
 import crypto from "node:crypto";
@@ -491,7 +491,11 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         if (method === "GET") return jsonResponse(store.controls.read());
         if (method === "PUT") {
           const {revision,controls}=parseInput(z.object({revision:z.number().int(),controls:controlsSchema}),await readJsonBody(request));
-          return jsonResponse(store.controls.save(revision,controls));
+          const saved = store.controls.save(revision,controls);
+          for (const comp of saved.controls.companions ?? []) {
+            browser.clearBlockedOrigins?.({ clientId: comp.clientId, profileId: comp.profileId, origin: comp.origin });
+          }
+          return jsonResponse(saved);
         }
       }
 
@@ -602,8 +606,25 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           const input = parseInput(z.object({ confirm: z.boolean().optional(), pending: z.string().uuid().nullable().optional(),
             origin: z.string().optional() }), await readJsonBody(request, {allowEmpty:true}));
           const origin = input.origin ? parseCanonicalOrigin(input.origin) : undefined;
-          if (origin && (!origin.startsWith("https://") || !store.listPolicies({profileId,activeOnly:true})
-            .some(p => p.origin === origin && p.readAllowed))) throw new HansonError("FORBIDDEN","Select an approved HTTPS site.");
+          const recoveryState = store.recovery?.state(profileId);
+          const matchesPendingOrigin = Boolean(origin && recoveryState?.pending && recoveryState.origin === origin);
+          const profileRec = store.getProfile(profileId);
+          const hasMatchingPolicy = Boolean(
+            origin &&
+            (profileRec?.browseMode === "open_browsing" ||
+              store.listPolicies({ profileId, activeOnly: true }).some(
+                (p) => p.readAllowed && matchesPolicyOrigin(p.origin, origin)
+              ))
+          );
+          if (origin) {
+            if (actionName === "autofill") {
+              if (!origin.startsWith("https://") || !hasMatchingPolicy) {
+                throw new HansonError("FORBIDDEN", "Select an approved HTTPS site.");
+              }
+            } else if (!matchesPendingOrigin && (!origin.startsWith("https://") || !hasMatchingPolicy)) {
+              throw new HansonError("FORBIDDEN", "Select an approved HTTPS site.");
+            }
+          }
           return await lifecycleGate.runForProfile(profileId, async () => {
             if (!browser.takeOver || !browser.resumeProfile) throw new HansonError("BROWSER_UNAVAILABLE","Takeover unavailable.");
             if (actionName === "takeover") await browser.takeOver(profileId, !!input.confirm, origin);
@@ -613,7 +634,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             }
             else await browser.resumeProfile(profileId, input.pending ?? null, origin);
             store.appendAudit({ profileId,action:"admin.profile."+actionName,decision:"allow",reasonCode:"OK" });
-            return jsonResponse({profileId, paused:actionName === "takeover"});
+            return jsonResponse({profileId, paused: store.recovery?.state(profileId).paused ?? (actionName === "takeover")});
           });
         }
 

@@ -181,7 +181,7 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, refresh }:
             )}
             <button
               className="btn-primary"
-              disabled={busy || !name.trim() || !username.trim()}
+              disabled={busy || !name.trim() || !username.trim() || (!!client && !profile && !adapter.createProfile)}
               onClick={submit}
             >
               {!client

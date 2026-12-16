@@ -124,9 +124,18 @@ export async function localLogin(page: Page, site: Site, auto: boolean, vault: L
           !p.getClientRects().length
         )
           return false;
-        u.value = username;
-        p.value = password;
-        for (const field of [u, p]) field.dispatchEvent(new Event("input", { bubbles: true }));
+        const setVal = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+        if (setVal) {
+          setVal.call(u, username);
+          setVal.call(p, password);
+        } else {
+          u.value = username;
+          p.value = password;
+        }
+        for (const field of [u, p]) {
+          field.dispatchEvent(new Event("input", { bubbles: true }));
+          field.dispatchEvent(new Event("change", { bubbles: true }));
+        }
         return true;
       },
       { origin, user: site.usernameSelector, pass: site.passwordSelector, username, password },

@@ -1267,7 +1267,9 @@ export class SqliteStateStore implements IStateStore {
       return true;
     });
 
-    return revokeTx();
+    const changed = revokeTx();
+    if (changed) this.controls.notify();
+    return changed;
   }
 
   // --- Single-use Write Approvals ---
@@ -1669,6 +1671,7 @@ export class SqliteStateStore implements IStateStore {
       )
       .run(flag, updatedAt, flag);
 
+    this.controls.notify();
     return this.getSettings();
   }
 
@@ -1676,6 +1679,7 @@ export class SqliteStateStore implements IStateStore {
   public setRemotePaused(paused: boolean): void {
     this.db.query("UPDATE node_settings SET remote_paused = ?, updated_at = ? WHERE id = 1")
       .run(paused ? 1 : 0, nowIso());
+    this.controls.notify();
   }
 
   public getDefaultActionRules(): ActionRuleMap {
@@ -1830,6 +1834,7 @@ export class SqliteStateStore implements IStateStore {
         now
       );
 
+    if (params.tier === "block") this.controls.notify();
     return {
       id,
       scopeLevel: params.scopeLevel,

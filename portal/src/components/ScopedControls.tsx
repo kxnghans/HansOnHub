@@ -86,7 +86,10 @@ export function ScopedControls({
   }, [key, adapter, generation, pending]);
   const controls = states[id]?.controls;
   if (!controls) return <p role="status">{message || "Waiting for node controls"}</p>;
-  const effective = resolveControls(controls, profile?.id);
+  const parentEffective =
+    scope === "profile"
+      ? resolveControls({ ...controls, profiles: {} })
+      : resolveControls({ ...controls, node: {}, profiles: {} });
   const selected =
     scope === "profile"
       ? (controls.profiles[profile?.id ?? ""] ?? {})
@@ -126,7 +129,15 @@ export function ScopedControls({
       !p.origin.includes("*") &&
       p.origin.startsWith("https://"),
   );
-  const origin = sites.find((p) => p.origin === site)?.origin ?? sites[0]?.origin;
+  const siteOptions = [
+    ...new Set([
+      ...(profile?.recovery?.origin ? [profile.recovery.origin] : []),
+      ...sites.map((p) => p.origin),
+    ]),
+  ];
+  const origin =
+    (profile?.recovery?.pending && profile.recovery.origin) ||
+    (siteOptions.includes(site) ? site : siteOptions[0]);
   const grant = controls.grants.find(
     (g) =>
       g.profileId === profile?.id &&
@@ -198,7 +209,7 @@ export function ScopedControls({
                 }, scope === "hub")
               }
             >
-              {scope !== "hub" && <option value="inherit">Inherit ({effective[k] ? "On" : "Off"})</option>}
+              {scope !== "hub" && <option value="inherit">Inherit ({parentEffective[k] ? "On" : "Off"})</option>}
               <option value="true">On</option>
               <option value="false">Off</option>
             </select>
@@ -329,7 +340,7 @@ export function ScopedControls({
             <label>
               Sign-in site
               <select className="select-input" value={origin} onChange={(e) => setSite(e.target.value)}>
-                {[...new Set(sites.map((p) => p.origin))].map((o) => (
+                {siteOptions.map((o) => (
                   <option key={o}>{o}</option>
                 ))}
               </select>
@@ -347,7 +358,7 @@ export function ScopedControls({
                   )
                     return;
                   await adapter.takeover?.(profile.id, "resume", {
-                    origin,
+                    origin: profile.recovery.pending ? (profile.recovery.origin ?? origin) : origin,
                     pending: profile.recovery.pending,
                   });
                 } else {
@@ -366,6 +377,19 @@ export function ScopedControls({
           >
             {profile.recovery?.paused ? "Done, check login" : "Take over"}
           </button>
+          {profile.recovery?.paused && (
+            <button
+              className="btn-secondary"
+              disabled={busy}
+              onClick={() =>
+                run(async () => {
+                  await adapter.takeover?.(profile.id, "takeover", { origin, confirm: true });
+                })
+              }
+            >
+              Open visible browser
+            </button>
+          )}
           {profile.recovery?.paused && origin && origin === profile.loginOrigin && (
             <button
               className="btn-secondary"
@@ -401,9 +425,13 @@ export function ScopedControls({
           save={(next) =>
             void run(async () => {
               if (!adapter.saveControls) return;
-              for (const [machine, state] of Object.entries(next)) await adapter.saveControls(machine, state);
-              setDraft(undefined);
-              setMessage(local ? "Applied" : "");
+              try {
+                for (const [machine, state] of Object.entries(next)) await adapter.saveControls(machine, state);
+                setMessage(local ? "Applied" : "");
+              } finally {
+                setDraft(undefined);
+                reload((n) => n + 1);
+              }
             })
           }
         />

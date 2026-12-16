@@ -58,13 +58,18 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   private readonly tabs: ClientTabManager;
   onActivity?: (active:boolean)=>void;
   private readonly opQueues = new Map<string, Promise<unknown>>();
+  private readonly profileWriteQueues = new Map<string, Promise<unknown>>();
 
   constructor(options: PlaywrightBrowserRuntimeOptions) {
     this.homeDir = path.resolve(options.homeDir);
     this.policy = options.policy;
     this.store = options.store;
     this.store?.controls?.subscribe(()=>cancelDownloads(owner=>owner.homeDir===this.homeDir &&
-      (!this.store?.getProfile(owner.profileId)?.stagingEnabled || this.store?.getClient(owner.clientId)?.revokedAt!==null)));
+      (!this.store?.getProfile(owner.profileId)?.stagingEnabled ||
+        this.store?.getClient(owner.clientId)?.revokedAt!==null ||
+        this.store?.getPaused()===true ||
+        this.store?.recovery?.state(owner.profileId).paused===true ||
+        !this.policy.evaluateNavigation(owner.clientId,owner.profileId,owner.origin).allowed)));
     this.launcher = new ProfileBrowserLauncher(this.homeDir);
     this.blockedOrigins = new BlockedOriginTracker({ store: this.store });
     this.pacer =
@@ -119,13 +124,23 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     if (!state.paused || (state.pending && state.origin && origin!==state.origin)) {
       throw new HansonError("UNKNOWN_OUTCOME","Check the site where the interrupted write occurred.");
     }
-    const page = pages.at(-1);
-    if (!page || (origin && this.policy.normalizeOrigin(page.url()) !== origin) ||
-        await detectPageAuthStatus(page, null) !== "authenticated") {
-      throw new HansonError("SESSION_EXPIRED","Open the signed-in site on this node before selecting Done.");
+    const originAllowed = Boolean(
+      origin &&
+      (this.store?.getProfile(id)?.browseMode === "open_browsing" ||
+        this.store?.listPolicies({ profileId: id, activeOnly: true }).some(
+          (p) => p.readAllowed && (p.origin === origin || this.policy.evaluateNavigation(p.clientId, id, origin).allowed)
+        ))
+    );
+    // If reconciling an interrupted write whose origin grant was since revoked, allow explicit pending confirmation without requiring a live tab on the revoked site.
+    if (!(state.pending && pending === state.pending && origin && !originAllowed)) {
+      const page = pages.at(-1);
+      if (!page || (origin && this.policy.normalizeOrigin(page.url()) !== origin) ||
+          await detectPageAuthStatus(page, null) !== "authenticated") {
+        throw new HansonError("SESSION_EXPIRED","Open the signed-in site on this node before selecting Done.");
+      }
+      const site=loginSite(this.homeDir,id,origin);
+      if (site && !await verifiedAccount(page,site)) throw new HansonError("SESSION_EXPIRED","Confirm the configured account before resuming.");
     }
-    const site=loginSite(this.homeDir,id,origin);
-    if (site && !await verifiedAccount(page,site)) throw new HansonError("SESSION_EXPIRED","Confirm the configured account before resuming.");
     recovery.resume(id,pending);
   }
 
@@ -323,21 +338,23 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     dashboardBaseUrl?: string
   ): Promise<InteractResult> {
     const safeId = assertSafeProfileId(profileId);
-    return this.enqueueClientOp(safeId, clientId, async () => {
-      const tab = await this.requireExistingClientTab(clientId, safeId);
-      const targetOrigin = await this.resolvePacedInteractionOrigin(tab, action);
-      if (targetOrigin) {
-        await this.pacer.pace(safeId, targetOrigin);
-      }
-      return executeInteraction({
-        tab,
-        policy: this.policy,
-        store: this.store,
-        homeDir: this.homeDir,
-        action,
-        dashboardBaseUrl,
-      });
-    });
+    return this.enqueueClientOp(safeId, clientId, () =>
+      this.enqueueProfileWrite(safeId, async () => {
+        const tab = await this.requireExistingClientTab(clientId, safeId);
+        const targetOrigin = await this.resolvePacedInteractionOrigin(tab, action);
+        if (targetOrigin) {
+          await this.pacer.pace(safeId, targetOrigin);
+        }
+        return executeInteraction({
+          tab,
+          policy: this.policy,
+          store: this.store,
+          homeDir: this.homeDir,
+          action,
+          dashboardBaseUrl,
+        });
+      })
+    );
   }
 
   public listBlockedOrigins(filter?: {
@@ -497,6 +514,23 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       });
     }
     return handle;
+  }
+
+  /** Serialize write dispatches per profile so concurrent clients wait instead of colliding on recovery state. */
+  private enqueueProfileWrite<T>(profileId: string, operation: () => Promise<T>): Promise<T> {
+    const prior = this.profileWriteQueues.get(profileId) ?? Promise.resolve();
+    const next = prior.catch(() => {}).then(() => {
+      if (this.store?.recovery?.state(profileId).paused) throw new HansonError("PROFILE_PAUSED", "Waiting for login.");
+      return operation();
+    });
+    const tail = next.then(() => undefined, () => undefined);
+    this.profileWriteQueues.set(profileId, tail);
+    void tail.finally(() => {
+      if (this.profileWriteQueues.get(profileId) === tail) {
+        this.profileWriteQueues.delete(profileId);
+      }
+    });
+    return next;
   }
 
   /**

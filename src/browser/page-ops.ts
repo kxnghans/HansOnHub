@@ -22,7 +22,7 @@ import {
   type SessionStatusResult,
 } from "../contracts";
 import type { BlockedRequestRecord } from "./interceptor";
-import { startDownloadJob } from "./download-jobs";
+import { registerActiveDownload, startDownloadJob } from "./download-jobs";
 import { resolveStagedUploadFile, saveCapturedDownload } from "./staging";
 import type { OwnedClientTab } from "./tab-manager";
 
@@ -1224,7 +1224,20 @@ async function resolveInteractionTarget(
   actionType: InteractActionType,
   timeoutMs: number
 ): Promise<{ handle: TargetHandle; targetUrl: string }> {
-  if (/^@e[0-9]+$/.test(selector)) return resolveRef(page, selector);
+  if (/^@e[0-9]+$/.test(selector)) {
+    const resolved = await resolveRef(page, selector);
+    if (actionType !== "upload_file") {
+      const visible = await resolved.handle.isVisible().catch(() => false);
+      if (!visible) {
+        throw new HansonError(
+          "ELEMENT_NOT_INTERACTABLE",
+          "Target element is hidden or not visible in the current viewport",
+          { actionType, reasonCode: "ELEMENT_HIDDEN" }
+        );
+      }
+    }
+    return resolved;
+  }
   const locator = page.locator(selector);
   let matchCount = await locator.count().catch(() => 0);
 
@@ -1960,10 +1973,17 @@ async function authorizeAndDispatch(params: {
             return { status: "executed", executed: true, url: currentUrl, origin: currentOrigin,
               message: "Poll read_staged_file with this downloadId.", downloadId, reasonCode };
           }
-          [downloadReceipt] = await Promise.all([
-            transfer(AbortSignal.timeout(120_000)),
-            handle.click({ timeout: timeoutMs, noWaitAfter: true }),
-          ]);
+          const controller = new AbortController();
+          const unregister = registerActiveDownload(owner, controller);
+          const syncSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(120_000)]);
+          try {
+            [downloadReceipt] = await Promise.all([
+              transfer(syncSignal),
+              handle.click({ timeout: timeoutMs, noWaitAfter: true }),
+            ]);
+          } finally {
+            unregister();
+          }
         } catch (err) {
           void capture.promise.catch(() => {});
           capture.disarm();

@@ -1030,27 +1030,37 @@ export class PagePolicyInterceptor {
     // Reject over-limit attachments immediately at header time so zero bytes enter Chromium's
     // download manager and repeated captures never stall waiting on a native download event.
     const declared = Number(findHeader(event.responseHeaders, "content-length"));
+    const retireAsNoContent = async (requestId: string) => {
+      // HTTP 204 retires the navigation without leaving the live page or showing chrome-error://.
+      await session
+        .send("Fetch.fulfillRequest", { requestId, responseCode: 204, responseHeaders: [] })
+        .catch(() =>
+          session
+            .send("Fetch.failRequest", { requestId, errorReason: "Aborted" })
+            .catch(() => {})
+        );
+    };
     if (Number.isSafeInteger(declared) && declared > pending.maxBytes) {
-      this.setDownloadCaptureArmed(false);
+      this.downloadCaptureArmed = false;
       clearTimeout(pending.timer);
       if (this.activeDownloadCapture === pending) {
         this.activeDownloadCapture = null;
       }
-      await session.send("Fetch.failRequest", { requestId: event.requestId, errorReason: "Aborted" }).catch(() => {});
+      await retireAsNoContent(event.requestId);
+      void this.cdpSession?.send("Network.setCacheDisabled", { cacheDisabled: false }).catch(() => {});
       pending.reject(this.downloadTooLarge(declared, pending.maxBytes));
       return true;
     }
     // Let Chromium complete normal, bounded attachments. Its native download
-    // notification also retires Playwright's pending document on Linux.
-    // Windows can suppress the next identical native download. Consume its body via CDP instead.
-    if (process.platform !== "win32" && Number.isSafeInteger(declared) && declared >= 0 && declared <= pending.maxBytes &&
+    // notification retires Playwright's pending navigation cleanly across all platforms.
+    if (Number.isSafeInteger(declared) && declared >= 0 && declared <= pending.maxBytes &&
         !findHeader(event.responseHeaders, "content-encoding") &&
         !findHeader(event.responseHeaders, "transfer-encoding")) {
       pending.declaredBytes = declared;
       await session.send("Fetch.continueResponse", { requestId: event.requestId });
       return true;
     }
-    this.setDownloadCaptureArmed(false);
+    this.downloadCaptureArmed = false;
     const requestId = event.requestId;
     // Keep CDP backpressure all the way to the staging file, including unknown/compressed lengths.
     let stream: string | undefined;
@@ -1059,7 +1069,8 @@ export class PagePolicyInterceptor {
       if (released) return;
       released = true;
       if (stream) await session.send("IO.close", { handle: stream }).catch(() => {});
-      await session.send("Fetch.failRequest", { requestId, errorReason: "Aborted" }).catch(() => {});
+      await retireAsNoContent(requestId);
+      void this.cdpSession?.send("Network.setCacheDisabled", { cacheDisabled: false }).catch(() => {});
     };
     try {
       const result = await session.send("Fetch.takeResponseBodyAsStream", { requestId });

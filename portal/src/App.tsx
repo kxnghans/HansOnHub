@@ -1056,7 +1056,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
         }
       });
     },
-    [adapter, enqueueKeyedSave, refresh, showToast]
+    [adapter, enqueueKeyedSave, refresh, showToast, snapshot.profiles]
   );
 
   /* Live write approvals are final once executed and never offer Undo. */

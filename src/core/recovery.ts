@@ -7,6 +7,9 @@ export const relayCompletion = new AsyncLocalStorage<Array<() => void>>();
 
 // An unfinished dispatch survives a crash. Never persist arguments, form data or page URLs.
 export class Recovery {
+  // Track in-flight operations running in this live process so concurrent clients wait instead of seeing false UNKNOWN_OUTCOME.
+  private readonly active = new Map<string, string>();
+
   constructor(private readonly db: Database) {
     db.exec(`CREATE TABLE IF NOT EXISTS recovery (
       profile TEXT PRIMARY KEY COLLATE NOCASE REFERENCES profiles(id) ON DELETE CASCADE,
@@ -28,6 +31,11 @@ export class Recovery {
     };
   }
 
+  unresolved(id: string): string | null {
+    const current = this.state(id).pending;
+    return current && this.active.get(id.toLowerCase()) !== current ? current : null;
+  }
+
   pause(id: string) {
     this.db.run(
       "INSERT INTO recovery(profile,paused) VALUES (?,1) ON CONFLICT(profile) DO UPDATE SET paused=1",
@@ -41,6 +49,7 @@ export class Recovery {
       .run(id, pending);
     if (!result.changes)
       throw new HansonError("UNKNOWN_OUTCOME", "Review the latest operation before resuming.");
+    this.active.delete(id.toLowerCase());
   }
 
   begin(id: string, owner: string, origin: string) {
@@ -54,10 +63,13 @@ export class Recovery {
       .run(id, key, owner, origin);
     if (!result.changes)
       throw new HansonError("UNKNOWN_OUTCOME", "Check the previous write before continuing.");
+    this.active.set(id.toLowerCase(), key);
     return key;
   }
 
   finish(id: string, key: string) {
+    const k = id.toLowerCase();
+    if (this.active.get(k) === key) this.active.delete(k);
     const commit = () =>
       this.db.run("UPDATE recovery SET pending=NULL WHERE profile=? AND pending=?", [id, key]);
     const deferred = relayCompletion.getStore();

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { createReadStream, readFileSync, realpathSync } from "node:fs";
-import { copyFile, link, unlink, constants } from "node:fs/promises";
+import { copyFile, link, rename, unlink, constants } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
@@ -87,7 +87,18 @@ export async function deliver(
       const hash = createHash("sha256");
       for await (const chunk of createReadStream(temp, { signal })) hash.update(chunk);
       if (hash.digest("hex") !== receipt.sha256 || !allowed() || signal.aborted) throw new Error();
-      await link(temp, path.join(folder, name));
+      const destinationPath = path.join(folder, name);
+      try {
+        await link(temp, destinationPath);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        // Virtual synced mounts (iCloud Drive / Google Drive FileProvider) often disallow hard links.
+        if (code === "ENOTSUP" || code === "EPERM" || code === "EXDEV" || code === "EINVAL" || code === "EOPNOTSUPP") {
+          await rename(temp, destinationPath);
+        } else {
+          throw err;
+        }
+      }
     } finally {
       await unlink(temp).catch(() => {});
     }

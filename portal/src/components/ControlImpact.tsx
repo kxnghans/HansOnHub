@@ -3,6 +3,7 @@ import type { Flags } from "../../../src/contracts/controls";
 import { resolveControls } from "../../../src/contracts/resolve-controls";
 import type { PortalSnapshot, ControlState } from "../types";
 import { PortalModal } from "./Modals";
+import { matchesPolicyOrigin } from "../utils/origin-scope";
 
 export const labels = {
   autoLaunch: "Auto-launch",
@@ -146,14 +147,15 @@ export function ControlImpact({
                               &middot; {r.origin} &middot;{" "}
                               {["upload", "download"]
                                 .map((action) => {
-                                  const blocked = cascadeRules.some(
+                                  const matchingCascade = cascadeRules.filter(
                                     (rule) =>
-                                      rule.tier === "block" &&
                                       (!rule.nodeId || rule.nodeId === machine) &&
                                       (!rule.profileId || rule.profileId === p.id) &&
-                                      (!rule.origin || rule.origin === r.origin) &&
+                                      (!rule.origin || rule.origin === r.origin || matchesPolicyOrigin(rule.origin, r.origin)) &&
                                       (!rule.actionCategory || rule.actionCategory === action),
                                   );
+                                  const blocked = matchingCascade.some((rule) => rule.tier === "block");
+                                  const asks = matchingCascade.some((rule) => rule.tier === "ask");
                                   const tier =
                                     r.actionRules?.[action] ??
                                     (r.interactMode === "allow"
@@ -170,7 +172,7 @@ export function ControlImpact({
                                     !r.readAllowed ||
                                     tier === "block"
                                       ? "still blocked"
-                                      : tier === "ask" || r.grantedBy === "agent"
+                                      : asks || tier === "ask" || r.grantedBy === "agent"
                                         ? "still asks"
                                         : "newly allowed")
                                   );

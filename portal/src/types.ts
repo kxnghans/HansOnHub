@@ -102,7 +102,7 @@ export interface PortalNode {
 export interface PortalProfile {
   groupSubdomains?:boolean;
   loginOrigin?:string;
-  recovery?: {paused:boolean; pending:string|null};
+  recovery?: { paused: boolean; pending: string | null; origin?: string | null };
   id: string;
   nodeId?: string;
   name: string;

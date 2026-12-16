@@ -51,13 +51,16 @@ export class ControlStore {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
   }
+  notify() {
+    for (const fn of this.listeners) fn();
+  }
   save(revision: number, input: Controls) {
     const controls = controlsSchema.parse(input);
     const updated = this.db
       .query("UPDATE controls SET revision=revision+1,body=? WHERE id=1 AND revision=?")
       .run(JSON.stringify(controls), revision);
     if (!updated.changes) throw new HansonError("VALIDATION_ERROR", "Controls changed. Refresh the preview.");
-    for (const fn of this.listeners) fn();
+    this.notify();
     return this.read();
   }
   override(id: string, patch: Partial<Flags> | null) {

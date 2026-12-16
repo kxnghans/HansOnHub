@@ -466,9 +466,10 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         }
 
         const recovery = store.recovery?.state(args.profileId);
+        const unresolvedPending = store.recovery?.unresolved(args.profileId) ?? null;
         const takeoverUrl = portalUrl("takeover",args.profileId);
-        if (recovery?.paused || recovery?.pending) return jsonTextResult({
-          status:recovery.pending ? "UNKNOWN_OUTCOME" : "waiting_for_login", takeoverUrl,
+        if (recovery?.paused || unresolvedPending) return jsonTextResult({
+          status:unresolvedPending ? "UNKNOWN_OUTCOME" : "waiting_for_login", takeoverUrl,
           resumeUrl:takeoverUrl, retry:false
         });
         const status = await browser.sessionStatus(clientId, args.profileId, args.origin);
@@ -762,7 +763,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           redact: args.redact,
         };
 
-        if (store.recovery?.state(args.profileId).pending) throw new HansonError("UNKNOWN_OUTCOME",
+        if (store.recovery?.unresolved(args.profileId)) throw new HansonError("UNKNOWN_OUTCOME",
           "Review the prior write before retrying.",{resumeUrl:portalUrl("takeover",args.profileId)});
         const result = await browser.interact(
           clientId,
