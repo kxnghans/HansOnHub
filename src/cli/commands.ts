@@ -334,7 +334,7 @@ export async function runCliCommand(
         const started = await ensureDaemonRunning({
           useInstalledTask: process.platform === "win32" && !context.homeDir && parsed.port === undefined &&
             !parsed.nodeId && !parsed.relayUrl && !Object.keys(env).some((key) =>
-              /^HANSONHUB_(HOME$|PORT$|RELAY_|CLOUD_|ACCESS_TOKEN$|SUPABASE_)/i.test(key) && env[key]),
+              /^HANSONHUB_/i.test(key) && key.toUpperCase() !== "HANSONHUB_SERVICE" && env[key]),
           client,
           port,
           homeDir,

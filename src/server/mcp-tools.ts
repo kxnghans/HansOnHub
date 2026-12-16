@@ -21,6 +21,7 @@ import {
   SafeIdentifierSchema,
   ScreenshotInputSchema,
   SessionStatusInputSchema,
+  evaluatePolicyCascade,
   isHansonError,
   parseCanonicalOrigin,
   type AuditDecision,
@@ -860,9 +861,18 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
             });
           }
         }
-        // Ask before publishing. A concurrent sync must never upload a pending copy
-        // of a proposal already decided in the operator's chat.
-        const choice = options.allowPolicyElicitation && store.decidePolicyChangeRequest
+        // Ask before publishing. Pre-check pause/guardrails so we never prompt when inline approval is blocked.
+        const elicitationTargetAction = parsed.actionCategory ?? "read";
+        const elicitationDefaults = store.getDefaultActionRules?.();
+        const elicitationRules = store.listPolicyCascadeRules?.({ activeOnly: true }) ?? [];
+        const elicitationPreBlocked = store.getPaused?.() === true ||
+          elicitationDefaults?.[elicitationTargetAction] === "block" ||
+          evaluatePolicyCascade(elicitationRules, {
+            profileId: parsed.profileId,
+            origin: parsed.origin,
+            actionCategory: elicitationTargetAction,
+          }).tier === "block";
+        const choice = options.allowPolicyElicitation && store.decidePolicyChangeRequest && !elicitationPreBlocked
           ? await elicitPolicyDecision(server.server, parsed, clientId, extra.signal)
           : null;
         const diag = getDiagnosticsContext?.();

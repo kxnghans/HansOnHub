@@ -816,8 +816,12 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           }).refine((body) => Object.keys(body).length > 0), await readJsonBody(request));
           if (!store.setAgentControls) throw new HansonError("INTERNAL_ERROR", "Hub controls unavailable");
           const controls = store.getSettings();
+          const nextEnabled = patch.agentAutoApprove ?? controls.agentAutoApprove ?? false;
+          if (nextEnabled && controls.paused) {
+            throw new HansonError("FORBIDDEN", "Resume the hub before allowing agents to add sites");
+          }
           store.setAgentControls(
-            patch.agentAutoApprove ?? controls.agentAutoApprove ?? false,
+            nextEnabled,
             patch.agentAutoApproveExpiresAt === undefined
               ? controls.agentAutoApproveExpiresAt ?? null : patch.agentAutoApproveExpiresAt
           );

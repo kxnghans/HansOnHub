@@ -1007,7 +1007,7 @@ export class SupabaseControlPlaneClient {
       throw new HansonError("UNAUTHORIZED", "Operator access token is required for cloud sync");
     }
 
-    const { response, json: rawJson } = await this.request(
+    let { response, json: rawJson } = await this.request(
       "/rest/v1/operator_accounts?select=nodes_paused,hub_agent_auto_approve,hub_agent_auto_approve_expires_at&limit=1",
       {
         method: "GET",
@@ -1015,6 +1015,18 @@ export class SupabaseControlPlaneClient {
         expectJson: true,
       }
     );
+
+    // Fallback for pre-0019 databases so staggered deploys never stop reconciling global pause.
+    if (response.status === 400) {
+      ({ response, json: rawJson } = await this.request(
+        "/rest/v1/operator_accounts?select=nodes_paused&limit=1",
+        {
+          method: "GET",
+          accessToken: trimmedToken,
+          expectJson: true,
+        }
+      ));
+    }
 
     if (response.status === 401 || response.status === 403) {
       throw new HansonError(

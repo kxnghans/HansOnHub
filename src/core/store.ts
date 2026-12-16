@@ -11,7 +11,6 @@ import type {
 } from "../contracts/interfaces";
 import {
   ActionRuleMapSchema,
-  ActionCategorySchema,
   ClientScopeModeSchema,
   DisplayNameSchema,
   HansonError,
@@ -898,9 +897,8 @@ export class SqliteStateStore implements IStateStore {
       if (policies.some((row) => matchesPolicyOrigin(row.origin, origin))) return null;
 
       const rules = this.listPolicyCascadeRules({ activeOnly: true });
-      for (const actionCategory of ActionCategorySchema.options) {
-        const result = evaluatePolicyCascade(rules, { profileId, origin, actionCategory });
-        if (result.tier === "block") return null;
+      if (evaluatePolicyCascade(rules, { profileId, origin, actionCategory: "read" }).tier === "block") {
+        return null;
       }
 
       const grant = this.upsertPolicy({
@@ -1045,6 +1043,8 @@ export class SqliteStateStore implements IStateStore {
              SET read_allowed = ?,
                  interact_mode = ?,
                  action_rules_json = ?,
+                 expires_at = CASE WHEN granted_by = 'agent' THEN NULL ELSE expires_at END,
+                 granted_by = 'operator',
                  updated_at = ?
              WHERE client_id = ?
                AND profile_id = ?
@@ -1060,6 +1060,8 @@ export class SqliteStateStore implements IStateStore {
             `UPDATE origin_policies
              SET read_allowed = ?,
                  interact_mode = ?,
+                 expires_at = CASE WHEN granted_by = 'agent' THEN NULL ELSE expires_at END,
+                 granted_by = 'operator',
                  updated_at = ?
              WHERE client_id = ?
                AND profile_id = ?
@@ -1987,11 +1989,19 @@ export class SqliteStateStore implements IStateStore {
               .some((policy) => policy.readAllowed || policy.interactMode !== "deny");
           const rules = this.listPolicyCascadeRules({ activeOnly: true });
           const defaults = this.getDefaultActionRules();
-          const blocked = ActionCategorySchema.options.some((actionCategory) =>
-            defaults[actionCategory] === "block" || evaluatePolicyCascade(rules, {
-              profileId: row.profile_id, origin: row.origin, actionCategory,
-            }).tier === "block"
-          );
+          const targetAction = row.action_category ?? "read";
+          const wildcardOverlapBlocked = !row.action_category && row.origin.includes("://*.") &&
+            rules.some((rule) =>
+              rule.tier === "block" &&
+              (rule.profileId === null || rule.profileId === row.profile_id) &&
+              (rule.actionCategory === null || rule.actionCategory === "read") &&
+              rule.origin !== null && matchesPolicyOrigin(row.origin, rule.origin)
+            );
+          const blocked = defaults[targetAction] === "block" ||
+            evaluatePolicyCascade(rules, {
+              profileId: row.profile_id, origin: row.origin, actionCategory: targetAction,
+            }).tier === "block" ||
+            wildcardOverlapBlocked;
           if (!visible || profile?.isProtected !== false || this.getPaused() || blocked) {
             throw new HansonError("FORBIDDEN", "Inline approval is unavailable for this request");
           }
