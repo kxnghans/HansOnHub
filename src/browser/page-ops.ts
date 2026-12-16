@@ -1938,6 +1938,22 @@ async function authorizeAndDispatch(params: {
         if (!homeDir) {
           throw new HansonError("INTERNAL_ERROR", "Staging home directory is not configured");
         }
+        // Fail closed before clicking if the target link directly points to an unapproved origin.
+        const directHref = await handle
+          .evaluate((el) => {
+            const anchor = el instanceof HTMLAnchorElement ? el : el.closest("a[href]");
+            return anchor instanceof HTMLAnchorElement ? anchor.href : "";
+          })
+          .catch(() => "");
+        if (/^https?:\/\//i.test(directHref)) {
+          const hrefDecision = policy.evaluateNavigation(clientId, profileId, directHref);
+          if (!hrefDecision.allowed) {
+            throw new HansonError("ORIGIN_NOT_ALLOWED", "Download origin blocked", {
+              origin: hrefDecision.origin,
+              reasonCode: hrefDecision.reasonCode,
+            });
+          }
+        }
         const owner = { homeDir, clientId, profileId, origin: currentOrigin };
         const capture = interceptor.armDownloadCapture(timeoutMs, effectiveAction.maxBytes);
         // The tab stays serialized through the click. Only the transfer may outlive the call.
