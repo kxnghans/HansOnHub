@@ -140,6 +140,7 @@ interface NodeSettingsRow {
   remote_paused: number;
   agent_auto_approve: number;
   agent_auto_approve_expires_at: string | null;
+  headless_mode: number;
   default_action_rules_json: string;
   updated_at: string;
 }
@@ -1512,7 +1513,7 @@ export class SqliteStateStore implements IStateStore {
   public getSettings(): NodeSettings {
     const row = this.db
       .query<NodeSettingsRow, []>(
-        `SELECT telemetry_enabled, keep_awake, paused, remote_paused, agent_auto_approve, agent_auto_approve_expires_at, default_action_rules_json, updated_at
+        `SELECT telemetry_enabled, keep_awake, paused, remote_paused, agent_auto_approve, agent_auto_approve_expires_at, headless_mode, default_action_rules_json, updated_at
          FROM node_settings
          WHERE id = 1`
       )
@@ -1522,8 +1523,8 @@ export class SqliteStateStore implements IStateStore {
       const updatedAt = nowIso();
       this.db
         .query(
-          `INSERT OR IGNORE INTO node_settings (id, telemetry_enabled, keep_awake, paused, default_action_rules_json, updated_at)
-           VALUES (1, 0, 0, 0, '{}', ?)`
+          `INSERT OR IGNORE INTO node_settings (id, telemetry_enabled, keep_awake, paused, headless_mode, default_action_rules_json, updated_at)
+           VALUES (1, 0, 0, 0, 1, '{}', ?)`
         )
         .run(updatedAt);
       return {
@@ -1532,6 +1533,7 @@ export class SqliteStateStore implements IStateStore {
         paused: false,
         agentAutoApprove: false,
         agentAutoApproveExpiresAt: null,
+        headlessMode: true,
         defaultActionRules: {},
         updatedAt,
       };
@@ -1545,6 +1547,7 @@ export class SqliteStateStore implements IStateStore {
       remotePaused: row.remote_paused === 1,
       agentAutoApprove: row.agent_auto_approve === 1,
       agentAutoApproveExpiresAt: row.agent_auto_approve_expires_at,
+      headlessMode: row.headless_mode !== 0,
       defaultActionRules: parseActionRulesJson(row.default_action_rules_json),
       updatedAt: row.updated_at,
     };
@@ -1556,6 +1559,15 @@ export class SqliteStateStore implements IStateStore {
     if (current.agentAutoApprove === enabled && current.agentAutoApproveExpiresAt === expiry) return current;
     this.db.query(`UPDATE node_settings SET agent_auto_approve = ?, agent_auto_approve_expires_at = ?,
       updated_at = ? WHERE id = 1`).run(enabled ? 1 : 0, expiry, nowIso());
+    return this.getSettings();
+  }
+
+  public setHeadlessMode(enabled: boolean): NodeSettings {
+    const current = this.getSettings();
+    if (current.headlessMode === enabled) return current;
+    this.db
+      .query(`UPDATE node_settings SET headless_mode = ?, updated_at = ? WHERE id = 1`)
+      .run(enabled ? 1 : 0, nowIso());
     return this.getSettings();
   }
 

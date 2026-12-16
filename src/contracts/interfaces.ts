@@ -160,6 +160,7 @@ export interface IStateStore {
   listAudit(limit?: number): AuditLogRecord[];
   getSettings(): NodeSettings;
   setAgentControls?(enabled: boolean, expiresAt: string | null): NodeSettings;
+  setHeadlessMode?(enabled: boolean): NodeSettings;
   applyPolicyPreset(policies: GrantPolicyParams[]): OriginPolicyRecord[];
   tryGrantAgentSite?(clientId: string, profileId: string, origin: string): OriginPolicyRecord | null;
   quarantineProposal?(kind: "policy" | "setting", id: string, reason: string): void;

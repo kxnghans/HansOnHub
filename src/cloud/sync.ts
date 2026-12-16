@@ -997,6 +997,7 @@ export class SupabaseControlPlaneClient {
     keepAwake: boolean | null;
     agentAutoApprove?: boolean;
     agentAutoApproveExpiresAt?: string | null;
+    headlessMode?: boolean;
   }> {
     if (this.config === null) {
       return { nodesPaused: null, pairingTokenExpiresAt: null, keepAwake: null };
@@ -1008,7 +1009,7 @@ export class SupabaseControlPlaneClient {
     }
 
     let { response, json: rawJson } = await this.request(
-      "/rest/v1/operator_accounts?select=nodes_paused,hub_agent_auto_approve,hub_agent_auto_approve_expires_at&limit=1",
+      "/rest/v1/operator_accounts?select=nodes_paused,hub_agent_auto_approve,hub_agent_auto_approve_expires_at,hub_headless_mode&limit=1",
       {
         method: "GET",
         accessToken: trimmedToken,
@@ -1016,7 +1017,17 @@ export class SupabaseControlPlaneClient {
       }
     );
 
-    // Fallback for pre-0019 databases so staggered deploys never stop reconciling global pause.
+    // Fallback for pre-0020/pre-0019 databases so staggered deploys never stop reconciling controls.
+    if (response.status === 400) {
+      ({ response, json: rawJson } = await this.request(
+        "/rest/v1/operator_accounts?select=nodes_paused,hub_agent_auto_approve,hub_agent_auto_approve_expires_at&limit=1",
+        {
+          method: "GET",
+          accessToken: trimmedToken,
+          expectJson: true,
+        }
+      ));
+    }
     if (response.status === 400) {
       ({ response, json: rawJson } = await this.request(
         "/rest/v1/operator_accounts?select=nodes_paused&limit=1",
@@ -1058,11 +1069,13 @@ export class SupabaseControlPlaneClient {
         : null;
     const expiry = z.iso.datetime({ offset: true }).nullable().safeParse(firstRaw?.hub_agent_auto_approve_expires_at);
     const keepAwake = typeof firstRaw?.keep_awake === "boolean" ? firstRaw.keep_awake : null;
+    const headlessMode = typeof firstRaw?.hub_headless_mode === "boolean" ? firstRaw.hub_headless_mode : undefined;
 
     return {
       nodesPaused: parsedRows.data[0]?.nodes_paused ?? null,
       agentAutoApprove: firstRaw?.hub_agent_auto_approve === true && expiry.success,
       agentAutoApproveExpiresAt: expiry.success ? expiry.data : null,
+      headlessMode,
       pairingTokenExpiresAt,
       keepAwake,
     };

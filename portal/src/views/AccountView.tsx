@@ -29,6 +29,7 @@ interface AccountViewProps {
   onSetClientScope: (clientId: string, scopeMode: ClientScopeMode, nodeId?: string) => Promise<void>;
   onRevokeClient: (clientId: string, nodeId?: string) => Promise<void>;
   onOpenConnectClient: () => void;
+  onOpenSetupWizard?: () => void;
   onJoinTeamsWaitlist?: () => Promise<void>;
   onCopy: (text: string, label: string) => void;
   onSignOut?: () => Promise<void>;
@@ -71,6 +72,7 @@ export function AccountView({
   onSetClientScope,
   onRevokeClient,
   onOpenConnectClient,
+  onOpenSetupWizard,
   onJoinTeamsWaitlist,
   onCopy,
   onSignOut,
@@ -155,6 +157,12 @@ export function AccountView({
               : "Local machine status, connected AI clients, and self-hosted BYO tunnel options."}
           </p>
         </div>
+        {onOpenSetupWizard && (
+          <button type="button" className="btn-secondary btn-sm" onClick={onOpenSetupWizard}>
+            <PortalIcon name="sliders" size={14} />
+            <span>Quick setup</span>
+          </button>
+        )}
       </div>
 
       {mode === "cloud" && (

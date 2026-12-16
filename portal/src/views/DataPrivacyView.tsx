@@ -126,7 +126,7 @@ export function DataPrivacyView({
             <div>
               <h2 className="card-title">Local-first data boundary</h2>
               <p className="card-sub">
-                Browser cookies, passwords, form inputs, and page HTML stay on your machine.
+                Your browser session stays on your machine. Hosted relay traffic is never stored.
               </p>
             </div>
           </div>
@@ -134,15 +134,19 @@ export function DataPrivacyView({
           <div className="boundary-ledger">
             <div className="boundary-col">
               <span className="badge is-good">Stays on localhost</span>
-              <p className="card-sub">
-                Browser cookies, signed-in session tokens, autofill credentials, page HTML, and screenshots.
-              </p>
+              <ul className="privacy-bullets">
+                <li>Chromium profiles &amp; cookies</li>
+                <li>Saved logins, passwords &amp; autofill</li>
+                <li>Page HTML, text &amp; screenshots</li>
+              </ul>
             </div>
             <div className="boundary-col">
               <span className="badge is-muted">Synced metadata only</span>
-              <p className="card-sub">
-                Paired machine names, domain policy rules, cascade locks, and compact action timestamps.
-              </p>
+              <ul className="privacy-bullets">
+                <li>Machine, profile &amp; AI client names</li>
+                <li>Site rules, cascade locks &amp; pending requests</li>
+                <li>Audit timestamps, origins &amp; decisions</li>
+              </ul>
             </div>
           </div>
         </div>
@@ -166,12 +170,12 @@ export function DataPrivacyView({
             <circle cx="136" cy="32" r="3.5" className="stat-art-accent" fill="currentColor" />
           </svg>
           <div className="switch-header-row">
-            <h2 className="card-title">Allow telemetry</h2>
+            <h2 className="card-title">Product analytics</h2>
             <button
               type="button"
               role="switch"
               aria-checked={telemetryOn}
-              aria-label="Allow telemetry"
+              aria-label="Product analytics"
               disabled={busy}
               className={telemetryOn ? "toggle-switch is-on" : "toggle-switch"}
               onClick={() => onToggleTelemetry(!telemetryOn)}
@@ -180,17 +184,22 @@ export function DataPrivacyView({
             </button>
           </div>
           <p className="card-sub">
-            Share cookieless usage and error events (no IP addresses) to help catch broken flows.
-            Turning this off keeps your Usage &amp; Billing charts intact.
+            {mode === "local"
+              ? "Guest Mode sends zero outbound calls. Applies only if you pair with HansOn Cloud."
+              : "Cookieless, IP-stripped UI events via /api/t. Usage & Billing charts stay intact when off."}
           </p>
           <div className="pill-meta-group">
             <div className="pill-meta-row">
               <span className="badge is-muted">Sent</span>
-              <span>App version, OS family, anonymous error codes, latency buckets</span>
+              <span>Allowlisted event names, route, tier, decision &amp; app version</span>
             </div>
             <div className="pill-meta-row">
               <span className="badge is-good">Never sent</span>
-              <span>URLs, cookies, page text, credentials, or prompt contents</span>
+              <span>IPs, cookies, URLs, domains, credentials, HTML, or prompts</span>
+            </div>
+            <div className="pill-meta-row">
+              <span className="badge is-muted">Honors</span>
+              <span>DNT, Sec-GPC, DO_NOT_TRACK=1 &amp; HANSONHUB_TELEMETRY=0</span>
             </div>
           </div>
         </article>
@@ -208,9 +217,12 @@ export function DataPrivacyView({
             <PortalIcon name="download" size={18} className="muted-icon" />
           </div>
           <p className="card-sub">
-            Download a portable JSON bundle containing your account record, paired machines,
-            browser profiles, active site rules, cascade policies, and metadata audit rows.
+            Download a portable JSON snapshot of your control-plane metadata (token hashes excluded).
           </p>
+          <ul className="privacy-bullets">
+            <li>Account, machines, profiles &amp; AI clients</li>
+            <li>Active site rules, cascade locks &amp; audit rows</li>
+          </ul>
           <div className="card-spacer-foot">
             <button
               type="button"
@@ -231,7 +243,7 @@ export function DataPrivacyView({
             <h2 className="card-title">Danger Zone</h2>
             <p className="card-sub">
               {mode === "cloud"
-                ? "Wipe all synced machines, profiles, policies, and audit rows stored in your cloud control plane. Your local browser stays untouched."
+                ? "Delete all synced machines, profiles, policies, and audit rows in the cloud. Local browser profiles stay untouched."
                 : "Reset local Guest Console policies, paired clients, and audit history on this machine."}
             </p>
           </div>

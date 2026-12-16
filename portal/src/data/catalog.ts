@@ -62,10 +62,10 @@ export const SAMPLE_PREVIEW_SITES = [
 ] as const;
 
 export const BYO_TUNNELS = [
-  { id: "tailscale", name: "Tailscale", cmd: "hansonhub up --tunnel tailscale" },
-  { id: "cloudflared", name: "Cloudflare Tunnel", cmd: "hansonhub up --tunnel cloudflared" },
-  { id: "ngrok", name: "ngrok", cmd: "hansonhub up --tunnel ngrok" },
-  { id: "custom", name: "Custom Public URL", cmd: "hansonhub up --public-url https://mcp.example.com" },
+  { id: "tailscale", name: "Tailscale", shortLabel: "Tailscale", cmd: "hansonhub up --tunnel tailscale" },
+  { id: "cloudflared", name: "Cloudflare Tunnel", shortLabel: "Cloudflare", cmd: "hansonhub up --tunnel cloudflared" },
+  { id: "ngrok", name: "ngrok", shortLabel: "ngrok", cmd: "hansonhub up --tunnel ngrok" },
+  { id: "custom", name: "Custom Public URL", shortLabel: "Custom URL", cmd: "hansonhub up --public-url https://mcp.example.com" },
 ] as const;
 
 export const RELAY_HIGHLIGHTS = [
