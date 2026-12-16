@@ -450,7 +450,7 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
     });
     await waitUntil(() => dispatchCount === 2);
 
-    // 3rd concurrent request is rejected locally with 429 without invoking dispatchLocalMcp.
+    // The queued third request times out without a dispatch if neither slot frees up.
     const busyRes = await harness.sendMcpRequest({
       type: "mcp_request",
       id: "cap-3",
@@ -587,5 +587,42 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
     const serializedStatuses = JSON.stringify(statusHistory);
     expect(serializedStatuses).not.toContain(oldSecret);
     expect(serializedStatuses).not.toContain(newSecret);
+  });
+
+  test("relay drains queued requests in order and drops queued work when disconnected", async () => {
+    const relaySecret = "queue-test-secret-123456";
+    const harness = startMockRelayServer(relaySecret);
+    activeServers.push(harness.server);
+    const seen: string[] = [];
+    const gates: Array<() => void> = [];
+    const client = new NodeRelayClient({
+      config: { nodeId: "queued", relayUrl: harness.origin, relaySecret },
+      maxInFlightRequests: 1,
+      dispatchLocalMcp: async (request) => {
+        seen.push(await request.text());
+        await new Promise<void>((resolve) => gates.push(resolve));
+        return new Response("ok", { headers: { "retry-after": "2" } });
+      },
+    });
+    activeClients.push(client);
+    client.start();
+    await waitUntil(() => client.getStatus().state === "connected");
+    const send = (id: string) => harness.getActiveSocket()?.send(JSON.stringify({
+      type: "mcp_request", id, method: "POST", headers: {}, bodyBase64: Buffer.from(id).toString("base64"),
+    }));
+    const first = harness.sendMcpRequest({
+      type: "mcp_request", id: "a", method: "POST", headers: {}, bodyBase64: Buffer.from("a").toString("base64"),
+    });
+    send("b");
+    send("c");
+    await waitUntil(() => seen.length === 1);
+    gates.shift()?.();
+    expect((await first).headers["retry-after"]).toBe("2");
+    await waitUntil(() => seen.length === 2);
+    expect(seen).toEqual(["a", "b"]);
+    client.stop();
+    gates.shift()?.();
+    await Bun.sleep(30);
+    expect(seen).toEqual(["a", "b"]);
   });
 });

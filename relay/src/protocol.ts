@@ -83,6 +83,7 @@ export const FORWARDED_RESPONSE_HEADERS = new Set<string>([
   "mcp-session-id",
   "mcp-protocol-version",
   "www-authenticate",
+  "retry-after",
 ]);
 
 export const SECURITY_RESPONSE_HEADERS: Readonly<Record<string, string>> = {

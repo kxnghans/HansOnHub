@@ -802,6 +802,92 @@ describe("Admin REST extensions, pause kill-switch, token rotate, and unmanaged 
     return client;
   }
 
+  it("only grants new HTTPS sites at Ask under a live operator opt-in", async () => {
+    const { baseUrl, adminHeaders, store } = await startTestDaemon();
+    const control = (body: unknown) => fetch(`${baseUrl}/api/hub-controls`, {
+      method: "PATCH", headers: adminHeaders, body: JSON.stringify(body),
+    });
+    expect(await (await fetch(`${baseUrl}/api/hub-controls`, { headers: adminHeaders })).json())
+      .toEqual({ agentAutoApprove: false, agentAutoApproveExpiresAt: null });
+    expect((await control({ agentAutoApprove: "true" })).status).toBe(400);
+    expect((await control({ agentAutoApproveExpiresAt: "never" })).status).toBe(400);
+    const { client, token } = store.createClient("Scoped");
+    const mcp = await connectMcp(baseUrl, token);
+    for (const id of ["work", "vault", "hidden"]) {
+      store.createProfile({ id, name: id, userDataDir: id, isProtected: id === "vault" });
+    }
+    const base = { clientId: client.id, profileId: "work" };
+    const request = async (origin: string, more: Record<string, string> = {}) => parseToolPayload(
+      await mcp.callTool({ name: "request_policy_change", arguments: {
+        profileId: "work", origin, requestedTier: "auto", reason: "Inspect this site", ...more,
+      } }) as ToolEnvelope
+    );
+    for (const profileId of ["work", "vault"]) {
+      store.upsertPolicy({ ...base, profileId, origin: "https://known.test", readAllowed: true, interactMode: "approve" });
+    }
+    expect((await request("https://off.test")).status).toBe("pending");
+    const expiry = new Date(Date.now() + 60_000).toISOString();
+    expect((await control({ agentAutoApprove: true, agentAutoApproveExpiresAt: expiry })).status).toBe(200);
+    expect((await request("https://new.test", { profileId: "hidden" })).code).toBe("ORIGIN_NOT_ALLOWED");
+    expect((await request("https://new.test", { profileId: "vault" })).code).toBe("FORBIDDEN");
+    for (const origin of ["http://unsafe.test", "https://*.wild.test", "https://known.test"]) {
+      expect((await request(origin)).status).toBe("pending");
+    }
+    expect((await request("https://action.test", { actionCategory: "scroll" })).status).toBe("pending");
+    store.upsertPolicy({ ...base, origin: "https://*.blocked.test", readAllowed: false, interactMode: "deny" });
+    expect((await request("https://new.blocked.test")).status).toBe("pending");
+    store.upsertPolicyCascadeRule({ scopeLevel: "origin", origin: "https://*.locked.test", tier: "block", locked: true });
+    expect((await request("https://new.locked.test")).status).toBe("pending");
+    store.upsertPolicyCascadeRule({ scopeLevel: "action", actionCategory: "click", tier: "auto" });
+    expect(await request("https://new.test")).toMatchObject({
+      status: "approved", grantedTier: "ask", grantedBy: "agent", expiresAt: expiry,
+    });
+    const grant = store.getActivePolicy(client.id, "work", "https://new.test")!;
+    expect(grant).toMatchObject({ readAllowed: true, interactMode: "approve", actionRules: {}, grantedBy: "agent" });
+    expect(new PolicyEvaluator(store).evaluateInteraction({
+      ...base, currentUrl: grant.origin, actionType: "click", targetHash: "test",
+    }).requiresApproval).toBe(true);
+    expect(store.listAudit(20).some((entry) => entry.action === "policy.agent_auto_approved")).toBe(true);
+    store.revokePolicyById(grant.id);
+    expect((await request(grant.origin)).status).toBe("pending");
+    await control({ agentAutoApproveExpiresAt: new Date(0).toISOString() });
+    expect((await request("https://expired.test")).status).toBe("pending");
+    await control({ agentAutoApproveExpiresAt: null });
+    store.setPaused(true);
+    expect((await request("https://paused.test")).code).toBe("FORBIDDEN");
+    store.setPaused(false);
+    expect(store.getSettings().agentAutoApprove).toBe(false);
+  });
+
+  it("applies wildcard presets atomically without renewing or widening existing grants", async () => {
+    const { baseUrl, adminHeaders, store } = await startTestDaemon();
+    const clientId = store.createClient("Preset").client.id;
+    store.createProfile({ id: "work", name: "Work", userDataDir: "work" });
+    const base = { clientId, profileId: "work" };
+    const deny = store.upsertPolicy({ ...base, origin: "https://*.google.com", readAllowed: false,
+      interactMode: "deny", actionRules: { screenshot: "block" }, expiresAt: new Date(0).toISOString() });
+    const response = await fetch(`${baseUrl}/api/policies/apply-preset`, {
+      method: "POST", headers: adminHeaders, body: JSON.stringify({ ...base, presetId: "google-apps" }),
+    });
+    expect(response.status).toBe(201);
+    expect(store.listPolicies()).toContainEqual(deny);
+    expect(store.listPolicies({ activeOnly: true }).map((row) => row.interactMode)).toEqual(["approve", "approve", "approve"]);
+    const row = { ...base, readAllowed: true, interactMode: "approve" as const };
+    expect(() => store.applyPolicyPreset([{ ...row, origin: "https://first.test" }, { ...row, origin: "bad" }])).toThrow();
+    expect(store.listPolicies()).toHaveLength(4);
+
+    const second = store.createClient("Second").client.id;
+    const apply = (clientIds: string[]) => fetch(baseUrl + "/api/policies/apply-preset", {
+      method: "POST", headers: adminHeaders,
+      body: JSON.stringify({ clientIds, profileId: "work", presetId: "github-apps" }),
+    });
+    expect((await apply([second, "missing"])).ok).toBe(false);
+    expect(store.listPolicies({ clientId: second })).toHaveLength(0);
+    expect((await apply([clientId, second])).status).toBe(201);
+    expect(store.listPolicies({ clientId: second })).toHaveLength(3);
+    expect(store.listPolicies()).toHaveLength(10);
+  });
+
   it("sources DAEMON_VERSION from package.json, supports token rotation, and enforces global pause kill-switch on MCP", async () => {
     expect(DAEMON_VERSION).toBe(packageJson.version);
     const { baseUrl, adminHeaders, store: dbStore } = await startTestDaemon();
@@ -829,7 +915,7 @@ describe("Admin REST extensions, pause kill-switch, token rotate, and unmanaged 
     );
     expect(emptyProfiles.profiles).toEqual([]);
     expect(String(emptyProfiles.hint)).toContain("hansonhub allow");
-    expect(String(emptyProfiles.hint)).toContain("https://hansonhub.dev/#console");
+    expect(String(emptyProfiles.hint)).toContain("https://hansonhub.dev/portal/");
     expect(String(emptyProfiles.hint)).toContain(baseUrl);
 
     const profRes = await fetch(`${baseUrl}/api/profiles`, {

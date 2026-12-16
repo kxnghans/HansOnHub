@@ -77,13 +77,14 @@ export function SegmentedControl<T extends string>({
         track.dataset.thumbInstant = "true";
       }
 
+      // Measure once before writing styles so flex rounding does not drift between taps.
+      const { offsetLeft, offsetTop, offsetWidth, offsetHeight } = activeBtn;
+      track.style.setProperty("--seg-x", offsetLeft + "px");
+      track.style.setProperty("--seg-y", offsetTop + "px");
+      track.style.setProperty("--seg-w", offsetWidth + "px");
+      track.style.setProperty("--seg-h", offsetHeight + "px");
       if (revealFromNull) {
-        // Snap thumb coordinates under the tapped option before fading it in over 180ms.
         track.dataset.thumbAppear = "true";
-        track.style.setProperty("--seg-x", `${activeBtn.offsetLeft}px`);
-        track.style.setProperty("--seg-y", `${activeBtn.offsetTop}px`);
-        track.style.setProperty("--seg-w", `${activeBtn.offsetWidth}px`);
-        track.style.setProperty("--seg-h", `${activeBtn.offsetHeight}px`);
         // Force style commit at opacity 0 before toggling thumbReady on the next frame.
         void track.offsetWidth;
         track.dataset.thumbReady = "true";
@@ -95,10 +96,6 @@ export function SegmentedControl<T extends string>({
         return;
       }
 
-      track.style.setProperty("--seg-x", `${activeBtn.offsetLeft}px`);
-      track.style.setProperty("--seg-y", `${activeBtn.offsetTop}px`);
-      track.style.setProperty("--seg-w", `${activeBtn.offsetWidth}px`);
-      track.style.setProperty("--seg-h", `${activeBtn.offsetHeight}px`);
       track.dataset.thumbReady = "true";
 
       if (instantPosition) {

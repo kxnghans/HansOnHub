@@ -20,6 +20,7 @@ export interface CloudSyncCoordinatorOptions {
   config: CloudConfig | null;
   accessToken?: string | null;
   relaySecretConfigured?: boolean;
+  isRelayConnected?: () => boolean;
   store: IStateStore;
   browser: IBrowserRuntime;
   daemonVersion: string;
@@ -124,6 +125,7 @@ export class CloudSyncCoordinator {
   ) => void | Promise<void>;
   private readonly rotationWindowMs: number;
   private readonly now: () => number;
+  private readonly isRelayConnected?: () => boolean;
   private readonly relaySecretConfigured: boolean;
   private readonly client: SupabaseControlPlaneClient | null;
 
@@ -135,6 +137,7 @@ export class CloudSyncCoordinator {
   private lastSyncedAt: string | null = null;
   private lastError: string | null = null;
   private authRejected = false;
+  private rotationPersistError: string | null = null;
   private appliedDecisionsCount = 0;
   private appliedPoliciesCount = 0;
   private lastRemotePaused: boolean | null = null;
@@ -147,6 +150,7 @@ export class CloudSyncCoordinator {
 
     this.config = isEnabled ? options.config : null;
     this.accessToken = isEnabled ? trimmedToken : null;
+    this.isRelayConnected = options.isRelayConnected;
     this.relaySecretConfigured = options.relaySecretConfigured === true;
     this.store = options.store;
     this.browser = options.browser;
@@ -198,6 +202,8 @@ export class CloudSyncCoordinator {
     if (!this.enabled || this.running) {
       return;
     }
+    // A cached opt-in cannot authorize new grants before this pairing has been verified.
+    this.store.setAgentControls?.(false, null);
     this.running = true;
 
     if (this.runImmediately) {
@@ -286,12 +292,15 @@ export class CloudSyncCoordinator {
     this.inFlight = true;
     const secrets = [this.config.supabaseAnonKey, this.accessToken];
     const cycleNowMs = this.now();
-    let rotationPersistError: string | null = null;
+    let controlsApplied = false;
 
     try {
       // Pull global account pause state (+ pairing expiry), remote approval decisions, and cloud-managed policies
       // BEFORE pushing local metadata so console revocations and global pauses apply immediately.
       const accountState = await this.client.pullAccountSyncState(this.accessToken);
+      if (accountState.agentAutoApprove !== true) {
+        this.store.setAgentControls?.(false, accountState.agentAutoApproveExpiresAt ?? null);
+      }
       if (accountState.nodesPaused !== null) {
         await this.reconcileRemotePauseState(accountState.nodesPaused);
       }
@@ -311,6 +320,7 @@ export class CloudSyncCoordinator {
             this.accessToken = rotated.relaySecret;
             try {
               await this.onSecretRotated?.(rotated.relaySecret, rotated.expiresAt ?? null);
+              this.rotationPersistError = null;
               this.store.appendAudit({
                 action: "cloud.pairing.auto_rotate",
                 decision: "allow",
@@ -318,11 +328,11 @@ export class CloudSyncCoordinator {
               });
             } catch (rotateErr) {
               const safeRotateError = scrubSyncError(rotateErr, secrets);
-              rotationPersistError = `Rotated pairing secret persistence failed: ${safeRotateError}`.slice(
+              this.rotationPersistError = `Rotated pairing secret persistence failed: ${safeRotateError}`.slice(
                 0,
                 240
               );
-              console.error(`[hansonhub] ${rotationPersistError}`);
+              console.error(`[hansonhub] ${this.rotationPersistError}`);
               this.store.appendAudit({
                 action: "cloud.pairing.auto_rotate",
                 decision: "error",
@@ -406,6 +416,8 @@ export class CloudSyncCoordinator {
           if (
             localProposal.clientId !== proposalDecision.clientId ||
             localProposal.profileId !== proposalDecision.profileId ||
+            localProposal.actionCategory !== (proposalDecision.actionCategory ?? null) ||
+            localProposal.requestedTier !== proposalDecision.requestedTier ||
             localProposal.origin !== proposalDecision.origin
           ) {
             continue;
@@ -428,21 +440,6 @@ export class CloudSyncCoordinator {
           } catch {
             // Proposal may have expired or been decided concurrently; ignore safely.
           }
-        }
-
-        const localProposals = this.store.listPolicyChangeRequests();
-        const pushable = localProposals.filter(
-          (item) =>
-            (item.status === "pending" || item.status === "expired") &&
-            isWithinCloudHistoryRetention(item, { nowMs: cycleNowMs })
-        );
-        if (pushable.length > 0) {
-          await this.client.pushPolicyChangeRequests(
-            this.accessToken,
-            pushable,
-            this.config.nodeId,
-            cycleNowMs
-          );
         }
       }
 
@@ -483,21 +480,6 @@ export class CloudSyncCoordinator {
             // Setting proposal may have expired or been decided concurrently; ignore safely.
           }
         }
-
-        const localSettingProposals = this.store.listSettingChangeRequests();
-        const pushableSettings = localSettingProposals.filter(
-          (item) =>
-            (item.status === "pending" || item.status === "expired") &&
-            isWithinCloudHistoryRetention(item, { nowMs: cycleNowMs })
-        );
-        if (pushableSettings.length > 0) {
-          await this.client.pushSettingChangeRequests(
-            this.accessToken,
-            pushableSettings,
-            this.config.nodeId,
-            cycleNowMs
-          );
-        }
       }
 
       // Reconcile cloud-updated profile controls (autoLaunch / stagingEnabled) and client controls
@@ -517,6 +499,36 @@ export class CloudSyncCoordinator {
         this.reconcileRemotePolicies([...grants.values()]) +
         this.reconcilePolicyCascadeRules(cascadeRules);
 
+      if (accountState.agentAutoApprove === true) {
+        this.store.setAgentControls?.(true, accountState.agentAutoApproveExpiresAt ?? null);
+      }
+      controlsApplied = true;
+
+      // A failed proposal upload must not starve the other queue, presence or metadata.
+      const partialErrors: string[] = this.rotationPersistError ? [this.rotationPersistError] : [];
+      let proposalAuthError = false;
+      const recordFailure = (error: unknown) => {
+        if (error instanceof HansonError && error.code === "UNAUTHORIZED") {
+          proposalAuthError = true;
+          this.store.setAgentControls?.(false, null);
+        }
+        partialErrors.push(scrubSyncError(error, secrets));
+      };
+      try {
+        await this.client.pushPolicyChangeRequests(this.accessToken,
+          this.store.listPolicyChangeRequests?.({ forUpload: true }) ?? [], this.config.nodeId, cycleNowMs,
+          (id, reason) => this.store.quarantineProposal?.("policy", id, reason));
+      } catch (err) {
+        recordFailure(err);
+      }
+      try {
+        await this.client.pushSettingChangeRequests(this.accessToken,
+          this.store.listSettingChangeRequests?.({ forUpload: true }) ?? [], this.config.nodeId, cycleNowMs,
+          (id, reason) => this.store.quarantineProposal?.("setting", id, reason));
+      } catch (err) {
+        recordFailure(err);
+      }
+
       const snapshot = await this.buildRawSnapshot(this.config.nodeId, grants, cycleNowMs);
       const pushResult = await this.client.pushPaginatedMetadataSnapshots(
         this.accessToken,
@@ -533,8 +545,8 @@ export class CloudSyncCoordinator {
       this.appliedDecisionsCount += applied;
       this.appliedPoliciesCount += appliedPolicies;
       this.lastSyncedAt = pushResult.syncedAt ?? new Date(cycleNowMs).toISOString();
-      this.lastError = rotationPersistError;
-      this.authRejected = false;
+      this.lastError = partialErrors.join(" | ").slice(0, 480) || null;
+      this.authRejected = proposalAuthError;
 
       return {
         synced: pushResult.synced,
@@ -543,10 +555,14 @@ export class CloudSyncCoordinator {
         appliedPolicies,
         remotePaused: this.lastRemotePaused,
         syncedAt: this.lastSyncedAt,
-        error: rotationPersistError,
+        error: this.lastError,
       };
     } catch (err) {
       if (err instanceof HansonError && err.code === "UNAUTHORIZED") this.authRejected = true;
+      if (!controlsApplied || this.authRejected) {
+        // A stopped daemon may have closed SQLite while a request was in flight.
+        try { this.store.setAgentControls?.(false, null); } catch { /* Preserve the original sync error. */ }
+      }
       const safeError = scrubSyncError(err, secrets);
       this.lastError = safeError;
       return {
@@ -768,6 +784,7 @@ export class CloudSyncCoordinator {
       const alreadyMatches =
         existing !== null &&
         existing.origin === remote.origin &&
+        (existing.grantedBy ?? "operator") === (remote.grantedBy ?? "operator") &&
         existing.readAllowed === remote.readAllowed &&
         existing.interactMode === remote.interactMode &&
         (existing.expiresAt ?? null) === (remote.expiresAt ?? null) &&
@@ -781,6 +798,7 @@ export class CloudSyncCoordinator {
           clientId: client.id,
           profileId: profile.id,
           origin: remote.origin,
+          grantedBy: remote.grantedBy ?? "operator",
           // Preserve local per-action overrides unless the Control Portal explicitly sent capability rules.
           preserveLocalRules: !remoteHasActionRules,
           ...(remoteHasActionRules ? { actionRules: remote.actionRules } : {}),
@@ -908,7 +926,7 @@ export class CloudSyncCoordinator {
       nodeName: this.nodeName,
       platform: this.platform,
       daemonVersion: this.daemonVersion,
-      status: "online",
+      status: this.isRelayConnected?.() === false ? "offline" : "online",
       syncedAt: nowIso,
       profiles,
       policies: this.store.listPolicies({ activeOnly: false }).filter((row) => !grants.has(policyKey(row))),

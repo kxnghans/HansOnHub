@@ -1,3 +1,4 @@
+import type { CompanionPreset } from "../../../src/contracts/presets";
 import type {
   CascadeLevel,
   ClientScopeMode,
@@ -14,6 +15,7 @@ import type {
   PortalProfile,
   PortalSettingProposal,
   PortalSnapshot,
+  PresetSelection,
 } from "../types";
 import { buildAnalyticsFromAudit } from "./cloud";
 
@@ -55,6 +57,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
   public async loadSnapshot(): Promise<PortalSnapshot> {
     const [
       statusRes,
+      agentControls,
       profilesRes,
       clientsRes,
       policiesRes,
@@ -71,6 +74,9 @@ export class LocalDaemonAdapter implements PortalAdapter {
         port: number;
         settings: { paused?: boolean; telemetryEnabled?: boolean; keepAwake?: boolean };
       }>("/api/status"),
+      localFetch<Pick<PortalHubControls, "agentAutoApprove" | "agentAutoApproveExpiresAt">>(
+        "/api/hub-controls"
+      ),
       localFetch<{
         profiles: Array<{
           id: string;
@@ -86,7 +92,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
       localFetch<{
         clients: Array<{ id: string; name: string; tokenPrefix?: string; scopeMode?: ClientScopeMode; revokedAt: string | null }>;
       }>("/api/clients"),
-      localFetch<{ policies: PortalOriginPolicy[] }>("/api/policies"),
+      localFetch<{ policies: PortalOriginPolicy[] }>("/api/policies?activeOnly=false"),
       localFetch<{ rules: PortalCascadeRule[] }>("/api/policy-cascade").catch(() => ({ rules: [] })),
       localFetch<{ approvals: PortalApproval[] }>("/api/approvals"),
       localFetch<{ proposals: PortalPolicyProposal[] }>("/api/policy-proposals").catch(() => ({ proposals: [] })),
@@ -119,10 +125,18 @@ export class LocalDaemonAdapter implements PortalAdapter {
       revokedAt: c.revokedAt,
     }));
 
+    // Keep expired grants reviewable without resurfacing revoked clients or policies.
+    const activeClientIds = new Set(clients.filter((client) => !client.revokedAt).map((client) => client.id));
+    const policies = (policiesRes.policies ?? [])
+      .filter((policy) => !policy.revokedAt && activeClientIds.has(policy.clientId))
+      .map((policy) => ({ ...policy, nodeId: "local-node" }));
+
     const audit = auditRes.auditLogs ?? [];
     this.lastKnownProfileIds = profiles.map((p) => p.id);
 
     const hubControls: PortalHubControls = {
+      agentAutoApprove: agentControls.agentAutoApprove === true,
+      agentAutoApproveExpiresAt: agentControls.agentAutoApproveExpiresAt ?? null,
       autoLaunch: profiles.some((p) => p.autoLaunch === true),
       fileStaging: profiles.some((p) => p.stagingEnabled === true),
       keepAwake: statusRes.settings?.keepAwake === true,
@@ -179,10 +193,10 @@ export class LocalDaemonAdapter implements PortalAdapter {
       profiles,
       profileDomains: [],
       clients,
-      policies: (policiesRes.policies ?? []).map((p) => ({ ...p, nodeId: p.nodeId ?? "local-node" })),
+      policies,
       cascadeRules: cascadeRes.rules ?? [],
       approvals: (approvalsRes.approvals ?? []).map((a) => ({ ...a, nodeId: a.nodeId ?? "local-node" })),
-      proposals: (proposalsRes.proposals ?? []).map((pr) => ({ ...pr, nodeId: pr.nodeId ?? "local-node" })),
+      proposals: (proposalsRes.proposals ?? []).map((pr) => ({ ...pr, nodeId: "local-node" })),
       settingProposals: (settingProposalsRes.proposals ?? []).map((sp) => ({
         ...sp,
         nodeId: sp.nodeId ?? "local-node",
@@ -238,6 +252,21 @@ export class LocalDaemonAdapter implements PortalAdapter {
     });
   }
 
+  public async listPresets() {
+    const { presets } = await localFetch<{ presets: CompanionPreset[] }>("/api/companion-presets");
+    return presets;
+  }
+
+  public async applyPreset({ clientIds, profileId, preset, interactMode }: PresetSelection) {
+    await localFetch("/api/policies/apply-preset", {
+      method: "POST",
+      body: JSON.stringify({
+        clientIds, profileId, presetId: preset.id, interactMode,
+        readAllowed: interactMode !== "deny", companionInteractMode: interactMode,
+      }),
+    });
+  }
+
   public async grantOrigin(params: {
     clientId: string;
     profileId: string;
@@ -289,10 +318,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
   }
 
   public async revokePolicy(policyId: string): Promise<void> {
-    await localFetch("/api/policies/revoke", {
-      method: "POST",
-      body: JSON.stringify({ policyId }),
-    });
+    await localFetch(`/api/policies/${encodeURIComponent(policyId)}`, { method: "DELETE" });
   }
 
   public async convertPolicyScope(params: {
@@ -368,6 +394,13 @@ export class LocalDaemonAdapter implements PortalAdapter {
 
   public async setHubControls(patch: Partial<PortalHubControls>): Promise<void> {
     const tasks: Array<Promise<void>> = [];
+    const { agentAutoApprove, agentAutoApproveExpiresAt } = patch;
+    if (agentAutoApprove !== undefined || agentAutoApproveExpiresAt !== undefined) {
+      tasks.push(localFetch<void>("/api/hub-controls", {
+        method: "PATCH",
+        body: JSON.stringify({ agentAutoApprove, agentAutoApproveExpiresAt }),
+      }));
+    }
     if (patch.autoLaunch !== undefined || patch.fileStaging !== undefined) {
       for (const profileId of this.lastKnownProfileIds) {
         tasks.push(

@@ -32,7 +32,7 @@ import { SiteFavicon } from "./SiteFavicon";
 
 export interface SiteCustomizePayload {
   row: SiteRow;
-  kind: "capabilities" | "client" | "scope";
+  kind: "capabilities" | "client" | "scope" | "revoke-agent";
   capabilityPatch?: Record<string, PermissionTier | null>;
   clientId?: string;
   clientEnabled?: boolean;
@@ -149,11 +149,33 @@ function buildCapabilityPatch(
   return patch;
 }
 
-function authBadgeLabel(state: DomainAuthState, isProtected?: boolean): { label: string; tone: string } {
+function authBadgeLabel(state: DomainAuthState, isProtected?: boolean) {
   if (isProtected) return { label: "Protected", tone: "warn" };
-  if (state === "signed_in") return { label: "Signed in", tone: "good" };
-  if (state === "signed_out") return { label: "Signed out", tone: "muted" };
-  return { label: "Synced", tone: "muted" };
+  return state === "signed_out" ? { label: "Signed out", tone: "muted" } : null;
+}
+
+// Keep wildcard scope and the domain suffix visible while the middle flexes to fit.
+function SiteHost({ host }: { host: string }) {
+  const prefix = host.startsWith("*.") ? "*." : "";
+  const rest = host.slice(prefix.length);
+  if (rest.length <= 20) {
+    return (
+      <strong className="mono site-host" title={host} aria-label={host}>
+        {prefix && <span className="site-host-prefix">{prefix}</span>}
+        <span className="site-host-start">{rest}</span>
+      </strong>
+    );
+  }
+  const base = deriveWildcardBaseOrigin("https://" + rest);
+  const suffix = base ? formatSiteDisplayHost(base).slice(2) : rest.split(".").slice(-2).join(".");
+  const split = Math.max(4, rest.length - Math.min(suffix.length, 16));
+  return (
+    <strong className="mono site-host" title={host} aria-label={host}>
+      {prefix && <span className="site-host-prefix">{prefix}</span>}
+      <span className="site-host-start">{rest.slice(0, split)}</span>
+      <span className="site-host-end"><bdi dir="ltr">{rest.slice(split)}</bdi></span>
+    </strong>
+  );
 }
 
 function renderInlineStatus(state: "saving" | "saved" | undefined) {
@@ -242,14 +264,7 @@ export function ProfilePolicies({
   const isEmptyReviewed = activeTab === "reviewed" && siteRows.length === 0;
 
   const formatSiteSummary = (row: SiteRow): string => {
-    const base =
-      row.interactMode === "allow"
-        ? "Auto"
-        : row.interactMode === "approve"
-          ? "Reads auto · writes ask"
-          : "Blocked";
-
-    const parts = [base];
+    const parts = row.interactMode === "approve" ? ["Reads auto · writes ask"] : [];
     if (row.interactMode !== "deny" && row.actionRules) {
       const blockedCaps = CAPABILITY_GROUPS.filter(
         (g) => !isCapabilityEnabled(g, row.actionRules, row.interactMode)
@@ -560,7 +575,12 @@ export function ProfilePolicies({
       ) : (
         <div className="site-list" role="list">
           {siteRows.map((row) => {
-            const authBadge = authBadgeLabel(row.authState, profile.isProtected);
+            const summary = formatSiteSummary(row);
+            const fullHost = formatHost(row.origin);
+            const badge = row.isExpired ? { label: "Expired", tone: "danger" }
+              : row.grantedBy === "agent" ? { label: "Agent-added", tone: "warn" }
+              : row.hasCustomRules ? { label: "Custom", tone: "warn" }
+              : authBadgeLabel(row.authState, profile.isProtected);
             const saveState = rowSaveStates[`site:${row.key}`];
             const isExpanded = expandedSiteKey === row.key;
             const wildcardCandidate = !row.isWildcard
@@ -587,14 +607,12 @@ export function ProfilePolicies({
                     <SiteFavicon originOrHost={row.origin} mode={mode} size={16} className="icon-bay" />
                     <div className="site-meta">
                       <div className="site-origin-line">
-                        <strong className="mono">{formatHost(row.origin)}</strong>
-                        {row.isWildcard && <span className="badge is-muted">Wildcard</span>}
-                        {row.isExpired && <span className="badge is-danger">Expired</span>}
-                        {row.hasCustomRules && <span className="badge is-warn">Custom</span>}
-                        <span className={`badge is-${authBadge.tone}`}>{authBadge.label}</span>
-                        {renderInlineStatus(saveState)}
+                        <SiteHost host={fullHost} />
+                        {saveState ? renderInlineStatus(saveState) : badge && (
+                          <span className={"badge is-" + badge.tone}>{badge.label}</span>
+                        )}
                       </div>
-                      <span className="site-cap-sub">{formatSiteSummary(row)}</span>
+                      {summary && <span className="site-cap-sub">{summary}</span>}
                     </div>
                   </div>
 
@@ -644,6 +662,19 @@ export function ProfilePolicies({
 
                 {isExpanded && (
                   <div className="site-customize-drawer" aria-label={`Customize ${formatHost(row.origin)}`}>
+                    <div className="customize-scope-bar">
+                      <strong className="mono site-full-host">{fullHost}</strong>
+                      {row.grantedBy === "agent" && (
+                        <button
+                          type="button"
+                          className="btn-secondary btn-sm"
+                          disabled={saveState === "saving"}
+                          onClick={() => onCustomizeSite({ row, kind: "revoke-agent" })}
+                        >
+                          Revoke agent access
+                        </button>
+                      )}
+                    </div>
                     <div className="customize-section">
                       <span className="customize-heading">Capabilities</span>
                       <div className="customize-checks">

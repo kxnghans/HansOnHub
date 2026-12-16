@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { ElicitRequestSchema, type ElicitResult } from "@modelcontextprotocol/sdk/types.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { PolicyEvaluator } from "../../../src/core/policy.ts";
@@ -236,6 +237,7 @@ describe("Live MCP Streamable HTTP roundtrip against DaemonServer", () => {
       expect(pendingData.code).toBe("APPROVAL_REQUIRED");
       const approvalId = String(pendingData.approvalId ?? "");
       expect(approvalId.length).toBeGreaterThan(0);
+      expect(pendingData.portalUrl).toBe(baseUrl + "/?focus=approval:" + approvalId);
 
       // 6b. Operator approves via Admin REST API
       const approveRes = await fetch(`${baseUrl}/api/approvals/${approvalId}/approve`, {
@@ -579,7 +581,9 @@ describe("Control Portal MCP tools (node_diagnostics, request_setting_change, re
             reason: "Open PR",
           },
         });
-        expect(extractFirstTextJson(policyProposalRes).approvalUrl).toBe("https://hansonhub.dev/portal/");
+        const pendingPolicy = extractFirstTextJson(policyProposalRes);
+        expect(pendingPolicy.approvalUrl).toBe("https://hansonhub.dev/portal/");
+        expect(pendingPolicy.portalUrl).toBe("https://hansonhub.dev/portal/?focus=proposal:" + String(pendingPolicy.proposalId));
 
         // Proposing telemetry_enabled=true must NOT enable telemetry before approval.
         const settingRes = await client.callTool({
@@ -687,6 +691,104 @@ describe("Control Portal MCP tools (node_diagnostics, request_setting_change, re
       if (fs.existsSync(homeDir)) {
         fs.rmSync(homeDir, { recursive: true, force: true });
       }
+    }
+  });
+});
+
+describe("Native policy review over stateful MCP", () => {
+  async function request(
+    answer?: (store: SqliteStateStore) => ElicitResult,
+    trusted = true
+  ) {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hanson-elicitation-"));
+    const store = new SqliteStateStore(":memory:");
+    const policy = new PolicyEvaluator(store);
+    const { client, token } = store.createClient("Chat", "all_non_protected");
+    const daemon = new DaemonServer({
+      homeDir, host: "127.0.0.1", port: 0, store, policy,
+      browser: new FakeBrowserRuntime(store, policy),
+      env: trusted ? { HANSONHUB_TRUSTED_ELICITATION_CLIENTS: client.id } : {},
+    });
+    const chat = new Client({ name: "chat", version: "1" }, {
+      capabilities: answer ? { elicitation: { form: {} } } : {},
+    });
+    const origin = "https://docs.example.org";
+    let prompts = 0;
+    if (answer) {
+      chat.setRequestHandler(ElicitRequestSchema, (request) => {
+        expect(request.params.message).toContain(origin);
+        prompts++;
+        return answer(store);
+      });
+    }
+
+    try {
+      store.createProfile({ id: "work", name: "Work", userDataDir: "work" });
+      await daemon.start();
+      const base = "http://127.0.0.1:" + daemon.port;
+      await chat.connect(new StreamableHTTPClientTransport(new URL(base + "/mcp"), {
+        requestInit: { headers: { Authorization: "Bearer " + token } },
+      }));
+      const result = extractFirstTextJson(await chat.callTool({
+        name: "request_policy_change",
+        arguments: { profileId: "work", origin, requestedTier: "auto", reason: "Open the document" },
+      }));
+      const focus = result.status === "approved"
+        ? "site:" + encodeURIComponent("local-node::work::" + origin)
+        : "proposal:" + String(result.proposalId);
+      expect(result.portalUrl).toBe(base + "/?focus=" + focus);
+      expect(result.status).toBe(store.listPolicyChangeRequests()[0]?.status);
+      return { result, prompts, grant: store.getActivePolicy(client.id, "work", origin) };
+    } finally {
+      await chat.close();
+      await daemon.stop();
+      store.close();
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  }
+
+  for (const decision of ["Ask", "Auto"]) {
+    it("applies an explicit " + decision + " answer from the operator", async () => {
+      const { result, prompts, grant } = await request(() => ({ action: "accept", content: { decision } }));
+      expect(prompts).toBe(1);
+      expect(result.status).toBe("approved");
+      expect(grant?.interactMode).toBe(decision === "Ask" ? "approve" : "allow");
+    });
+  }
+
+  it("records decline as denial without granting access", async () => {
+    const { result, grant } = await request(() => ({ action: "decline" }));
+    expect(result.status).toBe("denied");
+    expect(grant).toBeNull();
+  });
+
+  it("leaves unsupported, untrusted, cancelled and invalid answers pending", async () => {
+    for (const response of [
+      await request(),
+      await request(() => ({ action: "accept", content: { decision: "Auto" } }), false),
+      await request(() => ({ action: "cancel" })),
+      await request(() => ({ action: "accept", content: { decision: "invalid" } })),
+    ]) {
+      expect(response.result.status).toBe("pending");
+      expect(response.grant).toBeNull();
+    }
+  });
+
+  it("rechecks the cascade and protection after the prompt", async () => {
+    for (const guard of [
+      (store: SqliteStateStore) => store.upsertPolicyCascadeRule({
+        scopeLevel: "origin", origin: "https://*.example.org", tier: "block", locked: true,
+      }),
+      (store: SqliteStateStore) => store.updateProfile("work", { isProtected: true }),
+      (store: SqliteStateStore) => store.setPaused(true),
+    ]) {
+      const { result, prompts, grant } = await request((store) => {
+        guard(store);
+        return { action: "accept", content: { decision: "Auto" } };
+      });
+      expect(prompts).toBe(1);
+      expect(result.status).toBe("pending");
+      expect(grant).toBeNull();
     }
   });
 });

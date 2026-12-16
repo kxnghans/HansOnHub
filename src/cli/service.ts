@@ -352,3 +352,31 @@ export function inspectOsServiceStatus(options: ServiceInstallOptions): {
     definitionExists: fs.existsSync(plan.definitionPath),
   };
 }
+
+/** The scheduler launches outside the invoking terminal's Windows job. Never install a task here. */
+export function runMatchingWindowsTask(options: ServiceInstallOptions): boolean {
+  if ((options.platform ?? process.platform) !== "win32") return false;
+  const plan = buildServicePlan(options);
+  if (!plan.launcherPath || !plan.launcherContent) return false;
+  const spawnTask = options.spawnImpl ?? spawnSync;
+  try {
+    // The registered action points at a VBS launcher. Verify the actual executable, arguments,
+    // home and port in that file as well as the live action (a stale XML file proves nothing).
+    const expected = encodeServiceDefinition({ platform: "win32", content: plan.launcherContent });
+    if (!fs.readFileSync(plan.launcherPath).equals(expected)) return false;
+    const result = spawnTask("schtasks.exe", ["/Query", "/TN", plan.serviceName, "/XML"], {
+      windowsHide: true, timeout: 5000,
+    });
+    if (result.status !== 0 || !result.stdout) return false;
+    const xml = result.stdout.toString(result.stdout.includes(0) ? "utf16le" : "utf8");
+    const action = (input: string) => input.match(/<Actions\b[^>]*>([\s\S]*?)<\/Actions>/i)?.[1]
+      ?.replace(/>\s+</g, "><").replaceAll("&quot;", '"').replaceAll("&apos;", "'").trim();
+    if (!action(xml) || action(xml) !== action(plan.content)) return false;
+    const run = spawnTask("schtasks.exe", ["/Run", "/TN", plan.serviceName], {
+      windowsHide: true, timeout: 5000,
+    });
+    return run.status === 0;
+  } catch {
+    return false;
+  }
+}

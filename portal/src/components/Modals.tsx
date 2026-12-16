@@ -3,7 +3,9 @@ import { BYO_TUNNELS } from "../data/catalog";
 import type {
   CascadeLevel,
   PermissionTier,
+  PortalAdapter,
   PortalClient,
+  PresetSelection,
   PortalMode,
   PortalNode,
   PortalProfile,
@@ -91,6 +93,8 @@ export function AddSiteModal({
   profiles,
   clients,
   defaultProfileKey,
+  adapter,
+  onApplyPreset,
   onSubmit,
 }: {
   open: boolean;
@@ -99,6 +103,8 @@ export function AddSiteModal({
   profiles: PortalProfile[];
   clients: PortalClient[];
   defaultProfileKey: string;
+  adapter: PortalAdapter;
+  onApplyPreset: (input: PresetSelection) => Promise<void>;
   onSubmit: (input: {
     clientIds: string[];
     profileId: string;
@@ -112,7 +118,11 @@ export function AddSiteModal({
   const [changingProfile, setChangingProfile] = useState(false);
   const [clientSelection, setClientSelection] = useState("__all__");
   const [hostInput, setHostInput] = useState("");
-  const [scopeMode, setScopeMode] = useState<"exact" | "wildcard">("exact");
+  const [scopeMode, setScopeMode] = useState<"exact" | "wildcard">("wildcard");
+  const [mode, setMode] = useState<"site" | "pack">("site");
+  const [presets, setPresets] = useState<readonly PresetSelection["preset"][]>([]);
+  const [presetId, setPresetId] = useState("");
+  const preset = presets.find((item) => item.id === presetId);
   const [interactMode, setInteractMode] = useState<"allow" | "approve" | "deny">("approve");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -137,7 +147,9 @@ export function AddSiteModal({
     setChangingProfile(false);
     setClientSelection("__all__");
     setHostInput("");
-    setScopeMode("exact");
+    setScopeMode("wildcard");
+    setMode("site");
+    setPresetId("");
     setInteractMode("approve");
     setError(null);
     const timer = window.setTimeout(() => originInputRef.current?.focus(), 40);
@@ -163,11 +175,22 @@ export function AddSiteModal({
   }, [parsedPreview]);
 
   useEffect(() => {
-    if (!wildcardSuggestion && scopeMode === "wildcard") {
-      setScopeMode("exact");
-    }
-  }, [wildcardSuggestion, scopeMode]);
+    if (!open || mode !== "pack") return;
+    let current = true;
+    void adapter.listPresets().then((catalog) => {
+      if (!current) return;
+      const packs = catalog.filter((item) => item.primaryOrigin.startsWith("https://*."));
+      setPresets(packs);
+      setPresetId((id) => packs.some((item) => item.id === id) ? id : packs[0]?.id ?? "");
+      if (!packs.length) setError("No ecosystem packs available.");
+    }).catch((err) => {
+      if (current) setError(formatPortalError(err));
+    });
+    return () => { current = false; };
+  }, [adapter, open, mode]);
 
+  const selectedClients = clientSelection === "__all__"
+    ? scopedClients : scopedClients.filter((client) => client.id === clientSelection);
   const hasTypedScheme = /^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(hostInput.trim());
 
   const handleSave = async (event: React.FormEvent) => {
@@ -176,33 +199,31 @@ export function AddSiteModal({
       setError("Select a browser profile before saving a site rule.");
       return;
     }
-    const parsed = normalizeSiteOriginInput(hostInput);
-    if (!parsed.ok) {
-      setError(parsed.error);
-      originInputRef.current?.focus();
+    if (mode === "pack" && (!preset || !selectedClients.length)) {
+      setError("Select a pack and at least one active client.");
       return;
     }
-    const targetOrigin =
-      !parsed.isWildcard && scopeMode === "wildcard" && wildcardSuggestion
-        ? wildcardSuggestion
-        : parsed.origin;
-    const targetClientIds =
-      clientSelection === "__all__"
-        ? scopedClients.length > 0
-          ? scopedClients.map((c) => c.id)
-          : ["default"]
-        : [clientSelection];
-
+    const selection = {
+      clientIds: selectedClients.length ? selectedClients.map((client) => client.id) : ["default"],
+      profileId: selectedProfile.id,
+      nodeId: selectedProfile.nodeId,
+      interactMode,
+    };
     setError(null);
     setSaving(true);
     try {
-      await onSubmit({
-        clientIds: targetClientIds,
-        profileId: selectedProfile.id,
-        origin: targetOrigin,
-        interactMode,
-        nodeId: selectedProfile.nodeId,
-      });
+      if (mode === "pack" && preset) {
+        await onApplyPreset({ ...selection, preset });
+      } else {
+        const parsed = normalizeSiteOriginInput(hostInput);
+        if (!parsed.ok) {
+          setError(parsed.error);
+          originInputRef.current?.focus();
+          return;
+        }
+        const origin = scopeMode === "wildcard" && wildcardSuggestion ? wildcardSuggestion : parsed.origin;
+        await onSubmit({ ...selection, origin });
+      }
       onClose();
     } catch (err) {
       setError(formatPortalError(err));
@@ -218,57 +239,100 @@ export function AddSiteModal({
   return (
     <PortalModal open={open} title="Add site rule" icon="globe" onClose={onClose}>
       <form className="modal-body" onSubmit={handleSave} noValidate>
-        <div className="field-group">
-          <label className="field-label" htmlFor="add-site-origin-input">
-            Site or domain
-          </label>
-          <div className={error ? "origin-well has-error" : "origin-well"}>
-            {!hasTypedScheme && (
-              <span className="origin-prefix" aria-hidden="true">
-                https://
+        <SegmentedControl
+          ariaLabel="Rule type"
+          role="radiogroup"
+          size="sm"
+          equalWidth
+          value={mode}
+          onChange={(next) => {
+            setMode(next);
+            setInteractMode("approve");
+            setError(null);
+          }}
+          options={[
+            { value: "site", label: "Single site" },
+            { value: "pack", label: "Ecosystem packs" },
+          ]}
+        />
+        {mode === "pack" ? (
+          <label className="field-group">
+            <span className="field-label">Ecosystem pack</span>
+            <select className="select-input" value={presetId} onChange={(e) => setPresetId(e.target.value)}>
+              {presets.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+            </select>
+            {preset && (
+              <span className="field-hint pack-preview">
+                {[preset.primaryOrigin, ...preset.companionOrigins].map((origin) => (
+                  <span key={origin} className="mono">{origin}<br /></span>
+                ))}
+                {preset.id === "google-apps" && "Google wildcards include user-hosted content."}
               </span>
             )}
-            <input
-              ref={originInputRef}
-              id="add-site-origin-input"
-              className="origin-well-input"
-              type="text"
-              inputMode="url"
-              autoCapitalize="none"
-              autoCorrect="off"
-              spellCheck={false}
-              placeholder="github.com or *.google.com"
-              value={hostInput}
-              onChange={(e) => {
-                setHostInput(e.target.value);
-                if (error) setError(null);
-              }}
-            />
-          </div>
-          {parsedPreview?.ok && parsedPreview.hadPath && (
-            <span className="field-hint">
-              Applies to entire origin: <strong className="mono">{parsedPreview.origin}</strong>
-            </span>
-          )}
-        </div>
+          </label>
+        ) : (
+          <>
+            <div className="field-group">
+              <label className="field-label" htmlFor="add-site-origin-input">
+                Site or domain
+              </label>
+              <div className={error ? "origin-well has-error" : "origin-well"}>
+                {!hasTypedScheme && (
+                  <span className="origin-prefix" aria-hidden="true">
+                    https://
+                  </span>
+                )}
+                <input
+                  ref={originInputRef}
+                  id="add-site-origin-input"
+                  className="origin-well-input"
+                  type="text"
+                  inputMode="url"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  placeholder="github.com or *.google.com"
+                  value={hostInput}
+                  onChange={(e) => {
+                    setHostInput(e.target.value);
+                    // Pasting a path on the same host must not widen an explicit exact choice.
+                    const next = normalizeSiteOriginInput(e.target.value);
+                    if (!next.ok || !parsedPreview?.ok || next.origin !== parsedPreview.origin) {
+                      setScopeMode("wildcard");
+                    }
+                    if (error) setError(null);
+                  }}
+                />
+              </div>
+              {parsedPreview?.ok && parsedPreview.hadPath && (
+                <span className="field-hint">
+                  Applies to <strong className="mono">
+                    {scopeMode === "wildcard" && wildcardSuggestion ? wildcardSuggestion : parsedPreview.origin}
+                  </strong>
+                </span>
+              )}
+            </div>
 
-        {wildcardSuggestion && parsedPreview?.ok && (
-          <div className="field-group">
-            <span className="field-label">Domain scope</span>
-            <SegmentedControl
-              ariaLabel="Domain scope"
-              role="radiogroup"
-              display="text-only"
-              size="sm"
-              equalWidth
-              value={scopeMode}
-              onChange={setScopeMode}
-              options={[
-                { value: "exact", label: parsedPreview.host, tone: "accent" },
-                { value: "wildcard", label: formatSiteDisplayHost(wildcardSuggestion), tone: "accent" },
-              ]}
-            />
-          </div>
+            {wildcardSuggestion && parsedPreview?.ok && (
+              <div className="field-group">
+                <span className="field-label">Domain scope</span>
+                <SegmentedControl
+                  className="scope-seg"
+                  ariaLabel="Domain scope"
+                  role="radiogroup"
+                  display="text-only"
+                  size="sm"
+                  equalWidth
+                  value={scopeMode}
+                  onChange={setScopeMode}
+                  options={[
+                    { value: "wildcard", label: formatSiteDisplayHost(wildcardSuggestion), tone: "accent" },
+                    { value: "exact", label: parsedPreview.host, tone: "accent" },
+                  ]}
+                />
+              </div>
+            )}
+          </>
         )}
 
         <div className="field-group">
@@ -358,6 +422,17 @@ export function AddSiteModal({
           />
         </div>
 
+        {mode === "pack" && (
+          <div className="field-hint pack-preview" aria-live="polite">
+            {selectedClients.length ? (
+              <>
+                <strong>{interactMode === "approve" ? "Ask" : interactMode === "allow" ? "Auto" : "Deny"}</strong>
+                {" for "}{selectedClients.map((client) => client.name).join(", ")}. Existing rules stay unchanged.
+              </>
+            ) : "Connect an AI client to apply a pack."}
+          </div>
+        )}
+
         {error && (
           <div className="inline-alert is-danger" role="alert">
             {error}
@@ -368,8 +443,8 @@ export function AddSiteModal({
           <button type="button" className="btn-ghost" onClick={onClose}>
             Cancel
           </button>
-          <button type="submit" className="btn-primary" disabled={saving || profiles.length === 0}>
-            {saving ? "Saving..." : "Save site rule"}
+          <button type="submit" className="btn-primary" disabled={saving || !profiles.length || (mode === "pack" && (!preset || !selectedClients.length))}>
+            {saving ? "Saving…" : mode === "pack" ? "Apply pack" : "Save site rule"}
           </button>
         </div>
       </form>

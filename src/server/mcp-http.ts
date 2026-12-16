@@ -33,6 +33,7 @@ export interface McpHttpHandlerOptions {
   browser: IBrowserRuntime;
   homeDir?: string;
   dashboardBaseUrl?: string;
+  trustedElicitationClients?: ReadonlySet<string>;
   getDiagnosticsContext?: () => McpDiagnosticsContext;
   onApprovalCreated?: (approval: WriteApprovalRecord) => void;
   onPendingRequestCreated?: () => void;
@@ -276,6 +277,10 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
 
     const server = createMcpServerForClient({
       clientId: client.id,
+      // A bearer can advertise arbitrary capabilities. Only explicitly trusted chat
+      // hosts can attest operator decisions, and the relay has no reverse SSE channel.
+      allowPolicyElicitation: !handleOptions?.trustedRelayOAuth &&
+        options.trustedElicitationClients?.has(client.id) === true,
       store,
       policy,
       browser,

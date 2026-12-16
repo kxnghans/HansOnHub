@@ -63,6 +63,7 @@ export interface RawCloudProfileInput {
 }
 
 export interface RawCloudPolicyInput {
+  grantedBy?: "operator" | "agent";
   id: string;
   clientId: string;
   profileId: string;
@@ -340,7 +341,7 @@ export function buildSanitizedPolicyChangeRequests(
       node_id: safeNodeId,
       client_id: proposal.clientId.trim(),
       profile_id: proposal.profileId.trim(),
-      origin: parseCanonicalOrigin(proposal.origin),
+      origin: parsePolicyOrigin(proposal.origin),
       action_category: proposal.actionCategory,
       requested_tier: proposal.requestedTier,
       reason: sanitizeBoundedText(proposal.reason, 240, "Agent policy change request"),
@@ -446,6 +447,7 @@ export function sanitizeControlPlaneSnapshot(
     clientId: policy.clientId.trim(),
     profileId: policy.profileId.trim(),
     origin: parsePolicyOrigin(policy.origin),
+    grantedBy: policy.grantedBy ?? "operator",
     readAllowed: Boolean(policy.readAllowed),
     interactMode: policy.interactMode,
     ...(policy.actionRules && Object.keys(policy.actionRules).length > 0
@@ -473,7 +475,7 @@ export function sanitizeControlPlaneSnapshot(
       clientId: event.clientId ? event.clientId.trim() : null,
       profileId: event.profileId ? event.profileId.trim() : null,
       action: sanitizeBoundedText(event.action, 64, "unknown"),
-      origin: event.origin ? parseCanonicalOrigin(event.origin) : null,
+      origin: event.origin ? parsePolicyOrigin(event.origin) : null,
       decision: normalizeCloudAuditDecision(event.decision),
       reasonCode: sanitizeBoundedText(event.reasonCode, 64, "UNKNOWN"),
     }));

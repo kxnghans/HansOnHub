@@ -1,6 +1,8 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import { downloadStatus } from "../browser/download-jobs";
+import { elicitPolicyDecision } from "./policy-elicitation";
 import packageJson from "../../package.json";
 import {
   listProfileStagedFiles,
@@ -8,6 +10,7 @@ import {
   readProfileStagedFileChunk,
 } from "../browser/staging.ts";
 import {
+  HANSON_DEFAULT_PORT,
   HansonError,
   InteractToolInputShape,
   NavigateInputSchema,
@@ -18,6 +21,7 @@ import {
   SafeIdentifierSchema,
   ScreenshotInputSchema,
   SessionStatusInputSchema,
+  evaluatePolicyCascade,
   isHansonError,
   parseCanonicalOrigin,
   type AuditDecision,
@@ -57,6 +61,8 @@ export interface McpToolsOptions {
   browser: IBrowserRuntime;
   homeDir?: string;
   dashboardBaseUrl?: string;
+  pairedNodeId?: string;
+  allowPolicyElicitation?: boolean;
   getDiagnosticsContext?: () => McpDiagnosticsContext;
   onApprovalCreated?: (approval: WriteApprovalRecord) => void;
   onPendingRequestCreated?: () => void;
@@ -124,6 +130,7 @@ function parseToolInput<T>(schema: z.ZodType<T>, raw: unknown): T {
  */
 function handleToolError(params: {
   err: unknown;
+  portalUrl?: string;
   store: IStateStore;
   clientId: string;
   profileId: string | null;
@@ -165,6 +172,7 @@ function handleToolError(params: {
         ? {
             executed: false,
             status: "approval_required" as const,
+            portalUrl: params.portalUrl,
             approvalId:
               typeof err.details?.approvalId === "string" ? err.details.approvalId : null,
             dashboardUrl:
@@ -218,9 +226,15 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     onPendingRequestCreated,
   } = options;
 
+  const cloudEnabled = () => Boolean(options.pairedNodeId || getDiagnosticsContext?.().cloudSync?.enabled);
+  const portalUrl = (kind: "proposal" | "approval" | "site", id?: string | null) => {
+    const base = cloudEnabled() ? "https://hansonhub.dev/portal"
+      : (dashboardBaseUrl ?? "http://127.0.0.1:" + HANSON_DEFAULT_PORT).replace(/\/+$/, "");
+    return base + (id ? "/?focus=" + kind + ":" + encodeURIComponent(id) : "/");
+  };
+
   const resolveProposalUrl = (kind: "policy" | "setting", proposalId: string): string => {
-    const cloudEnabled = getDiagnosticsContext?.().cloudSync?.enabled === true;
-    if (cloudEnabled) {
+    if (cloudEnabled()) {
       return "https://hansonhub.dev/portal/";
     }
     if (dashboardBaseUrl) {
@@ -397,7 +411,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           const localConsoleUrl = dashboardBaseUrl ?? "http://127.0.0.1:4321";
           return jsonTextResult({
             profiles,
-            hint: `No browser profiles or origins are granted to this client yet. Grant access in the local console (${localConsoleUrl}), run \`hansonhub allow ${clientId} <profile> <origin>\`, or manage remote grants at https://hansonhub.dev/#console.`,
+            hint: `No browser profiles or origins are granted to this client yet. Grant access in the local console (${localConsoleUrl}), run \`hansonhub allow ${clientId} <profile> <origin>\`, or manage remote grants at https://hansonhub.dev/portal/.`,
           });
         }
 
@@ -682,7 +696,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     {
       title: "Interact",
       description:
-        "Perform a policy-gated interaction on this client's current approved page. Returns APPROVAL_REQUIRED with an approvalId when operator approval is needed.",
+        "Perform a policy-gated interaction. Use async=true for capture_download to get a downloadId. Returns APPROVAL_REQUIRED with an approvalId when operator approval is needed.",
       inputSchema: InteractToolInputShape,
     },
     async (args) => {
@@ -715,6 +729,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           stagingPath: args.stagingPath,
           stagingPaths: args.stagingPaths,
           maxBytes: args.maxBytes,
+          async: args.async,
           popupIndex: args.popupIndex,
           direction: args.direction,
           deltaY: args.deltaY,
@@ -760,6 +775,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
               executed: false,
               status: "approval_required",
               approvalId: result.approvalId ?? null,
+              portalUrl: portalUrl("approval", result.approvalId),
               dashboardUrl: result.dashboardUrl ?? dashboardBaseUrl ?? null,
               url: result.url,
               origin: result.origin,
@@ -799,14 +815,17 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           true
         );
       } catch (err) {
+        let approvalLink: string | undefined;
         if (isHansonError(err) && err.code === "APPROVAL_REQUIRED") {
           const approvalId =
             typeof err.details?.approvalId === "string" ? err.details.approvalId : null;
+          approvalLink = portalUrl("approval", approvalId);
           notifyApprovalCreated(approvalId);
           onPendingRequestCreated?.();
         }
         return handleToolError({
           err,
+          portalUrl: approvalLink,
           store,
           clientId,
           profileId: args.profileId,
@@ -817,20 +836,45 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     }
   );
 
-  // Prompt-injection-safe policy proposal tool: agents can ONLY submit a pending request;
-  // allowlists and Ask->Auto upgrades still require out-of-band 1-tap human confirmation.
+  // Automatic grants and inline operator decisions have separate authorization paths.
   server.registerTool(
     "request_policy_change",
     {
       title: "Request Policy Change",
       description:
-        "Submit a pending policy change proposal for out-of-band human confirmation in HansOnHub. Never modifies allowlists or escalates permissions directly.",
+        "Request a site policy change. Operators may opt into temporary Ask grants for new HTTPS sites. Other changes require human review.",
       inputSchema: RequestPolicyChangeInputSchema.shape,
     },
-    async (args) => {
+    async (args, extra) => {
       try {
-        assertActiveClient();
         const parsed = parseToolInput(RequestPolicyChangeInputSchema, args);
+        const { profile } = assertProfileVisible(parsed.profileId);
+        if (profile.isProtected) throw new HansonError("FORBIDDEN", "Protected profile");
+        if (!parsed.actionCategory && parsed.requestedTier !== "block") {
+          const grant = store.tryGrantAgentSite?.(clientId, profile.id, parsed.origin);
+          if (grant) {
+            onPendingRequestCreated?.();
+            return jsonTextResult({
+              status: "approved", grantedBy: "agent", grantedTier: "ask", profileId: profile.id,
+              origin: grant.origin, expiresAt: grant.expiresAt, policyId: grant.id,
+              portalUrl: portalUrl("site", grant.id),
+            });
+          }
+        }
+        // Ask before publishing. Pre-check pause/guardrails so we never prompt when inline approval is blocked.
+        const elicitationTargetAction = parsed.actionCategory ?? "read";
+        const elicitationDefaults = store.getDefaultActionRules?.();
+        const elicitationRules = store.listPolicyCascadeRules?.({ activeOnly: true }) ?? [];
+        const elicitationPreBlocked = store.getPaused?.() === true ||
+          elicitationDefaults?.[elicitationTargetAction] === "block" ||
+          evaluatePolicyCascade(elicitationRules, {
+            profileId: parsed.profileId,
+            origin: parsed.origin,
+            actionCategory: elicitationTargetAction,
+          }).tier === "block";
+        const choice = options.allowPolicyElicitation && store.decidePolicyChangeRequest && !elicitationPreBlocked
+          ? await elicitPolicyDecision(server.server, parsed, clientId, extra.signal)
+          : null;
         const diag = getDiagnosticsContext?.();
         const proposal = store.createPolicyChangeRequest?.({
           clientId,
@@ -840,34 +884,50 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           requestedTier: parsed.requestedTier,
           reason: parsed.reason,
           ttlSeconds: parsed.ttlSeconds,
-          nodeId: diag?.nodeId ?? null,
+          nodeId: diag?.nodeId ?? options.pairedNodeId ?? null,
         });
 
         if (!proposal) {
           throw new HansonError("INTERNAL_ERROR", "Policy proposal store is unavailable");
         }
 
+        let status = proposal.status;
+        if (choice && !extra.signal.aborted && store.decidePolicyChangeRequest) {
+          try {
+            const decision = choice === "deny" ? "denied" : "approved";
+            status = store.decidePolicyChangeRequest(
+              proposal.id, decision, choice === "deny" ? undefined : choice, "elicitation"
+            ).status;
+          } catch {
+            // Scope, protection or guardrails may have changed while the form was open.
+            // A failed transaction leaves the proposal for portal review.
+          }
+        }
         store.appendAudit({
           clientId,
           profileId: proposal.profileId,
           origin: proposal.origin,
           action: "mcp.request_policy_change",
-          decision: "pending_approval",
-          reasonCode: "POLICY_PROPOSAL_CREATED",
+          decision: status === "pending" ? "pending_approval" : status === "approved" ? "allow" : "deny",
+          reasonCode: status === "pending" ? "POLICY_PROPOSAL_CREATED" : "POLICY_ELICITATION_DECIDED",
         });
         onPendingRequestCreated?.();
 
         return jsonTextResult({
           proposalId: proposal.id,
-          status: proposal.status,
+          status,
+          ...(status === "approved" ? { grantedTier: choice, grantedBy: "operator" } : {}),
+          portalUrl: status === "approved"
+            ? portalUrl("site", [proposal.nodeId ?? "local-node", proposal.profileId, proposal.origin].join("::"))
+            : portalUrl("proposal", proposal.id),
           profileId: proposal.profileId,
           origin: proposal.origin,
           actionCategory: proposal.actionCategory,
           requestedTier: proposal.requestedTier,
           expiresAt: proposal.expiresAt,
           approvalUrl: resolveProposalUrl("policy", proposal.id),
-          message:
-            "Policy change proposal created. A human operator must approve or deny it out-of-band before any permission changes.",
+          message: status === "pending" ? "Review this policy request in the portal."
+            : status === "approved" ? "Policy approved in chat." : "Policy request denied in chat.",
         });
       } catch (err) {
         return handleToolError({
@@ -1028,7 +1088,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
             settingChanges: pendingSettingProposals,
           },
           recentAudit,
-          portalUrl: diag?.cloudSync?.enabled
+          portalUrl: cloudEnabled()
             ? "https://hansonhub.dev/portal/"
             : (dashboardBaseUrl ?? "http://127.0.0.1:4321"),
         });
@@ -1119,9 +1179,10 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     {
       title: "Read Staged File",
       description:
-        "List files in a profile's sandboxed staging directory or read a bounded base64 byte chunk (up to 160 KiB raw per call, relay-safe) when stagingEnabled is true.",
+        "Poll downloadId, list files in a profile's sandboxed staging directory or read a bounded base64 byte chunk (up to 160 KiB raw per call, relay-safe) when stagingEnabled is true.",
       inputSchema: {
         profileId: SafeIdentifierSchema,
+        downloadId: z.uuid().optional(),
         stagingPath: z.string().trim().min(1).max(512).optional(),
         offsetBytes: z.number().int().min(0).optional(),
         maxBytes: z.number().int().min(1).max(MAX_STAGED_CHUNK_BYTES).optional(),
@@ -1145,6 +1206,12 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         const canReadOrigin = (origin: string): boolean =>
           policy.evaluateNavigation(clientId, profile.id, origin).allowed;
 
+        if (args.downloadId) {
+          return jsonTextResult({
+            downloadId: args.downloadId,
+            ...downloadStatus(args.downloadId, { homeDir, profileId: profile.id, clientId }, canReadOrigin),
+          });
+        }
         if (!args.stagingPath) {
           const files = listProfileStagedFiles(homeDir, profile.id, clientId, canReadOrigin);
           store.appendAudit({

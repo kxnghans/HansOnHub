@@ -16,6 +16,7 @@ export interface StdioMcpServerOptions {
   browser: IBrowserRuntime;
   homeDir?: string;
   dashboardBaseUrl?: string;
+  pairedNodeId?: string;
   onClose?: () => void;
   onError?: (err: Error) => void;
 }
@@ -43,6 +44,7 @@ export async function startStdioMcpServer(
 
   const server = createMcpServerForClient({
     ...options,
+    allowPolicyElicitation: true,
     homeDir: options.homeDir ?? resolveHansonHome(),
   });
   const transport = new StdioServerTransport();

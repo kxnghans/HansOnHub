@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { CloudSupabaseAdapter, StaleSessionError } from "../../../portal/src/adapters/cloud";
+import { buildProfileSiteRows, resolvePortalFocus } from "../../../portal/src/utils/workspace";
 import { LocalDaemonAdapter } from "../../../portal/src/adapters/local";
 
 interface MockStorage {
@@ -146,6 +147,84 @@ describe("CloudSupabaseAdapter", () => {
       writable: true,
     });
     globalThis.fetch = originalFetch;
+  });
+
+  test("normalizes presence, grant ownership and deep links against the owning machine", async () => {
+    installMockWindow({
+      sessionStorage: { "hansonhub.portal.session.prod": JSON.stringify(makeSession()) },
+    });
+    const now = Date.now();
+    const current = new Date(now).toISOString();
+    const expiry = new Date(now + 60_000).toISOString();
+    const site = {
+      profile_id: "work", node_id: "live", client_id: "chat", origin: "https://example.org",
+    };
+    setMockFetch(async (url) => {
+      if (url.includes("/operator_accounts?")) return jsonRes([{
+        hub_agent_auto_approve: true, hub_agent_auto_approve_expires_at: expiry,
+      }]);
+      if (url.includes("/nodes?")) return jsonRes([
+        { id: "live", status: "online", last_seen_at: current },
+        { id: "old", status: "online", last_seen_at: new Date(now - 46_000).toISOString() },
+        { id: "down", status: "offline", last_seen_at: current },
+        { id: "bad", status: "online", last_seen_at: "broken" },
+      ]);
+      if (url.includes("/node_profiles?")) return jsonRes([
+        { node_id: "old", profile_id: "work" }, { node_id: "live", profile_id: "work" },
+      ]);
+      if (url.includes("/node_policies?")) return jsonRes([
+        { ...site, id: "operator", client_id: "editor", granted_by: "operator" },
+        { ...site, id: "added", granted_by: "agent" },
+      ]);
+      if (url.includes("status=eq.pending")) return jsonRes([
+        { ...site, id: "pending", status: "pending", expires_at: expiry },
+      ]);
+      return jsonRes([]);
+    });
+    const snapshot = await new CloudSupabaseAdapter().loadSnapshot();
+    expect(snapshot.nodes.map((node) => node.status)).toEqual(["online", "offline", "offline", "offline"]);
+    expect(snapshot.status.connected).toBe(true);
+    expect(snapshot.hubControls).toMatchObject({ agentAutoApprove: true, agentAutoApproveExpiresAt: expiry });
+    const rows = buildProfileSiteRows(snapshot.profiles[1]!, [], snapshot.policies);
+    expect(rows[0]?.grantedBy).toBe("agent");
+    for (const focusId of ["proposal:pending", "approval:pending"]) {
+      expect(resolvePortalFocus(snapshot, focusId)).toEqual({ focusId, tab: "pending", profileKey: "live::work" });
+    }
+    const focusId = "site:live::work::https://example.org";
+    for (const link of [focusId, "site:added"]) {
+      expect(resolvePortalFocus(snapshot, link)).toEqual({ focusId, tab: "reviewed", profileKey: "live::work" });
+    }
+    expect(resolvePortalFocus(snapshot, "site:old::work::https://example.org")).toBeNull();
+  });
+
+  test("sends one batch per pack, explicit expiry clearing and targeted revocations", async () => {
+    installMockWindow({
+      sessionStorage: { "hansonhub.portal.session.prod": JSON.stringify(makeSession()) },
+    });
+    const calls: Array<{ path: string; method?: string; body: unknown }> = [];
+    setMockFetch(async (url, init) => {
+      calls.push({ path: new URL(url, "http://localhost").pathname, method: init?.method,
+        body: init?.body ? JSON.parse(String(init.body)) : null });
+      return jsonRes({});
+    });
+    const cloud = new CloudSupabaseAdapter();
+    const preset = (await cloud.listPresets()).find((item) => item.id === "google-apps")!;
+    const clientIds = ["one", "two"];
+    for (const adapter of [cloud, new LocalDaemonAdapter()]) {
+      await adapter.applyPreset({ preset, clientIds, profileId: "work", nodeId: "live", interactMode: "approve" });
+      await adapter.setHubControls({ agentAutoApprove: false, agentAutoApproveExpiresAt: null });
+      await adapter.revokePolicy("added");
+    }
+    expect(calls).toHaveLength(6);
+    expect(calls[0]).toMatchObject({ path: "/rest/v1/rpc/upsert_node_policies_batch",
+      body: { p_client_ids: clientIds, p_origins: [preset.primaryOrigin, ...preset.companionOrigins] } });
+    expect(calls[1]?.body).toMatchObject({ p_agent_auto_approve: false, p_clear_agent_auto_approve_expiry: true });
+    expect(calls[2]).toMatchObject({ method: "PATCH", body: { source: "cloud" } });
+    expect(calls[3]).toMatchObject({ path: "/api/policies/apply-preset",
+      body: { clientIds, presetId: "google-apps", companionInteractMode: "approve" } });
+    expect(calls[4]).toMatchObject({ method: "PATCH", path: "/api/hub-controls",
+      body: { agentAutoApprove: false, agentAutoApproveExpiresAt: null } });
+    expect(calls[5]).toMatchObject({ method: "DELETE", path: "/api/policies/added" });
   });
 
   test("HH-33: concurrent 401s perform a single-flight refresh and retry once with the fresh token", async () => {
