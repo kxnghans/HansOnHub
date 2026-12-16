@@ -1,3 +1,5 @@
+import { ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import type { RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
@@ -16,8 +18,6 @@ import {
   NavigateInputSchema,
   ReadPageInputSchema,
   RequestPolicyChangeInputSchema,
-  RequestSettingChangeInputSchema,
-  SETTING_CHANGE_TARGETS,
   SafeIdentifierSchema,
   ScreenshotInputSchema,
   SessionStatusInputSchema,
@@ -183,6 +183,7 @@ function handleToolError(params: {
     return jsonTextResult(
       {
         code: err.code,
+        ...(err.code === "UNKNOWN_OUTCOME" ? {retry:false,resumeUrl:params.portalUrl} : {}),
         ...(detailReasonCode ? { reasonCode: detailReasonCode } : {}),
         message: err.message,
         ...approvalExtras,
@@ -227,7 +228,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
   } = options;
 
   const cloudEnabled = () => Boolean(options.pairedNodeId || getDiagnosticsContext?.().cloudSync?.enabled);
-  const portalUrl = (kind: "proposal" | "approval" | "site", id?: string | null) => {
+  const portalUrl = (kind: "proposal" | "approval" | "site" | "takeover" | "controls", id?: string | null) => {
     const base = cloudEnabled() ? "https://hansonhub.dev/portal"
       : (dashboardBaseUrl ?? "http://127.0.0.1:" + HANSON_DEFAULT_PORT).replace(/\/+$/, "");
     return base + (id ? "/?focus=" + kind + ":" + encodeURIComponent(id) : "/");
@@ -313,8 +314,17 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     return { profile, activePolicies };
   };
 
+  const catalog = new Map<string,RegisteredTool>();
+  const advanced = () => store.getClient(clientId)?.revokedAt===null && store.controls?.read().controls.advanced.includes(clientId) === true;
+  const disabled = (feature:string) => new HansonError("FEATURE_DISABLED",feature+" is disabled.",
+    {portalUrl:portalUrl("controls",clientId)});
+  const hasFiles = () => store.listProfiles().some(p=>{
+    if (!p.stagingEnabled) return false;
+    try { assertProfileVisible(p.id,true); return true; } catch { return false; }
+  });
+
   // 1. list_profiles — returns only profiles visible to this client, zero secrets/paths
-  server.registerTool(
+  catalog.set("list_profiles", server.registerTool(
     "list_profiles",
     {
       title: "List Profiles",
@@ -427,10 +437,10 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         });
       }
     }
-  );
+  ));
 
   // 2. session_status — checks authenticated | needs_reauth | browser_stopped | unknown
-  server.registerTool(
+  catalog.set("session_status", server.registerTool(
     "session_status",
     {
       title: "Session Status",
@@ -455,6 +465,12 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           }
         }
 
+        const recovery = store.recovery?.state(args.profileId);
+        const takeoverUrl = portalUrl("takeover",args.profileId);
+        if (recovery?.paused || recovery?.pending) return jsonTextResult({
+          status:recovery.pending ? "UNKNOWN_OUTCOME" : "waiting_for_login", takeoverUrl,
+          resumeUrl:takeoverUrl, retry:false
+        });
         const status = await browser.sessionStatus(clientId, args.profileId, args.origin);
         const auditedOrigin = status.activeOrigin ?? originHint;
 
@@ -467,7 +483,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           reasonCode: status.status.toUpperCase(),
         });
 
-        return jsonTextResult(status);
+        return jsonTextResult({...status,takeoverUrl});
       } catch (err) {
         return handleToolError({
           err,
@@ -479,10 +495,10 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         });
       }
     }
-  );
+  ));
 
   // 3. navigate — policy-enforced navigation on client's isolated tab
-  server.registerTool(
+  catalog.set("navigate", server.registerTool(
     "navigate",
     {
       title: "Navigate",
@@ -535,7 +551,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           reasonCode: decision.reasonCode,
         });
 
-        return jsonTextResult(result);
+        return jsonTextResult({...result,takeoverUrl:portalUrl("takeover",args.profileId)});
       } catch (err) {
         return handleToolError({
           err,
@@ -547,10 +563,10 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         });
       }
     }
-  );
+  ));
 
   // 4. read_page — bounded text + accessibility snapshot on approved page
-  server.registerTool(
+  catalog.set("read_page", server.registerTool(
     "read_page",
     {
       title: "Read Page",
@@ -602,6 +618,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
 
         return jsonTextResult({
           ...result,
+          takeoverUrl: portalUrl("takeover",args.profileId),
           text: boundedText.text,
           accessibilitySnapshot: boundedSnapshot,
           truncated: result.truncated || boundedText.truncated || snapshotTruncated,
@@ -617,10 +634,10 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         });
       }
     }
-  );
+  ));
 
   // 5. screenshot — bounded base64 image + metadata of approved page
-  server.registerTool(
+  catalog.set("screenshot", server.registerTool(
     "screenshot",
     {
       title: "Screenshot",
@@ -688,10 +705,10 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         });
       }
     }
-  );
+  ));
 
   // 6. interact — policy-gated interaction with single-use operator approval workflow
-  server.registerTool(
+  catalog.set("interact", server.registerTool(
     "interact",
     {
       title: "Interact",
@@ -704,7 +721,14 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       try {
         assertProfileVisible(args.profileId, false);
 
-        const selector = args.selector?.trim() ?? "";
+        if (normalizedType === "upload_file" || normalizedType === "capture_download") {
+          const {profile}=assertProfileVisible(args.profileId,true);
+          if (!profile.stagingEnabled) throw disabled("File staging");
+        }
+        if (args.ref && (args.selector || ["wait","scroll","dialog"].includes(normalizedType))) {
+          throw new HansonError("VALIDATION_ERROR","Use a ref instead of a selector for a targeted action.");
+        }
+        const selector = args.ref ?? args.selector?.trim() ?? "";
         if (
           normalizedType !== "wait" &&
           normalizedType !== "scroll" &&
@@ -729,6 +753,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           stagingPath: args.stagingPath,
           stagingPaths: args.stagingPaths,
           maxBytes: args.maxBytes,
+          destination:args.destination,
           async: args.async,
           popupIndex: args.popupIndex,
           direction: args.direction,
@@ -737,6 +762,8 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           redact: args.redact,
         };
 
+        if (store.recovery?.state(args.profileId).pending) throw new HansonError("UNKNOWN_OUTCOME",
+          "Review the prior write before retrying.",{resumeUrl:portalUrl("takeover",args.profileId)});
         const result = await browser.interact(
           clientId,
           args.profileId,
@@ -825,7 +852,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         }
         return handleToolError({
           err,
-          portalUrl: approvalLink,
+          portalUrl: approvalLink ?? portalUrl("takeover",args.profileId),
           store,
           clientId,
           profileId: args.profileId,
@@ -834,10 +861,10 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         });
       }
     }
-  );
+  ));
 
   // Automatic grants and inline operator decisions have separate authorization paths.
-  server.registerTool(
+  catalog.set("request_policy_change", server.registerTool(
     "request_policy_change",
     {
       title: "Request Policy Change",
@@ -847,6 +874,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     },
     async (args, extra) => {
       try {
+        if (!advanced()) throw disabled("Advanced tools");
         const parsed = parseToolInput(RequestPolicyChangeInputSchema, args);
         const { profile } = assertProfileVisible(parsed.profileId);
         if (profile.isProtected) throw new HansonError("FORBIDDEN", "Protected profile");
@@ -940,11 +968,11 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         });
       }
     }
-  );
+  ));
 
   // Read-only Control Portal diagnostics advisor: sanitized runtime, profile, cascade, blocked-origin,
   // and pending proposal view scoped strictly to this client with zero tokens, cookies, or local paths.
-  server.registerTool(
+  catalog.set("node_diagnostics", server.registerTool(
     "node_diagnostics",
     {
       title: "Node Diagnostics",
@@ -958,6 +986,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     async (args) => {
       try {
         const client = assertActiveClient();
+        if (!advanced()) throw disabled("Advanced tools");
         const auditLimit =
           typeof args.auditLimit === "number" && Number.isFinite(args.auditLimit)
             ? Math.max(1, Math.min(50, Math.floor(args.auditLimit)))
@@ -1078,8 +1107,10 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
             paused: settings.paused,
             defaultActionRules: settings.defaultActionRules,
           },
-          relay: diag?.relayStatus ?? null,
-          cloudSync: diag?.cloudSync ?? { enabled: false },
+          relay:diag ? {enabled:diag.relayStatus.enabled,state:diag.relayStatus.state,
+            reasonCode:diag.relayStatus.lastError?"RELAY_UNAVAILABLE":null} : null,
+          cloudSync:diag?.cloudSync ? {enabled:diag.cloudSync.enabled,running:diag.cloudSync.running,
+            reasonCode:diag.cloudSync.lastError?"SYNC_FAILED":diag.cloudSync.syncGap?"PENDING_SYNC":null} : {enabled:false},
           profiles,
           cascadeRules,
           blockedOrigins,
@@ -1103,78 +1134,11 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         });
       }
     }
-  );
-
-  // Propose-only node/profile setting change (autoLaunch, stagingEnabled, keepAwake, telemetry_enabled).
-  // Never mutates settings directly; a human operator must approve in Portal or Local Console.
-  server.registerTool(
-    "request_setting_change",
-    {
-      title: "Request Setting Change",
-      description:
-        "Submit a pending node/profile setting change proposal (autoLaunch, stagingEnabled, keepAwake, or telemetry_enabled) for out-of-band human confirmation. Never modifies settings directly.",
-      inputSchema: {
-        setting: z.enum(SETTING_CHANGE_TARGETS),
-        profileId: z.string().trim().min(1).max(120).nullable().optional(),
-        requestedValue: z.boolean(),
-        reason: z.string().trim().min(3).max(240),
-        ttlSeconds: z.number().int().min(60).max(86_400).optional(),
-      },
-    },
-    async (args) => {
-      try {
-        assertActiveClient();
-        const parsed = parseToolInput(RequestSettingChangeInputSchema, args);
-        const proposal = store.createSettingChangeRequest?.({
-          clientId,
-          setting: parsed.setting,
-          profileId: parsed.profileId ?? null,
-          requestedValue: parsed.requestedValue,
-          reason: parsed.reason,
-          ttlSeconds: parsed.ttlSeconds,
-        });
-
-        if (!proposal) {
-          throw new HansonError("INTERNAL_ERROR", "Setting proposal store is unavailable");
-        }
-
-        store.appendAudit({
-          clientId,
-          profileId: proposal.profileId,
-          origin: null,
-          action: "mcp.request_setting_change",
-          decision: "pending_approval",
-          reasonCode: "SETTING_PROPOSAL_CREATED",
-        });
-        onPendingRequestCreated?.();
-
-        return jsonTextResult({
-          proposalId: proposal.id,
-          status: proposal.status,
-          setting: proposal.setting,
-          profileId: proposal.profileId,
-          requestedValue: proposal.requestedValue,
-          expiresAt: proposal.expiresAt,
-          approvalUrl: resolveProposalUrl("setting", proposal.id),
-          message:
-            "Setting change proposal created. A human operator must approve or deny it out-of-band before any setting changes.",
-        });
-      } catch (err) {
-        return handleToolError({
-          err,
-          store,
-          clientId,
-          profileId: typeof args.profileId === "string" ? args.profileId : null,
-          action: "mcp.request_setting_change",
-          origin: null,
-        });
-      }
-    }
-  );
+  ));
 
   // Bounded read-only staged-file bridge: lets authorized clients list or chunk-read files inside
   // `HANSONHUB_HOME/staging/<profileId>/` when `stagingEnabled` is active (zero arbitrary filesystem access).
-  server.registerTool(
+  catalog.set("read_staged_file", server.registerTool(
     "read_staged_file",
     {
       title: "Read Staged File",
@@ -1192,13 +1156,8 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     async (args) => {
       try {
         const { profile } = assertProfileVisible(args.profileId, true);
-        if (profile.stagingEnabled !== true) {
-          throw new HansonError(
-            "FORBIDDEN",
-            "Local staging is disabled for this profile. Enable stagingEnabled before reading staged files.",
-            { reasonCode: "STAGING_DISABLED" }
-          );
-        }
+        if (store.recovery?.state(profile.id).paused) throw new HansonError("PROFILE_PAUSED","Waiting for login.");
+        if (!profile.stagingEnabled) throw disabled("File staging");
         if (!homeDir) {
           throw new HansonError("INTERNAL_ERROR", "Staging home directory is not configured");
         }
@@ -1256,7 +1215,28 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         });
       }
     }
-  );
+  ));
 
+  // Discovery is recomputed for long-lived clients. Keep handlers registered for structured cached-call denials.
+  server.server.setRequestHandler(ListToolsRequestSchema, () => {
+    const files = hasFiles();
+    const extra = advanced();
+    const tools = [...catalog].flatMap(([name, tool]) => {
+      if ((!extra && ["node_diagnostics","request_policy_change"].includes(name)) ||
+          (!files && name==="read_staged_file")) return [];
+      const schema = tool.inputSchema;
+      const inputSchema: z.core.JSONSchema.JSONSchema = schema instanceof z.ZodType ? z.toJSONSchema(schema,{io:"input",unrepresentable:"any"}) : {};
+      if (!files && name==="interact" && inputSchema.properties) {
+        inputSchema.properties.type={type:"string",enum:InteractToolInputShape.type.options.filter(t=>t!=="upload_file" && t!=="capture_download")};
+        for (const key of ["async","destination","stagingPath","stagingPaths","maxBytes"]) delete inputSchema.properties[key];
+      }
+      return [{name,title:tool.title,description:!files && name==="interact" ? "Interact by ref or selector within policy." : tool.description,
+        annotations:tool.annotations,inputSchema:{...inputSchema,type:"object" as const}}];
+    });
+    return {tools};
+  });
+  const unsubscribe=store.controls?.subscribe(()=>server.sendToolListChanged());
+  const close=server.server.onclose;
+  server.server.onclose=()=>{unsubscribe?.();close?.();};
   return server;
 }

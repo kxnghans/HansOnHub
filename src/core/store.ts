@@ -1,3 +1,5 @@
+import { ControlStore } from "./controls";
+import { Recovery } from "./recovery";
 import type { Database } from "bun:sqlite";
 import { createHash, timingSafeEqual } from "node:crypto";
 import type {
@@ -278,10 +280,15 @@ function mapAuditRow(row: AuditLogRow): AuditLogRecord {
  * and strict minimal-metadata audit hygiene.
  */
 export class SqliteStateStore implements IStateStore {
+  readonly recovery: Recovery;
+  readonly controls: ControlStore;
   private readonly db: Database;
 
   constructor(dbPath: string) {
     this.db = openDatabase(dbPath);
+    this.recovery = new Recovery(this.db);
+    this.controls = new ControlStore(this.db);
+    this.db.exec("CREATE TABLE IF NOT EXISTS workflows(policy TEXT, version TEXT, origin TEXT, target TEXT, PRIMARY KEY(policy,origin,target))");
   }
 
   public close(): void {
@@ -299,7 +306,8 @@ export class SqliteStateStore implements IStateStore {
          ORDER BY created_at ASC`
       )
       .all();
-    return rows.map(mapProfileRow);
+    const {controls}=this.controls.read();
+    return rows.map(row=>this.controls.profile(mapProfileRow(row),controls));
   }
 
   public getProfile(profileId: string): ProfileRecord | null {
@@ -313,7 +321,7 @@ export class SqliteStateStore implements IStateStore {
       )
       .get(profileId);
     if (exact) {
-      return mapProfileRow(exact);
+      return this.controls.profile(mapProfileRow(exact));
     }
 
     const caseFolded = this.db
@@ -326,7 +334,7 @@ export class SqliteStateStore implements IStateStore {
          LIMIT 1`
       )
       .get(profileId);
-    return caseFolded ? mapProfileRow(caseFolded) : null;
+    return caseFolded ? this.controls.profile(mapProfileRow(caseFolded)) : null;
   }
 
   public createProfile(params: CreateProfileParams): ProfileRecord {
@@ -414,7 +422,10 @@ export class SqliteStateStore implements IStateStore {
       throw err;
     }
 
-    return {
+    if (params.autoLaunch !== undefined || params.stagingEnabled !== undefined) this.controls.override(parsedId.data, {
+      ...(params.autoLaunch !== undefined ? {autoLaunch} : {}), ...(params.stagingEnabled !== undefined ? {stagingEnabled} : {})
+    });
+    return this.controls.profile({
       id: parsedId.data,
       name: parsedName.data,
       userDataDir,
@@ -426,7 +437,7 @@ export class SqliteStateStore implements IStateStore {
       stagingEnabled,
       unmanaged,
       cdpUrl: normalizedCdpUrl,
-    };
+    });
   }
 
   public updateProfile(profileId: string, patch: UpdateProfileParams): ProfileRecord {
@@ -486,6 +497,10 @@ export class SqliteStateStore implements IStateStore {
         existing.id
       );
 
+    if (patch.autoLaunch !== undefined || patch.stagingEnabled !== undefined) this.controls.override(existing.id,{
+      ...(patch.autoLaunch !== undefined ? {autoLaunch:nextAutoLaunch} : {}),
+      ...(patch.stagingEnabled !== undefined ? {stagingEnabled:nextStagingEnabled} : {})
+    });
     return {
       ...existing,
       name: nextName,
@@ -504,6 +519,7 @@ export class SqliteStateStore implements IStateStore {
     }
     // Always delete by exact primary key so legacy case-colliding rows are never bulk-deleted.
     const result = this.db.query(`DELETE FROM profiles WHERE id = ?`).run(existing.id);
+    if (result.changes) this.controls.override(existing.id,null);
     return result.changes > 0;
   }
 
@@ -763,6 +779,11 @@ export class SqliteStateStore implements IStateStore {
         )
         .run(now, targetClientId);
 
+      const {controls,revision}=this.controls.read();
+      controls.advanced=controls.advanced.filter(c=>c!==targetClientId);
+      controls.grants=controls.grants.filter(g=>g.clientId!==targetClientId);
+      controls.companions=controls.companions?.filter(c=>c.clientId!==targetClientId);
+      this.controls.save(revision,controls);
       return true;
     });
 
@@ -882,9 +903,10 @@ export class SqliteStateStore implements IStateStore {
     return this.db.transaction(() => {
       const settings = this.getSettings();
       const now = Date.now();
-      const until = settings.agentAutoApproveExpiresAt === null
-        ? Infinity : Date.parse(settings.agentAutoApproveExpiresAt ?? "");
-      if (!settings.agentAutoApprove || settings.paused !== false || settings.defaultActionRules?.read === "block" ||
+      const {controls,revision}=this.controls.read();
+      const permit=controls.grants.find(g=>g.clientId===clientId && g.profileId===profileId);
+      const until=Date.parse(permit?.until ?? "");
+      if (!permit || permit.remaining < 1 || settings.paused !== false || settings.defaultActionRules?.read === "block" ||
           !(until > now) ||
           !origin.startsWith("https://") || origin.includes("*") || parseCanonicalOrigin(origin) !== origin) return null;
 
@@ -906,6 +928,8 @@ export class SqliteStateStore implements IStateStore {
         clientId, profileId, origin, grantedBy: "agent", readAllowed: true, interactMode: "approve",
         expiresAt: new Date(Math.min(until, now + 86_400_000)).toISOString(),
       });
+      permit.remaining--;
+      this.controls.save(revision,controls);
       this.appendAudit({ clientId, profileId, origin, action: "policy.agent_auto_approved",
         decision: "allow", reasonCode: "AGENT_SITE_ASK" });
       return grant;
@@ -1381,6 +1405,26 @@ export class SqliteStateStore implements IStateStore {
     };
   }
 
+  public remembers(policy:OriginPolicyRecord,origin:string,target:string) {
+    return !!this.db.query("SELECT 1 FROM workflows WHERE policy=? AND version=? AND origin=? AND target=?")
+      .get(policy.id,policy.updatedAt,origin,target);
+  }
+
+  public rememberWorkflow(id:string) {
+    return this.db.transaction(()=>{
+      const item=this.getApproval(id);
+      if (!item || !["capture_download","upload_file","select","fill"].includes(item.actionType) ||
+          item.targetSummary.includes("[redacted]") || item.targetSummary.includes("@e"))
+        throw new HansonError("APPROVAL_INVALID","Use a stable, non-sensitive target for a recurring workflow.");
+      const policy=this.getActivePolicy(item.clientId,item.profileId,item.origin);
+      if(!policy || policy.grantedBy==="agent" || this.getProfile(item.profileId)?.isProtected)
+        throw new HansonError("FORBIDDEN","This site requires individual approval.");
+      const approved=this.decideApproval(id,"approved");
+      this.db.run("INSERT OR REPLACE INTO workflows VALUES(?,?,?,?)",[policy.id,policy.updatedAt,item.origin,item.targetHash]);
+      return approved;
+    }).immediate();
+  }
+
   public decideApproval(approvalId: string, decision: "approved" | "denied"): WriteApprovalRecord {
     const now = nowIso();
     this.expireStaleApprovals(now);
@@ -1677,11 +1721,13 @@ export class SqliteStateStore implements IStateStore {
       this.db.exec("DELETE FROM setting_change_requests;");
       this.db.exec("DELETE FROM policy_change_requests;");
       this.db.exec("DELETE FROM policy_cascade_rules;");
+      this.db.exec("DELETE FROM workflows;");
       this.db.exec("DELETE FROM write_approvals;");
       this.db.exec("DELETE FROM origin_policies;");
       this.db.exec("DELETE FROM audit_logs;");
       this.db.exec("DELETE FROM clients;");
       this.db.exec("DELETE FROM profiles;");
+      this.controls.save(this.controls.read().revision,{hub:{},node:{},profiles:{},advanced:[],grants:[]});
       this.db
         .query(
           `UPDATE node_settings

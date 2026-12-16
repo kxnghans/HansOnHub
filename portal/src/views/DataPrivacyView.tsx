@@ -136,6 +136,7 @@ export function DataPrivacyView({
               <span className="badge is-good">Stays on localhost</span>
               <ul className="privacy-bullets">
                 <li>Chromium profiles &amp; cookies</li>
+                <li>Raw Chromium error output stays on this node.</li>
                 <li>Saved logins, passwords &amp; autofill</li>
                 <li>Page HTML, text &amp; screenshots</li>
               </ul>

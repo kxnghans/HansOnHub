@@ -1,3 +1,6 @@
+import {parseCanonicalOrigin} from "../contracts";
+import {loginSite} from "../browser/local-login";
+import { controlsSchema } from "../contracts/controls";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -128,6 +131,7 @@ function deriveProfileId(name: string): string {
 }
 
 const JSON_MUTATION_ROUTES = new Set([
+  "PUT /api/controls",
   "POST /api/profiles",
   "POST /api/profiles/attach",
   "POST /api/clients",
@@ -483,6 +487,14 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         });
       }
 
+      if (pathname === "/api/controls" && store.controls) {
+        if (method === "GET") return jsonResponse(store.controls.read());
+        if (method === "PUT") {
+          const {revision,controls}=parseInput(z.object({revision:z.number().int(),controls:controlsSchema}),await readJsonBody(request));
+          return jsonResponse(store.controls.save(revision,controls));
+        }
+      }
+
       // --- Profiles ---
       if (pathname === "/api/profiles" && method === "GET") {
         const profiles = store.listProfiles();
@@ -491,6 +503,8 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             const runtimeStatus = await browser.getProfileRuntimeStatus(profile.id);
             return {
               ...profile,
+              recovery: store.recovery?.state(profile.id),
+              loginOrigin:store.listPolicies({profileId:profile.id,activeOnly:true}).find(p=>p.readAllowed && loginSite(homeDir,profile.id,p.origin))?.origin,
               browserRunning: runtimeStatus.running,
               attached: runtimeStatus.attached,
               cdpPort: runtimeStatus.runtime?.cdpPort ?? null,
@@ -576,13 +590,32 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         });
       }
 
-      const profileActionMatch = /^\/api\/profiles\/([^/]+)\/(launch|stop|status|clear-cookies)$/.exec(
+      const profileActionMatch = /^\/api\/profiles\/([^/]+)\/(launch|stop|status|clear-cookies|takeover|resume|autofill)$/.exec(
         pathname
       );
       if (profileActionMatch) {
         const rawProfileId = safeDecodePathParam(profileActionMatch[1], "profileId");
         const actionName = profileActionMatch[2];
         const profileId = parseInput(SafeIdentifierSchema, rawProfileId);
+
+        if ((actionName === "takeover" || actionName === "resume" || actionName==="autofill") && method === "POST") {
+          const input = parseInput(z.object({ confirm: z.boolean().optional(), pending: z.string().uuid().nullable().optional(),
+            origin: z.string().optional() }), await readJsonBody(request, {allowEmpty:true}));
+          const origin = input.origin ? parseCanonicalOrigin(input.origin) : undefined;
+          if (origin && (!origin.startsWith("https://") || !store.listPolicies({profileId,activeOnly:true})
+            .some(p => p.origin === origin && p.readAllowed))) throw new HansonError("FORBIDDEN","Select an approved HTTPS site.");
+          return await lifecycleGate.runForProfile(profileId, async () => {
+            if (!browser.takeOver || !browser.resumeProfile) throw new HansonError("BROWSER_UNAVAILABLE","Takeover unavailable.");
+            if (actionName === "takeover") await browser.takeOver(profileId, !!input.confirm, origin);
+            else if(actionName==="autofill"){
+              if(!origin || !browser.autofill)throw new HansonError("FORBIDDEN","Local sign-in unavailable");
+              await browser.autofill(profileId,origin);
+            }
+            else await browser.resumeProfile(profileId, input.pending ?? null, origin);
+            store.appendAudit({ profileId,action:"admin.profile."+actionName,decision:"allow",reasonCode:"OK" });
+            return jsonResponse({profileId, paused:actionName === "takeover"});
+          });
+        }
 
         if (actionName === "clear-cookies" && method === "POST") {
           const rawBody = await readJsonBody(request);
@@ -1175,7 +1208,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         return jsonResponse({ approvals });
       }
 
-      const approvalDecisionMatch = /^\/api\/approvals\/([^/]+)\/(approve|deny)$/.exec(pathname);
+      const approvalDecisionMatch = /^\/api\/approvals\/([^/]+)\/(approve|deny|remember)$/.exec(pathname);
       if (approvalDecisionMatch && method === "POST") {
         const approvalId = safeDecodePathParam(approvalDecisionMatch[1], "approvalId").trim();
         const decisionAction = approvalDecisionMatch[2];
@@ -1188,8 +1221,9 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           throw new HansonError("APPROVAL_INVALID", `Approval "${approvalId}" not found`);
         }
 
-        const nextStatus = decisionAction === "approve" ? "approved" : "denied";
-        const updated = store.decideApproval(approvalId, nextStatus);
+        const nextStatus = decisionAction === "deny" ? "denied" : "approved";
+        const updated = decisionAction==="remember" && store.rememberWorkflow ?
+          store.rememberWorkflow(approvalId) : store.decideApproval(approvalId, nextStatus);
 
         store.appendAudit({
           clientId: updated.clientId,

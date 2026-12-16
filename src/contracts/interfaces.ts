@@ -1,3 +1,5 @@
+import type { ControlStore } from "../core/controls";
+import type { Recovery } from "../core/recovery";
 import type {
   PolicyCascadeLevel,
   PolicyCascadeRule,
@@ -113,6 +115,8 @@ export interface AppendAuditParams {
  * Keeps browser session cookies out of SQLite; stores only local control metadata.
  */
 export interface IStateStore {
+  controls?: ControlStore;
+  recovery?: Recovery;
   close(): void;
 
   // Profiles
@@ -145,6 +149,8 @@ export interface IStateStore {
   listApprovals(filter?: { status?: WriteApprovalRecord["status"]; clientId?: string }): WriteApprovalRecord[];
   getApproval(approvalId: string): WriteApprovalRecord | null;
   createApproval(params: CreateApprovalParams): WriteApprovalRecord;
+  remembers?(policy:OriginPolicyRecord,origin:string,target:string):boolean;
+  rememberWorkflow?(id:string):WriteApprovalRecord;
   decideApproval(approvalId: string, decision: "approved" | "denied"): WriteApprovalRecord;
   consumeApproval(params: {
     approvalId: string;
@@ -253,6 +259,10 @@ export interface IPolicyEvaluator {
  * Manages detached Chromium processes so daemon restarts can reattach without dropping sessions.
  */
 export interface IBrowserRuntime {
+  onActivity?: (active:boolean)=>void;
+  autofill?(id:string,origin:string):Promise<void>;
+  takeOver?(profileId: string, confirm: boolean, origin?: string): Promise<void>;
+  resumeProfile?(profileId: string, pending: string|null, origin?: string): Promise<void>;
   discoverBrowser(): Promise<DiscoveredBrowser | null>;
   launchProfile(profileId: string, options?: LaunchProfileOptions): Promise<BrowserRuntimeState>;
   attachProfile(profileId: string): Promise<BrowserRuntimeState | null>;

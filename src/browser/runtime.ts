@@ -1,3 +1,6 @@
+import { localLogin,loginSite,verifiedAccount } from "./local-login";
+import { cancelDownloads } from "./download-jobs";
+import { detectPageAuthStatus } from "./page-ops";
 import path from "node:path";
 import {
   assertSafeProfileId,
@@ -53,12 +56,15 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   private readonly blockedOrigins: BlockedOriginTracker;
   private readonly pacer: InteractionPacer;
   private readonly tabs: ClientTabManager;
+  onActivity?: (active:boolean)=>void;
   private readonly opQueues = new Map<string, Promise<unknown>>();
 
   constructor(options: PlaywrightBrowserRuntimeOptions) {
     this.homeDir = path.resolve(options.homeDir);
     this.policy = options.policy;
     this.store = options.store;
+    this.store?.controls?.subscribe(()=>cancelDownloads(owner=>owner.homeDir===this.homeDir &&
+      (!this.store?.getProfile(owner.profileId)?.stagingEnabled || this.store?.getClient(owner.clientId)?.revokedAt!==null)));
     this.launcher = new ProfileBrowserLauncher(this.homeDir);
     this.blockedOrigins = new BlockedOriginTracker({ store: this.store });
     this.pacer =
@@ -72,6 +78,55 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       this.pacer.clear(profileId);
       void this.tabs.releaseProfile(profileId);
     });
+  }
+
+  public async takeOver(id: string, confirm: boolean, origin?: string) {
+    const profile = this.store?.getProfile(id);
+    if (!profile || !this.store?.recovery || profile.unmanaged) {
+      throw new HansonError("FORBIDDEN", "Take over requires a managed profile.");
+    }
+    const work = [...this.opQueues].filter(([key]) => key.startsWith(id + ":"));
+    if (work.length && !confirm) throw new HansonError("PROFILE_PAUSED", "Another client is active. Confirm to wait for it.");
+    this.store.recovery.pause(id);
+    cancelDownloads(owner=>owner.homeDir===this.homeDir && owner.profileId===id);
+    await Promise.allSettled(work.map(([, task]) => task));
+    const runtime = await this.attachProfile(id);
+    if (runtime?.headless) await this.stopProfileBrowser(id);
+    if (!runtime || runtime.headless) await this.launchProfile(id, { headless: false });
+    const context = this.launcher.getAttachedHandle(id)?.context;
+    if (!context) throw new HansonError("BROWSER_UNAVAILABLE", "Profile remains paused. Retry Take over.");
+    // Human sign-in uses a separate tab, never an agent-owned tab or a saved form URL.
+    const page = await context.newPage();
+    if (origin) await page.goto(origin, {waitUntil:"domcontentloaded"});
+    await page.bringToFront();
+  }
+
+  public async autofill(id:string,origin:string) {
+    const site=loginSite(this.homeDir,id,origin);
+    const page=this.launcher.getAttachedHandle(id)?.context.pages().at(-1);
+    if (!site || !page || !this.store?.recovery?.state(id).paused || this.store.getPaused() ||
+        !await localLogin(page,site,false)) {
+      throw new HansonError("SESSION_EXPIRED","Continue sign-in manually on the browser machine.");
+    }
+  }
+
+  public async resumeProfile(id: string, pending: string|null, origin?: string) {
+    const recovery = this.store?.recovery;
+    if (!recovery || this.store?.getPaused()) throw new HansonError("PROFILE_PAUSED","Hub paused.");
+    await this.attachProfile(id);
+    const pages = this.launcher.getAttachedHandle(id)?.context.pages() ?? [];
+    const state=recovery.state(id);
+    if (!state.paused || (state.pending && state.origin && origin!==state.origin)) {
+      throw new HansonError("UNKNOWN_OUTCOME","Check the site where the interrupted write occurred.");
+    }
+    const page = pages.at(-1);
+    if (!page || (origin && this.policy.normalizeOrigin(page.url()) !== origin) ||
+        await detectPageAuthStatus(page, null) !== "authenticated") {
+      throw new HansonError("SESSION_EXPIRED","Open the signed-in site on this node before selecting Done.");
+    }
+    const site=loginSite(this.homeDir,id,origin);
+    if (site && !await verifiedAccount(page,site)) throw new HansonError("SESSION_EXPIRED","Confirm the configured account before resuming.");
+    recovery.resume(id,pending);
   }
 
   public async discoverBrowser(): Promise<DiscoveredBrowser | null> {
@@ -192,7 +247,24 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
 
       const tab = await this.requireClientTab(clientId, safeId, { allowAutoLaunch: true });
-      return navigatePage({ tab, policy: this.policy, url });
+      const result=await navigatePage({tab,policy:this.policy,url});
+      const site=result.authStatus==="needs_reauth" && loginSite(this.homeDir,safeId,result.origin);
+      if(site && this.store?.recovery && !this.store.getProfile(safeId)?.isProtected &&
+          !this.store.getProfile(safeId)?.unmanaged && !this.store.recovery.state(safeId).pending) {
+        const alone=[...this.opQueues.keys()].filter(k=>k.startsWith(safeId+":")).length===1;
+        const policy=this.store.getActivePolicy(clientId,safeId,result.origin);
+        if(site.unattended && alone && policy?.origin===result.origin && policy.grantedBy!=="agent" && !this.store.getPaused()) {
+          this.store.recovery.pause(safeId);
+          const login=await tab.page.context().newPage();
+          try {
+            if(await localLogin(login,site,true) && !this.store.getPaused() && this.policy.evaluateNavigation(clientId,safeId,url).allowed) {
+              this.store.recovery.resume(safeId,null);
+              return navigatePage({tab,policy:this.policy,url});
+            }
+          } finally {await login.close().catch(()=>{});}
+        }
+      }
+      return result;
     });
   }
 
@@ -312,7 +384,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     }
 
     let targetUrl = pageUrl;
-    if (action.selector.trim().length > 0) {
+    if (!action.selector.startsWith("@e") && action.selector.trim().length > 0) {
       const handle = await tab.page
         .locator(action.selector)
         .first()
@@ -399,7 +471,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     if (!attachedState && options?.allowAutoLaunch === true && storedProfile?.autoLaunch === true) {
       if (!(storedProfile.unmanaged && storedProfile.cdpUrl)) {
         // Respect Hub headless_mode (default ON) with explicit env overrides for debugging.
-        const storeHeadless = this.store?.getSettings?.().headlessMode ?? true;
+        const storeHeadless = storedProfile.headlessMode ?? this.store?.getSettings?.().headlessMode ?? true;
         const headless =
           process.env.HANSONHUB_HEADED === "1"
             ? false
@@ -438,15 +510,20 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   ): Promise<T> {
     const key = `${profileId}:${clientId}`;
     const prior = this.opQueues.get(key) ?? Promise.resolve();
-    const next = prior.catch(() => {}).then(operation);
+    const next = prior.catch(() => {}).then(() => {
+      if (this.store?.recovery?.state(profileId).paused) throw new HansonError("PROFILE_PAUSED","Waiting for login.");
+      return operation();
+    });
     const tail = next.then(
       () => undefined,
       () => undefined
     );
     this.opQueues.set(key, tail);
+    this.onActivity?.(true);
     void tail.finally(() => {
       if (this.opQueues.get(key) === tail) {
         this.opQueues.delete(key);
+        if (!this.opQueues.size) this.onActivity?.(false);
       }
     });
     return next;

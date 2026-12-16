@@ -51,6 +51,13 @@ async function localFetch<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export class LocalDaemonAdapter implements PortalAdapter {
+  readControls() { return localFetch<import("../types").ControlState>("/api/controls"); }
+  saveControls(_node:string,state:import("../types").ControlState) {
+    return localFetch("/api/controls",{method:"PUT",body:JSON.stringify(state)});
+  }
+  takeover(id:string,action:"takeover"|"resume"|"autofill",input:object) {
+    return localFetch("/api/profiles/"+encodeURIComponent(id)+"/"+action,{method:"POST",body:JSON.stringify(input)});
+  }
   public readonly mode = "local" as const;
   private lastKnownProfileIds: string[] = [];
 
@@ -84,6 +91,9 @@ export class LocalDaemonAdapter implements PortalAdapter {
           isProtected?: boolean;
           browseMode?: string;
           running?: boolean;
+          groupSubdomains?:boolean;
+          loginOrigin?:string;
+          recovery?: PortalProfile["recovery"];
           browserRunning?: boolean;
           autoLaunch?: boolean;
           stagingEnabled?: boolean;
@@ -103,13 +113,21 @@ export class LocalDaemonAdapter implements PortalAdapter {
       localFetch<{ auditLogs: PortalAuditEvent[] }>("/api/privacy/audit?limit=100").catch(() => ({ auditLogs: [] })),
     ]);
 
+    let guest = {displayName:"Local Guest Operator",username:"localhost"};
+    try {
+      const saved=JSON.parse(localStorage.getItem("hansonhub.operator")??"null");
+      if(typeof saved?.displayName==="string"&&typeof saved.username==="string")guest=saved;
+    }catch { /* Offline storage can be unavailable. */ }
     const endpoint = `http://${statusRes.host}:${statusRes.port}/mcp`;
 
     const profiles: PortalProfile[] = (profilesRes.profiles ?? []).map((p) => ({
       id: p.id,
       nodeId: "local-node",
       name: p.name,
-      healthStatus: p.running || p.browserRunning ? "authenticated" : "browser_stopped",
+      groupSubdomains:p.groupSubdomains,
+      loginOrigin:p.loginOrigin,
+      recovery:p.recovery,
+      healthStatus: p.recovery?.paused ? "waiting_for_login" : p.running || p.browserRunning ? "authenticated" : "browser_stopped",
       isProtected: p.isProtected,
       browseMode: p.browseMode,
       autoLaunch: p.autoLaunch === true,
@@ -164,8 +182,8 @@ export class LocalDaemonAdapter implements PortalAdapter {
       account: {
         id: "local-guest",
         email: null,
-        displayName: "Local Guest Operator",
-        username: "localhost",
+        displayName: guest.displayName,
+        username: guest.username,
         providers: [],
         hasPassword: false,
         createdAt: null,
@@ -362,8 +380,8 @@ export class LocalDaemonAdapter implements PortalAdapter {
     });
   }
 
-  public async decideApproval(approvalId: string, decision: "approved" | "denied"): Promise<void> {
-    const verb = decision === "approved" ? "approve" : "deny";
+  public async decideApproval(approvalId: string, decision: "approved" | "denied", remember?: boolean): Promise<void> {
+    const verb = remember ? "remember" : decision === "approved" ? "approve" : "deny";
     await localFetch(`/api/approvals/${encodeURIComponent(approvalId)}/${verb}`, {
       method: "POST",
       body: JSON.stringify({}),

@@ -1,3 +1,5 @@
+import { localLogin, verifiedAccount, type LocalVault } from "../../src/browser/local-login";
+import { discoverBrowser } from "../../src/browser/discovery";
 import { afterAll, describe, expect, it } from "bun:test";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -313,6 +315,15 @@ describe("Phase 1 Local MVP End-to-End Proof", () => {
       const readPayload = parseToolJson(readRes);
       expect(String(readPayload.text)).toContain("Export #4821 is READY for download");
       expect(String(readPayload.untrustedContentNotice).length).toBeGreaterThan(0);
+
+      const refs = readPayload.refs as Array<{ref:string}>;
+      expect(refs.length).toBeGreaterThan(0);
+      expect(readPayload.classification).toBe("ready");
+      await mcp1.client.callTool({name:"read_page",arguments:{profileId:profile.id}});
+      const stale = await mcp1.client.callTool({name:"interact",arguments:{
+        profileId:profile.id,type:"click",ref:refs[0]?.ref
+      }}) as ToolCallEnvelope;
+      expect(parseToolJson(stale).code).toBe("STALE_REF");
 
       const shotRes = (await mcp1.client.callTool({
         name: "screenshot",
@@ -1031,3 +1042,29 @@ describe("Phase 1 Local MVP End-to-End Proof", () => {
     45_000
   );
 });
+
+it("keeps the vault pilot local, verifies the account and falls back before a challenge",async()=>{
+  const browser=await chromium.launch({headless:true,executablePath:discoverBrowser()?.executablePath});
+  try {
+    const page=await browser.newPage();
+    const site={profile:"test",loginUrl:"https://fixture.example.org/login",projectId:crypto.randomUUID(),
+      environment:"test",folder:"/",usernameKey:"USER",passwordKey:"PASS",usernameSelector:"#user",
+      passwordSelector:"#pass",accountSelector:"#account",submitSelector:"#login",unattended:false};
+    let challenge=false;
+    let reads=0;
+    const vault:LocalVault={read:async(_site,key)=>{reads++;return key==="USER"?"fixture":"sample";}};
+    await page.route("**/*",route=>route.fulfill({contentType:"text/html",body:
+      '<form><input id="user"><input type="password" id="pass"><button id="login" type="button">Login</button></form>'+
+      '<span id="account">fixture</span>'+(challenge?'<input autocomplete="one-time-code">':'')}));
+    expect(await localLogin(page,site,true,vault)).toBe(false);
+    expect(reads).toBe(0);
+    expect(await localLogin(page,site,false,vault)).toBe(true);
+    expect(await page.locator("#pass").evaluate(el=>el instanceof HTMLInputElement && !!el.value)).toBe(true);
+    expect(await verifiedAccount(page,site,vault)).toBe(true);
+    expect(await verifiedAccount(page,site,{read:async()=>"wrong"})).toBe(false);
+    const prior=reads;
+    challenge=true;
+    expect(await localLogin(page,site,false,vault)).toBe(false);
+    expect(reads).toBe(prior);
+  } finally {await browser.close();}
+},20000);

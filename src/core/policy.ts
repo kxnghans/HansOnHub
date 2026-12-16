@@ -180,7 +180,7 @@ export class PolicyEvaluator implements IPolicyEvaluator {
     clientId: string,
     profileId: string,
     targetUrl: string,
-    options?: { allowWebSocket?: boolean }
+    options?: { allowWebSocket?: boolean; resource?: NetworkResourceType }
   ): PolicyLookupResult {
     const allowWebSocket = options?.allowWebSocket === true;
     let origin: string | null = null;
@@ -290,6 +290,13 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       return { ok: true, origin, policy, grantKind: "explicit" };
     }
 
+    // A resource exception never authorizes document navigation, reading, or interaction.
+    if (options?.resource && !profile.isProtected && globalDefaults.read !== "block" &&
+        this.store.controls?.read().controls.companions?.some(g=>g.clientId===clientId &&
+          g.profileId===profileId && g.origin===origin && g.resources.some(r=>r===options.resource)) &&
+        this.store.listPolicies({clientId,profileId,activeOnly:true}).some(p=>p.readAllowed)) {
+      return {ok:true,origin,policy:null,grantKind:"scope"};
+    }
     // Protected profiles never fall back to client-wide or open-browsing read access.
     if (profile.isProtected !== true && globalDefaults.read !== "block") {
       if (client.scopeMode === "all_non_protected") {
@@ -400,7 +407,7 @@ export class PolicyEvaluator implements IPolicyEvaluator {
     resourceType: NetworkResourceType
   ): PolicyDecision {
     const lookup = this.resolveAuthorizedReadPolicy(clientId, profileId, requestUrl, {
-      allowWebSocket: resourceType === "websocket",
+      allowWebSocket: resourceType === "websocket", resource:resourceType,
     });
     if (!lookup.ok) {
       return lookup.decision;
@@ -514,6 +521,12 @@ export class PolicyEvaluator implements IPolicyEvaluator {
 
       case "ask": {
         const approvalId = params.approvalId?.trim();
+        // A remembered target only replaces Ask after all scope, intent and block checks.
+        if (!approvalId && policy.grantedBy!=="agent" && !this.store.getProfile(params.profileId)?.isProtected &&
+            !["password_change","account_delete","submit"].includes(category) &&
+            this.store.remembers?.(policy,origin,params.targetHash)) {
+          return {allowed:true,requiresApproval:false,reasonCode:"ALLOWED",policyId:policy.id,origin};
+        }
         if (!approvalId) {
           return {
             allowed: false,

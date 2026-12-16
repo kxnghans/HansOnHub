@@ -645,13 +645,14 @@ export class PagePolicyInterceptor {
     timeoutMs: number,
     maxBytes?: number
   ): {
+    ready: Promise<void>;
     promise: Promise<CapturedDownload>;
     disarm: () => void;
   } {
     if (this.activeDownloadCapture) {
       throw new HansonError("FORBIDDEN", "Another download capture is pending on this tab");
     }
-    this.setDownloadCaptureArmed(true);
+    const ready=this.setDownloadCaptureArmed(true);
 
     let resolveFn!: (download: CapturedDownload) => void;
     let rejectFn!: (err: Error) => void;
@@ -682,6 +683,7 @@ export class PagePolicyInterceptor {
     };
 
     return {
+      ready,
       promise,
       disarm: () => {
         if (this.activeDownloadCapture?.reject === rejectFn) this.disarmDownloadCapture();
@@ -694,12 +696,12 @@ export class PagePolicyInterceptor {
    * back-to-back clicks on the same URL always reach CDP `Fetch.requestPaused` instead of being
    * served from cache. Cache behavior is restored as soon as the window closes.
    */
-  private setDownloadCaptureArmed(armed: boolean): void {
+  private async setDownloadCaptureArmed(armed: boolean): Promise<void> {
     if (this.downloadCaptureArmed === armed) {
       return;
     }
     this.downloadCaptureArmed = armed;
-    this.cdpSession
+    await this.cdpSession
       ?.send("Network.setCacheDisabled", { cacheDisabled: armed })
       .catch(() => {
         // Session already closed; nothing to restore.
@@ -841,7 +843,7 @@ export class PagePolicyInterceptor {
         resourceType,
         timestamp: Date.now(),
       });
-      if (resourceType !== "document" && resourceType !== "ping") {
+      if (resourceType !== "ping") {
         this.blockedOrigins?.record({
           clientId: this.clientId,
           profileId: this.profileId,
@@ -1040,7 +1042,8 @@ export class PagePolicyInterceptor {
     }
     // Let Chromium complete normal, bounded attachments. Its native download
     // notification also retires Playwright's pending document on Linux.
-    if (Number.isSafeInteger(declared) && declared >= 0 && declared <= pending.maxBytes &&
+    // Windows can suppress the next identical native download. Consume its body via CDP instead.
+    if (process.platform !== "win32" && Number.isSafeInteger(declared) && declared >= 0 && declared <= pending.maxBytes &&
         !findHeader(event.responseHeaders, "content-encoding") &&
         !findHeader(event.responseHeaders, "transfer-encoding")) {
       pending.declaredBytes = declared;

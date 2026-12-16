@@ -522,8 +522,8 @@ describe("tier-aware fair-use quotas in NodeRelayDO", () => {
     expect((await recoveredPromise).status).toBe(200);
   });
 
-  test("applies distinct concurrency (4 vs 8) and payload (2 MiB vs 16 MiB) caps for free vs pro tiers", async () => {
-    expect(RELAY_FREE_MAX_BODY_BYTES).toBe(2 * 1024 * 1024);
+  test("applies distinct concurrency (4 vs 8) and payload (512 KiB vs 1 MiB) caps for free vs pro tiers", async () => {
+    expect(RELAY_FREE_MAX_BODY_BYTES).toBe(512 * 1024);
     const tierByNode: Record<string, string> = {
       "node-free-tier": "free",
       "node-pro-tier": "pro",
@@ -583,7 +583,7 @@ describe("tier-aware fair-use quotas in NodeRelayDO", () => {
       ).status
     ).toBe(200);
 
-    // Payload cap: 9 MiB (between 8 MiB and 16 MiB) is rejected on free (413) but accepted on pro.
+    // Payload cap: 9 MiB (between 1 MiB and 1 MiB) is rejected on free (413) but accepted on pro.
     const freeOversizedRes = await worker.fetch(
       new Request("https://relay.hansonhub.dev/nodes/node-free-tier/mcp", {
         method: "POST",
@@ -599,7 +599,7 @@ describe("tier-aware fair-use quotas in NodeRelayDO", () => {
     expect(freeOversizedRes.status).toBe(413);
     expect((await freeOversizedRes.json()).error.code).toBe("PAYLOAD_TOO_LARGE");
 
-    // Pro node rejects > 16 MiB with 413.
+    // Pro node rejects > 1 MiB with 413.
     const proOversizedRes = await worker.fetch(
       new Request("https://relay.hansonhub.dev/nodes/node-pro-tier/mcp", {
         method: "POST",
@@ -615,7 +615,7 @@ describe("tier-aware fair-use quotas in NodeRelayDO", () => {
     expect(proOversizedRes.status).toBe(413);
     expect((await proOversizedRes.json()).error.code).toBe("PAYLOAD_TOO_LARGE");
 
-    // Pro node accepts a payload strictly exceeding the 2 MiB free cap.
+    // Pro node accepts a payload strictly exceeding the 512 KiB free cap.
     const proEntry = getDO("node-pro-tier");
     const proSocket = proEntry.serverSockets[0]!;
     const aboveFreeCap = new Uint8Array(RELAY_FREE_MAX_BODY_BYTES + 4096);
@@ -720,7 +720,7 @@ describe("tier-aware fair-use quotas in NodeRelayDO", () => {
     // 2. Simulate DO hibernation wakeup: fresh NodeRelayDO with empty WeakMap and existing socket.
     const wokenDO = new NodeRelayDO(state, env, { requestTimeoutMs: 400 });
 
-    // Woken DO must still accept a payload exceeding the 2 MiB free cap (within pro 16 MiB cap).
+    // Woken DO must still accept a payload exceeding the 512 KiB free cap (within pro 1 MiB cap).
     const aboveFreeCap = new Uint8Array(RELAY_FREE_MAX_BODY_BYTES + 4096);
     aboveFreeCap.fill(66);
     const largePromise = wokenDO.fetch(
@@ -782,7 +782,7 @@ describe("tier-aware fair-use quotas in NodeRelayDO", () => {
     }
     expect((await Promise.all(concurrent)).every((res) => res.status === 200)).toBe(true);
 
-    // 3. Invalid or missing attachment metadata on wakeup fails safely back to free limits (2 MiB).
+    // 3. Invalid or missing attachment metadata on wakeup fails safely back to free limits (512 KiB).
     const invalidState = new FakeDurableObjectState();
     const invalidSocket = new FakeDurableSocket();
     invalidSocket.serializeAttachment({ tier: "enterprise_spoof" });

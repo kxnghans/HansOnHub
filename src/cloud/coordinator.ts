@@ -487,7 +487,19 @@ export class CloudSyncCoordinator {
 
       // Reconcile cloud-updated profile controls (autoLaunch / stagingEnabled) and client controls
       // (scope_mode / monotonic revoked_at) before applying policies or pushing local metadata.
-      this.reconcileRemoteProfileControls(remoteProfileControls);
+      const desired=accountState.controlState;
+      if (desired && this.store.controls) {
+        if (desired.revision !== desired.applied) {
+          const {revision,controls}=this.store.controls.read();
+          // Re-delivery after a lost ACK must never replenish spent site grants.
+          const grants=desired.controls.grants.map(g=>{
+            const prior=controls.grants.find(p=>p.clientId===g.clientId && p.profileId===g.profileId && p.until===g.until);
+            return prior ? {...g,remaining:Math.min(g.remaining,prior.remaining)} : g;
+          });
+          this.store.controls.save(revision,{...desired.controls,grants});
+          await this.client.acknowledgeControls(this.accessToken,desired.revision);
+        }
+      } else this.reconcileRemoteProfileControls(remoteProfileControls);
       this.reconcileRemoteClients(remoteClients);
 
       // Older portals could write multiple IDs for a tuple. Reconcile once, with a
@@ -908,9 +920,11 @@ export class CloudSyncCoordinator {
     const profiles = this.store.listProfiles().map((profile) => ({
       profileId: profile.id,
       displayName: profile.name,
-      healthStatus: activeIds.has(profile.id)
-        ? ("unknown" as const)
-        : ("browser_stopped" as const),
+      healthStatus: this.store.recovery?.state(profile.id).paused
+        ? ("needs_reauth" as const)
+        : activeIds.has(profile.id)
+          ? ("unknown" as const)
+          : ("browser_stopped" as const),
       lastHealthCheckAt: nowIso,
       autoLaunch: profile.autoLaunch === true,
       stagingEnabled: profile.stagingEnabled === true,

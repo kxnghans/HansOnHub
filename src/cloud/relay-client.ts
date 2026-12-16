@@ -1,3 +1,4 @@
+import { relayCompletion } from "../core/recovery";
 import {
   RELAY_MAX_BASE64_CHARS,
   RELAY_MAX_BODY_BYTES,
@@ -462,14 +463,15 @@ export class NodeRelayClient {
     }, delayMs);
   }
 
-  private safeSend(ws: WebSocket, payload: unknown): void {
+  private safeSend(ws: WebSocket, payload: unknown): boolean {
     if (this.stopped || this.socket !== ws || ws.readyState !== WebSocket.OPEN) {
-      return;
+      return false;
     }
     try {
       ws.send(JSON.stringify(payload));
+      return true;
     } catch {
-      // Let the close/error lifecycle handle broken sockets without throwing unhandled rejections.
+      return false;
     }
   }
 
@@ -564,7 +566,8 @@ export class NodeRelayClient {
       const syntheticRequest = new Request(LOCAL_LOOPBACK_MCP_URL, requestInit);
 
       try {
-        const localResponse = await this.dispatchLocalMcp(syntheticRequest);
+        const delivered:Array<()=>void>=[];
+        const localResponse = await relayCompletion.run(delivered,()=>this.dispatchLocalMcp(syntheticRequest));
         const responseBytes = await readBoundedResponseBytes(localResponse);
         const responseHeaders = filterAllowedHeaders(localResponse.headers, RESPONSE_HEADER_ALLOWLIST);
         const responseFrame: RelayMcpResponseFrame = {
@@ -574,7 +577,7 @@ export class NodeRelayClient {
           headers: responseHeaders,
           bodyBase64: Buffer.from(responseBytes).toString("base64"),
         };
-        this.safeSend(ws, responseFrame);
+        if (this.safeSend(ws, responseFrame)) for (const finish of delivered) finish();
       } catch (err) {
         if (err instanceof RelayBodyLimitError) {
           this.safeSend(ws, buildJsonErrorFrame(frame.id, 502, "PAYLOAD_TOO_LARGE", err.message));

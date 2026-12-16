@@ -208,7 +208,8 @@ describe("CloudSupabaseAdapter", () => {
       return jsonRes({});
     });
     const cloud = new CloudSupabaseAdapter();
-    const preset = (await cloud.listPresets()).find((item) => item.id === "google-apps")!;
+    expect(await cloud.listPresets()).toEqual([]);
+    const preset = {id:"google-apps",name:"legacy",description:"",primaryOrigin:"https://*.example.org",companionOrigins:[],defaultInteractMode:"approve" as const};
     const clientIds = ["one", "two"];
     for (const adapter of [cloud, new LocalDaemonAdapter()]) {
       await adapter.applyPreset({ preset, clientIds, profileId: "work", nodeId: "live", interactMode: "approve" });

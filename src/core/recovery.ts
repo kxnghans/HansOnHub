@@ -1,0 +1,67 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import type { Database } from "bun:sqlite";
+import { HansonError } from "../contracts";
+
+// A dropped relay socket must not clear the journal when Chromium finishes locally.
+export const relayCompletion = new AsyncLocalStorage<Array<() => void>>();
+
+// An unfinished dispatch survives a crash. Never persist arguments, form data or page URLs.
+export class Recovery {
+  constructor(private readonly db: Database) {
+    db.exec(`CREATE TABLE IF NOT EXISTS recovery (
+      profile TEXT PRIMARY KEY COLLATE NOCASE REFERENCES profiles(id) ON DELETE CASCADE,
+      paused INTEGER NOT NULL DEFAULT 0, pending TEXT, owner TEXT, origin TEXT)`);
+  }
+
+  state(id: string) {
+    const row = this.db
+      .query<
+        { paused: number; pending: string | null; owner: string | null; origin: string | null },
+        [string]
+      >("SELECT paused,pending,owner,origin FROM recovery WHERE profile=?")
+      .get(id);
+    return {
+      paused: !!row?.paused,
+      pending: row?.pending ?? null,
+      owner: row?.owner ?? null,
+      origin: row?.origin ?? null,
+    };
+  }
+
+  pause(id: string) {
+    this.db.run(
+      "INSERT INTO recovery(profile,paused) VALUES (?,1) ON CONFLICT(profile) DO UPDATE SET paused=1",
+      [id],
+    );
+  }
+
+  resume(id: string, pending: string | null) {
+    const result = this.db
+      .query("UPDATE recovery SET paused=0,pending=NULL WHERE profile=? AND paused=1 AND pending IS ?")
+      .run(id, pending);
+    if (!result.changes)
+      throw new HansonError("UNKNOWN_OUTCOME", "Review the latest operation before resuming.");
+  }
+
+  begin(id: string, owner: string, origin: string) {
+    const key = crypto.randomUUID();
+    const result = this.db
+      .query(
+        `INSERT INTO recovery(profile,pending,owner,origin) VALUES (?,?,?,?)
+      ON CONFLICT(profile) DO UPDATE SET pending=excluded.pending,owner=excluded.owner,origin=excluded.origin
+      WHERE paused=0 AND pending IS NULL`,
+      )
+      .run(id, key, owner, origin);
+    if (!result.changes)
+      throw new HansonError("UNKNOWN_OUTCOME", "Check the previous write before continuing.");
+    return key;
+  }
+
+  finish(id: string, key: string) {
+    const commit = () =>
+      this.db.run("UPDATE recovery SET pending=NULL WHERE profile=? AND pending=?", [id, key]);
+    const deferred = relayCompletion.getStore();
+    if (deferred) deferred.push(commit);
+    else commit();
+  }
+}

@@ -1,3 +1,4 @@
+import type { Controls } from "../../src/contracts/controls";
 import type { CompanionPreset } from "../../src/contracts/presets";
 
 export type PortalMode = "local" | "cloud";
@@ -99,6 +100,9 @@ export interface PortalNode {
 }
 
 export interface PortalProfile {
+  groupSubdomains?:boolean;
+  loginOrigin?:string;
+  recovery?: {paused:boolean; pending:string|null};
   id: string;
   nodeId?: string;
   name: string;
@@ -241,7 +245,11 @@ export interface PortalSnapshot {
   audit: PortalAuditEvent[];
 }
 
+export interface ControlState {controls:Controls; revision:number; applied?:number}
 export interface PortalAdapter {
+  readControls?(node:string):Promise<ControlState | null>;
+  saveControls?(node:string,state:ControlState):Promise<unknown>;
+  takeover?(id:string,action:"takeover"|"resume"|"autofill",input:{origin?:string;pending?:string|null;confirm?:boolean}):Promise<unknown>;
   readonly mode: PortalMode;
   loadSnapshot(options?: { force?: boolean }): Promise<PortalSnapshot>;
   listPresets(): Promise<readonly CompanionPreset[]>;
@@ -288,7 +296,7 @@ export interface PortalAdapter {
     note?: string | null;
   }): Promise<void>;
   revokeCascadeRule(ruleId: string): Promise<void>;
-  decideApproval(approvalId: string, decision: "approved" | "denied"): Promise<void>;
+  decideApproval(approvalId: string, decision: "approved" | "denied", remember?: boolean): Promise<void>;
   decideProposal(
     proposalId: string,
     decision: "approved" | "denied",
