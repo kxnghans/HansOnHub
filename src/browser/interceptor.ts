@@ -1,4 +1,4 @@
-import fs from "node:fs";
+import { Readable } from "node:stream";
 import type { BrowserContext, CDPSession, Download, Page, Route } from "playwright-core";
 import {
   HansonError,
@@ -8,7 +8,7 @@ import {
   type IStateStore,
   type NetworkResourceType,
 } from "../contracts";
-import { DEFAULT_MAX_STAGING_FILE_BYTES } from "./staging";
+import { DEFAULT_MAX_STAGING_FILE_BYTES, type CapturedDownload } from "./staging";
 
 const DEFAULT_MAX_BLOCKED_ORIGINS = 200;
 const DEFAULT_MAX_HIDDEN_TRACKERS = 100;
@@ -479,8 +479,7 @@ interface PausedCdpFetchEvent {
   responseHeaders?: Array<{ name: string; value: string }>;
 }
 
-/** Minimal download surface shared by Playwright `Download` and CDP-buffered captures. */
-export type CapturedDownload = Pick<Download, "suggestedFilename" | "saveAs">;
+export type { CapturedDownload } from "./staging";
 
 function findHeader(
   headers: Array<{ name: string; value: string }> | undefined,
@@ -552,6 +551,7 @@ export class PagePolicyInterceptor {
   private lastBlockedDocument: BlockedRequestRecord | null = null;
   private readonly recentBlocked: BlockedRequestRecord[] = [];
   private downloadCaptureArmed = false;
+  private readonly bootstrapId = crypto.randomUUID();
   private activeDownloadCapture: {
     resolve: (download: CapturedDownload) => void;
     reject: (err: Error) => void;
@@ -605,6 +605,12 @@ export class PagePolicyInterceptor {
     this.lastBlocked = record;
     if (record.resourceType === "document") {
       this.lastBlockedDocument = record;
+      // A blocked top-level navigation never emits a browser download event.
+      if (this.downloadCaptureArmed && this.activeDownloadCapture) {
+        this.disarmDownloadCapture(new HansonError("ORIGIN_NOT_ALLOWED", "Download origin blocked", {
+          origin: record.origin, reasonCode: record.reasonCode,
+        }));
+      }
     }
     if (this.recentBlocked.length >= 64) {
       this.recentBlocked.shift();
@@ -641,7 +647,9 @@ export class PagePolicyInterceptor {
     promise: Promise<CapturedDownload>;
     disarm: () => void;
   } {
-    this.disarmDownloadCapture();
+    if (this.activeDownloadCapture) {
+      throw new HansonError("FORBIDDEN", "Another download capture is pending on this tab");
+    }
     this.setDownloadCaptureArmed(true);
 
     let resolveFn!: (download: CapturedDownload) => void;
@@ -674,7 +682,9 @@ export class PagePolicyInterceptor {
 
     return {
       promise,
-      disarm: () => this.disarmDownloadCapture(),
+      disarm: () => {
+        if (this.activeDownloadCapture?.reject === rejectFn) this.disarmDownloadCapture();
+      },
     };
   }
 
@@ -695,12 +705,22 @@ export class PagePolicyInterceptor {
       });
   }
 
-  private disarmDownloadCapture(): void {
+  public get popupBootstrap(): string {
+    return `<!doctype html><html id="${this.bootstrapId}"></html>`;
+  }
+
+  public get awaitingDownload(): boolean {
+    return this.downloadCaptureArmed;
+  }
+
+  private disarmDownloadCapture(error = new HansonError("FORBIDDEN", "Download capture cancelled",
+    { reasonCode: "DOWNLOAD_CANCELLED" })): void {
     this.setDownloadCaptureArmed(false);
     if (this.activeDownloadCapture) {
       const pending = this.activeDownloadCapture;
       this.activeDownloadCapture = null;
       clearTimeout(pending.timer);
+      pending.reject(error);
     }
   }
 
@@ -921,6 +941,9 @@ export class PagePolicyInterceptor {
       });
 
       this.guardedPopups.add(popup);
+      if (this.awaitingDownload && await popup.evaluate((id) => document.documentElement?.id === id, this.bootstrapId)) {
+        void popup.reload({ waitUntil: "commit" }).catch(() => {});
+      }
 
       popup.once("close", () => {
         this.popupPages.delete(popup);
@@ -1025,46 +1048,41 @@ export class PagePolicyInterceptor {
     }
     this.setDownloadCaptureArmed(false);
     const requestId = event.requestId;
+    // Keep CDP backpressure all the way to the staging file, including unknown/compressed lengths.
     let stream: string | undefined;
+    let released = false;
+    const release = async () => {
+      if (released) return;
+      released = true;
+      if (stream) await session.send("IO.close", { handle: stream }).catch(() => {});
+      await session.send("Fetch.failRequest", { requestId, errorReason: "Aborted" }).catch(() => {});
+    };
     try {
-      if (Number.isFinite(declared) && declared > pending.maxBytes) {
-        throw this.downloadTooLarge(declared, pending.maxBytes);
-      }
-
-      // Unknown and compressed lengths still need a bound before allocating the whole body.
-      ({ stream } = await session.send("Fetch.takeResponseBodyAsStream", { requestId }));
-      const chunks: Buffer[] = [];
-      let size = 0;
-      while (this.activeDownloadCapture === pending) {
-        const part = await session.send("IO.read", {
-          handle: stream,
-          size: Math.min(256 * 1024, pending.maxBytes - size + 1),
-        });
-        const bytes = Buffer.from(part.data, part.base64Encoded ? "base64" : "utf8");
-        size += bytes.byteLength;
-        if (size > pending.maxBytes) {
-          throw this.downloadTooLarge(size, pending.maxBytes);
-        }
-        chunks.push(bytes);
-        if (part.eof) break;
-      }
+      const result = await session.send("Fetch.takeResponseBodyAsStream", { requestId });
+      stream = result.stream;
       if (this.activeDownloadCapture !== pending) {
-        await session.send("Fetch.failRequest", { requestId, errorReason: "Aborted" });
+        await release();
         return true;
       }
-      const filename = parseDownloadFilename(event.responseHeaders, event.request.url);
-      await session.send("Fetch.failRequest", { requestId, errorReason: "Aborted" }).catch(() => {});
+      async function* chunks(handle: string) {
+        while (true) {
+          const part = await session.send("IO.read", { handle, size: 256 * 1024 });
+          yield Buffer.from(part.data, part.base64Encoded ? "base64" : "utf8");
+          if (part.eof) break;
+        }
+      }
       pending.resolve({
-        suggestedFilename: () => filename,
-        saveAs: (targetPath: string) => fs.promises.writeFile(targetPath, Buffer.concat(chunks, size)),
+        suggestedFilename: () => parseDownloadFilename(event.responseHeaders, event.request.url),
+        createReadStream: async () => Readable.from(chunks(result.stream)),
+        cancel: release,
+        delete: release,
       });
     } catch (err) {
-      await session.send("Fetch.failRequest", { requestId, errorReason: "Aborted" }).catch(() => {});
+      await release();
       pending.reject(err instanceof Error ? err : new Error("Download capture failed"));
     } finally {
       clearTimeout(pending.timer);
       if (this.activeDownloadCapture === pending) this.activeDownloadCapture = null;
-      if (stream) void session.send("IO.close", { handle: stream }).catch(() => {});
     }
     return true;
   }
@@ -1792,6 +1810,15 @@ export class ContextPolicyCoordinator {
     // CDP Fetch is not yet armed on that target. Fetch with maxRedirects: 0 so a 3xx redirect
     // from an allowed origin can NEVER leak a single byte to an unapproved destination.
     if (!reqPage) {
+      // A new popup has no Page for Fetch interception yet. Commit an inert document first,
+      // then reload under the popup guards. Only the guarded navigation hits the server.
+      if (owner.awaitingDownload && resourceType === "document") {
+        await route.fulfill({
+          contentType: "text/html", headers: { "cache-control": "no-store" },
+          body: owner.popupBootstrap,
+        }).catch(() => {});
+        return;
+      }
       try {
         const response = await route.fetch({ maxRedirects: 0 });
         const status = response.status();

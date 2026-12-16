@@ -327,6 +327,15 @@ export function openDatabase(dbPath: string): Database {
 
     upgradeSettingChangeRequestsCheck(db);
 
+    // Upload failures are transport state. Expiring a proposal must not put it back in the upload queue.
+    for (const table of ["policy_change_requests", "setting_change_requests"]) {
+      ensureColumn(db, table, "cloud_quarantined_at", "TEXT");
+      ensureColumn(db, table, "cloud_quarantine_reason", "TEXT");
+    }
+    ensureColumn(db, "origin_policies", "granted_by", "TEXT NOT NULL DEFAULT 'operator' CHECK (granted_by IN ('operator','agent'))");
+    ensureColumn(db, "node_settings", "agent_auto_approve", "INTEGER NOT NULL DEFAULT 0 CHECK (agent_auto_approve IN (0,1))");
+    ensureColumn(db, "node_settings", "agent_auto_approve_expires_at", "TEXT");
+
     db.exec(`CREATE INDEX IF NOT EXISTS idx_setting_change_status
       ON setting_change_requests (status, expires_at);`);
 

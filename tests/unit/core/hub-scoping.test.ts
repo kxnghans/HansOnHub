@@ -1,3 +1,4 @@
+import { Readable } from "node:stream";
 import { describe, expect, it } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -390,6 +391,19 @@ describe("Hub-first wildcard scoping, actionRules, screenshot gate, and tracker 
 
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hansonhub-prov-"));
     try {
+      // Unknown-length bodies must fail during streaming and leave no partial or readable file.
+      await expect(saveCapturedDownload({
+        homeDir, profileId: "work", clientId: "cli_alpha", origin: "https://gemini.google.com",
+        maxBytes: 6,
+        download: {
+          suggestedFilename: () => "large.mp4",
+          createReadStream: async () => Readable.from([Buffer.alloc(5), Buffer.alloc(5)]),
+          cancel: async () => {},
+          delete: async () => {},
+        },
+      })).rejects.toMatchObject({ details: { reasonCode: "DOWNLOAD_TOO_LARGE" } });
+      expect(fs.readdirSync(path.join(homeDir, "staging", "work"))).toEqual([]);
+
       const receipt = await saveCapturedDownload({
         homeDir,
         profileId: "work",
@@ -397,9 +411,9 @@ describe("Hub-first wildcard scoping, actionRules, screenshot gate, and tracker 
         origin: "https://gemini.google.com",
         download: {
           suggestedFilename: () => "clip.mp4",
-          saveAs: async (target) => {
-            fs.writeFileSync(target, Buffer.from("video-bytes"));
-          },
+          createReadStream: async () => Readable.from([Buffer.from("video-bytes")]),
+          cancel: async () => {},
+          delete: async () => {},
         },
       });
 

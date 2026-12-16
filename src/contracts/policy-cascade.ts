@@ -1,6 +1,6 @@
 import { z } from "zod";
-import { matchesPolicyOrigin, parsePolicyOrigin } from "./origin-scope";
-import { parseCanonicalOrigin } from "./schemas";
+import { matchesPolicyOrigin } from "./origin-scope";
+import { ActionCategorySchema, ProposableActionCategorySchema, PolicyOriginInputSchema } from "./schemas";
 import type { ActionCategory, PermissionTier } from "./types";
 
 /**
@@ -82,50 +82,13 @@ export interface PolicyCascadeEvaluation {
   lockedByLevel: PolicyCascadeLevel | null;
 }
 
-const ActionCategoryEnum = z.enum([
-  "read",
-  "scroll",
-  "screenshot",
-  "click",
-  "fill",
-  "select",
-  "press",
-  "submit",
-  "wait",
-  "dialog",
-  "upload",
-  "download",
-  "password_change",
-  "account_delete",
-]);
-
-const ProposableActionCategoryEnum = z.enum([
-  "read",
-  "scroll",
-  "screenshot",
-  "click",
-  "fill",
-  "select",
-  "press",
-  "submit",
-  "wait",
-  "dialog",
-  "upload",
-  "download",
-]);
-
 export const UpsertPolicyCascadeRuleInputSchema = z.object({
   id: z.string().trim().min(1).max(120).optional(),
   scopeLevel: z.enum(POLICY_CASCADE_LEVELS),
   nodeId: z.string().trim().min(1).max(120).nullable().optional(),
   profileId: z.string().trim().min(1).max(120).nullable().optional(),
-  origin: z
-    .string()
-    .trim()
-    .transform((v) => parsePolicyOrigin(v))
-    .nullable()
-    .optional(),
-  actionCategory: ActionCategoryEnum.nullable().optional(),
+  origin: PolicyOriginInputSchema.nullable().optional(),
+  actionCategory: ActionCategorySchema.nullable().optional(),
   tier: z.enum(["auto", "ask", "block"]),
   locked: z.boolean().optional().default(false),
   note: z.string().trim().max(200).nullable().optional(),
@@ -133,8 +96,8 @@ export const UpsertPolicyCascadeRuleInputSchema = z.object({
 
 export const RequestPolicyChangeInputSchema = z.object({
   profileId: z.string().trim().min(1).max(120),
-  origin: z.string().trim().transform((v) => parseCanonicalOrigin(v)),
-  actionCategory: ProposableActionCategoryEnum.nullable().optional(),
+  origin: PolicyOriginInputSchema,
+  actionCategory: ProposableActionCategorySchema.nullable().optional(),
   requestedTier: z.enum(["auto", "ask", "block"]),
   reason: z.string().trim().min(3).max(240),
   ttlSeconds: z.number().int().min(60).max(86_400).optional(),

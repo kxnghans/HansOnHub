@@ -1,3 +1,5 @@
+import type { CompanionPreset } from "../../src/contracts/presets";
+
 export type PortalMode = "local" | "cloud";
 export type CloudEnvKey = "prod" | "qa";
 export type PortalPage = "workspace" | "billing" | "privacy" | "account";
@@ -8,7 +10,17 @@ export type ClientScopeMode = "none" | "some" | "all_non_protected";
 export type DomainAuthState = "signed_in" | "signed_out" | "unknown";
 export type PortalSettingKey = "autoLaunch" | "stagingEnabled" | "keepAwake" | "telemetry_enabled";
 
+export interface PresetSelection {
+  clientIds: string[];
+  profileId: string;
+  nodeId?: string;
+  preset: CompanionPreset;
+  interactMode: PortalOriginPolicy["interactMode"];
+}
+
 export interface PortalHubControls {
+  agentAutoApprove: boolean;
+  agentAutoApproveExpiresAt: string | null;
   autoLaunch: boolean;
   fileStaging: boolean;
   keepAwake: boolean;
@@ -114,6 +126,7 @@ export interface PortalClient {
 }
 
 export interface PortalOriginPolicy {
+  grantedBy?: "operator" | "agent";
   id: string;
   nodeId?: string;
   clientId: string;
@@ -230,6 +243,8 @@ export interface PortalSnapshot {
 export interface PortalAdapter {
   readonly mode: PortalMode;
   loadSnapshot(options?: { force?: boolean }): Promise<PortalSnapshot>;
+  listPresets(): Promise<readonly CompanionPreset[]>;
+  applyPreset(input: PresetSelection): Promise<void>;
   setPaused(paused: boolean): Promise<void>;
   setTelemetryEnabled(enabled: boolean): Promise<void>;
   createProfile?(name: string): Promise<void>;

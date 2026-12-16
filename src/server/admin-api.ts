@@ -35,7 +35,6 @@ import {
   type IStateStore,
   type KeepAwakeStatusSummary,
   type OnboardingConfigResponse,
-  type OriginPolicyRecord,
   type RelayStatusSummary,
 } from "../contracts/index.ts";
 import {
@@ -142,6 +141,7 @@ const JSON_MUTATION_ROUTES = new Set([
   "PATCH /api/policies/defaults",
   "POST /api/pause",
   "PATCH /api/privacy/settings",
+  "PATCH /api/hub-controls",
   "POST /api/privacy/reset",
 ]);
 
@@ -808,6 +808,28 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         return jsonResponse({ revoked: true, clientId });
       }
 
+      if (pathname === "/api/hub-controls" && (method === "GET" || method === "PATCH")) {
+        if (method === "PATCH") {
+          const patch = parseInput(z.strictObject({
+            agentAutoApprove: z.boolean().optional(),
+            agentAutoApproveExpiresAt: z.iso.datetime({ offset: true }).nullable().optional(),
+          }).refine((body) => Object.keys(body).length > 0), await readJsonBody(request));
+          if (!store.setAgentControls) throw new HansonError("INTERNAL_ERROR", "Hub controls unavailable");
+          const controls = store.getSettings();
+          store.setAgentControls(
+            patch.agentAutoApprove ?? controls.agentAutoApprove ?? false,
+            patch.agentAutoApproveExpiresAt === undefined
+              ? controls.agentAutoApproveExpiresAt ?? null : patch.agentAutoApproveExpiresAt
+          );
+          store.appendAudit({ action: "admin.hub_controls.update", decision: "allow", reasonCode: "OK" });
+        }
+        const controls = store.getSettings();
+        return jsonResponse({
+          agentAutoApprove: controls.agentAutoApprove ?? false,
+          agentAutoApproveExpiresAt: controls.agentAutoApproveExpiresAt ?? null,
+        });
+      }
+
       // --- Companion Presets & Default Action Rules ---
       if (pathname === "/api/companion-presets" && method === "GET") {
         return jsonResponse({ presets: COMPANION_ORIGIN_PRESETS });
@@ -845,9 +867,12 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           );
         }
 
-        const client = store.getClient(parsed.clientId);
-        if (!client || client.revokedAt !== null) {
-          throw new HansonError("CLIENT_NOT_FOUND", `Active client "${parsed.clientId}" not found`);
+        const clientIds = parsed.clientId ? [parsed.clientId] : [...new Set(parsed.clientIds)];
+        for (const id of clientIds) {
+          const client = store.getClient(id);
+          if (!client || client.revokedAt !== null) {
+            throw new HansonError("CLIENT_NOT_FOUND", `Active client "${id}" not found`);
+          }
         }
 
         const profile = store.getProfile(parsed.profileId);
@@ -856,49 +881,37 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         }
 
         const primaryInteractMode = parsed.interactMode ?? preset.defaultInteractMode;
-        const applied: OriginPolicyRecord[] = [];
+        const companionMode = parsed.companionInteractMode ??
+          (preset.primaryOrigin.includes("*") ? preset.defaultInteractMode : "deny");
+        // All clients share one transaction. Publish side effects only after it commits.
+        const origins = [preset.primaryOrigin, ...preset.companionOrigins];
+        const applied = store.applyPolicyPreset(clientIds.flatMap((clientId) =>
+          origins.map((origin, index) => ({
+            clientId, profileId: parsed.profileId, origin,
+            readAllowed: parsed.readAllowed,
+            interactMode: index === 0 ? primaryInteractMode : companionMode,
+            actionRules: index === 0 ? parsed.actionRules : undefined,
+          }))
+        ));
 
-        applied.push(
-          store.upsertPolicy({
-            clientId: parsed.clientId,
+        for (const item of applied) {
+          if (!parsed.readAllowed || !item.readAllowed) continue;
+          browser.clearBlockedOrigins?.({
+            clientId: item.clientId,
+            profileId: parsed.profileId,
+            origin: item.origin,
+          });
+        }
+        for (const clientId of clientIds) {
+          store.appendAudit({
+            clientId,
             profileId: parsed.profileId,
             origin: preset.primaryOrigin,
-            readAllowed: parsed.readAllowed,
-            interactMode: primaryInteractMode,
-            actionRules: parsed.actionRules,
-          })
-        );
-
-        for (const companionOrigin of preset.companionOrigins) {
-          applied.push(
-            store.upsertPolicy({
-              clientId: parsed.clientId,
-              profileId: parsed.profileId,
-              origin: companionOrigin,
-              readAllowed: parsed.readAllowed,
-              interactMode: parsed.companionInteractMode,
-            })
-          );
+            action: "admin.policy.apply_preset",
+            decision: "allow",
+            reasonCode: preset.id.toUpperCase(),
+          });
         }
-
-        if (parsed.readAllowed) {
-          for (const item of applied) {
-            browser.clearBlockedOrigins?.({
-              clientId: parsed.clientId,
-              profileId: parsed.profileId,
-              origin: item.origin,
-            });
-          }
-        }
-
-        store.appendAudit({
-          clientId: parsed.clientId,
-          profileId: parsed.profileId,
-          origin: preset.primaryOrigin,
-          action: "admin.policy.apply_preset",
-          decision: "allow",
-          reasonCode: preset.id.toUpperCase(),
-        });
 
         return jsonResponse({ presetId: preset.id, policies: applied }, 201);
       }

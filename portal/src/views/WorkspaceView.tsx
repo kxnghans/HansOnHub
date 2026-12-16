@@ -42,6 +42,7 @@ import {
   type ResolvedSettingEntry,
 } from "../utils/workspace";
 import { PortalIcon, type IconName } from "../components/Icons";
+import { AgentSiteControl } from "../components/AgentSiteControl";
 import { OperatorPassCard } from "../components/OperatorPassCard";
 import { ProfilePolicies, type SiteCustomizePayload } from "../components/ProfilePolicies";
 import { SegmentedControl, type SegmentedOption } from "../components/SegmentedControl";
@@ -98,7 +99,11 @@ interface WorkspaceViewProps {
   onDecideSettingProposal: (proposal: PortalSettingProposal, decision: "approved" | "denied") => void;
   onDecideBlockedOrigin: (item: PortalBlockedOrigin, mode: "allow" | "approve" | "deny") => void;
   onDecideApproval: (approvalId: string, decision: "approved" | "denied") => Promise<void>;
-  onToggleHubControl: (field: keyof PortalHubControls, nextValue: boolean) => void;
+  onToggleHubControl: (
+    field: Exclude<keyof PortalHubControls, "agentAutoApproveExpiresAt">,
+    nextValue: boolean,
+    expiry?: string | null
+  ) => void;
   onTogglePause: () => void;
   onOpenAddSite: (profileKey: string) => void;
   onOpenAddRule: () => void;
@@ -935,9 +940,7 @@ export function WorkspaceView({
     );
   }
 
-  const autoLaunchVal = optimisticHubControls.autoLaunch ?? hubControls.autoLaunch;
-  const fileStagingVal = optimisticHubControls.fileStaging ?? hubControls.fileStaging;
-  const keepAwakeVal = optimisticHubControls.keepAwake ?? hubControls.keepAwake;
+  const controls = { ...hubControls, ...optimisticHubControls };
 
   const autoLaunchProp = ownershipBuckets.hubSettingProposals.get("autoLaunch");
   const fileStagingProp = ownershipBuckets.hubSettingProposals.get("fileStaging");
@@ -999,10 +1002,10 @@ export function WorkspaceView({
             <button
               type="button"
               role="switch"
-              aria-checked={autoLaunchVal}
-              className={autoLaunchVal ? "control-switch is-on" : "control-switch"}
+              aria-checked={controls.autoLaunch}
+              className={controls.autoLaunch ? "control-switch is-on" : "control-switch"}
               title="Open Chrome automatically when an authorized client navigates a profile"
-              onClick={() => onToggleHubControl("autoLaunch", !autoLaunchVal)}
+              onClick={() => onToggleHubControl("autoLaunch", !controls.autoLaunch)}
             >
               <span className="control-switch-label">Auto-launch</span>
               <span className="control-switch-track" aria-hidden="true">
@@ -1017,10 +1020,10 @@ export function WorkspaceView({
             <button
               type="button"
               role="switch"
-              aria-checked={fileStagingVal}
-              className={fileStagingVal ? "control-switch is-on" : "control-switch"}
+              aria-checked={controls.fileStaging}
+              className={controls.fileStaging ? "control-switch is-on" : "control-switch"}
               title="Allow sandboxed file uploads and downloads across profiles"
-              onClick={() => onToggleHubControl("fileStaging", !fileStagingVal)}
+              onClick={() => onToggleHubControl("fileStaging", !controls.fileStaging)}
             >
               <span className="control-switch-label">File staging</span>
               <span className="control-switch-track" aria-hidden="true">
@@ -1035,10 +1038,10 @@ export function WorkspaceView({
             <button
               type="button"
               role="switch"
-              aria-checked={keepAwakeVal}
-              className={keepAwakeVal ? "control-switch is-on" : "control-switch"}
+              aria-checked={controls.keepAwake}
+              className={controls.keepAwake ? "control-switch is-on" : "control-switch"}
               title="Prevent idle sleep while active and release automatically when paused"
-              onClick={() => onToggleHubControl("keepAwake", !keepAwakeVal)}
+              onClick={() => onToggleHubControl("keepAwake", !controls.keepAwake)}
             >
               <span className="control-switch-label">Keep awake</span>
               <span className="control-switch-track" aria-hidden="true">
@@ -1048,6 +1051,13 @@ export function WorkspaceView({
             {renderInlineStatus(rowSaveStates["hub:keepAwake"])}
             {renderHubProposalBadge(keepAwakeProp)}
           </div>
+
+          <AgentSiteControl
+            controls={controls}
+            paused={status.paused}
+            saving={rowSaveStates["hub:agentAutoApprove"] === "saving"}
+            onChange={(enabled, until) => onToggleHubControl("agentAutoApprove", enabled, until)}
+          />
 
           <div className="quick-control-item">
             <button

@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { downloadStatus } from "../../../src/browser/download-jobs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -181,6 +182,7 @@ beforeAll(() => {
           <p id="dialog-out">IDLE</p>
           <input id="file-input" type="file" style="display:none" onchange="document.getElementById('file-out').textContent = this.files[0]?.name || 'EMPTY'" />
           <p id="file-out">NONE</p>
+          <a id="popup-download" href="/download-file" target="_blank">Popup download</a>
           <a id="download-link" href="/download-file">Download Report</a>
           <a id="allowed-popup-link" href="/popup-child" target="_blank">Open Allowed Popup</a>
           <a id="denied-popup-link" href="${originB}/blocked-popup" target="_blank" rel="noopener">Open Denied Popup</a>
@@ -499,6 +501,23 @@ describe("Browser runtime hardening, selector diagnostics, staging primitives, p
         selector: "#denied-popup-link",
       });
       await Bun.sleep(250);
+      expect(siteBHits).toHaveLength(0);
+
+      await expect(runtime.interact(clientId, profileId, {
+        type: "capture_download", selector: "#denied-popup-link", timeoutMs: 5000,
+      })).rejects.toMatchObject({ code: "ORIGIN_NOT_ALLOWED", details: { origin: originB } });
+      const asyncCapture = await runtime.interact(clientId, profileId, {
+        type: "capture_download", selector: "#popup-download", async: true, timeoutMs: 5000,
+      });
+      const id = asyncCapture.downloadId!;
+      const scope = { clientId, profileId, homeDir };
+      expect(() => downloadStatus(id, { ...scope, clientId: "other" }, () => true)).toThrow();
+      expect(() => downloadStatus(id, scope, () => false)).toThrow();
+      const poll = () => downloadStatus(id, scope, (origin) => origin === originA);
+      for (let i = 0; i < 120 && poll().status === "pending"; i++) await Bun.sleep(50);
+      expect(poll()).toMatchObject({ status: "completed", downloadReceipt: { filename: "quarterly-report.csv" } });
+      expect(downloadRequests).toBe(3);
+      expect((await runtime.readPage(clientId, profileId, {})).text).toContain("Primitives Harness");
       expect(siteBHits).toHaveLength(0);
     },
     45_000

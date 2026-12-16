@@ -397,6 +397,8 @@ export const ActionCategorySchema = z.enum([
   "account_delete",
 ]);
 
+export const ProposableActionCategorySchema = ActionCategorySchema.exclude(["password_change", "account_delete"]);
+
 export const ActionRuleMapSchema = z.partialRecord(ActionCategorySchema, PermissionTierSchema);
 
 export const InteractActionTypeSchema = z.enum([
@@ -550,13 +552,16 @@ export const PatchPolicyByIdInputSchema = z.object({
 });
 
 export const ApplyCompanionPresetInputSchema = z.object({
-  clientId: z.string().trim().min(1),
+  clientId: z.string().trim().min(1).optional(),
+  clientIds: z.array(z.string().trim().min(1)).min(1).max(100).optional(),
   profileId: SafeIdentifierSchema,
   presetId: z.string().trim().min(1).max(64),
   readAllowed: z.boolean().default(true),
   interactMode: InteractModeSchema.optional(),
-  companionInteractMode: InteractModeSchema.default("deny"),
+  companionInteractMode: InteractModeSchema.optional(),
   actionRules: ActionRuleMapSchema.optional(),
+}).refine((input) => Boolean(input.clientId) !== Boolean(input.clientIds), {
+  message: "Select either one client or a list of clients",
 });
 
 export const UpdateDefaultActionRulesInputSchema = z.object({
@@ -609,6 +614,7 @@ export const ScreenshotInputSchema = z.object({
  * alongside real-world `wait`, `dialog`, `upload_file`, and `capture_download` primitives).
  */
 export const InteractToolInputShape = {
+  async: z.boolean().optional(),
   profileId: SafeIdentifierSchema,
   type: z.enum([
     "click",

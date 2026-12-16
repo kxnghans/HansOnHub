@@ -278,6 +278,9 @@ export class DaemonServer implements IDaemonServer {
       browser: this.browser,
       homeDir: this.homeDir,
       dashboardBaseUrl,
+      trustedElicitationClients: new Set(
+        this.env.HANSONHUB_TRUSTED_ELICITATION_CLIENTS?.split(",").map((id) => id.trim())
+      ),
       onPendingRequestCreated: () => {
         this.cloudSyncCoordinator?.nudgeSync();
       },
@@ -322,6 +325,7 @@ export class DaemonServer implements IDaemonServer {
       // trusted relay OAuth identity, origin policies, tab ownership, and write approvals remain strictly local.
       this.relayClient = new NodeRelayClient({
         config: this.relayConfig,
+        onStatusChange: () => this.cloudSyncCoordinator?.nudgeSync(0),
         dispatchLocalMcp: async (request) => {
           if (!this.mcpHandler) {
             return jsonResponse(
@@ -339,6 +343,7 @@ export class DaemonServer implements IDaemonServer {
       // Opt-in control-plane metadata sync, blocked companion sync, & remote policy/approval reconciliation.
       this.cloudSyncCoordinator = new CloudSyncCoordinator({
         config: this.cloudSyncCredentials.config,
+        isRelayConnected: () => !this.relayConfig || this.getRelayStatus().state === "connected",
         accessToken: this.cloudSyncCredentials.accessToken,
         store: this.store,
         browser: this.browser,

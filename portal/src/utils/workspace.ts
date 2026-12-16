@@ -8,6 +8,7 @@ import type {
   PortalPolicyProposal,
   PortalProfile,
   PortalProfileDomain,
+  PortalSnapshot,
   PortalSettingKey,
   PortalSettingProposal,
 } from "../types";
@@ -25,6 +26,7 @@ export interface WorkspaceJumpTarget {
 }
 
 export interface SiteRow {
+  grantedBy?: PortalOriginPolicy["grantedBy"];
   key: string;
   focusId: string;
   origin: string;
@@ -91,9 +93,8 @@ export function getActiveHubClients(clients: PortalClient[], nodeId?: string): P
   const scoped = nodeId
     ? active.filter((c) => !c.nodeId || c.nodeId === nodeId)
     : active;
-  const pool = scoped.length > 0 ? scoped : active;
-  const realClients = pool.filter((c) => c.id !== "default");
-  return realClients.length > 0 ? realClients : pool;
+  const realClients = scoped.filter((c) => c.id !== "default");
+  return realClients.length > 0 ? realClients : scoped;
 }
 
 export function interactModeToTier(mode: "allow" | "approve" | "deny"): PermissionTier {
@@ -280,6 +281,7 @@ export function buildProfileSiteRows(
       clientId: primary?.clientId,
       clientIds,
       policies: effectivePolicies,
+      grantedBy: effectivePolicies.some((p) => p.grantedBy === "agent") ? "agent" : "operator",
       authState: domain?.authState ?? "unknown",
       interactMode: optimistic ?? pickGroupInteractMode(effectivePolicies),
       actionRules,
@@ -355,11 +357,10 @@ export function pickDefaultProfileKey(
   if (profiles.length === 0) return "";
   const emptySet = new Set<string>();
 
-  let bestKey = makeProfileKey(profiles[0].nodeId, profiles[0].id);
+  let bestKey = "";
   let bestScore = -1;
 
-  for (let i = 0; i < profiles.length; i += 1) {
-    const profile = profiles[i];
+  for (const profile of profiles) {
     const pending = countProfilePending(
       profile,
       proposals,
@@ -397,8 +398,9 @@ export function resolveOwningProfileKey(
     }
   }
   const byId = profiles.filter((p) => p.id === profileId);
-  if (byId.length === 1 && (!nodeId || !byId[0].nodeId || byId[0].nodeId === nodeId)) {
-    return makeProfileKey(byId[0].nodeId, byId[0].id);
+  const only = byId.length === 1 ? byId[0] : undefined;
+  if (only && (!nodeId || !only.nodeId || only.nodeId === nodeId)) {
+    return makeProfileKey(only.nodeId, only.id);
   }
   return null;
 }
@@ -414,7 +416,7 @@ export function formatActionCategoryLabel(category: string): string {
   if (normalized === "file_download" || normalized === "download") return "File downloads";
   const words = normalized.split(/[_\s-]+/).filter(Boolean);
   if (words.length === 0) return category;
-  return words.map((w, i) => (i === 0 ? w[0].toUpperCase() + w.slice(1) : w)).join(" ");
+  return words.map((w, i) => (i === 0 ? w.charAt(0).toUpperCase() + w.slice(1) : w)).join(" ");
 }
 
 export type ParsedOriginResult =
@@ -519,4 +521,24 @@ export function formatClientAnalyticsLabel(
     };
   }
   return { label: trimmed, isUnattributed: false, isUnresolved: false };
+}
+
+// Reuse search targets so links cannot select a different machine with the same profile ID.
+export function resolvePortalFocus(snapshot: PortalSnapshot, focusId: string): WorkspaceJumpTarget | null {
+  if (focusId.startsWith("site:")) {
+    const key = focusId.slice(5);
+    for (const profile of snapshot.profiles) {
+      const profileKey = makeProfileKey(profile.nodeId, profile.id);
+      const row = buildProfileSiteRows(profile, snapshot.profileDomains, snapshot.policies)
+        .find((item) => item.focusId === focusId || item.policies.some((p) => p.id === key));
+      if (row) return { tab: "reviewed", profileKey, focusId: row.focusId };
+    }
+    return null;
+  }
+  const pending = focusId.startsWith("proposal:") ? snapshot.proposals
+    : focusId.startsWith("approval:") ? snapshot.approvals : [];
+  const item = pending.find((entry) => entry.id === focusId.slice(focusId.indexOf(":") + 1));
+  if (!item || item.status !== "pending" || !isNotExpired(item.expiresAt)) return null;
+  const profileKey = resolveOwningProfileKey(snapshot.profiles, item.nodeId, item.profileId);
+  return profileKey ? { tab: "pending", profileKey, focusId } : null;
 }

@@ -29,6 +29,8 @@ import {
 import { parsePolicyOrigin } from "../contracts/origin-scope";
 import {
   ActionRuleMapSchema,
+  ActionCategorySchema,
+  ProposableActionCategorySchema,
   ClientScopeModeSchema,
   HansonError,
   InteractModeSchema,
@@ -104,6 +106,7 @@ const PostgrestRemotePolicyRowSchema = z.object({
   origin: z.string(),
   read_allowed: z.boolean(),
   interact_mode: InteractModeSchema,
+  granted_by: z.enum(["operator", "agent"]).optional(),
   action_rules: ActionRuleMapSchema.nullable().optional(),
   expires_at: z.string().nullable().optional(),
   revoked_at: z.string().nullable().optional(),
@@ -139,7 +142,13 @@ const PostgrestRemoteClientRowSchema = z.object({
 
 const PostgrestRemoteClientRowListSchema = z.array(PostgrestRemoteClientRowSchema);
 
-/** Raw PostgREST row shape returned by `operator_accounts` global pause lookup. */
+const RejectedProposalsSchema = z.object({
+  rejected_policy_proposal_ids: z.array(z.string()).max(200).optional(),
+  rejected_policy_proposals: z.array(z.object({
+    id: z.string().nullable(), reason: z.string(),
+  })).max(200).optional(),
+});
+
 const PostgrestAccountPauseRowListSchema = z.array(
   z.object({
     nodes_paused: z.boolean(),
@@ -153,21 +162,7 @@ const PostgrestPolicyProposalRowSchema = z.object({
   client_id: z.string(),
   profile_id: z.string(),
   origin: z.string(),
-  action_category: z
-    .enum([
-      "read",
-      "click",
-      "fill",
-      "select",
-      "press",
-      "submit",
-      "wait",
-      "dialog",
-      "upload",
-      "download",
-    ])
-    .nullable()
-    .optional(),
+  action_category: ProposableActionCategorySchema.nullable().optional(),
   requested_tier: z.enum(["auto", "ask", "block"]),
   decided_tier: z.enum(["auto", "ask", "block"]).nullable().optional(),
   reason: z.string(),
@@ -201,22 +196,7 @@ const PostgrestCascadeRuleRowSchema = z.object({
   node_id: z.string().nullable(),
   profile_id: z.string().nullable(),
   origin: z.string().nullable(),
-  action_category: z
-    .enum([
-      "read",
-      "click",
-      "fill",
-      "select",
-      "press",
-      "submit",
-      "wait",
-      "dialog",
-      "upload",
-      "download",
-      "password_change",
-      "account_delete",
-    ])
-    .nullable(),
+  action_category: ActionCategorySchema.nullable(),
   tier: z.enum(["auto", "ask", "block"]),
   locked: z.boolean(),
   note: z.string().nullable().optional(),
@@ -578,6 +558,7 @@ export class SupabaseControlPlaneClient {
         client_id: policy.clientId,
         profile_id: policy.profileId,
         origin: policy.origin,
+        granted_by: policy.grantedBy ?? "operator",
         read_allowed: policy.readAllowed,
         interact_mode: policy.interactMode,
         ...(policy.actionRules ? { action_rules: policy.actionRules } : {}),
@@ -864,7 +845,7 @@ export class SupabaseControlPlaneClient {
     }
 
     const selectColumns =
-      "id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,action_rules,expires_at,revoked_at,source,updated_at";
+      "id,node_id,client_id,profile_id,origin,read_allowed,interact_mode,action_rules,granted_by,expires_at,revoked_at,source,updated_at";
     const { response, json: rawJson } = await this.request(
       `/rest/v1/node_policies?node_id=eq.${encodeURIComponent(targetNodeId)}&source=eq.cloud&select=${selectColumns}&order=updated_at.asc`,
       {
@@ -897,6 +878,7 @@ export class SupabaseControlPlaneClient {
         clientId: row.client_id,
         profileId: row.profile_id,
         origin: parsePolicyOrigin(row.origin),
+        grantedBy: row.granted_by ?? "operator",
         readAllowed: row.read_allowed,
         interactMode: row.interact_mode,
         ...(row.action_rules !== undefined && row.action_rules !== null
@@ -1013,6 +995,8 @@ export class SupabaseControlPlaneClient {
     nodesPaused: boolean | null;
     pairingTokenExpiresAt: string | null;
     keepAwake: boolean | null;
+    agentAutoApprove?: boolean;
+    agentAutoApproveExpiresAt?: string | null;
   }> {
     if (this.config === null) {
       return { nodesPaused: null, pairingTokenExpiresAt: null, keepAwake: null };
@@ -1024,7 +1008,7 @@ export class SupabaseControlPlaneClient {
     }
 
     const { response, json: rawJson } = await this.request(
-      "/rest/v1/operator_accounts?select=nodes_paused&limit=1",
+      "/rest/v1/operator_accounts?select=nodes_paused,hub_agent_auto_approve,hub_agent_auto_approve_expires_at&limit=1",
       {
         method: "GET",
         accessToken: trimmedToken,
@@ -1060,10 +1044,13 @@ export class SupabaseControlPlaneClient {
       typeof firstRaw?.pairing_token_expires_at === "string"
         ? firstRaw.pairing_token_expires_at
         : null;
+    const expiry = z.iso.datetime({ offset: true }).nullable().safeParse(firstRaw?.hub_agent_auto_approve_expires_at);
     const keepAwake = typeof firstRaw?.keep_awake === "boolean" ? firstRaw.keep_awake : null;
 
     return {
       nodesPaused: parsedRows.data[0]?.nodes_paused ?? null,
+      agentAutoApprove: firstRaw?.hub_agent_auto_approve === true && expiry.success,
+      agentAutoApproveExpiresAt: expiry.success ? expiry.data : null,
       pairingTokenExpiresAt,
       keepAwake,
     };
@@ -1109,6 +1096,77 @@ export class SupabaseControlPlaneClient {
     return { rotated, relaySecret, expiresAt };
   }
 
+  private async uploadProposals<T extends { id: string }, R extends { id: string }>(
+    kind: "policy" | "setting", accessToken: string, proposals: readonly T[], nodeId: string | undefined,
+    sanitize: (proposal: T, target: string) => R | undefined,
+    reject?: (id: string, reason: string) => void
+  ): Promise<number> {
+    if (!this.config) return 0;
+    const target = this.requireConfiguredNodeId();
+    if (nodeId !== undefined && nodeId !== target) throw new HansonError("VALIDATION_ERROR", "Node mismatch");
+    const token = accessToken.trim();
+    if (!token) throw new HansonError("UNAUTHORIZED", "Missing sync credential");
+    const paired = isPairingToken(token);
+    const table = `${kind}_change_requests`;
+    let accepted = 0;
+    let rejected = 0;
+    const quarantine = (id: string, reason: string) => {
+      reject?.(id, reason);
+      rejected++;
+    };
+
+    const upload = async (rows: R[]): Promise<void> => {
+      if (!rows.length) return;
+      const { response, json } = await this.request(`/rest/v1/${table}?on_conflict=id`, {
+        method: "POST", accessToken: token, body: rows, expectJson: paired && kind === "policy",
+        prefer: "resolution=ignore-duplicates,return=minimal",
+      });
+      // Older deployments reject the whole page. Bisect only deterministic bad requests.
+      if (response.status === 400) {
+        if (rows.length === 1) return quarantine(rows[0]!.id, "http_400");
+        const mid = Math.floor(rows.length / 2);
+        await upload(rows.slice(0, mid));
+        await upload(rows.slice(mid));
+        return;
+      }
+      if (!response.ok) {
+        throw new HansonError(
+          response.status === 401 || response.status === 403 ? "UNAUTHORIZED" : "INTERNAL_ERROR",
+          `Cloud ${table} sync failed (HTTP ${response.status})`
+        );
+      }
+
+      // Never accept a rejection for an ID outside this page or persist arbitrary server text.
+      const ids = new Set(rows.map((row) => row.id));
+      if (paired && kind === "policy" && json !== undefined && !(Array.isArray(json) && !json.length)) {
+        const result = RejectedProposalsSchema.safeParse(json);
+        if (!result.success) throw new HansonError("VALIDATION_ERROR", "Invalid proposal response");
+        for (const { id, reason } of result.data.rejected_policy_proposals ?? []) {
+          if (id && ids.delete(id)) quarantine(id, reason === "invalid_origin" ? reason : "invalid_row");
+        }
+        for (const id of result.data.rejected_policy_proposal_ids ?? []) {
+          if (ids.delete(id)) quarantine(id, "invalid_row");
+        }
+      }
+      accepted += ids.size;
+    };
+
+    for (const page of chunkSnapshotItems(proposals, 200)) {
+      const rows: R[] = [];
+      for (const proposal of page) {
+        try {
+          const row = sanitize(proposal, target);
+          if (row) rows.push(row);
+        } catch {
+          quarantine(proposal.id, "invalid_row");
+        }
+      }
+      await upload(rows);
+    }
+    if (rejected) throw new HansonError("VALIDATION_ERROR", `${table}: ${rejected} rejected`);
+    return accepted;
+  }
+
   /**
    * Push pending or within-retention expired local policy change proposals to `policy_change_requests`
    * so operators can review and approve/deny them in the Control Portal.
@@ -1117,61 +1175,11 @@ export class SupabaseControlPlaneClient {
     accessToken: string,
     proposals: readonly PolicyChangeRequestRecord[],
     nodeId?: string,
-    nowMs?: number
+    nowMs?: number,
+    reject?: (id: string, reason: string) => void
   ): Promise<number> {
-    if (this.config === null) {
-      return 0;
-    }
-
-    const configuredNodeId = this.requireConfiguredNodeId();
-    const trimmedToken = accessToken.trim();
-    if (trimmedToken.length === 0) {
-      throw new HansonError("UNAUTHORIZED", "Operator access token is required for cloud sync");
-    }
-
-    const targetNodeId = nodeId ?? configuredNodeId;
-    if (targetNodeId !== configuredNodeId) {
-      throw new HansonError(
-        "VALIDATION_ERROR",
-        "Requested nodeId does not match configured HANSONHUB_CLOUD_NODE_ID"
-      );
-    }
-
-    const rows = buildSanitizedPolicyChangeRequests(proposals, targetNodeId, {
-      nowMs,
-      limit: 200,
-    });
-    if (rows.length === 0) {
-      return 0;
-    }
-
-    const { response } = await this.request(
-      "/rest/v1/policy_change_requests?on_conflict=id",
-      {
-        method: "POST",
-        accessToken: trimmedToken,
-        prefer: "resolution=merge-duplicates,return=minimal",
-        body: rows,
-      }
-    );
-
-    if (response.status === 401 || response.status === 403) {
-      throw new HansonError(
-        "UNAUTHORIZED",
-        `Cloud control plane rejected credentials during policy_change_requests sync (HTTP ${response.status})`
-      );
-    }
-    if (response.status === 404) {
-      return 0;
-    }
-    if (!response.ok) {
-      throw new HansonError(
-        response.status === 400 ? "VALIDATION_ERROR" : "INTERNAL_ERROR",
-        `Cloud control plane policy_change_requests sync failed (HTTP ${response.status})`
-      );
-    }
-
-    return rows.length;
+    return this.uploadProposals("policy", accessToken, proposals, nodeId,
+      (proposal, target) => buildSanitizedPolicyChangeRequests([proposal], target, { nowMs })[0], reject);
   }
 
   /**
@@ -1243,7 +1251,7 @@ export class SupabaseControlPlaneClient {
         nodeId: row.node_id,
         clientId: row.client_id,
         profileId: row.profile_id,
-        origin: parseCanonicalOrigin(row.origin),
+        origin: parsePolicyOrigin(row.origin),
         actionCategory: row.action_category ?? null,
         requestedTier: row.requested_tier,
         decidedTier: row.decided_tier ?? null,
@@ -1268,61 +1276,11 @@ export class SupabaseControlPlaneClient {
     accessToken: string,
     proposals: readonly SettingChangeRequestRecord[],
     nodeId?: string,
-    nowMs?: number
+    nowMs?: number,
+    reject?: (id: string, reason: string) => void
   ): Promise<number> {
-    if (this.config === null) {
-      return 0;
-    }
-
-    const configuredNodeId = this.requireConfiguredNodeId();
-    const trimmedToken = accessToken.trim();
-    if (trimmedToken.length === 0) {
-      throw new HansonError("UNAUTHORIZED", "Operator access token is required for cloud sync");
-    }
-
-    const targetNodeId = nodeId ?? configuredNodeId;
-    if (targetNodeId !== configuredNodeId) {
-      throw new HansonError(
-        "VALIDATION_ERROR",
-        "Requested nodeId does not match configured HANSONHUB_CLOUD_NODE_ID"
-      );
-    }
-
-    const rows = buildSanitizedSettingChangeRequests(proposals, targetNodeId, {
-      nowMs,
-      limit: 200,
-    });
-    if (rows.length === 0) {
-      return 0;
-    }
-
-    const { response } = await this.request(
-      "/rest/v1/setting_change_requests?on_conflict=id",
-      {
-        method: "POST",
-        accessToken: trimmedToken,
-        prefer: "resolution=merge-duplicates,return=minimal",
-        body: rows,
-      }
-    );
-
-    if (response.status === 401 || response.status === 403) {
-      throw new HansonError(
-        "UNAUTHORIZED",
-        `Cloud control plane rejected credentials during setting_change_requests sync (HTTP ${response.status})`
-      );
-    }
-    if (response.status === 400 || response.status === 404) {
-      return 0;
-    }
-    if (!response.ok) {
-      throw new HansonError(
-        "INTERNAL_ERROR",
-        `Cloud control plane setting_change_requests sync failed (HTTP ${response.status})`
-      );
-    }
-
-    return rows.length;
+    return this.uploadProposals("setting", accessToken, proposals, nodeId,
+      (proposal, target) => buildSanitizedSettingChangeRequests([proposal], target, { nowMs })[0], reject);
   }
 
   /**
@@ -1478,7 +1436,7 @@ export class SupabaseControlPlaneClient {
           scopeLevel: row.scope_level,
           nodeId: row.node_id,
           profileId: row.profile_id,
-          origin: row.origin !== null ? parseCanonicalOrigin(row.origin) : null,
+          origin: row.origin !== null ? parsePolicyOrigin(row.origin) : null,
           actionCategory: row.action_category,
           tier: row.tier,
           locked: row.locked,

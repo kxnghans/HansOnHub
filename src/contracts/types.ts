@@ -1,3 +1,4 @@
+import type { InteractMode } from "./presets";
 import type { RelayStatusSummary } from "./relay";
 
 /**
@@ -6,7 +7,7 @@ import type { RelayStatusSummary } from "./relay";
  * (cookies, raw tokens, form secrets) unless explicitly scoped to a one-time return DTO.
  */
 
-export type InteractMode = "deny" | "approve" | "allow";
+export type { InteractMode } from "./presets";
 
 export type ProfileBrowseMode = "locked" | "open_browsing";
 
@@ -102,6 +103,7 @@ export interface CreatedClientResult {
 }
 
 export interface OriginPolicyRecord {
+  grantedBy?: "agent" | "operator";
   id: string;
   clientId: string;
   profileId: string;
@@ -115,14 +117,7 @@ export interface OriginPolicyRecord {
   revokedAt: string | null;
 }
 
-export interface CompanionPreset {
-  id: string;
-  name: string;
-  description: string;
-  primaryOrigin: string;
-  companionOrigins: readonly string[];
-  defaultInteractMode: InteractMode;
-}
+export type { CompanionPreset } from "./presets";
 
 /**
  * Single-use write approval bound to one client, profile, origin, action, and target hash.
@@ -159,6 +154,8 @@ export interface AuditLogRecord {
 }
 
 export interface NodeSettings {
+  agentAutoApprove?: boolean;
+  agentAutoApproveExpiresAt?: string | null;
   telemetryEnabled: boolean;
   keepAwake: boolean;
   paused?: boolean;
@@ -306,6 +303,7 @@ export interface UploadReceipt {
 }
 
 export interface InteractAction {
+  async?: boolean;
   type: InteractActionType;
   selector: string;
   value?: string;
@@ -334,6 +332,7 @@ export interface InteractResult {
   reasonCode: string;
   message: string;
   downloadReceipt?: DownloadReceipt;
+  downloadId?: string;
   dialogReceipt?: DialogReceipt;
   scrollReceipt?: ScrollReceipt;
   uploadReceipt?: UploadReceipt;

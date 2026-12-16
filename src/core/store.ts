@@ -11,6 +11,7 @@ import type {
 } from "../contracts/interfaces";
 import {
   ActionRuleMapSchema,
+  ActionCategorySchema,
   ClientScopeModeSchema,
   DisplayNameSchema,
   HansonError,
@@ -21,6 +22,7 @@ import {
   parseCanonicalOrigin,
   parseLoopbackCdpUrl,
 } from "../contracts/schemas";
+import { evaluatePolicyCascade } from "../contracts/policy-cascade";
 import { matchesPolicyOrigin, parsePolicyOrigin } from "../contracts/origin-scope";
 import type {
   PolicyCascadeLevel,
@@ -98,6 +100,7 @@ interface OriginPolicyRow {
   origin: string;
   read_allowed: number;
   interact_mode: InteractMode;
+  granted_by: "operator" | "agent";
   action_rules_json: string;
   created_at: string;
   updated_at: string;
@@ -136,6 +139,8 @@ interface NodeSettingsRow {
   keep_awake: number;
   paused: number;
   remote_paused: number;
+  agent_auto_approve: number;
+  agent_auto_approve_expires_at: string | null;
   default_action_rules_json: string;
   updated_at: string;
 }
@@ -167,7 +172,7 @@ function safeOriginOrNull(rawOrigin: string | null | undefined): string | null {
     return null;
   }
   try {
-    return parseCanonicalOrigin(rawOrigin);
+    return parsePolicyOrigin(rawOrigin);
   } catch {
     return null;
   }
@@ -228,6 +233,7 @@ function mapPolicyRow(row: OriginPolicyRow): OriginPolicyRecord {
     origin: row.origin,
     readAllowed: row.read_allowed === 1,
     interactMode: row.interact_mode,
+    grantedBy: row.granted_by,
     actionRules: parseActionRulesJson(row.action_rules_json),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -792,7 +798,7 @@ export class SqliteStateStore implements IStateStore {
     const rows = this.db
       .query<OriginPolicyRow, string[]>(
         `SELECT p.id, p.client_id, p.profile_id, p.origin, p.read_allowed, p.interact_mode,
-                p.action_rules_json, p.created_at, p.updated_at, p.expires_at, p.revoked_at
+                p.granted_by, p.action_rules_json, p.created_at, p.updated_at, p.expires_at, p.revoked_at
          FROM origin_policies p
          INNER JOIN clients c ON c.id = p.client_id
          ${whereClause}
@@ -822,7 +828,7 @@ export class SqliteStateStore implements IStateStore {
     const row = this.db
       .query<OriginPolicyRow, [string, string, string, string]>(
         `SELECT id, client_id, profile_id, origin, read_allowed, interact_mode,
-                action_rules_json, created_at, updated_at, expires_at, revoked_at
+                granted_by, action_rules_json, created_at, updated_at, expires_at, revoked_at
          FROM origin_policies
          WHERE client_id = ?
            AND profile_id = ?
@@ -841,7 +847,7 @@ export class SqliteStateStore implements IStateStore {
     const wildcardRows = this.db
       .query<OriginPolicyRow, [string, string, string]>(
         `SELECT id, client_id, profile_id, origin, read_allowed, interact_mode,
-                action_rules_json, created_at, updated_at, expires_at, revoked_at
+                granted_by, action_rules_json, created_at, updated_at, expires_at, revoked_at
          FROM origin_policies
          WHERE client_id = ?
            AND profile_id = ?
@@ -859,6 +865,52 @@ export class SqliteStateStore implements IStateStore {
     }
 
     return null;
+  }
+
+  public applyPolicyPreset(policies: GrantPolicyParams[]): OriginPolicyRecord[] {
+    // Preserve exact tuples, including expired grants. A preset cannot renew or widen them.
+    return this.db.transaction(() => policies.map((params) => {
+      const existing = this.listPolicies({ clientId: params.clientId, profileId: params.profileId })
+        .find((row) => row.origin === params.origin && !row.revokedAt);
+      const covered = existing ?? this.getActivePolicy(params.clientId, params.profileId, params.origin);
+      return covered ?? this.upsertPolicy(params);
+    })).immediate();
+  }
+
+  public tryGrantAgentSite(clientId: string, profileId: string, origin: string): OriginPolicyRecord | null {
+    // Hold the write lock from authorization through audit so a concurrent block cannot be overwritten.
+    return this.db.transaction(() => {
+      const settings = this.getSettings();
+      const now = Date.now();
+      const until = settings.agentAutoApproveExpiresAt === null
+        ? Infinity : Date.parse(settings.agentAutoApproveExpiresAt ?? "");
+      if (!settings.agentAutoApprove || settings.paused !== false || settings.defaultActionRules?.read === "block" ||
+          !(until > now) ||
+          !origin.startsWith("https://") || origin.includes("*") || parseCanonicalOrigin(origin) !== origin) return null;
+
+      const client = this.getClient(clientId);
+      const profile = this.getProfile(profileId);
+      if (!client || client.revokedAt !== null || profile?.isProtected !== false) return null;
+      const policies = this.listPolicies({ clientId, profileId });
+      if (client.scopeMode !== "all_non_protected" && !policies.some((row) =>
+        !row.revokedAt && (!row.expiresAt || Date.parse(row.expiresAt) > now) &&
+        (row.readAllowed || row.interactMode !== "deny"))) return null;
+      if (policies.some((row) => matchesPolicyOrigin(row.origin, origin))) return null;
+
+      const rules = this.listPolicyCascadeRules({ activeOnly: true });
+      for (const actionCategory of ActionCategorySchema.options) {
+        const result = evaluatePolicyCascade(rules, { profileId, origin, actionCategory });
+        if (result.tier === "block") return null;
+      }
+
+      const grant = this.upsertPolicy({
+        clientId, profileId, origin, grantedBy: "agent", readAllowed: true, interactMode: "approve",
+        expiresAt: new Date(Math.min(until, now + 86_400_000)).toISOString(),
+      });
+      this.appendAudit({ clientId, profileId, origin, action: "policy.agent_auto_approved",
+        decision: "allow", reasonCode: "AGENT_SITE_ASK" });
+      return grant;
+    }).immediate();
   }
 
   public upsertPolicy(params: GrantPolicyParams): OriginPolicyRecord {
@@ -913,20 +965,20 @@ export class SqliteStateStore implements IStateStore {
     const row = this.db
       .query<
         OriginPolicyRow,
-        [string, string, string, string, number, string, string, string, string, string | null]
+        [string, string, string, string, number, string, string, string, string, string, string | null]
       >(
         `INSERT INTO origin_policies
-          (id, client_id, profile_id, origin, read_allowed, interact_mode, action_rules_json, created_at, updated_at, expires_at, revoked_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+          (id, client_id, profile_id, origin, read_allowed, interact_mode, granted_by, action_rules_json, created_at, updated_at, expires_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
          ON CONFLICT(client_id, profile_id, origin) DO UPDATE SET
            read_allowed = excluded.read_allowed,
-           interact_mode = excluded.interact_mode,
+           interact_mode = excluded.interact_mode, granted_by = excluded.granted_by,
            action_rules_json = ${preserveActionRules ? "origin_policies.action_rules_json" : "excluded.action_rules_json"},
            updated_at = excluded.updated_at,
            expires_at = ${expiresAtUpdateExpr},
            revoked_at = NULL
          RETURNING id, client_id, profile_id, origin, read_allowed, interact_mode,
-                   action_rules_json, created_at, updated_at, expires_at, revoked_at`
+                   granted_by, action_rules_json, created_at, updated_at, expires_at, revoked_at`
       )
       .get(
         candidateId,
@@ -935,6 +987,7 @@ export class SqliteStateStore implements IStateStore {
         canonicalOrigin,
         readInt,
         parsedMode.data,
+        params.grantedBy ?? "operator",
         actionRulesJson,
         now,
         now,
@@ -999,7 +1052,7 @@ export class SqliteStateStore implements IStateStore {
                AND revoked_at IS NULL
                AND (expires_at IS NULL OR expires_at > ?)
              RETURNING id, client_id, profile_id, origin, read_allowed, interact_mode,
-                       action_rules_json, created_at, updated_at, expires_at, revoked_at`
+                       granted_by, action_rules_json, created_at, updated_at, expires_at, revoked_at`
           )
           .get(readInt, parsedMode.data, actionRulesJson, now, params.clientId, profile.id, canonicalOrigin, now)
       : this.db
@@ -1014,7 +1067,7 @@ export class SqliteStateStore implements IStateStore {
                AND revoked_at IS NULL
                AND (expires_at IS NULL OR expires_at > ?)
              RETURNING id, client_id, profile_id, origin, read_allowed, interact_mode,
-                       action_rules_json, created_at, updated_at, expires_at, revoked_at`
+                       granted_by, action_rules_json, created_at, updated_at, expires_at, revoked_at`
           )
           .get(readInt, parsedMode.data, now, params.clientId, profile.id, canonicalOrigin, now);
 
@@ -1058,7 +1111,7 @@ export class SqliteStateStore implements IStateStore {
       const sourceRows = this.db
         .query<OriginPolicyRow, [string, string, string]>(
           `SELECT p.id, p.client_id, p.profile_id, p.origin, p.read_allowed, p.interact_mode,
-                  p.action_rules_json, p.created_at, p.updated_at, p.expires_at, p.revoked_at
+                  p.granted_by, p.action_rules_json, p.created_at, p.updated_at, p.expires_at, p.revoked_at
            FROM origin_policies p
            INNER JOIN clients c ON c.id = p.client_id
            WHERE p.profile_id = ?
@@ -1076,20 +1129,20 @@ export class SqliteStateStore implements IStateStore {
         const upserted = this.db
           .query<
             OriginPolicyRow,
-            [string, string, string, string, number, string, string, string, string, string | null]
+            [string, string, string, string, number, string, string, string, string, string, string | null]
           >(
             `INSERT INTO origin_policies
-              (id, client_id, profile_id, origin, read_allowed, interact_mode, action_rules_json, created_at, updated_at, expires_at, revoked_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+              (id, client_id, profile_id, origin, read_allowed, interact_mode, granted_by, action_rules_json, created_at, updated_at, expires_at, revoked_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
              ON CONFLICT(client_id, profile_id, origin) DO UPDATE SET
                read_allowed = excluded.read_allowed,
-               interact_mode = excluded.interact_mode,
+               interact_mode = excluded.interact_mode, granted_by = excluded.granted_by,
                action_rules_json = excluded.action_rules_json,
                updated_at = excluded.updated_at,
                expires_at = excluded.expires_at,
                revoked_at = NULL
              RETURNING id, client_id, profile_id, origin, read_allowed, interact_mode,
-                       action_rules_json, created_at, updated_at, expires_at, revoked_at`
+                       granted_by, action_rules_json, created_at, updated_at, expires_at, revoked_at`
           )
           .get(
             candidateId,
@@ -1098,6 +1151,7 @@ export class SqliteStateStore implements IStateStore {
             canonicalTo,
             src.read_allowed,
             src.interact_mode,
+            src.granted_by,
             src.action_rules_json,
             now,
             now,
@@ -1456,7 +1510,7 @@ export class SqliteStateStore implements IStateStore {
   public getSettings(): NodeSettings {
     const row = this.db
       .query<NodeSettingsRow, []>(
-        `SELECT telemetry_enabled, keep_awake, paused, remote_paused, default_action_rules_json, updated_at
+        `SELECT telemetry_enabled, keep_awake, paused, remote_paused, agent_auto_approve, agent_auto_approve_expires_at, default_action_rules_json, updated_at
          FROM node_settings
          WHERE id = 1`
       )
@@ -1474,6 +1528,8 @@ export class SqliteStateStore implements IStateStore {
         telemetryEnabled: false,
         keepAwake: false,
         paused: false,
+        agentAutoApprove: false,
+        agentAutoApproveExpiresAt: null,
         defaultActionRules: {},
         updatedAt,
       };
@@ -1485,9 +1541,20 @@ export class SqliteStateStore implements IStateStore {
       paused: row.paused === 1 || row.remote_paused === 1,
       localPaused: row.paused === 1,
       remotePaused: row.remote_paused === 1,
+      agentAutoApprove: row.agent_auto_approve === 1,
+      agentAutoApproveExpiresAt: row.agent_auto_approve_expires_at,
       defaultActionRules: parseActionRulesJson(row.default_action_rules_json),
       updatedAt: row.updated_at,
     };
+  }
+
+  public setAgentControls(enabled: boolean, expiresAt: string | null): NodeSettings {
+    const expiry = expiresAt === null ? null : new Date(expiresAt).toISOString();
+    const current = this.getSettings();
+    if (current.agentAutoApprove === enabled && current.agentAutoApproveExpiresAt === expiry) return current;
+    this.db.query(`UPDATE node_settings SET agent_auto_approve = ?, agent_auto_approve_expires_at = ?,
+      updated_at = ? WHERE id = 1`).run(enabled ? 1 : 0, expiry, nowIso());
+    return this.getSettings();
   }
 
   public setTelemetryEnabled(enabled: boolean): NodeSettings {
@@ -1531,19 +1598,20 @@ export class SqliteStateStore implements IStateStore {
   }
 
   public setPaused(paused: boolean): NodeSettings {
-    const current = this.getSettings();
     const updatedAt = nowIso();
     const flag = paused ? 1 : 0;
 
     this.db
       .query(
         `UPDATE node_settings
-         SET paused = ?, updated_at = ?
+         SET paused = ?, updated_at = ?,
+             agent_auto_approve = CASE WHEN ? = 1 AND agent_auto_approve_expires_at IS NULL
+                                       THEN 0 ELSE agent_auto_approve END
          WHERE id = 1`
       )
-      .run(flag, updatedAt);
+      .run(flag, updatedAt, flag);
 
-    return { ...current, localPaused: paused, paused: paused || current.remotePaused === true, updatedAt };
+    return this.getSettings();
   }
 
   // A hosted resume can only release a pause set by that account.
@@ -1603,7 +1671,7 @@ export class SqliteStateStore implements IStateStore {
       this.db
         .query(
           `UPDATE node_settings
-           SET telemetry_enabled = 0, keep_awake = 0, paused = 0, default_action_rules_json = '{}', updated_at = ?
+           SET telemetry_enabled = 0, keep_awake = 0, paused = 0, agent_auto_approve = 0, agent_auto_approve_expires_at = NULL, default_action_rules_json = '{}', updated_at = ?
            WHERE id = 1`
         )
         .run(nowIso());
@@ -1728,8 +1796,15 @@ export class SqliteStateStore implements IStateStore {
     return res.changes > 0;
   }
 
+  public quarantineProposal(kind: "policy" | "setting", id: string, reason: string): void {
+    const table = kind === "policy" ? "policy_change_requests" : "setting_change_requests";
+    this.db.query(`UPDATE ${table} SET cloud_quarantined_at = ?, cloud_quarantine_reason = ? WHERE id = ?`)
+      .run(nowIso(), reason, id);
+  }
+
   public listPolicyChangeRequests(filter?: {
     status?: PolicyChangeRequestStatus;
+    forUpload?: boolean;
   }): PolicyChangeRequestRecord[] {
     const now = nowIso();
     this.db
@@ -1740,7 +1815,8 @@ export class SqliteStateStore implements IStateStore {
       )
       .run(now);
 
-    const where = filter?.status ? "WHERE status = ?" : "";
+    const where = [filter?.status && "status = ?", filter?.forUpload && "cloud_quarantined_at IS NULL"]
+      .filter(Boolean).join(" AND ");
     const params = filter?.status ? [filter.status] : [];
     const rows = this.db
       .query<
@@ -1763,7 +1839,7 @@ export class SqliteStateStore implements IStateStore {
         `SELECT id, node_id, client_id, profile_id, origin, action_category,
                 requested_tier, reason, status, created_at, expires_at, decided_at
          FROM policy_change_requests
-         ${where}
+         ${where ? "WHERE " + where : ""}
          ORDER BY created_at DESC`
       )
       .all(...params);
@@ -1805,7 +1881,7 @@ export class SqliteStateStore implements IStateStore {
     if (!profile) {
       throw new HansonError("PROFILE_NOT_FOUND", `Profile '${params.profileId}' not found`);
     }
-    const canonicalOrigin = parseCanonicalOrigin(params.origin);
+    const canonicalOrigin = parsePolicyOrigin(params.origin);
     const id = `pcr_${randomHex(8)}`;
     const nowMs = Date.now();
     const createdAt = new Date(nowMs).toISOString();
@@ -1851,7 +1927,8 @@ export class SqliteStateStore implements IStateStore {
   public decidePolicyChangeRequest(
     requestId: string,
     decision: "approved" | "denied",
-    grantedTier?: PermissionTier
+    grantedTier?: PermissionTier,
+    source?: "elicitation"
   ): PolicyChangeRequestRecord {
     const decideTx = this.db.transaction((): PolicyChangeRequestRecord => {
       const now = nowIso();
@@ -1902,6 +1979,23 @@ export class SqliteStateStore implements IStateStore {
         if (!client || client.revokedAt !== null) {
           throw new HansonError("UNAUTHORIZED", "Proposing client has been revoked or removed");
         }
+        if (source === "elicitation") {
+          // Recheck after the chat round trip, under the same write lock as the grant.
+          const profile = this.getProfile(row.profile_id);
+          const visible = client.scopeMode === "all_non_protected" ||
+            this.listPolicies({ clientId: client.id, profileId: row.profile_id, activeOnly: true })
+              .some((policy) => policy.readAllowed || policy.interactMode !== "deny");
+          const rules = this.listPolicyCascadeRules({ activeOnly: true });
+          const defaults = this.getDefaultActionRules();
+          const blocked = ActionCategorySchema.options.some((actionCategory) =>
+            defaults[actionCategory] === "block" || evaluatePolicyCascade(rules, {
+              profileId: row.profile_id, origin: row.origin, actionCategory,
+            }).tier === "block"
+          );
+          if (!visible || profile?.isProtected !== false || this.getPaused() || blocked) {
+            throw new HansonError("FORBIDDEN", "Inline approval is unavailable for this request");
+          }
+        }
       }
 
       this.db
@@ -1912,7 +2006,7 @@ export class SqliteStateStore implements IStateStore {
         )
         .run(decision, now, requestId);
 
-      // Apply the requested policy change (or explicit operator grantedTier override) only after out-of-band human approval.
+      // Only the explicit operator decision can override the requested tier.
       if (decision === "approved") {
         const effectiveTier: PermissionTier = grantedTier ?? row.requested_tier;
         const existing = this.getActivePolicy(row.client_id, row.profile_id, row.origin);
@@ -1970,6 +2064,7 @@ export class SqliteStateStore implements IStateStore {
 
   public listSettingChangeRequests(filter?: {
     status?: PolicyChangeRequestStatus;
+    forUpload?: boolean;
   }): SettingChangeRequestRecord[] {
     const now = nowIso();
     this.db
@@ -1980,7 +2075,8 @@ export class SqliteStateStore implements IStateStore {
       )
       .run(now);
 
-    const where = filter?.status ? "WHERE status = ?" : "";
+    const where = [filter?.status && "status = ?", filter?.forUpload && "cloud_quarantined_at IS NULL"]
+      .filter(Boolean).join(" AND ");
     const params = filter?.status ? [filter.status] : [];
     const rows = this.db
       .query<
@@ -2001,7 +2097,7 @@ export class SqliteStateStore implements IStateStore {
         `SELECT id, client_id, setting, profile_id, requested_value,
                 reason, status, created_at, expires_at, decided_at
          FROM setting_change_requests
-         ${where}
+         ${where ? "WHERE " + where : ""}
          ORDER BY created_at DESC`
       )
       .all(...params);

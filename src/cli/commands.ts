@@ -10,6 +10,7 @@ import {
   SupabaseControlPlaneClient,
   buildCloudStatus,
   detectCloudSyncGap,
+  inspectCloudEnv,
   resolveCloudConfig,
 } from "../cloud/index.ts";
 import {
@@ -73,6 +74,7 @@ import { formatLoginResult, runLogin, type LoginListeningInfo } from "./login.ts
 import { formatPairResult, runPair } from "./pair.ts";
 import {
   inspectOsServiceStatus,
+  runMatchingWindowsTask,
   installOsService,
   uninstallOsService,
 } from "./service.ts";
@@ -166,7 +168,7 @@ function openDashboardInBrowser(url: string): void {
 async function isDaemonHealthy(client: HansonAdminClient): Promise<boolean> {
   try {
     const health = await client.health();
-    return health.ok === true;
+    return health.ok === true && health.service === "hansonhub";
   } catch {
     return false;
   }
@@ -189,6 +191,7 @@ function appendDaemonLogLines(homeDir: string, lines: readonly string[]): void {
  * Spawn the daemon silently in the background (hidden console on Windows) and wait until `/api/health` responds.
  */
 async function ensureDaemonRunning(params: {
+  useInstalledTask?: boolean;
   client: HansonAdminClient;
   port: number;
   homeDir: string;
@@ -198,6 +201,25 @@ async function ensureDaemonRunning(params: {
     return false;
   }
 
+  if (!params.useInstalledTask || !runMatchingWindowsTask(params)) {
+    spawnDetachedDaemon(params);
+  }
+
+  const deadline = Date.now() + DAEMON_BOOT_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    if (await isDaemonHealthy(params.client)) {
+      return true;
+    }
+    await Bun.sleep(DAEMON_BOOT_POLL_MS);
+  }
+
+  throw new HansonError(
+    "INTERNAL_ERROR",
+    `Timed out waiting for local HansOnHub daemon on http://${HANSON_DEFAULT_HOST}:${params.port}`
+  );
+}
+
+function spawnDetachedDaemon(params: { homeDir: string; port: number; env: NodeJS.ProcessEnv }): void {
   const { command, args } = resolveSelfSpawnCommand(params.port);
   let logFd: number | null = null;
   try {
@@ -226,19 +248,6 @@ async function ensureDaemonRunning(params: {
     }
   }
   child.unref();
-
-  const deadline = Date.now() + DAEMON_BOOT_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    if (await isDaemonHealthy(params.client)) {
-      return true;
-    }
-    await Bun.sleep(DAEMON_BOOT_POLL_MS);
-  }
-
-  throw new HansonError(
-    "INTERNAL_ERROR",
-    `Timed out waiting for local HansOnHub daemon on http://${HANSON_DEFAULT_HOST}:${params.port}`
-  );
 }
 
 function readAdminTokenSafe(homeDir: string): string | null {
@@ -323,6 +332,9 @@ export async function runCliCommand(
       if (!parsed.foreground) {
         const client = createClient(port);
         const started = await ensureDaemonRunning({
+          useInstalledTask: process.platform === "win32" && !context.homeDir && parsed.port === undefined &&
+            !parsed.nodeId && !parsed.relayUrl && !Object.keys(env).some((key) =>
+              /^HANSONHUB_(HOME$|PORT$|RELAY_|CLOUD_|ACCESS_TOKEN$|SUPABASE_)/i.test(key) && env[key]),
           client,
           port,
           homeDir,
@@ -810,7 +822,9 @@ export async function runCliCommand(
       process.stdout.on("error", handleStdoutError);
 
       try {
+        const cloud = inspectCloudEnv(mergeConfigIntoEnv(homeDir, env));
         stdioHandle = await startStdioMcpServer({
+          pairedNodeId: cloud.state === "configured" ? cloud.config.nodeId ?? undefined : undefined,
           clientId: parsed.clientId,
           store: runtime.store,
           policy: runtime.policy,

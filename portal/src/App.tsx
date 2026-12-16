@@ -28,6 +28,7 @@ import {
   makeSiteKey,
   pickDefaultProfileKey,
   resolveOwningProfileKey,
+  resolvePortalFocus,
   type ResolvedBlockedEntry,
   type ResolvedProposalEntry,
   type ResolvedSettingEntry,
@@ -82,6 +83,8 @@ function createInitialSnapshot(mode: PortalAdapter["mode"]): PortalSnapshot {
       autoLaunch: false,
       fileStaging: false,
       keepAwake: false,
+      agentAutoApprove: false,
+      agentAutoApproveExpiresAt: null,
     },
     auth: {
       requiresSignIn: mode === "cloud",
@@ -548,6 +551,21 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     [clearResolvedPending]
   );
 
+  // A paired node can publish its proposal just after the first portal snapshot.
+  const focusAttempts = useRef(0);
+  useEffect(() => {
+    if (loading || snapshot.auth.requiresSignIn) return;
+    const url = new URL(window.location.href);
+    const focus = url.searchParams.get("focus");
+    if (focus === null) return;
+    const target = resolvePortalFocus(snapshot, focus);
+    if (!target && adapter.mode === "cloud" && ++focusAttempts.current < 4) return;
+    url.searchParams.delete("focus");
+    window.history.replaceState(window.history.state, "", url);
+    if (target) handleSearchJump(target);
+    else showToast({ message: "That request or site is no longer available.", tone: "danger" });
+  }, [adapter, loading, snapshot, handleSearchJump, showToast]);
+
   const runAction = useCallback(
     async (work: () => Promise<void>, successMessage?: string, options?: { rethrow?: boolean }) => {
       setBusy(true);
@@ -713,7 +731,10 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
 
       enqueueKeyedSave(queueKey, async (token) => {
         try {
-          if (payload.kind === "capabilities" && payload.capabilityPatch) {
+          if (payload.kind === "revoke-agent") {
+            await Promise.all(row.policies.filter((p) => p.grantedBy === "agent")
+              .map((p) => adapter.revokePolicy(p.id)));
+          } else if (payload.kind === "capabilities" && payload.capabilityPatch) {
             // Patch only the toggled capability categories on each client policy while preserving its own base mode & exceptions (HH-43).
             const patch = payload.capabilityPatch;
             await Promise.all(
@@ -984,38 +1005,38 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     [adapter, refresh, showToast]
   );
 
-  /* Optimistic global Hub Controls toggle (Auto-launch, File staging, Keep awake). */
+  /* Queue the opt-in and its lifetime together so a stale response cannot extend access. */
   const handleToggleHubControl = useCallback(
-    (field: keyof PortalHubControls, nextValue: boolean) => {
+    (field: Exclude<keyof PortalHubControls, "agentAutoApproveExpiresAt">, nextValue: boolean, expiry?: string | null) => {
+      const patch: Partial<PortalHubControls> = field === "agentAutoApprove"
+        ? { agentAutoApprove: nextValue, agentAutoApproveExpiresAt: expiry ?? null }
+        : { [field]: nextValue };
       const badgeKey = `hub:${field}`;
       const queueKey = `hub-ctrl::${field}`;
 
-      setOptimisticHubControls((prev) => ({ ...prev, [field]: nextValue }));
+      const clearPatch = (prev: Partial<PortalHubControls>) => {
+        const next = { ...prev };
+        delete next[field];
+        if (field === "agentAutoApprove") delete next.agentAutoApproveExpiresAt;
+        return next;
+      };
+      setOptimisticHubControls((prev) => ({ ...prev, ...patch }));
       setRowSaveStates((prev) => ({ ...prev, [badgeKey]: "saving" }));
 
       enqueueKeyedSave(queueKey, async (token) => {
         try {
-          await adapter.setHubControls({ [field]: nextValue });
+          await adapter.setHubControls(patch);
           if (saveTokensRef.current.get(queueKey) === token) {
             setTransientSaved(badgeKey);
             void refresh().then(() => {
               if (saveTokensRef.current.get(queueKey) === token) {
-                setOptimisticHubControls((prev) => {
-                  if (!(field in prev)) return prev;
-                  const next = { ...prev };
-                  delete next[field];
-                  return next;
-                });
+                setOptimisticHubControls(clearPatch);
               }
             });
           }
         } catch (err) {
           if (saveTokensRef.current.get(queueKey) === token) {
-            setOptimisticHubControls((prev) => {
-              const next = { ...prev };
-              delete next[field];
-              return next;
-            });
+            setOptimisticHubControls(clearPatch);
             setRowSaveStates((prev) => {
               const next = { ...prev };
               delete next[badgeKey];
@@ -1486,6 +1507,12 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
         profiles={snapshot.profiles}
         clients={snapshot.clients}
         defaultProfileKey={addSiteProfileKey ?? selectedProfileKey}
+        adapter={adapter}
+        onApplyPreset={(input) => runAction(
+          () => adapter.applyPreset(input),
+          "Applied " + input.preset.name,
+          { rethrow: true }
+        )}
         onSubmit={(input) =>
           runAction(
             async () => {
