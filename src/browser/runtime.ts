@@ -398,7 +398,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
     if (!attachedState && options?.allowAutoLaunch === true && storedProfile?.autoLaunch === true) {
       if (!(storedProfile.unmanaged && storedProfile.cdpUrl)) {
-        attachedState = await this.launchProfile(profileId);
+        // Default background agent auto-launches to headless so locked/idle desktops never stall DXGI init.
+        attachedState = await this.launchProfile(profileId, {
+          headless: process.env.HANSONHUB_HEADED !== "1",
+        });
       }
     }
 

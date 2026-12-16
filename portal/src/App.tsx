@@ -417,7 +417,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     void refresh(true);
   }, [refresh]);
 
-  /* Live 10s polling while visible plus immediate refresh on tab focus, visibility return, or reconnect (HH-49). */
+  /* Live 4s polling while visible plus immediate refresh on tab focus, visibility return, or reconnect. */
   useEffect(() => {
     if (snapshot.auth.requiresSignIn) return;
     const triggerImmediateRefresh = () => {
@@ -430,7 +430,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
       if (document.visibilityState === "visible") {
         void refresh();
       }
-    }, 10_000);
+    }, 4_000);
     document.addEventListener("visibilitychange", triggerImmediateRefresh);
     window.addEventListener("focus", triggerImmediateRefresh);
     window.addEventListener("online", triggerImmediateRefresh);
@@ -514,6 +514,21 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     void nowTick;
     return countProfilePolicyPending(selectedProfileKey);
   }, [countProfilePolicyPending, selectedProfileKey, nowTick]);
+
+  /* Notify immediately when a brand-new pending request arrives while browsing another tab or view. */
+  const prevPendingCountRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (loading || snapshot.auth.requiresSignIn) return;
+    const prev = prevPendingCountRef.current;
+    prevPendingCountRef.current = unresolvedPendingCount;
+    if (prev !== null && unresolvedPendingCount > prev && (activePage !== "workspace" || workspaceTab !== "pending")) {
+      const added = unresolvedPendingCount - prev;
+      showToast({
+        message: added === 1 ? "New request waiting in Pending" : `${added} new requests waiting in Pending`,
+        tone: "info",
+      });
+    }
+  }, [loading, snapshot.auth.requiresSignIn, unresolvedPendingCount, activePage, workspaceTab, showToast]);
 
   /* Auto-select Pending when the active profile has waiting items, otherwise Reviewed, until the user acts or switches tabs. */
   useEffect(() => {

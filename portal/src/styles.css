@@ -4131,6 +4131,120 @@ summary:focus-visible,
   background: var(--surface);
 }
 
+/* Inline duration chip & toggle housed inside one pill frame for Allow agents to add sites. */
+.agent-switch-shell {
+  justify-content: space-between;
+  gap: 10px;
+  cursor: default;
+}
+
+.agent-switch-trigger {
+  display: inline-flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.agent-switch-trigger:disabled,
+.agent-switch-track-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.agent-switch-end {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.agent-switch-track-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.agent-duration-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--warm-wash);
+  color: var(--warm);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.agent-duration-icon,
+.agent-duration-caret {
+  flex-shrink: 0;
+  pointer-events: none;
+}
+
+.agent-duration-select {
+  appearance: none;
+  -webkit-appearance: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  padding: 0;
+  margin: 0;
+  cursor: pointer;
+  outline: none;
+}
+
+.agent-duration-select option {
+  background: var(--surface-elevated);
+  color: var(--ink);
+}
+
+.agent-modal-points {
+  margin: 0;
+  padding: 0 0 0 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13.5px;
+  color: var(--ink-muted);
+  line-height: 1.45;
+}
+
+.agent-modal-points strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.site-expiry-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--ink-muted);
+  margin-top: 2px;
+}
+
+.customize-host-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
 /* Global Hub Controls bar */
 .hub-controls-card {
   gap: 12px;

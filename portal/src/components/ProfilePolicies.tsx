@@ -19,6 +19,7 @@ import {
   formatActionCategoryLabel,
   formatExpiry,
   formatHost,
+  formatShortExpiry,
   formatTierLabel,
   getActiveHubClients,
   makeBlockedKey,
@@ -575,7 +576,8 @@ export function ProfilePolicies({
       ) : (
         <div className="site-list" role="list">
           {siteRows.map((row) => {
-            const summary = formatSiteSummary(row);
+            const drawerSummary = formatSiteSummary(row);
+            const shortExpiry = row.expiresAt && !row.isExpired ? formatShortExpiry(row.expiresAt) : "";
             const fullHost = formatHost(row.origin);
             const badge = row.isExpired ? { label: "Expired", tone: "danger" }
               : row.grantedBy === "agent" ? { label: "Agent-added", tone: "warn" }
@@ -612,7 +614,12 @@ export function ProfilePolicies({
                           <span className={"badge is-" + badge.tone}>{badge.label}</span>
                         )}
                       </div>
-                      {summary && <span className="site-cap-sub">{summary}</span>}
+                      {shortExpiry && (
+                        <span className="site-expiry-meta" title={formatExpiry(row.expiresAt!)}>
+                          <PortalIcon name="clock" size={11} />
+                          <span>{shortExpiry}</span>
+                        </span>
+                      )}
                     </div>
                   </div>
 
@@ -663,7 +670,10 @@ export function ProfilePolicies({
                 {isExpanded && (
                   <div className="site-customize-drawer" aria-label={`Customize ${formatHost(row.origin)}`}>
                     <div className="customize-scope-bar">
-                      <strong className="mono site-full-host">{fullHost}</strong>
+                      <div className="customize-host-group">
+                        <strong className="mono site-full-host">{fullHost}</strong>
+                        {drawerSummary && <span className="site-cap-sub">{drawerSummary}</span>}
+                      </div>
                       {row.grantedBy === "agent" && (
                         <button
                           type="button"
