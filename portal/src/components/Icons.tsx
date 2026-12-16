@@ -32,7 +32,8 @@ export type IconName =
   | "users"
   | "zap"
   | "sliders"
-  | "home";
+  | "home"
+  | "clock";
 
 export function PortalIcon({ name, size = 15, className }: { name: IconName; size?: number; className?: string }) {
   if (name === "github") {
@@ -131,5 +132,7 @@ export function PortalIcon({ name, size = 15, className }: { name: IconName; siz
       return <svg {...common}><line x1="4" y1="6" x2="20" y2="6" /><line x1="4" y1="12" x2="20" y2="12" /><line x1="4" y1="18" x2="20" y2="18" /><circle cx="9" cy="6" r="2" /><circle cx="15" cy="12" r="2" /><circle cx="11" cy="18" r="2" /></svg>;
     case "home":
       return <svg {...common}><path d="m3 10.5 9-7 9 7" /><path d="M5 9.5V19a1.5 1.5 0 0 0 1.5 1.5H10v-5a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v5h3.5A1.5 1.5 0 0 0 19 19V9.5" /></svg>;
+    case "clock":
+      return <svg {...common}><circle cx="12" cy="12" r="9" /><polyline points="12 7 12 12 15 14" /></svg>;
   }
 }

@@ -19,6 +19,8 @@ import { discoverBrowser } from "./discovery";
 const CDP_HOST = "127.0.0.1";
 const CDP_PROBE_TIMEOUT_MS = 1_500;
 const CDP_LAUNCH_TIMEOUT_MS = 25_000;
+const WIN_HEADED_FALLBACK_TIMEOUT_MS = 10_000;
+const WIN_HEADLESS_RETRY_TIMEOUT_MS = 14_000;
 const CDP_POLL_INTERVAL_MS = 120;
 const SHUTDOWN_WAIT_MS = 3_000;
 
@@ -505,79 +507,119 @@ export class ProfileBrowserLauncher {
       : getProfileDir(safeId, this.homeDir);
     fs.mkdirSync(profileDir, { recursive: true });
 
-    const cdpPort = await allocateFreeLoopbackPort();
     // Headed Chromium exits immediately on Linux without a display server, so default to
     // headless there when the caller did not choose explicitly.
     const displayless =
       process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
-    const headless = options?.headless ?? displayless;
-    const args = [
-      `--user-data-dir=${profileDir}`,
-      `--remote-debugging-address=${CDP_HOST}`,
-      `--remote-debugging-port=${cdpPort}`,
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--disable-background-networking",
-      "--disable-background-timer-throttling",
-      "--disable-backgrounding-occluded-windows",
-      "--disable-renderer-backgrounding",
-      "--disable-ipc-flooding-protection",
-      "--disable-hang-monitor",
-      "--disable-features=AvoidCorsURLLoaderRestartOnRedirect,TcpPortRandomizationWin",
-      "--disable-sync",
-      "--disable-default-apps",
-    ];
+    const requestedHeadless = options?.headless;
+    const initialHeadless = requestedHeadless ?? displayless;
+    const allowWindowsHeadlessFallback =
+      process.platform === "win32" && requestedHeadless === undefined && !initialHeadless;
 
-    // Prevent Chrome for Testing 159+ main-thread profiler crashes and elevated-runner relaunches on Windows.
-    if (process.platform === "win32") {
-      args.push("--disable-stack-profiler", "--do-not-de-elevate");
-    }
-
-    if (headless) {
-      args.push("--headless=new", "--disable-gpu");
-      if (process.platform === "darwin") {
-        // Avoid macOS Keychain GUI prompts stalling headless browser sessions.
-        args.push("--use-mock-keychain", "--password-store=basic");
-      } else if (process.platform === "linux") {
-        // Avoid /dev/shm exhaustion and D-Bus/keyring cold-start stalls on headless Linux hosts/CI.
-        args.push("--disable-dev-shm-usage", "--password-store=basic");
+    const launchAttempt = async (
+      headless: boolean,
+      timeoutMs: number
+    ): Promise<{ pid: number; cdpPort: number; wsEndpoint: string } | null> => {
+      // Clear any orphaned lockfiles left by a crashed/killed Chromium before spawning.
+      for (const lockName of STALE_LOCK_NAMES) {
+        const lockPath = path.join(profileDir, lockName);
+        if (fs.existsSync(lockPath)) {
+          try {
+            fs.rmSync(lockPath, { force: true });
+          } catch {
+            // Ignore locked files if another process holds them.
+          }
+        }
       }
+
+      const cdpPort = await allocateFreeLoopbackPort();
+      const args = [
+        `--user-data-dir=${profileDir}`,
+        `--remote-debugging-address=${CDP_HOST}`,
+        `--remote-debugging-port=${cdpPort}`,
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+        "--disable-ipc-flooding-protection",
+        "--disable-hang-monitor",
+        "--disable-features=AvoidCorsURLLoaderRestartOnRedirect,TcpPortRandomizationWin",
+        "--disable-sync",
+        "--disable-default-apps",
+      ];
+
+      // Prevent Chrome for Testing 159+ main-thread profiler crashes and elevated-runner relaunches on Windows.
+      if (process.platform === "win32") {
+        args.push("--disable-stack-profiler", "--do-not-de-elevate");
+      }
+
+      if (headless) {
+        args.push("--headless=new", "--disable-gpu");
+        if (process.platform === "darwin") {
+          // Avoid macOS Keychain GUI prompts stalling headless browser sessions.
+          args.push("--use-mock-keychain", "--password-store=basic");
+        } else if (process.platform === "linux") {
+          // Avoid /dev/shm exhaustion and D-Bus/keyring cold-start stalls on headless Linux hosts/CI.
+          args.push("--disable-dev-shm-usage", "--password-store=basic");
+        }
+      }
+
+      // Ubuntu 24.04 AppArmor restricts unprivileged userns for Chrome for Testing in CI/containers.
+      // Keep the OS sandbox enabled by default on desktop Linux unless CI headless or explicitly opted in.
+      if (
+        process.platform === "linux" &&
+        (process.env.HANSONHUB_BROWSER_NO_SANDBOX === "1" || (headless && process.env.CI === "true"))
+      ) {
+        args.push("--no-sandbox", "--disable-setuid-sandbox");
+      }
+      args.push(options?.initialUrl ?? "about:blank");
+
+      let exitedEarly = false;
+      const child = spawn(browserInfo.executablePath, args, {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      child.once("exit", () => {
+        exitedEarly = true;
+      });
+      child.unref();
+
+      const pid = child.pid;
+      if (!pid) {
+        throw new HansonError("BROWSER_UNAVAILABLE", "Failed to spawn Chromium browser process");
+      }
+
+      const wsEndpoint = await this.waitForCdpReady(cdpPort, () => exitedEarly, timeoutMs);
+      if (!wsEndpoint) {
+        await forceKillProcessTree(pid);
+        return null;
+      }
+      return { pid, cdpPort, wsEndpoint };
+    };
+
+    let headless = initialHeadless;
+    let launched = await launchAttempt(
+      headless,
+      allowWindowsHeadlessFallback ? WIN_HEADED_FALLBACK_TIMEOUT_MS : CDP_LAUNCH_TIMEOUT_MS
+    );
+    if (!launched && allowWindowsHeadlessFallback) {
+      // Locked/asleep Windows sessions can stall headed DXGI init; fall back to headless once.
+      console.warn(
+        `[hansonhub] Headed Chromium CDP timed out for profile "${safeId}"; retrying headless.`
+      );
+      headless = true;
+      launched = await launchAttempt(true, WIN_HEADLESS_RETRY_TIMEOUT_MS);
     }
-
-    // Ubuntu 24.04 AppArmor restricts unprivileged userns for Chrome for Testing in CI/containers.
-    // Keep the OS sandbox enabled by default on desktop Linux unless CI headless or explicitly opted in.
-    if (
-      process.platform === "linux" &&
-      (process.env.HANSONHUB_BROWSER_NO_SANDBOX === "1" || (headless && process.env.CI === "true"))
-    ) {
-      args.push("--no-sandbox", "--disable-setuid-sandbox");
-    }
-    args.push(options?.initialUrl ?? "about:blank");
-
-    let exitedEarly = false;
-    const child = spawn(browserInfo.executablePath, args, {
-      detached: true,
-      stdio: "ignore",
-      windowsHide: true,
-    });
-    child.once("exit", () => {
-      exitedEarly = true;
-    });
-    child.unref();
-
-    const pid = child.pid;
-    if (!pid) {
-      throw new HansonError("BROWSER_UNAVAILABLE", "Failed to spawn Chromium browser process");
-    }
-
-    const wsEndpoint = await this.waitForCdpReady(cdpPort, () => exitedEarly);
-    if (!wsEndpoint) {
-      await forceKillProcessTree(pid);
+    if (!launched) {
       throw new HansonError(
         "BROWSER_UNAVAILABLE",
         "Timed out waiting for Chromium CDP endpoint to become ready"
       );
     }
+    const { pid, cdpPort, wsEndpoint } = launched;
 
     const state: BrowserRuntimeState = {
       profileId: safeId,
@@ -898,9 +940,10 @@ export class ProfileBrowserLauncher {
 
   private async waitForCdpReady(
     cdpPort: number,
-    hasExitedEarly: () => boolean
+    hasExitedEarly: () => boolean,
+    timeoutMs: number = CDP_LAUNCH_TIMEOUT_MS
   ): Promise<string | null> {
-    const deadline = Date.now() + CDP_LAUNCH_TIMEOUT_MS;
+    const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       if (hasExitedEarly()) {
         return null;
