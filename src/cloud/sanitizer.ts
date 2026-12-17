@@ -7,7 +7,6 @@ import {
   SNAPSHOT_LIMITS,
   type CloudActionType,
   type CloudApprovalSnapshot,
-  type CloudAuditDecision,
   type CloudAuditEventSnapshot,
   type CloudBlockedOriginSnapshot,
   type CloudMetadataSnapshot,
@@ -60,6 +59,7 @@ export interface RawCloudProfileInput {
   lastHealthCheckAt?: string | null;
   autoLaunch?: boolean;
   stagingEnabled?: boolean;
+  isProtected?: boolean;
 }
 
 export interface RawCloudPolicyInput {
@@ -133,7 +133,7 @@ export interface RawCloudAuditEventInput {
   profileId?: string | null;
   action: string;
   origin?: string | null;
-  decision: CloudAuditDecision | AuditDecision;
+  decision: AuditDecision;
   reasonCode: string;
 }
 
@@ -227,14 +227,6 @@ function normalizeCloudActionType(actionType: CloudActionType | InteractActionTy
 /** Build a fixed, non-PII cloud approval summary from the normalized action type alone. */
 export function buildCloudApprovalSummary(actionType: CloudActionType): string {
   return CLOUD_APPROVAL_ACTION_SUMMARIES[actionType];
-}
-
-/** Normalize local `AuditDecision` (`pending_approval`) onto the cloud audit enum. */
-function normalizeCloudAuditDecision(decision: CloudAuditDecision | AuditDecision): CloudAuditDecision {
-  if (decision === "pending_approval") {
-    return "deny";
-  }
-  return decision;
 }
 
 function normalizeOptionalIsoTimestamp(value: string | null | undefined): string | null {
@@ -439,6 +431,7 @@ export function sanitizeControlPlaneSnapshot(
       lastHealthCheckAt: normalizeOptionalIsoTimestamp(profile.lastHealthCheckAt),
       autoLaunch: profile.autoLaunch === true,
       stagingEnabled: profile.stagingEnabled === true,
+      isProtected: profile.isProtected,
     };
   });
 
@@ -476,7 +469,7 @@ export function sanitizeControlPlaneSnapshot(
       profileId: event.profileId ? event.profileId.trim() : null,
       action: sanitizeBoundedText(event.action, 64, "unknown"),
       origin: event.origin ? parsePolicyOrigin(event.origin) : null,
-      decision: normalizeCloudAuditDecision(event.decision),
+      decision: event.decision,
       reasonCode: sanitizeBoundedText(event.reasonCode, 64, "UNKNOWN"),
     }));
 

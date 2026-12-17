@@ -1,4 +1,4 @@
-import { COMPANION_ORIGIN_PRESETS } from "../../../src/contracts/presets";
+import { RELAY_MAX } from "../data/catalog";
 import type {
   CascadeLevel,
   ClientScopeMode,
@@ -243,11 +243,12 @@ export function buildAnalyticsFromAudit(audit: PortalAuditEvent[], days = 14): P
     if (tsMs >= currStart) {
       const idx = Math.min(days - 1, Math.max(0, Math.floor((tsMs - currStart) / dayMs)));
       currCounts[idx] = (currCounts[idx] ?? 0) + 1;
-      if (row.decision === "allow" && readActions.has(row.action)) {
+      // Local audit names include the MCP namespace. Pending requests have no gate outcome yet.
+      if (row.decision === "allow" && readActions.has(row.action.replace(/^mcp\./, ""))) {
         autoReads += 1;
-      } else if (row.decision === "allow" || row.decision === "pending_approval") {
+      } else if (row.decision === "allow") {
         approvedWrites += 1;
-      } else {
+      } else if (row.decision !== "pending_approval" && row.decision !== "pending") {
         blocked += 1;
       }
       if (row.clientId) {
@@ -801,14 +802,22 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         )
       ),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/nodes?select=id,name,platform,daemon_version,status,last_seen_at,keep_awake&order=created_at.desc"
+        "/rest/v1/nodes?select=transport,id,name,platform,daemon_version,status,last_seen_at,keep_awake&order=created_at.desc"
+      ).catch(() =>
+        this.supa<Array<Record<string, unknown>>>(
+          "/rest/v1/nodes?select=id,name,platform,daemon_version,status,last_seen_at,keep_awake&order=created_at.desc"
+        )
       ).catch(() =>
         this.supa<Array<Record<string, unknown>>>(
           "/rest/v1/nodes?select=id,name,platform,daemon_version,status,last_seen_at&order=created_at.desc"
         ).catch(() => [])
       ),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/node_profiles?select=node_id,profile_id,display_name,health_status,auto_launch,staging_enabled&order=updated_at.desc"
+        "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled&order=updated_at.desc"
+      ).catch(() =>
+        this.supa<Array<Record<string, unknown>>>(
+          "/rest/v1/node_profiles?select=node_id,profile_id,display_name,health_status,auto_launch,staging_enabled&order=updated_at.desc"
+        )
       ).catch(() =>
         this.supa<Array<Record<string, unknown>>>(
           "/rest/v1/node_profiles?select=node_id,profile_id,display_name,health_status&order=updated_at.desc"
@@ -873,7 +882,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         )
       ),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/audit_events?select=id,ts,action,origin,decision,reason_code,client_id&order=ts.desc&limit=100"
+        "/rest/v1/audit_events?select=id,node_id,profile_id,ts,action,origin,decision,reason_code,client_id&order=ts.desc&limit=100"
       ).catch(() => []),
       reuseSlow
         ? Promise.resolve(this.slowCache!.waitlistRaw)
@@ -943,7 +952,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       platform: String(n.platform || "unknown"),
       daemonVersion: String(n.daemon_version || ""),
       status: nodePresence(n.status, n.last_seen_at, account.nodes_paused === true, now),
-      transport: "HansOn Relay",
+      transport: typeof n.transport === "string" ? n.transport : "relay",
       lastSeenAt: typeof n.last_seen_at === "string" ? n.last_seen_at : null,
       keepAwake: n.keep_awake === true,
     }));
@@ -972,9 +981,13 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     const mappedAudit: PortalAuditEvent[] = audit.map((e) => ({
       id: String(e.id),
       ts: String(e.ts),
+      nodeId: typeof e.node_id === "string" ? e.node_id : undefined,
+      profileId: typeof e.profile_id === "string" ? e.profile_id : null,
       action: String(e.action),
       origin: typeof e.origin === "string" ? e.origin : null,
-      decision: String(e.decision),
+      // Pre-0022 daemons encoded pending requests as denials with a distinct reason.
+      decision: e.decision === "deny" && ["APPROVAL_REQUIRED", "POLICY_PROPOSAL_CREATED"].includes(String(e.reason_code))
+        ? "pending_approval" : String(e.decision),
       reasonCode: String(e.reason_code),
       clientId: typeof e.client_id === "string" ? e.client_id : null,
     }));
@@ -1039,7 +1052,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         paused: account.nodes_paused === true,
         telemetryEnabled: account.telemetry_enabled !== false,
         planTier,
-        maxActiveNodes: Number(account.max_active_nodes ?? (planTier === "relay" ? 10 : 1)),
+        maxActiveNodes: Number(account.max_active_nodes ?? (planTier === "relay" ? RELAY_MAX : 1)),
         maxProfilesPerNode: Number(account.max_profiles_per_node ?? (planTier === "relay" ? 20 : 2)),
         monthlyCallsUsed: Number(account.monthly_relay_calls_used ?? 0),
         monthlyCallCap: Number(account.monthly_relay_call_cap ?? 1000),
@@ -1103,6 +1116,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         healthStatus: String(p.health_status || "unknown"),
         autoLaunch: p.auto_launch === true,
         stagingEnabled: p.staging_enabled === true,
+        isProtected: typeof p.is_protected === "boolean" ? p.is_protected : undefined,
       })),
       profileDomains: profileDomains.map((d) => ({
         nodeId: String(d.node_id),
@@ -1322,21 +1336,36 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   }
 
   public async listPresets() {
-    return COMPANION_ORIGIN_PRESETS;
+    // The batch RPC cannot express parent-scoped background grants.
+    return [];
   }
 
   public async applyPreset({ nodeId, clientIds, profileId, preset, interactMode }: PresetSelection) {
-    if (!nodeId) throw new Error("Select a machine first.");
+    if (!nodeId) throw new Error("Select a device first.");
+    if (preset.takeoverOnly || preset.companionOrigins.length) throw new Error("Review background resources on the device.");
     await this.supa("/rest/v1/rpc/upsert_node_policies_batch", {
       method: "POST",
       body: JSON.stringify({
         p_node_id: nodeId,
         p_client_ids: clientIds,
         p_profile_id: profileId,
-        p_origins: [preset.primaryOrigin, ...preset.companionOrigins],
+        p_origins: [preset.primaryOrigin],
         p_interact_mode: interactMode,
       }),
     });
+  }
+
+  public async addReviewedSite(input: import("../types").ReviewedSite) {
+    const count = await this.supa<number>("/rest/v1/rpc/add_reviewed_site", {
+      method: "POST",
+      body: JSON.stringify({
+        p_targets: input.targets.map((t) => ({ node_id: t.nodeId, profile_id: t.profileId, client_id: t.clientId })),
+        p_origin: input.origin,
+        p_mode: input.interactMode,
+        p_rules: input.actionRules,
+      }),
+    });
+    if (count !== input.targets.length) throw new Error("Site review changed. Refresh the workspace.");
   }
 
   public async grantOrigin(params: {
@@ -1347,7 +1376,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     actionRules?: Record<string, PermissionTier>;
     nodeId?: string;
   }): Promise<void> {
-    if (!params.nodeId) throw new Error("Select a paired machine before granting an origin.");
+    if (!params.nodeId) throw new Error("Select a paired device before granting an origin.");
     const basePayload = {
       p_node_id: params.nodeId,
       p_client_id: params.clientId,
@@ -1405,7 +1434,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     toOrigin: string;
     clientIds?: string[];
   }): Promise<void> {
-    if (!params.nodeId) throw new Error("Select a paired machine before converting site scope.");
+    if (!params.nodeId) throw new Error("Select a paired device before converting site scope.");
     await this.supa("/rest/v1/rpc/convert_node_policy_scope", {
       method: "POST",
       body: JSON.stringify({
@@ -1555,7 +1584,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     profileId: string,
     patch: { autoLaunch?: boolean; stagingEnabled?: boolean }
   ): Promise<void> {
-    if (!nodeId) throw new Error("Paired machine not found.");
+    if (!nodeId) throw new Error("Paired device not found.");
     await this.supa("/rest/v1/rpc/set_profile_controls", {
       method: "POST",
       body: JSON.stringify({

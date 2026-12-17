@@ -1,4 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { WorkflowApproval } from "./WorkflowApproval";
+import { Binary } from "./ScopePicker";
+import { writeActions, fileActions } from "../utils/site-policy";
+import { tierToInteractMode, interactModeToTier } from "../utils/workspace";
+import { useLayoutEffect, useMemo, useState } from "react";
 import type {
   DomainAuthState,
   PermissionTier,
@@ -10,11 +14,7 @@ import type {
   PortalPolicyProposal,
   PortalProfile,
 } from "../types";
-import {
-  deriveWildcardBaseOrigin,
-  formatSiteDisplayHost,
-  unwrapWildcardOrigin,
-} from "../utils/origin-scope";
+import { deriveWildcardBaseOrigin, formatSiteDisplayHost, unwrapWildcardOrigin } from "../utils/origin-scope";
 import {
   formatActionCategoryLabel,
   formatExpiry,
@@ -43,11 +43,9 @@ export interface SiteCustomizePayload {
 export interface ProfilePoliciesProps {
   mode: PortalMode;
   profile: PortalProfile;
-  profileKey: string;
+  deviceName?: string;
   clients: PortalClient[];
   activeTab: "pending" | "reviewed";
-  onSelectTab: (tab: "pending" | "reviewed") => void;
-  unresolvedPendingCount: number;
   siteRows: SiteRow[];
   pendingApprovals: PortalApproval[];
   visibleProposals: PortalPolicyProposal[];
@@ -78,8 +76,11 @@ export interface ProfilePoliciesProps {
     options?: { useWildcard?: boolean }
   ) => void;
   onDecideBlockedOrigin: (item: PortalBlockedOrigin, mode: "allow" | "approve" | "deny") => void;
-  onDecideApproval: (approvalId: string, decision: "approved" | "denied", remember?: boolean) => Promise<void>;
-  onOpenAddSite: (profileKey: string) => void;
+  onDecideApproval: (
+    approvalId: string,
+    decision: "approved" | "denied",
+    remember?: boolean
+  ) => Promise<void>;
 }
 
 const TIER_OPTIONS: ReadonlyArray<SegmentedOption<"allow" | "approve" | "deny">> = [
@@ -105,27 +106,21 @@ interface CapabilityGroup {
 const CAPABILITY_GROUPS: ReadonlyArray<CapabilityGroup> = [
   {
     id: "read",
-    label: "Read & scroll",
+    label: "Read & navigate",
     shortBlockedLabel: "no read",
-    categories: ["read"],
-  },
-  {
-    id: "screenshot",
-    label: "Screenshots",
-    shortBlockedLabel: "no screenshots",
-    categories: ["screenshot"],
+    categories: ["read", "scroll"],
   },
   {
     id: "interact",
-    label: "Click, fill & submit",
+    label: "Write & submit",
     shortBlockedLabel: "no writes",
-    categories: ["click", "fill", "select", "press", "submit", "dialog"],
+    categories: writeActions,
   },
   {
     id: "files",
-    label: "File upload & download",
+    label: "Files & staging",
     shortBlockedLabel: "no files",
-    categories: ["upload", "download"],
+    categories: fileActions,
   },
 ];
 
@@ -174,7 +169,9 @@ function SiteHost({ host }: { host: string }) {
     <strong className="mono site-host" title={host} aria-label={host}>
       {prefix && <span className="site-host-prefix">{prefix}</span>}
       <span className="site-host-start">{rest.slice(0, split)}</span>
-      <span className="site-host-end"><bdi dir="ltr">{rest.slice(split)}</bdi></span>
+      <span className="site-host-end">
+        <bdi dir="ltr">{rest.slice(split)}</bdi>
+      </span>
     </strong>
   );
 }
@@ -195,22 +192,20 @@ function renderInlineStatus(state: "saving" | "saved" | undefined) {
 }
 
 function formatResourceTypesLabel(types: string[]): string {
-  const groups=[];
-  if(types.some(t=>["image","font","stylesheet"].includes(t)))groups.push("Static assets");
-  if(types.some(t=>["script","xhr","fetch"].includes(t)))groups.push("Scripts and requests");
-  if(types.includes("document"))groups.push("Sign-in or consent page");
-  return groups.join(" / ")||"Other resource";
+  const groups = [];
+  if (types.some((t) => ["image", "font", "stylesheet"].includes(t))) groups.push("Static assets");
+  if (types.some((t) => ["script", "xhr", "fetch"].includes(t))) groups.push("Scripts and requests");
+  if (types.includes("document")) groups.push("Sign-in or consent page");
+  return groups.join(" / ") || "Other resource";
 }
 
 /* Embedded Policies & Approvals panel scoped directly to the active selected profile. */
 export function ProfilePolicies({
   mode,
   profile,
-  profileKey,
+  deviceName,
   clients,
   activeTab,
-  onSelectTab,
-  unresolvedPendingCount,
   siteRows,
   pendingApprovals,
   visibleProposals,
@@ -228,7 +223,6 @@ export function ProfilePolicies({
   onDecideProposalTier,
   onDecideBlockedOrigin,
   onDecideApproval,
-  onOpenAddSite,
 }: ProfilePoliciesProps) {
   const [expandedSiteKey, setExpandedSiteKey] = useState<string | null>(null);
   const [wildcardProposalIds, setWildcardProposalIds] = useState<Record<string, boolean>>({});
@@ -236,16 +230,15 @@ export function ProfilePolicies({
   // Latch blocked disclosure open when jumped from search so highlight expiry never steals focus (HH-50).
   const [blockedOpen, setBlockedOpen] = useState(false);
 
-  useEffect(() => {
-    if (highlightId && highlightId.startsWith("blocked:")) {
+  useLayoutEffect(() => {
+    // Expand only the destination profile before the workspace scrolls to the row.
+    if (highlightId?.startsWith("blocked:") &&
+        visibleBlockedOrigins.some((item) => "blocked:" + makeBlockedKey(item) === highlightId)) {
       setBlockedOpen(true);
     }
-  }, [highlightId]);
+  }, [highlightId, visibleBlockedOrigins]);
 
-  const hubClients = useMemo(
-    () => getActiveHubClients(clients, profile.nodeId),
-    [clients, profile.nodeId]
-  );
+  const hubClients = useMemo(() => getActiveHubClients(clients, profile.nodeId), [clients, profile.nodeId]);
 
   const { functionalBlocked, trackerBlocked } = useMemo(() => {
     const functional: PortalBlockedOrigin[] = [];
@@ -293,9 +286,15 @@ export function ProfilePolicies({
     const key = makeBlockedKey(item);
     const focusId = `blocked:${key}`;
     const resolved = resolvedBlocked[key];
-    const wildcard=item.resourceTypes?.includes("document")?deriveWildcardBaseOrigin(item.origin):null;
-    const sameSite=wildcard && siteRows.some(row=>row.clientIds.includes(item.clientId) &&
-      deriveWildcardBaseOrigin(row.origin)===wildcard && row.origin!==item.origin);
+    const wildcard = item.resourceTypes?.includes("document") ? deriveWildcardBaseOrigin(item.origin) : null;
+    const sameSite =
+      wildcard &&
+      siteRows.some(
+        (row) =>
+          row.clientIds.includes(item.clientId) &&
+          deriveWildcardBaseOrigin(row.origin) === wildcard &&
+          row.origin !== item.origin
+      );
 
     return (
       <div
@@ -318,12 +317,16 @@ export function ProfilePolicies({
             {isTrackerRow ? (
               <span className="badge is-muted">Tracker</span>
             ) : (
-              <span className="badge is-muted">
-                {formatResourceTypesLabel(item.resourceTypes ?? [])}
-              </span>
+              <span className="badge is-muted">{formatResourceTypesLabel(item.resourceTypes ?? [])}</span>
             )}
-            {sameSite&&wildcard&&<button className="btn-secondary btn-sm" onClick={()=>
-              onDecideBlockedOrigin({...item,origin:wildcard},"approve")}>Include {formatSiteDisplayHost(wildcard)} subdomains</button>}
+            {sameSite && wildcard && (
+              <button
+                className="btn-secondary btn-sm"
+                onClick={() => onDecideBlockedOrigin({ ...item, origin: wildcard }, "approve")}
+              >
+                Include {formatSiteDisplayHost(wildcard)} subdomains
+              </button>
+            )}
             <span className="badge is-muted">Blocked {item.count}×</span>
           </div>
         </div>
@@ -365,52 +368,13 @@ export function ProfilePolicies({
     <div className="profile-policies-wrap" aria-label={`Policies and approvals for ${profile.name}`}>
       <div className="profile-policies-head">
         <div className="profile-policies-title-row">
-          <h2 className="profile-policies-heading">Policies &amp; Approvals</h2>
           {activeTab === "pending" && resolvedInProfileCount > 0 && (
             <button type="button" className="profile-clear-link" onClick={onClearResolved}>
               Clear resolved ({resolvedInProfileCount})
             </button>
           )}
         </div>
-
-        <div className="profile-policies-toolbar">
-          <SegmentedControl
-            className="workspace-tab-seg"
-            ariaLabel="Filter profile policies and approvals"
-            role="tablist"
-            display="text-only"
-            size="sm"
-            equalWidth
-            value={activeTab}
-            onChange={onSelectTab}
-            options={[
-              {
-                value: "pending",
-                label: "Pending",
-                count: unresolvedPendingCount,
-                tone: "approve",
-              },
-              {
-                value: "reviewed",
-                label: "Reviewed",
-                tone: "accent",
-              },
-            ]}
-          />
-
-          {!isEmptyReviewed && (
-            <button
-              type="button"
-              className="btn-primary btn-sm profile-add-site-btn"
-              onClick={() => onOpenAddSite(profileKey)}
-            >
-              <PortalIcon name="plus" size={14} />
-              <span>Add site</span>
-            </button>
-          )}
-        </div>
       </div>
-
       {activeTab === "pending" ? (
         totalPendingVisible === 0 ? (
           <div className="profile-empty-pending">
@@ -430,44 +394,31 @@ export function ProfilePolicies({
                   key={item.id}
                   data-focus-id={focusId}
                   role="listitem"
-                  className={
-                    highlightId === focusId ? "pending-row is-search-highlight" : "pending-row"
-                  }
+                  className={highlightId === focusId ? "pending-row is-search-highlight" : "pending-row"}
                 >
                   <div className="pending-row-info">
                     <div className="site-origin-line">
-                      <SiteFavicon originOrHost={item.origin} mode={mode} size={15} className="icon-bay is-sm" />
+                      <SiteFavicon
+                        originOrHost={item.origin}
+                        mode={mode}
+                        size={15}
+                        className="icon-bay is-sm"
+                      />
                       <strong className="mono">{formatHost(item.origin)}</strong>
-                      <span className="badge is-warn">{item.actionType}</span>
+                      <span className="badge is-warn">{item.actionType.replaceAll("_", " ")}</span>
                       {expiry && <span className="muted-tag">{expiry}</span>}
                     </div>
                     <p className="pending-reason">
-                      Allow this workflow for {formatClientName(item.clientId)} on {item.profileId}? {item.targetSummary}
+                      Allow this workflow for {formatClientName(item.clientId)} on {profile.name}?{" "}
+                      {item.targetSummary}
                     </p>
                   </div>
 
-                  <div className="pending-row-actions">
-                    <button
-                      type="button"
-                      className="btn-secondary btn-sm"
-                      disabled={isWorking}
-                      onClick={() => void onDecideApproval(item.id, "denied")}
-                    >
-                      Deny
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-primary btn-sm"
-                      disabled={isWorking}
-                      onClick={() => void onDecideApproval(item.id, "approved")}
-                    >
-                      This run only
-                    </button>
-                    {mode==="local" && ["capture_download","upload_file","select","fill"].includes(item.actionType) &&
-                      !item.targetSummary.includes("[redacted]") && !item.targetSummary.includes("@e") &&
-                      <button className="btn-secondary btn-sm" disabled={isWorking}
-                        onClick={()=>void onDecideApproval(item.id,"approved",true)}>Remember this workflow</button>}
-                  </div>
+                  <WorkflowApproval
+                    {...{ item, mode, isWorking, onDecideApproval }}
+                    name={formatClientName(item.clientId)}
+                    profile={[profile.name, deviceName].filter(Boolean).join(" · ")}
+                  />
                 </div>
               );
             })}
@@ -478,8 +429,7 @@ export function ProfilePolicies({
               const resolved = resolvedProposals[item.id];
               const expiry = !resolved ? formatExpiry(item.expiresAt) : "";
               const isScoped = Boolean(item.actionCategory);
-              const wildcardOrigin =
-                !resolved && !isScoped ? deriveWildcardBaseOrigin(item.origin) : null;
+              const wildcardOrigin = !resolved && !isScoped ? deriveWildcardBaseOrigin(item.origin) : null;
               const useWildcard = Boolean(wildcardOrigin && wildcardProposalIds[item.id]);
 
               return (
@@ -497,7 +447,12 @@ export function ProfilePolicies({
                 >
                   <div className="pending-row-info" title={item.reason || undefined}>
                     <div className="site-origin-line">
-                      <SiteFavicon originOrHost={item.origin} mode={mode} size={15} className="icon-bay is-sm" />
+                      <SiteFavicon
+                        originOrHost={item.origin}
+                        mode={mode}
+                        size={15}
+                        className="icon-bay is-sm"
+                      />
                       <strong className="mono">
                         {useWildcard && wildcardOrigin
                           ? formatSiteDisplayHost(wildcardOrigin)
@@ -509,9 +464,7 @@ export function ProfilePolicies({
                           {formatActionCategoryLabel(item.actionCategory)}
                         </span>
                       )}
-                      <span className="badge is-muted">
-                        Requested: {formatTierLabel(item.requestedTier)}
-                      </span>
+                      <span className="badge is-muted">Requested: {formatTierLabel(item.requestedTier)}</span>
                       {expiry && <span className="muted-tag">{expiry}</span>}
                     </div>
                     {wildcardOrigin && (
@@ -572,31 +525,23 @@ export function ProfilePolicies({
           </div>
         )
       ) : isEmptyReviewed ? (
-        <div className="profile-empty-reviewed">
-          <button
-            type="button"
-            className="empty-dashed-cta"
-            onClick={() => onOpenAddSite(profileKey)}
-          >
-            <PortalIcon name="plus" size={14} />
-            <span>Add first site</span>
-          </button>
-        </div>
+        <p className="empty-inline">No site policies yet.</p>
       ) : (
         <div className="site-list" role="list">
           {siteRows.map((row) => {
             const drawerSummary = formatSiteSummary(row);
             const shortExpiry = row.expiresAt && !row.isExpired ? formatShortExpiry(row.expiresAt) : "";
             const fullHost = formatHost(row.origin);
-            const badge = row.isExpired ? { label: "Expired", tone: "danger" }
-              : row.grantedBy === "agent" ? { label: "Agent-added", tone: "warn" }
-              : row.hasCustomRules ? { label: "Custom", tone: "warn" }
-              : authBadgeLabel(row.authState, profile.isProtected);
+            const badge = row.isExpired
+              ? { label: "Expired", tone: "danger" }
+              : row.grantedBy === "agent"
+                ? { label: "Agent-added", tone: "warn" }
+                : row.hasCustomRules
+                  ? { label: "Custom", tone: "warn" }
+                  : authBadgeLabel(row.authState, profile.isProtected);
             const saveState = rowSaveStates[`site:${row.key}`];
             const isExpanded = expandedSiteKey === row.key;
-            const wildcardCandidate = !row.isWildcard
-              ? deriveWildcardBaseOrigin(row.origin)
-              : null;
+            const wildcardCandidate = !row.isWildcard ? deriveWildcardBaseOrigin(row.origin) : null;
             const unwrappedOrigin = row.isWildcard ? unwrapWildcardOrigin(row.origin) : null;
             const drawerClients = hubClients.length > 0 ? hubClients : [];
 
@@ -619,9 +564,9 @@ export function ProfilePolicies({
                     <div className="site-meta">
                       <div className="site-origin-line">
                         <SiteHost host={fullHost} />
-                        {saveState ? renderInlineStatus(saveState) : badge && (
-                          <span className={"badge is-" + badge.tone}>{badge.label}</span>
-                        )}
+                        {saveState
+                          ? renderInlineStatus(saveState)
+                          : badge && <span className={"badge is-" + badge.tone}>{badge.label}</span>}
                       </div>
                       {shortExpiry && (
                         <span className="site-expiry-meta" title={formatExpiry(row.expiresAt!)}>
@@ -643,9 +588,7 @@ export function ProfilePolicies({
                       aria-expanded={isExpanded}
                       aria-label={`Customize ${formatHost(row.origin)}`}
                       title="Customize capabilities, AI clients, and domain scope"
-                      onClick={() =>
-                        setExpandedSiteKey((prev) => (prev === row.key ? null : row.key))
-                      }
+                      onClick={() => setExpandedSiteKey((prev) => (prev === row.key ? null : row.key))}
                     >
                       <PortalIcon name="sliders" size={14} />
                     </button>
@@ -695,35 +638,54 @@ export function ProfilePolicies({
                       )}
                     </div>
                     <div className="customize-section">
-                      <span className="customize-heading">Capabilities</span>
+                      <span className="customize-heading">Detailed capabilities</span>
                       <div className="customize-checks">
                         {CAPABILITY_GROUPS.map((group) => {
-                          const enabled = isCapabilityEnabled(
-                            group,
-                            row.actionRules,
-                            row.interactMode
-                          );
+                          const enabled = isCapabilityEnabled(group, row.actionRules, row.interactMode);
                           return (
-                            <label key={group.id} className="customize-check-item">
-                              <input
-                                type="checkbox"
-                                checked={enabled}
-                                disabled={row.interactMode === "deny"}
-                                onChange={(e) =>
-                                  onCustomizeSite({
-                                    row,
-                                    kind: "capabilities",
-                                    capabilityPatch: buildCapabilityPatch(group, e.target.checked),
-                                  })
-                                }
-                              />
-                              <span>{group.label}</span>
-                            </label>
+                            <Binary
+                              key={group.id}
+                              label={group.label}
+                              on={enabled}
+                              disabled={row.interactMode === "deny" || saveState === "saving"}
+                              change={(v) =>
+                                onCustomizeSite({
+                                  row,
+                                  kind: "capabilities",
+                                  capabilityPatch: buildCapabilityPatch(group, v),
+                                })
+                              }
+                            />
                           );
                         })}
                       </div>
                     </div>
 
+                    <div className="line-row">
+                      <span>Submit &amp; destructive actions</span>
+                      <SegmentedControl
+                        ariaLabel="Submit actions"
+                        size="sm"
+                        disabled={row.interactMode === "deny" || saveState === "saving"}
+                        options={TIER_OPTIONS}
+                        value={
+                          row.actionRules?.submit
+                            ? tierToInteractMode(row.actionRules.submit)
+                            : row.interactMode
+                        }
+                        onChange={(v) =>
+                          onCustomizeSite({
+                            row,
+                            kind: "capabilities",
+                            capabilityPatch: { submit: interactModeToTier(v) },
+                          })
+                        }
+                      />
+                    </div>
+                    <small>
+                      Account deletion and password changes are always blocked. Review background subresources
+                      under Pending.
+                    </small>
                     {drawerClients.length > 0 && (
                       <div className="customize-section">
                         <span className="customize-heading">AI clients</span>
@@ -827,8 +789,7 @@ export function ProfilePolicies({
             {trackerBlocked.length > 0 && (
               <div className="blocked-trackers-footer">
                 <span className="muted-tag">
-                  {trackerBlocked.length}{" "}
-                  {trackerBlocked.length === 1 ? "tracker" : "trackers"} hidden
+                  {trackerBlocked.length} {trackerBlocked.length === 1 ? "tracker" : "trackers"} hidden
                 </span>
                 <button
                   type="button"
@@ -840,8 +801,7 @@ export function ProfilePolicies({
               </div>
             )}
 
-            {showHiddenTrackers &&
-              trackerBlocked.map((item) => renderBlockedRow(item, true))}
+            {showHiddenTrackers && trackerBlocked.map((item) => renderBlockedRow(item, true))}
           </div>
         </details>
       )}

@@ -928,6 +928,7 @@ export class CloudSyncCoordinator {
       lastHealthCheckAt: nowIso,
       autoLaunch: profile.autoLaunch === true,
       stagingEnabled: profile.stagingEnabled === true,
+      isProtected: profile.isProtected === true,
     }));
 
     const blockedOrigins = this.getBlockedOrigins

@@ -3,6 +3,7 @@ import type { CompanionPreset } from "../../src/contracts/presets";
 
 export type PortalMode = "local" | "cloud";
 export type CloudEnvKey = "prod" | "qa";
+export type Navigate=(page:PortalPage,section?:string,device?:string,client?:string)=>void;
 export type PortalPage = "workspace" | "billing" | "privacy" | "account";
 export type ThemeMode = "system" | "light" | "dark";
 export type PermissionTier = "auto" | "ask" | "block";
@@ -100,6 +101,7 @@ export interface PortalNode {
 }
 
 export interface PortalProfile {
+  local?: { unmanaged: boolean; browserKind?: string; fallback?: boolean; consoleErrors: number; networkErrors:number };
   groupSubdomains?:boolean;
   loginOrigin?:string;
   recovery?: { paused: boolean; pending: string | null; origin?: string | null };
@@ -206,6 +208,8 @@ export interface PortalBlockedOrigin {
 }
 
 export interface PortalAuditEvent {
+  nodeId?:string;
+  profileId?:string|null;
   id: string;
   ts: string;
   action: string;
@@ -246,6 +250,13 @@ export interface PortalSnapshot {
 }
 
 export interface ControlState {controls:Controls; revision:number; applied?:number}
+export interface LocalProfileChoice {
+  name: string;
+  userDataDir?: string;
+  profileDirectory?: string;
+  cdpUrl?: string;
+}
+
 export interface PortalAdapter {
   readControls?(node:string):Promise<ControlState | null>;
   saveControls?(node:string,state:ControlState):Promise<unknown>;
@@ -256,10 +267,15 @@ export interface PortalAdapter {
   applyPreset(input: PresetSelection): Promise<void>;
   setPaused(paused: boolean): Promise<void>;
   setTelemetryEnabled(enabled: boolean): Promise<void>;
+  discoverProfiles?(): Promise<LocalProfileChoice[]>;
+  attachProfile?(choice: LocalProfileChoice): Promise<void>;
+  renameProfile?(id:string, name:string): Promise<void>;
+  deleteProfile?(id:string): Promise<void>;
   createProfile?(name: string): Promise<void>;
   createClient?(name: string): Promise<{ token?: string }>;
   setClientScope(clientId: string, scopeMode: ClientScopeMode, nodeId?: string): Promise<void>;
   revokeClient(clientId: string, nodeId?: string): Promise<void>;
+  addReviewedSite(input: ReviewedSite): Promise<void>;
   grantOrigin(params: {
     clientId: string;
     profileId: string;
@@ -328,4 +344,11 @@ export interface PortalAdapter {
     reason?: string;
     pauseDays?: number;
   }): Promise<PortalSubscriptionInfo>;
+}
+
+export interface ReviewedSite {
+  origin: string;
+  interactMode: "deny" | "approve";
+  actionRules: Record<string, PermissionTier>;
+  targets: { nodeId: string; profileId: string; clientId: string }[];
 }

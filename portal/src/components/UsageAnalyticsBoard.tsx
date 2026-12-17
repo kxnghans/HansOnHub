@@ -1,9 +1,7 @@
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { LAUNCH_COMMAND, LAUNCH_COMMAND_LABEL } from "../data/catalog";
 import type { PortalClient, PortalMode, PortalStatusSummary, PortalUsageAnalytics } from "../types";
-import { formatClientAnalyticsLabel, formatHost } from "../utils/workspace";
 import { PortalIcon } from "./Icons";
-import { SiteFavicon } from "./SiteFavicon";
 
 interface UsageAnalyticsBoardProps {
   analytics: PortalUsageAnalytics;
@@ -44,7 +42,6 @@ export function UsageAnalyticsBoard({
   analytics,
   status,
   mode,
-  clients,
   onCopyCommand,
   onOpenWorkspace,
 }: UsageAnalyticsBoardProps) {
@@ -58,8 +55,7 @@ export function UsageAnalyticsBoard({
   const rawMax = daily.reduce((max, d) => Math.max(max, d.currentCalls, d.prevCalls), 0);
   const maxVal = Math.max(4, Math.ceil(rawMax / 4) * 4);
 
-  const pctDelta =
-    prevTotal > 0 ? Math.round(((currTotal - prevTotal) / prevTotal) * 100) : null;
+  const pctDelta = prevTotal > 0 ? Math.round(((currTotal - prevTotal) / prevTotal) * 100) : null;
 
   const deltaLabel = !hasHistogramData
     ? "No cycle calls yet"
@@ -67,13 +63,9 @@ export function UsageAnalyticsBoard({
       ? "New cycle"
       : `${pctDelta >= 0 ? "+" : ""}${pctDelta}% vs prev`;
 
-  const deltaTone = !hasHistogramData
-    ? "muted"
-    : pctDelta !== null && pctDelta < 0
-      ? "muted"
-      : "good";
+  const deltaTone = !hasHistogramData ? "muted" : pctDelta !== null && pctDelta < 0 ? "muted" : "good";
 
-  const activeBucket = selectedDay !== null ? daily[selectedDay] ?? null : null;
+  const activeBucket = selectedDay !== null ? (daily[selectedDay] ?? null) : null;
   const projectedMonthly = Math.round((currTotal / Math.max(1, daily.length)) * 30);
 
   const { autoReads, approvedWrites, blocked } = analytics.decisions;
@@ -86,50 +78,14 @@ export function UsageAnalyticsBoard({
   const slotW = PLOT_W / Math.max(1, daily.length);
   const barW = Math.max(6, Math.floor((slotW - 10) / 2));
 
-  /* Resolve audit client IDs to friendly client names (including revoked clients for historical rows). */
-  const clientNameById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const client of clients) {
-      const name = client.name.trim();
-      if (name) {
-        map.set(client.id, name);
-      }
-    }
-    return map;
-  }, [clients]);
-
-  const { rankedClients, unattributedCalls } = useMemo(() => {
-    const ranked: Array<{ key: string; label: string; rawId: string; calls: number; isUnresolved: boolean }> = [];
-    let unattributed = 0;
-    for (const row of analytics.topClients) {
-      const display = formatClientAnalyticsLabel(row.clientId, clientNameById);
-      if (display.isUnattributed) {
-        unattributed += row.calls;
-      } else {
-        ranked.push({
-          key: row.clientId,
-          label: display.label,
-          rawId: row.clientId,
-          calls: row.calls,
-          isUnresolved: display.isUnresolved,
-        });
-      }
-    }
-    return { rankedClients: ranked, unattributedCalls: unattributed };
-  }, [analytics.topClients, clientNameById]);
-
-  const maxClientCalls = rankedClients.reduce((max, row) => Math.max(max, row.calls), 1);
-  const maxOriginCalls = analytics.topOrigins.reduce((max, row) => Math.max(max, row.calls), 1);
-  const windowTag = `${analytics.days}d`;
-
   return (
     <div className="analytics-stack">
       {!status.telemetryEnabled && (
         <div className="reassurance-banner" role="status">
           <PortalIcon name="shield" size={16} />
           <span>
-            Product telemetry is turned off in Data &amp; Privacy. Your own account usage and gate
-            charts stay private to you.
+            Product telemetry is turned off in Data &amp; Privacy. Your own account usage and gate charts stay
+            private to you.
           </span>
         </div>
       )}
@@ -170,13 +126,7 @@ export function UsageAnalyticsBoard({
                 const labelVal = Math.round(maxVal * ratio);
                 return (
                   <g key={ratio}>
-                    <line
-                      x1={PAD_LEFT}
-                      y1={y}
-                      x2={CHART_W - PAD_RIGHT}
-                      y2={y}
-                      className="chart-grid-line"
-                    />
+                    <line x1={PAD_LEFT} y1={y} x2={CHART_W - PAD_RIGHT} y2={y} className="chart-grid-line" />
                     <text x={PAD_LEFT - 6} y={y + 3} textAnchor="end" className="chart-axis-text">
                       {hasHistogramData ? labelVal : ""}
                     </text>
@@ -226,7 +176,8 @@ export function UsageAnalyticsBoard({
                 }
 
                 const prevH = bucket.prevCalls > 0 ? Math.max(3, (bucket.prevCalls / maxVal) * PLOT_H) : 0;
-                const currH = bucket.currentCalls > 0 ? Math.max(3, (bucket.currentCalls / maxVal) * PLOT_H) : 0;
+                const currH =
+                  bucket.currentCalls > 0 ? Math.max(3, (bucket.currentCalls / maxVal) * PLOT_H) : 0;
 
                 return (
                   <g
@@ -290,7 +241,7 @@ export function UsageAnalyticsBoard({
                 </p>
                 <p className="chart-empty-sub">
                   {mode === "cloud"
-                    ? "Start the daemon on your machine to see daily calls compared side-by-side."
+                    ? "Start HansOnHub on your device to compare daily calls."
                     : "Connect an AI client to see daily browser calls compared across cycles."}
                 </p>
                 <div className="chart-empty-actions">
@@ -325,7 +276,7 @@ export function UsageAnalyticsBoard({
               </div>
             ) : (
               <div className="chart-readout">
-                <span>Hover or focus any day pair to inspect exact delta.</span>
+                <span>Select a day to compare calls.</span>
                 <span className="tabular-nums">
                   Projected pace: ~{projectedMonthly.toLocaleString()} calls / 30d
                 </span>
@@ -337,7 +288,7 @@ export function UsageAnalyticsBoard({
         <article className="panel-card chart-card">
           <div className="chart-head">
             <div>
-              <h3 className="card-title">Safety Gate Decisions</h3>
+              <h3 className="card-title">Gate Decisions</h3>
               <p className="card-sub">Outcomes enforced by your 5-level deny-wins cascade</p>
             </div>
           </div>
@@ -363,7 +314,8 @@ export function UsageAnalyticsBoard({
                         cy="70"
                         r={DONUT_R}
                         className="donut-auto"
-                        strokeDasharray={`${autoLen} ${DONUT_C}`}
+                        strokeDasharray={`${Math.max(0, autoLen - 14)} ${DONUT_C}`}
+                        opacity={autoLen ? 1 : 0}
                         strokeDashoffset={0}
                       />
                     )}
@@ -373,7 +325,8 @@ export function UsageAnalyticsBoard({
                         cy="70"
                         r={DONUT_R}
                         className="donut-approved"
-                        strokeDasharray={`${approvedLen} ${DONUT_C}`}
+                        strokeDasharray={`${Math.max(0, approvedLen - 14)} ${DONUT_C}`}
+                        opacity={approvedLen ? 1 : 0}
                         strokeDashoffset={-autoLen}
                       />
                     )}
@@ -383,7 +336,8 @@ export function UsageAnalyticsBoard({
                         cy="70"
                         r={DONUT_R}
                         className="donut-blocked"
-                        strokeDasharray={`${blockedLen} ${DONUT_C}`}
+                        strokeDasharray={`${Math.max(0, blockedLen - 14)} ${DONUT_C}`}
+                        opacity={blockedLen ? 1 : 0}
                         strokeDashoffset={-(autoLen + approvedLen)}
                       />
                     )}
@@ -411,17 +365,16 @@ export function UsageAnalyticsBoard({
                 </div>
                 <div className="donut-row">
                   <span className="donut-label">
-                    <span className="dot is-warn" aria-hidden="true" />
+                    <span className="dot dot-approved" aria-hidden="true" />
                     <span>Approved writes</span>
                   </span>
                   <strong className="tabular-nums">
-                    {approvedWrites.toLocaleString()} (
-                    {Math.round((approvedWrites / decisionsTotal) * 100)}%)
+                    {approvedWrites.toLocaleString()} ({Math.round((approvedWrites / decisionsTotal) * 100)}%)
                   </strong>
                 </div>
                 <div className="donut-row">
                   <span className="donut-label">
-                    <span className="dot is-danger" aria-hidden="true" />
+                    <span className="dot dot-blocked" aria-hidden="true" />
                     <span>Blocked</span>
                   </span>
                   <strong className="tabular-nums">
@@ -438,90 +391,6 @@ export function UsageAnalyticsBoard({
               </div>
             )}
           </div>
-        </article>
-      </div>
-
-      <div className="analytics-subgrid">
-        <article className="panel-card compact-card">
-          <div className="card-head-inline">
-            <h3 className="card-title">Top AI Clients</h3>
-            <span className="muted-tag">{windowTag}</span>
-          </div>
-          {rankedClients.length === 0 && unattributedCalls === 0 ? (
-            <p className="empty-inline">No AI clients have sent requests in this window.</p>
-          ) : (
-            <>
-              {rankedClients.length > 0 && (
-                <div className="proportion-list">
-                  {rankedClients.map((row) => (
-                    <div key={row.key} className="proportion-row">
-                      <div className="proportion-meta">
-                        <span
-                          className={row.isUnresolved ? "client-analytics-label is-muted" : "client-analytics-label"}
-                          title={row.rawId}
-                        >
-                          {row.label}
-                        </span>
-                        <strong className="tabular-nums">{row.calls.toLocaleString()}</strong>
-                      </div>
-                      <progress
-                        className="proportion-progress"
-                        value={row.calls}
-                        max={maxClientCalls}
-                        aria-hidden="true"
-                      />
-                    </div>
-                  ))}
-                </div>
-              )}
-              {unattributedCalls > 0 && (
-                <div className="analytics-unattributed-foot">
-                  <span>Unattributed activity</span>
-                  <span className="tabular-nums">
-                    {unattributedCalls.toLocaleString()} {unattributedCalls === 1 ? "call" : "calls"}
-                  </span>
-                </div>
-              )}
-            </>
-          )}
-        </article>
-
-        <article className="panel-card compact-card">
-          <div className="card-head-inline">
-            <h3 className="card-title">Top Origins</h3>
-            <span className="muted-tag">{windowTag}</span>
-          </div>
-          {analytics.topOrigins.length === 0 ? (
-            <p className="empty-inline">No site origins have been reached in this window.</p>
-          ) : (
-            <div className="proportion-list">
-              {analytics.topOrigins.map((row) => {
-                const displayHost = formatHost(row.origin);
-                return (
-                  <div key={row.origin} className="proportion-row">
-                    <div className="proportion-meta">
-                      <span className="analytics-origin-label" title={row.origin} aria-label={row.origin}>
-                        <SiteFavicon
-                          originOrHost={row.origin}
-                          mode={mode}
-                          size={14}
-                          className="analytics-origin-favicon"
-                        />
-                        <span className="mono-truncate">{displayHost}</span>
-                      </span>
-                      <strong className="tabular-nums">{row.calls.toLocaleString()}</strong>
-                    </div>
-                    <progress
-                      className="proportion-progress"
-                      value={row.calls}
-                      max={maxOriginCalls}
-                      aria-hidden="true"
-                    />
-                  </div>
-                );
-              })}
-            </div>
-          )}
         </article>
       </div>
     </div>

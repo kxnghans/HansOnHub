@@ -14,6 +14,7 @@ import type {
   AuditDecision,
   AuditLogRecord,
   BlockedOriginSummary,
+  BrowserKind,
   BrowserRuntimeState,
   ClientRecord,
   ClientScopeMode,
@@ -42,6 +43,7 @@ import type {
 } from "./types";
 
 export interface CreateProfileParams {
+  profileDirectory?: string;
   id?: string;
   name: string;
   userDataDir: string;
@@ -117,6 +119,11 @@ export interface AppendAuditParams {
 export interface IStateStore {
   controls?: ControlStore;
   recovery?: Recovery;
+  pinBrowser?(id:string, kind:BrowserKind, browserPath?:string): void;
+  loadBlocked?(since: string): BlockedOriginSummary[];
+  saveBlocked?(entry: BlockedOriginSummary, since: string, cap: number): void;
+  clearBlocked?(filter?: {clientId?: string; profileId?: string; origin?: string}): void;
+  hasCompanion?(parent: OriginPolicyRecord, origin: string, resource: string): boolean;
   close(): void;
 
   // Profiles
@@ -167,7 +174,8 @@ export interface IStateStore {
   getSettings(): NodeSettings;
   setAgentControls?(enabled: boolean, expiresAt: string | null): NodeSettings;
   setHeadlessMode?(enabled: boolean): NodeSettings;
-  applyPolicyPreset(policies: GrantPolicyParams[]): OriginPolicyRecord[];
+  addReviewedSite(policies: GrantPolicyParams[]): void;
+  applyPolicyPreset(policies: GrantPolicyParams[], presetId?: string): OriginPolicyRecord[];
   tryGrantAgentSite?(clientId: string, profileId: string, origin: string): OriginPolicyRecord | null;
   quarantineProposal?(kind: "policy" | "setting", id: string, reason: string): void;
   setTelemetryEnabled(enabled: boolean): NodeSettings;
@@ -241,7 +249,8 @@ export interface IPolicyEvaluator {
     clientId: string,
     profileId: string,
     requestUrl: string,
-    resourceType: NetworkResourceType
+    resourceType: NetworkResourceType,
+    parentUrl?: string
   ): PolicyDecision;
   evaluateInteraction(params: {
     clientId: string;
@@ -300,6 +309,7 @@ export interface IBrowserRuntime {
   ): Promise<InteractResult>;
 
   /** Return recently blocked subresource/companion origins for operator visibility. */
+  localErrors?(profileId: string): {consoleErrors:number; networkErrors:number};
   listBlockedOrigins?(filter?: { clientId?: string; profileId?: string; includeTrackers?: boolean }): BlockedOriginSummary[];
   /** Clear tracked blocked subresource/companion origins matching optional scope filters. */
   clearBlockedOrigins?(filter?: { clientId?: string; profileId?: string; origin?: string }): void;

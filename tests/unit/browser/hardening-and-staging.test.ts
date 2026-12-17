@@ -326,12 +326,19 @@ describe("Browser runtime hardening, selector diagnostics, staging primitives, p
       // Blocked-auth empty SPA shell reports needs_reauth rather than false authenticated.
       const blockedSpaNav = await runtime.navigate(clientId, profileId, `${originA}/blocked-auth-spa`);
       expect(blockedSpaNav.authStatus).toBe("needs_reauth");
+      const shell = await runtime.readPage(clientId, profileId, { includeSnapshot: false });
+      expect(shell.classification).toBe("blocked_companion");
+      // Chromium can report fetch() as Fetch or XHR depending on which interceptor sees it first.
+      expect(shell.blockedResourceTypes?.some((type) => type === "fetch" || type === "xhr")).toBe(true);
+      expect(JSON.stringify(shell)).not.toContain("/auth/session");
       expect(siteBHits).toHaveLength(0);
 
       // CDP Storage.clearDataForOrigin clears HttpOnly cookies for originA.
       await runtime.navigate(clientId, profileId, `${originA}/set-cookie`);
       await runtime.navigate(clientId, profileId, `${originA}/check-cookie`);
       const beforeClear = await runtime.readPage(clientId, profileId, { includeSnapshot: false });
+      expect(beforeClear.classification).toBe("ready");
+      expect(beforeClear.blockedResourceTypes).toBeUndefined();
       expect(beforeClear.text).toContain("COOKIE_PRESENT");
 
       await runtime.clearOriginStorage(profileId, originA);

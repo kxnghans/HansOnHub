@@ -1,3 +1,6 @@
+import { verifiedRead } from "../utils/access";
+import { matchesPolicyOrigin } from "../utils/origin-scope";
+import { siteRules } from "../utils/site-policy";
 import { useState } from "react";
 import { PortalModal } from "./Modals";
 import type { PortalAdapter, PortalSnapshot } from "../types";
@@ -12,43 +15,46 @@ interface Props {
 }
 
 export function SetupWizardModal({ adapter, snapshot, close, connect, refresh }: Props) {
-  const [name, setName] = useState(snapshot.account.displayName);
-  const [username, setUsername] = useState(snapshot.account.username);
-  const [routine, setRoutine] = useState(false);
-  const [host, setHost] = useState("");
+  const [host, setHost] = useState("hansonhub.dev");
   const [clientId, setClient] = useState("");
   const [profileId, setProfile] = useState("");
+  const [checkedProfile, setCheckedProfile] = useState("");
+  const [secure, setSecure] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const clients = snapshot.clients.filter((c) => !c.revokedAt);
-  const client = clients.find((c) => c.id === clientId) ?? clients[0];
+  const clientKey = (c: PortalSnapshot["clients"][number]) => c.nodeId + "::" + c.id;
+  const client = clients.find((c) => clientKey(c) === clientId) ?? clients[0];
   const profiles = snapshot.profiles.filter((p) => p.nodeId === client?.nodeId && !p.isProtected);
   const profile = profiles.find((p) => p.id === profileId) ?? profiles[0];
-  const [task, setTask] = useState<{ origin: string; start: number }>();
+  const selectedKey = profile ? profile.nodeId + "::" + profile.id : "";
+  const needsCheck = !!profile && profile.isProtected === undefined && selectedKey !== checkedProfile;
+  const [task, setTask] = useState<{
+    origin: string;
+    start: number;
+    client: string;
+    profile: string;
+    node?: string;
+  }>();
   const complete =
     task &&
+    client?.id === task.client &&
+    profile?.id === task.profile &&
+    client.nodeId === task.node &&
     snapshot.audit.some(
       (a) =>
         a.origin === task.origin &&
         a.clientId === client?.id &&
+        a.profileId === profile?.id &&
+        (adapter.mode === "local" || a.nodeId === client?.nodeId) &&
         Date.parse(a.ts) >= task.start &&
-        a.decision === "allow" &&
-        (a.action === "mcp.read_page" || a.action.startsWith("mcp.interact.")),
+        verifiedRead(a)
     );
   const submit = async () => {
+    if (needsCheck) return;
     setBusy(true);
     setError("");
     try {
-      if (adapter.updateAccountProfile)
-        await adapter.updateAccountProfile({
-          displayName: name.trim(),
-          username: username.replace(/^@/, "").trim(),
-        });
-      else
-        localStorage.setItem(
-          "hansonhub.operator",
-          JSON.stringify({ displayName: name.trim(), username: username.trim() }),
-        );
       if (!client) {
         connect();
         return;
@@ -59,17 +65,19 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, refresh }:
         return;
       }
       const site = normalizeSiteOriginInput(host);
-      if (!site.ok || site.isWildcard) throw new Error("Enter one exact site.");
+      if (!site.ok || site.isWildcard || !site.origin.startsWith("https://"))
+        throw new Error("Enter one exact HTTPS site.");
       if (
         snapshot.policies.some(
           (p) =>
             p.nodeId === profile.nodeId &&
             p.clientId === client.id &&
             p.profileId === profile.id &&
-            p.origin === site.origin,
+            !p.revokedAt &&
+            matchesPolicyOrigin(p.origin, site.origin)
         )
       ) {
-        throw new Error("This site already has a rule. Review it in the workspace.");
+        throw new Error("This site already has a policy. Review it in the workspace.");
       }
       await adapter.grantOrigin({
         clientId: client.id,
@@ -77,22 +85,15 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, refresh }:
         nodeId: profile.nodeId,
         origin: site.origin,
         interactMode: "approve",
-        ...(!routine
-          ? {
-              actionRules: {
-                click: "block",
-                press: "block",
-                fill: "block",
-                select: "block",
-                submit: "block",
-                dialog: "block",
-                upload: "block",
-                download: "block",
-              },
-            }
-          : {}),
+        actionRules: siteRules(false, false),
       });
-      setTask({ origin: site.origin, start: Date.now() });
+      setTask({
+        origin: site.origin,
+        start: Date.now(),
+        client: client.id,
+        profile: profile.id,
+        node: client.nodeId,
+      });
       await refresh();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not save setup.");
@@ -101,51 +102,40 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, refresh }:
     }
   };
   return (
-    <PortalModal open title="Your first task" icon="globe" onClose={close}>
+    <PortalModal open title={complete ? "Read verified" : "Run your first task"} icon="globe" onClose={close}>
       <div className="modal-body">
         {!task ? (
           <>
-            <strong>Operator Pass</strong>
-            <div className="control-fields">
-              <label>
-                Display name
-                <input className="select-input" value={name} onChange={(e) => setName(e.target.value)} />
-              </label>
-              <label>
-                @username
-                <input
-                  className="select-input"
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                />
-              </label>
+            <p>Pair a device, connect an AI client, and try a read-only task.</p>
+            <div className="line-row">
+              1 · Pair device{" "}
+              <strong>
+                {(snapshot.nodes.find((n) => n.id === client?.nodeId) ?? snapshot.nodes[0])?.name ??
+                  "Pending"}
+              </strong>
             </div>
-            <label>
-              Starting permissions
-              <select
-                className="select-input"
-                value={routine ? "routine" : "read"}
-                onChange={(e) => setRoutine(e.target.value === "routine")}
-              >
-                <option value="read">Read only</option>
-                <option value="routine">Approved routine</option>
-              </select>
-            </label>
-            <p>
-              {routine
-                ? "Review writes before they run. Remember only the actions you approve."
-                : "Your agent can read this site. Writes stay blocked."}
-            </p>
+            {!snapshot.nodes.length && <code>hansonhub login; hansonhub up</code>}
+            <div className="line-row">
+              2 · Connect an AI client <strong>{client?.name ?? "Pending"}</strong>
+            </div>
+            <strong>{secure ? "Secure read · Optional" : "3 · Try a read-only task"}</strong>
+            {secure && (
+              <p>
+                Use a signed-in session on the paired device. If sign-in is required, take over in the local
+                portal.
+              </p>
+            )}
+            <p>The client can read the page. Writes and files stay blocked.</p>
             {client && (
               <label>
-                Agent
+                AI client
                 <select
                   className="select-input"
-                  value={client.id}
+                  value={clientKey(client)}
                   onChange={(e) => setClient(e.target.value)}
                 >
                   {clients.map((c) => (
-                    <option key={c.id} value={c.id}>
+                    <option key={clientKey(c)} value={clientKey(c)}>
                       {c.name}
                     </option>
                   ))}
@@ -179,25 +169,66 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, refresh }:
                 </label>
               </>
             )}
+            {profile && profile.isProtected === undefined && (
+              <label className="inline-toggle">
+                <input
+                  type="checkbox"
+                  checked={!needsCheck}
+                  onChange={(e) => setCheckedProfile(e.target.checked ? selectedKey : "")}
+                />
+                I checked that this profile is unprotected on the device.
+              </label>
+            )}
             <button
               className="btn-primary"
-              disabled={busy || !name.trim() || !username.trim() || (!!client && !profile && !adapter.createProfile)}
+              disabled={busy || needsCheck || (!!client && !profile && !adapter.createProfile)}
               onClick={submit}
             >
               {!client
-                ? "Connect one agent"
+                ? "Connect an AI client"
                 : profile
-                  ? "Allow this site"
+                  ? "Prepare test read"
                   : adapter.createProfile
                     ? "Create personal profile"
-                    : "Pair a node first"}
+                    : "Pair a device first"}
             </button>
           </>
         ) : (
           <>
-            <p>
-              Ask {client?.name} to open {task.origin} and summarize the page.
-            </p>
+            {complete ? (
+              <>
+                <strong>{task.origin}</strong>
+                <div className="line-row">
+                  Read &amp; navigate <span>Allowed</span>
+                </div>
+                <div className="line-row">
+                  Writes <span>Blocked</span>
+                </div>
+                <div className="line-row">
+                  Files &amp; staging <span>Blocked</span>
+                </div>
+                <details>
+                  <summary>View details</summary>
+                  {snapshot.nodes.find((n) => n.id === task.node)?.name} · {profile?.name} · {client?.name}
+                </details>
+                {task.origin === "https://hansonhub.dev" && (
+                  <button
+                    className="btn-secondary"
+                    onClick={() => {
+                      setSecure(true);
+                      setHost("");
+                      setTask(undefined);
+                    }}
+                  >
+                    Try a secure read
+                  </button>
+                )}
+              </>
+            ) : (
+              <p>
+                Ask {client?.name} to open {task.origin} and summarize the page.
+              </p>
+            )}
             <button className="btn-primary" onClick={complete ? close : () => void refresh()}>
               {complete ? "Finish setup" : "Check task progress"}
             </button>
@@ -205,7 +236,7 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, refresh }:
         )}
         {error && <div role="alert">{error}</div>}
         <button className="btn-secondary" onClick={close}>
-          Open workspace
+          {secure ? "Skip & finish" : "Open workspace"}
         </button>
       </div>
     </PortalModal>

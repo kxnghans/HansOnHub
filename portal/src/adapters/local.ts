@@ -93,6 +93,11 @@ export class LocalDaemonAdapter implements PortalAdapter {
           running?: boolean;
           groupSubdomains?:boolean;
           loginOrigin?:string;
+          unmanaged?:boolean;
+          browserKind?:string;
+          fallback?:boolean;
+          consoleErrors?:number;
+          networkErrors?:number;
           recovery?: PortalProfile["recovery"];
           browserRunning?: boolean;
           autoLaunch?: boolean;
@@ -126,6 +131,8 @@ export class LocalDaemonAdapter implements PortalAdapter {
       name: p.name,
       groupSubdomains:p.groupSubdomains,
       loginOrigin:p.loginOrigin,
+      local:{unmanaged:!!p.unmanaged, browserKind:p.browserKind, fallback:p.fallback,
+        consoleErrors:p.consoleErrors ?? 0, networkErrors:p.networkErrors ?? 0},
       recovery:p.recovery,
       healthStatus: p.recovery?.paused ? "waiting_for_login" : p.running || p.browserRunning ? "authenticated" : "browser_stopped",
       isProtected: p.isProtected,
@@ -149,7 +156,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
       .filter((policy) => !policy.revokedAt && activeClientIds.has(policy.clientId))
       .map((policy) => ({ ...policy, nodeId: "local-node" }));
 
-    const audit = auditRes.auditLogs ?? [];
+    const audit = (auditRes.auditLogs ?? []).map((event) => ({ ...event, nodeId: "local-node" }));
     this.lastKnownProfileIds = profiles.map((p) => p.id);
 
     const hubControls: PortalHubControls = {
@@ -200,11 +207,11 @@ export class LocalDaemonAdapter implements PortalAdapter {
       nodes: [
         {
           id: "local-node",
-          name: "This Machine (Guest Mode)",
+          name: "This device (Guest Mode)",
           platform: "local",
           daemonVersion: statusRes.version,
           status: statusRes.settings?.paused ? "paused" : "online",
-          transport: "Local Loopback",
+          transport: "local",
           lastSeenAt: new Date().toISOString(),
           keepAwake: statusRes.settings?.keepAwake === true,
         },
@@ -242,6 +249,23 @@ export class LocalDaemonAdapter implements PortalAdapter {
     });
   }
 
+  public async discoverProfiles() {
+    const {profiles} = await localFetch<{profiles: import("../types").LocalProfileChoice[]}>("/api/profiles/discover");
+    return profiles;
+  }
+
+  public async attachProfile(choice: import("../types").LocalProfileChoice) {
+    await localFetch("/api/profiles/attach", {method:"POST", body:JSON.stringify({...choice, isProtected:true})});
+  }
+
+  public async renameProfile(id:string, name:string) {
+    await localFetch("/api/profiles/" + encodeURIComponent(id), {method:"PATCH", body:JSON.stringify({name})});
+  }
+
+  public async deleteProfile(id:string) {
+    await localFetch("/api/profiles/" + encodeURIComponent(id), {method:"DELETE"});
+  }
+
   public async createProfile(name: string): Promise<void> {
     await localFetch("/api/profiles", {
       method: "POST",
@@ -255,6 +279,10 @@ export class LocalDaemonAdapter implements PortalAdapter {
       body: JSON.stringify({ name }),
     });
     return { token: res.token };
+  }
+
+  public async updateAccountProfile(input: { displayName: string; username: string }): Promise<void> {
+    localStorage.setItem("hansonhub.operator", JSON.stringify(input));
   }
 
   public async setClientScope(clientId: string, scopeMode: ClientScopeMode): Promise<void> {
@@ -281,9 +309,14 @@ export class LocalDaemonAdapter implements PortalAdapter {
       method: "POST",
       body: JSON.stringify({
         clientIds, profileId, presetId: preset.id, interactMode,
-        readAllowed: interactMode !== "deny", companionInteractMode: interactMode,
+        readAllowed: true, companionInteractMode: "deny",
       }),
     });
+  }
+
+  public async addReviewedSite(input: import("../types").ReviewedSite) {
+    if (input.targets.some((target) => target.nodeId !== "local-node")) throw new Error("Select this device.");
+    await localFetch("/api/policies/add-site", { method: "POST", body: JSON.stringify(input) });
   }
 
   public async grantOrigin(params: {

@@ -50,6 +50,7 @@ export type ParsedCliCommand =
   | { command: "status"; port?: number; json: boolean }
   | { command: "stop"; port?: number; withBrowsers?: boolean }
   | { command: "profile"; subcommand: "list"; port?: number; json: boolean }
+  | { command: "profile"; subcommand: "sign-in"; profileId: string; port?: number; finish: boolean }
   | {
       command: "profile";
       subcommand: "create";
@@ -64,9 +65,11 @@ export type ParsedCliCommand =
       profileId: string;
       headless: boolean;
       initialUrl?: string;
+      browserPath?: string;
       port?: number;
       json: boolean;
     }
+  | { command: "profile"; subcommand: "rename"; profileId: string; name: string; port?: number; json:boolean }
   | { command: "profile"; subcommand: "stop"; profileId: string; port?: number; json: boolean }
   | { command: "profile"; subcommand: "status"; profileId: string; port?: number; json: boolean }
   | { command: "profile"; subcommand: "delete"; profileId: string; port?: number; json: boolean }
@@ -77,6 +80,7 @@ export type ParsedCliCommand =
       name: string;
       cdpUrl?: string;
       userDataDir?: string;
+      profileDirectory?: string;
       port?: number;
       json: boolean;
     }
@@ -524,6 +528,25 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
   const subRest = rest.slice(1);
 
   switch (subcommand) {
+    case "rename": {
+      const {positionals, flags} = extractArgs(subRest, {
+        valueFlags:new Set(["--port"]), booleanFlags:new Set(["--json"]),
+      });
+      requireExactPositionals(positionals, 2, "hansonhub profile rename <id> <name>");
+      return {command:"profile", subcommand:"rename", profileId:parseProfileId(positionals[0] ?? ""),
+        name:parseDisplayName(positionals[1] ?? "", "profile name"), port:parseOptionalPort(flags), json:getBooleanFlag(flags,"--json")};
+    }
+    case "sign-in": {
+      const { positionals, flags } = extractArgs(subRest, {
+        valueFlags: new Set(["--port"]),
+        booleanFlags: new Set(["--finish"]),
+      });
+      requireExactPositionals(positionals, 1, "hansonhub profile sign-in <id> [--finish]");
+      return {
+        command: "profile", subcommand: "sign-in", profileId: parseProfileId(positionals[0] ?? ""),
+        port: parseOptionalPort(flags), finish: getBooleanFlag(flags, "--finish"),
+      };
+    }
     case "list": {
       const { positionals, flags } = extractArgs(subRest, {
         valueFlags: new Set(["--port"]),
@@ -558,10 +581,10 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
 
     case "launch": {
       const { positionals, flags } = extractArgs(subRest, {
-        valueFlags: new Set(["--port", "--url"]),
+        valueFlags: new Set(["--port", "--url", "--browser-path"]),
         booleanFlags: new Set(["--headless", "--json"]),
       });
-      requireExactPositionals(positionals, 1, "hansonhub profile launch <id> [--headless]");
+      requireExactPositionals(positionals, 1, "hansonhub profile launch <id> [--browser-path <absolute-path>] [--headless]");
       const profileId = parseProfileId(positionals[0] ?? "");
       const rawUrl = getStringFlag(flags, "--url");
       let initialUrl: string | undefined;
@@ -578,6 +601,7 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
         profileId,
         headless: getBooleanFlag(flags, "--headless"),
         initialUrl,
+        browserPath: getStringFlag(flags, "--browser-path"),
         port: parseOptionalPort(flags),
         json: getBooleanFlag(flags, "--json"),
       };
@@ -630,13 +654,13 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
 
     case "attach": {
       const { positionals, flags } = extractArgs(subRest, {
-        valueFlags: new Set(["--name", "--cdp", "--user-data-dir", "--port"]),
+        valueFlags: new Set(["--name", "--cdp", "--user-data-dir", "--profile-directory", "--port"]),
         booleanFlags: new Set(["--json"]),
       });
       requireExactPositionals(
         positionals,
         1,
-        "hansonhub profile attach <id> --name <name> [--cdp <url> | --user-data-dir <path>]"
+        "hansonhub profile attach <id> --name <name> [--cdp <url> | --user-data-dir <path> [--profile-directory <name>]]"
       );
       const profileId = parseProfileId(positionals[0] ?? "");
       const rawName = getStringFlag(flags, "--name");
@@ -682,6 +706,7 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
         profileId,
         name,
         ...(cdpUrl !== undefined ? { cdpUrl } : {}),
+        profileDirectory: getStringFlag(flags, "--profile-directory"),
         ...(rawUserDataDir ? { userDataDir: rawUserDataDir } : {}),
         port: parseOptionalPort(flags),
         json: getBooleanFlag(flags, "--json"),
@@ -1305,9 +1330,11 @@ export function formatHelp(): string {
     "",
     "Profiles:",
     "  hansonhub profile list [--json]                  List profiles",
+    "  hansonhub profile rename <id> <name>             Change the display name",
+    "  hansonhub profile sign-in <id> [--finish]        Sign in to the mapped Google account on this device",
     "  hansonhub profile create <id> [--name <name>]    Create a browser profile",
-    "  hansonhub profile attach <id> --name <name> [--cdp <url> | --user-data-dir <path>]",
-    "  hansonhub profile launch <id> [--headless] [--url <url>]  Launch or reattach a browser",
+    "  hansonhub profile attach <id> --name <name> [--cdp <url> | --user-data-dir <path> [--profile-directory <name>]]",
+    "  hansonhub profile launch <id> [--browser-path <absolute-path>] [--headless] [--url <url>]  Launch or reattach a browser",
     "  hansonhub profile stop <id>                      Stop the profile's browser",
     "  hansonhub profile status <id> [--json]           Show profile status",
     "  hansonhub profile clear-cookies <id> --origin <origin> [--json]",

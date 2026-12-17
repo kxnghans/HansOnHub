@@ -53,6 +53,17 @@ const SILENT_TRACKER_SUFFIXES: readonly string[] = [
   "ogads-pa.clients6.google.com",
   "collector.github.com",
   "csp.withgoogle.com",
+  "analytics.yahoo.com",
+  "gemini.yahoo.com",
+  "log.pinterest.com",
+  "bat.bing.com",
+  "snap.licdn.com",
+  "stats.g.doubleclick.net",
+  "cdn.usefathom.com",
+  "cdn.heapanalytics.com",
+  "api-js.mixpanel.com",
+  "px.ads.linkedin.com",
+  "browser-intake-datadoghq.com",
 ];
 
 /** Return true when `originOrUrl` belongs to a known ad/analytics/telemetry tracker domain. */
@@ -110,6 +121,8 @@ export function canonicalizeCompanionOrigin(rawUrl: string): string | null {
  */
 export class BlockedOriginTracker {
   private readonly store?: IStateStore;
+  private readonly ttl = 24 * 60 * 60 * 1000;
+  private readonly clock: () => number;
   private readonly maxEntries: number;
   private readonly auditCooldownMs: number;
   private readonly entries = new Map<string, TrackedBlockedOrigin>();
@@ -119,14 +132,22 @@ export class BlockedOriginTracker {
   constructor(options: {
     store?: IStateStore;
     maxEntries?: number;
+    clock?: () => number;
     auditCooldownMs?: number;
   } = {}) {
     this.store = options.store;
+    this.clock = options.clock ?? Date.now;
     this.maxEntries = Math.max(1, options.maxEntries ?? DEFAULT_MAX_BLOCKED_ORIGINS);
     this.auditCooldownMs = Math.max(
       0,
       options.auditCooldownMs ?? DEFAULT_SUBRESOURCE_AUDIT_COOLDOWN_MS
     );
+    const since = new Date(this.clock() - this.ttl).toISOString();
+    for (const row of this.store?.loadBlocked?.(since).slice(-this.maxEntries) ?? []) {
+      this.entries.set([row.clientId, row.profileId, row.origin].join(":"), {
+        ...row, resourceTypes: new Set(row.resourceTypes),
+      });
+    }
   }
 
   public record(params: {
@@ -146,7 +167,7 @@ export class BlockedOriginTracker {
     const bucket = isTracker ? this.trackerEntries : this.entries;
     const cap = isTracker ? DEFAULT_MAX_HIDDEN_TRACKERS : this.maxEntries;
 
-    const nowMs = params.nowMs ?? Date.now();
+    const nowMs = params.nowMs ?? this.clock();
     const lastSeenAt = new Date(nowMs).toISOString();
     const key = `${params.clientId}:${params.profileId}:${origin}`;
     const existing = bucket.get(key);
@@ -185,7 +206,7 @@ export class BlockedOriginTracker {
       this.maybeAppendAudit(key, params.clientId, params.profileId, origin, nowMs);
     }
 
-    return {
+    const summary = {
       clientId: entry.clientId,
       profileId: entry.profileId,
       origin: entry.origin,
@@ -194,6 +215,8 @@ export class BlockedOriginTracker {
       lastSeenAt: entry.lastSeenAt,
       ...(isTracker ? { isTracker: true } : {}),
     };
+    if (!isTracker) this.store?.saveBlocked?.(summary, new Date(nowMs - this.ttl).toISOString(), this.maxEntries);
+    return summary;
   }
 
   public list(filter?: {
@@ -202,8 +225,15 @@ export class BlockedOriginTracker {
     includeTrackers?: boolean;
   }): BlockedOriginSummary[] {
     const results: BlockedOriginSummary[] = [];
+    const cutoff = this.clock() - this.ttl;
     const appendFrom = (map: Map<string, TrackedBlockedOrigin>, isTracker: boolean) => {
-      for (const entry of map.values()) {
+      for (const [key, entry] of map) {
+        if (Date.parse(entry.lastSeenAt) < cutoff) {
+          map.delete(key);
+          this.lastAuditAtByKey.delete(key);
+          if (!isTracker) this.store?.clearBlocked?.(entry);
+          continue;
+        }
         if (filter?.clientId && entry.clientId !== filter.clientId) {
           continue;
         }
@@ -232,6 +262,7 @@ export class BlockedOriginTracker {
   public clear(filter?: { clientId?: string; profileId?: string; origin?: string }): void {
     const hasFilter = Boolean(filter?.clientId || filter?.profileId || filter?.origin);
     if (!hasFilter) {
+      this.store?.clearBlocked?.();
       this.entries.clear();
       this.trackerEntries.clear();
       this.lastAuditAtByKey.clear();
@@ -242,6 +273,7 @@ export class BlockedOriginTracker {
       ? (canonicalizeCompanionOrigin(filter.origin) ?? filter.origin)
       : undefined;
 
+    this.store?.clearBlocked?.({ ...filter, origin: normalizedOrigin });
     for (const map of [this.entries, this.trackerEntries]) {
       for (const [key, entry] of map.entries()) {
         if (filter?.clientId && entry.clientId !== filter.clientId) {
@@ -823,7 +855,8 @@ export class PagePolicyInterceptor {
    */
   public evaluateRequest(
     requestUrl: string,
-    resourceType: NetworkResourceType
+    resourceType: NetworkResourceType,
+    parentUrl?: string
   ): { allowed: boolean; origin: string | null; reasonCode: string } {
     if (isBlankUrl(requestUrl)) {
       return { allowed: true, origin: null, reasonCode: "BLANK_ALLOWED" };
@@ -833,7 +866,7 @@ export class PagePolicyInterceptor {
       this.clientId,
       this.profileId,
       requestUrl,
-      resourceType
+      resourceType, parentUrl
     );
 
     if (!decision.allowed) {
@@ -1141,7 +1174,8 @@ export class PagePolicyInterceptor {
 
     const isSubFrame = Boolean(mainFrameId && event.frameId && event.frameId !== mainFrameId);
     const resourceType = mapCdpResourceType(event.resourceType, isSubFrame);
-    const check = this.evaluateRequest(event.request.url, resourceType);
+    const check = this.evaluateRequest(event.request.url, resourceType,
+      !isSubFrame && event.frameId && mainFrameId ? (closeOnBlockPage ?? this.page).url() : undefined);
 
     try {
       if (check.allowed) {
@@ -1814,7 +1848,8 @@ export class ContextPolicyCoordinator {
       return;
     }
 
-    const check = owner.evaluateRequest(requestUrl, resourceType);
+    const parentUrl = !isSubFrame ? reqPage?.url() : undefined;
+    const check = owner.evaluateRequest(requestUrl, resourceType, parentUrl);
     if (!check.allowed) {
       await route.abort("blockedbyclient").catch(() => {});
       if (reqPage && !this.ownedPages.has(reqPage) && !reqPage.isClosed()) {
@@ -1863,7 +1898,7 @@ export class ContextPolicyCoordinator {
             await route.abort("blockedbyclient").catch(() => {});
             return;
           }
-          const hopCheck = owner.evaluateRequest(resolvedLocation, resourceType);
+          const hopCheck = owner.evaluateRequest(resolvedLocation, resourceType, parentUrl);
           if (!hopCheck.allowed) {
             await route.abort("blockedbyclient").catch(() => {});
             return;

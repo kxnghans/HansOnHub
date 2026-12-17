@@ -2111,21 +2111,21 @@ summary:focus-visible,
   fill: none;
   stroke: var(--good);
   stroke-width: 12;
-  stroke-linecap: butt;
+  stroke-linecap: round;
 }
 
 .donut-approved {
   fill: none;
   stroke: var(--warm);
   stroke-width: 12;
-  stroke-linecap: butt;
+  stroke-linecap: round;
 }
 
 .donut-blocked {
   fill: none;
   stroke: var(--danger);
   stroke-width: 12;
-  stroke-linecap: butt;
+  stroke-linecap: round;
 }
 
 .donut-center {
@@ -2984,7 +2984,7 @@ summary:focus-visible,
   max-width: 500px;
   max-height: 90vh;
   overflow-y: auto;
-  background: var(--drawer-bg);
+  background: var(--surface);
   border: 1px solid var(--line-strong);
   border-radius: 16px;
   box-shadow: var(--shadow-md), var(--specular-inset);
@@ -3517,7 +3517,7 @@ summary:focus-visible,
   }
 
   .audit-origin {
-    display: none;
+    min-width: 0;
   }
 
   .search-well {
@@ -5082,7 +5082,7 @@ summary:focus-visible,
   position: relative;
   display: flex;
   align-items: center;
-  width: 200px;
+  width: 222px;
   min-height: 34px;
   padding-inline: 10px 8px;
   gap: 7px;
@@ -5780,3 +5780,506 @@ summary:focus-visible,
 .impact-option {display:inline-flex;align-items:center;gap:8px;min-height:44px;cursor:pointer}
 .impact-option input {width:20px;height:20px}
 @media (max-width: 600px) {button.pass-edit-link {min-height:44px}}
+
+/* Shared portal surfaces. Keep light theme legible when following the OS. */
+.portal-main {
+  max-width: 960px;
+}
+.portal-main [id] {
+  scroll-margin-top: calc(var(--header-h) + 24px);
+}
+.hoh-hero-grid {
+  background-color: var(--surface);
+  background-image:
+    radial-gradient(var(--line) 0.8px, transparent 0.9px),
+    radial-gradient(ellipse at 90% 0%, color-mix(in srgb, var(--accent) 8%, transparent), transparent 65%);
+  background-size:
+    14px 14px,
+    100% 100%;
+}
+.line-row,
+.plan-lock,
+.pass-links,
+.switch-set,
+.profile-chips,
+.portal-foot nav {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.line-row {
+  justify-content: space-between;
+  min-height: 42px;
+  min-width: 0;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.line-row > * {
+  min-width: 0;
+}
+.line-row > small,
+.person small,
+.portal-foot,
+.modal-body p,
+.modal-body small,
+.connection small,
+.panel-card .line-row > span:not(.avatar-neutral, .badge) {
+  color: var(--ink-muted);
+}
+.line-row + .line-row,
+.connection,
+.policy-group,
+.scoped-controls,
+.portal-foot {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+.person {
+  flex: 1;
+  min-width: 0;
+}
+.person > * {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.person small {
+  margin-top: 5px;
+}
+.line-row button,
+.link-action,
+.plan-head,
+.pass-links button,
+.switch-set button {
+  cursor: pointer;
+  font: inherit;
+}
+.link-action,
+.plan-head,
+.pass-links button,
+.switch-set button {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: inherit;
+}
+.link-action,
+.pass-links b {
+  color: var(--accent);
+  font-weight: 600;
+}
+.plan-lock {
+  font-size: 14px;
+  gap: 7px;
+}
+.chip-four {
+  display: grid;
+  grid-template-columns: repeat(2, 7px);
+  gap: 2px;
+}
+.chip-four i {
+  height: 7px;
+  background: var(--ink-muted);
+  border-radius: 2px;
+}
+.avatar-neutral,
+.override-count {
+  display: inline-grid;
+  place-items: center;
+  background: var(--surface-hover);
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+  color: var(--ink);
+  font-weight: 600;
+}
+.avatar-neutral {
+  width: 42px;
+  height: 42px;
+  flex: none;
+}
+.override-count {
+  width: 21px;
+  height: 21px;
+  font-size: 12px;
+}
+.override-count.active,
+.amber {
+  color: var(--warm);
+}
+.override-count.active {
+  background: var(--warm-wash);
+}
+.identity-pass {
+  gap: 10px;
+  padding: 18px 18px 0;
+  overflow: hidden;
+}
+.identity-pass .btn-secondary {
+  border-radius: 24px;
+  font-size: 12px;
+}
+.identity-pass table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  background: var(--table-bg, var(--surface-alt));
+  font: 13px var(--font-mono);
+  border-radius: 10px;
+}
+.identity-pass :is(th, td) {
+  text-align: center;
+  height: 40px;
+  font-weight: 500;
+}
+.identity-pass th svg {
+  vertical-align: middle;
+  color: var(--ink-muted);
+}
+.identity-pass tr + tr {
+  border-top: 1px solid var(--table-line, var(--line));
+}
+.pass-links {
+  margin: 0 -18px;
+  border-top: 1px solid var(--line);
+  gap: 0;
+}
+.pass-links button {
+  flex: 1;
+  font-size: 14px;
+  padding: 15px 0;
+}
+.pass-links button + button {
+  border-left: 1px solid var(--line);
+}
+.pass-links b {
+  margin-left: 6px;
+}
+.scope-fields {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin: 12px 0;
+}
+.scope-fields label,
+.scope-fields select {
+  min-width: 0;
+  width: 100%;
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+}
+.switch-set {
+  background: var(--well-bg);
+  border: 1px solid var(--line-strong);
+  padding: 3px;
+  border-radius: 10px;
+  gap: 2px;
+  flex-shrink: 0;
+  max-width: 100%;
+}
+.switch-set button {
+  min-height: 32px;
+  flex: 1 1 auto;
+  color: var(--ink-muted);
+  border-radius: 7px;
+  font-size: 13px;
+  padding: 5px 11px;
+}
+.switch-set [aria-pressed="true"] {
+  background: var(--surface-hover);
+  box-shadow: var(--specular-inset);
+  color: var(--accent);
+}
+.switch-set button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.scoped-controls {
+  gap: 6px;
+}
+.scoped-controls h2 {
+  margin: 6px 0;
+}
+.connection {
+  padding-block: 12px;
+}
+.connection summary,
+summary {
+  cursor: pointer;
+}
+.connection summary.line-row {
+  list-style: none;
+}
+.connection summary.line-row::-webkit-details-marker {
+  display: none;
+}
+.connection select {
+  max-width: 65%;
+}
+.profile-chips {
+  flex-wrap: wrap;
+}
+.profile-chips span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: var(--surface-alt);
+  border: 1px solid var(--line);
+  padding: 6px 10px;
+  border-radius: 16px;
+  font-size: 12px;
+}
+.policy-group {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.policy-group .customize-checks:has(.line-row) {
+  display: block;
+}
+.info-card .form-actions button,
+.plan-head {
+  width: 100%;
+}
+.plan-head strong {
+  flex: 1;
+  text-align: left;
+}
+.portal-foot {
+  text-align: center;
+  font-size: 13px;
+  line-height: 1.6;
+  padding: 26px 12px 36px;
+}
+.portal-foot p {
+  margin: 0;
+}
+.portal-foot nav {
+  justify-content: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin: 12px auto;
+}
+.portal-foot a {
+  color: inherit;
+  text-decoration: none;
+}
+.portal-foot a:hover {
+  color: var(--accent);
+}
+.modal-body {
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+.modal-body p,
+.modal-body h3 {
+  margin: 0;
+}
+.modal-body .line-row {
+  padding-top: 0;
+}
+.donut-approved {
+  stroke: var(--ink);
+}
+.donut-blocked {
+  stroke: var(--ink-muted);
+}
+.toggle-switch.is-on {
+  background: var(--accent);
+}
+.toggle-switch.is-on .toggle-thumb {
+  background: var(--accent-ink);
+}
+@media (max-width: 600px) {
+  .portal-main {
+    padding: 16px 12px 24px;
+  }
+  .page-stack {
+    gap: 14px;
+  }
+  .panel-card {
+    padding: 16px;
+    border-radius: 16px;
+  }
+  .identity-pass {
+    padding: 12px 16px 0;
+  }
+  .switch-set button,
+  .scoped-controls .switch-set button {
+    padding: 5px 9px;
+    min-height: 36px;
+    font-size: 12px;
+  }
+  .line-row {
+    font-size: 13px;
+    gap: 7px;
+  }
+  .line-row:has(> .switch-set) {
+    flex-wrap: wrap;
+  }
+  .portal-foot nav {
+    gap: 10px;
+  }
+  .portal-foot {
+    font-size: 12px;
+  }
+  .modal-card {
+    padding: 16px 16px max(16px, env(safe-area-inset-bottom));
+  }
+  .modal-body {
+    gap: 10px;
+  }
+  .plan-lock {
+    font-size: 13px;
+  }
+}
+
+@media (max-width: 380px) {
+  .portal-brand-name {
+    display: none;
+  }
+  .portal-header-right {
+    flex-shrink: 0;
+  }
+  .pass-links button {
+    font-size: 13px;
+  }
+  .line-row:has(> select) {
+    flex-wrap: wrap;
+  }
+}
+.modal-card {
+  overscroll-behavior: contain;
+}
+body:has(.modal-backdrop) {
+  overflow: hidden;
+}
+.scope-fields select {
+  min-height: 42px;
+}
+.site-review {
+  padding: 12px;
+  background: var(--well-bg);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.site-review details {
+  margin-block: 8px;
+}
+.site-review summary {
+  font-size: 13px;
+}
+.site-review .line-row span {
+  text-align: right;
+}
+.audit-list .audit-row {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+}
+.seg-pill-track:is([data-active-tone="approve"], [data-active-tone="deny"]) .seg-pill-thumb,
+.badge.is-danger,
+.badge.is-good,
+.rule-row .badge.is-warn {
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+.seg-pill-btn.is-active:is(.is-tone-deny, .is-tone-approve),
+.seg-pill-btn.is-active:is(.is-tone-deny, .is-tone-approve) .seg-pill-icon {
+  color: var(--ink);
+}
+
+.dot.dot-approved {
+  background: var(--ink);
+}
+.dot.dot-blocked {
+  background: var(--ink-muted);
+}
+.person .connection-caption {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.connection-caption > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.connection-caption .override-count {
+  flex: none;
+}
+.modal-card:focus {
+  outline: none;
+}
+.modal-card .line-row > small {
+  text-align: right;
+}
+.modal-body .field-group input {
+  font-size: 16px;
+}
+
+.modal-header:has(.modal-icon-bay) {
+  background: radial-gradient(ellipse at 90% 0%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 70%),
+    radial-gradient(var(--line) 0.7px, transparent 0.9px);
+  background-size: auto, 10px 10px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 10px;
+}
+.modal-title-group .card-title {
+  font-size: clamp(17px, 4.8vw, 21px);
+  line-height: 1.2;
+  letter-spacing: -0.025em;
+}
+.modal-icon-bay {
+  flex: none;
+}
+.scope-path {
+  display: flex;
+  align-items: center;
+  gap: 15px;
+  font-size: 12px;
+}
+.scope-path span {
+  position: relative;
+  flex: 1;
+  padding: 9px 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 9px;
+  text-align: center;
+  color: var(--ink-muted);
+}
+.scope-path span + span::before {
+  content: "›";
+  position: absolute;
+  left: -11px;
+  color: var(--ink-muted);
+}
+.scope-path [aria-current] {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--line));
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface));
+}
+
+/* Keep the review scrollable without moving the confirmation out of reach. */
+.modal-card:has(.site-form) {
+  overflow: hidden;
+}
+.site-form {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px;
+  margin: -4px;
+}
+.site-actions {
+  flex: none;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.site-form > * {
+  flex-shrink: 0;
+}
+.audit-origin.link-action {
+  text-align: left;
+}

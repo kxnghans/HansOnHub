@@ -33,10 +33,10 @@ interface BurgerMenuProps {
 }
 
 const PORTAL_NAV_ITEMS: ReadonlyArray<{ id: PortalPage; label: string; icon: IconName }> = [
-  { id: "workspace", label: "Workspace", icon: "layers" },
+  { id: "workspace", label: "Workspace & Policies", icon: "layers" },
+  { id: "account", label: "Account & Devices", icon: "user" },
   { id: "billing", label: "Usage & Billing", icon: "creditCard" },
   { id: "privacy", label: "Data & Privacy", icon: "shield" },
-  { id: "account", label: "Account", icon: "user" },
 ];
 
 const THEME_OPTIONS: ReadonlyArray<{ id: ThemeMode; label: string; icon: IconName }> = [
@@ -217,7 +217,7 @@ export function BurgerMenu({
                 >
                   <PortalIcon name={status.paused ? "play" : "pause"} size={16} />
                   <span className="burger-item-label">
-                    {status.paused ? "Resume All Nodes" : "Pause All Nodes"}
+                    {status.paused ? "Resume all devices" : "Pause all devices"}
                   </span>
                 </button>
 
@@ -243,7 +243,7 @@ export function BurgerMenu({
                   }}
                 >
                   <PortalIcon name="terminal" size={16} />
-                  <span className="burger-item-label">Connect AI Client</span>
+                  <span className="burger-item-label">Connect an AI client</span>
                 </button>
 
                 {mode === "cloud" && onSignOut && (

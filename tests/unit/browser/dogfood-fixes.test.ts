@@ -188,6 +188,18 @@ describe("Real Chromium dogfooding upgrades (scroll, multi-file filechooser, aut
         port: 0,
         fetch(req) {
           const url = new URL(req.url);
+          if (url.pathname === "/document-error") {
+            return new Response(
+              '<main>Something went wrong. The page could not be found.<button>Try again</button></main>',
+              { headers: { "content-type": "text/html" } }
+            );
+          }
+          if (url.pathname === "/shared-page") {
+            return new Response(
+              '<main><div role="button">Continue with Google</div></main>',
+              { headers: { "content-type": "text/html" } }
+            );
+          }
           if (url.pathname === "/logged-out") {
             return new Response(
               `<!doctype html><html><body>
@@ -269,6 +281,13 @@ describe("Real Chromium dogfooding upgrades (scroll, multi-file filechooser, aut
       });
 
       await runtime.launchProfile(profile.id, { headless: true });
+
+      const failed = await runtime.navigate(client.id, profile.id, origin + "/document-error");
+      expect(failed.authStatus).toBe("unknown");
+      expect((await runtime.readPage(client.id, profile.id)).classification).toBe("unavailable");
+      const signIn = await runtime.navigate(client.id, profile.id, origin + "/shared-page");
+      expect(signIn.authStatus).toBe("needs_reauth");
+      expect((await runtime.readPage(client.id, profile.id)).classification).toBe("sign_in_wall");
 
       // 1. Tightened authStatus detects logged-out header Sign in CTA.
       const loggedOutNav = await runtime.navigate(client.id, profile.id, `${origin}/logged-out`);

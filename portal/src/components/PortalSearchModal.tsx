@@ -44,7 +44,7 @@ interface PortalSearchModalProps {
   onSelectResult: (target: WorkspaceJumpTarget) => void;
 }
 
-type SearchGroup = "Pending" | "Machines" | "Profiles" | "Sites";
+type SearchGroup = "Pending" | "Devices" | "Profiles" | "Sites";
 
 interface SearchResultItem {
   id: string;
@@ -59,7 +59,7 @@ interface SearchResultItem {
   target: WorkspaceJumpTarget;
 }
 
-const GROUP_ORDER: ReadonlyArray<SearchGroup> = ["Pending", "Machines", "Profiles", "Sites"];
+const GROUP_ORDER: ReadonlyArray<SearchGroup> = ["Pending", "Devices", "Profiles", "Sites"];
 
 /* Render safe inline <mark> highlights matching the main hansonhub.dev search widget. */
 function highlightMatches(text: string, terms: readonly string[]) {
@@ -247,12 +247,12 @@ export function PortalSearchModal({
       });
     }
 
-    // Machines (Nodes)
+    // Devices (Nodes)
     for (const node of nodes) {
       const profileCount = profiles.filter((p) => (p.nodeId ?? "local-node") === node.id).length;
       items.push({
         id: `node-${node.id}`,
-        group: "Machines",
+        group: "Devices",
         icon: "laptop",
         title: node.name,
         breadcrumb: `${node.platform} · ${profileCount} ${profileCount === 1 ? "profile" : "profiles"}`,
@@ -455,7 +455,7 @@ export function PortalSearchModal({
           role="combobox"
           aria-autocomplete="list"
           className="hh-search-input"
-          placeholder="Search workspace..."
+          placeholder="Search workspace"
           value={query}
           onFocus={() => onOpenChange(true)}
           onChange={(e) => {
@@ -463,7 +463,7 @@ export function PortalSearchModal({
             if (!open) onOpenChange(true);
           }}
           onKeyDown={handleInputKeyDown}
-          aria-label="Search sites, profiles, machines, or pending requests"
+          aria-label="Search sites, profiles, devices, or pending requests"
           aria-expanded={open}
           aria-controls="portal-search-dropdown"
           aria-activedescendant={activeItem ? `portal-search-opt-${activeItem.id}` : undefined}
@@ -522,8 +522,8 @@ export function PortalSearchModal({
                 <strong>No matches</strong>
                 <span>
                   {query.trim()
-                    ? `Nothing matched "${query.trim()}" across your machines, profiles, or sites.`
-                    : "Pair a machine or add a site to search your workspace."}
+                    ? `Nothing matched "${query.trim()}" across your devices, profiles, or sites.`
+                    : "Pair a device or add a site to search your workspace."}
                 </span>
               </div>
             ) : (
@@ -605,7 +605,7 @@ export function PortalSearchModal({
               <kbd>Esc</kbd> close
             </span>
           </div>
-          <span>Machines · Profiles · Sites</span>
+          <span>Devices · Profiles · Sites</span>
         </div>
       </div>
     </div>

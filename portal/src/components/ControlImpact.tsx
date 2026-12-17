@@ -133,7 +133,7 @@ export function ControlImpact({
                           <strong>{p.name}</strong>
                         )}{" "}
                         {machineInfo?.status === "offline"
-                          ? "Waiting for node"
+                          ? "Waiting for device"
                           : p.isProtected
                             ? "Protected"
                             : changed.map((k) => labels[k] + (after[k] ? " on" : " off")).join(", ") ||

@@ -23,10 +23,10 @@ interface PortalHeaderProps {
 }
 
 const NAV_ITEMS: ReadonlyArray<{ id: PortalPage; label: string }> = [
-  { id: "workspace", label: "Workspace" },
+  { id: "workspace", label: "Workspace & Policies" },
+  { id: "account", label: "Account & Devices" },
   { id: "billing", label: "Usage & Billing" },
   { id: "privacy", label: "Data & Privacy" },
-  { id: "account", label: "Account" },
 ];
 
 /* Derive a calm connection tone and tooltip for the compact status dot inside the Portal/Local label. */
@@ -36,20 +36,20 @@ function computeStatusBadge(mode: PortalMode, status: PortalStatusSummary, nodes
   }
   if (mode === "local") {
     return status.connected
-      ? { tone: "good" as const, label: "Local daemon connected" }
-      : { tone: "muted" as const, label: "Local daemon disconnected" };
+      ? { tone: "good" as const, label: "Online" }
+      : { tone: "muted" as const, label: "Offline" };
   }
   const onlineCount = nodes.filter((node) => node.status === "online").length;
   if (onlineCount > 0) {
     return {
       tone: "good" as const,
-      label: onlineCount === 1 ? "1 machine online" : `${onlineCount} machines online`,
+      label: onlineCount === 1 ? "1 device online" : `${onlineCount} devices online`,
     };
   }
   if (nodes.length === 0) {
-    return { tone: "muted" as const, label: "No machine paired" };
+    return { tone: "muted" as const, label: "No device paired" };
   }
-  return { tone: "warn" as const, label: "Paired machines offline" };
+  return { tone: "warn" as const, label: "Paired devices offline" };
 }
 
 export function PortalHeader({

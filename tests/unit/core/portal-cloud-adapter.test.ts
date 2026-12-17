@@ -211,6 +211,8 @@ describe("CloudSupabaseAdapter", () => {
     expect(await cloud.listPresets()).toEqual([]);
     const preset = {id:"google-apps",name:"legacy",description:"",primaryOrigin:"https://*.example.org",companionOrigins:[],defaultInteractMode:"approve" as const};
     const clientIds = ["one", "two"];
+    await expect(cloud.applyPreset({preset:{...preset, companionOrigins:["https://assets.example.org"]},
+      clientIds, profileId:"work", nodeId:"live", interactMode:"approve"})).rejects.toThrow("background");
     for (const adapter of [cloud, new LocalDaemonAdapter()]) {
       await adapter.applyPreset({ preset, clientIds, profileId: "work", nodeId: "live", interactMode: "approve" });
       await adapter.setHubControls({ agentAutoApprove: false, agentAutoApproveExpiresAt: null });
@@ -222,7 +224,7 @@ describe("CloudSupabaseAdapter", () => {
     expect(calls[1]?.body).toMatchObject({ p_agent_auto_approve: false, p_clear_agent_auto_approve_expiry: true });
     expect(calls[2]).toMatchObject({ method: "PATCH", body: { source: "cloud" } });
     expect(calls[3]).toMatchObject({ path: "/api/policies/apply-preset",
-      body: { clientIds, presetId: "google-apps", companionInteractMode: "approve" } });
+      body: { clientIds, presetId: "google-apps", companionInteractMode: "deny" } });
     expect(calls[4]).toMatchObject({ method: "PATCH", path: "/api/hub-controls",
       body: { agentAutoApprove: false, agentAutoApproveExpiresAt: null } });
     expect(calls[5]).toMatchObject({ method: "DELETE", path: "/api/policies/added" });

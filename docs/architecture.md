@@ -1,6 +1,6 @@
 # HansOnHub architecture
 
-HansOnHub runs the `hansonhub` CLI (`@hansonhub/cli`), local Guest Console, and detached Chromium on the operator's host. An opt-in zero-retention Cloudflare Workers relay (`relay/`) connects remote Streamable HTTP MCP clients to paired local browsers via per-node routes or a universal per-user OAuth 2.1 + PKCE `/mcp` endpoint (live at `https://relay.hansonhub.dev`, advertising fragment-free `https://hansonhub.dev/oauth` with rotating `refresh_token` grants). The relay runs on SQLite-backed Durable Objects (`NodeRelayDO`) with Cloudflare WebSocket Hibernation, enforces tier-aware burst, concurrency, and payload limits plus Supabase-backed monthly relay call budgets (`reserve_relay_usage` / `release_rejected_relay_usage`) and global pause checks (`503 NODES_PAUSED`); canonical tier quotas live in [PRD](PRD.md#product-family-and-relay-quotas). This public MIT repository (`kxnghans/HansOnHub`) owns the local runtime, CLI, MCP server, shared Vite + React + Radix Control Portal source (`portal/`, embedded into `src/dashboard/`), user guides, agent skill, and zero-retention relay Worker. The hosted website (`https://hansonhub.dev`), hosted Control Portal (`/portal/`), multi-tenant Supabase control-plane schema (`0001` through `0012`), Stripe billing and `/api/t` telemetry Pages Functions, and commercial cloud services live in private `kxnghans/hansonhub-cloud`. Remaining rollout and verification gates live in the [delivery checklist](checklist.md).
+HansOnHub runs the `hansonhub` CLI (`@hansonhub/cli`), local Guest Console, and detached Chromium on the operator's host. An opt-in zero-retention Cloudflare Workers relay (`relay/`) connects remote Streamable HTTP MCP clients to paired local browsers via per-node routes or a universal per-user OAuth 2.1 + PKCE `/mcp` endpoint (live at `https://relay.hansonhub.dev`, advertising fragment-free `https://hansonhub.dev/oauth` with rotating `refresh_token` grants). The relay runs on SQLite-backed Durable Objects (`NodeRelayDO`) with Cloudflare WebSocket Hibernation, enforces tier-aware burst, concurrency, and payload limits plus Supabase-backed monthly relay call budgets (`reserve_relay_usage` / `release_rejected_relay_usage`) and global pause checks (`503 NODES_PAUSED`); canonical tier quotas live in [PRD](PRD.md#product-family-and-relay-quotas). This public MIT repository (`kxnghans/HansOnHub`) owns the local runtime, CLI, MCP server, shared Vite + React + Radix Control Portal source (`portal/`, embedded into `src/dashboard/`), user guides, agent skill, and zero-retention relay Worker. The hosted website (`https://hansonhub.dev`), hosted Control Portal (`/portal/`), multi-tenant Supabase control-plane schema (through `0022`), Stripe billing and `/api/t` telemetry Pages Functions, and commercial cloud services live in private `kxnghans/hansonhub-cloud`. Remaining rollout and verification gates live in the [delivery checklist](checklist.md).
 
 ## Why own the runtime
 
@@ -20,6 +20,10 @@ Instead, Chromium keeps its own encrypted profile directory on disk while HansOn
 ```mermaid
 flowchart LR
     Operator(["Operator<br/>Browser & Terminal"]) --> CLI(["hansonhub CLI<br/>src/cli/"])
+    Dashboard --> Controls["Scoped settings and grant restores"]
+    Controls -->|Expected revision| State[("Device controls")]
+    Dashboard --> ReviewSite["Review current profiles and clients"]
+    ReviewSite -->|Explicit origin per connection| SiteGrants[("Site policies")]
     Operator --> Dashboard(["React Guest Console<br/>portal/ -> src/dashboard/"])
     CLI --> ConfigStore[("config.json & Keychain<br/>src/core/config-store.ts")]
     CLI --> Loopback{{"Loopback, Host & CSRF<br/>src/server/http.ts"}}
@@ -35,6 +39,12 @@ flowchart LR
     Review -->|No| Pending["Pending proposal and portal link"]
     Form -->|Cancelled or unavailable| Pending
     Pending --> Dashboard
+    Policy -->|Missing HTTPS grant| Link["Review one connection and site"]
+    Link --> Dashboard
+    Tools -->|Blocked page dependency| AssetReview["Review background assets by device, profile and client"]
+    AssetReview --> Dashboard
+    Dashboard -->|Operator saves| Batch["Recheck access and insert atomically"]
+    Batch --> Store
     Loopback --> AdminAPI(["Admin REST API<br/>src/server/admin-api.ts"])
     AdminAPI --> Store[("SQLite Store v3<br/>hansonhub.db")]
     Tools --> Policy{{"SSRF & 5-Level Cascade<br/>src/core/policy.ts"}}
@@ -65,7 +75,7 @@ The daemon applies cloud decisions before the authoritative policy snapshot. It 
   - **Pacing, diagnostics, dialogs, and SPA auth settle**: `InteractionPacer` serializes allowed `interact` writes per `(profileId, origin)` (`350ms` default via `HANSONHUB_PACE_MS` or `config.json`, `0` disables) while skipping denied and `APPROVAL_REQUIRED` paths. [page-ops.ts](../src/browser/page-ops.ts) validates selector visibility and uniqueness upfront (`ELEMENT_NOT_INTERACTABLE`, `SELECTOR_AMBIGUOUS`) before consuming single-use approvals, arms and queues native JS dialogs (`alert`, `confirm`, `prompt`) via [tab-manager.ts](../src/browser/tab-manager.ts), handles explicit `wait` conditions, retries SPA settle checks across `Execution context was destroyed` navigations, detects blocked-auth empty SPA shells as `needs_reauth`, and returns `SSO_REDIRECT_NEEDS_REAUTH` with a re-auth hint on fail-closed SSO redirects.
 - **Server, watchdog, and unified local Guest Console (`src/server/`, `portal/`, `src/dashboard/`)**: `DAEMON_VERSION` is sourced from `package.json` ([daemon.ts](../src/server/daemon.ts)), and [watchdog.ts](../src/server/watchdog.ts) monitors idle RSS against the 250 MB ceiling without dropping detached Chromium. `Bun.serve` binds strictly to `127.0.0.1` (`assertLoopbackHost` in [http.ts](../src/server/http.ts)) and validates `Host` (loopback only by default, plus exact opt-in hostnames configured via `allowedHosts` / `HANSONHUB_ALLOWED_HOSTS`), exact `Origin`, and `Sec-Fetch-Site`. [admin-api.ts](../src/server/admin-api.ts) exposes `POST /api/clients/:id/rotate`, `POST /api/pause` (plus `paused` on `GET /api/status`), `PATCH /api/profiles/:id`, `POST /api/clients/:id/scope`, `POST /api/profiles/attach` (unlink-safe `DELETE /api/profiles/:id` and Guest Reset preserve unmanaged `userDataDir`), `POST /api/profiles/:id/clear-cookies`, `GET /api/companion-presets`, `POST /api/policies/apply-preset`, `GET`/`PATCH /api/policies/defaults`, `/api/policy-cascade`, `/api/policy-proposals`, and `/api/privacy/{summary,audit,settings,export,reset}`. Profile deletion and Guest Reset serialize against concurrent launches via `ProfileLifecycleGate` and remove managed disk directories before deleting SQLite records. [mcp-http.ts](../src/server/mcp-http.ts) honors `X-HansonHub-OAuth-Client-Id` and `X-HansonHub-OAuth-Client-Name` strictly on authenticated `NodeRelayClient` frames (`trustedRelayOAuth: true`). [approval-webhook.ts](../src/server/approval-webhook.ts) dispatches optional secret-free `approval_required` JSON POST alerts (HTTPS or loopback HTTP, 3s timeout, `redirect: "error"`). The shared MIT Vite + React + TypeScript + Radix portal ([portal/](../portal/)) compiles directly into [src/dashboard/](../src/dashboard/) (embedded in `dist/hansonhub.exe`) under strict CSP with an `HttpOnly; SameSite=Strict` session cookie and the Dec 13 Winged-H Globe mark.
 - **CLI (`src/cli/`, `src/bootstrap.ts`)**: Provides `init --auto`, `up` (with 1-command BYO tunnel wrappers `--tunnel tailscale|cloudflared|ngrok` and `--public-url` in [tunnel.ts](../src/cli/tunnel.ts) that auto-register `allowedHosts`), `start`, `status` (including RSS memory, pause state, `/health` probe, and sync-gap warnings), `stop`, `pause [--resume]`, `doctor --fix` (Chromium discovery, stale lock cleanup, `/health` probe, legacy `workers.dev` auto-migration, sync-gap warnings, MCP JSON repair, keychain and `op`/`bw` checks), `token create|list|rotate|revoke`, `profile create|list|launch|stop|status|delete|attach|clear-cookies`, `config list|get|set|unset`, `login` ([login.ts](../src/cli/login.ts)), `pair`, `service install|uninstall|status [--dry-run]`, `update [--check]`, `blocked`, `cloud status`, and `relay status`.
-- **Hosted site and Control Portal (`kxnghans/hansonhub-cloud`, private)**: The marketing site (`https://hansonhub.dev`), hosted Control Portal (`/portal/` plus legacy `/signin`, `/oauth`, `/console`), Stripe billing and `/api/t` telemetry Pages Functions (`functions/api/*`), Three.js portal assets, and Supabase migrations (`0001` through `0012`) live in private `kxnghans/hansonhub-cloud`. This MIT repo interacts with it strictly over documented HTTP/JSON endpoints (`https://hansonhub.dev` and `https://relay.hansonhub.dev`).
+- **Hosted site and Control Portal (`kxnghans/hansonhub-cloud`, private)**: The marketing site (`https://hansonhub.dev`), hosted Control Portal (`/portal/` plus legacy `/signin`, `/oauth`, `/console`), Stripe billing and `/api/t` telemetry Pages Functions (`functions/api/*`), Three.js portal assets, and Supabase migrations (through `0022`) live in private `kxnghans/hansonhub-cloud`. This MIT repo interacts with it strictly over documented HTTP/JSON endpoints (`https://hansonhub.dev` and `https://relay.hansonhub.dev`).
 
 ## Remote relay and Supabase control plane
 
@@ -73,7 +83,7 @@ The daemon applies cloud decisions before the authoritative policy snapshot. It 
 flowchart LR
     RemoteClient(["Remote MCP Client<br/>OAuth 2.1 or Per-Node"]) --> RelayWorker(["Cloudflare Worker<br/>relay/src/index.ts<br/>relay/src/oauth.ts"])
     RelayWorker --> VerifyRPC[["Supabase Auth & Usage<br/>verify_node_relay_token<br/>verify_oauth_access_token<br/>reserve & release usage"]]
-    VerifyRPC --> DB[("Supabase Postgres<br/>0001 to 0021 Schema")]
+    VerifyRPC --> DB[("Supabase Postgres<br/>0001 to 0022 Schema")]
     RelayWorker --> RelayDO[["NodeRelayDO Bridge<br/>SQLite DO & Hibernation<br/>relay/src/node-relay-do.ts"]]
     RelayDO --> RelayClient[["NodeRelayClient<br/>src/cloud/relay-client.ts"]]
     RelayClient --> Queue[["Bounded FIFO<br/>2.5 second wait"]]
@@ -105,6 +115,51 @@ Both the relay and Supabase control-plane settings are opt-in via `hansonhub log
   - **Paired node sync & PostgREST tables ([sync.ts](../src/cloud/sync.ts))**: Paired daemons sync via `sync_paired_node` using the 30-day revocable pairing secret (`relaySecret`), auto-rotating via `POST/rotate_pairing_secret` when fewer than 7 days remain while active and unrevoked (persisted back to OS Keychain); manual operator tokens remain supported over PostgREST tables (`operator_accounts`, `nodes`, `node_profiles`, `node_clients`, `node_policies`, `policy_cascade_rules`, `policy_change_requests`, `approval_requests`, `audit_events`, and `node_blocked_origins`).
   - **Relay Worker `service_role` RPCs ([relay/src/index.ts](../relay/src/index.ts), [relay/src/oauth.ts](../relay/src/oauth.ts))**: `verify_node_relay_token`, `reserve_relay_usage`, `release_rejected_relay_usage`, `register_oauth_client`, `exchange_oauth_code`, `issue_oauth_refresh_token`, `rotate_oauth_refresh_token`, and `verify_oauth_access_token`. Self-hosters who do not use Supabase can run `relay/` standalone with single-secret `RELAY_AUTH_SECRET` and optional `RELAY_ALLOWED_NODE_ID`.
 - **Daemon cloud sync (`CloudSyncCoordinator` in [coordinator.ts](../src/cloud/coordinator.ts), [sync.ts](../src/cloud/sync.ts), [config.ts](../src/cloud/config.ts), [sanitizer.ts](../src/cloud/sanitizer.ts))**: Opt-in background coordinator wired into `DaemonServer` (30s default interval; inert with zero timers and zero network calls unless Supabase URL, anon key, paired `nodeId`, and a hosted pairing token or manual operator token are configured). Pushes bounded multi-page allowlist-sanitized node, profile, client scope, policy, proposal, blocked companion origin, approval, and audit snapshots (`buildPaginatedCloudSnapshots` / `pushPaginatedMetadataSnapshots`); rotates expiring pairing secrets under `< 7 days` left; reconciles remote approval/proposal decisions, 5-level cascade rules, and remote `nodes_paused` state (`pullAccountPauseState`, persisted separately from local pause); pulls bidirectional cloud-managed origin grants and revocations (`source='cloud'`) while honoring local client revocations and preserving local per-action rules; and exposes `detectCloudSyncGap` diagnostics for missing credentials or rejected pairings. Hosted browser custody remains deferred; see [cross-OS hardware and hosted custody](review.md#cross-os-hardware-and-hosted-custody).
+
+## Browser selection and local sign-in
+
+```mermaid
+flowchart LR
+  Owner([Device owner]) --> Config[Local provider mapping]
+  Config --> Check{Exact profile and login target?}
+  Check -->|No| Stop([Manual sign-in])
+  Check -->|Yes| Broker[Device credential provider]
+  Broker -->|Reference only| Vault[(CLI or stdio MCP)]
+  Vault -->|In memory| Form[Operator tab]
+  Form --> Match{Account verified?}
+  Match -->|Yes| Resume([Resume profile])
+  Match -->|Challenge or mismatch| Stop
+```
+
+The first successful launch pins the browser family in local SQLite. A missing pin permits a Playwright Chromium fallback without replacing the preference. Explicit browser paths are device-local. An attached profile uses a loopback endpoint or a directory selected from Local State. Profiles sharing a Chromium data root cannot run simultaneously. Disconnecting an external profile preserves its data.
+
+The [credential provider](../src/browser/credential-provider.ts) reads `credential-providers.json` in the local HansOnHub home. Treat this file like executable configuration. Only the device owner should be able to write it. Use an absolute path to an authenticated CLI or stdio MCP server. Supply a reference in the login binding and use `$key` as a complete argument or tool input value. Result paths select fields and array positions. A `$json` step decodes a JSON string. Configure success and key checks for wrapped tools. Never put passwords, tokens or login URLs containing secrets in the file.
+
+For example, an operator with an unlocked desktop 1Password CLI could use this mapping with a dedicated locked profile. Replace the executable path and account reference on the device.
+
+```json
+{
+  "providers": {
+    "desktop": {
+      "kind": "cli",
+      "executable": "/usr/local/bin/op",
+      "args": ["read", "$key"],
+      "valuePath": []
+    }
+  },
+  "logins": [{
+    "flow": "google",
+    "profile": "work",
+    "username": "operator@example.org",
+    "provider": "desktop",
+    "passwordKey": "op://Work/Google/password"
+  }]
+}
+```
+
+For a stdio MCP provider, use `kind` of `mcp`, set the tool name and input, and select the value within the MCP response. For a tool returning a structured key and password, include a check that the returned key equals `$key` and select the password with `["structuredContent","password"]`. The broker never exposes a generic credential-reading action to a connected client. The local CLI command `hansonhub profile sign-in work` pauses the managed profile. After a human challenge, `--finish` checks the account without submitting a password. Generic form bindings support local autofill with manual submission. The existing single-site pilot remains compatible.
+
+The [companion catalog](../src/contracts/presets.ts) binds allowed background resource types to the exact parent grant version on this device. A challenge preset is informational. Only the operator can complete it. SQLite retains up to 200 blocked origin summaries for 24 hours from their last observation. Tracker details stay in memory. Guest Console and doctor report only counts of console and network failures during open agent tabs.
 
 ## Data and permissions
 

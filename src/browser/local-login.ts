@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import type { Page } from "playwright-core";
 import { z } from "zod";
 import { parseCanonicalOrigin } from "../contracts";
+import { mappedAccount, readCredential } from "./credential-provider";
 
 const key = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
 const pilot = z
@@ -23,13 +24,20 @@ const pilot = z
     unattended: z.boolean().default(false),
   })
   .strict();
-type Site = z.infer<typeof pilot>;
+type FormBinding = Extract<NonNullable<ReturnType<typeof mappedAccount>>, { flow: "form" }>;
+type Site = z.infer<typeof pilot> | (FormBinding & {
+  unattended: false; submitSelector?: never; usernameKey: string;
+});
 export interface LocalVault {
   read(site: Site, key: string): Promise<string>;
 }
 
 export function loginSite(home: string, profile: string, origin?: string) {
   if (!origin?.startsWith("https://")) return;
+  const mapped = mappedAccount(home, profile, origin);
+  if (mapped?.flow === "form") {
+    return { ...mapped, unattended: false as const, usernameKey: "" };
+  }
   try {
     const site = pilot.parse(JSON.parse(readFileSync(path.join(home, "local-login.json"), "utf8")));
     if (site.profile === profile && parseCanonicalOrigin(site.loginUrl) === origin) return site;
@@ -38,8 +46,14 @@ export function loginSite(home: string, profile: string, origin?: string) {
   }
 }
 
-const infisical: LocalVault = {
+const localVault: LocalVault = {
   async read(site, key) {
+    if ("source" in site) {
+      if (key === site.usernameKey) return site.username;
+      const password = await readCredential(site.source, site.passwordKey);
+      if (!password) throw new Error("Local sign-in unavailable");
+      return password;
+    }
     const binary = path.join(
       process.env.APPDATA ?? "",
       "npm",
@@ -74,7 +88,7 @@ const infisical: LocalVault = {
   },
 };
 
-export async function verifiedAccount(page: Page, site: Site, vault: LocalVault = infisical) {
+export async function verifiedAccount(page: Page, site: Site, vault: LocalVault = localVault) {
   try {
     const username = await vault.read(site, site.usernameKey);
     const current = await page.locator(site.accountSelector).innerText({ timeout: 3000 });
@@ -87,7 +101,7 @@ export async function verifiedAccount(page: Page, site: Site, vault: LocalVault 
 }
 
 // Operator-owned tab only. No credentials, selector values or subprocess errors leave this module.
-export async function localLogin(page: Page, site: Site, auto: boolean, vault: LocalVault = infisical) {
+export async function localLogin(page: Page, site: Site, auto: boolean, vault: LocalVault = localVault) {
   try {
     if (auto && (!site.unattended || !site.submitSelector)) return false;
     const origin = parseCanonicalOrigin(site.loginUrl);

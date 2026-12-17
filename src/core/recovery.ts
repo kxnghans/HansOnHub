@@ -27,7 +27,7 @@ export class Recovery {
       paused: !!row?.paused,
       pending: row?.pending ?? null,
       owner: row?.owner ?? null,
-      origin: row?.origin ?? null,
+      origin: row?.paused || row?.pending ? row.origin : null,
     };
   }
 
@@ -36,16 +36,20 @@ export class Recovery {
     return current && this.active.get(id.toLowerCase()) !== current ? current : null;
   }
 
-  pause(id: string) {
+  pause(id: string, origin?: string) {
+    // A takeover may select a different login site, but an interrupted write
+    // must always be reconciled against its original site.
     this.db.run(
-      "INSERT INTO recovery(profile,paused) VALUES (?,1) ON CONFLICT(profile) DO UPDATE SET paused=1",
-      [id],
+      `INSERT INTO recovery(profile,paused,origin) VALUES (?,1,?)
+       ON CONFLICT(profile) DO UPDATE SET paused=1,
+         origin=CASE WHEN pending IS NULL THEN excluded.origin ELSE recovery.origin END`,
+      [id, origin ?? null],
     );
   }
 
   resume(id: string, pending: string | null) {
     const result = this.db
-      .query("UPDATE recovery SET paused=0,pending=NULL WHERE profile=? AND paused=1 AND pending IS ?")
+      .query("UPDATE recovery SET paused=0,pending=NULL,origin=NULL,owner=NULL WHERE profile=? AND paused=1 AND pending IS ?")
       .run(id, pending);
     if (!result.changes)
       throw new HansonError("UNKNOWN_OUTCOME", "Review the latest operation before resuming.");
@@ -71,7 +75,7 @@ export class Recovery {
     const k = id.toLowerCase();
     if (this.active.get(k) === key) this.active.delete(k);
     const commit = () =>
-      this.db.run("UPDATE recovery SET pending=NULL WHERE profile=? AND pending=?", [id, key]);
+      this.db.run("UPDATE recovery SET pending=NULL,owner=NULL,origin=CASE WHEN paused=1 THEN origin ELSE NULL END WHERE profile=? AND pending=?", [id, key]);
     const deferred = relayCompletion.getStore();
     if (deferred) deferred.push(commit);
     else commit();

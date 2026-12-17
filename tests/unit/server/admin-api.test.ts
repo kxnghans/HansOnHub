@@ -864,6 +864,25 @@ describe("Admin REST extensions, pause kill-switch, token rotate, and unmanaged 
     expect(store.getSettings().agentAutoApprove).toBe(false);
   });
 
+  it("adds reviewed sites atomically and rechecks protection, overlaps and client status", async () => {
+    const { baseUrl, adminHeaders, store } = await startTestDaemon();
+    const clientId = store.createClient("Browser").client.id;
+    for (const id of ["work", "other", "protected"]) {
+      store.createProfile({ id, name: id, userDataDir: id, isProtected: id === "protected" });
+    }
+    const save = (ids: string[], origin = "https://app.example.org") =>
+      fetch(baseUrl + "/api/policies/add-site", { method: "POST", headers: adminHeaders,
+        body: JSON.stringify({ targets: ids.map((profileId) => ({ clientId, profileId })),
+          origin, interactMode: "approve", actionRules: { submit: "block" } }) });
+    expect((await save(["work", "protected"])).status).toBe(403);
+    expect(store.listPolicies()).toHaveLength(0);
+    expect((await save(["work", "other"])).status).toBe(201);
+    expect(store.listPolicies()).toHaveLength(2);
+    expect((await save(["work"], "https://*.example.org")).status).toBe(403);
+    store.revokeClient(clientId);
+    expect((await save(["other"], "https://new.example.org")).status).toBe(403);
+  });
+
   it("rejects retired presets and keeps batch grants atomic", async () => {
     const { baseUrl, adminHeaders, store } = await startTestDaemon();
     const clientId = store.createClient("Preset").client.id;
@@ -1002,7 +1021,7 @@ describe("Admin REST extensions, pause kill-switch, token rotate, and unmanaged 
     expect(presetsRes.status).toBe(200);
     const presetsJson = (await presetsRes.json()) as { presets: Array<{ id: string }> };
     const presetIds = presetsJson.presets.map((p) => p.id);
-    expect(presetIds).toEqual([]);
+    expect(presetIds).toContain("google-photos");
 
 
     await fetch(`${baseUrl}/api/profiles`, {

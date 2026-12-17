@@ -1,8 +1,19 @@
 # HansOnHub: Execution & Context Tracker
 
-Canonical gap analysis and proposed mitigations live in [project review and open gaps](review.md); current implemented boundaries live in [architecture](architecture.md); full target-state product requirements, scope guardrails, and pricing live in [PRD](PRD.md). Commercial site, Control Portal, Supabase schema (`0001` through `0012`), Stripe billing, and **HansOn Cloud** / **HansOn Teams** work live in private `kxnghans/hansonhub-cloud/docs/checklist.md`.
+Canonical gap analysis and proposed mitigations live in [project review and open gaps](review.md); current implemented boundaries live in [architecture](architecture.md); full target-state product requirements, scope guardrails, and pricing live in [PRD](PRD.md). Commercial site, Control Portal, Supabase schema (`0001` through `0021`), Stripe billing, and **HansOn Cloud** / **HansOn Teams** work live in private `kxnghans/hansonhub-cloud/docs/checklist.md`.
+
+## Release verification on December 17
+
+- [x] Verify parent-scoped resource presets, revoked parent denial, browser pins, local profile directory validation and blocked-origin expiry in the release tests.
+- [x] Check the idle RSS watchdog in the automated tests. Verify the 250 MB threshold, idle transition and restart behavior.
+- [ ] Retest signed-in Yahoo Mail, Photos and Gemini. The installed build reached a blocked login, a marketing page and a guest session respectively.
+- [ ] Test two freshly paired clients and real offline recovery. Verify LaunchAgent and systemd user services on physical machines.
+- [ ] Verify live vault sign-in and human handoff. CLI and MCP fixtures are separate from live provider verification.
+- [ ] Establish official release signing and unattended verification before enabling updates. Preserve the default-off state until the installer is verified.
 
 ## Summary of All Completed Milestones
+
+- The four Control Portal tabs and eleven active flows passed responsive checks with synthetic data from 320px through 1440px. Guest and hosted bundles passed smoke checks. Scoped device and client restores were verified by reading back their saved revisions.
 
 - beta.10 inherited controls, revision conflicts, scoped export approval, verified local handoff, resource-only access, stale references and SQLite recovery after a lost response passed local regression checks. Guest Portal settings persisted across reload at mobile, tablet and desktop sizes.
 
@@ -21,6 +32,11 @@ Canonical gap analysis and proposed mitigations live in [project review and open
 ## Active Roadmap: To-Do Items
 
 ### Phase 0.1: beta.10
+
+- [x] Exercise missing-site review links, local batch rollback and recovery origin handling.
+- [x] Check resource-only Stripe sign-in rendering, top-level site isolation and background review focus on mobile and desktop.
+- [ ] Verify the signed-in Notion document and Stripe test workspace through the paired client after Google authentication.
+- [ ] Verify hosted profile protection and device transport metadata with a paired account.
 
 - [ ] Live cross-client takeover, crash reconciliation and relay disconnect verification.
 - [ ] Scoped workflows, file handoff and local vault pilot.

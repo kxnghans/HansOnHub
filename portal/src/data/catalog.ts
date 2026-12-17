@@ -68,10 +68,11 @@ export const BYO_TUNNELS = [
   { id: "custom", name: "Custom Public URL", shortLabel: "Custom URL", cmd: "hansonhub up --public-url https://mcp.example.com" },
 ] as const;
 
+export const RELAY_MAX=10;
 export const RELAY_HIGHLIGHTS = [
-  "Up to 10 paired machines and 20 browser profiles",
+  `Up to ${RELAY_MAX} paired devices and 20 browser profiles`,
   "240 req/min fair-use hosted relay budget",
-  "Mobile 1-tap write approvals and password vault autofill",
+  "Mobile approvals and vault autofill · Pilot",
   "30-day hosted metadata audit history",
 ] as const;
 
@@ -93,11 +94,11 @@ export const WAITLIST_TIERS = [
 ] as const;
 
 export const PLAN_COMPARISON_ROWS: ReadonlyArray<readonly [string, string, string]> = [
-  ["Where Chrome runs", "Your machine (local)", "Your machines (local)"],
+  ["Where Chrome runs", "Your device (local)", "Your devices (local)"],
   ["Local daemon & all MCP tools", "Uncapped", "Uncapped"],
   ["BYO tunnels (tailscale, cloudflared, ngrok)", "Uncapped", "Uncapped"],
   ["5-level deny-wins policy cascade", "Included", "Included"],
-  ["Hosted relay machines & profiles", "1 machine, 2 profiles", "Up to 10 machines, 20 profiles"],
+  ["Hosted relay devices & profiles", "1 device, 2 profiles", `Up to ${RELAY_MAX} devices, 20 profiles`],
   ["Monthly hosted relay budget", "1,000 calls/mo", "Fair-use quota"],
   ["Rate limit & concurrency", "60 req/min, 4 concurrent", "240 req/min, 8 concurrent"],
   ["Mobile 1-tap approvals & vault autofill", "Starter remote", "Full mobile + autofill"],
@@ -137,14 +138,14 @@ export const EXIT_SURVEY_OPTIONS = [
     key: "break",
     label: "I'm taking a break or have low usage",
     saveTitle: "Pause HansOn Relay for 1 month?",
-    saveBody: "Pause billing for 30 days with zero charges. Your paired machines and policy cascade stay ready and resume automatically.",
+    saveBody: "Pause billing for 30 days with zero charges. Your paired devices and policy cascade stay ready and resume automatically.",
     saveKind: "pause" as const,
   },
   {
     key: "local_byo",
     label: "Using local mode or a BYO tunnel instead",
     saveTitle: "Keep your relay warm with a 1-month pause?",
-    saveBody: "If you travel or switch machines later, pausing keeps your remote configuration ready without charging this month.",
+    saveBody: "If you travel or switch devices later, pausing keeps your remote configuration ready without charging this month.",
     saveKind: "pause" as const,
   },
   {

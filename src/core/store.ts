@@ -1,3 +1,5 @@
+import { presetAllows } from "../contracts/presets";
+import type { BlockedOriginSummary } from "../contracts/types";
 import { ControlStore } from "./controls";
 import { Recovery } from "./recovery";
 import type { Database } from "bun:sqlite";
@@ -79,6 +81,9 @@ interface ProfileRow {
   staging_enabled: number;
   unmanaged: number;
   cdp_url: string | null;
+  profile_directory: string | null;
+  browser_kind: ProfileRecord["browserKind"] | null;
+  browser_path: string | null;
 }
 
 interface ClientRow {
@@ -205,6 +210,9 @@ function mapProfileRow(row: ProfileRow): ProfileRecord {
     id: row.id,
     name: row.name,
     userDataDir: row.user_data_dir,
+    profileDirectory: row.profile_directory ?? undefined,
+    browserKind: row.browser_kind ?? undefined,
+    browserPath: row.browser_path ?? undefined,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     autoLaunch: row.auto_launch === 1,
@@ -287,6 +295,12 @@ export class SqliteStateStore implements IStateStore {
   constructor(dbPath: string) {
     this.db = openDatabase(dbPath);
     this.recovery = new Recovery(this.db);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS companion_presets(
+      policy TEXT REFERENCES origin_policies(id) ON DELETE CASCADE, version TEXT, preset TEXT,
+      PRIMARY KEY(policy,preset));
+      CREATE TABLE IF NOT EXISTS blocked_origins(
+      client TEXT REFERENCES clients(id) ON DELETE CASCADE, profile TEXT REFERENCES profiles(id) ON DELETE CASCADE,
+      origin TEXT, seen TEXT, summary TEXT, PRIMARY KEY(client,profile,origin))`);
     this.controls = new ControlStore(this.db);
     this.db.exec("CREATE TABLE IF NOT EXISTS workflows(policy TEXT, version TEXT, origin TEXT, target TEXT, PRIMARY KEY(policy,origin,target))");
   }
@@ -295,13 +309,41 @@ export class SqliteStateStore implements IStateStore {
     this.db.close();
   }
 
+  public loadBlocked(since: string): BlockedOriginSummary[] {
+    this.db.run("DELETE FROM blocked_origins WHERE seen < ?", [since]);
+    return this.db.query<{summary:string}, []>("SELECT summary FROM blocked_origins ORDER BY seen").all()
+      .map(row => JSON.parse(row.summary));
+  }
+
+  public saveBlocked(entry: BlockedOriginSummary, since: string, cap: number) {
+    this.db.transaction(() => {
+      this.db.run("INSERT OR REPLACE INTO blocked_origins SELECT ?1,?2,?3,?4,?5 WHERE EXISTS(SELECT 1 FROM clients WHERE id=?1 AND revoked_at IS NULL) AND EXISTS(SELECT 1 FROM profiles WHERE id=?2)",
+        [entry.clientId, entry.profileId, entry.origin, entry.lastSeenAt, JSON.stringify(entry)]);
+      this.db.run("DELETE FROM blocked_origins WHERE seen < ? OR rowid IN (SELECT rowid FROM blocked_origins ORDER BY seen DESC,rowid DESC LIMIT -1 OFFSET ?)", [since, cap]);
+    })();
+  }
+
+  public clearBlocked(filter?: {clientId?: string; profileId?: string; origin?: string}) {
+    this.db.run("DELETE FROM blocked_origins WHERE client=coalesce(?,client) AND profile=coalesce(?,profile) AND origin=coalesce(?,origin)",
+      [filter?.clientId ?? null, filter?.profileId ?? null, filter?.origin ?? null]);
+  }
+
+  public hasCompanion(parent: OriginPolicyRecord, origin: string, resource: string) {
+    return this.db.query<{preset:string}, [string,string]>("SELECT preset FROM companion_presets WHERE policy=? AND version=?")
+      .all(parent.id, parent.updatedAt).some(row => presetAllows(row.preset, parent.origin, origin, resource));
+  }
+
   // --- Profiles ---
+
+  public pinBrowser(id:string, kind: NonNullable<ProfileRecord["browserKind"]>, browserPath?: string) {
+    this.db.run("UPDATE profiles SET browser_kind=?, browser_path=? WHERE id=?", [kind, browserPath ?? null, id]);
+  }
 
   public listProfiles(): ProfileRecord[] {
     const rows = this.db
       .query<ProfileRow, []>(
         `SELECT id, name, user_data_dir, created_at, updated_at,
-                auto_launch, is_protected, browse_mode, staging_enabled, unmanaged, cdp_url
+                auto_launch, is_protected, browse_mode, staging_enabled, unmanaged, cdp_url, profile_directory, browser_kind, browser_path
          FROM profiles
          ORDER BY created_at ASC`
       )
@@ -315,7 +357,7 @@ export class SqliteStateStore implements IStateStore {
     const exact = this.db
       .query<ProfileRow, [string]>(
         `SELECT id, name, user_data_dir, created_at, updated_at,
-                auto_launch, is_protected, browse_mode, staging_enabled, unmanaged, cdp_url
+                auto_launch, is_protected, browse_mode, staging_enabled, unmanaged, cdp_url, profile_directory, browser_kind, browser_path
          FROM profiles
          WHERE id = ?`
       )
@@ -327,7 +369,7 @@ export class SqliteStateStore implements IStateStore {
     const caseFolded = this.db
       .query<ProfileRow, [string]>(
         `SELECT id, name, user_data_dir, created_at, updated_at,
-                auto_launch, is_protected, browse_mode, staging_enabled, unmanaged, cdp_url
+                auto_launch, is_protected, browse_mode, staging_enabled, unmanaged, cdp_url, profile_directory, browser_kind, browser_path
          FROM profiles
          WHERE lower(id) = lower(?)
          ORDER BY id ASC
@@ -377,10 +419,10 @@ export class SqliteStateStore implements IStateStore {
     }
 
     const dirCollision = this.db
-      .query<{ id: string }, [string]>(
-        `SELECT id FROM profiles WHERE lower(user_data_dir) = lower(?) LIMIT 1`
+      .query<{ id: string }, [string,string|null,string|null]>(
+        "SELECT id FROM profiles WHERE lower(user_data_dir)=lower(?) AND (profile_directory IS NULL OR ? IS NULL OR lower(profile_directory)=lower(?)) LIMIT 1"
       )
-      .get(userDataDir);
+      .get(userDataDir, params.profileDirectory ?? null, params.profileDirectory ?? null);
     if (dirCollision) {
       throw new HansonError(
         "PROFILE_ALREADY_EXISTS",
@@ -398,8 +440,8 @@ export class SqliteStateStore implements IStateStore {
         .query(
           `INSERT INTO profiles
             (id, name, user_data_dir, created_at, updated_at,
-             auto_launch, is_protected, browse_mode, staging_enabled, unmanaged, cdp_url)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             auto_launch, is_protected, browse_mode, staging_enabled, unmanaged, cdp_url, profile_directory)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           parsedId.data,
@@ -412,7 +454,7 @@ export class SqliteStateStore implements IStateStore {
           parsedBrowseMode.data,
           stagingEnabled ? 1 : 0,
           unmanaged ? 1 : 0,
-          normalizedCdpUrl
+          normalizedCdpUrl, params.profileDirectory ?? null
         );
     } catch (err) {
       const msg = err instanceof Error ? err.message : "";
@@ -437,6 +479,7 @@ export class SqliteStateStore implements IStateStore {
       stagingEnabled,
       unmanaged,
       cdpUrl: normalizedCdpUrl,
+      profileDirectory: params.profileDirectory,
     });
   }
 
@@ -888,13 +931,39 @@ export class SqliteStateStore implements IStateStore {
     return null;
   }
 
-  public applyPolicyPreset(policies: GrantPolicyParams[]): OriginPolicyRecord[] {
+  public addReviewedSite(policies: GrantPolicyParams[]): void {
+    // Check again under the write lock. A new block or revoked client since review
+    // invalidates the whole batch, including any inserts earlier in this loop.
+    this.db.transaction(() => {
+      for (const row of policies) {
+        const profile = this.getProfile(row.profileId);
+        if (!profile || profile.isProtected || this.getClient(row.clientId)?.revokedAt !== null ||
+            this.listPolicies({ clientId: row.clientId, profileId: row.profileId }).some((existing) =>
+              !existing.revokedAt && (matchesPolicyOrigin(existing.origin, row.origin) ||
+                matchesPolicyOrigin(row.origin, existing.origin)))) {
+          throw new HansonError("FORBIDDEN", "Review the current site policies and connections again.");
+        }
+        this.upsertPolicy(row);
+        this.appendAudit({ clientId: row.clientId, profileId: row.profileId, origin: row.origin,
+          action: "admin.policy.grant", decision: "allow", reasonCode: "OK" });
+      }
+    }).immediate();
+  }
+
+  public applyPolicyPreset(policies: GrantPolicyParams[], presetId?: string): OriginPolicyRecord[] {
     // Preserve exact tuples, including expired grants. A preset cannot renew or widen them.
     return this.db.transaction(() => policies.map((params) => {
       const existing = this.listPolicies({ clientId: params.clientId, profileId: params.profileId })
         .find((row) => row.origin === params.origin && !row.revokedAt);
       const covered = existing ?? this.getActivePolicy(params.clientId, params.profileId, params.origin);
-      return covered ?? this.upsertPolicy(params);
+      const parent = covered ?? this.upsertPolicy(params);
+      if (presetId) {
+        if (parent.origin !== params.origin || !parent.readAllowed || parent.actionRules?.read === "block" ||
+            (parent.expiresAt && Date.parse(parent.expiresAt) <= Date.now()))
+          throw new HansonError("FORBIDDEN", "An active exact parent grant is required.");
+        this.db.run("INSERT OR REPLACE INTO companion_presets VALUES (?,?,?)", [parent.id, parent.updatedAt, presetId]);
+      }
+      return parent;
     })).immediate();
   }
 

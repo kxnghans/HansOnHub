@@ -255,6 +255,10 @@ export class FakeStateStore implements IStateStore {
     return matches.find((p) => p.origin === origin) ?? null;
   }
 
+  public addReviewedSite(policies: GrantPolicyParams[]): void {
+    for (const row of policies) this.upsertPolicy(row);
+  }
+
   public applyPolicyPreset(policies: GrantPolicyParams[]): OriginPolicyRecord[] {
     return policies.map((params) => this.upsertPolicy(params));
   }

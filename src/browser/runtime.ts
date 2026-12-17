@@ -52,6 +52,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   private readonly homeDir: string;
   private readonly policy: IPolicyEvaluator;
   private readonly store?: IStateStore;
+  private readonly launchingRoots = new Set<string>();
+  private readonly fallbackNotified = new Set<string>();
   private readonly launcher: ProfileBrowserLauncher;
   private readonly blockedOrigins: BlockedOriginTracker;
   private readonly pacer: InteractionPacer;
@@ -92,7 +94,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     }
     const work = [...this.opQueues].filter(([key]) => key.startsWith(id + ":"));
     if (work.length && !confirm) throw new HansonError("PROFILE_PAUSED", "Another client is active. Confirm to wait for it.");
-    this.store.recovery.pause(id);
+    this.store.recovery.pause(id, origin);
     cancelDownloads(owner=>owner.homeDir===this.homeDir && owner.profileId===id);
     await Promise.allSettled(work.map(([, task]) => task));
     const runtime = await this.attachProfile(id);
@@ -121,7 +123,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     await this.attachProfile(id);
     const pages = this.launcher.getAttachedHandle(id)?.context.pages() ?? [];
     const state=recovery.state(id);
-    if (!state.paused || (state.pending && state.origin && origin!==state.origin)) {
+    if (!state.paused || (state.origin && origin!==state.origin)) {
       throw new HansonError("UNKNOWN_OUTCOME","Check the site where the interrupted write occurred.");
     }
     const originAllowed = Boolean(
@@ -165,7 +167,41 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
       return attached;
     }
-    return this.launcher.launchProfile(safeId, options, storedProfile?.userDataDir);
+    // Chromium owns a single process lock per user-data root, even for different subprofiles.
+    const root = storedProfile?.profileDirectory ? storedProfile.userDataDir : undefined;
+    if (root && this.launchingRoots.has(root)) throw new HansonError("BROWSER_UNAVAILABLE", "Browser directory is in use.");
+    if (root) this.launchingRoots.add(root);
+    try {
+      if (root) {
+        for (const other of this.store?.listProfiles() ?? []) {
+          if (other.id !== safeId && other.userDataDir.toLowerCase() === root.toLowerCase() &&
+              (await this.launcher.getProfileRuntimeStatus(other.id)).running)
+            throw new HansonError("BROWSER_UNAVAILABLE", "Stop the other browser using this directory first.");
+        }
+      }
+      const state = await this.launcher.launchProfile(safeId, {
+        ...options,
+        profileDirectory: storedProfile?.profileDirectory,
+        pinnedKind: options?.browserPath ? undefined : storedProfile?.browserKind,
+        browserPath: options?.browserPath ?? storedProfile?.browserPath,
+      }, storedProfile?.userDataDir);
+      if (state.browserKind && storedProfile) {
+        const fallback = state.browserKind === "playwright-chromium" && storedProfile.browserKind &&
+          storedProfile.browserKind !== state.browserKind;
+        if (fallback) {
+          if (this.fallbackNotified.has(safeId)) return state;
+          this.fallbackNotified.add(safeId);
+          this.store?.appendAudit({profileId:safeId, action:"browser.fallback", decision:"allow", reasonCode:"SIGN_IN_AGAIN"});
+          return {...state, signInNotice:true};
+        }
+        this.fallbackNotified.delete(safeId);
+        if (storedProfile.browserKind !== state.browserKind || options?.browserPath)
+          this.store?.pinBrowser?.(safeId, state.browserKind, state.browserKind === "custom" ? state.executablePath : undefined);
+      }
+      return state;
+    } finally {
+      if (root) this.launchingRoots.delete(root);
+    }
   }
 
   public async attachProfile(profileId: string): Promise<BrowserRuntimeState | null> {
@@ -175,6 +211,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       return this.launcher.attachExternalCdp(safeId, storedProfile.cdpUrl);
     }
     return this.launcher.attachProfile(safeId);
+  }
+
+  public localErrors(profileId:string) {
+    return this.tabs.localErrors(profileId);
   }
 
   public async getProfileRuntimeStatus(profileId: string): Promise<{
@@ -269,7 +309,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         const alone=[...this.opQueues.keys()].filter(k=>k.startsWith(safeId+":")).length===1;
         const policy=this.store.getActivePolicy(clientId,safeId,result.origin);
         if(site.unattended && alone && policy?.origin===result.origin && policy.grantedBy!=="agent" && !this.store.getPaused()) {
-          this.store.recovery.pause(safeId);
+          this.store.recovery.pause(safeId, result.origin);
           const login=await tab.page.context().newPage();
           try {
             if(await localLogin(login,site,true) && !this.store.getPaused() && this.policy.evaluateNavigation(clientId,safeId,url).allowed) {
