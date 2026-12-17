@@ -39,8 +39,11 @@ function googleStep(doc: Document, args: { email: string; submit?: Step; passwor
   const buttons = find(isPassword ? "#passwordNext button,button#passwordNext" : "#identifierNext button,button#identifierNext");
   const button = buttons[0];
   if (!button || buttons.length !== 1 || button.matches(':disabled,[aria-disabled="true"]')) return "missing-button";
-  if (!field.form) return "missing-form";
-  if (new URL(field.form.action, doc.baseURI).origin !== origin ||
+  // Google can render its identifier and password screens as JS-only steps.
+  // A form-less password control is accepted only on the dedicated password challenge.
+  if (!field.form && isPassword && !/\/challenge\/pwd\/?$/.test(pathname)) return "missing-form";
+  if ((field.form && new URL(field.form.action, doc.baseURI).origin !== origin) ||
+      (button instanceof HTMLButtonElement && button.form && button.form !== field.form) ||
       (button.hasAttribute("formaction") && new URL(button.getAttribute("formaction")!, doc.baseURI).origin !== origin))
     return "unsafe-form";
   if (args.submit !== step || (isPassword && !args.password)) return step;

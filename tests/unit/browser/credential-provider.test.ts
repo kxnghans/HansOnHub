@@ -67,9 +67,11 @@ test("Google checks account and challenge before reading, then rechecks the same
     await page.route("**/*", route => {
       const url = new URL(route.request().url());
       let body = '<form><input id="identifierId"><div id="identifierNext"><button type="button" onclick="location.href=\'/challenge/pwd\'">Next</button></div></form>';
+      if (mode === "ok") body = body.replace(/<\/?form>/g, "");
       if (url.pathname === "/challenge/pwd") {
         body = '<form><span id="profileIdentifier">' + (mode === "wrong" ? "other" : "test") +
           '@example.test</span><input type="password" name="Passwd"><div id="passwordNext"><button type="button" onclick="location.href=\'https://myaccount.google.com/\'">Next</button></div></form>';
+        if (mode === "ok") body = body.replace(/<\/?form>/g, "");
         if (mode === "challenge") body += '<input autocomplete="one-time-code">';
       }
       if (url.hostname === "myaccount.google.com") body = '<a aria-label="Google Account (test@example.test)">Account</a>';

@@ -20,7 +20,8 @@ export async function operatorSignIn(client: HansonAdminClient, home: string, id
       return parsed.success;
     };
     // Don't interrupt a client operation or take ownership of an unresolved write.
-    if (!await available(finish)) return "check-profile-and-recovery";
+    // A previous sign-in may have left a paused operator page without a pending write.
+    if (!await available(finish) && (finish || !await available(true))) return "check-profile-and-recovery";
     if (!finish && !await client.operatorSession(id, "takeover")) return "takeover-required";
     await launcher.attachProfile(id);
     const context = launcher.getAttachedHandle(id)?.context;

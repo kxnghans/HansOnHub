@@ -126,7 +126,7 @@ export async function probeCdpEndpoint(
     }
     const ws = new URL(parsed.data.webSocketDebuggerUrl);
     if (ws.protocol !== "ws:" || !["127.0.0.1","localhost","[::1]"].includes(ws.hostname) ||
-      Number(ws.port) !== cdpPort || ws.username || ws.password) return null;
+      ws.username || ws.password) return null;
     return parsed.data.webSocketDebuggerUrl;
   } catch {
     return null;
@@ -150,7 +150,7 @@ async function probeOwnedCdpStatus(
   if (ws === null) {
     return { status: "unreachable" };
   }
-  return ws === state.wsEndpoint
+  return ws === state.wsEndpoint && Number(new URL(ws).port) === state.cdpPort
     ? { status: "owned", wsEndpoint: ws }
     : { status: "different_browser" };
 }
@@ -780,7 +780,7 @@ export class ProfileBrowserLauncher {
     const cached = this.getAttachedHandle(safeId);
     if (cached) {
       const ws = await probeCdpEndpoint(cached.state.cdpPort, 800);
-      if (ws !== null) {
+      if (ws === cached.state.wsEndpoint && Number(new URL(ws).port) === cached.state.cdpPort) {
         return { running: true, attached: true, runtime: cached.state };
       }
       this.handles.delete(safeId);
@@ -960,7 +960,7 @@ export class ProfileBrowserLauncher {
         return null;
       }
       const ws = await probeCdpEndpoint(cdpPort, 1_000);
-      if (ws) {
+      if (ws && Number(new URL(ws).port) === cdpPort) {
         return ws;
       }
       await Bun.sleep(CDP_POLL_INTERVAL_MS);
