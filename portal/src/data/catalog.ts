@@ -72,8 +72,8 @@ export const RELAY_MAX=10;
 export const RELAY_HIGHLIGHTS = [
   `Up to ${RELAY_MAX} paired devices and 20 browser profiles`,
   "240 req/min fair-use hosted relay budget",
-  "Mobile approvals and vault autofill · Pilot",
-  "30-day hosted metadata audit history",
+  "Mobile approvals + local autofill · Pilot",
+  "Synced metadata audit & usage charts",
 ] as const;
 
 export const WAITLIST_TIERS = [
@@ -93,18 +93,6 @@ export const WAITLIST_TIERS = [
   },
 ] as const;
 
-export const PLAN_COMPARISON_ROWS: ReadonlyArray<readonly [string, string, string]> = [
-  ["Where Chrome runs", "Your device (local)", "Your devices (local)"],
-  ["Local daemon & all MCP tools", "Uncapped", "Uncapped"],
-  ["BYO tunnels (tailscale, cloudflared, ngrok)", "Uncapped", "Uncapped"],
-  ["5-level deny-wins policy cascade", "Included", "Included"],
-  ["Hosted relay devices & profiles", "1 device, 2 profiles", `Up to ${RELAY_MAX} devices, 20 profiles`],
-  ["Monthly hosted relay budget", "1,000 calls/mo", "Fair-use quota"],
-  ["Rate limit & concurrency", "60 req/min, 4 concurrent", "240 req/min, 8 concurrent"],
-  ["Mobile 1-tap approvals & vault autofill", "Starter remote", "Full mobile + autofill"],
-  ["Control-plane audit history", "Local SQLite", "Local + 30-day hosted"],
-];
-
 export const BUILTIN_CASCADE_GUARDRAILS = [
   {
     id: "builtin-password-change",
@@ -123,36 +111,5 @@ export const BUILTIN_CASCADE_GUARDRAILS = [
     tier: "block" as const,
     locked: true,
     note: "Built-in hard block",
-  },
-] as const;
-
-export const EXIT_SURVEY_OPTIONS = [
-  {
-    key: "budget",
-    label: "It doesn't fit my budget right now",
-    saveTitle: "Switch back to Free Starter instead?",
-    saveBody: "Your local daemon, MCP tools, and BYO tunnels stay free forever. You keep 1,000 hosted relay calls per month.",
-    saveKind: "downgrade" as const,
-  },
-  {
-    key: "break",
-    label: "I'm taking a break or have low usage",
-    saveTitle: "Pause HansOn Relay for 1 month?",
-    saveBody: "Pause billing for 30 days with zero charges. Your paired devices and policy cascade stay ready and resume automatically.",
-    saveKind: "pause" as const,
-  },
-  {
-    key: "local_byo",
-    label: "Using local mode or a BYO tunnel instead",
-    saveTitle: "Keep your relay warm with a 1-month pause?",
-    saveBody: "If you travel or switch devices later, pausing keeps your remote configuration ready without charging this month.",
-    saveKind: "pause" as const,
-  },
-  {
-    key: "missing_feature",
-    label: "Missing a feature or hit a bug",
-    saveTitle: "Pause while we fix it?",
-    saveBody: "We log your feedback category and you can pause billing for 30 days so you aren't paying while waiting on a fix.",
-    saveKind: "pause" as const,
   },
 ] as const;

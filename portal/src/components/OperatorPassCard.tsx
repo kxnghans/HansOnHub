@@ -42,7 +42,8 @@ export function OperatorPassCard({
   const relayMax =
     status.planTier === "relay" || status.planTier === "pro"
       ? (status.maxActiveNodes ?? RELAY_MAX)
-      : RELAY_MAX;
+      : (status.maxActiveNodes ?? 1);
+  const cloudLabel = status.planTier === "cloud" || status.planTier === "team" ? "Included" : "Waitlist";
   const primaryName =
     account.displayName.trim() ||
     (account.username ? `@${account.username}` : null) ||
@@ -78,7 +79,7 @@ export function OperatorPassCard({
                 <PortalIcon name={i === 0 ? "laptop" : i === 1 ? "zap" : "globe"} /> {place}
               </th>
               <td>{unique.filter((n) => locationOf(n.transport) === place).length}</td>
-              <td>{["Unlimited", relayMax + " max", "Included"][i]}</td>
+              <td>{["Unlimited", relayMax + " max", cloudLabel][i]}</td>
             </tr>
           ))}
         </tbody>

@@ -91,9 +91,15 @@ export async function signInGoogle(page: Page, email: string, verifyOnly: boolea
             if (step === "password" && !password) return "vault-unavailable";
             const result = await doc.evaluate(googleStep, { ...args, submit: step, password });
             if (result !== "submitted") return "manual";
-            // Keep the click bound to the same document. Google listens for native pointer events.
-            const target = await doc.evaluateHandle((document, step) => document.querySelector(
-              step === "password" ? "#passwordNext button,button#passwordNext" : "#identifierNext button,button#identifierNext"), step);
+            // Keep the click bound to the same document and visible button checked by googleStep.
+            const target = await doc.evaluateHandle((document, step) => {
+              const selector = step === "password"
+                ? "#passwordNext button,button#passwordNext"
+                : "#identifierNext button,button#identifierNext";
+              return Array.from(document.querySelectorAll(selector)).find(
+                (el) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden"
+              ) ?? null;
+            }, step);
             const button = target.asElement();
             if (!button) return "missing-button";
             try { await button.click({ timeout: 5000 }); } finally { await target.dispose().catch(() => {}); }

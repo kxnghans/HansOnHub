@@ -221,7 +221,7 @@ export function DataPrivacyView({
           </div>
           <p className="card-sub">
             {mode === "local"
-              ? "Guest Mode sends zero outbound calls. Applies only if you pair with HansOn Cloud."
+              ? "Guest Mode sends no outbound calls. Applies only if you pair a device."
               : "Cookieless, IP-stripped UI events via /api/t. Usage & Billing charts stay intact when off."}
           </p>
           <div className="pill-meta-group">
@@ -269,7 +269,7 @@ export function DataPrivacyView({
             <p className="card-sub">
               {mode === "cloud"
                 ? "Delete all synced devices, profiles, policies, and audit rows in the cloud. Local browser profiles stay untouched."
-                : "Reset local Guest Console policies, paired clients, and audit history on this device."}
+                : "Wipes local managed profiles, clients, policies, and audit history on this device."}
             </p>
           </div>
           {!confirmPurge ? (

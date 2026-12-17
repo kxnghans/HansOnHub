@@ -171,7 +171,7 @@ export function AddCascadeRuleModal({
                 onChange={(e) => setScopeLevel(e.target.value as CascadeLevel)}
               >
                 <option value="global_org">1 · Global</option>
-                <option value="node">2 · Machine</option>
+                <option value="node">2 · Device</option>
                 <option value="profile">3 · Profile</option>
                 <option value="origin">4 · Site</option>
                 <option value="action">5 · Action</option>
@@ -199,10 +199,10 @@ export function AddCascadeRuleModal({
 
         {scopeLevel === "node" && (
           <label className="field-group">
-            <span className="field-label">Paired machine</span>
+            <span className="field-label">Paired device</span>
             <div className="styled-select-shell">
               <select className="select-input" value={nodeId} onChange={(e) => setNodeId(e.target.value)}>
-                <option value="">Select machine</option>
+                <option value="">Select device</option>
                 {nodes.map((n) => (
                   <option key={n.id} value={n.id}>
                     {n.name}
@@ -252,7 +252,7 @@ export function AddCascadeRuleModal({
             <span className="field-label">Action category</span>
             <input
               className="text-input mono"
-              placeholder="form_submit, click_destructive, file_upload"
+              placeholder="submit, click, upload, download"
               value={actionCategory}
               onChange={(e) => setActionCategory(e.target.value)}
             />
@@ -382,7 +382,7 @@ export function ByoTunnelPanel({ onCopy }: { onCopy: (text: string, label: strin
         <div>
           <strong>Self-hosted BYO tunnels</strong>
           <span className="card-sub">
-            Tailscale, Cloudflare Tunnel, ngrok, or a custom HTTPS URL stay free and uncapped forever.
+            Tailscale, Cloudflare Tunnel, ngrok, or a custom HTTPS URL stay free and uncapped.
           </span>
         </div>
         <PortalIcon name="chevronDown" size={16} className="disclosure-caret" />
