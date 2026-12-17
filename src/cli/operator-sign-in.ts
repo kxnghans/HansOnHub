@@ -26,12 +26,17 @@ export async function operatorSignIn(client: HansonAdminClient, home: string, id
     await launcher.attachProfile(id);
     const context = launcher.getAttachedHandle(id)?.context;
     if (!context || !await available(true)) return "takeover-required";
-    const page = context.pages().at(-1);
-    if (!page || (!finish && page.url() !== "about:blank")) return "operator-tab-required";
+    // CDP enumeration order is not tab creation order. Never reuse a pre-existing tab for credentials.
+    const tabs = context.pages();
+    const page = finish ? (tabs.find(tab => tab.url().startsWith("https://myaccount.google.com/"))
+      ?? tabs.find(tab => tab.url().startsWith("https://accounts.google.com/"))) : await context.newPage();
+    if (!page) return "operator-tab-required";
+    await page.bringToFront();
     const status = await signInGoogle(page, binding.username, finish, async () =>
       await available(true) ? readCredential(binding.source, binding.passwordKey) : undefined);
     if (status !== "verified") return status;
-    if (page !== context.pages().at(-1) || !await available(true)) return "check-profile-and-recovery";
+    // The daemon performs its own resume check using its original tab ordering.
+    if (page.isClosed() || !await available(true)) return "check-profile-and-recovery";
     return await client.operatorSession(id, "resume") ? "resume-required" : "verified";
   } catch {
     return "check-operator-session";

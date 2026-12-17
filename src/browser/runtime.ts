@@ -168,13 +168,13 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       return attached;
     }
     // Chromium owns a single process lock per user-data root, even for different subprofiles.
-    const root = storedProfile?.profileDirectory ? storedProfile.userDataDir : undefined;
+    const root = storedProfile?.profileDirectory ? storedProfile.userDataDir.toLowerCase() : undefined;
     if (root && this.launchingRoots.has(root)) throw new HansonError("BROWSER_UNAVAILABLE", "Browser directory is in use.");
     if (root) this.launchingRoots.add(root);
     try {
       if (root) {
         for (const other of this.store?.listProfiles() ?? []) {
-          if (other.id !== safeId && other.userDataDir.toLowerCase() === root.toLowerCase() &&
+          if (other.id !== safeId && other.userDataDir.toLowerCase() === root &&
               (await this.launcher.getProfileRuntimeStatus(other.id)).running)
             throw new HansonError("BROWSER_UNAVAILABLE", "Stop the other browser using this directory first.");
         }

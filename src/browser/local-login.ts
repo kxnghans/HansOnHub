@@ -26,7 +26,7 @@ const pilot = z
   .strict();
 type FormBinding = Extract<NonNullable<ReturnType<typeof mappedAccount>>, { flow: "form" }>;
 type Site = z.infer<typeof pilot> | (FormBinding & {
-  unattended: false; submitSelector?: never; usernameKey: string;
+  unattended: false; submitSelector?: never;
 });
 export interface LocalVault {
   read(site: Site, key: string): Promise<string>;
@@ -36,7 +36,7 @@ export function loginSite(home: string, profile: string, origin?: string) {
   if (!origin?.startsWith("https://")) return;
   const mapped = mappedAccount(home, profile, origin);
   if (mapped?.flow === "form") {
-    return { ...mapped, unattended: false as const, usernameKey: "" };
+    return { ...mapped, unattended: false as const };
   }
   try {
     const site = pilot.parse(JSON.parse(readFileSync(path.join(home, "local-login.json"), "utf8")));
@@ -49,7 +49,7 @@ export function loginSite(home: string, profile: string, origin?: string) {
 const localVault: LocalVault = {
   async read(site, key) {
     if ("source" in site) {
-      if (key === site.usernameKey) return site.username;
+      if (key !== site.passwordKey) throw new Error("Unmapped credential");
       const password = await readCredential(site.source, site.passwordKey);
       if (!password) throw new Error("Local sign-in unavailable");
       return password;
@@ -90,7 +90,7 @@ const localVault: LocalVault = {
 
 export async function verifiedAccount(page: Page, site: Site, vault: LocalVault = localVault) {
   try {
-    const username = await vault.read(site, site.usernameKey);
+    const username = "username" in site ? site.username : await vault.read(site, site.usernameKey);
     const current = await page.locator(site.accountSelector).innerText({ timeout: 3000 });
     return (
       parseCanonicalOrigin(page.url()) === parseCanonicalOrigin(site.loginUrl) && current.trim() === username
@@ -115,13 +115,15 @@ export async function localLogin(page: Page, site: Site, auto: boolean, vault: L
         .count())
     )
       return false;
-    const username = await vault.read(site, site.usernameKey);
-    const password = await vault.read(site, site.passwordKey);
-    // Check the form and both controls in the same document turn as filling them.
-    const filled = await page.evaluate(
-      ({ origin, user, pass, username, password }) => {
+    const username = "username" in site ? site.username : await vault.read(site, site.usernameKey);
+    // Hold the same document across vault I/O. Never transfer a secret after a redirect.
+    const doc = await page.evaluateHandle(() => document);
+    const apply = (document: Document, { origin, user, pass, username, password }: {
+      origin:string; user:string; pass:string; username:string; password?:string;
+    }) => {
         if (
-          location.origin !== origin ||
+          document.location.origin !== origin ||
+          document.querySelector('input[autocomplete="one-time-code"],iframe[src*="captcha"],[data-sitekey]') ||
           document.querySelectorAll(user).length !== 1 ||
           document.querySelectorAll(pass).length !== 1
         )
@@ -135,9 +137,12 @@ export async function localLogin(page: Page, site: Site, auto: boolean, vault: L
           !p.form ||
           u.form !== p.form ||
           new URL(p.form.action).origin !== origin ||
-          !p.getClientRects().length
+          u.disabled || p.disabled || u.readOnly || p.readOnly ||
+          (u.value !== "" && u.value !== username) ||
+          !u.getClientRects().length || !p.getClientRects().length
         )
           return false;
+        if (password === undefined) return true;
         const setVal = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
         if (setVal) {
           setVal.call(u, username);
@@ -151,9 +156,16 @@ export async function localLogin(page: Page, site: Site, auto: boolean, vault: L
           field.dispatchEvent(new Event("change", { bubbles: true }));
         }
         return true;
-      },
-      { origin, user: site.usernameSelector, pass: site.passwordSelector, username, password },
-    );
+    };
+    const fields = { origin, user:site.usernameSelector, pass:site.passwordSelector, username };
+    let filled = false;
+    try {
+      if (!await doc.evaluate(apply, fields)) return false;
+      const password = await vault.read(site, site.passwordKey);
+      filled = !!password && await doc.evaluate(apply, {...fields, password});
+    } finally {
+      await doc.dispose().catch(() => {});
+    }
     if (!filled || !auto) return filled;
     if (parseCanonicalOrigin(page.url()) !== origin) return false;
     await page.locator(site.submitSelector!).click({ timeout: 3000 });

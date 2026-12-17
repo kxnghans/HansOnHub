@@ -6283,3 +6283,25 @@ body:has(.modal-backdrop) {
 .audit-origin.link-action {
   text-align: left;
 }
+
+@media (max-width: 640px) {
+  /* Collapsed labels can change width after measurement. Anchor selection to the button. */
+  .seg-pill-track .seg-pill-thumb { display: none; }
+  .seg-pill-track .seg-pill-btn.is-active {
+    background: var(--surface-elevated);
+    box-shadow: var(--btn-press-shadow), var(--specular-inset);
+  }
+  .surface-switch-item, .profile-clear-link { min-height: 34px; min-width: 34px; }
+  .toggle-switch {
+    border: 5px solid transparent;
+    height: 34px;
+    width: 54px;
+    padding: 3px;
+    background-clip: padding-box;
+  }
+  input[type="checkbox"], input[type="radio"] {
+    min-height: 32px;
+    min-width: 24px;
+    margin-block: 0;
+  }
+}

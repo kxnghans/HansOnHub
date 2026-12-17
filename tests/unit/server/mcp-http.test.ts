@@ -622,6 +622,10 @@ describe("Control Portal MCP tools (node_diagnostics, request_setting_change, re
         expect(serialized).not.toContain("cas_vault_secret");
         expect(serialized).not.toContain("bank.example.test");
         expect(diag.portalUrl).toBe("https://hansonhub.dev/portal/");
+        expect(diag.blockedCompanions).toBeArray();
+        expect(serialized).not.toContain("consoleErrors");
+        expect(serialized).not.toContain("networkErrors");
+        expect(serialized).not.toContain("blockedOrigins");
         expect((diag.node as { nodeId: string | null }).nodeId).toBe("node-diag-1");
         expect((diag.profiles as Array<{ profileId: string }>).map((p) => p.profileId)).toEqual(["work"]);
         expect((diag.cascadeRules as Array<{ id: string }>).map((r) => r.id)).toEqual(["cas_lock_1"]);

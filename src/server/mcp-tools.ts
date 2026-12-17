@@ -1089,12 +1089,11 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
             note: rule.note,
           }));
 
-        const blockedOrigins = (browser.listBlockedOrigins?.({ clientId }) ?? []).map((entry) => ({
-          profileId: entry.profileId,
-          origin: entry.origin,
-          resourceTypes: entry.resourceTypes,
-          count: entry.count,
-          lastSeenAt: entry.lastSeenAt,
+        // The operator can review canonical hosts locally. Send only resource categories to clients.
+        const blocked = browser.listBlockedOrigins?.({clientId}) ?? [];
+        const summaries = await Promise.all(profiles.map(async profile => {
+          const types = blocked.filter(entry => entry.profileId === profile.profileId).flatMap(entry => entry.resourceTypes);
+          return {...profile, ...await diagnostics(profile.profileId, undefined, types)};
         }));
 
         const pendingPolicyProposals = (
@@ -1152,9 +1151,9 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
             reasonCode:diag.relayStatus.lastError?"RELAY_UNAVAILABLE":null} : null,
           cloudSync:diag?.cloudSync ? {enabled:diag.cloudSync.enabled,running:diag.cloudSync.running,
             reasonCode:diag.cloudSync.lastError?"SYNC_FAILED":diag.cloudSync.syncGap?"PENDING_SYNC":null} : {enabled:false},
-          profiles,
+          profiles: summaries,
           cascadeRules,
-          blockedOrigins,
+          blockedCompanions: [...new Set(summaries.flatMap(summary => summary.blockedCompanions))],
           pendingProposals: {
             policyChanges: pendingPolicyProposals,
             settingChanges: pendingSettingProposals,

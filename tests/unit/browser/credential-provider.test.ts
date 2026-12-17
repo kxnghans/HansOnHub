@@ -31,6 +31,24 @@ test("MCP requires the configured result path, success and matching reference", 
   expect(decodeCredential(source, { content: [{ text: "approve" }] }, "one")).toBeUndefined();
 });
 
+test("stdio MCP sends a single reference and selects only a successful matching response", async () => {
+  const provider: CredentialProvider = {
+    kind:"mcp", executable:process.execPath, tool:"read", input:{id:"$key"},
+    args:["-e", `const rl=require("node:readline").createInterface({input:process.stdin});
+      rl.on("line", line => {
+        const msg = JSON.parse(line);
+        if (msg.id === undefined) return;
+        const result = msg.method === "initialize"
+          ? {protocolVersion:msg.params.protocolVersion, capabilities:{tools:{}}, serverInfo:{name:"fixture",version:"1"}}
+          : {content:[], structuredContent:{id:msg.params.arguments.id,value:"fixture"}, isError:msg.params.arguments.id!=="allowed"};
+        console.log(JSON.stringify({jsonrpc:"2.0",id:msg.id,result}));
+      });`],
+    valuePath:["structuredContent","value"], checks:[{path:["structuredContent","id"],equals:"$key"}],
+  };
+  expect(await readCredential(provider,"allowed")).toBe("fixture");
+  expect(await readCredential(provider,"denied")).toBeUndefined();
+}, 10000);
+
 test("operator form uses only an exact profile and origin with no unattended submit", async () => {
   const home = mkdtempSync(path.join(tmpdir(), "hh-login-"));
   try {
@@ -71,7 +89,7 @@ test("Google checks account and challenge before reading, then rechecks the same
       if (url.pathname === "/challenge/pwd") {
         body = '<form><span id="profileIdentifier">' + (mode === "wrong" ? "other" : "test") +
           '@example.test</span><input type="password" name="Passwd"><div id="passwordNext"><button type="button" onclick="location.href=\'https://myaccount.google.com/\'">Next</button></div></form>';
-        if (mode === "ok") body = body.replace(/<\/?form>/g, "");
+        if (mode === "ok") body = body.replace(/<\/?form>/g, "").replace('id="profileIdentifier"', 'role="link"');
         if (mode === "challenge") body += '<input autocomplete="one-time-code">';
       }
       if (url.hostname === "myaccount.google.com") body = '<a aria-label="Google Account (test@example.test)">Account</a>';

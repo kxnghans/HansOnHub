@@ -31,9 +31,16 @@ function googleStep(doc: Document, args: { email: string; submit?: Step; passwor
     return find("[data-identifier]").length ? "chooser" : "missing-field";
   }
   if (isPassword) {
-    const account = find("#profileIdentifier, #displayIdentifier")[0]?.innerText.trim();
-    if (!account) return "missing-account";
-    if (!matches(account)) return "different-account";
+    // Google uses either a static identifier or an account chip on its password view.
+    // Ignore page copy and email suggestions. All visible identity markers must agree.
+    const chips = find('#profileIdentifier, #displayIdentifier, [data-email], [data-identifier], [role="link"], [role="button"], button, header');
+    const accounts = chips.flatMap(el => [
+      el.getAttribute("data-email"), el.getAttribute("data-identifier"),
+      el.getAttribute("aria-label"), el.innerText,
+    ].flatMap(value => value?.match(/[\w.+-]+@[\w.-]+\.[a-z]+/ig) ?? []));
+    if (!accounts.length) return "missing-account";
+    if (!accounts.every(matches)) return "different-account";
+    if (field.value) return "waiting";
   } else if (field.value && !matches(field.value)) return "different-account";
   const step = isPassword ? "password" : "identifier";
   const buttons = find(isPassword ? "#passwordNext button,button#passwordNext" : "#identifierNext button,button#identifierNext");
@@ -47,10 +54,12 @@ function googleStep(doc: Document, args: { email: string; submit?: Step; passwor
       (button.hasAttribute("formaction") && new URL(button.getAttribute("formaction")!, doc.baseURI).origin !== origin))
     return "unsafe-form";
   if (args.submit !== step || (isPassword && !args.password)) return step;
-  field.value = isPassword ? args.password! : args.email;
+  field.focus();
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+  if (!setter) return "waiting";
+  setter.call(field, isPassword ? args.password! : args.email);
   field.dispatchEvent(new Event("input", { bubbles: true }));
   field.dispatchEvent(new Event("change", { bubbles: true }));
-  button.click();
   return "submitted";
 }
 
@@ -82,6 +91,12 @@ export async function signInGoogle(page: Page, email: string, verifyOnly: boolea
             if (step === "password" && !password) return "vault-unavailable";
             const result = await doc.evaluate(googleStep, { ...args, submit: step, password });
             if (result !== "submitted") return "manual";
+            // Keep the click bound to the same document. Google listens for native pointer events.
+            const target = await doc.evaluateHandle((document, step) => document.querySelector(
+              step === "password" ? "#passwordNext button,button#passwordNext" : "#identifierNext button,button#identifierNext"), step);
+            const button = target.asElement();
+            if (!button) return "missing-button";
+            try { await button.click({ timeout: 5000 }); } finally { await target.dispose().catch(() => {}); }
           }
         }
       } finally {
@@ -89,8 +104,9 @@ export async function signInGoogle(page: Page, email: string, verifyOnly: boolea
       }
       await page.waitForTimeout(350);
     }
-    if (lastStep !== "waiting" && !attempted.size) return lastStep;
-    return attempted.has("password") ? "check-sign-in" : attempted.has("identifier") ? "check-identifier" : "unrecognized-form";
+    if (attempted.has("password")) return "check-sign-in";
+    if (lastStep !== "waiting" && lastStep !== "identifier") return lastStep;
+    return attempted.has("identifier") ? "check-identifier" : "unrecognized-form";
   } catch {
     return "manual";
   }
