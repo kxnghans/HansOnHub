@@ -1,3 +1,4 @@
+import path from "node:path";
 import { z } from "zod";
 import { parsePolicyOrigin } from "./origin-scope";
 import type { ScalarDetailValue } from "./types";
@@ -475,6 +476,9 @@ export const UpdateProfileInputSchema = z
   })
   .refine((val) => Object.keys(val).length > 0, "At least one profile field must be provided");
 
+export const ProfileDirectorySchema = z.string().min(1).max(100)
+  .regex(/^[\p{L}\p{N}_-][\p{L}\p{N} _.-]*$/u).refine(value => !/[. ]$/.test(value));
+
 export const AttachProfileInputSchema = z
   .object({
     id: SafeIdentifierSchema.optional(),
@@ -495,6 +499,7 @@ export const AttachProfileInputSchema = z
         }
       })
       .optional(),
+    profileDirectory: ProfileDirectorySchema.optional(),
     userDataDir: z.string().trim().min(1).max(1024).optional(),
     autoLaunch: z.boolean().optional(),
     isProtected: z.boolean().optional(),
@@ -502,7 +507,7 @@ export const AttachProfileInputSchema = z
     stagingEnabled: z.boolean().optional(),
   })
   .refine(
-    (val) => Boolean(val.cdpUrl || val.userDataDir),
+    (val) => Boolean(val.userDataDir || val.cdpUrl) && (!val.profileDirectory || (!!val.userDataDir && !val.cdpUrl)),
     "Either cdpUrl or userDataDir must be provided to attach an unmanaged profile"
   );
 
@@ -511,6 +516,7 @@ export const ClearCookiesInputSchema = z.object({
 });
 
 export const LaunchProfileInputSchema = z.object({
+  browserPath: z.string().max(2048).refine(value => path.isAbsolute(value) && !value.includes("\0")).optional(),
   headless: z.boolean().optional(),
   initialUrl: HttpUrlInputSchema.optional(),
 });

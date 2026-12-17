@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright-core";
-import type { BrowserKind, DiscoveredBrowser } from "../contracts";
+import { browserKinds, type BrowserKind, type DiscoveredBrowser } from "../contracts";
 
 interface BrowserCandidate {
   executablePath: string;
@@ -199,7 +199,7 @@ function detectBrowserVersion(executablePath: string): string | null {
     const dir = path.dirname(executablePath);
     const entries = fs.readdirSync(dir, { withFileTypes: true });
 
-    for (const entry of entries) {
+    for (const entry of entries.sort((a,b) => b.name.localeCompare(a.name, "en", {numeric:true}))) {
       if (entry.isFile() && entry.name.endsWith(".manifest")) {
         const stem = entry.name.slice(0, -".manifest".length);
         if (VERSION_PATTERN.test(stem)) {
@@ -219,8 +219,8 @@ function detectBrowserVersion(executablePath: string): string | null {
 /**
  * Discover all locally installed Chromium-family browsers in priority order:
  * 1. Explicit `HANSONHUB_BROWSER_PATH` override
- * 2. Playwright-managed Chromium installations
- * 3. System Chrome, Edge, and Chromium binaries
+ * 2. System Chrome, Edge, and Chromium binaries (stay auto-updated on desktop hosts)
+ * 3. Playwright-managed Chromium installations (fallback for headless/CI hosts)
  */
 export function discoverInstalledBrowsers(
   env: NodeJS.ProcessEnv = process.env
@@ -232,11 +232,33 @@ export function discoverInstalledBrowsers(
     candidates.push({ executablePath: path.resolve(envOverride), kind: "custom" });
   }
 
-  candidates.push(...collectPlaywrightCandidates(env));
+  // Prefer auto-updated system browsers over stale Playwright caches so sites see a current Chrome binary.
   candidates.push(...collectSystemCandidates(env));
+  if (process.platform === "win32") {
+    for (const base of [env.LOCALAPPDATA, env.PROGRAMFILES, env["PROGRAMFILES(X86)"]]) {
+      if (!base) continue;
+      candidates.push(
+        { kind:"brave", executablePath:path.join(base,"BraveSoftware/Brave-Browser/Application/brave.exe") },
+        { kind:"arc", executablePath:path.join(base,"Microsoft/WindowsApps/Arc.exe") },
+        { kind:"opera", executablePath:path.join(base,"Programs/Opera/opera.exe") },
+        { kind:"opera", executablePath:path.join(base,"Opera/launcher.exe") },
+        { kind:"vivaldi", executablePath:path.join(base,"Vivaldi/Application/vivaldi.exe") }
+      );
+    }
+  } else if (process.platform === "darwin") {
+    for (const [kind, name] of [["brave","Brave Browser"],["arc","Arc"],["opera","Opera"],["vivaldi","Vivaldi"]] as const)
+      candidates.push({ kind, executablePath: path.join("/Applications", name+".app/Contents/MacOS", name) });
+  }
+  candidates.push(...collectPlaywrightCandidates(env));
 
   // Fall back to binaries available on PATH for custom Linux/macOS/Windows setups.
   const pathLookups: Array<{ bin: string; kind: BrowserKind }> = [
+    { bin: "google-chrome-stable", kind:"chrome" },
+    { bin: "microsoft-edge-stable", kind:"edge" },
+    { bin: "brave-browser", kind:"brave" },
+    { bin: "arc", kind:"arc" },
+    { bin: "opera", kind:"opera" },
+    { bin: "vivaldi", kind:"vivaldi" },
     { bin: "google-chrome", kind: "chrome" },
     { bin: "chromium", kind: "chromium" },
     { bin: "chromium-browser", kind: "chromium" },
@@ -271,7 +293,16 @@ export function discoverInstalledBrowsers(
     });
   }
 
-  return discovered;
+  return discovered.sort((a,b) => browserKinds.indexOf(a.kind) - browserKinds.indexOf(b.kind)
+    || (b.version ?? "").localeCompare(a.version ?? "", "en", { numeric:true }));
+}
+
+// Never silently switch between different desktop products for an existing cookie jar.
+export function selectBrowser(pinned?: BrowserKind, custom?: string, available = discoverInstalledBrowsers()) {
+  if (custom && isExistingFile(custom)) return {kind:"custom" as const, executablePath:custom, version:null};
+  if (!pinned) return custom ? undefined : available[0];
+  return available.find(item => item.kind === pinned && (!custom || item.executablePath === custom))
+    ?? available.find(item => item.kind === "playwright-chromium");
 }
 
 /**

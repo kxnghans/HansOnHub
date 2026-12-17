@@ -228,7 +228,25 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
   } = options;
 
   const cloudEnabled = () => Boolean(options.pairedNodeId || getDiagnosticsContext?.().cloudSync?.enabled);
-  const portalUrl = (kind: "proposal" | "approval" | "site" | "takeover" | "controls", id?: string | null) => {
+  // Expose only fixed status signals. Local console and network counters stay on the device.
+  const diagnostics = async (profileId: string, auth?: string, blocked: readonly string[] = [], challenge = false) => {
+    const profile = store.getProfile(profileId);
+    const state = await browser.getProfileRuntimeStatus(profileId);
+    const authPromptDetected = auth === "needs_reauth";
+    const runtimeStateReason = !state.running ? "stopped" : !state.attached ? "detached" :
+      challenge ? "challenge" : blocked.length ? "blocked_companion" : authPromptDetected ? "sign_in" :
+      auth === "unknown" ? "unknown" : "running";
+    return {
+      profileKind: profile?.unmanaged ? "attached" : "managed",
+      browserKind: state.runtime?.browserKind ?? profile?.browserKind ?? "unknown",
+      headless: state.runtime?.headless ?? null, runtimeStateReason,
+      authPromptDetected, challengeDetected:challenge, blockedCompanions: [...new Set(blocked)],
+      canRequestAccess: !!blocked.length && !profile?.isProtected && !store.getPaused(),
+    };
+  };
+  const reviewNodeId = () => cloudEnabled()
+    ? options.pairedNodeId ?? getDiagnosticsContext?.().nodeId : "local-node";
+  const portalUrl = (kind: "proposal" | "approval" | "site" | "takeover" | "controls" | "add-site" | "background", id?: string | null) => {
     const base = cloudEnabled() ? "https://hansonhub.dev/portal"
       : (dashboardBaseUrl ?? "http://127.0.0.1:" + HANSON_DEFAULT_PORT).replace(/\/+$/, "");
     return base + (id ? "/?focus=" + kind + ":" + encodeURIComponent(id) : "/");
@@ -399,6 +417,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           profiles.push({
             profileId: profile.id,
             name: profile.name,
+            ...await diagnostics(profile.id),
             browserRunning: activeIds.has(profile.id),
             autoLaunch: profile.autoLaunch === true,
             isProtected: profile.isProtected === true,
@@ -445,7 +464,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     {
       title: "Session Status",
       description:
-        "Check whether a dedicated browser profile session is authenticated, needs re-authentication, or is stopped.",
+        "Check a session using profileId and optional origin. Supply the exact origin to avoid reporting the sign-in state of an unrelated tab.",
       inputSchema: SessionStatusInputSchema.shape,
       annotations: { readOnlyHint: true },
     },
@@ -469,6 +488,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         const unresolvedPending = store.recovery?.unresolved(args.profileId) ?? null;
         const takeoverUrl = portalUrl("takeover",args.profileId);
         if (recovery?.paused || unresolvedPending) return jsonTextResult({
+          runtimeStateReason: unresolvedPending ? "pending" : "paused", canRequestAccess:false,
           status:unresolvedPending ? "UNKNOWN_OUTCOME" : "waiting_for_login", takeoverUrl,
           resumeUrl:takeoverUrl, retry:false
         });
@@ -484,7 +504,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           reasonCode: status.status.toUpperCase(),
         });
 
-        return jsonTextResult({...status,takeoverUrl});
+        return jsonTextResult({...status, ...await diagnostics(args.profileId,status.status),takeoverUrl});
       } catch (err) {
         return handleToolError({
           err,
@@ -504,7 +524,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     {
       title: "Navigate",
       description:
-        "Navigate this client's isolated browser tab to an explicitly authorized http/https URL.",
+        "Navigate using profileId and url. Check list_profiles for site access first. If blocked, pass the review link to the operator.",
       inputSchema: NavigateInputSchema.shape,
     },
     async (args) => {
@@ -518,12 +538,24 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
 
         const decision = policy.evaluateNavigation(clientId, args.profileId, args.url);
         if (!decision.allowed) {
+          // Offer a review link for a missing grant only. A pause, explicit block or
+          // protected profile must never be presented as a request to expand access.
+          const nodeId = reviewNodeId();
+          const review = decision.reasonCode === "ORIGIN_NOT_ALLOWED" && !profile.isProtected &&
+            nodeId && targetOrigin?.startsWith("https://")
+            ? portalUrl("add-site", JSON.stringify([nodeId, args.profileId, clientId, targetOrigin]))
+            : undefined;
           throw new HansonError(
             "ORIGIN_NOT_ALLOWED",
             "Navigation target origin is not allowed by policy",
             {
               reasonCode: decision.reasonCode,
               origin: decision.origin ?? targetOrigin,
+              canRequestAccess: !!review,
+              ...(review ? {
+                portalUrl: review, retry: false,
+                hint: "Ask the operator to review this site in Policies. Retry only after list_profiles confirms read access.",
+              } : {}),
             }
           );
         }
@@ -552,7 +584,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           reasonCode: decision.reasonCode,
         });
 
-        return jsonTextResult({...result,takeoverUrl:portalUrl("takeover",args.profileId)});
+        return jsonTextResult({...result,...await diagnostics(args.profileId,result.authStatus),takeoverUrl:portalUrl("takeover",args.profileId)});
       } catch (err) {
         return handleToolError({
           err,
@@ -572,7 +604,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     {
       title: "Read Page",
       description:
-        "Return bounded text and optional accessibility snapshot from this client's current approved page.",
+        "Read the current approved tab using profileId. Optional includeSnapshot, maxTextChars and popupIndex limit the result or select a popup.",
       inputSchema: ReadPageInputSchema.shape,
       annotations: { readOnlyHint: true },
     },
@@ -614,12 +646,20 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           action: "mcp.read_page",
           origin: result.origin,
           decision: "allow",
-          reasonCode: "OK",
+          // Policy permission and the result of reading the page are distinct.
+          reasonCode: result.classification && result.classification !== "ready"
+            ? "PAGE_" + result.classification.toUpperCase() : "OK",
         });
 
         return jsonTextResult({
           ...result,
+          ...await diagnostics(args.profileId,result.authStatus,result.blockedResourceTypes,result.challengeDetected),
           takeoverUrl: portalUrl("takeover",args.profileId),
+          ...(result.classification === "blocked_companion" ? {
+            retry: false,
+            hint: "Page content did not load. Ask the operator to review blocked background resources in Policies before signing in or retrying.",
+            portalUrl: portalUrl("background", [reviewNodeId(), args.profileId, clientId].join("::")),
+          } : {}),
           text: boundedText.text,
           accessibilitySnapshot: boundedSnapshot,
           truncated: result.truncated || boundedText.truncated || snapshotTruncated,
@@ -714,7 +754,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     {
       title: "Interact",
       description:
-        "Perform a policy-gated interaction. Use async=true for capture_download to get a downloadId. Returns APPROVAL_REQUIRED with an approvalId when operator approval is needed.",
+        "Interact using profileId, type and a ref from read_page or a selector. Use async=true for capture_download to get a downloadId. Returns APPROVAL_REQUIRED with an approvalId when operator approval is needed.",
       inputSchema: InteractToolInputShape,
     },
     async (args) => {
@@ -1049,12 +1089,11 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
             note: rule.note,
           }));
 
-        const blockedOrigins = (browser.listBlockedOrigins?.({ clientId }) ?? []).map((entry) => ({
-          profileId: entry.profileId,
-          origin: entry.origin,
-          resourceTypes: entry.resourceTypes,
-          count: entry.count,
-          lastSeenAt: entry.lastSeenAt,
+        // The operator can review canonical hosts locally. Send only resource categories to clients.
+        const blocked = browser.listBlockedOrigins?.({clientId}) ?? [];
+        const summaries = await Promise.all(profiles.map(async profile => {
+          const types = blocked.filter(entry => entry.profileId === profile.profileId).flatMap(entry => entry.resourceTypes);
+          return {...profile, ...await diagnostics(profile.profileId, undefined, types)};
         }));
 
         const pendingPolicyProposals = (
@@ -1112,9 +1151,9 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
             reasonCode:diag.relayStatus.lastError?"RELAY_UNAVAILABLE":null} : null,
           cloudSync:diag?.cloudSync ? {enabled:diag.cloudSync.enabled,running:diag.cloudSync.running,
             reasonCode:diag.cloudSync.lastError?"SYNC_FAILED":diag.cloudSync.syncGap?"PENDING_SYNC":null} : {enabled:false},
-          profiles,
+          profiles: summaries,
           cascadeRules,
-          blockedOrigins,
+          blockedCompanions: [...new Set(summaries.flatMap(summary => summary.blockedCompanions))],
           pendingProposals: {
             policyChanges: pendingPolicyProposals,
             settingChanges: pendingSettingProposals,
@@ -1231,7 +1270,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         inputSchema.properties.type={type:"string",enum:InteractToolInputShape.type.options.filter(t=>t!=="upload_file" && t!=="capture_download")};
         for (const key of ["async","destination","stagingPath","stagingPaths","maxBytes"]) delete inputSchema.properties[key];
       }
-      return [{name,title:tool.title,description:!files && name==="interact" ? "Interact by ref or selector within policy." : tool.description,
+      return [{name,title:tool.title,description:!files && name==="interact" ? "Interact using profileId, type and a ref from read_page or a selector within policy." : tool.description,
         annotations:tool.annotations,inputSchema:{...inputSchema,type:"object" as const}}];
     });
     return {tools};

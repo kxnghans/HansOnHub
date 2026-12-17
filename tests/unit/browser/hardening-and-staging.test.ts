@@ -326,12 +326,19 @@ describe("Browser runtime hardening, selector diagnostics, staging primitives, p
       // Blocked-auth empty SPA shell reports needs_reauth rather than false authenticated.
       const blockedSpaNav = await runtime.navigate(clientId, profileId, `${originA}/blocked-auth-spa`);
       expect(blockedSpaNav.authStatus).toBe("needs_reauth");
+      const shell = await runtime.readPage(clientId, profileId, { includeSnapshot: false });
+      expect(shell.classification).toBe("blocked_companion");
+      // Chromium can report fetch() as Fetch or XHR depending on which interceptor sees it first.
+      expect(shell.blockedResourceTypes?.some((type) => type === "fetch" || type === "xhr")).toBe(true);
+      expect(JSON.stringify(shell)).not.toContain("/auth/session");
       expect(siteBHits).toHaveLength(0);
 
       // CDP Storage.clearDataForOrigin clears HttpOnly cookies for originA.
       await runtime.navigate(clientId, profileId, `${originA}/set-cookie`);
       await runtime.navigate(clientId, profileId, `${originA}/check-cookie`);
       const beforeClear = await runtime.readPage(clientId, profileId, { includeSnapshot: false });
+      expect(beforeClear.classification).toBe("ready");
+      expect(beforeClear.blockedResourceTypes).toBeUndefined();
       expect(beforeClear.text).toContain("COOKIE_PRESENT");
 
       await runtime.clearOriginStorage(profileId, originA);
@@ -448,6 +455,8 @@ describe("Browser runtime hardening, selector diagnostics, staging primitives, p
 
       // A repeated capture must dispatch one new request and preserve the live document.
       expect(downloadRequests).toBe(1);
+      const afterCapture = await runtime.readPage(clientId, profileId, { includeSnapshot: false });
+      expect(afterCapture.text).toContain("OTP-9942");
       await expect(
         runtime.interact(clientId, profileId, {
           type: "capture_download",
@@ -460,6 +469,8 @@ describe("Browser runtime hardening, selector diagnostics, staging primitives, p
         details: { reasonCode: "DOWNLOAD_TOO_LARGE" },
       });
       expect(downloadRequests).toBe(2);
+      const afterRejection = await runtime.readPage(clientId, profileId, { includeSnapshot: false });
+      expect(afterRejection.text).toContain("OTP-9942");
 
       // 4. Policy-scoped legitimate same-origin popup stays open, readable, interactable, and guarded,
       //    while unapproved Site B popups remain blocked fail-closed (0 Site B hits).

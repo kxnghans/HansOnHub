@@ -204,7 +204,7 @@ export const CloudApprovalStatusSchema = z.enum([
 ]);
 export type CloudApprovalStatus = z.infer<typeof CloudApprovalStatusSchema>;
 
-export const CloudAuditDecisionSchema = z.enum(["allow", "deny", "error"]);
+export const CloudAuditDecisionSchema = z.enum(["allow", "deny", "error", "pending_approval"]);
 export type CloudAuditDecision = z.infer<typeof CloudAuditDecisionSchema>;
 
 /** Validated in-memory cloud control-plane configuration; never serialize `supabaseAnonKey` to output. */
@@ -235,6 +235,7 @@ export const CloudNodeProfileSnapshotSchema = z.object({
   displayName: DisplayNameSchema,
   healthStatus: CloudProfileHealthStatusSchema,
   lastHealthCheckAt: UtcIsoTimestampSchema.nullable(),
+  isProtected: z.boolean().optional(),
   autoLaunch: z.boolean().optional(),
   stagingEnabled: z.boolean().optional(),
 });

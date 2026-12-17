@@ -567,6 +567,17 @@ export async function runCliCommand(
     case "profile": {
       const client = createClient(parsed.port);
       switch (parsed.subcommand) {
+        case "rename": {
+          const profile = await client.updateProfile(parsed.profileId, { name:parsed.name });
+          writeOut(parsed.json ? formatJson(profile) : "Renamed profile " + profile.id);
+          return 0;
+        }
+        case "sign-in": {
+          const { operatorSignIn } = await import("./operator-sign-in");
+          const result = await operatorSignIn(client, homeDir, parsed.profileId, parsed.finish);
+          writeOut(result);
+          return result === "verified" ? 0 : 1;
+        }
         case "list": {
           const profiles = await client.listProfiles();
           writeOut(formatProfiles(profiles, parsed.json));
@@ -588,7 +599,9 @@ export async function runCliCommand(
           const runtime = await client.launchProfile(parsed.profileId, {
             headless: parsed.headless,
             initialUrl: parsed.initialUrl,
+            browserPath: parsed.browserPath,
           });
+          if (runtime.signInNotice && !parsed.json) (context.stderr ?? console.error)("Pinned browser missing. Using Playwright Chromium. Sign in again if needed.");
           writeOut(
             parsed.json
               ? formatJson(runtime)
@@ -626,6 +639,7 @@ export async function runCliCommand(
             id: parsed.profileId,
             name: parsed.name,
             ...(parsed.cdpUrl !== undefined ? { cdpUrl: parsed.cdpUrl } : {}),
+            profileDirectory: parsed.profileDirectory,
             ...(parsed.userDataDir !== undefined ? { userDataDir: parsed.userDataDir } : {}),
           });
           writeOut(
@@ -912,6 +926,14 @@ export async function runCliCommand(
         platform: context.platform,
         fetchImpl: context.fetchImpl,
       });
+      const profiles = await createClient(parsed.port).listProfiles().catch(() => []);
+      let consoleErrors = 0, networkErrors = 0;
+      for (const profile of profiles) {
+        if ("consoleErrors" in profile && typeof profile.consoleErrors === "number") consoleErrors += profile.consoleErrors;
+        if ("networkErrors" in profile && typeof profile.networkErrors === "number") networkErrors += profile.networkErrors;
+      }
+      if (profiles.length) report.checks.push({ name: "Browser tabs", status: "ok", details: {consoleErrors, networkErrors},
+        summary: [consoleErrors, "console errors and", networkErrors, "failed requests across open agent tabs"].join(" ") });
       writeOut(parsed.json ? formatJson(report) : formatDoctorHuman(report));
       return report.ok ? 0 : 1;
     }
@@ -1036,6 +1058,14 @@ export async function runCliCommand(
         homeDir,
         port,
         auto: parsed.auto,
+        chooseProfile: !parsed.auto && !parsed.json && process.stdin.isTTY ? async names => {
+          const { createInterface } = await import("node:readline/promises");
+          const input = createInterface({input:process.stdin,output:process.stdout});
+          try {
+            names.forEach((name, i) => writeOut(String(i + 1) + ". " + name));
+            return Number(await input.question("Attach a protected profile by number, or Enter for the default: "));
+          } finally { input.close(); }
+        } : undefined,
         origin: parsed.origin,
         openDashboard: parsed.openDashboard,
         env: effectiveEnv,

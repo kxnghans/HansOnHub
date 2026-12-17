@@ -22,6 +22,34 @@ afterEach(() => {
 });
 
 describe("SupabaseControlPlaneClient", () => {
+  test("negotiates profile protection and pending events with paired endpoints", async () => {
+    const token = "hsn_node_" + "b".repeat(64);
+    for (const upgraded of [false, true]) {
+      const batches = new Map<string, unknown>();
+      const fetchImpl = (async (_url: string, init: RequestInit) => {
+        const { p_operation, p_data } = JSON.parse(String(init.body));
+        batches.set(p_operation, p_data);
+        if (p_operation === "GET/operator_accounts") {
+          return Response.json([{ nodes_paused: false, portal_metadata: upgraded }]);
+        }
+        return Response.json([{ id: "node-alpha", status: "online" }]);
+      }) as unknown as typeof fetch;
+      const client = new SupabaseControlPlaneClient({
+        supabaseUrl: "https://hansonhub.supabase.co", supabaseAnonKey: "sb_publishable_demo_key_12345",
+        nodeId: "node-alpha", environment: "production",
+      }, { fetchImpl });
+      await client.pullAccountSyncState(token);
+      await client.pushMetadataSnapshot(token, {
+        nodeId: "node-alpha", nodeName: "Work", platform: "win32", daemonVersion: "test",
+        profiles: [{ profileId: "work", isProtected: true }],
+        auditEvents: [{ id: "event1", ts: new Date().toISOString(), action: "mcp.interact",
+          decision: "pending_approval", reasonCode: "APPROVAL_REQUIRED" }],
+      });
+      expect(batches.get("POST/audit_events")).toMatchObject([{ decision: upgraded ? "pending_approval" : "deny" }]);
+      expect(JSON.stringify(batches.get("POST/node_profiles")).includes('"is_protected":true')).toBe(upgraded);
+    }
+  });
+
   test("makes zero outbound network calls in Guest Mode (config = null)", async () => {
     let fetchCallCount = 0;
     const countingFetch = (async () => {

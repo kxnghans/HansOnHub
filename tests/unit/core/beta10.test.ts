@@ -140,10 +140,17 @@ test("a lost relay response survives restart until the exact pending operation i
     store = new SqliteStateStore(path);
     expect(store.recovery.state("work").pending).toBe(op);
     expect(() => store.recovery.begin("work", "another", "https://example.org")).toThrow();
-    store.recovery.pause("work");
+    store.recovery.pause("work", "https://other.test");
+    expect(store.recovery.state("work").origin).toBe("https://example.org");
     expect(() => store.recovery.resume("work", null)).toThrow();
     store.recovery.resume("work", op);
     expect(store.recovery.state("work").paused).toBe(false);
+    expect(store.recovery.state("work").origin).toBeNull();
+    const next = store.recovery.begin("work", "agent", "https://example.org");
+    store.recovery.finish("work", next);
+    expect(store.recovery.state("work").origin).toBeNull();
+    store.recovery.pause("work", "https://other.test");
+    expect(store.recovery.state("work").origin).toBe("https://other.test");
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

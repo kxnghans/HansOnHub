@@ -1,16 +1,8 @@
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { BYO_TUNNELS } from "../data/catalog";
-import type {
-  CascadeLevel,
-  PermissionTier,
-  PortalClient,
-  PortalMode,
-  PortalNode,
-  PortalProfile,
-} from "../types";
+import type { CascadeLevel, PermissionTier, PortalMode, PortalNode, PortalProfile } from "../types";
 import { formatPortalError } from "../utils/errors";
-import { deriveWildcardBaseOrigin, formatSiteDisplayHost } from "../utils/origin-scope";
-import { getActiveHubClients, normalizeSiteOriginInput } from "../utils/workspace";
 import { PortalIcon, type IconName } from "./Icons";
 import { McpConnectBox } from "./McpConnectBox";
 import { SegmentedControl } from "./SegmentedControl";
@@ -33,14 +25,31 @@ export function PortalModal({
   const titleId = useId();
   const returnFocusRef = useRef<HTMLElement | null>(null);
 
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  const dialog = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!open) {
       return;
     }
     returnFocusRef.current = document.activeElement as HTMLElement | null;
+    dialog.current?.focus({ preventScroll: true });
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        onClose();
+      if (event.key === "Escape") closeRef.current();
+      if (event.key !== "Tab" || !dialog.current) return;
+      const items = Array.from(
+        dialog.current.querySelectorAll<HTMLElement>(
+          "button:enabled, input:enabled, select:enabled, textarea:enabled, summary, a[href]"
+        )
+      ).filter((el) => el.getClientRects().length);
+      const first = items[0],
+        last = items[items.length - 1];
+      if (event.shiftKey && (document.activeElement === first || document.activeElement === dialog.current)) {
+        event.preventDefault();
+        last?.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first?.focus();
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -48,16 +57,18 @@ export function PortalModal({
       window.removeEventListener("keydown", onKeyDown);
       returnFocusRef.current?.focus?.();
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) {
     return null;
   }
 
-  return (
+  return createPortal(
     <div className="modal-backdrop" onClick={onClose} role="presentation">
       <div
         className={wide ? "modal-card modal-wide" : "modal-card"}
+        ref={dialog}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
@@ -80,298 +91,8 @@ export function PortalModal({
         </div>
         {children}
       </div>
-    </div>
-  );
-}
-
-export function AddSiteModal({
-  open,
-  onClose,
-  nodes,
-  profiles,
-  clients,
-  defaultProfileKey,
-  onSubmit,
-}: {
-  open: boolean;
-  onClose: () => void;
-  nodes: PortalNode[];
-  profiles: PortalProfile[];
-  clients: PortalClient[];
-  defaultProfileKey: string;
-  onSubmit: (input: {
-    clientIds: string[];
-    profileId: string;
-    origin: string;
-    interactMode: "deny" | "approve" | "allow";
-    nodeId?: string;
-  }) => Promise<void>;
-}) {
-  const firstProfileKey = profiles[0] ? `${profiles[0].nodeId ?? ""}::${profiles[0].id}` : "";
-  const [profileKey, setProfileKey] = useState(defaultProfileKey || firstProfileKey);
-  const [changingProfile, setChangingProfile] = useState(false);
-  const [clientSelection, setClientSelection] = useState("__all__");
-  const [hostInput, setHostInput] = useState("");
-  const [scopeMode, setScopeMode] = useState<"exact" | "wildcard">("exact");
-  const [interactMode, setInteractMode] = useState<"allow" | "approve" | "deny">("approve");
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const originInputRef = useRef<HTMLInputElement | null>(null);
-
-  const nodeNameById = useMemo(() => new Map(nodes.map((n) => [n.id, n.name])), [nodes]);
-  const selectedProfile = useMemo(
-    () => profiles.find((p) => `${p.nodeId ?? ""}::${p.id}` === profileKey) ?? profiles[0] ?? null,
-    [profiles, profileKey]
-  );
-
-  /* Active non-revoked real AI clients scoped to the selected profile's machine. */
-  const scopedClients = useMemo(
-    () => getActiveHubClients(clients, selectedProfile?.nodeId),
-    [clients, selectedProfile]
-  );
-
-  useEffect(() => {
-    if (!open) return;
-    const nextKey = defaultProfileKey || firstProfileKey;
-    setProfileKey(nextKey);
-    setChangingProfile(false);
-    setClientSelection("__all__");
-    setHostInput("");
-    setScopeMode(selectedProfile?.groupSubdomains?"wildcard":"exact");
-    setInteractMode("approve");
-    setError(null);
-    const timer = window.setTimeout(() => originInputRef.current?.focus(), 40);
-    return () => window.clearTimeout(timer);
-  }, [open, defaultProfileKey, firstProfileKey]);
-
-  /* Keep explicit single-client selections valid if the owning machine changes. */
-  useEffect(() => {
-    if (!open || clientSelection === "__all__") return;
-    if (!scopedClients.some((c) => c.id === clientSelection)) {
-      setClientSelection("__all__");
-    }
-  }, [open, scopedClients, clientSelection]);
-
-  const parsedPreview = useMemo(() => {
-    if (!hostInput.trim()) return null;
-    return normalizeSiteOriginInput(hostInput);
-  }, [hostInput]);
-
-  const wildcardSuggestion = useMemo(() => {
-    if (!parsedPreview?.ok || parsedPreview.isWildcard) return null;
-    return deriveWildcardBaseOrigin(parsedPreview.origin);
-  }, [parsedPreview]);
-
-
-  const selectedClients = clientSelection === "__all__"
-    ? scopedClients : scopedClients.filter((client) => client.id === clientSelection);
-  const hasTypedScheme = /^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(hostInput.trim());
-
-  const handleSave = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (!selectedProfile) {
-      setError("Select a browser profile before saving a site rule.");
-      return;
-    }
-    const selection = {
-      clientIds: selectedClients.length ? selectedClients.map((client) => client.id) : ["default"],
-      profileId: selectedProfile.id,
-      nodeId: selectedProfile.nodeId,
-      interactMode,
-    };
-    setError(null);
-    setSaving(true);
-    try {
-        const parsed = normalizeSiteOriginInput(hostInput);
-        if (!parsed.ok) {
-          setError(parsed.error);
-          originInputRef.current?.focus();
-          return;
-        }
-        const origin = scopeMode === "wildcard" && wildcardSuggestion ? wildcardSuggestion : parsed.origin;
-        await onSubmit({ ...selection, origin });
-      onClose();
-    } catch (err) {
-      setError(formatPortalError(err));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const selectedMachineName = selectedProfile?.nodeId
-    ? nodeNameById.get(selectedProfile.nodeId) ?? null
-    : null;
-
-  return (
-    <PortalModal open={open} title="Add site rule" icon="globe" onClose={onClose}>
-      <form className="modal-body" onSubmit={handleSave} noValidate>
-          <>
-            <div className="field-group">
-              <label className="field-label" htmlFor="add-site-origin-input">
-                Site or domain
-              </label>
-              <div className={error ? "origin-well has-error" : "origin-well"}>
-                {!hasTypedScheme && (
-                  <span className="origin-prefix" aria-hidden="true">
-                    https://
-                  </span>
-                )}
-                <input
-                  ref={originInputRef}
-                  id="add-site-origin-input"
-                  className="origin-well-input"
-                  type="text"
-                  inputMode="url"
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  spellCheck={false}
-                  placeholder="github.com or *.google.com"
-                  value={hostInput}
-                  onChange={(e) => {
-                    setHostInput(e.target.value);
-                    // Pasting a path on the same host must not widen an explicit exact choice.
-                    const next = normalizeSiteOriginInput(e.target.value);
-                    if (!next.ok || !parsedPreview?.ok || next.origin !== parsedPreview.origin) {
-                      setScopeMode(selectedProfile?.groupSubdomains?"wildcard":"exact");
-                    }
-                    if (error) setError(null);
-                  }}
-                />
-              </div>
-              {parsedPreview?.ok && parsedPreview.hadPath && (
-                <span className="field-hint">
-                  Applies to <strong className="mono">
-                    {scopeMode === "wildcard" && wildcardSuggestion ? wildcardSuggestion : parsedPreview.origin}
-                  </strong>
-                </span>
-              )}
-            </div>
-
-            {wildcardSuggestion && parsedPreview?.ok && (
-              <div className="field-group">
-                <span className="field-label">Domain scope</span>
-                <SegmentedControl
-                  className="scope-seg"
-                  ariaLabel="Domain scope"
-                  role="radiogroup"
-                  display="text-only"
-                  size="sm"
-                  equalWidth
-                  value={scopeMode}
-                  onChange={setScopeMode}
-                  options={[
-                    { value: "wildcard", label: formatSiteDisplayHost(wildcardSuggestion), tone: "accent" },
-                    { value: "exact", label: parsedPreview.host, tone: "accent" },
-                  ]}
-                />
-              </div>
-            )}
-          </>
-
-        <div className="field-group">
-          <span className="field-label">Browser profile</span>
-          {selectedProfile && !changingProfile ? (
-            <div className="profile-context-row">
-              <div className="profile-context-meta">
-                <strong className="profile-context-name">{selectedProfile.name}</strong>
-                {selectedMachineName && (
-                  <span className="profile-context-machine">{selectedMachineName}</span>
-                )}
-              </div>
-              {profiles.length > 1 && (
-                <button
-                  type="button"
-                  className="profile-context-change"
-                  onClick={() => setChangingProfile(true)}
-                >
-                  Change
-                </button>
-              )}
-            </div>
-          ) : (
-            <div className="styled-select-shell">
-              <select
-                className="select-input"
-                aria-label="Browser profile"
-                value={profileKey}
-                onChange={(e) => {
-                  setProfileKey(e.target.value);
-                  setChangingProfile(false);
-                }}
-              >
-                {profiles.map((p) => {
-                  const key = `${p.nodeId ?? ""}::${p.id}`;
-                  const machineName = p.nodeId ? nodeNameById.get(p.nodeId) : null;
-                  return (
-                    <option key={key} value={key}>
-                      {machineName && nodes.length > 1 ? `${p.name} (${machineName})` : p.name}
-                    </option>
-                  );
-                })}
-              </select>
-              <PortalIcon name="chevronDown" size={14} className="select-chevron" />
-            </div>
-          )}
-        </div>
-
-        <label className="field-group">
-          <span className="field-label">AI clients</span>
-          <div className="styled-select-shell">
-            <select
-              className="select-input"
-              value={clientSelection}
-              onChange={(e) => setClientSelection(e.target.value)}
-            >
-              <option value="__all__">
-                {scopedClients.length > 1
-                  ? `All AI clients (${scopedClients.length})`
-                  : "All AI clients"}
-              </option>
-              {scopedClients.map((c) => (
-                <option key={c.id} value={c.id}>
-                  Only {c.name}
-                </option>
-              ))}
-            </select>
-            <PortalIcon name="chevronDown" size={14} className="select-chevron" />
-          </div>
-        </label>
-
-        <div className="field-group">
-          <span className="field-label">Initial permission</span>
-          <SegmentedControl
-            ariaLabel="Initial permission"
-            role="radiogroup"
-            display="text-only"
-            size="sm"
-            equalWidth
-            value={interactMode}
-            onChange={setInteractMode}
-            options={[
-              { value: "allow", label: "Auto", tone: "allow" },
-              { value: "approve", label: "Ask", tone: "approve" },
-              { value: "deny", label: "Deny", tone: "deny" },
-            ]}
-          />
-        </div>
-
-
-        {error && (
-          <div className="inline-alert is-danger" role="alert">
-            {error}
-          </div>
-        )}
-
-        <div className="modal-footer">
-          <button type="button" className="btn-ghost" onClick={onClose}>
-            Cancel
-          </button>
-          <button type="submit" className="btn-primary" disabled={saving || !profiles.length}>
-            {saving ? "Saving…" : "Save site rule"}
-          </button>
-        </div>
-      </form>
-    </PortalModal>
+    </div>,
+    document.body
   );
 }
 
@@ -450,7 +171,7 @@ export function AddCascadeRuleModal({
                 onChange={(e) => setScopeLevel(e.target.value as CascadeLevel)}
               >
                 <option value="global_org">1 · Global</option>
-                <option value="node">2 · Machine</option>
+                <option value="node">2 · Device</option>
                 <option value="profile">3 · Profile</option>
                 <option value="origin">4 · Site</option>
                 <option value="action">5 · Action</option>
@@ -478,10 +199,10 @@ export function AddCascadeRuleModal({
 
         {scopeLevel === "node" && (
           <label className="field-group">
-            <span className="field-label">Paired machine</span>
+            <span className="field-label">Paired device</span>
             <div className="styled-select-shell">
               <select className="select-input" value={nodeId} onChange={(e) => setNodeId(e.target.value)}>
-                <option value="">Select machine</option>
+                <option value="">Select device</option>
                 {nodes.map((n) => (
                   <option key={n.id} value={n.id}>
                     {n.name}
@@ -531,7 +252,7 @@ export function AddCascadeRuleModal({
             <span className="field-label">Action category</span>
             <input
               className="text-input mono"
-              placeholder="form_submit, click_destructive, file_upload"
+              placeholder="submit, click, upload, download"
               value={actionCategory}
               onChange={(e) => setActionCategory(e.target.value)}
             />
@@ -549,11 +270,7 @@ export function AddCascadeRuleModal({
         </label>
 
         <label className="checkbox-row">
-          <input
-            type="checkbox"
-            checked={locked}
-            onChange={(e) => setLocked(e.target.checked)}
-          />
+          <input type="checkbox" checked={locked} onChange={(e) => setLocked(e.target.checked)} />
           <span>Lock rule (cannot be weakened by lower cascade levels)</span>
         </label>
 
@@ -616,7 +333,8 @@ export function ConnectClientModal({
     <PortalModal open={open} title="Connect an AI client" icon="terminal" onClose={onClose}>
       <div className="modal-body">
         <p className="card-sub">
-          Point any MCP-compatible client at your HansOnHub gateway endpoint, or paste the setup prompt directly into your AI assistant.
+          Point any MCP-compatible client at your HansOnHub gateway endpoint, or paste the setup prompt
+          directly into your AI assistant.
         </p>
 
         <McpConnectBox endpoint={endpoint} onCopy={onCopy} />
@@ -654,11 +372,7 @@ export function ConnectClientModal({
   );
 }
 
-export function ByoTunnelPanel({
-  onCopy,
-}: {
-  onCopy: (text: string, label: string) => void;
-}) {
+export function ByoTunnelPanel({ onCopy }: { onCopy: (text: string, label: string) => void }) {
   const [selectedId, setSelectedId] = useState<string>(BYO_TUNNELS[0].id);
   const active = BYO_TUNNELS.find((item) => item.id === selectedId) ?? BYO_TUNNELS[0];
 
@@ -668,7 +382,7 @@ export function ByoTunnelPanel({
         <div>
           <strong>Self-hosted BYO tunnels</strong>
           <span className="card-sub">
-            Tailscale, Cloudflare Tunnel, ngrok, or a custom HTTPS URL stay free and uncapped forever.
+            Tailscale, Cloudflare Tunnel, ngrok, or a custom HTTPS URL stay free and uncapped.
           </span>
         </div>
         <PortalIcon name="chevronDown" size={16} className="disclosure-caret" />

@@ -122,6 +122,7 @@ describe("BlockedOriginTracker unit invariants", () => {
 
     try {
       const tracker = new BlockedOriginTracker({
+        clock: () => 45000,
         store,
         maxEntries: 200,
         auditCooldownMs: 30_000,

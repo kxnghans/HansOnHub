@@ -6,15 +6,17 @@ import { chromium, type Browser, type BrowserContext } from "playwright-core";
 import { z } from "zod";
 import {
   assertSafeProfileId,
+  browserKinds, ProfileDirectorySchema,
   getBrowserRuntimePath,
   getProfileDir,
   getProfilesRootDir,
   HansonError,
   parseCanonicalOrigin,
+  parseLoopbackCdpUrl,
   type BrowserRuntimeState,
   type LaunchProfileOptions,
 } from "../contracts";
-import { discoverBrowser } from "./discovery";
+import { selectBrowser } from "./discovery";
 
 const CDP_HOST = "127.0.0.1";
 const CDP_PROBE_TIMEOUT_MS = 1_500;
@@ -38,6 +40,7 @@ const BrowserRuntimeStateSchema = z.object({
   cdpPort: z.number().int().min(1).max(65535),
   wsEndpoint: z.string().min(1),
   executablePath: z.string().min(1),
+  browserKind: z.enum(browserKinds).optional(),
   headless: z.boolean(),
   startedAt: z.string().min(1),
 });
@@ -112,7 +115,7 @@ export async function probeCdpEndpoint(
 
   try {
     const response = await fetch(`http://${CDP_HOST}:${cdpPort}/json/version`, {
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: AbortSignal.timeout(timeoutMs), redirect: "error",
     });
     if (!response.ok) {
       return null;
@@ -121,6 +124,9 @@ export async function probeCdpEndpoint(
     if (!parsed.success) {
       return null;
     }
+    const ws = new URL(parsed.data.webSocketDebuggerUrl);
+    if (ws.protocol !== "ws:" || !["127.0.0.1","localhost","[::1]"].includes(ws.hostname) ||
+      ws.username || ws.password) return null;
     return parsed.data.webSocketDebuggerUrl;
   } catch {
     return null;
@@ -144,7 +150,7 @@ async function probeOwnedCdpStatus(
   if (ws === null) {
     return { status: "unreachable" };
   }
-  return ws === state.wsEndpoint
+  return ws === state.wsEndpoint && Number(new URL(ws).port) === state.cdpPort
     ? { status: "owned", wsEndpoint: ws }
     : { status: "different_browser" };
 }
@@ -490,11 +496,11 @@ export class ProfileBrowserLauncher {
       return existing;
     }
 
-    const browserInfo = discoverBrowser();
+    const browserInfo = selectBrowser(options?.pinnedKind, options?.browserPath);
     if (!browserInfo) {
       throw new HansonError(
         "BROWSER_UNAVAILABLE",
-        "No supported Chromium, Chrome, or Edge browser binary was found"
+        "The selected Chromium browser is unavailable. Check --browser-path or install Playwright Chromium."
       );
     }
 
@@ -521,7 +527,7 @@ export class ProfileBrowserLauncher {
       timeoutMs: number
     ): Promise<{ pid: number; cdpPort: number; wsEndpoint: string } | null> => {
       // Clear any orphaned lockfiles left by a crashed/killed Chromium before spawning.
-      for (const lockName of STALE_LOCK_NAMES) {
+      for (const lockName of options?.profileDirectory ? [] : STALE_LOCK_NAMES) {
         const lockPath = path.join(profileDir, lockName);
         if (fs.existsSync(lockPath)) {
           try {
@@ -537,6 +543,8 @@ export class ProfileBrowserLauncher {
         `--user-data-dir=${profileDir}`,
         `--remote-debugging-address=${CDP_HOST}`,
         `--remote-debugging-port=${cdpPort}`,
+        "--window-size=1440,1000",
+        ...(options?.profileDirectory ? ["--profile-directory=" + ProfileDirectorySchema.parse(options.profileDirectory)] : []),
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-background-networking",
@@ -627,6 +635,7 @@ export class ProfileBrowserLauncher {
       cdpPort,
       wsEndpoint,
       executablePath: browserInfo.executablePath,
+      browserKind: browserInfo.kind,
       headless,
       startedAt: new Date().toISOString(),
     };
@@ -652,7 +661,7 @@ export class ProfileBrowserLauncher {
       return cached.state;
     }
 
-    let wsEndpoint = cdpUrl.trim();
+    let wsEndpoint = parseLoopbackCdpUrl(cdpUrl);
     let cdpPort = 9222;
     try {
       const parsed = new URL(wsEndpoint);
@@ -661,7 +670,7 @@ export class ProfileBrowserLauncher {
       }
       if (parsed.protocol === "http:" || parsed.protocol === "https:") {
         const probeRes = await fetch(`${wsEndpoint.replace(/\/+$/, "")}/json/version`, {
-          signal: AbortSignal.timeout(CDP_PROBE_TIMEOUT_MS),
+          signal: AbortSignal.timeout(CDP_PROBE_TIMEOUT_MS), redirect:"error",
         });
         if (!probeRes.ok) {
           return null;
@@ -670,7 +679,9 @@ export class ProfileBrowserLauncher {
         if (!parsedJson.success) {
           return null;
         }
-        wsEndpoint = parsedJson.data.webSocketDebuggerUrl;
+        wsEndpoint = parseLoopbackCdpUrl(parsedJson.data.webSocketDebuggerUrl);
+        const websocket = new URL(wsEndpoint);
+        if (!["ws:","wss:"].includes(websocket.protocol) || Number(websocket.port) !== cdpPort) return null;
       }
     } catch {
       return null;
@@ -769,7 +780,7 @@ export class ProfileBrowserLauncher {
     const cached = this.getAttachedHandle(safeId);
     if (cached) {
       const ws = await probeCdpEndpoint(cached.state.cdpPort, 800);
-      if (ws !== null) {
+      if (ws === cached.state.wsEndpoint && Number(new URL(ws).port) === cached.state.cdpPort) {
         return { running: true, attached: true, runtime: cached.state };
       }
       this.handles.delete(safeId);
@@ -949,7 +960,7 @@ export class ProfileBrowserLauncher {
         return null;
       }
       const ws = await probeCdpEndpoint(cdpPort, 1_000);
-      if (ws) {
+      if (ws && Number(new URL(ws).port) === cdpPort) {
         return ws;
       }
       await Bun.sleep(CDP_POLL_INTERVAL_MS);

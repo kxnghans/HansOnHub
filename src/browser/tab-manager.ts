@@ -23,6 +23,7 @@ export interface OwnedClientTab {
   page: Page;
   interceptor: PagePolicyInterceptor;
   lastHttpStatus: number | null;
+  errors?: {consoleErrors:number; networkErrors:number};
   pendingDialog: Dialog | null;
   armedDialog: ArmedDialogRule | null;
   lastHandledDialog: HandledDialogSummary | null;
@@ -46,6 +47,16 @@ export class ClientTabManager {
   constructor(policy: IPolicyEvaluator, blockedOrigins?: BlockedOriginTracker) {
     this.policy = policy;
     this.blockedOrigins = blockedOrigins;
+  }
+
+  public localErrors(profileId: string) {
+    const totals = {consoleErrors:0, networkErrors:0};
+    for (const tab of this.tabsByKey.values()) {
+      if (tab.profileId !== profileId || !tab.errors) continue;
+      totals.consoleErrors += tab.errors.consoleErrors;
+      totals.networkErrors += tab.errors.networkErrors;
+    }
+    return totals;
   }
 
   private static makeKey(profileId: string, clientId: string): string {
@@ -150,7 +161,14 @@ export class ClientTabManager {
         })
     );
 
+    // Keep counts for the lifetime of this tab only. Never retain console text or request URLs.
+    const errors = {consoleErrors:0, networkErrors:0};
+    page.on("console", message => { if (message.type() === "error") errors.consoleErrors++; });
+    page.on("pageerror", () => { errors.consoleErrors++; });
+    page.on("requestfailed", () => { errors.networkErrors++; });
+    page.on("response", response => { if (response.status() >= 400) errors.networkErrors++; });
     const ownedTab: OwnedClientTab = {
+      errors,
       profileId,
       clientId,
       page,

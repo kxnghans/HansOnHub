@@ -195,6 +195,8 @@ describe("Live MCP Streamable HTTP roundtrip against DaemonServer", () => {
       expect(deniedNav.isError).toBe(true);
       const deniedNavData = extractFirstTextJson(deniedNav);
       expect(deniedNavData.code).toBe("ORIGIN_NOT_ALLOWED");
+      expect(deniedNavData.details).toMatchObject({ retry: false, portalUrl: expect.stringContaining("focus=add-site:") });
+      expect(JSON.stringify(deniedNavData)).not.toContain("secret");
 
       // 3b. navigate — allowed for approved origin
       const okNav = await client.callTool({
@@ -214,6 +216,18 @@ describe("Live MCP Streamable HTTP roundtrip against DaemonServer", () => {
       const readData = extractFirstTextJson(readResult);
       expect(String(readData.text)).toContain("Authenticated workspace content");
       expect(String(readData.accessibilitySnapshot)).toContain('button "Submit"');
+
+      // A permitted read may still return an unusable application shell.
+      const originalRead = browser.readPage.bind(browser);
+      browser.readPage = async (...args) => ({ ...await originalRead(...args), text: "",
+        classification: "blocked_companion", blockedResourceTypes: ["script"] });
+      const blockedRead = await client.callTool({ name: "read_page", arguments: { profileId: "work" } });
+      expect(extractFirstTextJson(blockedRead)).toMatchObject({
+        portalUrl: expect.stringContaining("focus=background:"),
+        retry: false, blockedResourceTypes: ["script"], hint: expect.stringContaining("background resources"),
+      });
+      expect(store.listAudit(20).some((row) => row.reasonCode === "PAGE_BLOCKED_COMPANION")).toBe(true);
+      browser.readPage = originalRead;
 
       // 5. screenshot — returns image content block + metadata block
       const shotResult = await client.callTool({
@@ -608,6 +622,10 @@ describe("Control Portal MCP tools (node_diagnostics, request_setting_change, re
         expect(serialized).not.toContain("cas_vault_secret");
         expect(serialized).not.toContain("bank.example.test");
         expect(diag.portalUrl).toBe("https://hansonhub.dev/portal/");
+        expect(diag.blockedCompanions).toBeArray();
+        expect(serialized).not.toContain("consoleErrors");
+        expect(serialized).not.toContain("networkErrors");
+        expect(serialized).not.toContain("blockedOrigins");
         expect((diag.node as { nodeId: string | null }).nodeId).toBe("node-diag-1");
         expect((diag.profiles as Array<{ profileId: string }>).map((p) => p.profileId)).toEqual(["work"]);
         expect((diag.cascadeRules as Array<{ id: string }>).map((r) => r.id)).toEqual(["cas_lock_1"]);

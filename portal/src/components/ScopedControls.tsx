@@ -1,3 +1,6 @@
+import { Binary, type Scope } from "./ScopePicker";
+import { AgentAccess } from "./AgentAccess";
+import type { Navigate } from "../types";
 import { useEffect, useState } from "react";
 import { defaults, resolveControls } from "../../../src/contracts/resolve-controls";
 import type { Flags } from "../../../src/contracts/controls";
@@ -8,9 +11,20 @@ type Key = keyof Flags;
 type Props = Pick<
   PortalSnapshot,
   "nodes" | "profiles" | "policies" | "clients" | "cascadeRules" | "status"
-> & { adapter: PortalAdapter; refresh: () => void };
+> & {
+  selection: Scope;
+  navigate: Navigate;
+  focusClient?: string;
+  adapter: PortalAdapter;
+  showPolicies: () => void;
+  refresh: () => void;
+};
 
 export function ScopedControls({
+  selection,
+  navigate,
+  focusClient,
+  showPolicies,
   adapter,
   nodes,
   profiles,
@@ -20,12 +34,7 @@ export function ScopedControls({
   status,
   refresh,
 }: Props) {
-  const focus = new URLSearchParams(location.search).get("focus")?.split(":");
-  const [site, setSite] = useState("");
-  const [nodeId, setNode] = useState("");
-  const [profileId, setProfile] = useState(focus?.[0] === "takeover" ? focus[1] : "");
-  const [clientId, setClient] = useState("");
-  const [scope, setScope] = useState("hub");
+  const { node: nodeId, profile: profileId, level: scope } = selection;
   const [states, setStates] = useState<Record<string, ControlState>>({});
   const [draft, setDraft] = useState<typeof states>();
   const [message, setMessage] = useState("");
@@ -37,7 +46,8 @@ export function ScopedControls({
   const local = adapter.mode === "local";
   const id = node?.id ?? "";
   const available = profiles.filter((p) => p.nodeId === id);
-  const profile = available.find((p) => p.id === profileId) ?? available[0];
+  const profile = available.find((p) => p.id === profileId);
+  const [clientId, setClient] = useState(focusClient ?? "");
   const active = clients.filter((c) => !c.revokedAt && c.nodeId === id);
   const client = active.find((c) => c.id === clientId) ?? active[0];
   const key = nodes.map((n) => n.id).join(",");
@@ -65,18 +75,18 @@ export function ScopedControls({
                     autoLaunch: !!p.autoLaunch,
                     stagingEnabled: !!p.stagingEnabled,
                   },
-                ]),
+                ])
             ),
           },
         };
         return [node, state ?? initial] as const;
-      }),
+      })
     )
       .then((rows) => {
         if (current) setStates(Object.fromEntries(rows));
       })
       .catch(() => {
-        if (current) setMessage("Controls unavailable. Check node sync.");
+        if (current) setMessage("Controls unavailable. Check device sync.");
       });
     const timer = pending ? window.setTimeout(() => reload((n) => n + 1), 5000) : undefined;
     return () => {
@@ -85,7 +95,9 @@ export function ScopedControls({
     };
   }, [key, adapter, generation, pending]);
   const controls = states[id]?.controls;
-  if (!controls) return <p role="status">{message || "Waiting for node controls"}</p>;
+  if ((nodeId && nodeId !== id) || (scope === "profile" && !profile))
+    return <p>Select a device and browser profile.</p>;
+  if (!controls) return <p role="status">{message || "Waiting for device controls"}</p>;
   const parentEffective =
     scope === "profile"
       ? resolveControls({ ...controls, profiles: {} })
@@ -120,125 +132,76 @@ export function ScopedControls({
       setBusy(false);
     }
   };
-  const sites = policies.filter(
-    (p) =>
-      p.nodeId === id &&
-      p.profileId === profile?.id &&
-      !p.revokedAt &&
-      p.readAllowed &&
-      !p.origin.includes("*") &&
-      p.origin.startsWith("https://"),
-  );
-  const siteOptions = [
-    ...new Set([
-      ...(profile?.recovery?.origin ? [profile.recovery.origin] : []),
-      ...sites.map((p) => p.origin),
-    ]),
-  ];
-  const origin =
-    (profile?.recovery?.pending && profile.recovery.origin) ||
-    (siteOptions.includes(site) ? site : siteOptions[0]);
   const grant = controls.grants.find(
     (g) =>
       g.profileId === profile?.id &&
       g.clientId === client?.id &&
       g.remaining &&
-      Date.parse(g.until) > Date.now(),
+      Date.parse(g.until) > Date.now()
   );
   return (
     <div className="scoped-controls">
-      <div className="control-fields">
-        <label>
-          Scope
-          <select className="select-input" value={scope} onChange={(e) => setScope(e.target.value)}>
-            <option value="hub">Hub defaults</option>
-            <option value="node">Node override</option>
-            <option value="profile" disabled={!profile || profile.isProtected}>
-              Profile override
-            </option>
-          </select>
-        </label>
-        <label>
-          Machine
-          <select
-            className="select-input"
-            value={id}
-            onChange={(e) => {
-              setNode(e.target.value);
-              setScope("node");
-            }}
-          >
-            {nodes.map((n) => (
-              <option key={n.id} value={n.id}>
-                {n.name}
-              </option>
+      <h2 className="card-title">Hub controls</h2>
+      {(Object.keys(labels) as Key[]).map((k) => (
+        <div key={k}>
+          <Binary
+            label={labels[k]}
+            on={selected[k] ?? (scope === "hub" ? defaults[k] : parentEffective[k])}
+            disabled={busy || (scope === "profile" && (!profile || profile.isProtected))}
+            change={(v) =>
+              change((c) => {
+                const target =
+                  scope === "profile" && profile
+                    ? (c.profiles[profile.id] ??= {})
+                    : scope === "node"
+                      ? c.node
+                      : c.hub;
+                if (scope !== "hub" && v === parentEffective[k]) delete target[k];
+                else target[k] = v;
+              }, scope === "hub")
+            }
+          />
+        </div>
+      ))}
+      {scope !== "profile" && (
+        <div className="line-row">
+          <span>Keep awake</span>
+          <div className="switch-set">
+            {(["job", "off", "always"] as const).map((v) => (
+              <button
+                key={v}
+                disabled={busy}
+                aria-pressed={
+                  (scope === "node" ? resolveControls(controls).awake : (controls.hub.awake ?? "job")) === v
+                }
+                onClick={() =>
+                  change((c) => {
+                    if (scope === "node" && parentEffective.awake === v) delete c.node.awake;
+                    else c[scope === "node" ? "node" : "hub"].awake = v;
+                  }, scope === "hub")
+                }
+              >
+                {v === "job" ? "While a job runs" : v === "off" ? "Off" : "Always"}
+              </button>
             ))}
-          </select>
-        </label>
-        {profile && (
-          <label>
-            Profile
-            <select className="select-input" value={profile.id} onChange={(e) => setProfile(e.target.value)}>
-              {available.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
-      </div>
-      <div className="control-fields">
-        {(Object.keys(labels) as Key[]).map((k) => (
-          <label key={k}>
-            {labels[k]}
-            <select
-              className="select-input"
-              disabled={busy || (scope === "profile" && (!profile || profile.isProtected))}
-              value={String(selected[k] ?? (scope === "hub" ? defaults[k] : "inherit"))}
-              onChange={(e) =>
-                change((c) => {
-                  const target =
-                    scope === "profile" && profile
-                      ? (c.profiles[profile.id] ??= {})
-                      : scope === "node"
-                        ? c.node
-                        : c.hub;
-                  if (e.target.value === "inherit") delete target[k];
-                  else target[k] = e.target.value === "true";
-                }, scope === "hub")
-              }
-            >
-              {scope !== "hub" && <option value="inherit">Inherit ({parentEffective[k] ? "On" : "Off"})</option>}
-              <option value="true">On</option>
-              <option value="false">Off</option>
-            </select>
-          </label>
-        ))}
-        {scope !== "profile" && (
-          <label>
-            Keep awake
-            <select
-              className="select-input"
-              value={(scope === "node" ? controls.node.awake : (controls.hub.awake ?? "job")) ?? ""}
-              onChange={(e) =>
-                change((c) => {
-                  const target = scope === "node" ? c.node : c.hub;
-                  const v = e.target.value;
-                  if (v === "always" || v === "job" || v === "off") target.awake = v;
-                  else delete target.awake;
-                }, scope === "hub")
-              }
-            >
-              {scope === "node" && <option value="">Inherit</option>}
-              <option value="job">While a job runs</option>
-              <option value="off">Off</option>
-              <option value="always">Always</option>
-            </select>
-          </label>
-        )}
-      </div>
-      {profile && scope === "profile" && (
+          </div>
+        </div>
+      )}
+      <AgentAccess
+        {...{
+          selection,
+          states,
+          nodes,
+          profiles,
+          clients,
+          policies,
+          navigate,
+          status,
+          focusClient,
+          showPolicies,
+        }}
+      />
+      {profile && !profile.isProtected && scope === "profile" && (
         <button
           className="btn-secondary"
           onClick={() =>
@@ -250,9 +213,9 @@ export function ScopedControls({
           Reset selected profile to inherit
         </button>
       )}
-      {client && (
+      {client && scope === "profile" && !profile?.isProtected && (
         <details>
-          <summary>Agent access</summary>
+          <summary>Advanced tools &amp; site additions</summary>
           <div className="control-fields">
             <label>
               Client
@@ -315,7 +278,7 @@ export function ScopedControls({
                   onClick={() =>
                     change((c) => {
                       c.grants = c.grants.filter(
-                        (g) => g.profileId !== profile.id || g.clientId !== client.id,
+                        (g) => g.profileId !== profile.id || g.clientId !== client.id
                       );
                       if (!grant)
                         c.grants.push({
@@ -334,80 +297,7 @@ export function ScopedControls({
           </div>
         </details>
       )}
-      {profile && local && (
-        <div className="control-fields">
-          {origin && (
-            <label>
-              Sign-in site
-              <select className="select-input" value={origin} onChange={(e) => setSite(e.target.value)}>
-                {siteOptions.map((o) => (
-                  <option key={o}>{o}</option>
-                ))}
-              </select>
-            </label>
-          )}
-          <button
-            className="btn-secondary"
-            disabled={busy}
-            onClick={() =>
-              run(async () => {
-                if (profile.recovery?.paused) {
-                  if (
-                    profile.recovery.pending &&
-                    !confirm("The last write may have succeeded. Have you checked the site?")
-                  )
-                    return;
-                  await adapter.takeover?.(profile.id, "resume", {
-                    origin: profile.recovery.pending ? (profile.recovery.origin ?? origin) : origin,
-                    pending: profile.recovery.pending,
-                  });
-                } else {
-                  if (
-                    !confirm(
-                      "Pause all clients on " +
-                        profile.name +
-                        "? An active job may be interrupted. Open a visible browser on this machine.",
-                    )
-                  )
-                    return;
-                  await adapter.takeover?.(profile.id, "takeover", { origin, confirm: true });
-                }
-              })
-            }
-          >
-            {profile.recovery?.paused ? "Done, check login" : "Take over"}
-          </button>
-          {profile.recovery?.paused && (
-            <button
-              className="btn-secondary"
-              disabled={busy}
-              onClick={() =>
-                run(async () => {
-                  await adapter.takeover?.(profile.id, "takeover", { origin, confirm: true });
-                })
-              }
-            >
-              Open visible browser
-            </button>
-          )}
-          {profile.recovery?.paused && origin && origin === profile.loginOrigin && (
-            <button
-              className="btn-secondary"
-              disabled={busy}
-              onClick={() =>
-                run(async () => {
-                  await adapter.takeover?.(profile.id, "autofill", { origin });
-                  setMessage("Finish sign-in on this machine, then select Done.");
-                })
-              }
-            >
-              Autofill locally
-            </button>
-          )}
-          {profile.recovery?.pending && <strong>Unknown outcome. Check the site before retrying.</strong>}
-        </div>
-      )}
-      {!local && <p>Sign in on the machine running Chrome. {pending ? "Pending sync" : ""}</p>}
+      {pending && <p className="amber">Pending sync</p>}
       {message && <p role="alert">{message}</p>}
       {draft && (
         <ControlImpact
@@ -426,7 +316,8 @@ export function ScopedControls({
             void run(async () => {
               if (!adapter.saveControls) return;
               try {
-                for (const [machine, state] of Object.entries(next)) await adapter.saveControls(machine, state);
+                for (const [machine, state] of Object.entries(next))
+                  await adapter.saveControls(machine, state);
                 setMessage(local ? "Applied" : "");
               } finally {
                 setDraft(undefined);

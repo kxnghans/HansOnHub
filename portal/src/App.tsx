@@ -1,3 +1,8 @@
+import { resolveSiteReview } from "./utils/site-policy";
+import { AddSitePolicy } from "./components/AddSitePolicy";
+import { privacyCsv } from "./utils/privacy";
+import { PortalFooter } from "./components/PortalFooter";
+import type { Navigate } from "./types";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { applyThemeMode, readStoredThemeMode, resolveTheme } from "./theme";
 import type {
@@ -19,7 +24,6 @@ import type {
 import { formatAuthError, formatPortalError } from "./utils/errors";
 import { deriveWildcardBaseOrigin } from "./utils/origin-scope";
 import {
-  formatHost,
   getActiveHubClients,
   interactModeToTier,
   isNotExpired,
@@ -36,7 +40,7 @@ import {
 } from "./utils/workspace";
 import { BurgerMenu } from "./components/BurgerMenu";
 import { PortalIcon } from "./components/Icons";
-import { AddCascadeRuleModal, AddSiteModal, ConnectClientModal } from "./components/Modals";
+import { AddCascadeRuleModal, ConnectClientModal } from "./components/Modals";
 import { PortalHeader } from "./components/PortalHeader";
 import { PortalSearchModal } from "./components/PortalSearchModal";
 import type { SiteCustomizePayload } from "./components/ProfilePolicies";
@@ -162,15 +166,9 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     Record<string, "allow" | "approve" | "deny">
   >({});
   const [rowSaveStates, setRowSaveStates] = useState<Record<string, "saving" | "saved">>({});
-  const [resolvedProposals, setResolvedProposals] = useState<
-    Record<string, ResolvedProposalEntry>
-  >({});
-  const [resolvedSettings, setResolvedSettings] = useState<
-    Record<string, ResolvedSettingEntry>
-  >({});
-  const [resolvedBlocked, setResolvedBlocked] = useState<
-    Record<string, ResolvedBlockedEntry>
-  >({});
+  const [resolvedProposals, setResolvedProposals] = useState<Record<string, ResolvedProposalEntry>>({});
+  const [resolvedSettings, setResolvedSettings] = useState<Record<string, ResolvedSettingEntry>>({});
+  const [resolvedBlocked, setResolvedBlocked] = useState<Record<string, ResolvedBlockedEntry>>({});
   const [decidingApprovals, setDecidingApprovals] = useState<Record<string, boolean>>({});
 
   // Per-key serialized save queues so rapid edits on one row never race or freeze other rows.
@@ -181,7 +179,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
   const refreshInFlightRef = useRef(false);
   const lastRefreshAtRef = useRef(0);
 
-  const [addSiteProfileKey, setAddSiteProfileKey] = useState<string | null>(null);
+  const [addSite, setAddSite] = useState<{ key: string; site?: string; client?: string } | null>(null);
   const [addRuleOpen, setAddRuleOpen] = useState(false);
   const [connectModalOpen, setConnectModalOpen] = useState(false);
 
@@ -260,24 +258,19 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
   }, []);
 
   /* Serialize async writes per logical key while leaving unrelated rows responsive. */
-  const enqueueKeyedSave = useCallback(
-    (queueKey: string, task: (token: number) => Promise<void>): number => {
-      const nextToken = (saveTokensRef.current.get(queueKey) ?? 0) + 1;
-      saveTokensRef.current.set(queueKey, nextToken);
-      const prevChain = saveQueuesRef.current.get(queueKey) ?? Promise.resolve();
-      const nextChain = prevChain
-        .catch(() => undefined)
-        .then(() => task(nextToken));
-      saveQueuesRef.current.set(queueKey, nextChain);
-      void nextChain.finally(() => {
-        if (saveQueuesRef.current.get(queueKey) === nextChain) {
-          saveQueuesRef.current.delete(queueKey);
-        }
-      });
-      return nextToken;
-    },
-    []
-  );
+  const enqueueKeyedSave = useCallback((queueKey: string, task: (token: number) => Promise<void>): number => {
+    const nextToken = (saveTokensRef.current.get(queueKey) ?? 0) + 1;
+    saveTokensRef.current.set(queueKey, nextToken);
+    const prevChain = saveQueuesRef.current.get(queueKey) ?? Promise.resolve();
+    const nextChain = prevChain.catch(() => undefined).then(() => task(nextToken));
+    saveQueuesRef.current.set(queueKey, nextChain);
+    void nextChain.finally(() => {
+      if (saveQueuesRef.current.get(queueKey) === nextChain) {
+        saveQueuesRef.current.delete(queueKey);
+      }
+    });
+    return nextToken;
+  }, []);
 
   useEffect(() => {
     if (!toast) return;
@@ -322,10 +315,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
         const target = event.target as HTMLElement | null;
         const tag = target?.tagName?.toLowerCase();
         const isEditable =
-          tag === "input" ||
-          tag === "textarea" ||
-          tag === "select" ||
-          target?.isContentEditable === true;
+          tag === "input" || tag === "textarea" || tag === "select" || target?.isContentEditable === true;
         if (isEditable && !searchOpen) return;
         event.preventDefault();
         setDrawerOpen(false);
@@ -336,8 +326,15 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [snapshot.auth.requiresSignIn, searchOpen]);
 
+  const [target, setTarget] = useState<{
+    section?: string;
+    device?: string;
+    client?: string;
+    takeover?: string;
+  }>({});
   const selectPage = useCallback(
     (page: PortalPage) => {
+      setTarget({});
       if (activePage === "workspace" && page !== "workspace") {
         clearResolvedPending();
       }
@@ -350,6 +347,19 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     [activePage, clearResolvedPending]
   );
 
+  const navigate: Navigate = (page, section, device, client) => {
+    selectPage(page);
+    setTarget({ section, device, client });
+  };
+  useEffect(() => {
+    if (!target.section) return;
+    const id = requestAnimationFrame(() => {
+      const el = document.getElementById(target.section!);
+      el?.scrollIntoView({ block: "start" });
+      el?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(id);
+  }, [target]);
   const handleBrandClick = useCallback(() => {
     setDrawerOpen(false);
     if (snapshot.auth.requiresSignIn) {
@@ -370,18 +380,9 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     [clearResolvedPending]
   );
 
-  const resolvedProposalIds = useMemo(
-    () => new Set(Object.keys(resolvedProposals)),
-    [resolvedProposals]
-  );
-  const resolvedSettingIds = useMemo(
-    () => new Set(Object.keys(resolvedSettings)),
-    [resolvedSettings]
-  );
-  const resolvedBlockedKeys = useMemo(
-    () => new Set(Object.keys(resolvedBlocked)),
-    [resolvedBlocked]
-  );
+  const resolvedProposalIds = useMemo(() => new Set(Object.keys(resolvedProposals)), [resolvedProposals]);
+  const resolvedSettingIds = useMemo(() => new Set(Object.keys(resolvedSettings)), [resolvedSettings]);
+  const resolvedBlockedKeys = useMemo(() => new Set(Object.keys(resolvedBlocked)), [resolvedBlocked]);
   const totalResolvedCount =
     Object.keys(resolvedProposals).length +
     Object.keys(resolvedSettings).length +
@@ -405,12 +406,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
       ).length;
       return approvalCount + proposalCount;
     },
-    [
-      snapshot.approvals,
-      snapshot.proposals,
-      snapshot.profiles,
-      resolvedProposalIds,
-    ]
+    [snapshot.approvals, snapshot.proposals, snapshot.profiles, resolvedProposalIds]
   );
 
   const handleSelectProfileKey = useCallback(
@@ -426,36 +422,39 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     [selectedProfileKey, clearResolvedPending, countProfilePolicyPending]
   );
 
-  const refresh = useCallback(async (force = false) => {
-    if (!force && refreshInFlightRef.current) {
-      return;
-    }
-    const seq = ++refreshSeqRef.current;
-    refreshInFlightRef.current = true;
-    lastRefreshAtRef.current = Date.now();
-    if (force) {
-      setRefreshing(true);
-    }
-    try {
-      const next = await adapter.loadSnapshot({ force });
-      if (seq !== refreshSeqRef.current) return;
-      setSnapshot(next);
-      setNowTick(Date.now());
-    } catch (err) {
-      if (seq !== refreshSeqRef.current) return;
-      if (err instanceof Error && err.name === "StaleSessionError") return;
-      showToast({
-        message: formatPortalError(err),
-        tone: "danger",
-      });
-    } finally {
-      if (seq === refreshSeqRef.current) {
-        refreshInFlightRef.current = false;
-        setLoading(false);
-        setRefreshing(false);
+  const refresh = useCallback(
+    async (force = false) => {
+      if (!force && refreshInFlightRef.current) {
+        return;
       }
-    }
-  }, [adapter, showToast]);
+      const seq = ++refreshSeqRef.current;
+      refreshInFlightRef.current = true;
+      lastRefreshAtRef.current = Date.now();
+      if (force) {
+        setRefreshing(true);
+      }
+      try {
+        const next = await adapter.loadSnapshot({ force });
+        if (seq !== refreshSeqRef.current) return;
+        setSnapshot(next);
+        setNowTick(Date.now());
+      } catch (err) {
+        if (seq !== refreshSeqRef.current) return;
+        if (err instanceof Error && err.name === "StaleSessionError") return;
+        showToast({
+          message: formatPortalError(err),
+          tone: "danger",
+        });
+      } finally {
+        if (seq === refreshSeqRef.current) {
+          refreshInFlightRef.current = false;
+          setLoading(false);
+          setRefreshing(false);
+        }
+      }
+    },
+    [adapter, showToast]
+  );
 
   useEffect(() => {
     void refresh(true);
@@ -527,9 +526,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
       manualProfileRef.current = false;
       return;
     }
-    const stillExists = snapshot.profiles.some(
-      (p) => makeProfileKey(p.nodeId, p.id) === selectedProfileKey
-    );
+    const stillExists = snapshot.profiles.some((p) => makeProfileKey(p.nodeId, p.id) === selectedProfileKey);
     if (!stillExists) {
       manualProfileRef.current = false;
       const defaultKey = pickDefaultProfileKey(
@@ -565,7 +562,11 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     if (loading || snapshot.auth.requiresSignIn) return;
     const prev = prevPendingCountRef.current;
     prevPendingCountRef.current = unresolvedPendingCount;
-    if (prev !== null && unresolvedPendingCount > prev && (activePage !== "workspace" || workspaceTab !== "pending")) {
+    if (
+      prev !== null &&
+      unresolvedPendingCount > prev &&
+      (activePage !== "workspace" || workspaceTab !== "pending")
+    ) {
       const added = unresolvedPendingCount - prev;
       showToast({
         message: added === 1 ? "New request waiting in Pending" : `${added} new requests waiting in Pending`,
@@ -617,6 +618,26 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     const url = new URL(window.location.href);
     const focus = url.searchParams.get("focus");
     if (focus === null) return;
+    if (focus.startsWith("takeover:") || focus.startsWith("controls:")) {
+      const id = focus.slice(focus.indexOf(":") + 1);
+      if (focus.startsWith("controls:") || snapshot.profiles.some((p) => p.id === id)) {
+        url.searchParams.delete("focus");
+        window.history.replaceState(window.history.state, "", url);
+        selectPage("workspace");
+        setTarget(focus.startsWith("takeover:") ? { takeover: id } : { section: "scope" });
+        return;
+      }
+    }
+    if (focus.startsWith("add-site:")) {
+      const review = resolveSiteReview(snapshot, focus.slice("add-site:".length));
+      url.searchParams.delete("focus");
+      window.history.replaceState(window.history.state, "", url);
+      if (review) {
+        selectPage("workspace");
+        setAddSite(review);
+      } else showToast({ message: "Check the device, client and existing site policies before adding access.", tone: "danger" });
+      return;
+    }
     const target = resolvePortalFocus(snapshot, focus);
     if (!target && adapter.mode === "cloud" && ++focusAttempts.current < 4) return;
     url.searchParams.delete("focus");
@@ -732,7 +753,8 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                 interactMode: params.interactMode,
                 actionRules: params.actionRules ?? matched?.actionRules,
                 nodeId: params.nodeId,
-                existingPolicyId: matched?.id ?? (cid === params.clientId ? params.existingPolicyId : undefined),
+                existingPolicyId:
+                  matched?.id ?? (cid === params.clientId ? params.existingPolicyId : undefined),
               });
             })
           );
@@ -790,8 +812,9 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
       enqueueKeyedSave(queueKey, async (token) => {
         try {
           if (payload.kind === "revoke-agent") {
-            await Promise.all(row.policies.filter((p) => p.grantedBy === "agent")
-              .map((p) => adapter.revokePolicy(p.id)));
+            await Promise.all(
+              row.policies.filter((p) => p.grantedBy === "agent").map((p) => adapter.revokePolicy(p.id))
+            );
           } else if (payload.kind === "capabilities" && payload.capabilityPatch) {
             // Patch only the toggled capability categories on each client policy while preserving its own base mode & exceptions (HH-43).
             const patch = payload.capabilityPatch;
@@ -1006,10 +1029,12 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
 
       enqueueKeyedSave(queueKey, async (token) => {
         try {
-          const resources=(item.resourceTypes??[]).filter((r):r is "image"|"stylesheet"|"font"|"script"|"xhr"|"fetch" =>
-            ["image","stylesheet","font","script","xhr","fetch"].includes(r));
+          const resources = (item.resourceTypes ?? []).filter(
+            (r): r is "image" | "stylesheet" | "font" | "script" | "xhr" | "fetch" =>
+              ["image", "stylesheet", "font", "script", "xhr", "fetch"].includes(r)
+          );
           if (resources.length && !item.resourceTypes?.includes("document") && item.nodeId) {
-            if (!adapter.saveControls) throw new Error("Machine controls unavailable.");
+            if (!adapter.saveControls) throw new Error("Device controls unavailable.");
             const state: ControlState = (await adapter.readControls?.(item.nodeId)) ?? {
               revision: 0,
               controls: {
@@ -1024,17 +1049,29 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                 ),
               },
             };
-            const existing=(state.controls.companions??[]).filter(c=>c.clientId!==item.clientId||
-              c.profileId!==item.profileId||c.origin!==item.origin);
-            if(mode!=="deny")existing.push({clientId:item.clientId,profileId:item.profileId,origin:item.origin,resources});
-            await adapter.saveControls(item.nodeId,{...state,controls:{...state.controls,companions:existing}});
-          } else await adapter.grantOrigin({
-            clientId: item.clientId,
-            profileId: item.profileId,
-            origin: item.origin,
-            interactMode: mode,
-            nodeId: item.nodeId,
-          });
+            const existing = (state.controls.companions ?? []).filter(
+              (c) =>
+                c.clientId !== item.clientId || c.profileId !== item.profileId || c.origin !== item.origin
+            );
+            if (mode !== "deny")
+              existing.push({
+                clientId: item.clientId,
+                profileId: item.profileId,
+                origin: item.origin,
+                resources,
+              });
+            await adapter.saveControls(item.nodeId, {
+              ...state,
+              controls: { ...state.controls, companions: existing },
+            });
+          } else
+            await adapter.grantOrigin({
+              clientId: item.clientId,
+              profileId: item.profileId,
+              origin: item.origin,
+              interactMode: mode,
+              nodeId: item.nodeId,
+            });
           if (saveTokensRef.current.get(queueKey) === token) {
             setResolvedBlocked((prev) => {
               const current = prev[key];
@@ -1068,7 +1105,11 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
         await adapter.decideApproval(approvalId, decision, remember);
         await refresh();
         showToast({
-          message: remember ? "Workflow remembered" : decision === "approved" ? "Write approved once" : "Write denied",
+          message: remember
+            ? "Workflow remembered"
+            : decision === "approved"
+              ? "Write approved once"
+              : "Write denied",
           tone: "good",
         });
       } catch (err) {
@@ -1088,19 +1129,21 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
   const handleTogglePause = useCallback(() => {
     void runAction(
       () => adapter.setPaused(!snapshot.status.paused),
-      snapshot.status.paused ? "Resumed all machines" : "Paused all machines"
+      snapshot.status.paused ? "Resumed all devices" : "Paused all devices"
     );
   }, [adapter, snapshot.status.paused, runAction]);
 
-  const handleExportData = async () => {
+  const handleExportData = async (format: "json" | "csv") => {
     setBusy(true);
     try {
       const payload = await adapter.exportPrivacyData();
-      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+      const blob = new Blob([format === "csv" ? privacyCsv(payload) : JSON.stringify(payload, null, 2)], {
+        type: format === "csv" ? "text/csv;charset=utf-8" : "application/json",
+      });
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
-      link.download = `hansonhub-export-${new Date().toISOString().slice(0, 10)}.json`;
+      link.download = `hansonhub-export-${new Date().toISOString().slice(0, 10)}.${format}`;
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -1224,12 +1267,10 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
           </section>
         ) : showSignIn ? (
           <section className="signin-stage">
-            <div className="panel-card signin-card">
+            <div className="panel-card signin-card hoh-hero-grid">
               <div className="signin-brand-row">
                 <h1 className="signin-title">Sign in to HansOnHub</h1>
-                <p className="card-sub">
-                  Manage paired machines, site rules, write approvals, and billing.
-                </p>
+                <p className="card-sub">Open your Control Portal.</p>
               </div>
 
               {authError && <div className="inline-alert is-danger">{authError}</div>}
@@ -1258,7 +1299,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
               </div>
 
               <div className="divider-label">
-                <span>or sign in with email</span>
+                <span>Or use email</span>
               </div>
 
               <form className="form-stack" onSubmit={handlePasswordSignIn}>
@@ -1289,9 +1330,10 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
 
                 <button type="submit" className="btn-secondary" disabled={signingIn}>
                   <PortalIcon name="mail" size={15} />
-                  <span>{signingIn ? "Signing in..." : "Sign in with email"}</span>
+                  <span>{signingIn ? "Signing in..." : "Sign in"}</span>
                 </button>
               </form>
+              <p className="card-sub">Website sign-ins are separate and happen on your device.</p>
 
               {adapter.switchEnv &&
                 typeof window !== "undefined" &&
@@ -1322,7 +1364,10 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
         ) : (
           <div key={activePage} className="page-transition">
             {activePage === "workspace" && (
-              <WorkspaceView adapter={adapter}
+              <WorkspaceView
+                adapter={adapter}
+                navigate={navigate}
+                target={target}
                 mode={adapter.mode}
                 account={snapshot.account}
                 status={snapshot.status}
@@ -1358,7 +1403,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                 onDecideBlockedOrigin={handleDecideBlockedOrigin}
                 onDecideApproval={handleDecideApproval}
                 onTogglePause={handleTogglePause}
-                onOpenAddSite={(profileKey) => setAddSiteProfileKey(profileKey)}
+                onOpenAddSite={(profileKey) => setAddSite({ key: profileKey })}
                 onOpenAddRule={() => setAddRuleOpen(true)}
                 onRevokeCascadeRule={(id) =>
                   runAction(() => adapter.revokeCascadeRule(id), "Cascade rule removed")
@@ -1374,13 +1419,13 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                 onOpenConnectClient={() => setConnectModalOpen(true)}
                 onOpenAccount={() => selectPage("account")}
                 onCopyCommand={handleCopy}
-                refreshing={refreshing}
                 onRefresh={() => void refresh(true)}
               />
             )}
 
             {activePage === "billing" && (
               <UsageBillingView
+                initialTier={target.section}
                 mode={adapter.mode}
                 status={snapshot.status}
                 subscription={snapshot.subscription}
@@ -1433,9 +1478,12 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                 onJoinWaitlist={
                   adapter.joinWaitlist
                     ? (tier) =>
-                        runAction(async () => {
-                          await adapter.joinWaitlist?.(tier);
-                        }, `Joined ${tier === "cloud" ? "HansOn Cloud" : "HansOn Teams"} waitlist`)
+                        runAction(
+                          async () => {
+                            await adapter.joinWaitlist?.(tier);
+                          },
+                          `Joined ${tier === "cloud" ? "HansOn Cloud" : "HansOn Teams"} waitlist`
+                        )
                     : undefined
                 }
                 onLeaveWaitlist={
@@ -1474,13 +1522,15 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
 
             {activePage === "account" && (
               <AccountView
+                refresh={async () => { await refresh(true); }}
+                adapter={adapter}
+                profiles={snapshot.profiles}
+                navigate={navigate}
                 mode={adapter.mode}
                 account={snapshot.account}
                 status={snapshot.status}
-                profileCount={snapshot.profiles.length}
                 nodes={snapshot.nodes}
                 clients={snapshot.clients}
-                waitlist={snapshot.waitlist}
                 busy={busy}
                 onSaveProfile={
                   adapter.updateAccountProfile
@@ -1509,14 +1559,6 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                 }
                 onOpenConnectClient={() => setConnectModalOpen(true)}
                 onOpenSetupWizard={() => setSetupWizardOpen(true)}
-                onJoinTeamsWaitlist={
-                  adapter.joinWaitlist
-                    ? () =>
-                        runAction(async () => {
-                          await adapter.joinWaitlist?.("team");
-                        }, "Joined HansOn Teams waitlist")
-                    : undefined
-                }
                 onCopy={handleCopy}
                 onSignOut={
                   adapter.signOut
@@ -1531,35 +1573,30 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
           </div>
         )}
       </main>
+      <PortalFooter version={snapshot.status.version} />
 
-      <AddSiteModal
-        open={addSiteProfileKey !== null}
-        onClose={() => setAddSiteProfileKey(null)}
-        nodes={snapshot.nodes}
-        profiles={snapshot.profiles}
-        clients={snapshot.clients}
-        defaultProfileKey={addSiteProfileKey ?? selectedProfileKey}
-        onSubmit={(input) =>
-          runAction(
-            async () => {
-              await Promise.all(
-                input.clientIds.map((clientId) =>
-                  adapter.grantOrigin({
-                    clientId,
-                    profileId: input.profileId,
-                    origin: input.origin,
-                    interactMode: input.interactMode,
-                    nodeId: input.nodeId,
-                  })
-                )
-              );
-            },
-            `Added rule for ${formatHost(input.origin)}`,
-            { rethrow: true }
-          )
-        }
-      />
-
+      {addSite !== null && (
+        <AddSitePolicy
+          snapshot={snapshot}
+          initial={addSite.key}
+          review={addSite.site && addSite.client ? { site: addSite.site, client: addSite.client } : undefined}
+          onClose={() => setAddSite(null)}
+          save={(input) =>
+            runAction(
+              async () => {
+                try {
+                  await adapter.addReviewedSite(input);
+                } catch (err) {
+                  await refresh();
+                  throw err;
+                }
+              },
+              "Saved site policy",
+              { rethrow: true }
+            )
+          }
+        />
+      )}
       <AddCascadeRuleModal
         open={addRuleOpen}
         onClose={() => setAddRuleOpen(false)}
@@ -1599,9 +1636,18 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
         }
       />
 
-      {setupWizardOpen && !connectModalOpen && <SetupWizardModal adapter={adapter} snapshot={snapshot}
-        connect={()=>setConnectModalOpen(true)} refresh={()=>refresh(true)}
-        close={()=>{markSetupWizardSeen(snapshot.account.id);setSetupWizardOpen(false);}}/>}
+      {setupWizardOpen && !connectModalOpen && (
+        <SetupWizardModal
+          adapter={adapter}
+          snapshot={snapshot}
+          connect={() => setConnectModalOpen(true)}
+          refresh={() => refresh(true)}
+          close={() => {
+            markSetupWizardSeen(snapshot.account.id);
+            setSetupWizardOpen(false);
+          }}
+        />
+      )}
 
       {toast && (
         <div className={`toast-bar is-${toast.tone}`} role="status" aria-live="polite">

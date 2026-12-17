@@ -70,9 +70,20 @@ export type NetworkResourceType =
   | "ping"
   | "other";
 
-export type BrowserKind = "playwright-chromium" | "chrome" | "edge" | "chromium" | "custom";
+export const browserKinds = ["custom", "chrome", "edge", "brave", "arc", "opera", "vivaldi", "chromium", "playwright-chromium"] as const;
+export type BrowserKind = typeof browserKinds[number];
+
+export interface LocalProfileChoice {
+  name: string;
+  userDataDir?: string;
+  profileDirectory?: string;
+  cdpUrl?: string;
+}
 
 export interface ProfileRecord {
+  profileDirectory?: string;
+  browserKind?: BrowserKind;
+  browserPath?: string;
   id: string;
   name: string;
   userDataDir: string;
@@ -185,6 +196,8 @@ export interface DaemonState {
 
 /** Persisted per-profile CDP endpoint metadata so daemon restarts can reattach to Chromium. */
 export interface BrowserRuntimeState {
+  browserKind?: BrowserKind;
+  signInNotice?: boolean;
   profileId: string;
   pid: number;
   cdpPort: number;
@@ -209,6 +222,9 @@ export interface PolicyDecision {
 }
 
 export interface LaunchProfileOptions {
+  browserPath?: string;
+  pinnedKind?: BrowserKind;
+  profileDirectory?: string;
   headless?: boolean;
   initialUrl?: string;
 }
@@ -252,8 +268,10 @@ export interface ReadPageOptions {
 }
 
 export interface ReadPageResult {
+  challengeDetected?: boolean;
   refs?: Array<{ref:string; role:string; name:string}>;
-  classification?: "blocked_companion" | "sign_in_wall" | "empty_dom" | "ready";
+  blockedResourceTypes?: NetworkResourceType[];
+  classification?: "blocked_companion" | "sign_in_wall" | "empty_dom" | "unavailable" | "ready";
   url: string;
   origin: string;
   title: string;

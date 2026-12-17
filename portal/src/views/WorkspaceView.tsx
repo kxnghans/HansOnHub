@@ -1,4 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
+import { readIssue, verifiedRead } from "../utils/access";
+import { ReadReceipt } from "../components/ReadReceipt";
+import { Recovery } from "../components/Recovery";
+import { ScopePicker, globalScope, type Scope } from "../components/ScopePicker";
+import type { Navigate } from "../types";
+import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import {
   BUILTIN_CASCADE_GUARDRAILS,
   LAUNCH_COMMAND,
@@ -29,7 +34,6 @@ import {
   formatActionCategoryLabel,
   formatExpiry,
   formatHost,
-  formatRelativeTime,
   formatSettingLabel,
   formatTierLabel,
   isBlockedAlreadyCovered,
@@ -49,6 +53,8 @@ import { SegmentedControl, type SegmentedOption } from "../components/SegmentedC
 import { SiteFavicon } from "../components/SiteFavicon";
 
 interface WorkspaceViewProps {
+  navigate: Navigate;
+  target: { device?: string; client?: string; takeover?: string };
   adapter: import("../types").PortalAdapter;
   mode: PortalMode;
   account: PortalAccountInfo;
@@ -97,7 +103,11 @@ interface WorkspaceViewProps {
   ) => void;
   onDecideSettingProposal: (proposal: PortalSettingProposal, decision: "approved" | "denied") => void;
   onDecideBlockedOrigin: (item: PortalBlockedOrigin, mode: "allow" | "approve" | "deny") => void;
-  onDecideApproval: (approvalId: string, decision: "approved" | "denied", remember?: boolean) => Promise<void>;
+  onDecideApproval: (
+    approvalId: string,
+    decision: "approved" | "denied",
+    remember?: boolean
+  ) => Promise<void>;
   onTogglePause: () => void;
   onOpenAddSite: (profileKey: string) => void;
   onOpenAddRule: () => void;
@@ -106,7 +116,6 @@ interface WorkspaceViewProps {
   onOpenConnectClient: () => void;
   onOpenAccount: () => void;
   onCopyCommand: (cmd: string, label: string) => void;
-  refreshing: boolean;
   onRefresh: () => void;
 }
 
@@ -117,7 +126,7 @@ const CASCADE_STEPS: ReadonlyArray<{
   icon: IconName;
 }> = [
   { level: "global_org", num: "1", label: "Global", icon: "shield" },
-  { level: "node", num: "2", label: "Machine", icon: "laptop" },
+  { level: "node", num: "2", label: "Device", icon: "laptop" },
   { level: "profile", num: "3", label: "Profile", icon: "user" },
   { level: "origin", num: "4", label: "Site", icon: "globe" },
   { level: "action", num: "5", label: "Action", icon: "zap" },
@@ -136,7 +145,7 @@ const AUDIT_FILTERS: ReadonlyArray<{
 
 const LEVEL_LABELS: Record<CascadeLevel, string> = {
   global_org: "Global",
-  node: "Machine",
+  node: "Device",
   profile: "Profile",
   origin: "Site",
   action: "Action",
@@ -189,6 +198,8 @@ function renderInlineStatus(state: "saving" | "saved" | undefined) {
 
 /* Unified Workspace nesting Policies & Approvals inside the selected browser profile. */
 export function WorkspaceView({
+  navigate,
+  target,
   mode,
   account,
   status,
@@ -232,15 +243,15 @@ export function WorkspaceView({
   onOpenConnectClient,
   onOpenAccount,
   onCopyCommand,
-  refreshing,
   onRefresh,
 }: WorkspaceViewProps) {
   const [newProfileName, setNewProfileName] = useState("");
   const [cmdVariant, setCmdVariant] = useState<"pair" | "npx">("pair");
   const [levelFilter, setLevelFilter] = useState<CascadeLevel | "all">("all");
+  const [receipt, setReceipt] = useState<PortalAuditEvent>();
   const [auditFilter, setAuditFilter] = useState<"all" | "allowed" | "pending" | "blocked">("all");
-  const [previewModes, setPreviewModes] = useState<Record<string, "allow" | "approve" | "deny">>(
-    () => Object.fromEntries(SAMPLE_PREVIEW_SITES.map((item) => [item.origin, item.defaultMode]))
+  const [previewModes, setPreviewModes] = useState<Record<string, "allow" | "approve" | "deny">>(() =>
+    Object.fromEntries(SAMPLE_PREVIEW_SITES.map((item) => [item.origin, item.defaultMode]))
   );
 
   // Scroll and move focus cleanly to jumped search destinations.
@@ -253,7 +264,7 @@ export function WorkspaceView({
           : highlightId.replace(/"/g, '\\"');
       const el = document.querySelector(`[data-focus-id="${escaped}"]`);
       if (el instanceof HTMLElement) {
-        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        el.scrollIntoView({ behavior: "instant", block: "center" });
         if (!el.hasAttribute("tabindex")) {
           el.setAttribute("tabindex", "-1");
         }
@@ -263,10 +274,7 @@ export function WorkspaceView({
     return () => window.cancelAnimationFrame(raf);
   }, [highlightId, activeTab, selectedProfileKey]);
 
-  const clientNameById = useMemo(
-    () => new Map(clients.map((c) => [c.id, c.name])),
-    [clients]
-  );
+  const clientNameById = useMemo(() => new Map(clients.map((c) => [c.id, c.name])), [clients]);
 
   const formatClientName = (clientId: string) => clientNameById.get(clientId) ?? clientId;
 
@@ -283,39 +291,22 @@ export function WorkspaceView({
 
   const activeProfile = useMemo(() => {
     if (profiles.length === 0) return null;
-    return (
-      profiles.find((p) => makeProfileKey(p.nodeId, p.id) === selectedProfileKey) ??
-      profiles[0]
-    );
+    return profiles.find((p) => makeProfileKey(p.nodeId, p.id) === selectedProfileKey) ?? profiles[0];
   }, [profiles, selectedProfileKey]);
 
-  const activeProfileKey = activeProfile
-    ? makeProfileKey(activeProfile.nodeId, activeProfile.id)
-    : "";
+  const activeProfileKey = activeProfile ? makeProfileKey(activeProfile.nodeId, activeProfile.id) : "";
 
-  /* Group profiles cleanly under their owning Machine card. */
-  const nodeGroups = useMemo(() => {
-    const groups: Array<{ node: PortalNode | null; nodeId: string; profiles: PortalProfile[] }> = [];
-    const matchedProfileKeys = new Set<string>();
-
-    for (const node of nodes) {
-      const nodeProfiles = profiles.filter((p) => (p.nodeId ?? "local-node") === node.id);
-      for (const p of nodeProfiles) {
-        matchedProfileKeys.add(makeProfileKey(p.nodeId, p.id));
-      }
-      groups.push({ node, nodeId: node.id, profiles: nodeProfiles });
-    }
-
-    const orphanProfiles = profiles.filter(
-      (p) => !matchedProfileKeys.has(makeProfileKey(p.nodeId, p.id))
-    );
-    if (orphanProfiles.length > 0) {
-      groups.push({ node: null, nodeId: "unassigned", profiles: orphanProfiles });
-    }
-
-    return groups;
-  }, [nodes, profiles]);
-
+  const [selection, setSelection] = useState<Scope>(
+    target.device ? { level: "node", node: target.device, profile: "" } : globalScope
+  );
+  useLayoutEffect(() => {
+    if (highlightId && activeProfile)
+      setSelection({ level: "profile", node: activeProfile.nodeId ?? "", profile: activeProfile.id });
+  }, [highlightId, activeProfileKey]);
+  const scopedProfiles = profiles.filter(
+    (p) =>
+      (!selection.node || p.nodeId === selection.node) && (!selection.profile || p.id === selection.profile)
+  );
   /* Partition all pending requests by exact ownership so every request has one unmistakable home. */
   const ownershipBuckets = useMemo(() => {
     void nowTick;
@@ -428,14 +419,6 @@ export function WorkspaceView({
     nowTick,
   ]);
 
-  const countUnresolvedForProfile = (pKey: string): number => {
-    const aps = ownershipBuckets.approvalsByProfile.get(pKey) ?? [];
-    const prs = (ownershipBuckets.proposalsByProfile.get(pKey) ?? []).filter(
-      (pr) => !resolvedProposals[pr.id]
-    );
-    return aps.length + prs.length;
-  };
-
   const countPoliciesTabUnresolved = (pKey: string): number => {
     const aps = ownershipBuckets.approvalsByProfile.get(pKey) ?? [];
     const prs = (ownershipBuckets.proposalsByProfile.get(pKey) ?? []).filter(
@@ -496,7 +479,7 @@ export function WorkspaceView({
     setNewProfileName("");
   };
 
-  /* Render a compact setting-proposal row inside Machine requests or Other requests disclosures. */
+  /* Render a compact setting-proposal row inside Device requests or Other requests disclosures. */
   const renderSettingProposalRow = (item: PortalSettingProposal) => {
     const focusId = `setting:${item.id}`;
     const resolved = resolvedSettings[item.id];
@@ -587,12 +570,15 @@ export function WorkspaceView({
                 >
                   <div className="pending-row-info">
                     <div className="site-origin-line">
-                      <SiteFavicon originOrHost={item.origin} mode={mode} size={15} className="icon-bay is-sm" />
+                      <SiteFavicon
+                        originOrHost={item.origin}
+                        mode={mode}
+                        size={15}
+                        className="icon-bay is-sm"
+                      />
                       <strong className="mono">{formatHost(item.origin)}</strong>
                       {renderInlineStatus(resolved?.state)}
-                      <span className="badge is-muted">
-                        Requested: {formatTierLabel(item.requestedTier)}
-                      </span>
+                      <span className="badge is-muted">Requested: {formatTierLabel(item.requestedTier)}</span>
                       {expiry && <span className="muted-tag">{expiry}</span>}
                     </div>
                     {item.reason && (
@@ -634,10 +620,20 @@ export function WorkspaceView({
             {ownershipBuckets.otherApprovals.map((item) => {
               const isWorking = Boolean(decidingApprovals[item.id]);
               return (
-                <div key={item.id} data-focus-id={`approval:${item.id}`} role="listitem" className="pending-row">
+                <div
+                  key={item.id}
+                  data-focus-id={`approval:${item.id}`}
+                  role="listitem"
+                  className="pending-row"
+                >
                   <div className="pending-row-info">
                     <div className="site-origin-line">
-                      <SiteFavicon originOrHost={item.origin} mode={mode} size={15} className="icon-bay is-sm" />
+                      <SiteFavicon
+                        originOrHost={item.origin}
+                        mode={mode}
+                        size={15}
+                        className="icon-bay is-sm"
+                      />
                       <strong className="mono">{formatHost(item.origin)}</strong>
                       <span className="badge is-warn">{item.actionType}</span>
                     </div>
@@ -673,7 +669,12 @@ export function WorkspaceView({
                 <div key={key} data-focus-id={`blocked:${key}`} role="listitem" className="pending-row">
                   <div className="pending-row-info">
                     <div className="site-origin-line">
-                      <SiteFavicon originOrHost={item.origin} mode={mode} size={15} className="icon-bay is-sm" />
+                      <SiteFavicon
+                        originOrHost={item.origin}
+                        mode={mode}
+                        size={15}
+                        className="icon-bay is-sm"
+                      />
                       <strong className="mono">{formatHost(item.origin)}</strong>
                       {renderInlineStatus(resolved?.state)}
                       <span className="badge is-muted">Blocked {item.count}×</span>
@@ -721,7 +722,7 @@ export function WorkspaceView({
           <div>
             <h1 className="page-title">Workspace</h1>
             <p className="page-sub">
-              Pair a machine to manage browser profiles, site permissions, and live approvals.
+              Pair a device to manage browser profiles, site permissions, and live approvals.
             </p>
           </div>
         </div>
@@ -734,7 +735,8 @@ export function WorkspaceView({
             account={account}
             status={status}
             nodes={nodes}
-            profileCount={profiles.length}
+            clients={clients}
+            navigate={navigate}
             onEditAccount={onOpenAccount}
           />
 
@@ -746,7 +748,7 @@ export function WorkspaceView({
                 </h2>
                 <p className="card-sub">
                   {mode === "cloud"
-                    ? "Run the CLI on your machine to sync browser profiles while cookies stay on localhost."
+                    ? "Run the CLI on your device to sync browser profiles while cookies stay on localhost."
                     : "Create or load a local browser profile to manage domain permissions."}
                 </p>
               </div>
@@ -771,7 +773,9 @@ export function WorkspaceView({
             {mode === "cloud" ? (
               <div className="launch-cmd-box">
                 <div className="launch-cmd-line">
-                  <span className="launch-prompt-glyph mono" aria-hidden="true">$</span>
+                  <span className="launch-prompt-glyph mono" aria-hidden="true">
+                    $
+                  </span>
                   <code className="mono">{activeLaunchCmd}</code>
                 </div>
                 <div className="launch-cmd-actions">
@@ -783,11 +787,7 @@ export function WorkspaceView({
                     <PortalIcon name="copy" size={14} />
                     <span>Copy launch command</span>
                   </button>
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    onClick={onOpenConnectClient}
-                  >
+                  <button type="button" className="btn-secondary" onClick={onOpenConnectClient}>
                     <PortalIcon name="terminal" size={14} />
                     <span>Connect AI client</span>
                   </button>
@@ -814,21 +814,9 @@ export function WorkspaceView({
                 <span>Setup progress</span>
                 <strong className="tabular-nums">{completedSteps * 25}%</strong>
               </div>
-              <svg
-                className="progress-svg"
-                viewBox="0 0 100 4"
-                preserveAspectRatio="none"
-                aria-hidden="true"
-              >
+              <svg className="progress-svg" viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true">
                 <rect x="0" y="0" width="100" height="4" rx="2" className="progress-track" />
-                <rect
-                  x="0"
-                  y="0"
-                  width={completedSteps * 25}
-                  height="4"
-                  rx="2"
-                  className="progress-fill"
-                />
+                <rect x="0" y="0" width={completedSteps * 25} height="4" rx="2" className="progress-fill" />
               </svg>
               <div className="setup-steps is-compact-grid">
                 <div className="setup-step is-done">
@@ -841,15 +829,13 @@ export function WorkspaceView({
                   type="button"
                   className={step2Done ? "setup-step is-done" : "setup-step is-next"}
                   onClick={() =>
-                    mode === "cloud"
-                      ? onCopyCommand(activeLaunchCmd, "launch command")
-                      : onOpenAccount()
+                    mode === "cloud" ? onCopyCommand(activeLaunchCmd, "launch command") : onOpenAccount()
                   }
                 >
                   <span className="step-check" aria-hidden="true">
                     {step2Done ? <PortalIcon name="check" size={12} /> : "2"}
                   </span>
-                  <span>{mode === "cloud" ? "Launch on machine" : "Load profile"}</span>
+                  <span>{mode === "cloud" ? "Launch on device" : "Load profile"}</span>
                 </button>
                 <button
                   type="button"
@@ -883,9 +869,7 @@ export function WorkspaceView({
                 <h2 className="card-title">Try site controls</h2>
                 <span className="badge is-muted">Preview</span>
               </div>
-              <p className="card-sub">
-                Explore sample permissions before pairing your machine.
-              </p>
+              <p className="card-sub">Explore sample permissions before pairing your device.</p>
             </div>
             <button
               type="button"
@@ -917,9 +901,7 @@ export function WorkspaceView({
                     size="sm"
                     equalWidth
                     value={modeVal}
-                    onChange={(nextMode) =>
-                      setPreviewModes((prev) => ({ ...prev, [item.origin]: nextMode }))
-                    }
+                    onChange={(nextMode) => setPreviewModes((prev) => ({ ...prev, [item.origin]: nextMode }))}
                     options={TIER_OPTIONS}
                   />
                 </div>
@@ -936,34 +918,50 @@ export function WorkspaceView({
   const keepAwakeProp = ownershipBuckets.hubSettingProposals.get("keepAwake");
 
   const activeHubSwitchProps = [autoLaunchProp, fileStagingProp, keepAwakeProp].filter(
-    (p): p is PortalSettingProposal =>
-      Boolean(p) &&
-      !resolvedSettings[p!.id]
+    (p): p is PortalSettingProposal => Boolean(p) && !resolvedSettings[p!.id]
   );
 
   return (
     <div className="page-stack">
+      <Recovery
+        {...{ adapter, profiles, clients, nodes, policies }}
+        focus={target.takeover}
+        manual={
+          adapter.mode === "local" && selection.level === "profile" && !scopedProfiles[0]?.isProtected
+            ? selection.profile
+            : undefined
+        }
+        refresh={onRefresh}
+      />
       <OperatorPassCard
         mode={mode}
         account={account}
         status={status}
         nodes={nodes}
-        profileCount={profiles.length}
-        compact
+        clients={clients}
+        navigate={navigate}
         onEditAccount={onOpenAccount}
       />
 
-      {/* Global Hub Controls applying cleanly across all machines and profiles */}
-      <section className="panel-card hub-controls-card" aria-label="Hub controls">
-        <div className="hub-controls-head">
-          <div className="hub-controls-title">
-            <strong>Hub controls</strong>
-            <span className="muted-tag">Choose a scope to review effective access</span>
-          </div>
-        </div>
-
+      <section id="scope" tabIndex={-1} className="panel-card" aria-label="Hub controls">
+        <h2 className="card-title">Scope</h2>
+        <p className="card-sub">Choose a scope to review effective access</p>
+        <ScopePicker
+          nodes={nodes}
+          profiles={profiles}
+          value={selection}
+          change={(next) => {
+            setSelection(next);
+            if (next.profile) onSelectProfileKey(makeProfileKey(next.node, next.profile));
+          }}
+        />
         <div className="hub-controls-body">
-          <ScopedControls {...{adapter,nodes,profiles,clients,policies,cascadeRules,status}} refresh={onRefresh}/>
+          <ScopedControls
+            {...{ adapter, nodes, profiles, clients, policies, cascadeRules, status, selection, navigate }}
+            showPolicies={() => onSelectTab("reviewed")}
+            focusClient={target.client}
+            refresh={onRefresh}
+          />
           <div className="quick-control-item pause-control">
             <button
               type="button"
@@ -971,7 +969,7 @@ export function WorkspaceView({
               aria-checked={status.paused}
               disabled={busy}
               className={status.paused ? "control-switch is-danger-on" : "control-switch"}
-              title="Immediately pause all AI browser automation across every paired machine"
+              title="Immediately pause all AI browser automation across every paired device"
               onClick={onTogglePause}
             >
               <span className="control-switch-label">Pause all</span>
@@ -983,214 +981,112 @@ export function WorkspaceView({
         </div>
 
         {activeHubSwitchProps.length > 0 && (
-          <div className="switch-proposal-tray">
-            {activeHubSwitchProps.map(renderSettingProposalRow)}
-          </div>
+          <div className="switch-proposal-tray">{activeHubSwitchProps.map(renderSettingProposalRow)}</div>
         )}
       </section>
 
       {otherRequestsBanner}
 
-      {/* Machines & Profiles with Policies & Approvals nested directly inside the active profile */}
-      <section className="workspace-section" aria-label="Machines and profiles">
-        <div className="section-head-row">
-          <h1 className="section-heading">Machines &amp; Profiles</h1>
-          <div className="section-head-actions">
-            <button
-              type="button"
-              className="btn-secondary btn-sm mobile-refresh-btn"
-              disabled={refreshing}
-              onClick={onRefresh}
-            >
-              <PortalIcon
-                name="refresh"
-                size={13}
-                className={refreshing ? "is-spinning" : undefined}
+      <section id="policies" tabIndex={-1} className="panel-card" aria-label="Policies">
+        <div className="line-row">
+          <h2 className="card-title">Policies</h2>
+          <button
+            className="btn-secondary btn-sm"
+            onClick={() =>
+              onOpenAddSite(
+                selection.level === "hub" ? "" : makeProfileKey(selection.node, selection.profile)
+              )
+            }
+          >
+            + Add site
+          </button>
+        </div>
+        {mode === "local" && onCreateLocalProfile && (
+          <details>
+            <summary>Add browser profile</summary>
+            <form className="inline-form local-profile-inline" onSubmit={handleCreateProfile}>
+              <input
+                className="text-input text-input-sm"
+                placeholder="New local profile..."
+                value={newProfileName}
+                onChange={(e) => setNewProfileName(e.target.value)}
               />
-              <span>{refreshing ? "Syncing" : "Refresh"}</span>
-            </button>
-            {mode === "local" && onCreateLocalProfile && (
-              <form className="inline-form local-profile-inline" onSubmit={handleCreateProfile}>
-                <input
-                  className="text-input text-input-sm"
-                  placeholder="New local profile..."
-                  value={newProfileName}
-                  onChange={(e) => setNewProfileName(e.target.value)}
+              <button type="submit" className="btn-secondary btn-sm" disabled={busy}>
+                <PortalIcon name="plus" size={14} />
+                <span>Add</span>
+              </button>
+            </form>
+          </details>
+        )}
+        <SegmentedControl
+          ariaLabel="Filter policies"
+          size="sm"
+          equalWidth
+          value={activeTab}
+          onChange={onSelectTab}
+          options={[
+            {
+              value: "pending",
+              label: "Pending",
+              count: scopedProfiles.reduce(
+                (sum, p) => sum + countPoliciesTabUnresolved(makeProfileKey(p.nodeId, p.id)),
+                0
+              ),
+              tone: "pending",
+            },
+            { value: "reviewed", label: "Reviewed", tone: "accent" },
+          ]}
+        />
+        {scopedProfiles.map((profile) => {
+          const pKey = makeProfileKey(profile.nodeId, profile.id);
+          const profileSites = siteRowsByProfileKey.get(pKey) ?? [];
+          if (
+            activeTab === "pending" &&
+            !countPoliciesTabUnresolved(pKey) &&
+            !countResolvedInProfile(pKey) &&
+            !ownershipBuckets.blockedByProfile.get(pKey)?.length
+          )
+            return null;
+          return (
+            <div className="policy-group" key={pKey} data-focus-id={"profile:" + pKey}>
+              <strong>
+                {profile.name} · {nodes.find((n) => n.id === profile.nodeId)?.name}
+              </strong>
+              {profile.isProtected ? (
+                <small> Protected</small>
+              ) : (
+                <ProfilePolicies
+                  mode={mode}
+                  profile={profile}
+                  deviceName={nodes.find((n) => n.id === profile.nodeId)?.name}
+                  clients={clients}
+                  activeTab={activeTab}
+                  siteRows={profileSites}
+                  pendingApprovals={ownershipBuckets.approvalsByProfile.get(pKey) ?? []}
+                  visibleProposals={ownershipBuckets.proposalsByProfile.get(pKey) ?? []}
+                  visibleBlockedOrigins={ownershipBuckets.blockedByProfile.get(pKey) ?? []}
+                  highlightId={highlightId}
+                  rowSaveStates={rowSaveStates}
+                  resolvedProposals={resolvedProposals}
+                  resolvedBlocked={resolvedBlocked}
+                  decidingApprovals={decidingApprovals}
+                  resolvedInProfileCount={countResolvedInProfile(pKey)}
+                  formatClientName={formatClientName}
+                  onClearResolved={onClearResolved}
+                  onSelectSiteMode={onSelectSiteMode}
+                  onCustomizeSite={onCustomizeSite}
+                  onDecideProposalTier={onDecideProposalTier}
+                  onDecideBlockedOrigin={onDecideBlockedOrigin}
+                  onDecideApproval={onDecideApproval}
                 />
-                <button type="submit" className="btn-secondary btn-sm" disabled={busy}>
-                  <PortalIcon name="plus" size={14} />
-                  <span>Add</span>
-                </button>
-              </form>
-            )}
-          </div>
-        </div>
-
-        <div className="node-card-stack">
-          {nodeGroups.map(({ node, nodeId, profiles: nodeProfiles }) => {
-            const isOnline = node?.status === "online";
-            const isPaused = node?.status === "paused" || status.paused;
-            const nodeFocusId = node ? `node:${node.id}` : "";
-            const statusText = isPaused
-              ? "Paused"
-              : isOnline
-                ? "Online"
-                : node?.lastSeenAt
-                  ? `Node offline · ${formatRelativeTime(node.lastSeenAt)}`
-                  : "Node offline";
-
-            return (
-              <article
-                key={nodeId}
-                data-focus-id={nodeFocusId || undefined}
-                className={
-                  highlightId && highlightId === nodeFocusId
-                    ? "panel-card node-card is-search-highlight"
-                    : "panel-card node-card"
-                }
-              >
-                <div className="node-card-head">
-                  <div className="node-identity">
-                    <span
-                      className={
-                        isOnline && !isPaused
-                          ? "node-status-dot is-online"
-                          : isPaused
-                            ? "node-status-dot is-warn"
-                            : "node-status-dot"
-                      }
-                      aria-hidden="true"
-                    />
-                    <strong className="node-name">{node ? node.name : "Synced Profiles"}</strong>
-                    <span
-                      className={
-                        isOnline && !isPaused
-                          ? "badge is-good"
-                          : isPaused
-                            ? "badge is-warn"
-                            : "badge is-muted"
-                      }
-                    >
-                      {statusText}
-                    </span>
-                  </div>
-                </div>
-
-                <div className="node-section-divider" aria-hidden="true" />
-
-                {nodeProfiles.length === 0 ? (
-                  <p className="empty-inline">No browser profiles synced on this machine yet.</p>
-                ) : (
-                  <div className="node-profile-list" role="radiogroup" aria-label="Browser profiles">
-                    {nodeProfiles.map((profile) => {
-                      const pKey = makeProfileKey(profile.nodeId, profile.id);
-                      const selected = activeProfileKey === pKey;
-                      const focusId = `profile:${pKey}`;
-                      const profileSites = siteRowsByProfileKey.get(pKey) ?? [];
-                      const pendingForProfile = countUnresolvedForProfile(pKey);
-
-                      return (
-                        <div
-                          key={pKey}
-                          data-focus-id={focusId}
-                          className={[
-                            "node-profile-item",
-                            selected ? "is-selected" : "",
-                            highlightId === focusId ? "is-search-highlight" : "",
-                          ]
-                            .filter(Boolean)
-                            .join(" ")}
-                        >
-                          <button
-                            type="button"
-                            role="radio"
-                            aria-checked={selected}
-                            className="node-profile-select-btn"
-                            onClick={() => onSelectProfileKey(pKey)}
-                          >
-                            <span className="node-profile-check" aria-hidden="true">
-                              {selected && <PortalIcon name="check" size={13} />}
-                            </span>
-                            <span className="node-profile-name">
-                              <span>{profile.name}</span>
-                              {profile.isProtected && (
-                                <PortalIcon name="lock" size={12} className="muted-icon" />
-                              )}
-                              {profile.recovery?.pending ? (
-                                <span className="badge is-warn">Unknown outcome</span>
-                              ) : (profile.recovery?.paused ||
-                                  profile.healthStatus === "waiting_for_login" ||
-                                  profile.healthStatus === "needs_reauth") && (
-                                <span className="badge is-warn">Waiting for login</span>
-                              )}
-                            </span>
-                            <span className="node-profile-counts tabular-nums">
-                              <span>
-                                {profileSites.length}{" "}
-                                {profileSites.length === 1 ? "site" : "sites"}
-                              </span>
-                              {pendingForProfile > 0 && (
-                                <>
-                                  <span aria-hidden="true">·</span>
-                                  <span className="node-profile-pending">
-                                    {pendingForProfile} pending
-                                  </span>
-                                </>
-                              )}
-                            </span>
-                          </button>
-
-                          {selected && (
-                            <div className="node-profile-body">
-                              <ProfilePolicies
-                                mode={mode}
-                                profile={profile}
-                                profileKey={pKey}
-                                clients={clients}
-                                activeTab={activeTab}
-                                onSelectTab={onSelectTab}
-                                unresolvedPendingCount={countPoliciesTabUnresolved(pKey)}
-                                siteRows={profileSites}
-                                pendingApprovals={
-                                  ownershipBuckets.approvalsByProfile.get(pKey) ?? []
-                                }
-                                visibleProposals={
-                                  ownershipBuckets.proposalsByProfile.get(pKey) ?? []
-                                }
-                                visibleBlockedOrigins={
-                                  ownershipBuckets.blockedByProfile.get(pKey) ?? []
-                                }
-                                highlightId={highlightId}
-                                rowSaveStates={rowSaveStates}
-                                resolvedProposals={resolvedProposals}
-                                resolvedBlocked={resolvedBlocked}
-                                decidingApprovals={decidingApprovals}
-                                resolvedInProfileCount={countResolvedInProfile(pKey)}
-                                formatClientName={formatClientName}
-                                onClearResolved={onClearResolved}
-                                onSelectSiteMode={onSelectSiteMode}
-                                onCustomizeSite={onCustomizeSite}
-                                onDecideProposalTier={onDecideProposalTier}
-                                onDecideBlockedOrigin={onDecideBlockedOrigin}
-                                onDecideApproval={onDecideApproval}
-                                onOpenAddSite={onOpenAddSite}
-                              />
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </article>
-            );
-          })}
-        </div>
+              )}
+            </div>
+          );
+        })}
       </section>
-
-      {/* Workspace-wide disclosures outside individual machines */}
+      {/* Workspace-wide disclosures outside individual devices */}
       <div className="workspace-disclosures">
-        <details className="panel-card disclosure-card">
+        <details className="panel-card disclosure-card" open>
           <summary className="disclosure-summary">
             <div className="disclosure-title-inline">
               <strong>Advanced rules</strong>
@@ -1258,15 +1154,10 @@ export function WorkspaceView({
                       <strong className="rule-title">
                         {formatActionCategoryLabel(guard.actionCategory)}
                       </strong>
-                      <span className="rule-meta">
-                        Global · {guard.origin} · Built-in
-                      </span>
+                      <span className="rule-meta">Global · {guard.origin} · Built-in</span>
                     </div>
                     <div className="rule-col-tier">
-                      <span
-                        className="badge is-danger rule-lock-pill"
-                        title="Built-in immutable hard block"
-                      >
+                      <span className="badge is-danger rule-lock-pill" title="Built-in immutable hard block">
                         <span>Block</span>
                         <span aria-hidden="true">·</span>
                         <PortalIcon name="lock" size={11} />
@@ -1284,9 +1175,7 @@ export function WorkspaceView({
                     : rule.profileId || rule.nodeId || "All traffic";
                 const metaParts = [
                   LEVEL_LABELS[rule.scopeLevel],
-                  rule.actionCategory && rule.origin
-                    ? formatActionCategoryLabel(rule.actionCategory)
-                    : null,
+                  rule.actionCategory && rule.origin ? formatActionCategoryLabel(rule.actionCategory) : null,
                   rule.note || null,
                 ].filter(Boolean);
 
@@ -1308,9 +1197,7 @@ export function WorkspaceView({
                               : "badge is-warn rule-lock-pill"
                         }
                       >
-                        <span>
-                          {rule.tier === "auto" ? "Auto" : rule.tier === "block" ? "Block" : "Ask"}
-                        </span>
+                        <span>{rule.tier === "auto" ? "Auto" : rule.tier === "block" ? "Block" : "Ask"}</span>
                         {rule.locked && (
                           <>
                             <span aria-hidden="true">·</span>
@@ -1344,7 +1231,7 @@ export function WorkspaceView({
           </div>
         </details>
 
-        <details className="panel-card disclosure-card">
+        <details className="panel-card disclosure-card" open>
           <summary className="disclosure-summary">
             <div className="disclosure-title-inline">
               <strong>Recent activity</strong>
@@ -1381,6 +1268,13 @@ export function WorkspaceView({
               }))}
             />
 
+            {receipt && (
+              <ReadReceipt
+                event={receipt}
+                {...{ nodes, profiles, clients, policies }}
+                close={() => setReceipt(undefined)}
+              />
+            )}
             {filteredAudit.length === 0 ? (
               <p className="empty-inline">No matching events yet.</p>
             ) : (
@@ -1388,20 +1282,40 @@ export function WorkspaceView({
                 {filteredAudit.slice(0, 30).map((row) => (
                   <div key={row.id} className="audit-row">
                     <span className="audit-time mono">{formatTime(row.ts)}</span>
-                    <span className="audit-action mono">{row.action}</span>
-                    <span className="audit-origin mono-truncate">
-                      {row.origin ? formatHost(row.origin) : "local"}
-                    </span>
+
+                    {verifiedRead(row) &&
+                    row.origin &&
+                    row.profileId &&
+                    row.clientId &&
+                    row.nodeId ? (
+                      <button
+                        className="audit-origin mono-truncate link-action"
+                        aria-label={"View verified read for " + formatHost(row.origin)}
+                        onClick={() => setReceipt(row)}
+                      >
+                        {formatHost(row.origin)} ›
+                      </button>
+                    ) : (
+                      <span className="audit-origin mono-truncate">
+                        {row.origin ? formatHost(row.origin) : "local"}
+                      </span>
+                    )}
                     <span
                       className={
-                        row.decision.includes("deny") || row.decision.includes("block")
+                        readIssue(row) ? "badge" : row.decision.includes("deny") || row.decision.includes("block")
                           ? "badge is-danger"
                           : row.decision.includes("pending") || row.decision.includes("ask")
                             ? "badge is-warn"
                             : "badge is-good"
                       }
                     >
-                      {row.decision}
+                      {readIssue(row) ?? (["deny", "block", "blocked"].includes(row.decision)
+                        ? "Blocked"
+                        : row.decision === "allow"
+                          ? "Allowed"
+                          : row.decision.includes("pending")
+                            ? "Pending"
+                            : row.decision)}
                     </span>
                   </div>
                 ))}

@@ -537,8 +537,23 @@ export function formatClientAnalyticsLabel(
   return { label: trimmed, isUnattributed: false, isUnresolved: false };
 }
 
-// Reuse search targets so links cannot select a different machine with the same profile ID.
+// Resolve resource hints inside the operator's portal. The MCP link never needs to carry
+// private URLs or reveal the profile's other blocked origins to a basic client.
+export function backgroundReview(snapshot: Pick<PortalSnapshot, "blockedOrigins" | "profiles" | "policies">,
+  key: string): WorkspaceJumpTarget | null {
+  const match = snapshot.blockedOrigins.find((entry) =>
+    [entry.nodeId, entry.profileId, entry.clientId].join("::") === key &&
+    !entry.isTracker && !isBlockedAlreadyCovered(entry, snapshot.policies) &&
+    entry.resourceTypes?.some((type) => ["script", "fetch", "xhr", "sub_frame"].includes(type))
+  );
+  if (!match) return null;
+  const profileKey = resolveOwningProfileKey(snapshot.profiles, match.nodeId, match.profileId);
+  return profileKey ? { tab: "pending", profileKey, focusId: "blocked:" + makeBlockedKey(match) } : null;
+}
+
+// Reuse search targets so links cannot select a different device with the same profile ID.
 export function resolvePortalFocus(snapshot: PortalSnapshot, focusId: string): WorkspaceJumpTarget | null {
+  if (focusId.startsWith("background:")) return backgroundReview(snapshot, focusId.slice("background:".length));
   if (focusId.startsWith("site:")) {
     const key = focusId.slice(5);
     for (const profile of snapshot.profiles) {

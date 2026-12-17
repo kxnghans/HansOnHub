@@ -1,4 +1,5 @@
-import {matchesPolicyOrigin, parseCanonicalOrigin} from "../contracts";
+import { discoverLocalProfiles } from "../browser/profile-discovery";
+import {parseCanonicalOrigin} from "../contracts";
 import {loginSite} from "../browser/local-login";
 import { controlsSchema } from "../contracts/controls";
 import crypto from "node:crypto";
@@ -60,6 +61,11 @@ const ApprovalStatusQuerySchema = z.enum(["pending", "approved", "denied", "cons
 const AuthSessionInputSchema = z.object({
   token: z.string().trim().min(1).optional(),
 });
+const ReviewedSiteSchema = GrantPolicyInputSchema.pick({ origin: true, actionRules: true }).extend({
+  targets: z.array(GrantPolicyInputSchema.pick({ clientId: true, profileId: true })).min(1).max(1000),
+  interactMode: z.enum(["deny", "approve"]),
+}).refine((v) => Object.values(v.actionRules ?? {}).every((rule) => rule === "block"));
+
 const ConvertPolicyScopeInputSchema = z.object({
   profileId: SafeIdentifierSchema,
   fromOrigin: z.string().trim().min(1).max(320),
@@ -139,6 +145,7 @@ const JSON_MUTATION_ROUTES = new Set([
   "PATCH /api/policies",
   "POST /api/policies/convert-scope",
   "POST /api/policies/apply-preset",
+  "POST /api/policies/add-site",
   "POST /api/policy-cascade",
   "POST /api/policy-proposals",
   "POST /api/setting-proposals",
@@ -500,6 +507,9 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
       }
 
       // --- Profiles ---
+      if (pathname === "/api/profiles/discover" && method === "GET") {
+        return jsonResponse({profiles:await discoverLocalProfiles()});
+      }
       if (pathname === "/api/profiles" && method === "GET") {
         const profiles = store.listProfiles();
         const enriched = await Promise.all(
@@ -507,6 +517,10 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             const runtimeStatus = await browser.getProfileRuntimeStatus(profile.id);
             return {
               ...profile,
+              ...browser.localErrors?.(profile.id),
+              browserKind: runtimeStatus.runtime?.browserKind ?? profile.browserKind,
+              fallback: !!profile.browserKind && profile.browserKind !== "playwright-chromium" &&
+                runtimeStatus.runtime?.browserKind === "playwright-chromium",
               recovery: store.recovery?.state(profile.id),
               loginOrigin:store.listPolicies({profileId:profile.id,activeOnly:true}).find(p=>p.readAllowed && loginSite(homeDir,profile.id,p.origin))?.origin,
               browserRunning: runtimeStatus.running,
@@ -575,6 +589,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             id: profileId,
             name: parsed.name,
             userDataDir: resolvedUserDataDir,
+            profileDirectory: parsed.profileDirectory,
             autoLaunch: parsed.autoLaunch,
             isProtected: parsed.isProtected,
             browseMode: parsed.browseMode,
@@ -613,7 +628,10 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             origin &&
             (profileRec?.browseMode === "open_browsing" ||
               store.listPolicies({ profileId, activeOnly: true }).some(
-                (p) => p.readAllowed && matchesPolicyOrigin(p.origin, origin)
+                (p) => {
+                  const active = store.getActivePolicy(p.clientId, profileId, origin);
+                  return active?.readAllowed && active.actionRules?.read !== "block";
+                }
               ))
           );
           if (origin) {
@@ -922,6 +940,16 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         });
       }
 
+      if (pathname === "/api/policies/add-site" && method === "POST") {
+        const { targets, origin, interactMode, actionRules } = parseInput(ReviewedSiteSchema, await readJsonBody(request));
+        const readAllowed = interactMode !== "deny";
+        store.addReviewedSite(targets.map((target) => ({ ...target, origin, readAllowed, interactMode, actionRules })));
+        if (readAllowed) {
+          for (const target of targets) browser.clearBlockedOrigins?.({ ...target, origin });
+        }
+        return jsonResponse({ inserted: targets.length }, 201);
+      }
+
       if (pathname === "/api/policies/apply-preset" && method === "POST") {
         const rawBody = await readJsonBody(request);
         const parsed = parseInput(ApplyCompanionPresetInputSchema, rawBody);
@@ -946,29 +974,16 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           throw new HansonError("PROFILE_NOT_FOUND", `Profile "${parsed.profileId}" not found`);
         }
 
-        const primaryInteractMode = parsed.interactMode ?? preset.defaultInteractMode;
-        const companionMode = parsed.companionInteractMode ??
-          (preset.primaryOrigin.includes("*") ? preset.defaultInteractMode : "deny");
-        // All clients share one transaction. Publish side effects only after it commits.
-        const origins = [preset.primaryOrigin, ...preset.companionOrigins];
-        const applied = store.applyPolicyPreset(clientIds.flatMap((clientId) =>
-          origins.map((origin, index) => ({
-            clientId, profileId: parsed.profileId, origin,
-            readAllowed: parsed.readAllowed,
-            interactMode: index === 0 ? primaryInteractMode : companionMode,
-            actionRules: index === 0 ? parsed.actionRules : undefined,
-          }))
-        ));
-
-        for (const item of applied) {
-          if (!parsed.readAllowed || !item.readAllowed) continue;
-          browser.clearBlockedOrigins?.({
-            clientId: item.clientId,
-            profileId: parsed.profileId,
-            origin: item.origin,
-          });
-        }
+        if (preset.takeoverOnly || profile.isProtected || !parsed.readAllowed || parsed.actionRules?.read === "block" ||
+            (parsed.companionInteractMode && parsed.companionInteractMode !== "deny"))
+          throw new HansonError("FORBIDDEN", "Background presets cannot grant interaction or bypass Take over.");
+        const applied = store.applyPolicyPreset(clientIds.map(clientId => ({
+          clientId, profileId: parsed.profileId, origin: preset.primaryOrigin, readAllowed: true,
+          interactMode: parsed.interactMode ?? preset.defaultInteractMode, actionRules: parsed.actionRules,
+        })), preset.id);
         for (const clientId of clientIds) {
+          for (const origin of preset.companionOrigins)
+            browser.clearBlockedOrigins?.({clientId, profileId: parsed.profileId, origin});
           store.appendAudit({
             clientId,
             profileId: parsed.profileId,

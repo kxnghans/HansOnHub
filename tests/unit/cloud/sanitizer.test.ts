@@ -96,7 +96,7 @@ describe("sanitizeControlPlaneSnapshot", () => {
     );
     expect(clean.auditEvents[0]?.localEventId).toBe("aud_local_001");
     expect(clean.auditEvents[0]?.origin).toBe("https://portal.example.com");
-    expect(clean.auditEvents[0]?.decision).toBe("deny");
+    expect(clean.auditEvents[0]?.decision).toBe("pending_approval");
 
     // Verify zero forbidden keys, action hashes, raw selectors, or secret payloads survive sanitization.
     for (const forbidden of [

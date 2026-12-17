@@ -16,6 +16,7 @@ import type {
   CreatedClientResult,
   DaemonStatusResponse,
   LaunchProfileOptions,
+  LocalProfileChoice,
   NodeSettings,
   OnboardingConfigResponse,
   OriginPolicyRecord,
@@ -72,10 +73,12 @@ export interface ProfileSettingsPatch {
 export type ClientScopeMode = "none" | "some" | "all_non_protected";
 
 export interface AttachProfileInput {
+  isProtected?: boolean;
   id?: string;
   name: string;
   cdpUrl?: string;
   userDataDir?: string;
+  profileDirectory?: string;
 }
 
 export interface ClearProfileCookiesResponse {
@@ -355,9 +358,21 @@ export class HansonAdminClient {
     });
   }
 
+  public async discoverProfiles() {
+    return this.request<{profiles: LocalProfileChoice[]}>("GET", "/api/profiles/discover");
+  }
+
   public async listProfiles(): Promise<ProfileRecord[]> {
     const data = await this.request<unknown>("GET", "/api/profiles");
     return unwrapEnvelope<ProfileRecord[]>(data, "profiles");
+  }
+
+  public async operatorSession(id: string, action: "takeover" | "resume"): Promise<boolean> {
+    const result = await this.request<{ paused: boolean }>(
+      "POST", `/api/profiles/${encodeURIComponent(id)}/${action}`,
+      { body: {}, timeoutMs: Math.max(this.timeoutMs, 35000) }
+    );
+    return result.paused;
   }
 
   public async createProfile(input: { id?: string; name: string }): Promise<ProfileRecord> {

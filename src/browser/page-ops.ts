@@ -21,7 +21,7 @@ import {
   type SessionHealthStatus,
   type SessionStatusResult,
 } from "../contracts";
-import type { BlockedRequestRecord } from "./interceptor";
+import { isSilentTrackerOrigin, type BlockedRequestRecord } from "./interceptor";
 import { registerActiveDownload, startDownloadJob } from "./download-jobs";
 import { resolveStagedUploadFile, saveCapturedDownload } from "./staging";
 import type { OwnedClientTab } from "./tab-manager";
@@ -42,7 +42,7 @@ const UNTRUSTED_CONTENT_NOTICE =
 type TargetHandle = ElementHandle<HTMLElement | SVGElement>;
 
 const LOGIN_PATH_PATTERN =
-  /(?:^|\/)(?:login|log-in|signin|sign-in|auth|sso|oauth|session-expired|reauth)(?:\/|$)/i;
+  /(?:^|\/)(?:login|log-in|signin|sign-in|auth|sso|oauth|session-expired|reauth|servicelogin)(?:\.(?:html?|php|aspx?))?(?:\/|$)/i;
 
 const KNOWN_SSO_HOSTNAMES = new Set([
   "accounts.google.com",
@@ -196,6 +196,13 @@ const SPA_SHELL_SETTLE_MS = 2_000;
 const EMPTY_SPA_SHELL_LOADING_PATTERN =
   /^(?:loading(?:\.{0,3})?|please wait(?:\.{0,3})?|signing in(?:\.{0,3})?|redirecting(?:\.{0,3})?|checking session(?:\.{0,3})?)$/i;
 
+// Broken scripts and data requests can leave a login route blank. A blocked tracking
+// pixel or an unrelated stylesheet alone is not evidence of a broken application.
+function isBlockedDependency(rec: BlockedRequestRecord) {
+  return !!rec.origin && !isSilentTrackerOrigin(rec.origin) &&
+    ["script", "xhr", "fetch", "sub_frame"].includes(rec.resourceType);
+}
+
 /** Detect obvious password/2FA change or account deletion targets for tiered hard-block checks. */
 function detectSensitiveActionCategory(
   actionType: InteractActionType,
@@ -316,7 +323,8 @@ export async function detectPageAuthStatus(
 
   try {
     const parsedUrl = new URL(currentUrl);
-    if (LOGIN_PATH_PATTERN.test(parsedUrl.pathname)) {
+    if (LOGIN_PATH_PATTERN.test(parsedUrl.pathname) || parsedUrl.hostname === "login.yahoo.com" ||
+        (parsedUrl.hostname === "www.google.com" && /^\/photos\/about(?:\/|$)/.test(parsedUrl.pathname))) {
       return "needs_reauth";
     }
   } catch {
@@ -373,6 +381,16 @@ export async function detectPageAuthStatus(
               /^(?:sign out|log out)$/i.test((el.textContent ?? "").replace(/\s+/g, " ").trim())
           );
 
+        // Federated sign-in can appear in a dialog on the original document URL,
+        // before any password field or redirect. Ignore article text and hidden templates.
+        const hasFederatedLogin = !hasExplicitAuthSignal &&
+          Array.from(document.querySelectorAll('button, [role="button"], a[href]')).some((el) => {
+            const label = (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim();
+            return (/^(?:sign in|log in|continue) with (?:google|apple|microsoft|github|sso)$/i.test(label)
+              || (location.hostname === "gemini.google.com" && /^sign in$/i.test(label)))
+              && isVisibleEl(el);
+          });
+
         // Detect logged-out landing pages (e.g. GitHub home) showing prominent header Sign in / Log in CTAs.
         const headerScope = document.querySelectorAll('header, nav, [role="banner"]');
         let hasHeaderLoginCta = false;
@@ -403,8 +421,20 @@ export async function detectPageAuthStatus(
           }
         }
 
+        // Hosted documents can return an HTTP 200 error panel at the expected URL.
+        // Require a short error message plus a visible recovery control, so normal
+        // documents discussing an error still count as readable.
+        const hasErrorPanel = trimmedText.length < 500 &&
+          /\b(?:not found|error|something went wrong|went offline|access denied|unable to load|failed to load|couldn['’]t load|don['’]t have access)\b/i.test(trimmedText) &&
+          Array.from(document.querySelectorAll('button, [role="button"], a[href]')).some((el) =>
+            /^(?:try again|retry|reload(?: page)?|refresh(?: page)?|request access)$/i.test(
+              (el.getAttribute("aria-label") || el.textContent || "").trim()
+            ) && isVisibleEl(el)
+          );
+
         return {
-          hasLoginSignals: hasVisiblePassword || hasLoginForm || hasHeaderLoginCta,
+          hasErrorPanel,
+          hasLoginSignals: hasVisiblePassword || hasLoginForm || hasHeaderLoginCta || hasFederatedLogin,
           trimmedText: trimmedText.slice(0, 120),
           bodyTextLength: trimmedText.length,
           hasInteractiveContent,
@@ -416,6 +446,8 @@ export async function detectPageAuthStatus(
     if (signals.hasLoginSignals) {
       return "needs_reauth";
     }
+
+    if (signals.hasErrorPanel) return "unknown";
 
     // Re-check URL in case retryOnContextDestroyed settled onto a login route after redirect.
     try {
@@ -432,13 +464,7 @@ export async function detectPageAuthStatus(
       const hasBlockedSsoCompanion = blockedRecords.some(
         (rec) => rec.origin !== null && isLikelySsoTarget(rec.origin)
       );
-      const hasBlockedRuntimeSubresource = blockedRecords.some(
-        (rec) =>
-          rec.resourceType === "fetch" ||
-          rec.resourceType === "xhr" ||
-          rec.resourceType === "script" ||
-          rec.resourceType === "sub_frame"
-      );
+      const hasBlockedRuntimeSubresource = blockedRecords.some(isBlockedDependency);
       const looksLikeEmptyShell = () =>
         signals.bodyTextLength === 0 ||
         (signals.bodyTextLength < 40 &&
@@ -461,6 +487,7 @@ export async function detectPageAuthStatus(
         if (signals.hasLoginSignals || LOGIN_PATH_PATTERN.test(new URL(page.url()).pathname)) {
           return "needs_reauth";
         }
+        if (signals.hasErrorPanel) return "unknown";
         if (looksLikeEmptyShell()) {
           return "needs_reauth";
         }
@@ -850,8 +877,6 @@ export async function readPage(params: {
     await new Promise(resolve => setTimeout(resolve,250));
     rawText = await extractText();
   }
-  const textSlice = truncateText(rawText, maxTextChars);
-
   let accessibilitySnapshot: string | null = null;
   let snapshotTruncated = false;
 
@@ -875,6 +900,18 @@ export async function readPage(params: {
     interceptor.getRecentBlocked()
   );
   const openPopups = await summarizeOpenPopups(tab);
+  // Auth detection waits for slow SPAs. Re-read an initial placeholder so a settled
+  // login form is never paired with stale blank text from before that wait.
+  if (!rawText || EMPTY_SPA_SHELL_LOADING_PATTERN.test(rawText)) rawText = await extractText();
+  if (safeCanonicalOrigin(targetPage.url()) !== origin ||
+      !policy.evaluateNavigation(clientId, profileId, targetPage.url()).allowed) {
+    throw new HansonError("ORIGIN_NOT_ALLOWED", "Page origin changed during read");
+  }
+  const textSlice = truncateText(rawText, maxTextChars);
+  const shell = !rawText || EMPTY_SPA_SHELL_LOADING_PATTERN.test(rawText);
+  const blockedResourceTypes = shell && options?.popupIndex === undefined
+    ? [...new Set(interceptor.getRecentBlocked().filter(isBlockedDependency).map((r) => r.resourceType))]
+    : [];
 
   return {
     url: currentUrl,
@@ -882,9 +919,13 @@ export async function readPage(params: {
     title,
     authStatus,
     refs: await snapshotRefs(targetPage, url => policy.evaluateNavigation(clientId, profileId, url).allowed),
-    classification: !rawText && interceptor.getRecentBlocked().some(r => !["image","font","stylesheet"].includes(r.resourceType))
-      ? "blocked_companion" : authStatus === "needs_reauth" ? "sign_in_wall" :
-        !rawText && !accessibilitySnapshot ? "empty_dom" : "ready",
+    challengeDetected: await targetPage.locator('iframe[src*="captcha"],[data-sitekey],input[autocomplete="one-time-code"],#captchaimg')
+      .first().isVisible().catch(() => false),
+    classification: blockedResourceTypes.length ? "blocked_companion"
+      : authStatus === "needs_reauth" ? "sign_in_wall"
+      : shell && (!accessibilitySnapshot || !!rawText) ? "empty_dom"
+      : authStatus === "unknown" ? "unavailable" : "ready",
+    ...(blockedResourceTypes.length ? { blockedResourceTypes } : {}),
     text: textSlice.value,
     accessibilitySnapshot,
     truncated: textSlice.truncated || snapshotTruncated,

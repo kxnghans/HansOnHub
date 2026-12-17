@@ -180,7 +180,7 @@ export class PolicyEvaluator implements IPolicyEvaluator {
     clientId: string,
     profileId: string,
     targetUrl: string,
-    options?: { allowWebSocket?: boolean; resource?: NetworkResourceType }
+    options?: { allowWebSocket?: boolean; resource?: NetworkResourceType; parentUrl?: string }
   ): PolicyLookupResult {
     const allowWebSocket = options?.allowWebSocket === true;
     let origin: string | null = null;
@@ -290,6 +290,13 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       return { ok: true, origin, policy, grantKind: "explicit" };
     }
 
+    // Resolve the committed document separately. A new or revoked parent cannot inherit a preset.
+    if (options?.resource && options.parentUrl && !profile.isProtected && globalDefaults.read !== "block") {
+      const parent = this.resolveAuthorizedReadPolicy(clientId, profileId, options.parentUrl);
+      if (parent.ok && parent.policy && parent.policy.origin === parent.origin &&
+          this.store.hasCompanion?.(parent.policy, origin, options.resource))
+        return {ok: true, origin, policy: null, grantKind: "scope"};
+    }
     // A resource exception never authorizes document navigation, reading, or interaction.
     if (options?.resource && !profile.isProtected && globalDefaults.read !== "block" &&
         this.store.controls?.read().controls.companions?.some(g=>g.clientId===clientId &&
@@ -404,10 +411,11 @@ export class PolicyEvaluator implements IPolicyEvaluator {
     clientId: string,
     profileId: string,
     requestUrl: string,
-    resourceType: NetworkResourceType
+    resourceType: NetworkResourceType,
+    parentUrl?: string
   ): PolicyDecision {
     const lookup = this.resolveAuthorizedReadPolicy(clientId, profileId, requestUrl, {
-      allowWebSocket: resourceType === "websocket", resource:resourceType,
+      allowWebSocket: resourceType === "websocket", resource:resourceType, parentUrl,
     });
     if (!lookup.ok) {
       return lookup.decision;

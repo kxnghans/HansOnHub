@@ -259,6 +259,9 @@ export function openDatabase(dbPath: string): Database {
     );
     ensureColumn(db, "profiles", "unmanaged", "INTEGER NOT NULL DEFAULT 0 CHECK (unmanaged IN (0, 1))");
     ensureColumn(db, "profiles", "cdp_url", "TEXT");
+    ensureColumn(db, "profiles", "profile_directory", "TEXT");
+    ensureColumn(db, "profiles", "browser_kind", "TEXT");
+    ensureColumn(db, "profiles", "browser_path", "TEXT");
 
     ensureColumn(
       db,

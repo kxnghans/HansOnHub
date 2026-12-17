@@ -1,0 +1,71 @@
+import type { ControlState, PortalNode, PortalClient, PortalAuditEvent } from "../types";
+import { resolveControls } from "../../../src/contracts/resolve-controls";
+type Controls = ControlState["controls"];
+export function locationOf(transport: string) {
+  switch (transport.trim().toLowerCase()) {
+    case "local":
+    case "local loopback":
+    case "byo":
+    case "tailscale":
+    case "cloudflared":
+    case "ngrok":
+    case "custom":
+      return "Local";
+    case "relay":
+    case "hanson relay":
+      return "Relay";
+    case "cloud":
+    case "hanson cloud":
+      return "Cloud";
+    default:
+      return "Unknown";
+  }
+}
+export function deviceStatus(node: PortalNode, paused = false) {
+  return paused || node.status === "paused" ? "Paused" : node.status === "online" ? "Online" : "Offline";
+}
+export function deviceOverrides(c: Controls) {
+  const parent = resolveControls({ ...c, node: {}, profiles: {} });
+  return (Object.keys(c.node) as (keyof Controls["node"])[])
+    .filter((k) => c.node[k] !== parent[k])
+    .map((key) => ({ key, value: c.node[key], parent: parent[key] }));
+}
+export function clientOverridesFor(c: Controls, id: string, now = Date.now()) {
+  return [
+    ...(c.advanced.includes(id) ? ["advanced"] : []),
+    ...c.grants
+      .filter((g) => g.clientId === id && g.remaining > 0 && Date.parse(g.until) > now)
+      .map((g) => "grant:" + g.profileId),
+  ];
+}
+export function restore(c: Controls, client?: PortalClient, key?: string) {
+  const next = structuredClone(c);
+  if (!client) {
+    if (key) delete next.node[key as keyof Controls["node"]];
+    else next.node = {};
+  } else {
+    if (!key || key === "advanced") next.advanced = next.advanced.filter((id) => id !== client.id);
+    next.grants = next.grants.filter(
+      (g) => g.clientId !== client.id || (!!key && key !== "grant:" + g.profileId)
+    );
+  }
+  return next;
+}
+export type Scope = { level: "hub" | "node" | "profile"; node: string; profile: string };
+export const globalScope: Scope = { level: "hub", node: "", profile: "" };
+
+// Older gateways reported successful reads as OK, while current gateways also
+// distinguish allowed reads that never reached the requested content.
+export function readIssue(event: Pick<PortalAuditEvent, "action" | "reasonCode">) {
+  if (event.action !== "mcp.read_page") return;
+  switch (event.reasonCode) {
+    case "PAGE_BLOCKED_COMPANION": return "Resource blocked";
+    case "PAGE_SIGN_IN_WALL": return "Sign in";
+    case "PAGE_EMPTY_DOM": return "Not ready";
+    case "PAGE_UNAVAILABLE": return "Unavailable";
+  }
+}
+
+export function verifiedRead(event: Pick<PortalAuditEvent, "action" | "decision" | "reasonCode">) {
+  return event.action === "mcp.read_page" && event.decision === "allow" && !readIssue(event);
+}

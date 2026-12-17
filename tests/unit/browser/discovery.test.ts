@@ -53,6 +53,59 @@ describe("browser discovery", () => {
     expect(primary?.executablePath).toBe(path.resolve(fakeBinary));
   });
 
+  test("prefers system browsers over cached Playwright Chromium when no explicit override is set", () => {
+    const dir = createTempDir("hanson-discovery-priority-");
+    const pwCache = path.join(dir, "ms-playwright");
+    const pwExec =
+      process.platform === "win32"
+        ? path.join(pwCache, "chromium-9999", "chrome-win64", "chrome.exe")
+        : process.platform === "darwin"
+          ? path.join(
+              pwCache,
+              "chromium-9999",
+              "chrome-mac-arm64",
+              "Chromium.app",
+              "Contents",
+              "MacOS",
+              "Chromium"
+            )
+          : path.join(pwCache, "chromium-9999", "chrome-linux64", "chrome");
+    fs.mkdirSync(path.dirname(pwExec), { recursive: true });
+    fs.writeFileSync(pwExec, "stub-playwright", "utf8");
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HANSONHUB_BROWSER_PATH: "",
+      CHROME_PATH: "",
+      PLAYWRIGHT_BROWSERS_PATH: pwCache,
+    };
+
+    if (process.platform === "win32") {
+      const fakeProgramFiles = path.join(dir, "Program Files");
+      const fakeChrome = path.join(fakeProgramFiles, "Google", "Chrome", "Application", "chrome.exe");
+      fs.mkdirSync(path.dirname(fakeChrome), { recursive: true });
+      fs.writeFileSync(fakeChrome, "stub-chrome", "utf8");
+      env.PROGRAMFILES = fakeProgramFiles;
+      env["PROGRAMFILES(X86)"] = path.join(dir, "Program Files (x86)");
+      env.LOCALAPPDATA = path.join(dir, "LocalAppData");
+
+      const primary = discoverBrowser(env);
+      expect(primary?.kind).toBe("chrome");
+      expect(primary?.executablePath).toBe(path.resolve(fakeChrome));
+      return;
+    }
+
+    const browsers = discoverInstalledBrowsers(env);
+    const firstSystemIndex = browsers.findIndex(
+      (b) => b.kind === "chrome" || b.kind === "edge" || b.kind === "chromium"
+    );
+    const firstPlaywrightIndex = browsers.findIndex((b) => b.kind === "playwright-chromium");
+    expect(firstPlaywrightIndex).toBeGreaterThanOrEqual(0);
+    if (firstSystemIndex !== -1) {
+      expect(firstSystemIndex).toBeLessThan(firstPlaywrightIndex);
+    }
+  });
+
   test("never crashes when env paths point to missing directories", () => {
     const missingPath = path.join(os.tmpdir(), `hanson-nonexistent-${Date.now()}`);
     const env: NodeJS.ProcessEnv = {

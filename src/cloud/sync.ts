@@ -232,6 +232,8 @@ export class SupabaseControlPlaneClient {
   private readonly config: CloudConfig | null;
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
+  // Negotiate with the paired endpoint before sending metadata that older schemas reject.
+  private supportsPortalMetadata = false;
 
   constructor(config: CloudConfig | null, options: SupabaseControlPlaneClientOptions = {}) {
     if (config !== null) {
@@ -537,6 +539,7 @@ export class SupabaseControlPlaneClient {
         last_health_check_at: profile.lastHealthCheckAt,
         auto_launch: profile.autoLaunch === true,
         staging_enabled: profile.stagingEnabled === true,
+        ...(this.supportsPortalMetadata ? { is_protected: profile.isProtected ?? null } : {}),
         updated_at: snapshot.syncedAt,
       }));
       const { response: profilesRes } = await this.request(
@@ -616,7 +619,8 @@ export class SupabaseControlPlaneClient {
         profile_id: event.profileId,
         action: event.action,
         origin: event.origin,
-        decision: event.decision,
+        decision: event.decision === "pending_approval" && !this.supportsPortalMetadata
+          ? "deny" : event.decision,
         reason_code: event.reasonCode,
       }));
       const { response: auditRes } = await this.request(
@@ -1071,6 +1075,7 @@ export class SupabaseControlPlaneClient {
         : null;
     const expiry = z.iso.datetime({ offset: true }).nullable().safeParse(firstRaw?.hub_agent_auto_approve_expires_at);
     const keepAwake = typeof firstRaw?.keep_awake === "boolean" ? firstRaw.keep_awake : null;
+    this.supportsPortalMetadata = isPairingToken(trimmedToken) && firstRaw?.portal_metadata === true;
     const headlessMode = typeof firstRaw?.hub_headless_mode === "boolean" ? firstRaw.hub_headless_mode : undefined;
 
     const state=z.object({controls:controlsSchema,revision:z.number().int(),applied:z.number().int()}).safeParse(firstRaw?.control_state);

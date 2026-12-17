@@ -31,6 +31,7 @@ export interface RunInitOptions {
   homeDir: string;
   port: number;
   auto: boolean;
+  chooseProfile?: (choices:string[]) => Promise<number>;
   origin?: string;
   openDashboard: boolean;
   env?: NodeJS.ProcessEnv;
@@ -215,8 +216,19 @@ export async function runInit(options: RunInitOptions): Promise<InitResult> {
   const daemonStarted = await options.ensureDaemon();
 
   const profiles = await options.client.listProfiles();
+  let selected;
+  if (!options.auto && options.chooseProfile) {
+    const {profiles: choices} = await options.client.discoverProfiles();
+    if (choices.length) {
+      const index = await options.chooseProfile(choices.map(item => item.name));
+      const choice = choices[index - 1];
+      if (choice) selected = profiles.find(p => choice.cdpUrl ? p.cdpUrl === choice.cdpUrl :
+        p.userDataDir === choice.userDataDir && p.profileDirectory === choice.profileDirectory)
+        ?? await options.client.attachProfile({...choice, isProtected:true});
+    }
+  }
   const activeProfile =
-    profiles[0] ??
+    selected ?? profiles[0] ??
     (await options.client.createProfile({
       id: DEFAULT_PROFILE_ID,
       name: DEFAULT_PROFILE_NAME,
