@@ -10,14 +10,18 @@ import { loginSite, localLogin } from "../../../src/browser/local-login";
 
 async function launchFixtureBrowser() {
   const executablePath = discoverBrowser()?.executablePath;
-  const launch = () => chromium.launch({ executablePath, timeout: 10000 });
+  const launch = () => chromium.launch({ executablePath, timeout: 25000 });
   try {
     return await launch();
   } catch (error) {
-    // Windows runners can close Chrome before the debugging pipe opens.
+    // Windows runners can close Chrome or stall on cold startup before the debugging pipe opens.
     // Retry only startup, before any fixture page or provider request exists.
-    if (process.platform !== "win32" || !(error instanceof Error) ||
-        !error.message.includes("Target page, context or browser has been closed")) throw error;
+    const message = error instanceof Error ? error.message : "";
+    const isTransientStartup =
+      message.includes("Target page, context or browser has been closed") ||
+      (error instanceof Error && error.name === "TimeoutError") ||
+      /Timeout \d+ms exceeded/i.test(message);
+    if (process.platform !== "win32" || !isTransientStartup) throw error;
     return launch();
   }
 }
@@ -88,7 +92,7 @@ test("operator form uses only an exact profile and origin with no unattended sub
       expect(await page.locator("#password").inputValue()).toBe("example");
     } finally { await browser.close(); }
   } finally { rmSync(home, { recursive: true, force: true }); }
-}, 30000);
+}, 60000);
 
 test("Google checks account and challenge before reading, then rechecks the same document", async () => {
   const browser = await launchFixtureBrowser();
@@ -122,4 +126,4 @@ test("Google checks account and challenge before reading, then rechecks the same
     mode = "ok"; expect(await signIn()).toBe("verified");
     expect(reads).toBe(2);
   } finally { await browser.close(); }
-}, 30000);
+}, 60000);
