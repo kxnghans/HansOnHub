@@ -1,3 +1,4 @@
+import { removeDirWithRetry } from "../../fixtures/cleanup";
 import { afterEach, describe, expect, it } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -32,7 +33,7 @@ afterEach(async () => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) {
-      fs.rmSync(dir, { recursive: true, force: true });
+      await removeDirWithRetry(dir);
     }
   }
 });

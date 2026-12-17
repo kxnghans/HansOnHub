@@ -589,7 +589,6 @@ export class PagePolicyInterceptor {
     reject: (err: Error) => void;
     timer: ReturnType<typeof setTimeout>;
     maxBytes: number;
-    declaredBytes?: number;
   } | null = null;
   private readonly popupSessions = new Set<CDPSession>();
   private readonly popupPages = new Set<Page>();
@@ -603,12 +602,6 @@ export class PagePolicyInterceptor {
       this.activeDownloadCapture = null;
       this.setDownloadCaptureArmed(false);
       clearTimeout(pending.timer);
-      if (pending.declaredBytes !== undefined && pending.declaredBytes > pending.maxBytes) {
-        cancelDownload(download);
-        void download.delete().catch(() => {});
-        pending.reject(this.downloadTooLarge(pending.declaredBytes, pending.maxBytes));
-        return;
-      }
       pending.resolve(download);
       return;
     }
@@ -1084,27 +1077,19 @@ export class PagePolicyInterceptor {
       pending.reject(this.downloadTooLarge(declared, pending.maxBytes));
       return true;
     }
-    // Let Chromium complete normal, bounded attachments. Its native download
-    // notification retires Playwright's pending navigation cleanly across all platforms.
-    if (Number.isSafeInteger(declared) && declared >= 0 && declared <= pending.maxBytes &&
-        !findHeader(event.responseHeaders, "content-encoding") &&
-        !findHeader(event.responseHeaders, "transfer-encoding")) {
-      pending.declaredBytes = declared;
-      await session.send("Fetch.continueResponse", { requestId: event.requestId });
-      return true;
-    }
+    // Keep HTTP attachments out of Chromium's download manager. Its native handling
+    // can suppress a second capture of the same link, even with the cache disabled.
     this.downloadCaptureArmed = false;
     const requestId = event.requestId;
     // Keep CDP backpressure all the way to the staging file, including unknown/compressed lengths.
     let stream: string | undefined;
-    let released = false;
-    const release = async () => {
-      if (released) return;
-      released = true;
+    // Cancellation and staging cleanup must both wait for the same navigation to retire.
+    let releasing: Promise<void> | undefined;
+    const release = () => releasing ??= (async () => {
       if (stream) await session.send("IO.close", { handle: stream }).catch(() => {});
       await retireAsNoContent(requestId);
       void this.cdpSession?.send("Network.setCacheDisabled", { cacheDisabled: false }).catch(() => {});
-    };
+    })();
     try {
       const result = await session.send("Fetch.takeResponseBodyAsStream", { requestId });
       stream = result.stream;

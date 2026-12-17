@@ -8,6 +8,20 @@ import { signInGoogle } from "../../../src/browser/google-login";
 import { decodeCredential, mappedAccount, readCredential, type CredentialProvider } from "../../../src/browser/credential-provider";
 import { loginSite, localLogin } from "../../../src/browser/local-login";
 
+async function launchFixtureBrowser() {
+  const executablePath = discoverBrowser()?.executablePath;
+  const launch = () => chromium.launch({ executablePath, timeout: 10000 });
+  try {
+    return await launch();
+  } catch (error) {
+    // Windows runners can close Chrome before the debugging pipe opens.
+    // Retry only startup, before any fixture page or provider request exists.
+    if (process.platform !== "win32" || !(error instanceof Error) ||
+        !error.message.includes("Target page, context or browser has been closed")) throw error;
+    return launch();
+  }
+}
+
 const cli: CredentialProvider = {
   kind: "cli", executable: process.execPath, args: ["-e", "console.log(process.argv.at(-1))", "$key"],
   checks: [], valuePath: [],
@@ -63,7 +77,7 @@ test("operator form uses only an exact profile and origin with no unattended sub
     expect(site?.unattended).toBe(false);
     set([entry, entry]);
     expect(mappedAccount(home, "work", "https://example.test")).toBeUndefined();
-    const browser = await chromium.launch({ executablePath: discoverBrowser()?.executablePath });
+    const browser = await launchFixtureBrowser();
     try {
       const page = await browser.newPage();
       await page.route("**/*", route => route.fulfill({ contentType: "text/html",
@@ -74,10 +88,10 @@ test("operator form uses only an exact profile and origin with no unattended sub
       expect(await page.locator("#password").inputValue()).toBe("example");
     } finally { await browser.close(); }
   } finally { rmSync(home, { recursive: true, force: true }); }
-}, 15000);
+}, 30000);
 
 test("Google checks account and challenge before reading, then rechecks the same document", async () => {
-  const browser = await chromium.launch({ executablePath: discoverBrowser()?.executablePath });
+  const browser = await launchFixtureBrowser();
   try {
     const page = await browser.newPage();
     let mode = "ok";
@@ -108,4 +122,4 @@ test("Google checks account and challenge before reading, then rechecks the same
     mode = "ok"; expect(await signIn()).toBe("verified");
     expect(reads).toBe(2);
   } finally { await browser.close(); }
-}, 20000);
+}, 30000);
