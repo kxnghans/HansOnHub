@@ -455,6 +455,8 @@ describe("Browser runtime hardening, selector diagnostics, staging primitives, p
 
       // A repeated capture must dispatch one new request and preserve the live document.
       expect(downloadRequests).toBe(1);
+      const afterCapture = await runtime.readPage(clientId, profileId, { includeSnapshot: false });
+      expect(afterCapture.text).toContain("OTP-9942");
       await expect(
         runtime.interact(clientId, profileId, {
           type: "capture_download",
@@ -467,6 +469,8 @@ describe("Browser runtime hardening, selector diagnostics, staging primitives, p
         details: { reasonCode: "DOWNLOAD_TOO_LARGE" },
       });
       expect(downloadRequests).toBe(2);
+      const afterRejection = await runtime.readPage(clientId, profileId, { includeSnapshot: false });
+      expect(afterRejection.text).toContain("OTP-9942");
 
       // 4. Policy-scoped legitimate same-origin popup stays open, readable, interactable, and guarded,
       //    while unapproved Site B popups remain blocked fail-closed (0 Site B hits).

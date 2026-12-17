@@ -1056,15 +1056,16 @@ export class PagePolicyInterceptor {
     // Reject over-limit attachments immediately at header time so zero bytes enter Chromium's
     // download manager and repeated captures never stall waiting on a native download event.
     const declared = Number(findHeader(event.responseHeaders, "content-length"));
-    const retireAsNoContent = async (requestId: string) => {
-      // HTTP 204 retires the navigation without leaving the live page or showing chrome-error://.
-      await session
-        .send("Fetch.fulfillRequest", { requestId, responseCode: 204, responseHeaders: [] })
-        .catch(() =>
-          session
-            .send("Fetch.failRequest", { requestId, errorReason: "Aborted" })
-            .catch(() => {})
-        );
+    // The response belongs to staging. Abort only the intercepted navigation so
+    // Chromium preserves the original document and its existing element references.
+    const retireNavigation = async () => {
+      await session.send("Fetch.failRequest", {
+        requestId: event.requestId, errorReason: "Aborted",
+      }).catch(() => {});
+      // An asynchronous transfer may finish after the next capture has armed.
+      if (!this.downloadCaptureArmed) {
+        await this.cdpSession?.send("Network.setCacheDisabled", { cacheDisabled: false }).catch(() => {});
+      }
     };
     if (Number.isSafeInteger(declared) && declared > pending.maxBytes) {
       this.downloadCaptureArmed = false;
@@ -1072,8 +1073,7 @@ export class PagePolicyInterceptor {
       if (this.activeDownloadCapture === pending) {
         this.activeDownloadCapture = null;
       }
-      await retireAsNoContent(event.requestId);
-      void this.cdpSession?.send("Network.setCacheDisabled", { cacheDisabled: false }).catch(() => {});
+      await retireNavigation();
       pending.reject(this.downloadTooLarge(declared, pending.maxBytes));
       return true;
     }
@@ -1087,8 +1087,7 @@ export class PagePolicyInterceptor {
     let releasing: Promise<void> | undefined;
     const release = () => releasing ??= (async () => {
       if (stream) await session.send("IO.close", { handle: stream }).catch(() => {});
-      await retireAsNoContent(requestId);
-      void this.cdpSession?.send("Network.setCacheDisabled", { cacheDisabled: false }).catch(() => {});
+      await retireNavigation();
     })();
     try {
       const result = await session.send("Fetch.takeResponseBodyAsStream", { requestId });
