@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { PortalSnapshot, PortalAdapter } from "../types";
 import { PortalModal } from "./Modals";
 import { SiteFavicon } from "./SiteFavicon";
@@ -23,6 +23,12 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
       (p) => p.recovery?.paused || ["waiting_for_login", "needs_reauth"].includes(p.healthStatus)
     ) ??
     profiles.find((p) => p.id === manual);
+  const activeProfileKey = p ? `${p.nodeId}:${p.id}` : "";
+  useEffect(() => {
+    setDestination("");
+    setTakeover(false);
+    setError("");
+  }, [activeProfileKey]);
   if (!p) return null;
   const pending = p.recovery?.pending;
   const optional =
@@ -59,7 +65,7 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
       setOpen(kind !== "resume");
       refresh();
     } catch {
-      setError("Couldn’t verify the browser state. Check the device before continuing.");
+      setError("Couldn't verify the browser state. Check the device before continuing.");
     } finally {
       setBusy(false);
     }
@@ -134,14 +140,14 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
             </>
           ) : (
             <p>
-              Finish signing in on the device running Chrome. Taking over pauses all clients on this profile.
+              Finish signing in on the browser device. Taking over pauses all clients on this profile.
             </p>
           )}
           {!pending && !takeover && (
             <details className="connection">
               <summary>Other reasons a page may stop</summary>
               <p>
-                For a blocked resource, review background assets under Pending. If the page didn’t become
+                For a blocked resource, review background assets under Pending. If the page didn't become
                 ready, check the browser on the device.
               </p>
             </details>
@@ -150,7 +156,7 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
             <>
               {takeover && (
                 <p>
-                  Chrome opens on this device. Sign in there, then return here to verify before continuing.
+                  Your browser opens here. Sign in there, then return here to verify before continuing.
                 </p>
               )}
               <button className="btn-secondary" disabled={busy || invalidSite} onClick={() => void action("takeover")}>
@@ -163,7 +169,7 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
               )}
               {p.recovery?.paused && (
                 <button className="btn-primary" disabled={busy} onClick={() => void action("resume")}>
-                  {pending ? "I checked the site · Resume" : "I’ve signed in"}
+                  {pending ? "I checked the site · Resume" : "I've signed in"}
                 </button>
               )}
             </>

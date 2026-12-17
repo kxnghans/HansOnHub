@@ -4,7 +4,7 @@ export function OverrideBadge({ count }: { count?: number }) {
       aria-label={count === undefined ? "Controls unavailable" : count + " overrides"}
       className={"override-count" + (count ? " active" : "")}
     >
-      {count ?? "–"}
+      {count ?? "-"}
     </span>
   );
 }

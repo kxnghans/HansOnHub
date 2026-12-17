@@ -45,7 +45,7 @@ function Connection({
   const { states, failed, feedback, reset } = actions;
   const state = states[node.id];
   const error =
-    failed === node.id ? "Couldn’t verify controls. Refresh and check the current overrides." : "";
+    failed === node.id ? "Couldn't verify controls. Refresh and check the current overrides." : "";
   const controls = state?.controls;
   const owned = profiles.filter((p) => p.nodeId === node.id);
   const deviceRows = controls
@@ -121,7 +121,7 @@ function Connection({
               disabled={busy || !!feedback}
               onClick={() => void reset(node.id, client, r.key)}
             >
-              {feedback?.id === prefix + r.key ? "Saving…" : "Restore “" + r.parent + "”"}
+              {feedback?.id === prefix + r.key ? "Saving…" : 'Restore "' + r.parent + '"'}
             </button>
           </div>
         ))}
@@ -160,8 +160,8 @@ function Connection({
             </div>
             {owned.map(p => p.local && (
               <div key={p.id} className="line-row">
-                <span>{p.name} ? {p.local.unmanaged ? "Attached" : "Managed"} ? {p.local.browserKind || "Not launched"}</span>
-                <small>{p.local.consoleErrors} console errors ? {p.local.networkErrors} failed requests</small>
+                <span>{p.name} · {p.local.unmanaged ? "Attached" : "Managed"} · {p.local.browserKind || "Not launched"}</span>
+                <small>{p.local.consoleErrors} console errors · {p.local.networkErrors} failed requests</small>
                 {p.local.fallback && <small>Preferred browser unavailable. You may need to sign in again.</small>}
               </div>
             ))}

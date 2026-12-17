@@ -29,7 +29,7 @@ export function CancelPauseModal({ onClose, subscription, onManageSubscription }
         throw new Error();
       setConfirmed(result);
     } catch {
-      setError("Billing didn’t confirm the change. Check your subscription before trying again.");
+      setError("Billing didn't confirm the change. Check your subscription before trying again.");
     } finally {
       setBusy(false);
     }
@@ -59,7 +59,7 @@ export function CancelPauseModal({ onClose, subscription, onManageSubscription }
             <strong>Confirmed ✓</strong>
             <p>
               {step === "cancel"
-                ? "Your plan won’t renew. Relay access ends " + date(confirmed.currentPeriodEnd)
+                ? "Your plan won't renew. Relay access ends " + date(confirmed.currentPeriodEnd)
                 : "Billing resumes " + date(confirmed.pauseResumesAt)}
               . Local Hub and browser profiles stay as they are.
             </p>
