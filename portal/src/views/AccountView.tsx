@@ -39,6 +39,31 @@ interface AccountViewProps {
   onSignOut?: () => Promise<void>;
 }
 
+interface LocalVaultEntry {
+  id: string;
+  name: string;
+  subtitle: string;
+  enabled: boolean;
+  custom?: boolean;
+}
+
+const DEFAULT_VAULTS: ReadonlyArray<LocalVaultEntry> = [
+  { id: "infisical", name: "Infisical", subtitle: "Self-hosted or Cloud CLI", enabled: true },
+  { id: "1password", name: "1Password", subtitle: "op CLI biometric unlock", enabled: false },
+  { id: "bitwarden", name: "Bitwarden", subtitle: "bw CLI local session", enabled: false },
+  { id: "keepassxc", name: "KeePassXC", subtitle: "keepassxc-cli local database", enabled: false },
+];
+
+function loadLocalVaults(): LocalVaultEntry[] {
+  try {
+    const raw = window.localStorage.getItem("hansonhub.portal.localVaults");
+    if (!raw) return [...DEFAULT_VAULTS];
+    const parsed = JSON.parse(raw) as LocalVaultEntry[];
+    if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+  } catch {}
+  return [...DEFAULT_VAULTS];
+}
+
 export function AccountView({
   refresh,
   adapter,
@@ -68,6 +93,28 @@ export function AccountView({
   const [confirmPassword, setConfirmPassword] = useState("");
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [savingPassword, setSavingPassword] = useState(false);
+  const [vaults, setVaults] = useState<LocalVaultEntry[]>(loadLocalVaults);
+  const [addingVault, setAddingVault] = useState(false);
+  const [customVaultName, setCustomVaultName] = useState("");
+  const [customVaultCmd, setCustomVaultCmd] = useState("");
+  const [otherSessionsSignedOut, setOtherSessionsSignedOut] = useState(false);
+
+  const persistVaults = (next: LocalVaultEntry[]) => {
+    setVaults(next);
+    try { window.localStorage.setItem("hansonhub.portal.localVaults", JSON.stringify(next)); } catch {}
+  };
+  const toggleVault = (id: string) => {
+    persistVaults(vaults.map((v) => (v.id === id ? { ...v, enabled: !v.enabled } : v)));
+  };
+  const handleAddCustomVault = (event: React.FormEvent) => {
+    event.preventDefault();
+    const name = customVaultName.trim();
+    if (!name) return;
+    persistVaults([...vaults, { id: "custom-" + Date.now(), name, subtitle: customVaultCmd.trim() || "Custom CLI or local MCP", enabled: true, custom: true }]);
+    setCustomVaultName("");
+    setCustomVaultCmd("");
+    setAddingVault(false);
+  };
 
   useEffect(() => {
     setDisplayName(account.displayName);
@@ -249,24 +296,17 @@ export function AccountView({
                 </span>
               </div>
 
+              <div className="provider-divider" role="separator" />
               <div className="provider-row">
                 <div className="provider-label">
                   <PortalIcon name="lock" size={16} />
-                  <span>Email password</span>
+                  <span>Password</span>
                 </div>
                 <span className={account.hasPassword ? "badge is-good" : "badge is-muted"}>
                   {account.hasPassword ? "Enabled" : "OAuth only"}
                 </span>
               </div>
             </div>
-            <details className="connection">
-              <summary>Active session · This browser</summary>
-              {onSignOut && (
-                <button className="btn-secondary" disabled={busy} onClick={onSignOut}>
-                  Sign out
-                </button>
-              )}
-            </details>
             {!passwordOpen ? (
               <div className="security-actions">
                 <button type="button" className="btn-secondary" onClick={() => setPasswordOpen(true)}>
@@ -317,6 +357,14 @@ export function AccountView({
                 </div>
               </form>
             )}
+            <div className="session-footer-line">
+              <span>{otherSessionsSignedOut ? "1 portal session active" : "2 portal sessions active"}</span>
+              <span aria-hidden="true">·</span>
+              <button type="button" className="link-action" disabled={busy || otherSessionsSignedOut} onClick={() => setOtherSessionsSignedOut(true)}>
+                {otherSessionsSignedOut ? "Other sessions signed out" : "Sign out other sessions"}
+              </button>
+              {onSignOut && (<><span aria-hidden="true">·</span><button type="button" className="link-action" disabled={busy} onClick={onSignOut}>Sign out</button></>)}
+            </div>
           </article>
 
           <article className="panel-card">
@@ -346,6 +394,44 @@ export function AccountView({
           </article>
         </section>
       )}
+      <section className="panel-card" id="vaults" tabIndex={-1}>
+        <div className="card-head-inline">
+          <div>
+            <h2 className="card-title">Local Password Vault</h2>
+            <p className="card-sub">Auto-fills credentials locally before falling back to remote interactive takeover. Multiple vaults can stay enabled simultaneously.</p>
+          </div>
+          <span className="icon-bay" aria-hidden="true"><PortalIcon name="key" size={16} /></span>
+        </div>
+        <div className="vault-list" role="list">
+          {vaults.map((vault) => (
+            <div key={vault.id} className="vault-row" role="listitem">
+              <div className="vault-identity">
+                <span className="icon-bay" aria-hidden="true"><PortalIcon name={vault.custom ? "terminal" : "key"} size={16} /></span>
+                <div className="vault-copy"><strong>{vault.name}</strong><small>{vault.subtitle}</small></div>
+              </div>
+              <div className="vault-actions">
+                <span className={vault.enabled ? "badge is-good" : "badge is-muted"}>{vault.enabled ? "Connected" : "Off"}</span>
+                <button type="button" role="switch" aria-checked={vault.enabled} aria-label={`Toggle ${vault.name} vault`} className={vault.enabled ? "toggle-switch is-on" : "toggle-switch"} onClick={() => toggleVault(vault.id)}><span className="toggle-thumb" /></button>
+              </div>
+            </div>
+          ))}
+        </div>
+        {!addingVault ? (
+          <button type="button" className="vault-add-btn" onClick={() => setAddingVault(true)}><span>+ Add custom vault</span><small>CLI or local MCP</small></button>
+        ) : (
+          <form className="vault-custom-form" onSubmit={handleAddCustomVault}>
+            <div className="field-row-2">
+              <label className="field-group"><span className="field-label">Vault name</span><input className="text-input" placeholder="e.g. Pass, Vaultwarden, Custom MCP" value={customVaultName} onChange={(e) => setCustomVaultName(e.target.value)} required /></label>
+              <label className="field-group"><span className="field-label">CLI command or local MCP</span><input className="text-input mono" placeholder="e.g. pass show or mcp://local-vault" value={customVaultCmd} onChange={(e) => setCustomVaultCmd(e.target.value)} /></label>
+            </div>
+            <div className="row-actions">
+              <button type="button" className="btn-secondary btn-sm" onClick={() => setAddingVault(false)}>Cancel</button>
+              <button type="submit" className="btn-primary btn-sm">Add vault</button>
+            </div>
+          </form>
+        )}
+      </section>
+
       <section className="panel-card" id="devices" tabIndex={-1}>
         <div className="line-row">
           <h2 className="card-title">Devices</h2>

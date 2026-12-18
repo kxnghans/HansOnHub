@@ -2,7 +2,7 @@ import { WorkflowApproval } from "./WorkflowApproval";
 import { Binary } from "./ScopePicker";
 import { writeActions, fileActions } from "../utils/site-policy";
 import { tierToInteractMode, interactModeToTier } from "../utils/workspace";
-import { useLayoutEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import type {
   DomainAuthState,
   PermissionTier,
@@ -22,7 +22,6 @@ import {
   formatShortExpiry,
   formatTierLabel,
   getActiveHubClients,
-  makeBlockedKey,
   type ResolvedBlockedEntry,
   type ResolvedProposalEntry,
   type SiteRow,
@@ -84,16 +83,16 @@ export interface ProfilePoliciesProps {
 }
 
 const TIER_OPTIONS: ReadonlyArray<SegmentedOption<"allow" | "approve" | "deny">> = [
-  { value: "allow", label: "Auto", tone: "allow" },
+  { value: "allow", label: "Allow", tone: "allow" },
   { value: "approve", label: "Ask", tone: "approve" },
-  { value: "deny", label: "Deny", tone: "deny" },
+  { value: "deny", label: "Block", tone: "deny" },
 ];
 
 const PENDING_TIER_OPTIONS: ReadonlyArray<SegmentedOption<"allow" | "approve" | "pending" | "deny">> = [
-  { value: "allow", label: "Auto", tone: "allow" },
+  { value: "allow", label: "Allow", tone: "allow" },
   { value: "approve", label: "Ask", tone: "approve" },
   { value: "pending", label: "Pending", tone: "pending" },
-  { value: "deny", label: "Deny", tone: "deny" },
+  { value: "deny", label: "Block", tone: "deny" },
 ];
 
 interface CapabilityGroup {
@@ -106,19 +105,19 @@ interface CapabilityGroup {
 const CAPABILITY_GROUPS: ReadonlyArray<CapabilityGroup> = [
   {
     id: "read",
-    label: "Read & navigate",
+    label: "Read",
     shortBlockedLabel: "no read",
     categories: ["read", "scroll"],
   },
   {
-    id: "interact",
-    label: "Write & submit",
+    id: "write",
+    label: "Write",
     shortBlockedLabel: "no writes",
-    categories: writeActions,
+    categories: writeActions.filter((a) => a !== "submit"),
   },
   {
     id: "files",
-    label: "Files & staging",
+    label: "Files",
     shortBlockedLabel: "no files",
     categories: fileActions,
   },
@@ -191,14 +190,6 @@ function renderInlineStatus(state: "saving" | "saved" | undefined) {
   return null;
 }
 
-function formatResourceTypesLabel(types: string[]): string {
-  const groups = [];
-  if (types.some((t) => ["image", "font", "stylesheet"].includes(t))) groups.push("Static assets");
-  if (types.some((t) => ["script", "xhr", "fetch"].includes(t))) groups.push("Scripts and requests");
-  if (types.includes("document")) groups.push("Sign-in or consent page");
-  return groups.join(" / ") || "Other resource";
-}
-
 /* Embedded Policies & Approvals panel scoped directly to the active selected profile. */
 export function ProfilePolicies({
   mode,
@@ -226,35 +217,15 @@ export function ProfilePolicies({
 }: ProfilePoliciesProps) {
   const [expandedSiteKey, setExpandedSiteKey] = useState<string | null>(null);
   const [wildcardProposalIds, setWildcardProposalIds] = useState<Record<string, boolean>>({});
-  const [showHiddenTrackers, setShowHiddenTrackers] = useState(false);
-  // Latch blocked disclosure open when jumped from search so highlight expiry never steals focus (HH-50).
-  const [blockedOpen, setBlockedOpen] = useState(false);
 
-  useLayoutEffect(() => {
-    // Expand only the destination profile before the workspace scrolls to the row.
-    if (highlightId?.startsWith("blocked:") &&
-        visibleBlockedOrigins.some((item) => "blocked:" + makeBlockedKey(item) === highlightId)) {
-      setBlockedOpen(true);
-    }
-  }, [highlightId, visibleBlockedOrigins]);
+
 
   const hubClients = useMemo(() => getActiveHubClients(clients, profile.nodeId), [clients, profile.nodeId]);
 
-  const { functionalBlocked, trackerBlocked } = useMemo(() => {
-    const functional: PortalBlockedOrigin[] = [];
-    const trackers: PortalBlockedOrigin[] = [];
-    for (const item of visibleBlockedOrigins) {
-      if (item.isTracker) trackers.push(item);
-      else functional.push(item);
-    }
-    return { functionalBlocked: functional, trackerBlocked: trackers };
-  }, [visibleBlockedOrigins]);
-
+  void visibleBlockedOrigins;
+  void resolvedBlocked;
+  void onDecideBlockedOrigin;
   const totalPendingVisible = pendingApprovals.length + visibleProposals.length;
-  const unresolvedFunctionalBlockedCount = useMemo(
-    () => functionalBlocked.filter((b) => !resolvedBlocked[makeBlockedKey(b)]).length,
-    [functionalBlocked, resolvedBlocked]
-  );
   const isEmptyReviewed = activeTab === "reviewed" && siteRows.length === 0;
 
   const formatSiteSummary = (row: SiteRow): string => {
@@ -280,88 +251,6 @@ export function ProfilePolicies({
       parts.push(formatExpiry(row.expiresAt));
     }
     return parts.join(" · ");
-  };
-
-  const renderBlockedRow = (item: PortalBlockedOrigin, isTrackerRow = false) => {
-    const key = makeBlockedKey(item);
-    const focusId = `blocked:${key}`;
-    const resolved = resolvedBlocked[key];
-    const wildcard = item.resourceTypes?.includes("document") ? deriveWildcardBaseOrigin(item.origin) : null;
-    const sameSite =
-      wildcard &&
-      siteRows.some(
-        (row) =>
-          row.clientIds.includes(item.clientId) &&
-          deriveWildcardBaseOrigin(row.origin) === wildcard &&
-          row.origin !== item.origin
-      );
-
-    return (
-      <div
-        key={key}
-        data-focus-id={focusId}
-        role="listitem"
-        className={[
-          "pending-row",
-          resolved ? "is-resolved" : "",
-          highlightId === focusId ? "is-search-highlight" : "",
-        ]
-          .filter(Boolean)
-          .join(" ")}
-      >
-        <div className="pending-row-info">
-          <div className="site-origin-line">
-            <SiteFavicon originOrHost={item.origin} mode={mode} size={15} className="icon-bay is-sm" />
-            <strong className="mono">{formatHost(item.origin)}</strong>
-            {renderInlineStatus(resolved?.state)}
-            {isTrackerRow ? (
-              <span className="badge is-muted">Tracker</span>
-            ) : (
-              <span className="badge is-muted">{formatResourceTypesLabel(item.resourceTypes ?? [])}</span>
-            )}
-            {sameSite && wildcard && (
-              <button
-                className="btn-secondary btn-sm"
-                onClick={() => onDecideBlockedOrigin({ ...item, origin: wildcard }, "approve")}
-              >
-                Include {formatSiteDisplayHost(wildcard)} subdomains
-              </button>
-            )}
-            <span className="badge is-muted">Blocked {item.count}×</span>
-          </div>
-        </div>
-
-        {resolved ? (
-          <SegmentedControl
-            className="tier-control"
-            ariaLabel={`Set permission for ${formatHost(item.origin)}`}
-            role="radiogroup"
-            display="text-only"
-            size="sm"
-            equalWidth
-            value={resolved.mode}
-            onChange={(nextMode) => onDecideBlockedOrigin(item, nextMode)}
-            options={TIER_OPTIONS}
-          />
-        ) : (
-          <SegmentedControl
-            className="tier-control is-pending-tier"
-            ariaLabel={`Set permission for ${formatHost(item.origin)}`}
-            role="radiogroup"
-            display="text-only"
-            size="sm"
-            equalWidth
-            value="pending"
-            onChange={(nextMode) => {
-              if (nextMode !== "pending") {
-                onDecideBlockedOrigin(item, nextMode);
-              }
-            }}
-            options={PENDING_TIER_OPTIONS}
-          />
-        )}
-      </div>
-    );
   };
 
   return (
@@ -662,10 +551,11 @@ export function ProfilePolicies({
                     </div>
 
                     <div className="line-row">
-                      <span>Submit &amp; destructive actions</span>
+                      <span>Submit &amp; delete</span>
                       <SegmentedControl
-                        ariaLabel="Submit actions"
+                        ariaLabel="Submit and delete actions"
                         size="sm"
+                        equalWidth
                         disabled={row.interactMode === "deny" || saveState === "saving"}
                         options={TIER_OPTIONS}
                         value={
@@ -682,10 +572,6 @@ export function ProfilePolicies({
                         }
                       />
                     </div>
-                    <small>
-                      Account deletion and password changes are always blocked. Review background subresources
-                      under Pending.
-                    </small>
                     {drawerClients.length > 0 && (
                       <div className="customize-section">
                         <span className="customize-heading">AI clients</span>
@@ -701,7 +587,7 @@ export function ProfilePolicies({
                                   disabled={isOnlyRemaining}
                                   title={
                                     isOnlyRemaining
-                                      ? "Use Deny above to block this site for all clients"
+                                      ? "Use Block above to block this site for all clients"
                                       : undefined
                                   }
                                   onChange={(e) =>
@@ -765,46 +651,6 @@ export function ProfilePolicies({
         </div>
       )}
 
-      {(functionalBlocked.length > 0 || trackerBlocked.length > 0) && (
-        <details
-          className="blocked-assets-disclosure"
-          open={blockedOpen}
-          onToggle={(e) => setBlockedOpen(e.currentTarget.open)}
-        >
-          <summary className="blocked-assets-summary">
-            <span className="disclosure-title-inline">
-              <span>Background assets blocked</span>
-              <span className="badge is-muted tabular-nums">
-                {unresolvedFunctionalBlockedCount > 0
-                  ? unresolvedFunctionalBlockedCount
-                  : functionalBlocked.length}
-              </span>
-            </span>
-            <PortalIcon name="chevronDown" size={14} className="disclosure-caret" />
-          </summary>
-
-          <div className="pending-list" role="list">
-            {functionalBlocked.map((item) => renderBlockedRow(item, false))}
-
-            {trackerBlocked.length > 0 && (
-              <div className="blocked-trackers-footer">
-                <span className="muted-tag">
-                  {trackerBlocked.length} {trackerBlocked.length === 1 ? "tracker" : "trackers"} hidden
-                </span>
-                <button
-                  type="button"
-                  className="profile-clear-link"
-                  onClick={() => setShowHiddenTrackers((prev) => !prev)}
-                >
-                  {showHiddenTrackers ? "Hide" : "Show"}
-                </button>
-              </div>
-            )}
-
-            {showHiddenTrackers && trackerBlocked.map((item) => renderBlockedRow(item, true))}
-          </div>
-        </details>
-      )}
     </div>
   );
 }

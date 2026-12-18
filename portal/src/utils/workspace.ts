@@ -110,8 +110,8 @@ export function tierToInteractMode(tier: PermissionTier): "allow" | "approve" | 
 }
 
 export function formatTierLabel(value: PermissionTier | "allow" | "approve" | "deny"): string {
-  if (value === "auto" || value === "allow") return "Auto";
-  if (value === "block" || value === "deny") return "Deny";
+  if (value === "auto" || value === "allow") return "Allow";
+  if (value === "block" || value === "deny") return "Block";
   return "Ask";
 }
 

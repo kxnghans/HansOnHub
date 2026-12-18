@@ -86,10 +86,10 @@ export function OperatorPassCard({
       </table>
       <div className="pass-links">
         <button onClick={() => navigate("account", "devices")}>
-          {unique.length} Devices <b>›</b>
+          {unique.length} {unique.length === 1 ? "Device" : "Devices"} <b>›</b>
         </button>
         <button onClick={() => navigate("account", "clients")}>
-          {count} Clients <b>›</b>
+          {count} {count === 1 ? "Client" : "Clients"} <b>›</b>
         </button>
       </div>
     </article>

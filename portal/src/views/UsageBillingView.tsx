@@ -175,7 +175,7 @@ export function UsageBillingView({
 
           <div className="chip-row">
             <span className="spec-chip">
-              Relay devices · {relayDevices} / {status.maxActiveNodes ?? RELAY_MAX}
+              Devices & profiles · {relayDevices} / {status.maxActiveNodes ?? RELAY_MAX} {((status.maxActiveNodes ?? RELAY_MAX) === 1) ? "Device" : "Devices"}
             </span>
             <span className="spec-chip">Profiles: up to {status.maxProfilesPerNode ?? 20} / device</span>
             <span className="spec-chip">240 req/min fair-use</span>
@@ -221,7 +221,7 @@ export function UsageBillingView({
 
           <div className="chip-row">
             <span className="spec-chip">
-              Relay devices · {relayDevices} / {status.maxActiveNodes ?? 1}
+              Devices & profiles · {relayDevices} / {status.maxActiveNodes ?? 1} {((status.maxActiveNodes ?? 1) === 1) ? "Device" : "Devices"}
             </span>
             <span className="spec-chip">Profiles: {status.maxProfilesPerNode ?? 2} / device</span>
             <span className="spec-chip">60 req/min rate limit</span>
