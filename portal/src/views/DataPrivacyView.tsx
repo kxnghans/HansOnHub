@@ -131,27 +131,6 @@ export function DataPrivacyView({
       </div>
 
       <section className="panel-card boundary-hero hoh-hero-grid">
-        <svg className="card-bg-art is-boundary" viewBox="0 0 280 140" fill="none" aria-hidden="true">
-          <circle cx="215" cy="70" r="56" stroke="currentColor" strokeWidth="1" strokeDasharray="4 5" />
-          <circle cx="215" cy="70" r="36" stroke="currentColor" strokeWidth="1.1" />
-          <path
-            d="M215 48l20 8v13c0 12-8 20-20 24-12-4-20-12-20-24V56l20-8z"
-            className="stat-art-accent"
-            stroke="currentColor"
-            strokeWidth="1.3"
-          />
-          <line
-            x1="120"
-            y1="70"
-            x2="174"
-            y2="70"
-            stroke="currentColor"
-            strokeWidth="1"
-            strokeDasharray="3 3"
-          />
-          <circle cx="120" cy="70" r="4" stroke="currentColor" strokeWidth="1.2" />
-        </svg>
-
         <div className="boundary-main">
           <div className="boundary-head">
             <div className="icon-bay-lg" aria-hidden="true">
@@ -165,7 +144,8 @@ export function DataPrivacyView({
             </div>
           </div>
 
-          {[
+          <div className="privacy-ledger">
+            {[
             ["Stays on device", "Cookies, secrets, profiles, HTML"],
             ["Relay transit", "In-memory pass-through, never stored"],
             ["Cloud sync", "Names, policies, audit metadata"],
@@ -176,10 +156,11 @@ export function DataPrivacyView({
               <span>{value}</span>
             </div>
           ))}
+          </div>
         </div>
       </section>
 
-      <section className="stat-strip" aria-label="Stored metadata summary">
+      <section className="stat-strip privacy-stat-strip" aria-label="Stored metadata summary">
         {stats.map((stat) => (
           <div key={stat.label} className="stat-tile has-bg-art">
             <StatCardIllustration kind={stat.art} />
@@ -225,13 +206,13 @@ export function DataPrivacyView({
               ? "Guest Mode is offline. Applies only after pairing a device."
               : "Cookieless, IP-free events via /api/t. Usage charts stay intact when off."}
           </p>
-          <div className="pill-meta-group">
+          <div className="pill-meta-group privacy-ledger">
             <div className="pill-meta-row">
-              <span className="badge is-muted">Sent</span>
+              <span className="badge is-good">Sent</span>
               <span>Allowlisted event names, route, tier, decision &amp; app version</span>
             </div>
             <div className="pill-meta-row">
-              <span className="badge is-good">Never sent</span>
+              <span className="badge is-danger">Never sent</span>
               <span>IPs, cookies, URLs, secrets, screenshots, HTML, or prompts</span>
             </div>
             <div className="pill-meta-row">

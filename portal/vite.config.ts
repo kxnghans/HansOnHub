@@ -1,5 +1,17 @@
+import fs from "node:fs";
 import path from "node:path";
 import { defineConfig, type Plugin } from "vite";
+
+// Read CLI version once at build time so local and hosted Portal builds never drift.
+const ROOT_VERSION: string = (() => {
+  try {
+    const raw = fs.readFileSync(path.resolve(__dirname, "../package.json"), "utf8");
+    const parsed = JSON.parse(raw) as { version?: string };
+    return typeof parsed.version === "string" && parsed.version.trim() ? parsed.version.trim() : "0.1.0";
+  } catch {
+    return "0.1.0";
+  }
+})();
 
 function portalHtmlPlugin(isCloud: boolean): Plugin {
   return {
@@ -31,6 +43,9 @@ export default defineConfig(({ mode }) => {
 
   return {
     base: isCloud ? "/portal/" : "/",
+    define: {
+      __HANSONHUB_VERSION__: JSON.stringify(ROOT_VERSION),
+    },
     plugins: [portalHtmlPlugin(isCloud)],
     esbuild: {
       jsx: "automatic",

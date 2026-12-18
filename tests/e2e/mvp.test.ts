@@ -289,6 +289,24 @@ describe("Phase 1 Local MVP End-to-End Proof", () => {
       expect(visibleProfiles[0]?.browserRunning).toBe(true);
       expect(visibleProfiles[0]?.allowedOrigins[0]?.origin).toBe(siteAOrigin);
 
+      const publicNav = (await mcp1.client.callTool({
+        name: "navigate",
+        arguments: { profileId: profile.id, url: `${siteAOrigin}/public-info` },
+      })) as ToolCallEnvelope;
+      expect(publicNav.isError).not.toBe(true);
+      const publicRead = (await mcp1.client.callTool({
+        name: "read_page",
+        arguments: { profileId: profile.id },
+      })) as ToolCallEnvelope;
+      expect(publicRead.isError).not.toBe(true);
+      expect(parseToolJson(publicRead)).toMatchObject({
+        classification: "ready",
+        authPromptDetected: false,
+        auth_signal: "sign_in_link",
+        signal_reason: "header_sign_in_link",
+      });
+      expect(String(parseToolJson(publicRead).text)).toContain("Public export help");
+
       const navRes = (await mcp1.client.callTool({
         name: "navigate",
         arguments: { profileId: profile.id, url: `${siteAOrigin}/dashboard` },
@@ -597,6 +615,18 @@ describe("Phase 1 Local MVP End-to-End Proof", () => {
         })) as ToolCallEnvelope
       );
       expect(expiredStatus.status).toBe("needs_reauth");
+      const expiredRead = (await mcp1Reattached.client.callTool({
+        name: "read_page",
+        arguments: { profileId: profile.id },
+      })) as ToolCallEnvelope;
+      expect(expiredRead.isError).not.toBe(true);
+      expect(parseToolJson(expiredRead)).toMatchObject({
+        classification: "sign_in_wall",
+        auth_signal: "possible_sign_in_wall",
+        signal_reason: "visible_login_form",
+      });
+      expect(String(parseToolJson(expiredRead).text)).toContain("Vendor Portal Sign In");
+
 
       // 11. Secret-free doctor diagnostics and Data & Privacy export verification.
       const doctorReport = await runDoctor({

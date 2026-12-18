@@ -2,7 +2,7 @@ import { discoverLocalProfiles } from "../browser/profile-discovery";
 import {loginSite} from "../browser/local-login";
 import { controlsSchema } from "../contracts/controls";
 import { TakeoverInputEventSchema } from "../browser/takeover-session";
-import { VAULT_PRESETS, detectInstalledVaultProviders } from "../browser/credential-provider";
+import { inspectVaultHealth, listVaultKeyNamesForPortal } from "../browser/credential-provider";
 import { ProfileLifecycleGate, takeoverOptionsSchema, validateTakeoverOrigin } from "./takeover-guard.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -403,14 +403,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const port = getPort();
 
         const settings = store.getSettings();
-        const detectedSet = new Set(detectInstalledVaultProviders().map((item) => item.id));
-        const detectedVaults: DetectedVaultSummary[] = (
-          ["infisical", "1password", "bitwarden", "keepassxc"] as const
-        ).map((id) => ({
-          id,
-          label: VAULT_PRESETS[id].label,
-          installed: detectedSet.has(id),
-        }));
+        const detectedVaults: DetectedVaultSummary[] = inspectVaultHealth(homeDir);
         const status: DaemonStatusResponse & { onboarding: OnboardingConfigResponse } = {
           ok: true,
           version,
@@ -1272,6 +1265,11 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         return jsonResponse({ ...screenshot, screenshot }, 200);
       }
 
+      if (pathname === "/api/vaults/keys" && method === "GET") {
+        const keys = await listVaultKeyNamesForPortal(homeDir);
+        return jsonResponse({ keys }, 200);
+      }
+
       if (pathname === "/api/challenges" && method === "GET") {
         const challenges = browser.listAuthChallenges?.() ?? [];
         return jsonResponse({ challenges }, 200);
@@ -1287,6 +1285,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const result = await browser.respondAuthChallenge?.(challengeId, {
           action: typeof body.action === "string" ? body.action : (typeof body.decision === "string" ? body.decision : undefined),
           code: typeof body.code === "string" ? body.code : undefined,
+          encryptedCode: typeof body.encryptedCode === "string" ? body.encryptedCode : undefined,
           accountHandle:
             typeof body.accountHandle === "string"
               ? body.accountHandle

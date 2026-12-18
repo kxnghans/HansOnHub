@@ -228,7 +228,14 @@ export const BYO_TUNNELS = [
   { id: "custom", name: "Custom Public URL", shortLabel: "Custom URL", cmd: "hansonhub up --public-url https://mcp.example.com" },
 ] as const;
 
+export const RELAY_LIST_PRICE = "$15/mo";
 export const RELAY_MAX=10;
+export const RELAY_PLAN_SPECS = [
+  { label: "Devices & profiles", value: `Up to ${RELAY_MAX} devices · 20 profiles per device` },
+  { label: "Hosted relay budget", value: "240 req/min fair use" },
+  { label: "Session recovery", value: "Remote takeover and local vault" },
+  { label: "Activity", value: "Synced metadata audit and usage charts" },
+] as const;
 export const RELAY_HIGHLIGHTS = [
   `Up to ${RELAY_MAX} paired devices and 20 browser profiles`,
   "240 req/min fair-use hosted relay budget",
@@ -243,6 +250,11 @@ export const WAITLIST_TIERS = [
     price: "$29/mo",
     badge: "Waitlist",
     summary: "Always-on 24/7 cloud Chromium with a dedicated static ISP IP and 1-time 2FA view.",
+    specs: [
+      { label: "Browser hosting", value: "24/7 cloud Chromium" },
+      { label: "Network", value: "Dedicated static ISP IP" },
+      { label: "Sign-in", value: "One-time 2FA view" },
+    ],
   },
   {
     tierKey: "team" as const,
@@ -250,6 +262,11 @@ export const WAITLIST_TIERS = [
     price: "$25/seat/mo",
     badge: "Waitlist",
     summary: "SAML 2.0 SSO vaults, org-wide 5-level policies, and 1-click offboarding.",
+    specs: [
+      { label: "Identity", value: "SAML 2.0 SSO vaults" },
+      { label: "Governance", value: "Organization-wide policy controls" },
+      { label: "Lifecycle", value: "One-click offboarding" },
+    ],
   },
 ] as const;
 

@@ -180,9 +180,10 @@ export function ControlImpact({
                         !before?.profiles[p.id])
                     )
                       return null;
+                    const canExclude = scope !== "profile" && changed.length > 0 && !p.isProtected;
                     return (
-                      <div className="control-impact" key={p.id}>
-                        {scope !== "profile" && changed.length > 0 && !p.isProtected && (
+                      <div className={canExclude ? "control-impact can-exclude" : "control-impact"} key={p.id}>
+                        {canExclude ? (
                           <label className="impact-option">
                             <input
                               type="checkbox"
@@ -199,16 +200,17 @@ export function ControlImpact({
                             />
                             <strong>{p.name}</strong>
                           </label>
-                        )}
-                        {(scope === "profile" || !changed.length || p.isProtected) && (
+                        ) : (
                           <strong>{p.name}</strong>
-                        )}{" "}
-                        {machineInfo?.status === "offline"
-                          ? "Waiting for device"
-                          : p.isProtected
-                            ? "Protected"
-                            : changed.map((k) => formatControlChange(k, after)).join(", ") ||
-                              "Existing override retained"}
+                        )}
+                        <small className="impact-diff">
+                          {machineInfo?.status === "offline"
+                            ? "Waiting for device"
+                            : p.isProtected
+                              ? "Protected"
+                              : changed.map((k) => formatControlChange(k, after)).join(", ") ||
+                                "Existing override retained"}
+                        </small>
                       </div>
                     );
                   })}

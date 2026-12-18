@@ -1,6 +1,6 @@
 {
   "name": "@hansonhub/cli",
-  "version": "0.1.0-beta.13",
+  "version": "0.1.0-beta.14",
   "description": "Local browser MCP gateway for policy-scoped access to authenticated browser sessions",
   "type": "module",
   "license": "MIT",
@@ -42,6 +42,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "jsqr": "^1.4.0",
     "playwright-core": "^1.65.2",
     "zod": "^4.6.7"
   },

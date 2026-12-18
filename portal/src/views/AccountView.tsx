@@ -1,13 +1,15 @@
+import { CommandSetupActions } from "../components/CommandSetupActions";
 import { LocalProfiles } from "../components/LocalProfiles";
 import { useRestoreAction } from "../components/useRestoreAction";
 import { useEffect, useState } from "react";
-import { LAUNCH_COMMAND, LAUNCH_COMMAND_LABEL } from "../data/catalog";
+import { LAUNCH_COMMAND } from "../data/catalog";
 import type {
   PortalAccountInfo,
   PortalClient,
   PortalMode,
   PortalNode,
   PortalStatusSummary,
+  PortalVaultKeySummary,
 } from "../types";
 import { PortalIcon } from "../components/Icons";
 
@@ -119,10 +121,17 @@ export function AccountView({
   const [controlStates, setControlStates] = useState<Record<string, ControlState>>({});
   const [vaultError, setVaultError] = useState("");
   const [savingVaults, setSavingVaults] = useState(false);
-  const [addingVault, setAddingVault] = useState(false);
-  const [customVaultName, setCustomVaultName] = useState("");
-  const [customVaultCmd, setCustomVaultCmd] = useState("");
+  const [vaultKeys, setVaultKeys] = useState<PortalVaultKeySummary[]>([]);
+  const [vaultKeysLoaded, setVaultKeysLoaded] = useState(false);
   const [otherSessionsSignedOut, setOtherSessionsSignedOut] = useState(false);
+
+  const customDetectedVaults = (status.detectedVaults ?? []).filter((entry) => entry.custom);
+
+  const loadVaultKeysOnce = () => {
+    if (vaultKeysLoaded || !adapter.listVaultKeys) return;
+    setVaultKeysLoaded(true);
+    void adapter.listVaultKeys().then((rows) => setVaultKeys(rows)).catch(() => {});
+  };
 
   const nodeIdsKey = nodes.map((n) => n.id).join(",");
 
@@ -199,26 +208,6 @@ export function AccountView({
   };
   const toggleVault = (id: string) => {
     persistVaults(vaults.map((v) => (v.id === id ? { ...v, enabled: !v.enabled } : v)));
-  };
-  const handleAddCustomVault = (event: React.FormEvent) => {
-    event.preventDefault();
-    const name = customVaultName.trim();
-    if (!name) return;
-    const cmd = customVaultCmd.trim();
-    const kind: VaultProviderEntry["kind"] = cmd.toLowerCase().includes("mcp") ? "mcp" : "cli";
-    const slug = name
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]+/g, "-")
-      .replace(/^-+|-+$/g, "")
-      .slice(0, 32);
-    const id = `${slug || "custom"}-${Date.now().toString(36)}`.slice(0, 64);
-    persistVaults([
-      ...vaults,
-      { id, kind, name, subtitle: cmd || "Custom CLI or local MCP", enabled: true, custom: true },
-    ]);
-    setCustomVaultName("");
-    setCustomVaultCmd("");
-    setAddingVault(false);
   };
 
   useEffect(() => {
@@ -340,23 +329,6 @@ export function AccountView({
               </div>
             )}
 
-            {mode === "cloud" && account.id && (
-              <div className="field-group">
-                <span className="field-label">Account ID</span>
-                <div className="readonly-well">
-                  <code className="mono-truncate">{account.id}</code>
-                  <button
-                    type="button"
-                    className="btn-ghost btn-sm"
-                    onClick={() => onCopy(account.id ?? "", "Account ID")}
-                  >
-                    <PortalIcon name="copy" size={14} />
-                    <span>Copy</span>
-                  </button>
-                </div>
-              </div>
-            )}
-
             <div className="form-actions">
               <button
                 type="submit"
@@ -367,6 +339,23 @@ export function AccountView({
               </button>
             </div>
           </form>
+          {mode === "cloud" && account.id && (
+            <details className="account-support-details">
+              <summary>Support details</summary>
+              <div className="readonly-well">
+                <code className="mono-truncate" aria-label="Account ID">{account.id}</code>
+                <button
+                  type="button"
+                  className="btn-ghost btn-sm"
+                  onClick={() => onCopy(account.id ?? "", "Account ID")}
+                >
+                  <PortalIcon name="copy" size={14} />
+                  <span>Copy</span>
+                </button>
+              </div>
+            </details>
+          )}
+
         </article>
       </section>
 
@@ -476,8 +465,8 @@ export function AccountView({
             <div className="card-head-inline">
               <div>
                 <h2 className="card-title">Team &amp; Workspace</h2>
+                <p className="card-sub mono">@{workspaceHandle}</p>
               </div>
-              <span className="badge is-muted">Owner</span>
             </div>
 
             <div className="workspace-row">
@@ -487,7 +476,7 @@ export function AccountView({
                 </span>
                 <div>
                   <strong>{displayName.trim() || `@${workspaceHandle}`} Workspace</strong>
-                  <span className="card-sub mono">@{workspaceHandle} · 1 member</span>
+                  <span className="card-sub">Current workspace</span>
                 </div>
               </div>
             </div>
@@ -512,25 +501,37 @@ export function AccountView({
           {vaults.map((vault) => {
             const detectedEntry = status.detectedVaults?.find((entry) => entry.id === vault.id);
             const hasDetection = detectedEntry !== undefined;
+            const healthState = detectedEntry?.state;
+            const mappedCount = detectedEntry?.mappedCount ?? 0;
             const badgeClass = hasDetection
-              ? detectedEntry.installed
+              ? healthState === "ready" || (!healthState && detectedEntry.installed)
                 ? vault.enabled
                   ? "badge is-good"
                   : "badge is-muted"
-                : vault.enabled
+                : healthState === "locked" || healthState === "needs_setup"
                   ? "badge is-warn"
-                  : "badge is-muted"
-              : vault.enabled
-                ? "badge is-good"
-                : "badge is-muted";
+                  : vault.enabled && !detectedEntry.installed
+                    ? "badge is-warn"
+                    : "badge is-muted"
+              : "badge is-muted";
             const badgeText = hasDetection
-              ? detectedEntry.installed
-                ? vault.enabled
-                  ? "Detected · On"
-                  : "Detected"
-                : "Not installed"
+              ? healthState === "ready"
+                ? mappedCount > 0
+                  ? `Ready (${mappedCount})`
+                  : vault.enabled
+                    ? "Ready · On"
+                    : "Ready"
+                : healthState === "locked"
+                  ? "Locked"
+                  : healthState === "needs_setup"
+                    ? "Needs setup"
+                    : healthState === "not_installed" || !detectedEntry.installed
+                      ? "Not installed"
+                      : vault.enabled
+                        ? "Ready · On"
+                        : "Ready"
               : vault.enabled
-                ? "Enabled"
+                ? "Allowed · Not verified"
                 : "Off";
             return (
               <div key={vault.id} className="vault-row" role="listitem">
@@ -539,35 +540,95 @@ export function AccountView({
                   <div className="vault-copy"><strong>{vault.name}</strong><small>{vault.subtitle}</small></div>
                 </div>
                 <div className="vault-actions">
-                  <span className={badgeClass}>{badgeText}</span>
+                  <span className={badgeClass} title={detectedEntry?.setupHint}>{badgeText}</span>
                   <button type="button" role="switch" aria-checked={vault.enabled} aria-label={`Toggle ${vault.name} vault`} className={vault.enabled ? "toggle-switch is-on" : "toggle-switch"} disabled={busy || savingVaults} onClick={() => toggleVault(vault.id)}><span className="toggle-thumb" /></button>
                 </div>
               </div>
             );
           })}
         </div>
-        {!addingVault ? (
-          <button type="button" className="vault-add-btn" onClick={() => setAddingVault(true)}><span>+ Add custom vault</span><small>CLI or local MCP</small></button>
-        ) : (
-          <form className="vault-custom-form" onSubmit={handleAddCustomVault}>
-            <div className="field-row-2">
-              <label className="field-group"><span className="field-label">Vault name</span><input className="text-input" placeholder="e.g. Pass, Vaultwarden, Custom MCP" value={customVaultName} onChange={(e) => setCustomVaultName(e.target.value)} required /></label>
-              <label className="field-group"><span className="field-label">CLI command or local MCP</span><input className="text-input mono" placeholder="e.g. pass show or mcp://local-vault" value={customVaultCmd} onChange={(e) => setCustomVaultCmd(e.target.value)} /></label>
+        <details
+          className="vault-custom-disclosure"
+          onToggle={(e) => {
+            if (e.currentTarget.open) loadVaultKeysOnce();
+          }}
+        >
+          <summary className="vault-row">
+            <span className="vault-identity">
+              <span className="icon-bay" aria-hidden="true"><PortalIcon name="terminal" size={16} /></span>
+              <span className="vault-copy">
+                <strong>Custom vault</strong>
+                <small>
+                  {customDetectedVaults.length > 0
+                    ? `${customDetectedVaults.map((v) => v.label).join(", ")} configured`
+                    : "CLI or local MCP"}
+                </small>
+              </span>
+            </span>
+            <div className="vault-actions">
+              {customDetectedVaults.length > 0 && (
+                <span className={customDetectedVaults.some((v) => v.state === "ready") ? "badge is-good" : "badge is-warn"}>
+                  {customDetectedVaults.some((v) => v.state === "ready")
+                    ? `Ready (${customDetectedVaults.reduce((sum, v) => sum + (v.mappedCount ?? 0), 0)})`
+                    : "Needs setup"}
+                </span>
+              )}
+              <PortalIcon name="chevronDown" className="disclosure-caret" />
             </div>
-            <div className="row-actions">
-              <button type="button" className="btn-secondary btn-sm" onClick={() => setAddingVault(false)}>Cancel</button>
-              <button type="submit" className="btn-primary btn-sm">Add vault</button>
+          </summary>
+          {customDetectedVaults.length > 0 && (
+            <div className="vault-list" role="list">
+              {customDetectedVaults.map((cv) => (
+                <div key={cv.id} className="vault-row" role="listitem">
+                  <div className="vault-identity">
+                    <span className="icon-bay" aria-hidden="true"><PortalIcon name="terminal" size={14} /></span>
+                    <div className="vault-copy">
+                      <strong>{cv.label}</strong>
+                      <small>Local credential broker</small>
+                    </div>
+                  </div>
+                  <span className={cv.state === "ready" ? "badge is-good" : "badge is-warn"}>
+                    {cv.state === "ready" ? `Ready (${cv.mappedCount ?? 0})` : "Needs setup"}
+                  </span>
+                </div>
+              ))}
             </div>
-          </form>
-        )}
+          )}
+          {vaultKeys.length > 0 && (
+            <div className="vault-keys-list">
+              <p className="field-label">Scoped vault key names (values never leave host)</p>
+              {vaultKeys.map((item) => (
+                <div key={`${item.vault}:${item.key}`} className="line-row readonly-well">
+                  <code className="mono-truncate">
+                    {item.key}
+                    {item.folder ? ` (${item.folder})` : ""}
+                  </code>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-sm"
+                    onClick={() => onCopy(item.key, `Vault key ${item.key}`)}
+                  >
+                    <PortalIcon name="copy" size={14} /> Copy key
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+          <p className="card-sub">
+            Custom providers are configured in the local credential broker on the device. The Portal cannot
+            register executables or credentials. Never paste passwords or tokens here.
+          </p>
+        </details>
       </section>
 
       <section className="panel-card" id="devices" tabIndex={-1}>
         <div className="line-row">
           <h2 className="card-title">Devices</h2>
-          <button className="btn-secondary btn-sm" onClick={onOpenSetupWizard}>
-            + Pair device
-          </button>
+          {onOpenSetupWizard && (
+            <button type="button" className="btn-secondary btn-sm" onClick={onOpenSetupWizard}>
+              <PortalIcon name="plus" size={14} /> Pair device
+            </button>
+          )}
         </div>
         <Connections
           {...{ actions, nodes, profiles, navigate, busy, onRevokeClient }}
@@ -577,17 +638,18 @@ export function AccountView({
         />
         {adapter.discoverProfiles && <LocalProfiles {...{adapter, profiles, refresh}} />}
         {!nodes.length && (
-          <button className="btn-secondary" onClick={() => onCopy(LAUNCH_COMMAND, LAUNCH_COMMAND_LABEL)}>
-            Copy launch command
-          </button>
+          <div className="cmd-well">
+            <code>{LAUNCH_COMMAND}</code>
+            <CommandSetupActions command={LAUNCH_COMMAND} label="HansOnHub launch"
+              action="Help me pair the intended device with HansOnHub." onCopy={onCopy} />
+          </div>
         )}
       </section>
-      <ByoTunnelPanel onCopy={onCopy} />
       <section className="panel-card" id="clients" tabIndex={-1}>
         <div className="line-row">
           <h2 className="card-title">Clients</h2>
-          <button className="btn-secondary btn-sm" onClick={onOpenConnectClient}>
-            + Connect client
+          <button type="button" className="btn-secondary btn-sm" onClick={onOpenConnectClient}>
+            <PortalIcon name="plus" size={14} /> Connect client
           </button>
         </div>
         <div className="line-row readonly-well">
@@ -601,6 +663,7 @@ export function AccountView({
             <PortalIcon name="copy" size={14} /> Copy
           </button>
         </div>
+        {activeClients.length === 0 && <p className="card-sub">No clients connected yet.</p>}
         <Connections
           clientSection
           {...{ actions, nodes, profiles, navigate, busy, onRevokeClient }}
@@ -608,6 +671,7 @@ export function AccountView({
           paused={status.paused}
         />
       </section>
+      <ByoTunnelPanel onCopy={onCopy} />
     </div>
   );
 }

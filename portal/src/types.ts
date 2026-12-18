@@ -30,10 +30,24 @@ export interface PortalHubControls {
   keepAwake: boolean;
 }
 
+export type PortalVaultHealthState = "not_installed" | "needs_setup" | "locked" | "ready";
+
 export interface PortalDetectedVault {
   id: string;
   label: string;
   installed: boolean;
+  state?: PortalVaultHealthState;
+  configured?: boolean;
+  mappedCount?: number;
+  custom?: boolean;
+  setupHint?: string;
+}
+
+export interface PortalVaultKeySummary {
+  vault: string;
+  key: string;
+  folder?: string;
+  boundOrigins: string[];
 }
 
 export interface PortalUpdateSummary {
@@ -73,6 +87,8 @@ export interface PortalAccountInfo {
 
 export interface PortalSubscriptionInfo {
   active: boolean;
+  /** False when the adapter could not establish subscription state. */
+  stateKnown?: boolean;
   status: string | null;
   currentPeriodEnd: string | null;
   cancelAtPeriodEnd: boolean;
@@ -198,6 +214,7 @@ export interface PortalVaultItemChoice {
   id: string;
   label: string;
   username?: string;
+  origin?: string;
   vaultId: string;
   vaultName: string;
   maskedPreview?: string;
@@ -213,6 +230,8 @@ export interface PortalLiveChallengeBase {
   origin?: string;
   expiresAt?: string;
   status?: "pending" | "resolved" | "cancelled" | "expired";
+  /** Ephemeral RSA-OAEP public key advertised by the local node for E2EE portal-typed secrets. */
+  e2eePublicKey?: JsonWebKey;
 }
 
 export type PortalLiveChallenge =
@@ -272,6 +291,8 @@ export type PortalLiveChallenge =
 export interface ChallengeResponsePayload {
   decision: "approve" | "deny" | "submit" | "cancel";
   code?: string;
+  /** Optional WebCrypto RSA-OAEP encrypted payload (base64url) so relays never see typed codes/passwords. */
+  encryptedCode?: string;
   selectedIds?: string[];
   selectedId?: string;
 }
@@ -425,6 +446,7 @@ export interface PortalAdapter {
     payload: ChallengeResponsePayload,
     nodeId?: string,
   ): Promise<void>;
+  listVaultKeys?(): Promise<PortalVaultKeySummary[]>;
   readonly mode: PortalMode;
   loadSnapshot(options?: { force?: boolean }): Promise<PortalSnapshot>;
   listPresets(): Promise<readonly CompanionPreset[]>;

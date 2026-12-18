@@ -229,7 +229,8 @@ export interface LaunchProfileOptions {
   initialUrl?: string;
 }
 
-export interface NavigateResult {
+export interface NavigateResult extends Partial<ReadPageAuthAdvisory> {
+  untrustedContentNotice?: string;
   url: string;
   origin: string;
   title: string;
@@ -267,7 +268,14 @@ export interface ReadPageOptions {
   popupIndex?: number;
 }
 
-export interface ReadPageResult {
+/** Fixed, advisory metadata; never carries raw DOM, credentials, or redirect details. */
+export interface ReadPageAuthAdvisory {
+  auth_signal: "sign_in_link" | "possible_sign_in_wall";
+  signal_reason: "header_sign_in_link" | "visible_login_form" | "http_auth_status" |
+    "http_forbidden" | "sign_in_route" | "login_controls" | "blocked_auth_companion" | "unsettled_page";
+}
+
+export interface ReadPageResult extends Partial<ReadPageAuthAdvisory> {
   challengeDetected?: boolean;
   refs?: Array<{ref:string; role:string; name:string}>;
   blockedResourceTypes?: NetworkResourceType[];
@@ -421,10 +429,18 @@ export interface PrivacyExport {
   dataBoundaryNote: string;
 }
 
+export type VaultHealthState = "not_installed" | "needs_setup" | "locked" | "ready";
+
 export interface DetectedVaultSummary {
-  id: "infisical" | "1password" | "bitwarden" | "keepassxc";
+  id: string;
   label: string;
   installed: boolean;
+  /** Honest local readiness state (distinct from binary presence alone). */
+  state?: VaultHealthState;
+  configured?: boolean;
+  mappedCount?: number;
+  custom?: boolean;
+  setupHint?: string;
 }
 
 export interface DaemonUpdateStatus {

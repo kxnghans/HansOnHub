@@ -277,6 +277,7 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
 
     const server = createMcpServerForClient({
       clientId: client.id,
+      viaRelay: handleOptions?.trustedRelayOAuth === true,
       // A bearer can advertise arbitrary capabilities. Only explicitly trusted chat
       // hosts can attest operator decisions, and the relay has no reverse SSE channel.
       allowPolicyElicitation: !handleOptions?.trustedRelayOAuth &&

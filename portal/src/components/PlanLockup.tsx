@@ -1,5 +1,5 @@
 import type { PortalStatusSummary } from "../types";
-export function PlanLockup({ status, onUpgrade }: { status: PortalStatusSummary; onUpgrade: () => void }) {
+export function PlanLockup({ status, onUpgrade }: { status: PortalStatusSummary; onUpgrade?: () => void }) {
   const tier = status.planTier;
   const label =
     status.mode === "local"
@@ -22,7 +22,7 @@ export function PlanLockup({ status, onUpgrade }: { status: PortalStatusSummary;
         <i />
       </span>
       <strong>{label}</strong>
-      {(label === "Free Starter" || status.mode === "local") && (
+      {onUpgrade && (label === "Free Starter" || status.mode === "local") && (
         <>
           {" "}
           ·{" "}
