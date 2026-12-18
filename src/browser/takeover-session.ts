@@ -407,10 +407,40 @@ export class TakeoverSessionManager {
     fallbackWidth: number,
     fallbackHeight: number,
   ): Promise<TakeoverFrameSnapshot> {
-    const result = (await session.cdp.send("Page.captureScreenshot", {
-      format: "jpeg",
-      quality: session.quality,
-    })) as { data: string };
+    // Retry brief Chromium compositor paint races on freshly opened tabs (notably macOS).
+    const priorFrame = session.latestFrame;
+    let result: { data: string } | null = null;
+    let lastError: unknown = null;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        result = (await session.cdp.send("Page.captureScreenshot", {
+          format: "jpeg",
+          quality: session.quality,
+        })) as { data: string };
+        break;
+      } catch (error) {
+        lastError = error;
+        const msg = error instanceof Error ? error.message : String(error);
+        if (
+          !/Unable to capture screenshot/i.test(msg) ||
+          attempt === 4 ||
+          session.page.isClosed() ||
+          this.sessions.get(session.profileId) !== session
+        ) {
+          throw error;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        if (session.page.isClosed() || this.sessions.get(session.profileId) !== session) {
+          throw lastError;
+        }
+        if (session.latestFrame && session.latestFrame !== priorFrame) {
+          return session.latestFrame;
+        }
+      }
+    }
+    if (!result) {
+      throw lastError ?? new Error("Unable to capture takeover screenshot");
+    }
     const viewport = session.page.viewportSize();
     const url = session.page.url();
     const title = await session.page.title().catch(() => "");

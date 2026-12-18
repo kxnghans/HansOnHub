@@ -97,7 +97,7 @@ Live relay `/health` baseline latency (`24ms` min, `35ms` p50, `48ms` p90, `57ms
 
 ## Open-core licensing, monetization, and launch economics
 
-Product arc: build, dogfood, and launch publicly for **$0/mo fixed cost** as MIT open-core on Cloudflare Free (unlimited static Pages + SQLite Durable Objects with WebSocket Hibernation) + Supabase Free + Stripe, then self-fund production upgrades from the first two subscribers (**Subscriber #1 ($15 MRR)** funds Cloudflare Workers Paid at $5/mo; **Subscriber #2 ($30 MRR)** funds Supabase Pro at $25/mo). Brand name is **HansOnHub**, live at `https://hansonhub.dev` and `https://relay.hansonhub.dev`, with npm package `@hansonhub/cli` (`0.1.0-beta.11` published on npm and GitHub Releases via OIDC).
+Product arc: build, dogfood, and launch publicly for **$0/mo fixed cost** as MIT open-core on Cloudflare Free (unlimited static Pages + SQLite Durable Objects with WebSocket Hibernation) + Supabase Free + Stripe, then self-fund production upgrades from the first two subscribers (**Subscriber #1 ($15 MRR)** funds Cloudflare Workers Paid at $5/mo; **Subscriber #2 ($30 MRR)** funds Supabase Pro at $25/mo). Brand name is **HansOnHub**, live at `https://hansonhub.dev` and `https://relay.hansonhub.dev`, with npm package `@hansonhub/cli` (`0.1.0-beta.12` published on npm and GitHub Releases via OIDC).
 
 ### Licensing boundary
 
