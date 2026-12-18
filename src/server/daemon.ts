@@ -435,6 +435,7 @@ export class DaemonServer implements IDaemonServer {
                 action: typeof payload?.action === "string" ? payload.action : (typeof payload?.decision === "string" ? payload.decision : undefined),
                 code: typeof payload?.code === "string" ? payload.code : undefined,
                 encryptedCode: typeof payload?.encryptedCode === "string" ? payload.encryptedCode : undefined,
+                viaRelay: true,
                 accountHandle:
                   typeof payload?.accountHandle === "string"
                     ? payload.accountHandle

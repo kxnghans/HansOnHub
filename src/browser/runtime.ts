@@ -640,6 +640,16 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
       const suppliedChallengeId = options?.challengeId?.trim();
       const challengeRecord = suppliedChallengeId ? this.authChallenges.get(suppliedChallengeId) : null;
+      if (suppliedChallengeId && !challengeRecord) {
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin,
+          summary: "Sign-in challenge could not be used (CHALLENGE_NOT_FOUND).",
+          next_action: "Request a fresh sign-in approval or complete sign-in via Take Over.",
+          takeover_url: takeoverUrl,
+        };
+      }
       const approvedHandles = challengeRecord?.selectedHandles?.length
         ? challengeRecord.selectedHandles
         : challengeRecord?.selectedHandle?.trim()
@@ -650,9 +660,39 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       const approvedHandle = approvedHandles[0];
       const agentHandle = options?.accountHandle?.trim() || undefined;
 
-      // Never allow an agent to substitute a different account after the operator approved one.
-      if (suppliedChallengeId && approvedHandle && agentHandle && agentHandle !== approvedHandle) {
-        if (!approvedHandles.includes(agentHandle)) {
+      // Helper: combine secret policies across app + IdP destinations, always taking the stricter mode.
+      const stricterMode = (a: "block" | "ask" | "allow", b: "block" | "ask" | "allow") =>
+        a === "block" || b === "block" ? "block" : a === "ask" || b === "ask" ? "ask" : "allow";
+      const evaluateDestinationPolicy = (destOrigin: string) => {
+        if (destOrigin !== origin) {
+          const idpNav = this.policy.evaluateNavigation(clientId, safeId, destOrigin);
+          if (!idpNav.allowed) {
+            return { allowed: false as const, mode: "block" as const, reasonCode: idpNav.reasonCode };
+          }
+        }
+        const destSecret = this.policy.evaluateAgentSecretsSignIn
+          ? this.policy.evaluateAgentSecretsSignIn(clientId, safeId, destOrigin)
+          : { mode: "ask" as const, allowed: false, requiresApproval: true, reasonCode: "AGENT_SECRETS_CONSENT_REQUIRED", origin: destOrigin };
+        const effectiveMode = stricterMode(decision.mode, destSecret.mode);
+        if (effectiveMode === "block") {
+          return { allowed: false as const, mode: "block" as const, reasonCode: destSecret.mode === "block" ? destSecret.reasonCode : decision.reasonCode };
+        }
+        return { allowed: true as const, mode: effectiveMode, reasonCode: destSecret.reasonCode };
+      };
+
+      // Reject conflicting handle selection whenever a challenge was approved (single OR multi-account).
+      if (suppliedChallengeId) {
+        if (approvedHandles.length >= 2 && agentHandle) {
+          return {
+            status: "blocked",
+            challenge_id: null,
+            origin,
+            summary: "Cannot override a multi-account approval with a single account_handle.",
+            next_action: "Retry with only the approved challenge_id or request fresh consent.",
+            takeover_url: takeoverUrl,
+          };
+        }
+        if (approvedHandle && agentHandle && agentHandle !== approvedHandle) {
           return {
             status: "blocked",
             challenge_id: null,
@@ -665,7 +705,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
 
       // Daemon-side multi-account fan-out when operator explicitly approved >= 2 accounts on a multi_account challenge.
-      if (suppliedChallengeId && !agentHandle && approvedHandles.length >= 2) {
+      if (suppliedChallengeId && approvedHandles.length >= 2) {
         const resolvedFanOut = approvedHandles
           .map((handle) => resolveVaultBindingByHandle(this.homeDir, safeId, origin, handle, "login", vaultControls))
           .filter((b): b is NonNullable<typeof b> => b !== null);
@@ -679,7 +719,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             takeover_url: takeoverUrl,
           };
         }
-        // Verify every approved binding still matches the exact fingerprint captured at consent time.
+        // Validate every approved binding's fingerprint, navigation policy, AND secret policy before execution.
         for (const item of resolvedFanOut) {
           const expectedFp = challengeRecord?.bindingFingerprints?.[item.descriptor.account_handle];
           if (!expectedFp || expectedFp !== (item.fingerprint ?? "")) {
@@ -692,12 +732,13 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
               takeover_url: takeoverUrl,
             };
           }
-          if (item.origin !== origin && !this.policy.evaluateNavigation(clientId, safeId, item.origin).allowed) {
+          const destCheck = evaluateDestinationPolicy(item.origin);
+          if (!destCheck.allowed) {
             return {
               status: "blocked",
               challenge_id: null,
               origin: item.origin,
-              summary: `Destination IdP origin ${item.origin} is not authorized for this profile.`,
+              summary: `Destination origin ${item.origin} is blocked by policy (${destCheck.reasonCode}).`,
               next_action: "Grant access to the sign-in origin or use Take Over.",
               takeover_url: takeoverUrl,
             };
@@ -706,7 +747,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         const consumedFanOut = this.authChallenges.consume(suppliedChallengeId, {
           clientId,
           profileId: safeId,
-          origin,
+          origin: challengeRecord!.origin,
           kind: "sign_in",
           expectedHandle: resolvedFanOut[0]!.descriptor.account_handle,
           expectedFingerprint: resolvedFanOut[0]!.fingerprint ?? null,
@@ -769,10 +810,12 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
       if (!matchedBinding) {
         if (bindings.length >= 2 && !requestedHandle) {
+          const uniqueDestinations = [...new Set(bindings.map((b) => b.origin))];
+          const displayOrigin = uniqueDestinations.length === 1 ? uniqueDestinations[0]! : origin;
           const multiChallenge = this.authChallenges.create({
             clientId,
             profileId: safeId,
-            origin,
+            origin: displayOrigin,
             kind: "sign_in",
             portalKind: "account_select",
             accounts: bindings.map((b) => b.descriptor),
@@ -783,8 +826,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           return {
             status: "multi_account",
             challenge_id: multiChallenge.challengeId,
-            origin,
-            summary: `Multiple vault accounts (${bindings.length}) match ${origin}. Select one account_handle.`,
+            origin: displayOrigin,
+            summary: `Multiple vault accounts (${bindings.length}) match ${displayOrigin}. Select one account_handle.`,
             next_action: "Ask the user which account to use and call sign_in with account_handle.",
             takeover_url: takeoverUrl,
             accounts: bindings.map((b) => b.descriptor),
@@ -800,50 +843,38 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         };
       }
 
-      // If matched via first-party IdP fallback (e.g. photos.google.com -> accounts.google.com),
-      // verify navigation policy on the actual sign-in origin before proceeding.
-      if (matchedBinding.origin !== origin) {
-        const idpNav = this.policy.evaluateNavigation(clientId, safeId, matchedBinding.origin);
-        if (!idpNav.allowed) {
+      // Enforce BOTH navigation and secret policies on the actual destination origin (stricter wins).
+      const destCheck = evaluateDestinationPolicy(matchedBinding.origin);
+      if (!destCheck.allowed) {
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin: matchedBinding.origin,
+          summary: `Sign-in origin ${matchedBinding.origin} is blocked by policy (${destCheck.reasonCode}).`,
+          next_action: "Grant access to the sign-in origin or sign in via Take Over.",
+          takeover_url: takeoverUrl,
+        };
+      }
+
+      const mustAsk = destCheck.mode === "ask" || matchedBinding.requiresConfirmation === true;
+      if (suppliedChallengeId) {
+        // Always validate and atomically consume any supplied challenge once (even under Allow).
+        const challengeOriginAllowed =
+          challengeRecord!.origin === matchedBinding.origin || challengeRecord!.origin === origin;
+        if (!challengeOriginAllowed) {
           return {
             status: "blocked",
             challenge_id: null,
             origin: matchedBinding.origin,
-            summary: `Sign-in origin ${matchedBinding.origin} is not authorized (${idpNav.reasonCode}).`,
-            next_action: "Grant access to the sign-in origin or sign in via Take Over.",
+            summary: "Sign-in challenge origin does not match destination origin.",
+            next_action: "Request a fresh sign-in approval or complete sign-in via Take Over.",
             takeover_url: takeoverUrl,
-          };
-        }
-      }
-
-      const mustAsk = decision.mode === "ask" || matchedBinding.requiresConfirmation === true;
-      if (mustAsk) {
-        if (!suppliedChallengeId) {
-          const consent = this.authChallenges.create({
-            clientId,
-            profileId: safeId,
-            origin,
-            kind: "sign_in",
-            portalKind: "account_select",
-            accountHandle: matchedBinding.descriptor.account_handle,
-            bindingFingerprint: matchedBinding.fingerprint ?? null,
-            accounts: [matchedBinding.descriptor],
-            vaultName: matchedBinding.descriptor.vault,
-          });
-          return {
-            status: "consent_required",
-            challenge_id: consent.challengeId,
-            origin,
-            summary: `User approval required before signing in as ${matchedBinding.descriptor.label} on ${matchedBinding.origin}.`,
-            next_action: "Wait for one-shot user approval on this challenge_id, or use Take Over.",
-            takeover_url: takeoverUrl,
-            accounts: [matchedBinding.descriptor],
           };
         }
         const consumed = this.authChallenges.consume(suppliedChallengeId, {
           clientId,
           profileId: safeId,
-          origin,
+          origin: challengeRecord!.origin,
           kind: "sign_in",
           expectedHandle: matchedBinding.descriptor.account_handle,
           expectedFingerprint: matchedBinding.fingerprint ?? null,
@@ -852,12 +883,34 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           return {
             status: "blocked",
             challenge_id: null,
-            origin,
+            origin: matchedBinding.origin,
             summary: `Sign-in challenge could not be used (${consumed.reason}).`,
             next_action: "Request a fresh sign-in approval or complete sign-in via Take Over.",
             takeover_url: takeoverUrl,
           };
         }
+      } else if (mustAsk) {
+        // Present the actual IdP destination origin in consent so operators approve the exact fill target.
+        const consent = this.authChallenges.create({
+          clientId,
+          profileId: safeId,
+          origin: matchedBinding.origin,
+          kind: "sign_in",
+          portalKind: "account_select",
+          accountHandle: matchedBinding.descriptor.account_handle,
+          bindingFingerprint: matchedBinding.fingerprint ?? null,
+          accounts: [matchedBinding.descriptor],
+          vaultName: matchedBinding.descriptor.vault,
+        });
+        return {
+          status: "consent_required",
+          challenge_id: consent.challengeId,
+          origin: matchedBinding.origin,
+          summary: `User approval required before signing in as ${matchedBinding.descriptor.label} on ${matchedBinding.origin}.`,
+          next_action: "Wait for one-shot user approval on this challenge_id, or use Take Over.",
+          takeover_url: takeoverUrl,
+          accounts: [matchedBinding.descriptor],
+        };
       }
 
       const tab = await this.requireExistingClientTab(clientId, safeId);
@@ -921,6 +974,16 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       const vaultControls = this.store?.controls?.read().controls.vaults;
       const suppliedChallengeId = options?.challengeId?.trim();
       const challengeRecord = suppliedChallengeId ? this.authChallenges.get(suppliedChallengeId) : null;
+      if (suppliedChallengeId && !challengeRecord) {
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin,
+          summary: "Secret insertion challenge could not be used (CHALLENGE_NOT_FOUND).",
+          next_action: "Request a fresh approval or enter the secret via Take Over.",
+          takeover_url: takeoverUrl,
+        };
+      }
       const approvedSecretHandle =
         challengeRecord?.selectedHandle?.trim() || challengeRecord?.accountHandle?.trim() || undefined;
       const agentSecretHandle = secretHandle.trim();
@@ -981,29 +1044,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
 
       // Unbound flat vault-folder keys ALWAYS require 1-tap operator destination confirmation, even under Allow.
-      if (decision.mode === "ask" || binding.requiresConfirmation === true) {
-        if (!suppliedChallengeId) {
-          const consent = this.authChallenges.create({
-            clientId,
-            profileId: safeId,
-            origin,
-            kind: "insert_secret",
-            portalKind: "secret_insert",
-            accountHandle: binding.descriptor.account_handle,
-            bindingFingerprint: binding.fingerprint ?? null,
-            secretLabel: binding.descriptor.label,
-            vaultName: binding.descriptor.vault,
-          });
-          return {
-            status: "consent_required",
-            challenge_id: consent.challengeId,
-            origin,
-            summary: `User approval required before inserting "${binding.descriptor.label}" on ${origin}.`,
-            next_action: "Wait for one-shot user approval on this challenge_id, or use Take Over.",
-            takeover_url: takeoverUrl,
-            accounts: [binding.descriptor],
-          };
-        }
+      // Any supplied challenge_id is always validated and consumed once, even under Allow.
+      if (suppliedChallengeId) {
         const consumed = this.authChallenges.consume(suppliedChallengeId, {
           clientId,
           profileId: safeId,
@@ -1022,6 +1064,27 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             takeover_url: takeoverUrl,
           };
         }
+      } else if (decision.mode === "ask" || binding.requiresConfirmation === true) {
+        const consent = this.authChallenges.create({
+          clientId,
+          profileId: safeId,
+          origin,
+          kind: "insert_secret",
+          portalKind: "secret_insert",
+          accountHandle: binding.descriptor.account_handle,
+          bindingFingerprint: binding.fingerprint ?? null,
+          secretLabel: binding.descriptor.label,
+          vaultName: binding.descriptor.vault,
+        });
+        return {
+          status: "consent_required",
+          challenge_id: consent.challengeId,
+          origin,
+          summary: `User approval required before inserting "${binding.descriptor.label}" on ${origin}.`,
+          next_action: "Wait for one-shot user approval on this challenge_id, or use Take Over.",
+          takeover_url: takeoverUrl,
+          accounts: [binding.descriptor],
+        };
       }
 
       const tab = await this.requireExistingClientTab(clientId, safeId);
@@ -1212,7 +1275,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
   public async respondAuthChallenge(
     challengeId: string,
-    payload: { action?: string; code?: string; encryptedCode?: string; accountHandle?: string; accountHandles?: string[]; secretHandle?: string }
+    payload: { action?: string; code?: string; encryptedCode?: string; viaRelay?: boolean; accountHandle?: string; accountHandles?: string[]; secretHandle?: string }
   ): Promise<{ ok: boolean; status: string; challengeId: string }> {
     const action = typeof payload.action === "string" ? payload.action.trim() : "";
     if (!["approve", "deny", "cancel", "submit"].includes(action)) {
@@ -1231,9 +1294,19 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       return { ok: false, status: "invalid_action", challengeId };
     }
     if (existing.kind === "otp") {
-      let resolvedCode = typeof payload.code === "string" ? payload.code.trim() : "";
-      if (!resolvedCode && typeof payload.encryptedCode === "string" && payload.encryptedCode.trim()) {
-        const decrypted = await this.challengeE2ee.decrypt(payload.encryptedCode);
+      const rawCode = typeof payload.code === "string" ? payload.code.trim() : "";
+      const rawEncrypted = typeof payload.encryptedCode === "string" ? payload.encryptedCode.trim() : "";
+      // Reject mixed plaintext + ciphertext payloads unconditionally.
+      if (rawCode && rawEncrypted) {
+        return { ok: false, status: "invalid_otp_response", challengeId };
+      }
+      // Hosted Relay OTP submissions MUST use WebCrypto E2EE (plaintext allowed only on loopback).
+      if (payload.viaRelay && !rawEncrypted) {
+        return { ok: false, status: "e2ee_required", challengeId };
+      }
+      let resolvedCode = rawCode;
+      if (rawEncrypted) {
+        const decrypted = await this.challengeE2ee.decrypt(rawEncrypted);
         if (!decrypted) {
           return { ok: false, status: "invalid_e2ee_payload", challengeId };
         }

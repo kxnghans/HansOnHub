@@ -15,6 +15,7 @@ import {
 import {
   decodeQrFromRgba,
   executeHeuristicSignIn,
+  isSensitiveProvisioningQr,
   SignInChallengeRegistry,
   SignInCircuitBreaker,
 } from "../../../src/browser/local-login";
@@ -307,5 +308,92 @@ describe("beta.14 vault automation, IdP discovery, E2EE, and auth carryover", ()
     expect(outcome.sso_options).toEqual(["Continue with Google"]);
     // Circuit breaker must NOT trip when no credential was ever submitted.
     expect(breaker.isTripped("profile-1", "https://accounts.example.com")).toBe(false);
+  });
+
+  it("suppresses TOTP provisioning QR payloads/contexts and blocks HTTP destinations for folder secrets", async () => {
+    expect(isSensitiveProvisioningQr("otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP")).toBe(true);
+    expect(isSensitiveProvisioningQr("otpauth-migration://offline?data=abc")).toBe(true);
+    expect(isSensitiveProvisioningQr("https://example.com/enroll?secret=abc123")).toBe(true);
+    expect(isSensitiveProvisioningQr(null, "Scan this QR code with your authenticator app")).toBe(true);
+    expect(isSensitiveProvisioningQr("https://accounts.google.com/qr?token=session123", "Sign in on phone")).toBe(false);
+
+    // Verify HTTP destinations yield zero vault descriptors (HTTPS required).
+    const home = createTempHome();
+    writeFileSync(
+      path.join(home, "credential-providers.json"),
+      JSON.stringify({
+        providers: {
+          infisical: {
+            kind: "cli",
+            executable: process.execPath,
+            args: ["-e", "console.log('[]')"],
+            valuePath: [],
+          },
+        },
+        infisicalScope: {
+          projectId: "11111111-1111-4111-8111-111111111111",
+          environment: "dev",
+          folder: "/browser",
+        },
+        logins: [],
+      }),
+      "utf8",
+    );
+    expect(await listVaultAccountsAsync(home, "work", "http://example.com")).toEqual([]);
+  });
+
+  it("withholds sensitive provisioning QR images from challenges during executeHeuristicSignIn", async () => {
+    const fakePage = {
+      url: () => "https://accounts.example.com/2fa",
+      evaluate: async () => ({
+        originMatches: true,
+        blocker: "qr_required",
+        qrRawPayload: "otpauth://totp/App:user?secret=TOPSECRETSEED",
+        qrDataUrl: "data:image/png;base64,SENSITIVE_QR_IMAGE",
+        qrPixels: null,
+        bodyTextSample: "Set up two-factor authenticator app",
+        pushNumber: null,
+        hasUsername: false,
+        hasPassword: false,
+        hasOtp: false,
+        hasNextOrSubmit: false,
+        hasAccountChooser: false,
+        ssoOptions: [],
+        hasPasskeyFallback: false,
+      }),
+    } as unknown as Page;
+
+    const challenges = new SignInChallengeRegistry();
+    const outcome = await executeHeuristicSignIn({
+      page: fakePage,
+      binding: {
+        descriptor: {
+          account_handle: "acct-1",
+          vault: "local-vault",
+          label: "Alice",
+          username: "alice@example.com",
+          origin: "https://accounts.example.com",
+          kind: "login",
+        },
+        kind: "login",
+        origin: "https://accounts.example.com",
+        username: "alice@example.com",
+        secretKey: "k",
+        sources: [],
+      },
+      expectedOrigin: "https://accounts.example.com",
+      takeoverUrl: "https://hansonhub.dev/portal/takeover",
+      clientId: "client-1",
+      profileId: "profile-1",
+      challenges,
+      circuitBreaker: new SignInCircuitBreaker(),
+    });
+
+    expect(outcome.status).toBe("qr_required");
+    expect(outcome.challenge_id).toBeNull();
+    expect(outcome.qr_payload_url).toBeNull();
+    expect(challenges.listPending()).toHaveLength(0);
+    expect(JSON.stringify(outcome)).not.toContain("TOPSECRETSEED");
+    expect(JSON.stringify(outcome)).not.toContain("SENSITIVE_QR_IMAGE");
   });
 });

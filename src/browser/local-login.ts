@@ -514,6 +514,27 @@ export interface DetectedAuthWall {
   ssoOptions?: string[];
   /** True when a Passkey prompt also offers a visible "Try another way" / password fallback. */
   hasPasskeyFallback?: boolean;
+  /** True when a detected QR appears to be a sensitive TOTP/2FA provisioning seed and was suppressed. */
+  qrSuppressed?: boolean;
+}
+
+const SENSITIVE_QR_PAYLOAD_PATTERN =
+  /^(?:otpauth(?:-migration)?:|webauthn:|fido:)|[?&](?:secret|seed|private[_-]?key|recovery[_-]?key)=/i;
+const SENSITIVE_QR_CONTEXT_PATTERN =
+  /(?:scan|set\s*up|configure|add|link).{0,50}(?:authenticator\s+app|two-factor|2fa|totp|recovery\s+key|backup\s+code)/i;
+
+/** Return true if a QR payload or page context indicates a sensitive TOTP/seed provisioning QR. */
+export function isSensitiveProvisioningQr(
+  payload: string | null | undefined,
+  pageContextText?: string | null,
+): boolean {
+  if (payload && SENSITIVE_QR_PAYLOAD_PATTERN.test(payload.trim())) {
+    return true;
+  }
+  if (pageContextText && SENSITIVE_QR_CONTEXT_PATTERN.test(pageContextText)) {
+    return true;
+  }
+  return false;
 }
 
 /** Decode a QR payload strictly on the local host from bounded RGBA pixel data. */
@@ -549,6 +570,7 @@ export async function detectAuthWallHeuristics(
       origin: string,
     ): DetectedAuthWall & {
       qrPixels?: { width: number; height: number; data: number[] } | null;
+      bodyTextSample?: string;
     } => {
       const isVisible = (el: Element | null): el is HTMLElement => {
         if (!(el instanceof HTMLElement)) return false;
@@ -724,6 +746,7 @@ export async function detectAuthWallHeuristics(
         qrRawPayload,
         qrDataUrl,
         qrPixels,
+        bodyTextSample: bodyText,
         pushNumber,
         hasUsername,
         hasPassword,
@@ -743,11 +766,16 @@ export async function detectAuthWallHeuristics(
     decodedQrPayload = decodeQrFromRgba(raw.qrPixels.data, raw.qrPixels.width, raw.qrPixels.height);
   }
 
+  // Suppress TOTP/2FA provisioning QR images and sensitive payloads so seeds never transit Relay.
+  const qrSuppressed =
+    raw.blocker === "qr_required" && isSensitiveProvisioningQr(decodedQrPayload, raw.bodyTextSample);
+
   return {
     originMatches: raw.originMatches,
     blocker: raw.blocker,
-    qrRawPayload: decodedQrPayload,
-    qrDataUrl: raw.qrDataUrl,
+    qrRawPayload: qrSuppressed ? null : decodedQrPayload,
+    qrDataUrl: qrSuppressed ? null : raw.qrDataUrl,
+    qrSuppressed,
     pushNumber: raw.pushNumber,
     hasUsername: raw.hasUsername,
     hasPassword: raw.hasPassword,
@@ -1273,9 +1301,9 @@ export async function executeHeuristicSignIn(params: {
           };
           const normalized = targetEmail.trim().toLowerCase();
           if (normalized) {
-            const directCard = Array.from(
+            const directCards = Array.from(
               document.querySelectorAll("[data-identifier],[data-email]"),
-            ).find((el) => {
+            ).filter((el): el is HTMLElement => {
               if (!isVisible(el)) return false;
               const attr = (
                 el.getAttribute("data-identifier") ||
@@ -1286,18 +1314,29 @@ export async function executeHeuristicSignIn(params: {
                 .toLowerCase();
               return attr === normalized;
             });
-            if (directCard && directCard instanceof HTMLElement) {
-              directCard.click();
+            if (directCards.length === 1) {
+              directCards[0]!.click();
               return "clicked_account";
             }
-            const textCard = Array.from(
+            if (directCards.length > 1) {
+              return "ambiguous";
+            }
+            // Fallback: require an exact, unique email token match rather than substring matching.
+            const exactEmailPattern = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi;
+            const textCards = Array.from(
               document.querySelectorAll('li [role="link"],li button,[role="listitem"],[data-authuser]'),
-            ).find(
-              (el) => isVisible(el) && (el.textContent ?? "").toLowerCase().includes(normalized),
-            );
-            if (textCard && textCard instanceof HTMLElement) {
-              textCard.click();
+            ).filter((el): el is HTMLElement => {
+              if (!isVisible(el)) return false;
+              const tokens = (el.textContent ?? "").match(exactEmailPattern) ?? [];
+              const normalizedTokens = tokens.map((t) => t.toLowerCase());
+              return normalizedTokens.length === 1 && normalizedTokens[0] === normalized;
+            });
+            if (textCards.length === 1) {
+              textCards[0]!.click();
               return "clicked_account";
+            }
+            if (textCards.length > 1) {
+              return "ambiguous";
             }
           }
           const useAnother = Array.from(
@@ -1413,6 +1452,20 @@ export async function executeHeuristicSignIn(params: {
       };
     }
     if (activeWall.blocker === "qr_required") {
+      if (activeWall.qrSuppressed) {
+        return {
+          status: "qr_required",
+          challenge_id: null,
+          origin: expectedOrigin,
+          summary: "Sensitive authenticator provisioning QR detected and withheld from remote relay.",
+          next_action: "Complete authenticator setup directly on the host via Take Over.",
+          takeover_url: takeoverUrl,
+          qr_kind: "opaque",
+          qr_payload_url: null,
+          qr_trust: "unvetted",
+          destination_host: null,
+        };
+      }
       const qrMeta = classifyQrPayload(activeWall.qrRawPayload, expectedOrigin);
       const isUrlQr = qrMeta.qr_kind === "url" && Boolean(qrMeta.qr_payload_url);
       const qrChallenge = challenges.create({
@@ -2059,6 +2112,8 @@ export async function executeHeuristicSubmitOtp(params: {
       } catch {
         return false;
       }
+      // Mark OTP input as sensitive before filling so read_page and screenshots redact/mask it.
+      otpInput.setAttribute("data-hansonhub-secret-field", "1");
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
       if (setter) setter.call(otpInput, otp);
       else otpInput.value = otp;
@@ -2081,8 +2136,26 @@ export async function executeHeuristicSubmitOtp(params: {
     };
   }
 
+  const clearMarkedOtpFields = async (): Promise<void> => {
+    await page
+      .evaluate((origin: string) => {
+        if (document.location.origin !== origin) return;
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+        for (const el of Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))) {
+          if (el instanceof HTMLInputElement) {
+            if (setter) setter.call(el, "");
+            else el.value = "";
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+            el.dispatchEvent(new Event("change", { bubbles: true }));
+          }
+        }
+      }, expectedOrigin)
+      .catch(() => undefined);
+  };
+
   const postOtpWall = await detectAuthWallHeuristics(page, expectedOrigin).catch(() => null);
   if (!postOtpWall) {
+    await clearMarkedOtpFields();
     return {
       status: "blocked",
       challenge_id: null,
@@ -2097,6 +2170,20 @@ export async function executeHeuristicSubmitOtp(params: {
     wallOrigin: string,
   ): AgentAuthBlockerPayload | null => {
     if (activeWall.blocker === "qr_required") {
+      if (activeWall.qrSuppressed) {
+        return {
+          status: "qr_required",
+          challenge_id: null,
+          origin: wallOrigin,
+          summary: "Sensitive authenticator provisioning QR detected and withheld from remote relay.",
+          next_action: "Complete authenticator setup directly on the host via Take Over.",
+          takeover_url: takeoverUrl,
+          qr_kind: "opaque",
+          qr_payload_url: null,
+          qr_trust: "unvetted",
+          destination_host: null,
+        };
+      }
       const qrMeta = classifyQrPayload(activeWall.qrRawPayload, wallOrigin);
       const isUrlQr = qrMeta.qr_kind === "url" && Boolean(qrMeta.qr_payload_url);
       const qrChallenge =
@@ -2168,6 +2255,7 @@ export async function executeHeuristicSubmitOtp(params: {
     const blockerOutcome = buildPostOtpBlocker(postOtpWall, expectedOrigin);
     if (blockerOutcome) return blockerOutcome;
     if (postOtpWall.hasOtp || postOtpWall.hasPassword || postOtpWall.hasUsername || postOtpWall.blocker !== null) {
+      await clearMarkedOtpFields();
       return {
         status: "blocked",
         challenge_id: null,

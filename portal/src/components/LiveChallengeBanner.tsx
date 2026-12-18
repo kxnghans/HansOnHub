@@ -125,6 +125,14 @@ function ChallengeCard({
             if (cleanCode.length >= 4) {
               void (async () => {
                 const encryptedCode = await encryptChallengeSecret(challenge.e2eePublicKey, cleanCode);
+                if (adapter.mode === "cloud") {
+                  if (!encryptedCode) {
+                    setError("End-to-end encryption unavailable for this device. Refresh or use Take Over.");
+                    return;
+                  }
+                  await respond({ decision: "submit", encryptedCode });
+                  return;
+                }
                 await respond(
                   encryptedCode
                     ? { decision: "submit", encryptedCode }
@@ -195,7 +203,7 @@ function ChallengeCard({
         </div>
         <div className="needs-you-meta-line">
           <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
-          <span className="mono">{formatHost(challenge.domain)}</span>
+          <span className="mono">{challenge.origin || formatHost(challenge.domain)}</span>
         </div>
 
         <div className="needs-you-vault-groups">
@@ -249,11 +257,11 @@ function ChallengeCard({
             className="btn-primary btn-sm"
             disabled={busy || selectedAccounts.length === 0}
             onClick={() =>
-              void respond({
-                decision: "approve",
-                selectedIds: selectedAccounts,
-                selectedId: selectedAccounts[0],
-              })
+              void respond(
+                multi
+                  ? { decision: "approve", selectedIds: selectedAccounts }
+                  : { decision: "approve", selectedId: selectedAccounts[0] },
+              )
             }
           >
             {selectedAccounts.length > 0 ? `Sign in (${selectedAccounts.length})` : "Sign in"}
@@ -281,7 +289,7 @@ function ChallengeCard({
         </div>
         <div className="needs-you-meta-line">
           <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
-          <span className="mono">{formatHost(challenge.domain)}</span>
+          <span className="mono">{challenge.origin || formatHost(challenge.domain)}</span>
           {challenge.vaultName && (
             <>
               <span className="needs-you-vdivider" aria-hidden="true" />
@@ -339,7 +347,7 @@ function ChallengeCard({
         </div>
         <div className="needs-you-meta-line">
           <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
-          <span className="mono">{formatHost(challenge.domain)}</span>
+          <span className="mono">{challenge.origin || formatHost(challenge.domain)}</span>
         </div>
 
         <div className="needs-you-vault-groups">

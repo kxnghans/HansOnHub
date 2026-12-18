@@ -850,6 +850,8 @@ function loadOriginBoundEntries(
   } catch {
     return [];
   }
+  // All origin-bound credential lookups require HTTPS destinations.
+  if (!canonicalOrigin.startsWith("https://")) return [];
 
   const idpOrigins = resolveIdpOriginsForOrigin(canonicalOrigin);
   const results: ResolvedVaultBinding[] = [];
@@ -1147,6 +1149,8 @@ async function loadScopedVaultFolderBindings(
   } catch {
     return [];
   }
+  // Scoped vault-folder secrets are restricted strictly to HTTPS destinations.
+  if (!canonicalOrigin.startsWith("https://")) return [];
   let data: z.infer<typeof config>;
   try {
     data = config.parse(JSON.parse(readFileSync(path.join(home, "credential-providers.json"), "utf8")));
