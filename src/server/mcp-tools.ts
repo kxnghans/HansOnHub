@@ -423,14 +423,26 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
             continue;
           }
           const explicitOrigins = grouped.get(profileId) ?? [];
-          const hasWildcardRead = hasOptOutAccess(profile) ||
+          const optOutActive = hasOptOutAccess(profile);
+          const hasWildcardRead = optOutActive ||
             (!store.controls && !profile.isProtected && profile.browseMode === "open_browsing" &&
               store.getDefaultActionRules?.().read !== "block" && explicitOrigins.some((item) => item.readAllowed));
+
+          // Report honest interactMode for opt-out wildcard access so agents see Write/Submit policy accurately.
+          const wildcardInteractMode = (() => {
+            if (!optOutActive || !store.controls) return "deny";
+            const resolved = resolveControls(store.controls.read().controls, {
+              profileId: profile.id,
+              clientId,
+            });
+            if (!resolved.write) return "deny";
+            return resolved.submitAndDelete ? "allow" : "approve";
+          })();
 
           const allowedOrigins = hasWildcardRead
             ? [
                 ...explicitOrigins,
-                { origin: "*", readAllowed: true, interactMode: "deny" },
+                { origin: "*", readAllowed: true, interactMode: wildcardInteractMode },
               ]
             : explicitOrigins;
 
@@ -1326,6 +1338,53 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           clientId,
           profileId: targetProfile || null,
           action: "mcp.set_viewport",
+          origin: null,
+        });
+      }
+    }
+  ));
+
+  // Policy-guarded profile browser restart/visibility switch (sole-holder only)
+  catalog.set("restart_profile", server.registerTool(
+    "restart_profile",
+    {
+      title: "Restart Profile Browser",
+      description:
+        "Restart, stop, or switch a managed profile browser between headed (visible) and headless (background) mode when this client is the sole active holder (no other clients, queued ops, or operator tabs) and Hub Controls permit it.",
+      inputSchema: {
+        profile: SafeIdentifierSchema.optional(),
+        profileId: SafeIdentifierSchema.optional(),
+        mode: z.enum(["headed", "headless", "restart", "stop"]).optional(),
+      },
+    },
+    async (args) => {
+      const targetProfile = (args.profile ?? args.profileId ?? "").trim();
+      try {
+        if (!targetProfile) {
+          throw new HansonError("VALIDATION_ERROR", "profile is required");
+        }
+        const { profile } = assertProfileVisible(targetProfile, false);
+        if (!browser.restartProfileForClient) {
+          throw new HansonError("INTERNAL_ERROR", "Profile restart is unavailable on this runtime");
+        }
+        const mode = args.mode ?? "restart";
+        const result = await browser.restartProfileForClient(clientId, profile.id, { mode });
+        store.appendAudit({
+          clientId,
+          profileId: profile.id,
+          action: "mcp.restart_profile",
+          origin: null,
+          decision: "allow",
+          reasonCode: result.mode.toUpperCase(),
+        });
+        return jsonTextResult(result);
+      } catch (err) {
+        return handleToolError({
+          err,
+          store,
+          clientId,
+          profileId: targetProfile || null,
+          action: "mcp.restart_profile",
           origin: null,
         });
       }

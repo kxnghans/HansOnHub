@@ -534,6 +534,8 @@ export interface DetectedAuthWall {
   hasPasskeyFallback?: boolean;
   /** True when a detected QR appears to be a sensitive TOTP/2FA provisioning seed and was suppressed. */
   qrSuppressed?: boolean;
+  /** True when the IdP explicitly rejected automated/headless sign-in (e.g. Google /v3/signin/rejected). */
+  hasHeadlessRejection?: boolean;
 }
 
 const SENSITIVE_QR_PAYLOAD_PATTERN =
@@ -617,7 +619,26 @@ export async function detectAuthWallHeuristics(
 
       const hasPasskey = Array.from(
         document.querySelectorAll('input[autocomplete~="webauthn" i],[data-webauthn]'),
-      ).some(isVisible);
+      ).some((el) => {
+        if (!isVisible(el)) return false;
+        if (el.hasAttribute("data-webauthn")) return true;
+        // Conditional WebAuthn mediation on an ordinary email/username/password input (e.g. Google's
+        // `autocomplete="username webauthn"` or `current-password webauthn`) is optional autofill,
+        // not a mandatory passkey wall.
+        if (el instanceof HTMLInputElement) {
+          const tokens = (el.getAttribute("autocomplete") ?? "").toLowerCase().split(/\s+/);
+          const isConditionalCredentialField =
+            el.type === "email" ||
+            el.type === "password" ||
+            tokens.includes("username") ||
+            tokens.includes("email") ||
+            tokens.includes("current-password");
+          if (isConditionalCredentialField && !el.disabled && !el.readOnly) {
+            return false;
+          }
+        }
+        return true;
+      });
 
       const hasPasskeyFallback =
         hasPasskey &&
@@ -683,7 +704,8 @@ export async function detectAuthWallHeuristics(
       ).find(isVisible);
       const hasPush =
         Boolean(pushEl) ||
-        /approve\s+(?:this\s+)?sign[\s-]?in\s+on\s+your|check\s+your\s+(?:phone|authenticator\s+app)\s+to\s+approve|push\s+notification\s+sent/i.test(
+        /\/challenge\/dp\b/i.test(document.location.pathname) ||
+        /approve\s+(?:this\s+)?sign[\s-]?in\s+on\s+your|check\s+your\s+(?:phone|device|authenticator\s+app)|push\s+notification\s+sent|sent\s+a\s+notification\s+to\s+your/i.test(
           bodyText,
         );
       let pushNumber: string | null = null;
@@ -693,8 +715,17 @@ export async function detectAuthWallHeuristics(
         if (attrNum && /^\d{1,4}$/.test(attrNum.trim())) {
           pushNumber = attrNum.trim();
         } else {
-          const matchNum = /(?:tap|enter|match|number)\s+(?:the\s+number\s+)?(\d{2,3})\b/i.exec(bodyText);
-          if (matchNum?.[1]) pushNumber = matchNum[1];
+          const sampEl = Array.from(document.querySelectorAll("samp,[data-challengetype] span,strong")).find(
+            (el) => isVisible(el) && /^\d{1,3}$/.test((el.textContent ?? "").trim()),
+          );
+          if (sampEl) {
+            pushNumber = (sampEl.textContent ?? "").trim();
+          } else {
+            const matchNum =
+              /(?:tap|enter|match|number)\s+(?:the\s+number\s+)?(\d{1,3})\b/i.exec(bodyText) ??
+              /\n(\d{1,3})\n\s*check\s+your\s+(?:device|phone)/i.exec(bodyText);
+            if (matchNum?.[1]) pushNumber = matchNum[1];
+          }
         }
       }
 
@@ -746,9 +777,13 @@ export async function detectAuthWallHeuristics(
         return /^(next|continue|sign in|log in|verify|submit)$/i.test(text);
       });
 
+      const hasHeadlessRejection =
+        /\/signin\/rejected\b/i.test(document.location.pathname) ||
+        /this browser or app may not be secure/i.test(bodyText);
+
       const blocker = hasCaptcha
         ? "captcha_required"
-        : hasPasskey
+        : hasPasskey && !hasPassword
           ? "passkey_required"
           : qrEl
             ? "qr_required"
@@ -782,6 +817,7 @@ export async function detectAuthWallHeuristics(
         hasAccountChooser,
         ssoOptions,
         hasPasskeyFallback,
+        hasHeadlessRejection,
       };
     },
     expectedOrigin,
@@ -811,6 +847,7 @@ export async function detectAuthWallHeuristics(
     hasAccountChooser: raw.hasAccountChooser,
     ssoOptions: raw.ssoOptions,
     hasPasskeyFallback: raw.hasPasskeyFallback,
+    hasHeadlessRejection: raw.hasHeadlessRejection,
   };
 }
 
@@ -1441,6 +1478,17 @@ export async function executeHeuristicSignIn(params: {
 
   // Avoid tripping the 1-try circuit breaker when no login input fields or blockers exist on the page.
   if (!wall.blocker && !wall.hasUsername && !wall.hasPassword) {
+    if (wall.hasHeadlessRejection) {
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary: "Identity provider rejected automated sign-in (headless/browser security check).",
+        next_action: "Relaunch this profile in headed mode or complete sign-in via Take Over.",
+        takeover_url: takeoverUrl,
+        headless_rejected: true,
+      };
+    }
     return {
       status: "blocked",
       challenge_id: null,
@@ -1538,9 +1586,14 @@ export async function executeHeuristicSignIn(params: {
         status: "push_approval_required",
         challenge_id: pushChallenge.challengeId,
         origin: expectedOrigin,
-        summary: "Push approval required on your trusted device.",
-        next_action: "Approve the push notification on your device, then resume.",
+        summary: activeWall.pushNumber
+          ? `Push approval required on your trusted device (tap ${activeWall.pushNumber}).`
+          : "Push approval required on your trusted device.",
+        next_action: activeWall.pushNumber
+          ? `Approve the push notification on your device by tapping ${activeWall.pushNumber}, then resume.`
+          : "Approve the push notification on your device, then resume.",
         takeover_url: takeoverUrl,
+        ...(activeWall.pushNumber ? { challenge_number: activeWall.pushNumber } : {}),
       };
     }
     return null;
@@ -1694,25 +1747,29 @@ export async function executeHeuristicSignIn(params: {
       const uEl = Array.from(document.querySelectorAll(uSel)).find(isVisible) ?? null;
       const pEl = Array.from(document.querySelectorAll(pSel)).find(isVisible) ?? null;
 
+      const findSubmitButton = (inputEl: HTMLInputElement): HTMLElement | null => {
+        if (submitSel) return document.querySelector(submitSel) as HTMLElement | null;
+        return (
+          inputEl.form?.querySelector('button[type="submit"],input[type="submit"]') ??
+          Array.from(document.querySelectorAll("button")).find((b) => {
+            if (b.disabled || !b.getClientRects().length) return false;
+            return /^(next|continue|sign in|log in|submit)$/i.test((b.textContent ?? "").trim());
+          }) ??
+          null
+        ) as HTMLElement | null;
+      };
+
       if (uEl && pEl) {
-        const btn = (submitSel
-          ? document.querySelector(submitSel)
-          : pEl.form?.querySelector('button[type="submit"],input[type="submit"]')) as
-          | HTMLElement
-          | null;
+        const btn = findSubmitButton(pEl);
         if (!sameOriginForm(pEl, btn)) return "origin_mismatch";
         if (uVal) setNative(uEl, uVal);
+        pEl.setAttribute("data-hansonhub-secret-field", "1");
         setNative(pEl, pVal);
         if (btn) btn.click();
         return "submitted_combined";
       }
       if (uEl && !pEl) {
-        const nextBtn = (submitSel
-          ? document.querySelector(submitSel)
-          : uEl.form?.querySelector('button[type="submit"],input[type="submit"]') ??
-            Array.from(document.querySelectorAll("button")).find((b) =>
-              /^(next|continue)$/i.test((b.textContent ?? "").trim()),
-            )) as HTMLElement | null;
+        const nextBtn = findSubmitButton(uEl);
         if (!sameOriginForm(uEl, nextBtn)) return "origin_mismatch";
         if (uVal) setNative(uEl, uVal);
         if (nextBtn) {
@@ -1722,12 +1779,9 @@ export async function executeHeuristicSignIn(params: {
         return "missing_next";
       }
       if (!uEl && pEl) {
-        const btn = (submitSel
-          ? document.querySelector(submitSel)
-          : pEl.form?.querySelector('button[type="submit"],input[type="submit"]')) as
-          | HTMLElement
-          | null;
+        const btn = findSubmitButton(pEl);
         if (!sameOriginForm(pEl, btn)) return "origin_mismatch";
+        pEl.setAttribute("data-hansonhub-secret-field", "1");
         setNative(pEl, pVal);
         if (btn) btn.click();
         return "submitted_password_only";
@@ -1753,6 +1807,24 @@ export async function executeHeuristicSignIn(params: {
       .then(() => true)
       .catch(() => false);
     if (!passVisible) {
+      const step1Post = await detectAuthWallHeuristics(page, expectedOrigin).catch(() => null);
+      if (step1Post?.originMatches) {
+        const step1Blocker = buildBlockerOutcome(step1Post);
+        if (step1Blocker) return step1Blocker;
+        if (step1Post.hasHeadlessRejection) {
+          // No password was submitted; clear the 1-try reservation so an automatic headed step-up can run once.
+          circuitBreaker.reset(profileId, expectedOrigin);
+          return {
+            status: "blocked",
+            challenge_id: null,
+            origin: expectedOrigin,
+            summary: "Identity provider rejected automated sign-in (headless/browser security check).",
+            next_action: "Relaunch this profile in headed mode or complete sign-in via Take Over.",
+            takeover_url: takeoverUrl,
+            headless_rejected: true,
+          };
+        }
+      }
       return {
         status: "blocked",
         challenge_id: null,
@@ -1785,7 +1857,11 @@ export async function executeHeuristicSignIn(params: {
         if (!pEl) return false;
         const btn = (submitSel
           ? document.querySelector(submitSel)
-          : pEl.form?.querySelector('button[type="submit"],input[type="submit"]')) as
+          : pEl.form?.querySelector('button[type="submit"],input[type="submit"]') ??
+            Array.from(document.querySelectorAll("button")).find((b) => {
+              if (b.disabled || !b.getClientRects().length) return false;
+              return /^(next|continue|sign in|log in|submit)$/i.test((b.textContent ?? "").trim());
+            })) as
           | HTMLElement
           | null;
         try {
@@ -1803,6 +1879,7 @@ export async function executeHeuristicSignIn(params: {
         } catch {
           return false;
         }
+        pEl.setAttribute("data-hansonhub-secret-field", "1");
         const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
         if (setter) setter.call(pEl, pVal);
         else pEl.value = pVal;
@@ -1844,6 +1921,20 @@ export async function executeHeuristicSignIn(params: {
       takeover_url: takeoverUrl,
     };
   }
+
+  // Allow brief navigation/SPA transition after submitting credentials before inspecting postWall.
+  const preSubmitUrl = page.url();
+  await Promise.race([
+    page.waitForURL((u) => u.href !== preSubmitUrl, { timeout: 3500 }).catch(() => undefined),
+    page
+      .locator(
+        'input[autocomplete~="one-time-code" i],[data-push-approval],[data-challenge-number],iframe[src*="captcha" i]',
+      )
+      .first()
+      .waitFor({ state: "visible", timeout: 3500 })
+      .catch(() => undefined),
+    new Promise((resolve) => setTimeout(resolve, 1200)),
+  ]);
 
   // Post-submit verification: route QR/push/CAPTCHA/passkey/OTP blockers and only reset breaker on verified auth.
   const postWall = await detectAuthWallHeuristics(page, expectedOrigin).catch(() => null);

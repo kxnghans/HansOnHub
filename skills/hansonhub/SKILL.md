@@ -18,7 +18,7 @@ Operate authenticated websites through the operator's running Chromium profiles 
 
 Identify which operating context applies before acting:
 
-- **Connected MCP client:** HansOnHub MCP tools (`list_profiles`, `session_status`, `navigate`, `read_page`, `screenshot`, `set_viewport`, `interact`, `list_vault_accounts`, `sign_in`, `insert_secret`, `submit_otp`) are available locally (`http://127.0.0.1:4321/mcp` or stdio), via BYO tunnel, or via universal OAuth (`https://relay.hansonhub.dev/mcp`).
+- **Connected MCP client:** HansOnHub MCP tools (`list_profiles`, `session_status`, `restart_profile`, `navigate`, `read_page`, `screenshot`, `set_viewport`, `interact`, `list_vault_accounts`, `sign_in`, `insert_secret`, `submit_otp`) are available locally (`http://127.0.0.1:4321/mcp` or stdio), via BYO tunnel, or via universal OAuth (`https://relay.hansonhub.dev/mcp`). Use `restart_profile(profile, mode: "headed" | "headless" | "restart" | "stop")` when you are the sole holder of a profile and need a visible browser for sign-in or a clean restart/stop (the daemon enforces sole ownership and Hub visibility policy automatically).
 - **Fresh host or broken setup:** No HansOnHub MCP tools are reachable yet, or CLI/daemon health checks fail. Use the `hansonhub` CLI (requires Bun >=1.2.0 and Chromium, Chrome, or Edge).
 - **Operator handoffs:** Whenever an action hits `APPROVAL_REQUIRED`, `ORIGIN_NOT_ALLOWED`, `needs_reauth`, `SSO_REDIRECT_NEEDS_REAUTH`, or `NODES_PAUSED`, pause and report the exact profile, origin, and action needed to the operator (or parent agent in headless runs) instead of retrying in a loop.
 

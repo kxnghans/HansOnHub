@@ -930,8 +930,9 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         };
       }
 
-      const tab = await this.requireExistingClientTab(clientId, safeId);
-      const result = await executeHeuristicSignIn({
+      let tab = await this.requireExistingClientTab(clientId, safeId);
+      const initialSignInUrl = tab.page.url();
+      let result = await executeHeuristicSignIn({
         page: tab.page,
         binding: matchedBinding,
         expectedOrigin: matchedBinding.origin,
@@ -941,6 +942,37 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         challenges: this.authChallenges,
         circuitBreaker: this.signInBreaker,
       });
+
+      // Under `Auto` visibility, automatically step up from headless to a visible window once
+      // when an IdP rejects headless sign-in (e.g. Google /v3/signin/rejected) and no other client/operator shares the profile.
+      if (result.headless_rejected) {
+        const headedTab = await this.tryAutoHeadedFallback(clientId, safeId, {
+          origin: matchedBinding.origin,
+          blocked: true,
+        });
+        if (headedTab) {
+          tab = headedTab;
+          const retryUrl = matchedBinding.loginUrl ?? initialSignInUrl;
+          try {
+            if (retryUrl && retryUrl.startsWith("https://")) {
+              await navigatePage({ tab, policy: this.policy, url: retryUrl });
+            }
+          } catch {
+            // Fall through to executeHeuristicSignIn which verifies exact bound origin.
+          }
+          result = await executeHeuristicSignIn({
+            page: tab.page,
+            binding: matchedBinding,
+            expectedOrigin: matchedBinding.origin,
+            takeoverUrl,
+            clientId,
+            profileId: safeId,
+            challenges: this.authChallenges,
+            circuitBreaker: this.signInBreaker,
+          });
+        }
+      }
+
       if (result.status === "signed_in") {
         this.keepAlive.markSignedIn(safeId, matchedBinding.origin);
         this.authChallenges.clearPassiveByOrigin(safeId, matchedBinding.origin);
@@ -1638,14 +1670,228 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return headlessPref ? "auto" : "off";
   }
 
+  /**
+   * Policy-guarded agentic profile browser restart/visibility switch (`headed` | `headless` | `restart` | `stop`).
+   * Succeeds ONLY when this client is the sole active holder (no other client tabs/queues, no operator tabs/popups)
+   * and Hub Controls (`runInBackground`, `autoLaunchBrowser`, `isProtected`, `unmanaged`, `paused`) allow it.
+   */
+  public async restartProfileForClient(
+    clientId: string,
+    profileId: string,
+    options?: { mode?: "headed" | "headless" | "restart" | "stop" }
+  ): Promise<{
+    profileId: string;
+    mode: "headed" | "headless" | "stopped";
+    headless: boolean | null;
+    restarted: boolean;
+    message: string;
+  }> {
+    const safeId = assertSafeProfileId(profileId);
+    const requestedMode = options?.mode ?? "restart";
+
+    return this.enqueueClientOp(safeId, clientId, async () => {
+      if (this.store?.getPaused()) {
+        throw new HansonError("PROFILE_PAUSED", "Node is paused; cannot restart profile browser.");
+      }
+      const storedProfile = this.store?.getProfile(safeId);
+      if (!storedProfile) {
+        throw new HansonError("PROFILE_NOT_FOUND", `Profile "${safeId}" not found.`);
+      }
+      if (storedProfile.isProtected) {
+        throw new HansonError("FORBIDDEN", "Protected profiles cannot be restarted by agents.");
+      }
+      if (storedProfile.unmanaged) {
+        throw new HansonError("BROWSER_UNAVAILABLE", "Unmanaged attached browsers cannot be restarted by agents.");
+      }
+      if (this.store?.recovery?.state(safeId).paused || this.takeoverSessions.isActive(safeId)) {
+        throw new HansonError("PROFILE_PAUSED", "Profile is paused or in active operator takeover.");
+      }
+      if (this.profileRestarts.has(safeId)) {
+        throw new HansonError("TAB_OWNERSHIP_VIOLATION", "Profile restart is already in progress.");
+      }
+
+      const handle = this.launcher.getAttachedHandle(safeId);
+      const isBlankStartup = (pageUrl: string) =>
+        pageUrl === "about:blank" || pageUrl.startsWith("chrome://newtab");
+
+      // Enforce sole-ownership: never disrupt another client, queued work, or an operator's manual tab/popup.
+      if (this.tabs.hasOtherActiveClients(safeId, clientId)) {
+        throw new HansonError(
+          "TAB_OWNERSHIP_VIOLATION",
+          "Another MCP client currently holds an active tab on this profile.",
+        );
+      }
+      const ownQueueKey = `${safeId}:${clientId}`;
+      for (const key of this.opQueues.keys()) {
+        if (key.startsWith(`${safeId}:`) && key !== ownQueueKey) {
+          throw new HansonError(
+            "TAB_OWNERSHIP_VIOLATION",
+            "Another client operation is currently queued on this profile.",
+          );
+        }
+      }
+      if (handle) {
+        const ownTab = this.tabs.getExistingTab(safeId, clientId);
+        const hasForeignTab = handle.context.pages().some(
+          (page) =>
+            !page.isClosed() &&
+            page !== ownTab?.page &&
+            !(page === handle.startupPage && isBlankStartup(page.url())),
+        );
+        if (hasForeignTab) {
+          throw new HansonError(
+            "TAB_OWNERSHIP_VIOLATION",
+            "An operator tab or extra popup is open in this profile; cannot restart automatically.",
+          );
+        }
+      }
+
+      if (requestedMode === "stop") {
+        if (!handle) {
+          return {
+            profileId: safeId,
+            mode: "stopped",
+            headless: null,
+            restarted: false,
+            message: `Profile "${safeId}" is already stopped.`,
+          };
+        }
+        let releaseStop!: () => void;
+        const stopBarrier = new Promise<void>((resolve) => {
+          releaseStop = resolve;
+        });
+        this.profileRestarts.set(safeId, stopBarrier);
+        try {
+          const stopped = await this.stopProfileBrowser(safeId);
+          if (!stopped) {
+            throw new HansonError("BROWSER_UNAVAILABLE", `Unable to stop browser for profile "${safeId}".`);
+          }
+          return {
+            profileId: safeId,
+            mode: "stopped",
+            headless: null,
+            restarted: true,
+            message: `Stopped profile "${safeId}" cleanly.`,
+          };
+        } finally {
+          if (this.profileRestarts.get(safeId) === stopBarrier) {
+            this.profileRestarts.delete(safeId);
+          }
+          releaseStop();
+        }
+      }
+
+      // Enforce Hub visibility & auto-launch policies before relaunching.
+      const bgMode = this.resolveRunInBackgroundMode(safeId, storedProfile);
+      const controlsSnapshot = this.store?.controls?.read().controls;
+      const autoLaunchMode = controlsSnapshot
+        ? resolveControls(controlsSnapshot, { profileId: safeId, clientId }).autoLaunchBrowser
+        : storedProfile.autoLaunch
+          ? "allow"
+          : "block";
+
+      if (!handle && autoLaunchMode !== "allow") {
+        throw new HansonError(
+          "FORBIDDEN",
+          `Auto-launch is set to "${autoLaunchMode}" for profile "${safeId}".`,
+        );
+      }
+
+      const targetHeadless =
+        requestedMode === "headed"
+          ? false
+          : requestedMode === "headless"
+            ? true
+            : handle
+              ? handle.state.headless
+              : bgMode !== "off";
+
+      if (!targetHeadless && bgMode === "on") {
+        throw new HansonError(
+          "FORBIDDEN",
+          `Run in background is locked to "on" (headless-only) for profile "${safeId}".`,
+        );
+      }
+      if (targetHeadless && bgMode === "off") {
+        throw new HansonError(
+          "FORBIDDEN",
+          `Run in background is locked to "off" (headed-only) for profile "${safeId}".`,
+        );
+      }
+      if (!targetHeadless) {
+        if (
+          process.env.HANSONHUB_HEADLESS === "1" ||
+          (process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY)
+        ) {
+          throw new HansonError(
+            "BROWSER_UNAVAILABLE",
+            "Headed browser mode is unavailable on this host (no display server).",
+          );
+        }
+      }
+
+      // Already running in the exact requested mode (unless explicit "restart" was asked).
+      if (handle && requestedMode !== "restart" && handle.state.headless === targetHeadless) {
+        return {
+          profileId: safeId,
+          mode: targetHeadless ? "headless" : "headed",
+          headless: targetHeadless,
+          restarted: false,
+          message: `Profile "${safeId}" is already running in ${targetHeadless ? "headless" : "headed"} mode.`,
+        };
+      }
+
+      let releaseRestart!: () => void;
+      const restartBarrier = new Promise<void>((resolve) => {
+        releaseRestart = resolve;
+      });
+      this.profileRestarts.set(safeId, restartBarrier);
+      try {
+        if (handle) {
+          const stopped = await this.stopProfileBrowser(safeId);
+          if (!stopped) {
+            throw new HansonError("BROWSER_UNAVAILABLE", `Unable to stop browser for profile "${safeId}".`);
+          }
+        }
+        const launched = await this.launchProfile(safeId, { headless: targetHeadless });
+        if (launched.headless !== targetHeadless) {
+          throw new HansonError(
+            "BROWSER_UNAVAILABLE",
+            `Unable to launch profile "${safeId}" in ${targetHeadless ? "headless" : "headed"} mode.`,
+          );
+        }
+        return {
+          profileId: safeId,
+          mode: launched.headless ? "headless" : "headed",
+          headless: launched.headless,
+          restarted: true,
+          message: `Restarted profile "${safeId}" in ${launched.headless ? "headless" : "headed"} mode.`,
+        };
+      } finally {
+        if (this.profileRestarts.get(safeId) === restartBarrier) {
+          this.profileRestarts.delete(safeId);
+        }
+        releaseRestart();
+      }
+    });
+  }
+
   private async isHeadlessBlock(tab: OwnedClientTab, blocked: boolean): Promise<boolean> {
     if (!this.launcher.getAttachedHandle(tab.profileId)?.state.headless) return false;
     try {
       // OTP takes precedence over title, HTTP status and empty-DOM signals on mixed challenge pages.
       return await tab.page.evaluate((otherSignal) => {
         if (document.querySelector('input[autocomplete~="one-time-code" i]')) return false;
-        return otherSignal || !!document.querySelector(
-          'iframe[src*="captcha" i],[data-sitekey],#challenge-running,#cf-challenge-running,.cf-turnstile'
+        const bodyText = (document.body?.innerText ?? "").slice(0, 2000);
+        const idpRejected =
+          /\/signin\/rejected\b/i.test(document.location.pathname) ||
+          /this browser or app may not be secure/i.test(bodyText);
+        return (
+          otherSignal ||
+          idpRejected ||
+          !!document.querySelector(
+            'iframe[src*="captcha" i],[data-sitekey],#challenge-running,#cf-challenge-running,.cf-turnstile'
+          )
         );
       }, blocked);
     } catch {
@@ -1657,8 +1903,11 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     if (result.httpStatus === 429) {
       return true;
     }
+    if (/\/signin\/rejected\b/i.test(result.url)) {
+      return true;
+    }
     if (
-      /just a moment|attention required|verify you are human|robot or human|security check|captcha/i.test(
+      /just a moment|attention required|verify you are human|robot or human|security check|captcha|couldn.?t sign you in/i.test(
         result.title
       )
     ) {
@@ -1707,7 +1956,9 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     // Preserve manually opened operator tabs and any popups owned outside this client's single main tab.
     const ownTab = this.tabs.getExistingTab(profileId, clientId);
     if (!ownTab || handle.context.pages().some(page =>
-      !page.isClosed() && page !== ownTab.page && !(page === handle.startupPage && page.url() === "about:blank")
+      !page.isClosed() &&
+      page !== ownTab.page &&
+      !(page === handle.startupPage && (page.url() === "about:blank" || page.url().startsWith("chrome://newtab")))
     )) return null;
     const ownQueueKey = `${profileId}:${clientId}`;
     for (const key of this.opQueues.keys()) {

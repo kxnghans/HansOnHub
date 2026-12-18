@@ -345,6 +345,18 @@ export interface IBrowserRuntime {
     profileId: string,
     options: SetViewportOptions
   ): Promise<SetViewportResult>;
+  /** Policy-guarded profile browser restart/visibility switch when the caller is the sole active holder. */
+  restartProfileForClient?(
+    clientId: string,
+    profileId: string,
+    options?: { mode?: "headed" | "headless" | "restart" | "stop" }
+  ): Promise<{
+    profileId: string;
+    mode: "headed" | "headless" | "stopped";
+    headless: boolean | null;
+    restarted: boolean;
+    message: string;
+  }>;
   /** Lazy on-demand screenshot captured ONLY when operator taps Review on a pending Ask approval. */
   captureApprovalReviewScreenshot?(
     clientId: string,
