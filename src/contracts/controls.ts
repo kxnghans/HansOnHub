@@ -46,6 +46,24 @@ export const flags = z.object({
 });
 
 const scope = flags.partial().strict();
+const clientScope = flags
+  .extend({
+    disabled: z.boolean(),
+    enabled: z.boolean(),
+  })
+  .partial()
+  .strict();
+
+export const vaultProviderEntrySchema = z
+  .object({
+    id: z.string().min(1).max(64),
+    kind: z.enum(["1password", "bitwarden", "infisical", "keepassxc", "cli", "mcp"]),
+    label: z.string().min(1).max(80).optional(),
+    enabled: z.boolean().default(true),
+    detected: z.boolean().optional(),
+  })
+  .strict();
+export type VaultProviderEntry = z.infer<typeof vaultProviderEntrySchema>;
 
 const id = z
   .string()
@@ -65,7 +83,8 @@ export const controlsSchema = z
     node: scope,
     profiles: z.record(id, scope),
     sites: z.record(siteKey, scope).optional(),
-    clients: z.record(id, scope).optional(),
+    clients: z.record(id, clientScope).optional(),
+    vaults: z.array(vaultProviderEntrySchema).optional(),
     /** @deprecated Retired plumbing noise; kept optional for legacy config deserialization. */
     companions: z
       .array(

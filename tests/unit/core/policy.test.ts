@@ -107,6 +107,10 @@ describe("PolicyEvaluator", () => {
       });
       const { client } = store.createClient("Reader Client");
 
+      // Enable Strict Mode (site opt-in allowlist) to verify default-deny enforcement.
+      const { revision, controls } = store.controls.read();
+      store.controls.save(revision, { ...controls, hub: { ...controls.hub, strictMode: true } });
+
       // Default deny before any grant.
       const beforeGrant = evaluator.evaluateNavigation(client.id, profile.id, "https://site-a.test/home");
       expect(beforeGrant.allowed).toBe(false);

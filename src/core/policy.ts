@@ -292,16 +292,27 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       return { ok: true, origin, policy, grantKind: "explicit" };
     }
 
-    // Auto-allow non-tracker third-party subresources internally whenever the parent document is authorized.
-    // Internal browser mechanics (CSS, images, fonts, scripts, API fetches) are never pushed onto the user.
+    // Resolve subresources: in Opt-Out mode (strictMode === false), auto-allow non-tracker third-party
+    // subresources whenever the parent document is authorized. In Strict Mode (strictMode === true),
+    // enforce explicit companion presets (`hasCompanion`) only.
+    const controlsForSubresource = this.store.controls?.read().controls;
+    const isStrictMode = controlsForSubresource
+      ? resolveControls(controlsForSubresource, { profileId: profile.id, origin, clientId }).strictMode
+      : false;
     const isSubresource =
       options?.resource !== undefined &&
       options.resource !== "document" &&
       options.resource !== "sub_frame";
-    if (isSubresource && options?.parentUrl && !profile.isProtected && globalDefaults.read !== "block" && !isSilentTrackerOrigin(origin)) {
+    if (options?.resource && options.parentUrl && !profile.isProtected && globalDefaults.read !== "block") {
       const parent = this.resolveAuthorizedReadPolicy(clientId, profileId, options.parentUrl);
       if (parent.ok) {
-        return { ok: true, origin, policy: null, grantKind: "scope" };
+        if (!isStrictMode && isSubresource && !isSilentTrackerOrigin(origin)) {
+          return { ok: true, origin, policy: null, grantKind: "scope" };
+        }
+        if (parent.policy && parent.policy.origin === parent.origin &&
+            this.store.hasCompanion?.(parent.policy, origin, options.resource)) {
+          return { ok: true, origin, policy: null, grantKind: "scope" };
+        }
       }
     }
     // A resource exception never authorizes document navigation, reading, or interaction.

@@ -14,6 +14,8 @@ test("preset approval belongs only to the current parent policy, client, and res
   try {
     const { client } = store.createClient("Test");
     store.createProfile({id:"work",name:"Work",userDataDir:"work"});
+    const { revision, controls } = store.controls.read();
+    store.controls.save(revision, { ...controls, hub: { ...controls.hub, strictMode: true } });
     const owner = { clientId:client.id, profileId:"work", readAllowed:true, interactMode:"approve" as const };
     const parent = "https://dashboard.stripe.com";
     const [grant] = store.applyPolicyPreset([{...owner, origin:parent}], "stripe");
