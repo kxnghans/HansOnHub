@@ -1,5 +1,5 @@
 import type { Navigate, PortalClient, PortalNode, PortalProfile, PortalUpdateSummary } from "../types";
-import { clientOverridesFor, deviceOverrides, deviceStatus } from "../utils/access";
+import { clientOverridesFor, deviceOverrides, deviceStatus, locationOf } from "../utils/access";
 import type { useRestoreAction } from "./useRestoreAction";
 import { labels } from "./ControlImpact";
 import { OverrideBadge } from "./OverrideBadge";
@@ -19,16 +19,34 @@ type Props = {
   onRevokeClient: (id: string, node?: string) => Promise<void>;
 };
 
-const format = (v: unknown) =>
-  v === true
-    ? "On"
-    : v === false
-      ? "Off"
-      : v === "job"
-        ? "While running"
-        : v === "always"
-          ? "Always"
-          : "Off";
+const CONTROL_VALUES: Record<string, string> = {
+  job: "While running",
+  running: "While running",
+  always: "Always",
+  on: "On",
+  off: "Off",
+  auto: "Auto",
+  allow: "Allow",
+  ask: "Ask",
+  block: "Block",
+  block_all: "Block",
+  allowlist: "Allowlist",
+};
+
+function format(value: unknown): string {
+  if (typeof value === "boolean") return value ? "On" : "Off";
+  return typeof value === "string" ? CONTROL_VALUES[value] ?? value : "Inherit";
+}
+
+function platformLabel(platform: string): string {
+  switch (platform.toLowerCase()) {
+    case "win32": return "Windows";
+    case "darwin": return "macOS";
+    case "linux": return "Linux";
+    case "local": return "Local";
+    default: return platform;
+  }
+}
 
 export function Connections(props: Props) {
   return props.nodes.map((node) => <Connection key={node.id} {...props} node={node} />);
@@ -66,37 +84,31 @@ function Connection({
       client && controls
         ? clientOverridesFor(controls, client.id).map((key) => ({
             key,
-            label:
-              key === "advanced"
-                ? "Advanced tools"
-                : "Site additions · " + (owned.find((p) => p.id === key.slice(6))?.name ?? key.slice(6)),
-            value: "On",
-            parent: "Off",
+            label: key === "advanced" ? "Advanced tools" : key === "disabled" ? "Client access"
+              : key === "write" ? "Write" : "Site additions · " + (owned.find((p) => p.id === key.slice(6))?.name ?? key.slice(6)),
+            value: key === "disabled" ? "Paused" : key === "write" ? "Off" : "On",
           }))
         : deviceRows;
     const prefix = node.id + ":" + (client?.id ?? "device") + ":";
     const active = feedback?.id.startsWith(prefix);
     const status = deviceStatus(node, paused);
     const isAdvanced = Boolean(client && controls?.advanced.includes(client.id));
-    const versionDisplay =
-      node.daemonVersion && !node.daemonVersion.includes("beta.2")
-        ? node.daemonVersion
-        : "v0.1.0-beta.13";
+    const versionDisplay = node.daemonVersion || "Not reported";
 
     return (
-      <details key={prefix} className="connection">
+      <details key={prefix} className="connection account-connection">
         <summary className="line-row">
           {client ? (
             <ClientBadge client={client.name} iconOnly size="md" />
           ) : (
             <span className="icon-bay" aria-hidden="true">
-              <PortalIcon name="laptop" size={16} />
+              <PortalIcon name={node.platform.toLowerCase() === "win32" || node.platform.toLowerCase() === "windows" ? "monitor" : "laptop"} size={16} />
             </span>
           )}
           <div className="person">
             <strong>{client?.name ?? node.name}</strong>
             <small className="connection-caption">
-              <span>{client ? node.name : node.platform}</span>
+              <span>{client ? node.name : platformLabel(node.platform)}</span>
               <OverrideBadge count={controls ? rows.length : undefined} />
             </small>
           </div>
@@ -113,15 +125,14 @@ function Connection({
                     : "badge is-muted"
             }
           >
-            {client ? (!controls ? "Core" : isAdvanced ? "Advanced" : "Core") : status}
+            {client ? (!controls ? "Not synced" : isAdvanced ? "Advanced" : "Core") : status}
           </span>
           <PortalIcon name="chevronDown" />
         </summary>
         {!client && (
           <div className="line-row">
-            <span>
-              Version <code>{versionDisplay}</code>
-            </span>
+            <span>Version</span>
+            <code>{versionDisplay}</code>
             {update?.updateAvailable && update.latestVersion && (
               <span className="badge is-warn">
                 Update available · v{update.latestVersion}
@@ -129,6 +140,7 @@ function Connection({
             )}
           </div>
         )}
+        {client && <div className="line-row"><span>Connection</span><span>{locationOf(node.transport)}</span></div>}
         <div className="line-row">
           <strong>{client ? "Client" : "Device"} overrides</strong>
           <button
@@ -145,11 +157,12 @@ function Connection({
         {rows.map((r) => (
           <div className="line-row" key={r.key}>
             <span>
-              <b className="amber">●</b> {r.label} · {r.value}
+              <b className="amber" aria-hidden="true">●</b> {r.label} · {r.value}
             </span>
             <button
               type="button"
               className="link-action"
+              aria-label={"Reset " + r.label}
               disabled={busy || !!feedback}
               onClick={() => void reset(node.id, client, r.key)}
             >

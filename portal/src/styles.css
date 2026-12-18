@@ -7152,3 +7152,31 @@ body:has(.modal-backdrop) {
 .plan-price { white-space: nowrap; }
 .plan-quota { display: grid; gap: 6px; }
 .plan-quota small { color: var(--ink-muted); }
+
+/* Account & Devices and CLI setup surfaces */
+.setup-copy-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.setup-copy-actions > button { white-space: nowrap; }
+.vault-custom-disclosure > summary { cursor: pointer; list-style: none; }
+.vault-custom-disclosure > summary::-webkit-details-marker { display: none; }
+.vault-custom-disclosure[open] .disclosure-caret { transform: rotate(180deg); }
+.vault-custom-disclosure > .card-sub { margin: 8px 12px 0; }
+.account-connection > summary .person { min-width: 0; flex: 1; }
+.account-connection > summary .person > strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.account-connection > summary > .badge { flex: none; white-space: nowrap; }
+.account-connection > :not(summary).line-row { border-top: 1px solid var(--line); padding-block: 8px; }
+@media (max-width: 540px) {
+  #vaults .vault-row { flex-wrap: wrap; }
+  #vaults .vault-actions { margin-inline-start: auto; }
+}
+
+
+.plan-specs { margin: var(--space-2, 8px) 0; }
+.plan-specs .line-row { gap: 12px; align-items: baseline; }
+.plan-specs dt { color: var(--muted); min-width: 0; }
+.plan-specs dd { margin: 0; text-align: end; min-width: 0; overflow-wrap: anywhere; }

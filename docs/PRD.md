@@ -61,7 +61,7 @@ The shared MIT **Vite + React + TypeScript + Radix** portal (`portal/`) builds d
 2. **Nodes & Tunnels**: Paired Devices with active transport badges (**HansOn Relay**, **Local**, **Tailscale**, **Cloudflare Tunnel**, **ngrok**) and 1-click copyable Custom tunnel commands beside HansOn Relay.
 3. **AI Clients**: Client connection cards (Executor, Claude, Cursor, Codex, Gemini), OAuth revocation, and the top-bar **Pause All Nodes** global kill switch.
 4. **Activity & Approvals**: Metadata audit feed, policy toggles, and pending `APPROVAL_REQUIRED` / `request_policy_change` cards.
-5. **Usage & Billing**: Live relay call meter (`used / cap`), active node count, Custom tunnel links, and Stripe Checkout / Billing Portal controls for **HansOn Relay**.
+5. **Usage & Billing**: Live relay call meter (`used / cap`), active node count, Custom tunnel links, and Stripe Checkout / Billing Portal controls for **HansOn Relay**. Access grants, subscription status, and public offers are separate. The Portal does not quote a customer-specific recurring charge from catalog pricing, or offer a new Relay checkout for a current entitlement or unresolved billing state.
 
 ## Where sessions run
 

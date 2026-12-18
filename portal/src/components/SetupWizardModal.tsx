@@ -1,3 +1,5 @@
+import { CommandSetupActions } from "./CommandSetupActions";
+import { LAUNCH_COMMAND } from "../data/catalog";
 import { verifiedRead } from "../utils/access";
 import { matchesPolicyOrigin } from "../utils/origin-scope";
 import { siteRules } from "../utils/site-policy";
@@ -11,10 +13,11 @@ interface Props {
   snapshot: PortalSnapshot;
   close: () => void;
   connect: () => void;
+  onCopy: (text: string, label: string) => void;
   refresh: () => Promise<unknown>;
 }
 
-export function SetupWizardModal({ adapter, snapshot, close, connect, refresh }: Props) {
+export function SetupWizardModal({ adapter, snapshot, close, connect, onCopy, refresh }: Props) {
   const [host, setHost] = useState("hansonhub.dev");
   const [clientId, setClient] = useState("");
   const [profileId, setProfile] = useState("");
@@ -114,7 +117,13 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, refresh }:
                   "Pending"}
               </strong>
             </div>
-            {!snapshot.nodes.length && <code>hansonhub login; hansonhub up</code>}
+            {!snapshot.nodes.length && (
+              <div className="cmd-well">
+                <code>{LAUNCH_COMMAND}</code>
+                <CommandSetupActions command={LAUNCH_COMMAND} label="HansOnHub launch"
+                  action="Help me pair the intended device with HansOnHub." onCopy={onCopy} />
+              </div>
+            )}
             <div className="line-row">
               2 · Connect an AI client <strong>{client?.name ?? "Pending"}</strong>
             </div>

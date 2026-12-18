@@ -1240,6 +1240,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         createdAt: typeof account.created_at === "string" ? account.created_at : authUser?.created_at ?? null,
       },
       subscription: subRaw ?? {
+        stateKnown: typeof account.stripe_subscription_status === "string",
         active:
           account.stripe_subscription_status === "active" ||
           account.stripe_subscription_status === "trialing",

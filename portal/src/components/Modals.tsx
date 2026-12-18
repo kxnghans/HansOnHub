@@ -1,3 +1,4 @@
+import { CommandSetupActions } from "./CommandSetupActions";
 import { createPortal } from "react-dom";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { BYO_TUNNELS } from "../data/catalog";
@@ -206,29 +207,8 @@ export function ByoTunnelPanel({ onCopy }: { onCopy: (text: string, label: strin
         />
           <div className="cmd-well">
             <code>{active.cmd}</code>
-            <div className="row-actions">
-              <button
-                type="button"
-                className="btn-secondary btn-sm"
-                onClick={() => onCopy(active.cmd, active.name + " command")}
-              >
-                <PortalIcon name="copy" size={14} />
-                <span>Copy</span>
-              </button>
-              <button
-                type="button"
-                className="btn-secondary btn-sm"
-                onClick={() => onCopy(
-                  "Help me set up direct HansOnHub access with " + active.name +
-                    " on my device. Verify prerequisites and explain any network exposure before changing settings. " +
-                    "The Portal suggests this command: " + active.cmd,
-                  active.name + " agent prompt",
-                )}
-              >
-                <PortalIcon name="zap" size={14} />
-                <span>Agent prompt</span>
-              </button>
-            </div>
+            <CommandSetupActions command={active.cmd} label={active.name}
+              action={"Help me set up direct HansOnHub access through " + active.name + "."} onCopy={onCopy} />
           </div>
         </div>
       </details>

@@ -1,3 +1,4 @@
+import { CommandSetupActions } from "../components/CommandSetupActions";
 import { readIssue, verifiedRead } from "../utils/access";
 import { ReadReceipt } from "../components/ReadReceipt";
 import { Recovery } from "../components/Recovery";
@@ -754,14 +755,8 @@ export function WorkspaceView({
                   <code className="mono">{activeLaunchCmd}</code>
                 </div>
                 <div className="launch-cmd-actions">
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    onClick={() => onCopyCommand(activeLaunchCmd, "launch command")}
-                  >
-                    <PortalIcon name="copy" size={14} />
-                    <span>Copy launch command</span>
-                  </button>
+                  <CommandSetupActions command={activeLaunchCmd} label="HansOnHub launch"
+                    action="Help me pair the intended device with HansOnHub." onCopy={onCopyCommand} />
                   <button type="button" className="btn-secondary" onClick={onOpenConnectClient}>
                     <PortalIcon name="terminal" size={14} />
                     <span>Connect AI client</span>
@@ -846,14 +841,10 @@ export function WorkspaceView({
               </div>
               <p className="card-sub">Explore sample permissions before pairing your device.</p>
             </div>
-            <button
-              type="button"
-              className="btn-secondary btn-sm preview-cta-btn"
-              onClick={() => onCopyCommand(activeLaunchCmd, "launch command")}
-            >
-              <PortalIcon name="copy" size={13} />
-              <span>Copy launch command</span>
-            </button>
+            {mode === "cloud" && (
+              <CommandSetupActions command={activeLaunchCmd} label="HansOnHub launch"
+                action="Help me pair the intended device with HansOnHub." onCopy={onCopyCommand} />
+            )}
           </div>
 
           <div className="site-list" role="list">

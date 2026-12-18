@@ -73,6 +73,8 @@ export interface PortalAccountInfo {
 
 export interface PortalSubscriptionInfo {
   active: boolean;
+  /** False when the adapter could not establish subscription state. */
+  stateKnown?: boolean;
   status: string | null;
   currentPeriodEnd: string | null;
   cancelAtPeriodEnd: boolean;

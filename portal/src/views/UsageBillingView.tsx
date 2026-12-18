@@ -1,7 +1,8 @@
 import { locationOf } from "../utils/access";
+import { billingPresentation } from "../utils/billing";
 import { PlanLockup } from "../components/PlanLockup";
 import { useState } from "react";
-import { RELAY_MAX, RELAY_HIGHLIGHTS, WAITLIST_TIERS } from "../data/catalog";
+import { RELAY_MAX, RELAY_PLAN_SPECS, WAITLIST_TIERS } from "../data/catalog";
 import type {
   PortalClient,
   PortalMode,
@@ -70,22 +71,17 @@ export function UsageBillingView({
   const [cancelOpen, setCancelOpen] = useState(false);
 
   const [expanded, setExpanded] = useState(initialTier ?? "relay");
+  const billing = billingPresentation(mode, status.planTier, subscription);
   const lockup = (
     <PlanLockup
       status={status}
-      onUpgrade={() => {
+      onUpgrade={mode === "local" || billing.canStartRelay ? () => {
         setExpanded("relay");
         document.getElementById("relay")?.scrollIntoView();
-      }}
+      } : undefined}
     />
   );
-  const planTier = status.planTier ?? "free";
-  const hasActiveSubscription = mode === "cloud" && subscription.active;
-  const hasRelayEntitlement = mode === "cloud" && planTier !== "free";
-  const hasUnbilledEntitlement = hasRelayEntitlement && !hasActiveSubscription;
-  const isTrial = subscription.status === "trialing";
-  const isPausedSub = Boolean(subscription.pauseResumesAt);
-  const isCanceling = subscription.cancelAtPeriodEnd;
+  const { hasActiveSubscription, hasHostedEntitlement, isTrial, isPaused: isPausedSub, isCanceling } = billing;
 
   const relayDevices = nodes.filter((n) => locationOf(n.transport) === "Relay").length;
   const callsUsed = status.monthlyCallsUsed ?? 0;
@@ -155,11 +151,10 @@ export function UsageBillingView({
               <div className="plan-title-row">
                 {lockup}
                 <span className={isPausedSub || isCanceling ? "badge is-warn" : "badge is-good"}>
-                  {isPausedSub ? "Paused" : isCanceling ? "Cancels at period end" : isTrial ? "Trial" : "Active"}
+                  {billing.statusLabel}
                 </span>
               </div>
               <p className="card-sub">
-                {!isTrial && (planTier === "relay" || planTier === "pro") && "$15/mo · "}
                 {isPausedSub && subscription.pauseResumesAt
                   ? `Paused until ${formatDate(subscription.pauseResumesAt)}`
                   : isCanceling && subscription.currentPeriodEnd
@@ -170,6 +165,7 @@ export function UsageBillingView({
                         ? `Renews ${formatDate(subscription.currentPeriodEnd)}`
                         : `Hosted relay active across up to ${status.maxActiveNodes ?? RELAY_MAX} devices`}
               </p>
+              {billing.rateNote && <p className="card-sub">{billing.rateNote}</p>}
             </div>
 
             <div className="plan-hero-actions">
@@ -214,20 +210,23 @@ export function UsageBillingView({
               <p className="hub-section-kicker plan-hero-kicker">Current plan</p>
               <div className="plan-title-row">
                 {lockup}
-                <span className="badge is-muted">{hasUnbilledEntitlement ? "Plan access" : "Active"}</span>
+                <span className="badge is-muted">{billing.statusLabel}</span>
               </div>
               <p className="card-sub">
-                {hasUnbilledEntitlement
-                  ? "No active paid subscription"
-                  : "$0/mo · Local daemon and Custom tunnels are uncapped."}
+                {billing.accessDetail}
               </p>
             </div>
+            {billing.hasUnresolvedBilling && onOpenStripePortal && (
+              <button type="button" className="btn-secondary" disabled={busy} onClick={onOpenStripePortal}>
+                Manage billing
+              </button>
+            )}
           </div>
           {quota}
 
           <div className="plan-allowance-grid">
-            <div><span>Devices</span><strong>{relayDevices} / {status.maxActiveNodes ?? (hasRelayEntitlement ? RELAY_MAX : 1)}</strong></div>
-            <div><span>Profiles per device</span><strong>{status.maxProfilesPerNode ?? (hasRelayEntitlement ? 20 : 2)} max</strong></div>
+            <div><span>Devices</span><strong>{relayDevices} / {status.maxActiveNodes ?? (hasHostedEntitlement ? RELAY_MAX : 1)}</strong></div>
+            <div><span>Profiles per device</span><strong>{status.maxProfilesPerNode ?? (hasHostedEntitlement ? 20 : 2)} max</strong></div>
           </div>
         </section>
       )}
@@ -245,7 +244,8 @@ export function UsageBillingView({
         {["relay", "cloud", "teams"].map((id, i) => {
           const tier = WAITLIST_TIERS[i - 1];
           const joined = tier && waitlistByTier.get(tier.tierKey);
-          const specs = tier ? tier.summary.split(", ") : RELAY_HIGHLIGHTS;
+          const specs = tier?.specs ?? RELAY_PLAN_SPECS;
+          const planPrice = tier?.price ?? billing.relayPrice;
           return (
             <article key={id} id={id} tabIndex={-1} className="panel-card">
               <button
@@ -257,19 +257,22 @@ export function UsageBillingView({
                 <span className="plan-heading-label">
                   <strong>{tier?.name ?? "HansOn Relay"}</strong>
                   <span className="badge is-muted">
-                    {tier ? (joined ? "On waitlist" : "Waitlist") : planTier === "relay" || planTier === "pro" ? "Current plan" : "Recommended"}
+                    {tier ? (joined ? "On waitlist" : "Waitlist") : billing.relayBadge}
                   </span>
                 </span>
-                <span className="plan-price">{tier?.price ?? "$15/mo"}</span>
+                {planPrice && <span className="plan-price">{planPrice}</span>}
                 <PortalIcon name="chevronDown" />
               </button>
               {expanded === id && (
                 <>
-                  {specs.map((spec) => (
-                    <div key={spec} className="line-row">
-                      {spec}
-                    </div>
-                  ))}
+                  <dl className="plan-specs" aria-label={(tier?.name ?? "HansOn Relay") + " plan details"}>
+                    {specs.map(({ label, value }) => (
+                      <div className="line-row" key={label}>
+                        <dt>{label}</dt>
+                        <dd>{value}</dd>
+                      </div>
+                    ))}
+                  </dl>
                   {mode === "local" ? (
                     <a className="link-action" href="https://hansonhub.dev/portal/#billing">
                       Open hosted billing ›
@@ -285,11 +288,11 @@ export function UsageBillingView({
                       {joined ? "Leave waitlist" : "Join waitlist"}
                     </button>
                   ) : (
-                    !hasActiveSubscription && (
+                    billing.canStartRelay && onUpgradeRelay && (
                       <>
                         <button
                           className="btn-primary"
-                          disabled={busy || !onUpgradeRelay}
+                          disabled={busy}
                           onClick={onUpgradeRelay}
                         >
                           Upgrade to HansOn Relay ›
