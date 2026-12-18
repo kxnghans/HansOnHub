@@ -342,18 +342,80 @@ describe("Trusted relay OAuth client handling (zero-trust default-deny)", () => 
       ).toString("base64"),
     };
 
-    const responseFrame = await new Promise<RelayMcpResponseFrame>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("Timed out")), 3_000);
-      pending.set(frame.id, (res) => {
-        clearTimeout(timer);
-        resolve(res);
+    const relayCall = (outbound: RelayMcpRequestFrame) =>
+      new Promise<RelayMcpResponseFrame>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("Timed out")), 3_000);
+        pending.set(outbound.id, (res) => {
+          clearTimeout(timer);
+          resolve(res);
+        });
+        activeSocket?.send(JSON.stringify(outbound));
       });
-      activeSocket?.send(JSON.stringify(frame));
-    });
 
+    const clientId = "oauth_relay_legit_99";
+    const otherId = "oauth_other_client_99";
+    const responseFrame = await relayCall(frame);
     expect(responseFrame.status).toBe(200);
-    expect(store.getClient("oauth_relay_legit_99")?.name).toBe("Claude OAuth");
-    expect(store.listPolicies({ clientId: "oauth_relay_legit_99" })).toHaveLength(0);
+    expect(store.getClient(clientId)?.name).toBe("Claude OAuth");
+    expect(store.listPolicies({ clientId })).toHaveLength(0);
+    const otherInit = await relayCall({
+      ...frame,
+      id: "oauth-req-2",
+      headers: { ...frame.headers, [RELAY_OAUTH_CLIENT_ID_HEADER]: otherId },
+    });
+    expect(otherInit.status).toBe(200);
+    const sessionId = responseFrame.headers["mcp-session-id"];
+    const otherSessionId = otherInit.headers["mcp-session-id"];
+    expect(sessionId).toBeTruthy();
+    expect(otherSessionId).toBeTruthy();
+
+    let sequence = 0;
+    const list = (id: string, session: string) => relayCall({
+      ...frame,
+      id: `tools-list-${++sequence}`,
+      headers: {
+        ...frame.headers,
+        [RELAY_OAUTH_CLIENT_ID_HEADER]: id,
+        "mcp-session-id": session,
+      },
+      bodyBase64: Buffer.from(JSON.stringify({
+        jsonrpc: "2.0", id: sequence, method: "tools/list", params: {},
+      })).toString("base64"),
+    });
+    const getCatalog = (res: RelayMcpResponseFrame) => {
+      expect(res.status).toBe(200);
+      const body = Buffer.from(res.bodyBase64, "base64").toString();
+      expect(body).not.toContain(relaySecret);
+      expect(body).not.toContain(clientId);
+      expect(body).not.toContain(otherId);
+      return JSON.parse(body).result as {
+        _meta: Record<string, unknown>;
+        tools: Array<{ name: string }>;
+      };
+    };
+    const revisionKey = "hansonhub.dev/tool-list-revision";
+    const initial = getCatalog(await list(clientId, sessionId!));
+    const before = initial._meta[revisionKey];
+    expect(before).toMatch(/^[0-9a-f]{64}$/);
+    expect(getCatalog(await list(clientId, sessionId!))._meta[revisionKey]).toBe(before);
+    const controls = store.controls.read();
+    store.controls.save(controls.revision, { ...controls.controls, advanced: [clientId] });
+    const updated = getCatalog(await list(clientId, sessionId!));
+    expect(updated._meta[revisionKey]).not.toBe(before);
+    expect(updated.tools.map((tool) => tool.name)).toContain("node_diagnostics");
+    expect(getCatalog(await list(otherId, otherSessionId!))._meta[revisionKey]).toBe(before);
+    const activeControls = store.controls.read();
+    store.controls.save(activeControls.revision, { ...activeControls.controls, advanced: [] });
+    expect(getCatalog(await list(clientId, sessionId!))._meta[revisionKey]).toBe(before);
+
+    const wrongSession = await list(otherId, sessionId!);
+    expect(wrongSession.status).toBe(403);
+    expect(Buffer.from(wrongSession.bodyBase64, "base64").toString()).not.toContain(revisionKey);
+    expect(store.revokeClient(clientId)).toBe(true);
+    const revoked = await list(clientId, sessionId!);
+    expect(revoked.status).toBe(401);
+    expect(Buffer.from(revoked.bodyBase64, "base64").toString()).not.toContain(revisionKey);
+    expect(getCatalog(await list(otherId, otherSessionId!))._meta[revisionKey]).toBe(before);
   });
 });
 
