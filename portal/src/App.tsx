@@ -108,6 +108,7 @@ function createInitialSnapshot(mode: PortalAdapter["mode"]): PortalSnapshot {
     },
     subscription: {
       active: false,
+      stateKnown: false,
       status: null,
       currentPeriodEnd: null,
       cancelAtPeriodEnd: false,
@@ -1609,6 +1610,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
           adapter={adapter}
           snapshot={snapshot}
           connect={() => setConnectModalOpen(true)}
+          onCopy={handleCopy}
           refresh={() => refresh(true)}
           close={() => {
             markSetupWizardSeen(snapshot.account.id);

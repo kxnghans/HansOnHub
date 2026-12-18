@@ -1,5 +1,6 @@
+import { CommandSetupActions } from "./CommandSetupActions";
 import { useState } from "react";
-import { LAUNCH_COMMAND, LAUNCH_COMMAND_LABEL } from "../data/catalog";
+import { LAUNCH_COMMAND } from "../data/catalog";
 import type { PortalClient, PortalMode, PortalStatusSummary, PortalUsageAnalytics } from "../types";
 import { PortalIcon } from "./Icons";
 
@@ -245,14 +246,10 @@ export function UsageAnalyticsBoard({
                     : "Connect an AI client to see daily browser calls compared across cycles."}
                 </p>
                 <div className="chart-empty-actions">
-                  <button
-                    type="button"
-                    className="btn-secondary btn-sm"
-                    onClick={() => onCopyCommand(LAUNCH_COMMAND, "HansOnHub launch command")}
-                  >
-                    <PortalIcon name="copy" size={14} />
-                    <span>{LAUNCH_COMMAND_LABEL}</span>
-                  </button>
+                  {mode === "cloud" && (
+                    <CommandSetupActions command={LAUNCH_COMMAND} label="HansOnHub launch"
+                      action="Help me pair the intended device with HansOnHub." onCopy={onCopyCommand} />
+                  )}
                   <button type="button" className="btn-ghost btn-sm" onClick={onOpenWorkspace}>
                     <span>Open Workspace</span>
                   </button>

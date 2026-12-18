@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -6,7 +7,7 @@ import { z } from "zod";
 import { downloadStatus } from "../browser/download-jobs";
 import { elicitPolicyDecision } from "./policy-elicitation";
 import { resolveControls } from "../contracts/controls";
-import { listVaultAccounts } from "../browser/credential-provider";
+import { listVaultAccountsAsync } from "../browser/credential-provider";
 import { resolveViewportSpec } from "../browser/page-ops";
 import packageJson from "../../package.json";
 import {
@@ -42,6 +43,7 @@ import {
 const DEFAULT_MAX_TEXT_CHARS = 16_384;
 const DEFAULT_MAX_SNAPSHOT_CHARS = 16_384;
 const MCP_SERVER_VERSION: string = packageJson.version;
+const TOOL_LIST_REVISION_META_KEY = "hansonhub.dev/tool-list-revision";
 
 export interface McpDiagnosticsContext {
   nodeId: string | null;
@@ -66,6 +68,7 @@ export interface McpToolsOptions {
   homeDir?: string;
   dashboardBaseUrl?: string;
   pairedNodeId?: string;
+  viaRelay?: boolean;
   allowPolicyElicitation?: boolean;
   getDiagnosticsContext?: () => McpDiagnosticsContext;
   onApprovalCreated?: (approval: WriteApprovalRecord) => void;
@@ -621,7 +624,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     {
       title: "Read Page",
       description:
-        "Read the current approved tab using profileId. Optional includeSnapshot, maxTextChars and popupIndex limit the result or select a popup.",
+        "Read the current approved tab using profileId. Auth cues are advisory; confirm the task is blocked before starting recovery. Optional includeSnapshot, maxTextChars and popupIndex limit the result or select a popup.",
       inputSchema: ReadPageInputSchema.shape,
       annotations: { readOnlyHint: true },
     },
@@ -1329,13 +1332,13 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     }
   ));
 
-  // Origin-bound Agent Secrets & Sign-in tools (beta.13)
+  // Origin-bound Agent Secrets & Sign-in tools (beta.13/beta.14)
   catalog.set("list_vault_accounts", server.registerTool(
     "list_vault_accounts",
     {
       title: "List Vault Accounts",
       description:
-        "List non-secret vault account and secret descriptors bound to a profile and origin. Never returns passwords, TOTP seeds, or secret values.",
+        "List non-secret vault account and scoped secret descriptors for a profile and origin (including first-party IdP mappings and configured HansOnHub vault folder key names). Never returns passwords, TOTP seeds, or secret values. Pick directly when one descriptor clearly matches the user's request; if multiple or ambiguous descriptors appear, clarify with the user or call sign_in without account_handle to open HansOnHub's native picker.",
       inputSchema: {
         profile: SafeIdentifierSchema.optional(),
         profileId: SafeIdentifierSchema.optional(),
@@ -1372,7 +1375,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         }
         const vaultControls = store.controls?.read().controls.vaults;
         const accounts = homeDir
-          ? listVaultAccounts(homeDir, profile.id, origin, vaultControls)
+          ? await listVaultAccountsAsync(homeDir, profile.id, origin, vaultControls)
           : [];
 
         store.appendAudit({
@@ -1384,7 +1387,15 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           reasonCode: "OK",
         });
 
-        return jsonTextResult({ profile: profile.id, origin, accounts });
+        return jsonTextResult({
+          profile: profile.id,
+          origin,
+          accounts,
+          guidance:
+            accounts.length > 1
+              ? "Multiple non-secret vault descriptors match. Clarify with the user which account/key to use, or call sign_in without account_handle to open HansOnHub's native picker."
+              : "Non-secret descriptors only (zero access to values). Confirm with the user before using any vault_folder key.",
+        });
       } catch (err) {
         return handleToolError({
           err,
@@ -1526,10 +1537,11 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     {
       title: "Submit OTP",
       description:
-        "Submit a one-time verification code for an active, origin-bound sign-in challenge_id.",
+        "Submit a one-time verification code for an active, origin-bound sign-in challenge_id. Over hosted Relay, plaintext codes are rejected—use encrypted_code or submit via the end-to-end encrypted Control Portal banner.",
       inputSchema: {
         challenge_id: z.string().trim().min(1).max(128),
-        code: z.string().trim().min(4).max(12),
+        code: z.string().trim().min(4).max(12).optional(),
+        encrypted_code: z.string().trim().min(16).max(1024).optional(),
       },
     },
     async (args) => {
@@ -1538,8 +1550,65 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         if (!browser.submitAuthOtp) {
           throw new HansonError("INTERNAL_ERROR", "OTP submission is unavailable on this runtime");
         }
+        const rawCode = args.code?.trim() ?? "";
+        const rawEncrypted = args.encrypted_code?.trim() ?? "";
+        if (!rawCode && !rawEncrypted) {
+          throw new HansonError("VALIDATION_ERROR", "code or encrypted_code is required");
+        }
+        if (rawCode && rawEncrypted) {
+          throw new HansonError("VALIDATION_ERROR", "Provide either code or encrypted_code, not both");
+        }
         const effectivePortalBase = cloudEnabled() ? "https://hansonhub.dev/portal" : dashboardBaseUrl;
-        const result = await browser.submitAuthOtp(clientId, args.challenge_id, args.code, {
+        if (options.viaRelay && !rawEncrypted) {
+          store.appendAudit({
+            clientId,
+            profileId: null,
+            action: "mcp.submit_otp",
+            origin: null,
+            decision: "deny",
+            reasonCode: "E2EE_REQUIRED",
+          });
+          return jsonTextResult({
+            status: "blocked",
+            challenge_id: args.challenge_id,
+            origin: null,
+            summary:
+              "Plaintext OTP submission is disabled over hosted Relay. Submit the code via the end-to-end encrypted Control Portal challenge banner or provide encrypted_code.",
+            next_action: "Ask the operator to enter the code in the Control Portal banner or complete sign-in via Take Over.",
+            takeover_url: portalUrl("takeover"),
+          });
+        }
+        if (rawEncrypted) {
+          if (!browser.respondAuthChallenge) {
+            throw new HansonError("INTERNAL_ERROR", "Encrypted OTP submission is unavailable on this runtime");
+          }
+          const responded = await browser.respondAuthChallenge(args.challenge_id, {
+            action: "submit",
+            encryptedCode: rawEncrypted,
+            viaRelay: options.viaRelay === true,
+            expectedClientId: clientId,
+          });
+          store.appendAudit({
+            clientId,
+            profileId: null,
+            action: "mcp.submit_otp",
+            origin: null,
+            decision: responded.ok ? "allow" : "deny",
+            reasonCode: responded.status.toUpperCase(),
+          });
+          return jsonTextResult({
+            status: responded.ok ? "signed_in" : "blocked",
+            challenge_id: args.challenge_id,
+            summary: responded.ok
+              ? "Submitted encrypted one-time verification code."
+              : `Encrypted OTP submission rejected (${responded.status}).`,
+            next_action: responded.ok
+              ? "Continue browsing on this profile."
+              : "Retry via the Control Portal banner or Take Over.",
+            takeover_url: portalUrl("takeover"),
+          });
+        }
+        const result = await browser.submitAuthOtp(clientId, args.challenge_id, rawCode, {
           dashboardBaseUrl: effectivePortalBase,
         });
 
@@ -1568,6 +1637,11 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
 
   // Discovery is recomputed for long-lived clients. Keep handlers registered for structured cached-call denials.
   server.server.setRequestHandler(ListToolsRequestSchema, () => {
+    // HTTP verifies this before dispatch. Also deny discovery for a revoked
+    // client on an already-established stdio transport.
+    if (store.getClient(clientId)?.revokedAt !== null) {
+      throw new HansonError("UNAUTHORIZED", "MCP client has been revoked or removed");
+    }
     const files = hasFiles();
     const extra = advanced();
     const tools = [...catalog].flatMap(([name, tool]) => {
@@ -1582,7 +1656,13 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       return [{name,title:tool.title,description:!files && name==="interact" ? "Interact using profileId, type and a ref from read_page or a selector within policy." : tool.description,
         annotations:tool.annotations,inputSchema:{...inputSchema,type:"object" as const}}];
     });
-    return {tools};
+    // Only the public descriptors visible to this caller and the daemon's
+    // release version participate. No owner/client identifier or private
+    // policy digest is exposed. A revision is a hint, never a grant or token.
+    const revision = createHash("sha256")
+      .update(JSON.stringify([MCP_SERVER_VERSION, tools]))
+      .digest("hex");
+    return { tools, _meta: { [TOOL_LIST_REVISION_META_KEY]: revision } };
   });
   const unsubscribe=store.controls?.subscribe(()=>server.sendToolListChanged());
   const close=server.server.onclose;

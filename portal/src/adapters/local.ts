@@ -147,6 +147,18 @@ export class LocalDaemonAdapter implements PortalAdapter {
     });
   }
 
+  public async listVaultKeys() {
+    try {
+      const res = await localFetch<{ keys?: Array<{ vault: string; key: string; folder?: string; boundOrigins: string[] }> }>(
+        "/api/vaults/keys",
+        { method: "GET" },
+      );
+      return Array.isArray(res.keys) ? res.keys : [];
+    } catch {
+      return [];
+    }
+  }
+
   public readonly mode = "local" as const;
   private lastKnownProfileIds: string[] = [];
 

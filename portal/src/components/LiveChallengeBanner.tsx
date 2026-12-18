@@ -8,6 +8,7 @@ import type {
 import { ClientBadge } from "./ClientBadge";
 import { PortalIcon } from "./Icons";
 import { PortalModal } from "./Modals";
+import { encryptChallengeSecret } from "../utils/challenge-e2ee";
 import { formatHost } from "../utils/workspace";
 
 interface LiveChallengeBannerProps {
@@ -122,7 +123,22 @@ function ChallengeCard({
           onSubmit={(e) => {
             e.preventDefault();
             if (cleanCode.length >= 4) {
-              void respond({ decision: "submit", code: cleanCode });
+              void (async () => {
+                const encryptedCode = await encryptChallengeSecret(challenge.e2eePublicKey, cleanCode);
+                if (adapter.mode === "cloud") {
+                  if (!encryptedCode) {
+                    setError("End-to-end encryption unavailable for this device. Refresh or use Take Over.");
+                    return;
+                  }
+                  await respond({ decision: "submit", encryptedCode });
+                  return;
+                }
+                await respond(
+                  encryptedCode
+                    ? { decision: "submit", encryptedCode }
+                    : { decision: "submit", code: cleanCode },
+                );
+              })();
             }
           }}
         >
@@ -187,7 +203,7 @@ function ChallengeCard({
         </div>
         <div className="needs-you-meta-line">
           <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
-          <span className="mono">{formatHost(challenge.domain)}</span>
+          <span className="mono">{challenge.origin || formatHost(challenge.domain)}</span>
         </div>
 
         <div className="needs-you-vault-groups">
@@ -217,7 +233,11 @@ function ChallengeCard({
                       />
                       <span className="needs-you-choice-copy">
                         <strong>{acct.label}</strong>
-                        {acct.username && <small className="mono">{acct.username}</small>}
+                        {(acct.username || acct.origin) && (
+                          <small className="mono">
+                            {[acct.username, acct.origin].filter(Boolean).join(" · ")}
+                          </small>
+                        )}
                       </span>
                     </label>
                   );
@@ -241,11 +261,11 @@ function ChallengeCard({
             className="btn-primary btn-sm"
             disabled={busy || selectedAccounts.length === 0}
             onClick={() =>
-              void respond({
-                decision: "approve",
-                selectedIds: selectedAccounts,
-                selectedId: selectedAccounts[0],
-              })
+              void respond(
+                multi
+                  ? { decision: "approve", selectedIds: selectedAccounts }
+                  : { decision: "approve", selectedId: selectedAccounts[0] },
+              )
             }
           >
             {selectedAccounts.length > 0 ? `Sign in (${selectedAccounts.length})` : "Sign in"}
@@ -273,7 +293,7 @@ function ChallengeCard({
         </div>
         <div className="needs-you-meta-line">
           <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
-          <span className="mono">{formatHost(challenge.domain)}</span>
+          <span className="mono">{challenge.origin || formatHost(challenge.domain)}</span>
           {challenge.vaultName && (
             <>
               <span className="needs-you-vdivider" aria-hidden="true" />
@@ -331,7 +351,7 @@ function ChallengeCard({
         </div>
         <div className="needs-you-meta-line">
           <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
-          <span className="mono">{formatHost(challenge.domain)}</span>
+          <span className="mono">{challenge.origin || formatHost(challenge.domain)}</span>
         </div>
 
         <div className="needs-you-vault-groups">

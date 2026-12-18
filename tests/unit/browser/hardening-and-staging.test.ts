@@ -326,11 +326,13 @@ describe("Browser runtime hardening, selector diagnostics, staging primitives, p
       const fastNav = await runtime.navigate(clientId, profileId, `${originA}/fast-redirect`);
       expect(fastNav.authStatus).toBe("authenticated");
 
-      // Blocked-auth empty SPA shell reports needs_reauth rather than false authenticated.
+      // A blocked non-IdP fetch is not proof of an expired session.
       const blockedSpaNav = await runtime.navigate(clientId, profileId, `${originA}/blocked-auth-spa`);
-      expect(blockedSpaNav.authStatus).toBe("needs_reauth");
+      expect(blockedSpaNav.authStatus).toBe("unknown");
+      expect(blockedSpaNav.signal_reason).toBe("unsettled_page");
       const shell = await runtime.readPage(clientId, profileId, { includeSnapshot: false });
       expect(shell.classification).toBe("blocked_companion");
+      expect(shell.signal_reason).toBe("unsettled_page");
       // Chromium can report fetch() as Fetch or XHR depending on which interceptor sees it first.
       expect(shell.blockedResourceTypes?.some((type) => type === "fetch" || type === "xhr")).toBe(true);
       expect(JSON.stringify(shell)).not.toContain("/auth/session");
