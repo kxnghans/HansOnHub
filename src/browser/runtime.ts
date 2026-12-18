@@ -461,7 +461,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       if (result.authStatus === "authenticated") {
         this.keepAlive.markSignedIn(safeId, result.origin);
         this.authChallenges.clearPassiveByOrigin(safeId, result.origin);
-      } else if (result.authStatus === "needs_reauth") {
+      } else if (result.signal_reason === "visible_login_form") {
         const recovered = await this.tryZeroTapLocalLogin(clientId, safeId, tab, result.origin, url);
         if (recovered) {
           const retried = await navigatePage({ tab, policy: this.policy, url });
@@ -501,7 +501,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       if (result.authStatus === "authenticated") {
         this.keepAlive.markSignedIn(safeId, result.origin);
         this.authChallenges.clearPassiveByOrigin(safeId, result.origin);
-      } else if (result.classification === "sign_in_wall" && !result.challengeDetected) {
+      } else if (options?.popupIndex === undefined && result.signal_reason === "visible_login_form" && !result.challengeDetected) {
         const recovered = await this.tryZeroTapLocalLogin(
           clientId,
           safeId,
@@ -1416,11 +1416,11 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   }
 
   private isHeadlessNavBlock(result: NavigateResult): boolean {
-    if (result.httpStatus === 403 || result.httpStatus === 429) {
+    if (result.httpStatus === 429) {
       return true;
     }
     if (
-      /just a moment|attention required|verify you are human|access denied|robot or human|security check|captcha/i.test(
+      /just a moment|attention required|verify you are human|robot or human|security check|captcha/i.test(
         result.title
       )
     ) {

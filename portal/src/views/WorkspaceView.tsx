@@ -43,7 +43,7 @@ import {
   type ResolvedProposalEntry,
   type ResolvedSettingEntry,
 } from "../utils/workspace";
-import { PortalIcon, type IconName } from "../components/Icons";
+import { PortalIcon } from "../components/Icons";
 import { ScopedControls } from "../components/ScopedControls";
 import { OperatorPassCard } from "../components/OperatorPassCard";
 import { ProfilePolicies, type SiteCustomizePayload } from "../components/ProfilePolicies";
@@ -123,12 +123,11 @@ interface WorkspaceViewProps {
 const AUDIT_FILTERS: ReadonlyArray<{
   id: "all" | "allowed" | "pending" | "blocked";
   label: string;
-  icon: IconName;
 }> = [
-  { id: "all", label: "All", icon: "layers" },
-  { id: "allowed", label: "Allowed", icon: "check" },
-  { id: "pending", label: "Pending", icon: "alert" },
-  { id: "blocked", label: "Blocked", icon: "lock" },
+  { id: "all", label: "All" },
+  { id: "allowed", label: "Allowed" },
+  { id: "pending", label: "Pending" },
+  { id: "blocked", label: "Blocked" },
 ];
 
 const TIER_OPTIONS: ReadonlyArray<SegmentedOption<"allow" | "approve" | "deny">> = [
@@ -155,10 +154,26 @@ const PENDING_SETTING_OPTIONS: ReadonlyArray<SegmentedOption<"approved" | "pendi
   { value: "denied", label: "Decline", tone: "deny" },
 ];
 
-function formatTime(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+const AUDIT_PREVIEW_COUNT = 4;
+
+function formatAuditAge(iso: string, now: number): string {
+  const timestamp = Date.parse(iso);
+  if (!Number.isFinite(timestamp)) return "—";
+  const minutes = Math.floor(Math.max(0, now - timestamp) / 60_000);
+  if (minutes < 1) return "Now";
+  if (minutes < 60) return minutes + "m";
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return hours + "h";
+  return Math.floor(hours / 24) + "d";
+}
+
+function auditDecision(decision: string): "allowed" | "pending" | "blocked" | undefined {
+  switch (decision.toLowerCase()) {
+    case "allow": case "allowed": case "approved": return "allowed";
+    case "pending": case "ask": return "pending";
+    case "deny": case "denied": case "block": case "blocked": return "blocked";
+    default: return undefined;
+  }
 }
 
 function renderInlineStatus(state: "saving" | "saved" | undefined) {
@@ -228,6 +243,7 @@ export function WorkspaceView({
   const [cmdVariant, setCmdVariant] = useState<"pair" | "npx">("pair");
   const [strictMode, setStrictMode] = useState<boolean>(false);
   const [receipt, setReceipt] = useState<PortalAuditEvent>();
+  const [showAllAudit, setShowAllAudit] = useState(false);
   const [auditFilter, setAuditFilter] = useState<"all" | "allowed" | "pending" | "blocked">("all");
   const [previewModes, setPreviewModes] = useState<Record<string, "allow" | "approve" | "deny">>(() =>
     Object.fromEntries(SAMPLE_PREVIEW_SITES.map((item) => [item.origin, item.defaultMode]))
@@ -423,15 +439,10 @@ export function WorkspaceView({
     ownershipBuckets.otherProposals.length +
     ownershipBuckets.otherSettings.length;
 
-  const filteredAudit = useMemo(() => {
-    return audit.filter((row) => {
-      if (auditFilter === "all") return true;
-      const d = row.decision.toLowerCase();
-      if (auditFilter === "allowed") return d === "allow" || d === "allowed" || d === "approved";
-      if (auditFilter === "pending") return d === "pending" || d === "ask";
-      return d === "deny" || d === "denied" || d === "block" || d === "blocked";
-    });
-  }, [audit, auditFilter]);
+  const filteredAudit = useMemo(
+    () => audit.filter((row) => auditFilter === "all" || auditDecision(row.decision) === auditFilter),
+    [audit, auditFilter],
+  );
 
   /* Goal-gradient setup progress for unpaired empty state. */
   const step1Done = true;
@@ -1054,26 +1065,16 @@ export function WorkspaceView({
               className="is-audit-seg"
               ariaLabel="Filter audit events"
               role="tablist"
-              display="icon-text"
               size="sm"
               equalWidth
-              mobileCollapse
               value={auditFilter}
-              onChange={setAuditFilter}
+              onChange={(value) => {
+                setAuditFilter(value);
+                setShowAllAudit(false);
+              }}
               options={AUDIT_FILTERS.map((tab) => ({
                 value: tab.id,
                 label: tab.label,
-                icon: tab.icon,
-                title: tab.label,
-                ariaLabel: `Show ${tab.label.toLowerCase()} audit events`,
-                tone:
-                  tab.id === "allowed"
-                    ? "allow"
-                    : tab.id === "pending"
-                      ? "approve"
-                      : tab.id === "blocked"
-                        ? "deny"
-                        : "accent",
               }))}
             />
 
@@ -1087,60 +1088,69 @@ export function WorkspaceView({
             {filteredAudit.length === 0 ? (
               <p className="empty-inline">No matching events yet.</p>
             ) : (
-              <div className="audit-list">
-                {filteredAudit.slice(0, 30).map((row) => (
-                  <div key={row.id} className="audit-row">
-                    <span className="audit-time mono">{formatTime(row.ts)}</span>
-                    {row.clientId && (
-                      <ClientBadge
-                        client={formatClientName(row.clientId)}
-                        iconOnly
-                        size="xs"
-                        className="audit-client-icon"
-                      />
-                    )}
-
-                    {verifiedRead(row) &&
-                    row.origin &&
-                    row.profileId &&
-                    row.clientId &&
-                    row.nodeId ? (
-                      <button
-                        className="audit-origin mono-truncate link-action"
-                        aria-label={"View verified read for " + formatHost(row.origin)}
-                        onClick={() => setReceipt(row)}
-                      >
-                        {formatHost(row.origin)} ›
-                      </button>
-                    ) : (
-                      <span className="audit-origin mono-truncate">
-                        {row.origin ? formatHost(row.origin) : "local"}
-                      </span>
-                    )}
-                    <span
-                      className={
-                        readIssue(row) ? "badge" : row.decision.includes("deny") || row.decision.includes("block")
-                          ? "badge is-danger"
-                          : row.decision.includes("pending") || row.decision.includes("ask")
-                            ? "badge is-warn"
-                            : "badge is-good"
-                      }
-                    >
-                      {readIssue(row) ?? (["deny", "block", "blocked"].includes(row.decision)
-                        ? "Blocked"
-                        : row.decision === "allow"
-                          ? row.action === "mcp.sign_in"
-                            ? "Signed in"
-                            : row.action === "mcp.insert_secret"
-                              ? "Secret filled"
-                              : "Allowed"
-                          : row.decision.includes("pending")
-                            ? "Pending"
-                            : row.decision)}
-                    </span>
-                  </div>
-                ))}
-              </div>
+              <>
+                <div className="audit-list" id="workspace-audit-list">
+                  {(showAllAudit ? filteredAudit : filteredAudit.slice(0, AUDIT_PREVIEW_COUNT)).map((row) => {
+                    const decision = auditDecision(row.decision);
+                    const issue = readIssue(row);
+                    const badgeTone = issue ? "" : decision === "blocked" ? "is-danger"
+                      : decision === "pending" ? "is-warn" : decision === "allowed" ? "is-good" : "";
+                    const label = issue ?? (decision === "blocked" ? "Blocked"
+                      : decision === "pending" ? "Pending"
+                      : decision === "allowed"
+                        ? row.action === "mcp.sign_in" ? "Signed in"
+                          : row.action === "mcp.insert_secret" ? "Secret filled" : "Allowed"
+                        : row.decision);
+                    return (
+                      <div key={row.id} className="audit-row">
+                        {row.clientId ? (
+                          <ClientBadge
+                            client={formatClientName(row.clientId)}
+                            iconOnly
+                            size="xs"
+                            className="audit-client-icon"
+                          />
+                        ) : (
+                          <span className="audit-client-icon" aria-label="No client recorded">
+                            <PortalIcon name="layers" size={15} />
+                          </span>
+                        )}
+                        <time className="audit-time mono" dateTime={row.ts} title={row.ts}>
+                          {formatAuditAge(row.ts, nowTick)}
+                        </time>
+                        {verifiedRead(row) && row.origin && row.profileId && row.clientId && row.nodeId ? (
+                          <button
+                            type="button"
+                            className="audit-origin mono-truncate link-action"
+                            aria-label={"View verified read for " + formatHost(row.origin)}
+                            onClick={() => setReceipt(row)}
+                          >
+                            {formatHost(row.origin)} ›
+                          </button>
+                        ) : (
+                          <span className="audit-origin mono-truncate" title={row.origin || undefined}>
+                            {row.origin ? formatHost(row.origin) : "local"}
+                          </span>
+                        )}
+                        <span className={("badge " + badgeTone).trim()}>{label}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+                {filteredAudit.length > AUDIT_PREVIEW_COUNT && (
+                  <button
+                    type="button"
+                    className="audit-view-all link-action"
+                    aria-expanded={showAllAudit}
+                    aria-label={showAllAudit ? "Show recent audit events" : "View all loaded audit events"}
+                    aria-controls="workspace-audit-list"
+                    onClick={() => setShowAllAudit((prev) => !prev)}
+                  >
+                    {showAllAudit ? "Show recent" : "View all"}
+                    <PortalIcon name={showAllAudit ? "chevronDown" : "chevronRight"} size={14} />
+                  </button>
+                )}
+              </>
             )}
           </div>
         </details>

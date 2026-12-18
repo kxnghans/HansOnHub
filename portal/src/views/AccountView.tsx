@@ -340,23 +340,6 @@ export function AccountView({
               </div>
             )}
 
-            {mode === "cloud" && account.id && (
-              <div className="field-group">
-                <span className="field-label">Account ID</span>
-                <div className="readonly-well">
-                  <code className="mono-truncate">{account.id}</code>
-                  <button
-                    type="button"
-                    className="btn-ghost btn-sm"
-                    onClick={() => onCopy(account.id ?? "", "Account ID")}
-                  >
-                    <PortalIcon name="copy" size={14} />
-                    <span>Copy</span>
-                  </button>
-                </div>
-              </div>
-            )}
-
             <div className="form-actions">
               <button
                 type="submit"
@@ -367,6 +350,23 @@ export function AccountView({
               </button>
             </div>
           </form>
+          {mode === "cloud" && account.id && (
+            <details className="account-support-details">
+              <summary>Support details</summary>
+              <div className="readonly-well">
+                <code className="mono-truncate" aria-label="Account ID">{account.id}</code>
+                <button
+                  type="button"
+                  className="btn-ghost btn-sm"
+                  onClick={() => onCopy(account.id ?? "", "Account ID")}
+                >
+                  <PortalIcon name="copy" size={14} />
+                  <span>Copy</span>
+                </button>
+              </div>
+            </details>
+          )}
+
         </article>
       </section>
 
@@ -582,7 +582,6 @@ export function AccountView({
           </button>
         )}
       </section>
-      <ByoTunnelPanel onCopy={onCopy} />
       <section className="panel-card" id="clients" tabIndex={-1}>
         <div className="line-row">
           <h2 className="card-title">Clients</h2>
@@ -608,6 +607,7 @@ export function AccountView({
           paused={status.paused}
         />
       </section>
+      <ByoTunnelPanel onCopy={onCopy} />
     </div>
   );
 }

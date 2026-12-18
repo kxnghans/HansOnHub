@@ -80,14 +80,38 @@ export function UsageBillingView({
     />
   );
   const planTier = status.planTier ?? "free";
-  const isPaidRelay = mode === "cloud" && (planTier !== "free" || subscription.active);
+  const hasActiveSubscription = mode === "cloud" && subscription.active;
+  const hasRelayEntitlement = mode === "cloud" && planTier !== "free";
+  const hasUnbilledEntitlement = hasRelayEntitlement && !hasActiveSubscription;
+  const isTrial = subscription.status === "trialing";
   const isPausedSub = Boolean(subscription.pauseResumesAt);
   const isCanceling = subscription.cancelAtPeriodEnd;
 
   const relayDevices = nodes.filter((n) => locationOf(n.transport) === "Relay").length;
   const callsUsed = status.monthlyCallsUsed ?? 0;
-  const callCap = status.monthlyCallCap ?? 1000;
-  const usagePct = Math.min(100, Math.round((callsUsed / Math.max(1, callCap)) * 100));
+  const callCap = status.monthlyCallCap;
+  const hasMonthlyCap = typeof callCap === "number" && Number.isFinite(callCap) && callCap > 0;
+  const usagePct = hasMonthlyCap ? Math.min(100, Math.max(0, Math.round((callsUsed / callCap) * 100))) : 0;
+  const quota = hasMonthlyCap ? (
+    <div className="plan-quota">
+      <div className="line-row">
+        <strong>{callsUsed.toLocaleString()} / {callCap.toLocaleString()} relay calls</strong>
+        <small>{Math.max(0, callCap - callsUsed).toLocaleString()} left</small>
+      </div>
+      <svg
+        className="progress-svg"
+        viewBox="0 0 100 6"
+        preserveAspectRatio="none"
+        role="img"
+        aria-label={usagePct + "% of monthly hosted relay quota used"}
+      >
+        <rect x="0" y="0" width="100" height="6" rx="3" className="progress-track" />
+        <rect x="0" y="0" width={usagePct} height="6" rx="3" className={usagePct >= 85 ? "progress-fill is-warn" : "progress-fill"} />
+      </svg>
+    </div>
+  ) : (
+    <div className="line-row"><strong>{callsUsed.toLocaleString()} relay calls this month</strong><small>No monthly quota reported</small></div>
+  );
 
   const waitlistByTier = new Map(waitlist.map((entry) => [entry.planTier, entry]));
 
@@ -104,6 +128,7 @@ export function UsageBillingView({
         <section className="panel-card plan-hero hoh-hero-grid">
           <div className="plan-hero-head">
             <div>
+              <p className="hub-section-kicker plan-hero-kicker">Current plan</p>
               <div className="plan-title-row">
                 {lockup}
                 <span className="badge is-good">Uncapped</span>
@@ -122,25 +147,28 @@ export function UsageBillingView({
             </a>
           </div>
         </section>
-      ) : isPaidRelay ? (
+      ) : hasActiveSubscription ? (
         <section className="panel-card plan-hero hoh-hero-grid">
           <div className="plan-hero-head">
             <div>
+              <p className="hub-section-kicker plan-hero-kicker">Active subscription</p>
               <div className="plan-title-row">
                 {lockup}
                 <span className={isPausedSub || isCanceling ? "badge is-warn" : "badge is-good"}>
-                  {isPausedSub ? "Paused" : isCanceling ? "Cancels at period end" : "Active"}
+                  {isPausedSub ? "Paused" : isCanceling ? "Cancels at period end" : isTrial ? "Trial" : "Active"}
                 </span>
               </div>
               <p className="card-sub">
-                $15/mo ·{" "}
+                {!isTrial && (planTier === "relay" || planTier === "pro") && "$15/mo · "}
                 {isPausedSub && subscription.pauseResumesAt
                   ? `Paused until ${formatDate(subscription.pauseResumesAt)}`
                   : isCanceling && subscription.currentPeriodEnd
                     ? `Access active until ${formatDate(subscription.currentPeriodEnd)}`
-                    : subscription.currentPeriodEnd
-                      ? `Renews ${formatDate(subscription.currentPeriodEnd)}`
-                      : `Hosted relay active across up to ${status.maxActiveNodes ?? RELAY_MAX} devices`}
+                    : isTrial
+                      ? subscription.currentPeriodEnd ? `Trial ends ${formatDate(subscription.currentPeriodEnd)}` : "Trial access"
+                      : subscription.currentPeriodEnd
+                        ? `Renews ${formatDate(subscription.currentPeriodEnd)}`
+                        : `Hosted relay active across up to ${status.maxActiveNodes ?? RELAY_MAX} devices`}
               </p>
             </div>
 
@@ -173,59 +201,33 @@ export function UsageBillingView({
             </div>
           </div>
 
-          <div className="chip-row">
-            <span className="spec-chip">
-              Devices & profiles · {relayDevices} / {status.maxActiveNodes ?? RELAY_MAX} {((status.maxActiveNodes ?? RELAY_MAX) === 1) ? "Device" : "Devices"}
-            </span>
-            <span className="spec-chip">Profiles: up to {status.maxProfilesPerNode ?? 20} / device</span>
-            <span className="spec-chip">240 req/min fair-use</span>
-            <span className="spec-chip">Synced metadata audit</span>
+          {quota}
+          <div className="plan-allowance-grid">
+            <div><span>Devices</span><strong>{relayDevices} / {status.maxActiveNodes ?? RELAY_MAX}</strong></div>
+            <div><span>Profiles per device</span><strong>{status.maxProfilesPerNode ?? 20} max</strong></div>
           </div>
         </section>
       ) : (
         <section className="panel-card plan-hero hoh-hero-grid">
           <div className="plan-hero-head">
             <div>
+              <p className="hub-section-kicker plan-hero-kicker">Current plan</p>
               <div className="plan-title-row">
                 {lockup}
-                <span className="badge is-muted">$0/mo</span>
+                <span className="badge is-muted">{hasUnbilledEntitlement ? "Plan access" : "Active"}</span>
               </div>
               <p className="card-sub">
-                Local daemon and Custom tunnels are uncapped. Hosted relay includes {callCap.toLocaleString()}{" "}
-                calls per month.
+                {hasUnbilledEntitlement
+                  ? "No active paid subscription"
+                  : "$0/mo · Local daemon and Custom tunnels are uncapped."}
               </p>
             </div>
-            <div className="quota-callout tabular-nums">
-              <strong>{callsUsed.toLocaleString()}</strong>
-              <span>/ {callCap.toLocaleString()} relay calls</span>
-              <small>{Math.max(0, callCap - callsUsed).toLocaleString()} left</small>
-            </div>
           </div>
+          {quota}
 
-          <svg
-            className="progress-svg"
-            viewBox="0 0 100 6"
-            preserveAspectRatio="none"
-            aria-label={`${usagePct}% of monthly hosted relay quota used`}
-          >
-            <rect x="0" y="0" width="100" height="6" rx="3" className="progress-track" />
-            <rect
-              x="0"
-              y="0"
-              width={usagePct}
-              height="6"
-              rx="3"
-              className={usagePct >= 85 ? "progress-fill is-warn" : "progress-fill"}
-            />
-          </svg>
-
-          <div className="chip-row">
-            <span className="spec-chip">
-              Devices & profiles · {relayDevices} / {status.maxActiveNodes ?? 1} {((status.maxActiveNodes ?? 1) === 1) ? "Device" : "Devices"}
-            </span>
-            <span className="spec-chip">Profiles: {status.maxProfilesPerNode ?? 2} / device</span>
-            <span className="spec-chip">60 req/min rate limit</span>
-            <span className="spec-chip">Custom tunnels uncapped</span>
+          <div className="plan-allowance-grid">
+            <div><span>Devices</span><strong>{relayDevices} / {status.maxActiveNodes ?? (hasRelayEntitlement ? RELAY_MAX : 1)}</strong></div>
+            <div><span>Profiles per device</span><strong>{status.maxProfilesPerNode ?? (hasRelayEntitlement ? 20 : 2)} max</strong></div>
           </div>
         </section>
       )}
@@ -251,10 +253,14 @@ export function UsageBillingView({
                 aria-expanded={expanded === id}
                 onClick={() => setExpanded(expanded === id ? "" : id)}
               >
-                <PortalIcon name={i === 0 ? "zap" : i === 1 ? "globe" : "users"} />
-                <strong>{tier?.name ?? "HansOn Relay"}</strong>
-                <span>{tier?.price ?? "$15/mo"}</span>
-                {tier && <small>{joined ? "On waitlist" : "Waitlist"}</small>}
+                <span className="icon-bay"><PortalIcon name={i === 0 ? "zap" : i === 1 ? "globe" : "users"} /></span>
+                <span className="plan-heading-label">
+                  <strong>{tier?.name ?? "HansOn Relay"}</strong>
+                  <span className="badge is-muted">
+                    {tier ? (joined ? "On waitlist" : "Waitlist") : planTier === "relay" || planTier === "pro" ? "Current plan" : "Recommended"}
+                  </span>
+                </span>
+                <span className="plan-price">{tier?.price ?? "$15/mo"}</span>
                 <PortalIcon name="chevronDown" />
               </button>
               {expanded === id && (
@@ -279,7 +285,7 @@ export function UsageBillingView({
                       {joined ? "Leave waitlist" : "Join waitlist"}
                     </button>
                   ) : (
-                    !isPaidRelay && (
+                    !hasActiveSubscription && (
                       <>
                         <button
                           className="btn-primary"

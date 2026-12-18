@@ -309,6 +309,10 @@ export async function startControlledTestSites(): Promise<ControlledTestSites> {
       const url = new URL(request.url);
       const { pathname } = url;
 
+      if (request.method === "GET" && pathname === "/public-info") {
+        return htmlResponse('<header><a href="/login">Sign in</a></header><main><h1>Public export help</h1></main>');
+      }
+
       if (request.method === "GET" && pathname === "/") {
         if (isAuthenticated(request)) {
           return new Response(null, {

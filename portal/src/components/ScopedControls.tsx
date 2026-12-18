@@ -565,6 +565,19 @@ export function ScopedControls({
                 />
               </div>
             </div>
+            <section className="hub-advanced-rules" aria-labelledby="hub-advanced-rules-heading">
+              <h3 className="hub-section-kicker" id="hub-advanced-rules-heading">Advanced rules</h3>
+              <p className="card-sub">Global hard stops · Override all site and device policies</p>
+              {["Password changes", "Account deletion"].map((label) => (
+                <div className="hub-advanced-rule" key={label}>
+                  <span>{label}</span>
+                  <span className="badge is-danger">
+                    <PortalIcon name="lock" size={12} />
+                    Block · Locked
+                  </span>
+                </div>
+              ))}
+            </section>
           </div>
         )}
       </div>
@@ -626,13 +639,12 @@ export function ScopedControls({
               <small>While an agent task runs</small>
             </div>
             <SegmentedControl
-              className="compact-seg"
+              className="compact-seg keep-awake-seg"
               ariaLabel="Keep awake"
               role="radiogroup"
               display="text-only"
               size="sm"
-              equalWidth
-              disabled={busy}
+                disabled={busy}
               value={effective.keepAwake}
               onChange={setKeepAwake}
               options={[

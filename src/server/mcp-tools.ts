@@ -621,7 +621,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     {
       title: "Read Page",
       description:
-        "Read the current approved tab using profileId. Optional includeSnapshot, maxTextChars and popupIndex limit the result or select a popup.",
+        "Read the current approved tab using profileId. Auth cues are advisory; confirm the task is blocked before starting recovery. Optional includeSnapshot, maxTextChars and popupIndex limit the result or select a popup.",
       inputSchema: ReadPageInputSchema.shape,
       annotations: { readOnlyHint: true },
     },

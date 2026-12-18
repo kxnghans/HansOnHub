@@ -177,17 +177,17 @@ export function ByoTunnelPanel({ onCopy }: { onCopy: (text: string, label: strin
   const active = BYO_TUNNELS.find((item) => item.id === selectedId) ?? BYO_TUNNELS[0];
 
   return (
-    <details className="disclosure-card">
-      <summary className="disclosure-summary">
-        <div>
-          <strong>Custom tunnel (Tailscale · Cloudflare · ngrok)</strong>
-          <span className="card-sub">
-            Tailscale, Cloudflare Tunnel, ngrok, or a custom URL stay free and uncapped.
-          </span>
-        </div>
-        <PortalIcon name="chevronDown" size={16} className="disclosure-caret" />
-      </summary>
-      <div className="disclosure-body">
+    <section className="panel-card" aria-labelledby="custom-tunnel-heading">
+      <div>
+        <h2 className="card-title" id="custom-tunnel-heading">Custom tunnel</h2>
+        <p className="card-sub">Direct self-hosted access via Tailscale, Cloudflare, or ngrok.</p>
+      </div>
+      <details className="disclosure-card">
+        <summary className="disclosure-summary">
+          <strong>Set up network</strong>
+          <PortalIcon name="chevronDown" size={16} className="disclosure-caret" />
+        </summary>
+        <div className="disclosure-body">
         <SegmentedControl
           className="byo-tunnel-seg"
           ariaLabel="Custom tunnel providers"
@@ -204,18 +204,34 @@ export function ByoTunnelPanel({ onCopy }: { onCopy: (text: string, label: strin
             tone: "accent",
           }))}
         />
-        <div className="cmd-well">
-          <code>{active.cmd}</code>
-          <button
-            type="button"
-            className="btn-secondary btn-sm"
-            onClick={() => onCopy(active.cmd, `${active.name} command`)}
-          >
-            <PortalIcon name="copy" size={14} />
-            <span>Copy</span>
-          </button>
+          <div className="cmd-well">
+            <code>{active.cmd}</code>
+            <div className="row-actions">
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                onClick={() => onCopy(active.cmd, active.name + " command")}
+              >
+                <PortalIcon name="copy" size={14} />
+                <span>Copy</span>
+              </button>
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                onClick={() => onCopy(
+                  "Help me set up direct HansOnHub access with " + active.name +
+                    " on my device. Verify prerequisites and explain any network exposure before changing settings. " +
+                    "The Portal suggests this command: " + active.cmd,
+                  active.name + " agent prompt",
+                )}
+              >
+                <PortalIcon name="zap" size={14} />
+                <span>Agent prompt</span>
+              </button>
+            </div>
+          </div>
         </div>
-      </div>
-    </details>
+      </details>
+    </section>
   );
 }

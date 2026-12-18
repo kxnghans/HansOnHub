@@ -7073,3 +7073,82 @@ body:has(.modal-backdrop) {
     transition: none !important;
   }
 }
+/* beta.14 Stitch workspace parity */
+.hub-advanced-rules {
+  display: grid;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.hub-advanced-rules :is(h3, p) { margin: 0; }
+.hub-advanced-rule {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+.hub-advanced-rule .badge { flex: none; gap: 4px; white-space: nowrap; }
+.keep-awake-seg { width: max-content; }
+.keep-awake-seg .seg-pill-btn { min-width: max-content; }
+.control-impact { display: grid; gap: 2px; }
+.control-impact .impact-option { min-width: 0; }
+.control-impact .impact-option input { flex: none; margin: 0; }
+.impact-diff { color: var(--ink-muted); }
+.control-impact.can-exclude .impact-diff { padding-inline-start: 28px; }
+
+.audit-list .audit-row {
+  grid-template-columns: 18px 3.5ch minmax(0, 1fr) auto;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--well-bg);
+}
+.audit-list .audit-row:last-child { border-bottom: 1px solid var(--line); }
+.audit-list { gap: 6px; border-top: 0; }
+.audit-row .audit-time,
+.audit-row .badge { white-space: nowrap; }
+.audit-row .audit-origin { min-width: 0; }
+.audit-view-all,
+.audit-view-all.link-action {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
+  min-height: 36px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.seg-pill-track.is-audit-seg .seg-pill-btn {
+  min-width: max-content;
+  padding-inline: clamp(5px, 2vw, 11px);
+}
+
+.account-support-details { font-size: 12px; color: var(--ink-muted); }
+.account-support-details summary { cursor: pointer; }
+.account-support-details .readonly-well { margin-top: 6px; }
+.boundary-head .icon-bay-lg { color: var(--ink-muted); }
+.privacy-stat-strip .stat-art { inset: auto -6px -6px auto; }
+.privacy-ledger { display: grid; gap: 0; }
+.privacy-ledger > :is(.line-row, .pill-meta-row) {
+  padding-block: 8px;
+  border-top: 1px solid var(--line);
+}
+.privacy-ledger .line-row > span { text-align: end; }
+.privacy-ledger .badge { flex: none; white-space: nowrap; }
+.plan-hero-kicker { margin: 0 0 8px; }
+.plan-allowance-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.plan-allowance-grid > div {
+  display: grid;
+  gap: 4px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+.plan-allowance-grid > div > span { color: var(--ink-muted); font-size: 12px; }
+.plan-head .plan-heading-label { display: flex; flex: 1; flex-wrap: wrap; align-items: center; gap: 6px; }
+.plan-price { white-space: nowrap; }
+.plan-quota { display: grid; gap: 6px; }
+.plan-quota small { color: var(--ink-muted); }
