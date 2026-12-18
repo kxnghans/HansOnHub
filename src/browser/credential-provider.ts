@@ -14,6 +14,7 @@ const transport = z.object({
   executable, args: z.array(z.string()).default([]),
   checks: z.array(z.object({ path: lookup, equals: z.union([z.boolean(), z.string()]) }).strict()).default([]),
   valuePath: lookup,
+  envAllowlist: z.array(z.string().regex(/^[A-Z0-9_]+$/)).max(16).optional(),
 });
 const provider = z.discriminatedUnion("kind", [
   transport.extend({ kind: z.literal("cli") }).strict(),
@@ -258,8 +259,8 @@ const formLoginSchema = bindingBase
 const heuristicLoginSchema = bindingBase
   .extend({
     flow: z.literal("heuristic"),
-    origin: z.string().url(),
-    loginUrl: z.string().url().optional(),
+    origin: z.string().url().startsWith("https://"),
+    loginUrl: z.string().url().startsWith("https://").optional(),
     totpKey: z.string().min(1).max(512).regex(/^[^-\s\0][^\r\n\0]*$/).optional(),
     unattended: z.boolean().default(false),
   })
@@ -268,7 +269,7 @@ const heuristicLoginSchema = bindingBase
 const secretBindingSchema = z
   .object({
     profile: name,
-    origin: z.string().url(),
+    origin: z.string().url().startsWith("https://"),
     handle: handleSchema.optional(),
     label: z.string().min(1).max(120).optional(),
     provider: name.optional(),
@@ -388,9 +389,7 @@ export function decodeCredential(source: CredentialProvider, data: unknown, key:
   }
 }
 
-const VAULT_ENV_EXACT_ALLOWLIST = new Set([
-  "BW_SESSION",
-  "BITWARDENCLI_APPDATA_DIR",
+const DESKTOP_KEYRING_ENV_KEYS = new Set([
   "HOME",
   "XDG_CONFIG_HOME",
   "XDG_DATA_HOME",
@@ -400,26 +399,51 @@ const VAULT_ENV_EXACT_ALLOWLIST = new Set([
   "GNOME_KEYRING_CONTROL",
 ]);
 
+function detectPresetForSource(source?: CredentialProvider): VaultPresetId | null {
+  if (!source || source.kind !== "cli") return null;
+  const base = path.basename(source.executable).toLowerCase();
+  for (const preset of Object.values(VAULT_PRESETS)) {
+    if (preset.binaryNames.includes(base)) return preset.id;
+  }
+  return null;
+}
+
 /**
- * Build a minimal subprocess environment for local vault CLIs and MCP providers.
- * Forwards only OS defaults plus allowlisted password-manager session/auth variables
- * (Bitwarden `BW_SESSION`, 1Password `OP_*`, Infisical `INFISICAL_*`, desktop keyrings).
+ * Build a minimal, provider-isolated subprocess environment for local vault CLIs and MCP providers.
+ * Never forwards Bitwarden, 1Password, or Infisical auth tokens to unrelated executables; custom CLI
+ * and MCP providers only receive OS defaults plus any explicitly configured `envAllowlist` keys.
  */
 export function buildVaultSubprocessEnv(
+  source?: CredentialProvider,
   sourceEnv: NodeJS.ProcessEnv = process.env,
 ): Record<string, string> {
   const env: Record<string, string> = {
     ...getDefaultEnvironment(),
     NO_COLOR: "1",
-    INFISICAL_DISABLE_UPDATE_CHECK: "true",
   };
+  const presetId = detectPresetForSource(source);
+  const explicitAllow = new Set(source?.envAllowlist ?? []);
+
+  if (presetId === "infisical") {
+    env.INFISICAL_DISABLE_UPDATE_CHECK = "true";
+  }
+
   for (const [k, v] of Object.entries(sourceEnv)) {
     if (typeof v !== "string" || v.length === 0) continue;
-    if (
-      VAULT_ENV_EXACT_ALLOWLIST.has(k) ||
-      k.startsWith("OP_") ||
-      k.startsWith("INFISICAL_")
+    if (explicitAllow.has(k)) {
+      env[k] = v;
+      continue;
+    }
+    if (presetId === "infisical" && (k.startsWith("INFISICAL_") || DESKTOP_KEYRING_ENV_KEYS.has(k))) {
+      env[k] = v;
+    } else if (presetId === "1password" && (k.startsWith("OP_") || DESKTOP_KEYRING_ENV_KEYS.has(k))) {
+      env[k] = v;
+    } else if (
+      presetId === "bitwarden" &&
+      (k === "BW_SESSION" || k === "BITWARDENCLI_APPDATA_DIR" || DESKTOP_KEYRING_ENV_KEYS.has(k))
     ) {
+      env[k] = v;
+    } else if (presetId === "keepassxc" && DESKTOP_KEYRING_ENV_KEYS.has(k)) {
       env[k] = v;
     }
   }
@@ -473,7 +497,7 @@ async function callProviderWithStatus(
       new StdioClientTransport({
         command: source.executable,
         args: source.args,
-        env: buildVaultSubprocessEnv(),
+        env: buildVaultSubprocessEnv(source),
         stderr: "ignore",
       }),
       { timeout: 10000 },
@@ -505,7 +529,7 @@ export async function readCredential(source: CredentialProvider, key: string): P
     if (source.kind === "mcp") return await callProvider(source, key);
     const args = source.args.map(arg => arg === "$key" ? key : arg);
     const { stdout } = await promisify(execFile)(source.executable, args, {
-      env: buildVaultSubprocessEnv(), timeout: 10000, windowsHide: true, maxBuffer: 65536, shell: false,
+      env: buildVaultSubprocessEnv(source), timeout: 10000, windowsHide: true, maxBuffer: 65536, shell: false,
     });
     return decodeCredential(source, stdout.replace(/\r?\n$/, ""), key);
   } catch {
@@ -620,7 +644,7 @@ export async function readCredentialWithStatus(
     }
     const args = source.args.map((arg) => (arg === "$key" ? key : arg));
     const { stdout } = await promisify(execFile)(source.executable, args, {
-      env: buildVaultSubprocessEnv(),
+      env: buildVaultSubprocessEnv(source),
       timeout: 10000,
       windowsHide: true,
       maxBuffer: 65536,

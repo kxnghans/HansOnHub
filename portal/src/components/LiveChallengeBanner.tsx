@@ -90,6 +90,7 @@ function ChallengeCard({
   /* 02: Sign-in Code (OTP) */
   if (challenge.kind === "otp") {
     const digits = challenge.digits ?? 6;
+    const maxLen = Math.max(digits, 12);
     const cleanCode = otpCode.replace(/\s+/g, "");
     return (
       <section className="panel-card needs-you-strip" aria-label="Sign-in code challenge">
@@ -129,13 +130,13 @@ function ChallengeCard({
             type="text"
             inputMode="numeric"
             autoComplete="one-time-code"
-            maxLength={digits}
+            maxLength={maxLen}
             className="text-input needs-you-otp-input mono"
             placeholder={"0".repeat(digits)}
             aria-label={`${digits}-digit sign-in code`}
             value={otpCode}
             disabled={busy}
-            onChange={(e) => setOtpCode(e.target.value.replace(/[^0-9A-Za-z]/g, "").slice(0, digits))}
+            onChange={(e) => setOtpCode(e.target.value.replace(/[^0-9A-Za-z]/g, "").slice(0, maxLen))}
           />
           <button
             type="button"

@@ -434,13 +434,23 @@ describe("beta.13 origin-bound agent secrets, vault descriptors, circuit breaker
   });
 
   test("classifies QR payloads as vetted vs unvetted with destination_host visible and never blocks unvetted URLs", () => {
-    const vetted = classifyQrPayload("https://accounts.google.com/qr?id=123", "https://app.example");
-    expect(vetted).toEqual({
+    const vettedSameSite = classifyQrPayload("https://app.example/qr?id=123", "https://app.example");
+    expect(vettedSameSite).toEqual({
       qr_kind: "url",
-      qr_payload_url: "https://accounts.google.com/qr?id=123",
+      qr_payload_url: "https://app.example/qr?id=123",
       qr_trust: "vetted",
-      destination_host: "accounts.google.com",
+      destination_host: "app.example",
     });
+
+    const vettedSubdomain = classifyQrPayload("https://auth.app.example/qr?id=123", "https://app.example");
+    expect(vettedSubdomain.qr_trust).toBe("vetted");
+
+    // HTTP destinations and unrelated third-party tenants must always stay visibly unvetted.
+    const httpUnvetted = classifyQrPayload("http://app.example/qr?id=123", "https://app.example");
+    expect(httpUnvetted.qr_trust).toBe("unvetted");
+
+    const thirdPartyTenant = classifyQrPayload("https://evil.okta.com/qr?id=123", "https://app.example");
+    expect(thirdPartyTenant.qr_trust).toBe("unvetted");
 
     const unvetted = classifyQrPayload("https://login-relay.untrusted.example/auth/abc", "https://app.example");
     expect(unvetted).toEqual({
@@ -774,21 +784,38 @@ describe("beta.13 lazy on-demand GET /api/approvals/:id/review-screenshot", () =
       "/hansonhub/app",
     ]);
 
-    // Vault env allowlist forwards password-manager session vars and excludes unrelated secrets
-    const vaultEnv = buildVaultSubprocessEnv({
+    // Provider-isolated vault env forwards only matching vault auth vars and excludes cross-vault & unrelated secrets
+    const mockEnv = {
       INFISICAL_TOKEN: "st.test",
       INFISICAL_DOMAIN: "https://eu.infisical.com",
       BW_SESSION: "bw-session-abc",
       OP_SERVICE_ACCOUNT_TOKEN: "ops_test",
       AWS_SECRET_ACCESS_KEY: "must-not-forward",
-    });
-    expect(vaultEnv.INFISICAL_TOKEN).toBe("st.test");
-    expect(vaultEnv.INFISICAL_DOMAIN).toBe("https://eu.infisical.com");
-    expect(vaultEnv.BW_SESSION).toBe("bw-session-abc");
-    expect(vaultEnv.OP_SERVICE_ACCOUNT_TOKEN).toBe("ops_test");
-    expect(vaultEnv.INFISICAL_DISABLE_UPDATE_CHECK).toBe("true");
-    expect(vaultEnv.NO_COLOR).toBe("1");
-    expect(vaultEnv.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+    };
+    const infEnv = buildVaultSubprocessEnv(resolved!.sources[0]!, mockEnv);
+    expect(infEnv.INFISICAL_TOKEN).toBe("st.test");
+    expect(infEnv.INFISICAL_DOMAIN).toBe("https://eu.infisical.com");
+    expect(infEnv.INFISICAL_DISABLE_UPDATE_CHECK).toBe("true");
+    expect(infEnv.BW_SESSION).toBeUndefined();
+    expect(infEnv.OP_SERVICE_ACCOUNT_TOKEN).toBeUndefined();
+    expect(infEnv.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+
+    const bwEnv = buildVaultSubprocessEnv(
+      { kind: "cli", executable: path.join(dir, process.platform === "win32" ? "bw.exe" : "bw"), args: ["get", "password", "$key"], checks: [], valuePath: [] },
+      mockEnv,
+    );
+    expect(bwEnv.BW_SESSION).toBe("bw-session-abc");
+    expect(bwEnv.INFISICAL_TOKEN).toBeUndefined();
+    expect(bwEnv.OP_SERVICE_ACCOUNT_TOKEN).toBeUndefined();
+
+    const customMcpEnv = buildVaultSubprocessEnv(
+      { kind: "mcp", executable: path.join(dir, "executor.exe"), args: [], tool: "get", input: { key: "$key" }, checks: [], valuePath: ["value"] },
+      mockEnv,
+    );
+    expect(customMcpEnv.BW_SESSION).toBeUndefined();
+    expect(customMcpEnv.INFISICAL_TOKEN).toBeUndefined();
+    expect(customMcpEnv.OP_SERVICE_ACCOUNT_TOKEN).toBeUndefined();
+    expect(customMcpEnv.NO_COLOR).toBe("1");
 
     // KeePassXC TOTP preset supports `show -t --quiet`
     const kpxcTotp = buildVaultTotpProvider("keepassxc", path.join(dir, "keepassxc-cli.exe"), {
@@ -796,7 +823,7 @@ describe("beta.13 lazy on-demand GET /api/approvals/:id/review-screenshot", () =
     });
     expect(kpxcTotp?.args).toContain("-t");
 
-    // Multi-account challenge selection persists on approve()
+    // Multi-account challenge binds strictly to original choices and blocks handle substitution on consume()
     const reg = new SignInChallengeRegistry();
     const ch = reg.create({
       clientId: "cli_1",
@@ -804,10 +831,45 @@ describe("beta.13 lazy on-demand GET /api/approvals/:id/review-screenshot", () =
       origin: "https://app.example",
       kind: "sign_in",
       portalKind: "account_select",
+      accounts: [
+        { account_handle: "inf-work", vault: "infisical", label: "Work", username: "w@e.com", origin: "https://app.example", kind: "login" },
+        { account_handle: "inf-personal", vault: "infisical", label: "Personal", username: "p@e.com", origin: "https://app.example", kind: "login" },
+      ],
     });
+    // Reject selection outside the original choices
+    expect(reg.approve(ch.challengeId, { selectedHandle: "unknown-handle" })).toBeNull();
     const approved = reg.approve(ch.challengeId, { selectedHandle: "inf-work" });
     expect(approved?.selectedHandle).toBe("inf-work");
     expect(approved?.portalKind).toBe("account_select");
+    // Reject substituting a different handle on consume without burning the approval
+    expect(
+      reg.consume(ch.challengeId, {
+        clientId: "cli_1",
+        profileId: "work",
+        origin: "https://app.example",
+        kind: "sign_in",
+        expectedHandle: "inf-personal",
+      }),
+    ).toEqual({ ok: false, reason: "CHALLENGE_HANDLE_MISMATCH" });
+    // Consuming with the operator-approved handle succeeds once and tombstones the ID
+    const consumed = reg.consume(ch.challengeId, {
+      clientId: "cli_1",
+      profileId: "work",
+      origin: "https://app.example",
+      kind: "sign_in",
+      expectedHandle: "inf-work",
+    });
+    expect(consumed.ok).toBe(true);
+    expect(reg.get(ch.challengeId)).toBeNull();
+    expect(
+      reg.consume(ch.challengeId, {
+        clientId: "cli_1",
+        profileId: "work",
+        origin: "https://app.example",
+        kind: "sign_in",
+        expectedHandle: "inf-work",
+      }),
+    ).toEqual({ ok: false, reason: "CHALLENGE_ALREADY_USED" });
 
     // Live Infisical binary check when installed locally: safely classifies failure without throwing
     const detected = detectInstalledVaultProviders();

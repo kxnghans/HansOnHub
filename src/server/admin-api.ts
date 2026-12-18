@@ -1310,7 +1310,13 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           decision: result?.ok ? "allow" : "deny",
           reasonCode: result?.status?.toUpperCase() ?? "CHALLENGE_NOT_FOUND",
         });
-        return jsonResponse(result ?? { ok: false, status: "not_found", challengeId }, result?.ok ? 200 : 404);
+        const failStatus =
+          result?.status === "invalid_action" ||
+          result?.status === "invalid_otp_response" ||
+          result?.status === "invalid_selection"
+            ? 400
+            : 404;
+        return jsonResponse(result ?? { ok: false, status: "not_found", challengeId }, result?.ok ? 200 : failStatus);
       }
 
       const challengeCancelMatch = /^\/api\/challenges\/([^/]+)\/cancel$/.exec(pathname);

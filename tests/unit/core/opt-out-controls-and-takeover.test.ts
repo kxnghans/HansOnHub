@@ -493,7 +493,9 @@ describe("Multi-vault presets and ordered fallback", () => {
     expect(bwTotp?.args).toEqual(["get", "totp", "$key"]);
 
     expect(buildVaultTotpProvider("infisical", process.execPath)).toBeNull();
-    expect(buildVaultTotpProvider("keepassxc", process.execPath)).toBeNull();
+    const kpxcTotp = buildVaultTotpProvider("keepassxc", process.execPath);
+    expect(kpxcTotp?.kind).toBe("cli");
+    expect(kpxcTotp?.args).toEqual(["show", "-t", "--quiet", "$key"]);
 
     const validOtpProvider: CredentialProvider = {
       kind: "cli",

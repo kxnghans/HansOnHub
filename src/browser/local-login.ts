@@ -423,40 +423,26 @@ export async function localLogin(page: Page, site: Site, auto: boolean, vault: L
 // QR Trust Classification, 1-Try Circuit Breaker, & Challenge Registry
 // ============================================================================
 
-const VETTED_QR_IDP_HOSTS = new Set([
-  "accounts.google.com",
-  "login.microsoftonline.com",
-  "login.live.com",
-  "github.com",
-  "appleid.apple.com",
-  "idmsa.apple.com",
-  "login.yahoo.com",
-  "discord.com",
-  "slack.com",
-  "okta.com",
-  "auth0.com",
-  "duo.com",
-  "duosecurity.com",
-]);
-
-const VETTED_QR_SUFFIXES = [".okta.com", ".auth0.com", ".duosecurity.com"];
-
 function isVettedQrHost(destinationHost: string, pageOrigin: string): boolean {
   const host = destinationHost.trim().toLowerCase();
   if (!host) return false;
   try {
-    const pageHost = new URL(pageOrigin).hostname.toLowerCase();
+    const parsedOrigin = new URL(pageOrigin);
+    if (parsedOrigin.protocol !== "https:") return false;
+    const pageHost = parsedOrigin.hostname.toLowerCase();
     if (host === pageHost) return true;
+    // Allow direct subdomain of the expected site (e.g. auth.example.com for example.com) only.
+    if (pageHost.includes(".") && host.endsWith(`.${pageHost}`)) return true;
   } catch {
     // Ignore malformed pageOrigin.
   }
-  if (VETTED_QR_IDP_HOSTS.has(host)) return true;
-  return VETTED_QR_SUFFIXES.some((suffix) => host.endsWith(suffix));
+  return false;
 }
 
 /**
  * Classify a QR sign-in payload without ever blocking unvetted links.
- * Unvetted QR URLs are explicitly labeled `qr_trust: "unvetted"` with `destination_host` visible.
+ * Only HTTPS URLs matching the expected site's origin/subdomain are Vetted; HTTP and third-party
+ * hosts are always visibly labeled `qr_trust: "unvetted"` with `destination_host` shown.
  */
 export function classifyQrPayload(
   rawPayload: string | null | undefined,
@@ -468,10 +454,11 @@ export function classifyQrPayload(
       const parsed = new URL(trimmed);
       if (parsed.protocol === "https:" || parsed.protocol === "http:") {
         const destinationHost = parsed.hostname.toLowerCase();
+        const vetted = parsed.protocol === "https:" && isVettedQrHost(destinationHost, pageOrigin);
         return {
           qr_kind: "url",
           qr_payload_url: trimmed,
-          qr_trust: isVettedQrHost(destinationHost, pageOrigin) ? "vetted" : "unvetted",
+          qr_trust: vetted ? "vetted" : "unvetted",
           destination_host: destinationHost,
         };
       }
@@ -497,6 +484,8 @@ export interface DetectedAuthWall {
     | "otp_required"
     | null;
   qrRawPayload: string | null;
+  qrDataUrl?: string | null;
+  pushNumber?: string | null;
   hasUsername: boolean;
   hasPassword: boolean;
   hasOtp: boolean;
@@ -552,13 +541,40 @@ export async function detectAuthWallHeuristics(
         qrEl.closest("a")?.getAttribute("href") ||
         null
       : null;
+    let qrDataUrl: string | null = null;
+    if (qrEl) {
+      try {
+        if (qrEl instanceof HTMLCanvasElement) {
+          const url = qrEl.toDataURL("image/png");
+          if (url.length <= 65536) qrDataUrl = url;
+        } else if (qrEl instanceof HTMLImageElement && qrEl.src.startsWith("data:image/") && qrEl.src.length <= 65536) {
+          qrDataUrl = qrEl.src;
+        }
+      } catch {
+        // Ignore tainted canvas errors cleanly.
+      }
+    }
 
     const bodyText = (document.body?.innerText ?? "").slice(0, 4000);
+    const pushEl = Array.from(
+      document.querySelectorAll("[data-push-approval],[data-push-number],[data-challenge-number]"),
+    ).find(isVisible);
     const hasPush =
-      Array.from(document.querySelectorAll("[data-push-approval]")).some(isVisible) ||
+      Boolean(pushEl) ||
       /approve\s+(?:this\s+)?sign[\s-]?in\s+on\s+your|check\s+your\s+(?:phone|authenticator\s+app)\s+to\s+approve|push\s+notification\s+sent/i.test(
         bodyText,
       );
+    let pushNumber: string | null = null;
+    if (hasPush) {
+      const attrNum =
+        pushEl?.getAttribute("data-push-number") ?? pushEl?.getAttribute("data-challenge-number") ?? null;
+      if (attrNum && /^\d{1,4}$/.test(attrNum.trim())) {
+        pushNumber = attrNum.trim();
+      } else {
+        const matchNum = /(?:tap|enter|match|number)\s+(?:the\s+number\s+)?(\d{2,3})\b/i.exec(bodyText);
+        if (matchNum?.[1]) pushNumber = matchNum[1];
+      }
+    }
 
     const hasOtp = Array.from(
       document.querySelectorAll(
@@ -603,6 +619,8 @@ export async function detectAuthWallHeuristics(
       originMatches: true,
       blocker,
       qrRawPayload,
+      qrDataUrl,
+      pushNumber,
       hasUsername,
       hasPassword,
       hasOtp,
@@ -680,12 +698,14 @@ export interface AuthChallengeRecord {
   portalKind: PortalChallengeKind;
   accountHandle: string | null;
   selectedHandle: string | null;
+  selectedHandles?: string[];
   accounts?: VaultAccountDescriptor[];
   secretLabel?: string | null;
   vaultName?: string | null;
   qrUrl?: string | null;
   qrHost?: string | null;
   qrVetted?: boolean;
+  qrDataUrl?: string | null;
   promptText?: string | null;
   challengeNumber?: string | null;
   hint?: string | null;
@@ -695,6 +715,7 @@ export interface AuthChallengeRecord {
 }
 
 const DEFAULT_CHALLENGE_TTL_MS = 5 * 60 * 1000;
+const MAX_TOMBSTONE_IDS = 2048;
 
 function defaultPortalKindFor(kind: AuthChallengeKind): PortalChallengeKind {
   switch (kind) {
@@ -708,11 +729,29 @@ function defaultPortalKindFor(kind: AuthChallengeKind): PortalChallengeKind {
 }
 
 /**
- * In-memory registry of live auth/secret challenges with hard-termination on cancel/revoke.
- * Once canceled, revoked, consumed, or expired, a challenge can NEVER be resumed or replayed.
+ * In-memory registry of live auth/secret challenges with hard-termination on cancel/revoke
+ * and bounded tombstoning so terminal records never accumulate metadata in memory.
  */
 export class SignInChallengeRegistry {
   private readonly challenges = new Map<string, AuthChallengeRecord>();
+  private readonly tombstones = new Map<string, "canceled" | "revoked" | "consumed" | "expired">();
+
+  private retire(challengeId: string, state: "canceled" | "revoked" | "consumed" | "expired"): void {
+    this.challenges.delete(challengeId);
+    this.tombstones.set(challengeId, state);
+    if (this.tombstones.size > MAX_TOMBSTONE_IDS) {
+      const oldest = this.tombstones.keys().next().value;
+      if (oldest) this.tombstones.delete(oldest);
+    }
+  }
+
+  private pruneExpired(now = Date.now()): void {
+    for (const [id, rec] of this.challenges.entries()) {
+      if (rec.expiresAt <= now) {
+        this.retire(id, "expired");
+      }
+    }
+  }
 
   public create(params: {
     clientId: string;
@@ -727,12 +766,14 @@ export class SignInChallengeRegistry {
     qrUrl?: string | null;
     qrHost?: string | null;
     qrVetted?: boolean;
+    qrDataUrl?: string | null;
     promptText?: string | null;
     challengeNumber?: string | null;
     hint?: string | null;
     ttlMs?: number;
   }): AuthChallengeRecord {
     const now = Date.now();
+    this.pruneExpired(now);
     const record: AuthChallengeRecord = {
       challengeId: `chg_${crypto.randomBytes(12).toString("hex")}`,
       clientId: params.clientId,
@@ -748,6 +789,7 @@ export class SignInChallengeRegistry {
       ...(params.qrUrl !== undefined ? { qrUrl: params.qrUrl } : {}),
       ...(params.qrHost !== undefined ? { qrHost: params.qrHost } : {}),
       ...(params.qrVetted !== undefined ? { qrVetted: params.qrVetted } : {}),
+      ...(params.qrDataUrl !== undefined ? { qrDataUrl: params.qrDataUrl } : {}),
       ...(params.promptText !== undefined ? { promptText: params.promptText } : {}),
       ...(params.challengeNumber !== undefined ? { challengeNumber: params.challengeNumber } : {}),
       ...(params.hint !== undefined ? { hint: params.hint } : {}),
@@ -762,27 +804,59 @@ export class SignInChallengeRegistry {
   public get(challengeId: string): AuthChallengeRecord | null {
     const rec = this.challenges.get(challengeId);
     if (!rec) return null;
-    if ((rec.status === "pending" || rec.status === "approved") && Date.now() > rec.expiresAt) {
-      rec.status = "expired";
+    if (Date.now() > rec.expiresAt) {
+      this.retire(challengeId, "expired");
+      return null;
     }
     return { ...rec };
   }
 
   public approve(
     challengeId: string,
-    selection?: { selectedHandle?: string | null },
+    selection?: { selectedHandle?: string | null; selectedHandles?: string[] },
   ): AuthChallengeRecord | null {
     const rec = this.challenges.get(challengeId);
     if (!rec) return null;
-    if (Date.now() > rec.expiresAt && rec.status === "pending") {
-      rec.status = "expired";
+    if (Date.now() > rec.expiresAt) {
+      this.retire(challengeId, "expired");
       return null;
     }
     // Hard-terminated (canceled/revoked/consumed/expired) challenges cannot be approved.
     if (rec.status !== "pending") return null;
-    if (selection?.selectedHandle) {
-      rec.selectedHandle = selection.selectedHandle;
+
+    const requestedHandles = Array.isArray(selection?.selectedHandles)
+      ? selection.selectedHandles.map((h) => h.trim()).filter(Boolean)
+      : selection?.selectedHandle?.trim()
+        ? [selection.selectedHandle.trim()]
+        : [];
+
+    // Bind approval strictly to original choices; reject any unknown or conflicting handle.
+    if (rec.accounts && rec.accounts.length > 0) {
+      const allowed = new Set(rec.accounts.map((a) => a.account_handle));
+      if (requestedHandles.length > 0) {
+        if (requestedHandles.some((h) => !allowed.has(h))) return null;
+        if (rec.accountHandle && requestedHandles.some((h) => h !== rec.accountHandle)) return null;
+        rec.selectedHandles = requestedHandles;
+        rec.selectedHandle = requestedHandles[0] ?? null;
+      } else if (rec.accountHandle) {
+        rec.selectedHandle = rec.accountHandle;
+        rec.selectedHandles = [rec.accountHandle];
+      } else if (rec.accounts.length > 1) {
+        // Multi-choice picker requires an explicit operator selection.
+        return null;
+      } else {
+        rec.selectedHandle = rec.accounts[0]!.account_handle;
+        rec.selectedHandles = [rec.accounts[0]!.account_handle];
+      }
+    } else if (requestedHandles.length > 0) {
+      if (rec.accountHandle && requestedHandles[0] !== rec.accountHandle) return null;
+      rec.selectedHandles = requestedHandles;
+      rec.selectedHandle = requestedHandles[0] ?? null;
+    } else if (rec.accountHandle) {
+      rec.selectedHandle = rec.accountHandle;
+      rec.selectedHandles = [rec.accountHandle];
     }
+
     rec.status = "approved";
     return { ...rec };
   }
@@ -792,6 +866,7 @@ export class SignInChallengeRegistry {
    */
   public listPending(): AuthChallengeRecord[] {
     const now = Date.now();
+    this.pruneExpired(now);
     const active: AuthChallengeRecord[] = [];
     for (const rec of this.challenges.values()) {
       if (rec.status === "pending" && rec.expiresAt > now) {
@@ -801,19 +876,57 @@ export class SignInChallengeRegistry {
     return active;
   }
 
+  /** Clear active QR / push challenges for a profile+origin once authentication succeeds. */
+  public clearPassiveByOrigin(profileId: string, origin: string): number {
+    let count = 0;
+    for (const [id, rec] of this.challenges.entries()) {
+      if (
+        rec.profileId === profileId &&
+        rec.origin === origin &&
+        (rec.kind === "qr_link" || rec.kind === "qr_opaque" || rec.kind === "phone_push")
+      ) {
+        this.retire(id, "consumed");
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  public findApproved(expected: {
+    clientId: string;
+    profileId: string;
+    kind: AuthChallengeKind;
+    origin?: string;
+  }): AuthChallengeRecord | null {
+    this.pruneExpired();
+    for (const rec of this.challenges.values()) {
+      if (
+        rec.status === "approved" &&
+        rec.clientId === expected.clientId &&
+        rec.profileId === expected.profileId &&
+        rec.kind === expected.kind &&
+        (!expected.origin || rec.origin === expected.origin)
+      ) {
+        return { ...rec };
+      }
+    }
+    return null;
+  }
+
   public cancel(challengeId: string): boolean {
+    const tomb = this.tombstones.get(challengeId);
+    if (tomb === "canceled" || tomb === "revoked") return true;
     const rec = this.challenges.get(challengeId);
     if (!rec) return false;
-    if (rec.status === "canceled" || rec.status === "revoked") return true;
-    rec.status = "canceled";
+    this.retire(challengeId, "canceled");
     return true;
   }
 
   public revokeByClient(clientId: string): number {
     let count = 0;
-    for (const rec of this.challenges.values()) {
-      if (rec.clientId === clientId && (rec.status === "pending" || rec.status === "approved")) {
-        rec.status = "revoked";
+    for (const [id, rec] of [...this.challenges.entries()]) {
+      if (rec.clientId === clientId) {
+        this.retire(id, "revoked");
         count += 1;
       }
     }
@@ -822,9 +935,9 @@ export class SignInChallengeRegistry {
 
   public revokeByProfile(profileId: string): number {
     let count = 0;
-    for (const rec of this.challenges.values()) {
-      if (rec.profileId === profileId && (rec.status === "pending" || rec.status === "approved")) {
-        rec.status = "revoked";
+    for (const [id, rec] of [...this.challenges.entries()]) {
+      if (rec.profileId === profileId) {
+        this.retire(id, "revoked");
         count += 1;
       }
     }
@@ -833,26 +946,34 @@ export class SignInChallengeRegistry {
 
   /**
    * Consume a live challenge atomically.
-   * - `sign_in` / `insert_secret` require `status === "approved"`.
+   * - `sign_in` / `insert_secret` / `auto_launch` require `status === "approved"`.
    * - `otp` accepts `status === "pending"` or `"approved"`.
-   * Rejects any canceled, revoked, consumed, expired, or mismatched client/origin challenge.
+   * Rejects any canceled, revoked, consumed, expired, or mismatched client/origin/handle challenge.
    */
   public consume(
     challengeId: string,
-    expected: { clientId: string; profileId?: string; origin?: string; kind: AuthChallengeKind },
+    expected: {
+      clientId: string;
+      profileId?: string;
+      origin?: string;
+      kind: AuthChallengeKind;
+      expectedHandle?: string | null;
+    },
   ): { ok: true; record: AuthChallengeRecord } | { ok: false; reason: string } {
-    const rec = this.challenges.get(challengeId);
-    if (!rec) return { ok: false, reason: "CHALLENGE_NOT_FOUND" };
-    if ((rec.status === "pending" || rec.status === "approved") && Date.now() > rec.expiresAt) {
-      rec.status = "expired";
-    }
-    if (rec.status === "canceled" || rec.status === "revoked") {
+    const tomb = this.tombstones.get(challengeId);
+    if (tomb === "canceled" || tomb === "revoked") {
       return { ok: false, reason: "CHALLENGE_TERMINATED" };
     }
-    if (rec.status === "consumed") {
+    if (tomb === "consumed") {
       return { ok: false, reason: "CHALLENGE_ALREADY_USED" };
     }
-    if (rec.status === "expired") {
+    if (tomb === "expired") {
+      return { ok: false, reason: "CHALLENGE_EXPIRED" };
+    }
+    const rec = this.challenges.get(challengeId);
+    if (!rec) return { ok: false, reason: "CHALLENGE_NOT_FOUND" };
+    if (Date.now() > rec.expiresAt) {
+      this.retire(challengeId, "expired");
       return { ok: false, reason: "CHALLENGE_EXPIRED" };
     }
     if (rec.clientId !== expected.clientId) {
@@ -870,8 +991,20 @@ export class SignInChallengeRegistry {
     if (expected.kind !== "otp" && rec.status !== "approved") {
       return { ok: false, reason: "CHALLENGE_NOT_APPROVED" };
     }
-    rec.status = "consumed";
-    return { ok: true, record: { ...rec } };
+    const boundHandle = rec.selectedHandle ?? rec.accountHandle;
+    if (expected.expectedHandle) {
+      const allowedHandles = rec.selectedHandles?.length
+        ? rec.selectedHandles
+        : boundHandle
+          ? [boundHandle]
+          : [];
+      if (allowedHandles.length > 0 && !allowedHandles.includes(expected.expectedHandle)) {
+        return { ok: false, reason: "CHALLENGE_HANDLE_MISMATCH" };
+      }
+    }
+    const snapshot = { ...rec, status: "consumed" as const };
+    this.retire(challengeId, "consumed");
+    return { ok: true, record: snapshot };
   }
 }
 
@@ -989,6 +1122,7 @@ export async function executeHeuristicSignIn(params: {
       qrUrl: qrMeta.qr_payload_url,
       qrHost: qrMeta.destination_host ?? new URL(expectedOrigin).host,
       qrVetted: qrMeta.qr_trust === "vetted",
+      qrDataUrl: wall.qrDataUrl ?? null,
     });
     return {
       status: "qr_required",
@@ -1011,6 +1145,7 @@ export async function executeHeuristicSignIn(params: {
       kind: "phone_push",
       portalKind: "phone_push",
       promptText: "Approve sign-in on your trusted device",
+      challengeNumber: wall.pushNumber ?? null,
     });
     return {
       status: "push_approval_required",
@@ -1069,8 +1204,9 @@ export async function executeHeuristicSignIn(params: {
       takeover_url: takeoverUrl,
     };
   }
+  // Reserve the 1-try circuit breaker attempt immediately before filling so rejected or stalled logins cannot loop.
+  circuitBreaker.recordFailure(profileId, expectedOrigin);
   if (!secretOutcome.value) {
-    circuitBreaker.recordFailure(profileId, expectedOrigin);
     return {
       status: "blocked",
       challenge_id: null,
@@ -1112,6 +1248,24 @@ export async function executeHeuristicSignIn(params: {
         !el.disabled &&
         !el.readOnly &&
         el.getClientRects().length > 0;
+      const sameOriginForm = (el: HTMLInputElement, btn?: HTMLElement | null): boolean => {
+        try {
+          if (el.form?.action && new URL(el.form.action, document.baseURI).origin !== origin) {
+            return false;
+          }
+          if (
+            btn &&
+            (btn instanceof HTMLButtonElement || btn instanceof HTMLInputElement) &&
+            btn.hasAttribute("formaction") &&
+            new URL(btn.formAction, document.baseURI).origin !== origin
+          ) {
+            return false;
+          }
+        } catch {
+          return false;
+        }
+        return true;
+      };
       const setNative = (el: HTMLInputElement, val: string) => {
         const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
         if (setter) setter.call(el, val);
@@ -1123,24 +1277,26 @@ export async function executeHeuristicSignIn(params: {
       const pEl = Array.from(document.querySelectorAll(pSel)).find(isVisible) ?? null;
 
       if (uEl && pEl) {
-        if (uVal) setNative(uEl, uVal);
-        setNative(pEl, pVal);
         const btn = (submitSel
           ? document.querySelector(submitSel)
           : pEl.form?.querySelector('button[type="submit"],input[type="submit"]')) as
           | HTMLElement
           | null;
+        if (!sameOriginForm(pEl, btn)) return "origin_mismatch";
+        if (uVal) setNative(uEl, uVal);
+        setNative(pEl, pVal);
         if (btn) btn.click();
         return "submitted_combined";
       }
       if (uEl && !pEl) {
-        if (uVal) setNative(uEl, uVal);
         const nextBtn = (submitSel
           ? document.querySelector(submitSel)
           : uEl.form?.querySelector('button[type="submit"],input[type="submit"]') ??
             Array.from(document.querySelectorAll("button")).find((b) =>
               /^(next|continue)$/i.test((b.textContent ?? "").trim()),
             )) as HTMLElement | null;
+        if (!sameOriginForm(uEl, nextBtn)) return "origin_mismatch";
+        if (uVal) setNative(uEl, uVal);
         if (nextBtn) {
           nextBtn.click();
           return "clicked_next";
@@ -1148,12 +1304,13 @@ export async function executeHeuristicSignIn(params: {
         return "missing_next";
       }
       if (!uEl && pEl) {
-        setNative(pEl, pVal);
         const btn = (submitSel
           ? document.querySelector(submitSel)
           : pEl.form?.querySelector('button[type="submit"],input[type="submit"]')) as
           | HTMLElement
           | null;
+        if (!sameOriginForm(pEl, btn)) return "origin_mismatch";
+        setNative(pEl, pVal);
         if (btn) btn.click();
         return "submitted_password_only";
       }
@@ -1178,7 +1335,6 @@ export async function executeHeuristicSignIn(params: {
       .then(() => true)
       .catch(() => false);
     if (!passVisible) {
-      circuitBreaker.recordFailure(profileId, expectedOrigin);
       return {
         status: "blocked",
         challenge_id: null,
@@ -1209,16 +1365,31 @@ export async function executeHeuristicSignIn(params: {
             el.getClientRects().length > 0,
         );
         if (!pEl) return false;
-        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-        if (setter) setter.call(pEl, pVal);
-        else pEl.value = pVal;
-        pEl.dispatchEvent(new Event("input", { bubbles: true }));
-        pEl.dispatchEvent(new Event("change", { bubbles: true }));
         const btn = (submitSel
           ? document.querySelector(submitSel)
           : pEl.form?.querySelector('button[type="submit"],input[type="submit"]')) as
           | HTMLElement
           | null;
+        try {
+          if (pEl.form?.action && new URL(pEl.form.action, document.baseURI).origin !== origin) {
+            return false;
+          }
+          if (
+            btn &&
+            (btn instanceof HTMLButtonElement || btn instanceof HTMLInputElement) &&
+            btn.hasAttribute("formaction") &&
+            new URL(btn.formAction, document.baseURI).origin !== origin
+          ) {
+            return false;
+          }
+        } catch {
+          return false;
+        }
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+        if (setter) setter.call(pEl, pVal);
+        else pEl.value = pVal;
+        pEl.dispatchEvent(new Event("input", { bubbles: true }));
+        pEl.dispatchEvent(new Event("change", { bubbles: true }));
         if (btn) btn.click();
         return true;
       },
@@ -1230,7 +1401,6 @@ export async function executeHeuristicSignIn(params: {
       },
     );
     if (!step2Result) {
-      circuitBreaker.recordFailure(profileId, expectedOrigin);
       return {
         status: "blocked",
         challenge_id: null,
@@ -1244,18 +1414,20 @@ export async function executeHeuristicSignIn(params: {
     fillAndSubmitCombined !== "submitted_combined" &&
     fillAndSubmitCombined !== "submitted_password_only"
   ) {
-    circuitBreaker.recordFailure(profileId, expectedOrigin);
     return {
       status: "blocked",
       challenge_id: null,
       origin: expectedOrigin,
-      summary: "No compatible sign-in form fields detected on this page.",
+      summary:
+        fillAndSubmitCombined === "origin_mismatch"
+          ? "Sign-in form action target does not match the bound origin."
+          : "No compatible sign-in form fields detected on this page.",
       next_action: "Sign in manually via Take Over.",
       takeover_url: takeoverUrl,
     };
   }
 
-  // Post-submit check for OTP / MFA step on the same origin.
+  // Post-submit verification: only reset circuit breaker when the sign-in wall actually clears.
   const postWall = await detectAuthWallHeuristics(page, expectedOrigin).catch(() => null);
   if (postWall?.originMatches && postWall.blocker === "otp_required") {
     // Auto-fill local vault TOTP (`op --otp`, `bw get totp`, `keepassxc-cli -t`) when configured before escalating.
@@ -1289,6 +1461,18 @@ export async function executeHeuristicSignIn(params: {
       origin: expectedOrigin,
       summary: "Credentials submitted; one-time code required to finish sign-in.",
       next_action: "Call submit_otp with challenge_id and the 6-8 digit code.",
+      takeover_url: takeoverUrl,
+    };
+  }
+
+  // If post-submit inspection failed or the password input is still present on the bound origin, keep the 1-try breaker tripped.
+  if (!postWall || (postWall.originMatches && (postWall.hasPassword || postWall.blocker !== null))) {
+    return {
+      status: "blocked",
+      challenge_id: null,
+      origin: expectedOrigin,
+      summary: "Sign-in did not clear the login wall; 1-try circuit breaker tripped.",
+      next_action: "Complete sign-in manually via Take Over.",
       takeover_url: takeoverUrl,
     };
   }
@@ -1382,6 +1566,16 @@ export async function executeHeuristicInsertSecret(params: {
       const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
       if (setter) setter.call(el, val);
       else el.value = val;
+      // Mark field for redaction across read_page and screenshot until cleared.
+      el.setAttribute("data-hansonhub-secret-field", "1");
+      if (el instanceof HTMLInputElement && el.type !== "password") {
+        (el.style as CSSStyleDeclaration & { webkitTextSecurity?: string }).webkitTextSecurity = "disc";
+      }
+      el.addEventListener("input", () => {
+        if (!el.value) {
+          el.removeAttribute("data-hansonhub-secret-field");
+        }
+      });
       el.dispatchEvent(new Event("input", { bubbles: true }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
       return true;
@@ -1465,15 +1659,30 @@ export async function executeHeuristicSubmitOtp(params: {
           el.getClientRects().length > 0,
       );
       if (!otpInput) return false;
+      const btn = (otpInput.form?.querySelector('button[type="submit"],input[type="submit"]') ??
+        Array.from(document.querySelectorAll("button")).find((b) =>
+          /^(verify|submit|continue|sign in)$/i.test((b.textContent ?? "").trim()),
+        )) as HTMLElement | null;
+      try {
+        if (otpInput.form?.action && new URL(otpInput.form.action, document.baseURI).origin !== origin) {
+          return false;
+        }
+        if (
+          btn &&
+          (btn instanceof HTMLButtonElement || btn instanceof HTMLInputElement) &&
+          btn.hasAttribute("formaction") &&
+          new URL(btn.formAction, document.baseURI).origin !== origin
+        ) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
       if (setter) setter.call(otpInput, otp);
       else otpInput.value = otp;
       otpInput.dispatchEvent(new Event("input", { bubbles: true }));
       otpInput.dispatchEvent(new Event("change", { bubbles: true }));
-      const btn = (otpInput.form?.querySelector('button[type="submit"],input[type="submit"]') ??
-        Array.from(document.querySelectorAll("button")).find((b) =>
-          /^(verify|submit|continue|sign in)$/i.test((b.textContent ?? "").trim()),
-        )) as HTMLElement | null;
       if (btn) btn.click();
       return true;
     },
@@ -1485,7 +1694,19 @@ export async function executeHeuristicSubmitOtp(params: {
       status: "blocked",
       challenge_id: null,
       origin: expectedOrigin,
-      summary: "No visible OTP input field found on the challenge origin.",
+      summary: "No visible same-origin OTP input field found on the challenge origin.",
+      next_action: "Complete verification via Take Over.",
+      takeover_url: takeoverUrl,
+    };
+  }
+
+  const postOtpWall = await detectAuthWallHeuristics(page, expectedOrigin).catch(() => null);
+  if (!postOtpWall || (postOtpWall.originMatches && postOtpWall.hasOtp)) {
+    return {
+      status: "blocked",
+      challenge_id: null,
+      origin: expectedOrigin,
+      summary: "One-time verification code did not clear the OTP prompt.",
       next_action: "Complete verification via Take Over.",
       takeover_url: takeoverUrl,
     };

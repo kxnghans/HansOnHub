@@ -874,6 +874,27 @@ export async function readPage(params: {
   );
   const { value: title } = truncateText(rawTitle.trim(), MAX_TITLE_CHARS);
 
+  // Collect exact values of fields populated by insert_secret so neither text nor ariaSnapshot leaks them.
+  const secretFieldValues = await retryOnContextDestroyed(targetPage, () =>
+    targetPage.evaluate(() =>
+      Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))
+        .map((el) =>
+          el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : ""
+        )
+        .filter((v) => v.length >= 3)
+    )
+  ).catch(() => [] as string[]);
+  const redactSecretValues = (text: string): string => {
+    if (!text || secretFieldValues.length === 0) return text;
+    let out = text;
+    for (const secret of secretFieldValues) {
+      if (secret && out.includes(secret)) {
+        out = out.split(secret).join("[REDACTED]");
+      }
+    }
+    return out;
+  };
+
   // Bound innerText transfer inside the browser context to avoid serializing huge DOM trees over CDP.
   const extractText = () => retryOnContextDestroyed(targetPage, () =>
     targetPage.evaluate(
@@ -881,10 +902,10 @@ export async function readPage(params: {
       maxTextChars
     )
   ).catch(() => "");
-  let rawText = await extractText();
+  let rawText = redactSecretValues(await extractText());
   if (!rawText) {
     await new Promise(resolve => setTimeout(resolve,250));
-    rawText = await extractText();
+    rawText = redactSecretValues(await extractText());
   }
   let accessibilitySnapshot: string | null = null;
   let snapshotTruncated = false;
@@ -898,7 +919,7 @@ export async function readPage(params: {
     } catch {
       rawSnapshot = await extractFallbackLandmarks(targetPage);
     }
-    const snapSlice = truncateText(rawSnapshot.trim(), maxSnapshotChars);
+    const snapSlice = truncateText(redactSecretValues(rawSnapshot.trim()), maxSnapshotChars);
     accessibilitySnapshot = snapSlice.value;
     snapshotTruncated = snapSlice.truncated;
   }
@@ -911,7 +932,7 @@ export async function readPage(params: {
   const openPopups = await summarizeOpenPopups(tab);
   // Auth detection waits for slow SPAs. Re-read an initial placeholder so a settled
   // login form is never paired with stale blank text from before that wait.
-  if (!rawText || EMPTY_SPA_SHELL_LOADING_PATTERN.test(rawText)) rawText = await extractText();
+  if (!rawText || EMPTY_SPA_SHELL_LOADING_PATTERN.test(rawText)) rawText = redactSecretValues(await extractText());
   if (safeCanonicalOrigin(targetPage.url()) !== origin ||
       !policy.evaluateNavigation(clientId, profileId, targetPage.url()).allowed) {
     throw new HansonError("ORIGIN_NOT_ALLOWED", "Page origin changed during read");
@@ -982,27 +1003,51 @@ export async function takeScreenshot(params: {
     DEFAULT_SCREENSHOT_MAX_BYTES
   );
 
-  let buffer = await page.screenshot({
-    type: format,
-    quality: initialQuality,
-    fullPage: false,
-  });
+  // Visually mask any field populated via insert_secret during screenshot capture so PATs/keys never leak.
+  const maskedSecrets = await page
+    .evaluate(() => {
+      if (!document.querySelector('[data-hansonhub-secret-field="1"]')) return false;
+      const style = document.createElement("style");
+      style.id = "__hansonhub_secret_mask__";
+      style.textContent =
+        '[data-hansonhub-secret-field="1"]{color:transparent!important;text-shadow:none!important;caret-color:transparent!important;background-color:#111!important;-webkit-text-fill-color:transparent!important;}';
+      (document.head ?? document.documentElement).appendChild(style);
+      return true;
+    })
+    .catch(() => false);
 
-  // Step down JPEG quality if the initial viewport capture exceeds the caller's byte budget.
-  if (buffer.byteLength > maxBytes && format === "jpeg") {
-    const retryQualities = [
-      Math.max(20, Math.floor((initialQuality ?? 75) * 0.5)),
-      15,
-    ];
-    for (const quality of retryQualities) {
-      if (buffer.byteLength <= maxBytes) {
-        break;
+  let buffer: Buffer;
+  try {
+    buffer = await page.screenshot({
+      type: format,
+      quality: initialQuality,
+      fullPage: false,
+    });
+
+    // Step down JPEG quality if the initial viewport capture exceeds the caller's byte budget.
+    if (buffer.byteLength > maxBytes && format === "jpeg") {
+      const retryQualities = [
+        Math.max(20, Math.floor((initialQuality ?? 75) * 0.5)),
+        15,
+      ];
+      for (const quality of retryQualities) {
+        if (buffer.byteLength <= maxBytes) {
+          break;
+        }
+        buffer = await page.screenshot({
+          type: "jpeg",
+          quality,
+          fullPage: false,
+        });
       }
-      buffer = await page.screenshot({
-        type: "jpeg",
-        quality,
-        fullPage: false,
-      });
+    }
+  } finally {
+    if (maskedSecrets) {
+      await page
+        .evaluate(() => {
+          document.getElementById("__hansonhub_secret_mask__")?.remove();
+        })
+        .catch(() => {});
     }
   }
 

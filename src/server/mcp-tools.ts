@@ -1351,6 +1351,25 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         }
         const { profile } = assertProfileVisible(profileId, true);
         const origin = parseCanonicalOrigin(args.origin);
+        const navDecision = policy.evaluateNavigation(clientId, profile.id, origin);
+        if (!navDecision.allowed) {
+          throw new HansonError("ORIGIN_NOT_ALLOWED", "Origin is not authorized for vault account lookup", {
+            origin,
+            reasonCode: navDecision.reasonCode,
+          });
+        }
+        const secretDecision = policy.evaluateAgentSecretsSignIn?.(clientId, profile.id, origin);
+        if (secretDecision?.mode === "block") {
+          store.appendAudit({
+            clientId,
+            profileId: profile.id,
+            action: "mcp.list_vault_accounts",
+            origin,
+            decision: "deny",
+            reasonCode: secretDecision.reasonCode,
+          });
+          return jsonTextResult({ profile: profile.id, origin, accounts: [], blocked: true });
+        }
         const vaultControls = store.controls?.read().controls.vaults;
         const accounts = homeDir
           ? listVaultAccounts(homeDir, profile.id, origin, vaultControls)

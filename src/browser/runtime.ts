@@ -457,12 +457,14 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
       if (result.authStatus === "authenticated") {
         this.keepAlive.markSignedIn(safeId, result.origin);
+        this.authChallenges.clearPassiveByOrigin(safeId, result.origin);
       } else if (result.authStatus === "needs_reauth") {
         const recovered = await this.tryZeroTapLocalLogin(clientId, safeId, tab, result.origin, url);
         if (recovered) {
           const retried = await navigatePage({ tab, policy: this.policy, url });
           if (retried.authStatus === "authenticated") {
             this.keepAlive.markSignedIn(safeId, retried.origin);
+            this.authChallenges.clearPassiveByOrigin(safeId, retried.origin);
           }
           return retried;
         }
@@ -495,6 +497,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
       if (result.authStatus === "authenticated") {
         this.keepAlive.markSignedIn(safeId, result.origin);
+        this.authChallenges.clearPassiveByOrigin(safeId, result.origin);
       } else if (result.classification === "sign_in_wall" && !result.challengeDetected) {
         const recovered = await this.tryZeroTapLocalLogin(
           clientId,
@@ -508,6 +511,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           const refreshed = await readPage({ tab, policy: this.policy, options });
           if (refreshed.authStatus === "authenticated") {
             this.keepAlive.markSignedIn(safeId, refreshed.origin);
+            this.authChallenges.clearPassiveByOrigin(safeId, refreshed.origin);
           }
           return refreshed;
         }
@@ -583,6 +587,18 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     const takeoverUrl = this.buildTakeoverUrl(safeId, options?.dashboardBaseUrl);
 
     return this.enqueueClientOp(safeId, clientId, async () => {
+      const navDecision = this.policy.evaluateNavigation(clientId, safeId, origin);
+      if (!navDecision.allowed) {
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin,
+          summary: `Destination origin is not authorized for sign-in (${navDecision.reasonCode}).`,
+          next_action: "Grant access to this origin first or sign in via Take Over.",
+          takeover_url: takeoverUrl,
+        };
+      }
+
       const decision = this.policy.evaluateAgentSecretsSignIn
         ? this.policy.evaluateAgentSecretsSignIn(clientId, safeId, origin)
         : { mode: "ask" as const, allowed: false, requiresApproval: true, reasonCode: "AGENT_SECRETS_CONSENT_REQUIRED", origin };
@@ -611,14 +627,30 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         };
       }
 
-      const challengeRecord = options?.challengeId?.trim()
-        ? this.authChallenges.get(options.challengeId.trim())
-        : null;
-      const requestedHandle =
-        options?.accountHandle?.trim() ||
-        challengeRecord?.selectedHandle?.trim() ||
-        challengeRecord?.accountHandle?.trim() ||
-        undefined;
+      const suppliedChallengeId = options?.challengeId?.trim();
+      const challengeRecord = suppliedChallengeId ? this.authChallenges.get(suppliedChallengeId) : null;
+      const approvedHandle =
+        challengeRecord?.selectedHandle?.trim() || challengeRecord?.accountHandle?.trim() || undefined;
+      const agentHandle = options?.accountHandle?.trim() || undefined;
+
+      // Never allow an agent to substitute a different account after the operator approved one.
+      if (suppliedChallengeId && approvedHandle && agentHandle && agentHandle !== approvedHandle) {
+        const allowedHandles = challengeRecord?.selectedHandles?.length
+          ? challengeRecord.selectedHandles
+          : [approvedHandle];
+        if (!allowedHandles.includes(agentHandle)) {
+          return {
+            status: "blocked",
+            challenge_id: null,
+            origin,
+            summary: "Requested account_handle does not match the operator-approved account.",
+            next_action: "Retry with the approved account or request fresh consent.",
+            takeover_url: takeoverUrl,
+          };
+        }
+      }
+
+      const requestedHandle = approvedHandle ?? agentHandle;
       const matchedBinding = requestedHandle
         ? resolveVaultBindingByHandle(this.homeDir, safeId, origin, requestedHandle, "login", vaultControls)
         : bindings.length === 1
@@ -656,7 +688,6 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
 
       if (decision.mode === "ask") {
-        const suppliedChallengeId = options?.challengeId?.trim();
         if (!suppliedChallengeId) {
           const consent = this.authChallenges.create({
             clientId,
@@ -683,6 +714,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           profileId: safeId,
           origin,
           kind: "sign_in",
+          expectedHandle: matchedBinding.descriptor.account_handle,
         });
         if (!consumed.ok) {
           return {
@@ -709,6 +741,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       });
       if (result.status === "signed_in") {
         this.keepAlive.markSignedIn(safeId, origin);
+        this.authChallenges.clearPassiveByOrigin(safeId, origin);
       }
       return result;
     });
@@ -726,6 +759,18 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     const takeoverUrl = this.buildTakeoverUrl(safeId, options?.dashboardBaseUrl);
 
     return this.enqueueClientOp(safeId, clientId, async () => {
+      const navDecision = this.policy.evaluateNavigation(clientId, safeId, origin);
+      if (!navDecision.allowed) {
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin,
+          summary: `Destination origin is not authorized for secret insertion (${navDecision.reasonCode}).`,
+          next_action: "Grant access to this origin first or enter the secret via Take Over.",
+          takeover_url: takeoverUrl,
+        };
+      }
+
       const decision = this.policy.evaluateAgentSecretsSignIn
         ? this.policy.evaluateAgentSecretsSignIn(clientId, safeId, origin)
         : { mode: "ask" as const, allowed: false, requiresApproval: true, reasonCode: "AGENT_SECRETS_CONSENT_REQUIRED", origin };
@@ -742,11 +787,25 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
 
       const vaultControls = this.store?.controls?.read().controls.vaults;
-      const challengeRecord = options?.challengeId?.trim()
-        ? this.authChallenges.get(options.challengeId.trim())
-        : null;
-      const effectiveSecretHandle =
-        challengeRecord?.selectedHandle?.trim() || secretHandle.trim();
+      const suppliedChallengeId = options?.challengeId?.trim();
+      const challengeRecord = suppliedChallengeId ? this.authChallenges.get(suppliedChallengeId) : null;
+      const approvedSecretHandle =
+        challengeRecord?.selectedHandle?.trim() || challengeRecord?.accountHandle?.trim() || undefined;
+      const agentSecretHandle = secretHandle.trim();
+
+      // Prevent substituting a different secret handle after operator consent.
+      if (suppliedChallengeId && approvedSecretHandle && agentSecretHandle && agentSecretHandle !== approvedSecretHandle) {
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin,
+          summary: "Requested secret_handle does not match the operator-approved secret.",
+          next_action: "Retry with the approved secret or request fresh consent.",
+          takeover_url: takeoverUrl,
+        };
+      }
+
+      const effectiveSecretHandle = approvedSecretHandle ?? agentSecretHandle;
       const binding = resolveVaultBindingByHandle(
         this.homeDir,
         safeId,
@@ -787,7 +846,6 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
 
       if (decision.mode === "ask") {
-        const suppliedChallengeId = options?.challengeId?.trim();
         if (!suppliedChallengeId) {
           const consent = this.authChallenges.create({
             clientId,
@@ -814,6 +872,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           profileId: safeId,
           origin,
           kind: "insert_secret",
+          expectedHandle: binding.descriptor.account_handle,
         });
         if (!consumed.ok) {
           return {
@@ -847,23 +906,63 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     const fallbackOrigin = existing?.origin ?? "https://invalid.local";
     const takeoverUrl = this.buildTakeoverUrl(existing?.profileId ?? "default", options?.dashboardBaseUrl);
 
-    const consumed = this.authChallenges.consume(challengeId, {
-      clientId,
-      kind: "otp",
-    });
-    if (!consumed.ok) {
+    if (!existing) {
       return {
         status: "blocked",
         challenge_id: null,
         origin: fallbackOrigin,
-        summary: `OTP challenge rejected (${consumed.reason}).`,
+        summary: "OTP challenge rejected (CHALLENGE_NOT_FOUND).",
         next_action: "Start a fresh sign-in or complete verification via Take Over.",
         takeover_url: takeoverUrl,
       };
     }
 
-    const { profileId, origin } = consumed.record;
+    const { profileId, origin } = existing;
     return this.enqueueClientOp(profileId, clientId, async () => {
+      // Re-verify client revocation, hub pause, profile protection, origin auth, and secret policy inside the execution queue.
+      const client = this.store?.getClient(clientId);
+      const controlsSnapshot = this.store?.controls?.read().controls;
+      const clientDisabled = controlsSnapshot?.clients?.[clientId]?.disabled === true;
+      const profile = this.store?.getProfile(profileId);
+      const navAllowed = this.policy.evaluateNavigation(clientId, profileId, origin).allowed;
+      const secretMode = this.policy.evaluateAgentSecretsSignIn?.(clientId, profileId, origin).mode ?? "ask";
+
+      if (
+        (this.store && (!client || client.revokedAt !== null)) ||
+        this.store?.getPaused() ||
+        clientDisabled ||
+        profile?.isProtected ||
+        !navAllowed ||
+        secretMode === "block"
+      ) {
+        this.authChallenges.cancel(challengeId);
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin,
+          summary: "OTP submission blocked by current client, pause, or policy state.",
+          next_action: "Verify client access or complete sign-in via Take Over.",
+          takeover_url: this.buildTakeoverUrl(profileId, options?.dashboardBaseUrl),
+        };
+      }
+
+      const consumed = this.authChallenges.consume(challengeId, {
+        clientId,
+        profileId,
+        origin,
+        kind: "otp",
+      });
+      if (!consumed.ok) {
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin,
+          summary: `OTP challenge rejected (${consumed.reason}).`,
+          next_action: "Start a fresh sign-in or complete verification via Take Over.",
+          takeover_url: this.buildTakeoverUrl(profileId, options?.dashboardBaseUrl),
+        };
+      }
+
       const tab = await this.requireExistingClientTab(clientId, profileId);
       const result = await executeHeuristicSubmitOtp({
         page: tab.page,
@@ -874,6 +973,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       if (result.status === "signed_in") {
         this.signInBreaker.reset(profileId, origin);
         this.keepAlive.markSignedIn(profileId, origin);
+        this.authChallenges.clearPassiveByOrigin(profileId, origin);
       }
       return result;
     });
@@ -930,12 +1030,14 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             vetted: Boolean(rec.qrVetted),
             url: rec.qrUrl ?? rec.origin,
             host: rec.qrHost ?? domain,
+            ...(rec.qrDataUrl ? { qrDataUrl: rec.qrDataUrl } : {}),
           };
         case "qr_opaque":
           return {
             ...base,
             kind: "qr_opaque",
             host: rec.qrHost ?? domain,
+            ...(rec.qrDataUrl ? { qrDataUrl: rec.qrDataUrl } : {}),
           };
         case "phone_push":
           return {
@@ -960,7 +1062,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     challengeId: string,
     payload: { action?: string; code?: string; accountHandle?: string; accountHandles?: string[]; secretHandle?: string }
   ): Promise<{ ok: boolean; status: string; challengeId: string }> {
-    const action = payload.action ?? "approve";
+    const action = typeof payload.action === "string" ? payload.action.trim() : "";
+    if (!["approve", "deny", "cancel", "submit"].includes(action)) {
+      return { ok: false, status: "invalid_action", challengeId };
+    }
     if (action === "deny" || action === "cancel") {
       const canceled = this.authChallenges.cancel(challengeId);
       return { ok: canceled, status: canceled ? "canceled" : "not_found", challengeId };
@@ -969,16 +1074,29 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     if (!existing) {
       return { ok: false, status: "not_found", challengeId };
     }
-    if (payload.code && existing.kind === "otp") {
-      const otpRes = await this.submitAuthOtp(existing.clientId, challengeId, payload.code);
+    if (existing.kind === "otp") {
+      if (action !== "submit" || !payload.code || !/^[A-Za-z0-9]{4,12}$/.test(payload.code.trim())) {
+        return { ok: false, status: "invalid_otp_response", challengeId };
+      }
+      const otpRes = await this.submitAuthOtp(existing.clientId, challengeId, payload.code.trim());
       return { ok: otpRes.status === "signed_in", status: otpRes.status, challengeId };
     }
+    if (action !== "approve") {
+      return { ok: false, status: "invalid_action", challengeId };
+    }
+    const selectedHandles = Array.isArray(payload.accountHandles)
+      ? payload.accountHandles.map((h) => h.trim()).filter(Boolean)
+      : undefined;
     const selectedHandle =
-      payload.accountHandle ??
-      payload.secretHandle ??
-      (Array.isArray(payload.accountHandles) ? payload.accountHandles[0] : undefined);
-    const approved = Boolean(this.authChallenges.approve(challengeId, { selectedHandle }));
-    return { ok: approved, status: approved ? "approved" : "not_found", challengeId };
+      payload.accountHandle?.trim() ||
+      payload.secretHandle?.trim() ||
+      selectedHandles?.[0] ||
+      undefined;
+    const approved = this.authChallenges.approve(challengeId, {
+      selectedHandle,
+      selectedHandles,
+    });
+    return { ok: Boolean(approved), status: approved ? "approved" : "invalid_selection", challengeId };
   }
 
   public cancelAuthChallenge(challengeId: string): boolean {
@@ -1152,7 +1270,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
    */
   private async requireAttachedHandle(
     profileId: string,
-    options?: { allowAutoLaunch?: boolean }
+    options?: { allowAutoLaunch?: boolean; clientId?: string }
   ): Promise<AttachedBrowserHandle> {
     const existing = this.launcher.getAttachedHandle(profileId);
     if (existing) {
@@ -1167,8 +1285,52 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       attachedState = await this.launcher.attachProfile(profileId);
     }
 
-    if (!attachedState && options?.allowAutoLaunch === true && storedProfile?.autoLaunch === true) {
-      if (!(storedProfile.unmanaged && storedProfile.cdpUrl)) {
+    if (!attachedState && options?.allowAutoLaunch === true && !(storedProfile?.unmanaged && storedProfile?.cdpUrl)) {
+      const controlsSnapshot = this.store?.controls?.read().controls;
+      const autoLaunchMode: "block" | "ask" | "allow" = controlsSnapshot
+        ? resolveControls(controlsSnapshot, {
+            profileId,
+            ...(options.clientId ? { clientId: options.clientId } : {}),
+          }).autoLaunchBrowser
+        : storedProfile?.autoLaunch === true
+          ? "allow"
+          : "block";
+
+      let shouldLaunch = autoLaunchMode === "allow";
+      if (autoLaunchMode === "ask" && options.clientId) {
+        const approvedLaunch = this.authChallenges.findApproved({
+          clientId: options.clientId,
+          profileId,
+          kind: "auto_launch",
+        });
+        if (approvedLaunch) {
+          const consumed = this.authChallenges.consume(approvedLaunch.challengeId, {
+            clientId: options.clientId,
+            profileId,
+            kind: "auto_launch",
+          });
+          shouldLaunch = consumed.ok;
+        } else {
+          const launchChallenge = this.authChallenges.create({
+            clientId: options.clientId,
+            profileId,
+            origin: "https://localhost",
+            kind: "auto_launch",
+            portalKind: "auto_launch",
+          });
+          throw new HansonError(
+            "APPROVAL_REQUIRED",
+            "Approve launching the browser for this profile in the Control Portal.",
+            {
+              profileId,
+              challengeId: launchChallenge.challengeId,
+              reasonCode: "AUTO_LAUNCH_ASK_REQUIRED",
+            }
+          );
+        }
+      }
+
+      if (shouldLaunch) {
         const resolvedBg = this.resolveRunInBackgroundMode(profileId, storedProfile);
         const storeHeadless = resolvedBg !== "off";
         const headless =
@@ -1375,7 +1537,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     profileId: string,
     options?: { allowAutoLaunch?: boolean }
   ): Promise<OwnedClientTab> {
-    const handle = await this.requireAttachedHandle(profileId, options);
+    const handle = await this.requireAttachedHandle(profileId, { ...options, clientId });
     return this.tabs.getOrCreateTab(profileId, clientId, handle.context);
   }
 
@@ -1405,6 +1567,14 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     origin: string,
     targetUrl: string,
   ): Promise<boolean> {
+    // Enforce agentSecretsSignIn policy (must be explicit "allow") and 1-try circuit breaker on unattended fills.
+    const secretDecision = this.policy.evaluateAgentSecretsSignIn?.(clientId, safeId, origin);
+    if (secretDecision && secretDecision.mode !== "allow") {
+      return false;
+    }
+    if (this.signInBreaker.isTripped(safeId, origin)) {
+      return false;
+    }
     const site = loginSite(this.homeDir, safeId, origin, this.store?.controls?.read().controls.vaults);
     if (
       !site ||
@@ -1432,6 +1602,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     if (!originTrusted) {
       return false;
     }
+    this.signInBreaker.recordFailure(safeId, origin);
     this.store.recovery.pause(safeId, origin);
     const login = await tab.page.context().newPage();
     try {
@@ -1440,6 +1611,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         !this.store.getPaused() &&
         this.policy.evaluateNavigation(clientId, safeId, targetUrl).allowed
       ) {
+        this.signInBreaker.reset(safeId, origin);
         this.store.recovery.resume(safeId, null);
         return true;
       }

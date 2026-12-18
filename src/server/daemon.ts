@@ -457,9 +457,25 @@ export class DaemonServer implements IDaemonServer {
                 decision: result?.ok ? "allow" : "deny",
                 reasonCode: result?.status?.toUpperCase() ?? "CHALLENGE_NOT_FOUND",
               });
+              const failStatus =
+                result?.status === "invalid_action" ||
+                result?.status === "invalid_otp_response" ||
+                result?.status === "invalid_selection"
+                  ? 400
+                  : 404;
               return result?.ok
                 ? { status: 200, ok: true, data: result }
-                : { status: 404, ok: false, error: { code: "CHALLENGE_NOT_FOUND", message: "Challenge not found or expired" } };
+                : {
+                    status: failStatus,
+                    ok: false,
+                    error: {
+                      code: failStatus === 400 ? "VALIDATION_ERROR" : "CHALLENGE_NOT_FOUND",
+                      message:
+                        failStatus === 400
+                          ? "Invalid challenge response action or selection"
+                          : "Challenge not found or expired",
+                    },
+                  };
             }
             if (action === "challenge_cancel") {
               const challengeId = typeof payload?.challengeId === "string" ? payload.challengeId.trim() : "";
