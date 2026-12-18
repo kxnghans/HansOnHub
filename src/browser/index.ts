@@ -59,10 +59,13 @@ export {
 export {
   VAULT_PRESETS,
   buildVaultPresetProvider,
+  buildVaultTotpProvider,
   detectInstalledVaultProviders,
   mappedAccount,
   readCredential,
   readCredentialFromProviders,
+  readTotpCode,
+  readTotpFromProviders,
   type CredentialProvider,
   type DetectedVaultProvider,
   type VaultPresetId,

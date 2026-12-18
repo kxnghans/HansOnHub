@@ -500,18 +500,42 @@ export function AccountView({
           <span className="icon-bay" aria-hidden="true"><PortalIcon name="key" size={16} /></span>
         </div>
         <div className="vault-list" role="list">
-          {vaults.map((vault) => (
-            <div key={vault.id} className="vault-row" role="listitem">
-              <div className="vault-identity">
-                <span className="icon-bay" aria-hidden="true"><PortalIcon name={vault.custom ? "terminal" : "key"} size={16} /></span>
-                <div className="vault-copy"><strong>{vault.name}</strong><small>{vault.subtitle}</small></div>
+          {vaults.map((vault) => {
+            const detectedEntry = status.detectedVaults?.find((entry) => entry.id === vault.id);
+            const hasDetection = detectedEntry !== undefined;
+            const badgeClass = hasDetection
+              ? detectedEntry.installed
+                ? vault.enabled
+                  ? "badge is-good"
+                  : "badge is-muted"
+                : vault.enabled
+                  ? "badge is-warn"
+                  : "badge is-muted"
+              : vault.enabled
+                ? "badge is-good"
+                : "badge is-muted";
+            const badgeText = hasDetection
+              ? detectedEntry.installed
+                ? vault.enabled
+                  ? "Detected · On"
+                  : "Detected"
+                : "Not installed"
+              : vault.enabled
+                ? "Connected"
+                : "Off";
+            return (
+              <div key={vault.id} className="vault-row" role="listitem">
+                <div className="vault-identity">
+                  <span className="icon-bay" aria-hidden="true"><PortalIcon name={vault.custom ? "terminal" : "key"} size={16} /></span>
+                  <div className="vault-copy"><strong>{vault.name}</strong><small>{vault.subtitle}</small></div>
+                </div>
+                <div className="vault-actions">
+                  <span className={badgeClass}>{badgeText}</span>
+                  <button type="button" role="switch" aria-checked={vault.enabled} aria-label={`Toggle ${vault.name} vault`} className={vault.enabled ? "toggle-switch is-on" : "toggle-switch"} disabled={busy || savingVaults} onClick={() => toggleVault(vault.id)}><span className="toggle-thumb" /></button>
+                </div>
               </div>
-              <div className="vault-actions">
-                <span className={vault.enabled ? "badge is-good" : "badge is-muted"}>{vault.enabled ? "Connected" : "Off"}</span>
-                <button type="button" role="switch" aria-checked={vault.enabled} aria-label={`Toggle ${vault.name} vault`} className={vault.enabled ? "toggle-switch is-on" : "toggle-switch"} disabled={busy || savingVaults} onClick={() => toggleVault(vault.id)}><span className="toggle-thumb" /></button>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
         {!addingVault ? (
           <button type="button" className="vault-add-btn" onClick={() => setAddingVault(true)}><span>+ Add custom vault</span><small>CLI or local MCP</small></button>
@@ -540,6 +564,7 @@ export function AccountView({
           {...{ actions, nodes, profiles, navigate, busy, onRevokeClient }}
           clients={activeClients}
           paused={status.paused}
+          update={status.update}
         />
         {adapter.discoverProfiles && <LocalProfiles {...{adapter, profiles, refresh}} />}
         {!nodes.length && (

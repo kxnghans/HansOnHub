@@ -1,4 +1,4 @@
-import type { Navigate, PortalClient, PortalNode, PortalProfile } from "../types";
+import type { Navigate, PortalClient, PortalNode, PortalProfile, PortalUpdateSummary } from "../types";
 import { clientOverridesFor, deviceOverrides, deviceStatus } from "../utils/access";
 import type { useRestoreAction } from "./useRestoreAction";
 import { labels } from "./ControlImpact";
@@ -14,6 +14,7 @@ type Props = {
   clients: PortalClient[];
   busy: boolean;
   paused: boolean;
+  update?: PortalUpdateSummary | null;
   onRevokeClient: (id: string, node?: string) => Promise<void>;
 };
 
@@ -41,6 +42,7 @@ function Connection({
   navigate,
   busy,
   paused,
+  update,
   onRevokeClient,
 }: Props & { node: PortalNode }) {
   const { states, failed, feedback, reset } = actions;
@@ -112,7 +114,14 @@ function Connection({
         </summary>
         {!client && (
           <div className="line-row">
-            Version <code>{versionDisplay}</code>
+            <span>
+              Version <code>{versionDisplay}</code>
+            </span>
+            {update?.updateAvailable && update.latestVersion && (
+              <span className="badge is-warn">
+                Update available · v{update.latestVersion}
+              </span>
+            )}
           </div>
         )}
         <div className="line-row">

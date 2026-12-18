@@ -421,6 +421,22 @@ export interface PrivacyExport {
   dataBoundaryNote: string;
 }
 
+export interface DetectedVaultSummary {
+  id: "infisical" | "1password" | "bitwarden" | "keepassxc";
+  label: string;
+  installed: boolean;
+}
+
+export interface DaemonUpdateStatus {
+  currentVersion: string;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  autoInstallEnabled: boolean;
+  checkedAt: string | null;
+  releaseUrl: string | null;
+  installedVersion: string | null;
+}
+
 export interface DaemonStatusResponse {
   ok: boolean;
   version: string;
@@ -443,6 +459,8 @@ export interface DaemonStatusResponse {
   keepAwakeStatus?: KeepAwakeStatusSummary;
   cloudSync?: { syncGap: boolean; syncGapHint: string | null } | null;
   relay?: RelayStatusSummary;
+  detectedVaults?: DetectedVaultSummary[];
+  update?: DaemonUpdateStatus | null;
 }
 
 export type CliInvocationMode = "source_checkout" | "compiled_binary" | "installed_cli";

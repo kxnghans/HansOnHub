@@ -908,6 +908,27 @@ describe("Admin REST extensions, pause kill-switch, token rotate, and unmanaged 
     expect(await visible()).toEqual(["open"]);
   });
 
+  it("exposes detectedVaults and update status on /api/status without leaking host paths", async () => {
+    const { baseUrl, adminHeaders } = await startTestDaemon();
+    const res = await fetch(`${baseUrl}/api/status`, { headers: adminHeaders });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      detectedVaults?: Array<{ id: string; label: string; installed: boolean; executablePath?: string }>;
+      update?: unknown;
+    };
+    expect(body.detectedVaults?.map((v) => v.id)).toEqual([
+      "infisical",
+      "1password",
+      "bitwarden",
+      "keepassxc",
+    ]);
+    for (const v of body.detectedVaults ?? []) {
+      expect(typeof v.installed).toBe("boolean");
+      expect(v.executablePath).toBeUndefined();
+    }
+    expect("update" in body).toBe(true);
+  });
+
   it("adds reviewed sites atomically and rechecks protection, overlaps and client status", async () => {
     const { baseUrl, adminHeaders, store } = await startTestDaemon();
     const clientId = store.createClient("Browser").client.id;

@@ -122,7 +122,11 @@ export class LocalDaemonAdapter implements PortalAdapter {
         version: string;
         host: string;
         port: number;
-        settings: { paused?: boolean; telemetryEnabled?: boolean; keepAwake?: boolean };
+        settings?: { paused?: boolean; telemetryEnabled?: boolean; keepAwake?: boolean };
+        paused?: boolean;
+        keepAwake?: boolean;
+        detectedVaults?: Array<{ id: string; label: string; installed: boolean }>;
+        update?: { latestVersion: string | null; updateAvailable: boolean; releaseUrl: string | null } | null;
       }>("/api/status"),
       localFetch<Pick<PortalHubControls, "agentAutoApprove" | "agentAutoApproveExpiresAt" | "headlessMode">>(
         "/api/hub-controls"
@@ -216,9 +220,11 @@ export class LocalDaemonAdapter implements PortalAdapter {
         mode: "local",
         version: statusRes.version,
         endpoint,
-        paused: statusRes.settings?.paused === true,
+        paused: (statusRes.paused ?? statusRes.settings?.paused) === true,
         telemetryEnabled: statusRes.settings?.telemetryEnabled === true,
         planTier: "local",
+        detectedVaults: statusRes.detectedVaults,
+        update: statusRes.update ?? null,
       },
       hubControls,
       auth: {

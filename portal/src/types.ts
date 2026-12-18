@@ -28,6 +28,18 @@ export interface PortalHubControls {
   keepAwake: boolean;
 }
 
+export interface PortalDetectedVault {
+  id: string;
+  label: string;
+  installed: boolean;
+}
+
+export interface PortalUpdateSummary {
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  releaseUrl: string | null;
+}
+
 export interface PortalStatusSummary {
   connected: boolean;
   mode: PortalMode;
@@ -43,6 +55,8 @@ export interface PortalStatusSummary {
   monthlyCallCap?: number;
   relayPeriodStart?: string | null;
   stripeStatus?: string | null;
+  detectedVaults?: PortalDetectedVault[];
+  update?: PortalUpdateSummary | null;
 }
 
 export interface PortalAccountInfo {

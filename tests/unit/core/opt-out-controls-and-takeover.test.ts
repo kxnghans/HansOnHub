@@ -13,10 +13,14 @@ import {
 import {
   VAULT_PRESETS,
   buildVaultPresetProvider,
+  buildVaultTotpProvider,
   readCredentialFromProviders,
+  readTotpCode,
+  readTotpFromProviders,
   type CredentialProvider,
 } from "../../../src/browser/credential-provider";
 import { TakeoverInputEventSchema, TakeoverSessionManager } from "../../../src/browser/takeover-session";
+import { IdleAutoUpdater } from "../../../src/server/idle-updater";
 import { RelayFrameSchema } from "../../../src/contracts/relay";
 import { parseRelayFrame } from "../../../relay/src/protocol";
 import { PolicyEvaluator, SqliteStateStore } from "../../../src/core";
@@ -393,6 +397,111 @@ describe("Multi-vault presets and ordered fallback", () => {
     };
     const result = await readCredentialFromProviders([failing, working], "vault-secret-1");
     expect(result).toBe("vault-secret-1");
+  });
+
+  it("builds TOTP providers for 1Password and Bitwarden and validates 6-8 digit numeric codes", async () => {
+    const opTotp = buildVaultTotpProvider("1password", process.execPath);
+    expect(opTotp?.kind).toBe("cli");
+    expect(opTotp?.args).toEqual(["item", "get", "$key", "--otp"]);
+
+    const bwTotp = buildVaultTotpProvider("bitwarden", process.execPath);
+    expect(bwTotp?.kind).toBe("cli");
+    expect(bwTotp?.args).toEqual(["get", "totp", "$key"]);
+
+    expect(buildVaultTotpProvider("infisical", process.execPath)).toBeNull();
+    expect(buildVaultTotpProvider("keepassxc", process.execPath)).toBeNull();
+
+    const validOtpProvider: CredentialProvider = {
+      kind: "cli",
+      executable: process.execPath,
+      args: ["-e", "console.log('482910')", "--otp", "$key"],
+      checks: [],
+      valuePath: [],
+    };
+    const invalidOtpProvider: CredentialProvider = {
+      kind: "cli",
+      executable: process.execPath,
+      args: ["-e", "console.log('vault locked')", "--otp", "$key"],
+      checks: [],
+      valuePath: [],
+    };
+
+    expect(await readTotpCode(validOtpProvider, "yahoo-item")).toBe("482910");
+    expect(await readTotpCode(invalidOtpProvider, "yahoo-item")).toBeUndefined();
+    expect(await readTotpFromProviders([invalidOtpProvider, validOtpProvider], "yahoo-item")).toBe("482910");
+  });
+});
+
+describe("Idle-only auto-updater", () => {
+  it("skips checks while busy, surfaces update status when idle, and installs only when opted in and idle", async () => {
+    let idle = false;
+    let checks = 0;
+    let installs = 0;
+    const restarted: string[] = [];
+
+    const updater = new IdleAutoUpdater({
+      currentVersion: "0.1.0-beta.11",
+      autoInstall: false,
+      isIdle: () => idle,
+      checkImpl: async () => {
+        checks += 1;
+        return {
+          currentVersion: "0.1.0-beta.11",
+          latestVersion: "0.1.0-beta.12",
+          updateAvailable: true,
+          source: "npm",
+          status: "update_available",
+          releaseUrl: "https://www.npmjs.com/package/@hansonhub/cli/v/0.1.0-beta.12",
+          upgradeCommands: ["npm i -g @hansonhub/cli@latest", "npx @hansonhub/cli@latest up"],
+          error: null,
+        };
+      },
+      installImpl: async () => {
+        installs += 1;
+        return true;
+      },
+    });
+
+    // Busy: no outbound check runs.
+    await updater.tick();
+    expect(checks).toBe(0);
+    expect(updater.getStatus().updateAvailable).toBe(false);
+
+    // Idle with autoInstall=false: surfaces badge status without installing.
+    idle = true;
+    const status = await updater.tick();
+    expect(checks).toBe(1);
+    expect(status.updateAvailable).toBe(true);
+    expect(status.latestVersion).toBe("0.1.0-beta.12");
+    expect(installs).toBe(0);
+
+    // Idle with autoInstall=true: installs and invokes idle recycle hook.
+    const autoUpdater = new IdleAutoUpdater({
+      currentVersion: "0.1.0-beta.11",
+      autoInstall: true,
+      isIdle: () => idle,
+      checkImpl: async () => ({
+        currentVersion: "0.1.0-beta.11",
+        latestVersion: "0.1.0-beta.12",
+        updateAvailable: true,
+        source: "npm",
+        status: "update_available",
+        releaseUrl: "https://www.npmjs.com/package/@hansonhub/cli/v/0.1.0-beta.12",
+        upgradeCommands: ["npm i -g @hansonhub/cli@latest", "npx @hansonhub/cli@latest up"],
+        error: null,
+      }),
+      installImpl: async () => {
+        installs += 1;
+        return true;
+      },
+      onUpdateInstalled: (v) => {
+        restarted.push(v);
+      },
+    });
+    const afterInstall = await autoUpdater.tick();
+    expect(installs).toBe(1);
+    expect(afterInstall.installedVersion).toBe("0.1.0-beta.12");
+    expect(restarted).toEqual(["0.1.0-beta.12"]);
   });
 });
 
