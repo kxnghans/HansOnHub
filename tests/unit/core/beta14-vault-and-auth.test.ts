@@ -448,6 +448,46 @@ describe("beta.14 vault automation, IdP discovery, E2EE, and auth carryover", ()
 
     expect(outcome.status).toBe("blocked");
     expect(outcome.summary).toContain("headless");
+    expect(outcome.headless_rejected).toBe(true);
     expect(breaker.isTripped("profile-1", "https://accounts.google.com")).toBe(false);
+  });
+
+  it("enforces sole-ownership and Hub visibility policy on restartProfileForClient", async () => {
+    const { PlaywrightBrowserRuntime } = await import("../../../src/browser/runtime");
+    const { SqliteStateStore } = await import("../../../src/core/store");
+    const { PolicyEvaluator } = await import("../../../src/core/policy");
+    const home = createTempHome();
+    const store = new SqliteStateStore(path.join(home, "state.db"));
+    const policy = new PolicyEvaluator(store);
+    const runtime = new PlaywrightBrowserRuntime({ homeDir: home, policy, store });
+    try {
+      const profile = store.createProfile({ name: "work", userDataDir: path.join(home, "profiles", "work") });
+      const protectedProfile = store.createProfile({ name: "locked", userDataDir: path.join(home, "profiles", "locked") });
+      store.updateProfile(protectedProfile.id, { isProtected: true });
+
+      // Protected profiles can never be restarted by agents.
+      await expect(
+        runtime.restartProfileForClient("client-a", protectedProfile.id, { mode: "headed" }),
+      ).rejects.toThrow("Protected profiles");
+
+      // Stopping an already-stopped profile succeeds cleanly as a no-op.
+      const stopRes = await runtime.restartProfileForClient("client-a", profile.id, { mode: "stop" });
+      expect(stopRes.mode).toBe("stopped");
+      expect(stopRes.restarted).toBe(false);
+
+      // Locking runInBackground to "on" blocks headed restarts.
+      const cur = store.controls.read();
+      store.controls.save(cur.revision, {
+        ...cur.controls,
+        hub: { ...cur.controls.hub, runInBackground: "on" },
+        profiles: { ...cur.controls.profiles, [profile.id]: { autoLaunch: true } },
+      });
+      await expect(
+        runtime.restartProfileForClient("client-a", profile.id, { mode: "headed" }),
+      ).rejects.toThrow('locked to "on"');
+    } finally {
+      await runtime.detachAll();
+      store.close();
+    }
   });
 });

@@ -622,13 +622,18 @@ export async function detectAuthWallHeuristics(
       ).some((el) => {
         if (!isVisible(el)) return false;
         if (el.hasAttribute("data-webauthn")) return true;
-        // Conditional WebAuthn mediation on an ordinary email/username input (e.g. Google's
-        // `autocomplete="username webauthn"`) is optional autofill, not a mandatory passkey wall.
+        // Conditional WebAuthn mediation on an ordinary email/username/password input (e.g. Google's
+        // `autocomplete="username webauthn"` or `current-password webauthn`) is optional autofill,
+        // not a mandatory passkey wall.
         if (el instanceof HTMLInputElement) {
           const tokens = (el.getAttribute("autocomplete") ?? "").toLowerCase().split(/\s+/);
-          const isConditionalUsernameField =
-            el.type === "email" || tokens.includes("username") || tokens.includes("email");
-          if (isConditionalUsernameField && !el.disabled && !el.readOnly) {
+          const isConditionalCredentialField =
+            el.type === "email" ||
+            el.type === "password" ||
+            tokens.includes("username") ||
+            tokens.includes("email") ||
+            tokens.includes("current-password");
+          if (isConditionalCredentialField && !el.disabled && !el.readOnly) {
             return false;
           }
         }
@@ -699,7 +704,8 @@ export async function detectAuthWallHeuristics(
       ).find(isVisible);
       const hasPush =
         Boolean(pushEl) ||
-        /approve\s+(?:this\s+)?sign[\s-]?in\s+on\s+your|check\s+your\s+(?:phone|authenticator\s+app)\s+to\s+approve|push\s+notification\s+sent/i.test(
+        /\/challenge\/dp\b/i.test(document.location.pathname) ||
+        /approve\s+(?:this\s+)?sign[\s-]?in\s+on\s+your|check\s+your\s+(?:phone|device|authenticator\s+app)|push\s+notification\s+sent|sent\s+a\s+notification\s+to\s+your/i.test(
           bodyText,
         );
       let pushNumber: string | null = null;
@@ -709,8 +715,17 @@ export async function detectAuthWallHeuristics(
         if (attrNum && /^\d{1,4}$/.test(attrNum.trim())) {
           pushNumber = attrNum.trim();
         } else {
-          const matchNum = /(?:tap|enter|match|number)\s+(?:the\s+number\s+)?(\d{2,3})\b/i.exec(bodyText);
-          if (matchNum?.[1]) pushNumber = matchNum[1];
+          const sampEl = Array.from(document.querySelectorAll("samp,[data-challengetype] span,strong")).find(
+            (el) => isVisible(el) && /^\d{1,3}$/.test((el.textContent ?? "").trim()),
+          );
+          if (sampEl) {
+            pushNumber = (sampEl.textContent ?? "").trim();
+          } else {
+            const matchNum =
+              /(?:tap|enter|match|number)\s+(?:the\s+number\s+)?(\d{1,3})\b/i.exec(bodyText) ??
+              /\n(\d{1,3})\n\s*check\s+your\s+(?:device|phone)/i.exec(bodyText);
+            if (matchNum?.[1]) pushNumber = matchNum[1];
+          }
         }
       }
 
@@ -768,7 +783,7 @@ export async function detectAuthWallHeuristics(
 
       const blocker = hasCaptcha
         ? "captcha_required"
-        : hasPasskey
+        : hasPasskey && !hasPassword
           ? "passkey_required"
           : qrEl
             ? "qr_required"
@@ -1471,6 +1486,7 @@ export async function executeHeuristicSignIn(params: {
         summary: "Identity provider rejected automated sign-in (headless/browser security check).",
         next_action: "Relaunch this profile in headed mode or complete sign-in via Take Over.",
         takeover_url: takeoverUrl,
+        headless_rejected: true,
       };
     }
     return {
@@ -1570,9 +1586,14 @@ export async function executeHeuristicSignIn(params: {
         status: "push_approval_required",
         challenge_id: pushChallenge.challengeId,
         origin: expectedOrigin,
-        summary: "Push approval required on your trusted device.",
-        next_action: "Approve the push notification on your device, then resume.",
+        summary: activeWall.pushNumber
+          ? `Push approval required on your trusted device (tap ${activeWall.pushNumber}).`
+          : "Push approval required on your trusted device.",
+        next_action: activeWall.pushNumber
+          ? `Approve the push notification on your device by tapping ${activeWall.pushNumber}, then resume.`
+          : "Approve the push notification on your device, then resume.",
         takeover_url: takeoverUrl,
+        ...(activeWall.pushNumber ? { challenge_number: activeWall.pushNumber } : {}),
       };
     }
     return null;
@@ -1791,6 +1812,8 @@ export async function executeHeuristicSignIn(params: {
         const step1Blocker = buildBlockerOutcome(step1Post);
         if (step1Blocker) return step1Blocker;
         if (step1Post.hasHeadlessRejection) {
+          // No password was submitted; clear the 1-try reservation so an automatic headed step-up can run once.
+          circuitBreaker.reset(profileId, expectedOrigin);
           return {
             status: "blocked",
             challenge_id: null,
@@ -1798,6 +1821,7 @@ export async function executeHeuristicSignIn(params: {
             summary: "Identity provider rejected automated sign-in (headless/browser security check).",
             next_action: "Relaunch this profile in headed mode or complete sign-in via Take Over.",
             takeover_url: takeoverUrl,
+            headless_rejected: true,
           };
         }
       }
@@ -1897,6 +1921,20 @@ export async function executeHeuristicSignIn(params: {
       takeover_url: takeoverUrl,
     };
   }
+
+  // Allow brief navigation/SPA transition after submitting credentials before inspecting postWall.
+  const preSubmitUrl = page.url();
+  await Promise.race([
+    page.waitForURL((u) => u.href !== preSubmitUrl, { timeout: 3500 }).catch(() => undefined),
+    page
+      .locator(
+        'input[autocomplete~="one-time-code" i],[data-push-approval],[data-challenge-number],iframe[src*="captcha" i]',
+      )
+      .first()
+      .waitFor({ state: "visible", timeout: 3500 })
+      .catch(() => undefined),
+    new Promise((resolve) => setTimeout(resolve, 1200)),
+  ]);
 
   // Post-submit verification: route QR/push/CAPTCHA/passkey/OTP blockers and only reset breaker on verified auth.
   const postWall = await detectAuthWallHeuristics(page, expectedOrigin).catch(() => null);
