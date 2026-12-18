@@ -704,7 +704,8 @@ export async function detectAuthWallHeuristics(
       ).find(isVisible);
       const hasPush =
         Boolean(pushEl) ||
-        /approve\s+(?:this\s+)?sign[\s-]?in\s+on\s+your|check\s+your\s+(?:phone|authenticator\s+app)\s+to\s+approve|push\s+notification\s+sent/i.test(
+        /\/challenge\/dp\b/i.test(document.location.pathname) ||
+        /approve\s+(?:this\s+)?sign[\s-]?in\s+on\s+your|check\s+your\s+(?:phone|device|authenticator\s+app)|push\s+notification\s+sent|sent\s+a\s+notification\s+to\s+your/i.test(
           bodyText,
         );
       let pushNumber: string | null = null;
@@ -714,8 +715,17 @@ export async function detectAuthWallHeuristics(
         if (attrNum && /^\d{1,4}$/.test(attrNum.trim())) {
           pushNumber = attrNum.trim();
         } else {
-          const matchNum = /(?:tap|enter|match|number)\s+(?:the\s+number\s+)?(\d{2,3})\b/i.exec(bodyText);
-          if (matchNum?.[1]) pushNumber = matchNum[1];
+          const sampEl = Array.from(document.querySelectorAll("samp,[data-challengetype] span,strong")).find(
+            (el) => isVisible(el) && /^\d{1,3}$/.test((el.textContent ?? "").trim()),
+          );
+          if (sampEl) {
+            pushNumber = (sampEl.textContent ?? "").trim();
+          } else {
+            const matchNum =
+              /(?:tap|enter|match|number)\s+(?:the\s+number\s+)?(\d{1,3})\b/i.exec(bodyText) ??
+              /\n(\d{1,3})\n\s*check\s+your\s+(?:device|phone)/i.exec(bodyText);
+            if (matchNum?.[1]) pushNumber = matchNum[1];
+          }
         }
       }
 
@@ -1576,9 +1586,14 @@ export async function executeHeuristicSignIn(params: {
         status: "push_approval_required",
         challenge_id: pushChallenge.challengeId,
         origin: expectedOrigin,
-        summary: "Push approval required on your trusted device.",
-        next_action: "Approve the push notification on your device, then resume.",
+        summary: activeWall.pushNumber
+          ? `Push approval required on your trusted device (tap ${activeWall.pushNumber}).`
+          : "Push approval required on your trusted device.",
+        next_action: activeWall.pushNumber
+          ? `Approve the push notification on your device by tapping ${activeWall.pushNumber}, then resume.`
+          : "Approve the push notification on your device, then resume.",
         takeover_url: takeoverUrl,
+        ...(activeWall.pushNumber ? { challenge_number: activeWall.pushNumber } : {}),
       };
     }
     return null;

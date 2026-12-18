@@ -142,6 +142,8 @@ export interface AgentAuthBlockerPayload {
   passkey_fallback_available?: boolean;
   /** True when the IdP rejected automated sign-in due to headless browser detection. */
   headless_rejected?: boolean;
+  /** Number-matching prompt code when push approval requires tapping a number on a trusted device. */
+  challenge_number?: string | null;
 }
 
 export interface AgentSecretsPolicyDecision {
