@@ -6,6 +6,8 @@ import { z } from "zod";
 import { downloadStatus } from "../browser/download-jobs";
 import { elicitPolicyDecision } from "./policy-elicitation";
 import { resolveControls } from "../contracts/controls";
+import { listVaultAccounts } from "../browser/credential-provider";
+import { resolveViewportSpec } from "../browser/page-ops";
 import packageJson from "../../package.json";
 import {
   listProfileStagedFiles,
@@ -22,6 +24,7 @@ import {
   SafeIdentifierSchema,
   ScreenshotInputSchema,
   SessionStatusInputSchema,
+  SetViewportInputSchema,
   evaluatePolicyCascade,
   isHansonError,
   parseCanonicalOrigin,
@@ -1261,6 +1264,280 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           clientId,
           profileId: typeof args.profileId === "string" ? args.profileId : null,
           action: "mcp.read_staged_file",
+          origin: null,
+        });
+      }
+    }
+  ));
+
+  // Built-in set_viewport — always allowed, no permission toggle
+  catalog.set("set_viewport", server.registerTool(
+    "set_viewport",
+    {
+      title: "Set Viewport",
+      description:
+        "Resize this client's active browser tab viewport using a preset (mobile, tablet, desktop, reset) or custom width (240..3840) and height (240..2160). Always allowed.",
+      inputSchema: SetViewportInputSchema.shape,
+    },
+    async (args) => {
+      const targetProfile = (args.profile ?? args.profileId ?? "").trim();
+      try {
+        const parsed = parseToolInput(SetViewportInputSchema, args);
+        const profileId = (parsed.profile ?? parsed.profileId ?? "").trim();
+        if (!profileId) {
+          throw new HansonError("VALIDATION_ERROR", "profile is required");
+        }
+        assertProfileVisible(profileId, true);
+        const spec = resolveViewportSpec({
+          width: parsed.width,
+          height: parsed.height,
+          preset: parsed.preset,
+          is_mobile: parsed.is_mobile,
+          device_scale_factor: parsed.device_scale_factor,
+        });
+        if (!browser.setViewport) {
+          throw new HansonError("INTERNAL_ERROR", "Viewport resize is unavailable on this runtime");
+        }
+        const result = await browser.setViewport(clientId, profileId, {
+          width: spec.reset ? undefined : spec.width,
+          height: spec.reset ? undefined : spec.height,
+          preset: spec.preset ?? undefined,
+          is_mobile: spec.is_mobile,
+          device_scale_factor: spec.device_scale_factor,
+        });
+
+        store.appendAudit({
+          clientId,
+          profileId,
+          action: "mcp.set_viewport",
+          origin: null,
+          decision: "allow",
+          reasonCode: "OK",
+        });
+
+        return jsonTextResult(result);
+      } catch (err) {
+        return handleToolError({
+          err,
+          store,
+          clientId,
+          profileId: targetProfile || null,
+          action: "mcp.set_viewport",
+          origin: null,
+        });
+      }
+    }
+  ));
+
+  // Origin-bound Agent Secrets & Sign-in tools (beta.13)
+  catalog.set("list_vault_accounts", server.registerTool(
+    "list_vault_accounts",
+    {
+      title: "List Vault Accounts",
+      description:
+        "List non-secret vault account and secret descriptors bound to a profile and origin. Never returns passwords, TOTP seeds, or secret values.",
+      inputSchema: {
+        profile: SafeIdentifierSchema.optional(),
+        profileId: SafeIdentifierSchema.optional(),
+        origin: z.string().trim().min(1).max(320),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async (args) => {
+      const profileId = (args.profile ?? args.profileId ?? "").trim();
+      try {
+        if (!profileId) {
+          throw new HansonError("VALIDATION_ERROR", "profile is required");
+        }
+        const { profile } = assertProfileVisible(profileId, true);
+        const origin = parseCanonicalOrigin(args.origin);
+        const vaultControls = store.controls?.read().controls.vaults;
+        const accounts = homeDir
+          ? listVaultAccounts(homeDir, profile.id, origin, vaultControls)
+          : [];
+
+        store.appendAudit({
+          clientId,
+          profileId: profile.id,
+          action: "mcp.list_vault_accounts",
+          origin,
+          decision: "allow",
+          reasonCode: "OK",
+        });
+
+        return jsonTextResult({ profile: profile.id, origin, accounts });
+      } catch (err) {
+        return handleToolError({
+          err,
+          store,
+          clientId,
+          profileId: profileId || null,
+          action: "mcp.list_vault_accounts",
+          origin: safeOriginFromUrl(typeof args.origin === "string" ? args.origin : null),
+        });
+      }
+    }
+  ));
+
+  catalog.set("sign_in", server.registerTool(
+    "sign_in",
+    {
+      title: "Sign In",
+      description:
+        "Origin-bound sign-in using a local vault account handle. Enforces agentSecretsSignIn policy (block/ask/allow), smart form detection, 1-try circuit breaker, and structured blocker payloads.",
+      inputSchema: {
+        profile: SafeIdentifierSchema.optional(),
+        profileId: SafeIdentifierSchema.optional(),
+        origin: z.string().trim().min(1).max(320),
+        account_handle: z.string().trim().min(1).max(128).optional(),
+        challenge_id: z.string().trim().min(1).max(128).optional(),
+      },
+    },
+    async (args) => {
+      const profileId = (args.profile ?? args.profileId ?? "").trim();
+      try {
+        if (!profileId) {
+          throw new HansonError("VALIDATION_ERROR", "profile is required");
+        }
+        const { profile } = assertProfileVisible(profileId, false);
+        const origin = parseCanonicalOrigin(args.origin);
+        if (!browser.signInWithVault) {
+          throw new HansonError("INTERNAL_ERROR", "Origin-bound sign-in is unavailable on this runtime");
+        }
+        const result = await browser.signInWithVault(clientId, profile.id, origin, {
+          accountHandle: args.account_handle,
+          challengeId: args.challenge_id,
+          dashboardBaseUrl,
+        });
+
+        const decision: AuditDecision =
+          result.status === "signed_in"
+            ? "allow"
+            : result.status === "blocked"
+              ? "deny"
+              : "pending_approval";
+        store.appendAudit({
+          clientId,
+          profileId: profile.id,
+          action: "mcp.sign_in",
+          origin,
+          decision,
+          reasonCode: result.status.toUpperCase(),
+        });
+
+        return jsonTextResult(result);
+      } catch (err) {
+        return handleToolError({
+          err,
+          portalUrl: portalUrl("takeover", profileId || undefined),
+          store,
+          clientId,
+          profileId: profileId || null,
+          action: "mcp.sign_in",
+          origin: safeOriginFromUrl(typeof args.origin === "string" ? args.origin : null),
+        });
+      }
+    }
+  ));
+
+  catalog.set("insert_secret", server.registerTool(
+    "insert_secret",
+    {
+      title: "Insert Secret",
+      description:
+        "Origin-bound secret insertion using a local vault secret_handle. Enforces agentSecretsSignIn policy and never returns raw secret values.",
+      inputSchema: {
+        profile: SafeIdentifierSchema.optional(),
+        profileId: SafeIdentifierSchema.optional(),
+        origin: z.string().trim().min(1).max(320),
+        secret_handle: z.string().trim().min(1).max(128),
+        challenge_id: z.string().trim().min(1).max(128).optional(),
+      },
+    },
+    async (args) => {
+      const profileId = (args.profile ?? args.profileId ?? "").trim();
+      try {
+        if (!profileId) {
+          throw new HansonError("VALIDATION_ERROR", "profile is required");
+        }
+        const { profile } = assertProfileVisible(profileId, false);
+        const origin = parseCanonicalOrigin(args.origin);
+        if (!browser.insertVaultSecret) {
+          throw new HansonError("INTERNAL_ERROR", "Origin-bound secret insertion is unavailable on this runtime");
+        }
+        const result = await browser.insertVaultSecret(clientId, profile.id, origin, args.secret_handle, {
+          challengeId: args.challenge_id,
+          dashboardBaseUrl,
+        });
+
+        const decision: AuditDecision =
+          result.status === "secret_inserted"
+            ? "allow"
+            : result.status === "blocked"
+              ? "deny"
+              : "pending_approval";
+        store.appendAudit({
+          clientId,
+          profileId: profile.id,
+          action: "mcp.insert_secret",
+          origin,
+          decision,
+          reasonCode: result.status.toUpperCase(),
+        });
+
+        return jsonTextResult(result);
+      } catch (err) {
+        return handleToolError({
+          err,
+          portalUrl: portalUrl("takeover", profileId || undefined),
+          store,
+          clientId,
+          profileId: profileId || null,
+          action: "mcp.insert_secret",
+          origin: safeOriginFromUrl(typeof args.origin === "string" ? args.origin : null),
+        });
+      }
+    }
+  ));
+
+  catalog.set("submit_otp", server.registerTool(
+    "submit_otp",
+    {
+      title: "Submit OTP",
+      description:
+        "Submit a one-time verification code for an active, origin-bound sign-in challenge_id.",
+      inputSchema: {
+        challenge_id: z.string().trim().min(1).max(128),
+        code: z.string().trim().min(4).max(12),
+      },
+    },
+    async (args) => {
+      try {
+        assertActiveClient();
+        if (!browser.submitAuthOtp) {
+          throw new HansonError("INTERNAL_ERROR", "OTP submission is unavailable on this runtime");
+        }
+        const result = await browser.submitAuthOtp(clientId, args.challenge_id, args.code, {
+          dashboardBaseUrl,
+        });
+
+        store.appendAudit({
+          clientId,
+          profileId: null,
+          action: "mcp.submit_otp",
+          origin: safeOriginFromUrl(result.origin),
+          decision: result.status === "signed_in" ? "allow" : "deny",
+          reasonCode: result.status.toUpperCase(),
+        });
+
+        return jsonTextResult(result);
+      } catch (err) {
+        return handleToolError({
+          err,
+          store,
+          clientId,
+          profileId: null,
+          action: "mcp.submit_otp",
           origin: null,
         });
       }

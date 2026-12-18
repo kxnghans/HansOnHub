@@ -20,6 +20,15 @@ import {
   type ScreenshotResult,
   type SessionHealthStatus,
   type SessionStatusResult,
+  VIEWPORT_MAX_HEIGHT,
+  VIEWPORT_MAX_WIDTH,
+  VIEWPORT_MIN_HEIGHT,
+  VIEWPORT_MIN_WIDTH,
+  VIEWPORT_PRESET_SPECS,
+  type ApprovalReviewScreenshotResult,
+  type ResolvedViewportSpec,
+  type SetViewportOptions,
+  type SetViewportResult,
 } from "../contracts";
 import { isSilentTrackerOrigin, type BlockedRequestRecord } from "./interceptor";
 import { registerActiveDownload, startDownloadJob } from "./download-jobs";
@@ -2120,5 +2129,158 @@ async function authorizeAndDispatch(params: {
     ...(uploadReceipt ? { uploadReceipt } : {}),
     ...(dialogReceipt ? { dialogReceipt } : {}),
     ...(openPopups.length > 0 ? { openPopups } : {}),
+  };
+}
+
+/**
+ * Resolve and validate viewport dimensions and emulation flags for the built-in `set_viewport` tool.
+ * Supports presets (`mobile`, `tablet`, `desktop`, `reset`) and custom bounds (240..3840 x 240..2160).
+ */
+export function resolveViewportSpec(options: SetViewportOptions): ResolvedViewportSpec {
+  const preset = options.preset;
+  if (preset && !(preset in VIEWPORT_PRESET_SPECS)) {
+    throw new HansonError("VALIDATION_ERROR", `Unsupported viewport preset "${String(preset)}"`);
+  }
+
+  const base = preset ? VIEWPORT_PRESET_SPECS[preset] : null;
+  if (preset === "reset") {
+    return {
+      width: base!.width,
+      height: base!.height,
+      preset: "reset",
+      is_mobile: base!.isMobile,
+      device_scale_factor: base!.deviceScaleFactor,
+      reset: true,
+    };
+  }
+
+  const width = options.width ?? base?.width;
+  const height = options.height ?? base?.height;
+  if (width === undefined || height === undefined) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "Specify a preset (mobile, tablet, desktop, reset) or both width and height"
+    );
+  }
+  if (!Number.isInteger(width) || width < VIEWPORT_MIN_WIDTH || width > VIEWPORT_MAX_WIDTH) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      `width must be an integer between ${VIEWPORT_MIN_WIDTH} and ${VIEWPORT_MAX_WIDTH}`
+    );
+  }
+  if (!Number.isInteger(height) || height < VIEWPORT_MIN_HEIGHT || height > VIEWPORT_MAX_HEIGHT) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      `height must be an integer between ${VIEWPORT_MIN_HEIGHT} and ${VIEWPORT_MAX_HEIGHT}`
+    );
+  }
+
+  const dpr = options.device_scale_factor ?? base?.deviceScaleFactor ?? 1;
+  if (typeof dpr !== "number" || !Number.isFinite(dpr) || dpr < 0.5 || dpr > 4) {
+    throw new HansonError("VALIDATION_ERROR", "device_scale_factor must be a number between 0.5 and 4");
+  }
+
+  const isMobile = options.is_mobile ?? base?.isMobile ?? false;
+  return {
+    width,
+    height,
+    preset: preset ?? null,
+    is_mobile: Boolean(isMobile),
+    device_scale_factor: dpr,
+    reset: false,
+  };
+}
+
+/**
+ * Resize the client's active tab viewport (built-in, always allowed, no permission toggle).
+ * Applies Playwright viewport size plus best-effort CDP device metrics override for mobile/DPR/reset.
+ */
+export async function setPageViewport(params: {
+  tab: OwnedClientTab;
+  options: SetViewportOptions;
+}): Promise<SetViewportResult> {
+  const { tab, options } = params;
+  const spec = resolveViewportSpec(options);
+  const page = tab.page;
+
+  await page.setViewportSize({ width: spec.width, height: spec.height });
+
+  const ctx = typeof page.context === "function" ? page.context() : null;
+  if (ctx && typeof ctx.newCDPSession === "function") {
+    let cdp: Awaited<ReturnType<typeof ctx.newCDPSession>> | null = null;
+    try {
+      cdp = await ctx.newCDPSession(page);
+      if (spec.reset) {
+        await cdp.send("Emulation.clearDeviceMetricsOverride");
+      } else if (spec.is_mobile || spec.device_scale_factor !== 1) {
+        await cdp.send("Emulation.setDeviceMetricsOverride", {
+          width: spec.width,
+          height: spec.height,
+          deviceScaleFactor: spec.device_scale_factor,
+          mobile: spec.is_mobile,
+        });
+      }
+    } catch {
+      // CDP metrics override is best-effort; setViewportSize already applied the viewport dimensions.
+    } finally {
+      if (cdp) {
+        await cdp.detach().catch(() => {});
+      }
+    }
+  }
+
+  return {
+    profile: tab.profileId,
+    ...spec,
+  };
+}
+
+/**
+ * Capture a fresh lazy on-demand screenshot of a paused approval tab ONLY when the operator taps Review.
+ * Verifies the tab is still on the approval's canonical origin before capturing.
+ */
+export async function captureLazyReviewScreenshot(params: {
+  page: Page;
+  approvalId: string;
+  expectedOrigin: string;
+}): Promise<ApprovalReviewScreenshotResult> {
+  const { page, approvalId, expectedOrigin } = params;
+  const currentOrigin = safeCanonicalOrigin(page.url());
+  if (!currentOrigin || currentOrigin !== expectedOrigin) {
+    throw new HansonError(
+      "ORIGIN_NOT_ALLOWED",
+      "Paused tab origin does not match the pending approval origin",
+      { origin: currentOrigin }
+    );
+  }
+
+  const maxBytes = DEFAULT_SCREENSHOT_MAX_BYTES;
+  let buffer = await page.screenshot({
+    type: "jpeg",
+    quality: 75,
+    fullPage: false,
+  });
+
+  if (buffer.byteLength > maxBytes) {
+    for (const quality of [40, 20]) {
+      if (buffer.byteLength <= maxBytes) break;
+      buffer = await page.screenshot({
+        type: "jpeg",
+        quality,
+        fullPage: false,
+      });
+    }
+  }
+
+  const viewport = page.viewportSize() ?? { width: 1280, height: 800 };
+  return {
+    approvalId,
+    origin: currentOrigin,
+    mimeType: "image/jpeg",
+    base64: buffer.toString("base64"),
+    byteLength: buffer.byteLength,
+    width: viewport.width,
+    height: viewport.height,
+    capturedAt: new Date().toISOString(),
   };
 }

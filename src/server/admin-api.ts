@@ -858,6 +858,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         }
 
         browser.clearBlockedOrigins?.({ clientId });
+        browser.revokeClientAuthChallenges?.(clientId);
 
         store.appendAudit({
           clientId,
@@ -1231,6 +1232,86 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const clientId = url.searchParams.get("clientId")?.trim() || undefined;
         const approvals = store.listApprovals({ status, clientId });
         return jsonResponse({ approvals });
+      }
+
+      // Lazy on-demand Review screenshot for a pending Ask approval (zero background capture).
+      const approvalReviewShotMatch = /^\/api\/approvals\/([^/]+)\/review-screenshot$/.exec(pathname);
+      if (approvalReviewShotMatch && method === "GET") {
+        const approvalId = safeDecodePathParam(approvalReviewShotMatch[1], "approvalId").trim();
+        if (!approvalId) {
+          throw new HansonError("VALIDATION_ERROR", "Approval ID is required");
+        }
+        const existing = store.getApproval(approvalId);
+        if (!existing) {
+          throw new HansonError("APPROVAL_INVALID", `Approval "${approvalId}" not found`);
+        }
+        const expired = Number.isFinite(Date.parse(existing.expiresAt)) && Date.parse(existing.expiresAt) <= Date.now();
+        if (existing.status !== "pending" || expired) {
+          throw new HansonError(
+            "APPROVAL_INVALID",
+            "Review screenshot is only available for active pending approvals"
+          );
+        }
+        if (!browser.captureApprovalReviewScreenshot) {
+          throw new HansonError("BROWSER_UNAVAILABLE", "Review screenshot capture is unavailable");
+        }
+        const screenshot = await browser.captureApprovalReviewScreenshot(
+          existing.clientId,
+          existing.profileId,
+          existing.origin,
+          existing.id
+        );
+        store.appendAudit({
+          clientId: existing.clientId,
+          profileId: existing.profileId,
+          action: "admin.approval.review_screenshot",
+          origin: screenshot.origin,
+          decision: "allow",
+          reasonCode: "OK",
+        });
+        return jsonResponse({ ...screenshot, screenshot }, 200);
+      }
+
+      if (pathname === "/api/challenges" && method === "GET") {
+        const challenges = browser.listAuthChallenges?.() ?? [];
+        return jsonResponse({ challenges }, 200);
+      }
+
+      const challengeRespondMatch = /^\/api\/challenges\/([^/]+)\/respond$/.exec(pathname);
+      if (challengeRespondMatch && method === "POST") {
+        const challengeId = safeDecodePathParam(challengeRespondMatch[1], "challengeId").trim();
+        if (!challengeId) {
+          throw new HansonError("VALIDATION_ERROR", "Challenge ID is required");
+        }
+        const body = (await readJsonBody(request)) as Record<string, unknown>;
+        const result = await browser.respondAuthChallenge?.(challengeId, {
+          action: typeof body.action === "string" ? body.action : (typeof body.decision === "string" ? body.decision : undefined),
+          code: typeof body.code === "string" ? body.code : undefined,
+          accountHandle: typeof body.accountHandle === "string" ? body.accountHandle : undefined,
+          accountHandles: Array.isArray(body.accountHandles) ? body.accountHandles.filter((x): x is string => typeof x === "string") : undefined,
+          secretHandle: typeof body.secretHandle === "string" ? body.secretHandle : undefined,
+        });
+        store.appendAudit({
+          action: "admin.challenge.respond",
+          decision: result?.ok ? "allow" : "deny",
+          reasonCode: result?.status?.toUpperCase() ?? "CHALLENGE_NOT_FOUND",
+        });
+        return jsonResponse(result ?? { ok: false, status: "not_found", challengeId }, result?.ok ? 200 : 404);
+      }
+
+      const challengeCancelMatch = /^\/api\/challenges\/([^/]+)\/cancel$/.exec(pathname);
+      if (challengeCancelMatch && method === "POST") {
+        const challengeId = safeDecodePathParam(challengeCancelMatch[1], "challengeId").trim();
+        if (!challengeId) {
+          throw new HansonError("VALIDATION_ERROR", "Challenge ID is required");
+        }
+        const canceled = browser.cancelAuthChallenge?.(challengeId) ?? false;
+        store.appendAudit({
+          action: "admin.challenge.cancel",
+          decision: "allow",
+          reasonCode: canceled ? "CHALLENGE_CANCELED" : "CHALLENGE_NOT_FOUND",
+        });
+        return jsonResponse({ canceled, challengeId }, 200);
       }
 
       const approvalDecisionMatch = /^\/api\/approvals\/([^/]+)\/(approve|deny|remember)$/.exec(pathname);

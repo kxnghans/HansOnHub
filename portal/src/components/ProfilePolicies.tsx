@@ -6,6 +6,7 @@ import { useMemo, useState } from "react";
 import type {
   DomainAuthState,
   PermissionTier,
+  PortalAdapter,
   PortalApproval,
   PortalClient,
   PortalMode,
@@ -27,6 +28,7 @@ import {
 import { PortalIcon } from "./Icons";
 import { SegmentedControl, type SegmentedOption } from "./SegmentedControl";
 import { SiteFavicon } from "./SiteFavicon";
+import { ClientBadge } from "./ClientBadge";
 
 export interface SiteCustomizePayload {
   row: SiteRow;
@@ -38,6 +40,7 @@ export interface SiteCustomizePayload {
 }
 
 export interface ProfilePoliciesProps {
+  adapter?: PortalAdapter;
   mode: PortalMode;
   profile: PortalProfile;
   deviceName?: string;
@@ -187,9 +190,9 @@ function renderInlineStatus(state: "saving" | "saved" | undefined) {
 
 /* Embedded Policies & Approvals panel scoped directly to the active selected profile. */
 export function ProfilePolicies({
+  adapter,
   mode,
   profile,
-  deviceName,
   clients,
   activeTab,
   siteRows,
@@ -272,7 +275,11 @@ export function ProfilePolicies({
                   key={item.id}
                   data-focus-id={focusId}
                   role="listitem"
-                  className={highlightId === focusId ? "pending-row is-search-highlight" : "pending-row"}
+                  className={
+                    highlightId === focusId
+                      ? "pending-row is-approval-card is-search-highlight"
+                      : "pending-row is-approval-card"
+                  }
                 >
                   <div className="pending-row-info">
                     <div className="site-origin-line">
@@ -284,18 +291,19 @@ export function ProfilePolicies({
                       />
                       <strong className="mono">{formatHost(item.origin)}</strong>
                       <span className="badge is-warn">{item.actionType.replaceAll("_", " ")}</span>
+                      <ClientBadge client={formatClientName(item.clientId)} size="xs" />
                       {expiry && <span className="muted-tag">{expiry}</span>}
                     </div>
-                    <p className="pending-reason">
-                      Allow this workflow for {formatClientName(item.clientId)} on {profile.name}?{" "}
-                      {item.targetSummary}
-                    </p>
+                    {item.targetSummary && (
+                      <p className="pending-reason">{item.targetSummary}</p>
+                    )}
                   </div>
 
                   <WorkflowApproval
-                    {...{ item, mode, isWorking, onDecideApproval }}
-                    name={formatClientName(item.clientId)}
-                    profile={[profile.name, deviceName].filter(Boolean).join(" · ")}
+                    item={item}
+                    adapter={adapter}
+                    isWorking={isWorking}
+                    onDecideApproval={onDecideApproval}
                   />
                 </div>
               );
@@ -342,6 +350,7 @@ export function ProfilePolicies({
                           {formatActionCategoryLabel(item.actionCategory)}
                         </span>
                       )}
+                      <ClientBadge client={formatClientName(item.clientId)} size="xs" />
                       <span className="badge is-muted">Requested: {formatTierLabel(item.requestedTier)}</span>
                       {expiry && <span className="muted-tag">{expiry}</span>}
                     </div>

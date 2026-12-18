@@ -1,18 +1,67 @@
-import type { Controls, KeepAwakeMode, RunInBackgroundMode, ScopeFlags } from "./controls";
+import type {
+  Controls,
+  KeepAwakeMode,
+  PermissionsPreset,
+  RunInBackgroundMode,
+  ScopeFlags,
+  TriStateControlMode,
+} from "./controls";
 
-export interface ResolvedControls {
-  // Canonical Runtime Controls
-  autoLaunch: boolean;
-  runInBackground: RunInBackgroundMode;
-  keepAwake: KeepAwakeMode;
-
-  // Canonical Permission Controls (Opt-out default)
+/** The 7 permission controls governed by `permissionsPreset` (isolated from runtime controls). */
+export interface PermissionControlSet {
   strictMode: boolean;
   read: boolean;
   write: boolean;
   files: boolean;
   submitAndDelete: boolean;
   allowAgentsToAddSites: boolean;
+  agentSecretsSignIn: TriStateControlMode;
+}
+
+export const PERMISSION_PRESET_CONFIGS: Readonly<
+  Record<Exclude<PermissionsPreset, "custom">, PermissionControlSet>
+> = {
+  block: {
+    strictMode: true,
+    read: false,
+    write: false,
+    files: false,
+    submitAndDelete: false,
+    allowAgentsToAddSites: false,
+    agentSecretsSignIn: "block",
+  },
+  ask: {
+    strictMode: false,
+    read: true,
+    write: true,
+    files: false,
+    submitAndDelete: false,
+    allowAgentsToAddSites: true,
+    agentSecretsSignIn: "ask",
+  },
+  allow: {
+    strictMode: false,
+    read: true,
+    write: true,
+    files: true,
+    submitAndDelete: true,
+    allowAgentsToAddSites: true,
+    agentSecretsSignIn: "allow",
+  },
+};
+
+export interface ResolvedControls extends PermissionControlSet {
+  // Canonical Runtime Controls (never altered by permissionsPreset)
+  autoLaunch: boolean;
+  autoLaunchBrowser: TriStateControlMode;
+  runInBackground: RunInBackgroundMode;
+  keepAwake: KeepAwakeMode;
+
+  // Derived/synced Permissions Preset
+  permissionsPreset: PermissionsPreset;
+
+  // Shorthand mirror for submitAndDelete
+  submitDelete: boolean;
 
   // Backward-compatible legacy mirrors
   headlessMode: boolean;
@@ -28,15 +77,22 @@ export interface ControlScopeTarget {
 }
 
 export const defaults: ResolvedControls = {
+  // Runtime defaults
   autoLaunch: true,
+  autoLaunchBrowser: "allow",
   runInBackground: "auto",
   keepAwake: "running",
+
+  // Permission defaults (matches `ask` preset)
+  permissionsPreset: "ask",
   strictMode: false,
   read: true,
   write: true,
   files: false,
   submitAndDelete: false,
+  submitDelete: false,
   allowAgentsToAddSites: true,
+  agentSecretsSignIn: "ask",
 
   // Legacy mirrors
   headlessMode: true,
@@ -57,11 +113,106 @@ function normalizeRunInBackground(value: unknown): RunInBackgroundMode | undefin
   return undefined;
 }
 
+/** Normalize 3-state `autoLaunchBrowser` or legacy boolean `autoLaunch` (`true -> allow`, `false -> block`). */
+export function normalizeAutoLaunchBrowser(value: unknown): TriStateControlMode | undefined {
+  if (typeof value === "boolean") return value ? "allow" : "block";
+  if (value === "block" || value === "ask" || value === "allow") return value;
+  return undefined;
+}
+
+/** Normalize 3-state `agentSecretsSignIn` (`block | ask | allow`). */
+export function normalizeAgentSecretsSignIn(value: unknown): TriStateControlMode | undefined {
+  if (value === "block" || value === "ask" || value === "allow") return value;
+  return undefined;
+}
+
+function matchesPreset(
+  controls: PermissionControlSet,
+  preset: Exclude<PermissionsPreset, "custom">,
+): boolean {
+  const expected = PERMISSION_PRESET_CONFIGS[preset];
+  return (
+    controls.strictMode === expected.strictMode &&
+    controls.read === expected.read &&
+    controls.write === expected.write &&
+    controls.files === expected.files &&
+    controls.submitAndDelete === expected.submitAndDelete &&
+    controls.allowAgentsToAddSites === expected.allowAgentsToAddSites &&
+    controls.agentSecretsSignIn === expected.agentSecretsSignIn
+  );
+}
+
+/**
+ * Derive `permissionsPreset` from the 7 permission controls.
+ * Returns `'block'`, `'ask'`, or `'allow'` when all 7 match that preset; otherwise `'custom'`.
+ * Runtime controls (`autoLaunchBrowser`, `runInBackground`, `keepAwake`) are intentionally ignored.
+ */
+export function derivePermissionsPreset(
+  controls: Pick<
+    PermissionControlSet,
+    "strictMode" | "read" | "write" | "files" | "allowAgentsToAddSites" | "agentSecretsSignIn"
+  > & { submitAndDelete?: boolean; submitDelete?: boolean },
+): PermissionsPreset {
+  const normalized: PermissionControlSet = {
+    strictMode: controls.strictMode,
+    read: controls.read,
+    write: controls.write,
+    files: controls.files,
+    submitAndDelete: controls.submitAndDelete ?? controls.submitDelete ?? false,
+    allowAgentsToAddSites: controls.allowAgentsToAddSites,
+    agentSecretsSignIn: controls.agentSecretsSignIn,
+  };
+  if (matchesPreset(normalized, "block")) return "block";
+  if (matchesPreset(normalized, "ask")) return "ask";
+  if (matchesPreset(normalized, "allow")) return "allow";
+  return "custom";
+}
+
+/**
+ * Apply a `permissionsPreset` (`block | ask | allow | custom`) to a scope flags object.
+ * Strictly updates ONLY the 7 permission controls and `permissionsPreset` — never modifies
+ * runtime controls (`autoLaunch`, `autoLaunchBrowser`, `runInBackground`, `keepAwake`).
+ */
+export function applyPermissionsPreset<T extends ScopeFlags>(
+  scope: T,
+  preset: PermissionsPreset,
+): T & ScopeFlags {
+  if (preset === "custom") {
+    return { ...scope, permissionsPreset: "custom" };
+  }
+  const presetValues = PERMISSION_PRESET_CONFIGS[preset];
+  return {
+    ...scope,
+    permissionsPreset: preset,
+    strictMode: presetValues.strictMode,
+    read: presetValues.read,
+    write: presetValues.write,
+    files: presetValues.files,
+    submitAndDelete: presetValues.submitAndDelete,
+    allowAgentsToAddSites: presetValues.allowAgentsToAddSites,
+    agentSecretsSignIn: presetValues.agentSecretsSignIn,
+  };
+}
+
+/** Recompute and synchronize `permissionsPreset` on a resolved controls snapshot. */
+export function syncPermissionsPreset(resolved: ResolvedControls): ResolvedControls {
+  return {
+    ...resolved,
+    submitDelete: resolved.submitAndDelete,
+    permissionsPreset: derivePermissionsPreset(resolved),
+  };
+}
+
 function applyScopeLayer(acc: ResolvedControls, layer?: ScopeFlags): void {
   if (!layer) return;
 
-  if (layer.autoLaunch !== undefined) {
-    acc.autoLaunch = layer.autoLaunch;
+  // --- Runtime Controls (isolated from permissionsPreset) ---
+  const nextAutoLaunchBrowser =
+    normalizeAutoLaunchBrowser(layer.autoLaunchBrowser) ??
+    normalizeAutoLaunchBrowser(layer.autoLaunch);
+  if (nextAutoLaunchBrowser !== undefined) {
+    acc.autoLaunchBrowser = nextAutoLaunchBrowser;
+    acc.autoLaunch = nextAutoLaunchBrowser === "allow";
   }
 
   const nextBg =
@@ -78,6 +229,25 @@ function applyScopeLayer(acc: ResolvedControls, layer?: ScopeFlags): void {
     acc.awake = nextAwake;
   }
 
+  // --- Permission Preset (applied before explicit per-control overrides in the same layer) ---
+  if (
+    layer.permissionsPreset === "block" ||
+    layer.permissionsPreset === "ask" ||
+    layer.permissionsPreset === "allow"
+  ) {
+    const presetValues = PERMISSION_PRESET_CONFIGS[layer.permissionsPreset];
+    acc.strictMode = presetValues.strictMode;
+    acc.read = presetValues.read;
+    acc.write = presetValues.write;
+    acc.files = presetValues.files;
+    acc.stagingEnabled = presetValues.files;
+    acc.submitAndDelete = presetValues.submitAndDelete;
+    acc.submitDelete = presetValues.submitAndDelete;
+    acc.allowAgentsToAddSites = presetValues.allowAgentsToAddSites;
+    acc.agentSecretsSignIn = presetValues.agentSecretsSignIn;
+  }
+
+  // --- Explicit Permission Control Overrides ---
   if (layer.strictMode !== undefined) {
     acc.strictMode = layer.strictMode;
   }
@@ -95,13 +265,22 @@ function applyScopeLayer(acc: ResolvedControls, layer?: ScopeFlags): void {
   }
 
   const nextSubmitAndDelete =
-    layer.submitAndDelete ?? layer.submitAndDestructive ?? layer.destructive;
+    layer.submitAndDelete ??
+    layer.submitDelete ??
+    layer.submitAndDestructive ??
+    layer.destructive;
   if (nextSubmitAndDelete !== undefined) {
     acc.submitAndDelete = nextSubmitAndDelete;
+    acc.submitDelete = nextSubmitAndDelete;
   }
 
   if (layer.allowAgentsToAddSites !== undefined) {
     acc.allowAgentsToAddSites = layer.allowAgentsToAddSites;
+  }
+
+  const nextSecretsSignIn = normalizeAgentSecretsSignIn(layer.agentSecretsSignIn);
+  if (nextSecretsSignIn !== undefined) {
+    acc.agentSecretsSignIn = nextSecretsSignIn;
   }
 }
 
@@ -129,5 +308,6 @@ export function resolveControls(
   if (scopeTarget.clientId && c.clients) {
     applyScopeLayer(resolved, c.clients[scopeTarget.clientId]);
   }
+  resolved.permissionsPreset = derivePermissionsPreset(resolved);
   return resolved;
 }

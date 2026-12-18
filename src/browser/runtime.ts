@@ -1,5 +1,18 @@
 import type { Page } from "playwright-core";
-import { localLogin,loginSite,verifiedAccount } from "./local-login";
+import {
+  executeHeuristicInsertSecret,
+  executeHeuristicSignIn,
+  executeHeuristicSubmitOtp,
+  localLogin,
+  loginSite,
+  SignInChallengeRegistry,
+  SignInCircuitBreaker,
+  verifiedAccount,
+} from "./local-login";
+import {
+  listResolvedVaultBindings,
+  resolveVaultBindingByHandle,
+} from "./credential-provider";
 import { cancelDownloads } from "./download-jobs";
 import { detectPageAuthStatus } from "./page-ops";
 import path from "node:path";
@@ -21,16 +34,22 @@ import {
   type ReadPageResult,
   type ScreenshotOptions,
   type ScreenshotResult,
+  type AgentAuthBlockerPayload,
+  type ApprovalReviewScreenshotResult,
   type SessionStatusResult,
+  type SetViewportOptions,
+  type SetViewportResult,
 } from "../contracts";
 import { discoverBrowser as discoverLocalBrowser } from "./discovery";
 import { BlockedOriginTracker } from "./interceptor";
 import { getPageTargetId, ProfileBrowserLauncher, type AttachedBrowserHandle } from "./launcher";
 import {
+  captureLazyReviewScreenshot,
   checkSessionStatus,
   executeInteraction,
   navigatePage,
   readPage,
+  setPageViewport,
   takeScreenshot,
 } from "./page-ops";
 import { InteractionPacer, resolvePaceMinIntervalMs } from "./pacing";
@@ -58,6 +77,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   private readonly store?: IStateStore;
   private readonly launchingRoots = new Set<string>();
   private readonly fallbackNotified = new Set<string>();
+  private readonly authChallenges = new SignInChallengeRegistry();
+  private readonly signInBreaker = new SignInCircuitBreaker();
   private readonly launcher: ProfileBrowserLauncher;
   private readonly blockedOrigins: BlockedOriginTracker;
   private readonly pacer: InteractionPacer;
@@ -352,6 +373,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     const safeId = assertSafeProfileId(profileId);
     this.pacer.clear(safeId);
     this.keepAlive.clearProfile(safeId);
+    this.signInBreaker.reset(safeId);
+    this.authChallenges.revokeByProfile(safeId);
     this.takeoverPages.delete(safeId);
     await this.takeoverSessions.stop(safeId);
     await this.tabs.releaseProfile(safeId);
@@ -503,6 +526,376 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       const tab = await this.requireExistingClientTab(clientId, safeId);
       return takeScreenshot({ tab, policy: this.policy, options });
     });
+  }
+
+  /** Built-in viewport resize (always allowed, no permission toggle). */
+  public async setViewport(
+    clientId: string,
+    profileId: string,
+    options: SetViewportOptions
+  ): Promise<SetViewportResult> {
+    const safeId = assertSafeProfileId(profileId);
+    return this.enqueueClientOp(safeId, clientId, async () => {
+      const tab = await this.requireExistingClientTab(clientId, safeId);
+      return setPageViewport({ tab, options });
+    });
+  }
+
+  /**
+   * Lazy on-demand screenshot captured ONLY when the operator taps Review on a pending Ask approval.
+   * Zero background capture occurs on unreviewed approvals.
+   */
+  public async captureApprovalReviewScreenshot(
+    clientId: string,
+    profileId: string,
+    expectedOrigin: string,
+    approvalId: string
+  ): Promise<ApprovalReviewScreenshotResult> {
+    const safeId = assertSafeProfileId(profileId);
+    const canonicalOrigin = parseCanonicalOrigin(expectedOrigin);
+    const tab = this.tabs.getExistingTab(safeId, clientId);
+    if (!tab || tab.page.isClosed()) {
+      throw new HansonError(
+        "BROWSER_UNAVAILABLE",
+        `No active paused tab found for profile "${safeId}" to capture review screenshot`
+      );
+    }
+    return captureLazyReviewScreenshot({
+      page: tab.page,
+      approvalId,
+      expectedOrigin: canonicalOrigin,
+    });
+  }
+
+  private buildTakeoverUrl(profileId: string, dashboardBaseUrl?: string): string {
+    const base = (dashboardBaseUrl ?? "http://127.0.0.1:4321").replace(/\/$/, "");
+    return `${base}/#takeover=${encodeURIComponent(profileId)}`;
+  }
+
+  public async signInWithVault(
+    clientId: string,
+    profileId: string,
+    originInput: string,
+    options?: { accountHandle?: string; challengeId?: string; dashboardBaseUrl?: string }
+  ): Promise<AgentAuthBlockerPayload> {
+    const safeId = assertSafeProfileId(profileId);
+    const origin = parseCanonicalOrigin(originInput);
+    const takeoverUrl = this.buildTakeoverUrl(safeId, options?.dashboardBaseUrl);
+
+    return this.enqueueClientOp(safeId, clientId, async () => {
+      const decision = this.policy.evaluateAgentSecretsSignIn
+        ? this.policy.evaluateAgentSecretsSignIn(clientId, safeId, origin)
+        : { mode: "ask" as const, allowed: false, requiresApproval: true, reasonCode: "AGENT_SECRETS_CONSENT_REQUIRED", origin };
+
+      if (decision.mode === "block") {
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin,
+          summary: `Agent sign-in is blocked by policy (${decision.reasonCode}).`,
+          next_action: "Complete sign-in manually via Take Over.",
+          takeover_url: takeoverUrl,
+        };
+      }
+
+      const vaultControls = this.store?.controls?.read().controls.vaults;
+      const bindings = listResolvedVaultBindings(this.homeDir, safeId, origin, "login", vaultControls);
+      if (bindings.length === 0) {
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin,
+          summary: `No origin-bound vault login account configured for ${origin}.`,
+          next_action: "Sign in manually via Take Over or bind a local vault account.",
+          takeover_url: takeoverUrl,
+        };
+      }
+
+      const requestedHandle = options?.accountHandle?.trim();
+      const matchedBinding = requestedHandle
+        ? resolveVaultBindingByHandle(this.homeDir, safeId, origin, requestedHandle, "login", vaultControls)
+        : bindings.length === 1
+          ? bindings[0]!
+          : null;
+
+      if (!matchedBinding) {
+        if (bindings.length >= 2 && !requestedHandle) {
+          const multiChallenge = this.authChallenges.create({
+            clientId,
+            profileId: safeId,
+            origin,
+            kind: "sign_in",
+          });
+          return {
+            status: "multi_account",
+            challenge_id: multiChallenge.challengeId,
+            origin,
+            summary: `Multiple vault accounts (${bindings.length}) match ${origin}. Select one account_handle.`,
+            next_action: "Ask the user which account to use and call sign_in with account_handle.",
+            takeover_url: takeoverUrl,
+            accounts: bindings.map((b) => b.descriptor),
+          };
+        }
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin,
+          summary: `Account handle "${requestedHandle ?? ""}" is not bound to ${origin}.`,
+          next_action: "Call list_vault_accounts to inspect valid origin-bound handles.",
+          takeover_url: takeoverUrl,
+        };
+      }
+
+      if (decision.mode === "ask") {
+        const suppliedChallengeId = options?.challengeId?.trim();
+        if (!suppliedChallengeId) {
+          const consent = this.authChallenges.create({
+            clientId,
+            profileId: safeId,
+            origin,
+            kind: "sign_in",
+            accountHandle: matchedBinding.descriptor.account_handle,
+          });
+          return {
+            status: "consent_required",
+            challenge_id: consent.challengeId,
+            origin,
+            summary: `User approval required before signing in as ${matchedBinding.descriptor.label} on ${origin}.`,
+            next_action: "Wait for one-shot user approval on this challenge_id, or use Take Over.",
+            takeover_url: takeoverUrl,
+            accounts: [matchedBinding.descriptor],
+          };
+        }
+        const consumed = this.authChallenges.consume(suppliedChallengeId, {
+          clientId,
+          profileId: safeId,
+          origin,
+          kind: "sign_in",
+        });
+        if (!consumed.ok) {
+          return {
+            status: "blocked",
+            challenge_id: null,
+            origin,
+            summary: `Sign-in challenge could not be used (${consumed.reason}).`,
+            next_action: "Request a fresh sign-in approval or complete sign-in via Take Over.",
+            takeover_url: takeoverUrl,
+          };
+        }
+      }
+
+      const tab = await this.requireExistingClientTab(clientId, safeId);
+      const result = await executeHeuristicSignIn({
+        page: tab.page,
+        binding: matchedBinding,
+        expectedOrigin: origin,
+        takeoverUrl,
+        clientId,
+        profileId: safeId,
+        challenges: this.authChallenges,
+        circuitBreaker: this.signInBreaker,
+      });
+      if (result.status === "signed_in") {
+        this.keepAlive.markSignedIn(safeId, origin);
+      }
+      return result;
+    });
+  }
+
+  public async insertVaultSecret(
+    clientId: string,
+    profileId: string,
+    originInput: string,
+    secretHandle: string,
+    options?: { challengeId?: string; dashboardBaseUrl?: string }
+  ): Promise<AgentAuthBlockerPayload> {
+    const safeId = assertSafeProfileId(profileId);
+    const origin = parseCanonicalOrigin(originInput);
+    const takeoverUrl = this.buildTakeoverUrl(safeId, options?.dashboardBaseUrl);
+
+    return this.enqueueClientOp(safeId, clientId, async () => {
+      const decision = this.policy.evaluateAgentSecretsSignIn
+        ? this.policy.evaluateAgentSecretsSignIn(clientId, safeId, origin)
+        : { mode: "ask" as const, allowed: false, requiresApproval: true, reasonCode: "AGENT_SECRETS_CONSENT_REQUIRED", origin };
+
+      if (decision.mode === "block") {
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin,
+          summary: `Agent secret insertion is blocked by policy (${decision.reasonCode}).`,
+          next_action: "Enter the secret manually via Take Over.",
+          takeover_url: takeoverUrl,
+        };
+      }
+
+      const vaultControls = this.store?.controls?.read().controls.vaults;
+      const binding = resolveVaultBindingByHandle(
+        this.homeDir,
+        safeId,
+        origin,
+        secretHandle.trim(),
+        "secret",
+        vaultControls,
+      );
+      if (!binding) {
+        const allSecrets = listResolvedVaultBindings(this.homeDir, safeId, origin, "secret", vaultControls);
+        if (allSecrets.length >= 2) {
+          const selectChallenge = this.authChallenges.create({
+            clientId,
+            profileId: safeId,
+            origin,
+            kind: "insert_secret",
+          });
+          return {
+            status: "secret_selection_required",
+            challenge_id: selectChallenge.challengeId,
+            origin,
+            summary: `Secret handle "${secretHandle}" not found; select one of ${allSecrets.length} origin-bound secrets.`,
+            next_action: "Ask the user which secret_handle to insert.",
+            takeover_url: takeoverUrl,
+            accounts: allSecrets.map((b) => b.descriptor),
+          };
+        }
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin,
+          summary: `Secret handle "${secretHandle}" is not bound to ${origin}.`,
+          next_action: "Call list_vault_accounts to inspect valid origin-bound secret handles.",
+          takeover_url: takeoverUrl,
+        };
+      }
+
+      if (decision.mode === "ask") {
+        const suppliedChallengeId = options?.challengeId?.trim();
+        if (!suppliedChallengeId) {
+          const consent = this.authChallenges.create({
+            clientId,
+            profileId: safeId,
+            origin,
+            kind: "insert_secret",
+            accountHandle: binding.descriptor.account_handle,
+          });
+          return {
+            status: "consent_required",
+            challenge_id: consent.challengeId,
+            origin,
+            summary: `User approval required before inserting "${binding.descriptor.label}" on ${origin}.`,
+            next_action: "Wait for one-shot user approval on this challenge_id, or use Take Over.",
+            takeover_url: takeoverUrl,
+            accounts: [binding.descriptor],
+          };
+        }
+        const consumed = this.authChallenges.consume(suppliedChallengeId, {
+          clientId,
+          profileId: safeId,
+          origin,
+          kind: "insert_secret",
+        });
+        if (!consumed.ok) {
+          return {
+            status: "blocked",
+            challenge_id: null,
+            origin,
+            summary: `Secret insertion challenge could not be used (${consumed.reason}).`,
+            next_action: "Request a fresh approval or enter the secret via Take Over.",
+            takeover_url: takeoverUrl,
+          };
+        }
+      }
+
+      const tab = await this.requireExistingClientTab(clientId, safeId);
+      return executeHeuristicInsertSecret({
+        page: tab.page,
+        binding,
+        expectedOrigin: origin,
+        takeoverUrl,
+      });
+    });
+  }
+
+  public async submitAuthOtp(
+    clientId: string,
+    challengeId: string,
+    code: string,
+    options?: { dashboardBaseUrl?: string }
+  ): Promise<AgentAuthBlockerPayload> {
+    const existing = this.authChallenges.get(challengeId);
+    const fallbackOrigin = existing?.origin ?? "https://invalid.local";
+    const takeoverUrl = this.buildTakeoverUrl(existing?.profileId ?? "default", options?.dashboardBaseUrl);
+
+    const consumed = this.authChallenges.consume(challengeId, {
+      clientId,
+      kind: "otp",
+    });
+    if (!consumed.ok) {
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin: fallbackOrigin,
+        summary: `OTP challenge rejected (${consumed.reason}).`,
+        next_action: "Start a fresh sign-in or complete verification via Take Over.",
+        takeover_url: takeoverUrl,
+      };
+    }
+
+    const { profileId, origin } = consumed.record;
+    return this.enqueueClientOp(profileId, clientId, async () => {
+      const tab = await this.requireExistingClientTab(clientId, profileId);
+      const result = await executeHeuristicSubmitOtp({
+        page: tab.page,
+        expectedOrigin: origin,
+        code,
+        takeoverUrl: this.buildTakeoverUrl(profileId, options?.dashboardBaseUrl),
+      });
+      if (result.status === "signed_in") {
+        this.signInBreaker.reset(profileId, origin);
+        this.keepAlive.markSignedIn(profileId, origin);
+      }
+      return result;
+    });
+  }
+
+  public listAuthChallenges(): ReadonlyArray<Record<string, unknown>> {
+    return this.authChallenges.listPending().map((rec) => ({
+      id: rec.challengeId,
+      profileId: rec.profileId,
+      clientId: rec.clientId,
+      origin: rec.origin,
+      kind: rec.kind,
+      accountHandle: rec.accountHandle,
+      expiresAt: new Date(rec.expiresAt).toISOString(),
+    }));
+  }
+
+  public async respondAuthChallenge(
+    challengeId: string,
+    payload: { action?: string; code?: string; accountHandle?: string; accountHandles?: string[]; secretHandle?: string }
+  ): Promise<{ ok: boolean; status: string; challengeId: string }> {
+    const action = payload.action ?? "approve";
+    if (action === "deny" || action === "cancel") {
+      const canceled = this.authChallenges.cancel(challengeId);
+      return { ok: canceled, status: canceled ? "canceled" : "not_found", challengeId };
+    }
+    const existing = this.authChallenges.get(challengeId);
+    if (!existing) {
+      return { ok: false, status: "not_found", challengeId };
+    }
+    if (payload.code && existing.kind === "otp") {
+      const otpRes = await this.submitAuthOtp(existing.clientId, challengeId, payload.code);
+      return { ok: otpRes.status === "signed_in", status: otpRes.status, challengeId };
+    }
+    const approved = Boolean(this.authChallenges.approve(challengeId));
+    return { ok: approved, status: approved ? "approved" : "not_found", challengeId };
+  }
+
+  public cancelAuthChallenge(challengeId: string): boolean {
+    return this.authChallenges.cancel(challengeId);
+  }
+
+  public revokeClientAuthChallenges(clientId: string): number {
+    return this.authChallenges.revokeByClient(clientId);
   }
 
   public async sessionStatus(

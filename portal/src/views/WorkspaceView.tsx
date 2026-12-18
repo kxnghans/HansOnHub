@@ -13,6 +13,7 @@ import type {
   PermissionTier,
   PortalAccountInfo,
   PortalApproval,
+  PortalLiveChallenge,
   PortalAuditEvent,
   PortalBlockedOrigin,
   PortalCascadeRule,
@@ -48,6 +49,9 @@ import { OperatorPassCard } from "../components/OperatorPassCard";
 import { ProfilePolicies, type SiteCustomizePayload } from "../components/ProfilePolicies";
 import { SegmentedControl, type SegmentedOption } from "../components/SegmentedControl";
 import { SiteFavicon } from "../components/SiteFavicon";
+import { ClientBadge } from "../components/ClientBadge";
+import { LiveChallengeBanner } from "../components/LiveChallengeBanner";
+import { WorkflowApproval } from "../components/WorkflowApproval";
 
 interface WorkspaceViewProps {
   navigate: Navigate;
@@ -63,6 +67,7 @@ interface WorkspaceViewProps {
   policies: PortalOriginPolicy[];
   cascadeRules: PortalCascadeRule[];
   approvals: PortalApproval[];
+  challenges?: PortalLiveChallenge[];
   proposals: PortalPolicyProposal[];
   settingProposals: PortalSettingProposal[];
   blockedOrigins: PortalBlockedOrigin[];
@@ -186,6 +191,7 @@ export function WorkspaceView({
   policies,
   cascadeRules,
   approvals,
+  challenges = [],
   proposals,
   settingProposals,
   blockedOrigins,
@@ -598,30 +604,19 @@ export function WorkspaceView({
                         className="icon-bay is-sm"
                       />
                       <strong className="mono">{formatHost(item.origin)}</strong>
-                      <span className="badge is-warn">{item.actionType}</span>
+                      <span className="badge is-warn">{item.actionType.replaceAll("_", " ")}</span>
+                      <ClientBadge client={formatClientName(item.clientId)} size="xs" />
                     </div>
-                    <p className="pending-reason">
-                      {formatClientName(item.clientId)}: {item.targetSummary}
-                    </p>
+                    {item.targetSummary && (
+                      <p className="pending-reason">{item.targetSummary}</p>
+                    )}
                   </div>
-                  <div className="pending-row-actions">
-                    <button
-                      type="button"
-                      className="btn-secondary btn-sm"
-                      disabled={isWorking}
-                      onClick={() => void onDecideApproval(item.id, "denied")}
-                    >
-                      Deny
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-primary btn-sm"
-                      disabled={isWorking}
-                      onClick={() => void onDecideApproval(item.id, "approved")}
-                    >
-                      Approve once
-                    </button>
-                  </div>
+                  <WorkflowApproval
+                    item={item}
+                    adapter={adapter}
+                    isWorking={isWorking}
+                    onDecideApproval={onDecideApproval}
+                  />
                 </div>
               );
             })}
@@ -690,6 +685,12 @@ export function WorkspaceView({
           </div>
         </div>
 
+        <LiveChallengeBanner
+          challenges={challenges}
+          adapter={adapter}
+          formatClientName={formatClientName}
+          onRefresh={onRefresh}
+        />
         {otherRequestsBanner}
 
         <section className="profiles-launch-stage" aria-label="Operator pass and local launch">
@@ -886,6 +887,12 @@ export function WorkspaceView({
 
   return (
     <div className="page-stack">
+      <LiveChallengeBanner
+        challenges={challenges}
+        adapter={adapter}
+        formatClientName={formatClientName}
+        onRefresh={onRefresh}
+      />
       <Recovery
         {...{ adapter, profiles, clients, nodes, policies }}
         focus={target.takeover}
@@ -1005,6 +1012,7 @@ export function WorkspaceView({
                 <small> Protected</small>
               ) : (
                 <ProfilePolicies
+                  adapter={adapter}
                   mode={mode}
                   profile={profile}
                   deviceName={nodes.find((n) => n.id === profile.nodeId)?.name}
@@ -1083,6 +1091,14 @@ export function WorkspaceView({
                 {filteredAudit.slice(0, 30).map((row) => (
                   <div key={row.id} className="audit-row">
                     <span className="audit-time mono">{formatTime(row.ts)}</span>
+                    {row.clientId && (
+                      <ClientBadge
+                        client={formatClientName(row.clientId)}
+                        iconOnly
+                        size="xs"
+                        className="audit-client-icon"
+                      />
+                    )}
 
                     {verifiedRead(row) &&
                     row.origin &&

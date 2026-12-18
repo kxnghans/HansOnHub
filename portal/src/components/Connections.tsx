@@ -4,6 +4,7 @@ import type { useRestoreAction } from "./useRestoreAction";
 import { labels } from "./ControlImpact";
 import { OverrideBadge } from "./OverrideBadge";
 import { PortalIcon } from "./Icons";
+import { ClientBadge } from "./ClientBadge";
 
 type Props = {
   clientSection?: boolean;
@@ -85,9 +86,13 @@ function Connection({
     return (
       <details key={prefix} className="connection">
         <summary className="line-row">
-          <span className="icon-bay" aria-hidden="true">
-            <PortalIcon name={client ? "terminal" : "laptop"} size={16} />
-          </span>
+          {client ? (
+            <ClientBadge client={client.name} iconOnly size="md" />
+          ) : (
+            <span className="icon-bay" aria-hidden="true">
+              <PortalIcon name="laptop" size={16} />
+            </span>
+          )}
           <div className="person">
             <strong>{client?.name ?? node.name}</strong>
             <small className="connection-caption">

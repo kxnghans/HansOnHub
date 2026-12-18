@@ -17,6 +17,7 @@ export type IconName =
   | "close"
   | "chevronRight"
   | "chevronDown"
+  | "chevronUp"
   | "plus"
   | "check"
   | "copy"
@@ -33,7 +34,13 @@ export type IconName =
   | "zap"
   | "sliders"
   | "home"
-  | "clock";
+  | "clock"
+  | "qr"
+  | "vault"
+  | "smartphone"
+  | "eye"
+  | "externalLink"
+  | "expand";
 
 export function PortalIcon({ name, size = 15, className }: { name: IconName; size?: number; className?: string }) {
   if (name === "github") {
@@ -100,6 +107,8 @@ export function PortalIcon({ name, size = 15, className }: { name: IconName; siz
       return <svg {...common}><path d="m9 18 6-6-6-6" /></svg>;
     case "chevronDown":
       return <svg {...common}><path d="m6 9 6 6 6-6" /></svg>;
+    case "chevronUp":
+      return <svg {...common}><path d="m18 15-6-6-6 6" /></svg>;
     case "plus":
       return <svg {...common}><path d="M12 5v14M5 12h14" /></svg>;
     case "check":
@@ -134,5 +143,17 @@ export function PortalIcon({ name, size = 15, className }: { name: IconName; siz
       return <svg {...common}><path d="m3 10.5 9-7 9 7" /><path d="M5 9.5V19a1.5 1.5 0 0 0 1.5 1.5H10v-5a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v5h3.5A1.5 1.5 0 0 0 19 19V9.5" /></svg>;
     case "clock":
       return <svg {...common}><circle cx="12" cy="12" r="9" /><polyline points="12 7 12 12 15 14" /></svg>;
+    case "qr":
+      return <svg {...common}><rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /><path d="M14 14h3v3h-3zM20 14v3h-1M14 20h3M20 20h1" /></svg>;
+    case "vault":
+      return <svg {...common}><rect x="3" y="4" width="18" height="16" rx="2.5" /><circle cx="12" cy="12" r="3" /><path d="M12 9v-2M12 17v-2M9 12H7M17 12h-2" /></svg>;
+    case "smartphone":
+      return <svg {...common}><rect x="6" y="2" width="12" height="20" rx="2.5" /><path d="M11 18h2" /></svg>;
+    case "eye":
+      return <svg {...common}><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z" /><circle cx="12" cy="12" r="2.5" /></svg>;
+    case "externalLink":
+      return <svg {...common}><path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /></svg>;
+    case "expand":
+      return <svg {...common}><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" /></svg>;
   }
 }

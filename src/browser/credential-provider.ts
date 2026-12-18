@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { z } from "zod";
+import { parseCanonicalOrigin, type VaultAccountDescriptor } from "../contracts";
 
 const name = z.string().regex(/^[a-zA-Z0-9_-]+$/);
 const lookup = z.array(z.union([z.string().min(1), z.number().int().nonnegative()])).max(24);
@@ -212,12 +213,19 @@ export function detectInstalledVaultProviders(
   return detected;
 }
 
+const handleSchema = z.string().min(1).max(128).regex(/^[a-zA-Z0-9][a-zA-Z0-9._:-]*$/);
+
 const bindingBase = z.object({
   profile: name,
+  handle: handleSchema.optional(),
+  label: z.string().min(1).max(120).optional(),
   provider: name.optional(),
   providers: z.array(name).min(1).max(8).optional(),
   username: z.string().min(1),
   passwordKey: z.string().min(1).max(512).regex(/^[^-\s\0][^\r\n\0]*$/),
+  projectId: z.string().uuid().optional(),
+  environment: z.string().regex(/^[a-z0-9-]+$/).optional(),
+  folder: z.string().startsWith("/").optional(),
 });
 
 const googleLoginSchema = bindingBase
@@ -239,11 +247,48 @@ const formLoginSchema = bindingBase
   })
   .strict();
 
+const heuristicLoginSchema = bindingBase
+  .extend({
+    flow: z.literal("heuristic"),
+    origin: z.string().url(),
+    loginUrl: z.string().url().optional(),
+    totpKey: z.string().min(1).max(512).regex(/^[^-\s\0][^\r\n\0]*$/).optional(),
+    unattended: z.boolean().default(false),
+  })
+  .strict();
+
+const secretBindingSchema = z
+  .object({
+    profile: name,
+    origin: z.string().url(),
+    handle: handleSchema.optional(),
+    label: z.string().min(1).max(120).optional(),
+    provider: name.optional(),
+    providers: z.array(name).min(1).max(8).optional(),
+    secretKey: z.string().min(1).max(512).regex(/^[^-\s\0][^\r\n\0]*$/),
+    selector: z.string().min(1).optional(),
+    projectId: z.string().uuid().optional(),
+    environment: z.string().regex(/^[a-z0-9-]+$/).optional(),
+    folder: z.string().startsWith("/").optional(),
+  })
+  .strict();
+
+const infisicalScopeSchema = z
+  .object({
+    projectId: z.string().uuid(),
+    environment: z.string().regex(/^[a-z0-9-]+$/).default("prod"),
+    folder: z.string().startsWith("/").default("/hansonhub"),
+  })
+  .strict();
+
 const config = z.object({
   providers: z.record(name, provider),
   /** Optional default fallback order across bundled local vault providers. */
   providerOrder: z.array(name).max(16).optional(),
-  logins: z.array(z.discriminatedUnion("flow", [googleLoginSchema, formLoginSchema])),
+  /** Optional HansOnHub Infisical project/folder scope for flat Infisical keys. */
+  infisicalScope: infisicalScopeSchema.optional(),
+  logins: z.array(z.discriminatedUnion("flow", [googleLoginSchema, formLoginSchema, heuristicLoginSchema])),
+  secrets: z.array(secretBindingSchema).optional(),
 }).strict();
 
 // Only local configuration selects a process, tool, arguments, reference and target.
@@ -256,8 +301,12 @@ export function mappedAccount(
 ) {
   try {
     const data = config.parse(JSON.parse(readFileSync(path.join(home, "credential-providers.json"), "utf8")));
-    const matches = data.logins.filter(entry => entry.profile === profile &&
-      (entry.flow === "google" ? !origin : new URL(entry.loginUrl).origin === origin));
+    const matches = data.logins.filter(entry => {
+      if (entry.profile !== profile) return false;
+      if (entry.flow === "google") return !origin;
+      if (entry.flow === "form") return new URL(entry.loginUrl).origin === origin;
+      return false;
+    });
     const entry = matches[0];
     if (!entry || matches.length !== 1) return;
 
@@ -413,4 +462,327 @@ export async function readTotpFromProviders(
     }
   }
   return undefined;
+}
+
+const VAULT_LOCKED_PATTERN =
+  /vault\s+is\s+locked|locked|not\s+signed\s+in|please\s+sign\s+in|unauthenticated|session\s+(?:expired|missing|invalid)|bw\s+unlock|op\s+signin|infisical\s+login|master\s+password\s+required|authentication\s+required/i;
+
+export interface CredentialReadOutcome {
+  value?: string;
+  locked: boolean;
+}
+
+/**
+ * Read a credential from a local provider while classifying vault-locked / unauthenticated
+ * subprocess failures without ever leaking stderr, stdout, or secret values.
+ */
+export async function readCredentialWithStatus(
+  source: CredentialProvider,
+  key: string,
+): Promise<CredentialReadOutcome> {
+  if (process.env.DEBUG || process.env.PWDEBUG) return { locked: false };
+  try {
+    if (source.kind === "mcp") {
+      const value = await callProvider(source, key);
+      return { value, locked: false };
+    }
+    const args = source.args.map((arg) => (arg === "$key" ? key : arg));
+    const { stdout } = await promisify(execFile)(source.executable, args, {
+      env: getDefaultEnvironment(),
+      timeout: 10000,
+      windowsHide: true,
+      maxBuffer: 65536,
+      shell: false,
+    });
+    const decoded = decodeCredential(source, stdout.replace(/\r?\n$/, ""), key);
+    return { value: decoded, locked: false };
+  } catch (err) {
+    const errObj = err as { stderr?: unknown; message?: unknown } | null;
+    const diagnostic = `${typeof errObj?.stderr === "string" ? errObj.stderr : ""} ${
+      typeof errObj?.message === "string" ? errObj.message : ""
+    }`;
+    return { locked: VAULT_LOCKED_PATTERN.test(diagnostic) };
+  }
+}
+
+/** Query bundled local credential providers in priority order, preserving `vault_locked` detection. */
+export async function readCredentialFromProvidersWithStatus(
+  sources: readonly CredentialProvider[],
+  key: string,
+): Promise<CredentialReadOutcome> {
+  let sawLocked = false;
+  for (const source of sources) {
+    const res = await readCredentialWithStatus(source, key);
+    if (res.value !== undefined) {
+      return { value: res.value, locked: false };
+    }
+    if (res.locked) {
+      sawLocked = true;
+    }
+  }
+  return { locked: sawLocked };
+}
+
+function isInfisicalProvider(providerName: string, source: CredentialProvider): boolean {
+  if (providerName.toLowerCase().includes("infisical")) return true;
+  if (source.kind === "cli") {
+    const base = path.basename(source.executable).toLowerCase();
+    return base === "infisical" || base === "infisical.exe";
+  }
+  return false;
+}
+
+function hasScopedInfisicalBinding(
+  source: CredentialProvider,
+  rootScope: z.infer<typeof infisicalScopeSchema> | undefined,
+  entryScope: { projectId?: string; folder?: string },
+): boolean {
+  if (entryScope.projectId && entryScope.folder) return true;
+  if (rootScope?.projectId && rootScope.folder) return true;
+  if (source.kind === "cli") {
+    const hasProject = source.args.includes("--projectId");
+    const hasPath = source.args.includes("--path");
+    if (hasProject && hasPath) return true;
+  }
+  return false;
+}
+
+function resolveEnabledSourcesForEntry(
+  data: z.infer<typeof config>,
+  requestedProviderNames: readonly string[],
+  vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
+  entryScope?: { projectId?: string; folder?: string },
+): { primaryName?: string; sources: CredentialProvider[] } {
+  const disabledVaultIds = new Set(
+    (vaultControls ?? []).filter((v) => v.enabled === false).map((v) => v.id.toLowerCase()),
+  );
+  const sources: CredentialProvider[] = [];
+  const seen = new Set<string>();
+  let primaryName: string | undefined;
+
+  for (const providerName of requestedProviderNames) {
+    if (seen.has(providerName)) continue;
+    seen.add(providerName);
+    if (disabledVaultIds.has(providerName.toLowerCase())) continue;
+    if (!Object.hasOwn(data.providers, providerName)) continue;
+    const src = data.providers[providerName];
+    if (!src) continue;
+    const binary = path.basename(src.executable).toLowerCase();
+    if (
+      src.kind === "cli" &&
+      Object.values(VAULT_PRESETS).some(
+        (preset) => disabledVaultIds.has(preset.id) && preset.binaryNames.includes(binary),
+      )
+    ) {
+      continue;
+    }
+    // Enforce strict HansOnHub project/folder scoping for flat Infisical keys.
+    if (
+      isInfisicalProvider(providerName, src) &&
+      !hasScopedInfisicalBinding(src, data.infisicalScope, entryScope ?? {})
+    ) {
+      continue;
+    }
+    primaryName ??= providerName;
+    sources.push(src);
+  }
+  return { primaryName, sources };
+}
+
+export interface ResolvedVaultBinding {
+  descriptor: VaultAccountDescriptor;
+  kind: "login" | "secret";
+  origin: string;
+  username: string | null;
+  secretKey: string;
+  totpKey?: string;
+  selector?: string;
+  usernameSelector?: string;
+  passwordSelector?: string;
+  nextSelector?: string;
+  submitSelector?: string;
+  totpSelector?: string;
+  accountSelector?: string;
+  loginUrl?: string;
+  sources: CredentialProvider[];
+}
+
+function loadOriginBoundEntries(
+  home: string,
+  profile: string,
+  originInput: string,
+  vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
+): ResolvedVaultBinding[] {
+  let canonicalOrigin: string;
+  try {
+    canonicalOrigin = parseCanonicalOrigin(originInput);
+  } catch {
+    return [];
+  }
+
+  const results: ResolvedVaultBinding[] = [];
+  try {
+    const raw = readFileSync(path.join(home, "credential-providers.json"), "utf8");
+    const data = config.parse(JSON.parse(raw));
+
+    let loginIdx = 0;
+    for (const entry of data.logins) {
+      if (entry.profile !== profile || entry.flow === "google") continue;
+      const entryUrl = entry.flow === "form" ? entry.loginUrl : entry.origin;
+      let entryOrigin: string;
+      try {
+        entryOrigin = parseCanonicalOrigin(entryUrl);
+      } catch {
+        continue;
+      }
+      if (entryOrigin !== canonicalOrigin) continue;
+
+      const requested =
+        entry.providers && entry.providers.length > 0
+          ? entry.providers
+          : entry.provider
+            ? [entry.provider]
+            : (data.providerOrder ?? []);
+      const { primaryName, sources } = resolveEnabledSourcesForEntry(data, requested, vaultControls, {
+        projectId: entry.projectId,
+        folder: entry.folder,
+      });
+      if (!primaryName || sources.length === 0) continue;
+
+      loginIdx += 1;
+      const handle = entry.handle ?? `login:${primaryName}:${loginIdx}`;
+      const descriptor: VaultAccountDescriptor = {
+        account_handle: handle,
+        vault: primaryName,
+        label: entry.label ?? `${entry.username} (${primaryName})`,
+        username: entry.username,
+        origin: canonicalOrigin,
+        kind: "login",
+      };
+      results.push({
+        descriptor,
+        kind: "login",
+        origin: canonicalOrigin,
+        username: entry.username,
+        secretKey: entry.passwordKey,
+        totpKey: entry.totpKey,
+        ...(entry.flow === "form"
+          ? {
+              usernameSelector: entry.usernameSelector,
+              passwordSelector: entry.passwordSelector,
+              nextSelector: entry.nextSelector,
+              submitSelector: entry.submitSelector,
+              totpSelector: entry.totpSelector,
+              accountSelector: entry.accountSelector,
+              loginUrl: entry.loginUrl,
+            }
+          : {
+              loginUrl: entry.loginUrl,
+            }),
+        sources,
+      });
+    }
+
+    let secretIdx = 0;
+    for (const entry of data.secrets ?? []) {
+      if (entry.profile !== profile) continue;
+      let entryOrigin: string;
+      try {
+        entryOrigin = parseCanonicalOrigin(entry.origin);
+      } catch {
+        continue;
+      }
+      if (entryOrigin !== canonicalOrigin) continue;
+
+      const requested =
+        entry.providers && entry.providers.length > 0
+          ? entry.providers
+          : entry.provider
+            ? [entry.provider]
+            : (data.providerOrder ?? []);
+      const { primaryName, sources } = resolveEnabledSourcesForEntry(data, requested, vaultControls, {
+        projectId: entry.projectId,
+        folder: entry.folder,
+      });
+      if (!primaryName || sources.length === 0) continue;
+
+      secretIdx += 1;
+      const handle = entry.handle ?? `secret:${primaryName}:${secretIdx}`;
+      const descriptor: VaultAccountDescriptor = {
+        account_handle: handle,
+        vault: primaryName,
+        label: entry.label ?? `Secret #${secretIdx} (${primaryName})`,
+        username: null,
+        origin: canonicalOrigin,
+        kind: "secret",
+      };
+      results.push({
+        descriptor,
+        kind: "secret",
+        origin: canonicalOrigin,
+        username: null,
+        secretKey: entry.secretKey,
+        selector: entry.selector,
+        sources,
+      });
+    }
+  } catch {
+    // Missing or invalid credential-providers.json yields no descriptors (never leaks parse errors).
+  }
+
+  return results;
+}
+
+/**
+ * List ONLY non-secret vault account/secret descriptors bound to `(profile, origin)`.
+ * Never returns passwords, TOTP seeds, or secret values.
+ */
+export function listVaultAccounts(
+  home: string,
+  profile: string,
+  origin: string,
+  vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
+): VaultAccountDescriptor[] {
+  return loadOriginBoundEntries(home, profile, origin, vaultControls).map((item) => ({
+    account_handle: item.descriptor.account_handle,
+    vault: item.descriptor.vault,
+    label: item.descriptor.label,
+    username: item.descriptor.username,
+    origin: item.descriptor.origin,
+    kind: item.descriptor.kind,
+  }));
+}
+
+/**
+ * Resolve one origin-bound vault entry by its non-secret handle (host-internal only).
+ */
+export function resolveVaultBindingByHandle(
+  home: string,
+  profile: string,
+  origin: string,
+  handle: string,
+  kind: "login" | "secret",
+  vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
+): ResolvedVaultBinding | null {
+  const entries = loadOriginBoundEntries(home, profile, origin, vaultControls);
+  return (
+    entries.find(
+      (item) => item.kind === kind && item.descriptor.account_handle === handle,
+    ) ?? null
+  );
+}
+
+/**
+ * List all origin-bound vault entries of a specific kind (`login` or `secret`) for host-internal execution.
+ */
+export function listResolvedVaultBindings(
+  home: string,
+  profile: string,
+  origin: string,
+  kind: "login" | "secret",
+  vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
+): ResolvedVaultBinding[] {
+  return loadOriginBoundEntries(home, profile, origin, vaultControls).filter(
+    (item) => item.kind === kind,
+  );
 }

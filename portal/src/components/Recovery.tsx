@@ -9,6 +9,7 @@ import type {
 import { PortalModal } from "./Modals";
 import { PortalIcon } from "./Icons";
 import { SiteFavicon } from "./SiteFavicon";
+import { ClientBadge } from "./ClientBadge";
 import { matchesPolicyOrigin } from "../utils/origin-scope";
 import { formatHost, normalizeSiteOriginInput } from "../utils/workspace";
 
@@ -407,9 +408,14 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
     <section className="panel-card sign-strip">
       <div className="line-row">
         <div className="person">
-          <strong>
-            {pending ? "Verify outcome" : optional ? "Browser session" : "Sign-in required"}
-            {client && " · " + client.name}
+          <strong className="needs-you-title-row">
+            <span>{pending ? "Verify outcome" : optional ? "Browser session" : "Sign-in required"}</span>
+            {client && (
+              <>
+                <span className="needs-you-sep" aria-hidden="true">·</span>
+                <ClientBadge client={client.name} size="xs" />
+              </>
+            )}
           </strong>
           <small>
             {origin && <SiteFavicon originOrHost={origin} mode={adapter.mode} size={14} />}{" "}
