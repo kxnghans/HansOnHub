@@ -423,14 +423,26 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
             continue;
           }
           const explicitOrigins = grouped.get(profileId) ?? [];
-          const hasWildcardRead = hasOptOutAccess(profile) ||
+          const optOutActive = hasOptOutAccess(profile);
+          const hasWildcardRead = optOutActive ||
             (!store.controls && !profile.isProtected && profile.browseMode === "open_browsing" &&
               store.getDefaultActionRules?.().read !== "block" && explicitOrigins.some((item) => item.readAllowed));
+
+          // Report honest interactMode for opt-out wildcard access so agents see Write/Submit policy accurately.
+          const wildcardInteractMode = (() => {
+            if (!optOutActive || !store.controls) return "deny";
+            const resolved = resolveControls(store.controls.read().controls, {
+              profileId: profile.id,
+              clientId,
+            });
+            if (!resolved.write) return "deny";
+            return resolved.submitAndDelete ? "allow" : "approve";
+          })();
 
           const allowedOrigins = hasWildcardRead
             ? [
                 ...explicitOrigins,
-                { origin: "*", readAllowed: true, interactMode: "deny" },
+                { origin: "*", readAllowed: true, interactMode: wildcardInteractMode },
               ]
             : explicitOrigins;
 

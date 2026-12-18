@@ -397,4 +397,57 @@ describe("beta.14 vault automation, IdP discovery, E2EE, and auth carryover", ()
     expect(JSON.stringify(outcome)).not.toContain("TOPSECRETSEED");
     expect(JSON.stringify(outcome)).not.toContain("SENSITIVE_QR_IMAGE");
   });
+
+  it("reports headless IdP rejection clearly without tripping the 1-try circuit breaker", async () => {
+    const fakePage = {
+      url: () => "https://accounts.google.com/v3/signin/rejected",
+      evaluate: async () => ({
+        originMatches: true,
+        blocker: null,
+        qrRawPayload: null,
+        qrDataUrl: null,
+        qrPixels: null,
+        bodyTextSample: "Couldn't sign you in. This browser or app may not be secure.",
+        pushNumber: null,
+        hasUsername: false,
+        hasPassword: false,
+        hasOtp: false,
+        hasNextOrSubmit: false,
+        hasAccountChooser: false,
+        ssoOptions: [],
+        hasPasskeyFallback: false,
+        hasHeadlessRejection: true,
+      }),
+    } as unknown as Page;
+
+    const breaker = new SignInCircuitBreaker();
+    const outcome = await executeHeuristicSignIn({
+      page: fakePage,
+      binding: {
+        descriptor: {
+          account_handle: "google-primary",
+          vault: "local-vault",
+          label: "Google",
+          username: "alice@example.com",
+          origin: "https://accounts.google.com",
+          kind: "login",
+        },
+        kind: "login",
+        origin: "https://accounts.google.com",
+        username: "alice@example.com",
+        secretKey: "k",
+        sources: [],
+      },
+      expectedOrigin: "https://accounts.google.com",
+      takeoverUrl: "https://hansonhub.dev/portal/takeover",
+      clientId: "client-1",
+      profileId: "profile-1",
+      challenges: new SignInChallengeRegistry(),
+      circuitBreaker: breaker,
+    });
+
+    expect(outcome.status).toBe("blocked");
+    expect(outcome.summary).toContain("headless");
+    expect(breaker.isTripped("profile-1", "https://accounts.google.com")).toBe(false);
+  });
 });
