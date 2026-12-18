@@ -117,6 +117,7 @@ export function AccountView({
   const [savingPassword, setSavingPassword] = useState(false);
   const [vaults, setVaults] = useState<LocalVaultEntry[]>([...DEFAULT_VAULTS]);
   const [controlStates, setControlStates] = useState<Record<string, ControlState>>({});
+  const [vaultError, setVaultError] = useState("");
   const [savingVaults, setSavingVaults] = useState(false);
   const [addingVault, setAddingVault] = useState(false);
   const [customVaultName, setCustomVaultName] = useState("");
@@ -159,11 +160,14 @@ export function AccountView({
   }, [nodeIdsKey, adapter]);
 
   const persistVaults = (next: LocalVaultEntry[]) => {
+    if (!adapter.saveControls || !Object.keys(controlStates).length) {
+      setVaultError("Wait for device settings to load, then try again.");
+      return;
+    }
+    setVaultError("");
     setVaults(next);
-    if (!adapter.saveControls) return;
     const entries = toControlVaultEntries(next);
-    const targetIds = Object.keys(controlStates).length > 0 ? Object.keys(controlStates) : nodes.map((n) => n.id);
-    if (targetIds.length === 0) return;
+    const targetIds = Object.keys(controlStates);
     setSavingVaults(true);
     void Promise.all(
       targetIds.map(async (nodeId) => {
@@ -184,6 +188,10 @@ export function AccountView({
     )
       .then((rows) => {
         setControlStates((prev) => ({ ...prev, ...Object.fromEntries(rows) }));
+      })
+      .catch(() => {
+        setVaults(vaults);
+        setVaultError("Some devices could not save the vault settings. Refresh before retrying.");
       })
       .finally(() => {
         setSavingVaults(false);
@@ -499,6 +507,7 @@ export function AccountView({
           </div>
           <span className="icon-bay" aria-hidden="true"><PortalIcon name="key" size={16} /></span>
         </div>
+        {vaultError && <p role="alert">{vaultError}</p>}
         <div className="vault-list" role="list">
           {vaults.map((vault) => {
             const detectedEntry = status.detectedVaults?.find((entry) => entry.id === vault.id);
@@ -521,7 +530,7 @@ export function AccountView({
                   : "Detected"
                 : "Not installed"
               : vault.enabled
-                ? "Connected"
+                ? "Enabled"
                 : "Off";
             return (
               <div key={vault.id} className="vault-row" role="listitem">

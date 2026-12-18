@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import type { Controls } from "../contracts/controls";
 import type { GrantPolicyParams } from "../contracts/interfaces";
 import {
   HANSON_DEFAULT_HOST,
@@ -367,12 +368,16 @@ export class HansonAdminClient {
     return unwrapEnvelope<ProfileRecord[]>(data, "profiles");
   }
 
-  public async operatorSession(id: string, action: "takeover" | "resume"): Promise<boolean> {
-    const result = await this.request<{ paused: boolean }>(
+  public async vaultControls() {
+    const { controls } = await this.request<{ controls: Controls }>("GET", "/api/controls");
+    return controls.vaults;
+  }
+
+  public async operatorSession(id: string, action: "takeover" | "resume") {
+    return this.request<{ paused: boolean; targetId?: string }>(
       "POST", `/api/profiles/${encodeURIComponent(id)}/${action}`,
       { body: {}, timeoutMs: Math.max(this.timeoutMs, 35000) }
     );
-    return result.paused;
   }
 
   public async createProfile(input: { id?: string; name: string }): Promise<ProfileRecord> {

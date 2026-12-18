@@ -305,6 +305,8 @@ export type TakeoverCallResult =
   | {
       profileId?: string;
       paused?: boolean;
+      pending?: string | null;
+      origin?: string;
       frame?: TakeoverFrameSnapshot | null;
       data?: TakeoverFrameSnapshot | { frame?: TakeoverFrameSnapshot | null } | null;
       ok?: boolean;

@@ -85,6 +85,7 @@ interface ActiveTakeoverSession {
   idleTimeoutMs: number;
   lastActivityAt: number;
   latestFrame: TakeoverFrameSnapshot | null;
+  onClose: () => void;
   listeners: Set<(frame: TakeoverFrameSnapshot) => void>;
 }
 
@@ -190,14 +191,13 @@ export class TakeoverSessionManager {
       lastActivityAt: Date.now(),
       latestFrame: null,
       listeners: new Set(),
+      onClose: () => {
+        if (this.sessions.get(profileId) === session) void this.stop(profileId);
+      },
     };
     this.sessions.set(profileId, session);
 
-    page.once("close", () => {
-      if (this.sessions.get(profileId) === session) {
-        void this.stop(profileId);
-      }
-    });
+    page.once("close", session.onClose);
 
     cdp.on("Page.screencastFrame", (payload: ScreencastFramePayload) => {
       void cdp.send("Page.screencastFrameAck", { sessionId: payload.sessionId }).catch(() => {});
@@ -227,16 +227,15 @@ export class TakeoverSessionManager {
       }
     });
 
-    await cdp.send("Page.startScreencast", {
-      format: "jpeg",
-      quality,
-      maxWidth,
-      maxHeight,
-      everyNthFrame: 1,
-    });
-
-    // Capture an immediate initial frame so remote clients render without waiting for a repaint.
-    return this.captureSnapshot(session, maxWidth, maxHeight);
+    try {
+      await cdp.send("Page.startScreencast", {
+        format: "jpeg", quality, maxWidth, maxHeight, everyNthFrame: 1,
+      });
+      return await this.captureSnapshot(session, maxWidth, maxHeight);
+    } catch (error) {
+      if (this.sessions.get(profileId) === session) await this.stop(profileId);
+      throw error;
+    }
   }
 
   public async getLatestFrame(profileId: string): Promise<TakeoverFrameSnapshot | null> {
@@ -251,7 +250,7 @@ export class TakeoverSessionManager {
       this.sessions.delete(profileId);
       return null;
     }
-    session.lastActivityAt = Date.now();
+    // Passive frame polling never extends operator idle timeout; only start() and dispatchInput() do.
     const frameAgeMs = session.latestFrame ? Date.now() - Date.parse(session.latestFrame.timestamp) : Infinity;
     if (session.latestFrame && frameAgeMs <= MAX_FRAME_AGE_MS) {
       const url = session.page.url();
@@ -372,7 +371,10 @@ export class TakeoverSessionManager {
     }
   }
 
-  public async stop(profileId: string, options?: { preserveExpired?: boolean }): Promise<void> {
+  public async stop(
+    profileId: string,
+    options?: { preserveExpired?: boolean },
+  ): Promise<void> {
     if (!options?.preserveExpired) {
       this.expiredProfiles.delete(profileId);
     }
@@ -381,6 +383,7 @@ export class TakeoverSessionManager {
       return;
     }
     this.sessions.delete(profileId);
+    session.page.off?.("close", session.onClose);
     session.listeners.clear();
     try {
       await session.cdp.send("Page.stopScreencast");

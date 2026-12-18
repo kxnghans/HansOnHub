@@ -248,7 +248,12 @@ const config = z.object({
 
 // Only local configuration selects a process, tool, arguments, reference and target.
 // Remote callers cannot override these or ask the provider to enumerate credentials.
-export function mappedAccount(home: string, profile: string, origin?: string) {
+export function mappedAccount(
+  home: string,
+  profile: string,
+  origin?: string,
+  vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
+) {
   try {
     const data = config.parse(JSON.parse(readFileSync(path.join(home, "credential-providers.json"), "utf8")));
     const matches = data.logins.filter(entry => entry.profile === profile &&
@@ -265,20 +270,33 @@ export function mappedAccount(home: string, profile: string, origin?: string) {
       requestedProviderNames.push(...data.providerOrder);
     }
 
+    const disabledVaultIds = new Set(
+      (vaultControls ?? []).filter((v) => v.enabled === false).map((v) => v.id.toLowerCase()),
+    );
+
     const sources: CredentialProvider[] = [];
     const seen = new Set<string>();
+    let primaryName: string | undefined;
     for (const providerName of requestedProviderNames) {
       if (seen.has(providerName)) continue;
       seen.add(providerName);
+      if (disabledVaultIds.has(providerName.toLowerCase())) continue;
       if (Object.hasOwn(data.providers, providerName)) {
         const src = data.providers[providerName];
-        if (src) sources.push(src);
+        if (!src) continue;
+        // Local mappings may give a built-in CLI a custom name.
+        const binary = path.basename(src.executable).toLowerCase();
+        if (src.kind === "cli" && Object.values(VAULT_PRESETS).some(
+          preset => disabledVaultIds.has(preset.id) && preset.binaryNames.includes(binary),
+        )) continue;
+        primaryName ??= providerName;
+        sources.push(src);
       }
     }
 
     const primary = sources[0];
-    if (!primary) return;
-    return { ...entry, provider: entry.provider ?? requestedProviderNames[0]!, source: primary, sources };
+    if (!primary || !primaryName) return;
+    return { ...entry, provider: primaryName, source: primary, sources };
   } catch {
     // Missing or invalid files disable brokered sign-in. Never print validation inputs.
   }
@@ -379,7 +397,7 @@ export async function readTotpCode(source: CredentialProvider, key: string): Pro
   const totpSource = deriveTotpProvider(source);
   if (!totpSource) return undefined;
   const raw = await readCredential(totpSource, key);
-  const cleaned = raw?.replace(/\s+/g, "");
+  const cleaned = raw?.trim();
   return cleaned && TOTP_CODE_PATTERN.test(cleaned) ? cleaned : undefined;
 }
 

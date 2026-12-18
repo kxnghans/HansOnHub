@@ -50,8 +50,11 @@ export class IdleAutoUpdater {
   private readonly onUpdateInstalled?: (latestVersion: string) => Promise<void> | void;
 
   private initialTimer: ReturnType<typeof setTimeout> | null = null;
+  private retryRestartTimer: ReturnType<typeof setTimeout> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private running = false;
+  private stopped = false;
+  private pendingRestartVersion: string | null = null;
   private status: DaemonUpdateStatus;
 
   constructor(options: IdleAutoUpdaterOptions) {
@@ -79,6 +82,7 @@ export class IdleAutoUpdater {
   }
 
   public start(): void {
+    this.stopped = false;
     if (this.timer !== null || this.initialTimer !== null) return;
     this.initialTimer = setTimeout(() => {
       this.initialTimer = null;
@@ -92,9 +96,14 @@ export class IdleAutoUpdater {
   }
 
   public stop(): void {
+    this.stopped = true;
     if (this.initialTimer !== null) {
       clearTimeout(this.initialTimer);
       this.initialTimer = null;
+    }
+    if (this.retryRestartTimer !== null) {
+      clearTimeout(this.retryRestartTimer);
+      this.retryRestartTimer = null;
     }
     if (this.timer !== null) {
       clearInterval(this.timer);
@@ -102,13 +111,31 @@ export class IdleAutoUpdater {
     }
   }
 
+  private scheduleRestartRetry(): void {
+    if (this.stopped || !this.pendingRestartVersion || this.retryRestartTimer !== null) return;
+    this.retryRestartTimer = setTimeout(() => {
+      this.retryRestartTimer = null;
+      void this.tick();
+    }, 5_000);
+    this.retryRestartTimer.unref?.();
+  }
+
   /** Run one idle-gated check cycle. Safe to invoke directly in unit tests. */
   public async tick(): Promise<DaemonUpdateStatus> {
-    if (this.running || !this.isIdle()) {
+    if (this.stopped || this.running || !this.isIdle()) {
+      this.scheduleRestartRetry();
       return this.getStatus();
     }
     this.running = true;
     try {
+      // Complete a previously deferred idle restart as soon as in-flight work finishes.
+      if (this.pendingRestartVersion) {
+        const pending = this.pendingRestartVersion;
+        await this.onUpdateInstalled?.(pending);
+        this.pendingRestartVersion = null;
+        return this.getStatus();
+      }
+
       const result = await this.checkImpl();
       this.status = {
         ...this.status,
@@ -121,7 +148,7 @@ export class IdleAutoUpdater {
 
       // Re-check idle right before installing so an arriving task or takeover is never interrupted.
       if (
-        this.autoInstall &&
+        !this.stopped && this.autoInstall &&
         result.updateAvailable &&
         result.latestVersion &&
         this.status.installedVersion !== result.latestVersion &&
@@ -130,8 +157,10 @@ export class IdleAutoUpdater {
         const installed = await this.installImpl(result.latestVersion);
         if (installed) {
           this.status = { ...this.status, installedVersion: result.latestVersion };
-          if (this.isIdle()) {
+          this.pendingRestartVersion = result.latestVersion;
+          if (!this.stopped && this.isIdle()) {
             await this.onUpdateInstalled?.(result.latestVersion);
+            this.pendingRestartVersion = null;
           }
         }
       }
@@ -139,6 +168,7 @@ export class IdleAutoUpdater {
       // Offline or transient registry failures are silent; next idle tick retries.
     } finally {
       this.running = false;
+      this.scheduleRestartRetry();
     }
     return this.getStatus();
   }

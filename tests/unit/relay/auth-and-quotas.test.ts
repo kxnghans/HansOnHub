@@ -949,6 +949,7 @@ describe("Relay remote takeover Supabase user JWT auth", () => {
   test("accepts valid owner Supabase JWT (200), rejects non-owner JWT (403) and invalid JWT (401)", async () => {
     const supabaseUrl = "https://control.hansonhub.supabase.co";
     const serviceRoleKey = "sb_secret_service_role_test_key_123456";
+    let revoked = false;
     const validOwnerJwt = "sb_user_owner_jwt_token_valid_123";
     const nonOwnerJwt = "sb_user_other_jwt_token_valid_456";
     const invalidJwt = "sb_user_expired_or_invalid_jwt_789";
@@ -992,9 +993,11 @@ describe("Relay remote takeover Supabase user JWT auth", () => {
           const parsed = new URL(url);
           if (
             parsed.searchParams.get("id") === "eq.node-takeover-1" &&
-            parsed.searchParams.get("user_id") === "eq.user-owner-1"
+            parsed.searchParams.get("owner_id") === "eq.user-owner-1" &&
+            parsed.searchParams.get("revoked_at") === "is.null" &&
+            parsed.searchParams.get("status") === "neq.revoked"
           ) {
-            return Response.json([{ id: "node-takeover-1", relay_tier: "paid" }]);
+            return Response.json(revoked ? [] : [{ id: "node-takeover-1", relay_tier: "paid" }]);
           }
           return Response.json([]);
         }
@@ -1066,6 +1069,17 @@ describe("Relay remote takeover Supabase user JWT auth", () => {
     const ownerBody = (await ownerRes.json()) as { profileId: string; paused: boolean };
     expect(ownerBody.profileId).toBe("default");
     expect(ownerBody.paused).toBe(true);
+
+    revoked = true;
+    const revokedResponse = await worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-takeover-1/takeover", {
+        method: "POST",
+        headers: { Authorization: "Bearer " + validOwnerJwt, "Content-Type": "application/json" },
+        body: JSON.stringify({ profileId: "default", action: "frame" }),
+      }), env
+    );
+    expect(revokedResponse.status).toBe(403);
+    revoked = false;
 
     // 2. Valid Supabase JWT for a different user who does not own node-takeover-1 -> 403
     const nonOwnerRes = await worker.fetch(

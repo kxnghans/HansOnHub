@@ -78,7 +78,9 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
   const [takeover, setTakeover] = useState(false);
   const [connState, setConnState] = useState<TakeoverConnectionState>("idle");
   const [frame, setFrame] = useState<TakeoverFrameSnapshot | null>(null);
-  const takeoverActiveRef = useRef(false);
+  const [remoteRecovery, setRemoteRecovery] = useState<{ pending: string | null; origin?: string } | null>(null);
+  const cleanupRef = useRef<Promise<void>>(Promise.resolve());
+  const takeoverSessionSeqRef = useRef(0);
   const frameKickRef = useRef<(() => void) | null>(null);
   const inputRefreshTimerRef = useRef<number | null>(null);
   const profileRef = useRef<{ id: string; nodeId?: string } | null>(null);
@@ -91,9 +93,10 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
     ) ??
     profiles.find((item) => item.id === manual);
 
+  const activeProfileId = p?.id ?? "";
+  const activeNodeId = p?.nodeId;
   const activeProfileKey = p ? `${p.nodeId}:${p.id}` : "";
-  profileRef.current = p ? { id: p.id, nodeId: p.nodeId } : null;
-  takeoverActiveRef.current = takeover;
+
 
   const clearInputRefreshTimer = useCallback(() => {
     if (inputRefreshTimerRef.current !== null) {
@@ -104,20 +107,25 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
 
   const dispatchStop = useCallback(() => {
     clearInputRefreshTimer();
+    takeoverSessionSeqRef.current += 1;
     const target = profileRef.current;
-    if (!target || !takeoverActiveRef.current || !adapter.takeover) return;
-    takeoverActiveRef.current = false;
+    profileRef.current = null;
     setTakeover(false);
+    setBusy(false);
+    setFrame(null);
     setConnState("idle");
-    void adapter.takeover(target.id, "stop", { nodeId: target.nodeId }).catch(() => {
-      // Ignore stop cleanup errors when modal closes or unmounts.
-    });
+    if (!target || !adapter.takeover) return;
+    cleanupRef.current = cleanupRef.current
+      .then(() => adapter.takeover?.(target.id, "stop", { nodeId: target.nodeId }))
+      .then(() => {}, () => {});
   }, [adapter, clearInputRefreshTimer]);
 
   const handleTerminalFailure = useCallback(
     (kind: "expired" | "disconnected") => {
       clearInputRefreshTimer();
-      takeoverActiveRef.current = false;
+      takeoverSessionSeqRef.current += 1;
+      setBusy(false);
+      setFrame(null);
       setTakeover(false);
       setConnState(kind);
       setError(
@@ -131,7 +139,10 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
 
   useEffect(() => {
     clearInputRefreshTimer();
+    takeoverSessionSeqRef.current += 1;
     setDestination("");
+    setRemoteRecovery(null);
+    setOpen(false);
     setTakeover(false);
     setConnState("idle");
     setFrame(null);
@@ -140,8 +151,10 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
   }, [activeProfileKey, clearInputRefreshTimer]);
 
   // Poll frames every 1.5s (40/min stays under the 60 req/min Free Relay burst cap, input calls included).
+  // Depend on stable profile/node IDs so 4s snapshot refreshes never reset the consecutive-failure counter.
   useEffect(() => {
-    if (!open || !takeover || !p || !adapter.takeover) return;
+    if (!open || !takeover || !activeProfileId || !adapter.takeover) return;
+    const sessionSeq = takeoverSessionSeqRef.current;
     let cancelled = false;
     let inFlight = false;
     let consecutiveFailures = 0;
@@ -149,17 +162,16 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
       if (cancelled || inFlight || document.hidden || !adapter.takeover) return;
       inFlight = true;
       try {
-        const res = await adapter.takeover(p.id, "frame", { nodeId: p.nodeId });
+        const res = await adapter.takeover(activeProfileId, "frame", { nodeId: activeNodeId });
+        if (cancelled || takeoverSessionSeqRef.current !== sessionSeq) return;
         const snap = extractFrame(res);
-        if (!cancelled) {
-          consecutiveFailures = 0;
-          if (snap) {
-            setFrame(snap);
-            setConnState("connected");
-          }
+        consecutiveFailures = 0;
+        if (snap) {
+          setFrame(snap);
+          setConnState("connected");
         }
       } catch (err) {
-        if (cancelled) return;
+        if (cancelled || takeoverSessionSeqRef.current !== sessionSeq) return;
         const failure = classifyTakeoverFailure(err);
         if (failure === "expired" || failure === "disconnected") {
           handleTerminalFailure(failure);
@@ -180,18 +192,18 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
       frameKickRef.current = null;
       window.clearInterval(timer);
     };
-  }, [open, takeover, p, adapter, handleTerminalFailure]);
+  }, [open, takeover, activeProfileId, activeNodeId, adapter, handleTerminalFailure]);
 
-  // Always stop takeover session on unmount if active.
+  // Keep cleanup bound to the profile that started the stream, even after a snapshot changes selection.
   useEffect(() => {
     return () => {
       dispatchStop();
     };
-  }, [dispatchStop]);
+  }, [dispatchStop, activeProfileKey]);
 
   if (!p) return null;
 
-  const pending = p.recovery?.pending;
+  const pending = remoteRecovery?.pending ?? p.recovery?.pending;
   const optional =
     !pending && !p.recovery?.paused && !["waiting_for_login", "needs_reauth"].includes(p.healthStatus);
   const readable = policies.filter(
@@ -206,15 +218,19 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
   );
   const sites = [...new Set(readable.filter((r) => !r.origin.includes("*")).map((r) => r.origin))];
   const wildcard = readable.some((r) => r.origin.includes("*"));
+  // A profile in opt-out mode can have no saved sites. The daemon makes the final authorization decision.
+  const needsHost = wildcard || sites.length === 0;
+  const fixedOrigin = remoteRecovery?.origin ?? (pending || p.recovery?.paused ? p.recovery?.origin : undefined);
   const parsed = normalizeSiteOriginInput(destination);
   const selected =
-    parsed.ok && !parsed.isWildcard && readable.some((r) => matchesPolicyOrigin(r.origin, parsed.origin))
+    parsed.ok && !parsed.isWildcard && parsed.origin.startsWith("https://") &&
+    (readable.length === 0 || readable.some((r) => matchesPolicyOrigin(r.origin, parsed.origin)))
       ? parsed.origin
       : undefined;
   const origin =
-    (pending || p.recovery?.paused ? p.recovery?.origin : undefined) ??
+    fixedOrigin ??
     (destination ? selected : p.loginOrigin ?? sites[0]);
-  const invalidSite = !pending && !p.recovery?.paused && !!destination && !selected;
+  const invalidSite = !fixedOrigin && !!destination && !selected;
   const device = nodes.find((n) => n.id === p.nodeId);
   const matches = policies.filter(
     (r) => r.nodeId === p.nodeId && r.profileId === p.id && r.origin === origin && !r.revokedAt
@@ -227,25 +243,37 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
 
   const handleClose = () => {
     dispatchStop();
+    setRemoteRecovery(null);
     setOpen(false);
   };
 
   const runAction = async (kind: "start" | "autofill" | "resume") => {
-    if (!adapter.takeover) return;
+    if (!adapter.takeover || busy) return;
+    const sessionSeq = kind === "start" ? ++takeoverSessionSeqRef.current : takeoverSessionSeqRef.current;
     setBusy(true);
     setError("");
     setStatusNote("");
     if (kind === "start") {
+      setFrame(null);
       setConnState("connecting");
     }
     try {
-      const res = await adapter.takeover(p.id, kind, {
+      await cleanupRef.current;
+      if (takeoverSessionSeqRef.current !== sessionSeq) return;
+      const request = adapter.takeover(p.id, kind, {
         nodeId: p.nodeId,
         origin,
         pending,
         confirm: true,
         remote: true,
       });
+      if (kind === "start") {
+        // Closing during a slow start must stop that stream before a new start can run.
+        profileRef.current = { id: p.id, nodeId: p.nodeId };
+        cleanupRef.current = request.then(() => {}, () => {});
+      }
+      const res = await request;
+      if (takeoverSessionSeqRef.current !== sessionSeq) return;
       const snap = extractFrame(res);
       if (snap) setFrame(snap);
       if (kind === "autofill") {
@@ -253,33 +281,39 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
         clearInputRefreshTimer();
         inputRefreshTimerRef.current = window.setTimeout(() => frameKickRef.current?.(), 400);
       } else if (kind === "start") {
+        if (res && "pending" in res) {
+          setRemoteRecovery({ pending: res.pending ?? null, origin: res.origin });
+        }
         setTakeover(true);
-        takeoverActiveRef.current = true;
         setConnState("connected");
       } else if (kind === "resume") {
+        profileRef.current = null;
+        setRemoteRecovery(null);
         dispatchStop();
         setOpen(false);
       }
       refresh();
     } catch (e) {
+      if (takeoverSessionSeqRef.current !== sessionSeq) return;
+      if (kind === "start") profileRef.current = null;
       const failure = classifyTakeoverFailure(e);
-      if (kind === "start" && (failure === "expired" || failure === "disconnected")) {
-        setConnState(failure);
-      }
+      if (kind === "start") setConnState(failure === "transient" ? "idle" : failure);
       setError(
         e instanceof Error && e.message
           ? e.message
           : "Couldn't reach the remote browser view. Verify the device is online and try again."
       );
     } finally {
-      setBusy(false);
+      if (takeoverSessionSeqRef.current === sessionSeq) setBusy(false);
     }
   };
 
   const sendInput = async (event: TakeoverInputEvent) => {
     if (!adapter.takeover || !takeover) return;
+    const sessionSeq = takeoverSessionSeqRef.current;
     try {
       const res = await adapter.takeover(p.id, "input", { nodeId: p.nodeId, event });
+      if (takeoverSessionSeqRef.current !== sessionSeq) return;
       const snap = extractFrame(res);
       if (snap) {
         setFrame(snap);
@@ -287,8 +321,13 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
       }
       // Follow up once after delayed client-side navigation or animation settles.
       clearInputRefreshTimer();
-      inputRefreshTimerRef.current = window.setTimeout(() => frameKickRef.current?.(), 350);
+      inputRefreshTimerRef.current = window.setTimeout(() => {
+        if (takeoverSessionSeqRef.current === sessionSeq) {
+          frameKickRef.current?.();
+        }
+      }, 350);
     } catch (err) {
+      if (takeoverSessionSeqRef.current !== sessionSeq) return;
       const failure = classifyTakeoverFailure(err);
       if (failure === "expired" || failure === "disconnected") {
         handleTerminalFailure(failure);
@@ -382,7 +421,7 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
           className="btn-primary btn-sm"
           onClick={() => {
             setOpen(true);
-            if (!takeover && canTakeover) {
+            if (!takeover && canTakeover && origin && (fixedOrigin || (!wildcard && sites.length === 1))) {
               void runAction("start");
             }
           }}
@@ -406,7 +445,7 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
             </small>
           </div>
 
-          {!pending && !p.recovery?.paused && wildcard && (
+          {!takeover && !fixedOrigin && needsHost && (
             <label>
               Approved site
               <input
@@ -424,7 +463,7 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
               {invalidSite && <small>Choose an exact HTTPS site covered by this profile.</small>}
             </label>
           )}
-          {!pending && !p.recovery?.paused && !wildcard && sites.length > 1 && (
+          {!takeover && !fixedOrigin && !needsHost && sites.length > 1 && (
             <label>
               Approved site
               <select
@@ -475,7 +514,7 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
                   <button
                     type="button"
                     className="btn-secondary btn-sm"
-                    disabled={busy || invalidSite || !canTakeover}
+                    disabled={busy || invalidSite || !origin || !canTakeover}
                     onClick={(e) => {
                       e.stopPropagation();
                       void runAction("start");
@@ -508,7 +547,7 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
             <button
               type="button"
               className="btn-secondary"
-              disabled={busy || !canTakeover}
+              disabled={busy || !takeover || !origin || !canTakeover}
               onClick={() => void runAction("autofill")}
             >
               <PortalIcon name="key" size={14} />
@@ -517,7 +556,7 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
             <button
               type="button"
               className="btn-primary"
-              disabled={busy || !canTakeover}
+              disabled={busy || !takeover || !canTakeover}
               onClick={() => void runAction("resume")}
             >
               <PortalIcon name="check" size={14} />

@@ -40,11 +40,19 @@ export interface LocalVault {
   readTotp?(site: Site, key: string): Promise<string | undefined>;
 }
 
-export function loginSite(home: string, profile: string, origin?: string) {
+export function loginSite(
+  home: string,
+  profile: string,
+  origin?: string,
+  vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
+) {
   if (!origin?.startsWith("https://")) return;
-  const mapped = mappedAccount(home, profile, origin);
+  const mapped = mappedAccount(home, profile, origin, vaultControls);
   if (mapped?.flow === "form") {
     return mapped;
+  }
+  if (vaultControls?.some((v) => v.id.toLowerCase() === "infisical" && v.enabled === false)) {
+    return;
   }
   try {
     const site = pilot.parse(JSON.parse(readFileSync(path.join(home, "local-login.json"), "utf8")));
@@ -118,8 +126,8 @@ export async function verifiedAccount(page: Page, site: Site, vault: LocalVault 
   }
 }
 
-const CHALLENGE_SELECTOR = 'iframe[src*="captcha"],[data-sitekey],input[autocomplete*="webauthn"]';
-const DEFAULT_TOTP_SELECTOR = 'input[autocomplete="one-time-code"]';
+const CHALLENGE_SELECTOR = 'iframe[src*="captcha" i],[data-sitekey],input[autocomplete~="webauthn" i]';
+const DEFAULT_TOTP_SELECTOR = 'input[autocomplete~="one-time-code" i]';
 const DEFAULT_NEXT_SELECTOR = 'button[type="submit"],input[type="submit"]';
 
 // Operator-owned tab only. No credentials, selector values or subprocess errors leave this module.
@@ -151,8 +159,8 @@ export async function localLogin(page: Page, site: Site, auto: boolean, vault: L
     ) => {
       if (
         document.location.origin !== expectedOrigin ||
-        document.querySelector('iframe[src*="captcha"],[data-sitekey],input[autocomplete*="webauthn"]') ||
-        (!allowOtp && document.querySelector('input[autocomplete="one-time-code"]')) ||
+        document.querySelector('iframe[src*="captcha" i],[data-sitekey],input[autocomplete~="webauthn" i]') ||
+        (!allowOtp && document.querySelector('input[autocomplete~="one-time-code" i]')) ||
         document.querySelectorAll(selector).length !== 1
       ) {
         return false;
@@ -161,6 +169,8 @@ export async function localLogin(page: Page, site: Site, auto: boolean, vault: L
       if (
         !(el instanceof HTMLInputElement) ||
         (requireType && el.type !== requireType) ||
+        (!requireType && !allowOtp && (!["email", "text", "tel"].includes(el.type) ||
+          (el.value !== "" && el.value !== value))) ||
         !el.form ||
         new URL(el.form.action).origin !== expectedOrigin ||
         el.disabled ||
@@ -189,7 +199,7 @@ export async function localLogin(page: Page, site: Site, auto: boolean, vault: L
     ) => {
       if (
         document.location.origin !== expectedOrigin ||
-        document.querySelector('input[autocomplete="one-time-code"],iframe[src*="captcha"],[data-sitekey]') ||
+        document.querySelector('input[autocomplete~="one-time-code" i],iframe[src*="captcha" i],[data-sitekey],input[autocomplete~="webauthn" i]') ||
         document.querySelectorAll(user).length !== 1 ||
         document.querySelectorAll(pass).length !== 1
       ) {
@@ -200,7 +210,7 @@ export async function localLogin(page: Page, site: Site, auto: boolean, vault: L
       if (
         !(u instanceof HTMLInputElement) ||
         !(p instanceof HTMLInputElement) ||
-        p.type !== "password" ||
+        !["email", "text", "tel"].includes(u.type) || p.type !== "password" ||
         !p.form ||
         u.form !== p.form ||
         new URL(p.form.action).origin !== expectedOrigin ||
@@ -226,24 +236,83 @@ export async function localLogin(page: Page, site: Site, auto: boolean, vault: L
       return true;
     };
 
+    const validateAndClickSubmit = async (
+      docHandle: Awaited<ReturnType<Page["evaluateHandle"]>>,
+      params: { origin: string; inputSelector: string; submitSelector: string; allowOtp?: boolean; usernameOnly?: boolean },
+    ): Promise<boolean> => {
+      return docHandle.evaluate(
+        (
+          document: Document,
+          { origin: expectedOrigin, inputSelector, submitSelector, allowOtp, usernameOnly }: {
+            origin: string; inputSelector: string; submitSelector: string; allowOtp?: boolean; usernameOnly?: boolean;
+          },
+        ) => {
+          if (
+            document.location.origin !== expectedOrigin ||
+            document.querySelector('iframe[src*="captcha" i],[data-sitekey],input[autocomplete~="webauthn" i]') ||
+            (!allowOtp && document.querySelector('input[autocomplete~="one-time-code" i]'))
+          ) {
+            return false;
+          }
+          const inputs = document.querySelectorAll(inputSelector);
+          const input = inputs[0];
+          if (inputs.length !== 1 || !(input instanceof HTMLInputElement) || !input.form) return false;
+          if (usernameOnly && Array.from(document.querySelectorAll('input[type="password"]'))
+            .some((field) => field.getClientRects().length)) return false;
+
+          // Resolve HTML form ownership and base URLs in the same document as the click.
+          // A fresh page-wide locator could click a different form after validation.
+          const buttons = Array.from(document.querySelectorAll(submitSelector)).filter(
+            (el) => (el instanceof HTMLButtonElement || el instanceof HTMLInputElement) &&
+              el.form === input.form && el.getClientRects().length && getComputedStyle(el).visibility === "visible",
+          );
+          const btn = buttons[0];
+          if (buttons.length !== 1 || !(btn instanceof HTMLButtonElement || btn instanceof HTMLInputElement) ||
+              btn.type !== "submit" || btn.matches(":disabled")) return false;
+          const action = btn.hasAttribute("formaction") ? btn.formAction : input.form.action;
+          if (new URL(action).origin !== expectedOrigin) return false;
+          btn.click();
+          return true;
+        },
+        params,
+      );
+    };
+
     // Hold the same document across vault I/O. Never transfer a secret after an unexpected redirect.
     let filled = false;
+    let activeFormDoc: Awaited<ReturnType<Page["evaluateHandle"]>> | null = null;
     const fields = { origin, user: site.usernameSelector, pass: site.passwordSelector, username };
     const doc = await page.evaluateHandle(() => document);
     try {
       if (await doc.evaluate(applyCombined, fields)) {
         const password = await vault.read(site, site.passwordKey);
         filled = !!password && (await doc.evaluate(applyCombined, { ...fields, password }));
+        activeFormDoc = doc;
       } else {
-        // 2-step login wall (Yahoo, Microsoft, Okta): fill email -> click Next -> wait for password field.
+        // 2-step login wall (Yahoo, Microsoft, Okta): only proceed on a genuine username-only stage (no visible password input).
+        const isUsernameOnlyStage = await doc.evaluate(
+          (document: Document, passSel: string) =>
+            Array.from(document.querySelectorAll(passSel + ',input[type="password"]')).every((el) => !el.getClientRects().length),
+          site.passwordSelector,
+        );
+        if (!isUsernameOnlyStage) return false;
         const filledUser = await doc.evaluate(fillSingleInput, {
           origin,
           selector: site.usernameSelector,
           value: username,
         });
         if (!filledUser) return false;
-        const nextBtn = page.locator(site.nextSelector ?? site.submitSelector ?? DEFAULT_NEXT_SELECTOR).first();
-        await nextBtn.click({ timeout: 3000 });
+        const nextSel = site.nextSelector ?? site.submitSelector ?? DEFAULT_NEXT_SELECTOR;
+        if (
+          !(await validateAndClickSubmit(doc, {
+            origin,
+            inputSelector: site.usernameSelector,
+            submitSelector: nextSel,
+            usernameOnly: true,
+          }))
+        ) {
+          return false;
+        }
         await page.locator(site.passwordSelector).first().waitFor({ state: "visible", timeout: 6000 });
         if (parseCanonicalOrigin(page.url()) !== origin) return false;
         const passDoc = await page.evaluateHandle(() => document);
@@ -253,7 +322,10 @@ export async function localLogin(page: Page, site: Site, auto: boolean, vault: L
             selector: site.passwordSelector,
             requireType: "password",
           });
-          if (!canFillPass) return false;
+          if (!canFillPass) {
+            await passDoc.dispose().catch(() => {});
+            return false;
+          }
           const password = await vault.read(site, site.passwordKey);
           filled = !!password && (await passDoc.evaluate(fillSingleInput, {
             origin,
@@ -261,17 +333,34 @@ export async function localLogin(page: Page, site: Site, auto: boolean, vault: L
             value: password,
             requireType: "password",
           }));
-        } finally {
+          if (filled) {
+            activeFormDoc = passDoc;
+          } else {
+            await passDoc.dispose().catch(() => {});
+          }
+        } catch {
           await passDoc.dispose().catch(() => {});
+          return false;
         }
       }
+
+      if (!filled || !auto) return filled;
+      if (!activeFormDoc || parseCanonicalOrigin(page.url()) !== origin) return false;
+      if (
+        !(await validateAndClickSubmit(activeFormDoc, {
+          origin,
+          inputSelector: site.passwordSelector,
+          submitSelector: site.submitSelector!,
+        }))
+      ) {
+        return false;
+      }
     } finally {
+      if (activeFormDoc && activeFormDoc !== doc) {
+        await activeFormDoc.dispose().catch(() => {});
+      }
       await doc.dispose().catch(() => {});
     }
-
-    if (!filled || !auto) return filled;
-    if (parseCanonicalOrigin(page.url()) !== origin) return false;
-    await page.locator(site.submitSelector!).click({ timeout: 3000 });
 
     // Optional local TOTP step when configured: fetch 6-8 digit code from local CLI vault and submit.
     if (site.totpKey && vault.readTotp) {
@@ -291,7 +380,7 @@ export async function localLogin(page: Page, site: Site, auto: boolean, vault: L
           });
           if (!canFillOtp) return false;
           const code = await vault.readTotp(site, site.totpKey);
-          if (!code) return false;
+          if (!code || !/^\d{6,8}$/.test(code)) return false;
           const otpFilled = await otpDoc.evaluate(fillSingleInput, {
             origin,
             selector: otpSelector,
@@ -299,10 +388,19 @@ export async function localLogin(page: Page, site: Site, auto: boolean, vault: L
             allowOtp: true,
           });
           if (!otpFilled) return false;
+          if (
+            !(await validateAndClickSubmit(otpDoc, {
+              origin,
+              inputSelector: otpSelector,
+              submitSelector: site.submitSelector!,
+              allowOtp: true,
+            }))
+          ) {
+            return false;
+          }
         } finally {
           await otpDoc.dispose().catch(() => {});
         }
-        await page.locator(site.submitSelector!).click({ timeout: 3000 });
       }
     }
 

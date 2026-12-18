@@ -420,13 +420,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     nodeId: string,
     bearerToken: string
   ): Promise<RelayAdminAuthResult> {
-    const tokenHash = await sha256Hex(bearerToken);
-    const cacheKey = `takeover-jwt:${nodeId}:${tokenHash}`;
-    const cached = getCachedAuth(cacheKey, now());
-    if (cached) {
-      return { ok: true, relayTier: cached.relayTier };
-    }
-
+    // A live remote stream must lose access as soon as the session or node is revoked.
     const userResult = await fetchSupabaseJsonWithTimeout(`${supabaseOrigin}/auth/v1/user`, {
       Authorization: `Bearer ${bearerToken}`,
       apikey: serviceRoleKey,
@@ -489,18 +483,11 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       Accept: "application/json",
     };
 
-    let nodesResult = await fetchSupabaseJsonWithTimeout(
-      `${supabaseOrigin}/rest/v1/nodes?select=id,relay_tier&id=eq.${encodeURIComponent(nodeId)}&user_id=eq.${encodeURIComponent(userId)}`,
+    // Verify active (non-revoked) node ownership against public.nodes.owner_id.
+    const nodesResult = await fetchSupabaseJsonWithTimeout(
+      `${supabaseOrigin}/rest/v1/nodes?select=id,relay_tier&id=eq.${encodeURIComponent(nodeId)}&owner_id=eq.${encodeURIComponent(userId)}&revoked_at=is.null&status=neq.revoked`,
       serviceHeaders
     );
-
-    // Fallback if the Supabase nodes schema names the owner foreign key `operator_id`.
-    if (nodesResult.ok && nodesResult.status === 400) {
-      nodesResult = await fetchSupabaseJsonWithTimeout(
-        `${supabaseOrigin}/rest/v1/nodes?select=id,relay_tier&id=eq.${encodeURIComponent(nodeId)}&operator_id=eq.${encodeURIComponent(userId)}`,
-        serviceHeaders
-      );
-    }
 
     if (!nodesResult.ok || nodesResult.status < 200 || nodesResult.status >= 300) {
       return {
@@ -529,7 +516,6 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     }
 
     const relayTier = normalizeRelayTier(matched.relay_tier);
-    setCachedAuth(cacheKey, relayTier, now());
     return { ok: true, relayTier };
   }
 

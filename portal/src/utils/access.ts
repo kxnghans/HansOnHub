@@ -47,6 +47,12 @@ export function restore(c: Controls, client?: PortalClient, key?: string) {
     if (key) delete next.node[key as keyof Controls["node"]];
     else next.node = {};
   } else {
+    const overrides = next.clients?.[client.id];
+    if (overrides) {
+      if (!key || key === "disabled") delete overrides.disabled;
+      if (!key || key === "write") delete overrides.write;
+      if (!Object.keys(overrides).length) delete next.clients?.[client.id];
+    }
     if (!key || key === "advanced") next.advanced = next.advanced.filter((id) => id !== client.id);
     next.grants = next.grants.filter(
       (g) => g.clientId !== client.id || (!!key && key !== "grant:" + g.profileId)
