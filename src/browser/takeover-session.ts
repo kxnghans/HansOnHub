@@ -408,6 +408,7 @@ export class TakeoverSessionManager {
     fallbackHeight: number,
   ): Promise<TakeoverFrameSnapshot> {
     // Retry brief Chromium compositor paint races on freshly opened tabs (notably macOS).
+    const priorFrame = session.latestFrame;
     let result: { data: string } | null = null;
     let lastError: unknown = null;
     for (let attempt = 0; attempt < 5; attempt++) {
@@ -429,7 +430,10 @@ export class TakeoverSessionManager {
           throw error;
         }
         await new Promise((resolve) => setTimeout(resolve, 150));
-        if (session.latestFrame) {
+        if (session.page.isClosed() || this.sessions.get(session.profileId) !== session) {
+          throw lastError;
+        }
+        if (session.latestFrame && session.latestFrame !== priorFrame) {
           return session.latestFrame;
         }
       }

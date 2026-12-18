@@ -800,4 +800,80 @@ describe("Remote takeover relay protocol and input validation", () => {
     expect(TakeoverInputEventSchema.safeParse({ type: "type", text: "123456" }).success).toBe(true);
     expect(TakeoverInputEventSchema.safeParse({ type: "key", key: "Enter" }).success).toBe(true);
   });
+
+  it("retries transient screenshot paint races without returning a stale frame or dead session", async () => {
+    type ScreencastHandler = (payload: { sessionId: number; data: string }) => void;
+    const makeHarness = (captureImpl: (call: number) => Promise<{ data: string }>) => {
+      let screencastHandler: ScreencastHandler | null = null;
+      let calls = 0;
+      let closed = false;
+      const cdp = {
+        on(event: string, listener: ScreencastHandler) {
+          if (event === "Page.screencastFrame") screencastHandler = listener;
+        },
+        async send(method: string) {
+          if (method === "Page.captureScreenshot") return captureImpl(++calls);
+          return {};
+        },
+        async detach() {},
+      };
+      const context = {
+        newCDPSession: async () => cdp,
+      };
+      const page = {
+        context: () => context,
+        isClosed: () => closed,
+        viewportSize: () => ({ width: 800, height: 600 }),
+        url: () => "https://example.test/login",
+        title: async () => "Login",
+        once: () => {},
+        off: () => {},
+      };
+      return {
+        page: page as unknown as Parameters<TakeoverSessionManager["start"]>[1],
+        getCalls: () => calls,
+        closePage: () => { closed = true; },
+        emitFrame: (data: string) => screencastHandler?.({ sessionId: 1, data }),
+      };
+    };
+
+    // 1. Retries transient paint error on start and succeeds on attempt 2.
+    const manager = new TakeoverSessionManager();
+    const h1 = makeHarness(async (n) => {
+      if (n === 1) throw new Error("Protocol error (Page.captureScreenshot): Unable to capture screenshot");
+      return { data: "fresh-1" };
+    });
+    const started = await manager.start("p1", h1.page);
+    expect(started.base64).toBe("fresh-1");
+    expect(h1.getCalls()).toBe(2);
+
+    // 2. When getLatestFrame refreshes an expired frame, a transient error must retry instead of returning the stale frame.
+    const internal = manager as unknown as { sessions: Map<string, { latestFrame: { timestamp: string; base64: string } | null }> };
+    const staleTimestamp = new Date(Date.now() - 60_000).toISOString();
+    internal.sessions.get("p1")!.latestFrame = { ...started, base64: "stale-0", timestamp: staleTimestamp };
+    let refreshAttempt = 0;
+    const h2 = makeHarness(async () => {
+      refreshAttempt++;
+      if (refreshAttempt === 1) throw new Error("Unable to capture screenshot");
+      return { data: "refreshed-2" };
+    });
+    const s1 = await manager.start("p2", h2.page);
+    expect(s1.base64).toBe("refreshed-2");
+    refreshAttempt = 0;
+    internal.sessions.get("p2")!.latestFrame = { ...s1, base64: "stale-old", timestamp: staleTimestamp };
+    const refreshed = await manager.getLatestFrame("p2");
+    expect(refreshed?.base64).toBe("refreshed-2");
+    expect(refreshAttempt).toBe(2);
+
+    // 3. Aborts cleanly if stopped during the retry sleep instead of returning a dead session's frame.
+    const h3 = makeHarness(async (n) => {
+      if (n === 1) return { data: "initial" };
+      setTimeout(() => { void manager.stop("p3"); }, 20);
+      throw new Error("Unable to capture screenshot");
+    });
+    const s3 = await manager.start("p3", h3.page);
+    internal.sessions.get("p3")!.latestFrame = { ...s3, base64: "stale-3", timestamp: staleTimestamp };
+    await expect(manager.getLatestFrame("p3")).rejects.toThrow(/Unable to capture screenshot/);
+    await manager.stopAll();
+  });
 });
