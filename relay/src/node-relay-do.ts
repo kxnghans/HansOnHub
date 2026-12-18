@@ -12,6 +12,7 @@ import {
   filterRequestHeaders,
   filterResponseHeaders,
   isAllowedMcpMethod,
+  isAllowedTakeoverAction,
   jsonSecurityResponse,
   normalizeRelayTier,
   parseRelayFrame,
@@ -19,6 +20,8 @@ import {
   type RelayMcpMethod,
   type RelayMcpRequestFrame,
   type RelayMcpResponseFrame,
+  type RelayTakeoverRequestFrame,
+  type RelayTakeoverResponseFrame,
   type RelayTier,
   type RelayTierLimits,
 } from "./protocol";
@@ -85,6 +88,13 @@ interface PendingRelayRequest {
   timer: ReturnType<typeof setTimeout>;
 }
 
+interface PendingTakeoverRequest {
+  socket: RelayDurableSocket;
+  resolve: (frame: RelayTakeoverResponseFrame) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 const MAX_INBOUND_WS_FRAME_CHARS = RELAY_MAX_BASE64_CHARS + 64 * 1024;
 const WEBSOCKET_OPEN_READY_STATE = 1;
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 60_000;
@@ -139,6 +149,7 @@ export class NodeRelayDO {
   private readonly rateLimitWindowMs: number;
   private readonly now: () => number;
   private readonly pending = new Map<string, PendingRelayRequest>();
+  private readonly pendingTakeover = new Map<string, PendingTakeoverRequest>();
   private readonly closingSockets = new WeakSet<RelayDurableSocket>();
   private readonly socketTiers = new WeakMap<RelayDurableSocket, RelayTier>();
   private readonly requestTimestamps: number[] = [];
@@ -197,6 +208,17 @@ export class NodeRelayDO {
       return this.handleMcpForward(request, method);
     }
 
+    if (url.pathname === "/takeover") {
+      if (method !== "POST") {
+        return jsonSecurityResponse(
+          { error: { code: "METHOD_NOT_ALLOWED", message: "POST required for /takeover" } },
+          405,
+          { Allow: "POST" }
+        );
+      }
+      return this.handleTakeoverForward(request);
+    }
+
     return jsonSecurityResponse({ error: { code: "NOT_FOUND", message: "Route not found" } }, 404);
   }
 
@@ -236,6 +258,17 @@ export class NodeRelayDO {
       }
       clearTimeout(pendingEntry.timer);
       this.pending.delete(frame.id);
+      pendingEntry.resolve(frame);
+      return;
+    }
+
+    if (frame.type === "takeover_response") {
+      const pendingEntry = this.pendingTakeover.get(frame.id);
+      if (!pendingEntry || pendingEntry.socket !== ws) {
+        return;
+      }
+      clearTimeout(pendingEntry.timer);
+      this.pendingTakeover.delete(frame.id);
       pendingEntry.resolve(frame);
     }
   }
@@ -536,6 +569,100 @@ export class NodeRelayDO {
     });
   }
 
+  private async handleTakeoverForward(request: Request): Promise<Response> {
+    const liveSockets = this.getLiveDaemonSockets();
+    const daemonSocket = liveSockets[liveSockets.length - 1];
+    if (!daemonSocket) {
+      return jsonSecurityResponse(
+        { error: { code: "NODE_OFFLINE", message: "HansOnHub local node is offline" } },
+        503
+      );
+    }
+
+    let bodyJson: unknown;
+    try {
+      const bytes = await readBoundedBodyBytes(request, 64 * 1024, this.requestTimeoutMs);
+      bodyJson = JSON.parse(new TextDecoder().decode(bytes));
+    } catch {
+      return jsonSecurityResponse(
+        { error: { code: "BAD_REQUEST", message: "Invalid takeover request payload" } },
+        400
+      );
+    }
+
+    if (typeof bodyJson !== "object" || bodyJson === null || Array.isArray(bodyJson)) {
+      return jsonSecurityResponse(
+        { error: { code: "BAD_REQUEST", message: "Takeover request must be a JSON object" } },
+        400
+      );
+    }
+
+    const rec = bodyJson as Record<string, unknown>;
+    if (
+      typeof rec.profileId !== "string" ||
+      rec.profileId.trim().length === 0 ||
+      rec.profileId.length > 128 ||
+      !isAllowedTakeoverAction(rec.action)
+    ) {
+      return jsonSecurityResponse(
+        { error: { code: "VALIDATION_ERROR", message: "Valid profileId and takeover action are required" } },
+        400
+      );
+    }
+
+    const payload =
+      rec.payload !== undefined &&
+      typeof rec.payload === "object" &&
+      rec.payload !== null &&
+      !Array.isArray(rec.payload)
+        ? (rec.payload as Record<string, unknown>)
+        : undefined;
+
+    const frame: RelayTakeoverRequestFrame = {
+      type: "takeover_request",
+      id: crypto.randomUUID(),
+      profileId: rec.profileId.trim(),
+      action: rec.action,
+      ...(payload ? { payload } : {}),
+    };
+
+    try {
+      const response = await new Promise<RelayTakeoverResponseFrame>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.pendingTakeover.delete(frame.id);
+          reject(new GatewayTimeoutError());
+        }, this.requestTimeoutMs);
+
+        this.pendingTakeover.set(frame.id, { socket: daemonSocket, resolve, reject, timer });
+        try {
+          daemonSocket.send(JSON.stringify(frame));
+        } catch {
+          clearTimeout(timer);
+          this.pendingTakeover.delete(frame.id);
+          reject(new BadGatewayError("Failed to deliver takeover command to local HansOnHub node"));
+        }
+      });
+
+      return jsonSecurityResponse(
+        response.ok
+          ? (response.data ?? { ok: true })
+          : { error: response.error ?? { code: "TAKEOVER_FAILED", message: "Takeover command failed" } },
+        response.status
+      );
+    } catch (err) {
+      if (err instanceof GatewayTimeoutError) {
+        return jsonSecurityResponse(
+          { error: { code: "GATEWAY_TIMEOUT", message: err.message } },
+          504
+        );
+      }
+      return jsonSecurityResponse(
+        { error: { code: "BAD_GATEWAY", message: err instanceof Error ? err.message : "Takeover relay failed" } },
+        502
+      );
+    }
+  }
+
   private failPendingForSocket(socket: RelayDurableSocket, message: string): void {
     for (const [id, entry] of this.pending.entries()) {
       if (entry.socket !== socket) {
@@ -543,6 +670,14 @@ export class NodeRelayDO {
       }
       clearTimeout(entry.timer);
       this.pending.delete(id);
+      entry.reject(new BadGatewayError(message));
+    }
+    for (const [id, entry] of this.pendingTakeover.entries()) {
+      if (entry.socket !== socket) {
+        continue;
+      }
+      clearTimeout(entry.timer);
+      this.pendingTakeover.delete(id);
       entry.reject(new BadGatewayError(message));
     }
   }

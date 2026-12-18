@@ -1,4 +1,5 @@
-import {resolveControls} from "../contracts/controls";
+import { resolveControls } from "../contracts/controls";
+import { TakeoverInputEventSchema } from "../browser/takeover-session";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -345,6 +346,67 @@ export class DaemonServer implements IDaemonServer {
             );
           }
           return this.mcpHandler.handleRequest(request, { trustedRelayOAuth: true });
+        },
+        dispatchTakeover: async (frame) => {
+          const { profileId, action, payload } = frame;
+          try {
+            if (action === "start") {
+              if (!this.browser.takeOver) {
+                return { status: 503, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "Takeover unavailable" } };
+              }
+              const confirm = Boolean(payload?.confirm);
+              const origin = typeof payload?.origin === "string" ? payload.origin : undefined;
+              await this.browser.takeOver(profileId, confirm, origin, { remote: true });
+              const snapshot = await this.browser.getTakeoverFrame?.(profileId);
+              return { status: 200, ok: true, data: { profileId, paused: true, frame: snapshot ?? null } };
+            }
+            if (action === "frame") {
+              const snapshot = await this.browser.getTakeoverFrame?.(profileId);
+              if (!snapshot) {
+                return { status: 404, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "No active takeover session" } };
+              }
+              return { status: 200, ok: true, data: snapshot };
+            }
+            if (action === "input") {
+              if (!this.browser.sendTakeoverInput) {
+                return { status: 503, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "Remote input unavailable" } };
+              }
+              const parsed = TakeoverInputEventSchema.safeParse(payload);
+              if (!parsed.success) {
+                return { status: 400, ok: false, error: { code: "VALIDATION_ERROR", message: "Invalid remote input event" } };
+              }
+              await this.browser.sendTakeoverInput(profileId, parsed.data);
+              return { status: 200, ok: true, data: { ok: true, profileId } };
+            }
+            if (action === "autofill") {
+              const origin = typeof payload?.origin === "string" ? payload.origin : "";
+              if (!origin || !this.browser.autofill) {
+                return { status: 400, ok: false, error: { code: "FORBIDDEN", message: "Local sign-in unavailable" } };
+              }
+              await this.browser.autofill(profileId, origin);
+              return { status: 200, ok: true, data: { ok: true, profileId } };
+            }
+            if (action === "resume") {
+              if (!this.browser.resumeProfile) {
+                return { status: 503, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "Resume unavailable" } };
+              }
+              const pending = typeof payload?.pending === "string" ? payload.pending : null;
+              const origin = typeof payload?.origin === "string" ? payload.origin : undefined;
+              await this.browser.resumeProfile(profileId, pending, origin);
+              return { status: 200, ok: true, data: { ok: true, profileId, paused: false } };
+            }
+            if (action === "stop") {
+              await this.browser.stopTakeoverStream?.(profileId);
+              return { status: 200, ok: true, data: { ok: true, profileId } };
+            }
+            return { status: 400, ok: false, error: { code: "VALIDATION_ERROR", message: "Unsupported takeover action" } };
+          } catch (err) {
+            const code = err && typeof err === "object" && "code" in err && typeof err.code === "string"
+              ? err.code
+              : "TAKEOVER_ERROR";
+            const message = err instanceof Error ? err.message : "Remote takeover operation failed";
+            return { status: code === "FORBIDDEN" ? 403 : 400, ok: false, error: { code, message } };
+          }
         },
       });
       this.relayClient.start();

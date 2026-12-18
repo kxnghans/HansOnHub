@@ -29,7 +29,7 @@ import {
 export { NodeRelayDO };
 export type { RelayFetchFn, RelayWorkerEnv };
 
-const NODE_ROUTE_PATTERN = /^\/nodes\/([^/]+)\/(connect|status|mcp)$/;
+const NODE_ROUTE_PATTERN = /^\/nodes\/([^/]+)\/(connect|status|mcp|takeover)$/;
 const BEARER_HEADER_PATTERN = /^Bearer\s+(\S+)$/i;
 const DEFAULT_AUTH_CACHE_TTL_MS = 60_000;
 const DEFAULT_AUTH_CACHE_MAX_ENTRIES = 500;
@@ -601,6 +601,33 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
         return jsonSecurityResponse(
           { error: { code: "VALIDATION_ERROR", message: "Invalid nodeId format" } },
           400
+        );
+      }
+
+      if (action === "takeover") {
+        if (method !== "POST") {
+          return jsonSecurityResponse(
+            { error: { code: "METHOD_NOT_ALLOWED", message: "POST required for /nodes/:nodeId/takeover" } },
+            405,
+            { Allow: "POST" }
+          );
+        }
+
+        const authResult = await authenticateRelayAdminRequest(request, env, nodeId);
+        if (!authResult.ok) {
+          return authResult.response;
+        }
+
+        const stub = env.NODE_RELAY.get(env.NODE_RELAY.idFromName(nodeId));
+        const forwardHeaders = new Headers(request.headers);
+        stripInternalRelayHeaders(forwardHeaders);
+        forwardHeaders.set(RELAY_INTERNAL_TIER_HEADER, authResult.relayTier);
+        return stub.fetch(
+          new Request("https://node-relay.internal/takeover", {
+            method: "POST",
+            headers: forwardHeaders,
+            body: request.body,
+          })
         );
       }
 

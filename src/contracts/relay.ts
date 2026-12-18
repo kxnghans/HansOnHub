@@ -191,10 +191,46 @@ export const RelayPongFrameSchema = z.object({
 });
 export type RelayPongFrame = z.infer<typeof RelayPongFrameSchema>;
 
+export const RelayTakeoverActionSchema = z.enum([
+  "start",
+  "frame",
+  "input",
+  "autofill",
+  "resume",
+  "stop",
+]);
+export type RelayTakeoverAction = z.infer<typeof RelayTakeoverActionSchema>;
+
+export const RelayTakeoverRequestFrameSchema = z.object({
+  type: z.literal("takeover_request"),
+  id: z.string().min(1).max(128),
+  profileId: z.string().min(1).max(128),
+  action: RelayTakeoverActionSchema,
+  payload: z.record(z.string(), z.unknown()).optional(),
+});
+export type RelayTakeoverRequestFrame = z.infer<typeof RelayTakeoverRequestFrameSchema>;
+
+export const RelayTakeoverResponseFrameSchema = z.object({
+  type: z.literal("takeover_response"),
+  id: z.string().min(1).max(128),
+  status: z.number().int().min(100).max(599),
+  ok: z.boolean(),
+  data: z.unknown().optional(),
+  error: z
+    .object({
+      code: z.string().min(1),
+      message: z.string().min(1),
+    })
+    .optional(),
+});
+export type RelayTakeoverResponseFrame = z.infer<typeof RelayTakeoverResponseFrameSchema>;
+
 /** Discriminated union of every valid framed WebSocket control/data message. */
 export const RelayFrameSchema = z.discriminatedUnion("type", [
   RelayMcpRequestFrameSchema,
   RelayMcpResponseFrameSchema,
+  RelayTakeoverRequestFrameSchema,
+  RelayTakeoverResponseFrameSchema,
   RelayPingFrameSchema,
   RelayPongFrameSchema,
 ]);

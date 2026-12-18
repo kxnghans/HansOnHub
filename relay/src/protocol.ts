@@ -120,9 +120,43 @@ export interface RelayPongFrame {
   ts: number;
 }
 
+export const ALLOWED_TAKEOVER_ACTIONS = new Set<string>([
+  "start",
+  "frame",
+  "input",
+  "autofill",
+  "resume",
+  "stop",
+]);
+
+export type RelayTakeoverAction = "start" | "frame" | "input" | "autofill" | "resume" | "stop";
+
+export function isAllowedTakeoverAction(value: unknown): value is RelayTakeoverAction {
+  return typeof value === "string" && ALLOWED_TAKEOVER_ACTIONS.has(value);
+}
+
+export interface RelayTakeoverRequestFrame {
+  type: "takeover_request";
+  id: string;
+  profileId: string;
+  action: RelayTakeoverAction;
+  payload?: Record<string, unknown>;
+}
+
+export interface RelayTakeoverResponseFrame {
+  type: "takeover_response";
+  id: string;
+  status: number;
+  ok: boolean;
+  data?: unknown;
+  error?: { code: string; message: string };
+}
+
 export type RelayFrame =
   | RelayMcpRequestFrame
   | RelayMcpResponseFrame
+  | RelayTakeoverRequestFrame
+  | RelayTakeoverResponseFrame
   | RelayPingFrame
   | RelayPongFrame;
 
@@ -519,6 +553,68 @@ export function parseRelayFrame(raw: string): RelayFrame | null {
       status: record.status,
       headers: filterResponseHeaders(record.headers),
       bodyBase64: record.bodyBase64,
+    };
+  }
+
+  if (frameType === "takeover_request") {
+    if (
+      typeof record.id !== "string" ||
+      record.id.length === 0 ||
+      record.id.length > 128 ||
+      typeof record.profileId !== "string" ||
+      record.profileId.length === 0 ||
+      record.profileId.length > 128 ||
+      !isAllowedTakeoverAction(record.action)
+    ) {
+      return null;
+    }
+    const payload =
+      record.payload !== undefined &&
+      typeof record.payload === "object" &&
+      record.payload !== null &&
+      !Array.isArray(record.payload)
+        ? (record.payload as Record<string, unknown>)
+        : undefined;
+    return {
+      type: "takeover_request",
+      id: record.id,
+      profileId: record.profileId,
+      action: record.action,
+      ...(payload ? { payload } : {}),
+    };
+  }
+
+  if (frameType === "takeover_response") {
+    if (
+      typeof record.id !== "string" ||
+      record.id.length === 0 ||
+      record.id.length > 128 ||
+      typeof record.status !== "number" ||
+      !Number.isInteger(record.status) ||
+      record.status < 100 ||
+      record.status > 599 ||
+      typeof record.ok !== "boolean"
+    ) {
+      return null;
+    }
+    const errObj =
+      typeof record.error === "object" &&
+      record.error !== null &&
+      !Array.isArray(record.error) &&
+      typeof (record.error as Record<string, unknown>).code === "string" &&
+      typeof (record.error as Record<string, unknown>).message === "string"
+        ? {
+            code: (record.error as { code: string }).code,
+            message: (record.error as { message: string }).message,
+          }
+        : undefined;
+    return {
+      type: "takeover_response",
+      id: record.id,
+      status: record.status,
+      ok: record.ok,
+      ...(record.data !== undefined ? { data: record.data } : {}),
+      ...(errObj ? { error: errObj } : {}),
     };
   }
 
