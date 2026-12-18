@@ -445,7 +445,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         });
       }
 
-      let tab = await this.requireClientTab(clientId, safeId, { allowAutoLaunch: true });
+      let tab = await this.requireClientTab(clientId, safeId, {
+        allowAutoLaunch: true,
+        origin: preflight.origin ?? undefined,
+      });
       let result = await navigatePage({ tab, policy: this.policy, url });
       const headedTab = await this.tryAutoHeadedFallback(clientId, safeId, {
         origin: result.origin,
@@ -696,6 +699,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             kind: "sign_in",
             portalKind: "account_select",
             accountHandle: matchedBinding.descriptor.account_handle,
+            bindingFingerprint: matchedBinding.fingerprint ?? null,
             accounts: [matchedBinding.descriptor],
             vaultName: matchedBinding.descriptor.vault,
           });
@@ -715,6 +719,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           origin,
           kind: "sign_in",
           expectedHandle: matchedBinding.descriptor.account_handle,
+          expectedFingerprint: matchedBinding.fingerprint ?? null,
         });
         if (!consumed.ok) {
           return {
@@ -854,6 +859,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             kind: "insert_secret",
             portalKind: "secret_insert",
             accountHandle: binding.descriptor.account_handle,
+            bindingFingerprint: binding.fingerprint ?? null,
             secretLabel: binding.descriptor.label,
             vaultName: binding.descriptor.vault,
           });
@@ -873,6 +879,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           origin,
           kind: "insert_secret",
           expectedHandle: binding.descriptor.account_handle,
+          expectedFingerprint: binding.fingerprint ?? null,
         });
         if (!consumed.ok) {
           return {
@@ -1074,6 +1081,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     if (!existing) {
       return { ok: false, status: "not_found", challengeId };
     }
+    if (existing.kind === "qr_link" || existing.kind === "qr_opaque" || existing.kind === "phone_push") {
+      // Passive verification challenges clear only on verified authentication or explicit cancellation.
+      return { ok: false, status: "invalid_action", challengeId };
+    }
     if (existing.kind === "otp") {
       if (action !== "submit" || !payload.code || !/^[A-Za-z0-9]{4,12}$/.test(payload.code.trim())) {
         return { ok: false, status: "invalid_otp_response", challengeId };
@@ -1270,7 +1281,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
    */
   private async requireAttachedHandle(
     profileId: string,
-    options?: { allowAutoLaunch?: boolean; clientId?: string }
+    options?: { allowAutoLaunch?: boolean; clientId?: string; origin?: string }
   ): Promise<AttachedBrowserHandle> {
     const existing = this.launcher.getAttachedHandle(profileId);
     if (existing) {
@@ -1291,6 +1302,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         ? resolveControls(controlsSnapshot, {
             profileId,
             ...(options.clientId ? { clientId: options.clientId } : {}),
+            ...(options.origin ? { origin: options.origin } : {}),
           }).autoLaunchBrowser
         : storedProfile?.autoLaunch === true
           ? "allow"
@@ -1298,15 +1310,18 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
       let shouldLaunch = autoLaunchMode === "allow";
       if (autoLaunchMode === "ask" && options.clientId) {
+        const launchOrigin = options.origin ?? "https://localhost";
         const approvedLaunch = this.authChallenges.findApproved({
           clientId: options.clientId,
           profileId,
           kind: "auto_launch",
+          origin: launchOrigin,
         });
         if (approvedLaunch) {
           const consumed = this.authChallenges.consume(approvedLaunch.challengeId, {
             clientId: options.clientId,
             profileId,
+            origin: launchOrigin,
             kind: "auto_launch",
           });
           shouldLaunch = consumed.ok;
@@ -1314,7 +1329,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           const launchChallenge = this.authChallenges.create({
             clientId: options.clientId,
             profileId,
-            origin: "https://localhost",
+            origin: launchOrigin,
             kind: "auto_launch",
             portalKind: "auto_launch",
           });
@@ -1323,6 +1338,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             "Approve launching the browser for this profile in the Control Portal.",
             {
               profileId,
+              origin: launchOrigin,
               challengeId: launchChallenge.challengeId,
               reasonCode: "AUTO_LAUNCH_ASK_REQUIRED",
             }
@@ -1535,7 +1551,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   private async requireClientTab(
     clientId: string,
     profileId: string,
-    options?: { allowAutoLaunch?: boolean }
+    options?: { allowAutoLaunch?: boolean; origin?: string }
   ): Promise<OwnedClientTab> {
     const handle = await this.requireAttachedHandle(profileId, { ...options, clientId });
     return this.tabs.getOrCreateTab(profileId, clientId, handle.context);
@@ -1567,12 +1583,9 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     origin: string,
     targetUrl: string,
   ): Promise<boolean> {
-    // Enforce agentSecretsSignIn policy (must be explicit "allow") and 1-try circuit breaker on unattended fills.
+    // Require explicit "allow" from agentSecretsSignIn policy (fail closed if evaluator is absent) and atomic 1-try breaker.
     const secretDecision = this.policy.evaluateAgentSecretsSignIn?.(clientId, safeId, origin);
-    if (secretDecision && secretDecision.mode !== "allow") {
-      return false;
-    }
-    if (this.signInBreaker.isTripped(safeId, origin)) {
+    if (secretDecision?.mode !== "allow") {
       return false;
     }
     const site = loginSite(this.homeDir, safeId, origin, this.store?.controls?.read().controls.vaults);
@@ -1602,7 +1615,9 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     if (!originTrusted) {
       return false;
     }
-    this.signInBreaker.recordFailure(safeId, origin);
+    if (!this.signInBreaker.tryReserve(safeId, origin)) {
+      return false;
+    }
     this.store.recovery.pause(safeId, origin);
     const login = await tab.page.context().newPage();
     try {

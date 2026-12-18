@@ -12,6 +12,7 @@ import {
   type VaultAccountDescriptor,
 } from "../contracts";
 import {
+  buildVaultSubprocessEnv,
   mappedAccount,
   readCredential,
   readCredentialFromProviders,
@@ -106,7 +107,18 @@ const localVault: LocalVault = {
         "--path",
         site.folder,
       ],
-      { timeout: 8000, windowsHide: true, maxBuffer: 8192 },
+      {
+        env: buildVaultSubprocessEnv({
+          kind: "cli",
+          executable: path.isAbsolute(exe) ? exe : "/usr/bin/infisical",
+          args: [],
+          checks: [],
+          valuePath: [],
+        }),
+        timeout: 8000,
+        windowsHide: true,
+        maxBuffer: 8192,
+      },
     );
     const value = stdout.replace(/\r?\n$/, "");
     if (!value || /[\r\n]/.test(value)) throw new Error();
@@ -423,16 +435,23 @@ export async function localLogin(page: Page, site: Site, auto: boolean, vault: L
 // QR Trust Classification, 1-Try Circuit Breaker, & Challenge Registry
 // ============================================================================
 
-function isVettedQrHost(destinationHost: string, pageOrigin: string): boolean {
-  const host = destinationHost.trim().toLowerCase();
-  if (!host) return false;
+function isVettedQrUrl(parsedUrl: URL, pageOrigin: string): boolean {
+  if (parsedUrl.protocol !== "https:") return false;
   try {
     const parsedOrigin = new URL(pageOrigin);
     if (parsedOrigin.protocol !== "https:") return false;
-    const pageHost = parsedOrigin.hostname.toLowerCase();
-    if (host === pageHost) return true;
-    // Allow direct subdomain of the expected site (e.g. auth.example.com for example.com) only.
-    if (pageHost.includes(".") && host.endsWith(`.${pageHost}`)) return true;
+    // Exact HTTPS origin match (scheme + host + exact port).
+    if (parsedUrl.origin === parsedOrigin.origin) return true;
+    // Direct single-label subdomain on default HTTPS port only (e.g. auth.app.example for app.example).
+    if (parsedUrl.port === "" && parsedOrigin.port === "") {
+      const targetHost = parsedUrl.hostname.toLowerCase();
+      const pageHost = parsedOrigin.hostname.toLowerCase();
+      const suffix = `.${pageHost}`;
+      if (pageHost.includes(".") && targetHost.endsWith(suffix)) {
+        const subLabel = targetHost.slice(0, targetHost.length - suffix.length);
+        if (subLabel.length > 0 && !subLabel.includes(".")) return true;
+      }
+    }
   } catch {
     // Ignore malformed pageOrigin.
   }
@@ -441,8 +460,8 @@ function isVettedQrHost(destinationHost: string, pageOrigin: string): boolean {
 
 /**
  * Classify a QR sign-in payload without ever blocking unvetted links.
- * Only HTTPS URLs matching the expected site's origin/subdomain are Vetted; HTTP and third-party
- * hosts are always visibly labeled `qr_trust: "unvetted"` with `destination_host` shown.
+ * Only exact HTTPS origins or single-label direct HTTPS subdomains on default port are Vetted;
+ * HTTP, non-default ports, deeper subdomains, and third-party hosts stay visibly `unvetted`.
  */
 export function classifyQrPayload(
   rawPayload: string | null | undefined,
@@ -454,7 +473,7 @@ export function classifyQrPayload(
       const parsed = new URL(trimmed);
       if (parsed.protocol === "https:" || parsed.protocol === "http:") {
         const destinationHost = parsed.hostname.toLowerCase();
-        const vetted = parsed.protocol === "https:" && isVettedQrHost(destinationHost, pageOrigin);
+        const vetted = isVettedQrUrl(parsed, pageOrigin);
         return {
           qr_kind: "url",
           qr_payload_url: trimmed,
@@ -644,6 +663,14 @@ export class SignInCircuitBreaker {
     return this.tripped.has(this.key(profileId, origin));
   }
 
+  /** Atomically reserve the single automated attempt for `(profileId, origin)`. */
+  public tryReserve(profileId: string, origin: string): boolean {
+    const k = this.key(profileId, origin);
+    if (this.tripped.has(k)) return false;
+    this.tripped.add(k);
+    return true;
+  }
+
   public recordFailure(profileId: string, origin: string): void {
     this.tripped.add(this.key(profileId, origin));
   }
@@ -697,6 +724,7 @@ export interface AuthChallengeRecord {
   kind: AuthChallengeKind;
   portalKind: PortalChallengeKind;
   accountHandle: string | null;
+  bindingFingerprint?: string | null;
   selectedHandle: string | null;
   selectedHandles?: string[];
   accounts?: VaultAccountDescriptor[];
@@ -760,6 +788,7 @@ export class SignInChallengeRegistry {
     kind: AuthChallengeKind;
     portalKind?: PortalChallengeKind;
     accountHandle?: string | null;
+    bindingFingerprint?: string | null;
     accounts?: VaultAccountDescriptor[];
     secretLabel?: string | null;
     vaultName?: string | null;
@@ -782,6 +811,7 @@ export class SignInChallengeRegistry {
       kind: params.kind,
       portalKind: params.portalKind ?? defaultPortalKindFor(params.kind),
       accountHandle: params.accountHandle ?? null,
+      ...(params.bindingFingerprint !== undefined ? { bindingFingerprint: params.bindingFingerprint } : {}),
       selectedHandle: null,
       ...(params.accounts ? { accounts: params.accounts } : {}),
       ...(params.secretLabel !== undefined ? { secretLabel: params.secretLabel } : {}),
@@ -849,7 +879,10 @@ export class SignInChallengeRegistry {
         rec.selectedHandles = [rec.accounts[0]!.account_handle];
       }
     } else if (requestedHandles.length > 0) {
-      if (rec.accountHandle && requestedHandles[0] !== rec.accountHandle) return null;
+      if (rec.accountHandle && (requestedHandles.length !== 1 || requestedHandles[0] !== rec.accountHandle)) {
+        return null;
+      }
+      if (!rec.accountHandle && requestedHandles.length !== 1) return null;
       rec.selectedHandles = requestedHandles;
       rec.selectedHandle = requestedHandles[0] ?? null;
     } else if (rec.accountHandle) {
@@ -958,6 +991,7 @@ export class SignInChallengeRegistry {
       origin?: string;
       kind: AuthChallengeKind;
       expectedHandle?: string | null;
+      expectedFingerprint?: string | null;
     },
   ): { ok: true; record: AuthChallengeRecord } | { ok: false; reason: string } {
     const tomb = this.tombstones.get(challengeId);
@@ -1001,6 +1035,9 @@ export class SignInChallengeRegistry {
       if (allowedHandles.length > 0 && !allowedHandles.includes(expected.expectedHandle)) {
         return { ok: false, reason: "CHALLENGE_HANDLE_MISMATCH" };
       }
+    }
+    if (rec.bindingFingerprint && expected.expectedFingerprint !== rec.bindingFingerprint) {
+      return { ok: false, reason: "CHALLENGE_BINDING_CHANGED" };
     }
     const snapshot = { ...rec, status: "consumed" as const };
     this.retire(challengeId, "consumed");
@@ -1090,75 +1127,92 @@ export async function executeHeuristicSignIn(params: {
     };
   }
 
-  if (wall.blocker === "captcha_required") {
-    return {
-      status: "captcha_required",
-      challenge_id: null,
-      origin: expectedOrigin,
-      summary: "CAPTCHA challenge detected on sign-in wall.",
-      next_action: "Complete the CAPTCHA via Take Over.",
-      takeover_url: takeoverUrl,
-    };
-  }
-  if (wall.blocker === "passkey_required") {
-    return {
-      status: "passkey_required",
-      challenge_id: null,
-      origin: expectedOrigin,
-      summary: "Passkey / WebAuthn prompt detected on sign-in wall.",
-      next_action: "Complete the passkey verification on device via Take Over.",
-      takeover_url: takeoverUrl,
-    };
-  }
-  if (wall.blocker === "qr_required") {
-    const qrMeta = classifyQrPayload(wall.qrRawPayload, expectedOrigin);
-    const isUrlQr = qrMeta.qr_kind === "url" && Boolean(qrMeta.qr_payload_url);
-    const qrChallenge = challenges.create({
-      clientId,
-      profileId,
-      origin: expectedOrigin,
-      kind: isUrlQr ? "qr_link" : "qr_opaque",
-      portalKind: isUrlQr ? "qr_link" : "qr_opaque",
-      qrUrl: qrMeta.qr_payload_url,
-      qrHost: qrMeta.destination_host ?? new URL(expectedOrigin).host,
-      qrVetted: qrMeta.qr_trust === "vetted",
-      qrDataUrl: wall.qrDataUrl ?? null,
-    });
-    return {
-      status: "qr_required",
-      challenge_id: qrChallenge.challengeId,
-      origin: expectedOrigin,
-      summary:
-        qrMeta.qr_kind === "url" && qrMeta.destination_host
-          ? `QR sign-in detected (${qrMeta.qr_trust} host: ${qrMeta.destination_host}).`
-          : "Opaque QR sign-in challenge detected.",
-      next_action: "Scan the QR code via Take Over.",
-      takeover_url: takeoverUrl,
-      ...qrMeta,
-    };
-  }
-  if (wall.blocker === "push_approval_required") {
-    const pushChallenge = challenges.create({
-      clientId,
-      profileId,
-      origin: expectedOrigin,
-      kind: "phone_push",
-      portalKind: "phone_push",
-      promptText: "Approve sign-in on your trusted device",
-      challengeNumber: wall.pushNumber ?? null,
-    });
-    return {
-      status: "push_approval_required",
-      challenge_id: pushChallenge.challengeId,
-      origin: expectedOrigin,
-      summary: "Push approval required on your trusted device.",
-      next_action: "Approve the push notification on your device, then resume.",
-      takeover_url: takeoverUrl,
-    };
-  }
+  const buildBlockerOutcome = (activeWall: DetectedAuthWall): AgentAuthBlockerPayload | null => {
+    if (activeWall.blocker === "captcha_required") {
+      return {
+        status: "captcha_required",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary: "CAPTCHA challenge detected on sign-in wall.",
+        next_action: "Complete the CAPTCHA via Take Over.",
+        takeover_url: takeoverUrl,
+      };
+    }
+    if (activeWall.blocker === "passkey_required") {
+      return {
+        status: "passkey_required",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary: "Passkey / WebAuthn prompt detected on sign-in wall.",
+        next_action: "Complete the passkey verification on device via Take Over.",
+        takeover_url: takeoverUrl,
+      };
+    }
+    if (activeWall.blocker === "qr_required") {
+      const qrMeta = classifyQrPayload(activeWall.qrRawPayload, expectedOrigin);
+      const isUrlQr = qrMeta.qr_kind === "url" && Boolean(qrMeta.qr_payload_url);
+      const qrChallenge = challenges.create({
+        clientId,
+        profileId,
+        origin: expectedOrigin,
+        kind: isUrlQr ? "qr_link" : "qr_opaque",
+        portalKind: isUrlQr ? "qr_link" : "qr_opaque",
+        qrUrl: qrMeta.qr_payload_url,
+        qrHost: qrMeta.destination_host ?? new URL(expectedOrigin).host,
+        qrVetted: qrMeta.qr_trust === "vetted",
+        qrDataUrl: activeWall.qrDataUrl ?? null,
+      });
+      return {
+        status: "qr_required",
+        challenge_id: qrChallenge.challengeId,
+        origin: expectedOrigin,
+        summary:
+          qrMeta.qr_kind === "url" && qrMeta.destination_host
+            ? `QR sign-in detected (${qrMeta.qr_trust} host: ${qrMeta.destination_host}).`
+            : "Opaque QR sign-in challenge detected.",
+        next_action: "Scan the QR code via Take Over.",
+        takeover_url: takeoverUrl,
+        ...qrMeta,
+      };
+    }
+    if (activeWall.blocker === "push_approval_required") {
+      const pushChallenge = challenges.create({
+        clientId,
+        profileId,
+        origin: expectedOrigin,
+        kind: "phone_push",
+        portalKind: "phone_push",
+        promptText: "Approve sign-in on your trusted device",
+        challengeNumber: activeWall.pushNumber ?? null,
+      });
+      return {
+        status: "push_approval_required",
+        challenge_id: pushChallenge.challengeId,
+        origin: expectedOrigin,
+        summary: "Push approval required on your trusted device.",
+        next_action: "Approve the push notification on your device, then resume.",
+        takeover_url: takeoverUrl,
+      };
+    }
+    return null;
+  };
+
+  const preBlocker = buildBlockerOutcome(wall);
+  if (preBlocker) return preBlocker;
+
   if (wall.blocker === "otp_required") {
-    // Auto-fill local vault TOTP (`op --otp`, `bw get totp`, `keepassxc-cli -t`) when configured before escalating.
+    // Auto-fill local vault TOTP (`op --otp`, `bw get totp`, `keepassxc-cli -t`) after reserving the 1-try breaker.
     if (binding.totpKey && vaultReader.readTotp) {
+      if (!circuitBreaker.tryReserve(profileId, expectedOrigin)) {
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin: expectedOrigin,
+          summary: "Sign-in circuit breaker tripped after 1 failed attempt on this sign-in wall.",
+          next_action: "Complete sign-in manually via Take Over to reset the circuit breaker.",
+          takeover_url: takeoverUrl,
+        };
+      }
       const vaultCode = await vaultReader.readTotp(binding).catch(() => undefined);
       if (vaultCode && /^\d{6,8}$/.test(vaultCode.trim())) {
         const otpOutcome = await executeHeuristicSubmitOtp({
@@ -1171,6 +1225,7 @@ export async function executeHeuristicSignIn(params: {
           circuitBreaker.reset(profileId, expectedOrigin);
           return otpOutcome;
         }
+        return otpOutcome;
       }
     }
     const otpChallenge = challenges.create({
@@ -1192,9 +1247,22 @@ export async function executeHeuristicSignIn(params: {
     };
   }
 
-  // Read secret from local vault before typing; classify vault_locked without leaking stderr.
+  // Atomically reserve the 1-try circuit breaker attempt BEFORE reading or filling so concurrent calls cannot double-fill.
+  if (!circuitBreaker.tryReserve(profileId, expectedOrigin)) {
+    return {
+      status: "blocked",
+      challenge_id: null,
+      origin: expectedOrigin,
+      summary: "Sign-in circuit breaker tripped after 1 failed attempt on this sign-in wall.",
+      next_action: "Complete sign-in manually via Take Over to reset the circuit breaker.",
+      takeover_url: takeoverUrl,
+    };
+  }
+
+  // Read secret from local vault before typing; classify vault_locked without leaking stderr or burning attempt.
   const secretOutcome = await vaultReader.readSecret(binding);
   if (secretOutcome.locked) {
+    circuitBreaker.reset(profileId, expectedOrigin);
     return {
       status: "vault_locked",
       challenge_id: null,
@@ -1204,8 +1272,6 @@ export async function executeHeuristicSignIn(params: {
       takeover_url: takeoverUrl,
     };
   }
-  // Reserve the 1-try circuit breaker attempt immediately before filling so rejected or stalled logins cannot loop.
-  circuitBreaker.recordFailure(profileId, expectedOrigin);
   if (!secretOutcome.value) {
     return {
       status: "blocked",
@@ -1427,54 +1493,95 @@ export async function executeHeuristicSignIn(params: {
     };
   }
 
-  // Post-submit verification: only reset circuit breaker when the sign-in wall actually clears.
+  // Post-submit verification: route QR/push/CAPTCHA/passkey/OTP blockers and only reset breaker on verified auth.
   const postWall = await detectAuthWallHeuristics(page, expectedOrigin).catch(() => null);
-  if (postWall?.originMatches && postWall.blocker === "otp_required") {
-    // Auto-fill local vault TOTP (`op --otp`, `bw get totp`, `keepassxc-cli -t`) when configured before escalating.
-    if (binding.totpKey && vaultReader.readTotp) {
-      const vaultCode = await vaultReader.readTotp(binding).catch(() => undefined);
-      if (vaultCode && /^\d{6,8}$/.test(vaultCode.trim())) {
-        const otpOutcome = await executeHeuristicSubmitOtp({
-          page,
-          expectedOrigin,
-          code: vaultCode.trim(),
-          takeoverUrl,
-        });
-        if (otpOutcome.status === "signed_in") {
-          circuitBreaker.reset(profileId, expectedOrigin);
-          return otpOutcome;
-        }
-      }
-    }
-    const otpChallenge = challenges.create({
-      clientId,
-      profileId,
-      origin: expectedOrigin,
-      kind: "otp",
-      portalKind: "otp",
-      accountHandle: binding.descriptor.account_handle,
-      hint: binding.descriptor.label,
-    });
-    return {
-      status: "otp_required",
-      challenge_id: otpChallenge.challengeId,
-      origin: expectedOrigin,
-      summary: "Credentials submitted; one-time code required to finish sign-in.",
-      next_action: "Call submit_otp with challenge_id and the 6-8 digit code.",
-      takeover_url: takeoverUrl,
-    };
-  }
-
-  // If post-submit inspection failed or the password input is still present on the bound origin, keep the 1-try breaker tripped.
-  if (!postWall || (postWall.originMatches && (postWall.hasPassword || postWall.blocker !== null))) {
+  if (!postWall) {
     return {
       status: "blocked",
       challenge_id: null,
       origin: expectedOrigin,
-      summary: "Sign-in did not clear the login wall; 1-try circuit breaker tripped.",
-      next_action: "Complete sign-in manually via Take Over.",
+      summary: "Could not verify post-submit sign-in state; 1-try circuit breaker tripped.",
+      next_action: "Verify sign-in manually via Take Over.",
       takeover_url: takeoverUrl,
     };
+  }
+  if (postWall.originMatches) {
+    const postBlocker = buildBlockerOutcome(postWall);
+    if (postBlocker) return postBlocker;
+    if (postWall.blocker === "otp_required") {
+      // Auto-fill local vault TOTP (`op --otp`, `bw get totp`, `keepassxc-cli -t`) when configured before escalating.
+      if (binding.totpKey && vaultReader.readTotp) {
+        const vaultCode = await vaultReader.readTotp(binding).catch(() => undefined);
+        if (vaultCode && /^\d{6,8}$/.test(vaultCode.trim())) {
+          const otpOutcome = await executeHeuristicSubmitOtp({
+            page,
+            expectedOrigin,
+            code: vaultCode.trim(),
+            takeoverUrl,
+          });
+          if (otpOutcome.status === "signed_in") {
+            circuitBreaker.reset(profileId, expectedOrigin);
+            return otpOutcome;
+          }
+          return otpOutcome;
+        }
+      }
+      const otpChallenge = challenges.create({
+        clientId,
+        profileId,
+        origin: expectedOrigin,
+        kind: "otp",
+        portalKind: "otp",
+        accountHandle: binding.descriptor.account_handle,
+        hint: binding.descriptor.label,
+      });
+      return {
+        status: "otp_required",
+        challenge_id: otpChallenge.challengeId,
+        origin: expectedOrigin,
+        summary: "Credentials submitted; one-time code required to finish sign-in.",
+        next_action: "Call submit_otp with challenge_id and the 6-8 digit code.",
+        takeover_url: takeoverUrl,
+      };
+    }
+    if (postWall.hasPassword || postWall.hasUsername) {
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary: "Sign-in did not clear the login wall; 1-try circuit breaker tripped.",
+        next_action: "Complete sign-in manually via Take Over.",
+        takeover_url: takeoverUrl,
+      };
+    }
+  } else {
+    // Origin changed after submit (e.g. SSO/MFA redirect): verify settled destination has no login/OTP/blocker wall.
+    const settledOrigin = (() => {
+      try {
+        return parseCanonicalOrigin(page.url());
+      } catch {
+        return null;
+      }
+    })();
+    const settledWall = settledOrigin
+      ? await detectAuthWallHeuristics(page, settledOrigin).catch(() => null)
+      : null;
+    if (
+      !settledWall ||
+      !settledWall.originMatches ||
+      settledWall.hasPassword ||
+      settledWall.hasOtp ||
+      settledWall.blocker !== null
+    ) {
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary: "Sign-in redirected to an unverified or still-gated page; 1-try circuit breaker tripped.",
+        next_action: "Complete sign-in manually via Take Over.",
+        takeover_url: takeoverUrl,
+      };
+    }
   }
 
   circuitBreaker.reset(profileId, expectedOrigin);
@@ -1701,15 +1808,54 @@ export async function executeHeuristicSubmitOtp(params: {
   }
 
   const postOtpWall = await detectAuthWallHeuristics(page, expectedOrigin).catch(() => null);
-  if (!postOtpWall || (postOtpWall.originMatches && postOtpWall.hasOtp)) {
+  if (!postOtpWall) {
     return {
       status: "blocked",
       challenge_id: null,
       origin: expectedOrigin,
-      summary: "One-time verification code did not clear the OTP prompt.",
+      summary: "Could not verify post-OTP authentication state.",
       next_action: "Complete verification via Take Over.",
       takeover_url: takeoverUrl,
     };
+  }
+  if (postOtpWall.originMatches) {
+    if (postOtpWall.hasOtp || postOtpWall.hasPassword || postOtpWall.blocker !== null) {
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary: "One-time verification code did not clear the sign-in wall.",
+        next_action: "Complete verification via Take Over.",
+        takeover_url: takeoverUrl,
+      };
+    }
+  } else {
+    const settledOrigin = (() => {
+      try {
+        return parseCanonicalOrigin(page.url());
+      } catch {
+        return null;
+      }
+    })();
+    const settledWall = settledOrigin
+      ? await detectAuthWallHeuristics(page, settledOrigin).catch(() => null)
+      : null;
+    if (
+      !settledWall ||
+      !settledWall.originMatches ||
+      settledWall.hasOtp ||
+      settledWall.hasPassword ||
+      settledWall.blocker !== null
+    ) {
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary: "Post-OTP redirect landed on an unverified or gated page.",
+        next_action: "Complete verification via Take Over.",
+        takeover_url: takeoverUrl,
+      };
+    }
   }
 
   return {

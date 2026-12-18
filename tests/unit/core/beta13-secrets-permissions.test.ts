@@ -445,7 +445,9 @@ describe("beta.13 origin-bound agent secrets, vault descriptors, circuit breaker
     const vettedSubdomain = classifyQrPayload("https://auth.app.example/qr?id=123", "https://app.example");
     expect(vettedSubdomain.qr_trust).toBe("vetted");
 
-    // HTTP destinations and unrelated third-party tenants must always stay visibly unvetted.
+    // Deep subdomains, non-default ports, HTTP destinations, and third-party tenants stay visibly unvetted.
+    expect(classifyQrPayload("https://deep.auth.app.example/qr?id=123", "https://app.example").qr_trust).toBe("unvetted");
+    expect(classifyQrPayload("https://app.example:8443/qr?id=123", "https://app.example").qr_trust).toBe("unvetted");
     const httpUnvetted = classifyQrPayload("http://app.example/qr?id=123", "https://app.example");
     expect(httpUnvetted.qr_trust).toBe("unvetted");
 
@@ -870,6 +872,33 @@ describe("beta.13 lazy on-demand GET /api/approvals/:id/review-screenshot", () =
         expectedHandle: "inf-work",
       }),
     ).toEqual({ ok: false, reason: "CHALLENGE_ALREADY_USED" });
+
+    // Single-handle consent rejects extra handles and invalidates if binding fingerprint changes
+    const singleCh = reg.create({
+      clientId: "cli_1",
+      profileId: "work",
+      origin: "https://app.example",
+      kind: "insert_secret",
+      accountHandle: "sec-1",
+      bindingFingerprint: "fp-original",
+    });
+    expect(reg.approve(singleCh.challengeId, { selectedHandles: ["sec-1", "sec-2"] })).toBeNull();
+    expect(reg.approve(singleCh.challengeId, { selectedHandle: "sec-1" })).not.toBeNull();
+    expect(
+      reg.consume(singleCh.challengeId, {
+        clientId: "cli_1",
+        profileId: "work",
+        origin: "https://app.example",
+        kind: "insert_secret",
+        expectedHandle: "sec-1",
+        expectedFingerprint: "fp-mutated",
+      }),
+    ).toEqual({ ok: false, reason: "CHALLENGE_BINDING_CHANGED" });
+
+    // Atomic breaker tryReserve allows only one concurrent reservation
+    const atomicBreaker = new SignInCircuitBreaker();
+    expect(atomicBreaker.tryReserve("work", "https://app.example")).toBe(true);
+    expect(atomicBreaker.tryReserve("work", "https://app.example")).toBe(false);
 
     // Live Infisical binary check when installed locally: safely classifies failure without throwing
     const detected = detectInstalledVaultProviders();

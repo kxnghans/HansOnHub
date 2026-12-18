@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -761,6 +762,8 @@ function resolveEnabledSourcesForEntry(
 
 export interface ResolvedVaultBinding {
   descriptor: VaultAccountDescriptor;
+  /** Content-derived fingerprint binding operator consent to this exact credential definition. */
+  fingerprint?: string;
   kind: "login" | "secret";
   origin: string;
   username: string | null;
@@ -777,6 +780,26 @@ export interface ResolvedVaultBinding {
   sources: CredentialProvider[];
 }
 
+function computeStableHandle(
+  kind: "login" | "secret",
+  primaryName: string,
+  origin: string,
+  identityParts: readonly (string | undefined | null)[],
+): string {
+  const hash = createHash("sha256")
+    .update([kind, primaryName, origin, ...identityParts.map((p) => p ?? "")].join("\0"))
+    .digest("hex")
+    .slice(0, 12);
+  return `${kind}:${primaryName}:${hash}`;
+}
+
+function computeBindingFingerprint(parts: readonly (string | undefined | null)[]): string {
+  return createHash("sha256")
+    .update(parts.map((p) => p ?? "").join("\0"))
+    .digest("hex")
+    .slice(0, 24);
+}
+
 function loadOriginBoundEntries(
   home: string,
   profile: string,
@@ -791,11 +814,12 @@ function loadOriginBoundEntries(
   }
 
   const results: ResolvedVaultBinding[] = [];
+  const seenHandles = new Set<string>();
+  const duplicateHandles = new Set<string>();
   try {
     const raw = readFileSync(path.join(home, "credential-providers.json"), "utf8");
     const data = config.parse(JSON.parse(raw));
 
-    let loginIdx = 0;
     for (const entry of data.logins) {
       if (entry.profile !== profile || entry.flow === "google") continue;
       const entryUrl = entry.flow === "form" ? entry.loginUrl : entry.origin;
@@ -820,8 +844,37 @@ function loadOriginBoundEntries(
       });
       if (!primaryName || sources.length === 0) continue;
 
-      loginIdx += 1;
-      const handle = entry.handle ?? `login:${primaryName}:${loginIdx}`;
+      const handle =
+        entry.handle ??
+        computeStableHandle("login", primaryName, canonicalOrigin, [
+          entry.username,
+          entry.passwordKey,
+          entry.projectId,
+          entry.environment,
+          entry.folder,
+        ]);
+      const handleKey = `login:${handle}`;
+      if (seenHandles.has(handleKey)) {
+        duplicateHandles.add(handleKey);
+        continue;
+      }
+      seenHandles.add(handleKey);
+
+      const fingerprint = computeBindingFingerprint([
+        "login",
+        canonicalOrigin,
+        primaryName,
+        handle,
+        entry.username,
+        entry.passwordKey,
+        entry.totpKey,
+        entry.loginUrl,
+        entry.projectId,
+        entry.environment,
+        entry.folder,
+        sources.map((s) => `${s.kind}:${s.executable}:${s.args.join(" ")}`).join("|"),
+      ]);
+
       const descriptor: VaultAccountDescriptor = {
         account_handle: handle,
         vault: primaryName,
@@ -832,6 +885,7 @@ function loadOriginBoundEntries(
       };
       results.push({
         descriptor,
+        fingerprint,
         kind: "login",
         origin: canonicalOrigin,
         username: entry.username,
@@ -854,7 +908,7 @@ function loadOriginBoundEntries(
       });
     }
 
-    let secretIdx = 0;
+    let secretDisplayIdx = 0;
     for (const entry of data.secrets ?? []) {
       if (entry.profile !== profile) continue;
       let entryOrigin: string;
@@ -878,18 +932,47 @@ function loadOriginBoundEntries(
       });
       if (!primaryName || sources.length === 0) continue;
 
-      secretIdx += 1;
-      const handle = entry.handle ?? `secret:${primaryName}:${secretIdx}`;
+      secretDisplayIdx += 1;
+      const handle =
+        entry.handle ??
+        computeStableHandle("secret", primaryName, canonicalOrigin, [
+          entry.secretKey,
+          entry.selector,
+          entry.projectId,
+          entry.environment,
+          entry.folder,
+        ]);
+      const handleKey = `secret:${handle}`;
+      if (seenHandles.has(handleKey)) {
+        duplicateHandles.add(handleKey);
+        continue;
+      }
+      seenHandles.add(handleKey);
+
+      const fingerprint = computeBindingFingerprint([
+        "secret",
+        canonicalOrigin,
+        primaryName,
+        handle,
+        entry.secretKey,
+        entry.selector,
+        entry.projectId,
+        entry.environment,
+        entry.folder,
+        sources.map((s) => `${s.kind}:${s.executable}:${s.args.join(" ")}`).join("|"),
+      ]);
+
       const descriptor: VaultAccountDescriptor = {
         account_handle: handle,
         vault: primaryName,
-        label: entry.label ?? `Secret #${secretIdx} (${primaryName})`,
+        label: entry.label ?? `Secret #${secretDisplayIdx} (${primaryName})`,
         username: null,
         origin: canonicalOrigin,
         kind: "secret",
       };
       results.push({
         descriptor,
+        fingerprint,
         kind: "secret",
         origin: canonicalOrigin,
         username: null,
@@ -902,7 +985,10 @@ function loadOriginBoundEntries(
     // Missing or invalid credential-providers.json yields no descriptors (never leaks parse errors).
   }
 
-  return results;
+  // Drop any ambiguous duplicate handles fail-closed.
+  return duplicateHandles.size > 0
+    ? results.filter((item) => !duplicateHandles.has(`${item.kind}:${item.descriptor.account_handle}`))
+    : results;
 }
 
 /**

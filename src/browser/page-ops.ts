@@ -874,7 +874,7 @@ export async function readPage(params: {
   );
   const { value: title } = truncateText(rawTitle.trim(), MAX_TITLE_CHARS);
 
-  // Collect exact values of fields populated by insert_secret so neither text nor ariaSnapshot leaks them.
+  // Collect exact values of fields populated by insert_secret; fail closed on inspection errors.
   const secretFieldValues = await retryOnContextDestroyed(targetPage, () =>
     targetPage.evaluate(() =>
       Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))
@@ -883,7 +883,7 @@ export async function readPage(params: {
         )
         .filter((v) => v.length >= 3)
     )
-  ).catch(() => [] as string[]);
+  );
   const redactSecretValues = (text: string): string => {
     if (!text || secretFieldValues.length === 0) return text;
     let out = text;
@@ -895,13 +895,24 @@ export async function readPage(params: {
     return out;
   };
 
-  // Bound innerText transfer inside the browser context to avoid serializing huge DOM trees over CDP.
-  const extractText = () => retryOnContextDestroyed(targetPage, () =>
-    targetPage.evaluate(
-      (limit: number) => (document.body?.innerText ?? "").trim().slice(0, limit + 1),
-      maxTextChars
-    )
-  ).catch(() => "");
+  // Redact secret field values inside the browser context BEFORE slicing so partial prefixes never leak.
+  const extractText = () =>
+    retryOnContextDestroyed(targetPage, () =>
+      targetPage.evaluate((limit: number) => {
+        const secrets = Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))
+          .map((el) =>
+            el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : ""
+          )
+          .filter((v) => v.length >= 3);
+        let text = (document.body?.innerText ?? "").trim();
+        for (const secret of secrets) {
+          if (secret && text.includes(secret)) {
+            text = text.split(secret).join("[REDACTED]");
+          }
+        }
+        return text.slice(0, limit + 1);
+      }, maxTextChars)
+    );
   let rawText = redactSecretValues(await extractText());
   if (!rawText) {
     await new Promise(resolve => setTimeout(resolve,250));
@@ -1003,25 +1014,28 @@ export async function takeScreenshot(params: {
     DEFAULT_SCREENSHOT_MAX_BYTES
   );
 
-  // Visually mask any field populated via insert_secret during screenshot capture so PATs/keys never leak.
-  const maskedSecrets = await page
-    .evaluate(() => {
-      if (!document.querySelector('[data-hansonhub-secret-field="1"]')) return false;
+  // Fail closed on secret-field masking and pass Playwright's native locator mask on every capture.
+  const secretFieldMask = page.locator('[data-hansonhub-secret-field="1"]');
+  const hasSecretFields = (await secretFieldMask.count()) > 0;
+  if (hasSecretFields) {
+    await page.evaluate(() => {
+      if (document.getElementById("__hansonhub_secret_mask__")) return;
       const style = document.createElement("style");
       style.id = "__hansonhub_secret_mask__";
       style.textContent =
         '[data-hansonhub-secret-field="1"]{color:transparent!important;text-shadow:none!important;caret-color:transparent!important;background-color:#111!important;-webkit-text-fill-color:transparent!important;}';
       (document.head ?? document.documentElement).appendChild(style);
-      return true;
-    })
-    .catch(() => false);
+    });
+  }
 
+  const maskOpt = hasSecretFields ? { mask: [secretFieldMask], maskColor: "#111111" } : {};
   let buffer: Buffer;
   try {
     buffer = await page.screenshot({
       type: format,
       quality: initialQuality,
       fullPage: false,
+      ...maskOpt,
     });
 
     // Step down JPEG quality if the initial viewport capture exceeds the caller's byte budget.
@@ -1038,11 +1052,12 @@ export async function takeScreenshot(params: {
           type: "jpeg",
           quality,
           fullPage: false,
+          ...maskOpt,
         });
       }
     }
   } finally {
-    if (maskedSecrets) {
+    if (hasSecretFields) {
       await page
         .evaluate(() => {
           document.getElementById("__hansonhub_secret_mask__")?.remove();
