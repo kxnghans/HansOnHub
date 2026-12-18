@@ -14,7 +14,6 @@ type Props = {
   clients: PortalClient[];
   busy: boolean;
   paused: boolean;
-  onSetClientScope?: (id: string, scope: ClientScopeMode, node?: string) => Promise<void>;
   onRevokeClient: (id: string, node?: string) => Promise<void>;
 };
 
@@ -53,7 +52,7 @@ function Connection({
   const deviceRows = controls
     ? deviceOverrides(controls).map(({ key, value, parent }) => ({
         key,
-        label: key === "awake" ? "Keep awake" : labels[key],
+        label: key === "keepAwake" || key === "awake" ? "Keep awake" : (labels as Record<string, string>)[key] ?? key,
         value: format(value),
         parent: format(parent),
       }))
@@ -77,7 +76,7 @@ function Connection({
     const status = deviceStatus(node, paused);
     const isAdvanced = Boolean(client && controls?.advanced.includes(client.id));
     const versionDisplay =
-      node.daemonVersion && node.daemonVersion !== "v0.1.0-beta.2" && node.daemonVersion !== "0.1.0-beta.2"
+      node.daemonVersion && !node.daemonVersion.includes("beta.2")
         ? node.daemonVersion
         : "v0.1.0-beta.11";
 

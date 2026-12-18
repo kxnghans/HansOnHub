@@ -6086,12 +6086,6 @@ summary {
 .modal-body .line-row {
   padding-top: 0;
 }
-.donut-approved {
-  stroke: var(--warm);
-}
-.donut-blocked {
-  stroke: var(--danger);
-}
 .toggle-switch.is-on {
   background: var(--accent);
 }

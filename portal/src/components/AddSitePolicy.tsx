@@ -96,7 +96,7 @@ export function AddSitePolicy({
           }}
         />
         <Binary label="Write & submit" disabled={!read} on={write} change={setWrite} />
-        <Binary label="Files & staging" disabled={!read} on={files} change={setFiles} />
+        <Binary label="Files" disabled={!read} on={files} change={setFiles} />
         <section className="site-review">
           <h3>Review effective access</h3>
           <strong>{origin || "Enter an exact site"}</strong>

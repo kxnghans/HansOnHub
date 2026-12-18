@@ -109,7 +109,7 @@ export function UsageBillingView({
                 <span className="badge is-good">Uncapped</span>
               </div>
               <p className="card-sub">
-                Running locally on {status.endpoint}. Local daemon calls and BYO tunnels stay free.
+                Running locally on {status.endpoint}. Local daemon calls and Custom tunnels stay free.
               </p>
             </div>
             <a
@@ -191,7 +191,7 @@ export function UsageBillingView({
                 <span className="badge is-muted">$0/mo</span>
               </div>
               <p className="card-sub">
-                Local daemon and BYO tunnels are uncapped. Hosted relay includes {callCap.toLocaleString()}{" "}
+                Local daemon and Custom tunnels are uncapped. Hosted relay includes {callCap.toLocaleString()}{" "}
                 calls per month.
               </p>
             </div>
@@ -225,7 +225,7 @@ export function UsageBillingView({
             </span>
             <span className="spec-chip">Profiles: {status.maxProfilesPerNode ?? 2} / device</span>
             <span className="spec-chip">60 req/min rate limit</span>
-            <span className="spec-chip">BYO tunnels uncapped</span>
+            <span className="spec-chip">Custom tunnels uncapped</span>
           </div>
         </section>
       )}

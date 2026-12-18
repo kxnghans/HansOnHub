@@ -45,7 +45,7 @@ export function WorkflowApproval({
             {item.actionType === "capture_download"
               ? "Export & download"
               : item.actionType.replaceAll("_", " ")}
-            <small>{item.actionType === "capture_download" ? "Local staging" : "Requested action"}</small>
+            <small>{item.actionType === "capture_download" ? "Files" : "Requested action"}</small>
           </div>
           <p>{item.targetSummary}</p>
           <div className="line-row">

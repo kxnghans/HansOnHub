@@ -7,7 +7,6 @@ import type {
   DomainAuthState,
   PermissionTier,
   PortalApproval,
-  PortalBlockedOrigin,
   PortalClient,
   PortalMode,
   PortalOriginPolicy,
@@ -48,11 +47,9 @@ export interface ProfilePoliciesProps {
   siteRows: SiteRow[];
   pendingApprovals: PortalApproval[];
   visibleProposals: PortalPolicyProposal[];
-  visibleBlockedOrigins: PortalBlockedOrigin[];
   highlightId: string | null;
   rowSaveStates: Record<string, "saving" | "saved">;
   resolvedProposals: Record<string, ResolvedProposalEntry>;
-  resolvedBlocked: Record<string, ResolvedBlockedEntry>;
   decidingApprovals: Record<string, boolean>;
   resolvedInProfileCount: number;
   formatClientName: (clientId: string) => string;
@@ -74,7 +71,6 @@ export interface ProfilePoliciesProps {
     mode: "allow" | "approve" | "deny",
     options?: { useWildcard?: boolean }
   ) => void;
-  onDecideBlockedOrigin: (item: PortalBlockedOrigin, mode: "allow" | "approve" | "deny") => void;
   onDecideApproval: (
     approvalId: string,
     decision: "approved" | "denied",
@@ -200,11 +196,9 @@ export function ProfilePolicies({
   siteRows,
   pendingApprovals,
   visibleProposals,
-  visibleBlockedOrigins,
   highlightId,
   rowSaveStates,
   resolvedProposals,
-  resolvedBlocked,
   decidingApprovals,
   resolvedInProfileCount,
   formatClientName,
@@ -212,7 +206,6 @@ export function ProfilePolicies({
   onSelectSiteMode,
   onCustomizeSite,
   onDecideProposalTier,
-  onDecideBlockedOrigin,
   onDecideApproval,
 }: ProfilePoliciesProps) {
   const [expandedSiteKey, setExpandedSiteKey] = useState<string | null>(null);
@@ -222,9 +215,6 @@ export function ProfilePolicies({
 
   const hubClients = useMemo(() => getActiveHubClients(clients, profile.nodeId), [clients, profile.nodeId]);
 
-  void visibleBlockedOrigins;
-  void resolvedBlocked;
-  void onDecideBlockedOrigin;
   const totalPendingVisible = pendingApprovals.length + visibleProposals.length;
   const isEmptyReviewed = activeTab === "reviewed" && siteRows.length === 0;
 

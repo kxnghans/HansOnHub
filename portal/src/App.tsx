@@ -7,7 +7,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { applyThemeMode, readStoredThemeMode, resolveTheme } from "./theme";
 import type {
   CascadeLevel,
-  ClientScopeMode,
   CloudEnvKey,
   ControlState,
   PermissionTier,
@@ -1545,12 +1544,6 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                           await adapter.updatePassword?.(newPw);
                         }, "Password updated")
                     : undefined
-                }
-                onSetClientScope={(clientId: string, scopeMode: ClientScopeMode, nodeId?: string) =>
-                  runAction(
-                    () => adapter.setClientScope(clientId, scopeMode, nodeId),
-                    "AI client scope updated"
-                  )
                 }
                 onRevokeClient={(clientId, nodeId) =>
                   runAction(() => adapter.revokeClient(clientId, nodeId), "AI client revoked")

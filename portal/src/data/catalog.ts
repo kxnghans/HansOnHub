@@ -1,6 +1,6 @@
 /*
  * Canonical shared catalog for HansOnHub Control Portal:
- * launch commands, universal MCP setup, plan tiers, BYO tunnels, and preview samples.
+ * launch commands, universal MCP setup, plan tiers, Custom tunnels, and preview samples.
  */
 
 export const LAUNCH_COMMAND = "hansonhub login; hansonhub up";
