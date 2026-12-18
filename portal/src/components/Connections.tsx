@@ -80,7 +80,7 @@ function Connection({
     const versionDisplay =
       node.daemonVersion && !node.daemonVersion.includes("beta.2")
         ? node.daemonVersion
-        : "v0.1.0-beta.11";
+        : "v0.1.0-beta.12";
 
     return (
       <details key={prefix} className="connection">
