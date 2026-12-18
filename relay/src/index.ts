@@ -30,6 +30,44 @@ export { NodeRelayDO };
 export type { RelayFetchFn, RelayWorkerEnv };
 
 const NODE_ROUTE_PATTERN = /^\/nodes\/([^/]+)\/(connect|status|mcp|takeover)$/;
+const TAKEOVER_CORS_ALLOWED_ORIGINS = new Set([
+  "https://hansonhub.dev",
+  "https://qa.hansonhub.dev",
+]);
+
+function resolveTakeoverCorsOrigin(request: Request): string | null {
+  const rawOrigin = request.headers.get("origin")?.trim();
+  if (!rawOrigin) return null;
+  if (TAKEOVER_CORS_ALLOWED_ORIGINS.has(rawOrigin)) return rawOrigin;
+  try {
+    const parsed = new URL(rawOrigin);
+    if (
+      parsed.protocol === "http:" &&
+      (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost")
+    ) {
+      return parsed.origin;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function withTakeoverCors(request: Request, response: Response): Response {
+  const allowedOrigin = resolveTakeoverCorsOrigin(request);
+  if (!allowedOrigin) return response;
+  const headers = new Headers(response.headers);
+  headers.set("Access-Control-Allow-Origin", allowedOrigin);
+  headers.set("Access-Control-Allow-Methods", "POST, OPTIONS");
+  headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-HansonHub-Relay-Secret");
+  headers.set("Access-Control-Max-Age", "600");
+  headers.set("Vary", "Origin");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
 const BEARER_HEADER_PATTERN = /^Bearer\s+(\S+)$/i;
 const DEFAULT_AUTH_CACHE_TTL_MS = 60_000;
 const DEFAULT_AUTH_CACHE_MAX_ENTRIES = 500;
@@ -605,30 +643,47 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       }
 
       if (action === "takeover") {
+        if (method === "OPTIONS") {
+          return withTakeoverCors(
+            request,
+            new Response(null, {
+              status: 204,
+              headers: {
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+              },
+            })
+          );
+        }
+
         if (method !== "POST") {
-          return jsonSecurityResponse(
-            { error: { code: "METHOD_NOT_ALLOWED", message: "POST required for /nodes/:nodeId/takeover" } },
-            405,
-            { Allow: "POST" }
+          return withTakeoverCors(
+            request,
+            jsonSecurityResponse(
+              { error: { code: "METHOD_NOT_ALLOWED", message: "POST required for /nodes/:nodeId/takeover" } },
+              405,
+              { Allow: "POST, OPTIONS" }
+            )
           );
         }
 
         const authResult = await authenticateRelayAdminRequest(request, env, nodeId);
         if (!authResult.ok) {
-          return authResult.response;
+          return withTakeoverCors(request, authResult.response);
         }
 
         const stub = env.NODE_RELAY.get(env.NODE_RELAY.idFromName(nodeId));
         const forwardHeaders = new Headers(request.headers);
         stripInternalRelayHeaders(forwardHeaders);
         forwardHeaders.set(RELAY_INTERNAL_TIER_HEADER, authResult.relayTier);
-        return stub.fetch(
+        const doResponse = await stub.fetch(
           new Request("https://node-relay.internal/takeover", {
             method: "POST",
             headers: forwardHeaders,
             body: request.body,
           })
         );
+        return withTakeoverCors(request, doResponse);
       }
 
       if (action === "connect" || action === "status") {

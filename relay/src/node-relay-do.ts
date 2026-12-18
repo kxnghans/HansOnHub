@@ -610,13 +610,25 @@ export class NodeRelayDO {
       );
     }
 
-    const payload =
+    let payload: Record<string, unknown> | undefined;
+    if (
       rec.payload !== undefined &&
       typeof rec.payload === "object" &&
       rec.payload !== null &&
       !Array.isArray(rec.payload)
-        ? (rec.payload as Record<string, unknown>)
-        : undefined;
+    ) {
+      payload = rec.payload as Record<string, unknown>;
+    } else {
+      const rest: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(rec)) {
+        if (k !== "profileId" && k !== "action" && v !== undefined) {
+          rest[k] = v;
+        }
+      }
+      if (Object.keys(rest).length > 0) {
+        payload = rest;
+      }
+    }
 
     const frame: RelayTakeoverRequestFrame = {
       type: "takeover_request",
