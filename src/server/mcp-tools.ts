@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -42,6 +43,7 @@ import {
 const DEFAULT_MAX_TEXT_CHARS = 16_384;
 const DEFAULT_MAX_SNAPSHOT_CHARS = 16_384;
 const MCP_SERVER_VERSION: string = packageJson.version;
+const TOOL_LIST_REVISION_META_KEY = "hansonhub.dev/tool-list-revision";
 
 export interface McpDiagnosticsContext {
   nodeId: string | null;
@@ -1635,6 +1637,11 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
 
   // Discovery is recomputed for long-lived clients. Keep handlers registered for structured cached-call denials.
   server.server.setRequestHandler(ListToolsRequestSchema, () => {
+    // HTTP verifies this before dispatch. Also deny discovery for a revoked
+    // client on an already-established stdio transport.
+    if (store.getClient(clientId)?.revokedAt !== null) {
+      throw new HansonError("UNAUTHORIZED", "MCP client has been revoked or removed");
+    }
     const files = hasFiles();
     const extra = advanced();
     const tools = [...catalog].flatMap(([name, tool]) => {
@@ -1649,7 +1656,13 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       return [{name,title:tool.title,description:!files && name==="interact" ? "Interact using profileId, type and a ref from read_page or a selector within policy." : tool.description,
         annotations:tool.annotations,inputSchema:{...inputSchema,type:"object" as const}}];
     });
-    return {tools};
+    // Only the public descriptors visible to this caller and the daemon's
+    // release version participate. No owner/client identifier or private
+    // policy digest is exposed. A revision is a hint, never a grant or token.
+    const revision = createHash("sha256")
+      .update(JSON.stringify([MCP_SERVER_VERSION, tools]))
+      .digest("hex");
+    return { tools, _meta: { [TOOL_LIST_REVISION_META_KEY]: revision } };
   });
   const unsubscribe=store.controls?.subscribe(()=>server.sendToolListChanged());
   const close=server.server.onclose;
