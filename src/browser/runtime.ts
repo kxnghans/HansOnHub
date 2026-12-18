@@ -706,6 +706,18 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
       // Daemon-side multi-account fan-out when operator explicitly approved >= 2 accounts on a multi_account challenge.
       if (suppliedChallengeId && approvedHandles.length >= 2) {
+        // Bind fan-out strictly to the original requesting app origin so a Photos approval cannot replay for Gmail.
+        const expectedReqOrigin = challengeRecord!.requestedOrigin ?? challengeRecord!.origin;
+        if (expectedReqOrigin !== origin) {
+          return {
+            status: "blocked",
+            challenge_id: null,
+            origin,
+            summary: "Multi-account approval origin does not match this request.",
+            next_action: "Request a fresh sign-in approval for this origin.",
+            takeover_url: takeoverUrl,
+          };
+        }
         const resolvedFanOut = approvedHandles
           .map((handle) => resolveVaultBindingByHandle(this.homeDir, safeId, origin, handle, "login", vaultControls))
           .filter((b): b is NonNullable<typeof b> => b !== null);
@@ -816,6 +828,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             clientId,
             profileId: safeId,
             origin: displayOrigin,
+            requestedOrigin: origin,
             kind: "sign_in",
             portalKind: "account_select",
             accounts: bindings.map((b) => b.descriptor),
@@ -858,9 +871,12 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
       const mustAsk = destCheck.mode === "ask" || matchedBinding.requiresConfirmation === true;
       if (suppliedChallengeId) {
-        // Always validate and atomically consume any supplied challenge once (even under Allow).
+        // Always validate and atomically consume any supplied challenge once (even under Allow),
+        // binding strictly to the original requesting origin so shared-IdP approvals cannot cross apps.
+        const expectedReqOrigin = challengeRecord!.requestedOrigin ?? challengeRecord!.origin;
         const challengeOriginAllowed =
-          challengeRecord!.origin === matchedBinding.origin || challengeRecord!.origin === origin;
+          expectedReqOrigin === origin &&
+          (challengeRecord!.origin === matchedBinding.origin || challengeRecord!.origin === origin);
         if (!challengeOriginAllowed) {
           return {
             status: "blocked",
@@ -895,6 +911,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           clientId,
           profileId: safeId,
           origin: matchedBinding.origin,
+          requestedOrigin: origin,
           kind: "sign_in",
           portalKind: "account_select",
           accountHandle: matchedBinding.descriptor.account_handle,
@@ -1208,6 +1225,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         id: acct.account_handle,
         label: acct.label,
         ...(acct.username ? { username: acct.username } : {}),
+        origin: acct.origin,
         vaultId: acct.vault,
         vaultName: acct.vault,
       }));
@@ -1275,19 +1293,22 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
   public async respondAuthChallenge(
     challengeId: string,
-    payload: { action?: string; code?: string; encryptedCode?: string; viaRelay?: boolean; accountHandle?: string; accountHandles?: string[]; secretHandle?: string }
+    payload: { action?: string; code?: string; encryptedCode?: string; viaRelay?: boolean; expectedClientId?: string; accountHandle?: string; accountHandles?: string[]; secretHandle?: string }
   ): Promise<{ ok: boolean; status: string; challengeId: string }> {
     const action = typeof payload.action === "string" ? payload.action.trim() : "";
     if (!["approve", "deny", "cancel", "submit"].includes(action)) {
       return { ok: false, status: "invalid_action", challengeId };
     }
-    if (action === "deny" || action === "cancel") {
-      const canceled = this.authChallenges.cancel(challengeId);
-      return { ok: canceled, status: canceled ? "canceled" : "not_found", challengeId };
-    }
     const existing = this.authChallenges.get(challengeId);
     if (!existing) {
       return { ok: false, status: "not_found", challengeId };
+    }
+    if (payload.expectedClientId && existing.clientId !== payload.expectedClientId) {
+      return { ok: false, status: "client_mismatch", challengeId };
+    }
+    if (action === "deny" || action === "cancel") {
+      const canceled = this.authChallenges.cancel(challengeId);
+      return { ok: canceled, status: canceled ? "canceled" : "not_found", challengeId };
     }
     if (existing.kind === "qr_link" || existing.kind === "qr_opaque" || existing.kind === "phone_push") {
       // Passive verification challenges clear only on verified authentication or explicit cancellation.

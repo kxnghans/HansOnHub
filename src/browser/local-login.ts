@@ -201,6 +201,9 @@ export async function localLogin(page: Page, site: Site, auto: boolean, vault: L
         return false;
       }
       if (value === undefined) return true;
+      if (allowOtp || requireType === "password") {
+        el.setAttribute("data-hansonhub-secret-field", "1");
+      }
       const setVal = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
       if (setVal) {
         setVal.call(el, value);
@@ -425,7 +428,22 @@ export async function localLogin(page: Page, site: Site, auto: boolean, vault: L
       }
     }
 
-    return verifiedAccount(page, site, vault);
+    const verified = await verifiedAccount(page, site, vault);
+    if (!verified) {
+      await page
+        .evaluate((expectedOrigin: string) => {
+          if (document.location.origin !== expectedOrigin) return;
+          const setVal = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+          for (const el of Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))) {
+            if (el instanceof HTMLInputElement) {
+              if (setVal) setVal.call(el, "");
+              else el.value = "";
+            }
+          }
+        }, origin)
+        .catch(() => undefined);
+    }
+    return verified;
   } catch {
     return false;
   }
@@ -521,7 +539,7 @@ export interface DetectedAuthWall {
 const SENSITIVE_QR_PAYLOAD_PATTERN =
   /^(?:otpauth(?:-migration)?:|webauthn:|fido:)|[?&](?:secret|seed|private[_-]?key|recovery[_-]?key)=/i;
 const SENSITIVE_QR_CONTEXT_PATTERN =
-  /(?:scan|set\s*up|configure|add|link).{0,50}(?:authenticator\s+app|two-factor|2fa|totp|recovery\s+key|backup\s+code)/i;
+  /\b(?:authenticator(?:\s+app)?|two[\s-]?factor|2fa|totp|mfa|recovery\s+key|backup\s+code|enroll(?:ment)?|setup\s+key|secret\s+key)\b/i;
 
 /** Return true if a QR payload or page context indicates a sensitive TOTP/seed provisioning QR. */
 export function isSensitiveProvisioningQr(
@@ -740,13 +758,22 @@ export async function detectAuthWallHeuristics(
                 ? "otp_required"
                 : null;
 
+      const qrContextSample = [
+        document.title,
+        qrEl?.getAttribute("aria-label") ?? "",
+        qrEl?.getAttribute("alt") ?? "",
+        bodyText,
+      ]
+        .filter(Boolean)
+        .join(" ");
+
       return {
         originMatches: true,
         blocker,
         qrRawPayload,
         qrDataUrl,
         qrPixels,
-        bodyTextSample: bodyText,
+        bodyTextSample: qrContextSample,
         pushNumber,
         hasUsername,
         hasPassword,
@@ -860,6 +887,8 @@ export interface AuthChallengeRecord {
   clientId: string;
   profileId: string;
   origin: string;
+  /** Original requesting app origin when challenge targets an IdP or multi-origin binding set. */
+  requestedOrigin?: string;
   kind: AuthChallengeKind;
   portalKind: PortalChallengeKind;
   accountHandle: string | null;
@@ -925,6 +954,7 @@ export class SignInChallengeRegistry {
     clientId: string;
     profileId: string;
     origin: string;
+    requestedOrigin?: string;
     kind: AuthChallengeKind;
     portalKind?: PortalChallengeKind;
     accountHandle?: string | null;
@@ -949,6 +979,7 @@ export class SignInChallengeRegistry {
       clientId: params.clientId,
       profileId: params.profileId,
       origin: params.origin,
+      ...(params.requestedOrigin ? { requestedOrigin: params.requestedOrigin } : {}),
       kind: params.kind,
       portalKind: params.portalKind ?? defaultPortalKindFor(params.kind),
       accountHandle: params.accountHandle ?? null,
@@ -1321,15 +1352,16 @@ export async function executeHeuristicSignIn(params: {
             if (directCards.length > 1) {
               return "ambiguous";
             }
-            // Fallback: require an exact, unique email token match rather than substring matching.
-            const exactEmailPattern = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi;
+            // Fallback: require an exact whitespace-delimited email token match (never partial substrings like o'alice@example.com).
             const textCards = Array.from(
               document.querySelectorAll('li [role="link"],li button,[role="listitem"],[data-authuser]'),
             ).filter((el): el is HTMLElement => {
               if (!isVisible(el)) return false;
-              const tokens = (el.textContent ?? "").match(exactEmailPattern) ?? [];
-              const normalizedTokens = tokens.map((t) => t.toLowerCase());
-              return normalizedTokens.length === 1 && normalizedTokens[0] === normalized;
+              const emailTokens = (el.textContent ?? "")
+                .split(/\s+/)
+                .map((tok) => tok.replace(/^[(<[]+|[\])>.,;:]+$/g, "").toLowerCase())
+                .filter((tok) => tok.includes("@"));
+              return emailTokens.length === 1 && emailTokens[0] === normalized;
             });
             if (textCards.length === 1) {
               textCards[0]!.click();
@@ -2253,7 +2285,10 @@ export async function executeHeuristicSubmitOtp(params: {
 
   if (postOtpWall.originMatches) {
     const blockerOutcome = buildPostOtpBlocker(postOtpWall, expectedOrigin);
-    if (blockerOutcome) return blockerOutcome;
+    if (blockerOutcome) {
+      await clearMarkedOtpFields();
+      return blockerOutcome;
+    }
     if (postOtpWall.hasOtp || postOtpWall.hasPassword || postOtpWall.hasUsername || postOtpWall.blocker !== null) {
       await clearMarkedOtpFields();
       return {
@@ -2278,7 +2313,10 @@ export async function executeHeuristicSubmitOtp(params: {
       : null;
     if (settledWall && settledWall.originMatches && settledOrigin) {
       const redirectBlocker = buildPostOtpBlocker(settledWall, settledOrigin);
-      if (redirectBlocker) return redirectBlocker;
+      if (redirectBlocker) {
+        await clearMarkedOtpFields();
+        return redirectBlocker;
+      }
     }
     if (
       !settledWall ||
@@ -2288,6 +2326,7 @@ export async function executeHeuristicSubmitOtp(params: {
       settledWall.hasUsername ||
       settledWall.blocker !== null
     ) {
+      await clearMarkedOtpFields();
       return {
         status: "blocked",
         challenge_id: null,

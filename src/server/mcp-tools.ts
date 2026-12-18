@@ -66,6 +66,7 @@ export interface McpToolsOptions {
   homeDir?: string;
   dashboardBaseUrl?: string;
   pairedNodeId?: string;
+  viaRelay?: boolean;
   allowPolicyElicitation?: boolean;
   getDiagnosticsContext?: () => McpDiagnosticsContext;
   onApprovalCreated?: (approval: WriteApprovalRecord) => void;
@@ -1534,10 +1535,11 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     {
       title: "Submit OTP",
       description:
-        "Submit a one-time verification code for an active, origin-bound sign-in challenge_id.",
+        "Submit a one-time verification code for an active, origin-bound sign-in challenge_id. Over hosted Relay, plaintext codes are rejected—use encrypted_code or submit via the end-to-end encrypted Control Portal banner.",
       inputSchema: {
         challenge_id: z.string().trim().min(1).max(128),
-        code: z.string().trim().min(4).max(12),
+        code: z.string().trim().min(4).max(12).optional(),
+        encrypted_code: z.string().trim().min(16).max(1024).optional(),
       },
     },
     async (args) => {
@@ -1546,8 +1548,65 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         if (!browser.submitAuthOtp) {
           throw new HansonError("INTERNAL_ERROR", "OTP submission is unavailable on this runtime");
         }
+        const rawCode = args.code?.trim() ?? "";
+        const rawEncrypted = args.encrypted_code?.trim() ?? "";
+        if (!rawCode && !rawEncrypted) {
+          throw new HansonError("VALIDATION_ERROR", "code or encrypted_code is required");
+        }
+        if (rawCode && rawEncrypted) {
+          throw new HansonError("VALIDATION_ERROR", "Provide either code or encrypted_code, not both");
+        }
         const effectivePortalBase = cloudEnabled() ? "https://hansonhub.dev/portal" : dashboardBaseUrl;
-        const result = await browser.submitAuthOtp(clientId, args.challenge_id, args.code, {
+        if (options.viaRelay && !rawEncrypted) {
+          store.appendAudit({
+            clientId,
+            profileId: null,
+            action: "mcp.submit_otp",
+            origin: null,
+            decision: "deny",
+            reasonCode: "E2EE_REQUIRED",
+          });
+          return jsonTextResult({
+            status: "blocked",
+            challenge_id: args.challenge_id,
+            origin: null,
+            summary:
+              "Plaintext OTP submission is disabled over hosted Relay. Submit the code via the end-to-end encrypted Control Portal challenge banner or provide encrypted_code.",
+            next_action: "Ask the operator to enter the code in the Control Portal banner or complete sign-in via Take Over.",
+            takeover_url: portalUrl("takeover"),
+          });
+        }
+        if (rawEncrypted) {
+          if (!browser.respondAuthChallenge) {
+            throw new HansonError("INTERNAL_ERROR", "Encrypted OTP submission is unavailable on this runtime");
+          }
+          const responded = await browser.respondAuthChallenge(args.challenge_id, {
+            action: "submit",
+            encryptedCode: rawEncrypted,
+            viaRelay: options.viaRelay === true,
+            expectedClientId: clientId,
+          });
+          store.appendAudit({
+            clientId,
+            profileId: null,
+            action: "mcp.submit_otp",
+            origin: null,
+            decision: responded.ok ? "allow" : "deny",
+            reasonCode: responded.status.toUpperCase(),
+          });
+          return jsonTextResult({
+            status: responded.ok ? "signed_in" : "blocked",
+            challenge_id: args.challenge_id,
+            summary: responded.ok
+              ? "Submitted encrypted one-time verification code."
+              : `Encrypted OTP submission rejected (${responded.status}).`,
+            next_action: responded.ok
+              ? "Continue browsing on this profile."
+              : "Retry via the Control Portal banner or Take Over.",
+            takeover_url: portalUrl("takeover"),
+          });
+        }
+        const result = await browser.submitAuthOtp(clientId, args.challenge_id, rawCode, {
           dashboardBaseUrl: effectivePortalBase,
         });
 

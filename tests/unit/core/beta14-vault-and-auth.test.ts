@@ -315,6 +315,7 @@ describe("beta.14 vault automation, IdP discovery, E2EE, and auth carryover", ()
     expect(isSensitiveProvisioningQr("otpauth-migration://offline?data=abc")).toBe(true);
     expect(isSensitiveProvisioningQr("https://example.com/enroll?secret=abc123")).toBe(true);
     expect(isSensitiveProvisioningQr(null, "Scan this QR code with your authenticator app")).toBe(true);
+    expect(isSensitiveProvisioningQr(null, "Open your authenticator app and scan this QR code.")).toBe(true);
     expect(isSensitiveProvisioningQr("https://accounts.google.com/qr?token=session123", "Sign in on phone")).toBe(false);
 
     // Verify HTTP destinations yield zero vault descriptors (HTTPS required).

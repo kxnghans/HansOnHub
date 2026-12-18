@@ -214,6 +214,7 @@ export interface PortalVaultItemChoice {
   id: string;
   label: string;
   username?: string;
+  origin?: string;
   vaultId: string;
   vaultName: string;
   maskedPreview?: string;

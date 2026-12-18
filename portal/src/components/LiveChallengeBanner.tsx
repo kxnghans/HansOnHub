@@ -233,7 +233,11 @@ function ChallengeCard({
                       />
                       <span className="needs-you-choice-copy">
                         <strong>{acct.label}</strong>
-                        {acct.username && <small className="mono">{acct.username}</small>}
+                        {(acct.username || acct.origin) && (
+                          <small className="mono">
+                            {[acct.username, acct.origin].filter(Boolean).join(" · ")}
+                          </small>
+                        )}
                       </span>
                     </label>
                   );
