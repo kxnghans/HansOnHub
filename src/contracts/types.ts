@@ -429,10 +429,18 @@ export interface PrivacyExport {
   dataBoundaryNote: string;
 }
 
+export type VaultHealthState = "not_installed" | "needs_setup" | "locked" | "ready";
+
 export interface DetectedVaultSummary {
-  id: "infisical" | "1password" | "bitwarden" | "keepassxc";
+  id: string;
   label: string;
   installed: boolean;
+  /** Honest local readiness state (distinct from binary presence alone). */
+  state?: VaultHealthState;
+  configured?: boolean;
+  mappedCount?: number;
+  custom?: boolean;
+  setupHint?: string;
 }
 
 export interface DaemonUpdateStatus {

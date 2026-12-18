@@ -5,6 +5,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { discoverBrowser as discoverBrowserFromRuntime } from "../browser/discovery";
+import { ensureVaultProviderConfig, inspectVaultHealth } from "../browser/credential-provider";
 import { inspectStaleProfileLocks, isProcessAlive } from "../browser/launcher";
 import { detectCloudSyncGap, inspectCloudEnv } from "../cloud/config";
 import {
@@ -1052,6 +1053,59 @@ async function checkRelay(
   }
 }
 
+function checkVaultProviders(homeDir: string, fix: boolean): DoctorCheck {
+  const autoSetup = fix ? ensureVaultProviderConfig(homeDir) : null;
+  const vaults = inspectVaultHealth(homeDir);
+  const ready = vaults.filter((v) => v.state === "ready");
+  const needsSetup = vaults.filter((v) => v.state === "needs_setup");
+  const installedCount = vaults.filter((v) => v.installed).length;
+  const totalMappings = vaults.reduce((sum, v) => sum + (v.mappedCount ?? 0), 0);
+
+  if (autoSetup?.changed) {
+    return {
+      name: "vault_providers",
+      status: needsSetup.length > 0 ? "warn" : "ok",
+      summary: `Auto-configured ${autoSetup.addedProviders.join(", ")} in credential-providers.json (${ready.length} ready, ${totalMappings} mapped)`,
+      details: {
+        installedCount,
+        readyCount: ready.length,
+        needsSetupCount: needsSetup.length,
+        mappedCount: totalMappings,
+        added: autoSetup.addedProviders.join(","),
+      },
+    };
+  }
+
+  if (needsSetup.length > 0 && ready.length === 0) {
+    return {
+      name: "vault_providers",
+      status: "warn",
+      summary: `Detected ${needsSetup.map((v) => v.label).join(", ")} without active mappings; run "hansonhub doctor --fix" or configure credential-providers.json`,
+      details: {
+        installedCount,
+        readyCount: ready.length,
+        needsSetupCount: needsSetup.length,
+        mappedCount: totalMappings,
+      },
+    };
+  }
+
+  return {
+    name: "vault_providers",
+    status: "ok",
+    summary:
+      ready.length > 0
+        ? `Local vaults ready: ${ready.map((v) => `${v.label} (${v.mappedCount ?? 0})`).join(", ")}`
+        : "No local password vault configured (optional)",
+    details: {
+      installedCount,
+      readyCount: ready.length,
+      needsSetupCount: needsSetup.length,
+      mappedCount: totalMappings,
+    },
+  };
+}
+
 /**
  * Execute all local secret-free diagnostics and return a structured report suitable
  * for both `--json` automation and human-readable CLI output.
@@ -1076,6 +1130,7 @@ export async function runDoctor(options: RunDoctorOptions): Promise<DoctorReport
     checkMcpConfig(options.homeDir, port),
     checkMcpClients(options.homeDir, userHome, fix),
     checkKeychain(options.homeDir, env, platform, commandExists),
+    checkVaultProviders(options.homeDir, fix),
     checkCloudSync(env),
     await checkRelay(options.homeDir, env, fix, options.fetchImpl),
   ];

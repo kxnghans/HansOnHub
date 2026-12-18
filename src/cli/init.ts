@@ -12,6 +12,7 @@ import {
   type OriginPolicyRecord,
 } from "../contracts/index.ts";
 import type { HansonAdminClient } from "./client.ts";
+import { ensureVaultProviderConfig } from "../browser/credential-provider.ts";
 
 const DEFAULT_PROFILE_ID = "default";
 const DEFAULT_PROFILE_NAME = "Default Guest Profile";
@@ -281,6 +282,14 @@ export async function runInit(options: RunInitOptions): Promise<InitResult> {
         ? writeCodexTomlEntry(item.configPath, onboarding.stdioConfig.command, onboarding.stdioConfig.args)
         : writeJsonMcpEntry(item.configPath, onboarding.stdioConfig.command, onboarding.stdioConfig.args);
     aiClients.push({ ...item, action: writeResult });
+  }
+
+  if (options.auto) {
+    try {
+      ensureVaultProviderConfig(options.homeDir);
+    } catch {
+      // Vault auto-wiring is strictly best-effort and must never fail Guest Mode init.
+    }
   }
 
   const adminToken = readAdminTokenSafe(options.homeDir);

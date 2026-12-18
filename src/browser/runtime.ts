@@ -12,7 +12,9 @@ import {
 import {
   listResolvedVaultBindings,
   resolveVaultBindingByHandle,
+  resolveVaultBindingByHandleAsync,
 } from "./credential-provider";
+import { ChallengeE2eeBox } from "../crypto/challenge-e2ee";
 import { cancelDownloads } from "./download-jobs";
 import { detectPageAuthStatus } from "./page-ops";
 import path from "node:path";
@@ -79,6 +81,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   private readonly fallbackNotified = new Set<string>();
   private readonly authChallenges = new SignInChallengeRegistry();
   private readonly signInBreaker = new SignInCircuitBreaker();
+  private readonly challengeE2ee = new ChallengeE2eeBox();
+  private challengeE2eePublicJwk: JsonWebKey | null = null;
   private readonly launcher: ProfileBrowserLauncher;
   private readonly blockedOrigins: BlockedOriginTracker;
   private readonly pacer: InteractionPacer;
@@ -115,6 +119,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       getAttachedContext: (profileId) => this.launcher.getAttachedHandle(profileId)?.context ?? null,
     });
     this.keepAlive.start();
+    // Pre-warm ephemeral RSA-OAEP public key so OTP challenges advertise E2EE immediately.
+    void this.challengeE2ee.getPublicKeyJwk().then((jwk) => {
+      this.challengeE2eePublicJwk = jwk;
+    }).catch(() => {});
 
     this.launcher.onProfileDisconnected((profileId) => {
       this.pacer.clear(profileId);
@@ -632,16 +640,19 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
       const suppliedChallengeId = options?.challengeId?.trim();
       const challengeRecord = suppliedChallengeId ? this.authChallenges.get(suppliedChallengeId) : null;
-      const approvedHandle =
-        challengeRecord?.selectedHandle?.trim() || challengeRecord?.accountHandle?.trim() || undefined;
+      const approvedHandles = challengeRecord?.selectedHandles?.length
+        ? challengeRecord.selectedHandles
+        : challengeRecord?.selectedHandle?.trim()
+          ? [challengeRecord.selectedHandle.trim()]
+          : challengeRecord?.accountHandle?.trim()
+            ? [challengeRecord.accountHandle.trim()]
+            : [];
+      const approvedHandle = approvedHandles[0];
       const agentHandle = options?.accountHandle?.trim() || undefined;
 
       // Never allow an agent to substitute a different account after the operator approved one.
       if (suppliedChallengeId && approvedHandle && agentHandle && agentHandle !== approvedHandle) {
-        const allowedHandles = challengeRecord?.selectedHandles?.length
-          ? challengeRecord.selectedHandles
-          : [approvedHandle];
-        if (!allowedHandles.includes(agentHandle)) {
+        if (!approvedHandles.includes(agentHandle)) {
           return {
             status: "blocked",
             challenge_id: null,
@@ -651,6 +662,102 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             takeover_url: takeoverUrl,
           };
         }
+      }
+
+      // Daemon-side multi-account fan-out when operator explicitly approved >= 2 accounts on a multi_account challenge.
+      if (suppliedChallengeId && !agentHandle && approvedHandles.length >= 2) {
+        const resolvedFanOut = approvedHandles
+          .map((handle) => resolveVaultBindingByHandle(this.homeDir, safeId, origin, handle, "login", vaultControls))
+          .filter((b): b is NonNullable<typeof b> => b !== null);
+        if (resolvedFanOut.length !== approvedHandles.length) {
+          return {
+            status: "blocked",
+            challenge_id: null,
+            origin,
+            summary: "One or more approved account handles could not be resolved.",
+            next_action: "Call list_vault_accounts and request fresh consent.",
+            takeover_url: takeoverUrl,
+          };
+        }
+        // Verify every approved binding still matches the exact fingerprint captured at consent time.
+        for (const item of resolvedFanOut) {
+          const expectedFp = challengeRecord?.bindingFingerprints?.[item.descriptor.account_handle];
+          if (!expectedFp || expectedFp !== (item.fingerprint ?? "")) {
+            return {
+              status: "blocked",
+              challenge_id: null,
+              origin,
+              summary: "Approved multi-account vault binding changed before execution.",
+              next_action: "Request fresh sign-in consent.",
+              takeover_url: takeoverUrl,
+            };
+          }
+          if (item.origin !== origin && !this.policy.evaluateNavigation(clientId, safeId, item.origin).allowed) {
+            return {
+              status: "blocked",
+              challenge_id: null,
+              origin: item.origin,
+              summary: `Destination IdP origin ${item.origin} is not authorized for this profile.`,
+              next_action: "Grant access to the sign-in origin or use Take Over.",
+              takeover_url: takeoverUrl,
+            };
+          }
+        }
+        const consumedFanOut = this.authChallenges.consume(suppliedChallengeId, {
+          clientId,
+          profileId: safeId,
+          origin,
+          kind: "sign_in",
+          expectedHandle: resolvedFanOut[0]!.descriptor.account_handle,
+          expectedFingerprint: resolvedFanOut[0]!.fingerprint ?? null,
+        });
+        if (!consumedFanOut.ok) {
+          return {
+            status: "blocked",
+            challenge_id: null,
+            origin,
+            summary: `Multi-account challenge could not be used (${consumedFanOut.reason}).`,
+            next_action: "Request a fresh sign-in approval or use Take Over.",
+            takeover_url: takeoverUrl,
+          };
+        }
+        const tab = await this.requireExistingClientTab(clientId, safeId);
+        const results: Array<{ account_handle: string; status: AgentAuthBlockerPayload["status"]; summary: string }> = [];
+        for (const binding of resolvedFanOut) {
+          const single = await executeHeuristicSignIn({
+            page: tab.page,
+            binding,
+            expectedOrigin: binding.origin,
+            takeoverUrl,
+            clientId,
+            profileId: safeId,
+            challenges: this.authChallenges,
+            circuitBreaker: this.signInBreaker,
+          });
+          if (single.status === "signed_in") {
+            this.keepAlive.markSignedIn(safeId, binding.origin);
+            this.authChallenges.clearPassiveByOrigin(safeId, binding.origin);
+          }
+          results.push({
+            account_handle: binding.descriptor.account_handle,
+            status: single.status,
+            summary: single.summary,
+          });
+        }
+        const allOk = results.every((r) => r.status === "signed_in");
+        return {
+          status: allOk ? "signed_in" : "blocked",
+          challenge_id: null,
+          origin,
+          summary: allOk
+            ? `Completed multi-account sign-in fan-out (${results.length} accounts).`
+            : `Multi-account sign-in completed partially (${results.filter((r) => r.status === "signed_in").length}/${results.length} signed in).`,
+          next_action: allOk
+            ? "Continue using read_page or interact on the signed-in session."
+            : "Inspect per-account results or complete remaining sign-ins via Take Over.",
+          takeover_url: takeoverUrl,
+          results,
+        };
       }
 
       const requestedHandle = approvedHandle ?? agentHandle;
@@ -693,7 +800,24 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         };
       }
 
-      if (decision.mode === "ask") {
+      // If matched via first-party IdP fallback (e.g. photos.google.com -> accounts.google.com),
+      // verify navigation policy on the actual sign-in origin before proceeding.
+      if (matchedBinding.origin !== origin) {
+        const idpNav = this.policy.evaluateNavigation(clientId, safeId, matchedBinding.origin);
+        if (!idpNav.allowed) {
+          return {
+            status: "blocked",
+            challenge_id: null,
+            origin: matchedBinding.origin,
+            summary: `Sign-in origin ${matchedBinding.origin} is not authorized (${idpNav.reasonCode}).`,
+            next_action: "Grant access to the sign-in origin or sign in via Take Over.",
+            takeover_url: takeoverUrl,
+          };
+        }
+      }
+
+      const mustAsk = decision.mode === "ask" || matchedBinding.requiresConfirmation === true;
+      if (mustAsk) {
         if (!suppliedChallengeId) {
           const consent = this.authChallenges.create({
             clientId,
@@ -710,7 +834,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             status: "consent_required",
             challenge_id: consent.challengeId,
             origin,
-            summary: `User approval required before signing in as ${matchedBinding.descriptor.label} on ${origin}.`,
+            summary: `User approval required before signing in as ${matchedBinding.descriptor.label} on ${matchedBinding.origin}.`,
             next_action: "Wait for one-shot user approval on this challenge_id, or use Take Over.",
             takeover_url: takeoverUrl,
             accounts: [matchedBinding.descriptor],
@@ -740,7 +864,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       const result = await executeHeuristicSignIn({
         page: tab.page,
         binding: matchedBinding,
-        expectedOrigin: origin,
+        expectedOrigin: matchedBinding.origin,
         takeoverUrl,
         clientId,
         profileId: safeId,
@@ -748,8 +872,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         circuitBreaker: this.signInBreaker,
       });
       if (result.status === "signed_in") {
-        this.keepAlive.markSignedIn(safeId, origin);
-        this.authChallenges.clearPassiveByOrigin(safeId, origin);
+        this.keepAlive.markSignedIn(safeId, matchedBinding.origin);
+        this.authChallenges.clearPassiveByOrigin(safeId, matchedBinding.origin);
       }
       return result;
     });
@@ -814,7 +938,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
 
       const effectiveSecretHandle = approvedSecretHandle ?? agentSecretHandle;
-      const binding = resolveVaultBindingByHandle(
+      const binding = await resolveVaultBindingByHandleAsync(
         this.homeDir,
         safeId,
         origin,
@@ -856,7 +980,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         };
       }
 
-      if (decision.mode === "ask") {
+      // Unbound flat vault-folder keys ALWAYS require 1-tap operator destination confirmation, even under Allow.
+      if (decision.mode === "ask" || binding.requiresConfirmation === true) {
         if (!suppliedChallengeId) {
           const consent = this.authChallenges.create({
             clientId,
@@ -1026,9 +1151,20 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
       switch (rec.portalKind) {
         case "otp":
-          return { ...base, kind: "otp", ...(rec.hint ? { hint: rec.hint } : {}), digits: 6 };
+          return {
+            ...base,
+            kind: "otp",
+            ...(rec.hint ? { hint: rec.hint } : {}),
+            digits: 6,
+            ...(this.challengeE2eePublicJwk ? { e2eePublicKey: this.challengeE2eePublicJwk } : {}),
+          };
         case "account_select":
-          return { ...base, kind: "account_select", accounts: mappedChoices, multiSelect: false };
+          return {
+            ...base,
+            kind: "account_select",
+            accounts: mappedChoices,
+            multiSelect: mappedChoices.length >= 2,
+          };
         case "secret_select":
           return { ...base, kind: "secret_select", secrets: mappedChoices };
         case "secret_insert":
@@ -1076,7 +1212,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
   public async respondAuthChallenge(
     challengeId: string,
-    payload: { action?: string; code?: string; accountHandle?: string; accountHandles?: string[]; secretHandle?: string }
+    payload: { action?: string; code?: string; encryptedCode?: string; accountHandle?: string; accountHandles?: string[]; secretHandle?: string }
   ): Promise<{ ok: boolean; status: string; challengeId: string }> {
     const action = typeof payload.action === "string" ? payload.action.trim() : "";
     if (!["approve", "deny", "cancel", "submit"].includes(action)) {
@@ -1095,10 +1231,18 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       return { ok: false, status: "invalid_action", challengeId };
     }
     if (existing.kind === "otp") {
-      if (action !== "submit" || !payload.code || !/^[A-Za-z0-9]{4,12}$/.test(payload.code.trim())) {
+      let resolvedCode = typeof payload.code === "string" ? payload.code.trim() : "";
+      if (!resolvedCode && typeof payload.encryptedCode === "string" && payload.encryptedCode.trim()) {
+        const decrypted = await this.challengeE2ee.decrypt(payload.encryptedCode);
+        if (!decrypted) {
+          return { ok: false, status: "invalid_e2ee_payload", challengeId };
+        }
+        resolvedCode = decrypted.trim();
+      }
+      if (action !== "submit" || !resolvedCode || !/^[A-Za-z0-9]{4,12}$/.test(resolvedCode)) {
         return { ok: false, status: "invalid_otp_response", challengeId };
       }
-      const otpRes = await this.submitAuthOtp(existing.clientId, challengeId, payload.code.trim());
+      const otpRes = await this.submitAuthOtp(existing.clientId, challengeId, resolvedCode);
       return { ok: otpRes.status === "signed_in", status: otpRes.status, challengeId };
     }
     if (action !== "approve") {

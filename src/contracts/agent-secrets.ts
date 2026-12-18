@@ -81,6 +81,10 @@ export interface VaultAccountDescriptor {
   username: string | null;
   origin: string;
   kind: "login" | "secret";
+  /** Distinguishes explicit origin bindings from IdP-mapped or scoped vault-folder descriptors. */
+  scope?: "origin_bound" | "idp_bound" | "vault_folder";
+  /** True when the operator must confirm the destination in 1 tap before filling (even under Allow). */
+  requires_confirmation?: boolean;
 }
 
 export const AGENT_AUTH_BLOCKER_STATUSES = [
@@ -126,6 +130,16 @@ export interface AgentAuthBlockerPayload {
   qr_trust?: QrTrustLevel;
   destination_host?: string | null;
   accounts?: VaultAccountDescriptor[];
+  /** Per-account outcomes when multiple accounts are approved and executed in fan-out mode. */
+  results?: Array<{
+    account_handle: string;
+    status: AgentAuthBlockerStatus;
+    summary: string;
+  }>;
+  /** Detected federated SSO options on the login wall (e.g. "Continue with Google"). */
+  sso_options?: string[];
+  /** True when a Passkey/WebAuthn prompt also offers a visible "Try another way" / password fallback. */
+  passkey_fallback_available?: boolean;
 }
 
 export interface AgentSecretsPolicyDecision {

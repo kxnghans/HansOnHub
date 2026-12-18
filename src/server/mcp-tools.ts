@@ -6,7 +6,7 @@ import { z } from "zod";
 import { downloadStatus } from "../browser/download-jobs";
 import { elicitPolicyDecision } from "./policy-elicitation";
 import { resolveControls } from "../contracts/controls";
-import { listVaultAccounts } from "../browser/credential-provider";
+import { listVaultAccountsAsync } from "../browser/credential-provider";
 import { resolveViewportSpec } from "../browser/page-ops";
 import packageJson from "../../package.json";
 import {
@@ -1329,13 +1329,13 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     }
   ));
 
-  // Origin-bound Agent Secrets & Sign-in tools (beta.13)
+  // Origin-bound Agent Secrets & Sign-in tools (beta.13/beta.14)
   catalog.set("list_vault_accounts", server.registerTool(
     "list_vault_accounts",
     {
       title: "List Vault Accounts",
       description:
-        "List non-secret vault account and secret descriptors bound to a profile and origin. Never returns passwords, TOTP seeds, or secret values.",
+        "List non-secret vault account and scoped secret descriptors for a profile and origin (including first-party IdP mappings and configured HansOnHub vault folder key names). Never returns passwords, TOTP seeds, or secret values. Pick directly when one descriptor clearly matches the user's request; if multiple or ambiguous descriptors appear, clarify with the user or call sign_in without account_handle to open HansOnHub's native picker.",
       inputSchema: {
         profile: SafeIdentifierSchema.optional(),
         profileId: SafeIdentifierSchema.optional(),
@@ -1372,7 +1372,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         }
         const vaultControls = store.controls?.read().controls.vaults;
         const accounts = homeDir
-          ? listVaultAccounts(homeDir, profile.id, origin, vaultControls)
+          ? await listVaultAccountsAsync(homeDir, profile.id, origin, vaultControls)
           : [];
 
         store.appendAudit({
@@ -1384,7 +1384,15 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           reasonCode: "OK",
         });
 
-        return jsonTextResult({ profile: profile.id, origin, accounts });
+        return jsonTextResult({
+          profile: profile.id,
+          origin,
+          accounts,
+          guidance:
+            accounts.length > 1
+              ? "Multiple non-secret vault descriptors match. Clarify with the user which account/key to use, or call sign_in without account_handle to open HansOnHub's native picker."
+              : "Non-secret descriptors only (zero access to values). Confirm with the user before using any vault_folder key.",
+        });
       } catch (err) {
         return handleToolError({
           err,

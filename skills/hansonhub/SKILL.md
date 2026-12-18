@@ -50,14 +50,15 @@ Identify which operating context applies before acting:
 
 ### 5. Origin-bound vault sign-in & secrets
 
-1. **Agent drives; daemon brokers locally:** Call `list_vault_accounts(profile, origin)` to read non-secret account/secret descriptors (`account_handle`, `vault`, `label`). When multiple accounts match, let the operator choose by label before calling `sign_in(profile, origin, account_handle?)` or `insert_secret(profile, origin, secret_handle)`.
-2. **Structured blockers & 1-try breaker:** Never loop failed vault fills (the daemon trips a 1-try circuit breaker per wall). Handle returned statuses directly:
-   - `consent_required`: click through when `next_action: "agent_interact"`.
+1. **Agent drives; daemon brokers locally:** Call `list_vault_accounts(profile, origin)` to read non-secret account and scoped vault-folder descriptors (`account_handle`, `vault`, `label`, `scope`, `requires_confirmation`). Descriptors never contain passwords, TOTP seeds, or secret values.
+2. **Pick or clarify cleanly:** If one descriptor clearly matches the user's intent, pass its `account_handle` to `sign_in` (or `secret_handle` to `insert_secret`). If multiple or ambiguous descriptors appear—or if you are unsure which account/key applies—clarify with the user by label, or call `sign_in(profile, origin)` without `account_handle` to open HansOnHub's native account picker. Any `vault_folder` flat key always triggers 1-tap destination confirmation in HansOnHub.
+3. **Structured blockers & 1-try breaker:** Never loop failed vault fills (the daemon trips a 1-try circuit breaker per wall). Handle returned statuses directly:
+   - `consent_required`: wait for operator 1-tap approval on `challenge_id`, then retry once with `challenge_id`.
    - `otp_required`: ask the operator for the code (or fetch via authorized email when policy is `Allow`), then call `submit_otp(challenge_id, code)`.
    - `push_approval_required`: surface the challenge number in chat while the daemon polls.
    - `qr_required`: for URL QRs, show a tap-friendly link clearly labeled `Vetted` or `Unvetted` with the destination host; for `qr_kind: "opaque"`, display the cropped QR and app-scanner prompt.
-   - `vault_locked`, `captcha_required`, or `passkey_required` (without "Try another way"): escalate directly with `takeover_url`.
-3. **Post-login verification:** After sign-in clears, inspect the landed account with `read_page` before continuing.
+   - `vault_locked`, `captcha_required`, or `passkey_required` (unless `passkey_fallback_available: true` lets you click `"Try another way"`): escalate directly with `takeover_url`.
+4. **Post-login verification:** After sign-in clears, inspect the landed account with `read_page` before continuing.
 
 ## Recovery and completion
 

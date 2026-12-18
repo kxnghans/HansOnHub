@@ -378,7 +378,7 @@ export interface IBrowserRuntime {
   listAuthChallenges?(): ReadonlyArray<Record<string, unknown>>;
   respondAuthChallenge?(
     challengeId: string,
-    payload: { action?: string; code?: string; accountHandle?: string; accountHandles?: string[]; secretHandle?: string }
+    payload: { action?: string; code?: string; encryptedCode?: string; accountHandle?: string; accountHandles?: string[]; secretHandle?: string }
   ): Promise<{ ok: boolean; status: string; challengeId: string }>;
   cancelAuthChallenge?(challengeId: string): boolean;
   /** Hard-terminate all active auth challenges for a revoked or disabled client. */

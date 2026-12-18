@@ -8,6 +8,7 @@ import type {
 import { ClientBadge } from "./ClientBadge";
 import { PortalIcon } from "./Icons";
 import { PortalModal } from "./Modals";
+import { encryptChallengeSecret } from "../utils/challenge-e2ee";
 import { formatHost } from "../utils/workspace";
 
 interface LiveChallengeBannerProps {
@@ -122,7 +123,14 @@ function ChallengeCard({
           onSubmit={(e) => {
             e.preventDefault();
             if (cleanCode.length >= 4) {
-              void respond({ decision: "submit", code: cleanCode });
+              void (async () => {
+                const encryptedCode = await encryptChallengeSecret(challenge.e2eePublicKey, cleanCode);
+                await respond(
+                  encryptedCode
+                    ? { decision: "submit", encryptedCode }
+                    : { decision: "submit", code: cleanCode },
+                );
+              })();
             }
           }}
         >

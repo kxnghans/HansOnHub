@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
+import jsQR from "jsqr";
 import type { Page } from "playwright-core";
 import { z } from "zod";
 import crypto from "node:crypto";
@@ -507,143 +508,255 @@ export interface DetectedAuthWall {
   hasPassword: boolean;
   hasOtp: boolean;
   hasNextOrSubmit: boolean;
+  /** True when the page is an IdP account chooser (e.g. Google /v3/signin/accountchooser). */
+  hasAccountChooser?: boolean;
+  /** Visible federated SSO triggers (e.g. "Continue with Google"). */
+  ssoOptions?: string[];
+  /** True when a Passkey prompt also offers a visible "Try another way" / password fallback. */
+  hasPasskeyFallback?: boolean;
+}
+
+/** Decode a QR payload strictly on the local host from bounded RGBA pixel data. */
+export function decodeQrFromRgba(
+  rgba: Uint8ClampedArray | number[],
+  width: number,
+  height: number,
+): string | null {
+  if (width <= 0 || height <= 0 || width > 512 || height > 512) return null;
+  const expected = width * height * 4;
+  if (rgba.length !== expected) return null;
+  try {
+    const buffer = rgba instanceof Uint8ClampedArray ? rgba : Uint8ClampedArray.from(rgba);
+    const decoded = jsQR(buffer, width, height);
+    const value = decoded?.data?.trim();
+    return value ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
  * Smart heuristic detector for login walls, two-step Next -> Password flows,
- * OTP inputs, CAPTCHA, Passkey/WebAuthn, Push approval, and QR sign-in challenges.
+ * account choosers, SSO triggers, Passkey fallbacks, OTP inputs, CAPTCHA,
+ * Push approval, and QR sign-in challenges (with local pixel-level QR decoding).
  */
 export async function detectAuthWallHeuristics(
   page: Page,
   expectedOrigin: string,
 ): Promise<DetectedAuthWall> {
-  return page.evaluate((origin: string): DetectedAuthWall => {
-    const isVisible = (el: Element | null): el is HTMLElement => {
-      if (!(el instanceof HTMLElement)) return false;
-      if (!el.getClientRects().length) return false;
-      const style = getComputedStyle(el);
-      return style.visibility !== "hidden" && style.display !== "none";
-    };
-
-    if (document.location.origin !== origin) {
-      return {
-        originMatches: false,
-        blocker: null,
-        qrRawPayload: null,
-        hasUsername: false,
-        hasPassword: false,
-        hasOtp: false,
-        hasNextOrSubmit: false,
+  const raw = await page.evaluate(
+    (
+      origin: string,
+    ): DetectedAuthWall & {
+      qrPixels?: { width: number; height: number; data: number[] } | null;
+    } => {
+      const isVisible = (el: Element | null): el is HTMLElement => {
+        if (!(el instanceof HTMLElement)) return false;
+        if (!el.getClientRects().length) return false;
+        const style = getComputedStyle(el);
+        return style.visibility !== "hidden" && style.display !== "none";
       };
-    }
 
-    const hasCaptcha = Array.from(
-      document.querySelectorAll(
-        'iframe[src*="captcha" i],iframe[src*="turnstile" i],[data-sitekey],#captchaimg',
-      ),
-    ).some(isVisible);
+      if (document.location.origin !== origin) {
+        return {
+          originMatches: false,
+          blocker: null,
+          qrRawPayload: null,
+          hasUsername: false,
+          hasPassword: false,
+          hasOtp: false,
+          hasNextOrSubmit: false,
+        };
+      }
 
-    const hasPasskey = Array.from(
-      document.querySelectorAll('input[autocomplete~="webauthn" i],[data-webauthn]'),
-    ).some(isVisible);
+      const hasCaptcha = Array.from(
+        document.querySelectorAll(
+          'iframe[src*="captcha" i],iframe[src*="turnstile" i],[data-sitekey],#captchaimg',
+        ),
+      ).some(isVisible);
 
-    const qrEl = Array.from(
-      document.querySelectorAll(
-        '[data-qr-url],[data-qr-payload],img[alt*="qr" i],canvas[aria-label*="qr" i],svg[aria-label*="qr" i]',
-      ),
-    ).find(isVisible);
-    const qrRawPayload = qrEl
-      ? qrEl.getAttribute("data-qr-url") ||
-        qrEl.getAttribute("data-qr-payload") ||
-        qrEl.closest("a")?.getAttribute("href") ||
-        null
-      : null;
-    let qrDataUrl: string | null = null;
-    if (qrEl) {
-      try {
-        if (qrEl instanceof HTMLCanvasElement) {
-          const url = qrEl.toDataURL("image/png");
-          if (url.length <= 65536) qrDataUrl = url;
-        } else if (qrEl instanceof HTMLImageElement && qrEl.src.startsWith("data:image/") && qrEl.src.length <= 65536) {
-          qrDataUrl = qrEl.src;
+      const hasPasskey = Array.from(
+        document.querySelectorAll('input[autocomplete~="webauthn" i],[data-webauthn]'),
+      ).some(isVisible);
+
+      const hasPasskeyFallback =
+        hasPasskey &&
+        Array.from(document.querySelectorAll('button,a,[role="button"],[role="link"]')).some((el) => {
+          if (!isVisible(el)) return false;
+          const text = (el.textContent ?? "").trim();
+          return /^(try another way|use (?:your )?password(?: instead)?|other ways to sign in|sign in with password)$/i.test(
+            text,
+          );
+        });
+
+      const qrEl = Array.from(
+        document.querySelectorAll(
+          '[data-qr-url],[data-qr-payload],img[alt*="qr" i],canvas[aria-label*="qr" i],svg[aria-label*="qr" i]',
+        ),
+      ).find(isVisible);
+      const qrRawPayload = qrEl
+        ? qrEl.getAttribute("data-qr-url") ||
+          qrEl.getAttribute("data-qr-payload") ||
+          qrEl.closest("a")?.getAttribute("href") ||
+          null
+        : null;
+      let qrDataUrl: string | null = null;
+      let qrPixels: { width: number; height: number; data: number[] } | null = null;
+      if (qrEl) {
+        try {
+          if (qrEl instanceof HTMLCanvasElement) {
+            const url = qrEl.toDataURL("image/png");
+            if (url.length <= 65536) qrDataUrl = url;
+            if (!qrRawPayload && qrEl.width > 0 && qrEl.height > 0 && qrEl.width <= 512 && qrEl.height <= 512) {
+              const ctx = qrEl.getContext("2d");
+              if (ctx) {
+                const imgData = ctx.getImageData(0, 0, qrEl.width, qrEl.height);
+                qrPixels = { width: qrEl.width, height: qrEl.height, data: Array.from(imgData.data) };
+              }
+            }
+          } else if (qrEl instanceof HTMLImageElement) {
+            if (qrEl.src.startsWith("data:image/") && qrEl.src.length <= 65536) {
+              qrDataUrl = qrEl.src;
+            }
+            if (!qrRawPayload && qrEl.complete && qrEl.naturalWidth > 0 && qrEl.naturalHeight > 0) {
+              const w = Math.min(qrEl.naturalWidth, 512);
+              const h = Math.min(qrEl.naturalHeight, 512);
+              const offscreen = document.createElement("canvas");
+              offscreen.width = w;
+              offscreen.height = h;
+              const ctx = offscreen.getContext("2d");
+              if (ctx) {
+                ctx.drawImage(qrEl, 0, 0, w, h);
+                const imgData = ctx.getImageData(0, 0, w, h);
+                qrPixels = { width: w, height: h, data: Array.from(imgData.data) };
+              }
+            }
+          }
+        } catch {
+          // Ignore tainted canvas errors cleanly.
         }
-      } catch {
-        // Ignore tainted canvas errors cleanly.
       }
-    }
 
-    const bodyText = (document.body?.innerText ?? "").slice(0, 4000);
-    const pushEl = Array.from(
-      document.querySelectorAll("[data-push-approval],[data-push-number],[data-challenge-number]"),
-    ).find(isVisible);
-    const hasPush =
-      Boolean(pushEl) ||
-      /approve\s+(?:this\s+)?sign[\s-]?in\s+on\s+your|check\s+your\s+(?:phone|authenticator\s+app)\s+to\s+approve|push\s+notification\s+sent/i.test(
-        bodyText,
-      );
-    let pushNumber: string | null = null;
-    if (hasPush) {
-      const attrNum =
-        pushEl?.getAttribute("data-push-number") ?? pushEl?.getAttribute("data-challenge-number") ?? null;
-      if (attrNum && /^\d{1,4}$/.test(attrNum.trim())) {
-        pushNumber = attrNum.trim();
-      } else {
-        const matchNum = /(?:tap|enter|match|number)\s+(?:the\s+number\s+)?(\d{2,3})\b/i.exec(bodyText);
-        if (matchNum?.[1]) pushNumber = matchNum[1];
+      const bodyText = (document.body?.innerText ?? "").slice(0, 4000);
+      const pushEl = Array.from(
+        document.querySelectorAll("[data-push-approval],[data-push-number],[data-challenge-number]"),
+      ).find(isVisible);
+      const hasPush =
+        Boolean(pushEl) ||
+        /approve\s+(?:this\s+)?sign[\s-]?in\s+on\s+your|check\s+your\s+(?:phone|authenticator\s+app)\s+to\s+approve|push\s+notification\s+sent/i.test(
+          bodyText,
+        );
+      let pushNumber: string | null = null;
+      if (hasPush) {
+        const attrNum =
+          pushEl?.getAttribute("data-push-number") ?? pushEl?.getAttribute("data-challenge-number") ?? null;
+        if (attrNum && /^\d{1,4}$/.test(attrNum.trim())) {
+          pushNumber = attrNum.trim();
+        } else {
+          const matchNum = /(?:tap|enter|match|number)\s+(?:the\s+number\s+)?(\d{2,3})\b/i.exec(bodyText);
+          if (matchNum?.[1]) pushNumber = matchNum[1];
+        }
       }
-    }
 
-    const hasOtp = Array.from(
-      document.querySelectorAll(
-        'input[autocomplete~="one-time-code" i],input[name*="otp" i],input[name*="totp" i],input[inputmode="numeric"][maxlength="6"]',
-      ),
-    ).some(isVisible);
+      const hasOtp = Array.from(
+        document.querySelectorAll(
+          'input[autocomplete~="one-time-code" i],input[name*="otp" i],input[name*="totp" i],input[inputmode="numeric"][maxlength="6"]',
+        ),
+      ).some(isVisible);
 
-    const hasUsername = Array.from(
-      document.querySelectorAll(
-        'input[autocomplete~="username" i],input[type="email"],input[name*="email" i],input[name*="user" i]',
-      ),
-    ).some((el) => isVisible(el) && el instanceof HTMLInputElement && !el.disabled && !el.readOnly);
+      const hasUsername = Array.from(
+        document.querySelectorAll(
+          'input[autocomplete~="username" i],input[type="email"],input[name*="email" i],input[name*="user" i]',
+        ),
+      ).some((el) => isVisible(el) && el instanceof HTMLInputElement && !el.disabled && !el.readOnly);
 
-    const hasPassword = Array.from(
-      document.querySelectorAll('input[type="password"],input[autocomplete="current-password" i]'),
-    ).some((el) => isVisible(el) && el instanceof HTMLInputElement && !el.disabled && !el.readOnly);
+      const hasPassword = Array.from(
+        document.querySelectorAll('input[type="password"],input[autocomplete="current-password" i]'),
+      ).some((el) => isVisible(el) && el instanceof HTMLInputElement && !el.disabled && !el.readOnly);
 
-    const hasNextOrSubmit = Array.from(
-      document.querySelectorAll('button[type="submit"],input[type="submit"],button'),
-    ).some((el) => {
-      if (!isVisible(el)) return false;
-      if (el.matches(":disabled")) return false;
-      if (el instanceof HTMLInputElement && el.type === "submit") return true;
-      if (el instanceof HTMLButtonElement && el.type === "submit") return true;
-      const text = (el.textContent ?? "").trim();
-      return /^(next|continue|sign in|log in|verify|submit)$/i.test(text);
-    });
+      const hasAccountChooser =
+        /accountchooser/i.test(document.location.pathname) ||
+        Array.from(document.querySelectorAll("[data-identifier],[data-email],[data-authuser]")).some(isVisible);
 
-    const blocker = hasCaptcha
-      ? "captcha_required"
-      : hasPasskey
-        ? "passkey_required"
-        : qrEl
-          ? "qr_required"
-          : hasPush
-            ? "push_approval_required"
-            : hasOtp && !hasPassword
-              ? "otp_required"
-              : null;
+      const ssoOptions: string[] = [];
+      const seenSso = new Set<string>();
+      for (const el of Array.from(document.querySelectorAll('button,a,[role="button"],[role="link"]'))) {
+        if (!isVisible(el)) continue;
+        const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+        if (
+          text.length > 0 &&
+          text.length <= 48 &&
+          /^(continue|sign in|log in)\s+with\s+(google|microsoft|github|apple|sso|okta|entra)/i.test(text) &&
+          !seenSso.has(text.toLowerCase())
+        ) {
+          seenSso.add(text.toLowerCase());
+          ssoOptions.push(text);
+          if (ssoOptions.length >= 6) break;
+        }
+      }
 
-    return {
-      originMatches: true,
-      blocker,
-      qrRawPayload,
-      qrDataUrl,
-      pushNumber,
-      hasUsername,
-      hasPassword,
-      hasOtp,
-      hasNextOrSubmit,
-    };
-  }, expectedOrigin);
+      const hasNextOrSubmit = Array.from(
+        document.querySelectorAll('button[type="submit"],input[type="submit"],button'),
+      ).some((el) => {
+        if (!isVisible(el)) return false;
+        if (el.matches(":disabled")) return false;
+        if (el instanceof HTMLInputElement && el.type === "submit") return true;
+        if (el instanceof HTMLButtonElement && el.type === "submit") return true;
+        const text = (el.textContent ?? "").trim();
+        return /^(next|continue|sign in|log in|verify|submit)$/i.test(text);
+      });
+
+      const blocker = hasCaptcha
+        ? "captcha_required"
+        : hasPasskey
+          ? "passkey_required"
+          : qrEl
+            ? "qr_required"
+            : hasPush
+              ? "push_approval_required"
+              : hasOtp && !hasPassword
+                ? "otp_required"
+                : null;
+
+      return {
+        originMatches: true,
+        blocker,
+        qrRawPayload,
+        qrDataUrl,
+        qrPixels,
+        pushNumber,
+        hasUsername,
+        hasPassword,
+        hasOtp,
+        hasNextOrSubmit,
+        hasAccountChooser,
+        ssoOptions,
+        hasPasskeyFallback,
+      };
+    },
+    expectedOrigin,
+  );
+
+  // Pixel-level local QR decode fallback when DOM attributes lacked a URL/payload.
+  let decodedQrPayload = raw.qrRawPayload;
+  if (!decodedQrPayload && raw.qrPixels) {
+    decodedQrPayload = decodeQrFromRgba(raw.qrPixels.data, raw.qrPixels.width, raw.qrPixels.height);
+  }
+
+  return {
+    originMatches: raw.originMatches,
+    blocker: raw.blocker,
+    qrRawPayload: decodedQrPayload,
+    qrDataUrl: raw.qrDataUrl,
+    pushNumber: raw.pushNumber,
+    hasUsername: raw.hasUsername,
+    hasPassword: raw.hasPassword,
+    hasOtp: raw.hasOtp,
+    hasNextOrSubmit: raw.hasNextOrSubmit,
+    hasAccountChooser: raw.hasAccountChooser,
+    ssoOptions: raw.ssoOptions,
+    hasPasskeyFallback: raw.hasPasskeyFallback,
+  };
 }
 
 /**
@@ -1134,7 +1247,7 @@ export async function executeHeuristicSignIn(params: {
     };
   }
 
-  const wall = await detectAuthWallHeuristics(page, expectedOrigin);
+  let wall = await detectAuthWallHeuristics(page, expectedOrigin);
   if (!wall.originMatches) {
     return {
       status: "blocked",
@@ -1143,6 +1256,132 @@ export async function executeHeuristicSignIn(params: {
       summary: "Document origin changed during sign-in inspection.",
       next_action: "Open Take Over to verify the page.",
       takeover_url: takeoverUrl,
+    };
+  }
+
+  // Handle IdP account-chooser screens (e.g. Google /v3/signin/accountchooser) before touching the 1-try breaker.
+  if (!wall.hasUsername && !wall.hasPassword && !wall.blocker && wall.hasAccountChooser) {
+    const chooserClick = await page
+      .evaluate(
+        ({ origin, targetEmail }: { origin: string; targetEmail: string }) => {
+          if (document.location.origin !== origin) return "origin_mismatch";
+          const isVisible = (el: Element | null): el is HTMLElement => {
+            if (!(el instanceof HTMLElement)) return false;
+            if (!el.getClientRects().length) return false;
+            const style = getComputedStyle(el);
+            return style.visibility !== "hidden" && style.display !== "none";
+          };
+          const normalized = targetEmail.trim().toLowerCase();
+          if (normalized) {
+            const directCard = Array.from(
+              document.querySelectorAll("[data-identifier],[data-email]"),
+            ).find((el) => {
+              if (!isVisible(el)) return false;
+              const attr = (
+                el.getAttribute("data-identifier") ||
+                el.getAttribute("data-email") ||
+                ""
+              )
+                .trim()
+                .toLowerCase();
+              return attr === normalized;
+            });
+            if (directCard && directCard instanceof HTMLElement) {
+              directCard.click();
+              return "clicked_account";
+            }
+            const textCard = Array.from(
+              document.querySelectorAll('li [role="link"],li button,[role="listitem"],[data-authuser]'),
+            ).find(
+              (el) => isVisible(el) && (el.textContent ?? "").toLowerCase().includes(normalized),
+            );
+            if (textCard && textCard instanceof HTMLElement) {
+              textCard.click();
+              return "clicked_account";
+            }
+          }
+          const useAnother = Array.from(
+            document.querySelectorAll('li,[role="link"],button,a,[role="button"]'),
+          ).find((el) => {
+            if (!isVisible(el)) return false;
+            const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+            return /^use another account$/i.test(text);
+          });
+          if (useAnother && useAnother instanceof HTMLElement) {
+            useAnother.click();
+            return "clicked_use_another";
+          }
+          return "none";
+        },
+        { origin: expectedOrigin, targetEmail: binding.username ?? "" },
+      )
+      .catch(() => "none");
+
+    if (chooserClick === "clicked_account" || chooserClick === "clicked_use_another") {
+      await Promise.race([
+        page
+          .locator('input[type="password"],input[type="email"],input[autocomplete~="username" i],input[autocomplete~="one-time-code" i]')
+          .first()
+          .waitFor({ state: "visible", timeout: 4000 })
+          .catch(() => undefined),
+        page.waitForURL((u) => u.origin !== expectedOrigin, { timeout: 4000 }).catch(() => undefined),
+      ]);
+      const nextOrigin = (() => {
+        try {
+          return parseCanonicalOrigin(page.url());
+        } catch {
+          return null;
+        }
+      })();
+      if (nextOrigin && nextOrigin !== expectedOrigin) {
+        const settled = await detectAuthWallHeuristics(page, nextOrigin).catch(() => null);
+        if (
+          settled &&
+          settled.originMatches &&
+          !settled.hasPassword &&
+          !settled.hasUsername &&
+          !settled.hasOtp &&
+          settled.blocker === null
+        ) {
+          circuitBreaker.reset(profileId, expectedOrigin);
+          return {
+            status: "signed_in",
+            challenge_id: null,
+            origin: nextOrigin,
+            summary: `Selected saved account ${binding.descriptor.label} on account chooser.`,
+            next_action: "Continue using read_page or interact on the signed-in session.",
+            takeover_url: takeoverUrl,
+          };
+        }
+      }
+      wall = await detectAuthWallHeuristics(page, expectedOrigin);
+      if (!wall.originMatches) {
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin: expectedOrigin,
+          summary: "Account chooser redirected to a different sign-in wall.",
+          next_action: "Inspect the current page with read_page or complete sign-in via Take Over.",
+          takeover_url: takeoverUrl,
+        };
+      }
+    }
+  }
+
+  // Avoid tripping the 1-try circuit breaker when no login input fields or blockers exist on the page.
+  if (!wall.blocker && !wall.hasUsername && !wall.hasPassword) {
+    return {
+      status: "blocked",
+      challenge_id: null,
+      origin: expectedOrigin,
+      summary: wall.ssoOptions?.length
+        ? `No password form detected; SSO options available (${wall.ssoOptions.join(", ")}).`
+        : "No compatible sign-in form fields detected on this page.",
+      next_action: wall.ssoOptions?.length
+        ? "Click an approved SSO option via interact or sign in via Take Over."
+        : "Navigate to the sign-in form or sign in manually via Take Over.",
+      takeover_url: takeoverUrl,
+      ...(wall.ssoOptions?.length ? { sso_options: wall.ssoOptions } : {}),
     };
   }
 
@@ -1162,9 +1401,15 @@ export async function executeHeuristicSignIn(params: {
         status: "passkey_required",
         challenge_id: null,
         origin: expectedOrigin,
-        summary: "Passkey / WebAuthn prompt detected on sign-in wall.",
-        next_action: "Complete the passkey verification on device via Take Over.",
+        summary: activeWall.hasPasskeyFallback
+          ? 'Passkey / WebAuthn prompt detected ("Try another way" password fallback is available).'
+          : "Passkey / WebAuthn prompt detected on sign-in wall.",
+        next_action: activeWall.hasPasskeyFallback
+          ? 'Click "Try another way" to switch to password sign-in, or complete passkey verification via Take Over.'
+          : "Complete the passkey verification on device via Take Over.",
         takeover_url: takeoverUrl,
+        ...(activeWall.hasPasskeyFallback ? { passkey_fallback_available: true } : {}),
+        ...(activeWall.ssoOptions?.length ? { sso_options: activeWall.ssoOptions } : {}),
       };
     }
     if (activeWall.blocker === "qr_required") {

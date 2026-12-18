@@ -17,6 +17,8 @@ import type {
   PresetSelection,
 } from "../types";
 
+declare const __HANSONHUB_VERSION__: string | undefined;
+
 const CLOUD_ENVIRONMENTS: Record<CloudEnvKey, { url: string; publishableKey: string }> = {
   prod: {
     url: "https://apunsfabsndizoedcbuv.supabase.co",
@@ -809,7 +811,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       status: {
         connected: false,
         mode: "cloud",
-        version: "0.1.0-beta.12",
+        version: typeof __HANSONHUB_VERSION__ === "string" ? __HANSONHUB_VERSION__ : "0.1.0",
         endpoint: "https://relay.hansonhub.dev/mcp",
         paused: false,
         telemetryEnabled: true,
@@ -1203,7 +1205,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       status: {
         connected: portalNodes.some((node) => node.status === "online"),
         mode: "cloud",
-        version: "0.1.0-beta.13",
+        version: typeof __HANSONHUB_VERSION__ === "string" ? __HANSONHUB_VERSION__ : "0.1.0",
         endpoint: "https://relay.hansonhub.dev/mcp",
         paused: account.nodes_paused === true,
         telemetryEnabled: account.telemetry_enabled !== false,

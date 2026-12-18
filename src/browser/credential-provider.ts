@@ -1,12 +1,12 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { z } from "zod";
-import { parseCanonicalOrigin, type VaultAccountDescriptor } from "../contracts";
+import { parseCanonicalOrigin, type DetectedVaultSummary, type VaultAccountDescriptor } from "../contracts";
 
 const name = z.string().regex(/^[a-zA-Z0-9_-]+$/);
 const lookup = z.array(z.union([z.string().min(1), z.number().int().nonnegative()])).max(24);
@@ -764,6 +764,8 @@ export interface ResolvedVaultBinding {
   descriptor: VaultAccountDescriptor;
   /** Content-derived fingerprint binding operator consent to this exact credential definition. */
   fingerprint?: string;
+  /** True when the operator must explicitly confirm destination in 1 tap before filling (even under Allow). */
+  requiresConfirmation?: boolean;
   kind: "login" | "secret";
   origin: string;
   username: string | null;
@@ -778,6 +780,42 @@ export interface ResolvedVaultBinding {
   accountSelector?: string;
   loginUrl?: string;
   sources: CredentialProvider[];
+}
+
+const GOOGLE_IDP_ORIGIN = "https://accounts.google.com";
+
+/**
+ * Resolve trusted first-party Identity Provider origins for well-known multi-host app suites
+ * (e.g. photos.google.com -> accounts.google.com). Returned bindings always retain their real
+ * IdP origin so sign-in execution still enforces exact document.location.origin equality.
+ */
+export function resolveIdpOriginsForOrigin(canonicalOrigin: string): string[] {
+  try {
+    const parsed = new URL(canonicalOrigin);
+    if (parsed.protocol !== "https:" || parsed.port !== "") return [];
+    const host = parsed.hostname.toLowerCase();
+    if (host === "google.com" || (host.endsWith(".google.com") && host !== "accounts.google.com")) {
+      return [GOOGLE_IDP_ORIGIN];
+    }
+    if (
+      host === "microsoft.com" ||
+      host.endsWith(".microsoft.com") ||
+      host.endsWith(".office.com") ||
+      host.endsWith(".office365.com") ||
+      (host.endsWith(".live.com") && host !== "login.live.com")
+    ) {
+      return ["https://login.microsoftonline.com", "https://login.live.com"];
+    }
+    if (host === "yahoo.com" || (host.endsWith(".yahoo.com") && host !== "login.yahoo.com")) {
+      return ["https://login.yahoo.com"];
+    }
+    if (host === "icloud.com" || host.endsWith(".icloud.com") || host.endsWith(".apple.com")) {
+      return ["https://idmsa.apple.com"];
+    }
+  } catch {
+    // Ignore malformed origins.
+  }
+  return [];
 }
 
 function computeStableHandle(
@@ -813,23 +851,51 @@ function loadOriginBoundEntries(
     return [];
   }
 
+  const idpOrigins = resolveIdpOriginsForOrigin(canonicalOrigin);
   const results: ResolvedVaultBinding[] = [];
   const seenHandles = new Set<string>();
   const duplicateHandles = new Set<string>();
+  const explicitGoogleUserKeys = new Set<string>();
   try {
     const raw = readFileSync(path.join(home, "credential-providers.json"), "utf8");
     const data = config.parse(JSON.parse(raw));
 
+    // Track explicit heuristic/form Google bindings so legacy flow:"google" entries do not collide as duplicates.
     for (const entry of data.logins) {
       if (entry.profile !== profile || entry.flow === "google") continue;
-      const entryUrl = entry.flow === "form" ? entry.loginUrl : entry.origin;
+      try {
+        const entryOrigin = parseCanonicalOrigin(entry.flow === "form" ? entry.loginUrl : entry.origin);
+        if (entryOrigin === GOOGLE_IDP_ORIGIN) {
+          explicitGoogleUserKeys.add(`${entry.username.toLowerCase()}\0${entry.passwordKey}`);
+        }
+      } catch {
+        // Ignore invalid origin.
+      }
+    }
+
+    for (const entry of data.logins) {
+      if (entry.profile !== profile) continue;
+      if (
+        entry.flow === "google" &&
+        explicitGoogleUserKeys.has(`${entry.username.toLowerCase()}\0${entry.passwordKey}`)
+      ) {
+        continue;
+      }
+      const entryUrl =
+        entry.flow === "google"
+          ? GOOGLE_IDP_ORIGIN
+          : entry.flow === "form"
+            ? entry.loginUrl
+            : entry.origin;
       let entryOrigin: string;
       try {
         entryOrigin = parseCanonicalOrigin(entryUrl);
       } catch {
         continue;
       }
-      if (entryOrigin !== canonicalOrigin) continue;
+      const isDirectMatch = entryOrigin === canonicalOrigin;
+      const isIdpMatch = !isDirectMatch && idpOrigins.includes(entryOrigin);
+      if (!isDirectMatch && !isIdpMatch) continue;
 
       const requested =
         entry.providers && entry.providers.length > 0
@@ -846,7 +912,7 @@ function loadOriginBoundEntries(
 
       const handle =
         entry.handle ??
-        computeStableHandle("login", primaryName, canonicalOrigin, [
+        computeStableHandle("login", primaryName, entryOrigin, [
           entry.username,
           entry.passwordKey,
           entry.projectId,
@@ -862,13 +928,13 @@ function loadOriginBoundEntries(
 
       const fingerprint = computeBindingFingerprint([
         "login",
-        canonicalOrigin,
+        entryOrigin,
         primaryName,
         handle,
         entry.username,
         entry.passwordKey,
-        entry.totpKey,
-        entry.loginUrl,
+        entry.flow === "google" ? undefined : entry.totpKey,
+        entry.flow === "google" ? undefined : entry.loginUrl,
         entry.projectId,
         entry.environment,
         entry.folder,
@@ -880,17 +946,18 @@ function loadOriginBoundEntries(
         vault: primaryName,
         label: entry.label ?? `${entry.username} (${primaryName})`,
         username: entry.username,
-        origin: canonicalOrigin,
+        origin: entryOrigin,
         kind: "login",
+        ...(isIdpMatch ? { scope: "idp_bound" as const } : {}),
       };
       results.push({
         descriptor,
         fingerprint,
         kind: "login",
-        origin: canonicalOrigin,
+        origin: entryOrigin,
         username: entry.username,
         secretKey: entry.passwordKey,
-        totpKey: entry.totpKey,
+        totpKey: entry.flow === "google" ? undefined : entry.totpKey,
         ...(entry.flow === "form"
           ? {
               usernameSelector: entry.usernameSelector,
@@ -901,9 +968,11 @@ function loadOriginBoundEntries(
               accountSelector: entry.accountSelector,
               loginUrl: entry.loginUrl,
             }
-          : {
-              loginUrl: entry.loginUrl,
-            }),
+          : entry.flow === "heuristic"
+            ? {
+                loginUrl: entry.loginUrl,
+              }
+            : {}),
         sources,
       });
     }
@@ -1008,7 +1077,421 @@ export function listVaultAccounts(
     username: item.descriptor.username,
     origin: item.descriptor.origin,
     kind: item.descriptor.kind,
+    ...(item.descriptor.scope ? { scope: item.descriptor.scope } : {}),
+    ...(item.descriptor.requires_confirmation ? { requires_confirmation: true } : {}),
   }));
+}
+
+const SAFE_VAULT_KEY_NAME = /^[a-zA-Z0-9_.-]{1,128}$/;
+
+/**
+ * List ONLY non-secret key names from a configured HansOnHub-scoped Infisical folder.
+ * Secret values returned by the CLI are discarded immediately in-process and never leave the host.
+ */
+async function listScopedInfisicalFolderKeys(
+  source: Extract<CredentialProvider, { kind: "cli" }>,
+  scope: z.infer<typeof infisicalScopeSchema>,
+): Promise<string[]> {
+  try {
+    const args = [
+      "secrets",
+      "--output=json",
+      "--projectId",
+      scope.projectId,
+      "--env",
+      scope.environment,
+      "--path",
+      scope.folder,
+    ];
+    const { stdout } = await promisify(execFile)(source.executable, args, {
+      env: buildVaultSubprocessEnv(source),
+      timeout: 4_000,
+      windowsHide: true,
+      maxBuffer: 262_144,
+      shell: false,
+    });
+    const parsed = JSON.parse(stdout) as unknown;
+    const rows = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === "object" && Array.isArray((parsed as { secrets?: unknown }).secrets)
+        ? ((parsed as { secrets: unknown[] }).secrets)
+        : [];
+    const keys: string[] = [];
+    const seen = new Set<string>();
+    for (const row of rows) {
+      if (!row || typeof row !== "object") continue;
+      const key = (row as Record<string, unknown>).secretKey ?? (row as Record<string, unknown>).key;
+      if (typeof key === "string" && SAFE_VAULT_KEY_NAME.test(key) && !seen.has(key)) {
+        seen.add(key);
+        keys.push(key);
+      }
+    }
+    return keys;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Load non-secret vault-folder bindings for a configured HansOnHub Infisical folder.
+ * Every returned binding forces 1-tap destination confirmation (`requiresConfirmation: true`).
+ */
+async function loadScopedVaultFolderBindings(
+  home: string,
+  originInput: string,
+  vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
+): Promise<ResolvedVaultBinding[]> {
+  let canonicalOrigin: string;
+  try {
+    canonicalOrigin = parseCanonicalOrigin(originInput);
+  } catch {
+    return [];
+  }
+  let data: z.infer<typeof config>;
+  try {
+    data = config.parse(JSON.parse(readFileSync(path.join(home, "credential-providers.json"), "utf8")));
+  } catch {
+    return [];
+  }
+  if (!data.infisicalScope) return [];
+  const disabledVaultIds = new Set(
+    (vaultControls ?? []).filter((v) => v.enabled === false).map((v) => v.id.toLowerCase()),
+  );
+  if (disabledVaultIds.has("infisical")) return [];
+
+  const infisicalEntry = Object.entries(data.providers).find(
+    ([providerName, src]) =>
+      !disabledVaultIds.has(providerName.toLowerCase()) &&
+      src.kind === "cli" &&
+      isInfisicalProvider(providerName, src),
+  );
+  if (!infisicalEntry || infisicalEntry[1].kind !== "cli") return [];
+
+  const [providerName, rawSource] = infisicalEntry;
+  const scopedSource = applyInfisicalScopeToSource(rawSource, data.infisicalScope, {});
+  const keys = await listScopedInfisicalFolderKeys(rawSource, data.infisicalScope);
+  return keys.map((secretKey) => {
+    const handle = computeStableHandle("secret", providerName, data.infisicalScope!.folder, [
+      "vault_folder",
+      secretKey,
+      data.infisicalScope!.projectId,
+      data.infisicalScope!.environment,
+    ]);
+    const fingerprint = computeBindingFingerprint([
+      "vault_folder",
+      canonicalOrigin,
+      providerName,
+      handle,
+      secretKey,
+      data.infisicalScope!.projectId,
+      data.infisicalScope!.environment,
+      data.infisicalScope!.folder,
+      JSON.stringify([scopedSource]),
+    ]);
+    const descriptor: VaultAccountDescriptor = {
+      account_handle: handle,
+      vault: providerName,
+      label: `${secretKey} (${data.infisicalScope!.folder})`,
+      username: null,
+      origin: canonicalOrigin,
+      kind: "secret",
+      scope: "vault_folder",
+      requires_confirmation: true,
+    };
+    return {
+      descriptor,
+      fingerprint,
+      requiresConfirmation: true,
+      kind: "secret",
+      origin: canonicalOrigin,
+      username: null,
+      secretKey,
+      sources: [scopedSource],
+    };
+  });
+}
+
+/**
+ * List all non-secret descriptors for `(profile, origin)`: origin-bound accounts/secrets,
+ * trusted first-party IdP accounts (e.g. photos.google.com -> accounts.google.com), and
+ * non-secret key names from a configured HansOnHub vault folder (with mandatory 1-tap confirmation).
+ */
+export async function listVaultAccountsAsync(
+  home: string,
+  profile: string,
+  origin: string,
+  vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
+): Promise<VaultAccountDescriptor[]> {
+  const bound = listVaultAccounts(home, profile, origin, vaultControls);
+  const folderBindings = await loadScopedVaultFolderBindings(home, origin, vaultControls);
+  if (folderBindings.length === 0) return bound;
+  const seenHandles = new Set(bound.map((item) => item.account_handle));
+  const extra = folderBindings
+    .map((item) => item.descriptor)
+    .filter((item) => !seenHandles.has(item.account_handle));
+  return [...bound, ...extra];
+}
+
+/**
+ * Resolve a vault handle from origin-bound, IdP-bound, or scoped vault-folder descriptors.
+ */
+export async function resolveVaultBindingByHandleAsync(
+  home: string,
+  profile: string,
+  origin: string,
+  handle: string,
+  kind: "login" | "secret",
+  vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
+): Promise<ResolvedVaultBinding | null> {
+  const direct = resolveVaultBindingByHandle(home, profile, origin, handle, kind, vaultControls);
+  if (direct) return direct;
+  if (kind === "secret") {
+    const folderBindings = await loadScopedVaultFolderBindings(home, origin, vaultControls);
+    return folderBindings.find((item) => item.descriptor.account_handle === handle) ?? null;
+  }
+  return null;
+}
+
+export interface PortalVaultKeyDescriptor {
+  vault: string;
+  key: string;
+  folder?: string;
+  boundOrigins: string[];
+}
+
+/**
+ * Return non-secret key names configured locally or inside the HansOnHub Infisical folder
+ * for the Portal key-name picker UI. Never returns raw secret values.
+ */
+export async function listVaultKeyNamesForPortal(home: string): Promise<PortalVaultKeyDescriptor[]> {
+  const result = new Map<string, PortalVaultKeyDescriptor>();
+  let data: z.infer<typeof config>;
+  try {
+    data = config.parse(JSON.parse(readFileSync(path.join(home, "credential-providers.json"), "utf8")));
+  } catch {
+    return [];
+  }
+
+  const recordKey = (vault: string, key: string, origin?: string, folder?: string) => {
+    const id = `${vault}\0${key}`;
+    const existing = result.get(id);
+    if (existing) {
+      if (origin && !existing.boundOrigins.includes(origin)) existing.boundOrigins.push(origin);
+      return;
+    }
+    result.set(id, {
+      vault,
+      key,
+      ...(folder ? { folder } : {}),
+      boundOrigins: origin ? [origin] : [],
+    });
+  };
+
+  for (const login of data.logins) {
+    const vault = login.provider ?? login.providers?.[0] ?? data.providerOrder?.[0] ?? "vault";
+    const origin =
+      login.flow === "google"
+        ? GOOGLE_IDP_ORIGIN
+        : login.flow === "form"
+          ? parseCanonicalOrigin(login.loginUrl)
+          : parseCanonicalOrigin(login.origin);
+    recordKey(vault, login.passwordKey, origin, login.folder ?? data.infisicalScope?.folder);
+  }
+  for (const secret of data.secrets ?? []) {
+    const vault = secret.provider ?? secret.providers?.[0] ?? data.providerOrder?.[0] ?? "vault";
+    recordKey(vault, secret.secretKey, parseCanonicalOrigin(secret.origin), secret.folder ?? data.infisicalScope?.folder);
+  }
+
+  if (data.infisicalScope) {
+    const infisicalEntry = Object.entries(data.providers).find(
+      ([providerName, src]) => src.kind === "cli" && isInfisicalProvider(providerName, src),
+    );
+    if (infisicalEntry && infisicalEntry[1].kind === "cli") {
+      const folderKeys = await listScopedInfisicalFolderKeys(infisicalEntry[1], data.infisicalScope);
+      for (const key of folderKeys) {
+        recordKey(infisicalEntry[0], key, undefined, data.infisicalScope.folder);
+      }
+    }
+  }
+  return Array.from(result.values());
+}
+
+/**
+ * Inspect honest local readiness of built-in and custom vaults without blocking on network calls.
+ * Distinguishes `not_installed`, `needs_setup`, and `ready` (with mapped account counts).
+ */
+export function inspectVaultHealth(home: string): DetectedVaultSummary[] {
+  const detectedMap = new Map(detectInstalledVaultProviders().map((item) => [item.id, item]));
+  let parsedConfig: z.infer<typeof config> | null = null;
+  try {
+    const filePath = path.join(home, "credential-providers.json");
+    if (existsSync(filePath)) {
+      parsedConfig = config.parse(JSON.parse(readFileSync(filePath, "utf8")));
+    }
+  } catch {
+    parsedConfig = null;
+  }
+
+  const countMappingsForProvider = (providerNames: Set<string>): number => {
+    if (!parsedConfig) return 0;
+    let count = 0;
+    for (const login of parsedConfig.logins) {
+      const names = login.providers ?? (login.provider ? [login.provider] : (parsedConfig.providerOrder ?? []));
+      if (names.some((n) => providerNames.has(n))) count += 1;
+    }
+    for (const secret of parsedConfig.secrets ?? []) {
+      const names = secret.providers ?? (secret.provider ? [secret.provider] : (parsedConfig.providerOrder ?? []));
+      if (names.some((n) => providerNames.has(n))) count += 1;
+    }
+    return count;
+  };
+
+  const presetSummaries: DetectedVaultSummary[] = [];
+  const matchedConfigProviders = new Set<string>();
+
+  for (const presetId of ["infisical", "1password", "bitwarden", "keepassxc"] as const) {
+    const meta = VAULT_PRESETS[presetId];
+    const detected = detectedMap.get(presetId);
+    const matchingNames = new Set<string>();
+    if (parsedConfig) {
+      for (const [providerName, src] of Object.entries(parsedConfig.providers)) {
+        const base = path.basename(src.executable).toLowerCase();
+        if (
+          providerName.toLowerCase() === presetId ||
+          (src.kind === "cli" && meta.binaryNames.includes(base))
+        ) {
+          matchingNames.add(providerName);
+          matchedConfigProviders.add(providerName);
+        }
+      }
+    }
+
+    const installed = Boolean(detected) || matchingNames.size > 0;
+    const mappedCount = countMappingsForProvider(matchingNames);
+    const hasInfisicalScope =
+      presetId === "infisical"
+        ? Boolean(
+            parsedConfig?.infisicalScope ||
+              Array.from(matchingNames).some((name) => {
+                const src = parsedConfig?.providers[name];
+                return src ? hasScopedInfisicalBinding(src, parsedConfig?.infisicalScope, {}) : false;
+              }) ||
+              mappedCount > 0,
+          )
+        : true;
+    const configured = matchingNames.size > 0 && hasInfisicalScope;
+    const state = !installed
+      ? "not_installed"
+      : configured && (mappedCount > 0 || (presetId === "infisical" && Boolean(parsedConfig?.infisicalScope)))
+        ? "ready"
+        : "needs_setup";
+    const setupHint =
+      state === "needs_setup"
+        ? presetId === "infisical"
+          ? "Run hansonhub doctor --fix and set infisicalScope in credential-providers.json"
+          : "Run hansonhub doctor --fix or bind an account in credential-providers.json"
+        : undefined;
+
+    presetSummaries.push({
+      id: presetId,
+      label: meta.label,
+      installed,
+      state,
+      configured,
+      mappedCount,
+      ...(setupHint ? { setupHint } : {}),
+    });
+  }
+
+  // Surface configured custom CLI/MCP vaults (e.g. local-vault via Executor) honestly.
+  if (parsedConfig) {
+    for (const [providerName, src] of Object.entries(parsedConfig.providers)) {
+      if (matchedConfigProviders.has(providerName)) continue;
+      const installed = existsSync(src.executable);
+      const mappedCount = countMappingsForProvider(new Set([providerName]));
+      const state = !installed ? "not_installed" : mappedCount > 0 ? "ready" : "needs_setup";
+      presetSummaries.push({
+        id: providerName,
+        label: providerName,
+        installed,
+        state,
+        configured: true,
+        mappedCount,
+        custom: true,
+      });
+    }
+  }
+
+  return presetSummaries;
+}
+
+export interface EnsureVaultConfigResult {
+  changed: boolean;
+  addedProviders: string[];
+  existingProviders: string[];
+  configPath: string;
+}
+
+/**
+ * Non-destructively scaffold or add detected local vault CLI providers into `credential-providers.json`.
+ * Never overwrites existing custom providers, `infisicalScope`, logins, or secrets.
+ */
+export function ensureVaultProviderConfig(home: string): EnsureVaultConfigResult {
+  const configPath = path.join(home, "credential-providers.json");
+  const detected = detectInstalledVaultProviders().filter((item) => item.id !== "keepassxc");
+
+  let existing: z.infer<typeof config> | null = null;
+  if (existsSync(configPath)) {
+    try {
+      existing = config.parse(JSON.parse(readFileSync(configPath, "utf8")));
+    } catch {
+      // Do not clobber a manually edited file that failed validation.
+      return { changed: false, addedProviders: [], existingProviders: [], configPath };
+    }
+  }
+
+  if (!existing && detected.length === 0) {
+    return { changed: false, addedProviders: [], existingProviders: [], configPath };
+  }
+
+  const next: z.infer<typeof config> = existing
+    ? {
+        ...existing,
+        providers: { ...existing.providers },
+        logins: [...existing.logins],
+        ...(existing.secrets ? { secrets: [...existing.secrets] } : {}),
+      }
+    : {
+        providers: {},
+        providerOrder: [],
+        logins: [],
+      };
+
+  const existingProviders = Object.keys(next.providers);
+  const addedProviders: string[] = [];
+
+  for (const item of detected) {
+    const alreadyConfigured = Object.entries(next.providers).some(
+      ([providerName, src]) =>
+        providerName.toLowerCase() === item.id ||
+        (src.kind === "cli" &&
+          VAULT_PRESETS[item.id].binaryNames.includes(path.basename(src.executable).toLowerCase())),
+    );
+    if (alreadyConfigured) continue;
+    next.providers[item.id] = item.provider;
+    addedProviders.push(item.id);
+    if (next.providerOrder && !next.providerOrder.includes(item.id)) {
+      next.providerOrder.push(item.id);
+    }
+  }
+
+  if (addedProviders.length === 0) {
+    return { changed: false, addedProviders: [], existingProviders, configPath };
+  }
+
+  mkdirSync(home, { recursive: true });
+  writeFileSync(configPath, `${JSON.stringify(next, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  return { changed: true, addedProviders, existingProviders, configPath };
 }
 
 /**
