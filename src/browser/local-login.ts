@@ -622,13 +622,18 @@ export async function detectAuthWallHeuristics(
       ).some((el) => {
         if (!isVisible(el)) return false;
         if (el.hasAttribute("data-webauthn")) return true;
-        // Conditional WebAuthn mediation on an ordinary email/username input (e.g. Google's
-        // `autocomplete="username webauthn"`) is optional autofill, not a mandatory passkey wall.
+        // Conditional WebAuthn mediation on an ordinary email/username/password input (e.g. Google's
+        // `autocomplete="username webauthn"` or `current-password webauthn`) is optional autofill,
+        // not a mandatory passkey wall.
         if (el instanceof HTMLInputElement) {
           const tokens = (el.getAttribute("autocomplete") ?? "").toLowerCase().split(/\s+/);
-          const isConditionalUsernameField =
-            el.type === "email" || tokens.includes("username") || tokens.includes("email");
-          if (isConditionalUsernameField && !el.disabled && !el.readOnly) {
+          const isConditionalCredentialField =
+            el.type === "email" ||
+            el.type === "password" ||
+            tokens.includes("username") ||
+            tokens.includes("email") ||
+            tokens.includes("current-password");
+          if (isConditionalCredentialField && !el.disabled && !el.readOnly) {
             return false;
           }
         }
@@ -768,7 +773,7 @@ export async function detectAuthWallHeuristics(
 
       const blocker = hasCaptcha
         ? "captcha_required"
-        : hasPasskey
+        : hasPasskey && !hasPassword
           ? "passkey_required"
           : qrEl
             ? "qr_required"
@@ -1901,6 +1906,20 @@ export async function executeHeuristicSignIn(params: {
       takeover_url: takeoverUrl,
     };
   }
+
+  // Allow brief navigation/SPA transition after submitting credentials before inspecting postWall.
+  const preSubmitUrl = page.url();
+  await Promise.race([
+    page.waitForURL((u) => u.href !== preSubmitUrl, { timeout: 3500 }).catch(() => undefined),
+    page
+      .locator(
+        'input[autocomplete~="one-time-code" i],[data-push-approval],[data-challenge-number],iframe[src*="captcha" i]',
+      )
+      .first()
+      .waitFor({ state: "visible", timeout: 3500 })
+      .catch(() => undefined),
+    new Promise((resolve) => setTimeout(resolve, 1200)),
+  ]);
 
   // Post-submit verification: route QR/push/CAPTCHA/passkey/OTP blockers and only reset breaker on verified auth.
   const postWall = await detectAuthWallHeuristics(page, expectedOrigin).catch(() => null);
