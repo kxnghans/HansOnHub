@@ -35,6 +35,7 @@ export function clientOverridesFor(c: Controls, id: string, now = Date.now()) {
   return [
     ...(c.advanced.includes(id) ? ["advanced"] : []),
     ...(c.clients?.[id]?.disabled ? ["disabled"] : []),
+    ...(c.clients?.[id]?.write === false ? ["write"] : []),
     ...c.grants
       .filter((g) => g.clientId === id && g.remaining > 0 && Date.parse(g.until) > now)
       .map((g) => "grant:" + g.profileId),

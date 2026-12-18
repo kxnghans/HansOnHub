@@ -5,6 +5,7 @@ import { clientOverridesFor } from "../utils/access";
 import { PortalModal } from "./Modals";
 import { PortalIcon } from "./Icons";
 import { OverrideBadge } from "./OverrideBadge";
+import { SegmentedControl } from "./SegmentedControl";
 import type { Scope } from "./ScopePicker";
 
 type Props = Pick<PortalSnapshot, "clients" | "nodes" | "policies" | "profiles" | "status"> & {
@@ -17,6 +18,7 @@ type Props = Pick<PortalSnapshot, "clients" | "nodes" | "policies" | "profiles" 
   onTogglePause?: () => void;
   onToggleClientAdvanced?: (nodeId: string, clientId: string, nextAdvanced: boolean) => void;
   onToggleClientEnabled?: (nodeId: string, clientId: string, nextEnabled: boolean) => void;
+  onSetClientWrite?: (nodeId: string, clientId: string, writeOff: boolean) => void;
 };
 
 export function AgentAccess({
@@ -34,6 +36,7 @@ export function AgentAccess({
   onTogglePause,
   onToggleClientAdvanced,
   onToggleClientEnabled,
+  onSetClientWrite,
 }: Props) {
   const [open, setOpen] = useState(!!focusClient);
   const active = getActiveHubClients(clients, selection.node);
@@ -192,6 +195,24 @@ export function AgentAccess({
                     <span>{!controls ? "Unknown" : isAdvanced ? "On" : "Off"}</span>
                   )}
                 </div>
+                {onSetClientWrite && c.nodeId && (
+                  <div className="line-row">
+                    <span>Write</span>
+                    <SegmentedControl
+                      ariaLabel={`Write override for ${c.name}`}
+                      role="radiogroup"
+                      size="sm"
+                      equalWidth
+                      disabled={busy || !controls}
+                      value={controls?.clients?.[c.id]?.write === false ? "off" : "inherit"}
+                      onChange={(next) => onSetClientWrite(c.nodeId!, c.id, next === "off")}
+                      options={[
+                        { value: "inherit", label: "Inherit", tone: "accent" },
+                        { value: "off", label: "Off", tone: "deny" },
+                      ]}
+                    />
+                  </div>
+                )}
                 <div className="line-row">
                   Effective access{" "}
                   <span>

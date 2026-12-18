@@ -214,6 +214,19 @@ export function ScopedControls({
     setDraft({ [clientNodeId]: nextState });
   };
 
+  // Client-level Write override: Off makes the client read-only; Inherit drops the override.
+  const handleSetClientWrite = (clientNodeId: string, clientId: string, writeOff: boolean) => {
+    const state = states[clientNodeId];
+    if (!state) return;
+    const nextState = structuredClone(state);
+    const clientsMap = (nextState.controls.clients ??= {});
+    const entry = (clientsMap[clientId] ??= {});
+    if (writeOff) entry.write = false;
+    else delete entry.write;
+    if (Object.keys(entry).length === 0) delete clientsMap[clientId];
+    setDraft({ [clientNodeId]: nextState });
+  };
+
   const handleToggleClientEnabled = (clientNodeId: string, clientId: string, nextEnabled: boolean) => {
     const state = states[clientNodeId];
     if (!state) return;
@@ -399,6 +412,7 @@ export function ScopedControls({
           onTogglePause,
           onToggleClientAdvanced: handleToggleClientAdvanced,
           onToggleClientEnabled: handleToggleClientEnabled,
+          onSetClientWrite: handleSetClientWrite,
         }}
       />
 
