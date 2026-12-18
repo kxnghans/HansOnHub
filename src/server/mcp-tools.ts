@@ -1344,6 +1344,53 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     }
   ));
 
+  // Policy-guarded profile browser restart/visibility switch (sole-holder only)
+  catalog.set("restart_profile", server.registerTool(
+    "restart_profile",
+    {
+      title: "Restart Profile Browser",
+      description:
+        "Restart, stop, or switch a managed profile browser between headed (visible) and headless (background) mode when this client is the sole active holder (no other clients, queued ops, or operator tabs) and Hub Controls permit it.",
+      inputSchema: {
+        profile: SafeIdentifierSchema.optional(),
+        profileId: SafeIdentifierSchema.optional(),
+        mode: z.enum(["headed", "headless", "restart", "stop"]).optional(),
+      },
+    },
+    async (args) => {
+      const targetProfile = (args.profile ?? args.profileId ?? "").trim();
+      try {
+        if (!targetProfile) {
+          throw new HansonError("VALIDATION_ERROR", "profile is required");
+        }
+        const { profile } = assertProfileVisible(targetProfile, false);
+        if (!browser.restartProfileForClient) {
+          throw new HansonError("INTERNAL_ERROR", "Profile restart is unavailable on this runtime");
+        }
+        const mode = args.mode ?? "restart";
+        const result = await browser.restartProfileForClient(clientId, profile.id, { mode });
+        store.appendAudit({
+          clientId,
+          profileId: profile.id,
+          action: "mcp.restart_profile",
+          origin: null,
+          decision: "allow",
+          reasonCode: result.mode.toUpperCase(),
+        });
+        return jsonTextResult(result);
+      } catch (err) {
+        return handleToolError({
+          err,
+          store,
+          clientId,
+          profileId: targetProfile || null,
+          action: "mcp.restart_profile",
+          origin: null,
+        });
+      }
+    }
+  ));
+
   // Origin-bound Agent Secrets & Sign-in tools (beta.13/beta.14)
   catalog.set("list_vault_accounts", server.registerTool(
     "list_vault_accounts",

@@ -140,6 +140,8 @@ export interface AgentAuthBlockerPayload {
   sso_options?: string[];
   /** True when a Passkey/WebAuthn prompt also offers a visible "Try another way" / password fallback. */
   passkey_fallback_available?: boolean;
+  /** True when the IdP rejected automated sign-in due to headless browser detection. */
+  headless_rejected?: boolean;
 }
 
 export interface AgentSecretsPolicyDecision {

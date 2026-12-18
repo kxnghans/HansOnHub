@@ -1471,6 +1471,7 @@ export async function executeHeuristicSignIn(params: {
         summary: "Identity provider rejected automated sign-in (headless/browser security check).",
         next_action: "Relaunch this profile in headed mode or complete sign-in via Take Over.",
         takeover_url: takeoverUrl,
+        headless_rejected: true,
       };
     }
     return {
@@ -1791,6 +1792,8 @@ export async function executeHeuristicSignIn(params: {
         const step1Blocker = buildBlockerOutcome(step1Post);
         if (step1Blocker) return step1Blocker;
         if (step1Post.hasHeadlessRejection) {
+          // No password was submitted; clear the 1-try reservation so an automatic headed step-up can run once.
+          circuitBreaker.reset(profileId, expectedOrigin);
           return {
             status: "blocked",
             challenge_id: null,
@@ -1798,6 +1801,7 @@ export async function executeHeuristicSignIn(params: {
             summary: "Identity provider rejected automated sign-in (headless/browser security check).",
             next_action: "Relaunch this profile in headed mode or complete sign-in via Take Over.",
             takeover_url: takeoverUrl,
+            headless_rejected: true,
           };
         }
       }
