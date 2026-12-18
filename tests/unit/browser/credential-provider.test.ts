@@ -127,3 +127,73 @@ test("Google checks account and challenge before reading, then rechecks the same
     expect(reads).toBe(2);
   } finally { await browser.close(); }
 }, 60000);
+
+test("localLogin completes 2-step login walls and fills configured local TOTP codes without leaking on CAPTCHA", async () => {
+  const browser = await launchFixtureBrowser();
+  try {
+    const page = await browser.newPage();
+    let step: "user" | "pass" | "otp" | "done" | "captcha" = "user";
+    let capturedUser = "";
+    let capturedPass = "";
+    let capturedOtp = "";
+    await page.route("**/*", route => {
+      const url = new URL(route.request().url());
+      if (url.pathname === "/next") step = "pass";
+      else if (url.pathname === "/auth") step = "otp";
+      else if (url.pathname === "/verify") step = "done";
+      let body = '<form action="/next"><input id="email"><button id="nextBtn" type="submit">Next</button></form>';
+      if (step === "pass") {
+        body = '<form action="/auth"><input id="password" type="password"><button id="submitBtn" type="submit">Sign in</button></form>';
+      } else if (step === "otp") {
+        body = '<form action="/verify"><input id="otp" autocomplete="one-time-code"><button id="submitBtn" type="submit">Verify</button></form>';
+      } else if (step === "done") {
+        body = '<div id="account">operator@example.test</div>';
+      } else if (step === "captcha") {
+        body = '<form action="/next"><input id="email"><div data-sitekey="abc"></div><button id="nextBtn" type="submit">Next</button></form>';
+      }
+      return route.fulfill({ contentType: "text/html", body });
+    });
+
+    const site = {
+      profile: "work",
+      loginUrl: "https://login.example.test/start",
+      projectId: "00000000-0000-4000-8000-000000000001",
+      environment: "prod",
+      folder: "/",
+      usernameKey: "USER",
+      passwordKey: "PASS",
+      totpKey: "OTP",
+      usernameSelector: "#email",
+      passwordSelector: "#password",
+      nextSelector: "#nextBtn",
+      submitSelector: "#submitBtn",
+      totpSelector: "#otp",
+      accountSelector: "#account",
+      unattended: true,
+    };
+    const vault = {
+      async read(_s: typeof site, k: string) {
+        if (k === "USER") { capturedUser = "operator@example.test"; return capturedUser; }
+        if (k === "PASS") { capturedPass = "s3cr3t-pass"; return capturedPass; }
+        throw new Error("unexpected key");
+      },
+      async readTotp(_s: typeof site, k: string) {
+        if (k === "OTP") { capturedOtp = "654321"; return capturedOtp; }
+        return undefined;
+      },
+    };
+
+    expect(await localLogin(page, site, true, vault)).toBe(true);
+    expect(capturedUser).toBe("operator@example.test");
+    expect(capturedPass).toBe("s3cr3t-pass");
+    expect(capturedOtp).toBe("654321");
+
+    // CAPTCHA wall still fails closed before reading credentials.
+    step = "captcha";
+    capturedPass = "";
+    expect(await localLogin(page, site, true, vault)).toBe(false);
+    expect(capturedPass).toBe("");
+  } finally {
+    await browser.close();
+  }
+}, 60000);

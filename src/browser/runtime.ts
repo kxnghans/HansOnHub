@@ -168,6 +168,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     await this.takeoverSessions.stop(id);
   }
 
+  public hasActiveTakeover(): boolean {
+    return this.takeoverSessions.hasAnyActive();
+  }
+
   public async autofill(id:string,origin:string) {
     const site=loginSite(this.homeDir,id,origin);
     const page=this.launcher.getAttachedHandle(id)?.context.pages().at(-1);

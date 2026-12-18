@@ -30,6 +30,8 @@ export interface VaultPresetMetadata {
   label: string;
   binaryNames: readonly string[];
   defaultArgs: (options?: VaultPresetOptions) => string[];
+  /** Optional CLI argument template that returns a 6-8 digit TOTP one-time code. */
+  totpArgs?: (options?: VaultPresetOptions) => string[];
   valuePath: Array<string | number>;
 }
 
@@ -80,6 +82,7 @@ export const VAULT_PRESETS: Readonly<Record<VaultPresetId, VaultPresetMetadata>>
     label: "1Password",
     binaryNames: process.platform === "win32" ? ["op.exe", "op"] : ["op"],
     defaultArgs: () => ["read", "$key", "--no-newline"],
+    totpArgs: () => ["item", "get", "$key", "--otp"],
     valuePath: [],
   },
   bitwarden: {
@@ -87,6 +90,7 @@ export const VAULT_PRESETS: Readonly<Record<VaultPresetId, VaultPresetMetadata>>
     label: "Bitwarden",
     binaryNames: process.platform === "win32" ? ["bw.exe", "bw"] : ["bw"],
     defaultArgs: () => ["get", "password", "$key"],
+    totpArgs: () => ["get", "totp", "$key"],
     valuePath: [],
   },
   keepassxc: {
@@ -118,6 +122,23 @@ export function buildVaultPresetProvider(
     kind: "cli",
     executable: path.resolve(executablePath),
     args: meta.defaultArgs(options),
+    checks: [],
+    valuePath: meta.valuePath,
+  });
+}
+
+/** Build a TOTP-fetching `CredentialProvider` for built-in presets that support one-time codes (`op`, `bw`). */
+export function buildVaultTotpProvider(
+  presetId: VaultPresetId,
+  executablePath: string,
+  options?: VaultPresetOptions,
+): CredentialProvider | null {
+  const meta = VAULT_PRESETS[presetId];
+  if (!meta.totpArgs) return null;
+  return provider.parse({
+    kind: "cli",
+    executable: path.resolve(executablePath),
+    args: meta.totpArgs(options),
     checks: [],
     valuePath: meta.valuePath,
   });
@@ -210,7 +231,10 @@ const formLoginSchema = bindingBase
     usernameSelector: z.string().min(1),
     passwordSelector: z.string().min(1),
     accountSelector: z.string().min(1),
+    nextSelector: z.string().min(1).optional(),
     submitSelector: z.string().min(1).optional(),
+    totpKey: z.string().min(1).max(512).regex(/^[^-\s\0][^\r\n\0]*$/).optional(),
+    totpSelector: z.string().min(1).optional(),
     unattended: z.boolean().default(false),
   })
   .strict();
@@ -324,6 +348,50 @@ export async function readCredentialFromProviders(
     const value = await readCredential(source, key);
     if (value !== undefined) {
       return value;
+    }
+  }
+  return undefined;
+}
+
+const TOTP_CODE_PATTERN = /^\d{6,8}$/;
+
+function deriveTotpProvider(source: CredentialProvider): CredentialProvider | null {
+  if (source.kind !== "cli") return null;
+  // Respect an explicitly configured TOTP command (`--otp` / `get totp`) as-is.
+  if (source.args.includes("--otp") || (source.args.includes("get") && source.args.includes("totp"))) {
+    return source;
+  }
+  const base = path.basename(source.executable).toLowerCase();
+  if (base === "op" || base === "op.exe") {
+    return buildVaultTotpProvider("1password", source.executable);
+  }
+  if (base === "bw" || base === "bw.exe") {
+    return buildVaultTotpProvider("bitwarden", source.executable);
+  }
+  return null;
+}
+
+/**
+ * Fetch a 6-8 digit TOTP one-time code from a local CLI vault (`op item get <key> --otp`
+ * or `bw get totp <key>`). Rejects any non-numeric output so prompts or errors are never filled.
+ */
+export async function readTotpCode(source: CredentialProvider, key: string): Promise<string | undefined> {
+  const totpSource = deriveTotpProvider(source);
+  if (!totpSource) return undefined;
+  const raw = await readCredential(totpSource, key);
+  const cleaned = raw?.replace(/\s+/g, "");
+  return cleaned && TOTP_CODE_PATTERN.test(cleaned) ? cleaned : undefined;
+}
+
+/** Query bundled local vault providers in order for a valid 6-8 digit TOTP code. */
+export async function readTotpFromProviders(
+  sources: readonly CredentialProvider[],
+  key: string,
+): Promise<string | undefined> {
+  for (const source of sources) {
+    const code = await readTotpCode(source, key);
+    if (code !== undefined) {
+      return code;
     }
   }
   return undefined;

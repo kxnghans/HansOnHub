@@ -47,7 +47,9 @@ import {
   serveDashboardStatic,
 } from "./http.ts";
 import { createMcpHttpHandler, type McpHttpHandler } from "./mcp-http.ts";
+import { IdleAutoUpdater } from "./idle-updater.ts";
 import { IdleRssWatchdog } from "./watchdog.ts";
+import type { UpdateCheckResult } from "../cli/update.ts";
 
 export const DAEMON_VERSION: string = packageJson.version;
 export const DEFAULT_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -76,6 +78,12 @@ export interface DaemonServerOptions {
   rssWatchdogThresholdBytes?: number;
   rssWatchdogIntervalMs?: number;
   getRssBytes?: () => number;
+  enableAutoUpdater?: boolean;
+  autoUpdateInstall?: boolean;
+  autoUpdateIntervalMs?: number;
+  autoUpdateInitialDelayMs?: number;
+  checkForUpdatesImpl?: () => Promise<UpdateCheckResult>;
+  installUpdateImpl?: (latestVersion: string) => Promise<boolean>;
   pruneIntervalMs?: number;
 }
 
@@ -166,6 +174,7 @@ export class DaemonServer implements IDaemonServer {
   private relayClient: NodeRelayClient | null = null;
   private cloudSyncCoordinator: CloudSyncCoordinator | null = null;
   private rssWatchdog: IdleRssWatchdog | null = null;
+  private idleUpdater: IdleAutoUpdater | null = null;
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
   private readonly keepAwake = new KeepAwakeController();
   private inFlightRequests = 0;
@@ -173,6 +182,12 @@ export class DaemonServer implements IDaemonServer {
   private readonly rssWatchdogThresholdBytes?: number;
   private readonly rssWatchdogIntervalMs?: number;
   private readonly getRssBytes?: () => number;
+  private readonly enableAutoUpdater: boolean;
+  private readonly autoUpdateInstall: boolean;
+  private readonly autoUpdateIntervalMs?: number;
+  private readonly autoUpdateInitialDelayMs?: number;
+  private readonly checkForUpdatesImpl?: () => Promise<UpdateCheckResult>;
+  private readonly installUpdateImpl?: (latestVersion: string) => Promise<boolean>;
   private readonly pruneIntervalMs: number;
   private stoppingPromise: Promise<void> | null = null;
 
@@ -222,6 +237,15 @@ export class DaemonServer implements IDaemonServer {
     this.rssWatchdogThresholdBytes = options.rssWatchdogThresholdBytes;
     this.rssWatchdogIntervalMs = options.rssWatchdogIntervalMs;
     this.getRssBytes = options.getRssBytes;
+    // Skip outbound update checks on ephemeral port 0 (test daemons) unless explicitly enabled.
+    this.enableAutoUpdater = options.enableAutoUpdater ?? this.configuredPort !== 0;
+    const rawAutoInstall = (effectiveEnv.HANSONHUB_AUTO_UPDATE ?? "").trim().toLowerCase();
+    this.autoUpdateInstall =
+      options.autoUpdateInstall ?? (rawAutoInstall === "1" || rawAutoInstall === "true");
+    this.autoUpdateIntervalMs = options.autoUpdateIntervalMs;
+    this.autoUpdateInitialDelayMs = options.autoUpdateInitialDelayMs;
+    this.checkForUpdatesImpl = options.checkForUpdatesImpl;
+    this.installUpdateImpl = options.installUpdateImpl;
     this.pruneIntervalMs = Math.max(10, Math.floor(options.pruneIntervalMs ?? DEFAULT_PRUNE_INTERVAL_MS));
     this.adminToken = ensureAdminToken(this.homeDir, options.adminToken);
   }
@@ -461,6 +485,7 @@ export class DaemonServer implements IDaemonServer {
       browser: this.browser,
       getRelayStatus: () => this.getRelayStatus(),
       getKeepAwakeStatus: () => this.keepAwake.getStatus(),
+      getUpdateStatus: () => this.idleUpdater?.getStatus() ?? null,
       onKeepAwakeChange: () => {
         this.syncKeepAwake();
       },
@@ -500,6 +525,29 @@ export class DaemonServer implements IDaemonServer {
       this.rssWatchdog.start();
     }
 
+    if (this.enableAutoUpdater) {
+      this.idleUpdater = new IdleAutoUpdater({
+        currentVersion: this.version,
+        autoInstall: this.autoUpdateInstall,
+        checkIntervalMs: this.autoUpdateIntervalMs,
+        initialDelayMs: this.autoUpdateInitialDelayMs,
+        checkImpl: this.checkForUpdatesImpl,
+        installImpl: this.installUpdateImpl,
+        isIdle: () => this.inFlightRequests === 0 && !(this.browser.hasActiveTakeover?.() ?? false),
+        onUpdateInstalled: async () => {
+          this.store.appendAudit({
+            action: "daemon.autoupdate.restart",
+            decision: "allow",
+            reasonCode: "IDLE_AUTO_UPDATE",
+          });
+          if (this.onRequestStopHook) {
+            await this.onRequestStopHook({ stopBrowsers: false, reason: "watchdog" });
+          }
+        },
+      });
+      this.idleUpdater.start();
+    }
+
     writeDaemonState(this.homeDir, {
       pid: process.pid,
       host: this.host,
@@ -525,6 +573,11 @@ export class DaemonServer implements IDaemonServer {
         if (this.rssWatchdog) {
           this.rssWatchdog.stop();
           this.rssWatchdog = null;
+        }
+
+        if (this.idleUpdater) {
+          this.idleUpdater.stop();
+          this.idleUpdater = null;
         }
 
         if (this.cloudSyncCoordinator) {

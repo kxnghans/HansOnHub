@@ -138,6 +138,15 @@ export class TakeoverSessionManager {
     return Boolean(session && !session.page.isClosed());
   }
 
+  public hasAnyActive(): boolean {
+    for (const profileId of this.sessions.keys()) {
+      if (this.isActive(profileId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   public isExpired(profileId: string): boolean {
     return this.expireIfIdle(profileId);
   }

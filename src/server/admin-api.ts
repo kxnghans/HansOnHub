@@ -3,6 +3,7 @@ import {parseCanonicalOrigin} from "../contracts";
 import {loginSite} from "../browser/local-login";
 import { controlsSchema, resolveControls } from "../contracts/controls";
 import { TakeoverInputEventSchema } from "../browser/takeover-session";
+import { VAULT_PRESETS, detectInstalledVaultProviders } from "../browser/credential-provider";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -36,6 +37,8 @@ import {
   getProfilesRootDir,
   type ApprovalStatus,
   type DaemonStatusResponse,
+  type DaemonUpdateStatus,
+  type DetectedVaultSummary,
   type IBrowserRuntime,
   type IStateStore,
   type KeepAwakeStatusSummary,
@@ -100,6 +103,7 @@ export interface AdminApiOptions {
   getCloudSyncStatus?: () => DaemonStatusResponse["cloudSync"];
   getRelayStatus?: () => RelayStatusSummary;
   getKeepAwakeStatus?: () => KeepAwakeStatusSummary;
+  getUpdateStatus?: () => DaemonUpdateStatus | null;
   onKeepAwakeChange?: () => void;
   onPauseChange?: () => void;
   onRequestStop: (options?: { stopBrowsers?: boolean }) => Promise<void>;
@@ -277,6 +281,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
     getRelayStatus,
     getCloudSyncStatus,
     getKeepAwakeStatus,
+    getUpdateStatus,
     onKeepAwakeChange,
     onPauseChange,
     onRequestStop,
@@ -446,6 +451,14 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const port = getPort();
 
         const settings = store.getSettings();
+        const detectedSet = new Set(detectInstalledVaultProviders().map((item) => item.id));
+        const detectedVaults: DetectedVaultSummary[] = (
+          ["infisical", "1password", "bitwarden", "keepassxc"] as const
+        ).map((id) => ({
+          id,
+          label: VAULT_PRESETS[id].label,
+          installed: detectedSet.has(id),
+        }));
         const status: DaemonStatusResponse & { onboarding: OnboardingConfigResponse } = {
           ok: true,
           version,
@@ -468,6 +481,8 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           ...(getKeepAwakeStatus ? { keepAwakeStatus: getKeepAwakeStatus() } : {}),
           cloudSync: getCloudSyncStatus?.() ?? null,
           relay: getRelayStatus ? getRelayStatus() : createDisabledRelayStatus(),
+          detectedVaults,
+          update: getUpdateStatus?.() ?? null,
           onboarding: buildOnboardingConfig({ host, port }),
         };
 
