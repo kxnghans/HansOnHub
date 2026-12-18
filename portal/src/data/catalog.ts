@@ -1,6 +1,6 @@
 /*
  * Canonical shared catalog for HansOnHub Control Portal:
- * launch commands, universal MCP setup, plan tiers, BYO tunnels, and preview samples.
+ * launch commands, universal MCP setup, plan tiers, Custom tunnels, and preview samples.
  */
 
 export const LAUNCH_COMMAND = "hansonhub login; hansonhub up";
@@ -72,7 +72,7 @@ export const RELAY_MAX=10;
 export const RELAY_HIGHLIGHTS = [
   `Up to ${RELAY_MAX} paired devices and 20 browser profiles`,
   "240 req/min fair-use hosted relay budget",
-  "Mobile approvals + local autofill · Pilot",
+  "Remote takeover & vault · Zero-tap + Remote view",
   "Synced metadata audit & usage charts",
 ] as const;
 

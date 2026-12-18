@@ -126,6 +126,28 @@ async function performOperatorBrowserSignIn(params: {
   }
 }
 
+/**
+ * Turn on Strict Mode (site opt-in allowlist) over the admin API. These scenarios assert default-deny
+ * isolation, which the opt-out default intentionally relaxes.
+ */
+async function enableStrictMode(port: number, adminToken: string): Promise<void> {
+  const url = `http://127.0.0.1:${port}/api/controls`;
+  const headers = { "X-HansonHub-Admin-Token": adminToken, "Content-Type": "application/json" };
+  const current = (await (await fetch(url, { headers })).json()) as {
+    revision: number;
+    controls: { hub: Record<string, unknown> } & Record<string, unknown>;
+  };
+  const res = await fetch(url, {
+    method: "PUT",
+    headers,
+    body: JSON.stringify({
+      revision: current.revision,
+      controls: { ...current.controls, hub: { ...current.controls.hub, strictMode: true } },
+    }),
+  });
+  if (!res.ok) throw new Error(`enableStrictMode failed: ${res.status}`);
+}
+
 describe("Phase 1 Local MVP End-to-End Proof", () => {
   const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "hanson-e2e-"));
   let sites: ControlledTestSites | null = null;
@@ -205,6 +227,7 @@ describe("Phase 1 Local MVP End-to-End Proof", () => {
 
       const health = await admin1.health();
       expect(health.ok).toBe(true);
+      await enableStrictMode(activeDaemon.daemon.port, activeDaemon.daemon.adminToken);
 
       // Verify Guest Dashboard serves over loopback with strict CSP.
       const dashRes = await fetch(`http://127.0.0.1:${activeDaemon.daemon.port}/`);
@@ -786,6 +809,7 @@ describe("Phase 1 Local MVP End-to-End Proof", () => {
           adminToken: spaDaemon.daemon.adminToken,
         });
 
+        await enableStrictMode(spaDaemon.daemon.port, spaDaemon.daemon.adminToken);
         // Wait until the daemon's NodeRelayClient reaches "connected".
         const deadline = Date.now() + 5_000;
         let status = await admin.status();

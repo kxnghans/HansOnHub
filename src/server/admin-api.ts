@@ -1,7 +1,8 @@
 import { discoverLocalProfiles } from "../browser/profile-discovery";
 import {parseCanonicalOrigin} from "../contracts";
 import {loginSite} from "../browser/local-login";
-import { controlsSchema } from "../contracts/controls";
+import { controlsSchema, resolveControls } from "../contracts/controls";
+import { TakeoverInputEventSchema } from "../browser/takeover-session";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -609,6 +610,38 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         });
       }
 
+      const remoteTakeoverMatch = /^\/api\/profiles\/([^/]+)\/takeover\/(frame|input|stop)$/.exec(pathname);
+      if (remoteTakeoverMatch) {
+        const rawProfileId = safeDecodePathParam(remoteTakeoverMatch[1], "profileId");
+        const takeoverOp = remoteTakeoverMatch[2];
+        const profileId = parseInput(SafeIdentifierSchema, rawProfileId);
+
+        if (takeoverOp === "frame" && method === "GET") {
+          if (!browser.getTakeoverFrame) {
+            throw new HansonError("BROWSER_UNAVAILABLE", "Remote takeover view unavailable.");
+          }
+          const frame = await browser.getTakeoverFrame(profileId);
+          if (!frame) {
+            throw new HansonError("BROWSER_UNAVAILABLE", "No active takeover session for this profile.");
+          }
+          return jsonResponse(frame);
+        }
+
+        if (takeoverOp === "input" && method === "POST") {
+          if (!browser.sendTakeoverInput) {
+            throw new HansonError("BROWSER_UNAVAILABLE", "Remote takeover input unavailable.");
+          }
+          const event = parseInput(TakeoverInputEventSchema, await readJsonBody(request));
+          const frame = await browser.sendTakeoverInput(profileId, event);
+          return jsonResponse({ ok: true, profileId, ...(frame ? { frame } : {}) });
+        }
+
+        if (takeoverOp === "stop" && method === "POST") {
+          await browser.stopTakeoverStream?.(profileId);
+          return jsonResponse({ ok: true, profileId });
+        }
+      }
+
       const profileActionMatch = /^\/api\/profiles\/([^/]+)\/(launch|stop|status|clear-cookies|takeover|resume|autofill)$/.exec(
         pathname
       );
@@ -619,14 +652,21 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
 
         if ((actionName === "takeover" || actionName === "resume" || actionName==="autofill") && method === "POST") {
           const input = parseInput(z.object({ confirm: z.boolean().optional(), pending: z.string().uuid().nullable().optional(),
-            origin: z.string().optional() }), await readJsonBody(request, {allowEmpty:true}));
+            origin: z.string().optional(), remote: z.boolean().optional() }), await readJsonBody(request, {allowEmpty:true}));
           const origin = input.origin ? parseCanonicalOrigin(input.origin) : undefined;
           const recoveryState = store.recovery?.state(profileId);
           const matchesPendingOrigin = Boolean(origin && recoveryState?.pending && recoveryState.origin === origin);
           const profileRec = store.getProfile(profileId);
+          const optOutAllowed = Boolean(
+            origin &&
+            !profileRec?.isProtected &&
+            store.controls &&
+            !resolveControls(store.controls.read().controls, { profileId, origin }).strictMode
+          );
           const hasMatchingPolicy = Boolean(
             origin &&
-            (profileRec?.browseMode === "open_browsing" ||
+            (optOutAllowed ||
+              profileRec?.browseMode === "open_browsing" ||
               store.listPolicies({ profileId, activeOnly: true }).some(
                 (p) => {
                   const active = store.getActivePolicy(p.clientId, profileId, origin);
@@ -645,14 +685,24 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           }
           return await lifecycleGate.runForProfile(profileId, async () => {
             if (!browser.takeOver || !browser.resumeProfile) throw new HansonError("BROWSER_UNAVAILABLE","Takeover unavailable.");
-            if (actionName === "takeover") await browser.takeOver(profileId, !!input.confirm, origin);
-            else if(actionName==="autofill"){
-              if(!origin || !browser.autofill)throw new HansonError("FORBIDDEN","Local sign-in unavailable");
-              await browser.autofill(profileId,origin);
+            let initialFrame: unknown;
+            if (actionName === "takeover") {
+              await browser.takeOver(profileId, !!input.confirm, origin, { remote: !!input.remote });
+              if (input.remote && browser.getTakeoverFrame) {
+                initialFrame = (await browser.getTakeoverFrame(profileId)) ?? null;
+              }
+            } else if (actionName === "autofill") {
+              if (!origin || !browser.autofill) throw new HansonError("FORBIDDEN", "Local sign-in unavailable");
+              await browser.autofill(profileId, origin);
+            } else {
+              await browser.resumeProfile(profileId, input.pending ?? null, origin);
             }
-            else await browser.resumeProfile(profileId, input.pending ?? null, origin);
-            store.appendAudit({ profileId,action:"admin.profile."+actionName,decision:"allow",reasonCode:"OK" });
-            return jsonResponse({profileId, paused: store.recovery?.state(profileId).paused ?? (actionName === "takeover")});
+            store.appendAudit({ profileId, action: "admin.profile." + actionName, decision: "allow", reasonCode: "OK" });
+            return jsonResponse({
+              profileId,
+              paused: store.recovery?.state(profileId).paused ?? (actionName === "takeover"),
+              ...(initialFrame !== undefined ? { frame: initialFrame } : {}),
+            });
           });
         }
 

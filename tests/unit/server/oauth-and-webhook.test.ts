@@ -90,6 +90,12 @@ describe("Trusted relay OAuth client handling (zero-trust default-deny)", () => 
     const homeDir = createTempDir("hanson-oauth-trust-");
     const store = new SqliteStateStore(path.join(homeDir, "state.db"));
     activeStores.push(store);
+    // Strict Mode enforces default-deny so newly provisioned OAuth clients see zero profiles until granted.
+    const strictCfg = store.controls.read();
+    store.controls.save(strictCfg.revision, {
+      ...strictCfg.controls,
+      hub: { ...strictCfg.controls.hub, strictMode: true },
+    });
     const policy = new PolicyEvaluator(store);
     const browser = new FakeBrowserRuntime(store, policy);
 
@@ -262,6 +268,12 @@ describe("Trusted relay OAuth client handling (zero-trust default-deny)", () => 
 
     const store = new SqliteStateStore(path.join(homeDir, "state.db"));
     activeStores.push(store);
+    // Strict Mode enforces default-deny so newly provisioned OAuth clients see zero profiles until granted.
+    const strictCfg = store.controls.read();
+    store.controls.save(strictCfg.revision, {
+      ...strictCfg.controls,
+      hub: { ...strictCfg.controls.hub, strictMode: true },
+    });
     const policy = new PolicyEvaluator(store);
     const browser = new FakeBrowserRuntime(store, policy);
 

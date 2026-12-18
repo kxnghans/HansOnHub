@@ -4,6 +4,7 @@ import { normalizeSiteOriginInput } from "../utils/workspace";
 import { deriveWildcardBaseOrigin } from "../utils/origin-scope";
 import { reviewSite, siteRules } from "../utils/site-policy";
 import { PortalModal } from "./Modals";
+import { SegmentedControl } from "./SegmentedControl";
 import { ScopePicker, Binary, globalScope, type Scope } from "./ScopePicker";
 export function AddSitePolicy({
   snapshot,
@@ -81,23 +82,12 @@ export function AddSitePolicy({
           />
         </label>
         {!review && <>
-        <div className="switch-set">
-          <button aria-pressed={!wild} onClick={() => setWild(false)}>
-            This site only
-          </button>
-          <button
-            disabled={!deriveWildcardBaseOrigin(exact)}
-            aria-pressed={wild}
-            onClick={() => setWild(true)}
-          >
-            Include subdomains · opt-in
-          </button>
-        </div>
+        <SegmentedControl ariaLabel="Site domain scope" role="radiogroup" display="text-only" size="sm" equalWidth value={wild ? "wildcard" : "exact"} onChange={(v) => setWild(v === "wildcard")} options={[{ value: "exact", label: "This site only", tone: "accent" }, { value: "wildcard", label: "Include subdomains", tone: "accent", disabled: !deriveWildcardBaseOrigin(exact) }]} />
         <strong>Scope</strong>
         <ScopePicker {...snapshot} value={scope} change={setScope} />
         </>}
         <Binary
-          label="Read & navigate"
+          label="Read"
           on={read}
           change={(v) => {
             setRead(v);
@@ -106,7 +96,7 @@ export function AddSitePolicy({
           }}
         />
         <Binary label="Write & submit" disabled={!read} on={write} change={setWrite} />
-        <Binary label="Files & staging" disabled={!read} on={files} change={setFiles} />
+        <Binary label="Files" disabled={!read} on={files} change={setFiles} />
         <section className="site-review">
           <h3>Review effective access</h3>
           <strong>{origin || "Enter an exact site"}</strong>

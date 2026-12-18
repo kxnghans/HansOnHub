@@ -276,11 +276,11 @@ describe("CLI reliability, token rotate, BYO tunnels, profile attach/clear-cooki
 
     // Local adapter wiring to required Control Portal endpoints.
     expect(localAdapterSrc).toContain("/api/pause");
-    expect(localAdapterSrc).toContain("/scope");
-    expect(localAdapterSrc).toContain("/api/policy-cascade");
+    expect(localAdapterSrc).toContain("/api/controls");
     expect(localAdapterSrc).toContain("/api/policy-proposals");
     expect(localAdapterSrc).toContain("/api/privacy/export");
-    expect(portalSrc).toContain("all_non_protected");
+    // Retired controls must stay out of the portal (opt-out + Strict Mode replace them).
+    expect(portalSrc).not.toContain("all_non_protected");
   });
 
   test("buildServicePlan includes explicit <UserId> in Windows LogonTrigger XML for non-elevated schtasks registration", () => {

@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import type { Page } from "playwright-core";
 import { z } from "zod";
 import { parseCanonicalOrigin } from "../contracts";
-import { mappedAccount, readCredential } from "./credential-provider";
+import { mappedAccount, readCredential, readCredentialFromProviders } from "./credential-provider";
 
 const key = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
 const pilot = z
@@ -25,9 +25,7 @@ const pilot = z
   })
   .strict();
 type FormBinding = Extract<NonNullable<ReturnType<typeof mappedAccount>>, { flow: "form" }>;
-type Site = z.infer<typeof pilot> | (FormBinding & {
-  unattended: false; submitSelector?: never;
-});
+type Site = z.infer<typeof pilot> | FormBinding;
 export interface LocalVault {
   read(site: Site, key: string): Promise<string>;
 }
@@ -36,7 +34,7 @@ export function loginSite(home: string, profile: string, origin?: string) {
   if (!origin?.startsWith("https://")) return;
   const mapped = mappedAccount(home, profile, origin);
   if (mapped?.flow === "form") {
-    return { ...mapped, unattended: false as const };
+    return mapped;
   }
   try {
     const site = pilot.parse(JSON.parse(readFileSync(path.join(home, "local-login.json"), "utf8")));
@@ -50,7 +48,9 @@ const localVault: LocalVault = {
   async read(site, key) {
     if ("source" in site) {
       if (key !== site.passwordKey) throw new Error("Unmapped credential");
-      const password = await readCredential(site.source, site.passwordKey);
+      const password = site.sources && site.sources.length > 0
+        ? await readCredentialFromProviders(site.sources, site.passwordKey)
+        : await readCredential(site.source, site.passwordKey);
       if (!password) throw new Error("Local sign-in unavailable");
       return password;
     }

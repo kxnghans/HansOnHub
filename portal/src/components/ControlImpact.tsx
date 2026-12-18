@@ -1,17 +1,40 @@
 import { useState } from "react";
-import type { Flags } from "../../../src/contracts/controls";
-import { resolveControls } from "../../../src/contracts/resolve-controls";
+import type { KeepAwakeMode, RunInBackgroundMode } from "../../../src/contracts/controls";
+import { resolveControls, type ResolvedControls } from "../../../src/contracts/resolve-controls";
 import type { PortalSnapshot, ControlState } from "../types";
 import { PortalModal } from "./Modals";
-import { matchesPolicyOrigin } from "../utils/origin-scope";
 
-export const labels = {
+type CanonicalControlKey =
+  | "autoLaunch"
+  | "strictMode"
+  | "read"
+  | "write"
+  | "files"
+  | "submitAndDelete"
+  | "allowAgentsToAddSites"
+  | "runInBackground";
+
+export const labels: Record<CanonicalControlKey, string> = {
   autoLaunch: "Auto-launch",
-  headlessMode: "Run in background",
-  groupSubdomains: "Group subdomains",
-  stagingEnabled: "File staging",
+  strictMode: "Strict mode",
+  read: "Read",
+  write: "Write",
+  files: "Files",
+  submitAndDelete: "Submit & delete",
+  allowAgentsToAddSites: "Allow agents to add sites",
+  runInBackground: "Run in background",
 };
-type Key = keyof Flags;
+
+export const activeControlKeys: ReadonlyArray<CanonicalControlKey> = [
+  "autoLaunch",
+  "strictMode",
+  "read",
+  "write",
+  "files",
+  "submitAndDelete",
+  "allowAgentsToAddSites",
+  "runInBackground",
+];
 
 type States = Record<string, ControlState>;
 type Props = Pick<
@@ -27,13 +50,29 @@ type Props = Pick<
   save: (next: States) => void;
 };
 
+function formatAwakeLabel(value: KeepAwakeMode) {
+  if (value === "running") return "While running";
+  if (value === "always") return "Always";
+  return "Off";
+}
+
+function formatRunInBackgroundLabel(value: RunInBackgroundMode) {
+  if (value === "auto") return "Auto";
+  if (value === "on") return "On";
+  return "Off";
+}
+
+function formatControlChange(key: CanonicalControlKey, resolved: ResolvedControls): string {
+  if (key === "runInBackground") {
+    return `${labels[key]} ${formatRunInBackgroundLabel(resolved.runInBackground)}`;
+  }
+  return `${labels[key]} ${resolved[key] ? "on" : "off"}`;
+}
+
 export function ControlImpact({
   nodes,
   profiles,
   clients,
-  policies,
-  cascadeRules,
-  status,
   draft,
   states,
   scope,
@@ -51,10 +90,18 @@ export function ControlImpact({
       for (const p of profiles.filter(
         (p) => p.nodeId === machine && excluded.includes(machine + ":" + p.id),
       )) {
-        const old = resolveControls(before, p.id);
-        const after = resolveControls(state.controls, p.id);
-        for (const k of Object.keys(labels) as Key[])
-          if (old[k] !== after[k]) (state.controls.profiles[p.id] ??= {})[k] = old[k];
+        const old = resolveControls(before, { profileId: p.id });
+        const after = resolveControls(state.controls, { profileId: p.id });
+        for (const k of activeControlKeys) {
+          if (old[k] !== after[k]) {
+            const target = (state.controls.profiles[p.id] ??= {});
+            if (k === "runInBackground") {
+              target.runInBackground = old.runInBackground;
+            } else {
+              target[k] = old[k];
+            }
+          }
+        }
       }
     }
     save(next);
@@ -80,12 +127,24 @@ export function ControlImpact({
                       before?.advanced.includes(c.id) !== state.controls.advanced.includes(c.id),
                   )
                   .map((c) => (
-                    <p key={c.id}>
+                    <p key={`adv-${c.id}`}>
                       {c.name} &middot; Advanced tools {state.controls.advanced.includes(c.id) ? "on" : "off"}
                     </p>
                   ))}
-                {before && resolveControls(before).awake !== resolveControls(state.controls).awake && (
-                  <p>Keep awake &middot; {resolveControls(state.controls).awake}</p>
+                {clients
+                  .filter(
+                    (c) =>
+                      c.nodeId === machine &&
+                      Boolean(before?.clients?.[c.id]?.disabled) !==
+                        Boolean(state.controls.clients?.[c.id]?.disabled),
+                  )
+                  .map((c) => (
+                    <p key={`toggle-${c.id}`}>
+                      {c.name} &middot; Access {state.controls.clients?.[c.id]?.disabled ? "paused" : "enabled"}
+                    </p>
+                  ))}
+                {before && resolveControls(before).keepAwake !== resolveControls(state.controls).keepAwake && (
+                  <p>Keep awake &middot; {formatAwakeLabel(resolveControls(state.controls).keepAwake)}</p>
                 )}
                 {before && JSON.stringify(before.grants) !== JSON.stringify(state.controls.grants) && (
                   <p>{grantText}</p>
@@ -93,20 +152,15 @@ export function ControlImpact({
                 {profiles
                   .filter((p) => p.nodeId === machine)
                   .map((p) => {
-                    const after = resolveControls(state.controls, p.id);
-                    const old = before && resolveControls(before, p.id);
-                    const changed = (Object.keys(labels) as Key[]).filter((k) => old?.[k] !== after[k]);
-                    const rules = policies.filter(
-                      (r) =>
-                        r.nodeId === machine &&
-                        r.profileId === p.id &&
-                        !r.revokedAt &&
-                        (!r.expiresAt || Date.parse(r.expiresAt) > Date.now()),
-                    );
+                    const after = resolveControls(state.controls, { profileId: p.id });
+                    const old = before && resolveControls(before, { profileId: p.id });
+                    const changed = activeControlKeys.filter((k) => old?.[k] !== after[k]);
                     if (
                       !changed.length &&
                       !p.isProtected &&
-                      (before?.advanced.join() !== state.controls.advanced.join() || !before?.profiles[p.id])
+                      (before?.advanced.join() !== state.controls.advanced.join() ||
+                        JSON.stringify(before?.clients ?? {}) !== JSON.stringify(state.controls.clients ?? {}) ||
+                        !before?.profiles[p.id])
                     )
                       return null;
                     return (
@@ -136,50 +190,8 @@ export function ControlImpact({
                           ? "Waiting for device"
                           : p.isProtected
                             ? "Protected"
-                            : changed.map((k) => labels[k] + (after[k] ? " on" : " off")).join(", ") ||
+                            : changed.map((k) => formatControlChange(k, after)).join(", ") ||
                               "Existing override retained"}
-                        {changed.includes("stagingEnabled") &&
-                          after.stagingEnabled &&
-                          rules.map((r) => (
-                            <p key={r.id}>
-                              {clients.find((c) => c.id === r.clientId && c.nodeId === machine)?.name ??
-                                r.clientId}{" "}
-                              &middot; {r.origin} &middot;{" "}
-                              {["upload", "download"]
-                                .map((action) => {
-                                  const matchingCascade = cascadeRules.filter(
-                                    (rule) =>
-                                      (!rule.nodeId || rule.nodeId === machine) &&
-                                      (!rule.profileId || rule.profileId === p.id) &&
-                                      (!rule.origin || rule.origin === r.origin || matchesPolicyOrigin(rule.origin, r.origin)) &&
-                                      (!rule.actionCategory || rule.actionCategory === action),
-                                  );
-                                  const blocked = matchingCascade.some((rule) => rule.tier === "block");
-                                  const asks = matchingCascade.some((rule) => rule.tier === "ask");
-                                  const tier =
-                                    r.actionRules?.[action] ??
-                                    (r.interactMode === "allow"
-                                      ? "auto"
-                                      : r.interactMode === "approve"
-                                        ? "ask"
-                                        : "block");
-                                  return (
-                                    action +
-                                    " " +
-                                    (status.paused ||
-                                    blocked ||
-                                    p.isProtected ||
-                                    !r.readAllowed ||
-                                    tier === "block"
-                                      ? "still blocked"
-                                      : asks || tier === "ask" || r.grantedBy === "agent"
-                                        ? "still asks"
-                                        : "newly allowed")
-                                  );
-                                })
-                                .join(", ")}
-                            </p>
-                          ))}
                       </div>
                     );
                   })}

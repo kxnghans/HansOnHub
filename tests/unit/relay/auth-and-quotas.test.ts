@@ -944,3 +944,163 @@ describe("tier-aware fair-use quotas in NodeRelayDO", () => {
     expect(pausedJson.error.message).toContain("paused");
   });
 });
+
+describe("Relay remote takeover Supabase user JWT auth", () => {
+  test("accepts valid owner Supabase JWT (200), rejects non-owner JWT (403) and invalid JWT (401)", async () => {
+    const supabaseUrl = "https://control.hansonhub.supabase.co";
+    const serviceRoleKey = "sb_secret_service_role_test_key_123456";
+    const validOwnerJwt = "sb_user_owner_jwt_token_valid_123";
+    const nonOwnerJwt = "sb_user_other_jwt_token_valid_456";
+    const invalidJwt = "sb_user_expired_or_invalid_jwt_789";
+    const daemonSecret = "node-daemon-relay-secret-abcdef1234567890";
+    const daemonSecretHash = await sha256Hex(daemonSecret);
+
+    const clockMs = 2_000_000;
+    const worker = createRelayWorker({
+      now: () => clockMs,
+      fetchImpl: async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const headers = new Headers(init?.headers);
+
+        if (url.endsWith("/rest/v1/rpc/verify_node_relay_token")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { p_node_id?: string; p_token_hash?: string };
+          const authorized = body.p_node_id === "node-takeover-1" && body.p_token_hash === daemonSecretHash;
+          return Response.json({ authorized, relay_tier: authorized ? "paid" : "free" });
+        }
+
+        if (url === `${supabaseUrl}/auth/v1/user`) {
+          const auth = headers.get("authorization");
+          if (headers.get("apikey") !== serviceRoleKey) {
+            return new Response(JSON.stringify({ message: "Invalid API key" }), { status: 401 });
+          }
+          if (auth === `Bearer ${validOwnerJwt}`) {
+            return Response.json({ id: "user-owner-1" });
+          }
+          if (auth === `Bearer ${nonOwnerJwt}`) {
+            return Response.json({ id: "user-other-2" });
+          }
+          return new Response(JSON.stringify({ message: "Invalid JWT" }), { status: 401 });
+        }
+
+        if (url.startsWith(`${supabaseUrl}/rest/v1/nodes?`)) {
+          if (
+            headers.get("apikey") !== serviceRoleKey ||
+            headers.get("authorization") !== `Bearer ${serviceRoleKey}`
+          ) {
+            return new Response(JSON.stringify({ message: "Unauthorized" }), { status: 401 });
+          }
+          const parsed = new URL(url);
+          if (
+            parsed.searchParams.get("id") === "eq.node-takeover-1" &&
+            parsed.searchParams.get("user_id") === "eq.user-owner-1"
+          ) {
+            return Response.json([{ id: "node-takeover-1", relay_tier: "paid" }]);
+          }
+          return Response.json([]);
+        }
+
+        return new Response("unexpected url: " + url, { status: 500 });
+      },
+    });
+
+    const { env, getDO } = createMultiTenantHarness({
+      supabaseUrl,
+      serviceRoleKey,
+      now: () => clockMs,
+    });
+
+    // Connect daemon socket to node-takeover-1 so NodeRelayDO can handle takeover_request
+    const connectRes = await worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-takeover-1/connect", {
+        method: "GET",
+        headers: {
+          Upgrade: "websocket",
+          [RELAY_SECRET_HEADER]: daemonSecret,
+        },
+      }),
+      env
+    );
+    expect(connectRes.status).toBe(200);
+    const harness = getDO("node-takeover-1");
+    const serverSocket = harness.serverSockets[0]!;
+    expect(serverSocket).toBeDefined();
+
+    // 1. Valid owner Supabase JWT -> 200 with CORS headers
+    const takeoverPromise = worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-takeover-1/takeover", {
+        method: "POST",
+        headers: {
+          Origin: "https://hansonhub.dev",
+          Authorization: `Bearer ${validOwnerJwt}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ profileId: "default", action: "start", remote: true }),
+      }),
+      env
+    );
+
+    // Wait briefly for DO to emit takeover_request on the daemon socket, then reply
+    for (let i = 0; i < 20 && serverSocket.sent.length === 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(serverSocket.sent.length).toBeGreaterThanOrEqual(1);
+    const sentFrame = JSON.parse(serverSocket.sent[0]!) as { type: string; id: string; profileId: string; action: string };
+    expect(sentFrame.type).toBe("takeover_request");
+    expect(sentFrame.profileId).toBe("default");
+    expect(sentFrame.action).toBe("start");
+
+    await harness.doInstance.webSocketMessage(
+      serverSocket,
+      JSON.stringify({
+        type: "takeover_response",
+        id: sentFrame.id,
+        ok: true,
+        status: 200,
+        data: { profileId: "default", paused: true },
+      })
+    );
+
+    const ownerRes = await takeoverPromise;
+    expect(ownerRes.status).toBe(200);
+    expect(ownerRes.headers.get("access-control-allow-origin")).toBe("https://hansonhub.dev");
+    const ownerBody = (await ownerRes.json()) as { profileId: string; paused: boolean };
+    expect(ownerBody.profileId).toBe("default");
+    expect(ownerBody.paused).toBe(true);
+
+    // 2. Valid Supabase JWT for a different user who does not own node-takeover-1 -> 403
+    const nonOwnerRes = await worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-takeover-1/takeover", {
+        method: "POST",
+        headers: {
+          Origin: "https://hansonhub.dev",
+          Authorization: `Bearer ${nonOwnerJwt}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ profileId: "default", action: "frame" }),
+      }),
+      env
+    );
+    expect(nonOwnerRes.status).toBe(403);
+    expect(nonOwnerRes.headers.get("access-control-allow-origin")).toBe("https://hansonhub.dev");
+    const nonOwnerJson = (await nonOwnerRes.json()) as { error: { code: string } };
+    expect(nonOwnerJson.error.code).toBe("FORBIDDEN");
+
+    // 3. Invalid or expired Supabase JWT -> 401
+    const invalidRes = await worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-takeover-1/takeover", {
+        method: "POST",
+        headers: {
+          Origin: "https://hansonhub.dev",
+          Authorization: `Bearer ${invalidJwt}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ profileId: "default", action: "frame" }),
+      }),
+      env
+    );
+    expect(invalidRes.status).toBe(401);
+    expect(invalidRes.headers.get("access-control-allow-origin")).toBe("https://hansonhub.dev");
+    const invalidJson = (await invalidRes.json()) as { error: { code: string } };
+    expect(invalidJson.error.code).toBe("UNAUTHORIZED");
+  });
+});

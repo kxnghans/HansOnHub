@@ -1,5 +1,6 @@
 import type { ControlStore } from "../core/controls";
 import type { Recovery } from "../core/recovery";
+import type { TakeoverFrameSnapshot, TakeoverInputEvent, TakeoverStreamOptions } from "../browser/takeover-session";
 import type {
   PolicyCascadeLevel,
   PolicyCascadeRule,
@@ -270,7 +271,14 @@ export interface IPolicyEvaluator {
 export interface IBrowserRuntime {
   onActivity?: (active:boolean)=>void;
   autofill?(id:string,origin:string):Promise<void>;
-  takeOver?(profileId: string, confirm: boolean, origin?: string): Promise<void>;
+  takeOver?(profileId: string, confirm: boolean, origin?: string, options?: { remote?: boolean }): Promise<void>;
+  startTakeoverStream?(profileId: string, options?: TakeoverStreamOptions): Promise<TakeoverFrameSnapshot>;
+  getTakeoverFrame?(profileId: string): Promise<TakeoverFrameSnapshot | null>;
+  sendTakeoverInput?(
+    profileId: string,
+    event: TakeoverInputEvent
+  ): Promise<TakeoverFrameSnapshot | null | void>;
+  stopTakeoverStream?(profileId: string): Promise<void>;
   resumeProfile?(profileId: string, pending: string|null, origin?: string): Promise<void>;
   discoverBrowser(): Promise<DiscoveredBrowser | null>;
   launchProfile(profileId: string, options?: LaunchProfileOptions): Promise<BrowserRuntimeState>;

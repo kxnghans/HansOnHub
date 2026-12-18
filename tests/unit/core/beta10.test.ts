@@ -171,6 +171,7 @@ test("controls preserve overrides, protect profiles and enforce resource-only gr
       interactMode: "approve",
     });
     const { controls, revision } = store.controls.read();
+    controls.hub.strictMode = true;
     controls.hub.stagingEnabled = true;
     controls.node.headlessMode = false;
     controls.profiles.locked = { stagingEnabled: false };

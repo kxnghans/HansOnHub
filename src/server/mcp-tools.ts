@@ -5,6 +5,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { downloadStatus } from "../browser/download-jobs";
 import { elicitPolicyDecision } from "./policy-elicitation";
+import { resolveControls } from "../contracts/controls";
 import packageJson from "../../package.json";
 import {
   listProfileStagedFiles,
@@ -302,8 +303,18 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     return client;
   };
 
+  // Opt-out default: unprotected profiles are visible with Read on unless Strict Mode needs a site grant.
+  // The legacy `all_non_protected` client scope no longer widens access, so Strict Mode always wins.
+  const hasOptOutAccess = (profile: { id: string; isProtected?: boolean }): boolean => {
+    const snapshot = store.controls?.read().controls;
+    if (!snapshot || profile.isProtected === true) return false;
+    if (store.getDefaultActionRules?.().read === "block") return false;
+    const resolved = resolveControls(snapshot, { profileId: profile.id, clientId });
+    return !resolved.strictMode && resolved.read;
+  };
+
   const assertProfileVisible = (profileId: string, requireRead = false) => {
-    const client = assertActiveClient();
+    assertActiveClient();
     const profile = store.getProfile(profileId);
     if (!profile) {
       throw new HansonError("PROFILE_NOT_FOUND", `Profile "${profileId}" does not exist`);
@@ -319,10 +330,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       ? activePolicies.some((item) => item.readAllowed)
       : activePolicies.some((item) => item.readAllowed || item.interactMode !== "deny");
 
-    const hasScopeAccess =
-      client.scopeMode === "all_non_protected" && profile.isProtected !== true;
-
-    if (!hasExplicitAccess && !hasScopeAccess) {
+    if (!hasExplicitAccess && !hasOptOutAccess(profile)) {
       throw new HansonError(
         "ORIGIN_NOT_ALLOWED",
         "Client has no active origin policy for this profile"
@@ -353,7 +361,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     },
     async () => {
       try {
-        const client = assertActiveClient();
+        assertActiveClient();
         const policies = store.listPolicies({ clientId, activeOnly: true });
         const activeIds = new Set(await browser.listActiveProfileIds());
 
@@ -376,12 +384,8 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         }
 
         const visibleProfileIds = new Set<string>(grouped.keys());
-        if (client.scopeMode === "all_non_protected") {
-          for (const candidate of store.listProfiles()) {
-            if (candidate.isProtected !== true) {
-              visibleProfileIds.add(candidate.id);
-            }
-          }
+        for (const candidate of store.listProfiles()) {
+          if (hasOptOutAccess(candidate)) visibleProfileIds.add(candidate.id);
         }
 
         const profiles: Array<{
@@ -403,7 +407,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           const explicitOrigins = grouped.get(profileId) ?? [];
           const hasWildcardRead =
             profile.isProtected !== true &&
-            (client.scopeMode === "all_non_protected" ||
+            (hasOptOutAccess(profile) ||
               (profile.browseMode === "open_browsing" &&
                 explicitOrigins.some((item) => item.readAllowed)));
 
@@ -1049,12 +1053,8 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         }
 
         const visibleProfileIds = new Set<string>(policyOriginsByProfile.keys());
-        if (client.scopeMode === "all_non_protected") {
-          for (const candidate of store.listProfiles()) {
-            if (candidate.isProtected !== true) {
-              visibleProfileIds.add(candidate.id);
-            }
-          }
+        for (const candidate of store.listProfiles()) {
+          if (hasOptOutAccess(candidate)) visibleProfileIds.add(candidate.id);
         }
 
         const profiles = [...visibleProfileIds]

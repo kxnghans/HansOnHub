@@ -11,8 +11,9 @@ import {
 } from "../../portal/src/utils/access";
 import { resolveSiteReview, reviewSite, siteRules } from "../../portal/src/utils/site-policy";
 import { privacyCsv } from "../../portal/src/utils/privacy";
+import { defaults } from "../../src/contracts/resolve-controls";
 import type { ControlState, PortalClient, PortalProfile } from "../../portal/src/types";
-const client: PortalClient = { id: "c", nodeId: "d", name: "Agent", scopeMode: "some", revokedAt: null };
+const client: PortalClient = { id: "c", nodeId: "d", name: "Agent", revokedAt: null };
 const grant = { clientId: "c", profileId: "p", remaining: 1, until: "2030-01-01T00:00:00Z" };
 const controls: ControlState["controls"] = {
   hub: { autoLaunch: false },
@@ -39,7 +40,11 @@ test("transport labels separate BYO, Relay and Cloud without guessing unknown lo
   ]);
 });
 test("device differences compare against inherited values and reset without flattening profiles", () => {
+  expect(defaults.autoLaunch).toBe(true);
   expect(deviceOverrides(controls)).toEqual([{ key: "autoLaunch", value: true, parent: false }]);
+  expect(deviceOverrides({ ...controls, hub: {}, node: { autoLaunch: false } })).toEqual([
+    { key: "autoLaunch", value: false, parent: true },
+  ]);
   expect(restore(controls, undefined, "autoLaunch")).toEqual({ ...controls, node: { headlessMode: true } });
   expect(restore(controls)).toEqual({ ...controls, node: {} });
 });

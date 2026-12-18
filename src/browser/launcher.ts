@@ -236,7 +236,7 @@ async function forceKillProcessTree(pid: number): Promise<void> {
     return;
   }
 
-  const exitedGracefully = await waitForProcessExit(pid, 400);
+  const exitedGracefully = await waitForProcessExit(pid, 2_000);
   if (!exitedGracefully) {
     sendPosixSignal("SIGKILL");
   }

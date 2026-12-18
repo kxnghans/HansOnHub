@@ -18,7 +18,7 @@ describe("parseCliArgs", () => {
     expect(help).not.toContain("  hanson <command>");
     expect(help).toContain("hansonhub up");
     expect(help).toContain("hansonhub init");
-    expect(help).toContain("hansonhub doctor [--json] [--fix]");
+    expect(help).toContain("hansonhub doctor [--port <n>] [--json] [--fix]");
     expect(help).toContain("hansonhub config list");
     expect(help).toContain("hansonhub service install|uninstall|status");
     expect(help).toContain("hansonhub update");

@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import type { IPolicyEvaluator, IStateStore } from "../contracts/interfaces";
+import { resolveControls } from "../contracts/controls";
+import { isSilentTrackerOrigin } from "../browser/interceptor";
 import { evaluatePolicyCascade } from "../contracts/policy-cascade";
 import {
   isSsrfBlockedHostname,
@@ -44,7 +46,7 @@ type PolicyLookupResult =
       ok: true;
       origin: string;
       policy: OriginPolicyRecord | null;
-      grantKind: "explicit" | "scope" | "open_browsing";
+      grantKind: "explicit" | "scope" | "open_browsing" | "opt_out";
     }
   | { ok: false; decision: PolicyDecision };
 
@@ -127,10 +129,11 @@ function resolveActionPermissionTier(params: {
 }
 
 /**
- * Default-deny policy evaluator for HansOnHub.
- * Enforces SSRF hard-blocking, exact canonical origin matching, client scopes (`none` / `some` /
- * `all_non_protected`), profile modes (`locked` / `open_browsing` / `isProtected`), and tiered
- * `auto` / `ask` / `block` action rules across navigations, network requests, and writes.
+ * Policy evaluator for HansOnHub.
+ * Enforces SSRF hard-blocking, exact canonical origin matching, opt-out defaults vs Strict Mode
+ * (retiring the legacy `all_non_protected` scope), profile modes (`locked` / `open_browsing` /
+ * `isProtected`), and tiered `auto` / `ask` / `block` action rules across navigations, network
+ * requests, and writes.
  */
 export class PolicyEvaluator implements IPolicyEvaluator {
   private readonly store: IStateStore;
@@ -290,12 +293,28 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       return { ok: true, origin, policy, grantKind: "explicit" };
     }
 
-    // Resolve the committed document separately. A new or revoked parent cannot inherit a preset.
+    // Resolve subresources: in Opt-Out mode (strictMode === false), auto-allow non-tracker third-party
+    // subresources whenever the parent document is authorized. In Strict Mode (strictMode === true),
+    // enforce explicit companion presets (`hasCompanion`) only.
+    const controlsForSubresource = this.store.controls?.read().controls;
+    const isStrictMode = controlsForSubresource
+      ? resolveControls(controlsForSubresource, { profileId: profile.id, origin, clientId }).strictMode
+      : false;
+    const isSubresource =
+      options?.resource !== undefined &&
+      options.resource !== "document" &&
+      options.resource !== "sub_frame";
     if (options?.resource && options.parentUrl && !profile.isProtected && globalDefaults.read !== "block") {
       const parent = this.resolveAuthorizedReadPolicy(clientId, profileId, options.parentUrl);
-      if (parent.ok && parent.policy && parent.policy.origin === parent.origin &&
-          this.store.hasCompanion?.(parent.policy, origin, options.resource))
-        return {ok: true, origin, policy: null, grantKind: "scope"};
+      if (parent.ok) {
+        if (!isStrictMode && isSubresource && !isSilentTrackerOrigin(origin)) {
+          return { ok: true, origin, policy: null, grantKind: "scope" };
+        }
+        if (parent.policy && parent.policy.origin === parent.origin &&
+            this.store.hasCompanion?.(parent.policy, origin, options.resource)) {
+          return { ok: true, origin, policy: null, grantKind: "scope" };
+        }
+      }
     }
     // A resource exception never authorizes document navigation, reading, or interaction.
     if (options?.resource && !profile.isProtected && globalDefaults.read !== "block" &&
@@ -304,12 +323,8 @@ export class PolicyEvaluator implements IPolicyEvaluator {
         this.store.listPolicies({clientId,profileId,activeOnly:true}).some(p=>p.readAllowed)) {
       return {ok:true,origin,policy:null,grantKind:"scope"};
     }
-    // Protected profiles never fall back to client-wide or open-browsing read access.
+    // Protected profiles never fall back to opt-out, client-wide, or open-browsing read access.
     if (profile.isProtected !== true && globalDefaults.read !== "block") {
-      if (client.scopeMode === "all_non_protected") {
-        return { ok: true, origin, policy: null, grantKind: "scope" };
-      }
-
       if (profile.browseMode === "open_browsing") {
         const profilePolicies = this.store.listPolicies({
           clientId,
@@ -318,6 +333,32 @@ export class PolicyEvaluator implements IPolicyEvaluator {
         });
         if (profilePolicies.some((item) => item.readAllowed)) {
           return { ok: true, origin, policy: null, grantKind: "open_browsing" };
+        }
+      }
+
+      // Opt-out default (strictMode === false): sites are accessible unless explicitly denied,
+      // locked by guardrails, or read is disabled at this scope.
+      const controlsSnapshot = this.store.controls?.read().controls;
+      if (controlsSnapshot) {
+        const resolved = resolveControls(controlsSnapshot, {
+          profileId: profile.id,
+          origin,
+          clientId,
+        });
+        if (!resolved.strictMode) {
+          if (!resolved.read) {
+            return {
+              ok: false,
+              decision: {
+                allowed: false,
+                requiresApproval: false,
+                reasonCode: "READ_NOT_ALLOWED",
+                policyId: null,
+                origin,
+              },
+            };
+          }
+          return { ok: true, origin, policy: null, grantKind: "opt_out" };
         }
       }
     }
@@ -345,7 +386,9 @@ export class PolicyEvaluator implements IPolicyEvaluator {
         ? "SCOPE_READ_ALLOW"
         : lookup.grantKind === "open_browsing"
           ? "OPEN_BROWSING_READ_ALLOW"
-          : "ALLOWED";
+          : lookup.grantKind === "opt_out"
+            ? "OPT_OUT_READ_ALLOW"
+            : "ALLOWED";
 
     return {
       allowed: true,
@@ -456,8 +499,17 @@ export class PolicyEvaluator implements IPolicyEvaluator {
     const category = params.actionCategory ?? mapInteractActionToCategory(params.actionType);
     const globalDefaults = this.store.getDefaultActionRules();
 
-    // Scope-wide and open-browsing grants are strictly read-only (passive `wait` and `scroll` only).
+    // Scope-wide and open-browsing grants are read-only; opt-out mode enforces inherited Read/Write/Files/Submit&Delete toggles.
     if (!policy) {
+      if (category === "password_change" || category === "account_delete") {
+        return {
+          allowed: false,
+          requiresApproval: false,
+          reasonCode: "ACTION_BLOCKED",
+          policyId: null,
+          origin,
+        };
+      }
       if ((category === "wait" || category === "scroll") && (globalDefaults[category] ?? "auto") === "auto") {
         return {
           allowed: true,
@@ -467,6 +519,44 @@ export class PolicyEvaluator implements IPolicyEvaluator {
           origin,
         };
       }
+      if (lookup.grantKind === "opt_out" && this.store.controls) {
+        const resolved = resolveControls(this.store.controls.read().controls, {
+          profileId: params.profileId,
+          origin,
+          clientId: params.clientId,
+        });
+        if (category === "upload" || category === "download") {
+          if (resolved.files) {
+            return { allowed: true, requiresApproval: false, reasonCode: "ALLOWED", policyId: null, origin };
+          }
+          return { allowed: false, requiresApproval: false, reasonCode: "FILES_DISABLED", policyId: null, origin };
+        }
+        if (category === "submit") {
+          if (resolved.submitAndDelete) {
+            return { allowed: true, requiresApproval: false, reasonCode: "ALLOWED", policyId: null, origin };
+          }
+          const approvalId = params.approvalId?.trim();
+          if (!approvalId) {
+            return { allowed: false, requiresApproval: true, reasonCode: "APPROVAL_REQUIRED", policyId: null, origin };
+          }
+          const consumed = this.store.consumeApproval({
+            approvalId,
+            clientId: params.clientId,
+            profileId: params.profileId,
+            origin,
+            actionType: params.actionType,
+            targetHash: params.targetHash,
+          });
+          return consumed
+            ? { allowed: true, requiresApproval: false, reasonCode: "APPROVAL_CONSUMED", policyId: null, origin }
+            : { allowed: false, requiresApproval: false, reasonCode: "APPROVAL_INVALID", policyId: null, origin };
+        }
+        // Standard writes: click, fill, select, press, dialog
+        if (resolved.write) {
+          return { allowed: true, requiresApproval: false, reasonCode: "ALLOWED", policyId: null, origin };
+        }
+        return { allowed: false, requiresApproval: false, reasonCode: "WRITE_DISABLED", policyId: null, origin };
+      }
       return {
         allowed: false,
         requiresApproval: false,
@@ -474,6 +564,24 @@ export class PolicyEvaluator implements IPolicyEvaluator {
         policyId: null,
         origin,
       };
+    }
+
+    // A scoped Write=Off (for example a read-only client) outranks an explicit site policy.
+    if (this.store.controls && category !== "wait" && category !== "scroll") {
+      const scoped = resolveControls(this.store.controls.read().controls, {
+        profileId: params.profileId,
+        origin,
+        clientId: params.clientId,
+      });
+      if (!scoped.write) {
+        return {
+          allowed: false,
+          requiresApproval: false,
+          reasonCode: "WRITE_DISABLED",
+          policyId: policy.id,
+          origin,
+        };
+      }
     }
 
     let tier = resolveActionPermissionTier({ policy, category, globalDefaults });
