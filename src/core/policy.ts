@@ -129,10 +129,11 @@ function resolveActionPermissionTier(params: {
 }
 
 /**
- * Default-deny policy evaluator for HansOnHub.
- * Enforces SSRF hard-blocking, exact canonical origin matching, client scopes (`none` / `some` /
- * `all_non_protected`), profile modes (`locked` / `open_browsing` / `isProtected`), and tiered
- * `auto` / `ask` / `block` action rules across navigations, network requests, and writes.
+ * Policy evaluator for HansOnHub.
+ * Enforces SSRF hard-blocking, exact canonical origin matching, opt-out defaults vs Strict Mode
+ * (retiring the legacy `all_non_protected` scope), profile modes (`locked` / `open_browsing` /
+ * `isProtected`), and tiered `auto` / `ask` / `block` action rules across navigations, network
+ * requests, and writes.
  */
 export class PolicyEvaluator implements IPolicyEvaluator {
   private readonly store: IStateStore;
@@ -324,10 +325,6 @@ export class PolicyEvaluator implements IPolicyEvaluator {
     }
     // Protected profiles never fall back to opt-out, client-wide, or open-browsing read access.
     if (profile.isProtected !== true && globalDefaults.read !== "block") {
-      if (client.scopeMode === "all_non_protected") {
-        return { ok: true, origin, policy: null, grantKind: "scope" };
-      }
-
       if (profile.browseMode === "open_browsing") {
         const profilePolicies = this.store.listPolicies({
           clientId,

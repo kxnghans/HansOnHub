@@ -865,6 +865,49 @@ describe("Admin REST extensions, pause kill-switch, token rotate, and unmanaged 
     expect(store.getSettings().agentAutoApprove).toBe(false);
   });
 
+  it("lists unprotected profiles to a client with no grants under opt-out and hides them under Strict Mode", async () => {
+    const { baseUrl, store } = await startTestDaemon();
+    const { token } = store.createClient("Ungranted");
+    store.createProfile({ id: "open", name: "open", userDataDir: "open" });
+    store.createProfile({ id: "vault", name: "vault", userDataDir: "vault", isProtected: true });
+    const mcp = await connectMcp(baseUrl, token);
+    const visible = async () => {
+      const payload = parseToolPayload(
+        (await mcp.callTool({ name: "list_profiles", arguments: {} })) as ToolEnvelope
+      ) as { profiles?: Array<{ profileId: string }> };
+      return (payload.profiles ?? []).map((p) => p.profileId).sort();
+    };
+    // Opt-out default: the open profile is visible, the Protected one never is.
+    expect(await visible()).toEqual(["open"]);
+
+    const config = store.controls.read();
+    store.controls.save(config.revision, {
+      ...config.controls,
+      hub: { ...config.controls.hub, strictMode: true },
+    });
+    expect(await visible()).toEqual([]);
+
+    // Legacy all_non_protected client stays denied under Strict Mode too.
+    const { token: broadToken } = store.createClient("LegacyBroad", "all_non_protected");
+    const broadMcp = await connectMcp(baseUrl, broadToken);
+    const broadPayload = parseToolPayload(
+      (await broadMcp.callTool({ name: "list_profiles", arguments: {} })) as ToolEnvelope
+    ) as { profiles?: Array<{ profileId: string }> };
+    expect(broadPayload.profiles ?? []).toEqual([]);
+
+    // Pause All blocks MCP access even after turning Strict Mode back off.
+    store.controls.save(store.controls.read().revision, {
+      ...store.controls.read().controls,
+      hub: { ...store.controls.read().controls.hub, strictMode: false },
+    });
+    store.setPaused(true);
+    const pausedRes = (await mcp.callTool({ name: "list_profiles", arguments: {} })) as ToolEnvelope;
+    expect(pausedRes.isError).toBe(true);
+    expect(JSON.stringify(pausedRes.content)).toContain("NODES_PAUSED");
+    store.setPaused(false);
+    expect(await visible()).toEqual(["open"]);
+  });
+
   it("adds reviewed sites atomically and rechecks protection, overlaps and client status", async () => {
     const { baseUrl, adminHeaders, store } = await startTestDaemon();
     const clientId = store.createClient("Browser").client.id;

@@ -39,6 +39,36 @@ function extractFrame(res: TakeoverCallResult): TakeoverFrameSnapshot | null {
   return null;
 }
 
+type TakeoverConnectionState = "idle" | "connecting" | "connected" | "expired" | "disconnected";
+
+function classifyTakeoverFailure(err: unknown): "expired" | "disconnected" | "transient" {
+  const status =
+    err && typeof err === "object" && "status" in err && typeof err.status === "number"
+      ? err.status
+      : undefined;
+  const code =
+    err && typeof err === "object" && "code" in err && typeof err.code === "string"
+      ? err.code
+      : undefined;
+  const message = err instanceof Error ? err.message : "";
+  if (code === "SESSION_EXPIRED" || status === 410 || /session expired/i.test(message)) {
+    return "expired";
+  }
+  if (
+    status === 404 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    code === "BROWSER_UNAVAILABLE" ||
+    code === "NODE_OFFLINE" ||
+    code === "BAD_GATEWAY" ||
+    /no active.*takeover|offline|disconnected/i.test(message)
+  ) {
+    return "disconnected";
+  }
+  return "transient";
+}
+
 export function Recovery({ focus, manual, profiles, clients, nodes, policies, adapter, refresh }: Props) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -46,8 +76,11 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
   const [statusNote, setStatusNote] = useState("");
   const [destination, setDestination] = useState("");
   const [takeover, setTakeover] = useState(false);
+  const [connState, setConnState] = useState<TakeoverConnectionState>("idle");
   const [frame, setFrame] = useState<TakeoverFrameSnapshot | null>(null);
   const takeoverActiveRef = useRef(false);
+  const frameKickRef = useRef<(() => void) | null>(null);
+  const inputRefreshTimerRef = useRef<number | null>(null);
   const profileRef = useRef<{ id: string; nodeId?: string } | null>(null);
 
   const p =
@@ -62,52 +95,94 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
   profileRef.current = p ? { id: p.id, nodeId: p.nodeId } : null;
   takeoverActiveRef.current = takeover;
 
+  const clearInputRefreshTimer = useCallback(() => {
+    if (inputRefreshTimerRef.current !== null) {
+      window.clearTimeout(inputRefreshTimerRef.current);
+      inputRefreshTimerRef.current = null;
+    }
+  }, []);
+
   const dispatchStop = useCallback(() => {
+    clearInputRefreshTimer();
     const target = profileRef.current;
     if (!target || !takeoverActiveRef.current || !adapter.takeover) return;
     takeoverActiveRef.current = false;
     setTakeover(false);
+    setConnState("idle");
     void adapter.takeover(target.id, "stop", { nodeId: target.nodeId }).catch(() => {
       // Ignore stop cleanup errors when modal closes or unmounts.
     });
-  }, [adapter]);
+  }, [adapter, clearInputRefreshTimer]);
+
+  const handleTerminalFailure = useCallback(
+    (kind: "expired" | "disconnected") => {
+      clearInputRefreshTimer();
+      takeoverActiveRef.current = false;
+      setTakeover(false);
+      setConnState(kind);
+      setError(
+        kind === "expired"
+          ? "Takeover session expired. Start takeover again to continue. No pending writes were replayed."
+          : "Disconnected from the remote browser. Reconnect takeover when the device is online. No pending writes were replayed."
+      );
+    },
+    [clearInputRefreshTimer]
+  );
 
   useEffect(() => {
+    clearInputRefreshTimer();
     setDestination("");
     setTakeover(false);
+    setConnState("idle");
     setFrame(null);
     setStatusNote("");
     setError("");
-  }, [activeProfileKey]);
+  }, [activeProfileKey, clearInputRefreshTimer]);
 
-  // Poll screencast frames every ~600ms while takeover modal is active.
+  // Poll frames every 1.5s (40/min stays under the 60 req/min Free Relay burst cap, input calls included).
   useEffect(() => {
     if (!open || !takeover || !p || !adapter.takeover) return;
     let cancelled = false;
     let inFlight = false;
+    let consecutiveFailures = 0;
     const poll = async () => {
-      if (cancelled || inFlight || !adapter.takeover) return;
+      if (cancelled || inFlight || document.hidden || !adapter.takeover) return;
       inFlight = true;
       try {
         const res = await adapter.takeover(p.id, "frame", { nodeId: p.nodeId });
         const snap = extractFrame(res);
-        if (!cancelled && snap) {
-          setFrame(snap);
+        if (!cancelled) {
+          consecutiveFailures = 0;
+          if (snap) {
+            setFrame(snap);
+            setConnState("connected");
+          }
         }
-      } catch {
-        // Keep last good frame visible; transient poll errors recover on next tick.
+      } catch (err) {
+        if (cancelled) return;
+        const failure = classifyTakeoverFailure(err);
+        if (failure === "expired" || failure === "disconnected") {
+          handleTerminalFailure(failure);
+          return;
+        }
+        consecutiveFailures += 1;
+        if (consecutiveFailures >= 3) {
+          handleTerminalFailure("disconnected");
+        }
       } finally {
         inFlight = false;
       }
     };
-    const timer = window.setInterval(() => void poll(), 600);
+    const timer = window.setInterval(() => void poll(), 1500);
+    frameKickRef.current = () => void poll();
     return () => {
       cancelled = true;
+      frameKickRef.current = null;
       window.clearInterval(timer);
     };
-  }, [open, takeover, p, adapter]);
+  }, [open, takeover, p, adapter, handleTerminalFailure]);
 
-  // Always stop takeover stream on unmount if active.
+  // Always stop takeover session on unmount if active.
   useEffect(() => {
     return () => {
       dispatchStop();
@@ -160,6 +235,9 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
     setBusy(true);
     setError("");
     setStatusNote("");
+    if (kind === "start") {
+      setConnState("connecting");
+    }
     try {
       const res = await adapter.takeover(p.id, kind, {
         nodeId: p.nodeId,
@@ -172,19 +250,26 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
       if (snap) setFrame(snap);
       if (kind === "autofill") {
         setStatusNote("Local vault autofill dispatched to device.");
+        clearInputRefreshTimer();
+        inputRefreshTimerRef.current = window.setTimeout(() => frameKickRef.current?.(), 400);
       } else if (kind === "start") {
         setTakeover(true);
         takeoverActiveRef.current = true;
+        setConnState("connected");
       } else if (kind === "resume") {
         dispatchStop();
         setOpen(false);
       }
       refresh();
     } catch (e) {
+      const failure = classifyTakeoverFailure(e);
+      if (kind === "start" && (failure === "expired" || failure === "disconnected")) {
+        setConnState(failure);
+      }
       setError(
         e instanceof Error && e.message
           ? e.message
-          : "Couldn't reach the remote browser viewport. Verify the device is online and try again."
+          : "Couldn't reach the remote browser view. Verify the device is online and try again."
       );
     } finally {
       setBusy(false);
@@ -194,8 +279,21 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
   const sendInput = async (event: TakeoverInputEvent) => {
     if (!adapter.takeover || !takeover) return;
     try {
-      await adapter.takeover(p.id, "input", { nodeId: p.nodeId, event });
-    } catch {
+      const res = await adapter.takeover(p.id, "input", { nodeId: p.nodeId, event });
+      const snap = extractFrame(res);
+      if (snap) {
+        setFrame(snap);
+        setConnState("connected");
+      }
+      // Follow up once after delayed client-side navigation or animation settles.
+      clearInputRefreshTimer();
+      inputRefreshTimerRef.current = window.setTimeout(() => frameKickRef.current?.(), 350);
+    } catch (err) {
+      const failure = classifyTakeoverFailure(err);
+      if (failure === "expired" || failure === "disconnected") {
+        handleTerminalFailure(failure);
+        return;
+      }
       setError("Failed to forward input to the remote browser.");
     }
   };
@@ -247,6 +345,24 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
 
   const frameDataUrl = frame ? `data:${frame.mimeType};base64,${frame.base64}` : null;
   const displayHost = frame?.origin ? formatHost(frame.origin) : origin ? formatHost(origin) : p.name;
+  const statusLabel =
+    connState === "connected"
+      ? "Remote view · Active"
+      : connState === "connecting"
+        ? "Connecting…"
+        : connState === "expired"
+          ? "Session expired"
+          : connState === "disconnected"
+            ? "Disconnected"
+            : "Ready";
+  const statusBadgeClass =
+    connState === "expired"
+      ? "takeover-status-badge is-warn"
+      : connState === "disconnected"
+        ? "takeover-status-badge is-danger"
+        : connState === "connected"
+          ? "takeover-status-badge"
+          : "takeover-status-badge is-muted";
 
   return (
     <section className="panel-card sign-strip">
@@ -325,11 +441,11 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
             </label>
           )}
 
-          <div className="takeover-viewport" aria-label="Remote Chrome CDP screencast viewport">
+          <div className="takeover-viewport" aria-label="Remote browser takeover viewport">
             <div className="takeover-viewport-bar">
-              <span className="takeover-live-badge">
-                <span className="takeover-live-dot" aria-hidden="true" />
-                <span>Live · Remote Chrome</span>
+              <span className={statusBadgeClass}>
+                <span className="takeover-status-dot" aria-hidden="true" />
+                <span>{statusLabel}</span>
               </span>
               <span className="mono">{displayHost}</span>
             </div>
@@ -342,15 +458,19 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
               onWheel={handleViewportWheel}
               onKeyDown={handleViewportKeyDown}
             >
-              {frameDataUrl ? (
-                <img src={frameDataUrl} alt={`Live remote Chrome viewport for ${displayHost}`} draggable={false} />
+              {frameDataUrl && connState !== "expired" && connState !== "disconnected" ? (
+                <img src={frameDataUrl} alt={`Remote browser snapshot for ${displayHost}`} draggable={false} />
               ) : (
                 <div className="takeover-stage-placeholder">
                   <PortalIcon name="monitor" size={24} />
                   <span>
                     {busy
-                      ? "Connecting to Remote Chrome CDP screencast…"
-                      : "CDP screencast ready. Click Start live view or autofill from your local vault."}
+                      ? "Connecting to remote browser…"
+                      : connState === "expired"
+                        ? "This takeover session expired. Restart takeover to capture a fresh snapshot."
+                        : connState === "disconnected"
+                          ? "Connection to the remote browser dropped. Reconnect when the device is online."
+                          : "Start remote takeover to view snapshots and interact, or autofill from your local vault."}
                   </span>
                   <button
                     type="button"
@@ -361,7 +481,11 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
                       void runAction("start");
                     }}
                   >
-                    {takeover ? "Refresh live view" : "Start live view"}
+                    {connState === "expired" || connState === "disconnected"
+                      ? "Reconnect takeover"
+                      : takeover
+                        ? "Refresh view"
+                        : "Start takeover"}
                   </button>
                 </div>
               )}
@@ -370,13 +494,13 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
 
           {pending ? (
             <p>
-              The last action may have succeeded. Inspect the live viewport before resuming or requesting a new
-              approval.
+              The last action may have succeeded. Inspect the remote view before resuming or requesting a new
+              approval. Interrupted writes are never auto-replayed after resume.
             </p>
           ) : (
             <p>
-              Click or type directly in the live viewport, or dispatch local vault autofill. Agent clients stay paused
-              on this profile until you resume.
+              Click or type in the remote view, or dispatch local vault autofill. Agent clients stay paused
+              on this profile until you resume, and interrupted writes are never auto-replayed.
             </p>
           )}
 

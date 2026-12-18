@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import {
   controlsSchema,
   defaults,
@@ -16,7 +16,7 @@ import {
   readCredentialFromProviders,
   type CredentialProvider,
 } from "../../../src/browser/credential-provider";
-import { TakeoverInputEventSchema } from "../../../src/browser/takeover-session";
+import { TakeoverInputEventSchema, TakeoverSessionManager } from "../../../src/browser/takeover-session";
 import { RelayFrameSchema } from "../../../src/contracts/relay";
 import { parseRelayFrame } from "../../../relay/src/protocol";
 import { PolicyEvaluator, SqliteStateStore } from "../../../src/core";
@@ -158,7 +158,8 @@ describe("Opt-out PolicyEvaluator behavior", () => {
       expect(submit.allowed).toBe(false);
       expect(submit.requiresApproval).toBe(true);
 
-      // Switching to Strict Mode enforces per-domain allowlist
+      // Switching to Strict Mode enforces per-domain allowlist (even for legacy all_non_protected clients)
+      const { client: legacyBroad } = store.createClient("Legacy Broad", "all_non_protected");
       const { revision, controls } = store.controls.read();
       store.controls.save(revision, {
         ...controls,
@@ -167,6 +168,33 @@ describe("Opt-out PolicyEvaluator behavior", () => {
       const strictNav = evaluator.evaluateNavigation(client.id, profile.id, "https://example.com/page");
       expect(strictNav.allowed).toBe(false);
       expect(strictNav.reasonCode).toBe("ORIGIN_NOT_ALLOWED");
+      const legacyStrictNav = evaluator.evaluateNavigation(
+        legacyBroad.id,
+        profile.id,
+        "https://example.com/page"
+      );
+      expect(legacyStrictNav.allowed).toBe(false);
+      expect(legacyStrictNav.reasonCode).toBe("ORIGIN_NOT_ALLOWED");
+
+      // Protected profiles stay denied under opt-out and legacy all_non_protected without explicit grant
+      const protectedProfile = store.createProfile({
+        id: "vault",
+        name: "Vault",
+        userDataDir: "/tmp/profiles/vault",
+        isProtected: true,
+      });
+      store.controls.save(store.controls.read().revision, {
+        ...store.controls.read().controls,
+        hub: { ...store.controls.read().controls.hub, strictMode: false },
+      } as Controls);
+      expect(
+        evaluator.evaluateNavigation(client.id, protectedProfile.id, "https://bank.example/home")
+          .allowed
+      ).toBe(false);
+      expect(
+        evaluator.evaluateNavigation(legacyBroad.id, protectedProfile.id, "https://bank.example/home")
+          .allowed
+      ).toBe(false);
     } finally {
       store.close();
     }
@@ -213,6 +241,128 @@ describe("Opt-out PolicyEvaluator behavior", () => {
   });
 });
 
+describe("Takeover frame freshness", () => {
+  it("serves the cached screencast frame while it is fresh and re-captures once it goes stale", async () => {
+    let screenshots = 0;
+    const cdp = {
+      on: () => {},
+      detach: async () => {},
+      send: async (method: string) => {
+        if (method === "Page.captureScreenshot") {
+          screenshots += 1;
+          return { data: `frame-${screenshots}` };
+        }
+        return {};
+      },
+    };
+    const page = {
+      isClosed: () => false,
+      once: () => {},
+      url: () => "https://example.com/login",
+      title: async () => "Login",
+      viewportSize: () => ({ width: 1280, height: 800 }),
+      context: () => ({ newCDPSession: async () => cdp }),
+    };
+    const manager = new TakeoverSessionManager();
+    await manager.start("work", page as never);
+    expect(screenshots).toBe(1);
+
+    expect((await manager.getLatestFrame("work"))?.base64).toBe("frame-1");
+    expect(screenshots).toBe(1);
+
+    // A headless page that stops repainting must not keep serving an old frame to the phone.
+    const now = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(now + 5_000);
+    try {
+      expect((await manager.getLatestFrame("work"))?.base64).toBe("frame-2");
+    } finally {
+      clock.mockRestore();
+    }
+    expect(screenshots).toBe(2);
+    await manager.stopAll();
+  });
+
+  it("captures a fresh frame after input settles and invalidates the pre-input cached frame", async () => {
+    let screenshots = 0;
+    const cdpCalls: string[] = [];
+    const cdp = {
+      on: () => {},
+      detach: async () => {},
+      send: async (method: string) => {
+        cdpCalls.push(method);
+        if (method === "Page.captureScreenshot") {
+          screenshots += 1;
+          return { data: `frame-${screenshots}` };
+        }
+        return {};
+      },
+    };
+    const page = {
+      isClosed: () => false,
+      once: () => {},
+      url: () => "https://example.com/login",
+      title: async () => "Login",
+      viewportSize: () => ({ width: 1280, height: 800 }),
+      context: () => ({ newCDPSession: async () => cdp }),
+    };
+    const manager = new TakeoverSessionManager();
+    await manager.start("work", page as never);
+    expect(screenshots).toBe(1);
+
+    // Input immediately invalidates the pre-input frame and returns a fresh post-input capture.
+    const postInput = await manager.dispatchInput(
+      "work",
+      { type: "click", x: 100, y: 200, button: "left", clickCount: 1 },
+      { settleMs: 0 },
+    );
+    expect(postInput?.base64).toBe("frame-2");
+    expect(screenshots).toBe(2);
+    expect(cdpCalls).toContain("Input.dispatchMouseEvent");
+    await manager.stopAll();
+  });
+
+  it("expires idle sessions with SESSION_EXPIRED and reports disconnected pages cleanly", async () => {
+    let closed = false;
+    const cdp = {
+      on: () => {},
+      detach: async () => {},
+      send: async (method: string) => {
+        if (method === "Page.captureScreenshot") return { data: "frame-1" };
+        return {};
+      },
+    };
+    const page = {
+      isClosed: () => closed,
+      once: () => {},
+      url: () => "https://example.com/login",
+      title: async () => "Login",
+      viewportSize: () => ({ width: 1280, height: 800 }),
+      context: () => ({ newCDPSession: async () => cdp }),
+    };
+    const manager = new TakeoverSessionManager();
+    await manager.start("work", page as never, { idleTimeoutMs: 5_000 });
+
+    const now = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(now + 10_000);
+    try {
+      await expect(manager.getLatestFrame("work")).rejects.toThrow(/expired/i);
+      await expect(
+        manager.dispatchInput("work", { type: "key", key: "Enter", modifiers: 0 }, { settleMs: 0 }),
+      ).rejects.toThrow(/expired/i);
+    } finally {
+      clock.mockRestore();
+    }
+
+    // Restarting clears expired state; closing the page disconnects cleanly without respawning.
+    await manager.start("work", page as never);
+    closed = true;
+    expect(await manager.getLatestFrame("work")).toBeNull();
+    await expect(
+      manager.dispatchInput("work", { type: "key", key: "Enter", modifiers: 0 }, { settleMs: 0 }),
+    ).rejects.toThrow(/no active remote takeover/i);
+    await manager.stopAll();
+  });
+});
 describe("Multi-vault presets and ordered fallback", () => {
   it("builds valid presets for 1Password, Bitwarden, Infisical, and KeePassXC", () => {
     expect(Object.keys(VAULT_PRESETS).sort()).toEqual([

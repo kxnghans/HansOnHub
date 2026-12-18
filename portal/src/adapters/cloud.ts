@@ -361,14 +361,19 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     const text = await res.text();
     const data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
     if (!res.ok) {
-      const errObj = data.error as { message?: string } | string | undefined;
+      const errObj = data.error as { message?: string; code?: string } | string | undefined;
       const msg =
         typeof errObj === "string"
           ? errObj
           : typeof errObj?.message === "string"
             ? errObj.message
             : `Remote takeover request failed (${res.status})`;
-      throw new Error(msg);
+      const err = new Error(msg) as Error & { status?: number; code?: string };
+      err.status = res.status;
+      if (errObj && typeof errObj === "object" && typeof errObj.code === "string") {
+        err.code = errObj.code;
+      }
+      throw err;
     }
     return data as import("../types").TakeoverCallResult;
   }

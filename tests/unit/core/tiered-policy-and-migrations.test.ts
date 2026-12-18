@@ -324,7 +324,7 @@ describe("Tiered permissions, client scopes, profile modes, and non-escalation i
     }
   });
 
-  it("enforces client scope all_non_protected, Protected profile lock, and Open Browsing while keeping SSRF hard-blocked", () => {
+  it("keeps Strict Mode and the Protected lock above the legacy all_non_protected scope while SSRF stays hard-blocked", () => {
     const store = new SqliteStateStore(":memory:");
     const evaluator = new PolicyEvaluator(store);
     {
@@ -356,14 +356,14 @@ describe("Tiered permissions, client scopes, profile modes, and non-escalation i
           .allowed
       ).toBe(false);
 
-      // `all_non_protected` gets read-only access to non-protected profiles, never protected profiles.
+      // The legacy `all_non_protected` value no longer widens access: Strict Mode still needs a site grant.
       const broadNav = evaluator.evaluateNavigation(
         broadClient.client.id,
         publicProfile.id,
         "https://news.ycombinator.com"
       );
-      expect(broadNav.allowed).toBe(true);
-      expect(broadNav.reasonCode).toBe("SCOPE_READ_ALLOW");
+      expect(broadNav.allowed).toBe(false);
+      expect(broadNav.reasonCode).toBe("ORIGIN_NOT_ALLOWED");
 
       // Interactions remain denied on scope-only access.
       expect(

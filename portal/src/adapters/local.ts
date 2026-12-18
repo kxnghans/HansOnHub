@@ -19,11 +19,13 @@ import { buildAnalyticsFromAudit } from "./cloud";
 
 class LocalFetchError extends Error {
   public readonly status: number;
+  public readonly code?: string;
 
-  public constructor(message: string, status: number) {
+  public constructor(message: string, status: number, code?: string) {
     super(message);
     this.name = "LocalFetchError";
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -39,10 +41,11 @@ async function localFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const text = await res.text();
   const data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
   if (!res.ok) {
-    const errObj = data.error as { message?: string } | undefined;
+    const errObj = data.error as { message?: string; code?: string } | undefined;
     throw new LocalFetchError(
       errObj?.message || `Local daemon request failed (${res.status})`,
-      res.status
+      res.status,
+      errObj?.code
     );
   }
   return data as T;

@@ -375,8 +375,8 @@ export class DaemonServer implements IDaemonServer {
               if (!parsed.success) {
                 return { status: 400, ok: false, error: { code: "VALIDATION_ERROR", message: "Invalid remote input event" } };
               }
-              await this.browser.sendTakeoverInput(profileId, parsed.data);
-              return { status: 200, ok: true, data: { ok: true, profileId } };
+              const frame = await this.browser.sendTakeoverInput(profileId, parsed.data);
+              return { status: 200, ok: true, data: { ok: true, profileId, ...(frame ? { frame } : {}) } };
             }
             if (action === "autofill") {
               const origin = typeof payload?.origin === "string" ? payload.origin : "";
@@ -405,7 +405,15 @@ export class DaemonServer implements IDaemonServer {
               ? err.code
               : "TAKEOVER_ERROR";
             const message = err instanceof Error ? err.message : "Remote takeover operation failed";
-            return { status: code === "FORBIDDEN" ? 403 : 400, ok: false, error: { code, message } };
+            const status =
+              code === "FORBIDDEN"
+                ? 403
+                : code === "SESSION_EXPIRED"
+                  ? 410
+                  : code === "BROWSER_UNAVAILABLE"
+                    ? 503
+                    : 400;
+            return { status, ok: false, error: { code, message } };
           }
         },
       });

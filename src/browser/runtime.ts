@@ -151,20 +151,17 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     if (!this.store?.recovery?.state(id).paused) {
       return null;
     }
-    if (!this.takeoverSessions.isActive(id)) {
-      return this.startTakeoverStream(id);
-    }
     return this.takeoverSessions.getLatestFrame(id);
   }
 
-  public async sendTakeoverInput(id: string, event: TakeoverInputEvent): Promise<void> {
+  public async sendTakeoverInput(
+    id: string,
+    event: TakeoverInputEvent,
+  ): Promise<TakeoverFrameSnapshot | null> {
     if (!this.store?.recovery?.state(id).paused) {
       throw new HansonError("FORBIDDEN", "Profile must be in Take over mode to accept remote input.");
     }
-    if (!this.takeoverSessions.isActive(id)) {
-      await this.startTakeoverStream(id);
-    }
-    await this.takeoverSessions.dispatchInput(id, event);
+    return this.takeoverSessions.dispatchInput(id, event);
   }
 
   public async stopTakeoverStream(id: string): Promise<void> {

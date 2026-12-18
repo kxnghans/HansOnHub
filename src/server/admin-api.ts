@@ -618,7 +618,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
 
         if (takeoverOp === "frame" && method === "GET") {
           if (!browser.getTakeoverFrame) {
-            throw new HansonError("BROWSER_UNAVAILABLE", "Remote takeover screencast unavailable.");
+            throw new HansonError("BROWSER_UNAVAILABLE", "Remote takeover view unavailable.");
           }
           const frame = await browser.getTakeoverFrame(profileId);
           if (!frame) {
@@ -632,8 +632,8 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             throw new HansonError("BROWSER_UNAVAILABLE", "Remote takeover input unavailable.");
           }
           const event = parseInput(TakeoverInputEventSchema, await readJsonBody(request));
-          await browser.sendTakeoverInput(profileId, event);
-          return jsonResponse({ ok: true, profileId });
+          const frame = await browser.sendTakeoverInput(profileId, event);
+          return jsonResponse({ ok: true, profileId, ...(frame ? { frame } : {}) });
         }
 
         if (takeoverOp === "stop" && method === "POST") {

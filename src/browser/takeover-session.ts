@@ -51,6 +51,7 @@ export interface TakeoverStreamOptions {
   maxWidth?: number;
   maxHeight?: number;
   hasVaultEntry?: boolean;
+  idleTimeoutMs?: number;
 }
 
 export interface TakeoverFrameSnapshot {
@@ -81,6 +82,8 @@ interface ActiveTakeoverSession {
   cdp: CDPSession;
   quality: number;
   hasVaultEntry: boolean;
+  idleTimeoutMs: number;
+  lastActivityAt: number;
   latestFrame: TakeoverFrameSnapshot | null;
   listeners: Set<(frame: TakeoverFrameSnapshot) => void>;
 }
@@ -88,6 +91,12 @@ interface ActiveTakeoverSession {
 const DEFAULT_SCREENCAST_QUALITY = 65;
 const DEFAULT_MAX_WIDTH = 1280;
 const DEFAULT_MAX_HEIGHT = 800;
+// Headless screencasts only emit on repaint, so a cached frame older than this is re-captured on demand.
+const MAX_FRAME_AGE_MS = 1500;
+// Brief post-input settle window so click/type effects paint before returning a fresh snapshot.
+const DEFAULT_INPUT_SETTLE_MS = 120;
+// Expire idle takeover sessions automatically so stale tabs never linger open indefinitely.
+const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
 
 function safeOrigin(url: string): string | null {
   try {
@@ -106,10 +115,31 @@ function safeOrigin(url: string): string | null {
  */
 export class TakeoverSessionManager {
   private readonly sessions = new Map<string, ActiveTakeoverSession>();
+  private readonly expiredProfiles = new Set<string>();
+
+  private expireIfIdle(profileId: string): boolean {
+    const session = this.sessions.get(profileId);
+    if (!session) {
+      return this.expiredProfiles.has(profileId);
+    }
+    if (Date.now() - session.lastActivityAt > session.idleTimeoutMs) {
+      this.expiredProfiles.add(profileId);
+      void this.stop(profileId, { preserveExpired: true });
+      return true;
+    }
+    return false;
+  }
 
   public isActive(profileId: string): boolean {
+    if (this.expireIfIdle(profileId)) {
+      return false;
+    }
     const session = this.sessions.get(profileId);
     return Boolean(session && !session.page.isClosed());
+  }
+
+  public isExpired(profileId: string): boolean {
+    return this.expireIfIdle(profileId);
   }
 
   public subscribe(
@@ -132,11 +162,13 @@ export class TakeoverSessionManager {
     options?: TakeoverStreamOptions,
   ): Promise<TakeoverFrameSnapshot> {
     await this.stop(profileId);
+    this.expiredProfiles.delete(profileId);
 
     const quality = Math.min(90, Math.max(25, Math.round(options?.quality ?? DEFAULT_SCREENCAST_QUALITY)));
     const maxWidth = Math.min(1920, Math.max(320, Math.round(options?.maxWidth ?? DEFAULT_MAX_WIDTH)));
     const maxHeight = Math.min(1200, Math.max(240, Math.round(options?.maxHeight ?? DEFAULT_MAX_HEIGHT)));
     const hasVaultEntry = Boolean(options?.hasVaultEntry);
+    const idleTimeoutMs = Math.max(1_000, Math.round(options?.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS));
 
     const cdp = await page.context().newCDPSession(page);
     const session: ActiveTakeoverSession = {
@@ -145,6 +177,8 @@ export class TakeoverSessionManager {
       cdp,
       quality,
       hasVaultEntry,
+      idleTimeoutMs,
+      lastActivityAt: Date.now(),
       latestFrame: null,
       listeners: new Set(),
     };
@@ -197,12 +231,20 @@ export class TakeoverSessionManager {
   }
 
   public async getLatestFrame(profileId: string): Promise<TakeoverFrameSnapshot | null> {
+    if (this.expireIfIdle(profileId)) {
+      throw new HansonError(
+        "SESSION_EXPIRED",
+        "Remote takeover session expired. Start takeover again.",
+      );
+    }
     const session = this.sessions.get(profileId);
     if (!session || session.page.isClosed()) {
       this.sessions.delete(profileId);
       return null;
     }
-    if (session.latestFrame) {
+    session.lastActivityAt = Date.now();
+    const frameAgeMs = session.latestFrame ? Date.now() - Date.parse(session.latestFrame.timestamp) : Infinity;
+    if (session.latestFrame && frameAgeMs <= MAX_FRAME_AGE_MS) {
       const url = session.page.url();
       const title = await session.page.title().catch(() => session.latestFrame?.title ?? "");
       session.latestFrame = {
@@ -216,12 +258,22 @@ export class TakeoverSessionManager {
     return this.captureSnapshot(session, DEFAULT_MAX_WIDTH, DEFAULT_MAX_HEIGHT);
   }
 
-  public async dispatchInput(profileId: string, rawEvent: TakeoverInputEvent): Promise<void> {
+  public async dispatchInput(
+    profileId: string,
+    rawEvent: TakeoverInputEvent,
+    options?: { settleMs?: number },
+  ): Promise<TakeoverFrameSnapshot | null> {
+    if (this.expireIfIdle(profileId)) {
+      throw new HansonError(
+        "SESSION_EXPIRED",
+        "Remote takeover session expired. Start takeover again.",
+      );
+    }
     const session = this.sessions.get(profileId);
     if (!session || session.page.isClosed()) {
       throw new HansonError(
         "BROWSER_UNAVAILABLE",
-        "No active remote takeover stream for this profile. Start takeover first.",
+        "No active remote takeover session for this profile. Start takeover first.",
       );
     }
 
@@ -289,9 +341,32 @@ export class TakeoverSessionManager {
         });
         break;
     }
+
+    // Invalidate any pre-input cached frame so subsequent polls never show stale state.
+    session.latestFrame = null;
+    session.lastActivityAt = Date.now();
+
+    if (event.type === "move") {
+      return null;
+    }
+    const settleMs = options?.settleMs ?? DEFAULT_INPUT_SETTLE_MS;
+    if (settleMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, settleMs));
+    }
+    if (this.sessions.get(profileId) !== session || session.page.isClosed()) {
+      return null;
+    }
+    try {
+      return await this.captureSnapshot(session, DEFAULT_MAX_WIDTH, DEFAULT_MAX_HEIGHT);
+    } catch {
+      return null;
+    }
   }
 
-  public async stop(profileId: string): Promise<void> {
+  public async stop(profileId: string, options?: { preserveExpired?: boolean }): Promise<void> {
+    if (!options?.preserveExpired) {
+      this.expiredProfiles.delete(profileId);
+    }
     const session = this.sessions.get(profileId);
     if (!session) {
       return;

@@ -37,8 +37,11 @@ bun run cli -- init --auto
 
 Check local setup, manage config, run 1-command Custom tunnels, rotate tokens, manage profiles, pause traffic, or pair a remote node:
 
+The CLI talks to the daemon on port 4321 by default. Pass `hansonhub doctor --port <n>` (or set `HANSONHUB_PORT=<n>` for doctor and other commands) when the daemon runs on another port.
+
 ```bash
 hansonhub doctor --fix
+hansonhub doctor --port 4322 --json
 hansonhub up --tunnel tailscale
 hansonhub token rotate <client-id>
 hansonhub profile attach <id> --cdp http://127.0.0.1:9222
