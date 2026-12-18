@@ -872,7 +872,7 @@ function loadOriginBoundEntries(
         entry.projectId,
         entry.environment,
         entry.folder,
-        sources.map((s) => `${s.kind}:${s.executable}:${s.args.join(" ")}`).join("|"),
+        JSON.stringify(sources),
       ]);
 
       const descriptor: VaultAccountDescriptor = {
@@ -959,7 +959,7 @@ function loadOriginBoundEntries(
         entry.projectId,
         entry.environment,
         entry.folder,
-        sources.map((s) => `${s.kind}:${s.executable}:${s.args.join(" ")}`).join("|"),
+        JSON.stringify(sources),
       ]);
 
       const descriptor: VaultAccountDescriptor = {

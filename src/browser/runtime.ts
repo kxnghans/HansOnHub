@@ -669,6 +669,9 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             kind: "sign_in",
             portalKind: "account_select",
             accounts: bindings.map((b) => b.descriptor),
+            bindingFingerprints: Object.fromEntries(
+              bindings.map((b) => [b.descriptor.account_handle, b.fingerprint ?? ""]),
+            ),
           });
           return {
             status: "multi_account",
@@ -829,6 +832,9 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             kind: "insert_secret",
             portalKind: "secret_select",
             accounts: allSecrets.map((b) => b.descriptor),
+            bindingFingerprints: Object.fromEntries(
+              allSecrets.map((b) => [b.descriptor.account_handle, b.fingerprint ?? ""]),
+            ),
           });
           return {
             status: "secret_selection_required",
@@ -976,6 +982,9 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         expectedOrigin: origin,
         code,
         takeoverUrl: this.buildTakeoverUrl(profileId, options?.dashboardBaseUrl),
+        challenges: this.authChallenges,
+        clientId,
+        profileId,
       });
       if (result.status === "signed_in") {
         this.signInBreaker.reset(profileId, origin);
@@ -1098,13 +1107,16 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     const selectedHandles = Array.isArray(payload.accountHandles)
       ? payload.accountHandles.map((h) => h.trim()).filter(Boolean)
       : undefined;
-    const selectedHandle =
-      payload.accountHandle?.trim() ||
-      payload.secretHandle?.trim() ||
-      selectedHandles?.[0] ||
-      undefined;
+    const rawSingular = payload.accountHandle?.trim() || payload.secretHandle?.trim() || undefined;
+    if (
+      payload.accountHandle?.trim() &&
+      payload.secretHandle?.trim() &&
+      payload.accountHandle.trim() !== payload.secretHandle.trim()
+    ) {
+      return { ok: false, status: "invalid_selection", challengeId };
+    }
     const approved = this.authChallenges.approve(challengeId, {
-      selectedHandle,
+      selectedHandle: rawSingular,
       selectedHandles,
     });
     return { ok: Boolean(approved), status: approved ? "approved" : "invalid_selection", challengeId };

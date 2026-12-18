@@ -436,21 +436,19 @@ export async function localLogin(page: Page, site: Site, auto: boolean, vault: L
 // ============================================================================
 
 function isVettedQrUrl(parsedUrl: URL, pageOrigin: string): boolean {
-  if (parsedUrl.protocol !== "https:") return false;
+  if (parsedUrl.protocol !== "https:" || parsedUrl.port !== "") return false;
   try {
     const parsedOrigin = new URL(pageOrigin);
-    if (parsedOrigin.protocol !== "https:") return false;
-    // Exact HTTPS origin match (scheme + host + exact port).
+    if (parsedOrigin.protocol !== "https:" || parsedOrigin.port !== "") return false;
+    // Exact HTTPS origin match on default port.
     if (parsedUrl.origin === parsedOrigin.origin) return true;
     // Direct single-label subdomain on default HTTPS port only (e.g. auth.app.example for app.example).
-    if (parsedUrl.port === "" && parsedOrigin.port === "") {
-      const targetHost = parsedUrl.hostname.toLowerCase();
-      const pageHost = parsedOrigin.hostname.toLowerCase();
-      const suffix = `.${pageHost}`;
-      if (pageHost.includes(".") && targetHost.endsWith(suffix)) {
-        const subLabel = targetHost.slice(0, targetHost.length - suffix.length);
-        if (subLabel.length > 0 && !subLabel.includes(".")) return true;
-      }
+    const targetHost = parsedUrl.hostname.toLowerCase();
+    const pageHost = parsedOrigin.hostname.toLowerCase();
+    const suffix = `.${pageHost}`;
+    if (pageHost.includes(".") && targetHost.endsWith(suffix)) {
+      const subLabel = targetHost.slice(0, targetHost.length - suffix.length);
+      if (subLabel.length > 0 && !subLabel.includes(".")) return true;
     }
   } catch {
     // Ignore malformed pageOrigin.
@@ -725,6 +723,7 @@ export interface AuthChallengeRecord {
   portalKind: PortalChallengeKind;
   accountHandle: string | null;
   bindingFingerprint?: string | null;
+  bindingFingerprints?: Record<string, string>;
   selectedHandle: string | null;
   selectedHandles?: string[];
   accounts?: VaultAccountDescriptor[];
@@ -789,6 +788,7 @@ export class SignInChallengeRegistry {
     portalKind?: PortalChallengeKind;
     accountHandle?: string | null;
     bindingFingerprint?: string | null;
+    bindingFingerprints?: Record<string, string>;
     accounts?: VaultAccountDescriptor[];
     secretLabel?: string | null;
     vaultName?: string | null;
@@ -812,6 +812,7 @@ export class SignInChallengeRegistry {
       portalKind: params.portalKind ?? defaultPortalKindFor(params.kind),
       accountHandle: params.accountHandle ?? null,
       ...(params.bindingFingerprint !== undefined ? { bindingFingerprint: params.bindingFingerprint } : {}),
+      ...(params.bindingFingerprints ? { bindingFingerprints: params.bindingFingerprints } : {}),
       selectedHandle: null,
       ...(params.accounts ? { accounts: params.accounts } : {}),
       ...(params.secretLabel !== undefined ? { secretLabel: params.secretLabel } : {}),
@@ -854,18 +855,25 @@ export class SignInChallengeRegistry {
     // Hard-terminated (canceled/revoked/consumed/expired) challenges cannot be approved.
     if (rec.status !== "pending") return null;
 
-    const requestedHandles = Array.isArray(selection?.selectedHandles)
+    const singular = selection?.selectedHandle?.trim() || "";
+    const plural = Array.isArray(selection?.selectedHandles)
       ? selection.selectedHandles.map((h) => h.trim()).filter(Boolean)
-      : selection?.selectedHandle?.trim()
-        ? [selection.selectedHandle.trim()]
-        : [];
+      : null;
+
+    // Reject conflicting singular and plural selections immediately.
+    if (singular && plural && (plural.length === 0 || !plural.includes(singular) || (plural.length === 1 && plural[0] !== singular))) {
+      return null;
+    }
+    const requestedHandles = plural ? [...new Set(plural)] : singular ? [singular] : [];
 
     // Bind approval strictly to original choices; reject any unknown or conflicting handle.
     if (rec.accounts && rec.accounts.length > 0) {
       const allowed = new Set(rec.accounts.map((a) => a.account_handle));
       if (requestedHandles.length > 0) {
         if (requestedHandles.some((h) => !allowed.has(h))) return null;
-        if (rec.accountHandle && requestedHandles.some((h) => h !== rec.accountHandle)) return null;
+        if (rec.accountHandle && (requestedHandles.length !== 1 || requestedHandles[0] !== rec.accountHandle)) {
+          return null;
+        }
         rec.selectedHandles = requestedHandles;
         rec.selectedHandle = requestedHandles[0] ?? null;
       } else if (rec.accountHandle) {
@@ -888,6 +896,10 @@ export class SignInChallengeRegistry {
     } else if (rec.accountHandle) {
       rec.selectedHandle = rec.accountHandle;
       rec.selectedHandles = [rec.accountHandle];
+    }
+
+    if (rec.selectedHandle && rec.bindingFingerprints?.[rec.selectedHandle]) {
+      rec.bindingFingerprint = rec.bindingFingerprints[rec.selectedHandle];
     }
 
     rec.status = "approved";
@@ -1037,6 +1049,13 @@ export class SignInChallengeRegistry {
       }
     }
     if (rec.bindingFingerprint && expected.expectedFingerprint !== rec.bindingFingerprint) {
+      return { ok: false, reason: "CHALLENGE_BINDING_CHANGED" };
+    }
+    if (
+      expected.expectedHandle &&
+      rec.bindingFingerprints?.[expected.expectedHandle] &&
+      expected.expectedFingerprint !== rec.bindingFingerprints[expected.expectedHandle]
+    ) {
       return { ok: false, reason: "CHALLENGE_BINDING_CHANGED" };
     }
     const snapshot = { ...rec, status: "consumed" as const };
@@ -1220,6 +1239,9 @@ export async function executeHeuristicSignIn(params: {
           expectedOrigin,
           code: vaultCode.trim(),
           takeoverUrl,
+          challenges,
+          clientId,
+          profileId,
         });
         if (otpOutcome.status === "signed_in") {
           circuitBreaker.reset(profileId, expectedOrigin);
@@ -1570,6 +1592,7 @@ export async function executeHeuristicSignIn(params: {
       !settledWall ||
       !settledWall.originMatches ||
       settledWall.hasPassword ||
+      settledWall.hasUsername ||
       settledWall.hasOtp ||
       settledWall.blocker !== null
     ) {
@@ -1719,8 +1742,11 @@ export async function executeHeuristicSubmitOtp(params: {
   expectedOrigin: string;
   code: string;
   takeoverUrl: string;
+  challenges?: SignInChallengeRegistry;
+  clientId?: string;
+  profileId?: string;
 }): Promise<AgentAuthBlockerPayload> {
-  const { page, expectedOrigin, code, takeoverUrl } = params;
+  const { page, expectedOrigin, code, takeoverUrl, challenges, clientId, profileId } = params;
   const cleaned = code.trim();
   if (!/^[A-Za-z0-9]{4,12}$/.test(cleaned)) {
     return {
@@ -1819,7 +1845,72 @@ export async function executeHeuristicSubmitOtp(params: {
     };
   }
   if (postOtpWall.originMatches) {
-    if (postOtpWall.hasOtp || postOtpWall.hasPassword || postOtpWall.blocker !== null) {
+    if (postOtpWall.blocker === "qr_required") {
+      const qrMeta = classifyQrPayload(postOtpWall.qrRawPayload, expectedOrigin);
+      const isUrlQr = qrMeta.qr_kind === "url" && Boolean(qrMeta.qr_payload_url);
+      const qrChallenge =
+        challenges && clientId && profileId
+          ? challenges.create({
+              clientId,
+              profileId,
+              origin: expectedOrigin,
+              kind: isUrlQr ? "qr_link" : "qr_opaque",
+              portalKind: isUrlQr ? "qr_link" : "qr_opaque",
+              qrUrl: qrMeta.qr_payload_url,
+              qrHost: qrMeta.destination_host ?? new URL(expectedOrigin).host,
+              qrVetted: qrMeta.qr_trust === "vetted",
+              qrDataUrl: postOtpWall.qrDataUrl ?? null,
+            })
+          : null;
+      return {
+        status: "qr_required",
+        challenge_id: qrChallenge?.challengeId ?? null,
+        origin: expectedOrigin,
+        summary:
+          qrMeta.qr_kind === "url" && qrMeta.destination_host
+            ? `QR sign-in detected (${qrMeta.qr_trust} host: ${qrMeta.destination_host}).`
+            : "Opaque QR sign-in challenge detected.",
+        next_action: "Scan the QR code via Take Over.",
+        takeover_url: takeoverUrl,
+        ...qrMeta,
+      };
+    }
+    if (postOtpWall.blocker === "push_approval_required") {
+      const pushChallenge =
+        challenges && clientId && profileId
+          ? challenges.create({
+              clientId,
+              profileId,
+              origin: expectedOrigin,
+              kind: "phone_push",
+              portalKind: "phone_push",
+              promptText: "Approve sign-in on your trusted device",
+              challengeNumber: postOtpWall.pushNumber ?? null,
+            })
+          : null;
+      return {
+        status: "push_approval_required",
+        challenge_id: pushChallenge?.challengeId ?? null,
+        origin: expectedOrigin,
+        summary: "Push approval required on your trusted device.",
+        next_action: "Approve the push notification on your device, then resume.",
+        takeover_url: takeoverUrl,
+      };
+    }
+    if (postOtpWall.blocker === "captcha_required" || postOtpWall.blocker === "passkey_required") {
+      return {
+        status: postOtpWall.blocker,
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary:
+          postOtpWall.blocker === "captcha_required"
+            ? "CAPTCHA challenge detected after OTP submission."
+            : "Passkey / WebAuthn prompt detected after OTP submission.",
+        next_action: "Complete verification via Take Over.",
+        takeover_url: takeoverUrl,
+      };
+    }
+    if (postOtpWall.hasOtp || postOtpWall.hasPassword || postOtpWall.hasUsername || postOtpWall.blocker !== null) {
       return {
         status: "blocked",
         challenge_id: null,
@@ -1845,6 +1936,7 @@ export async function executeHeuristicSubmitOtp(params: {
       !settledWall.originMatches ||
       settledWall.hasOtp ||
       settledWall.hasPassword ||
+      settledWall.hasUsername ||
       settledWall.blocker !== null
     ) {
       return {

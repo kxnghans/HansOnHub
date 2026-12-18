@@ -533,14 +533,32 @@ async function extractFallbackLandmarks(page: Page): Promise<string> {
         "select",
       ].join(",");
 
+      const secrets = Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))
+        .map((el) =>
+          el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : ""
+        )
+        .filter((v) => v.length >= 3);
+      const redact = (raw: string): string => {
+        let out = raw;
+        for (const s of secrets) {
+          if (s && out.includes(s)) out = out.split(s).join("[REDACTED]");
+        }
+        return out;
+      };
+
       const lines: string[] = [];
       const nodes = Array.from(document.querySelectorAll(selectors)).slice(0, 80);
       for (const node of nodes) {
+        if (node.getAttribute("data-hansonhub-secret-field") === "1") {
+          lines.push(`- ${node.tagName.toLowerCase()}: [REDACTED]`);
+          continue;
+        }
         const tag = node.tagName.toLowerCase();
         const role = node.getAttribute("role");
-        const label =
+        const rawLabel =
           node.getAttribute("aria-label") ??
-          (node.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
+          (node.textContent ?? "").replace(/\s+/g, " ").trim();
+        const label = redact(rawLabel).slice(0, 80);
         const descriptor = role ? `${tag}[role=${role}]` : tag;
         lines.push(label ? `- ${descriptor}: ${label}` : `- ${descriptor}`);
       }
@@ -1014,55 +1032,32 @@ export async function takeScreenshot(params: {
     DEFAULT_SCREENSHOT_MAX_BYTES
   );
 
-  // Fail closed on secret-field masking and pass Playwright's native locator mask on every capture.
+  // Always pass Playwright's native locator mask unconditionally on every capture (no check-then-capture race).
   const secretFieldMask = page.locator('[data-hansonhub-secret-field="1"]');
-  const hasSecretFields = (await secretFieldMask.count()) > 0;
-  if (hasSecretFields) {
-    await page.evaluate(() => {
-      if (document.getElementById("__hansonhub_secret_mask__")) return;
-      const style = document.createElement("style");
-      style.id = "__hansonhub_secret_mask__";
-      style.textContent =
-        '[data-hansonhub-secret-field="1"]{color:transparent!important;text-shadow:none!important;caret-color:transparent!important;background-color:#111!important;-webkit-text-fill-color:transparent!important;}';
-      (document.head ?? document.documentElement).appendChild(style);
-    });
-  }
+  const maskOpt = { mask: [secretFieldMask], maskColor: "#111111" };
+  let buffer = await page.screenshot({
+    type: format,
+    quality: initialQuality,
+    fullPage: false,
+    ...maskOpt,
+  });
 
-  const maskOpt = hasSecretFields ? { mask: [secretFieldMask], maskColor: "#111111" } : {};
-  let buffer: Buffer;
-  try {
-    buffer = await page.screenshot({
-      type: format,
-      quality: initialQuality,
-      fullPage: false,
-      ...maskOpt,
-    });
-
-    // Step down JPEG quality if the initial viewport capture exceeds the caller's byte budget.
-    if (buffer.byteLength > maxBytes && format === "jpeg") {
-      const retryQualities = [
-        Math.max(20, Math.floor((initialQuality ?? 75) * 0.5)),
-        15,
-      ];
-      for (const quality of retryQualities) {
-        if (buffer.byteLength <= maxBytes) {
-          break;
-        }
-        buffer = await page.screenshot({
-          type: "jpeg",
-          quality,
-          fullPage: false,
-          ...maskOpt,
-        });
+  // Step down JPEG quality if the initial viewport capture exceeds the caller's byte budget.
+  if (buffer.byteLength > maxBytes && format === "jpeg") {
+    const retryQualities = [
+      Math.max(20, Math.floor((initialQuality ?? 75) * 0.5)),
+      15,
+    ];
+    for (const quality of retryQualities) {
+      if (buffer.byteLength <= maxBytes) {
+        break;
       }
-    }
-  } finally {
-    if (hasSecretFields) {
-      await page
-        .evaluate(() => {
-          document.getElementById("__hansonhub_secret_mask__")?.remove();
-        })
-        .catch(() => {});
+      buffer = await page.screenshot({
+        type: "jpeg",
+        quality,
+        fullPage: false,
+        ...maskOpt,
+      });
     }
   }
 
@@ -2315,10 +2310,13 @@ export async function captureLazyReviewScreenshot(params: {
   }
 
   const maxBytes = DEFAULT_SCREENSHOT_MAX_BYTES;
+  const secretFieldMask = page.locator('[data-hansonhub-secret-field="1"]');
+  const maskOpt = { mask: [secretFieldMask], maskColor: "#111111" };
   let buffer = await page.screenshot({
     type: "jpeg",
     quality: 75,
     fullPage: false,
+    ...maskOpt,
   });
 
   if (buffer.byteLength > maxBytes) {
@@ -2328,6 +2326,7 @@ export async function captureLazyReviewScreenshot(params: {
         type: "jpeg",
         quality,
         fullPage: false,
+        ...maskOpt,
       });
     }
   }
