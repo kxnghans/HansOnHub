@@ -69,3 +69,10 @@ export {
   type VaultPresetMetadata,
   type VaultPresetOptions,
 } from "./credential-provider";
+export {
+  TakeoverInputEventSchema,
+  TakeoverSessionManager,
+  type TakeoverFrameSnapshot,
+  type TakeoverInputEvent,
+  type TakeoverStreamOptions,
+} from "./takeover-session";

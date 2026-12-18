@@ -33,6 +33,9 @@ import {
   takeScreenshot,
 } from "./page-ops";
 import { InteractionPacer, resolvePaceMinIntervalMs } from "./pacing";
+import { resolveControls } from "../contracts/controls";
+import { SessionKeepAlive } from "./session-keepalive";
+import { TakeoverSessionManager, type TakeoverFrameSnapshot, type TakeoverInputEvent, type TakeoverStreamOptions } from "./takeover-session";
 import { ClientTabManager, type OwnedClientTab } from "./tab-manager";
 
 export interface PlaywrightBrowserRuntimeOptions {
@@ -58,6 +61,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   private readonly blockedOrigins: BlockedOriginTracker;
   private readonly pacer: InteractionPacer;
   private readonly tabs: ClientTabManager;
+  private readonly keepAlive: SessionKeepAlive;
+  private readonly takeoverSessions = new TakeoverSessionManager();
   onActivity?: (active:boolean)=>void;
   private readonly opQueues = new Map<string, Promise<unknown>>();
   private readonly profileWriteQueues = new Map<string, Promise<unknown>>();
@@ -81,13 +86,21 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       });
     this.tabs = new ClientTabManager(this.policy, this.blockedOrigins);
 
+    this.keepAlive = new SessionKeepAlive({
+      isProfileIdle: (profileId) => this.isProfileIdle(profileId),
+      getAttachedContext: (profileId) => this.launcher.getAttachedHandle(profileId)?.context ?? null,
+    });
+    this.keepAlive.start();
+
     this.launcher.onProfileDisconnected((profileId) => {
       this.pacer.clear(profileId);
+      this.keepAlive.clearProfile(profileId);
+      void this.takeoverSessions.stop(profileId);
       void this.tabs.releaseProfile(profileId);
     });
   }
 
-  public async takeOver(id: string, confirm: boolean, origin?: string) {
+  public async takeOver(id: string, confirm: boolean, origin?: string, options?: { remote?: boolean }) {
     const profile = this.store?.getProfile(id);
     if (!profile || !this.store?.recovery || profile.unmanaged) {
       throw new HansonError("FORBIDDEN", "Take over requires a managed profile.");
@@ -98,14 +111,64 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     cancelDownloads(owner=>owner.homeDir===this.homeDir && owner.profileId===id);
     await Promise.allSettled(work.map(([, task]) => task));
     const runtime = await this.attachProfile(id);
-    if (runtime?.headless) await this.stopProfileBrowser(id);
-    if (!runtime || runtime.headless) await this.launchProfile(id, { headless: false });
+    const remote = options?.remote === true;
+    if (remote) {
+      // Remote interactive takeover works directly over CDP screencast even on headless/cloud nodes.
+      if (!runtime) await this.launchProfile(id, { headless: true });
+    } else {
+      if (runtime?.headless) await this.stopProfileBrowser(id);
+      if (!runtime || runtime.headless) await this.launchProfile(id, { headless: false });
+    }
     const context = this.launcher.getAttachedHandle(id)?.context;
     if (!context) throw new HansonError("BROWSER_UNAVAILABLE", "Profile remains paused. Retry Take over.");
     // Human sign-in uses a separate tab, never an agent-owned tab or a saved form URL.
     const page = await context.newPage();
     if (origin) await page.goto(origin, {waitUntil:"domcontentloaded"});
     await page.bringToFront();
+    if (remote) {
+      const hasVaultEntry = Boolean(origin && loginSite(this.homeDir, id, origin));
+      await this.takeoverSessions.start(id, page, { hasVaultEntry });
+    }
+  }
+
+  public async startTakeoverStream(
+    id: string,
+    options?: TakeoverStreamOptions,
+  ): Promise<TakeoverFrameSnapshot> {
+    if (!this.store?.recovery?.state(id).paused) {
+      throw new HansonError("FORBIDDEN", "Profile must be in Take over mode to stream frames.");
+    }
+    const page = this.launcher.getAttachedHandle(id)?.context.pages().at(-1);
+    if (!page || page.isClosed()) {
+      throw new HansonError("BROWSER_UNAVAILABLE", "No active takeover tab available.");
+    }
+    const origin = this.policy.normalizeOrigin(page.url()) ?? this.store.recovery.state(id).origin ?? undefined;
+    const hasVaultEntry = options?.hasVaultEntry ?? Boolean(origin && loginSite(this.homeDir, id, origin));
+    return this.takeoverSessions.start(id, page, { ...options, hasVaultEntry });
+  }
+
+  public async getTakeoverFrame(id: string): Promise<TakeoverFrameSnapshot | null> {
+    if (!this.store?.recovery?.state(id).paused) {
+      return null;
+    }
+    if (!this.takeoverSessions.isActive(id)) {
+      return this.startTakeoverStream(id);
+    }
+    return this.takeoverSessions.getLatestFrame(id);
+  }
+
+  public async sendTakeoverInput(id: string, event: TakeoverInputEvent): Promise<void> {
+    if (!this.store?.recovery?.state(id).paused) {
+      throw new HansonError("FORBIDDEN", "Profile must be in Take over mode to accept remote input.");
+    }
+    if (!this.takeoverSessions.isActive(id)) {
+      await this.startTakeoverStream(id);
+    }
+    await this.takeoverSessions.dispatchInput(id, event);
+  }
+
+  public async stopTakeoverStream(id: string): Promise<void> {
+    await this.takeoverSessions.stop(id);
   }
 
   public async autofill(id:string,origin:string) {
@@ -143,6 +206,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       const site=loginSite(this.homeDir,id,origin);
       if (site && !await verifiedAccount(page,site)) throw new HansonError("SESSION_EXPIRED","Confirm the configured account before resuming.");
     }
+    await this.takeoverSessions.stop(id);
     recovery.resume(id,pending);
   }
 
@@ -195,8 +259,13 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           return {...state, signInNotice:true};
         }
         this.fallbackNotified.delete(safeId);
-        if (storedProfile.browserKind !== state.browserKind || options?.browserPath)
-          this.store?.pinBrowser?.(safeId, state.browserKind, state.browserKind === "custom" ? state.executablePath : undefined);
+        if (
+          storedProfile.browserKind !== state.browserKind ||
+          storedProfile.browserPath !== state.executablePath ||
+          options?.browserPath
+        ) {
+          this.store?.pinBrowser?.(safeId, state.browserKind, state.executablePath);
+        }
       }
       return state;
     } finally {
@@ -230,6 +299,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   }
 
   public async detachAll(): Promise<void> {
+    this.keepAlive.stop();
+    await this.takeoverSessions.stopAll();
     await this.tabs.releaseAll();
     await this.launcher.detachAll();
   }
@@ -237,6 +308,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   public async stopProfileBrowser(profileId: string): Promise<boolean> {
     const safeId = assertSafeProfileId(profileId);
     this.pacer.clear(safeId);
+    this.keepAlive.clearProfile(safeId);
+    await this.takeoverSessions.stop(safeId);
     await this.tabs.releaseProfile(safeId);
     return this.launcher.stopProfileBrowser(safeId);
   }
@@ -251,6 +324,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   public async detachProfile(profileId: string): Promise<void> {
     const safeId = assertSafeProfileId(profileId);
     this.pacer.clear(safeId);
+    this.keepAlive.clearProfile(safeId);
+    await this.takeoverSessions.stop(safeId);
     await this.tabs.releaseProfile(safeId);
     await this.launcher.detachProfile(safeId);
   }
@@ -277,6 +352,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         origin: canonicalOrigin,
         storageTypes: "all",
       });
+      this.keepAlive.unmarkOrigin(safeId, canonicalOrigin);
     } finally {
       await session.detach().catch(() => {});
       if (tempPage && !tempPage.isClosed()) {
@@ -304,19 +380,16 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       const tab = await this.requireClientTab(clientId, safeId, { allowAutoLaunch: true });
       const result=await navigatePage({tab,policy:this.policy,url});
       const site=result.authStatus==="needs_reauth" && loginSite(this.homeDir,safeId,result.origin);
-      if(site && this.store?.recovery && !this.store.getProfile(safeId)?.isProtected &&
-          !this.store.getProfile(safeId)?.unmanaged && !this.store.recovery.state(safeId).pending) {
-        const alone=[...this.opQueues.keys()].filter(k=>k.startsWith(safeId+":")).length===1;
-        const policy=this.store.getActivePolicy(clientId,safeId,result.origin);
-        if(site.unattended && alone && policy?.origin===result.origin && policy.grantedBy!=="agent" && !this.store.getPaused()) {
-          this.store.recovery.pause(safeId, result.origin);
-          const login=await tab.page.context().newPage();
-          try {
-            if(await localLogin(login,site,true) && !this.store.getPaused() && this.policy.evaluateNavigation(clientId,safeId,url).allowed) {
-              this.store.recovery.resume(safeId,null);
-              return navigatePage({tab,policy:this.policy,url});
-            }
-          } finally {await login.close().catch(()=>{});}
+      if (result.authStatus === "authenticated") {
+        this.keepAlive.markSignedIn(safeId, result.origin);
+      } else if (site) {
+        const recovered = await this.tryZeroTapLocalLogin(clientId, safeId, tab, result.origin, url);
+        if (recovered) {
+          const retried = await navigatePage({ tab, policy: this.policy, url });
+          if (retried.authStatus === "authenticated") {
+            this.keepAlive.markSignedIn(safeId, retried.origin);
+          }
+          return retried;
         }
       }
       return result;
@@ -331,7 +404,27 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     const safeId = assertSafeProfileId(profileId);
     return this.enqueueClientOp(safeId, clientId, async () => {
       const tab = await this.requireExistingClientTab(clientId, safeId);
-      return readPage({ tab, policy: this.policy, options });
+      const result = await readPage({ tab, policy: this.policy, options });
+      if (result.authStatus === "authenticated") {
+        this.keepAlive.markSignedIn(safeId, result.origin);
+      } else if (result.classification === "sign_in_wall" && !result.challengeDetected) {
+        const recovered = await this.tryZeroTapLocalLogin(
+          clientId,
+          safeId,
+          tab,
+          result.origin,
+          result.url,
+        );
+        if (recovered) {
+          await navigatePage({ tab, policy: this.policy, url: result.url });
+          const refreshed = await readPage({ tab, policy: this.policy, options });
+          if (refreshed.authStatus === "authenticated") {
+            this.keepAlive.markSignedIn(safeId, refreshed.origin);
+          }
+          return refreshed;
+        }
+      }
+      return result;
     });
   }
 
@@ -527,8 +620,14 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
     if (!attachedState && options?.allowAutoLaunch === true && storedProfile?.autoLaunch === true) {
       if (!(storedProfile.unmanaged && storedProfile.cdpUrl)) {
-        // Respect Hub headless_mode (default ON) with explicit env overrides for debugging.
-        const storeHeadless = storedProfile.headlessMode ?? this.store?.getSettings?.().headlessMode ?? true;
+        // Respect 3-state runInBackground ('off' | 'auto' | 'on', default 'auto' -> --headless=new) with env overrides.
+        const controlsSnapshot = this.store?.controls?.read().controls;
+        const resolvedBg = controlsSnapshot
+          ? resolveControls(controlsSnapshot, profileId).runInBackground
+          : (storedProfile.headlessMode ?? this.store?.getSettings?.().headlessMode ?? true)
+            ? "auto"
+            : "off";
+        const storeHeadless = resolvedBg !== "off";
         const headless =
           process.env.HANSONHUB_HEADED === "1"
             ? false
@@ -616,6 +715,71 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
    * Require an existing navigated tab for read/screenshot/interact so denied or
    * pre-navigation calls never allocate stray blank tabs.
    */
+  private isProfileIdle(profileId: string): boolean {
+    if (this.store?.getPaused()) return false;
+    if (this.store?.recovery?.state(profileId).paused) return false;
+    if (this.store?.getProfile(profileId)?.unmanaged) return false;
+    if (this.profileWriteQueues.has(profileId)) return false;
+    for (const key of this.opQueues.keys()) {
+      if (key.startsWith(profileId + ":")) return false;
+    }
+    return true;
+  }
+
+  /**
+   * Attempt zero-tap local vault authentication on a `sign_in_wall` / `needs_reauth` origin
+   * strictly on the host machine BEFORE escalating to human takeover.
+   */
+  private async tryZeroTapLocalLogin(
+    clientId: string,
+    safeId: string,
+    tab: OwnedClientTab,
+    origin: string,
+    targetUrl: string,
+  ): Promise<boolean> {
+    const site = loginSite(this.homeDir, safeId, origin);
+    if (
+      !site ||
+      !site.unattended ||
+      !this.store?.recovery ||
+      this.store.getPaused() ||
+      this.store.getProfile(safeId)?.isProtected ||
+      this.store.getProfile(safeId)?.unmanaged ||
+      this.store.recovery.state(safeId).pending
+    ) {
+      return false;
+    }
+    const alone = [...this.opQueues.keys()].filter((k) => k.startsWith(safeId + ":")).length === 1;
+    if (!alone) {
+      return false;
+    }
+    const policy = this.store.getActivePolicy(clientId, safeId, origin);
+    const controlsSnapshot = this.store.controls?.read().controls;
+    const optOutAllowed = controlsSnapshot
+      ? !resolveControls(controlsSnapshot, { profileId: safeId, origin, clientId }).strictMode
+      : false;
+    const originTrusted =
+      (policy?.origin === origin && policy.grantedBy !== "agent") || optOutAllowed;
+    if (!originTrusted) {
+      return false;
+    }
+    this.store.recovery.pause(safeId, origin);
+    const login = await tab.page.context().newPage();
+    try {
+      if (
+        (await localLogin(login, site, true)) &&
+        !this.store.getPaused() &&
+        this.policy.evaluateNavigation(clientId, safeId, targetUrl).allowed
+      ) {
+        this.store.recovery.resume(safeId, null);
+        return true;
+      }
+      return false;
+    } finally {
+      await login.close().catch(() => {});
+    }
+  }
+
   private async requireExistingClientTab(
     clientId: string,
     profileId: string
