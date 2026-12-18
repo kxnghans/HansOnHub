@@ -569,6 +569,24 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       };
     }
 
+    // A scoped Write=Off (for example a read-only client) outranks an explicit site policy.
+    if (this.store.controls && category !== "wait" && category !== "scroll") {
+      const scoped = resolveControls(this.store.controls.read().controls, {
+        profileId: params.profileId,
+        origin,
+        clientId: params.clientId,
+      });
+      if (!scoped.write) {
+        return {
+          allowed: false,
+          requiresApproval: false,
+          reasonCode: "WRITE_DISABLED",
+          policyId: policy.id,
+          origin,
+        };
+      }
+    }
+
     let tier = resolveActionPermissionTier({ policy, category, globalDefaults });
 
     // Apply 5-level deny-wins cascade rules: locked blocks override everything; narrower rules refine unlocked tiers.

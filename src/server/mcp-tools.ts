@@ -5,6 +5,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { downloadStatus } from "../browser/download-jobs";
 import { elicitPolicyDecision } from "./policy-elicitation";
+import { resolveControls } from "../contracts/controls";
 import packageJson from "../../package.json";
 import {
   listProfileStagedFiles,
@@ -322,7 +323,18 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     const hasScopeAccess =
       client.scopeMode === "all_non_protected" && profile.isProtected !== true;
 
-    if (!hasExplicitAccess && !hasScopeAccess) {
+    // Opt-out default: unprotected profiles are visible with Read on unless Strict Mode requires a site grant.
+    const controlsSnapshot = store.controls?.read().controls;
+    const hasOptOutAccess =
+      controlsSnapshot !== undefined &&
+      profile.isProtected !== true &&
+      store.getDefaultActionRules?.().read !== "block" &&
+      (() => {
+        const resolved = resolveControls(controlsSnapshot, { profileId, clientId });
+        return !resolved.strictMode && resolved.read;
+      })();
+
+    if (!hasExplicitAccess && !hasScopeAccess && !hasOptOutAccess) {
       throw new HansonError(
         "ORIGIN_NOT_ALLOWED",
         "Client has no active origin policy for this profile"

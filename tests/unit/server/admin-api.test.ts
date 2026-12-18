@@ -832,7 +832,8 @@ describe("Admin REST extensions, pause kill-switch, token rotate, and unmanaged 
     expect((await request("https://off.test")).code).toBe("FEATURE_DISABLED");
     const expiry = new Date(Date.now() + 60_000).toISOString();
     const config=store.controls.read();
-    store.controls.save(config.revision,{...config.controls,advanced:[client.id],grants:[{...base,until:expiry,remaining:1}]});
+    // Strict Mode makes unlisted profiles and sites invisible, which is what site proposals are for.
+    store.controls.save(config.revision,{...config.controls,hub:{...config.controls.hub,strictMode:true},advanced:[client.id],grants:[{...base,until:expiry,remaining:1}]});
     expect((await request("https://new.test", { profileId: "hidden" })).code).toBe("ORIGIN_NOT_ALLOWED");
     expect((await request("https://new.test", { profileId: "vault" })).code).toBe("FORBIDDEN");
     for (const origin of ["http://unsafe.test", "https://*.wild.test", "https://known.test"]) {

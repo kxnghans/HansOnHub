@@ -171,6 +171,46 @@ describe("Opt-out PolicyEvaluator behavior", () => {
       store.close();
     }
   });
+
+  it("lets a client-level Write=Off outrank an explicit allow policy while reads still work", () => {
+    const store = new SqliteStateStore(":memory:");
+    try {
+      const evaluator = new PolicyEvaluator(store);
+      const profile = store.createProfile({ id: "work", name: "Work", userDataDir: "/tmp/work-ro" });
+      const { client } = store.createClient("Read-only agent");
+      store.upsertPolicy({
+        clientId: client.id,
+        profileId: profile.id,
+        origin: "https://example.com",
+        readAllowed: true,
+        interactMode: "allow",
+      });
+      const click = () =>
+        evaluator.evaluateInteraction({
+          clientId: client.id,
+          profileId: profile.id,
+          currentUrl: "https://example.com/page",
+          actionType: "click",
+          targetHash: "h1",
+        });
+      expect(click().allowed).toBe(true);
+
+      const { revision, controls } = store.controls.read();
+      store.controls.save(revision, {
+        ...controls,
+        clients: { [client.id]: { write: false } },
+      } as Controls);
+
+      const denied = click();
+      expect(denied.allowed).toBe(false);
+      expect(denied.reasonCode).toBe("WRITE_DISABLED");
+      expect(
+        evaluator.evaluateNavigation(client.id, profile.id, "https://example.com/page").allowed
+      ).toBe(true);
+    } finally {
+      store.close();
+    }
+  });
 });
 
 describe("Multi-vault presets and ordered fallback", () => {

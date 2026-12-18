@@ -51,6 +51,8 @@ Canonical gap analysis and proposed mitigations live in [project review and open
 - [ ] Add live remote takeover streaming (CDP screencast with click and key forwarding); the relay path returns a one-shot frame today.
 - [ ] Remove the remaining backend cascade-rule plumbing (`policy_cascade_rules`, sync and admin API) once the retired Locked-guardrail behavior is covered by Strict Mode and Protected profiles.
 - [ ] Compare the portal against exported Stitch screenshots (the exports were unavailable) and re-check the mobile Hub controls at 390px.
+- [ ] Support Yahoo's two-step, cross-origin sign-in in the local vault autofill (the current form binding needs username and password in one same-origin form), and clear the paused `waiting_for_login` state when a zero-tap attempt fails. A live run on a throwaway profile ended paused with no inbox read.
+- [ ] Decide whether the legacy `all_non_protected` client scope should still bypass Strict Mode; today it allows unlisted sites and denies every write.
 - [ ] Confirm the signed-in Yahoo Mail, Google Photos and Gemini gates on `beta.11` or later.
 
 ### Phase 1: Pre-Launch Blockers (Live OAuth Verification and Relay Benchmarks)
