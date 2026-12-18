@@ -3,39 +3,19 @@ import { AgentAccess } from "./AgentAccess";
 import { SegmentedControl } from "./SegmentedControl";
 import type { Navigate } from "../types";
 import { useEffect, useState } from "react";
-import { defaults, resolveControls } from "../../../src/contracts/resolve-controls";
+import type { KeepAwakeMode, RunInBackgroundMode } from "../../../src/contracts/controls";
+import { resolveControls } from "../../../src/contracts/resolve-controls";
 import type { PortalSnapshot, PortalAdapter, ControlState } from "../types";
 import { ControlImpact } from "./ControlImpact";
 
-type BackgroundMode = "off" | "auto" | "on";
-
-interface LocalPolicyDefaults {
-  read: boolean;
-  write: boolean;
-  files: boolean;
-  submitDelete: boolean;
-  allowAgentsAddSites: boolean;
-  backgroundMode: BackgroundMode;
-}
-
-const DEFAULT_POLICY_TOGGLES: LocalPolicyDefaults = {
-  read: true,
-  write: true,
-  files: false,
-  submitDelete: false,
-  allowAgentsAddSites: true,
-  backgroundMode: "auto",
-};
-
-function loadLocalDefaults(storageKey: string): LocalPolicyDefaults {
-  try {
-    const raw = window.localStorage.getItem(storageKey);
-    if (!raw) return DEFAULT_POLICY_TOGGLES;
-    return { ...DEFAULT_POLICY_TOGGLES, ...(JSON.parse(raw) as Partial<LocalPolicyDefaults>) };
-  } catch {
-    return DEFAULT_POLICY_TOGGLES;
-  }
-}
+type BooleanControlKey =
+  | "autoLaunch"
+  | "strictMode"
+  | "read"
+  | "write"
+  | "files"
+  | "submitAndDelete"
+  | "allowAgentsToAddSites";
 
 type Props = Pick<
   PortalSnapshot,
@@ -45,8 +25,7 @@ type Props = Pick<
   navigate: Navigate;
   focusClient?: string;
   adapter: PortalAdapter;
-  strictMode: boolean;
-  onToggleStrictMode: (next: boolean) => void;
+  onStrictModeChange?: (strictMode: boolean) => void;
   onTogglePause: () => void;
   showPolicies: () => void;
   refresh: () => void;
@@ -64,8 +43,7 @@ export function ScopedControls({
   clients,
   cascadeRules,
   status,
-  strictMode,
-  onToggleStrictMode,
+  onStrictModeChange,
   onTogglePause,
   refresh,
 }: Props) {
@@ -82,25 +60,6 @@ export function ScopedControls({
   const profile = available.find((p) => p.id === profileId);
   const key = nodes.map((n) => n.id).join(",");
   const pending = Object.values(states).some((s) => s.applied !== undefined && s.applied !== s.revision);
-
-  const scopeStorageKey = `hansonhub.portal.hubControls.${scope}.${id || "global"}.${profile?.id || "all"}`;
-  const [localPrefs, setLocalPrefs] = useState<LocalPolicyDefaults>(() => loadLocalDefaults(scopeStorageKey));
-
-  useEffect(() => {
-    setLocalPrefs(loadLocalDefaults(scopeStorageKey));
-  }, [scopeStorageKey]);
-
-  const updateLocalPref = <K extends keyof LocalPolicyDefaults>(field: K, value: LocalPolicyDefaults[K]) => {
-    setLocalPrefs((prev) => {
-      const next = { ...prev, [field]: value };
-      try {
-        window.localStorage.setItem(scopeStorageKey, JSON.stringify(next));
-      } catch {
-        // Ignore storage quota errors in restricted browsers.
-      }
-      return next;
-    });
-  };
 
   useEffect(() => {
     let current = true;
@@ -122,7 +81,7 @@ export function ScopedControls({
                   p.id,
                   {
                     autoLaunch: !!p.autoLaunch,
-                    stagingEnabled: !!p.stagingEnabled,
+                    files: !!p.stagingEnabled,
                   },
                 ])
             ),
@@ -145,20 +104,28 @@ export function ScopedControls({
   }, [key, adapter, generation, pending]);
 
   const controls = states[id]?.controls;
+  const effective = controls
+    ? scope === "profile" && profile
+      ? resolveControls(controls, { profileId: profile.id })
+      : scope === "node"
+        ? resolveControls({ ...controls, profiles: {} })
+        : resolveControls({ ...controls, node: {}, profiles: {} })
+    : undefined;
+
+  useEffect(() => {
+    if (effective !== undefined) {
+      onStrictModeChange?.(effective.strictMode);
+    }
+  }, [effective?.strictMode, onStrictModeChange]);
+
   if ((nodeId && nodeId !== id) || (scope === "profile" && !profile))
     return <p>Select a device and browser profile.</p>;
-  if (!controls) return <p role="status">{message || "Waiting for device controls"}</p>;
+  if (!controls || !effective) return <p role="status">{message || "Waiting for device controls"}</p>;
 
   const parentEffective =
     scope === "profile"
       ? resolveControls({ ...controls, profiles: {} })
       : resolveControls({ ...controls, node: {}, profiles: {} });
-  const selected =
-    scope === "profile"
-      ? (controls.profiles[profile?.id ?? ""] ?? {})
-      : scope === "node"
-        ? controls.node
-        : controls.hub;
 
   const change = (update: (c: ControlState["controls"]) => void, all = false) => {
     const next: typeof states = {};
@@ -186,40 +153,56 @@ export function ScopedControls({
     }
   };
 
-  const autoLaunchOn = selected.autoLaunch ?? (scope === "hub" ? defaults.autoLaunch : parentEffective.autoLaunch);
-  const headlessBool = selected.headlessMode ?? (scope === "hub" ? defaults.headlessMode : parentEffective.headlessMode);
-  const backgroundValue: BackgroundMode = !headlessBool ? "off" : localPrefs.backgroundMode === "on" ? "on" : "auto";
-  const awakeValue = scope === "node" ? resolveControls(controls).awake : (controls.hub.awake ?? "job");
   const isProfileLocked = busy || (scope === "profile" && (!profile || profile.isProtected));
 
-  const setAutoLaunch = (v: boolean) => {
+  const getLayer = (c: ControlState["controls"]) =>
+    scope === "profile" && profile
+      ? (c.profiles[profile.id] ??= {})
+      : scope === "node"
+        ? c.node
+        : c.hub;
+
+  const setBoolFlag = (field: BooleanControlKey, nextValue: boolean) => {
     change((c) => {
-      const target =
-        scope === "profile" && profile
-          ? (c.profiles[profile.id] ??= {})
-          : scope === "node"
-            ? c.node
-            : c.hub;
-      if (scope !== "hub" && v === parentEffective.autoLaunch) delete target.autoLaunch;
-      else target.autoLaunch = v;
+      const target = getLayer(c);
+      if (field === "files") {
+        delete target.stagingEnabled;
+        delete target.filesAndStaging;
+      }
+      if (field === "submitAndDelete") {
+        delete target.destructive;
+        delete target.submitAndDestructive;
+      }
+      if (scope !== "hub" && nextValue === parentEffective[field]) {
+        delete target[field];
+      } else {
+        target[field] = nextValue;
+      }
     }, scope === "hub");
   };
 
-  const setBackgroundMode = (mode: BackgroundMode) => {
-    updateLocalPref("backgroundMode", mode);
-    const nextHeadless = mode !== "off";
-    if (nextHeadless !== headlessBool) {
-      change((c) => {
-        const target =
-          scope === "profile" && profile
-            ? (c.profiles[profile.id] ??= {})
-            : scope === "node"
-              ? c.node
-              : c.hub;
-        if (scope !== "hub" && nextHeadless === parentEffective.headlessMode) delete target.headlessMode;
-        else target.headlessMode = nextHeadless;
-      }, scope === "hub");
-    }
+  const setRunInBackground = (mode: RunInBackgroundMode) => {
+    change((c) => {
+      const target = getLayer(c);
+      delete target.headlessMode;
+      if (scope !== "hub" && mode === parentEffective.runInBackground) {
+        delete target.runInBackground;
+      } else {
+        target.runInBackground = mode;
+      }
+    }, scope === "hub");
+  };
+
+  const setKeepAwake = (mode: KeepAwakeMode) => {
+    change((c) => {
+      const target = scope === "node" ? c.node : c.hub;
+      delete target.awake;
+      if (scope === "node" && parentEffective.keepAwake === mode) {
+        delete target.keepAwake;
+      } else {
+        target.keepAwake = mode;
+      }
+    }, scope === "hub");
   };
 
   const handleToggleClientAdvanced = (clientNodeId: string, clientId: string, nextAdvanced: boolean) => {
@@ -228,6 +211,24 @@ export function ScopedControls({
     const nextState = structuredClone(state);
     nextState.controls.advanced = nextState.controls.advanced.filter((x) => x !== clientId);
     if (nextAdvanced) nextState.controls.advanced.push(clientId);
+    setDraft({ [clientNodeId]: nextState });
+  };
+
+  const handleToggleClientEnabled = (clientNodeId: string, clientId: string, nextEnabled: boolean) => {
+    const state = states[clientNodeId];
+    if (!state) return;
+    const nextState = structuredClone(state);
+    const clientsMap = (nextState.controls.clients ??= {});
+    const entry = (clientsMap[clientId] ??= {});
+    delete entry.enabled;
+    if (nextEnabled) {
+      delete entry.disabled;
+      if (Object.keys(entry).length === 0) {
+        delete clientsMap[clientId];
+      }
+    } else {
+      entry.disabled = true;
+    }
     setDraft({ [clientNodeId]: nextState });
   };
 
@@ -242,44 +243,44 @@ export function ScopedControls({
     {
       id: "auto-launch",
       label: "Auto-launch",
-      checked: autoLaunchOn,
-      onToggle: () => setAutoLaunch(!autoLaunchOn),
+      checked: effective.autoLaunch,
+      onToggle: () => setBoolFlag("autoLaunch", !effective.autoLaunch),
       disabled: isProfileLocked,
     },
     {
       id: "strict-mode",
       label: "Strict mode",
-      sub: strictMode ? "Policy opt-in" : "Policy opt-out",
-      checked: strictMode,
-      onToggle: () => onToggleStrictMode(!strictMode),
-      disabled: busy,
+      sub: effective.strictMode ? "Policy opt-in" : "Policy opt-out",
+      checked: effective.strictMode,
+      onToggle: () => setBoolFlag("strictMode", !effective.strictMode),
+      disabled: isProfileLocked,
     },
     {
       id: "read-default",
       label: "Read",
-      checked: localPrefs.read,
-      onToggle: () => updateLocalPref("read", !localPrefs.read),
+      checked: effective.read,
+      onToggle: () => setBoolFlag("read", !effective.read),
       disabled: isProfileLocked,
     },
     {
       id: "write-default",
       label: "Write",
-      checked: localPrefs.write,
-      onToggle: () => updateLocalPref("write", !localPrefs.write),
+      checked: effective.write,
+      onToggle: () => setBoolFlag("write", !effective.write),
       disabled: isProfileLocked,
     },
     {
       id: "files-default",
       label: "Files",
-      checked: localPrefs.files,
-      onToggle: () => updateLocalPref("files", !localPrefs.files),
+      checked: effective.files,
+      onToggle: () => setBoolFlag("files", !effective.files),
       disabled: isProfileLocked,
     },
     {
       id: "submit-delete-default",
       label: "Submit & delete",
-      checked: localPrefs.submitDelete,
-      onToggle: () => updateLocalPref("submitDelete", !localPrefs.submitDelete),
+      checked: effective.submitAndDelete,
+      onToggle: () => setBoolFlag("submitAndDelete", !effective.submitAndDelete),
       disabled: isProfileLocked,
     },
   ];
@@ -313,7 +314,7 @@ export function ScopedControls({
           <div className="hub-toggle-copy">
             <span className="hub-toggle-label">Allow agents to add sites</span>
             <span className="hub-toggle-sub">
-              {strictMode
+              {effective.strictMode
                 ? "Queues requests to Policies (Allowed) · Max 5/hr"
                 : "Queues exceptions to Policies (Blocked) · Max 5/hr"}
             </span>
@@ -321,11 +322,11 @@ export function ScopedControls({
           <button
             type="button"
             role="switch"
-            aria-checked={localPrefs.allowAgentsAddSites}
+            aria-checked={effective.allowAgentsToAddSites}
             aria-label="Allow agents to add sites"
             disabled={isProfileLocked}
-            className={localPrefs.allowAgentsAddSites ? "toggle-switch is-on" : "toggle-switch"}
-            onClick={() => updateLocalPref("allowAgentsAddSites", !localPrefs.allowAgentsAddSites)}
+            className={effective.allowAgentsToAddSites ? "toggle-switch is-on" : "toggle-switch"}
+            onClick={() => setBoolFlag("allowAgentsToAddSites", !effective.allowAgentsToAddSites)}
           >
             <span className="toggle-thumb" />
           </button>
@@ -346,8 +347,8 @@ export function ScopedControls({
             size="sm"
             equalWidth
             disabled={isProfileLocked}
-            value={backgroundValue}
-            onChange={setBackgroundMode}
+            value={effective.runInBackground}
+            onChange={setRunInBackground}
             options={[
               { value: "off", label: "Off", tone: "deny" },
               { value: "auto", label: "Auto", tone: "accent" },
@@ -370,16 +371,11 @@ export function ScopedControls({
               size="sm"
               equalWidth
               disabled={busy}
-              value={awakeValue}
-              onChange={(v) =>
-                change((c) => {
-                  if (scope === "node" && parentEffective.awake === v) delete c.node.awake;
-                  else c[scope === "node" ? "node" : "hub"].awake = v;
-                }, scope === "hub")
-              }
+              value={effective.keepAwake}
+              onChange={setKeepAwake}
               options={[
                 { value: "off", label: "Off", tone: "deny" },
-                { value: "job", label: "While running", tone: "accent" },
+                { value: "running", label: "While running", tone: "accent" },
                 { value: "always", label: "Always", tone: "allow" },
               ]}
             />
@@ -402,6 +398,7 @@ export function ScopedControls({
           busy,
           onTogglePause,
           onToggleClientAdvanced: handleToggleClientAdvanced,
+          onToggleClientEnabled: handleToggleClientEnabled,
         }}
       />
 

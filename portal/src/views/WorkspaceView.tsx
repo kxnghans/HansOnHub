@@ -221,13 +221,7 @@ export function WorkspaceView({
 }: WorkspaceViewProps) {
   const [newProfileName, setNewProfileName] = useState("");
   const [cmdVariant, setCmdVariant] = useState<"pair" | "npx">("pair");
-  const [strictMode, setStrictMode] = useState<boolean>(() => {
-    try { return window.localStorage.getItem("hansonhub.portal.strictMode") === "true"; } catch { return false; }
-  });
-  const handleToggleStrictMode = (next: boolean) => {
-    setStrictMode(next);
-    try { window.localStorage.setItem("hansonhub.portal.strictMode", String(next)); } catch {}
-  };
+  const [strictMode, setStrictMode] = useState<boolean>(false);
   const [receipt, setReceipt] = useState<PortalAuditEvent>();
   const [auditFilter, setAuditFilter] = useState<"all" | "allowed" | "pending" | "blocked">("all");
   const [previewModes, setPreviewModes] = useState<Record<string, "allow" | "approve" | "deny">>(() =>
@@ -928,8 +922,7 @@ export function WorkspaceView({
         <div className="hub-controls-body">
           <ScopedControls
             {...{ adapter, nodes, profiles, clients, policies, cascadeRules, status, selection, navigate }}
-            strictMode={strictMode}
-            onToggleStrictMode={handleToggleStrictMode}
+            onStrictModeChange={setStrictMode}
             onTogglePause={onTogglePause}
             showPolicies={() => onSelectTab("reviewed")}
             focusClient={target.client}
@@ -1021,11 +1014,9 @@ export function WorkspaceView({
                   siteRows={profileSites}
                   pendingApprovals={ownershipBuckets.approvalsByProfile.get(pKey) ?? []}
                   visibleProposals={ownershipBuckets.proposalsByProfile.get(pKey) ?? []}
-                  visibleBlockedOrigins={ownershipBuckets.blockedByProfile.get(pKey) ?? []}
                   highlightId={highlightId}
                   rowSaveStates={rowSaveStates}
                   resolvedProposals={resolvedProposals}
-                  resolvedBlocked={resolvedBlocked}
                   decidingApprovals={decidingApprovals}
                   resolvedInProfileCount={countResolvedInProfile(pKey)}
                   formatClientName={formatClientName}
@@ -1033,7 +1024,6 @@ export function WorkspaceView({
                   onSelectSiteMode={onSelectSiteMode}
                   onCustomizeSite={onCustomizeSite}
                   onDecideProposalTier={onDecideProposalTier}
-                  onDecideBlockedOrigin={onDecideBlockedOrigin}
                   onDecideApproval={onDecideApproval}
                 />
               )}

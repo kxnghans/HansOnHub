@@ -16,6 +16,7 @@ type Props = Pick<PortalSnapshot, "clients" | "nodes" | "policies" | "profiles" 
   busy?: boolean;
   onTogglePause?: () => void;
   onToggleClientAdvanced?: (nodeId: string, clientId: string, nextAdvanced: boolean) => void;
+  onToggleClientEnabled?: (nodeId: string, clientId: string, nextEnabled: boolean) => void;
 };
 
 export function AgentAccess({
@@ -32,9 +33,9 @@ export function AgentAccess({
   busy = false,
   onTogglePause,
   onToggleClientAdvanced,
+  onToggleClientEnabled,
 }: Props) {
   const [open, setOpen] = useState(!!focusClient);
-  const [disabledClients, setDisabledClients] = useState<Record<string, boolean>>({});
   const active = getActiveHubClients(clients, selection.node);
   const node = nodes.find((n) => n.id === selection.node);
   const profile = profiles.find((p) => p.nodeId === node?.id && p.id === selection.profile);
@@ -65,7 +66,8 @@ export function AgentAccess({
           const nodeState = states[c.nodeId ?? ""];
           const isAdvanced = nodeState ? nodeState.controls.advanced.includes(c.id) : false;
           const tierLabel = !nodeState ? "Core" : isAdvanced ? "Advanced" : "Core";
-          const isEnabled = !status.paused && !disabledClients[rowKey];
+          const clientDisabled = Boolean(nodeState?.controls.clients?.[c.id]?.disabled);
+          const isEnabled = !status.paused && !clientDisabled;
           const nodeName = nodes.find((n) => n.id === c.nodeId)?.name;
 
           return (
@@ -86,14 +88,13 @@ export function AgentAccess({
                   role="switch"
                   aria-checked={isEnabled}
                   aria-label={`Toggle ${c.name} access`}
-                  disabled={busy || status.paused}
+                  disabled={busy || status.paused || !c.nodeId || !onToggleClientEnabled}
                   className={isEnabled ? "toggle-switch is-on" : "toggle-switch"}
-                  onClick={() =>
-                    setDisabledClients((prev) => ({
-                      ...prev,
-                      [rowKey]: !prev[rowKey],
-                    }))
-                  }
+                  onClick={() => {
+                    if (c.nodeId && onToggleClientEnabled) {
+                      onToggleClientEnabled(c.nodeId, c.id, clientDisabled);
+                    }
+                  }}
                 >
                   <span className="toggle-thumb" />
                 </button>
