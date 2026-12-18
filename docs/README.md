@@ -1,5 +1,6 @@
 # HansOnHub developer documentation
 
+- [Product principles](PRINCIPLES.md) *(do not modify during automated passes unless explicitly requested by the user)*
 - [Product requirements](PRD.md)
 - [Architecture](architecture.md)
 - [Delivery checklist](checklist.md)

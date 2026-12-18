@@ -60,6 +60,7 @@ Guest mode is the default. It makes no outbound network calls and triggers no OS
 
 ## Links
 
+- [Product principles](docs/PRINCIPLES.md) *(source of truth — do not modify during automated passes unless explicitly requested)*
 - [Agent skill (`SKILL.md`)](skills/hansonhub/SKILL.md) (`npx skills add kxnghans/HansOnHub`)
 - [User guide](guides/README.md)
 - [Developer docs](docs/README.md)
