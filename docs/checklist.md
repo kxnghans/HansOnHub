@@ -27,6 +27,8 @@ Canonical gap analysis and proposed mitigations live in [project review and open
 - **Control Portal polish, copy parity, CI typecheck, and strict test-suite consolidation**: Strengthened Portal sign-in input borders (`--input-border`), removed the duplicate sign-in card logo, moved the PROD/QA environment switch into the Burger Drawer, aligned all Portal copy to 9 MCP tools and generic input placeholders, added `portal/` install + typecheck to `.github/workflows/ci.yml`, and trimmed/consolidated redundant micro-test files (`38` -> `32` files, ~30% faster runtime) while keeping full security, RLS, OAuth, and browser-runtime coverage.
 - **Unified Control Portal Workspace, cross-platform `KeepAwakeController`, silent Windows background service, and `HH-32` through `HH-41` audit hardening (`v0.1.0-beta.4`)**: Merged `Profiles` and `Policies` into [WorkspaceView.tsx](../portal/src/views/WorkspaceView.tsx) with node-owned profile cards, inline `Auto-launch` / `Files` / `Keep awake` controls, `Pending | Reviewed` filter with `Pending` default pill collapsing on selection + deferred removal, unified `.hh-search` combobox with focus management (`HH-41`), friendly error mapping, single-flight token refresh + generation guards (`HH-33`), approval race checks (`HH-34`), and dual-consent telemetry (`HC-14`); added [keep-awake.ts](../src/core/keep-awake.ts), silent UTF-16LE BOM `wscript.exe` Windows launcher (`HH-37`), background-by-default `hansonhub start`, live relay secret rotation (`HH-32`), partial local policy tier updates preserving action rules & expiry (`HH-35`), RSS watchdog supervisor exit `75` / standalone respawn (`HH-36`), periodic 14-day pruning & upload cutoff (`HH-38`), bidirectional monotonic `node_clients` sync (`HC-15`), hardened Windows E2E teardown (`HH-40`), and verified `197/197` unit tests + `2/2` E2E tests.
 
+- **Opt-out hub controls, remote takeover, and Stitch parity v2 (beta.12 candidate, PR #74)**: Typecheck, lint and the unit suite pass on the branch. The portal drops the cascade-rule and client scope-mode controls, adds the per-client `Write` override and the Local Password Vault section, mirrors Strict Mode in the Policies header, and the mobile layout follows the Stitch tiles and Agent access panel. Cloud takeover goes through the relay with Supabase user JWT or node-ownership auth ([relay](../relay/src/node-relay-do.ts)). Stitch parity was checked against the Notion checklist and source only: the Stitch exports returned no screenshots.
+
 ---
 
 ## Active Roadmap: To-Do Items
@@ -42,6 +44,14 @@ Canonical gap analysis and proposed mitigations live in [project review and open
 - [ ] Scoped workflows, file handoff and local vault pilot.
 - [ ] Tier enforcement, inherited controls, companion review and first-task onboarding.
 - [ ] Live gates: fresh OAuth refresh, authenticated refs, expired-login takeover, media export, Workday stop, interrupted write, revocation across clients, file delivery and vault autofill.
+
+### Phase 0.2: beta.12 candidate (opt-out controls and remote takeover)
+
+- [ ] Merge HansOnHub PR #74 and hansonhub-cloud PR #55 into `qa` after CI, publish `0.1.0-beta.12`, and move the local daemon off `beta.10`/`beta.11`.
+- [ ] Add live remote takeover streaming (CDP screencast with click and key forwarding); the relay path returns a one-shot frame today.
+- [ ] Remove the remaining backend cascade-rule plumbing (`policy_cascade_rules`, sync and admin API) once the retired Locked-guardrail behavior is covered by Strict Mode and Protected profiles.
+- [ ] Compare the portal against exported Stitch screenshots (the exports were unavailable) and re-check the mobile Hub controls at 390px.
+- [ ] Confirm the signed-in Yahoo Mail, Google Photos and Gemini gates on `beta.11` or later.
 
 ### Phase 1: Pre-Launch Blockers (Live OAuth Verification and Relay Benchmarks)
 
