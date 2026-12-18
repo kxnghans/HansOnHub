@@ -1,77 +1,161 @@
 import { useState } from "react";
-import type { ProfilePoliciesProps } from "./ProfilePolicies";
-import type { PortalApproval } from "../types";
+import type { ApprovalReviewScreenshot, PortalAdapter, PortalApproval } from "../types";
+import { PortalIcon } from "./Icons";
 import { PortalModal } from "./Modals";
-import { SegmentedControl } from "./SegmentedControl";
+import { formatHost } from "../utils/workspace";
+
+interface WorkflowApprovalProps {
+  item: PortalApproval;
+  adapter?: PortalAdapter;
+  isWorking: boolean;
+  onDecideApproval: (
+    approvalId: string,
+    decision: "approved" | "denied",
+    remember?: boolean
+  ) => Promise<void>;
+}
+
+/* Streamlined one-shot inline approval actions (Deny | Review | Approve) with lazy screenshot preview + lightbox. */
 export function WorkflowApproval({
   item,
-  mode,
-  name,
-  profile,
+  adapter,
   isWorking,
   onDecideApproval,
-}: Pick<ProfilePoliciesProps, "mode" | "onDecideApproval"> & {
-  item: PortalApproval;
-  name: string;
-  profile: string;
-  isWorking: boolean;
-}) {
-  const [open, setOpen] = useState(false);
-  const [remember, setRemember] = useState(false);
-  const eligible =
-    mode === "local" &&
-    ["capture_download", "upload_file", "select", "fill"].includes(item.actionType) &&
-    !item.targetSummary.includes("[redacted]") &&
-    !item.targetSummary.includes("@e");
+}: WorkflowApprovalProps) {
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [loadingShot, setLoadingShot] = useState(false);
+  const [shotError, setShotError] = useState("");
+  const [screenshot, setScreenshot] = useState<ApprovalReviewScreenshot | null>(null);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+
   const disabled = isWorking || Date.parse(item.expiresAt) <= Date.now();
+  const dataUrl = screenshot
+    ? `data:${screenshot.mimeType || "image/jpeg"};base64,${screenshot.base64}`
+    : null;
+
+  const handleToggleReview = async () => {
+    if (reviewOpen) {
+      setReviewOpen(false);
+      return;
+    }
+    setReviewOpen(true);
+    if (screenshot || loadingShot) return;
+    if (!adapter?.getApprovalReviewScreenshot) {
+      setShotError("Preview screenshot unavailable on this connection.");
+      return;
+    }
+    setLoadingShot(true);
+    setShotError("");
+    try {
+      const result = await adapter.getApprovalReviewScreenshot(item.id, item.nodeId);
+      if (result && result.base64) {
+        setScreenshot(result);
+      } else {
+        setShotError("No review screenshot captured for this action.");
+      }
+    } catch (err) {
+      setShotError(err instanceof Error && err.message ? err.message : "Could not load review screenshot.");
+    } finally {
+      setLoadingShot(false);
+    }
+  };
+
   return (
-    <>
-      <button className="btn-secondary btn-sm" disabled={disabled} onClick={() => setOpen(true)}>
-        Review workflow
-      </button>
-      <PortalModal icon="shield" open={open} title="Approve this workflow?" onClose={() => setOpen(false)}>
-        <div className="modal-body">
-          <p>Review the action before granting access.</p>
-          <strong>Approval · {name}</strong>
-          <div className="line-row">
-            {item.origin}
-            <small>Exact site</small>
-          </div>
-          <div className="line-row">
-            {profile}
-            <small>Profile</small>
-          </div>
-          <div className="line-row">
-            {item.actionType === "capture_download"
-              ? "Export & download"
-              : item.actionType.replaceAll("_", " ")}
-            <small>{item.actionType === "capture_download" ? "Files" : "Requested action"}</small>
-          </div>
-          <p>{item.targetSummary}</p>
-          <div className="line-row">
-            Other actions <small>Not included</small>
-          </div>
-          <strong>Approval duration</strong>
-          <SegmentedControl ariaLabel="Approval duration" role="radiogroup" display="text-only" size="sm" equalWidth value={remember ? "remember" : "once"} onChange={(v) => setRemember(v === "remember")} options={eligible ? [{ value: "once", label: "This run only", tone: "accent" }, { value: "remember", label: "Remember workflow", tone: "allow" }] : [{ value: "once", label: "This run only", tone: "accent" }]} />
-          <p>{remember ? "Remember only this matching workflow." : "Allow it once. Ask again next time."}</p>
-          <div className="line-row">
+    <div className="approval-inline-wrap">
+      {reviewOpen && (
+        <div className="approval-review-panel">
+          {loadingShot ? (
+            <div className="approval-review-status">Loading screenshot preview…</div>
+          ) : dataUrl ? (
             <button
-              className="btn-secondary"
-              disabled={disabled}
-              onClick={() => void onDecideApproval(item.id, "denied")}
+              type="button"
+              className="approval-review-thumb"
+              onClick={() => setLightboxOpen(true)}
+              aria-label={`Expand screenshot preview for ${formatHost(item.origin)}`}
             >
-              Deny
+              <img src={dataUrl} alt={`Pending action preview on ${formatHost(item.origin)}`} />
+              <span className="approval-review-cue">
+                <PortalIcon name="expand" size={12} />
+                <span>Tap to expand</span>
+              </span>
             </button>
-            <button
-              className="btn-primary"
-              disabled={disabled}
-              onClick={() => void onDecideApproval(item.id, "approved", eligible && remember)}
-            >
-              {remember ? "Approve and remember" : "Approve once"}
-            </button>
-          </div>
+          ) : (
+            <div className="approval-review-status">{shotError || "Screenshot preview unavailable."}</div>
+          )}
         </div>
-      </PortalModal>
-    </>
+      )}
+
+      <div className="approval-inline-actions">
+        <button
+          type="button"
+          className="btn-secondary btn-sm approval-btn-deny"
+          disabled={disabled}
+          onClick={() => void onDecideApproval(item.id, "denied", false)}
+        >
+          Deny
+        </button>
+        {!reviewOpen && (
+          <button
+            type="button"
+            className="btn-secondary btn-sm approval-btn-review"
+            disabled={disabled}
+            onClick={() => void handleToggleReview()}
+          >
+            <PortalIcon name="eye" size={13} />
+            <span>Review</span>
+          </button>
+        )}
+        <button
+          type="button"
+          className="btn-primary btn-sm approval-btn-approve"
+          disabled={disabled}
+          onClick={() => void onDecideApproval(item.id, "approved", false)}
+        >
+          Approve
+        </button>
+      </div>
+
+      {dataUrl && (
+        <PortalModal
+          icon="eye"
+          open={lightboxOpen}
+          title={`Review · ${formatHost(item.origin)}`}
+          onClose={() => setLightboxOpen(false)}
+        >
+          <div className="modal-body approval-lightbox-body">
+            <img
+              src={dataUrl}
+              alt={`Full screenshot preview on ${formatHost(item.origin)}`}
+              className="approval-lightbox-img"
+            />
+            {screenshot?.url && <code className="approval-lightbox-url mono">{screenshot.url}</code>}
+            <div className="approval-inline-actions is-lightbox">
+              <button
+                type="button"
+                className="btn-secondary btn-sm approval-btn-deny"
+                disabled={disabled}
+                onClick={() => {
+                  setLightboxOpen(false);
+                  void onDecideApproval(item.id, "denied", false);
+                }}
+              >
+                Deny
+              </button>
+              <button
+                type="button"
+                className="btn-primary btn-sm approval-btn-approve"
+                disabled={disabled}
+                onClick={() => {
+                  setLightboxOpen(false);
+                  void onDecideApproval(item.id, "approved", false);
+                }}
+              >
+                Approve
+              </button>
+            </div>
+          </div>
+        </PortalModal>
+      )}
+    </div>
   );
 }

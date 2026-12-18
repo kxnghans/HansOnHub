@@ -7,6 +7,8 @@ export type Navigate=(page:PortalPage,section?:string,device?:string,client?:str
 export type PortalPage = "workspace" | "billing" | "privacy" | "account";
 export type ThemeMode = "system" | "light" | "dark";
 export type PermissionTier = "auto" | "ask" | "block";
+export type PermissionsPreset = "block" | "custom" | "ask" | "allow";
+export type TriStatePermission = "block" | "ask" | "allow";
 export type CascadeLevel = "global_org" | "node" | "profile" | "origin" | "action";
 export type DomainAuthState = "signed_in" | "signed_out" | "unknown";
 export type PortalSettingKey = "autoLaunch" | "stagingEnabled" | "keepAwake" | "telemetry_enabled";
@@ -182,6 +184,98 @@ export interface PortalApproval {
   expiresAt: string;
 }
 
+export interface ApprovalReviewScreenshot {
+  approvalId?: string;
+  mimeType: string;
+  base64: string;
+  width?: number;
+  height?: number;
+  url?: string;
+  capturedAt?: string;
+}
+
+export interface PortalVaultItemChoice {
+  id: string;
+  label: string;
+  username?: string;
+  vaultId: string;
+  vaultName: string;
+  maskedPreview?: string;
+}
+
+export interface PortalLiveChallengeBase {
+  id: string;
+  nodeId?: string;
+  profileId?: string;
+  profileName?: string;
+  clientId?: string;
+  clientName?: string;
+  origin?: string;
+  expiresAt?: string;
+  status?: "pending" | "resolved" | "cancelled" | "expired";
+}
+
+export type PortalLiveChallenge =
+  | (PortalLiveChallengeBase & {
+      kind: "otp";
+      domain: string;
+      hint?: string;
+      digits?: number;
+    })
+  | (PortalLiveChallengeBase & {
+      kind: "account_select";
+      domain: string;
+      accounts: PortalVaultItemChoice[];
+      multiSelect?: boolean;
+    })
+  | (PortalLiveChallengeBase & {
+      kind: "secret_insert";
+      domain: string;
+      secretId: string;
+      secretLabel: string;
+      vaultName?: string;
+      maskedPreview?: string;
+    })
+  | (PortalLiveChallengeBase & {
+      kind: "secret_select";
+      domain: string;
+      secrets: PortalVaultItemChoice[];
+    })
+  | (PortalLiveChallengeBase & {
+      kind: "qr_link";
+      vetted: boolean;
+      actionLabel?: string;
+      url: string;
+      host?: string;
+      qrDataUrl?: string;
+    })
+  | (PortalLiveChallengeBase & {
+      kind: "qr_opaque";
+      title?: string;
+      host: string;
+      qrDataUrl?: string;
+    })
+  | (PortalLiveChallengeBase & {
+      kind: "phone_push";
+      domain?: string;
+      promptText: string;
+      challengeNumber?: string;
+      appName?: string;
+    })
+  | (PortalLiveChallengeBase & {
+      kind: "auto_launch";
+      nodeName: string;
+      browserName: string;
+      profileName: string;
+    });
+
+export interface ChallengeResponsePayload {
+  decision: "approve" | "deny" | "submit" | "cancel";
+  code?: string;
+  selectedIds?: string[];
+  selectedId?: string;
+}
+
 export interface PortalPolicyProposal {
   id: string;
   nodeId?: string | null;
@@ -255,6 +349,7 @@ export interface PortalSnapshot {
   policies: PortalOriginPolicy[];
   cascadeRules: PortalCascadeRule[];
   approvals: PortalApproval[];
+  challenges?: PortalLiveChallenge[];
   proposals: PortalPolicyProposal[];
   settingProposals: PortalSettingProposal[];
   blockedOrigins: PortalBlockedOrigin[];
@@ -321,6 +416,15 @@ export interface PortalAdapter {
     action: TakeoverAction,
     input?: TakeoverCallInput,
   ): Promise<TakeoverCallResult>;
+  getApprovalReviewScreenshot?(
+    approvalId: string,
+    nodeId?: string,
+  ): Promise<ApprovalReviewScreenshot | null>;
+  respondChallenge?(
+    challengeId: string,
+    payload: ChallengeResponsePayload,
+    nodeId?: string,
+  ): Promise<void>;
   readonly mode: PortalMode;
   loadSnapshot(options?: { force?: boolean }): Promise<PortalSnapshot>;
   listPresets(): Promise<readonly CompanionPreset[]>;

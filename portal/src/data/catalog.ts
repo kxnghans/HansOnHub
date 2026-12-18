@@ -1,18 +1,178 @@
 /*
  * Canonical shared catalog for HansOnHub Control Portal:
- * launch commands, universal MCP setup, plan tiers, Custom tunnels, and preview samples.
+ * launch commands, universal MCP setup, MCP client identities, plan tiers, Custom tunnels, and preview samples.
  */
 
 export const LAUNCH_COMMAND = "hansonhub login; hansonhub up";
 export const LAUNCH_COMMAND_LABEL = "Copy HansOnHub launch command";
 export const QUICK_START_COMMAND = "npx @hansonhub/cli@beta up";
 
+export type McpClientGlyph =
+  | "claude"
+  | "claude-code"
+  | "cursor"
+  | "codex"
+  | "executor"
+  | "t3-code"
+  | "muse"
+  | "windsurf"
+  | "vs-code"
+  | "gemini-cli"
+  | "mcp";
+
+export interface McpClientCatalogEntry {
+  id: McpClientGlyph;
+  name: string;
+  shortName: string;
+  aliases: readonly string[];
+  accent: string;
+  accentLight: string;
+}
+
+export const MCP_CLIENT_CATALOG: readonly McpClientCatalogEntry[] = [
+  {
+    id: "claude",
+    name: "Claude",
+    shortName: "Claude",
+    aliases: ["claude", "claude-desktop", "claude desktop", "claude.ai", "anthropic"],
+    accent: "var(--client-claude)",
+    accentLight: "var(--client-claude-light)",
+  },
+  {
+    id: "claude-code",
+    name: "Claude Code",
+    shortName: "Claude Code",
+    aliases: ["claude-code", "claude code", "claudecode", "claude-cli"],
+    accent: "var(--client-claude)",
+    accentLight: "var(--client-claude-light)",
+  },
+  {
+    id: "cursor",
+    name: "Cursor",
+    shortName: "Cursor",
+    aliases: ["cursor", "cursor-ide", "cursor ide", "cursor-editor"],
+    accent: "var(--client-cursor)",
+    accentLight: "var(--client-cursor-light)",
+  },
+  {
+    id: "codex",
+    name: "Codex",
+    shortName: "Codex",
+    aliases: ["codex", "openai-codex", "codex-cli", "codex cli", "openai"],
+    accent: "var(--accent)",
+    accentLight: "var(--accent)",
+  },
+  {
+    id: "executor",
+    name: "Executor",
+    shortName: "Executor",
+    aliases: ["executor", "executor-mcp", "executor mcp"],
+    accent: "var(--accent)",
+    accentLight: "var(--accent)",
+  },
+  {
+    id: "t3-code",
+    name: "T3 Code",
+    shortName: "T3 Code",
+    aliases: ["t3-code", "t3 code", "t3code", "t3"],
+    accent: "var(--client-t3)",
+    accentLight: "var(--client-t3-light)",
+  },
+  {
+    id: "muse",
+    name: "Muse",
+    shortName: "Muse",
+    aliases: ["muse", "muse-ai", "muse ai"],
+    accent: "var(--client-muse)",
+    accentLight: "var(--client-muse-light)",
+  },
+  {
+    id: "windsurf",
+    name: "Windsurf",
+    shortName: "Windsurf",
+    aliases: ["windsurf", "codeium", "codeium-windsurf"],
+    accent: "var(--client-windsurf)",
+    accentLight: "var(--client-windsurf-light)",
+  },
+  {
+    id: "vs-code",
+    name: "VS Code",
+    shortName: "VS Code",
+    aliases: ["vs-code", "vscode", "vs code", "visual studio code", "github copilot", "copilot"],
+    accent: "var(--client-vscode)",
+    accentLight: "var(--client-vscode-light)",
+  },
+  {
+    id: "gemini-cli",
+    name: "Gemini CLI",
+    shortName: "Gemini CLI",
+    aliases: ["gemini-cli", "gemini cli", "geminicli", "gemini"],
+    accent: "var(--muted)",
+    accentLight: "var(--muted)",
+  },
+] as const;
+
+const GENERIC_MCP_CLIENT: McpClientCatalogEntry = {
+  id: "mcp",
+  name: "MCP Client",
+  shortName: "MCP",
+  aliases: [],
+  accent: "var(--accent)",
+  accentLight: "var(--accent)",
+};
+
+function normalizeClientKey(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[_\s]+/g, "-")
+    .replace(/[^a-z0-9.-]/g, "");
+}
+
+export function resolveMcpClient(nameOrId?: string | null): McpClientCatalogEntry & { displayLabel: string } {
+  const raw = (nameOrId ?? "").trim();
+  if (!raw) {
+    return { ...GENERIC_MCP_CLIENT, displayLabel: GENERIC_MCP_CLIENT.name };
+  }
+  const normalized = normalizeClientKey(raw);
+  const lower = raw.toLowerCase();
+
+  // Exact alias match first (so "claude-code" wins over "claude").
+  for (const entry of MCP_CLIENT_CATALOG) {
+    if (
+      entry.id === normalized ||
+      entry.name.toLowerCase() === lower ||
+      entry.aliases.some((alias) => normalizeClientKey(alias) === normalized || alias === lower)
+    ) {
+      return { ...entry, displayLabel: entry.name };
+    }
+  }
+
+  // Substring match, checking longer aliases first (e.g. "claude code" before "claude").
+  const sortedBySpecificity = [...MCP_CLIENT_CATALOG].sort((a, b) => b.name.length - a.name.length);
+  for (const entry of sortedBySpecificity) {
+    if (
+      lower.includes(entry.name.toLowerCase()) ||
+      entry.aliases.some((alias) => alias.length >= 4 && (lower.includes(alias) || normalized.includes(normalizeClientKey(alias))))
+    ) {
+      return { ...entry, displayLabel: raw };
+    }
+  }
+
+  return { ...GENERIC_MCP_CLIENT, displayLabel: raw };
+}
+
 export const COMPATIBLE_MCP_CLIENTS = [
   "Claude",
+  "Claude Code",
   "Cursor",
   "Codex",
-  "Antigravity",
   "Executor",
+  "T3 Code",
+  "Muse",
+  "Windsurf",
+  "VS Code",
+  "Gemini CLI",
 ] as const;
 
 export function buildMcpJsonConfig(endpoint: string): string {
@@ -30,7 +190,7 @@ export function buildMcpJsonConfig(endpoint: string): string {
 }
 
 export function buildMcpAgentPrompt(endpoint: string): string {
-  return `Connect to my HansOnHub browser MCP gateway at ${endpoint}. Use navigate and read_page to inspect granted sites before calling interact, and pause whenever approval is required.`;
+  return `Connect to my HansOnHub MCP gateway at ${endpoint}. Read granted sites first, use sign_in or insert_secret for vault auth, and pause on approvals.`;
 }
 
 export const SITE_NAV_LINKS = [

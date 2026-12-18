@@ -1,0 +1,675 @@
+import { useMemo, useState } from "react";
+import type {
+  ChallengeResponsePayload,
+  PortalAdapter,
+  PortalLiveChallenge,
+  PortalVaultItemChoice,
+} from "../types";
+import { ClientBadge } from "./ClientBadge";
+import { PortalIcon } from "./Icons";
+import { PortalModal } from "./Modals";
+import { formatHost } from "../utils/workspace";
+
+interface LiveChallengeBannerProps {
+  challenges: PortalLiveChallenge[];
+  adapter: PortalAdapter;
+  formatClientName: (clientId: string) => string;
+  onRefresh: () => void;
+}
+
+interface VaultGroup {
+  vaultId: string;
+  vaultName: string;
+  items: PortalVaultItemChoice[];
+}
+
+function groupByVault(items: PortalVaultItemChoice[]): VaultGroup[] {
+  const map = new Map<string, VaultGroup>();
+  for (const item of items) {
+    const key = item.vaultId || item.vaultName;
+    const existing = map.get(key);
+    if (existing) {
+      existing.items.push(item);
+    } else {
+      map.set(key, {
+        vaultId: key,
+        vaultName: item.vaultName || "Local Vault",
+        items: [item],
+      });
+    }
+  }
+  return Array.from(map.values());
+}
+
+function extractUrlHost(rawUrl: string, fallbackHost?: string): string {
+  if (fallbackHost) return fallbackHost;
+  try {
+    return new URL(rawUrl).host || rawUrl;
+  } catch {
+    return formatHost(rawUrl);
+  }
+}
+
+function ChallengeCard({
+  challenge,
+  adapter,
+  clientLabel,
+  onRefresh,
+}: {
+  challenge: PortalLiveChallenge;
+  adapter: PortalAdapter;
+  clientLabel: string;
+  onRefresh: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [otpCode, setOtpCode] = useState("");
+  const [selectedAccounts, setSelectedAccounts] = useState<string[]>(() =>
+    challenge.kind === "account_select" && challenge.accounts.length > 0 ? [challenge.accounts[0]!.id] : []
+  );
+  const [selectedSecret, setSelectedSecret] = useState<string>(() =>
+    challenge.kind === "secret_select" && challenge.secrets.length > 0 ? challenge.secrets[0]!.id : ""
+  );
+  const [urlExpanded, setUrlExpanded] = useState(false);
+  const [qrModalOpen, setQrModalOpen] = useState(false);
+
+  const respond = async (payload: ChallengeResponsePayload) => {
+    if (!adapter.respondChallenge || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await adapter.respondChallenge(challenge.id, payload, challenge.nodeId);
+      onRefresh();
+    } catch (err) {
+      setError(err instanceof Error && err.message ? err.message : "Could not send response. Try again.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /* 02: Sign-in Code (OTP) */
+  if (challenge.kind === "otp") {
+    const digits = challenge.digits ?? 6;
+    const maxLen = Math.max(digits, 12);
+    const cleanCode = otpCode.replace(/\s+/g, "");
+    return (
+      <section className="panel-card needs-you-strip" aria-label="Sign-in code challenge">
+        <div className="needs-you-head">
+          <div className="needs-you-title-row">
+            <span className="needs-you-icon" aria-hidden="true">
+              <PortalIcon name="lock" size={14} />
+            </span>
+            <strong>Sign-in code</strong>
+            <span className="needs-you-sep" aria-hidden="true">·</span>
+            <ClientBadge client={clientLabel} size="xs" />
+          </div>
+          <span className="badge is-warn">OTP</span>
+        </div>
+
+        <div className="needs-you-meta-line">
+          <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
+          <span className="mono">{formatHost(challenge.domain)}</span>
+          {challenge.hint && (
+            <>
+              <span className="needs-you-vdivider" aria-hidden="true" />
+              <span className="needs-you-hint">{challenge.hint}</span>
+            </>
+          )}
+        </div>
+
+        <form
+          className="needs-you-otp-row"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (cleanCode.length >= 4) {
+              void respond({ decision: "submit", code: cleanCode });
+            }
+          }}
+        >
+          <input
+            type="text"
+            inputMode="numeric"
+            autoComplete="one-time-code"
+            maxLength={maxLen}
+            className="text-input needs-you-otp-input mono"
+            placeholder={"0".repeat(digits)}
+            aria-label={`${digits}-digit sign-in code`}
+            value={otpCode}
+            disabled={busy}
+            onChange={(e) => setOtpCode(e.target.value.replace(/[^0-9A-Za-z]/g, "").slice(0, maxLen))}
+          />
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
+            disabled={busy}
+            onClick={() => void respond({ decision: "deny" })}
+          >
+            Deny
+          </button>
+          <button
+            type="submit"
+            className="btn-primary btn-sm"
+            disabled={busy || cleanCode.length < 4}
+          >
+            Submit
+          </button>
+        </form>
+        {error && <p className="needs-you-error" role="alert">{error}</p>}
+      </section>
+    );
+  }
+
+  /* 03: Multi-Account Selector grouped by vault */
+  if (challenge.kind === "account_select") {
+    const groups = groupByVault(challenge.accounts);
+    const multi = Boolean(challenge.multiSelect);
+    const toggleAccount = (id: string) => {
+      if (!multi) {
+        setSelectedAccounts([id]);
+        return;
+      }
+      setSelectedAccounts((prev) =>
+        prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+      );
+    };
+
+    return (
+      <section className="panel-card needs-you-strip" aria-label="Choose account challenge">
+        <div className="needs-you-head">
+          <div className="needs-you-title-row">
+            <span className="needs-you-icon" aria-hidden="true">
+              <PortalIcon name="lock" size={14} />
+            </span>
+            <strong>{multi ? "Choose accounts" : "Choose account"}</strong>
+            <span className="needs-you-sep" aria-hidden="true">·</span>
+            <ClientBadge client={clientLabel} size="xs" />
+          </div>
+        </div>
+        <div className="needs-you-meta-line">
+          <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
+          <span className="mono">{formatHost(challenge.domain)}</span>
+        </div>
+
+        <div className="needs-you-vault-groups">
+          {groups.map((group) => (
+            <div key={group.vaultId} className="needs-you-vault-group">
+              <div className="needs-you-divider" aria-hidden="true" />
+              <div className="needs-you-vault-header">
+                <PortalIcon name="vault" size={13} />
+                <span>
+                  {group.vaultName} · {group.items.length} {group.items.length === 1 ? "login" : "logins"}
+                </span>
+              </div>
+              <div className="needs-you-choice-list" role={multi ? "group" : "radiogroup"}>
+                {group.items.map((acct) => {
+                  const checked = selectedAccounts.includes(acct.id);
+                  return (
+                    <label
+                      key={acct.id}
+                      className={checked ? "needs-you-choice-row is-selected" : "needs-you-choice-row"}
+                    >
+                      <input
+                        type={multi ? "checkbox" : "radio"}
+                        name={`acct-${challenge.id}`}
+                        checked={checked}
+                        disabled={busy}
+                        onChange={() => toggleAccount(acct.id)}
+                      />
+                      <span className="needs-you-choice-copy">
+                        <strong>{acct.label}</strong>
+                        {acct.username && <small className="mono">{acct.username}</small>}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <div className="needs-you-footer is-end">
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
+            disabled={busy}
+            onClick={() => void respond({ decision: "deny" })}
+          >
+            Deny
+          </button>
+          <button
+            type="button"
+            className="btn-primary btn-sm"
+            disabled={busy || selectedAccounts.length === 0}
+            onClick={() =>
+              void respond({
+                decision: "approve",
+                selectedIds: selectedAccounts,
+                selectedId: selectedAccounts[0],
+              })
+            }
+          >
+            {selectedAccounts.length > 0 ? `Sign in (${selectedAccounts.length})` : "Sign in"}
+          </button>
+        </div>
+        {error && <p className="needs-you-error" role="alert">{error}</p>}
+      </section>
+    );
+  }
+
+  /* 04: Insert Secret (single API key / PAT) */
+  if (challenge.kind === "secret_insert") {
+    return (
+      <section className="panel-card needs-you-strip" aria-label="Insert secret challenge">
+        <div className="needs-you-head">
+          <div className="needs-you-title-row">
+            <span className="needs-you-icon" aria-hidden="true">
+              <PortalIcon name="key" size={14} />
+            </span>
+            <strong>Insert secret</strong>
+            <span className="needs-you-sep" aria-hidden="true">·</span>
+            <ClientBadge client={clientLabel} size="xs" />
+          </div>
+          <span className="badge is-warn">Ask</span>
+        </div>
+        <div className="needs-you-meta-line">
+          <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
+          <span className="mono">{formatHost(challenge.domain)}</span>
+          {challenge.vaultName && (
+            <>
+              <span className="needs-you-vdivider" aria-hidden="true" />
+              <span>{challenge.vaultName}</span>
+            </>
+          )}
+        </div>
+
+        <div className="needs-you-inner-box needs-you-secret-row">
+          <div className="needs-you-choice-copy">
+            <strong className="mono">{challenge.secretLabel}</strong>
+          </div>
+          <code className="needs-you-secret-mask mono" aria-label="Masked secret value">
+            {challenge.maskedPreview || "••••••••"}
+          </code>
+        </div>
+
+        <div className="needs-you-footer is-end">
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
+            disabled={busy}
+            onClick={() => void respond({ decision: "deny" })}
+          >
+            Deny
+          </button>
+          <button
+            type="button"
+            className="btn-primary btn-sm"
+            disabled={busy}
+            onClick={() => void respond({ decision: "approve", selectedId: challenge.secretId })}
+          >
+            Insert
+          </button>
+        </div>
+        {error && <p className="needs-you-error" role="alert">{error}</p>}
+      </section>
+    );
+  }
+
+  /* 05: Choose Secret (vault-grouped radio list) */
+  if (challenge.kind === "secret_select") {
+    const groups = groupByVault(challenge.secrets);
+    return (
+      <section className="panel-card needs-you-strip" aria-label="Choose secret challenge">
+        <div className="needs-you-head">
+          <div className="needs-you-title-row">
+            <span className="needs-you-icon" aria-hidden="true">
+              <PortalIcon name="key" size={14} />
+            </span>
+            <strong>Choose secret</strong>
+            <span className="needs-you-sep" aria-hidden="true">·</span>
+            <ClientBadge client={clientLabel} size="xs" />
+          </div>
+        </div>
+        <div className="needs-you-meta-line">
+          <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
+          <span className="mono">{formatHost(challenge.domain)}</span>
+        </div>
+
+        <div className="needs-you-vault-groups">
+          {groups.map((group) => (
+            <div key={group.vaultId} className="needs-you-vault-group">
+              <div className="needs-you-divider" aria-hidden="true" />
+              <div className="needs-you-vault-header">
+                <PortalIcon name="vault" size={13} />
+                <span>
+                  {group.vaultName} · {group.items.length} {group.items.length === 1 ? "secret" : "secrets"}
+                </span>
+              </div>
+              <div className="needs-you-choice-list" role="radiogroup">
+                {group.items.map((item) => {
+                  const checked = selectedSecret === item.id;
+                  return (
+                    <label
+                      key={item.id}
+                      className={checked ? "needs-you-choice-row is-selected" : "needs-you-choice-row"}
+                    >
+                      <input
+                        type="radio"
+                        name={`secret-${challenge.id}`}
+                        checked={checked}
+                        disabled={busy}
+                        onChange={() => setSelectedSecret(item.id)}
+                      />
+                      <span className="needs-you-choice-copy">
+                        <strong>{item.label}</strong>
+                        <code className="needs-you-secret-mask mono">{item.maskedPreview || "••••••••"}</code>
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <div className="needs-you-footer is-end">
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
+            disabled={busy}
+            onClick={() => void respond({ decision: "deny" })}
+          >
+            Deny
+          </button>
+          <button
+            type="button"
+            className="btn-primary btn-sm"
+            disabled={busy || !selectedSecret}
+            onClick={() => void respond({ decision: "approve", selectedId: selectedSecret })}
+          >
+            Insert secret
+          </button>
+        </div>
+        {error && <p className="needs-you-error" role="alert">{error}</p>}
+      </section>
+    );
+  }
+
+  /* 06 / 07: QR Link Vetted & Unvetted */
+  if (challenge.kind === "qr_link") {
+    const displayHost = extractUrlHost(challenge.url, challenge.host);
+    return (
+      <section
+        className={challenge.vetted ? "panel-card needs-you-strip" : "panel-card needs-you-strip is-warn-edge"}
+        aria-label="QR link sign-in challenge"
+      >
+        <div className="needs-you-head is-single-line">
+          <div className="needs-you-title-row">
+            <span className={challenge.vetted ? "needs-you-icon" : "needs-you-icon is-warn"} aria-hidden="true">
+              <PortalIcon name="qr" size={14} />
+            </span>
+            <strong>QR sign-in</strong>
+            <span className="needs-you-sep" aria-hidden="true">·</span>
+            <ClientBadge client={clientLabel} size="xs" />
+          </div>
+          <span className={challenge.vetted ? "badge is-good" : "badge is-warn"}>
+            {challenge.vetted ? "Vetted" : "Unvetted"}
+          </span>
+        </div>
+
+        <div className="needs-you-inner-box needs-you-qr-box">
+          <div className="needs-you-qr-link-row">
+            <a
+              href={challenge.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={challenge.vetted ? "needs-you-action-link" : "needs-you-action-link is-unvetted"}
+            >
+              <span>{challenge.actionLabel || `Open ${displayHost}`}</span>
+              <PortalIcon name="externalLink" size={12} />
+            </a>
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              onClick={() => setQrModalOpen(true)}
+            >
+              View QR
+            </button>
+          </div>
+
+          <div className="needs-you-url-row">
+            <PortalIcon name="globe" size={13} className="needs-you-url-globe" />
+            <span className={urlExpanded ? "needs-you-url-text is-expanded mono" : "needs-you-url-text mono"}>
+              {challenge.url}
+            </span>
+            <button
+              type="button"
+              className="needs-you-url-toggle"
+              aria-expanded={urlExpanded}
+              aria-label={urlExpanded ? "Collapse full URL" : "Expand full URL"}
+              onClick={() => setUrlExpanded((prev) => !prev)}
+            >
+              <PortalIcon name={urlExpanded ? "chevronUp" : "chevronDown"} size={14} />
+            </button>
+          </div>
+        </div>
+
+        <div className="needs-you-footer is-end">
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
+            disabled={busy}
+            onClick={() => void respond({ decision: "cancel" })}
+          >
+            Cancel
+          </button>
+        </div>
+
+        <PortalModal open={qrModalOpen} icon="qr" title="QR sign-in" onClose={() => setQrModalOpen(false)}>
+          <div className="modal-body needs-you-qr-modal">
+            {challenge.qrDataUrl ? (
+              <img src={challenge.qrDataUrl} alt={`QR code for ${displayHost}`} className="needs-you-qr-img" />
+            ) : (
+              <div className="needs-you-qr-placeholder">
+                <PortalIcon name="qr" size={44} />
+                <span className="mono">{displayHost}</span>
+              </div>
+            )}
+            <code className="needs-you-qr-modal-url mono">{challenge.url}</code>
+          </div>
+        </PortalModal>
+        {error && <p className="needs-you-error" role="alert">{error}</p>}
+      </section>
+    );
+  }
+
+  /* 08: QR Opaque (WhatsApp) */
+  if (challenge.kind === "qr_opaque") {
+    return (
+      <section className="panel-card needs-you-strip" aria-label="Opaque QR sign-in challenge">
+        <div className="needs-you-head is-single-line">
+          <div className="needs-you-title-row">
+            <span className="needs-you-icon is-accent" aria-hidden="true">
+              <PortalIcon name="qr" size={14} />
+            </span>
+            <strong>QR sign-in</strong>
+            <span className="needs-you-sep" aria-hidden="true">·</span>
+            <ClientBadge client={clientLabel} size="xs" />
+          </div>
+          <span className="badge is-muted">App scan</span>
+        </div>
+
+        <div className="needs-you-inner-box needs-you-qr-opaque-box">
+          <div className="needs-you-qr-opaque-copy">
+            <strong>{challenge.title || "Scan with mobile app"}</strong>
+            <div className="needs-you-url-row">
+              <PortalIcon name="globe" size={13} className="needs-you-url-globe" />
+              <span className="mono">{formatHost(challenge.host)}</span>
+            </div>
+            <small className="needs-you-subnote">Camera scan required · No web link</small>
+          </div>
+          <div className="needs-you-qr-opaque-actions">
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              disabled={busy}
+              onClick={() => void respond({ decision: "cancel" })}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn-primary btn-sm"
+              onClick={() => setQrModalOpen(true)}
+            >
+              View QR
+            </button>
+          </div>
+        </div>
+
+        <PortalModal open={qrModalOpen} icon="qr" title={challenge.title || "QR sign-in"} onClose={() => setQrModalOpen(false)}>
+          <div className="modal-body needs-you-qr-modal">
+            {challenge.qrDataUrl ? (
+              <img src={challenge.qrDataUrl} alt={`QR code for ${challenge.host}`} className="needs-you-qr-img" />
+            ) : (
+              <div className="needs-you-qr-placeholder">
+                <PortalIcon name="qr" size={44} />
+                <span className="mono">{formatHost(challenge.host)}</span>
+              </div>
+            )}
+            <small className="needs-you-subnote">Camera scan required · No web link</small>
+          </div>
+        </PortalModal>
+        {error && <p className="needs-you-error" role="alert">{error}</p>}
+      </section>
+    );
+  }
+
+  /* 09: Phone Push Approval */
+  if (challenge.kind === "phone_push") {
+    const promptLine =
+      challenge.promptText ||
+      (challenge.challengeNumber && challenge.appName
+        ? `Tap ${challenge.challengeNumber} in your ${challenge.appName}`
+        : "Approve sign-in on your phone");
+    return (
+      <section className="panel-card needs-you-strip" aria-label="Phone push approval">
+        <div className="needs-you-head">
+          <div className="needs-you-title-row">
+            <span className="needs-you-icon" aria-hidden="true">
+              <PortalIcon name="smartphone" size={14} />
+            </span>
+            <strong>Phone approval</strong>
+            <span className="needs-you-sep" aria-hidden="true">·</span>
+            <ClientBadge client={clientLabel} size="xs" />
+          </div>
+          <span className="badge is-good">Waiting…</span>
+        </div>
+
+        {challenge.domain && (
+          <div className="needs-you-meta-line">
+            <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
+            <span className="mono">{formatHost(challenge.domain)}</span>
+          </div>
+        )}
+
+        <div className="needs-you-inner-box needs-you-push-box">
+          {challenge.challengeNumber && (
+            <span className="needs-you-push-num mono">{challenge.challengeNumber}</span>
+          )}
+          <strong>{promptLine}</strong>
+        </div>
+
+        <div className="needs-you-footer is-end">
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
+            disabled={busy}
+            onClick={() => void respond({ decision: "cancel" })}
+          >
+            Cancel
+          </button>
+        </div>
+        {error && <p className="needs-you-error" role="alert">{error}</p>}
+      </section>
+    );
+  }
+
+  /* 10: Auto-Launch Browser (Ask) */
+  return (
+    <section className="panel-card needs-you-strip" aria-label="Auto-launch browser approval">
+      <div className="needs-you-head">
+        <div className="needs-you-title-row">
+          <span className="needs-you-icon" aria-hidden="true">
+            <PortalIcon name="monitor" size={14} />
+          </span>
+          <strong>Launch browser</strong>
+          <span className="needs-you-sep" aria-hidden="true">·</span>
+          <ClientBadge client={clientLabel} size="xs" />
+        </div>
+        <span className="badge is-warn">Ask</span>
+      </div>
+
+      <div className="needs-you-meta-line">
+        <span className="mono">{challenge.nodeName}</span>
+        <span className="needs-you-vdivider" aria-hidden="true" />
+        <span>{challenge.browserName}</span>
+      </div>
+
+      <div className="needs-you-footer">
+        <span className="needs-you-profile-label mono">{challenge.profileName}</span>
+        <div className="needs-you-actions">
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
+            disabled={busy}
+            onClick={() => void respond({ decision: "deny" })}
+          >
+            Deny
+          </button>
+          <button
+            type="button"
+            className="btn-primary btn-sm"
+            disabled={busy}
+            onClick={() => void respond({ decision: "approve" })}
+          >
+            Approve
+          </button>
+        </div>
+      </div>
+      {error && <p className="needs-you-error" role="alert">{error}</p>}
+    </section>
+  );
+}
+
+export function LiveChallengeBanner({
+  challenges,
+  adapter,
+  formatClientName,
+  onRefresh,
+}: LiveChallengeBannerProps) {
+  const active = useMemo(
+    () =>
+      challenges.filter(
+        (c) =>
+          (!c.status || c.status === "pending") &&
+          (!c.expiresAt || Date.parse(c.expiresAt) > Date.now())
+      ),
+    [challenges]
+  );
+
+  if (active.length === 0) return null;
+
+  return (
+    <div className="needs-you-stack" role="region" aria-label="Live challenges requiring attention">
+      {active.map((challenge) => (
+        <ChallengeCard
+          key={challenge.id}
+          challenge={challenge}
+          adapter={adapter}
+          clientLabel={challenge.clientName ?? (challenge.clientId ? formatClientName(challenge.clientId) : "MCP Client")}
+          onRefresh={onRefresh}
+        />
+      ))}
+    </div>
+  );
+}

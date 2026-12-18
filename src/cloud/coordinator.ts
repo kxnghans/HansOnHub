@@ -700,6 +700,7 @@ export class CloudSyncCoordinator {
         try {
           const revoked = this.store.revokeClient(local.id);
           if (revoked) {
+            this.browser.revokeClientAuthChallenges?.(local.id);
             this.store.appendAudit({
               clientId: local.id,
               action: "cloud.client.revoke",

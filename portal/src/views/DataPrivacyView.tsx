@@ -125,7 +125,7 @@ export function DataPrivacyView({
         <div>
           <h1 className="page-title">Data &amp; Privacy</h1>
           <p className="page-sub">
-            See what stays local, what syncs to the cloud, and export or wipe your data.
+            What stays local, what syncs, and export or wipe controls.
           </p>
         </div>
       </div>
@@ -166,8 +166,8 @@ export function DataPrivacyView({
           </div>
 
           {[
-            ["Stays on device", "Cookies, passwords, profiles, HTML"],
-            ["Relay transit", "Encrypted pass-through, never stored"],
+            ["Stays on device", "Cookies, secrets, profiles, HTML"],
+            ["Relay transit", "In-memory pass-through, never stored"],
             ["Cloud sync", "Names, policies, audit metadata"],
             ["Analytics", "Optional cookieless /api/t counts"],
           ].map(([label, value]) => (
@@ -222,8 +222,8 @@ export function DataPrivacyView({
           </div>
           <p className="card-sub">
             {mode === "local"
-              ? "Guest Mode sends no outbound calls. Applies only if you pair a device."
-              : "Cookieless, IP-stripped UI events via /api/t. Usage & Billing charts stay intact when off."}
+              ? "Guest Mode is offline. Applies only after pairing a device."
+              : "Cookieless, IP-free events via /api/t. Usage charts stay intact when off."}
           </p>
           <div className="pill-meta-group">
             <div className="pill-meta-row">
@@ -232,7 +232,7 @@ export function DataPrivacyView({
             </div>
             <div className="pill-meta-row">
               <span className="badge is-good">Never sent</span>
-              <span>IPs, cookies, URLs, domains, credentials, HTML, or prompts</span>
+              <span>IPs, cookies, URLs, secrets, screenshots, HTML, or prompts</span>
             </div>
             <div className="pill-meta-row">
               <span className="badge is-muted">Honors</span>
@@ -263,8 +263,8 @@ export function DataPrivacyView({
             <h2 className="card-title">Danger Zone</h2>
             <p className="card-sub">
               {mode === "cloud"
-                ? "Delete all synced devices, profiles, policies, and audit rows in the cloud. Local browser profiles stay untouched."
-                : "Wipes local managed profiles, clients, policies, and audit history on this device."}
+                ? "Deletes synced cloud metadata and audit rows. Local browser profiles stay untouched."
+                : "Wipes local managed profiles, clients, policies, and audit history."}
             </p>
           </div>
           {!confirmPurge ? (

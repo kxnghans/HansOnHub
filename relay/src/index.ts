@@ -30,6 +30,9 @@ export { NodeRelayDO };
 export type { RelayFetchFn, RelayWorkerEnv };
 
 const NODE_ROUTE_PATTERN = /^\/nodes\/([^/]+)\/(connect|status|mcp|takeover)$/;
+const NODE_REVIEW_SHOT_PATTERN = /^\/nodes\/([^/]+)\/approvals\/([^/]+)\/review-screenshot$/;
+const NODE_CHALLENGES_LIST_PATTERN = /^\/nodes\/([^/]+)\/challenges$/;
+const NODE_CHALLENGE_ACTION_PATTERN = /^\/nodes\/([^/]+)\/challenges\/([^/]+)\/(respond|cancel)$/;
 const TAKEOVER_CORS_ALLOWED_ORIGINS = new Set([
   "https://hansonhub.dev",
   "https://qa.hansonhub.dev",
@@ -58,7 +61,7 @@ function withTakeoverCors(request: Request, response: Response): Response {
   if (!allowedOrigin) return response;
   const headers = new Headers(response.headers);
   headers.set("Access-Control-Allow-Origin", allowedOrigin);
-  headers.set("Access-Control-Allow-Methods", "POST, OPTIONS");
+  headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-HansonHub-Relay-Secret");
   headers.set("Access-Control-Max-Age", "600");
   headers.set("Vary", "Origin");
@@ -802,6 +805,118 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       // Universal per-user OAuth MCP endpoint routing directly to the token's bound node DO.
       if (url.pathname === "/mcp") {
         return handleUniversalOAuthMcp(request, env, method, url.origin);
+      }
+
+      // Authenticated beta.13 operator routes: lazy approval review screenshots and live sign-in challenges.
+      const reviewShotMatch = NODE_REVIEW_SHOT_PATTERN.exec(url.pathname);
+      const challengesListMatch = NODE_CHALLENGES_LIST_PATTERN.exec(url.pathname);
+      const challengeActionMatch = NODE_CHALLENGE_ACTION_PATTERN.exec(url.pathname);
+      const operatorRouteNodeId =
+        reviewShotMatch?.[1] ?? challengesListMatch?.[1] ?? challengeActionMatch?.[1] ?? null;
+
+      if (operatorRouteNodeId !== null) {
+        if (!isValidNodeId(operatorRouteNodeId)) {
+          return withTakeoverCors(
+            request,
+            jsonSecurityResponse(
+              { error: { code: "VALIDATION_ERROR", message: "Invalid nodeId format" } },
+              400
+            )
+          );
+        }
+        if (method === "OPTIONS") {
+          return withTakeoverCors(
+            request,
+            new Response(null, {
+              status: 204,
+              headers: {
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+              },
+            })
+          );
+        }
+
+        const expectedMethod = challengeActionMatch ? "POST" : "GET";
+        if (method !== expectedMethod) {
+          return withTakeoverCors(
+            request,
+            jsonSecurityResponse(
+              { error: { code: "METHOD_NOT_ALLOWED", message: `${expectedMethod} required` } },
+              405,
+              { Allow: `${expectedMethod}, OPTIONS` }
+            )
+          );
+        }
+
+        const authResult = await authenticateTakeoverRequest(request, env, operatorRouteNodeId);
+        if (!authResult.ok) {
+          return withTakeoverCors(request, authResult.response);
+        }
+
+        let forwardedBody: Record<string, unknown>;
+        if (reviewShotMatch) {
+          const approvalId = decodeURIComponent(reviewShotMatch[2] ?? "").trim();
+          forwardedBody = {
+            profileId: "approval",
+            action: "review_screenshot",
+            payload: { approvalId },
+          };
+        } else if (challengesListMatch) {
+          forwardedBody = {
+            profileId: "challenge",
+            action: "challenges_list",
+            payload: {},
+          };
+        } else {
+          const challengeId = decodeURIComponent(challengeActionMatch![2] ?? "").trim();
+          const verb = challengeActionMatch![3] === "cancel" ? "challenge_cancel" : "challenge_respond";
+          let parsedBody: Record<string, unknown> = {};
+          try {
+            const rawText = await request.text();
+            if (rawText.length > 16 * 1024) {
+              return withTakeoverCors(
+                request,
+                jsonSecurityResponse(
+                  { error: { code: "PAYLOAD_TOO_LARGE", message: "Challenge payload too large" } },
+                  413
+                )
+              );
+            }
+            if (rawText.trim().length > 0) {
+              const parsed = JSON.parse(rawText) as unknown;
+              if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+                parsedBody = parsed as Record<string, unknown>;
+              }
+            }
+          } catch {
+            return withTakeoverCors(
+              request,
+              jsonSecurityResponse(
+                { error: { code: "BAD_REQUEST", message: "Invalid JSON payload" } },
+                400
+              )
+            );
+          }
+          forwardedBody = {
+            profileId: "challenge",
+            action: verb,
+            payload: { ...parsedBody, challengeId },
+          };
+        }
+
+        const stub = env.NODE_RELAY.get(env.NODE_RELAY.idFromName(operatorRouteNodeId));
+        const forwardHeaders = new Headers();
+        forwardHeaders.set("Content-Type", "application/json");
+        forwardHeaders.set(RELAY_INTERNAL_TIER_HEADER, authResult.relayTier);
+        const doResponse = await stub.fetch(
+          new Request("https://node-relay.internal/takeover", {
+            method: "POST",
+            headers: forwardHeaders,
+            body: JSON.stringify(forwardedBody),
+          })
+        );
+        return withTakeoverCors(request, doResponse);
       }
 
       const match = NODE_ROUTE_PATTERN.exec(url.pathname);

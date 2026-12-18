@@ -20,6 +20,15 @@ import {
   type ScreenshotResult,
   type SessionHealthStatus,
   type SessionStatusResult,
+  VIEWPORT_MAX_HEIGHT,
+  VIEWPORT_MAX_WIDTH,
+  VIEWPORT_MIN_HEIGHT,
+  VIEWPORT_MIN_WIDTH,
+  VIEWPORT_PRESET_SPECS,
+  type ApprovalReviewScreenshotResult,
+  type ResolvedViewportSpec,
+  type SetViewportOptions,
+  type SetViewportResult,
 } from "../contracts";
 import { isSilentTrackerOrigin, type BlockedRequestRecord } from "./interceptor";
 import { registerActiveDownload, startDownloadJob } from "./download-jobs";
@@ -524,14 +533,32 @@ async function extractFallbackLandmarks(page: Page): Promise<string> {
         "select",
       ].join(",");
 
+      const secrets = Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))
+        .map((el) =>
+          el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : ""
+        )
+        .filter((v) => v.length >= 3);
+      const redact = (raw: string): string => {
+        let out = raw;
+        for (const s of secrets) {
+          if (s && out.includes(s)) out = out.split(s).join("[REDACTED]");
+        }
+        return out;
+      };
+
       const lines: string[] = [];
       const nodes = Array.from(document.querySelectorAll(selectors)).slice(0, 80);
       for (const node of nodes) {
+        if (node.getAttribute("data-hansonhub-secret-field") === "1") {
+          lines.push(`- ${node.tagName.toLowerCase()}: [REDACTED]`);
+          continue;
+        }
         const tag = node.tagName.toLowerCase();
         const role = node.getAttribute("role");
-        const label =
+        const rawLabel =
           node.getAttribute("aria-label") ??
-          (node.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
+          (node.textContent ?? "").replace(/\s+/g, " ").trim();
+        const label = redact(rawLabel).slice(0, 80);
         const descriptor = role ? `${tag}[role=${role}]` : tag;
         lines.push(label ? `- ${descriptor}: ${label}` : `- ${descriptor}`);
       }
@@ -865,17 +892,49 @@ export async function readPage(params: {
   );
   const { value: title } = truncateText(rawTitle.trim(), MAX_TITLE_CHARS);
 
-  // Bound innerText transfer inside the browser context to avoid serializing huge DOM trees over CDP.
-  const extractText = () => retryOnContextDestroyed(targetPage, () =>
-    targetPage.evaluate(
-      (limit: number) => (document.body?.innerText ?? "").trim().slice(0, limit + 1),
-      maxTextChars
+  // Collect exact values of fields populated by insert_secret; fail closed on inspection errors.
+  const secretFieldValues = await retryOnContextDestroyed(targetPage, () =>
+    targetPage.evaluate(() =>
+      Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))
+        .map((el) =>
+          el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : ""
+        )
+        .filter((v) => v.length >= 3)
     )
-  ).catch(() => "");
-  let rawText = await extractText();
+  );
+  const redactSecretValues = (text: string): string => {
+    if (!text || secretFieldValues.length === 0) return text;
+    let out = text;
+    for (const secret of secretFieldValues) {
+      if (secret && out.includes(secret)) {
+        out = out.split(secret).join("[REDACTED]");
+      }
+    }
+    return out;
+  };
+
+  // Redact secret field values inside the browser context BEFORE slicing so partial prefixes never leak.
+  const extractText = () =>
+    retryOnContextDestroyed(targetPage, () =>
+      targetPage.evaluate((limit: number) => {
+        const secrets = Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))
+          .map((el) =>
+            el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : ""
+          )
+          .filter((v) => v.length >= 3);
+        let text = (document.body?.innerText ?? "").trim();
+        for (const secret of secrets) {
+          if (secret && text.includes(secret)) {
+            text = text.split(secret).join("[REDACTED]");
+          }
+        }
+        return text.slice(0, limit + 1);
+      }, maxTextChars)
+    );
+  let rawText = redactSecretValues(await extractText());
   if (!rawText) {
     await new Promise(resolve => setTimeout(resolve,250));
-    rawText = await extractText();
+    rawText = redactSecretValues(await extractText());
   }
   let accessibilitySnapshot: string | null = null;
   let snapshotTruncated = false;
@@ -889,7 +948,7 @@ export async function readPage(params: {
     } catch {
       rawSnapshot = await extractFallbackLandmarks(targetPage);
     }
-    const snapSlice = truncateText(rawSnapshot.trim(), maxSnapshotChars);
+    const snapSlice = truncateText(redactSecretValues(rawSnapshot.trim()), maxSnapshotChars);
     accessibilitySnapshot = snapSlice.value;
     snapshotTruncated = snapSlice.truncated;
   }
@@ -902,7 +961,7 @@ export async function readPage(params: {
   const openPopups = await summarizeOpenPopups(tab);
   // Auth detection waits for slow SPAs. Re-read an initial placeholder so a settled
   // login form is never paired with stale blank text from before that wait.
-  if (!rawText || EMPTY_SPA_SHELL_LOADING_PATTERN.test(rawText)) rawText = await extractText();
+  if (!rawText || EMPTY_SPA_SHELL_LOADING_PATTERN.test(rawText)) rawText = redactSecretValues(await extractText());
   if (safeCanonicalOrigin(targetPage.url()) !== origin ||
       !policy.evaluateNavigation(clientId, profileId, targetPage.url()).allowed) {
     throw new HansonError("ORIGIN_NOT_ALLOWED", "Page origin changed during read");
@@ -973,10 +1032,14 @@ export async function takeScreenshot(params: {
     DEFAULT_SCREENSHOT_MAX_BYTES
   );
 
+  // Always pass Playwright's native locator mask unconditionally on every capture (no check-then-capture race).
+  const secretFieldMask = page.locator('[data-hansonhub-secret-field="1"]');
+  const maskOpt = { mask: [secretFieldMask], maskColor: "#111111" };
   let buffer = await page.screenshot({
     type: format,
     quality: initialQuality,
     fullPage: false,
+    ...maskOpt,
   });
 
   // Step down JPEG quality if the initial viewport capture exceeds the caller's byte budget.
@@ -993,6 +1056,7 @@ export async function takeScreenshot(params: {
         type: "jpeg",
         quality,
         fullPage: false,
+        ...maskOpt,
       });
     }
   }
@@ -2120,5 +2184,162 @@ async function authorizeAndDispatch(params: {
     ...(uploadReceipt ? { uploadReceipt } : {}),
     ...(dialogReceipt ? { dialogReceipt } : {}),
     ...(openPopups.length > 0 ? { openPopups } : {}),
+  };
+}
+
+/**
+ * Resolve and validate viewport dimensions and emulation flags for the built-in `set_viewport` tool.
+ * Supports presets (`mobile`, `tablet`, `desktop`, `reset`) and custom bounds (240..3840 x 240..2160).
+ */
+export function resolveViewportSpec(options: SetViewportOptions): ResolvedViewportSpec {
+  const preset = options.preset;
+  if (preset && !(preset in VIEWPORT_PRESET_SPECS)) {
+    throw new HansonError("VALIDATION_ERROR", `Unsupported viewport preset "${String(preset)}"`);
+  }
+
+  const base = preset ? VIEWPORT_PRESET_SPECS[preset] : null;
+  if (preset === "reset") {
+    return {
+      width: base!.width,
+      height: base!.height,
+      preset: "reset",
+      is_mobile: base!.isMobile,
+      device_scale_factor: base!.deviceScaleFactor,
+      reset: true,
+    };
+  }
+
+  const width = options.width ?? base?.width;
+  const height = options.height ?? base?.height;
+  if (width === undefined || height === undefined) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "Specify a preset (mobile, tablet, desktop, reset) or both width and height"
+    );
+  }
+  if (!Number.isInteger(width) || width < VIEWPORT_MIN_WIDTH || width > VIEWPORT_MAX_WIDTH) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      `width must be an integer between ${VIEWPORT_MIN_WIDTH} and ${VIEWPORT_MAX_WIDTH}`
+    );
+  }
+  if (!Number.isInteger(height) || height < VIEWPORT_MIN_HEIGHT || height > VIEWPORT_MAX_HEIGHT) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      `height must be an integer between ${VIEWPORT_MIN_HEIGHT} and ${VIEWPORT_MAX_HEIGHT}`
+    );
+  }
+
+  const dpr = options.device_scale_factor ?? base?.deviceScaleFactor ?? 1;
+  if (typeof dpr !== "number" || !Number.isFinite(dpr) || dpr < 0.5 || dpr > 4) {
+    throw new HansonError("VALIDATION_ERROR", "device_scale_factor must be a number between 0.5 and 4");
+  }
+
+  const isMobile = options.is_mobile ?? base?.isMobile ?? false;
+  return {
+    width,
+    height,
+    preset: preset ?? null,
+    is_mobile: Boolean(isMobile),
+    device_scale_factor: dpr,
+    reset: false,
+  };
+}
+
+/**
+ * Resize the client's active tab viewport (built-in, always allowed, no permission toggle).
+ * Applies Playwright viewport size plus best-effort CDP device metrics override for mobile/DPR/reset.
+ */
+export async function setPageViewport(params: {
+  tab: OwnedClientTab;
+  options: SetViewportOptions;
+}): Promise<SetViewportResult> {
+  const { tab, options } = params;
+  const spec = resolveViewportSpec(options);
+  const page = tab.page;
+
+  await page.setViewportSize({ width: spec.width, height: spec.height });
+
+  const ctx = typeof page.context === "function" ? page.context() : null;
+  if (ctx && typeof ctx.newCDPSession === "function") {
+    let cdp: Awaited<ReturnType<typeof ctx.newCDPSession>> | null = null;
+    try {
+      cdp = await ctx.newCDPSession(page);
+      if (spec.reset) {
+        await cdp.send("Emulation.clearDeviceMetricsOverride");
+      } else if (spec.is_mobile || spec.device_scale_factor !== 1) {
+        await cdp.send("Emulation.setDeviceMetricsOverride", {
+          width: spec.width,
+          height: spec.height,
+          deviceScaleFactor: spec.device_scale_factor,
+          mobile: spec.is_mobile,
+        });
+      }
+    } catch {
+      // CDP metrics override is best-effort; setViewportSize already applied the viewport dimensions.
+    } finally {
+      if (cdp) {
+        await cdp.detach().catch(() => {});
+      }
+    }
+  }
+
+  return {
+    profile: tab.profileId,
+    ...spec,
+  };
+}
+
+/**
+ * Capture a fresh lazy on-demand screenshot of a paused approval tab ONLY when the operator taps Review.
+ * Verifies the tab is still on the approval's canonical origin before capturing.
+ */
+export async function captureLazyReviewScreenshot(params: {
+  page: Page;
+  approvalId: string;
+  expectedOrigin: string;
+}): Promise<ApprovalReviewScreenshotResult> {
+  const { page, approvalId, expectedOrigin } = params;
+  const currentOrigin = safeCanonicalOrigin(page.url());
+  if (!currentOrigin || currentOrigin !== expectedOrigin) {
+    throw new HansonError(
+      "ORIGIN_NOT_ALLOWED",
+      "Paused tab origin does not match the pending approval origin",
+      { origin: currentOrigin }
+    );
+  }
+
+  const maxBytes = DEFAULT_SCREENSHOT_MAX_BYTES;
+  const secretFieldMask = page.locator('[data-hansonhub-secret-field="1"]');
+  const maskOpt = { mask: [secretFieldMask], maskColor: "#111111" };
+  let buffer = await page.screenshot({
+    type: "jpeg",
+    quality: 75,
+    fullPage: false,
+    ...maskOpt,
+  });
+
+  if (buffer.byteLength > maxBytes) {
+    for (const quality of [40, 20]) {
+      if (buffer.byteLength <= maxBytes) break;
+      buffer = await page.screenshot({
+        type: "jpeg",
+        quality,
+        fullPage: false,
+        ...maskOpt,
+      });
+    }
+  }
+
+  const viewport = page.viewportSize() ?? { width: 1280, height: 800 };
+  return {
+    approvalId,
+    origin: currentOrigin,
+    mimeType: "image/jpeg",
+    base64: buffer.toString("base64"),
+    byteLength: buffer.byteLength,
+    width: viewport.width,
+    height: viewport.height,
+    capturedAt: new Date().toISOString(),
   };
 }

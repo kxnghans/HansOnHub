@@ -64,9 +64,9 @@ export function AddSitePolicy({
     >
       <div className="modal-body site-form">
         {review ? (
-          <p>Review the blocked site for {targets[0]?.label ?? "an unavailable connection"}. Only this connection will change.</p>
+          <p className="card-sub">Review blocked site for {targets[0]?.label ?? "this connection"}. Only this connection changes.</p>
         ) : (
-          <p>Start with the exact site. Review who gets access.</p>
+          <p className="card-sub">Start with the exact site and review effective access.</p>
         )}
         <label className="field-group">
           Site
@@ -117,13 +117,13 @@ export function AddSitePolicy({
           ) : (
             <small>No eligible new connections</small>
           )}
-          <p>
+          <p className="card-sub">
             {!read
-              ? "Access denied"
-              : "Read requested. " +
+              ? "Access denied."
+              : "Read allowed. " +
                 (write ? "Writes ask. " : "Writes blocked. ") +
-                (files ? "Files require approval and staging." : "Files blocked.")}{" "}
-            Existing policies and blocks stay in place.
+                (files ? "Files require approval." : "Files blocked.")}{" "}
+            Existing policies stay in place.
           </p>
           <div className="line-row">
             Protected profiles{" "}

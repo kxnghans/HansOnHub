@@ -2,7 +2,10 @@ import type { CompanionPreset } from "../../../src/contracts/presets";
 import type {
   PermissionTier,
   PortalAdapter,
+  ApprovalReviewScreenshot,
+  ChallengeResponsePayload,
   PortalApproval,
+  PortalLiveChallenge,
   PortalAuditEvent,
   PortalBlockedOrigin,
   PortalCascadeRule,
@@ -111,6 +114,39 @@ export class LocalDaemonAdapter implements PortalAdapter {
       }),
     });
   }
+  public async getApprovalReviewScreenshot(
+    approvalId: string,
+  ): Promise<ApprovalReviewScreenshot | null> {
+    try {
+      const res = await localFetch<
+        ApprovalReviewScreenshot | { screenshot?: ApprovalReviewScreenshot | null; data?: ApprovalReviewScreenshot | null }
+      >(`/api/approvals/${encodeURIComponent(approvalId)}/review-screenshot`, { method: "GET" });
+      if (res && "base64" in res && typeof res.base64 === "string" && res.base64.length > 0) {
+        return res;
+      }
+      if (res && "screenshot" in res && res.screenshot?.base64) return res.screenshot;
+      if (res && "data" in res && res.data?.base64) return res.data;
+      return null;
+    } catch (err) {
+      if (err instanceof LocalFetchError && err.status === 404) return null;
+      throw err;
+    }
+  }
+
+  public async respondChallenge(
+    challengeId: string,
+    payload: ChallengeResponsePayload,
+  ): Promise<void> {
+    const endpoint =
+      payload.decision === "cancel" || payload.decision === "deny"
+        ? `/api/challenges/${encodeURIComponent(challengeId)}/cancel`
+        : `/api/challenges/${encodeURIComponent(challengeId)}/respond`;
+    await localFetch(endpoint, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
   public readonly mode = "local" as const;
   private lastKnownProfileIds: string[] = [];
 
@@ -123,6 +159,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
       policiesRes,
       cascadeRes,
       approvalsRes,
+      challengesRes,
       proposalsRes,
       settingProposalsRes,
       blockedRes,
@@ -167,6 +204,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
       localFetch<{ policies: PortalOriginPolicy[] }>("/api/policies?activeOnly=false"),
       localFetch<{ rules: PortalCascadeRule[] }>("/api/policy-cascade").catch(() => ({ rules: [] })),
       localFetch<{ approvals: PortalApproval[] }>("/api/approvals"),
+      localFetch<{ challenges: PortalLiveChallenge[] }>("/api/challenges").catch(() => ({ challenges: [] })),
       localFetch<{ proposals: PortalPolicyProposal[] }>("/api/policy-proposals").catch(() => ({ proposals: [] })),
       localFetch<{ proposals: PortalSettingProposal[] }>("/api/setting-proposals").catch(() => ({ proposals: [] })),
       localFetch<{ blockedOrigins: PortalBlockedOrigin[] }>(
@@ -280,6 +318,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
       policies,
       cascadeRules: cascadeRes.rules ?? [],
       approvals: (approvalsRes.approvals ?? []).map((a) => ({ ...a, nodeId: a.nodeId ?? "local-node" })),
+      challenges: (challengesRes.challenges ?? []).map((ch) => ({ ...ch, nodeId: ch.nodeId ?? "local-node" })),
       proposals: (proposalsRes.proposals ?? []).map((pr) => ({ ...pr, nodeId: "local-node" })),
       settingProposals: (settingProposalsRes.proposals ?? []).map((sp) => ({
         ...sp,

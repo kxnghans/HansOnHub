@@ -503,7 +503,7 @@ export function AccountView({
         <div className="card-head-inline">
           <div>
             <h2 className="card-title">Local Password Vault</h2>
-            <p className="card-sub">Auto-fills credentials locally before falling back to remote interactive takeover. Multiple vaults can stay enabled simultaneously.</p>
+            <p className="card-sub">Fills credentials locally before remote takeover. Multiple vaults can stay enabled.</p>
           </div>
           <span className="icon-bay" aria-hidden="true"><PortalIcon name="key" size={16} /></span>
         </div>

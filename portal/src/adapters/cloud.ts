@@ -5,8 +5,11 @@ import type {
   DomainAuthState,
   PermissionTier,
   PortalAdapter,
+  ApprovalReviewScreenshot,
+  ChallengeResponsePayload,
   PortalAuditEvent,
   PortalHubControls,
+  PortalLiveChallenge,
   PortalSettingKey,
   PortalSnapshot,
   PortalSubscriptionInfo,
@@ -391,6 +394,63 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     }
     return data as import("../types").TakeoverCallResult;
   }
+  public async getApprovalReviewScreenshot(
+    approvalId: string,
+    nodeId?: string,
+  ): Promise<ApprovalReviewScreenshot | null> {
+    const token = this.session?.access_token;
+    if (!token || !nodeId) return null;
+    const res = await fetch(
+      `https://relay.hansonhub.dev/nodes/${encodeURIComponent(nodeId)}/approvals/${encodeURIComponent(approvalId)}/review-screenshot`,
+      {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      },
+    );
+    if (res.status === 404) return null;
+    if (!res.ok) {
+      throw new Error(`Could not load review screenshot (${res.status})`);
+    }
+    const data = safeJsonParse(await res.text()) as
+      | ApprovalReviewScreenshot
+      | { screenshot?: ApprovalReviewScreenshot | null; data?: ApprovalReviewScreenshot | null }
+      | null;
+    if (data && "base64" in data && typeof data.base64 === "string" && data.base64.length > 0) {
+      return data;
+    }
+    if (data && "screenshot" in data && data.screenshot?.base64) return data.screenshot;
+    if (data && "data" in data && data.data?.base64) return data.data;
+    return null;
+  }
+
+  public async respondChallenge(
+    challengeId: string,
+    payload: ChallengeResponsePayload,
+    nodeId?: string,
+  ): Promise<void> {
+    const token = this.session?.access_token;
+    if (!token || !nodeId) {
+      throw new Error("Select a paired device to respond to this challenge.");
+    }
+    const action = payload.decision === "cancel" || payload.decision === "deny" ? "cancel" : "respond";
+    const res = await fetch(
+      `https://relay.hansonhub.dev/nodes/${encodeURIComponent(nodeId)}/challenges/${encodeURIComponent(challengeId)}/${action}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      },
+    );
+    if (!res.ok) {
+      throw new Error(`Challenge response failed (${res.status})`);
+    }
+  }
+
   public readonly mode = "cloud" as const;
   private env: CloudEnvKey = getEnvKey();
   private session: StoredSession | null = loadStoredSession(this.env);
@@ -1115,11 +1175,35 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           : nodes.some((n) => n.keep_awake === true),
     };
 
+    const liveChallengesByNode = await Promise.all(
+      portalNodes
+        .filter((node) => node.status === "online")
+        .map(async (node) => {
+          try {
+            const res = await fetch(
+              `https://relay.hansonhub.dev/nodes/${encodeURIComponent(node.id)}/challenges`,
+              {
+                method: "GET",
+                headers: { Authorization: `Bearer ${activeToken}` },
+              },
+            );
+            if (!res.ok) return [] as PortalLiveChallenge[];
+            const data = safeJsonParse(await res.text()) as { challenges?: PortalLiveChallenge[] } | null;
+            return Array.isArray(data?.challenges)
+              ? data.challenges.map((ch) => ({ ...ch, nodeId: ch.nodeId ?? node.id }))
+              : [];
+          } catch {
+            return [] as PortalLiveChallenge[];
+          }
+        }),
+    );
+    const liveChallenges = liveChallengesByNode.flat();
+
     return {
       status: {
         connected: portalNodes.some((node) => node.status === "online"),
         mode: "cloud",
-        version: "0.1.0-beta.12",
+        version: "0.1.0-beta.13",
         endpoint: "https://relay.hansonhub.dev/mcp",
         paused: account.nodes_paused === true,
         telemetryEnabled: account.telemetry_enabled !== false,
@@ -1238,6 +1322,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         status: String(a.status),
         expiresAt: String(a.expires_at),
       })),
+      challenges: liveChallenges,
       proposals: proposals.map((pr) => ({
         id: String(pr.id),
         nodeId: String(pr.node_id),
