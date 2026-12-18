@@ -9,6 +9,7 @@ import {
   parseCanonicalOrigin,
   type AgentAuthBlockerPayload,
   type QrChallengeMetadata,
+  type VaultAccountDescriptor,
 } from "../contracts";
 import {
   mappedAccount,
@@ -643,7 +644,25 @@ export class SignInCircuitBreaker {
   }
 }
 
-export type AuthChallengeKind = "sign_in" | "insert_secret" | "otp";
+export type AuthChallengeKind =
+  | "sign_in"
+  | "insert_secret"
+  | "otp"
+  | "qr_link"
+  | "qr_opaque"
+  | "phone_push"
+  | "auto_launch";
+
+export type PortalChallengeKind =
+  | "otp"
+  | "account_select"
+  | "secret_insert"
+  | "secret_select"
+  | "qr_link"
+  | "qr_opaque"
+  | "phone_push"
+  | "auto_launch";
+
 export type AuthChallengeState =
   | "pending"
   | "approved"
@@ -658,13 +677,35 @@ export interface AuthChallengeRecord {
   profileId: string;
   origin: string;
   kind: AuthChallengeKind;
+  portalKind: PortalChallengeKind;
   accountHandle: string | null;
+  selectedHandle: string | null;
+  accounts?: VaultAccountDescriptor[];
+  secretLabel?: string | null;
+  vaultName?: string | null;
+  qrUrl?: string | null;
+  qrHost?: string | null;
+  qrVetted?: boolean;
+  promptText?: string | null;
+  challengeNumber?: string | null;
+  hint?: string | null;
   status: AuthChallengeState;
   createdAt: number;
   expiresAt: number;
 }
 
 const DEFAULT_CHALLENGE_TTL_MS = 5 * 60 * 1000;
+
+function defaultPortalKindFor(kind: AuthChallengeKind): PortalChallengeKind {
+  switch (kind) {
+    case "sign_in":
+      return "account_select";
+    case "insert_secret":
+      return "secret_insert";
+    default:
+      return kind;
+  }
+}
 
 /**
  * In-memory registry of live auth/secret challenges with hard-termination on cancel/revoke.
@@ -678,7 +719,17 @@ export class SignInChallengeRegistry {
     profileId: string;
     origin: string;
     kind: AuthChallengeKind;
+    portalKind?: PortalChallengeKind;
     accountHandle?: string | null;
+    accounts?: VaultAccountDescriptor[];
+    secretLabel?: string | null;
+    vaultName?: string | null;
+    qrUrl?: string | null;
+    qrHost?: string | null;
+    qrVetted?: boolean;
+    promptText?: string | null;
+    challengeNumber?: string | null;
+    hint?: string | null;
     ttlMs?: number;
   }): AuthChallengeRecord {
     const now = Date.now();
@@ -688,7 +739,18 @@ export class SignInChallengeRegistry {
       profileId: params.profileId,
       origin: params.origin,
       kind: params.kind,
+      portalKind: params.portalKind ?? defaultPortalKindFor(params.kind),
       accountHandle: params.accountHandle ?? null,
+      selectedHandle: null,
+      ...(params.accounts ? { accounts: params.accounts } : {}),
+      ...(params.secretLabel !== undefined ? { secretLabel: params.secretLabel } : {}),
+      ...(params.vaultName !== undefined ? { vaultName: params.vaultName } : {}),
+      ...(params.qrUrl !== undefined ? { qrUrl: params.qrUrl } : {}),
+      ...(params.qrHost !== undefined ? { qrHost: params.qrHost } : {}),
+      ...(params.qrVetted !== undefined ? { qrVetted: params.qrVetted } : {}),
+      ...(params.promptText !== undefined ? { promptText: params.promptText } : {}),
+      ...(params.challengeNumber !== undefined ? { challengeNumber: params.challengeNumber } : {}),
+      ...(params.hint !== undefined ? { hint: params.hint } : {}),
       status: "pending",
       createdAt: now,
       expiresAt: now + (params.ttlMs ?? DEFAULT_CHALLENGE_TTL_MS),
@@ -706,7 +768,10 @@ export class SignInChallengeRegistry {
     return { ...rec };
   }
 
-  public approve(challengeId: string): AuthChallengeRecord | null {
+  public approve(
+    challengeId: string,
+    selection?: { selectedHandle?: string | null },
+  ): AuthChallengeRecord | null {
     const rec = this.challenges.get(challengeId);
     if (!rec) return null;
     if (Date.now() > rec.expiresAt && rec.status === "pending") {
@@ -715,6 +780,9 @@ export class SignInChallengeRegistry {
     }
     // Hard-terminated (canceled/revoked/consumed/expired) challenges cannot be approved.
     if (rec.status !== "pending") return null;
+    if (selection?.selectedHandle) {
+      rec.selectedHandle = selection.selectedHandle;
+    }
     rec.status = "approved";
     return { ...rec };
   }
@@ -911,9 +979,20 @@ export async function executeHeuristicSignIn(params: {
   }
   if (wall.blocker === "qr_required") {
     const qrMeta = classifyQrPayload(wall.qrRawPayload, expectedOrigin);
+    const isUrlQr = qrMeta.qr_kind === "url" && Boolean(qrMeta.qr_payload_url);
+    const qrChallenge = challenges.create({
+      clientId,
+      profileId,
+      origin: expectedOrigin,
+      kind: isUrlQr ? "qr_link" : "qr_opaque",
+      portalKind: isUrlQr ? "qr_link" : "qr_opaque",
+      qrUrl: qrMeta.qr_payload_url,
+      qrHost: qrMeta.destination_host ?? new URL(expectedOrigin).host,
+      qrVetted: qrMeta.qr_trust === "vetted",
+    });
     return {
       status: "qr_required",
-      challenge_id: null,
+      challenge_id: qrChallenge.challengeId,
       origin: expectedOrigin,
       summary:
         qrMeta.qr_kind === "url" && qrMeta.destination_host
@@ -925,9 +1004,17 @@ export async function executeHeuristicSignIn(params: {
     };
   }
   if (wall.blocker === "push_approval_required") {
+    const pushChallenge = challenges.create({
+      clientId,
+      profileId,
+      origin: expectedOrigin,
+      kind: "phone_push",
+      portalKind: "phone_push",
+      promptText: "Approve sign-in on your trusted device",
+    });
     return {
       status: "push_approval_required",
-      challenge_id: null,
+      challenge_id: pushChallenge.challengeId,
       origin: expectedOrigin,
       summary: "Push approval required on your trusted device.",
       next_action: "Approve the push notification on your device, then resume.",
@@ -935,12 +1022,30 @@ export async function executeHeuristicSignIn(params: {
     };
   }
   if (wall.blocker === "otp_required") {
+    // Auto-fill local vault TOTP (`op --otp`, `bw get totp`, `keepassxc-cli -t`) when configured before escalating.
+    if (binding.totpKey && vaultReader.readTotp) {
+      const vaultCode = await vaultReader.readTotp(binding).catch(() => undefined);
+      if (vaultCode && /^\d{6,8}$/.test(vaultCode.trim())) {
+        const otpOutcome = await executeHeuristicSubmitOtp({
+          page,
+          expectedOrigin,
+          code: vaultCode.trim(),
+          takeoverUrl,
+        });
+        if (otpOutcome.status === "signed_in") {
+          circuitBreaker.reset(profileId, expectedOrigin);
+          return otpOutcome;
+        }
+      }
+    }
     const otpChallenge = challenges.create({
       clientId,
       profileId,
       origin: expectedOrigin,
       kind: "otp",
+      portalKind: "otp",
       accountHandle: binding.descriptor.account_handle,
+      hint: binding.descriptor.label,
     });
     return {
       status: "otp_required",
@@ -1153,12 +1258,30 @@ export async function executeHeuristicSignIn(params: {
   // Post-submit check for OTP / MFA step on the same origin.
   const postWall = await detectAuthWallHeuristics(page, expectedOrigin).catch(() => null);
   if (postWall?.originMatches && postWall.blocker === "otp_required") {
+    // Auto-fill local vault TOTP (`op --otp`, `bw get totp`, `keepassxc-cli -t`) when configured before escalating.
+    if (binding.totpKey && vaultReader.readTotp) {
+      const vaultCode = await vaultReader.readTotp(binding).catch(() => undefined);
+      if (vaultCode && /^\d{6,8}$/.test(vaultCode.trim())) {
+        const otpOutcome = await executeHeuristicSubmitOtp({
+          page,
+          expectedOrigin,
+          code: vaultCode.trim(),
+          takeoverUrl,
+        });
+        if (otpOutcome.status === "signed_in") {
+          circuitBreaker.reset(profileId, expectedOrigin);
+          return otpOutcome;
+        }
+      }
+    }
     const otpChallenge = challenges.create({
       clientId,
       profileId,
       origin: expectedOrigin,
       kind: "otp",
+      portalKind: "otp",
       accountHandle: binding.descriptor.account_handle,
+      hint: binding.descriptor.label,
     });
     return {
       status: "otp_required",

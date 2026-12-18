@@ -37,36 +37,6 @@ type Props = Pick<
   refresh: () => void;
 };
 
-interface ScopedExtPrefs {
-  agentSecretsSignIn?: TriStatePermission;
-  autoLaunchMode?: TriStatePermission;
-  customActive?: boolean;
-}
-
-const EXT_STORAGE_KEY = "hansonhub.portal.controls.beta13";
-
-function readExtMap(): Record<string, ScopedExtPrefs> {
-  try {
-    const raw = window.localStorage.getItem(EXT_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? (parsed as Record<string, ScopedExtPrefs>) : {};
-  } catch {
-    return {};
-  }
-}
-
-function writeExtPref(scopeKey: string, patch: Partial<ScopedExtPrefs>): Record<string, ScopedExtPrefs> {
-  const map = readExtMap();
-  const next = { ...map, [scopeKey]: { ...(map[scopeKey] ?? {}), ...patch } };
-  try {
-    window.localStorage.setItem(EXT_STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    // Ignore storage quota / privacy restrictions.
-  }
-  return next;
-}
-
 interface PermissionBundle {
   strictMode: boolean;
   read: boolean;
@@ -80,7 +50,7 @@ interface PermissionBundle {
 const PRESET_BUNDLES: Record<Exclude<PermissionsPreset, "custom">, PermissionBundle> = {
   block: {
     strictMode: true,
-    read: false,
+    read: true,
     write: false,
     files: false,
     submitAndDelete: false,
@@ -127,13 +97,6 @@ function derivePreset(current: PermissionBundle, forcedCustom: boolean): Permiss
   return "custom";
 }
 
-function readOptionalTriState(obj: unknown, key: string): TriStatePermission | undefined {
-  if (!obj || typeof obj !== "object") return undefined;
-  const val = (obj as Record<string, unknown>)[key];
-  if (val === "block" || val === "ask" || val === "allow") return val;
-  return undefined;
-}
-
 export function ScopedControls({
   selection,
   navigate,
@@ -157,7 +120,7 @@ export function ScopedControls({
   const [busy, setBusy] = useState(false);
   const [generation, reload] = useState(0);
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const [extMap, setExtMap] = useState<Record<string, ScopedExtPrefs>>(() => readExtMap());
+  const [customActiveScope, setCustomActiveScope] = useState<string | null>(null);
 
   const node = nodes.find((n) => n.id === nodeId) ?? nodes[0];
   const local = adapter.mode === "local";
@@ -235,45 +198,8 @@ export function ScopedControls({
       ? resolveControls({ ...controls, profiles: {} })
       : resolveControls({ ...controls, node: {}, profiles: {} });
 
-  const scopedExt = extMap[scopeExtKey] ?? {};
-  const hubExt = extMap["hub"] ?? {};
-  const nodeExt = extMap[`node:${id}`] ?? {};
-
-  const resolveScopedAgentSecrets = (): TriStatePermission => {
-    const rawLayer =
-      scope === "profile" && profile
-        ? controls.profiles[profile.id]
-        : scope === "node"
-          ? controls.node
-          : controls.hub;
-    return (
-      readOptionalTriState(rawLayer, "agentSecretsSignIn") ??
-      scopedExt.agentSecretsSignIn ??
-      (scope === "profile" ? nodeExt.agentSecretsSignIn : undefined) ??
-      hubExt.agentSecretsSignIn ??
-      "ask"
-    );
-  };
-
-  const resolveScopedAutoLaunch = (): TriStatePermission => {
-    const rawLayer =
-      scope === "profile" && profile
-        ? controls.profiles[profile.id]
-        : scope === "node"
-          ? controls.node
-          : controls.hub;
-    const wireTri = readOptionalTriState(rawLayer, "autoLaunchBrowser") ?? readOptionalTriState(rawLayer, "autoLaunchMode");
-    if (wireTri) return wireTri;
-    const stored =
-      scopedExt.autoLaunchMode ??
-      (scope === "profile" ? nodeExt.autoLaunchMode : undefined) ??
-      hubExt.autoLaunchMode;
-    if (stored === "ask" && effective.autoLaunch) return "ask";
-    return effective.autoLaunchBrowser ?? (effective.autoLaunch ? "allow" : "block");
-  };
-
-  const agentSecretsSignIn = resolveScopedAgentSecrets();
-  const autoLaunchMode = resolveScopedAutoLaunch();
+  const agentSecretsSignIn: TriStatePermission = effective.agentSecretsSignIn;
+  const autoLaunchMode: TriStatePermission = effective.autoLaunchBrowser;
 
   const currentPermissions: PermissionBundle = {
     strictMode: effective.strictMode,
@@ -285,7 +211,7 @@ export function ScopedControls({
     agentSecretsSignIn,
   };
 
-  const activePreset = derivePreset(currentPermissions, Boolean(scopedExt.customActive));
+  const activePreset = derivePreset(currentPermissions, customActiveScope === scopeExtKey);
 
   const change = (update: (c: ControlState["controls"]) => void, all = false) => {
     const next: typeof states = {};
@@ -325,13 +251,8 @@ export function ScopedControls({
   const applyPermissionPreset = (preset: PermissionsPreset) => {
     if (preset === "custom") {
       setDetailsOpen(true);
+      setCustomActiveScope(scopeExtKey);
       const base = PRESET_BUNDLES.ask;
-      setExtMap(
-        writeExtPref(scopeExtKey, {
-          customActive: true,
-          agentSecretsSignIn: activePreset === "custom" ? agentSecretsSignIn : base.agentSecretsSignIn,
-        })
-      );
       if (activePreset !== "ask" && activePreset !== "custom") {
         change((c) => {
           const target = getLayer(c);
@@ -353,12 +274,7 @@ export function ScopedControls({
     }
 
     const bundle = PRESET_BUNDLES[preset];
-    setExtMap(
-      writeExtPref(scopeExtKey, {
-        customActive: false,
-        agentSecretsSignIn: bundle.agentSecretsSignIn,
-      })
-    );
+    setCustomActiveScope(null);
     change((c) => {
       const target = getLayer(c);
       delete target.stagingEnabled;
@@ -377,7 +293,7 @@ export function ScopedControls({
   };
 
   const setPermissionBoolFlag = (field: PermissionBooleanKey, nextValue: boolean) => {
-    setExtMap(writeExtPref(scopeExtKey, { customActive: true }));
+    setCustomActiveScope(null);
     change((c) => {
       const target = getLayer(c);
       if (field === "files") {
@@ -398,28 +314,27 @@ export function ScopedControls({
   };
 
   const setAgentSecretsMode = (nextMode: TriStatePermission) => {
-    setExtMap(
-      writeExtPref(scopeExtKey, {
-        agentSecretsSignIn: nextMode,
-        customActive: true,
-      })
-    );
+    setCustomActiveScope(null);
     change((c) => {
       const target = getLayer(c);
-      target.agentSecretsSignIn = nextMode;
+      if (scope !== "hub" && nextMode === parentEffective.agentSecretsSignIn) {
+        delete target.agentSecretsSignIn;
+      } else {
+        target.agentSecretsSignIn = nextMode;
+      }
       target.permissionsPreset = "custom";
     }, scope === "hub");
   };
 
   const setAutoLaunchMode = (nextMode: TriStatePermission) => {
-    setExtMap(writeExtPref(scopeExtKey, { autoLaunchMode: nextMode }));
     const nextBool = nextMode === "allow";
     change((c) => {
       const target = getLayer(c);
-      target.autoLaunchBrowser = nextMode;
-      if (scope !== "hub" && nextBool === parentEffective.autoLaunch) {
+      if (scope !== "hub" && nextMode === parentEffective.autoLaunchBrowser) {
+        delete target.autoLaunchBrowser;
         delete target.autoLaunch;
       } else {
+        target.autoLaunchBrowser = nextMode;
         target.autoLaunch = nextBool;
       }
     }, scope === "hub");
@@ -556,12 +471,12 @@ export function ScopedControls({
             <strong>Permissions</strong>
             <small>
               {activePreset === "block"
-                ? "All agent actions blocked by default"
+                ? "Locked down · read-only on allowed sites"
                 : activePreset === "allow"
-                  ? "Allow actions and vault autofill automatically"
+                  ? "Allow actions and vault autofill"
                   : activePreset === "custom"
-                    ? "Custom granular permission rules"
-                    : "Ask before sensitive actions, secrets & sign-in"}
+                    ? "Custom permission rules"
+                    : "Ask before sensitive actions & secrets"}
             </small>
           </div>
           <div className="hub-permissions-controls">

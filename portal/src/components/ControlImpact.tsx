@@ -1,38 +1,41 @@
 import { useState } from "react";
-import type { KeepAwakeMode, RunInBackgroundMode } from "../../../src/contracts/controls";
+import type { KeepAwakeMode, RunInBackgroundMode, TriStateControlMode } from "../../../src/contracts/controls";
 import { resolveControls, type ResolvedControls } from "../../../src/contracts/resolve-controls";
 import type { PortalSnapshot, ControlState } from "../types";
 import { PortalModal } from "./Modals";
 
 type CanonicalControlKey =
-  | "autoLaunch"
+  | "autoLaunchBrowser"
   | "strictMode"
   | "read"
   | "write"
   | "files"
   | "submitAndDelete"
   | "allowAgentsToAddSites"
+  | "agentSecretsSignIn"
   | "runInBackground";
 
 export const labels: Record<CanonicalControlKey, string> = {
-  autoLaunch: "Auto-launch",
+  autoLaunchBrowser: "Auto-launch",
   strictMode: "Strict mode",
   read: "Read",
   write: "Write",
   files: "Files",
   submitAndDelete: "Submit & delete",
   allowAgentsToAddSites: "Allow agents to add sites",
+  agentSecretsSignIn: "Agent secrets & sign-in",
   runInBackground: "Run in background",
 };
 
 export const activeControlKeys: ReadonlyArray<CanonicalControlKey> = [
-  "autoLaunch",
+  "autoLaunchBrowser",
   "strictMode",
   "read",
   "write",
   "files",
   "submitAndDelete",
   "allowAgentsToAddSites",
+  "agentSecretsSignIn",
   "runInBackground",
 ];
 
@@ -62,9 +65,18 @@ function formatRunInBackgroundLabel(value: RunInBackgroundMode) {
   return "Off";
 }
 
+function formatTriStateLabel(value: TriStateControlMode) {
+  if (value === "allow") return "Allow";
+  if (value === "ask") return "Ask";
+  return "Block";
+}
+
 function formatControlChange(key: CanonicalControlKey, resolved: ResolvedControls): string {
   if (key === "runInBackground") {
     return `${labels[key]} ${formatRunInBackgroundLabel(resolved.runInBackground)}`;
+  }
+  if (key === "agentSecretsSignIn" || key === "autoLaunchBrowser") {
+    return `${labels[key]} ${formatTriStateLabel(resolved[key])}`;
   }
   return `${labels[key]} ${resolved[key] ? "on" : "off"}`;
 }
@@ -97,6 +109,11 @@ export function ControlImpact({
             const target = (state.controls.profiles[p.id] ??= {});
             if (k === "runInBackground") {
               target.runInBackground = old.runInBackground;
+            } else if (k === "agentSecretsSignIn") {
+              target.agentSecretsSignIn = old.agentSecretsSignIn;
+            } else if (k === "autoLaunchBrowser") {
+              target.autoLaunchBrowser = old.autoLaunchBrowser;
+              target.autoLaunch = old.autoLaunch;
             } else {
               target[k] = old[k];
             }
@@ -110,9 +127,9 @@ export function ControlImpact({
     <PortalModal open title="Review control changes" icon="shield" onClose={close}>
       <div className="modal-body">
         {scope !== "profile" && (
-          <p>Unchecking a profile creates a lasting override. Reset it to inherit future changes.</p>
+          <p className="card-sub">Unchecked profiles keep a profile override.</p>
         )}
-        <p>Site and action approvals still apply. New eligible profiles inherit these defaults.</p>
+        <p className="card-sub">Site rules still apply. New profiles inherit these defaults.</p>
         {draft &&
           Object.entries(draft).map(([machine, state]) => {
             const machineInfo = nodes.find((n) => n.id === machine);

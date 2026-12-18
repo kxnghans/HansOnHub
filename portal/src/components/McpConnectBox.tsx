@@ -71,26 +71,30 @@ export function McpConnectBox({ endpoint, onCopy, compact = false }: McpConnectB
               <span className="tok-punct">{"}"}</span>
             </code>
           </pre>
-          <button
-            type="button"
-            className="btn-secondary btn-sm copy-corner"
-            onClick={() => onCopy(jsonSnippet, "MCP config")}
-          >
-            <PortalIcon name="copy" size={14} />
-            <span>Copy config</span>
-          </button>
+          <div className="code-well-actions">
+            <button
+              type="button"
+              className="btn-secondary btn-sm copy-corner"
+              onClick={() => onCopy(jsonSnippet, "MCP config")}
+            >
+              <PortalIcon name="copy" size={14} />
+              <span>Copy config</span>
+            </button>
+          </div>
         </div>
       ) : (
         <div className="code-well mcp-prompt-well">
           <p className="mcp-prompt-text">{agentPrompt}</p>
-          <button
-            type="button"
-            className="btn-primary btn-sm copy-corner"
-            onClick={() => onCopy(agentPrompt, "Agent setup prompt")}
-          >
-            <PortalIcon name="copy" size={14} />
-            <span>Copy prompt</span>
-          </button>
+          <div className="code-well-actions">
+            <button
+              type="button"
+              className="btn-primary btn-sm copy-corner"
+              onClick={() => onCopy(agentPrompt, "Agent setup prompt")}
+            >
+              <PortalIcon name="copy" size={14} />
+              <span>Copy prompt</span>
+            </button>
+          </div>
         </div>
       )}
 

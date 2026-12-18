@@ -538,14 +538,13 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
           </div>
 
           {pending ? (
-            <p>
-              The last action may have succeeded. Inspect the remote view before resuming or requesting a new
-              approval. Interrupted writes are never auto-replayed after resume.
+            <p className="card-sub">
+              Check the page before resuming. Interrupted writes never auto-replay.
             </p>
           ) : (
-            <p>
-              Click or type in the remote view, or dispatch local vault autofill. Agent clients stay paused
-              on this profile until you resume, and interrupted writes are never auto-replayed.
+            <p className="card-sub">
+              Click or type directly, or autofill from your vault. Agents stay paused until you resume;
+              interrupted writes never replay.
             </p>
           )}
 

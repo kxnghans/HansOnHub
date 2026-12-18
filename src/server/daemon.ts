@@ -378,6 +378,103 @@ export class DaemonServer implements IDaemonServer {
         dispatchTakeover: async (frame) =>
           this.trackInFlight(async () => {
             const { action, payload } = frame;
+            // Handle beta.13 operator relay actions (review screenshots & live auth challenges)
+            if (action === "review_screenshot") {
+              const approvalId = typeof payload?.approvalId === "string" ? payload.approvalId.trim() : "";
+              if (!approvalId) {
+                return { status: 400, ok: false, error: { code: "VALIDATION_ERROR", message: "Approval ID is required" } };
+              }
+              const existing = this.store.getApproval(approvalId);
+              if (!existing) {
+                return { status: 404, ok: false, error: { code: "APPROVAL_INVALID", message: "Approval not found" } };
+              }
+              const expired = Number.isFinite(Date.parse(existing.expiresAt)) && Date.parse(existing.expiresAt) <= Date.now();
+              if (existing.status !== "pending" || expired) {
+                return { status: 400, ok: false, error: { code: "APPROVAL_INVALID", message: "Approval is no longer pending" } };
+              }
+              if (!this.browser.captureApprovalReviewScreenshot) {
+                return { status: 503, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "Review screenshot unavailable" } };
+              }
+              try {
+                const screenshot = await this.browser.captureApprovalReviewScreenshot(
+                  existing.clientId,
+                  existing.profileId,
+                  existing.origin,
+                  existing.id
+                );
+                this.store.appendAudit({
+                  clientId: existing.clientId,
+                  profileId: existing.profileId,
+                  action: "relay.approval.review_screenshot",
+                  origin: screenshot.origin,
+                  decision: "allow",
+                  reasonCode: "OK",
+                });
+                return { status: 200, ok: true, data: { ...screenshot, screenshot } };
+              } catch (err) {
+                return {
+                  status: 503,
+                  ok: false,
+                  error: {
+                    code: "BROWSER_UNAVAILABLE",
+                    message: err instanceof Error ? err.message : "Could not capture review screenshot",
+                  },
+                };
+              }
+            }
+            if (action === "challenges_list") {
+              const challenges = this.browser.listAuthChallenges?.() ?? [];
+              return { status: 200, ok: true, data: { challenges } };
+            }
+            if (action === "challenge_respond") {
+              const challengeId = typeof payload?.challengeId === "string" ? payload.challengeId.trim() : "";
+              if (!challengeId) {
+                return { status: 400, ok: false, error: { code: "VALIDATION_ERROR", message: "Challenge ID is required" } };
+              }
+              const result = await this.browser.respondAuthChallenge?.(challengeId, {
+                action: typeof payload?.action === "string" ? payload.action : (typeof payload?.decision === "string" ? payload.decision : undefined),
+                code: typeof payload?.code === "string" ? payload.code : undefined,
+                accountHandle:
+                  typeof payload?.accountHandle === "string"
+                    ? payload.accountHandle
+                    : typeof payload?.selectedId === "string"
+                      ? payload.selectedId
+                      : undefined,
+                accountHandles: Array.isArray(payload?.accountHandles)
+                  ? payload.accountHandles.filter((x): x is string => typeof x === "string")
+                  : Array.isArray(payload?.selectedIds)
+                    ? payload.selectedIds.filter((x): x is string => typeof x === "string")
+                    : undefined,
+                secretHandle:
+                  typeof payload?.secretHandle === "string"
+                    ? payload.secretHandle
+                    : typeof payload?.selectedId === "string"
+                      ? payload.selectedId
+                      : undefined,
+              });
+              this.store.appendAudit({
+                action: "relay.challenge.respond",
+                decision: result?.ok ? "allow" : "deny",
+                reasonCode: result?.status?.toUpperCase() ?? "CHALLENGE_NOT_FOUND",
+              });
+              return result?.ok
+                ? { status: 200, ok: true, data: result }
+                : { status: 404, ok: false, error: { code: "CHALLENGE_NOT_FOUND", message: "Challenge not found or expired" } };
+            }
+            if (action === "challenge_cancel") {
+              const challengeId = typeof payload?.challengeId === "string" ? payload.challengeId.trim() : "";
+              if (!challengeId) {
+                return { status: 400, ok: false, error: { code: "VALIDATION_ERROR", message: "Challenge ID is required" } };
+              }
+              const canceled = this.browser.cancelAuthChallenge?.(challengeId) ?? false;
+              this.store.appendAudit({
+                action: "relay.challenge.cancel",
+                decision: "allow",
+                reasonCode: canceled ? "CHALLENGE_CANCELED" : "CHALLENGE_NOT_FOUND",
+              });
+              return { status: 200, ok: true, data: { canceled, challengeId } };
+            }
+
             const id = SafeIdentifierSchema.safeParse(frame.profileId);
             const input = takeoverOptionsSchema.safeParse(payload ?? {});
             if (!id.success || !input.success) {

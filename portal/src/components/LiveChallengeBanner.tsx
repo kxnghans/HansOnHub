@@ -95,8 +95,8 @@ function ChallengeCard({
       <section className="panel-card needs-you-strip" aria-label="Sign-in code challenge">
         <div className="needs-you-head">
           <div className="needs-you-title-row">
-            <span className="needs-you-icon is-warn" aria-hidden="true">
-              <PortalIcon name="key" size={14} />
+            <span className="needs-you-icon" aria-hidden="true">
+              <PortalIcon name="lock" size={14} />
             </span>
             <strong>Sign-in code</strong>
             <span className="needs-you-sep" aria-hidden="true">·</span>
@@ -106,6 +106,7 @@ function ChallengeCard({
         </div>
 
         <div className="needs-you-meta-line">
+          <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
           <span className="mono">{formatHost(challenge.domain)}</span>
           {challenge.hint && (
             <>
@@ -175,19 +176,23 @@ function ChallengeCard({
       <section className="panel-card needs-you-strip" aria-label="Choose account challenge">
         <div className="needs-you-head">
           <div className="needs-you-title-row">
-            <span className="needs-you-icon is-accent" aria-hidden="true">
-              <PortalIcon name="users" size={14} />
+            <span className="needs-you-icon" aria-hidden="true">
+              <PortalIcon name="lock" size={14} />
             </span>
-            <strong>Choose account</strong>
+            <strong>{multi ? "Choose accounts" : "Choose account"}</strong>
             <span className="needs-you-sep" aria-hidden="true">·</span>
             <ClientBadge client={clientLabel} size="xs" />
           </div>
-          <span className="mono needs-you-domain">{formatHost(challenge.domain)}</span>
+        </div>
+        <div className="needs-you-meta-line">
+          <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
+          <span className="mono">{formatHost(challenge.domain)}</span>
         </div>
 
         <div className="needs-you-vault-groups">
           {groups.map((group) => (
             <div key={group.vaultId} className="needs-you-vault-group">
+              <div className="needs-you-divider" aria-hidden="true" />
               <div className="needs-you-vault-header">
                 <PortalIcon name="vault" size={13} />
                 <span>
@@ -256,25 +261,29 @@ function ChallengeCard({
       <section className="panel-card needs-you-strip" aria-label="Insert secret challenge">
         <div className="needs-you-head">
           <div className="needs-you-title-row">
-            <span className="needs-you-icon is-accent" aria-hidden="true">
+            <span className="needs-you-icon" aria-hidden="true">
               <PortalIcon name="key" size={14} />
             </span>
             <strong>Insert secret</strong>
             <span className="needs-you-sep" aria-hidden="true">·</span>
             <ClientBadge client={clientLabel} size="xs" />
           </div>
-          <span className="mono needs-you-domain">{formatHost(challenge.domain)}</span>
+          <span className="badge is-warn">Ask</span>
+        </div>
+        <div className="needs-you-meta-line">
+          <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
+          <span className="mono">{formatHost(challenge.domain)}</span>
+          {challenge.vaultName && (
+            <>
+              <span className="needs-you-vdivider" aria-hidden="true" />
+              <span>{challenge.vaultName}</span>
+            </>
+          )}
         </div>
 
         <div className="needs-you-inner-box needs-you-secret-row">
           <div className="needs-you-choice-copy">
-            <strong>{challenge.secretLabel}</strong>
-            {challenge.vaultName && (
-              <small className="needs-you-vault-inline">
-                <PortalIcon name="vault" size={11} />
-                <span>{challenge.vaultName}</span>
-              </small>
-            )}
+            <strong className="mono">{challenge.secretLabel}</strong>
           </div>
           <code className="needs-you-secret-mask mono" aria-label="Masked secret value">
             {challenge.maskedPreview || "••••••••"}
@@ -311,19 +320,23 @@ function ChallengeCard({
       <section className="panel-card needs-you-strip" aria-label="Choose secret challenge">
         <div className="needs-you-head">
           <div className="needs-you-title-row">
-            <span className="needs-you-icon is-accent" aria-hidden="true">
+            <span className="needs-you-icon" aria-hidden="true">
               <PortalIcon name="key" size={14} />
             </span>
             <strong>Choose secret</strong>
             <span className="needs-you-sep" aria-hidden="true">·</span>
             <ClientBadge client={clientLabel} size="xs" />
           </div>
-          <span className="mono needs-you-domain">{formatHost(challenge.domain)}</span>
+        </div>
+        <div className="needs-you-meta-line">
+          <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
+          <span className="mono">{formatHost(challenge.domain)}</span>
         </div>
 
         <div className="needs-you-vault-groups">
           {groups.map((group) => (
             <div key={group.vaultId} className="needs-you-vault-group">
+              <div className="needs-you-divider" aria-hidden="true" />
               <div className="needs-you-vault-header">
                 <PortalIcon name="vault" size={13} />
                 <span>
@@ -384,10 +397,13 @@ function ChallengeCard({
   if (challenge.kind === "qr_link") {
     const displayHost = extractUrlHost(challenge.url, challenge.host);
     return (
-      <section className="panel-card needs-you-strip" aria-label="QR link sign-in challenge">
+      <section
+        className={challenge.vetted ? "panel-card needs-you-strip" : "panel-card needs-you-strip is-warn-edge"}
+        aria-label="QR link sign-in challenge"
+      >
         <div className="needs-you-head is-single-line">
           <div className="needs-you-title-row">
-            <span className="needs-you-icon is-accent" aria-hidden="true">
+            <span className={challenge.vetted ? "needs-you-icon" : "needs-you-icon is-warn"} aria-hidden="true">
               <PortalIcon name="qr" size={14} />
             </span>
             <strong>QR sign-in</strong>
@@ -405,9 +421,9 @@ function ChallengeCard({
               href={challenge.url}
               target="_blank"
               rel="noopener noreferrer"
-              className="needs-you-action-link"
+              className={challenge.vetted ? "needs-you-action-link" : "needs-you-action-link is-unvetted"}
             >
-              <span>{challenge.actionLabel || "Open sign-in link"}</span>
+              <span>{challenge.actionLabel || `Open ${displayHost}`}</span>
               <PortalIcon name="externalLink" size={12} />
             </a>
             <button
@@ -422,7 +438,7 @@ function ChallengeCard({
           <div className="needs-you-url-row">
             <PortalIcon name="globe" size={13} className="needs-you-url-globe" />
             <span className={urlExpanded ? "needs-you-url-text is-expanded mono" : "needs-you-url-text mono"}>
-              {urlExpanded ? challenge.url : displayHost}
+              {challenge.url}
             </span>
             <button
               type="button"
@@ -538,24 +554,31 @@ function ChallengeCard({
       <section className="panel-card needs-you-strip" aria-label="Phone push approval">
         <div className="needs-you-head">
           <div className="needs-you-title-row">
-            <span className="needs-you-icon is-warn" aria-hidden="true">
+            <span className="needs-you-icon" aria-hidden="true">
               <PortalIcon name="smartphone" size={14} />
             </span>
-            <strong>{promptLine}</strong>
+            <strong>Phone approval</strong>
+            <span className="needs-you-sep" aria-hidden="true">·</span>
+            <ClientBadge client={clientLabel} size="xs" />
           </div>
-          <span className="badge is-warn">Waiting…</span>
+          <span className="badge is-good">Waiting…</span>
         </div>
 
-        <div className="needs-you-footer">
-          <div className="needs-you-title-row">
-            <ClientBadge client={clientLabel} size="xs" />
-            {challenge.domain && (
-              <>
-                <span className="needs-you-sep" aria-hidden="true">·</span>
-                <span className="mono needs-you-domain">{formatHost(challenge.domain)}</span>
-              </>
-            )}
+        {challenge.domain && (
+          <div className="needs-you-meta-line">
+            <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
+            <span className="mono">{formatHost(challenge.domain)}</span>
           </div>
+        )}
+
+        <div className="needs-you-inner-box needs-you-push-box">
+          {challenge.challengeNumber && (
+            <span className="needs-you-push-num mono">{challenge.challengeNumber}</span>
+          )}
+          <strong>{promptLine}</strong>
+        </div>
+
+        <div className="needs-you-footer is-end">
           <button
             type="button"
             className="btn-secondary btn-sm"
@@ -575,18 +598,20 @@ function ChallengeCard({
     <section className="panel-card needs-you-strip" aria-label="Auto-launch browser approval">
       <div className="needs-you-head">
         <div className="needs-you-title-row">
-          <span className="needs-you-icon is-warn" aria-hidden="true">
+          <span className="needs-you-icon" aria-hidden="true">
             <PortalIcon name="monitor" size={14} />
           </span>
           <strong>Launch browser</strong>
           <span className="needs-you-sep" aria-hidden="true">·</span>
           <ClientBadge client={clientLabel} size="xs" />
         </div>
-        <span className="needs-you-node-meta mono">
-          <span>{challenge.nodeName}</span>
-          <span className="needs-you-vdivider" aria-hidden="true" />
-          <span>{challenge.browserName}</span>
-        </span>
+        <span className="badge is-warn">Ask</span>
+      </div>
+
+      <div className="needs-you-meta-line">
+        <span className="mono">{challenge.nodeName}</span>
+        <span className="needs-you-vdivider" aria-hidden="true" />
+        <span>{challenge.browserName}</span>
       </div>
 
       <div className="needs-you-footer">

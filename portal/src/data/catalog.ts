@@ -190,7 +190,7 @@ export function buildMcpJsonConfig(endpoint: string): string {
 }
 
 export function buildMcpAgentPrompt(endpoint: string): string {
-  return `Connect to my HansOnHub browser MCP gateway at ${endpoint}. Use navigate and read_page to inspect granted sites before calling interact, and pause whenever approval is required.`;
+  return `Connect to my HansOnHub MCP gateway at ${endpoint}. Read granted sites first, use sign_in or insert_secret for vault auth, and pause on approvals.`;
 }
 
 export const SITE_NAV_LINKS = [

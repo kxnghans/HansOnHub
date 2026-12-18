@@ -9,6 +9,7 @@ import type {
   ChallengeResponsePayload,
   PortalAuditEvent,
   PortalHubControls,
+  PortalLiveChallenge,
   PortalSettingKey,
   PortalSnapshot,
   PortalSubscriptionInfo,
@@ -1174,11 +1175,35 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           : nodes.some((n) => n.keep_awake === true),
     };
 
+    const liveChallengesByNode = await Promise.all(
+      portalNodes
+        .filter((node) => node.status === "online")
+        .map(async (node) => {
+          try {
+            const res = await fetch(
+              `https://relay.hansonhub.dev/nodes/${encodeURIComponent(node.id)}/challenges`,
+              {
+                method: "GET",
+                headers: { Authorization: `Bearer ${activeToken}` },
+              },
+            );
+            if (!res.ok) return [] as PortalLiveChallenge[];
+            const data = safeJsonParse(await res.text()) as { challenges?: PortalLiveChallenge[] } | null;
+            return Array.isArray(data?.challenges)
+              ? data.challenges.map((ch) => ({ ...ch, nodeId: ch.nodeId ?? node.id }))
+              : [];
+          } catch {
+            return [] as PortalLiveChallenge[];
+          }
+        }),
+    );
+    const liveChallenges = liveChallengesByNode.flat();
+
     return {
       status: {
         connected: portalNodes.some((node) => node.status === "online"),
         mode: "cloud",
-        version: "0.1.0-beta.12",
+        version: "0.1.0-beta.13",
         endpoint: "https://relay.hansonhub.dev/mcp",
         paused: account.nodes_paused === true,
         telemetryEnabled: account.telemetry_enabled !== false,
@@ -1297,6 +1322,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         status: String(a.status),
         expiresAt: String(a.expires_at),
       })),
+      challenges: liveChallenges,
       proposals: proposals.map((pr) => ({
         id: String(pr.id),
         nodeId: String(pr.node_id),

@@ -1129,7 +1129,11 @@ export function WorkspaceView({
                       {readIssue(row) ?? (["deny", "block", "blocked"].includes(row.decision)
                         ? "Blocked"
                         : row.decision === "allow"
-                          ? "Allowed"
+                          ? row.action === "mcp.sign_in"
+                            ? "Signed in"
+                            : row.action === "mcp.insert_secret"
+                              ? "Secret filled"
+                              : "Allowed"
                           : row.decision.includes("pending")
                             ? "Pending"
                             : row.decision)}

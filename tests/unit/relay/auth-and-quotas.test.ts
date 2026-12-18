@@ -1117,4 +1117,161 @@ describe("Relay remote takeover Supabase user JWT auth", () => {
     const invalidJson = (await invalidRes.json()) as { error: { code: string } };
     expect(invalidJson.error.code).toBe("UNAUTHORIZED");
   });
+
+  test("beta.13 review-screenshot and live challenge routes enforce owner JWT, CORS, and zero-retention forwarding", async () => {
+    const supabaseUrl = "https://project.supabase.co";
+    const serviceRoleKey = "sb-service-role-key-beta13";
+    const validOwnerJwt = "eyJhbGciOiJIUzI1NiJ9.owner-beta13.sig";
+    const nonOwnerJwt = "eyJhbGciOiJIUzI1NiJ9.other-beta13.sig";
+    const daemonSecret = "hsn_node_beta13_secret_abcdef0123456789";
+    const daemonSecretHash = await sha256Hex(daemonSecret);
+    const clockMs = Date.UTC(2026, 11, 18, 17, 0, 0);
+
+    const worker = createRelayWorker({
+      now: () => clockMs,
+      fetchImpl: async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const headers = new Headers(init?.headers);
+        if (url.endsWith("/rest/v1/rpc/verify_node_relay_token")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { p_node_id?: string; p_token_hash?: string };
+          const authorized = body.p_node_id === "node-beta13" && body.p_token_hash === daemonSecretHash;
+          return Response.json({ authorized, relay_tier: "paid" });
+        }
+        if (url === `${supabaseUrl}/auth/v1/user`) {
+          if (headers.get("authorization") === `Bearer ${validOwnerJwt}`) {
+            return Response.json({ id: "user-owner-beta13" });
+          }
+          if (headers.get("authorization") === `Bearer ${nonOwnerJwt}`) {
+            return Response.json({ id: "user-other-beta13" });
+          }
+          return new Response(JSON.stringify({ message: "Invalid JWT" }), { status: 401 });
+        }
+        if (url.startsWith(`${supabaseUrl}/rest/v1/nodes?`)) {
+          const parsed = new URL(url);
+          if (
+            parsed.searchParams.get("id") === "eq.node-beta13" &&
+            parsed.searchParams.get("owner_id") === "eq.user-owner-beta13"
+          ) {
+            return Response.json([{ id: "node-beta13", relay_tier: "paid" }]);
+          }
+          return Response.json([]);
+        }
+        return new Response("unexpected url: " + url, { status: 500 });
+      },
+    });
+
+    const { env, getDO } = createMultiTenantHarness({ supabaseUrl, serviceRoleKey, now: () => clockMs });
+    const connectRes = await worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-beta13/connect", {
+        method: "GET",
+        headers: { Upgrade: "websocket", [RELAY_SECRET_HEADER]: daemonSecret },
+      }),
+      env
+    );
+    expect(connectRes.status).toBe(200);
+    const harness = getDO("node-beta13");
+    const serverSocket = harness.serverSockets[0]!;
+
+    // Preflight CORS allows GET, POST, OPTIONS on review-screenshot and challenges.
+    const preflightRes = await worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-beta13/approvals/appr_42/review-screenshot", {
+        method: "OPTIONS",
+        headers: { Origin: "https://hansonhub.dev" },
+      }),
+      env
+    );
+    expect(preflightRes.status).toBe(204);
+    expect(preflightRes.headers.get("access-control-allow-origin")).toBe("https://hansonhub.dev");
+    expect(preflightRes.headers.get("access-control-allow-methods")).toContain("GET");
+    expect(preflightRes.headers.get("access-control-allow-methods")).toContain("POST");
+
+    // Non-owner cannot fetch review-screenshot or challenges.
+    const forbiddenShot = await worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-beta13/approvals/appr_42/review-screenshot", {
+        method: "GET",
+        headers: { Origin: "https://hansonhub.dev", Authorization: `Bearer ${nonOwnerJwt}` },
+      }),
+      env
+    );
+    expect(forbiddenShot.status).toBe(403);
+
+    // Helper to wait for the next daemon frame and answer it.
+    const replyNextFrame = async (data: unknown): Promise<{ action: string; payload?: Record<string, unknown> }> => {
+      const targetLen = serverSocket.sent.length + 1;
+      for (let i = 0; i < 30 && serverSocket.sent.length < targetLen; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      const frame = JSON.parse(serverSocket.sent[serverSocket.sent.length - 1]!) as {
+        id: string;
+        action: string;
+        payload?: Record<string, unknown>;
+      };
+      await harness.doInstance.webSocketMessage(
+        serverSocket,
+        JSON.stringify({ type: "takeover_response", id: frame.id, ok: true, status: 200, data })
+      );
+      return frame;
+    };
+
+    // 1. GET review-screenshot
+    const shotPromise = worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-beta13/approvals/appr_42/review-screenshot", {
+        method: "GET",
+        headers: { Origin: "https://hansonhub.dev", Authorization: `Bearer ${validOwnerJwt}` },
+      }),
+      env
+    );
+    const shotFrame = await replyNextFrame({ ok: true, mimeType: "image/jpeg", dataUrl: "data:image/jpeg;base64,AA==" });
+    expect(shotFrame.action).toBe("review_screenshot");
+    expect(shotFrame.payload).toEqual({ approvalId: "appr_42" });
+    const shotRes = await shotPromise;
+    expect(shotRes.status).toBe(200);
+    expect(shotRes.headers.get("cache-control")).toBe("no-store");
+    expect(await shotRes.json()).toEqual({ ok: true, mimeType: "image/jpeg", dataUrl: "data:image/jpeg;base64,AA==" });
+
+    // 2. GET challenges
+    const listPromise = worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-beta13/challenges", {
+        method: "GET",
+        headers: { Origin: "https://hansonhub.dev", Authorization: `Bearer ${validOwnerJwt}` },
+      }),
+      env
+    );
+    const listFrame = await replyNextFrame({ challenges: [{ id: "ch_1", kind: "otp" }] });
+    expect(listFrame.action).toBe("challenges_list");
+    const listRes = await listPromise;
+    expect(listRes.status).toBe(200);
+    expect(await listRes.json()).toEqual({ challenges: [{ id: "ch_1", kind: "otp" }] });
+
+    // 3. POST challenges/:id/respond
+    const respondPromise = worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-beta13/challenges/ch_1/respond", {
+        method: "POST",
+        headers: {
+          Origin: "https://hansonhub.dev",
+          Authorization: `Bearer ${validOwnerJwt}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ selectedId: "acct_1" }),
+      }),
+      env
+    );
+    const respondFrame = await replyNextFrame({ ok: true, challengeId: "ch_1" });
+    expect(respondFrame.action).toBe("challenge_respond");
+    expect(respondFrame.payload).toEqual({ challengeId: "ch_1", selectedId: "acct_1" });
+    expect((await respondPromise).status).toBe(200);
+
+    // 4. POST challenges/:id/cancel
+    const cancelPromise = worker.fetch(
+      new Request("https://relay.hansonhub.dev/nodes/node-beta13/challenges/ch_1/cancel", {
+        method: "POST",
+        headers: { Origin: "https://hansonhub.dev", Authorization: `Bearer ${validOwnerJwt}` },
+      }),
+      env
+    );
+    const cancelFrame = await replyNextFrame({ ok: true, challengeId: "ch_1", status: "canceled" });
+    expect(cancelFrame.action).toBe("challenge_cancel");
+    expect(cancelFrame.payload).toEqual({ challengeId: "ch_1" });
+    expect((await cancelPromise).status).toBe(200);
+  });
 });

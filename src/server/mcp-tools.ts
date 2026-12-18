@@ -1404,10 +1404,11 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         if (!browser.signInWithVault) {
           throw new HansonError("INTERNAL_ERROR", "Origin-bound sign-in is unavailable on this runtime");
         }
+        const effectivePortalBase = cloudEnabled() ? "https://hansonhub.dev/portal" : dashboardBaseUrl;
         const result = await browser.signInWithVault(clientId, profile.id, origin, {
           accountHandle: args.account_handle,
           challengeId: args.challenge_id,
-          dashboardBaseUrl,
+          dashboardBaseUrl: effectivePortalBase,
         });
 
         const decision: AuditDecision =
@@ -1465,9 +1466,10 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         if (!browser.insertVaultSecret) {
           throw new HansonError("INTERNAL_ERROR", "Origin-bound secret insertion is unavailable on this runtime");
         }
+        const effectivePortalBase = cloudEnabled() ? "https://hansonhub.dev/portal" : dashboardBaseUrl;
         const result = await browser.insertVaultSecret(clientId, profile.id, origin, args.secret_handle, {
           challengeId: args.challenge_id,
-          dashboardBaseUrl,
+          dashboardBaseUrl: effectivePortalBase,
         });
 
         const decision: AuditDecision =
@@ -1517,8 +1519,9 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         if (!browser.submitAuthOtp) {
           throw new HansonError("INTERNAL_ERROR", "OTP submission is unavailable on this runtime");
         }
+        const effectivePortalBase = cloudEnabled() ? "https://hansonhub.dev/portal" : dashboardBaseUrl;
         const result = await browser.submitAuthOtp(clientId, args.challenge_id, args.code, {
-          dashboardBaseUrl,
+          dashboardBaseUrl: effectivePortalBase,
         });
 
         store.appendAudit({

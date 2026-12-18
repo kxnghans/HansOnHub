@@ -1287,9 +1287,23 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const result = await browser.respondAuthChallenge?.(challengeId, {
           action: typeof body.action === "string" ? body.action : (typeof body.decision === "string" ? body.decision : undefined),
           code: typeof body.code === "string" ? body.code : undefined,
-          accountHandle: typeof body.accountHandle === "string" ? body.accountHandle : undefined,
-          accountHandles: Array.isArray(body.accountHandles) ? body.accountHandles.filter((x): x is string => typeof x === "string") : undefined,
-          secretHandle: typeof body.secretHandle === "string" ? body.secretHandle : undefined,
+          accountHandle:
+            typeof body.accountHandle === "string"
+              ? body.accountHandle
+              : typeof body.selectedId === "string"
+                ? body.selectedId
+                : undefined,
+          accountHandles: Array.isArray(body.accountHandles)
+            ? body.accountHandles.filter((x): x is string => typeof x === "string")
+            : Array.isArray(body.selectedIds)
+              ? body.selectedIds.filter((x): x is string => typeof x === "string")
+              : undefined,
+          secretHandle:
+            typeof body.secretHandle === "string"
+              ? body.secretHandle
+              : typeof body.selectedId === "string"
+                ? body.selectedId
+                : undefined,
         });
         store.appendAudit({
           action: "admin.challenge.respond",

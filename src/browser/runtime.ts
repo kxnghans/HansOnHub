@@ -568,8 +568,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   }
 
   private buildTakeoverUrl(profileId: string, dashboardBaseUrl?: string): string {
-    const base = (dashboardBaseUrl ?? "http://127.0.0.1:4321").replace(/\/$/, "");
-    return `${base}/#takeover=${encodeURIComponent(profileId)}`;
+    const base = (dashboardBaseUrl ?? "http://127.0.0.1:4321").replace(/\/+$/, "");
+    return `${base}/?focus=takeover:${encodeURIComponent(profileId)}`;
   }
 
   public async signInWithVault(
@@ -611,7 +611,14 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         };
       }
 
-      const requestedHandle = options?.accountHandle?.trim();
+      const challengeRecord = options?.challengeId?.trim()
+        ? this.authChallenges.get(options.challengeId.trim())
+        : null;
+      const requestedHandle =
+        options?.accountHandle?.trim() ||
+        challengeRecord?.selectedHandle?.trim() ||
+        challengeRecord?.accountHandle?.trim() ||
+        undefined;
       const matchedBinding = requestedHandle
         ? resolveVaultBindingByHandle(this.homeDir, safeId, origin, requestedHandle, "login", vaultControls)
         : bindings.length === 1
@@ -625,6 +632,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             profileId: safeId,
             origin,
             kind: "sign_in",
+            portalKind: "account_select",
+            accounts: bindings.map((b) => b.descriptor),
           });
           return {
             status: "multi_account",
@@ -654,7 +663,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             profileId: safeId,
             origin,
             kind: "sign_in",
+            portalKind: "account_select",
             accountHandle: matchedBinding.descriptor.account_handle,
+            accounts: [matchedBinding.descriptor],
+            vaultName: matchedBinding.descriptor.vault,
           });
           return {
             status: "consent_required",
@@ -730,11 +742,16 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
 
       const vaultControls = this.store?.controls?.read().controls.vaults;
+      const challengeRecord = options?.challengeId?.trim()
+        ? this.authChallenges.get(options.challengeId.trim())
+        : null;
+      const effectiveSecretHandle =
+        challengeRecord?.selectedHandle?.trim() || secretHandle.trim();
       const binding = resolveVaultBindingByHandle(
         this.homeDir,
         safeId,
         origin,
-        secretHandle.trim(),
+        effectiveSecretHandle,
         "secret",
         vaultControls,
       );
@@ -746,6 +763,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             profileId: safeId,
             origin,
             kind: "insert_secret",
+            portalKind: "secret_select",
+            accounts: allSecrets.map((b) => b.descriptor),
           });
           return {
             status: "secret_selection_required",
@@ -775,7 +794,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             profileId: safeId,
             origin,
             kind: "insert_secret",
+            portalKind: "secret_insert",
             accountHandle: binding.descriptor.account_handle,
+            secretLabel: binding.descriptor.label,
+            vaultName: binding.descriptor.vault,
           });
           return {
             status: "consent_required",
@@ -858,15 +880,80 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   }
 
   public listAuthChallenges(): ReadonlyArray<Record<string, unknown>> {
-    return this.authChallenges.listPending().map((rec) => ({
-      id: rec.challengeId,
-      profileId: rec.profileId,
-      clientId: rec.clientId,
-      origin: rec.origin,
-      kind: rec.kind,
-      accountHandle: rec.accountHandle,
-      expiresAt: new Date(rec.expiresAt).toISOString(),
-    }));
+    return this.authChallenges.listPending().map((rec) => {
+      let domain = rec.origin;
+      try {
+        domain = new URL(rec.origin).host || rec.origin;
+      } catch {
+        // Keep raw origin string if unparseable.
+      }
+      const clientName = this.store?.getClient(rec.clientId)?.name ?? rec.clientId;
+      const profileName = this.store?.getProfile(rec.profileId)?.name ?? rec.profileId;
+      const base = {
+        id: rec.challengeId,
+        profileId: rec.profileId,
+        profileName,
+        clientId: rec.clientId,
+        clientName,
+        origin: rec.origin,
+        domain,
+        status: "pending" as const,
+        expiresAt: new Date(rec.expiresAt).toISOString(),
+      };
+      const mappedChoices = (rec.accounts ?? []).map((acct) => ({
+        id: acct.account_handle,
+        label: acct.label,
+        ...(acct.username ? { username: acct.username } : {}),
+        vaultId: acct.vault,
+        vaultName: acct.vault,
+      }));
+
+      switch (rec.portalKind) {
+        case "otp":
+          return { ...base, kind: "otp", ...(rec.hint ? { hint: rec.hint } : {}), digits: 6 };
+        case "account_select":
+          return { ...base, kind: "account_select", accounts: mappedChoices, multiSelect: false };
+        case "secret_select":
+          return { ...base, kind: "secret_select", secrets: mappedChoices };
+        case "secret_insert":
+          return {
+            ...base,
+            kind: "secret_insert",
+            secretId: rec.accountHandle ?? rec.challengeId,
+            secretLabel: rec.secretLabel ?? rec.accountHandle ?? "Vault secret",
+            ...(rec.vaultName ? { vaultName: rec.vaultName } : {}),
+          };
+        case "qr_link":
+          return {
+            ...base,
+            kind: "qr_link",
+            vetted: Boolean(rec.qrVetted),
+            url: rec.qrUrl ?? rec.origin,
+            host: rec.qrHost ?? domain,
+          };
+        case "qr_opaque":
+          return {
+            ...base,
+            kind: "qr_opaque",
+            host: rec.qrHost ?? domain,
+          };
+        case "phone_push":
+          return {
+            ...base,
+            kind: "phone_push",
+            promptText: rec.promptText ?? "Approve sign-in on your trusted device",
+            ...(rec.challengeNumber ? { challengeNumber: rec.challengeNumber } : {}),
+          };
+        case "auto_launch":
+          return {
+            ...base,
+            kind: "auto_launch",
+            nodeName: "Local workstation",
+            browserName: "Chrome",
+            profileName,
+          };
+      }
+    });
   }
 
   public async respondAuthChallenge(
@@ -886,7 +973,11 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       const otpRes = await this.submitAuthOtp(existing.clientId, challengeId, payload.code);
       return { ok: otpRes.status === "signed_in", status: otpRes.status, challengeId };
     }
-    const approved = Boolean(this.authChallenges.approve(challengeId));
+    const selectedHandle =
+      payload.accountHandle ??
+      payload.secretHandle ??
+      (Array.isArray(payload.accountHandles) ? payload.accountHandles[0] : undefined);
+    const approved = Boolean(this.authChallenges.approve(challengeId, { selectedHandle }));
     return { ok: approved, status: approved ? "approved" : "not_found", challengeId };
   }
 

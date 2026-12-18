@@ -108,6 +108,14 @@ export const VAULT_PRESETS: Readonly<Record<VaultPresetId, VaultPresetMetadata>>
       opts?.databasePath ?? "",
       "$key",
     ].filter((arg) => arg.length > 0),
+    totpArgs: (opts) => [
+      "show",
+      "-t",
+      "--quiet",
+      ...(opts?.keyFilePath ? ["-k", opts.keyFilePath] : []),
+      opts?.databasePath ?? "",
+      "$key",
+    ].filter((arg) => arg.length > 0),
     valuePath: [],
   },
 };
@@ -338,8 +346,15 @@ export function mappedAccount(
         if (src.kind === "cli" && Object.values(VAULT_PRESETS).some(
           preset => disabledVaultIds.has(preset.id) && preset.binaryNames.includes(binary),
         )) continue;
+        const effectiveSrc = isInfisicalProvider(providerName, src)
+          ? applyInfisicalScopeToSource(src, data.infisicalScope, {
+              projectId: entry.projectId,
+              environment: entry.environment,
+              folder: entry.folder,
+            })
+          : src;
         primaryName ??= providerName;
-        sources.push(src);
+        sources.push(effectiveSrc);
       }
     }
 
@@ -373,19 +388,115 @@ export function decodeCredential(source: CredentialProvider, data: unknown, key:
   }
 }
 
-async function callProvider(source: Extract<CredentialProvider, { kind: "mcp" }>, key: string) {
+const VAULT_ENV_EXACT_ALLOWLIST = new Set([
+  "BW_SESSION",
+  "BITWARDENCLI_APPDATA_DIR",
+  "HOME",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "XDG_RUNTIME_DIR",
+  "DBUS_SESSION_BUS_ADDRESS",
+  "SSH_AUTH_SOCK",
+  "GNOME_KEYRING_CONTROL",
+]);
+
+/**
+ * Build a minimal subprocess environment for local vault CLIs and MCP providers.
+ * Forwards only OS defaults plus allowlisted password-manager session/auth variables
+ * (Bitwarden `BW_SESSION`, 1Password `OP_*`, Infisical `INFISICAL_*`, desktop keyrings).
+ */
+export function buildVaultSubprocessEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const env: Record<string, string> = {
+    ...getDefaultEnvironment(),
+    NO_COLOR: "1",
+    INFISICAL_DISABLE_UPDATE_CHECK: "true",
+  };
+  for (const [k, v] of Object.entries(sourceEnv)) {
+    if (typeof v !== "string" || v.length === 0) continue;
+    if (
+      VAULT_ENV_EXACT_ALLOWLIST.has(k) ||
+      k.startsWith("OP_") ||
+      k.startsWith("INFISICAL_")
+    ) {
+      env[k] = v;
+    }
+  }
+  return env;
+}
+
+function setOrAppendCliFlag(args: string[], flag: string, value: string): void {
+  const eqPrefix = `${flag}=`;
+  const idx = args.findIndex((a) => a === flag || a.startsWith(eqPrefix));
+  if (idx >= 0) {
+    if (args[idx]!.startsWith(eqPrefix)) {
+      args[idx] = `${flag}=${value}`;
+    } else if (idx + 1 < args.length) {
+      args[idx + 1] = value;
+    } else {
+      args.push(value);
+    }
+    return;
+  }
+  args.push(flag, value);
+}
+
+/**
+ * Inject effective Infisical `--projectId`, `--env`, and `--path` flags into a local CLI provider
+ * so per-entry and root `infisicalScope` bindings actually scope `infisical secrets get`.
+ */
+export function applyInfisicalScopeToSource(
+  source: CredentialProvider,
+  rootScope: z.infer<typeof infisicalScopeSchema> | undefined,
+  entryScope: { projectId?: string; environment?: string; folder?: string },
+): CredentialProvider {
+  if (source.kind !== "cli") return source;
+  const projectId = entryScope.projectId ?? rootScope?.projectId;
+  const environment = entryScope.environment ?? rootScope?.environment;
+  const folder = entryScope.folder ?? rootScope?.folder;
+  if (!projectId && !environment && !folder) return source;
+  const nextArgs = [...source.args];
+  if (projectId) setOrAppendCliFlag(nextArgs, "--projectId", projectId);
+  if (environment) setOrAppendCliFlag(nextArgs, "--env", environment);
+  if (folder) setOrAppendCliFlag(nextArgs, "--path", folder);
+  return { ...source, args: nextArgs };
+}
+
+async function callProviderWithStatus(
+  source: Extract<CredentialProvider, { kind: "mcp" }>,
+  key: string,
+): Promise<CredentialReadOutcome> {
   const client = new Client({ name: "hansonhub-local-login", version: "1.0.0" });
   try {
-    await client.connect(new StdioClientTransport({
-      command: source.executable, args: source.args, stderr: "ignore",
-    }), { timeout: 10000 });
+    await client.connect(
+      new StdioClientTransport({
+        command: source.executable,
+        args: source.args,
+        env: buildVaultSubprocessEnv(),
+        stderr: "ignore",
+      }),
+      { timeout: 10000 },
+    );
     // Replace complete scalar values only. No code evaluation, shell or string interpolation.
-    const args = JSON.parse(JSON.stringify(source.input), (_, v: unknown) => v === "$key" ? key : v);
+    const args = JSON.parse(JSON.stringify(source.input), (_, v: unknown) => (v === "$key" ? key : v));
     const result = await client.callTool({ name: source.tool, arguments: args }, undefined, { timeout: 15000 });
-    if (!result.isError) return decodeCredential(source, result, key);
+    if (result.isError) {
+      const errText = JSON.stringify(result.content ?? "");
+      return { locked: VAULT_LOCKED_PATTERN.test(errText) };
+    }
+    return { value: decodeCredential(source, result, key), locked: false };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "";
+    return { locked: VAULT_LOCKED_PATTERN.test(msg) };
   } finally {
     await client.close().catch(() => {});
   }
+}
+
+async function callProvider(source: Extract<CredentialProvider, { kind: "mcp" }>, key: string) {
+  const outcome = await callProviderWithStatus(source, key);
+  return outcome.value;
 }
 
 export async function readCredential(source: CredentialProvider, key: string): Promise<string | undefined> {
@@ -394,7 +505,7 @@ export async function readCredential(source: CredentialProvider, key: string): P
     if (source.kind === "mcp") return await callProvider(source, key);
     const args = source.args.map(arg => arg === "$key" ? key : arg);
     const { stdout } = await promisify(execFile)(source.executable, args, {
-      env: getDefaultEnvironment(), timeout: 10000, windowsHide: true, maxBuffer: 65536, shell: false,
+      env: buildVaultSubprocessEnv(), timeout: 10000, windowsHide: true, maxBuffer: 65536, shell: false,
     });
     return decodeCredential(source, stdout.replace(/\r?\n$/, ""), key);
   } catch {
@@ -424,8 +535,12 @@ const TOTP_CODE_PATTERN = /^\d{6,8}$/;
 
 function deriveTotpProvider(source: CredentialProvider): CredentialProvider | null {
   if (source.kind !== "cli") return null;
-  // Respect an explicitly configured TOTP command (`--otp` / `get totp`) as-is.
-  if (source.args.includes("--otp") || (source.args.includes("get") && source.args.includes("totp"))) {
+  // Respect an explicitly configured TOTP command (`--otp` / `get totp` / `show -t`) as-is.
+  if (
+    source.args.includes("--otp") ||
+    (source.args.includes("get") && source.args.includes("totp")) ||
+    (source.args.includes("show") && source.args.includes("-t"))
+  ) {
     return source;
   }
   const base = path.basename(source.executable).toLowerCase();
@@ -434,6 +549,15 @@ function deriveTotpProvider(source: CredentialProvider): CredentialProvider | nu
   }
   if (base === "bw" || base === "bw.exe") {
     return buildVaultTotpProvider("bitwarden", source.executable);
+  }
+  if (base === "keepassxc-cli" || base === "keepassxc-cli.exe") {
+    const keyFileIdx = source.args.indexOf("-k");
+    const keyFilePath = keyFileIdx >= 0 ? source.args[keyFileIdx + 1] : undefined;
+    const dbArg = source.args.find((a) => /\.kdbx$/i.test(a));
+    return buildVaultTotpProvider("keepassxc", source.executable, {
+      databasePath: dbArg,
+      keyFilePath,
+    });
   }
   return null;
 }
@@ -465,12 +589,21 @@ export async function readTotpFromProviders(
 }
 
 const VAULT_LOCKED_PATTERN =
-  /vault\s+is\s+locked|locked|not\s+signed\s+in|please\s+sign\s+in|unauthenticated|session\s+(?:expired|missing|invalid)|bw\s+unlock|op\s+signin|infisical\s+login|master\s+password\s+required|authentication\s+required/i;
+  /vault\s+is\s+locked|locked|not\s+(?:signed|logged)\s+in|account\s+is\s+not\s+signed\s+in|please\s+(?:sign\s+in|login)|login\s+required|unauthenticated|unauthorized|token\s+(?:expired|invalid|missing)|invalid\s+(?:token|credentials)|session\s+(?:expired|missing|invalid)|re-authenticate|bw\s+unlock|op\s+signin|infisical\s+login|master\s+password|enter\s+password\s+to\s+unlock|failed\s+to\s+read\s+password|unable\s+to\s+open\s+the\s+database|authentication\s+required/i;
 
 export interface CredentialReadOutcome {
   value?: string;
   locked: boolean;
 }
+
+const INTERACTIVE_PROMPT_VAULT_BINARIES = new Set([
+  "keepassxc-cli",
+  "keepassxc-cli.exe",
+  "bw",
+  "bw.exe",
+  "op",
+  "op.exe",
+]);
 
 /**
  * Read a credential from a local provider while classifying vault-locked / unauthenticated
@@ -483,12 +616,11 @@ export async function readCredentialWithStatus(
   if (process.env.DEBUG || process.env.PWDEBUG) return { locked: false };
   try {
     if (source.kind === "mcp") {
-      const value = await callProvider(source, key);
-      return { value, locked: false };
+      return await callProviderWithStatus(source, key);
     }
     const args = source.args.map((arg) => (arg === "$key" ? key : arg));
     const { stdout } = await promisify(execFile)(source.executable, args, {
-      env: getDefaultEnvironment(),
+      env: buildVaultSubprocessEnv(),
       timeout: 10000,
       windowsHide: true,
       maxBuffer: 65536,
@@ -497,11 +629,22 @@ export async function readCredentialWithStatus(
     const decoded = decodeCredential(source, stdout.replace(/\r?\n$/, ""), key);
     return { value: decoded, locked: false };
   } catch (err) {
-    const errObj = err as { stderr?: unknown; message?: unknown } | null;
+    const errObj = err as { stderr?: unknown; stdout?: unknown; message?: unknown; killed?: boolean } | null;
     const diagnostic = `${typeof errObj?.stderr === "string" ? errObj.stderr : ""} ${
       typeof errObj?.message === "string" ? errObj.message : ""
     }`;
-    return { locked: VAULT_LOCKED_PATTERN.test(diagnostic) };
+    if (VAULT_LOCKED_PATTERN.test(diagnostic)) {
+      return { locked: true };
+    }
+    // Interactive CLIs (keepassxc-cli, bw, op) that hang waiting on a master-password prompt time out with killed=true.
+    if (
+      source.kind === "cli" &&
+      errObj?.killed === true &&
+      INTERACTIVE_PROMPT_VAULT_BINARIES.has(path.basename(source.executable).toLowerCase())
+    ) {
+      return { locked: true };
+    }
+    return { locked: false };
   }
 }
 
@@ -551,7 +694,7 @@ function resolveEnabledSourcesForEntry(
   data: z.infer<typeof config>,
   requestedProviderNames: readonly string[],
   vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
-  entryScope?: { projectId?: string; folder?: string },
+  entryScope?: { projectId?: string; environment?: string; folder?: string },
 ): { primaryName?: string; sources: CredentialProvider[] } {
   const disabledVaultIds = new Set(
     (vaultControls ?? []).filter((v) => v.enabled === false).map((v) => v.id.toLowerCase()),
@@ -583,8 +726,11 @@ function resolveEnabledSourcesForEntry(
     ) {
       continue;
     }
+    const effectiveSrc = isInfisicalProvider(providerName, src)
+      ? applyInfisicalScopeToSource(src, data.infisicalScope, entryScope ?? {})
+      : src;
     primaryName ??= providerName;
-    sources.push(src);
+    sources.push(effectiveSrc);
   }
   return { primaryName, sources };
 }
@@ -645,6 +791,7 @@ function loadOriginBoundEntries(
             : (data.providerOrder ?? []);
       const { primaryName, sources } = resolveEnabledSourcesForEntry(data, requested, vaultControls, {
         projectId: entry.projectId,
+        environment: entry.environment,
         folder: entry.folder,
       });
       if (!primaryName || sources.length === 0) continue;
@@ -702,6 +849,7 @@ function loadOriginBoundEntries(
             : (data.providerOrder ?? []);
       const { primaryName, sources } = resolveEnabledSourcesForEntry(data, requested, vaultControls, {
         projectId: entry.projectId,
+        environment: entry.environment,
         folder: entry.folder,
       });
       if (!primaryName || sources.length === 0) continue;

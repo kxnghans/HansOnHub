@@ -18,6 +18,10 @@ import { PolicyEvaluator } from "../../../src/core/policy";
 import { SqliteStateStore } from "../../../src/core/store";
 import { resolveViewportSpec, setPageViewport } from "../../../src/browser/page-ops";
 import {
+  applyInfisicalScopeToSource,
+  buildVaultSubprocessEnv,
+  buildVaultTotpProvider,
+  detectInstalledVaultProviders,
   listVaultAccounts,
   readCredentialWithStatus,
   resolveVaultBindingByHandle,
@@ -237,7 +241,11 @@ describe("beta.13 permissionsPreset, runtime isolation, and 3-state controls", (
     const blocked = applyPermissionsPreset(baseRuntime, "block");
     expect(blocked.permissionsPreset).toBe("block");
     expect(blocked.strictMode).toBe(true);
-    expect(blocked.read).toBe(false);
+    expect(blocked.read).toBe(true);
+    expect(blocked.write).toBe(false);
+    expect(blocked.files).toBe(false);
+    expect(blocked.submitAndDelete).toBe(false);
+    expect(blocked.allowAgentsToAddSites).toBe(false);
     expect(blocked.agentSecretsSignIn).toBe("block");
     // Runtime controls must NEVER be flipped by permission presets
     expect(blocked.autoLaunchBrowser).toBe("ask");
@@ -556,12 +564,16 @@ describe("beta.13 origin-bound agent secrets, vault descriptors, circuit breaker
     expect(fail2.summary).toContain("circuit breaker");
     expect(vaultReads).toBe(0);
 
-    // Subprocess vault_locked detection never leaks stderr
+    // Subprocess vault_locked detection never leaks stderr (cross-platform via Bun/Node executable)
     const dir = makeTempDir("hansonhub-b13-lock-");
-    const lockedScript = path.join(dir, "locked-vault.sh");
-    fs.writeFileSync(lockedScript, "#!/bin/sh\necho 'Vault is locked. Run bw unlock' >&2\nexit 1\n", { mode: 0o755 });
+    const lockedScript = path.join(dir, "locked-vault.js");
+    fs.writeFileSync(
+      lockedScript,
+      "process.stderr.write('Vault is locked. Run bw unlock\\n'); process.exit(1);\n",
+      "utf8",
+    );
     const lockOutcome = await readCredentialWithStatus(
-      { kind: "cli", executable: lockedScript, args: ["$key"], checks: [], valuePath: [] },
+      { kind: "cli", executable: process.execPath, args: [lockedScript, "$key"], checks: [], valuePath: [] },
       "item1",
     );
     expect(lockOutcome).toEqual({ locked: true });
@@ -704,6 +716,111 @@ describe("beta.13 lazy on-demand GET /api/approvals/:id/review-screenshot", () =
       expect(captureCount).toBe(1);
     } finally {
       store.close();
+    }
+  });
+
+  test("injects Infisical project/env/path scope, forwards vault session env safely, and persists portal selection", async () => {
+    const dir = makeTempDir("hansonhub-b13-infisical-scope-");
+    const fakeInfisical = path.join(dir, process.platform === "win32" ? "infisical.exe" : "infisical");
+    fs.writeFileSync(fakeInfisical, "", "utf8");
+
+    fs.writeFileSync(
+      path.join(dir, "credential-providers.json"),
+      JSON.stringify({
+        providers: {
+          infisical: {
+            kind: "cli",
+            executable: fakeInfisical,
+            args: ["secrets", "get", "$key", "--plain", "--expand=false"],
+            checks: [],
+            valuePath: [],
+          },
+        },
+        infisicalScope: {
+          projectId: "11111111-1111-4111-8111-111111111111",
+          environment: "prod",
+          folder: "/hansonhub",
+        },
+        logins: [
+          {
+            flow: "heuristic",
+            profile: "work",
+            origin: "https://app.example",
+            handle: "inf-work",
+            label: "Work (Infisical)",
+            provider: "infisical",
+            username: "kobby@example.com",
+            passwordKey: "APP_PASS",
+            folder: "/hansonhub/app",
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const resolved = resolveVaultBindingByHandle(dir, "work", "https://app.example", "inf-work", "login");
+    expect(resolved).not.toBeNull();
+    expect(resolved!.sources[0]!.args).toEqual([
+      "secrets",
+      "get",
+      "$key",
+      "--plain",
+      "--expand=false",
+      "--projectId",
+      "11111111-1111-4111-8111-111111111111",
+      "--env",
+      "prod",
+      "--path",
+      "/hansonhub/app",
+    ]);
+
+    // Vault env allowlist forwards password-manager session vars and excludes unrelated secrets
+    const vaultEnv = buildVaultSubprocessEnv({
+      INFISICAL_TOKEN: "st.test",
+      INFISICAL_DOMAIN: "https://eu.infisical.com",
+      BW_SESSION: "bw-session-abc",
+      OP_SERVICE_ACCOUNT_TOKEN: "ops_test",
+      AWS_SECRET_ACCESS_KEY: "must-not-forward",
+    });
+    expect(vaultEnv.INFISICAL_TOKEN).toBe("st.test");
+    expect(vaultEnv.INFISICAL_DOMAIN).toBe("https://eu.infisical.com");
+    expect(vaultEnv.BW_SESSION).toBe("bw-session-abc");
+    expect(vaultEnv.OP_SERVICE_ACCOUNT_TOKEN).toBe("ops_test");
+    expect(vaultEnv.INFISICAL_DISABLE_UPDATE_CHECK).toBe("true");
+    expect(vaultEnv.NO_COLOR).toBe("1");
+    expect(vaultEnv.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+
+    // KeePassXC TOTP preset supports `show -t --quiet`
+    const kpxcTotp = buildVaultTotpProvider("keepassxc", path.join(dir, "keepassxc-cli.exe"), {
+      databasePath: path.join(dir, "vault.kdbx"),
+    });
+    expect(kpxcTotp?.args).toContain("-t");
+
+    // Multi-account challenge selection persists on approve()
+    const reg = new SignInChallengeRegistry();
+    const ch = reg.create({
+      clientId: "cli_1",
+      profileId: "work",
+      origin: "https://app.example",
+      kind: "sign_in",
+      portalKind: "account_select",
+    });
+    const approved = reg.approve(ch.challengeId, { selectedHandle: "inf-work" });
+    expect(approved?.selectedHandle).toBe("inf-work");
+    expect(approved?.portalKind).toBe("account_select");
+
+    // Live Infisical binary check when installed locally: safely classifies failure without throwing
+    const detected = detectInstalledVaultProviders();
+    const liveInf = detected.find((d) => d.id === "infisical");
+    if (liveInf) {
+      const scoped = applyInfisicalScopeToSource(liveInf.provider, undefined, {
+        projectId: "00000000-0000-4000-8000-000000000000",
+        environment: "prod",
+        folder: "/nonexistent-smoke",
+      });
+      const outcome = await readCredentialWithStatus(scoped, "NONEXISTENT_SMOKE_KEY");
+      expect(outcome.value).toBeUndefined();
+      expect(typeof outcome.locked).toBe("boolean");
     }
   });
 });

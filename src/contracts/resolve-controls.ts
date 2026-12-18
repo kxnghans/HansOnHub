@@ -23,7 +23,7 @@ export const PERMISSION_PRESET_CONFIGS: Readonly<
 > = {
   block: {
     strictMode: true,
-    read: false,
+    read: true,
     write: false,
     files: false,
     submitAndDelete: false,

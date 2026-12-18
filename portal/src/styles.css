@@ -1,19 +1,3 @@
-:root {
-  --client-claude: #e2906b;
-  --client-claude-light: #c46238;
-  --client-cursor: #e4e4e7;
-  --client-cursor-light: #18181b;
-  --client-t3: #a78bfa;
-  --client-t3-light: #7c3aed;
-  --client-muse: #f472b6;
-  --client-muse-light: #db2777;
-  --client-windsurf: #38bdf8;
-  --client-windsurf-light: #0284c7;
-  --client-vscode: #60a5fa;
-  --client-vscode-light: #2563eb;
-  --client-gemini: #93c5fd;
-  --client-gemini-light: #1d4ed8;
-}
 /*
  * HansOnHub Control Portal Stylesheet
  * Strict monochrome discipline (~90% pure black/obsidian dark & crisp white light).
@@ -2458,6 +2442,8 @@ summary:focus-visible,
 /* Data & Privacy */
 
 .boundary-hero {
+  position: relative;
+  overflow: hidden;
   flex-direction: row;
   align-items: flex-start;
   gap: 16px;
@@ -3221,6 +3207,9 @@ summary:focus-visible,
 
 .code-well {
   position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--line);
   background: var(--well-bg);
@@ -3234,15 +3223,21 @@ summary:focus-visible,
   font-family: var(--font-mono);
   font-size: 12.5px;
   line-height: 1.5;
-  padding-right: 76px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
+.code-well-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
 .copy-corner {
-  position: absolute;
-  top: 10px;
-  right: 10px;
+  position: static;
+  align-self: flex-end;
 }
 
 .inline-form {
@@ -3982,7 +3977,7 @@ summary:focus-visible,
 }
 
 .mcp-prompt-well {
-  padding-right: 116px;
+  padding-right: 14px;
 }
 
 .mcp-prompt-text {
@@ -3990,6 +3985,7 @@ summary:focus-visible,
   font-size: 13px;
   line-height: 1.5;
   color: var(--ink);
+  overflow-wrap: anywhere;
 }
 
 .mcp-clients-strip {
@@ -4192,7 +4188,6 @@ summary:focus-visible,
 
   .mcp-prompt-well {
     padding-right: 14px;
-    padding-top: 42px;
   }
 }
 
@@ -6337,24 +6332,6 @@ body:has(.modal-backdrop) {
  * and Mobile Touch Feedback (@media (hover: none)).
  * ============================================================================ */
 
-:root,
-:root[data-theme="dark"] {
-  --strip-bg: #0a0a0a;
-  --inner-row-bg: #050505;
-}
-
-:root[data-theme="light"] {
-  --strip-bg: #f4f4f5;
-  --inner-row-bg: #ffffff;
-}
-
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme]) {
-    --strip-bg: #f4f4f5;
-    --inner-row-bg: #ffffff;
-  }
-}
-
 /* 1. Shared <ClientBadge> */
 .client-badge {
   display: inline-flex;
@@ -6525,7 +6502,43 @@ body:has(.modal-backdrop) {
   padding: 14px 16px;
   border-radius: 14px;
   background: var(--strip-bg);
-  border: 1px solid color-mix(in srgb, var(--warm) 36%, var(--line));
+  border: 1px solid var(--line-strong);
+  border-left: 2px solid var(--accent);
+}
+
+.needs-you-strip.is-warn-edge {
+  border-left: 2px solid var(--warm);
+}
+
+.needs-you-divider {
+  height: 1px;
+  background: var(--line);
+  width: 100%;
+}
+
+.needs-you-push-box {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.needs-you-push-num {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: var(--surface-elevated);
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--line));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.needs-you-action-link.is-unvetted {
+  color: var(--warm);
 }
 
 .needs-you-head {
@@ -6821,7 +6834,7 @@ body:has(.modal-backdrop) {
   max-width: 240px;
   width: 100%;
   border-radius: 10px;
-  background: #ffffff;
+  background: var(--qr-canvas-bg);
   padding: 10px;
 }
 
@@ -6955,9 +6968,9 @@ body:has(.modal-backdrop) {
   gap: 5px;
   padding: 4px 9px;
   border-radius: 999px;
-  background: rgba(0, 0, 0, 0.78);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  color: #fafafa;
+  background: var(--overlay-pill-bg);
+  border: 1px solid var(--overlay-pill-border);
+  color: var(--overlay-pill-ink);
   font-size: 11.5px;
   font-weight: 500;
 }
@@ -7034,7 +7047,7 @@ body:has(.modal-backdrop) {
   }
 
   .btn-primary:active:not(:disabled) {
-    background-color: color-mix(in srgb, var(--accent) 82%, #000000);
+    background-color: color-mix(in srgb, var(--accent) 82%, var(--bg));
   }
 
   .details-disclosure-btn:active:not(:disabled) {

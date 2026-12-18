@@ -1,11 +1,11 @@
 ---
 name: hansonhub
-description: Install, pair, troubleshoot, and operate authenticated browser sessions through HansOnHub's CLI and 6 MCP tools (list_profiles, session_status, navigate, read_page, screenshot, interact). Use when an agent needs to set up HansOnHub or safely read/act on logged-in websites without handling passwords or raw cookies.
+description: Install, pair, troubleshoot, and operate authenticated browser sessions through HansOnHub's CLI and policy-enforced MCP tools (list_profiles, session_status, navigate, read_page, screenshot, set_viewport, interact, list_vault_accounts, sign_in, insert_secret, submit_otp). Use when an agent needs to set up HansOnHub or safely read/act on logged-in websites without handling passwords or raw cookies.
 ---
 
 # HansOnHub Browser Session Operator
 
-Operate authenticated websites through the operator's running Chromium profiles using HansOnHub's exact-origin policy gate and 6 MCP tools. Authoritative docs live in [README.md](../../README.md), [guides/README.md](../../guides/README.md), and [docs/architecture.md](../../docs/architecture.md).
+Operate authenticated websites through the operator's running Chromium profiles using HansOnHub's policy gate and scoped MCP tools. Authoritative docs live in [README.md](../../README.md), [guides/README.md](../../guides/README.md), and [docs/architecture.md](../../docs/architecture.md).
 
 ## Ownership and boundaries
 
@@ -18,7 +18,7 @@ Operate authenticated websites through the operator's running Chromium profiles 
 
 Identify which operating context applies before acting:
 
-- **Connected MCP client:** HansOnHub MCP tools (`list_profiles`, `session_status`, `navigate`, `read_page`, `screenshot`, `interact`) are already available locally (`http://127.0.0.1:4321/mcp` or stdio), via BYO tunnel, or via universal OAuth (`https://relay.hansonhub.dev/mcp`).
+- **Connected MCP client:** HansOnHub MCP tools (`list_profiles`, `session_status`, `navigate`, `read_page`, `screenshot`, `set_viewport`, `interact`, `list_vault_accounts`, `sign_in`, `insert_secret`, `submit_otp`) are available locally (`http://127.0.0.1:4321/mcp` or stdio), via BYO tunnel, or via universal OAuth (`https://relay.hansonhub.dev/mcp`).
 - **Fresh host or broken setup:** No HansOnHub MCP tools are reachable yet, or CLI/daemon health checks fail. Use the `hansonhub` CLI (requires Bun >=1.2.0 and Chromium, Chrome, or Edge).
 - **Operator handoffs:** Whenever an action hits `APPROVAL_REQUIRED`, `ORIGIN_NOT_ALLOWED`, `needs_reauth`, `SSO_REDIRECT_NEEDS_REAUTH`, or `NODES_PAUSED`, pause and report the exact profile, origin, and action needed to the operator (or parent agent in headless runs) instead of retrying in a loop.
 
@@ -40,13 +40,24 @@ Identify which operating context applies before acting:
 
 ### 3. Read before writing
 
-1. Call `navigate` to open the target URL inside the isolated client tab, then `read_page` to inspect bounded text, document-bound `@e1` element references, page classification (`ready`, `blocked_companion`, `sign_in_wall`, `empty_dom`), or accessibility structure. Use `screenshot` only when visual layout is required.
+1. Call `navigate` to open the target URL inside the isolated client tab, then `read_page` to inspect bounded text, document-bound `@e1` element references, page classification (`ready`, `blocked_companion`, `sign_in_wall`, `empty_dom`), or accessibility structure. Use `set_viewport` (`mobile`, `tablet`, `desktop`, `reset`, or custom dimensions) and `screenshot` when layout inspection is required.
 2. If an approved SPA renders blank or fails API calls due to a companion origin, inspect `hansonhub blocked --json` (if CLI access is available) or inform the operator so they can review the exact blocked companion host (static assets, scripts/XHR, or sign-in/consent page) in the Portal.
 
 ### 4. Scoped writes, dialogs, popups, and files
 
 1. Use `interact` with a fresh `@e1` `ref` (from `read_page`) or narrow `selector` for `click`, `fill` (or `type`), `select`, `press`, `submit`, `wait`, `dialog`, `upload_file`, `capture_download`, or scoped `popupIndex` actions.
 2. If `interact` returns `status: "approval_required"` with an `approvalId` and `dashboardUrl`, do not guess or retry blindly. Ask the operator to approve that workflow (once or remembered) in the Guest Console or Control Portal, then re-run the exact `interact` call once with that `approvalId`.
+
+### 5. Origin-bound vault sign-in & secrets
+
+1. **Agent drives; daemon brokers locally:** Call `list_vault_accounts(profile, origin)` to read non-secret account/secret descriptors (`account_handle`, `vault`, `label`). When multiple accounts match, let the operator choose by label before calling `sign_in(profile, origin, account_handle?)` or `insert_secret(profile, origin, secret_handle)`.
+2. **Structured blockers & 1-try breaker:** Never loop failed vault fills (the daemon trips a 1-try circuit breaker per wall). Handle returned statuses directly:
+   - `consent_required`: click through when `next_action: "agent_interact"`.
+   - `otp_required`: ask the operator for the code (or fetch via authorized email when policy is `Allow`), then call `submit_otp(challenge_id, code)`.
+   - `push_approval_required`: surface the challenge number in chat while the daemon polls.
+   - `qr_required`: for URL QRs, show a tap-friendly link clearly labeled `Vetted` or `Unvetted` with the destination host; for `qr_kind: "opaque"`, display the cropped QR and app-scanner prompt.
+   - `vault_locked`, `captcha_required`, or `passkey_required` (without "Try another way"): escalate directly with `takeover_url`.
+3. **Post-login verification:** After sign-in clears, inspect the landed account with `read_page` before continuing.
 
 ## Recovery and completion
 
