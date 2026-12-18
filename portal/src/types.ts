@@ -8,7 +8,6 @@ export type PortalPage = "workspace" | "billing" | "privacy" | "account";
 export type ThemeMode = "system" | "light" | "dark";
 export type PermissionTier = "auto" | "ask" | "block";
 export type CascadeLevel = "global_org" | "node" | "profile" | "origin" | "action";
-export type ClientScopeMode = "none" | "some" | "all_non_protected";
 export type DomainAuthState = "signed_in" | "signed_out" | "unknown";
 export type PortalSettingKey = "autoLaunch" | "stagingEnabled" | "keepAwake" | "telemetry_enabled";
 
@@ -345,17 +344,6 @@ export interface PortalAdapter {
     toOrigin: string;
     clientIds?: string[];
   }): Promise<void>;
-  upsertCascadeRule(input: {
-    scopeLevel: CascadeLevel;
-    nodeId?: string | null;
-    profileId?: string | null;
-    origin?: string | null;
-    actionCategory?: string | null;
-    tier: PermissionTier;
-    locked: boolean;
-    note?: string | null;
-  }): Promise<void>;
-  revokeCascadeRule(ruleId: string): Promise<void>;
   decideApproval(approvalId: string, decision: "approved" | "denied", remember?: boolean): Promise<void>;
   decideProposal(
     proposalId: string,

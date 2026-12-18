@@ -212,7 +212,7 @@ describe("Remote takeover relay protocol and input validation", () => {
       type: "takeover_request" as const,
       id: "tk_1",
       profileId: "work",
-      action: "click" === "click" ? ("input" as const) : ("start" as const),
+      action: "input" as const,
       payload: { type: "click", x: 120, y: 240 },
     };
     expect(RelayFrameSchema.safeParse(req).success).toBe(true);

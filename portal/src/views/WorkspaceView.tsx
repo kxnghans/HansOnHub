@@ -108,7 +108,6 @@ interface WorkspaceViewProps {
   onTogglePause: () => void;
   onOpenAddSite: (profileKey: string) => void;
   onOpenAddRule?: () => void;
-  onRevokeCascadeRule?: (id: string) => Promise<void>;
   onCreateLocalProfile?: (name: string) => Promise<void>;
   onOpenConnectClient: () => void;
   onOpenAccount: () => void;

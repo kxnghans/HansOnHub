@@ -21,7 +21,6 @@ import {
   formatShortExpiry,
   formatTierLabel,
   getActiveHubClients,
-  type ResolvedBlockedEntry,
   type ResolvedProposalEntry,
   type SiteRow,
 } from "../utils/workspace";

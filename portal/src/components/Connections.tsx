@@ -1,4 +1,4 @@
-import type { Navigate, PortalClient, PortalNode, PortalProfile, ClientScopeMode } from "../types";
+import type { Navigate, PortalClient, PortalNode, PortalProfile } from "../types";
 import { clientOverridesFor, deviceOverrides, deviceStatus } from "../utils/access";
 import type { useRestoreAction } from "./useRestoreAction";
 import { labels } from "./ControlImpact";

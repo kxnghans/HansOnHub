@@ -327,6 +327,11 @@ describe("Tiered permissions, client scopes, profile modes, and non-escalation i
   it("enforces client scope all_non_protected, Protected profile lock, and Open Browsing while keeping SSRF hard-blocked", () => {
     const store = new SqliteStateStore(":memory:");
     const evaluator = new PolicyEvaluator(store);
+    {
+      // Strict Mode (site opt-in) restores default-deny; the opt-out default would allow unlisted sites.
+      const { revision, controls } = store.controls.read();
+      store.controls.save(revision, { ...controls, hub: { ...controls.hub, strictMode: true } });
+    }
 
     try {
       const publicProfile = store.createProfile({

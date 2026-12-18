@@ -13,7 +13,7 @@ import { resolveSiteReview, reviewSite, siteRules } from "../../portal/src/utils
 import { privacyCsv } from "../../portal/src/utils/privacy";
 import { defaults } from "../../src/contracts/resolve-controls";
 import type { ControlState, PortalClient, PortalProfile } from "../../portal/src/types";
-const client: PortalClient = { id: "c", nodeId: "d", name: "Agent", scopeMode: "some", revokedAt: null };
+const client: PortalClient = { id: "c", nodeId: "d", name: "Agent", revokedAt: null };
 const grant = { clientId: "c", profileId: "p", remaining: 1, until: "2030-01-01T00:00:00Z" };
 const controls: ControlState["controls"] = {
   hub: { autoLaunch: false },

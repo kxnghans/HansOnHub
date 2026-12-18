@@ -1,7 +1,6 @@
 import { RELAY_MAX } from "../data/catalog";
 import type {
   CascadeLevel,
-  ClientScopeMode,
   CloudEnvKey,
   DomainAuthState,
   PermissionTier,
@@ -1484,41 +1483,6 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       }),
     });
     this.emitEvent("portal_policy_saved", { scope_level: "origin", tier: "scope_convert" });
-  }
-
-  public async upsertCascadeRule(input: {
-    scopeLevel: CascadeLevel;
-    nodeId?: string | null;
-    profileId?: string | null;
-    origin?: string | null;
-    actionCategory?: string | null;
-    tier: PermissionTier;
-    locked: boolean;
-    note?: string | null;
-  }): Promise<void> {
-    const id = `cas_${crypto.randomUUID().slice(0, 12)}`;
-    await this.supa("/rest/v1/policy_cascade_rules", {
-      method: "POST",
-      body: JSON.stringify({
-        id,
-        scope_level: input.scopeLevel,
-        node_id: input.nodeId || null,
-        profile_id: input.profileId || null,
-        origin: input.origin || null,
-        action_category: input.actionCategory || null,
-        tier: input.tier,
-        locked: input.locked,
-        note: input.note || null,
-      }),
-    });
-    this.emitEvent("portal_policy_saved", { scope_level: input.scopeLevel, tier: input.tier });
-  }
-
-  public async revokeCascadeRule(ruleId: string): Promise<void> {
-    await this.supa(`/rest/v1/policy_cascade_rules?id=eq.${encodeURIComponent(ruleId)}`, {
-      method: "PATCH",
-      body: JSON.stringify({ revoked_at: new Date().toISOString() }),
-    });
   }
 
   public async decideApproval(approvalId: string, decision: "approved" | "denied"): Promise<void> {

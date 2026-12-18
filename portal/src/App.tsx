@@ -6,7 +6,6 @@ import type { Navigate } from "./types";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { applyThemeMode, readStoredThemeMode, resolveTheme } from "./theme";
 import type {
-  CascadeLevel,
   CloudEnvKey,
   ControlState,
   PermissionTier,
@@ -1402,9 +1401,6 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                 onDecideApproval={handleDecideApproval}
                 onTogglePause={handleTogglePause}
                 onOpenAddSite={(profileKey) => setAddSite({ key: profileKey })}
-                onRevokeCascadeRule={(id) =>
-                  runAction(() => adapter.revokeCascadeRule(id), "Cascade rule removed")
-                }
                 onCreateLocalProfile={
                   adapter.createProfile
                     ? (name) =>

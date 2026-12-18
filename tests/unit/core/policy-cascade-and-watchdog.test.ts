@@ -105,6 +105,9 @@ describe("5-level deny-wins policy cascade, proposals, HH-31 sync, watchdog, and
       });
       const { client } = store.createClient("Claude");
       const evaluator = new PolicyEvaluator(store);
+      // Strict Mode (site opt-in) restores default-deny; the opt-out default would allow unlisted sites.
+      const { revision, controls } = store.controls.read();
+      store.controls.save(revision, { ...controls, hub: { ...controls.hub, strictMode: true } });
 
       // Agent submits pending policy change request: origin MUST stay denied before human approval.
       const proposal = store.createPolicyChangeRequest({

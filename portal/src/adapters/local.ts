@@ -1,7 +1,5 @@
 import type { CompanionPreset } from "../../../src/contracts/presets";
 import type {
-  CascadeLevel,
-  ClientScopeMode,
   PermissionTier,
   PortalAdapter,
   PortalApproval,
@@ -147,7 +145,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
         }>;
       }>("/api/profiles"),
       localFetch<{
-        clients: Array<{ id: string; name: string; tokenPrefix?: string; scopeMode?: ClientScopeMode; revokedAt: string | null }>;
+        clients: Array<{ id: string; name: string; tokenPrefix?: string; revokedAt: string | null }>;
       }>("/api/clients"),
       localFetch<{ policies: PortalOriginPolicy[] }>("/api/policies?activeOnly=false"),
       localFetch<{ rules: PortalCascadeRule[] }>("/api/policy-cascade").catch(() => ({ rules: [] })),
@@ -422,28 +420,6 @@ export class LocalDaemonAdapter implements PortalAdapter {
         toOrigin: params.toOrigin,
         ...(params.clientIds ? { clientIds: params.clientIds } : {}),
       }),
-    });
-  }
-
-  public async upsertCascadeRule(input: {
-    scopeLevel: CascadeLevel;
-    nodeId?: string | null;
-    profileId?: string | null;
-    origin?: string | null;
-    actionCategory?: string | null;
-    tier: PermissionTier;
-    locked: boolean;
-    note?: string | null;
-  }): Promise<void> {
-    await localFetch("/api/policy-cascade", {
-      method: "POST",
-      body: JSON.stringify(input),
-    });
-  }
-
-  public async revokeCascadeRule(ruleId: string): Promise<void> {
-    await localFetch(`/api/policy-cascade/${encodeURIComponent(ruleId)}`, {
-      method: "DELETE",
     });
   }
 

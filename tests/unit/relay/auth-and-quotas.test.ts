@@ -955,7 +955,7 @@ describe("Relay remote takeover Supabase user JWT auth", () => {
     const daemonSecret = "node-daemon-relay-secret-abcdef1234567890";
     const daemonSecretHash = await sha256Hex(daemonSecret);
 
-    let clockMs = 2_000_000;
+    const clockMs = 2_000_000;
     const worker = createRelayWorker({
       now: () => clockMs,
       fetchImpl: async (input, init) => {
@@ -1044,7 +1044,7 @@ describe("Relay remote takeover Supabase user JWT auth", () => {
       await new Promise((r) => setTimeout(r, 5));
     }
     expect(serverSocket.sent.length).toBeGreaterThanOrEqual(1);
-    const sentFrame = JSON.parse(serverSocket.sent[0]!) as { type: string; requestId: string; profileId: string; action: string };
+    const sentFrame = JSON.parse(serverSocket.sent[0]!) as { type: string; id: string; profileId: string; action: string };
     expect(sentFrame.type).toBe("takeover_request");
     expect(sentFrame.profileId).toBe("default");
     expect(sentFrame.action).toBe("start");
@@ -1053,10 +1053,10 @@ describe("Relay remote takeover Supabase user JWT auth", () => {
       serverSocket,
       JSON.stringify({
         type: "takeover_response",
-        requestId: sentFrame.requestId,
+        id: sentFrame.id,
         ok: true,
         status: 200,
-        payload: { profileId: "default", paused: true },
+        data: { profileId: "default", paused: true },
       })
     );
 
