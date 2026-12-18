@@ -984,7 +984,8 @@ export class SqliteStateStore implements IStateStore {
       const profile = this.getProfile(profileId);
       if (!client || client.revokedAt !== null || profile?.isProtected !== false) return null;
       const policies = this.listPolicies({ clientId, profileId });
-      const resolved = resolveControls(controls, { profileId, clientId });
+      const resolved = resolveControls(controls, { profileId, origin, clientId });
+      if (controls.clients?.[clientId]?.disabled || !resolved.read || !resolved.allowAgentsToAddSites) return null;
       const optOutVisible = !resolved.strictMode && resolved.read;
       if (
         !optOutVisible &&
@@ -2123,7 +2124,9 @@ export class SqliteStateStore implements IStateStore {
           // Recheck after the chat round trip, under the same write lock as the grant.
           const profile = this.getProfile(row.profile_id);
           const defaults = this.getDefaultActionRules();
-          const resolved = resolveControls(this.controls.read().controls, {
+          const controls = this.controls.read().controls;
+          const resolved = resolveControls(controls, {
+            origin: row.origin,
             profileId: row.profile_id,
             clientId: client.id,
           });
@@ -2150,7 +2153,7 @@ export class SqliteStateStore implements IStateStore {
               profileId: row.profile_id, origin: row.origin, actionCategory: targetAction,
             }).tier === "block" ||
             wildcardOverlapBlocked;
-          if (!visible || profile?.isProtected !== false || this.getPaused() || blocked) {
+          if (controls.clients?.[client.id]?.disabled || !visible || profile?.isProtected !== false || this.getPaused() || blocked) {
             throw new HansonError("FORBIDDEN", "Inline approval is unavailable for this request");
           }
         }

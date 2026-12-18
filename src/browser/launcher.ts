@@ -2,7 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import { chromium, type Browser, type BrowserContext } from "playwright-core";
+import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
 import { z } from "zod";
 import {
   assertSafeProfileId,
@@ -49,11 +49,22 @@ const CdpVersionResponseSchema = z.object({
   webSocketDebuggerUrl: z.string().min(1),
 });
 
+// The CLI and daemon attach over separate CDP connections, so page order and object identity differ.
+export async function getPageTargetId(page: Page): Promise<string> {
+  const session = await page.context().newCDPSession(page);
+  try {
+    return (await session.send("Target.getTargetInfo")).targetInfo.targetId;
+  } finally {
+    await session.detach().catch(() => {});
+  }
+}
+
 export interface AttachedBrowserHandle {
   profileId: string;
   browser: Browser;
   context: BrowserContext;
   state: BrowserRuntimeState;
+  startupPage?: Page;
 }
 
 /**
@@ -643,7 +654,12 @@ export class ProfileBrowserLauncher {
     const runtimePath = getBrowserRuntimePath(safeId, this.homeDir);
     writeRuntimeStateAtomic(runtimePath, state);
 
-    await this.connectAndCache(safeId, state);
+    const handle = await this.connectAndCache(safeId, state);
+    // Only a newly launched, known blank startup tab can be discarded by Auto fallback.
+    const pages = handle.context.pages();
+    if (!options?.initialUrl && pages.length === 1 && pages[0]?.url() === "about:blank") {
+      handle.startupPage = pages[0];
+    }
     return state;
   }
 

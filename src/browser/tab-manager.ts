@@ -105,6 +105,23 @@ export class ClientTabManager {
     return existing;
   }
 
+  /** Return true if any other MCP client currently holds or is creating a live tab on `profileId`. */
+  public hasOtherActiveClients(profileId: string, clientId: string): boolean {
+    const ownKey = ClientTabManager.makeKey(profileId, clientId);
+    const prefix = `${profileId}:`;
+    for (const [key, tab] of this.tabsByKey.entries()) {
+      if (key.startsWith(prefix) && key !== ownKey && !tab.page.isClosed()) {
+        return true;
+      }
+    }
+    for (const key of this.inFlightTabs.keys()) {
+      if (key.startsWith(prefix) && key !== ownKey) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /**
    * Return the client's dedicated tab for `profileId`, creating and arming its
    * default-deny policy interceptor before any navigation occurs.

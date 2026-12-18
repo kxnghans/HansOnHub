@@ -39,9 +39,19 @@ async function localFetch<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
   });
   const text = await res.text();
-  const data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  let data: Record<string, unknown> = {};
+  if (text) {
+    try {
+      data = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      // Preserve HTTP status on non-JSON proxy/gateway error bodies.
+      if (!res.ok) {
+        throw new LocalFetchError(`Local daemon request failed (${res.status})`, res.status);
+      }
+    }
+  }
   if (!res.ok) {
-    const errObj = data.error as { message?: string; code?: string } | undefined;
+    const errObj = data?.error as { message?: string; code?: string } | undefined;
     throw new LocalFetchError(
       errObj?.message || `Local daemon request failed (${res.status})`,
       res.status,

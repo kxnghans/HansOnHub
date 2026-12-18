@@ -237,6 +237,20 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       };
     }
 
+    const controls = this.store.controls?.read().controls;
+    if (controls?.clients?.[clientId]?.disabled === true) {
+      return {
+        ok: false,
+        decision: {
+          allowed: false,
+          requiresApproval: false,
+          reasonCode: "CLIENT_DISABLED",
+          policyId: null,
+          origin,
+        },
+      };
+    }
+
     const profile = this.store.getProfile(profileId);
     if (!profile) {
       return {
@@ -248,6 +262,14 @@ export class PolicyEvaluator implements IPolicyEvaluator {
           policyId: null,
           origin,
         },
+      };
+    }
+
+    const resolved = controls && resolveControls(controls, { profileId: profile.id, origin, clientId });
+    if (resolved && !resolved.read) {
+      return {
+        ok: false,
+        decision: { allowed: false, requiresApproval: false, reasonCode: "READ_NOT_ALLOWED", policyId: null, origin },
       };
     }
 
@@ -296,10 +318,7 @@ export class PolicyEvaluator implements IPolicyEvaluator {
     // Resolve subresources: in Opt-Out mode (strictMode === false), auto-allow non-tracker third-party
     // subresources whenever the parent document is authorized. In Strict Mode (strictMode === true),
     // enforce explicit companion presets (`hasCompanion`) only.
-    const controlsForSubresource = this.store.controls?.read().controls;
-    const isStrictMode = controlsForSubresource
-      ? resolveControls(controlsForSubresource, { profileId: profile.id, origin, clientId }).strictMode
-      : false;
+    const isStrictMode = resolved?.strictMode ?? false;
     const isSubresource =
       options?.resource !== undefined &&
       options.resource !== "document" &&
@@ -318,14 +337,15 @@ export class PolicyEvaluator implements IPolicyEvaluator {
     }
     // A resource exception never authorizes document navigation, reading, or interaction.
     if (options?.resource && !profile.isProtected && globalDefaults.read !== "block" &&
-        this.store.controls?.read().controls.companions?.some(g=>g.clientId===clientId &&
+        controls?.companions?.some(g=>g.clientId===clientId &&
           g.profileId===profileId && g.origin===origin && g.resources.some(r=>r===options.resource)) &&
         this.store.listPolicies({clientId,profileId,activeOnly:true}).some(p=>p.readAllowed)) {
       return {ok:true,origin,policy:null,grantKind:"scope"};
     }
     // Protected profiles never fall back to opt-out, client-wide, or open-browsing read access.
     if (profile.isProtected !== true && globalDefaults.read !== "block") {
-      if (profile.browseMode === "open_browsing") {
+      // Strict Mode always requires an explicit matching site grant, even on open_browsing profiles.
+      if (!resolved?.strictMode && profile.browseMode === "open_browsing") {
         const profilePolicies = this.store.listPolicies({
           clientId,
           profileId: profile.id,
@@ -338,28 +358,8 @@ export class PolicyEvaluator implements IPolicyEvaluator {
 
       // Opt-out default (strictMode === false): sites are accessible unless explicitly denied,
       // locked by guardrails, or read is disabled at this scope.
-      const controlsSnapshot = this.store.controls?.read().controls;
-      if (controlsSnapshot) {
-        const resolved = resolveControls(controlsSnapshot, {
-          profileId: profile.id,
-          origin,
-          clientId,
-        });
-        if (!resolved.strictMode) {
-          if (!resolved.read) {
-            return {
-              ok: false,
-              decision: {
-                allowed: false,
-                requiresApproval: false,
-                reasonCode: "READ_NOT_ALLOWED",
-                policyId: null,
-                origin,
-              },
-            };
-          }
-          return { ok: true, origin, policy: null, grantKind: "opt_out" };
-        }
+      if (resolved && !resolved.strictMode) {
+        return { ok: true, origin, policy: null, grantKind: "opt_out" };
       }
     }
 
@@ -499,9 +499,21 @@ export class PolicyEvaluator implements IPolicyEvaluator {
     const category = params.actionCategory ?? mapInteractActionToCategory(params.actionType);
     const globalDefaults = this.store.getDefaultActionRules();
 
+    const cascadeRules = this.store.listPolicyCascadeRules?.({ activeOnly: true }) ?? [];
+    const actionCascade = cascadeRules.length ? evaluatePolicyCascade(cascadeRules, {
+      profileId: params.profileId, origin, actionCategory: category,
+    }) : null;
+    if (actionCascade?.tier === "block" && actionCascade.lockedByRuleId !== null) {
+      return {
+        allowed: false, requiresApproval: false, reasonCode: "CASCADE_BLOCKED",
+        policyId: actionCascade.lockedByRuleId, origin,
+      };
+    }
+
     // Scope-wide and open-browsing grants are read-only; opt-out mode enforces inherited Read/Write/Files/Submit&Delete toggles.
     if (!policy) {
-      if (category === "password_change" || category === "account_delete") {
+      if (category === "password_change" || category === "account_delete" ||
+          globalDefaults[category] === "block" || actionCascade?.tier === "block") {
         return {
           allowed: false,
           requiresApproval: false,
@@ -525,6 +537,10 @@ export class PolicyEvaluator implements IPolicyEvaluator {
           origin,
           clientId: params.clientId,
         });
+        // Write=Off (e.g. a read-only client) always blocks mutating actions before category checks.
+        if (!resolved.write && category !== "download") {
+          return { allowed: false, requiresApproval: false, reasonCode: "WRITE_DISABLED", policyId: null, origin };
+        }
         if (category === "upload" || category === "download") {
           if (resolved.files) {
             return { allowed: true, requiresApproval: false, reasonCode: "ALLOWED", policyId: null, origin };
@@ -552,10 +568,7 @@ export class PolicyEvaluator implements IPolicyEvaluator {
             : { allowed: false, requiresApproval: false, reasonCode: "APPROVAL_INVALID", policyId: null, origin };
         }
         // Standard writes: click, fill, select, press, dialog
-        if (resolved.write) {
-          return { allowed: true, requiresApproval: false, reasonCode: "ALLOWED", policyId: null, origin };
-        }
-        return { allowed: false, requiresApproval: false, reasonCode: "WRITE_DISABLED", policyId: null, origin };
+        return { allowed: true, requiresApproval: false, reasonCode: "ALLOWED", policyId: null, origin };
       }
       return {
         allowed: false,
@@ -586,26 +599,8 @@ export class PolicyEvaluator implements IPolicyEvaluator {
 
     let tier = resolveActionPermissionTier({ policy, category, globalDefaults });
 
-    // Apply 5-level deny-wins cascade rules: locked blocks override everything; narrower rules refine unlocked tiers.
-    const cascadeRules = this.store.listPolicyCascadeRules?.({ activeOnly: true }) ?? [];
-    if (cascadeRules.length > 0) {
-      const actionCascade = evaluatePolicyCascade(cascadeRules, {
-        profileId: params.profileId,
-        origin,
-        actionCategory: category,
-      });
-      if (actionCascade.lockedByRuleId !== null && actionCascade.tier === "block") {
-        return {
-          allowed: false,
-          requiresApproval: false,
-          reasonCode: "CASCADE_BLOCKED",
-          policyId: actionCascade.lockedByRuleId,
-          origin,
-        };
-      }
-      if (actionCascade.tier !== null && !policy.actionRules?.[category]) {
-        tier = actionCascade.tier;
-      }
+    if (actionCascade?.tier && !policy.actionRules?.[category]) {
+      tier = actionCascade.tier;
     }
 
     // Cascade defaults may restrict an agent grant but cannot turn a write into unattended access.

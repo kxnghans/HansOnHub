@@ -300,6 +300,13 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         { reasonCode: "NODES_PAUSED" }
       );
     }
+    if (store.controls?.read().controls.clients?.[clientId]?.disabled === true) {
+      throw new HansonError(
+        "FORBIDDEN",
+        "This MCP client is disabled by the operator",
+        { reasonCode: "CLIENT_DISABLED" }
+      );
+    }
     return client;
   };
 
@@ -313,6 +320,15 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     return !resolved.strictMode && resolved.read;
   };
 
+  const visiblePolicies = (profileId?: string) => {
+    const controls = store.controls?.read().controls;
+    return store.listPolicies({ clientId, profileId, activeOnly: true }).filter(grant =>
+      grant.actionRules?.read !== "block" && (!controls || resolveControls(controls, {
+        profileId: grant.profileId, origin: grant.origin, clientId,
+      }).read)
+    );
+  };
+
   const assertProfileVisible = (profileId: string, requireRead = false) => {
     assertActiveClient();
     const profile = store.getProfile(profileId);
@@ -320,11 +336,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       throw new HansonError("PROFILE_NOT_FOUND", `Profile "${profileId}" does not exist`);
     }
 
-    const activePolicies = store.listPolicies({
-      clientId,
-      profileId,
-      activeOnly: true,
-    });
+    const activePolicies = visiblePolicies(profileId);
 
     const hasExplicitAccess = requireRead
       ? activePolicies.some((item) => item.readAllowed)
@@ -362,7 +374,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     async () => {
       try {
         assertActiveClient();
-        const policies = store.listPolicies({ clientId, activeOnly: true });
+        const policies = visiblePolicies();
         const activeIds = new Set(await browser.listActiveProfileIds());
 
         const grouped = new Map<
@@ -405,11 +417,9 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
             continue;
           }
           const explicitOrigins = grouped.get(profileId) ?? [];
-          const hasWildcardRead =
-            profile.isProtected !== true &&
-            (hasOptOutAccess(profile) ||
-              (profile.browseMode === "open_browsing" &&
-                explicitOrigins.some((item) => item.readAllowed)));
+          const hasWildcardRead = hasOptOutAccess(profile) ||
+            (!store.controls && !profile.isProtected && profile.browseMode === "open_browsing" &&
+              store.getDefaultActionRules?.().read !== "block" && explicitOrigins.some((item) => item.readAllowed));
 
           const allowedOrigins = hasWildcardRead
             ? [
@@ -1039,7 +1049,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
 
         const diag = getDiagnosticsContext?.() ?? null;
         const settings = store.getSettings();
-        const policies = store.listPolicies({ clientId, activeOnly: true });
+        const policies = visiblePolicies();
         const activeIds = new Set(await browser.listActiveProfileIds());
 
         const policyOriginsByProfile = new Map<string, string[]>();

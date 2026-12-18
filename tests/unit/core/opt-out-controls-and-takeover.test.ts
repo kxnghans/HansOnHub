@@ -20,7 +20,9 @@ import {
   type CredentialProvider,
 } from "../../../src/browser/credential-provider";
 import { TakeoverInputEventSchema, TakeoverSessionManager } from "../../../src/browser/takeover-session";
+import { PlaywrightBrowserRuntime } from "../../../src/browser/runtime";
 import { IdleAutoUpdater } from "../../../src/server/idle-updater";
+import { validateTakeoverOrigin } from "../../../src/server/takeover-guard";
 import { RelayFrameSchema } from "../../../src/contracts/relay";
 import { parseRelayFrame } from "../../../relay/src/protocol";
 import { PolicyEvaluator, SqliteStateStore } from "../../../src/core";
@@ -239,6 +241,86 @@ describe("Opt-out PolicyEvaluator behavior", () => {
       expect(
         evaluator.evaluateNavigation(client.id, profile.id, "https://example.com/page").allowed
       ).toBe(true);
+
+      // Client Write=Off also blocks unlisted submit even when Hub submitAndDelete=true.
+      store.controls.save(store.controls.read().revision, {
+        ...store.controls.read().controls,
+        hub: { ...store.controls.read().controls.hub, submitAndDelete: true },
+        clients: { [client.id]: { write: false } },
+      } as Controls);
+      const deniedSubmit = evaluator.evaluateInteraction({
+        clientId: client.id,
+        profileId: profile.id,
+        currentUrl: "https://other.example/form",
+        actionType: "submit",
+        targetHash: "h-sub",
+      });
+      expect(deniedSubmit.allowed).toBe(false);
+      expect(deniedSubmit.reasonCode).toBe("WRITE_DISABLED");
+
+      // Disabling a client in controls blocks reads and writes immediately.
+      store.controls.save(store.controls.read().revision, {
+        ...store.controls.read().controls,
+        clients: { [client.id]: { disabled: true } },
+      } as Controls);
+      const disabledNav = evaluator.evaluateNavigation(client.id, profile.id, "https://example.com/page");
+      expect(disabledNav.allowed).toBe(false);
+      expect(disabledNav.reasonCode).toBe("CLIENT_DISABLED");
+
+      store.controls.save(store.controls.read().revision, {
+        ...store.controls.read().controls,
+        grants: [{ clientId: client.id, profileId: profile.id, remaining: 1, until: new Date(Date.now() + 60_000).toISOString() }],
+      });
+      expect(store.tryGrantAgentSite(client.id, profile.id, "https://disabled.example")).toBeNull();
+      expect(store.controls.read().controls.grants[0]?.remaining).toBe(1);
+
+      // Turning off allowAgentsToAddSites blocks new agent grants even with an existing permit.
+      const { client: permitted } = store.createClient("Permitted");
+      store.upsertPolicy({
+        clientId: permitted.id,
+        profileId: profile.id,
+        origin: "https://seed.example",
+        readAllowed: true,
+        interactMode: "allow",
+      });
+      store.controls.save(store.controls.read().revision, {
+        ...store.controls.read().controls,
+        hub: { ...store.controls.read().controls.hub, allowAgentsToAddSites: false },
+        grants: [{ clientId: permitted.id, profileId: profile.id, remaining: 3, until: new Date(Date.now() + 60_000).toISOString() }],
+      } as Controls);
+      expect(store.tryGrantAgentSite(permitted.id, profile.id, "https://newsite.example")).toBeNull();
+
+      // Strict Mode denies unlisted reads on open_browsing profiles even with an explicit grant.
+      const openProfile = store.createProfile({
+        id: "open-browse",
+        name: "Open Browse",
+        userDataDir: "/tmp/open-browse",
+        browseMode: "open_browsing",
+      });
+      store.upsertPolicy({
+        clientId: permitted.id,
+        profileId: openProfile.id,
+        origin: "https://allowed.example",
+        readAllowed: true,
+        interactMode: "deny",
+      });
+      store.controls.save(store.controls.read().revision, {
+        ...store.controls.read().controls,
+        hub: { ...store.controls.read().controls.hub, strictMode: true },
+      } as Controls);
+      expect(
+        evaluator.evaluateNavigation(permitted.id, openProfile.id, "https://unlisted.example").allowed
+      ).toBe(false);
+      expect(() =>
+        validateTakeoverOrigin(store, openProfile.id, "https://unlisted.example", "takeover")
+      ).toThrow(/approved HTTPS site/i);
+      expect(
+        validateTakeoverOrigin(store, openProfile.id, "https://allowed.example/path", "takeover")
+      ).toBe("https://allowed.example");
+      store.controls.override(openProfile.id, { strictMode: false, read: false });
+      for (const url of ["https://allowed.example", "https://unlisted.example"]) {
+        expect(evaluator.evaluateNavigation(permitted.id, openProfile.id, url).reasonCode).toBe("READ_NOT_ALLOWED");
+      }
     } finally {
       store.close();
     }
@@ -347,8 +429,10 @@ describe("Takeover frame freshness", () => {
     await manager.start("work", page as never, { idleTimeoutMs: 5_000 });
 
     const now = Date.now();
-    const clock = spyOn(Date, "now").mockReturnValue(now + 10_000);
+    const clock = spyOn(Date, "now").mockReturnValue(now + 4_000);
     try {
+      expect(await manager.getLatestFrame("work")).not.toBeNull();
+      clock.mockReturnValue(now + 6_000);
       await expect(manager.getLatestFrame("work")).rejects.toThrow(/expired/i);
       await expect(
         manager.dispatchInput("work", { type: "key", key: "Enter", modifiers: 0 }, { settleMs: 0 }),
@@ -425,10 +509,18 @@ describe("Multi-vault presets and ordered fallback", () => {
       checks: [],
       valuePath: [],
     };
+    const spacedOtpProvider: CredentialProvider = {
+      kind: "cli",
+      executable: process.execPath,
+      args: ["-e", "console.log('123 456')", "--otp", "$key"],
+      checks: [],
+      valuePath: [],
+    };
 
     expect(await readTotpCode(validOtpProvider, "yahoo-item")).toBe("482910");
     expect(await readTotpCode(invalidOtpProvider, "yahoo-item")).toBeUndefined();
-    expect(await readTotpFromProviders([invalidOtpProvider, validOtpProvider], "yahoo-item")).toBe("482910");
+    expect(await readTotpCode(spacedOtpProvider, "yahoo-item")).toBeUndefined();
+    expect(await readTotpFromProviders([invalidOtpProvider, spacedOtpProvider, validOtpProvider], "yahoo-item")).toBe("482910");
   });
 });
 
@@ -502,6 +594,183 @@ describe("Idle-only auto-updater", () => {
     expect(installs).toBe(1);
     expect(afterInstall.installedVersion).toBe("0.1.0-beta.12");
     expect(restarted).toEqual(["0.1.0-beta.12"]);
+
+    // If work arrives while install is running, restart is deferred and fires once idle returns.
+    const deferredRestarts: string[] = [];
+    let busyDuringInstall = false;
+    const deferredUpdater = new IdleAutoUpdater({
+      currentVersion: "0.1.0-beta.11",
+      autoInstall: true,
+      isIdle: () => !busyDuringInstall,
+      checkImpl: async () => ({
+        currentVersion: "0.1.0-beta.11",
+        latestVersion: "0.1.0-beta.12",
+        updateAvailable: true,
+        source: "npm",
+        status: "update_available",
+        releaseUrl: null,
+        upgradeCommands: ["npm i -g @hansonhub/cli@latest", "npx @hansonhub/cli@latest up"],
+        error: null,
+      }),
+      installImpl: async () => {
+        busyDuringInstall = true;
+        return true;
+      },
+      onUpdateInstalled: (v) => {
+        deferredRestarts.push(v);
+      },
+    });
+    await deferredUpdater.tick();
+    expect(deferredRestarts).toEqual([]);
+    // The retry must rearm while still busy, independent of the six-hour registry interval.
+    const retry = deferredUpdater as unknown as { retryRestartTimer: ReturnType<typeof setTimeout> | null };
+    expect(retry.retryRestartTimer).not.toBeNull();
+    clearTimeout(retry.retryRestartTimer!);
+    retry.retryRestartTimer = null;
+    await deferredUpdater.tick();
+    expect(retry.retryRestartTimer).not.toBeNull();
+    busyDuringInstall = false;
+    await deferredUpdater.tick();
+    expect(deferredRestarts).toEqual(["0.1.0-beta.12"]);
+    deferredUpdater.stop();
+  });
+});
+
+describe("Run in background = Auto headless-to-visible fallback", () => {
+  it("restarts visible once on headless block under Auto, and stays headless under On, concurrent clients, or HANSONHUB_HEADLESS=1", async () => {
+    const store = new SqliteStateStore(":memory:");
+    const prevDisplay = process.env.DISPLAY;
+    const prevHeadlessEnv = process.env.HANSONHUB_HEADLESS;
+    process.env.DISPLAY = ":99";
+    delete process.env.HANSONHUB_HEADLESS;
+
+    try {
+      const policy = new PolicyEvaluator(store);
+      store.createProfile({ id: "work", name: "Work", userDataDir: "/tmp/work-bg" });
+      const { client } = store.createClient("Agent");
+      const runtime = new PlaywrightBrowserRuntime({ homeDir: "/tmp/hoh-bg", store, policy });
+
+      let isHeadless = true;
+      let stopCalls = 0;
+      const launchArgs: Array<{ headless?: boolean }> = [];
+      let otherClientActive = false;
+      const ownPage = { isClosed: () => false };
+      const blank = { isClosed: () => false, url: () => "about:blank" };
+      const pages = [ownPage, blank];
+
+      const internal = runtime as unknown as {
+        launcher: { getAttachedHandle: (id: string) => { state: { headless: boolean }; context: { pages: () => typeof pages }; startupPage: typeof blank } | null };
+        tabs: { getExistingTab: () => {page: typeof ownPage}; hasOtherActiveClients: (pid: string, cid: string) => boolean };
+        enqueueClientOp: (pid: string, cid: string, fn: () => Promise<void>) => Promise<void>;
+        stopProfileBrowser: (pid: string) => Promise<boolean>;
+        launchProfile: (pid: string, opts?: { headless?: boolean }) => Promise<{ headless: boolean }>;
+        requireClientTab: (cid: string, pid: string) => Promise<{ id: string }>;
+        tryAutoHeadedFallback: (
+          cid: string,
+          pid: string,
+          ctx: { origin: string; blocked: boolean }
+        ) => Promise<{ id: string } | null>;
+      };
+
+      internal.launcher = {
+        getAttachedHandle: () => ({ state: { headless: isHeadless }, context: {pages: () => pages}, startupPage: blank }),
+      };
+      internal.tabs = {
+        getExistingTab: () => ({ page: ownPage }),
+        hasOtherActiveClients: () => otherClientActive,
+      };
+      internal.stopProfileBrowser = async () => {
+        stopCalls += 1;
+        return true;
+      };
+      internal.launchProfile = async (_pid, opts) => {
+        launchArgs.push({ headless: opts?.headless });
+        isHeadless = Boolean(opts?.headless);
+        return { headless: isHeadless };
+      };
+      internal.requireClientTab = async () => ({ id: "headed-tab" });
+
+      // 1. Run in background = "on" -> never switches to visible window.
+      store.controls.save(store.controls.read().revision, {
+        ...store.controls.read().controls,
+        hub: { ...store.controls.read().controls.hub, runInBackground: "on" },
+      } as Controls);
+      expect(
+        await internal.tryAutoHeadedFallback(client.id, "work", {
+          origin: "https://blocked.example",
+          blocked: true,
+        })
+      ).toBeNull();
+      expect(stopCalls).toBe(0);
+
+      // 2. Run in background = "auto" with another active client -> never disrupts the other tab.
+      store.controls.save(store.controls.read().revision, {
+        ...store.controls.read().controls,
+        hub: { ...store.controls.read().controls.hub, runInBackground: "auto" },
+      } as Controls);
+      otherClientActive = true;
+      expect(
+        await internal.tryAutoHeadedFallback(client.id, "work", {
+          origin: "https://blocked.example",
+          blocked: true,
+        })
+      ).toBeNull();
+      expect(stopCalls).toBe(0);
+      otherClientActive = false;
+
+      // 3. Explicit HANSONHUB_HEADLESS=1 env override keeps headless.
+      process.env.HANSONHUB_HEADLESS = "1";
+      expect(
+        await internal.tryAutoHeadedFallback(client.id, "work", {
+          origin: "https://blocked.example",
+          blocked: true,
+        })
+      ).toBeNull();
+      expect(stopCalls).toBe(0);
+      delete process.env.HANSONHUB_HEADLESS;
+
+      // A popup can still be about:blank while it waits for navigation.
+      pages.push({ ...blank });
+      expect(await internal.tryAutoHeadedFallback(client.id, "work", {
+        origin: "https://blocked.example", blocked: true,
+      })).toBeNull();
+      pages.pop();
+
+      // 4. Run in background = "auto", solo client, headless block -> restarts visible once and audits.
+      const restart = internal.tryAutoHeadedFallback(client.id, "work", {
+        origin: "https://blocked.example",
+        blocked: true,
+      });
+      let observedVisible = false;
+      const concurrent = internal.enqueueClientOp("work", "other", async () => {
+        observedVisible = !isHeadless;
+      });
+      const tab = await restart;
+      await concurrent;
+      expect(observedVisible).toBe(true);
+      expect(tab).toEqual({ id: "headed-tab" });
+      expect(stopCalls).toBe(1);
+      expect(launchArgs).toEqual([{ headless: false }]);
+      expect(isHeadless).toBe(false);
+      expect(
+        store.listAudit(5).some((row) => row.reasonCode === "HEADLESS_BLOCK_FALLBACK")
+      ).toBe(true);
+
+      // 5. Already visible (isHeadless === false) -> never loops.
+      expect(
+        await internal.tryAutoHeadedFallback(client.id, "work", {
+          origin: "https://blocked.example",
+          blocked: true,
+        })
+      ).toBeNull();
+      expect(stopCalls).toBe(1);
+    } finally {
+      if (prevDisplay === undefined) delete process.env.DISPLAY;
+      else process.env.DISPLAY = prevDisplay;
+      if (prevHeadlessEnv === undefined) delete process.env.HANSONHUB_HEADLESS;
+      else process.env.HANSONHUB_HEADLESS = prevHeadlessEnv;
+      store.close();
+    }
   });
 });
 

@@ -1,0 +1,104 @@
+import { z } from "zod";
+import { resolveControls } from "../contracts/controls";
+import { HansonError, parseCanonicalOrigin, type IStateStore } from "../contracts/index.ts";
+
+/**
+ * Serializes per-profile lifecycle mutations (create, launch, stop, delete, takeover, resume)
+ * against one another and against global Guest Reset across both local HTTP and relay dispatch.
+ */
+export class ProfileLifecycleGate {
+  private globalBarrier: Promise<void> = Promise.resolve();
+  private readonly profileTails = new Map<string, Promise<void>>();
+
+  public async runForProfile<T>(profileId: string, task: () => Promise<T>): Promise<T> {
+    const prevGlobal = this.globalBarrier;
+    const prevProfile = this.profileTails.get(profileId) ?? Promise.resolve();
+
+    let release!: () => void;
+    const myTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.profileTails.set(profileId, myTail);
+
+    try {
+      await Promise.all([prevGlobal, prevProfile]);
+      return await task();
+    } finally {
+      if (this.profileTails.get(profileId) === myTail) {
+        this.profileTails.delete(profileId);
+      }
+      release();
+    }
+  }
+
+  public async runGlobal<T>(task: () => Promise<T>): Promise<T> {
+    const prevGlobal = this.globalBarrier;
+    const activeProfiles = Array.from(this.profileTails.values());
+
+    let release!: () => void;
+    const myGlobal = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.globalBarrier = myGlobal;
+
+    try {
+      await prevGlobal;
+      await Promise.all(activeProfiles);
+      return await task();
+    } finally {
+      release();
+    }
+  }
+}
+
+export const takeoverOptionsSchema = z.object({
+  confirm: z.boolean().optional(),
+  pending: z.string().uuid().nullable().optional(),
+  origin: z.string().optional(),
+  remote: z.boolean().optional(),
+});
+
+/**
+ * Canonicalize and authorize an operator takeover/autofill/resume origin identically
+ * for both loopback Admin API requests and remote Relay takeover frames.
+ */
+export function validateTakeoverOrigin(
+  store: IStateStore,
+  profileId: string,
+  rawOrigin: string | undefined,
+  actionName: "takeover" | "autofill" | "resume",
+): string | undefined {
+  const recoveryState = store.recovery?.state(profileId);
+  // Cloud snapshots omit the local journal. Always show the interrupted site before confirmation.
+  if (actionName === "takeover" && recoveryState?.pending && recoveryState.origin) {
+    rawOrigin = recoveryState.origin;
+  }
+  if (!rawOrigin) {
+    if (actionName === "autofill") {
+      throw new HansonError("FORBIDDEN", "Select an approved HTTPS site.");
+    }
+    return undefined;
+  }
+  const origin = parseCanonicalOrigin(rawOrigin);
+  const matchesPendingOrigin = Boolean(recoveryState?.pending && recoveryState.origin === origin);
+  const profileRec = store.getProfile(profileId);
+  if (!profileRec) throw new HansonError("PROFILE_NOT_FOUND", "Profile not found.");
+  const controls = store.controls?.read().controls;
+  const resolved = controls && resolveControls(controls, { profileId, origin });
+  const optOutAllowed = !profileRec.isProtected && (resolved
+    ? resolved.read && !resolved.strictMode
+    : profileRec.browseMode === "open_browsing");
+  const hasMatchingPolicy = optOutAllowed || store.listPolicies({ profileId, activeOnly: true }).some((p) => {
+    const active = store.getActivePolicy(p.clientId, profileId, origin);
+    return active?.readAllowed && active.actionRules?.read !== "block";
+  });
+
+  if (actionName === "autofill") {
+    if (!origin.startsWith("https://") || !hasMatchingPolicy) {
+      throw new HansonError("FORBIDDEN", "Select an approved HTTPS site.");
+    }
+  } else if (!matchesPendingOrigin && (!origin.startsWith("https://") || !hasMatchingPolicy)) {
+    throw new HansonError("FORBIDDEN", "Select an approved HTTPS site.");
+  }
+  return origin;
+}

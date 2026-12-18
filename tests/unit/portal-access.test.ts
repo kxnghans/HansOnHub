@@ -58,6 +58,10 @@ test("client reset isolates advanced tools and grants from unrelated clients, pr
     grants: [{ ...grant, clientId: "other" }],
   });
   expect(controls.advanced).toEqual(["c", "other"]);
+  const scoped = { ...controls, clients: { c: { disabled: true, write: false, files: true } } };
+  expect(restore(scoped, client, "disabled").clients?.c).toEqual({ write: false, files: true });
+  expect(restore(scoped, client, "write").clients?.c).toEqual({ disabled: true, files: true });
+  expect(restore(scoped, client).clients?.c).toEqual({ files: true });
 });
 test("site review isolates selected profiles and excludes protected, revoked and overlapping scopes", () => {
   const profile: PortalProfile = {

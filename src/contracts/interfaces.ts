@@ -272,6 +272,7 @@ export interface IBrowserRuntime {
   onActivity?: (active:boolean)=>void;
   autofill?(id:string,origin:string):Promise<void>;
   takeOver?(profileId: string, confirm: boolean, origin?: string, options?: { remote?: boolean }): Promise<void>;
+  getTakeoverTargetId?(profileId: string): Promise<string | undefined>;
   startTakeoverStream?(profileId: string, options?: TakeoverStreamOptions): Promise<TakeoverFrameSnapshot>;
   getTakeoverFrame?(profileId: string): Promise<TakeoverFrameSnapshot | null>;
   sendTakeoverInput?(

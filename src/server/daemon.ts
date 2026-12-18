@@ -11,6 +11,7 @@ import {
   type CloudCoordinatorStatus,
 } from "../cloud/index.ts";
 import {
+  SafeIdentifierSchema,
   HANSON_DEFAULT_HOST,
   HANSON_DEFAULT_PORT,
   createDisabledRelayStatus,
@@ -48,6 +49,7 @@ import {
 } from "./http.ts";
 import { createMcpHttpHandler, type McpHttpHandler } from "./mcp-http.ts";
 import { IdleAutoUpdater } from "./idle-updater.ts";
+import { ProfileLifecycleGate, takeoverOptionsSchema, validateTakeoverOrigin } from "./takeover-guard.ts";
 import { IdleRssWatchdog } from "./watchdog.ts";
 import type { UpdateCheckResult } from "../cli/update.ts";
 
@@ -177,6 +179,7 @@ export class DaemonServer implements IDaemonServer {
   private idleUpdater: IdleAutoUpdater | null = null;
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
   private readonly keepAwake = new KeepAwakeController();
+  private readonly lifecycleGate = new ProfileLifecycleGate();
   private inFlightRequests = 0;
   private readonly enableRssWatchdog: boolean;
   private readonly rssWatchdogThresholdBytes?: number;
@@ -362,84 +365,101 @@ export class DaemonServer implements IDaemonServer {
       this.relayClient = new NodeRelayClient({
         config: this.relayConfig,
         onStatusChange: () => this.cloudSyncCoordinator?.nudgeSync(0),
-        dispatchLocalMcp: async (request) => {
-          if (!this.mcpHandler) {
-            return jsonResponse(
-              { error: { code: "INTERNAL_ERROR", message: "MCP handler unavailable" } },
-              503
-            );
-          }
-          return this.mcpHandler.handleRequest(request, { trustedRelayOAuth: true });
-        },
-        dispatchTakeover: async (frame) => {
-          const { profileId, action, payload } = frame;
-          try {
-            if (action === "start") {
-              if (!this.browser.takeOver) {
-                return { status: 503, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "Takeover unavailable" } };
-              }
-              const confirm = Boolean(payload?.confirm);
-              const origin = typeof payload?.origin === "string" ? payload.origin : undefined;
-              await this.browser.takeOver(profileId, confirm, origin, { remote: true });
-              const snapshot = await this.browser.getTakeoverFrame?.(profileId);
-              return { status: 200, ok: true, data: { profileId, paused: true, frame: snapshot ?? null } };
+        dispatchLocalMcp: async (request) =>
+          this.trackInFlight(async () => {
+            if (!this.mcpHandler) {
+              return jsonResponse(
+                { error: { code: "INTERNAL_ERROR", message: "MCP handler unavailable" } },
+                503
+              );
             }
-            if (action === "frame") {
-              const snapshot = await this.browser.getTakeoverFrame?.(profileId);
-              if (!snapshot) {
-                return { status: 404, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "No active takeover session" } };
-              }
-              return { status: 200, ok: true, data: snapshot };
+            return this.mcpHandler.handleRequest(request, { trustedRelayOAuth: true });
+          }),
+        dispatchTakeover: async (frame) =>
+          this.trackInFlight(async () => {
+            const { action, payload } = frame;
+            const id = SafeIdentifierSchema.safeParse(frame.profileId);
+            const input = takeoverOptionsSchema.safeParse(payload ?? {});
+            if (!id.success || !input.success) {
+              return { status: 400, ok: false, error: { code: "VALIDATION_ERROR", message: "Invalid takeover request" } };
             }
-            if (action === "input") {
-              if (!this.browser.sendTakeoverInput) {
-                return { status: 503, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "Remote input unavailable" } };
+            const profileId = id.data;
+            try {
+              if (action === "start") {
+                if (!this.browser.takeOver) {
+                  return { status: 503, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "Takeover unavailable" } };
+                }
+                return await this.lifecycleGate.runForProfile(profileId, async () => {
+                  const confirm = input.data.confirm === true;
+                  const origin = validateTakeoverOrigin(this.store, profileId, input.data.origin, "takeover");
+                  await this.browser.takeOver!(profileId, confirm, origin, { remote: true });
+                  const snapshot = await this.browser.getTakeoverFrame?.(profileId);
+                  this.store.appendAudit({ profileId, origin, action: "relay.profile.takeover", decision: "allow", reasonCode: "OK" });
+                  return { status: 200, ok: true, data: { profileId, paused: true, origin, pending: this.store.recovery?.state(profileId).pending ?? null, frame: snapshot ?? null } };
+                });
               }
-              const parsed = TakeoverInputEventSchema.safeParse(payload);
-              if (!parsed.success) {
-                return { status: 400, ok: false, error: { code: "VALIDATION_ERROR", message: "Invalid remote input event" } };
+              if (action === "frame") {
+                const snapshot = await this.lifecycleGate.runForProfile(profileId, async () => this.browser.getTakeoverFrame?.(profileId));
+                if (!snapshot) {
+                  return { status: 404, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "No active takeover session" } };
+                }
+                return { status: 200, ok: true, data: snapshot };
               }
-              const frame = await this.browser.sendTakeoverInput(profileId, parsed.data);
-              return { status: 200, ok: true, data: { ok: true, profileId, ...(frame ? { frame } : {}) } };
-            }
-            if (action === "autofill") {
-              const origin = typeof payload?.origin === "string" ? payload.origin : "";
-              if (!origin || !this.browser.autofill) {
-                return { status: 400, ok: false, error: { code: "FORBIDDEN", message: "Local sign-in unavailable" } };
+              if (action === "input") {
+                if (!this.browser.sendTakeoverInput) {
+                  return { status: 503, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "Remote input unavailable" } };
+                }
+                const parsed = TakeoverInputEventSchema.safeParse(payload);
+                if (!parsed.success) {
+                  return { status: 400, ok: false, error: { code: "VALIDATION_ERROR", message: "Invalid remote input event" } };
+                }
+                const frameSnap = await this.lifecycleGate.runForProfile(profileId, () => this.browser.sendTakeoverInput!(profileId, parsed.data));
+                return { status: 200, ok: true, data: { ok: true, profileId, ...(frameSnap ? { frame: frameSnap } : {}) } };
               }
-              await this.browser.autofill(profileId, origin);
-              return { status: 200, ok: true, data: { ok: true, profileId } };
-            }
-            if (action === "resume") {
-              if (!this.browser.resumeProfile) {
-                return { status: 503, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "Resume unavailable" } };
+              if (action === "autofill") {
+                if (!this.browser.autofill) {
+                  return { status: 400, ok: false, error: { code: "FORBIDDEN", message: "Local sign-in unavailable" } };
+                }
+                return await this.lifecycleGate.runForProfile(profileId, async () => {
+                  const origin = validateTakeoverOrigin(this.store, profileId, input.data.origin, "autofill");
+                  await this.browser.autofill!(profileId, origin!);
+                  this.store.appendAudit({ profileId, origin, action: "relay.profile.autofill", decision: "allow", reasonCode: "OK" });
+                  return { status: 200, ok: true, data: { ok: true, profileId } };
+                });
               }
-              const pending = typeof payload?.pending === "string" ? payload.pending : null;
-              const origin = typeof payload?.origin === "string" ? payload.origin : undefined;
-              await this.browser.resumeProfile(profileId, pending, origin);
-              return { status: 200, ok: true, data: { ok: true, profileId, paused: false } };
+              if (action === "resume") {
+                if (!this.browser.resumeProfile) {
+                  return { status: 503, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "Resume unavailable" } };
+                }
+                return await this.lifecycleGate.runForProfile(profileId, async () => {
+                  const pending = input.data.pending ?? null;
+                  const origin = validateTakeoverOrigin(this.store, profileId, input.data.origin, "resume");
+                  await this.browser.resumeProfile!(profileId, pending, origin);
+                  this.store.appendAudit({ profileId, origin, action: "relay.profile.resume", decision: "allow", reasonCode: "OK" });
+                  return { status: 200, ok: true, data: { ok: true, profileId, paused: false } };
+                });
+              }
+              if (action === "stop") {
+                await this.lifecycleGate.runForProfile(profileId, async () => this.browser.stopTakeoverStream?.(profileId));
+                return { status: 200, ok: true, data: { ok: true, profileId } };
+              }
+              return { status: 400, ok: false, error: { code: "VALIDATION_ERROR", message: "Unsupported takeover action" } };
+            } catch (err) {
+              const code = err && typeof err === "object" && "code" in err && typeof err.code === "string"
+                ? err.code
+                : "TAKEOVER_ERROR";
+              const message = err instanceof Error ? err.message : "Remote takeover operation failed";
+              const status =
+                code === "FORBIDDEN"
+                  ? 403
+                  : code === "SESSION_EXPIRED"
+                    ? 410
+                    : code === "BROWSER_UNAVAILABLE"
+                      ? 503
+                      : 400;
+              return { status, ok: false, error: { code, message } };
             }
-            if (action === "stop") {
-              await this.browser.stopTakeoverStream?.(profileId);
-              return { status: 200, ok: true, data: { ok: true, profileId } };
-            }
-            return { status: 400, ok: false, error: { code: "VALIDATION_ERROR", message: "Unsupported takeover action" } };
-          } catch (err) {
-            const code = err && typeof err === "object" && "code" in err && typeof err.code === "string"
-              ? err.code
-              : "TAKEOVER_ERROR";
-            const message = err instanceof Error ? err.message : "Remote takeover operation failed";
-            const status =
-              code === "FORBIDDEN"
-                ? 403
-                : code === "SESSION_EXPIRED"
-                  ? 410
-                  : code === "BROWSER_UNAVAILABLE"
-                    ? 503
-                    : 400;
-            return { status, ok: false, error: { code, message } };
-          }
-        },
+          }),
       });
       this.relayClient.start();
     }
@@ -486,6 +506,7 @@ export class DaemonServer implements IDaemonServer {
       getRelayStatus: () => this.getRelayStatus(),
       getKeepAwakeStatus: () => this.keepAwake.getStatus(),
       getUpdateStatus: () => this.idleUpdater?.getStatus() ?? null,
+      lifecycleGate: this.lifecycleGate,
       onKeepAwakeChange: () => {
         this.syncKeepAwake();
       },
@@ -623,13 +644,17 @@ export class DaemonServer implements IDaemonServer {
     return this.stoppingPromise;
   }
 
-  private async handleFetch(request: Request): Promise<Response> {
+  private async trackInFlight<T>(fn: () => Promise<T>): Promise<T> {
     this.inFlightRequests += 1;
     try {
-      return await this.handleFetchInner(request);
+      return await fn();
     } finally {
       this.inFlightRequests = Math.max(0, this.inFlightRequests - 1);
     }
+  }
+
+  private async handleFetch(request: Request): Promise<Response> {
+    return this.trackInFlight(() => this.handleFetchInner(request));
   }
 
   private async handleFetchInner(request: Request): Promise<Response> {

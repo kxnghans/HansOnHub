@@ -1,9 +1,9 @@
 import { discoverLocalProfiles } from "../browser/profile-discovery";
-import {parseCanonicalOrigin} from "../contracts";
 import {loginSite} from "../browser/local-login";
-import { controlsSchema, resolveControls } from "../contracts/controls";
+import { controlsSchema } from "../contracts/controls";
 import { TakeoverInputEventSchema } from "../browser/takeover-session";
 import { VAULT_PRESETS, detectInstalledVaultProviders } from "../browser/credential-provider";
+import { ProfileLifecycleGate, takeoverOptionsSchema, validateTakeoverOrigin } from "./takeover-guard.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -104,6 +104,7 @@ export interface AdminApiOptions {
   getRelayStatus?: () => RelayStatusSummary;
   getKeepAwakeStatus?: () => KeepAwakeStatusSummary;
   getUpdateStatus?: () => DaemonUpdateStatus | null;
+  lifecycleGate?: ProfileLifecycleGate;
   onKeepAwakeChange?: () => void;
   onPauseChange?: () => void;
   onRequestStop: (options?: { stopBrowsers?: boolean }) => Promise<void>;
@@ -215,56 +216,6 @@ async function ensureProfileBrowserStopped(
 }
 
 /**
- * Serializes per-profile lifecycle mutations (create, launch, stop, delete) against
- * one another and against global Guest Reset so concurrent launches cannot recreate
- * files while profile directories are being removed.
- */
-class ProfileLifecycleGate {
-  private globalBarrier: Promise<void> = Promise.resolve();
-  private readonly profileTails = new Map<string, Promise<void>>();
-
-  public async runForProfile<T>(profileId: string, task: () => Promise<T>): Promise<T> {
-    const prevGlobal = this.globalBarrier;
-    const prevProfile = this.profileTails.get(profileId) ?? Promise.resolve();
-
-    let release!: () => void;
-    const myTail = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    this.profileTails.set(profileId, myTail);
-
-    try {
-      await Promise.all([prevGlobal, prevProfile]);
-      return await task();
-    } finally {
-      if (this.profileTails.get(profileId) === myTail) {
-        this.profileTails.delete(profileId);
-      }
-      release();
-    }
-  }
-
-  public async runGlobal<T>(task: () => Promise<T>): Promise<T> {
-    const prevGlobal = this.globalBarrier;
-    const activeProfiles = Array.from(this.profileTails.values());
-
-    let release!: () => void;
-    const myGlobal = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    this.globalBarrier = myGlobal;
-
-    try {
-      await prevGlobal;
-      await Promise.all(activeProfiles);
-      return await task();
-    } finally {
-      release();
-    }
-  }
-}
-
-/**
  * Create the loopback-only Admin REST API router for the local Guest Dashboard and CLI.
  */
 export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler {
@@ -282,12 +233,13 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
     getCloudSyncStatus,
     getKeepAwakeStatus,
     getUpdateStatus,
+    lifecycleGate: providedLifecycleGate,
     onKeepAwakeChange,
     onPauseChange,
     onRequestStop,
   } = options;
 
-  const lifecycleGate = new ProfileLifecycleGate();
+  const lifecycleGate = providedLifecycleGate ?? new ProfileLifecycleGate();
 
   // The CLI header carries the persistent admin token; the browser cookie carries only the
   // per-daemon session secret, so another service on a loopback port that receives the
@@ -528,6 +480,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
       }
       if (pathname === "/api/profiles" && method === "GET") {
         const profiles = store.listProfiles();
+        const vaults = store.controls?.read().controls.vaults;
         const enriched = await Promise.all(
           profiles.map(async (profile) => {
             const runtimeStatus = await browser.getProfileRuntimeStatus(profile.id);
@@ -538,7 +491,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
               fallback: !!profile.browserKind && profile.browserKind !== "playwright-chromium" &&
                 runtimeStatus.runtime?.browserKind === "playwright-chromium",
               recovery: store.recovery?.state(profile.id),
-              loginOrigin:store.listPolicies({profileId:profile.id,activeOnly:true}).find(p=>p.readAllowed && loginSite(homeDir,profile.id,p.origin))?.origin,
+              loginOrigin:store.listPolicies({profileId:profile.id,activeOnly:true}).find(p=>p.readAllowed && p.actionRules?.read !== "block" && loginSite(homeDir,profile.id,p.origin,vaults))?.origin,
               browserRunning: runtimeStatus.running,
               attached: runtimeStatus.attached,
               cdpPort: runtimeStatus.runtime?.cdpPort ?? null,
@@ -635,10 +588,8 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           if (!browser.getTakeoverFrame) {
             throw new HansonError("BROWSER_UNAVAILABLE", "Remote takeover view unavailable.");
           }
-          const frame = await browser.getTakeoverFrame(profileId);
-          if (!frame) {
-            throw new HansonError("BROWSER_UNAVAILABLE", "No active takeover session for this profile.");
-          }
+          const frame = await lifecycleGate.runForProfile(profileId, () => browser.getTakeoverFrame!(profileId));
+          if (!frame) throw new HansonError("BROWSER_UNAVAILABLE", "No active takeover session for this profile.");
           return jsonResponse(frame);
         }
 
@@ -647,12 +598,12 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             throw new HansonError("BROWSER_UNAVAILABLE", "Remote takeover input unavailable.");
           }
           const event = parseInput(TakeoverInputEventSchema, await readJsonBody(request));
-          const frame = await browser.sendTakeoverInput(profileId, event);
+          const frame = await lifecycleGate.runForProfile(profileId, () => browser.sendTakeoverInput!(profileId, event));
           return jsonResponse({ ok: true, profileId, ...(frame ? { frame } : {}) });
         }
 
         if (takeoverOp === "stop" && method === "POST") {
-          await browser.stopTakeoverStream?.(profileId);
+          await lifecycleGate.runForProfile(profileId, async () => browser.stopTakeoverStream?.(profileId));
           return jsonResponse({ ok: true, profileId });
         }
       }
@@ -666,43 +617,15 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const profileId = parseInput(SafeIdentifierSchema, rawProfileId);
 
         if ((actionName === "takeover" || actionName === "resume" || actionName==="autofill") && method === "POST") {
-          const input = parseInput(z.object({ confirm: z.boolean().optional(), pending: z.string().uuid().nullable().optional(),
-            origin: z.string().optional(), remote: z.boolean().optional() }), await readJsonBody(request, {allowEmpty:true}));
-          const origin = input.origin ? parseCanonicalOrigin(input.origin) : undefined;
-          const recoveryState = store.recovery?.state(profileId);
-          const matchesPendingOrigin = Boolean(origin && recoveryState?.pending && recoveryState.origin === origin);
-          const profileRec = store.getProfile(profileId);
-          const optOutAllowed = Boolean(
-            origin &&
-            !profileRec?.isProtected &&
-            store.controls &&
-            !resolveControls(store.controls.read().controls, { profileId, origin }).strictMode
-          );
-          const hasMatchingPolicy = Boolean(
-            origin &&
-            (optOutAllowed ||
-              profileRec?.browseMode === "open_browsing" ||
-              store.listPolicies({ profileId, activeOnly: true }).some(
-                (p) => {
-                  const active = store.getActivePolicy(p.clientId, profileId, origin);
-                  return active?.readAllowed && active.actionRules?.read !== "block";
-                }
-              ))
-          );
-          if (origin) {
-            if (actionName === "autofill") {
-              if (!origin.startsWith("https://") || !hasMatchingPolicy) {
-                throw new HansonError("FORBIDDEN", "Select an approved HTTPS site.");
-              }
-            } else if (!matchesPendingOrigin && (!origin.startsWith("https://") || !hasMatchingPolicy)) {
-              throw new HansonError("FORBIDDEN", "Select an approved HTTPS site.");
-            }
-          }
+          const input = parseInput(takeoverOptionsSchema, await readJsonBody(request, { allowEmpty: true }));
           return await lifecycleGate.runForProfile(profileId, async () => {
+            const origin = validateTakeoverOrigin(store, profileId, input.origin, actionName);
             if (!browser.takeOver || !browser.resumeProfile) throw new HansonError("BROWSER_UNAVAILABLE","Takeover unavailable.");
             let initialFrame: unknown;
+            let targetId: string | undefined;
             if (actionName === "takeover") {
               await browser.takeOver(profileId, !!input.confirm, origin, { remote: !!input.remote });
+              if (!input.remote && !origin) targetId = await browser.getTakeoverTargetId?.(profileId);
               if (input.remote && browser.getTakeoverFrame) {
                 initialFrame = (await browser.getTakeoverFrame(profileId)) ?? null;
               }
@@ -716,6 +639,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             return jsonResponse({
               profileId,
               paused: store.recovery?.state(profileId).paused ?? (actionName === "takeover"),
+              ...(targetId ? { targetId } : {}),
               ...(initialFrame !== undefined ? { frame: initialFrame } : {}),
             });
           });
@@ -1628,6 +1552,9 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         404
       );
     } catch (err) {
+      if (err instanceof HansonError && err.code === "SESSION_EXPIRED") {
+        return jsonResponse({ error: { code: err.code, message: err.message } }, 410);
+      }
       return errorResponse(err);
     }
   };
