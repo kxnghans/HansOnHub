@@ -128,7 +128,6 @@ export interface PortalClient {
   nodeId?: string;
   name: string;
   tokenPrefix?: string;
-  scopeMode: ClientScopeMode;
   revokedAt: string | null;
 }
 
@@ -257,10 +256,56 @@ export interface LocalProfileChoice {
   cdpUrl?: string;
 }
 
+export type TakeoverAction = "start" | "frame" | "input" | "autofill" | "resume" | "stop";
+
+export interface TakeoverFrameSnapshot {
+  profileId: string;
+  mimeType: "image/jpeg";
+  base64: string;
+  width: number;
+  height: number;
+  url: string;
+  origin: string | null;
+  title: string;
+  timestamp: string;
+  hasVaultEntry: boolean;
+}
+
+export type TakeoverInputEvent =
+  | { type: "click"; x: number; y: number; button?: "left" | "right" | "middle"; clickCount?: number }
+  | { type: "move"; x: number; y: number }
+  | { type: "scroll"; x: number; y: number; deltaX: number; deltaY: number }
+  | { type: "type"; text: string }
+  | { type: "key"; key: string; code?: string; modifiers?: number };
+
+export interface TakeoverCallInput {
+  nodeId?: string;
+  origin?: string;
+  pending?: string | null;
+  confirm?: boolean;
+  remote?: boolean;
+  event?: TakeoverInputEvent;
+}
+
+export type TakeoverCallResult =
+  | TakeoverFrameSnapshot
+  | {
+      profileId?: string;
+      paused?: boolean;
+      frame?: TakeoverFrameSnapshot | null;
+      data?: TakeoverFrameSnapshot | { frame?: TakeoverFrameSnapshot | null } | null;
+      ok?: boolean;
+    }
+  | void;
+
 export interface PortalAdapter {
   readControls?(node:string):Promise<ControlState | null>;
   saveControls?(node:string,state:ControlState):Promise<unknown>;
-  takeover?(id:string,action:"takeover"|"resume"|"autofill",input:{nodeId?:string;origin?:string;pending?:string|null;confirm?:boolean;event?:{type:"click"|"key";x?:number;y?:number;key?:string}}):Promise<unknown>;
+  takeover?(
+    id: string,
+    action: TakeoverAction,
+    input?: TakeoverCallInput,
+  ): Promise<TakeoverCallResult>;
   readonly mode: PortalMode;
   loadSnapshot(options?: { force?: boolean }): Promise<PortalSnapshot>;
   listPresets(): Promise<readonly CompanionPreset[]>;
@@ -273,7 +318,6 @@ export interface PortalAdapter {
   deleteProfile?(id:string): Promise<void>;
   createProfile?(name: string): Promise<void>;
   createClient?(name: string): Promise<{ token?: string }>;
-  setClientScope(clientId: string, scopeMode: ClientScopeMode, nodeId?: string): Promise<void>;
   revokeClient(clientId: string, nodeId?: string): Promise<void>;
   addReviewedSite(input: ReviewedSite): Promise<void>;
   grantOrigin(params: {

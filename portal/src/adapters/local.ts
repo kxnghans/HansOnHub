@@ -55,8 +55,50 @@ export class LocalDaemonAdapter implements PortalAdapter {
   saveControls(_node:string,state:import("../types").ControlState) {
     return localFetch("/api/controls",{method:"PUT",body:JSON.stringify(state)});
   }
-  takeover(id:string,action:"takeover"|"resume"|"autofill",input:object) {
-    return localFetch("/api/profiles/"+encodeURIComponent(id)+"/"+action,{method:"POST",body:JSON.stringify(input)});
+  async takeover(
+    id: string,
+    action: import("../types").TakeoverAction,
+    input: import("../types").TakeoverCallInput = {},
+  ): Promise<import("../types").TakeoverCallResult> {
+    const base = "/api/profiles/" + encodeURIComponent(id);
+    if (action === "start") {
+      return localFetch(base + "/takeover", {
+        method: "POST",
+        body: JSON.stringify({
+          remote: input.remote ?? true,
+          confirm: input.confirm ?? true,
+          ...(input.origin ? { origin: input.origin } : {}),
+        }),
+      });
+    }
+    if (action === "frame") {
+      return localFetch(base + "/takeover/frame", { method: "GET" });
+    }
+    if (action === "input") {
+      return localFetch(base + "/takeover/input", {
+        method: "POST",
+        body: JSON.stringify(input.event ?? {}),
+      });
+    }
+    if (action === "stop") {
+      return localFetch(base + "/takeover/stop", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+    }
+    if (action === "autofill") {
+      return localFetch(base + "/autofill", {
+        method: "POST",
+        body: JSON.stringify({ origin: input.origin }),
+      });
+    }
+    return localFetch(base + "/resume", {
+      method: "POST",
+      body: JSON.stringify({
+        pending: input.pending ?? null,
+        ...(input.origin ? { origin: input.origin } : {}),
+      }),
+    });
   }
   public readonly mode = "local" as const;
   private lastKnownProfileIds: string[] = [];
@@ -146,7 +188,6 @@ export class LocalDaemonAdapter implements PortalAdapter {
       nodeId: "local-node",
       name: c.name,
       tokenPrefix: c.tokenPrefix,
-      scopeMode: c.scopeMode ?? "none",
       revokedAt: c.revokedAt,
     }));
 
@@ -283,13 +324,6 @@ export class LocalDaemonAdapter implements PortalAdapter {
 
   public async updateAccountProfile(input: { displayName: string; username: string }): Promise<void> {
     localStorage.setItem("hansonhub.operator", JSON.stringify(input));
-  }
-
-  public async setClientScope(clientId: string, scopeMode: ClientScopeMode): Promise<void> {
-    await localFetch(`/api/clients/${encodeURIComponent(clientId)}/scope`, {
-      method: "PATCH",
-      body: JSON.stringify({ scopeMode }),
-    });
   }
 
   public async revokeClient(clientId: string): Promise<void> {

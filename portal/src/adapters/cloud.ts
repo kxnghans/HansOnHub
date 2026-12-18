@@ -319,19 +319,59 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       p_node:node,p_revision:state.revision,p_controls:state.controls
     })});
   }
-  async takeover(id:string,action:"takeover"|"resume"|"autofill",input:{nodeId?:string;origin?:string;pending?:string|null;confirm?:boolean;event?:{type:"click"|"key";x?:number;y?:number;key?:string}}) {
+  async takeover(
+    id: string,
+    action: import("../types").TakeoverAction,
+    input: import("../types").TakeoverCallInput = {},
+  ): Promise<import("../types").TakeoverCallResult> {
     const token = this.session?.access_token;
     if (!token) throw new Error("Sign in to use remote interactive takeover.");
-    const nodeSegment = input.nodeId ? `/nodes/${encodeURIComponent(input.nodeId)}` : "";
-    const res = await fetch(`https://relay.hansonhub.dev/api${nodeSegment}/profiles/${encodeURIComponent(id)}/${action}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify(input),
-    });
+    if (!input.nodeId) throw new Error("Select a paired device to use remote interactive takeover.");
+    let payload: Record<string, unknown> | undefined;
+    if (action === "start") {
+      payload = {
+        remote: input.remote ?? true,
+        confirm: input.confirm ?? true,
+        ...(input.origin ? { origin: input.origin } : {}),
+      };
+    } else if (action === "input") {
+      payload = input.event ? (input.event as unknown as Record<string, unknown>) : undefined;
+    } else if (action === "autofill") {
+      payload = input.origin ? { origin: input.origin } : {};
+    } else if (action === "resume") {
+      payload = {
+        pending: input.pending ?? null,
+        ...(input.origin ? { origin: input.origin } : {}),
+      };
+    }
+    const res = await fetch(
+      `https://relay.hansonhub.dev/nodes/${encodeURIComponent(input.nodeId)}/takeover`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          profileId: id,
+          action,
+          ...(payload ? { payload } : {}),
+        }),
+      },
+    );
     const text = await res.text();
     const data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
-    if (!res.ok) throw new Error(typeof data.error === "string" ? data.error : `Remote takeover request failed (${res.status})`);
-    return data;
+    if (!res.ok) {
+      const errObj = data.error as { message?: string } | string | undefined;
+      const msg =
+        typeof errObj === "string"
+          ? errObj
+          : typeof errObj?.message === "string"
+            ? errObj.message
+            : `Remote takeover request failed (${res.status})`;
+      throw new Error(msg);
+    }
+    return data as import("../types").TakeoverCallResult;
   }
   public readonly mode = "cloud" as const;
   private env: CloudEnvKey = getEnvKey();
@@ -1143,7 +1183,6 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         id: String(c.client_id),
         nodeId: String(c.node_id),
         name: String(c.name || c.client_id),
-        scopeMode: (c.scope_mode as ClientScopeMode) || "some",
         revokedAt: typeof c.revoked_at === "string" ? c.revoked_at : null,
       })),
       policies: policies.map((p) => ({
@@ -1323,21 +1362,6 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     writeCachedWaitlist(email, planTier, "leave");
   }
 
-  public async setClientScope(
-    clientId: string,
-    scopeMode: ClientScopeMode,
-    nodeId?: string
-  ): Promise<void> {
-    if (!nodeId) throw new Error("nodeId is required for cloud client scope updates.");
-    await this.supa(
-      `/rest/v1/node_clients?node_id=eq.${encodeURIComponent(nodeId)}&client_id=eq.${encodeURIComponent(clientId)}`,
-      {
-        method: "PATCH",
-        body: JSON.stringify({ scope_mode: scopeMode, source: "cloud" }),
-      }
-    );
-  }
-
   public async revokeClient(clientId: string, nodeId?: string): Promise<void> {
     if (!nodeId) return;
     await this.supa(
@@ -1356,7 +1380,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
 
   public async applyPreset({ nodeId, clientIds, profileId, preset, interactMode }: PresetSelection) {
     if (!nodeId) throw new Error("Select a device first.");
-    if (preset.takeoverOnly || preset.companionOrigins.length) throw new Error("Review background resources on the device.");
+    if (preset.takeoverOnly) throw new Error("Complete sign-in for this site via Remote Takeover.");
     await this.supa("/rest/v1/rpc/upsert_node_policies_batch", {
       method: "POST",
       body: JSON.stringify({

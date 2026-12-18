@@ -1,5 +1,11 @@
-import { useEffect, useState } from "react";
-import type { PortalSnapshot, PortalAdapter } from "../types";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type {
+  PortalSnapshot,
+  PortalAdapter,
+  TakeoverCallResult,
+  TakeoverFrameSnapshot,
+  TakeoverInputEvent,
+} from "../types";
 import { PortalModal } from "./Modals";
 import { PortalIcon } from "./Icons";
 import { SiteFavicon } from "./SiteFavicon";
@@ -13,11 +19,24 @@ type Props = Pick<PortalSnapshot, "profiles" | "clients" | "nodes" | "policies">
   refresh: () => void;
 };
 
-interface TakeoverResponse {
-  frame?: string;
-  screenshot?: string;
-  url?: string;
-  status?: string;
+function extractFrame(res: TakeoverCallResult): TakeoverFrameSnapshot | null {
+  if (!res || typeof res !== "object") return null;
+  if ("base64" in res && typeof res.base64 === "string" && res.base64.length > 0) {
+    return res as TakeoverFrameSnapshot;
+  }
+  if ("frame" in res && res.frame && typeof res.frame === "object" && typeof res.frame.base64 === "string") {
+    return res.frame;
+  }
+  if ("data" in res && res.data && typeof res.data === "object") {
+    const d = res.data as Record<string, unknown>;
+    if (typeof d.base64 === "string" && d.base64.length > 0) {
+      return d as unknown as TakeoverFrameSnapshot;
+    }
+    if (d.frame && typeof d.frame === "object" && typeof (d.frame as Record<string, unknown>).base64 === "string") {
+      return d.frame as unknown as TakeoverFrameSnapshot;
+    }
+  }
+  return null;
 }
 
 export function Recovery({ focus, manual, profiles, clients, nodes, policies, adapter, refresh }: Props) {
@@ -27,24 +46,73 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
   const [statusNote, setStatusNote] = useState("");
   const [destination, setDestination] = useState("");
   const [takeover, setTakeover] = useState(false);
-  const [frameUrl, setFrameUrl] = useState<string | null>(null);
+  const [frame, setFrame] = useState<TakeoverFrameSnapshot | null>(null);
+  const takeoverActiveRef = useRef(false);
+  const profileRef = useRef<{ id: string; nodeId?: string } | null>(null);
 
   const p =
-    profiles.find((p) => p.id === focus) ??
-    profiles.find((p) => p.recovery?.pending) ??
+    profiles.find((item) => item.id === focus) ??
+    profiles.find((item) => item.recovery?.pending) ??
     profiles.find(
-      (p) => p.recovery?.paused || ["waiting_for_login", "needs_reauth"].includes(p.healthStatus)
+      (item) => item.recovery?.paused || ["waiting_for_login", "needs_reauth"].includes(item.healthStatus)
     ) ??
-    profiles.find((p) => p.id === manual);
+    profiles.find((item) => item.id === manual);
 
   const activeProfileKey = p ? `${p.nodeId}:${p.id}` : "";
+  profileRef.current = p ? { id: p.id, nodeId: p.nodeId } : null;
+  takeoverActiveRef.current = takeover;
+
+  const dispatchStop = useCallback(() => {
+    const target = profileRef.current;
+    if (!target || !takeoverActiveRef.current || !adapter.takeover) return;
+    takeoverActiveRef.current = false;
+    setTakeover(false);
+    void adapter.takeover(target.id, "stop", { nodeId: target.nodeId }).catch(() => {
+      // Ignore stop cleanup errors when modal closes or unmounts.
+    });
+  }, [adapter]);
+
   useEffect(() => {
     setDestination("");
     setTakeover(false);
-    setFrameUrl(null);
+    setFrame(null);
     setStatusNote("");
     setError("");
   }, [activeProfileKey]);
+
+  // Poll screencast frames every ~600ms while takeover modal is active.
+  useEffect(() => {
+    if (!open || !takeover || !p || !adapter.takeover) return;
+    let cancelled = false;
+    let inFlight = false;
+    const poll = async () => {
+      if (cancelled || inFlight || !adapter.takeover) return;
+      inFlight = true;
+      try {
+        const res = await adapter.takeover(p.id, "frame", { nodeId: p.nodeId });
+        const snap = extractFrame(res);
+        if (!cancelled && snap) {
+          setFrame(snap);
+        }
+      } catch {
+        // Keep last good frame visible; transient poll errors recover on next tick.
+      } finally {
+        inFlight = false;
+      }
+    };
+    const timer = window.setInterval(() => void poll(), 600);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [open, takeover, p, adapter]);
+
+  // Always stop takeover stream on unmount if active.
+  useEffect(() => {
+    return () => {
+      dispatchStop();
+    };
+  }, [dispatchStop]);
 
   if (!p) return null;
 
@@ -82,49 +150,103 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
       : undefined;
   const canTakeover = Boolean(adapter.takeover);
 
-  const runAction = async (
-    kind: "takeover" | "resume" | "autofill",
-    event?: { type: "click" | "key"; x?: number; y?: number; key?: string }
-  ) => {
+  const handleClose = () => {
+    dispatchStop();
+    setOpen(false);
+  };
+
+  const runAction = async (kind: "start" | "autofill" | "resume") => {
     if (!adapter.takeover) return;
     setBusy(true);
     setError("");
     setStatusNote("");
     try {
-      const res = (await adapter.takeover(p.id, kind, {
+      const res = await adapter.takeover(p.id, kind, {
         nodeId: p.nodeId,
         origin,
         pending,
         confirm: true,
-        event,
-      })) as TakeoverResponse | undefined;
-      const nextFrame = res?.frame || res?.screenshot || null;
-      if (nextFrame) {
-        setFrameUrl(nextFrame.startsWith("data:") ? nextFrame : `data:image/jpeg;base64,${nextFrame}`);
-      }
+        remote: true,
+      });
+      const snap = extractFrame(res);
+      if (snap) setFrame(snap);
       if (kind === "autofill") {
         setStatusNote("Local vault autofill dispatched to device.");
-      } else if (kind === "takeover") {
+      } else if (kind === "start") {
         setTakeover(true);
+        takeoverActiveRef.current = true;
       } else if (kind === "resume") {
-        setTakeover(false);
+        dispatchStop();
         setOpen(false);
       }
       refresh();
-    } catch {
-      setError("Couldn't reach the remote browser viewport. Verify the device is online and try again.");
+    } catch (e) {
+      setError(
+        e instanceof Error && e.message
+          ? e.message
+          : "Couldn't reach the remote browser viewport. Verify the device is online and try again."
+      );
     } finally {
       setBusy(false);
     }
   };
 
-  const handleViewportClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!takeover || busy) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const x = Math.round(((e.clientX - rect.left) / Math.max(1, rect.width)) * 1280);
-    const y = Math.round(((e.clientY - rect.top) / Math.max(1, rect.height)) * 800);
-    void runAction("takeover", { type: "click", x, y });
+  const sendInput = async (event: TakeoverInputEvent) => {
+    if (!adapter.takeover || !takeover) return;
+    try {
+      await adapter.takeover(p.id, "input", { nodeId: p.nodeId, event });
+    } catch {
+      setError("Failed to forward input to the remote browser.");
+    }
   };
+
+  const mapPointerCoords = (rect: DOMRect, clientX: number, clientY: number) => {
+    const targetW = frame?.width && frame.width > 0 ? frame.width : 1280;
+    const targetH = frame?.height && frame.height > 0 ? frame.height : 800;
+    const x = Math.max(0, Math.min(targetW, Math.round(((clientX - rect.left) / Math.max(1, rect.width)) * targetW)));
+    const y = Math.max(0, Math.min(targetH, Math.round(((clientY - rect.top) / Math.max(1, rect.height)) * targetH)));
+    return { x, y };
+  };
+
+  const handleViewportClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!takeover) return;
+    e.currentTarget.focus();
+    const { x, y } = mapPointerCoords(e.currentTarget.getBoundingClientRect(), e.clientX, e.clientY);
+    void sendInput({ type: "click", x, y, button: "left", clickCount: e.detail > 1 ? 2 : 1 });
+  };
+
+  const handleViewportWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (!takeover) return;
+    const { x, y } = mapPointerCoords(e.currentTarget.getBoundingClientRect(), e.clientX, e.clientY);
+    void sendInput({
+      type: "scroll",
+      x,
+      y,
+      deltaX: Math.round(e.deltaX),
+      deltaY: Math.round(e.deltaY),
+    });
+  };
+
+  const handleViewportKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!takeover) return;
+    if (e.key === "Escape") return;
+    e.preventDefault();
+    const modifiers =
+      (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      void sendInput({ type: "type", text: e.key });
+      return;
+    }
+    void sendInput({
+      type: "key",
+      key: e.key,
+      code: e.code || undefined,
+      modifiers,
+    });
+  };
+
+  const frameDataUrl = frame ? `data:${frame.mimeType};base64,${frame.base64}` : null;
+  const displayHost = frame?.origin ? formatHost(frame.origin) : origin ? formatHost(origin) : p.name;
 
   return (
     <section className="panel-card sign-strip">
@@ -145,7 +267,7 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
           onClick={() => {
             setOpen(true);
             if (!takeover && canTakeover) {
-              void runAction("takeover");
+              void runAction("start");
             }
           }}
         >
@@ -156,12 +278,12 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
       <PortalModal
         icon="monitor"
         open={open}
-        onClose={() => setOpen(false)}
+        onClose={handleClose}
         title={pending ? "Check before retrying" : "Remote Interactive Takeover"}
       >
         <div className="modal-body">
           <div className="line-row">
-            <strong>{origin ? formatHost(origin) : "Browser sign-in"}</strong>
+            <strong>{displayHost}</strong>
             <small>
               {device?.name ? `${device.name} · ` : ""}
               {p.name}
@@ -209,11 +331,19 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
                 <span className="takeover-live-dot" aria-hidden="true" />
                 <span>Live · Remote Chrome</span>
               </span>
-              <span className="mono">{origin ? formatHost(origin) : p.name}</span>
+              <span className="mono">{displayHost}</span>
             </div>
-            <div className="takeover-stage" onClick={handleViewportClick}>
-              {frameUrl ? (
-                <img src={frameUrl} alt={`Live remote Chrome viewport for ${origin ?? p.name}`} />
+            <div
+              className="takeover-stage"
+              tabIndex={0}
+              role="application"
+              aria-label="Interactive remote browser viewport. Click and type to sign in."
+              onClick={handleViewportClick}
+              onWheel={handleViewportWheel}
+              onKeyDown={handleViewportKeyDown}
+            >
+              {frameDataUrl ? (
+                <img src={frameDataUrl} alt={`Live remote Chrome viewport for ${displayHost}`} draggable={false} />
               ) : (
                 <div className="takeover-stage-placeholder">
                   <PortalIcon name="monitor" size={24} />
@@ -228,7 +358,7 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
                     disabled={busy || invalidSite || !canTakeover}
                     onClick={(e) => {
                       e.stopPropagation();
-                      void runAction("takeover");
+                      void runAction("start");
                     }}
                   >
                     {takeover ? "Refresh live view" : "Start live view"}
@@ -245,7 +375,7 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
             </p>
           ) : (
             <p>
-              Sign in directly via the live viewport or dispatch local vault autofill. Agent clients stay paused
+              Click or type directly in the live viewport, or dispatch local vault autofill. Agent clients stay paused
               on this profile until you resume.
             </p>
           )}
