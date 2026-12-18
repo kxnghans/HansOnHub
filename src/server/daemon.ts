@@ -243,9 +243,11 @@ export class DaemonServer implements IDaemonServer {
   private unwatchControls?:()=>void;
   private syncKeepAwake(): void {
     const state=this.store.controls?.read().controls;
-    const mode=state && resolveControls(state).awake;
-    const enabled=mode==="always" || (mode==="job" && this.activeJob) ||
-      (!state?.hub.awake && !state?.node.awake && this.store.getKeepAwake());
+    const resolved=state && resolveControls(state);
+    const mode=resolved?.keepAwake;
+    const hasExplicitAwake=Boolean(state?.hub.keepAwake || state?.hub.awake || state?.node.keepAwake || state?.node.awake);
+    const enabled=mode==="always" || (mode==="running" && this.activeJob) ||
+      (!hasExplicitAwake && this.store.getKeepAwake());
     this.keepAwake.sync(enabled,this.store.getPaused());
   }
 
