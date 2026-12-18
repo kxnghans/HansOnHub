@@ -3,14 +3,15 @@ import type { Flags } from "../../../src/contracts/controls";
 import { resolveControls } from "../../../src/contracts/resolve-controls";
 import type { PortalSnapshot, ControlState } from "../types";
 import { PortalModal } from "./Modals";
-import { matchesPolicyOrigin } from "../utils/origin-scope";
 
-export const labels = {
+export const labels: Record<keyof Flags, string> = {
   autoLaunch: "Auto-launch",
   headlessMode: "Run in background",
   groupSubdomains: "Group subdomains",
-  stagingEnabled: "File staging",
+  stagingEnabled: "Files",
 };
+
+export const activeControlKeys: ReadonlyArray<keyof Flags> = ["autoLaunch", "headlessMode"];
 type Key = keyof Flags;
 
 type States = Record<string, ControlState>;
@@ -27,13 +28,16 @@ type Props = Pick<
   save: (next: States) => void;
 };
 
+function formatAwakeLabel(value: "job" | "off" | "always") {
+  if (value === "job") return "While running";
+  if (value === "always") return "Always";
+  return "Off";
+}
+
 export function ControlImpact({
   nodes,
   profiles,
   clients,
-  policies,
-  cascadeRules,
-  status,
   draft,
   states,
   scope,
@@ -53,7 +57,7 @@ export function ControlImpact({
       )) {
         const old = resolveControls(before, p.id);
         const after = resolveControls(state.controls, p.id);
-        for (const k of Object.keys(labels) as Key[])
+        for (const k of activeControlKeys as readonly Key[])
           if (old[k] !== after[k]) (state.controls.profiles[p.id] ??= {})[k] = old[k];
       }
     }
@@ -85,7 +89,7 @@ export function ControlImpact({
                     </p>
                   ))}
                 {before && resolveControls(before).awake !== resolveControls(state.controls).awake && (
-                  <p>Keep awake &middot; {resolveControls(state.controls).awake}</p>
+                  <p>Keep awake &middot; {formatAwakeLabel(resolveControls(state.controls).awake)}</p>
                 )}
                 {before && JSON.stringify(before.grants) !== JSON.stringify(state.controls.grants) && (
                   <p>{grantText}</p>
@@ -95,14 +99,7 @@ export function ControlImpact({
                   .map((p) => {
                     const after = resolveControls(state.controls, p.id);
                     const old = before && resolveControls(before, p.id);
-                    const changed = (Object.keys(labels) as Key[]).filter((k) => old?.[k] !== after[k]);
-                    const rules = policies.filter(
-                      (r) =>
-                        r.nodeId === machine &&
-                        r.profileId === p.id &&
-                        !r.revokedAt &&
-                        (!r.expiresAt || Date.parse(r.expiresAt) > Date.now()),
-                    );
+                    const changed = (activeControlKeys as readonly Key[]).filter((k) => old?.[k] !== after[k]);
                     if (
                       !changed.length &&
                       !p.isProtected &&
@@ -138,48 +135,6 @@ export function ControlImpact({
                             ? "Protected"
                             : changed.map((k) => labels[k] + (after[k] ? " on" : " off")).join(", ") ||
                               "Existing override retained"}
-                        {changed.includes("stagingEnabled") &&
-                          after.stagingEnabled &&
-                          rules.map((r) => (
-                            <p key={r.id}>
-                              {clients.find((c) => c.id === r.clientId && c.nodeId === machine)?.name ??
-                                r.clientId}{" "}
-                              &middot; {r.origin} &middot;{" "}
-                              {["upload", "download"]
-                                .map((action) => {
-                                  const matchingCascade = cascadeRules.filter(
-                                    (rule) =>
-                                      (!rule.nodeId || rule.nodeId === machine) &&
-                                      (!rule.profileId || rule.profileId === p.id) &&
-                                      (!rule.origin || rule.origin === r.origin || matchesPolicyOrigin(rule.origin, r.origin)) &&
-                                      (!rule.actionCategory || rule.actionCategory === action),
-                                  );
-                                  const blocked = matchingCascade.some((rule) => rule.tier === "block");
-                                  const asks = matchingCascade.some((rule) => rule.tier === "ask");
-                                  const tier =
-                                    r.actionRules?.[action] ??
-                                    (r.interactMode === "allow"
-                                      ? "auto"
-                                      : r.interactMode === "approve"
-                                        ? "ask"
-                                        : "block");
-                                  return (
-                                    action +
-                                    " " +
-                                    (status.paused ||
-                                    blocked ||
-                                    p.isProtected ||
-                                    !r.readAllowed ||
-                                    tier === "block"
-                                      ? "still blocked"
-                                      : asks || tier === "ask" || r.grantedBy === "agent"
-                                        ? "still asks"
-                                        : "newly allowed")
-                                  );
-                                })
-                                .join(", ")}
-                            </p>
-                          ))}
                       </div>
                     );
                   })}
