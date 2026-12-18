@@ -1,4 +1,11 @@
 import type { ControlStore } from "../core/controls";
+import type {
+  AgentAuthBlockerPayload,
+  AgentSecretsPolicyDecision,
+  ApprovalReviewScreenshotResult,
+  SetViewportOptions,
+  SetViewportResult,
+} from "./agent-secrets";
 import type { Recovery } from "../core/recovery";
 import type { TakeoverFrameSnapshot, TakeoverInputEvent, TakeoverStreamOptions } from "../browser/takeover-session";
 import type {
@@ -246,6 +253,11 @@ export interface IPolicyEvaluator {
   hashActionTarget(actionType: InteractActionType, selector: string, value?: string, key?: string): string;
   evaluateNavigation(clientId: string, profileId: string, targetUrl: string): PolicyDecision;
   evaluateScreenshot?(clientId: string, profileId: string, currentUrl: string): PolicyDecision;
+  evaluateAgentSecretsSignIn?(
+    clientId: string,
+    profileId: string,
+    origin: string
+  ): AgentSecretsPolicyDecision;
   evaluateNetworkRequest(
     clientId: string,
     profileId: string,
@@ -327,6 +339,50 @@ export interface IBrowserRuntime {
   clearOriginStorage?(profileId: string, origin: string): Promise<void>;
   /** Detach CDP connection for one profile without terminating an unmanaged browser process. */
   detachProfile?(profileId: string): Promise<void>;
+  /** Built-in viewport resize (always allowed, no permission toggle). */
+  setViewport?(
+    clientId: string,
+    profileId: string,
+    options: SetViewportOptions
+  ): Promise<SetViewportResult>;
+  /** Lazy on-demand screenshot captured ONLY when operator taps Review on a pending Ask approval. */
+  captureApprovalReviewScreenshot?(
+    clientId: string,
+    profileId: string,
+    expectedOrigin: string,
+    approvalId: string
+  ): Promise<ApprovalReviewScreenshotResult>;
+  /** Origin-bound agent sign-in using local vault descriptors & smart heuristic detector. */
+  signInWithVault?(
+    clientId: string,
+    profileId: string,
+    origin: string,
+    options?: { accountHandle?: string; challengeId?: string; dashboardBaseUrl?: string }
+  ): Promise<AgentAuthBlockerPayload>;
+  /** Origin-bound secret insertion into a matched input without returning raw secret values. */
+  insertVaultSecret?(
+    clientId: string,
+    profileId: string,
+    origin: string,
+    secretHandle: string,
+    options?: { challengeId?: string; dashboardBaseUrl?: string }
+  ): Promise<AgentAuthBlockerPayload>;
+  /** Submit a one-time code for an active, origin-bound sign-in challenge. */
+  submitAuthOtp?(
+    clientId: string,
+    challengeId: string,
+    code: string,
+    options?: { dashboardBaseUrl?: string }
+  ): Promise<AgentAuthBlockerPayload>;
+  /** Hard-terminate a live sign-in/secret challenge so it can never be resumed or replayed. */
+  listAuthChallenges?(): ReadonlyArray<Record<string, unknown>>;
+  respondAuthChallenge?(
+    challengeId: string,
+    payload: { action?: string; code?: string; accountHandle?: string; accountHandles?: string[]; secretHandle?: string }
+  ): Promise<{ ok: boolean; status: string; challengeId: string }>;
+  cancelAuthChallenge?(challengeId: string): boolean;
+  /** Hard-terminate all active auth challenges for a revoked or disabled client. */
+  revokeClientAuthChallenges?(clientId: string): number;
 }
 
 /**

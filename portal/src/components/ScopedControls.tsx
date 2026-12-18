@@ -1,15 +1,21 @@
 import type { Scope } from "./ScopePicker";
 import { AgentAccess } from "./AgentAccess";
 import { SegmentedControl } from "./SegmentedControl";
-import type { Navigate } from "../types";
+import { PortalIcon } from "./Icons";
+import type {
+  Navigate,
+  PermissionsPreset,
+  TriStatePermission,
+  PortalSnapshot,
+  PortalAdapter,
+  ControlState,
+} from "../types";
 import { useEffect, useState } from "react";
 import type { KeepAwakeMode, RunInBackgroundMode } from "../../../src/contracts/controls";
 import { resolveControls } from "../../../src/contracts/resolve-controls";
-import type { PortalSnapshot, PortalAdapter, ControlState } from "../types";
 import { ControlImpact } from "./ControlImpact";
 
-type BooleanControlKey =
-  | "autoLaunch"
+type PermissionBooleanKey =
   | "strictMode"
   | "read"
   | "write"
@@ -30,6 +36,66 @@ type Props = Pick<
   showPolicies: () => void;
   refresh: () => void;
 };
+
+interface PermissionBundle {
+  strictMode: boolean;
+  read: boolean;
+  write: boolean;
+  files: boolean;
+  submitAndDelete: boolean;
+  allowAgentsToAddSites: boolean;
+  agentSecretsSignIn: TriStatePermission;
+}
+
+const PRESET_BUNDLES: Record<Exclude<PermissionsPreset, "custom">, PermissionBundle> = {
+  block: {
+    strictMode: true,
+    read: true,
+    write: false,
+    files: false,
+    submitAndDelete: false,
+    allowAgentsToAddSites: false,
+    agentSecretsSignIn: "block",
+  },
+  ask: {
+    strictMode: false,
+    read: true,
+    write: true,
+    files: false,
+    submitAndDelete: false,
+    allowAgentsToAddSites: true,
+    agentSecretsSignIn: "ask",
+  },
+  allow: {
+    strictMode: false,
+    read: true,
+    write: true,
+    files: true,
+    submitAndDelete: true,
+    allowAgentsToAddSites: true,
+    agentSecretsSignIn: "allow",
+  },
+};
+
+function matchesBundle(current: PermissionBundle, target: PermissionBundle): boolean {
+  return (
+    current.strictMode === target.strictMode &&
+    current.read === target.read &&
+    current.write === target.write &&
+    current.files === target.files &&
+    current.submitAndDelete === target.submitAndDelete &&
+    current.allowAgentsToAddSites === target.allowAgentsToAddSites &&
+    current.agentSecretsSignIn === target.agentSecretsSignIn
+  );
+}
+
+function derivePreset(current: PermissionBundle, forcedCustom: boolean): PermissionsPreset {
+  if (forcedCustom) return "custom";
+  if (matchesBundle(current, PRESET_BUNDLES.block)) return "block";
+  if (matchesBundle(current, PRESET_BUNDLES.ask)) return "ask";
+  if (matchesBundle(current, PRESET_BUNDLES.allow)) return "allow";
+  return "custom";
+}
 
 export function ScopedControls({
   selection,
@@ -53,6 +119,9 @@ export function ScopedControls({
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [generation, reload] = useState(0);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [customActiveScope, setCustomActiveScope] = useState<string | null>(null);
+
   const node = nodes.find((n) => n.id === nodeId) ?? nodes[0];
   const local = adapter.mode === "local";
   const id = node?.id ?? "";
@@ -60,6 +129,8 @@ export function ScopedControls({
   const profile = available.find((p) => p.id === profileId);
   const key = nodes.map((n) => n.id).join(",");
   const pending = Object.values(states).some((s) => s.applied !== undefined && s.applied !== s.revision);
+  const scopeExtKey =
+    scope === "profile" && profile ? `profile:${id}:${profile.id}` : scope === "node" ? `node:${id}` : "hub";
 
   useEffect(() => {
     let current = true;
@@ -127,6 +198,21 @@ export function ScopedControls({
       ? resolveControls({ ...controls, profiles: {} })
       : resolveControls({ ...controls, node: {}, profiles: {} });
 
+  const agentSecretsSignIn: TriStatePermission = effective.agentSecretsSignIn;
+  const autoLaunchMode: TriStatePermission = effective.autoLaunchBrowser;
+
+  const currentPermissions: PermissionBundle = {
+    strictMode: effective.strictMode,
+    read: effective.read,
+    write: effective.write,
+    files: effective.files,
+    submitAndDelete: effective.submitAndDelete,
+    allowAgentsToAddSites: effective.allowAgentsToAddSites,
+    agentSecretsSignIn,
+  };
+
+  const activePreset = derivePreset(currentPermissions, customActiveScope === scopeExtKey);
+
   const change = (update: (c: ControlState["controls"]) => void, all = false) => {
     const next: typeof states = {};
     for (const target of all ? Object.keys(states) : [id]) {
@@ -162,7 +248,52 @@ export function ScopedControls({
         ? c.node
         : c.hub;
 
-  const setBoolFlag = (field: BooleanControlKey, nextValue: boolean) => {
+  const applyPermissionPreset = (preset: PermissionsPreset) => {
+    if (preset === "custom") {
+      setDetailsOpen(true);
+      setCustomActiveScope(scopeExtKey);
+      const base = PRESET_BUNDLES.ask;
+      if (activePreset !== "ask" && activePreset !== "custom") {
+        change((c) => {
+          const target = getLayer(c);
+          delete target.stagingEnabled;
+          delete target.filesAndStaging;
+          delete target.destructive;
+          delete target.submitAndDestructive;
+          target.strictMode = base.strictMode;
+          target.read = base.read;
+          target.write = base.write;
+          target.files = base.files;
+          target.submitAndDelete = base.submitAndDelete;
+          target.allowAgentsToAddSites = base.allowAgentsToAddSites;
+          target.agentSecretsSignIn = base.agentSecretsSignIn;
+          target.permissionsPreset = "custom";
+        }, scope === "hub");
+      }
+      return;
+    }
+
+    const bundle = PRESET_BUNDLES[preset];
+    setCustomActiveScope(null);
+    change((c) => {
+      const target = getLayer(c);
+      delete target.stagingEnabled;
+      delete target.filesAndStaging;
+      delete target.destructive;
+      delete target.submitAndDestructive;
+      target.strictMode = bundle.strictMode;
+      target.read = bundle.read;
+      target.write = bundle.write;
+      target.files = bundle.files;
+      target.submitAndDelete = bundle.submitAndDelete;
+      target.allowAgentsToAddSites = bundle.allowAgentsToAddSites;
+      target.agentSecretsSignIn = bundle.agentSecretsSignIn;
+      target.permissionsPreset = preset;
+    }, scope === "hub");
+  };
+
+  const setPermissionBoolFlag = (field: PermissionBooleanKey, nextValue: boolean) => {
+    setCustomActiveScope(null);
     change((c) => {
       const target = getLayer(c);
       if (field === "files") {
@@ -177,6 +308,34 @@ export function ScopedControls({
         delete target[field];
       } else {
         target[field] = nextValue;
+      }
+      target.permissionsPreset = "custom";
+    }, scope === "hub");
+  };
+
+  const setAgentSecretsMode = (nextMode: TriStatePermission) => {
+    setCustomActiveScope(null);
+    change((c) => {
+      const target = getLayer(c);
+      if (scope !== "hub" && nextMode === parentEffective.agentSecretsSignIn) {
+        delete target.agentSecretsSignIn;
+      } else {
+        target.agentSecretsSignIn = nextMode;
+      }
+      target.permissionsPreset = "custom";
+    }, scope === "hub");
+  };
+
+  const setAutoLaunchMode = (nextMode: TriStatePermission) => {
+    const nextBool = nextMode === "allow";
+    change((c) => {
+      const target = getLayer(c);
+      if (scope !== "hub" && nextMode === parentEffective.autoLaunchBrowser) {
+        delete target.autoLaunchBrowser;
+        delete target.autoLaunch;
+      } else {
+        target.autoLaunchBrowser = nextMode;
+        target.autoLaunch = nextBool;
       }
     }, scope === "hub");
   };
@@ -245,7 +404,7 @@ export function ScopedControls({
     setDraft({ [clientNodeId]: nextState });
   };
 
-  const toggleTiles: ReadonlyArray<{
+  const permissionTiles: ReadonlyArray<{
     id: string;
     label: string;
     sub?: string;
@@ -254,46 +413,49 @@ export function ScopedControls({
     disabled?: boolean;
   }> = [
     {
-      id: "auto-launch",
-      label: "Auto-launch",
-      checked: effective.autoLaunch,
-      onToggle: () => setBoolFlag("autoLaunch", !effective.autoLaunch),
-      disabled: isProfileLocked,
-    },
-    {
       id: "strict-mode",
       label: "Strict mode",
       sub: effective.strictMode ? "Policy opt-in" : "Policy opt-out",
       checked: effective.strictMode,
-      onToggle: () => setBoolFlag("strictMode", !effective.strictMode),
+      onToggle: () => setPermissionBoolFlag("strictMode", !effective.strictMode),
       disabled: isProfileLocked,
     },
     {
       id: "read-default",
       label: "Read",
       checked: effective.read,
-      onToggle: () => setBoolFlag("read", !effective.read),
+      onToggle: () => setPermissionBoolFlag("read", !effective.read),
       disabled: isProfileLocked,
     },
     {
       id: "write-default",
       label: "Write",
       checked: effective.write,
-      onToggle: () => setBoolFlag("write", !effective.write),
+      onToggle: () => setPermissionBoolFlag("write", !effective.write),
       disabled: isProfileLocked,
     },
     {
       id: "files-default",
       label: "Files",
       checked: effective.files,
-      onToggle: () => setBoolFlag("files", !effective.files),
+      onToggle: () => setPermissionBoolFlag("files", !effective.files),
       disabled: isProfileLocked,
     },
     {
       id: "submit-delete-default",
       label: "Submit & delete",
       checked: effective.submitAndDelete,
-      onToggle: () => setBoolFlag("submitAndDelete", !effective.submitAndDelete),
+      onToggle: () => setPermissionBoolFlag("submitAndDelete", !effective.submitAndDelete),
+      disabled: isProfileLocked,
+    },
+    {
+      id: "allow-agents-add-sites",
+      label: "Allow agents to add sites",
+      sub: effective.strictMode
+        ? "Queues requests to Policies (Allowed) · Max 5/hr"
+        : "Queues exceptions to Policies (Blocked) · Max 5/hr",
+      checked: effective.allowAgentsToAddSites,
+      onToggle: () => setPermissionBoolFlag("allowAgentsToAddSites", !effective.allowAgentsToAddSites),
       disabled: isProfileLocked,
     },
   ];
@@ -302,51 +464,138 @@ export function ScopedControls({
     <div className="scoped-controls">
       <h2 className="card-title">Hub controls</h2>
 
-      <div className="hub-toggle-grid" role="group" aria-label="Unified Hub Controls">
-        {toggleTiles.map((tile) => (
-          <div key={tile.id} className="hub-toggle-tile">
-            <div className="hub-toggle-copy">
-              <span className="hub-toggle-label">{tile.label}</span>
-              {tile.sub && <span className="hub-toggle-sub">{tile.sub}</span>}
-            </div>
+      {/* Permissions preset + bare Details disclosure */}
+      <div className="hub-permissions-block" role="group" aria-label="Permissions">
+        <div className="hub-permissions-head">
+          <div className="hub-permissions-copy">
+            <strong>Permissions</strong>
+            <small>
+              {activePreset === "block"
+                ? "Locked down · read-only on allowed sites"
+                : activePreset === "allow"
+                  ? "Allow actions and vault autofill"
+                  : activePreset === "custom"
+                    ? "Custom permission rules"
+                    : "Ask before sensitive actions & secrets"}
+            </small>
+          </div>
+          <div className="hub-permissions-controls">
+            <SegmentedControl
+              className="permissions-preset-seg"
+              ariaLabel="Permissions preset"
+              role="radiogroup"
+              display="text-only"
+              size="sm"
+              equalWidth
+              disabled={isProfileLocked}
+              value={activePreset}
+              onChange={applyPermissionPreset}
+              options={[
+                { value: "block", label: "Block", tone: "deny" },
+                { value: "custom", label: "Custom", tone: "accent" },
+                { value: "ask", label: "Ask", tone: "approve" },
+                { value: "allow", label: "Allow", tone: "allow" },
+              ]}
+            />
             <button
               type="button"
-              role="switch"
-              aria-checked={tile.checked}
-              aria-label={tile.label}
-              disabled={tile.disabled}
-              className={tile.checked ? "toggle-switch is-on" : "toggle-switch"}
-              onClick={tile.onToggle}
+              className="details-disclosure-btn"
+              aria-expanded={detailsOpen}
+              aria-controls="hub-permission-details"
+              onClick={() => setDetailsOpen((prev) => !prev)}
             >
-              <span className="toggle-thumb" />
+              <span>Details</span>
+              <PortalIcon
+                name={detailsOpen ? "chevronDown" : "chevronRight"}
+                size={14}
+                className="details-disclosure-chevron"
+              />
             </button>
           </div>
-        ))}
-
-        <div className="hub-toggle-tile is-full">
-          <div className="hub-toggle-copy">
-            <span className="hub-toggle-label">Allow agents to add sites</span>
-            <span className="hub-toggle-sub">
-              {effective.strictMode
-                ? "Queues requests to Policies (Allowed) · Max 5/hr"
-                : "Queues exceptions to Policies (Blocked) · Max 5/hr"}
-            </span>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={effective.allowAgentsToAddSites}
-            aria-label="Allow agents to add sites"
-            disabled={isProfileLocked}
-            className={effective.allowAgentsToAddSites ? "toggle-switch is-on" : "toggle-switch"}
-            onClick={() => setBoolFlag("allowAgentsToAddSites", !effective.allowAgentsToAddSites)}
-          >
-            <span className="toggle-thumb" />
-          </button>
         </div>
+
+        {detailsOpen && (
+          <div id="hub-permission-details" className="hub-permissions-details">
+            <div className="hub-toggle-grid" role="group" aria-label="Granular permission controls">
+              {permissionTiles.map((tile) => (
+                <div
+                  key={tile.id}
+                  className={tile.id === "allow-agents-add-sites" ? "hub-toggle-tile is-full" : "hub-toggle-tile"}
+                >
+                  <div className="hub-toggle-copy">
+                    <span className="hub-toggle-label">{tile.label}</span>
+                    {tile.sub && <span className="hub-toggle-sub">{tile.sub}</span>}
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={tile.checked}
+                    aria-label={tile.label}
+                    disabled={tile.disabled}
+                    className={tile.checked ? "toggle-switch is-on" : "toggle-switch"}
+                    onClick={tile.onToggle}
+                  >
+                    <span className="toggle-thumb" />
+                  </button>
+                </div>
+              ))}
+
+              <div className="hub-toggle-tile is-full hub-tristate-tile">
+                <div className="hub-toggle-copy">
+                  <span className="hub-toggle-label">Agent secrets &amp; sign-in</span>
+                  <span className="hub-toggle-sub">
+                    Local vault autofill, API keys &amp; multi-account sign-in
+                  </span>
+                </div>
+                <SegmentedControl
+                  className="compact-seg"
+                  ariaLabel="Agent secrets and sign-in"
+                  role="radiogroup"
+                  display="text-only"
+                  size="sm"
+                  equalWidth
+                  disabled={isProfileLocked}
+                  value={agentSecretsSignIn}
+                  onChange={setAgentSecretsMode}
+                  options={[
+                    { value: "block", label: "Block", tone: "deny" },
+                    { value: "ask", label: "Ask", tone: "approve" },
+                    { value: "allow", label: "Allow", tone: "allow" },
+                  ]}
+                />
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
-      <div className="hub-runtime-stack">
+      {/* Separate Runtime section unaffected by Permissions presets */}
+      <div className="hub-runtime-stack" role="group" aria-label="Runtime">
+        <div className="hub-section-kicker">Runtime</div>
+
+        <div className="hub-runtime-row">
+          <div className="hub-runtime-copy">
+            <strong>Auto-launch browser</strong>
+            <small>Launch stopped browser profiles on demand</small>
+          </div>
+          <SegmentedControl
+            className="compact-seg"
+            ariaLabel="Auto-launch browser"
+            role="radiogroup"
+            display="text-only"
+            size="sm"
+            equalWidth
+            disabled={isProfileLocked}
+            value={autoLaunchMode}
+            onChange={setAutoLaunchMode}
+            options={[
+              { value: "block", label: "Block", tone: "deny" },
+              { value: "ask", label: "Ask", tone: "approve" },
+              { value: "allow", label: "Allow", tone: "allow" },
+            ]}
+          />
+        </div>
+
         <div className="hub-runtime-row">
           <div className="hub-runtime-copy">
             <strong>Run in background</strong>

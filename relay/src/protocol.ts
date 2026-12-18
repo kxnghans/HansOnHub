@@ -127,9 +127,23 @@ export const ALLOWED_TAKEOVER_ACTIONS = new Set<string>([
   "autofill",
   "resume",
   "stop",
+  "review_screenshot",
+  "challenges_list",
+  "challenge_respond",
+  "challenge_cancel",
 ]);
 
-export type RelayTakeoverAction = "start" | "frame" | "input" | "autofill" | "resume" | "stop";
+export type RelayTakeoverAction =
+  | "start"
+  | "frame"
+  | "input"
+  | "autofill"
+  | "resume"
+  | "stop"
+  | "review_screenshot"
+  | "challenges_list"
+  | "challenge_respond"
+  | "challenge_cancel";
 
 export function isAllowedTakeoverAction(value: unknown): value is RelayTakeoverAction {
   return typeof value === "string" && ALLOWED_TAKEOVER_ACTIONS.has(value);

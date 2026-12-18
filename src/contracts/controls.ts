@@ -6,6 +6,12 @@ export type RunInBackgroundMode = (typeof RUN_IN_BACKGROUND_MODES)[number];
 export const KEEP_AWAKE_MODES = ["off", "running", "always"] as const;
 export type KeepAwakeMode = (typeof KEEP_AWAKE_MODES)[number];
 
+export const TRI_STATE_CONTROL_MODES = ["block", "ask", "allow"] as const;
+export type TriStateControlMode = (typeof TRI_STATE_CONTROL_MODES)[number];
+
+export const PERMISSIONS_PRESETS = ["block", "custom", "ask", "allow"] as const;
+export type PermissionsPreset = (typeof PERMISSIONS_PRESETS)[number];
+
 /** Accept canonical 3-state values and legacy boolean `true`/`false`. */
 export const runInBackgroundSchema = z.preprocess((value) => {
   if (typeof value === "boolean") return value ? "on" : "off";
@@ -18,21 +24,37 @@ export const keepAwakeSchema = z.preprocess((value) => {
   return value;
 }, z.enum(KEEP_AWAKE_MODES));
 
+/** Accept canonical `block | ask | allow` and legacy boolean (`true -> allow`, `false -> block`). */
+export const autoLaunchBrowserSchema = z.preprocess((value) => {
+  if (typeof value === "boolean") return value ? "allow" : "block";
+  return value;
+}, z.enum(TRI_STATE_CONTROL_MODES));
+
+/** Accept canonical `block | ask | allow` for Agent Secrets & Sign-in. */
+export const agentSecretsSignInSchema = z.enum(TRI_STATE_CONTROL_MODES);
+
+/** Accept canonical `block | custom | ask | allow` for Permissions Preset. */
+export const permissionsPresetSchema = z.enum(PERMISSIONS_PRESETS);
+
 export const flags = z.object({
-  // Runtime Controls
+  // Runtime Controls (never modified by permissionsPreset)
   autoLaunch: z.boolean(),
+  autoLaunchBrowser: autoLaunchBrowserSchema,
   runInBackground: runInBackgroundSchema,
   keepAwake: keepAwakeSchema,
 
-  // Permission Controls (Opt-out default)
+  // Permission Controls (7 controls synced with permissionsPreset)
+  permissionsPreset: permissionsPresetSchema,
   strictMode: z.boolean(),
   read: z.boolean(),
   write: z.boolean(),
   files: z.boolean(),
   submitAndDelete: z.boolean(),
   allowAgentsToAddSites: z.boolean(),
+  agentSecretsSignIn: agentSecretsSignInSchema,
 
-  // Backward-compatible legacy aliases (safely deserialized and normalized in resolveControls)
+  // Backward-compatible legacy & shorthand aliases (safely deserialized and normalized in resolveControls)
+  submitDelete: z.boolean(),
   headlessMode: z.boolean(),
   awake: keepAwakeSchema,
   stagingEnabled: z.boolean(),
@@ -117,4 +139,16 @@ export const controlsSchema = z
 export type Controls = z.infer<typeof controlsSchema>;
 export type Flags = Partial<z.infer<typeof flags>>;
 export type ScopeFlags = z.infer<typeof scope>;
-export { defaults, resolveControls, type ResolvedControls, type ControlScopeTarget } from "./resolve-controls";
+export {
+  PERMISSION_PRESET_CONFIGS,
+  applyPermissionsPreset,
+  defaults,
+  derivePermissionsPreset,
+  normalizeAgentSecretsSignIn,
+  normalizeAutoLaunchBrowser,
+  resolveControls,
+  syncPermissionsPreset,
+  type ControlScopeTarget,
+  type PermissionControlSet,
+  type ResolvedControls,
+} from "./resolve-controls";

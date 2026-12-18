@@ -9,6 +9,7 @@ import type {
 import { PortalModal } from "./Modals";
 import { PortalIcon } from "./Icons";
 import { SiteFavicon } from "./SiteFavicon";
+import { ClientBadge } from "./ClientBadge";
 import { matchesPolicyOrigin } from "../utils/origin-scope";
 import { formatHost, normalizeSiteOriginInput } from "../utils/workspace";
 
@@ -407,9 +408,14 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
     <section className="panel-card sign-strip">
       <div className="line-row">
         <div className="person">
-          <strong>
-            {pending ? "Verify outcome" : optional ? "Browser session" : "Sign-in required"}
-            {client && " · " + client.name}
+          <strong className="needs-you-title-row">
+            <span>{pending ? "Verify outcome" : optional ? "Browser session" : "Sign-in required"}</span>
+            {client && (
+              <>
+                <span className="needs-you-sep" aria-hidden="true">·</span>
+                <ClientBadge client={client.name} size="xs" />
+              </>
+            )}
           </strong>
           <small>
             {origin && <SiteFavicon originOrHost={origin} mode={adapter.mode} size={14} />}{" "}
@@ -532,14 +538,13 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
           </div>
 
           {pending ? (
-            <p>
-              The last action may have succeeded. Inspect the remote view before resuming or requesting a new
-              approval. Interrupted writes are never auto-replayed after resume.
+            <p className="card-sub">
+              Check the page before resuming. Interrupted writes never auto-replay.
             </p>
           ) : (
-            <p>
-              Click or type in the remote view, or dispatch local vault autofill. Agent clients stay paused
-              on this profile until you resume, and interrupted writes are never auto-replayed.
+            <p className="card-sub">
+              Click or type directly, or autofill from your vault. Agents stay paused until you resume;
+              interrupted writes never replay.
             </p>
           )}
 

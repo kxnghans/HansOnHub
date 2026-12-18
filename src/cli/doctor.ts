@@ -804,18 +804,26 @@ function checkKeychain(
   commandExists: (cmd: string) => boolean
 ): DoctorCheck {
   const backend = resolveKeychainBackend(homeDir, env, platform);
+  const infisicalCliAvailable = commandExists("infisical");
   const opCliAvailable = commandExists("op");
   const bwCliAvailable = commandExists("bw");
+  const keepassxcCliAvailable = commandExists("keepassxc-cli");
 
   const extras: string[] = [];
+  if (infisicalCliAvailable) {
+    extras.push("Infisical CLI (infisical)");
+  }
   if (opCliAvailable) {
     extras.push("1Password CLI (op)");
   }
   if (bwCliAvailable) {
     extras.push("Bitwarden CLI (bw)");
   }
+  if (keepassxcCliAvailable) {
+    extras.push("KeePassXC CLI (keepassxc-cli)");
+  }
   const extrasNote =
-    extras.length > 0 ? ` | Optional secret CLIs: ${extras.join(", ")}` : "";
+    extras.length > 0 ? ` | Vault CLIs: ${extras.join(", ")}` : "";
 
   return {
     name: "keychain",
@@ -823,8 +831,10 @@ function checkKeychain(
     summary: `Keychain backend: ${backend.kind}${extrasNote}`,
     details: {
       backend: backend.kind,
+      infisicalCliAvailable,
       opCliAvailable,
       bwCliAvailable,
+      keepassxcCliAvailable,
     },
   };
 }

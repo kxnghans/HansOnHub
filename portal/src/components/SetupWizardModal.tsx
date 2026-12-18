@@ -106,7 +106,7 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, refresh }:
       <div className="modal-body">
         {!task ? (
           <>
-            <p>Pair a device, connect an AI client, and try a read-only task.</p>
+            <p className="card-sub">Pair a device, connect a client, and run a read-only check.</p>
             <div className="line-row">
               1 · Pair device{" "}
               <strong>
@@ -120,15 +120,14 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, refresh }:
             </div>
             <strong>{secure ? "Secure read · Optional" : "3 · Try a read-only task"}</strong>
             {secure && (
-              <p>
-                Use a signed-in session on the paired device. If sign-in is required, take over in the local
-                portal.
+              <p className="card-sub">
+                Use a signed-in session on your device. Sign in via vault or Takeover if prompted.
               </p>
             )}
-            <p>The client can read the page. Writes and files stay blocked.</p>
+            <p className="card-sub">Read is allowed. Writes and files stay blocked.</p>
             {client && (
-              <label>
-                AI client
+              <label className="field-group">
+                <span className="field-label">AI client</span>
                 <select
                   className="select-input"
                   value={clientKey(client)}
@@ -144,8 +143,8 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, refresh }:
             )}
             {profile && (
               <>
-                <label>
-                  Profile
+                <label className="field-group">
+                  <span className="field-label">Profile</span>
                   <select
                     className="select-input"
                     value={profile.id}
@@ -158,10 +157,10 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, refresh }:
                     ))}
                   </select>
                 </label>
-                <label>
-                  Website
+                <label className="field-group">
+                  <span className="field-label">Website</span>
                   <input
-                    className="select-input"
+                    className="text-input"
                     placeholder="example.com"
                     value={host}
                     onChange={(e) => setHost(e.target.value)}
@@ -176,7 +175,7 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, refresh }:
                   checked={!needsCheck}
                   onChange={(e) => setCheckedProfile(e.target.checked ? selectedKey : "")}
                 />
-                I checked that this profile is unprotected on the device.
+                Confirmed this profile is unprotected.
               </label>
             )}
             <button
@@ -225,7 +224,7 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, refresh }:
                 )}
               </>
             ) : (
-              <p>
+              <p className="card-sub">
                 Ask {client?.name} to open {task.origin} and summarize the page.
               </p>
             )}

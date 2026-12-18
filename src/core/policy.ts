@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { IPolicyEvaluator, IStateStore } from "../contracts/interfaces";
 import { resolveControls } from "../contracts/controls";
+import type { AgentSecretsPolicyDecision } from "../contracts/agent-secrets";
 import { isSilentTrackerOrigin } from "../browser/interceptor";
 import { evaluatePolicyCascade } from "../contracts/policy-cascade";
 import {
@@ -676,5 +677,119 @@ export class PolicyEvaluator implements IPolicyEvaluator {
         };
       }
     }
+  }
+
+  /**
+   * Evaluate the inherited 3-state `agentSecretsSignIn` policy (`block | ask | allow`)
+   * across Global -> Device -> Profile -> Site -> Client (Principle 3).
+   */
+  public evaluateAgentSecretsSignIn(
+    clientId: string,
+    profileId: string,
+    originInput: string
+  ): AgentSecretsPolicyDecision {
+    const origin = this.normalizeOrigin(originInput);
+    if (!origin) {
+      return {
+        mode: "block",
+        allowed: false,
+        requiresApproval: false,
+        reasonCode: classifyOriginRejection(originInput, false),
+        origin: null,
+      };
+    }
+
+    const client = this.store.getClient(clientId);
+    if (!client) {
+      return {
+        mode: "block",
+        allowed: false,
+        requiresApproval: false,
+        reasonCode: "CLIENT_NOT_FOUND",
+        origin,
+      };
+    }
+    if (client.revokedAt !== null) {
+      return {
+        mode: "block",
+        allowed: false,
+        requiresApproval: false,
+        reasonCode: "CLIENT_REVOKED",
+        origin,
+      };
+    }
+
+    const controls = this.store.controls?.read().controls;
+    if (controls?.clients?.[clientId]?.disabled === true) {
+      return {
+        mode: "block",
+        allowed: false,
+        requiresApproval: false,
+        reasonCode: "CLIENT_DISABLED",
+        origin,
+      };
+    }
+
+    const profile = this.store.getProfile(profileId);
+    if (!profile) {
+      return {
+        mode: "block",
+        allowed: false,
+        requiresApproval: false,
+        reasonCode: "PROFILE_NOT_FOUND",
+        origin,
+      };
+    }
+
+    if (profile.isProtected === true) {
+      return {
+        mode: "block",
+        allowed: false,
+        requiresApproval: false,
+        reasonCode: "PROFILE_PROTECTED",
+        origin,
+      };
+    }
+
+    if (this.store.getPaused?.() === true) {
+      return {
+        mode: "block",
+        allowed: false,
+        requiresApproval: false,
+        reasonCode: "NODES_PAUSED",
+        origin,
+      };
+    }
+
+    const resolved = controls
+      ? resolveControls(controls, { profileId: profile.id, origin, clientId })
+      : null;
+    const mode = resolved?.agentSecretsSignIn ?? "ask";
+
+    if (mode === "block") {
+      return {
+        mode: "block",
+        allowed: false,
+        requiresApproval: false,
+        reasonCode: "AGENT_SECRETS_BLOCKED",
+        origin,
+      };
+    }
+    if (mode === "ask") {
+      return {
+        mode: "ask",
+        allowed: false,
+        requiresApproval: true,
+        reasonCode: "AGENT_SECRETS_CONSENT_REQUIRED",
+        origin,
+      };
+    }
+    return {
+      mode: "allow",
+      allowed: true,
+      requiresApproval: false,
+      reasonCode: "ALLOWED",
+      origin,
+    };
   }
 }

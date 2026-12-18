@@ -4,6 +4,7 @@ import { getActiveHubClients } from "../utils/workspace";
 import { clientOverridesFor } from "../utils/access";
 import { PortalModal } from "./Modals";
 import { PortalIcon } from "./Icons";
+import { ClientBadge } from "./ClientBadge";
 import { OverrideBadge } from "./OverrideBadge";
 import { SegmentedControl } from "./SegmentedControl";
 import type { Scope } from "./ScopePicker";
@@ -76,9 +77,7 @@ export function AgentAccess({
           return (
             <div className="agent-access-row" key={rowKey} role="listitem">
               <div className="agent-access-identity">
-                <span className="icon-bay" aria-hidden="true">
-                  <PortalIcon name="terminal" size={16} />
-                </span>
+                <ClientBadge client={c.name} iconOnly size="md" />
                 <div className="agent-access-meta">
                   <strong>{c.name}</strong>
                   {!node && nodeName && <small>{nodeName}</small>}
@@ -164,9 +163,7 @@ export function AgentAccess({
                 open={focusClient ? focusClient === c.id : i === 0}
               >
                 <summary className="line-row">
-                  <span className="icon-bay" aria-hidden="true">
-                    <PortalIcon name="terminal" size={16} />
-                  </span>
+                  <ClientBadge client={c.name} iconOnly size="md" />
                   <span className="person">
                     <strong>{c.name}</strong>
                     {!node && <small>{nodes.find((n) => n.id === c.nodeId)?.name}</small>}

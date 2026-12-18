@@ -1375,6 +1375,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                 policies={snapshot.policies}
                 cascadeRules={snapshot.cascadeRules}
                 approvals={snapshot.approvals}
+                challenges={snapshot.challenges ?? []}
                 proposals={snapshot.proposals}
                 settingProposals={snapshot.settingProposals}
                 blockedOrigins={snapshot.blockedOrigins}

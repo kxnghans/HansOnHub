@@ -134,8 +134,7 @@ export function ConnectClientModal({
     <PortalModal open={open} title="Connect an AI client" icon="terminal" onClose={onClose}>
       <div className="modal-body">
         <p className="card-sub">
-          Point any MCP-compatible client at your HansOnHub gateway endpoint, or paste the setup prompt
-          directly into your AI assistant.
+          Connect any MCP client to your endpoint, or paste the setup prompt into your assistant.
         </p>
 
         <McpConnectBox endpoint={endpoint} onCopy={onCopy} />
@@ -183,7 +182,7 @@ export function ByoTunnelPanel({ onCopy }: { onCopy: (text: string, label: strin
         <div>
           <strong>Custom tunnel (Tailscale · Cloudflare · ngrok)</strong>
           <span className="card-sub">
-            Tailscale, Cloudflare Tunnel, ngrok, or a custom HTTPS URL stay free and uncapped.
+            Tailscale, Cloudflare Tunnel, ngrok, or a custom URL stay free and uncapped.
           </span>
         </div>
         <PortalIcon name="chevronDown" size={16} className="disclosure-caret" />
