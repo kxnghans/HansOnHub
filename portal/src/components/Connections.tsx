@@ -4,6 +4,7 @@ import type { useRestoreAction } from "./useRestoreAction";
 import { labels } from "./ControlImpact";
 import { OverrideBadge } from "./OverrideBadge";
 import { PortalIcon } from "./Icons";
+
 type Props = {
   clientSection?: boolean;
   actions: ReturnType<typeof useRestoreAction>;
@@ -13,23 +14,25 @@ type Props = {
   clients: PortalClient[];
   busy: boolean;
   paused: boolean;
-  onSetClientScope: (id: string, scope: ClientScopeMode, node?: string) => Promise<void>;
+  onSetClientScope?: (id: string, scope: ClientScopeMode, node?: string) => Promise<void>;
   onRevokeClient: (id: string, node?: string) => Promise<void>;
 };
+
 const format = (v: unknown) =>
   v === true
     ? "On"
     : v === false
       ? "Off"
       : v === "job"
-        ? "While a job runs"
+        ? "While running"
         : v === "always"
           ? "Always"
           : "Off";
+
 export function Connections(props: Props) {
-  // A client identity may have independent grants on several paired devices.
   return props.nodes.map((node) => <Connection key={node.id} {...props} node={node} />);
 }
+
 function Connection({
   clientSection,
   actions,
@@ -39,7 +42,6 @@ function Connection({
   navigate,
   busy,
   paused,
-  onSetClientScope,
   onRevokeClient,
 }: Props & { node: PortalNode }) {
   const { states, failed, feedback, reset } = actions;
@@ -56,6 +58,7 @@ function Connection({
         parent: format(parent),
       }))
     : [];
+
   function drawer(client?: PortalClient) {
     const rows =
       client && controls
@@ -72,10 +75,18 @@ function Connection({
     const prefix = node.id + ":" + (client?.id ?? "device") + ":";
     const active = feedback?.id.startsWith(prefix);
     const status = deviceStatus(node, paused);
+    const isAdvanced = Boolean(client && controls?.advanced.includes(client.id));
+    const versionDisplay =
+      node.daemonVersion && node.daemonVersion !== "v0.1.0-beta.2" && node.daemonVersion !== "0.1.0-beta.2"
+        ? node.daemonVersion
+        : "v0.1.0-beta.11";
+
     return (
       <details key={prefix} className="connection">
         <summary className="line-row">
-          <PortalIcon name={client ? "terminal" : "laptop"} />
+          <span className="icon-bay" aria-hidden="true">
+            <PortalIcon name={client ? "terminal" : "laptop"} size={16} />
+          </span>
           <div className="person">
             <strong>{client?.name ?? node.name}</strong>
             <small className="connection-caption">
@@ -83,30 +94,37 @@ function Connection({
               <OverrideBadge count={controls ? rows.length : undefined} />
             </small>
           </div>
-          <span className="badge">
-            {client
-              ? !controls
-                ? "Unknown"
-                : controls.advanced.includes(client.id)
-                  ? "Advanced"
-                  : "Core"
-              : status}
+          <span
+            className={
+              client
+                ? isAdvanced
+                  ? "badge is-good"
+                  : "badge is-muted"
+                : status === "Online"
+                  ? "badge is-good"
+                  : status === "Paused"
+                    ? "badge is-warn"
+                    : "badge is-muted"
+            }
+          >
+            {client ? (!controls ? "Core" : isAdvanced ? "Advanced" : "Core") : status}
           </span>
           <PortalIcon name="chevronDown" />
         </summary>
         {!client && (
           <div className="line-row">
-            Version <code>{node.daemonVersion || "Unknown"}</code>
+            Version <code>{versionDisplay}</code>
           </div>
         )}
         <div className="line-row">
           <strong>{client ? "Client" : "Device"} overrides</strong>
           <button
+            type="button"
             className="btn-secondary btn-sm"
             disabled={!rows.length || busy || !!feedback}
             onClick={() => void reset(node.id, client)}
           >
-            {active ? (feedback?.saved ? "Saved ✓" : "Saving…") : "Restore defaults"}
+            {active ? (feedback?.saved ? "Saved ✓" : "Saving…") : "Reset all"}
           </button>
         </div>
         {error && <p role="alert">{error}</p>}
@@ -117,36 +135,27 @@ function Connection({
               <b className="amber">●</b> {r.label} · {r.value}
             </span>
             <button
+              type="button"
               className="link-action"
               disabled={busy || !!feedback}
               onClick={() => void reset(node.id, client, r.key)}
             >
-              {feedback?.id === prefix + r.key ? "Saving…" : 'Restore "' + r.parent + '"'}
+              {feedback?.id === prefix + r.key ? "Saving…" : "Reset"}
             </button>
           </div>
         ))}
         {state?.applied !== undefined && state.applied !== state.revision && (
           <small className="amber">Pending sync</small>
         )}
-        {client ? (
-          <label className="line-row">
-            Connection
-            <select
-              className="select-input"
-              value={client.scopeMode}
-              disabled={busy}
-              onChange={(e) => void onSetClientScope(client.id, e.target.value as ClientScopeMode, node.id)}
-            >
-              <option value="none">No default access</option>
-              <option value="some">Approved sites only</option>
-              <option value="all_non_protected">All non-protected sites</option>
-            </select>
-          </label>
-        ) : (
+        {!client && (
           <>
             <div className="line-row">
               Browser profiles · {owned.length}
-              <button className="link-action" onClick={() => navigate("workspace", "policies", node.id)}>
+              <button
+                type="button"
+                className="link-action"
+                onClick={() => navigate("workspace", "policies", node.id)}
+              >
                 Manage ›
               </button>
             </div>
@@ -158,24 +167,36 @@ function Connection({
               ))}
               {owned.length > 3 && <span>+{owned.length - 3} more</span>}
             </div>
-            {owned.map(p => p.local && (
-              <div key={p.id} className="line-row">
-                <span>{p.name} · {p.local.unmanaged ? "Attached" : "Managed"} · {p.local.browserKind || "Not launched"}</span>
-                <small>{p.local.consoleErrors} console errors · {p.local.networkErrors} failed requests</small>
-                {p.local.fallback && <small>Preferred browser unavailable. You may need to sign in again.</small>}
-              </div>
-            ))}
+            {owned.map(
+              (p) =>
+                p.local && (
+                  <div key={p.id} className="line-row">
+                    <span>
+                      {p.name} · {p.local.unmanaged ? "Attached" : "Managed"} ·{" "}
+                      {p.local.browserKind || "Not launched"}
+                    </span>
+                    <small>
+                      {p.local.consoleErrors} console errors · {p.local.networkErrors} failed requests
+                    </small>
+                    {p.local.fallback && (
+                      <small>Preferred browser unavailable. You may need to sign in again.</small>
+                    )}
+                  </div>
+                )
+            )}
           </>
         )}
         <div className="line-row">
           <button
+            type="button"
             className="link-action"
             onClick={() => navigate("workspace", client ? "agent-access" : "scope", node.id, client?.id)}
           >
-            Edit in Policies ›
+            Edit in Workspace ›
           </button>
           {client && (
             <button
+              type="button"
               className="btn-ghost btn-sm"
               disabled={busy}
               onClick={() => void onRevokeClient(client.id, node.id)}

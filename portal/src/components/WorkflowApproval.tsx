@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { ProfilePoliciesProps } from "./ProfilePolicies";
 import type { PortalApproval } from "../types";
 import { PortalModal } from "./Modals";
+import { SegmentedControl } from "./SegmentedControl";
 export function WorkflowApproval({
   item,
   mode,
@@ -51,16 +52,7 @@ export function WorkflowApproval({
             Other actions <small>Not included</small>
           </div>
           <strong>Approval duration</strong>
-          <div className="switch-set">
-            <button aria-pressed={!remember} onClick={() => setRemember(false)}>
-              This run only
-            </button>
-            {eligible && (
-              <button aria-pressed={remember} onClick={() => setRemember(true)}>
-                Remember this exact workflow
-              </button>
-            )}
-          </div>
+          <SegmentedControl ariaLabel="Approval duration" role="radiogroup" display="text-only" size="sm" equalWidth value={remember ? "remember" : "once"} onChange={(v) => setRemember(v === "remember")} options={eligible ? [{ value: "once", label: "This run only", tone: "accent" }, { value: "remember", label: "Remember workflow", tone: "allow" }] : [{ value: "once", label: "This run only", tone: "accent" }]} />
           <p>{remember ? "Remember only this matching workflow." : "Allow it once. Ask again next time."}</p>
           <div className="line-row">
             <button

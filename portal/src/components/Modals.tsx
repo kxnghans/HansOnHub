@@ -380,7 +380,7 @@ export function ByoTunnelPanel({ onCopy }: { onCopy: (text: string, label: strin
     <details className="disclosure-card">
       <summary className="disclosure-summary">
         <div>
-          <strong>Self-hosted BYO tunnels</strong>
+          <strong>Custom tunnel (Tailscale · Cloudflare · ngrok)</strong>
           <span className="card-sub">
             Tailscale, Cloudflare Tunnel, ngrok, or a custom HTTPS URL stay free and uncapped.
           </span>

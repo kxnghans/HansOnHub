@@ -260,7 +260,7 @@ export interface LocalProfileChoice {
 export interface PortalAdapter {
   readControls?(node:string):Promise<ControlState | null>;
   saveControls?(node:string,state:ControlState):Promise<unknown>;
-  takeover?(id:string,action:"takeover"|"resume"|"autofill",input:{origin?:string;pending?:string|null;confirm?:boolean}):Promise<unknown>;
+  takeover?(id:string,action:"takeover"|"resume"|"autofill",input:{nodeId?:string;origin?:string;pending?:string|null;confirm?:boolean;event?:{type:"click"|"key";x?:number;y?:number;key?:string}}):Promise<unknown>;
   readonly mode: PortalMode;
   loadSnapshot(options?: { force?: boolean }): Promise<PortalSnapshot>;
   listPresets(): Promise<readonly CompanionPreset[]>;

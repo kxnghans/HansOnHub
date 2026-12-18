@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { PortalMode, PortalSnapshot } from "../types";
 import { PortalIcon } from "../components/Icons";
+import { SegmentedControl } from "../components/SegmentedControl";
 
 interface DataPrivacyViewProps {
   mode: PortalMode;
@@ -109,7 +110,7 @@ export function DataPrivacyView({
     { label: "Paired Devices", value: snapshot.nodes.length, art: "nodes" },
     { label: "Browser Profiles", value: snapshot.profiles.length, art: "profiles" },
     { label: "Site Policies", value: snapshot.policies.filter((p) => !p.revokedAt).length, art: "policies" },
-    { label: "Advanced policies", value: snapshot.cascadeRules.length, art: "cascade" },
+    { label: "Clients", value: snapshot.clients.filter((c) => !c.revokedAt).length, art: "cascade" },
     { label: "Audit Rows", value: snapshot.audit.length, art: "audit" },
   ];
 
@@ -243,13 +244,7 @@ export function DataPrivacyView({
         <article className="panel-card">
           <div className="line-row">
             <h2 className="card-title">Export your data</h2>
-            <div className="switch-set">
-              {(["json", "csv"] as const).map((v) => (
-                <button key={v} aria-pressed={format === v} onClick={() => setFormat(v)}>
-                  {v.toUpperCase()}
-                </button>
-              ))}
-            </div>
+            <SegmentedControl className="compact-seg" ariaLabel="Export format" role="radiogroup" display="text-only" size="sm" equalWidth value={format} onChange={setFormat} options={[{ value: "json", label: "JSON", tone: "accent" }, { value: "csv", label: "CSV", tone: "accent" }]} />
             <button
               className="btn-primary"
               aria-label={"Download " + format}

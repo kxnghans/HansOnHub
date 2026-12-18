@@ -2,8 +2,11 @@ import { deviceStatus, locationOf } from "../utils/access";
 import { makeProfileKey } from "../utils/workspace";
 import type { PortalSnapshot } from "../types";
 import { globalScope, type Scope } from "../utils/access";
+import { SegmentedControl } from "./SegmentedControl";
 export { globalScope, type Scope };
+
 type Props = Pick<PortalSnapshot, "nodes" | "profiles"> & { value: Scope; change: (next: Scope) => void };
+
 export function ScopePicker({ value, change, nodes, profiles }: Props) {
   const sorted = [...nodes].sort((a, b) => a.name.localeCompare(b.name));
   const options = [...profiles].sort((a, b) => a.name.localeCompare(b.name));
@@ -18,18 +21,21 @@ export function ScopePicker({ value, change, nodes, profiles }: Props) {
     <div className="scope-picker">
       <div className="line-row">
         <strong>Level</strong>
-        <div className="switch-set">
-          {(["hub", "node", "profile"] as const).map((level, i) => (
-            <button
-              type="button"
-              aria-pressed={value.level === level}
-              key={level}
-              onClick={() => select(level)}
-            >
-              {["Global", "Devices", "Profiles"][i]}
-            </button>
-          ))}
-        </div>
+        <SegmentedControl
+          className="scope-seg"
+          ariaLabel="Scope level"
+          role="radiogroup"
+          display="text-only"
+          size="sm"
+          equalWidth
+          value={value.level}
+          onChange={(level) => select(level)}
+          options={[
+            { value: "hub", label: "Global", tone: "accent" },
+            { value: "node", label: "Devices", tone: "accent" },
+            { value: "profile", label: "Profiles", tone: "accent" },
+          ]}
+        />
       </div>
       <div className="scope-fields">
         <label>
@@ -87,6 +93,7 @@ export function ScopePicker({ value, change, nodes, profiles }: Props) {
     </div>
   );
 }
+
 export function Binary({
   label,
   on,
@@ -101,21 +108,21 @@ export function Binary({
   return (
     <div className="line-row">
       <span>{label}</span>
-      <div className="switch-set" role="group" aria-label={label}>
-        {[false, true].map((v) => (
-          <button
-            type="button"
-            key={String(v)}
-            disabled={disabled}
-            aria-pressed={v === on}
-            onClick={() => {
-              if (v !== on) change(v);
-            }}
-          >
-            {v ? "On" : "Off"}
-          </button>
-        ))}
-      </div>
+      <SegmentedControl
+        className="compact-seg"
+        ariaLabel={label}
+        role="radiogroup"
+        display="text-only"
+        size="sm"
+        equalWidth
+        disabled={disabled}
+        value={on ? "on" : "off"}
+        onChange={(v) => change(v === "on")}
+        options={[
+          { value: "off", label: "Off", tone: "deny" },
+          { value: "on", label: "On", tone: "allow" },
+        ]}
+      />
     </div>
   );
 }

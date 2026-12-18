@@ -319,6 +319,20 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       p_node:node,p_revision:state.revision,p_controls:state.controls
     })});
   }
+  async takeover(id:string,action:"takeover"|"resume"|"autofill",input:{nodeId?:string;origin?:string;pending?:string|null;confirm?:boolean;event?:{type:"click"|"key";x?:number;y?:number;key?:string}}) {
+    const token = this.session?.access_token;
+    if (!token) throw new Error("Sign in to use remote interactive takeover.");
+    const nodeSegment = input.nodeId ? `/nodes/${encodeURIComponent(input.nodeId)}` : "";
+    const res = await fetch(`https://relay.hansonhub.dev/api${nodeSegment}/profiles/${encodeURIComponent(id)}/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify(input),
+    });
+    const text = await res.text();
+    const data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    if (!res.ok) throw new Error(typeof data.error === "string" ? data.error : `Remote takeover request failed (${res.status})`);
+    return data;
+  }
   public readonly mode = "cloud" as const;
   private env: CloudEnvKey = getEnvKey();
   private session: StoredSession | null = loadStoredSession(this.env);

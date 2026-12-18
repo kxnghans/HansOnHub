@@ -289,7 +289,7 @@ export function UsageAnalyticsBoard({
           <div className="chart-head">
             <div>
               <h3 className="card-title">Gate Decisions</h3>
-              <p className="card-sub">Outcomes enforced by your 5-level deny-wins cascade</p>
+              <p className="card-sub">Outcomes enforced by your workspace policies</p>
             </div>
           </div>
 
@@ -301,7 +301,7 @@ export function UsageAnalyticsBoard({
                 role="img"
                 aria-label={
                   decisionsTotal > 0
-                    ? `${decisionsTotal} evaluated actions: ${autoReads} auto reads, ${approvedWrites} approved writes, ${blocked} blocked`
+                    ? `${decisionsTotal} evaluated actions: ${autoReads} allowed reads, ${approvedWrites} approved writes, ${blocked} blocked`
                     : "Safety gate armed with built-in blocks active"
                 }
               >
@@ -357,7 +357,7 @@ export function UsageAnalyticsBoard({
                 <div className="donut-row">
                   <span className="donut-label">
                     <span className="dot is-good" aria-hidden="true" />
-                    <span>Auto reads</span>
+                    <span>Allowed reads</span>
                   </span>
                   <strong className="tabular-nums">
                     {autoReads.toLocaleString()} ({Math.round((autoReads / decisionsTotal) * 100)}%)

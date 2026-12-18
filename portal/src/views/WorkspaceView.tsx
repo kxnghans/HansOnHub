@@ -5,13 +5,11 @@ import { ScopePicker, globalScope, type Scope } from "../components/ScopePicker"
 import type { Navigate } from "../types";
 import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import {
-  BUILTIN_CASCADE_GUARDRAILS,
   LAUNCH_COMMAND,
   QUICK_START_COMMAND,
   SAMPLE_PREVIEW_SITES,
 } from "../data/catalog";
 import type {
-  CascadeLevel,
   PermissionTier,
   PortalAccountInfo,
   PortalApproval,
@@ -31,7 +29,6 @@ import type {
 } from "../types";
 import {
   buildProfileSiteRows,
-  formatActionCategoryLabel,
   formatExpiry,
   formatHost,
   formatSettingLabel,
@@ -110,27 +107,14 @@ interface WorkspaceViewProps {
   ) => Promise<void>;
   onTogglePause: () => void;
   onOpenAddSite: (profileKey: string) => void;
-  onOpenAddRule: () => void;
-  onRevokeCascadeRule: (id: string) => Promise<void>;
+  onOpenAddRule?: () => void;
+  onRevokeCascadeRule?: (id: string) => Promise<void>;
   onCreateLocalProfile?: (name: string) => Promise<void>;
   onOpenConnectClient: () => void;
   onOpenAccount: () => void;
   onCopyCommand: (cmd: string, label: string) => void;
   onRefresh: () => void;
 }
-
-const CASCADE_STEPS: ReadonlyArray<{
-  level: CascadeLevel;
-  num: string;
-  label: string;
-  icon: IconName;
-}> = [
-  { level: "global_org", num: "1", label: "Global", icon: "shield" },
-  { level: "node", num: "2", label: "Device", icon: "laptop" },
-  { level: "profile", num: "3", label: "Profile", icon: "user" },
-  { level: "origin", num: "4", label: "Site", icon: "globe" },
-  { level: "action", num: "5", label: "Action", icon: "zap" },
-];
 
 const AUDIT_FILTERS: ReadonlyArray<{
   id: "all" | "allowed" | "pending" | "blocked";
@@ -143,25 +127,17 @@ const AUDIT_FILTERS: ReadonlyArray<{
   { id: "blocked", label: "Blocked", icon: "lock" },
 ];
 
-const LEVEL_LABELS: Record<CascadeLevel, string> = {
-  global_org: "Global",
-  node: "Device",
-  profile: "Profile",
-  origin: "Site",
-  action: "Action",
-};
-
 const TIER_OPTIONS: ReadonlyArray<SegmentedOption<"allow" | "approve" | "deny">> = [
-  { value: "allow", label: "Auto", tone: "allow" },
+  { value: "allow", label: "Allow", tone: "allow" },
   { value: "approve", label: "Ask", tone: "approve" },
-  { value: "deny", label: "Deny", tone: "deny" },
+  { value: "deny", label: "Block", tone: "deny" },
 ];
 
 const PENDING_TIER_OPTIONS: ReadonlyArray<SegmentedOption<"allow" | "approve" | "pending" | "deny">> = [
-  { value: "allow", label: "Auto", tone: "allow" },
+  { value: "allow", label: "Allow", tone: "allow" },
   { value: "approve", label: "Ask", tone: "approve" },
   { value: "pending", label: "Pending", tone: "pending" },
-  { value: "deny", label: "Deny", tone: "deny" },
+  { value: "deny", label: "Block", tone: "deny" },
 ];
 
 const SETTING_DECISION_OPTIONS: ReadonlyArray<SegmentedOption<"approved" | "denied">> = [
@@ -237,8 +213,6 @@ export function WorkspaceView({
   onDecideApproval,
   onTogglePause,
   onOpenAddSite,
-  onOpenAddRule,
-  onRevokeCascadeRule,
   onCreateLocalProfile,
   onOpenConnectClient,
   onOpenAccount,
@@ -247,7 +221,13 @@ export function WorkspaceView({
 }: WorkspaceViewProps) {
   const [newProfileName, setNewProfileName] = useState("");
   const [cmdVariant, setCmdVariant] = useState<"pair" | "npx">("pair");
-  const [levelFilter, setLevelFilter] = useState<CascadeLevel | "all">("all");
+  const [strictMode, setStrictMode] = useState<boolean>(() => {
+    try { return window.localStorage.getItem("hansonhub.portal.strictMode") === "true"; } catch { return false; }
+  });
+  const handleToggleStrictMode = (next: boolean) => {
+    setStrictMode(next);
+    try { window.localStorage.setItem("hansonhub.portal.strictMode", String(next)); } catch {}
+  };
   const [receipt, setReceipt] = useState<PortalAuditEvent>();
   const [auditFilter, setAuditFilter] = useState<"all" | "allowed" | "pending" | "blocked">("all");
   const [previewModes, setPreviewModes] = useState<Record<string, "allow" | "approve" | "deny">>(() =>
@@ -443,16 +423,6 @@ export function WorkspaceView({
     ownershipBuckets.otherApprovals.length +
     ownershipBuckets.otherProposals.length +
     ownershipBuckets.otherSettings.length;
-
-  const filteredRules = useMemo(() => {
-    if (levelFilter === "all") return cascadeRules;
-    return cascadeRules.filter((rule) => rule.scopeLevel === levelFilter);
-  }, [cascadeRules, levelFilter]);
-
-  const totalAdvancedRules = BUILTIN_CASCADE_GUARDRAILS.length + cascadeRules.length;
-  const visibleAdvancedRulesCount =
-    filteredRules.length +
-    (levelFilter === "all" || levelFilter === "global_org" ? BUILTIN_CASCADE_GUARDRAILS.length : 0);
 
   const filteredAudit = useMemo(() => {
     return audit.filter((row) => {
@@ -958,26 +928,13 @@ export function WorkspaceView({
         <div className="hub-controls-body">
           <ScopedControls
             {...{ adapter, nodes, profiles, clients, policies, cascadeRules, status, selection, navigate }}
+            strictMode={strictMode}
+            onToggleStrictMode={handleToggleStrictMode}
+            onTogglePause={onTogglePause}
             showPolicies={() => onSelectTab("reviewed")}
             focusClient={target.client}
             refresh={onRefresh}
           />
-          <div className="quick-control-item pause-control">
-            <button
-              type="button"
-              role="switch"
-              aria-checked={status.paused}
-              disabled={busy}
-              className={status.paused ? "control-switch is-danger-on" : "control-switch"}
-              title="Immediately pause all AI browser automation across every paired device"
-              onClick={onTogglePause}
-            >
-              <span className="control-switch-label">Pause all</span>
-              <span className="control-switch-track" aria-hidden="true">
-                <span className="control-switch-thumb" />
-              </span>
-            </button>
-          </div>
         </div>
 
         {activeHubSwitchProps.length > 0 && (
@@ -989,7 +946,7 @@ export function WorkspaceView({
 
       <section id="policies" tabIndex={-1} className="panel-card" aria-label="Policies">
         <div className="line-row">
-          <h2 className="card-title">Policies</h2>
+          <h2 className="card-title">{strictMode ? "Policies (Allowed)" : "Policies (Blocked)"}</h2>
           <button
             className="btn-secondary btn-sm"
             onClick={() =>
@@ -1086,151 +1043,6 @@ export function WorkspaceView({
       </section>
       {/* Workspace-wide disclosures outside individual devices */}
       <div className="workspace-disclosures">
-        <details className="panel-card disclosure-card" open>
-          <summary className="disclosure-summary">
-            <div className="disclosure-title-inline">
-              <strong>Advanced rules</strong>
-              <span className="badge is-muted tabular-nums">{totalAdvancedRules}</span>
-            </div>
-            <PortalIcon name="chevronDown" size={16} className="disclosure-caret" />
-          </summary>
-
-          <div className="disclosure-body">
-            <div className="card-head-inline">
-              <p className="card-sub">
-                Locked rules at higher levels cannot be weakened below.
-                {levelFilter !== "all" ? ` Showing ${visibleAdvancedRulesCount}.` : ""}
-              </p>
-              <button type="button" className="btn-secondary btn-sm" onClick={onOpenAddRule}>
-                <PortalIcon name="plus" size={14} />
-                <span>Add rule</span>
-              </button>
-            </div>
-
-            <SegmentedControl
-              className="cascade-level-seg"
-              ariaLabel="Filter by rule level"
-              role="tablist"
-              display="icon-text"
-              size="sm"
-              equalWidth
-              mobileCollapse
-              value={levelFilter}
-              onChange={setLevelFilter}
-              options={[
-                {
-                  value: "all" as const,
-                  label: "All",
-                  icon: "layers",
-                  count: totalAdvancedRules,
-                  title: "All levels",
-                  ariaLabel: `All rule levels (${totalAdvancedRules})`,
-                  tone: "accent",
-                },
-                ...CASCADE_STEPS.map((step): SegmentedOption<CascadeLevel | "all"> => {
-                  const customCount = cascadeRules.filter((r) => r.scopeLevel === step.level).length;
-                  const count =
-                    step.level === "global_org"
-                      ? customCount + BUILTIN_CASCADE_GUARDRAILS.length
-                      : customCount;
-                  return {
-                    value: step.level,
-                    label: step.label,
-                    icon: step.icon,
-                    count,
-                    title: `${step.num}. ${step.label}`,
-                    ariaLabel: `${step.label} rules (${count})`,
-                    tone: "accent",
-                  };
-                }),
-              ]}
-            />
-
-            <div className="rule-table">
-              {(levelFilter === "all" || levelFilter === "global_org") &&
-                BUILTIN_CASCADE_GUARDRAILS.map((guard) => (
-                  <div key={guard.id} className="rule-row is-builtin">
-                    <div className="rule-col-target">
-                      <strong className="rule-title">
-                        {formatActionCategoryLabel(guard.actionCategory)}
-                      </strong>
-                      <span className="rule-meta">Global · {guard.origin} · Built-in</span>
-                    </div>
-                    <div className="rule-col-tier">
-                      <span className="badge is-danger rule-lock-pill" title="Built-in immutable hard block">
-                        <span>Block</span>
-                        <span aria-hidden="true">·</span>
-                        <PortalIcon name="lock" size={11} />
-                        <span>Locked</span>
-                      </span>
-                    </div>
-                  </div>
-                ))}
-
-              {filteredRules.map((rule) => {
-                const primaryLabel = rule.origin
-                  ? formatHost(rule.origin)
-                  : rule.actionCategory
-                    ? formatActionCategoryLabel(rule.actionCategory)
-                    : rule.profileId || rule.nodeId || "All traffic";
-                const metaParts = [
-                  LEVEL_LABELS[rule.scopeLevel],
-                  rule.actionCategory && rule.origin ? formatActionCategoryLabel(rule.actionCategory) : null,
-                  rule.note || null,
-                ].filter(Boolean);
-
-                return (
-                  <div key={rule.id} className="rule-row">
-                    <div className="rule-col-target">
-                      <strong className={rule.origin ? "rule-title mono" : "rule-title"}>
-                        {primaryLabel}
-                      </strong>
-                      <span className="rule-meta">{metaParts.join(" · ")}</span>
-                    </div>
-                    <div className="rule-col-tier">
-                      <span
-                        className={
-                          rule.tier === "auto"
-                            ? "badge is-good rule-lock-pill"
-                            : rule.tier === "block"
-                              ? "badge is-danger rule-lock-pill"
-                              : "badge is-warn rule-lock-pill"
-                        }
-                      >
-                        <span>{rule.tier === "auto" ? "Auto" : rule.tier === "block" ? "Block" : "Ask"}</span>
-                        {rule.locked && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <PortalIcon name="lock" size={11} />
-                            <span>Locked</span>
-                          </>
-                        )}
-                      </span>
-                      <button
-                        type="button"
-                        className="btn-ghost btn-sm"
-                        disabled={busy}
-                        onClick={() => void onRevokeCascadeRule(rule.id)}
-                      >
-                        Remove
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-
-              {filteredRules.length === 0 && levelFilter !== "all" && levelFilter !== "global_org" && (
-                <div className="profile-empty-reviewed">
-                  <button type="button" className="empty-dashed-cta" onClick={onOpenAddRule}>
-                    <PortalIcon name="plus" size={14} />
-                    <span>Add {LEVEL_LABELS[levelFilter].toLowerCase()} rule</span>
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-        </details>
-
         <details className="panel-card disclosure-card" open>
           <summary className="disclosure-summary">
             <div className="disclosure-title-inline">
