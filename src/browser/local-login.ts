@@ -860,8 +860,8 @@ export class SignInChallengeRegistry {
       ? selection.selectedHandles.map((h) => h.trim()).filter(Boolean)
       : null;
 
-    // Reject conflicting singular and plural selections immediately.
-    if (singular && plural && (plural.length === 0 || !plural.includes(singular) || (plural.length === 1 && plural[0] !== singular))) {
+    // Reject conflicting singular and plural selections immediately (e.g. A + [B, A]).
+    if (singular && plural && (plural.length !== 1 || plural[0] !== singular)) {
       return null;
     }
     const requestedHandles = plural ? [...new Set(plural)] : singular ? [singular] : [];
@@ -1540,6 +1540,9 @@ export async function executeHeuristicSignIn(params: {
             expectedOrigin,
             code: vaultCode.trim(),
             takeoverUrl,
+            challenges,
+            clientId,
+            profileId,
           });
           if (otpOutcome.status === "signed_in") {
             circuitBreaker.reset(profileId, expectedOrigin);
@@ -1844,28 +1847,31 @@ export async function executeHeuristicSubmitOtp(params: {
       takeover_url: takeoverUrl,
     };
   }
-  if (postOtpWall.originMatches) {
-    if (postOtpWall.blocker === "qr_required") {
-      const qrMeta = classifyQrPayload(postOtpWall.qrRawPayload, expectedOrigin);
+  const buildPostOtpBlocker = (
+    activeWall: DetectedAuthWall,
+    wallOrigin: string,
+  ): AgentAuthBlockerPayload | null => {
+    if (activeWall.blocker === "qr_required") {
+      const qrMeta = classifyQrPayload(activeWall.qrRawPayload, wallOrigin);
       const isUrlQr = qrMeta.qr_kind === "url" && Boolean(qrMeta.qr_payload_url);
       const qrChallenge =
         challenges && clientId && profileId
           ? challenges.create({
               clientId,
               profileId,
-              origin: expectedOrigin,
+              origin: wallOrigin,
               kind: isUrlQr ? "qr_link" : "qr_opaque",
               portalKind: isUrlQr ? "qr_link" : "qr_opaque",
               qrUrl: qrMeta.qr_payload_url,
-              qrHost: qrMeta.destination_host ?? new URL(expectedOrigin).host,
+              qrHost: qrMeta.destination_host ?? new URL(wallOrigin).host,
               qrVetted: qrMeta.qr_trust === "vetted",
-              qrDataUrl: postOtpWall.qrDataUrl ?? null,
+              qrDataUrl: activeWall.qrDataUrl ?? null,
             })
           : null;
       return {
         status: "qr_required",
         challenge_id: qrChallenge?.challengeId ?? null,
-        origin: expectedOrigin,
+        origin: wallOrigin,
         summary:
           qrMeta.qr_kind === "url" && qrMeta.destination_host
             ? `QR sign-in detected (${qrMeta.qr_trust} host: ${qrMeta.destination_host}).`
@@ -1875,41 +1881,47 @@ export async function executeHeuristicSubmitOtp(params: {
         ...qrMeta,
       };
     }
-    if (postOtpWall.blocker === "push_approval_required") {
+    if (activeWall.blocker === "push_approval_required") {
       const pushChallenge =
         challenges && clientId && profileId
           ? challenges.create({
               clientId,
               profileId,
-              origin: expectedOrigin,
+              origin: wallOrigin,
               kind: "phone_push",
               portalKind: "phone_push",
               promptText: "Approve sign-in on your trusted device",
-              challengeNumber: postOtpWall.pushNumber ?? null,
+              challengeNumber: activeWall.pushNumber ?? null,
             })
           : null;
       return {
         status: "push_approval_required",
         challenge_id: pushChallenge?.challengeId ?? null,
-        origin: expectedOrigin,
+        origin: wallOrigin,
         summary: "Push approval required on your trusted device.",
         next_action: "Approve the push notification on your device, then resume.",
         takeover_url: takeoverUrl,
       };
     }
-    if (postOtpWall.blocker === "captcha_required" || postOtpWall.blocker === "passkey_required") {
+    if (activeWall.blocker === "captcha_required" || activeWall.blocker === "passkey_required") {
       return {
-        status: postOtpWall.blocker,
+        status: activeWall.blocker,
         challenge_id: null,
-        origin: expectedOrigin,
+        origin: wallOrigin,
         summary:
-          postOtpWall.blocker === "captcha_required"
+          activeWall.blocker === "captcha_required"
             ? "CAPTCHA challenge detected after OTP submission."
             : "Passkey / WebAuthn prompt detected after OTP submission.",
         next_action: "Complete verification via Take Over.",
         takeover_url: takeoverUrl,
       };
     }
+    return null;
+  };
+
+  if (postOtpWall.originMatches) {
+    const blockerOutcome = buildPostOtpBlocker(postOtpWall, expectedOrigin);
+    if (blockerOutcome) return blockerOutcome;
     if (postOtpWall.hasOtp || postOtpWall.hasPassword || postOtpWall.hasUsername || postOtpWall.blocker !== null) {
       return {
         status: "blocked",
@@ -1931,6 +1943,10 @@ export async function executeHeuristicSubmitOtp(params: {
     const settledWall = settledOrigin
       ? await detectAuthWallHeuristics(page, settledOrigin).catch(() => null)
       : null;
+    if (settledWall && settledWall.originMatches && settledOrigin) {
+      const redirectBlocker = buildPostOtpBlocker(settledWall, settledOrigin);
+      if (redirectBlocker) return redirectBlocker;
+    }
     if (
       !settledWall ||
       !settledWall.originMatches ||
