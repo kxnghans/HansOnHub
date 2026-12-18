@@ -12,6 +12,8 @@ import {
   type RelayConnectionState,
   type RelayMcpRequestFrame,
   type RelayMcpResponseFrame,
+  type RelayTakeoverRequestFrame,
+  type RelayTakeoverResponseFrame,
   type RelayStatusSummary,
 } from "../contracts/relay";
 import { redactSensitiveValue } from "../core/redaction";
@@ -32,9 +34,14 @@ type BunWebSocketConstructor = new (
   options?: { headers?: Record<string, string> }
 ) => WebSocket;
 
+export type RelayTakeoverDispatcher = (
+  frame: RelayTakeoverRequestFrame,
+) => Promise<Omit<RelayTakeoverResponseFrame, "type" | "id">>;
+
 export interface NodeRelayClientOptions {
   config: RelayConfig;
   dispatchLocalMcp: (request: Request) => Promise<Response>;
+  dispatchTakeover?: RelayTakeoverDispatcher;
   onStatusChange?: (status: RelayStatusSummary) => void;
   pingIntervalMs?: number;
   reconnectBaseMs?: number;
@@ -192,6 +199,7 @@ function buildJsonErrorFrame(
 export class NodeRelayClient {
   private readonly config: RelayConfig;
   private readonly dispatchLocalMcp: (request: Request) => Promise<Response>;
+  private readonly dispatchTakeover?: RelayTakeoverDispatcher;
   private readonly onStatusChange?: (status: RelayStatusSummary) => void;
   private readonly pingIntervalMs: number;
   private readonly reconnectBaseMs: number;
@@ -221,6 +229,7 @@ export class NodeRelayClient {
   constructor(options: NodeRelayClientOptions) {
     this.config = options.config;
     this.dispatchLocalMcp = options.dispatchLocalMcp;
+    this.dispatchTakeover = options.dispatchTakeover;
     this.onStatusChange = options.onStatusChange;
     this.pingIntervalMs = Math.max(100, options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS);
     this.reconnectBaseMs = Math.max(10, options.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS);
@@ -508,6 +517,11 @@ export class NodeRelayClient {
 
     if (frame.type === "mcp_request") {
       await this.handleMcpRequest(ws, frame);
+      return;
+    }
+
+    if (frame.type === "takeover_request") {
+      await this.handleTakeoverRequest(ws, frame);
     }
   }
 
@@ -515,6 +529,35 @@ export class NodeRelayClient {
    * Reconstruct a synthetic loopback Request for `/mcp`, invoke the local MCP handler,
    * and frame the allowlisted HTTP response back over the relay WebSocket.
    */
+  private async handleTakeoverRequest(ws: WebSocket, frame: RelayTakeoverRequestFrame): Promise<void> {
+    if (!this.dispatchTakeover) {
+      this.safeSend(ws, {
+        type: "takeover_response",
+        id: frame.id,
+        status: 501,
+        ok: false,
+        error: { code: "NOT_IMPLEMENTED", message: "Remote takeover is not enabled on this node" },
+      });
+      return;
+    }
+    try {
+      const result = await this.dispatchTakeover(frame);
+      this.safeSend(ws, {
+        type: "takeover_response",
+        id: frame.id,
+        ...result,
+      });
+    } catch {
+      this.safeSend(ws, {
+        type: "takeover_response",
+        id: frame.id,
+        status: 500,
+        ok: false,
+        error: { code: "INTERNAL_ERROR", message: "Local takeover dispatch failed" },
+      });
+    }
+  }
+
   private async handleMcpRequest(ws: WebSocket, frame: RelayMcpRequestFrame): Promise<void> {
     if (this.inFlightMcpRequests >= this.maxInFlightRequests) {
       const busy = () => this.safeSend(ws, buildJsonErrorFrame(

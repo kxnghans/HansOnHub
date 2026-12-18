@@ -1,9 +1,7 @@
 import { createPortal } from "react-dom";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { BYO_TUNNELS } from "../data/catalog";
-import type { CascadeLevel, PermissionTier, PortalMode, PortalNode, PortalProfile } from "../types";
-import { formatPortalError } from "../utils/errors";
-import { PortalIcon, type IconName } from "./Icons";
+import type { PortalMode } from "../types";import { PortalIcon, type IconName } from "./Icons";
 import { McpConnectBox } from "./McpConnectBox";
 import { SegmentedControl } from "./SegmentedControl";
 
@@ -96,203 +94,6 @@ export function PortalModal({
   );
 }
 
-export function AddCascadeRuleModal({
-  open,
-  onClose,
-  nodes,
-  profiles,
-  onSubmit,
-}: {
-  open: boolean;
-  onClose: () => void;
-  nodes: PortalNode[];
-  profiles: PortalProfile[];
-  onSubmit: (input: {
-    scopeLevel: CascadeLevel;
-    nodeId?: string | null;
-    profileId?: string | null;
-    origin?: string | null;
-    actionCategory?: string | null;
-    tier: PermissionTier;
-    locked: boolean;
-    note?: string | null;
-  }) => Promise<void>;
-}) {
-  const [scopeLevel, setScopeLevel] = useState<CascadeLevel>("origin");
-  const [nodeId, setNodeId] = useState("");
-  const [profileId, setProfileId] = useState("");
-  const [origin, setOrigin] = useState("");
-  const [actionCategory, setActionCategory] = useState("");
-  const [tier, setTier] = useState<PermissionTier>("ask");
-  const [locked, setLocked] = useState(false);
-  const [note, setNote] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (open) {
-      setError(null);
-    }
-  }, [open]);
-
-  const handleSubmit = async (event: React.FormEvent) => {
-    event.preventDefault();
-    setError(null);
-    setSaving(true);
-    try {
-      await onSubmit({
-        scopeLevel,
-        nodeId: scopeLevel === "node" && nodeId ? nodeId : null,
-        profileId: scopeLevel === "profile" && profileId ? profileId : null,
-        origin: (scopeLevel === "origin" || scopeLevel === "action") && origin.trim() ? origin.trim() : null,
-        actionCategory: scopeLevel === "action" && actionCategory.trim() ? actionCategory.trim() : null,
-        tier,
-        locked,
-        note: note.trim() || null,
-      });
-      onClose();
-    } catch (err) {
-      setError(formatPortalError(err));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  return (
-    <PortalModal open={open} title="Add cascade rule" icon="shield" onClose={onClose}>
-      <form className="modal-body" onSubmit={handleSubmit}>
-        <div className="field-row-2">
-          <label className="field-group">
-            <span className="field-label">Cascade level</span>
-            <div className="styled-select-shell">
-              <select
-                className="select-input"
-                value={scopeLevel}
-                onChange={(e) => setScopeLevel(e.target.value as CascadeLevel)}
-              >
-                <option value="global_org">1 · Global</option>
-                <option value="node">2 · Device</option>
-                <option value="profile">3 · Profile</option>
-                <option value="origin">4 · Site</option>
-                <option value="action">5 · Action</option>
-              </select>
-              <PortalIcon name="chevronDown" size={14} className="select-chevron" />
-            </div>
-          </label>
-
-          <label className="field-group">
-            <span className="field-label">Permission tier</span>
-            <div className="styled-select-shell">
-              <select
-                className="select-input"
-                value={tier}
-                onChange={(e) => setTier(e.target.value as PermissionTier)}
-              >
-                <option value="auto">Auto</option>
-                <option value="ask">Ask</option>
-                <option value="block">Block</option>
-              </select>
-              <PortalIcon name="chevronDown" size={14} className="select-chevron" />
-            </div>
-          </label>
-        </div>
-
-        {scopeLevel === "node" && (
-          <label className="field-group">
-            <span className="field-label">Paired device</span>
-            <div className="styled-select-shell">
-              <select className="select-input" value={nodeId} onChange={(e) => setNodeId(e.target.value)}>
-                <option value="">Select device</option>
-                {nodes.map((n) => (
-                  <option key={n.id} value={n.id}>
-                    {n.name}
-                  </option>
-                ))}
-              </select>
-              <PortalIcon name="chevronDown" size={14} className="select-chevron" />
-            </div>
-          </label>
-        )}
-
-        {scopeLevel === "profile" && (
-          <label className="field-group">
-            <span className="field-label">Browser profile</span>
-            <div className="styled-select-shell">
-              <select
-                className="select-input"
-                value={profileId}
-                onChange={(e) => setProfileId(e.target.value)}
-              >
-                <option value="">Select profile</option>
-                {profiles.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
-              <PortalIcon name="chevronDown" size={14} className="select-chevron" />
-            </div>
-          </label>
-        )}
-
-        {(scopeLevel === "origin" || scopeLevel === "action") && (
-          <label className="field-group">
-            <span className="field-label">Origin pattern</span>
-            <input
-              className="text-input mono"
-              placeholder="https://billing.stripe.com"
-              value={origin}
-              onChange={(e) => setOrigin(e.target.value)}
-            />
-          </label>
-        )}
-
-        {scopeLevel === "action" && (
-          <label className="field-group">
-            <span className="field-label">Action category</span>
-            <input
-              className="text-input mono"
-              placeholder="submit, click, upload, download"
-              value={actionCategory}
-              onChange={(e) => setActionCategory(e.target.value)}
-            />
-          </label>
-        )}
-
-        <label className="field-group">
-          <span className="field-label">Reason or note (optional)</span>
-          <input
-            className="text-input"
-            placeholder="Require explicit tap before submitting billing forms"
-            value={note}
-            onChange={(e) => setNote(e.target.value)}
-          />
-        </label>
-
-        <label className="checkbox-row">
-          <input type="checkbox" checked={locked} onChange={(e) => setLocked(e.target.checked)} />
-          <span>Lock rule (cannot be weakened by lower cascade levels)</span>
-        </label>
-
-        {error && (
-          <div className="inline-alert is-danger" role="alert">
-            {error}
-          </div>
-        )}
-
-        <div className="modal-footer">
-          <button type="button" className="btn-ghost" onClick={onClose}>
-            Cancel
-          </button>
-          <button type="submit" className="btn-primary" disabled={saving}>
-            {saving ? "Saving..." : "Save rule"}
-          </button>
-        </div>
-      </form>
-    </PortalModal>
-  );
-}
-
 export function ConnectClientModal({
   open,
   onClose,
@@ -380,7 +181,7 @@ export function ByoTunnelPanel({ onCopy }: { onCopy: (text: string, label: strin
     <details className="disclosure-card">
       <summary className="disclosure-summary">
         <div>
-          <strong>Self-hosted BYO tunnels</strong>
+          <strong>Custom tunnel (Tailscale · Cloudflare · ngrok)</strong>
           <span className="card-sub">
             Tailscale, Cloudflare Tunnel, ngrok, or a custom HTTPS URL stay free and uncapped.
           </span>
@@ -390,7 +191,7 @@ export function ByoTunnelPanel({ onCopy }: { onCopy: (text: string, label: strin
       <div className="disclosure-body">
         <SegmentedControl
           className="byo-tunnel-seg"
-          ariaLabel="BYO tunnel providers"
+          ariaLabel="Custom tunnel providers"
           role="tablist"
           display="text-only"
           size="sm"

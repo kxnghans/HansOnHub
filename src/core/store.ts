@@ -1,4 +1,5 @@
 import { presetAllows } from "../contracts/presets";
+import { resolveControls } from "../contracts/controls";
 import type { BlockedOriginSummary } from "../contracts/types";
 import { ControlStore } from "./controls";
 import { Recovery } from "./recovery";
@@ -983,9 +984,15 @@ export class SqliteStateStore implements IStateStore {
       const profile = this.getProfile(profileId);
       if (!client || client.revokedAt !== null || profile?.isProtected !== false) return null;
       const policies = this.listPolicies({ clientId, profileId });
-      if (client.scopeMode !== "all_non_protected" && !policies.some((row) =>
-        !row.revokedAt && (!row.expiresAt || Date.parse(row.expiresAt) > now) &&
-        (row.readAllowed || row.interactMode !== "deny"))) return null;
+      const resolved = resolveControls(controls, { profileId, origin, clientId });
+      if (controls.clients?.[clientId]?.disabled || !resolved.read || !resolved.allowAgentsToAddSites) return null;
+      const optOutVisible = !resolved.strictMode && resolved.read;
+      if (
+        !optOutVisible &&
+        !policies.some((row) =>
+          !row.revokedAt && (!row.expiresAt || Date.parse(row.expiresAt) > now) &&
+          (row.readAllowed || row.interactMode !== "deny"))
+      ) return null;
       if (policies.some((row) => matchesPolicyOrigin(row.origin, origin))) return null;
 
       const rules = this.listPolicyCascadeRules({ activeOnly: true });
@@ -2116,11 +2123,23 @@ export class SqliteStateStore implements IStateStore {
         if (source === "elicitation") {
           // Recheck after the chat round trip, under the same write lock as the grant.
           const profile = this.getProfile(row.profile_id);
-          const visible = client.scopeMode === "all_non_protected" ||
+          const defaults = this.getDefaultActionRules();
+          const controls = this.controls.read().controls;
+          const resolved = resolveControls(controls, {
+            origin: row.origin,
+            profileId: row.profile_id,
+            clientId: client.id,
+          });
+          const optOutVisible =
+            profile?.isProtected === false &&
+            defaults.read !== "block" &&
+            !resolved.strictMode &&
+            resolved.read;
+          const visible =
+            optOutVisible ||
             this.listPolicies({ clientId: client.id, profileId: row.profile_id, activeOnly: true })
               .some((policy) => policy.readAllowed || policy.interactMode !== "deny");
           const rules = this.listPolicyCascadeRules({ activeOnly: true });
-          const defaults = this.getDefaultActionRules();
           const targetAction = row.action_category ?? "read";
           const wildcardOverlapBlocked = !row.action_category && row.origin.includes("://*.") &&
             rules.some((rule) =>
@@ -2134,7 +2153,7 @@ export class SqliteStateStore implements IStateStore {
               profileId: row.profile_id, origin: row.origin, actionCategory: targetAction,
             }).tier === "block" ||
             wildcardOverlapBlocked;
-          if (!visible || profile?.isProtected !== false || this.getPaused() || blocked) {
+          if (controls.clients?.[client.id]?.disabled || !visible || profile?.isProtected !== false || this.getPaused() || blocked) {
             throw new HansonError("FORBIDDEN", "Inline approval is unavailable for this request");
           }
         }

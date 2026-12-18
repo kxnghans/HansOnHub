@@ -297,9 +297,24 @@ export function discoverInstalledBrowsers(
     || (b.version ?? "").localeCompare(a.version ?? "", "en", { numeric:true }));
 }
 
-// Never silently switch between different desktop products for an existing cookie jar.
+// Never silently switch between different desktop products or binaries for an existing cookie jar.
 export function selectBrowser(pinned?: BrowserKind, custom?: string, available = discoverInstalledBrowsers()) {
-  if (custom && isExistingFile(custom)) return {kind:"custom" as const, executablePath:custom, version:null};
+  if (custom && isExistingFile(custom)) {
+    const exactMatch = available.find(
+      (item) =>
+        (process.platform === "win32"
+          ? item.executablePath.toLowerCase() === path.resolve(custom).toLowerCase()
+          : item.executablePath === path.resolve(custom))
+    );
+    if (exactMatch) {
+      return exactMatch;
+    }
+    return {
+      kind: pinned ?? ("custom" as const),
+      executablePath: path.resolve(custom),
+      version: detectBrowserVersion(custom),
+    };
+  }
   if (!pinned) return custom ? undefined : available[0];
   return available.find(item => item.kind === pinned && (!custom || item.executablePath === custom))
     ?? available.find(item => item.kind === "playwright-chromium");

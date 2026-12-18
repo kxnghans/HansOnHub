@@ -1,7 +1,6 @@
 import { RELAY_MAX } from "../data/catalog";
 import type {
   CascadeLevel,
-  ClientScopeMode,
   CloudEnvKey,
   DomainAuthState,
   PermissionTier,
@@ -318,6 +317,79 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     return this.supa("/rest/v1/rpc/save_node_controls",{method:"POST",body:JSON.stringify({
       p_node:node,p_revision:state.revision,p_controls:state.controls
     })});
+  }
+  async takeover(
+    id: string,
+    action: import("../types").TakeoverAction,
+    input: import("../types").TakeoverCallInput = {},
+  ): Promise<import("../types").TakeoverCallResult> {
+    const token = this.session?.access_token;
+    if (!token) throw new Error("Sign in to use remote interactive takeover.");
+    if (!input.nodeId) throw new Error("Select a paired device to use remote interactive takeover.");
+    let payload: Record<string, unknown> | undefined;
+    if (action === "start") {
+      payload = {
+        remote: input.remote ?? true,
+        confirm: input.confirm ?? true,
+        ...(input.origin ? { origin: input.origin } : {}),
+      };
+    } else if (action === "input") {
+      payload = input.event ? (input.event as unknown as Record<string, unknown>) : undefined;
+    } else if (action === "autofill") {
+      payload = input.origin ? { origin: input.origin } : {};
+    } else if (action === "resume") {
+      payload = {
+        pending: input.pending ?? null,
+        ...(input.origin ? { origin: input.origin } : {}),
+      };
+    }
+    const res = await fetch(
+      `https://relay.hansonhub.dev/nodes/${encodeURIComponent(input.nodeId)}/takeover`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          profileId: id,
+          action,
+          ...(payload ? { payload } : {}),
+        }),
+      },
+    );
+    const text = await res.text();
+    let data: Record<string, unknown> = {};
+    if (text) {
+      try {
+        data = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        // Preserve HTTP status on non-JSON relay/gateway error pages (e.g. 502 HTML).
+        if (!res.ok) {
+          const err = new Error(`Remote takeover request failed (${res.status})`) as Error & {
+            status?: number;
+          };
+          err.status = res.status;
+          throw err;
+        }
+      }
+    }
+    if (!res.ok) {
+      const errObj = data?.error as { message?: string; code?: string } | string | undefined;
+      const msg =
+        typeof errObj === "string"
+          ? errObj
+          : typeof errObj?.message === "string"
+            ? errObj.message
+            : `Remote takeover request failed (${res.status})`;
+      const err = new Error(msg) as Error & { status?: number; code?: string };
+      err.status = res.status;
+      if (errObj && typeof errObj === "object" && typeof errObj.code === "string") {
+        err.code = errObj.code;
+      }
+      throw err;
+    }
+    return data as import("../types").TakeoverCallResult;
   }
   public readonly mode = "cloud" as const;
   private env: CloudEnvKey = getEnvKey();
@@ -677,7 +749,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       status: {
         connected: false,
         mode: "cloud",
-        version: "0.1.0-beta.11",
+        version: "0.1.0-beta.12",
         endpoint: "https://relay.hansonhub.dev/mcp",
         paused: false,
         telemetryEnabled: true,
@@ -1047,7 +1119,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       status: {
         connected: portalNodes.some((node) => node.status === "online"),
         mode: "cloud",
-        version: "0.1.0-beta.11",
+        version: "0.1.0-beta.12",
         endpoint: "https://relay.hansonhub.dev/mcp",
         paused: account.nodes_paused === true,
         telemetryEnabled: account.telemetry_enabled !== false,
@@ -1129,7 +1201,6 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         id: String(c.client_id),
         nodeId: String(c.node_id),
         name: String(c.name || c.client_id),
-        scopeMode: (c.scope_mode as ClientScopeMode) || "some",
         revokedAt: typeof c.revoked_at === "string" ? c.revoked_at : null,
       })),
       policies: policies.map((p) => ({
@@ -1309,21 +1380,6 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     writeCachedWaitlist(email, planTier, "leave");
   }
 
-  public async setClientScope(
-    clientId: string,
-    scopeMode: ClientScopeMode,
-    nodeId?: string
-  ): Promise<void> {
-    if (!nodeId) throw new Error("nodeId is required for cloud client scope updates.");
-    await this.supa(
-      `/rest/v1/node_clients?node_id=eq.${encodeURIComponent(nodeId)}&client_id=eq.${encodeURIComponent(clientId)}`,
-      {
-        method: "PATCH",
-        body: JSON.stringify({ scope_mode: scopeMode, source: "cloud" }),
-      }
-    );
-  }
-
   public async revokeClient(clientId: string, nodeId?: string): Promise<void> {
     if (!nodeId) return;
     await this.supa(
@@ -1342,7 +1398,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
 
   public async applyPreset({ nodeId, clientIds, profileId, preset, interactMode }: PresetSelection) {
     if (!nodeId) throw new Error("Select a device first.");
-    if (preset.takeoverOnly || preset.companionOrigins.length) throw new Error("Review background resources on the device.");
+    if (preset.takeoverOnly) throw new Error("Complete sign-in for this site via Remote Takeover.");
     await this.supa("/rest/v1/rpc/upsert_node_policies_batch", {
       method: "POST",
       body: JSON.stringify({
@@ -1446,41 +1502,6 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       }),
     });
     this.emitEvent("portal_policy_saved", { scope_level: "origin", tier: "scope_convert" });
-  }
-
-  public async upsertCascadeRule(input: {
-    scopeLevel: CascadeLevel;
-    nodeId?: string | null;
-    profileId?: string | null;
-    origin?: string | null;
-    actionCategory?: string | null;
-    tier: PermissionTier;
-    locked: boolean;
-    note?: string | null;
-  }): Promise<void> {
-    const id = `cas_${crypto.randomUUID().slice(0, 12)}`;
-    await this.supa("/rest/v1/policy_cascade_rules", {
-      method: "POST",
-      body: JSON.stringify({
-        id,
-        scope_level: input.scopeLevel,
-        node_id: input.nodeId || null,
-        profile_id: input.profileId || null,
-        origin: input.origin || null,
-        action_category: input.actionCategory || null,
-        tier: input.tier,
-        locked: input.locked,
-        note: input.note || null,
-      }),
-    });
-    this.emitEvent("portal_policy_saved", { scope_level: input.scopeLevel, tier: input.tier });
-  }
-
-  public async revokeCascadeRule(ruleId: string): Promise<void> {
-    await this.supa(`/rest/v1/policy_cascade_rules?id=eq.${encodeURIComponent(ruleId)}`, {
-      method: "PATCH",
-      body: JSON.stringify({ revoked_at: new Date().toISOString() }),
-    });
   }
 
   public async decideApproval(approvalId: string, decision: "approved" | "denied"): Promise<void> {

@@ -6,8 +6,6 @@ import type { Navigate } from "./types";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { applyThemeMode, readStoredThemeMode, resolveTheme } from "./theme";
 import type {
-  CascadeLevel,
-  ClientScopeMode,
   CloudEnvKey,
   ControlState,
   PermissionTier,
@@ -40,7 +38,7 @@ import {
 } from "./utils/workspace";
 import { BurgerMenu } from "./components/BurgerMenu";
 import { PortalIcon } from "./components/Icons";
-import { AddCascadeRuleModal, ConnectClientModal } from "./components/Modals";
+import { ConnectClientModal } from "./components/Modals";
 import { PortalHeader } from "./components/PortalHeader";
 import { PortalSearchModal } from "./components/PortalSearchModal";
 import type { SiteCustomizePayload } from "./components/ProfilePolicies";
@@ -180,7 +178,6 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
   const lastRefreshAtRef = useRef(0);
 
   const [addSite, setAddSite] = useState<{ key: string; site?: string; client?: string } | null>(null);
-  const [addRuleOpen, setAddRuleOpen] = useState(false);
   const [connectModalOpen, setConnectModalOpen] = useState(false);
 
   const [emailInput, setEmailInput] = useState("");
@@ -1404,10 +1401,6 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                 onDecideApproval={handleDecideApproval}
                 onTogglePause={handleTogglePause}
                 onOpenAddSite={(profileKey) => setAddSite({ key: profileKey })}
-                onOpenAddRule={() => setAddRuleOpen(true)}
-                onRevokeCascadeRule={(id) =>
-                  runAction(() => adapter.revokeCascadeRule(id), "Cascade rule removed")
-                }
                 onCreateLocalProfile={
                   adapter.createProfile
                     ? (name) =>
@@ -1548,12 +1541,6 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                         }, "Password updated")
                     : undefined
                 }
-                onSetClientScope={(clientId: string, scopeMode: ClientScopeMode, nodeId?: string) =>
-                  runAction(
-                    () => adapter.setClientScope(clientId, scopeMode, nodeId),
-                    "AI client scope updated"
-                  )
-                }
                 onRevokeClient={(clientId, nodeId) =>
                   runAction(() => adapter.revokeClient(clientId, nodeId), "AI client revoked")
                 }
@@ -1597,26 +1584,6 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
           }
         />
       )}
-      <AddCascadeRuleModal
-        open={addRuleOpen}
-        onClose={() => setAddRuleOpen(false)}
-        nodes={snapshot.nodes}
-        profiles={snapshot.profiles}
-        onSubmit={(input: {
-          scopeLevel: CascadeLevel;
-          nodeId?: string | null;
-          profileId?: string | null;
-          origin?: string | null;
-          actionCategory?: string | null;
-          tier: PermissionTier;
-          locked: boolean;
-          note?: string | null;
-        }) =>
-          runAction(() => adapter.upsertCascadeRule(input), "Cascade rule added", {
-            rethrow: true,
-          })
-        }
-      />
 
       <ConnectClientModal
         open={connectModalOpen}

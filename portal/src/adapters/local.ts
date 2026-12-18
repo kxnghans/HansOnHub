@@ -1,7 +1,5 @@
 import type { CompanionPreset } from "../../../src/contracts/presets";
 import type {
-  CascadeLevel,
-  ClientScopeMode,
   PermissionTier,
   PortalAdapter,
   PortalApproval,
@@ -21,11 +19,13 @@ import { buildAnalyticsFromAudit } from "./cloud";
 
 class LocalFetchError extends Error {
   public readonly status: number;
+  public readonly code?: string;
 
-  public constructor(message: string, status: number) {
+  public constructor(message: string, status: number, code?: string) {
     super(message);
     this.name = "LocalFetchError";
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -39,12 +39,23 @@ async function localFetch<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
   });
   const text = await res.text();
-  const data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  let data: Record<string, unknown> = {};
+  if (text) {
+    try {
+      data = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      // Preserve HTTP status on non-JSON proxy/gateway error bodies.
+      if (!res.ok) {
+        throw new LocalFetchError(`Local daemon request failed (${res.status})`, res.status);
+      }
+    }
+  }
   if (!res.ok) {
-    const errObj = data.error as { message?: string } | undefined;
+    const errObj = data?.error as { message?: string; code?: string } | undefined;
     throw new LocalFetchError(
       errObj?.message || `Local daemon request failed (${res.status})`,
-      res.status
+      res.status,
+      errObj?.code
     );
   }
   return data as T;
@@ -55,8 +66,50 @@ export class LocalDaemonAdapter implements PortalAdapter {
   saveControls(_node:string,state:import("../types").ControlState) {
     return localFetch("/api/controls",{method:"PUT",body:JSON.stringify(state)});
   }
-  takeover(id:string,action:"takeover"|"resume"|"autofill",input:object) {
-    return localFetch("/api/profiles/"+encodeURIComponent(id)+"/"+action,{method:"POST",body:JSON.stringify(input)});
+  async takeover(
+    id: string,
+    action: import("../types").TakeoverAction,
+    input: import("../types").TakeoverCallInput = {},
+  ): Promise<import("../types").TakeoverCallResult> {
+    const base = "/api/profiles/" + encodeURIComponent(id);
+    if (action === "start") {
+      return localFetch(base + "/takeover", {
+        method: "POST",
+        body: JSON.stringify({
+          remote: input.remote ?? true,
+          confirm: input.confirm ?? true,
+          ...(input.origin ? { origin: input.origin } : {}),
+        }),
+      });
+    }
+    if (action === "frame") {
+      return localFetch(base + "/takeover/frame", { method: "GET" });
+    }
+    if (action === "input") {
+      return localFetch(base + "/takeover/input", {
+        method: "POST",
+        body: JSON.stringify(input.event ?? {}),
+      });
+    }
+    if (action === "stop") {
+      return localFetch(base + "/takeover/stop", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+    }
+    if (action === "autofill") {
+      return localFetch(base + "/autofill", {
+        method: "POST",
+        body: JSON.stringify({ origin: input.origin }),
+      });
+    }
+    return localFetch(base + "/resume", {
+      method: "POST",
+      body: JSON.stringify({
+        pending: input.pending ?? null,
+        ...(input.origin ? { origin: input.origin } : {}),
+      }),
+    });
   }
   public readonly mode = "local" as const;
   private lastKnownProfileIds: string[] = [];
@@ -79,7 +132,11 @@ export class LocalDaemonAdapter implements PortalAdapter {
         version: string;
         host: string;
         port: number;
-        settings: { paused?: boolean; telemetryEnabled?: boolean; keepAwake?: boolean };
+        settings?: { paused?: boolean; telemetryEnabled?: boolean; keepAwake?: boolean };
+        paused?: boolean;
+        keepAwake?: boolean;
+        detectedVaults?: Array<{ id: string; label: string; installed: boolean }>;
+        update?: { latestVersion: string | null; updateAvailable: boolean; releaseUrl: string | null } | null;
       }>("/api/status"),
       localFetch<Pick<PortalHubControls, "agentAutoApprove" | "agentAutoApproveExpiresAt" | "headlessMode">>(
         "/api/hub-controls"
@@ -105,7 +162,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
         }>;
       }>("/api/profiles"),
       localFetch<{
-        clients: Array<{ id: string; name: string; tokenPrefix?: string; scopeMode?: ClientScopeMode; revokedAt: string | null }>;
+        clients: Array<{ id: string; name: string; tokenPrefix?: string; revokedAt: string | null }>;
       }>("/api/clients"),
       localFetch<{ policies: PortalOriginPolicy[] }>("/api/policies?activeOnly=false"),
       localFetch<{ rules: PortalCascadeRule[] }>("/api/policy-cascade").catch(() => ({ rules: [] })),
@@ -146,7 +203,6 @@ export class LocalDaemonAdapter implements PortalAdapter {
       nodeId: "local-node",
       name: c.name,
       tokenPrefix: c.tokenPrefix,
-      scopeMode: c.scopeMode ?? "none",
       revokedAt: c.revokedAt,
     }));
 
@@ -174,9 +230,11 @@ export class LocalDaemonAdapter implements PortalAdapter {
         mode: "local",
         version: statusRes.version,
         endpoint,
-        paused: statusRes.settings?.paused === true,
+        paused: (statusRes.paused ?? statusRes.settings?.paused) === true,
         telemetryEnabled: statusRes.settings?.telemetryEnabled === true,
         planTier: "local",
+        detectedVaults: statusRes.detectedVaults,
+        update: statusRes.update ?? null,
       },
       hubControls,
       auth: {
@@ -285,13 +343,6 @@ export class LocalDaemonAdapter implements PortalAdapter {
     localStorage.setItem("hansonhub.operator", JSON.stringify(input));
   }
 
-  public async setClientScope(clientId: string, scopeMode: ClientScopeMode): Promise<void> {
-    await localFetch(`/api/clients/${encodeURIComponent(clientId)}/scope`, {
-      method: "PATCH",
-      body: JSON.stringify({ scopeMode }),
-    });
-  }
-
   public async revokeClient(clientId: string): Promise<void> {
     await localFetch(`/api/clients/${encodeURIComponent(clientId)}/revoke`, {
       method: "POST",
@@ -388,28 +439,6 @@ export class LocalDaemonAdapter implements PortalAdapter {
         toOrigin: params.toOrigin,
         ...(params.clientIds ? { clientIds: params.clientIds } : {}),
       }),
-    });
-  }
-
-  public async upsertCascadeRule(input: {
-    scopeLevel: CascadeLevel;
-    nodeId?: string | null;
-    profileId?: string | null;
-    origin?: string | null;
-    actionCategory?: string | null;
-    tier: PermissionTier;
-    locked: boolean;
-    note?: string | null;
-  }): Promise<void> {
-    await localFetch("/api/policy-cascade", {
-      method: "POST",
-      body: JSON.stringify(input),
-    });
-  }
-
-  public async revokeCascadeRule(ruleId: string): Promise<void> {
-    await localFetch(`/api/policy-cascade/${encodeURIComponent(ruleId)}`, {
-      method: "DELETE",
     });
   }
 

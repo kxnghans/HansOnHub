@@ -29,7 +29,45 @@ import {
 export { NodeRelayDO };
 export type { RelayFetchFn, RelayWorkerEnv };
 
-const NODE_ROUTE_PATTERN = /^\/nodes\/([^/]+)\/(connect|status|mcp)$/;
+const NODE_ROUTE_PATTERN = /^\/nodes\/([^/]+)\/(connect|status|mcp|takeover)$/;
+const TAKEOVER_CORS_ALLOWED_ORIGINS = new Set([
+  "https://hansonhub.dev",
+  "https://qa.hansonhub.dev",
+]);
+
+function resolveTakeoverCorsOrigin(request: Request): string | null {
+  const rawOrigin = request.headers.get("origin")?.trim();
+  if (!rawOrigin) return null;
+  if (TAKEOVER_CORS_ALLOWED_ORIGINS.has(rawOrigin)) return rawOrigin;
+  try {
+    const parsed = new URL(rawOrigin);
+    if (
+      parsed.protocol === "http:" &&
+      (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost")
+    ) {
+      return parsed.origin;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function withTakeoverCors(request: Request, response: Response): Response {
+  const allowedOrigin = resolveTakeoverCorsOrigin(request);
+  if (!allowedOrigin) return response;
+  const headers = new Headers(response.headers);
+  headers.set("Access-Control-Allow-Origin", allowedOrigin);
+  headers.set("Access-Control-Allow-Methods", "POST, OPTIONS");
+  headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-HansonHub-Relay-Secret");
+  headers.set("Access-Control-Max-Age", "600");
+  headers.set("Vary", "Origin");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
 const BEARER_HEADER_PATTERN = /^Bearer\s+(\S+)$/i;
 const DEFAULT_AUTH_CACHE_TTL_MS = 60_000;
 const DEFAULT_AUTH_CACHE_MAX_ENTRIES = 500;
@@ -345,6 +383,183 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     return { ok: true, relayTier: "free" };
   }
 
+  async function fetchSupabaseJsonWithTimeout(
+    url: string,
+    headers: Record<string, string>
+  ): Promise<{ ok: true; status: number; payload: unknown } | { ok: false }> {
+    const fetchFn = deps?.fetchImpl ?? fetch;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), supabaseAuthTimeoutMs);
+    try {
+      const response = await fetchFn(url, {
+        method: "GET",
+        headers,
+        signal: controller.signal,
+      });
+      let payload: unknown = null;
+      try {
+        payload = await response.json();
+      } catch {
+        payload = null;
+      }
+      return { ok: true, status: response.status, payload };
+    } catch {
+      return { ok: false };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Verify a Supabase user session JWT (`Authorization: Bearer <jwt>`) and confirm
+   * the authenticated user owns `nodeId` in the Supabase `nodes` table.
+   */
+  async function authenticateTakeoverWithSupabaseJwt(
+    supabaseOrigin: string,
+    serviceRoleKey: string,
+    nodeId: string,
+    bearerToken: string
+  ): Promise<RelayAdminAuthResult> {
+    // A live remote stream must lose access as soon as the session or node is revoked.
+    const userResult = await fetchSupabaseJsonWithTimeout(`${supabaseOrigin}/auth/v1/user`, {
+      Authorization: `Bearer ${bearerToken}`,
+      apikey: serviceRoleKey,
+      Accept: "application/json",
+    });
+
+    if (!userResult.ok) {
+      return {
+        ok: false,
+        response: jsonSecurityResponse(
+          {
+            error: {
+              code: "RELAY_AUTH_UNAVAILABLE",
+              message: "Supabase session verification timed out or failed",
+            },
+          },
+          503
+        ),
+      };
+    }
+
+    if (userResult.status === 401 || userResult.status === 403) {
+      return {
+        ok: false,
+        response: jsonSecurityResponse(
+          { error: { code: "UNAUTHORIZED", message: "Valid Supabase session token required" } },
+          401
+        ),
+      };
+    }
+
+    if (userResult.status < 200 || userResult.status >= 300) {
+      return {
+        ok: false,
+        response: jsonSecurityResponse(
+          { error: { code: "RELAY_AUTH_UNAVAILABLE", message: "Unable to verify Supabase session token" } },
+          503
+        ),
+      };
+    }
+
+    const userRecord =
+      userResult.payload && typeof userResult.payload === "object"
+        ? (userResult.payload as { id?: unknown })
+        : null;
+    const userId = typeof userRecord?.id === "string" ? userRecord.id.trim() : "";
+    if (userId.length === 0) {
+      return {
+        ok: false,
+        response: jsonSecurityResponse(
+          { error: { code: "UNAUTHORIZED", message: "Valid Supabase session token required" } },
+          401
+        ),
+      };
+    }
+
+    const serviceHeaders = {
+      apikey: serviceRoleKey,
+      Authorization: `Bearer ${serviceRoleKey}`,
+      Accept: "application/json",
+    };
+
+    // Verify active (non-revoked) node ownership against public.nodes.owner_id.
+    const nodesResult = await fetchSupabaseJsonWithTimeout(
+      `${supabaseOrigin}/rest/v1/nodes?select=id,relay_tier&id=eq.${encodeURIComponent(nodeId)}&owner_id=eq.${encodeURIComponent(userId)}&revoked_at=is.null&status=neq.revoked`,
+      serviceHeaders
+    );
+
+    if (!nodesResult.ok || nodesResult.status < 200 || nodesResult.status >= 300) {
+      return {
+        ok: false,
+        response: jsonSecurityResponse(
+          { error: { code: "RELAY_AUTH_UNAVAILABLE", message: "Unable to verify node ownership" } },
+          503
+        ),
+      };
+    }
+
+    const rows = Array.isArray(nodesResult.payload) ? nodesResult.payload : [];
+    const matched = rows.find(
+      (row): row is { id: string; relay_tier?: unknown } =>
+        Boolean(row && typeof row === "object" && (row as { id?: unknown }).id === nodeId)
+    );
+
+    if (!matched) {
+      return {
+        ok: false,
+        response: jsonSecurityResponse(
+          { error: { code: "FORBIDDEN", message: "Authenticated user does not own this node" } },
+          403
+        ),
+      };
+    }
+
+    const relayTier = normalizeRelayTier(matched.relay_tier);
+    return { ok: true, relayTier };
+  }
+
+  /**
+   * Authenticate `POST /nodes/:nodeId/takeover` via either:
+   * 1. Existing daemon/admin relay secret (`X-HansonHub-Relay-Secret`), OR
+   * 2. Verified Supabase user JWT (`Authorization: Bearer <jwt>`) owned by `nodeId`.
+   */
+  async function authenticateTakeoverRequest(
+    request: Request,
+    env: RelayWorkerEnv,
+    nodeId: string
+  ): Promise<RelayAdminAuthResult> {
+    const providedSecret = request.headers.get(RELAY_SECRET_HEADER)?.trim() ?? "";
+    const authHeader = request.headers.get("authorization")?.trim() ?? "";
+    const bearerMatch = BEARER_HEADER_PATTERN.exec(authHeader);
+    const bearerToken = bearerMatch?.[1]?.trim() ?? "";
+
+    if (providedSecret.length > 0 || bearerToken.length === 0) {
+      return authenticateRelayAdminRequest(request, env, nodeId);
+    }
+
+    const supabase = resolveSupabaseConfig(env);
+    if (supabase.ok) {
+      return authenticateTakeoverWithSupabaseJwt(
+        supabase.origin,
+        supabase.serviceRoleKey,
+        nodeId,
+        bearerToken
+      );
+    }
+    if (supabase.configured) {
+      return {
+        ok: false,
+        response: jsonSecurityResponse(
+          { error: { code: supabase.code, message: supabase.message } },
+          503
+        ),
+      };
+    }
+
+    return authenticateRelayAdminRequest(request, env, nodeId);
+  }
+
   /**
    * Enforce Supabase account-level `nodes_paused` kill switch and monthly Free Relay
    * call budget via `reserve_relay_usage` before waking the node Durable Object.
@@ -602,6 +817,51 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
           { error: { code: "VALIDATION_ERROR", message: "Invalid nodeId format" } },
           400
         );
+      }
+
+      if (action === "takeover") {
+        if (method === "OPTIONS") {
+          return withTakeoverCors(
+            request,
+            new Response(null, {
+              status: 204,
+              headers: {
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+              },
+            })
+          );
+        }
+
+        if (method !== "POST") {
+          return withTakeoverCors(
+            request,
+            jsonSecurityResponse(
+              { error: { code: "METHOD_NOT_ALLOWED", message: "POST required for /nodes/:nodeId/takeover" } },
+              405,
+              { Allow: "POST, OPTIONS" }
+            )
+          );
+        }
+
+        const authResult = await authenticateTakeoverRequest(request, env, nodeId);
+        if (!authResult.ok) {
+          return withTakeoverCors(request, authResult.response);
+        }
+
+        const stub = env.NODE_RELAY.get(env.NODE_RELAY.idFromName(nodeId));
+        const forwardHeaders = new Headers(request.headers);
+        stripInternalRelayHeaders(forwardHeaders);
+        forwardHeaders.delete("authorization");
+        forwardHeaders.set(RELAY_INTERNAL_TIER_HEADER, authResult.relayTier);
+        const doResponse = await stub.fetch(
+          new Request("https://node-relay.internal/takeover", {
+            method: "POST",
+            headers: forwardHeaders,
+            body: request.body,
+          })
+        );
+        return withTakeoverCors(request, doResponse);
       }
 
       if (action === "connect" || action === "status") {

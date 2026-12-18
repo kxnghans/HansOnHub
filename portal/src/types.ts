@@ -8,7 +8,6 @@ export type PortalPage = "workspace" | "billing" | "privacy" | "account";
 export type ThemeMode = "system" | "light" | "dark";
 export type PermissionTier = "auto" | "ask" | "block";
 export type CascadeLevel = "global_org" | "node" | "profile" | "origin" | "action";
-export type ClientScopeMode = "none" | "some" | "all_non_protected";
 export type DomainAuthState = "signed_in" | "signed_out" | "unknown";
 export type PortalSettingKey = "autoLaunch" | "stagingEnabled" | "keepAwake" | "telemetry_enabled";
 
@@ -29,6 +28,18 @@ export interface PortalHubControls {
   keepAwake: boolean;
 }
 
+export interface PortalDetectedVault {
+  id: string;
+  label: string;
+  installed: boolean;
+}
+
+export interface PortalUpdateSummary {
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  releaseUrl: string | null;
+}
+
 export interface PortalStatusSummary {
   connected: boolean;
   mode: PortalMode;
@@ -44,6 +55,8 @@ export interface PortalStatusSummary {
   monthlyCallCap?: number;
   relayPeriodStart?: string | null;
   stripeStatus?: string | null;
+  detectedVaults?: PortalDetectedVault[];
+  update?: PortalUpdateSummary | null;
 }
 
 export interface PortalAccountInfo {
@@ -128,7 +141,6 @@ export interface PortalClient {
   nodeId?: string;
   name: string;
   tokenPrefix?: string;
-  scopeMode: ClientScopeMode;
   revokedAt: string | null;
 }
 
@@ -257,10 +269,58 @@ export interface LocalProfileChoice {
   cdpUrl?: string;
 }
 
+export type TakeoverAction = "start" | "frame" | "input" | "autofill" | "resume" | "stop";
+
+export interface TakeoverFrameSnapshot {
+  profileId: string;
+  mimeType: "image/jpeg";
+  base64: string;
+  width: number;
+  height: number;
+  url: string;
+  origin: string | null;
+  title: string;
+  timestamp: string;
+  hasVaultEntry: boolean;
+}
+
+export type TakeoverInputEvent =
+  | { type: "click"; x: number; y: number; button?: "left" | "right" | "middle"; clickCount?: number }
+  | { type: "move"; x: number; y: number }
+  | { type: "scroll"; x: number; y: number; deltaX: number; deltaY: number }
+  | { type: "type"; text: string }
+  | { type: "key"; key: string; code?: string; modifiers?: number };
+
+export interface TakeoverCallInput {
+  nodeId?: string;
+  origin?: string;
+  pending?: string | null;
+  confirm?: boolean;
+  remote?: boolean;
+  event?: TakeoverInputEvent;
+}
+
+export type TakeoverCallResult =
+  | TakeoverFrameSnapshot
+  | {
+      profileId?: string;
+      paused?: boolean;
+      pending?: string | null;
+      origin?: string;
+      frame?: TakeoverFrameSnapshot | null;
+      data?: TakeoverFrameSnapshot | { frame?: TakeoverFrameSnapshot | null } | null;
+      ok?: boolean;
+    }
+  | void;
+
 export interface PortalAdapter {
   readControls?(node:string):Promise<ControlState | null>;
   saveControls?(node:string,state:ControlState):Promise<unknown>;
-  takeover?(id:string,action:"takeover"|"resume"|"autofill",input:{origin?:string;pending?:string|null;confirm?:boolean}):Promise<unknown>;
+  takeover?(
+    id: string,
+    action: TakeoverAction,
+    input?: TakeoverCallInput,
+  ): Promise<TakeoverCallResult>;
   readonly mode: PortalMode;
   loadSnapshot(options?: { force?: boolean }): Promise<PortalSnapshot>;
   listPresets(): Promise<readonly CompanionPreset[]>;
@@ -273,7 +333,6 @@ export interface PortalAdapter {
   deleteProfile?(id:string): Promise<void>;
   createProfile?(name: string): Promise<void>;
   createClient?(name: string): Promise<{ token?: string }>;
-  setClientScope(clientId: string, scopeMode: ClientScopeMode, nodeId?: string): Promise<void>;
   revokeClient(clientId: string, nodeId?: string): Promise<void>;
   addReviewedSite(input: ReviewedSite): Promise<void>;
   grantOrigin(params: {
@@ -301,17 +360,6 @@ export interface PortalAdapter {
     toOrigin: string;
     clientIds?: string[];
   }): Promise<void>;
-  upsertCascadeRule(input: {
-    scopeLevel: CascadeLevel;
-    nodeId?: string | null;
-    profileId?: string | null;
-    origin?: string | null;
-    actionCategory?: string | null;
-    tier: PermissionTier;
-    locked: boolean;
-    note?: string | null;
-  }): Promise<void>;
-  revokeCascadeRule(ruleId: string): Promise<void>;
   decideApproval(approvalId: string, decision: "approved" | "denied", remember?: boolean): Promise<void>;
   decideProposal(
     proposalId: string,

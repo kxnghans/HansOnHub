@@ -832,7 +832,8 @@ describe("Admin REST extensions, pause kill-switch, token rotate, and unmanaged 
     expect((await request("https://off.test")).code).toBe("FEATURE_DISABLED");
     const expiry = new Date(Date.now() + 60_000).toISOString();
     const config=store.controls.read();
-    store.controls.save(config.revision,{...config.controls,advanced:[client.id],grants:[{...base,until:expiry,remaining:1}]});
+    // Strict Mode makes unlisted profiles and sites invisible, which is what site proposals are for.
+    store.controls.save(config.revision,{...config.controls,hub:{...config.controls.hub,strictMode:true},advanced:[client.id],grants:[{...base,until:expiry,remaining:1}]});
     expect((await request("https://new.test", { profileId: "hidden" })).code).toBe("ORIGIN_NOT_ALLOWED");
     expect((await request("https://new.test", { profileId: "vault" })).code).toBe("FORBIDDEN");
     for (const origin of ["http://unsafe.test", "https://*.wild.test", "https://known.test"]) {
@@ -862,6 +863,70 @@ describe("Admin REST extensions, pause kill-switch, token rotate, and unmanaged 
     expect((await request("https://paused.test")).code).toBe("FORBIDDEN");
     store.setPaused(false);
     expect(store.getSettings().agentAutoApprove).toBe(false);
+  });
+
+  it("lists unprotected profiles to a client with no grants under opt-out and hides them under Strict Mode", async () => {
+    const { baseUrl, store } = await startTestDaemon();
+    const { token } = store.createClient("Ungranted");
+    store.createProfile({ id: "open", name: "open", userDataDir: "open" });
+    store.createProfile({ id: "vault", name: "vault", userDataDir: "vault", isProtected: true });
+    const mcp = await connectMcp(baseUrl, token);
+    const visible = async () => {
+      const payload = parseToolPayload(
+        (await mcp.callTool({ name: "list_profiles", arguments: {} })) as ToolEnvelope
+      ) as { profiles?: Array<{ profileId: string }> };
+      return (payload.profiles ?? []).map((p) => p.profileId).sort();
+    };
+    // Opt-out default: the open profile is visible, the Protected one never is.
+    expect(await visible()).toEqual(["open"]);
+
+    const config = store.controls.read();
+    store.controls.save(config.revision, {
+      ...config.controls,
+      hub: { ...config.controls.hub, strictMode: true },
+    });
+    expect(await visible()).toEqual([]);
+
+    // Legacy all_non_protected client stays denied under Strict Mode too.
+    const { token: broadToken } = store.createClient("LegacyBroad", "all_non_protected");
+    const broadMcp = await connectMcp(baseUrl, broadToken);
+    const broadPayload = parseToolPayload(
+      (await broadMcp.callTool({ name: "list_profiles", arguments: {} })) as ToolEnvelope
+    ) as { profiles?: Array<{ profileId: string }> };
+    expect(broadPayload.profiles ?? []).toEqual([]);
+
+    // Pause All blocks MCP access even after turning Strict Mode back off.
+    store.controls.save(store.controls.read().revision, {
+      ...store.controls.read().controls,
+      hub: { ...store.controls.read().controls.hub, strictMode: false },
+    });
+    store.setPaused(true);
+    const pausedRes = (await mcp.callTool({ name: "list_profiles", arguments: {} })) as ToolEnvelope;
+    expect(pausedRes.isError).toBe(true);
+    expect(JSON.stringify(pausedRes.content)).toContain("NODES_PAUSED");
+    store.setPaused(false);
+    expect(await visible()).toEqual(["open"]);
+  });
+
+  it("exposes detectedVaults and update status on /api/status without leaking host paths", async () => {
+    const { baseUrl, adminHeaders } = await startTestDaemon();
+    const res = await fetch(`${baseUrl}/api/status`, { headers: adminHeaders });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      detectedVaults?: Array<{ id: string; label: string; installed: boolean; executablePath?: string }>;
+      update?: unknown;
+    };
+    expect(body.detectedVaults?.map((v) => v.id)).toEqual([
+      "infisical",
+      "1password",
+      "bitwarden",
+      "keepassxc",
+    ]);
+    for (const v of body.detectedVaults ?? []) {
+      expect(typeof v.installed).toBe("boolean");
+      expect(v.executablePath).toBeUndefined();
+    }
+    expect("update" in body).toBe(true);
   });
 
   it("adds reviewed sites atomically and rechecks protection, overlaps and client status", async () => {

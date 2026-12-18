@@ -381,7 +381,15 @@ export const ProfileBrowseModeSchema = z.enum(["locked", "open_browsing"]);
 
 export const ClientScopeModeSchema = z.enum(["none", "some", "all_non_protected"]);
 
-export const PermissionTierSchema = z.enum(["auto", "ask", "block"]);
+export const PermissionTierSchema = z.preprocess((value) => {
+  if (typeof value === "string") {
+    const v = value.trim().toLowerCase();
+    if (v === "allow") return "auto";
+    if (v === "approve") return "ask";
+    if (v === "deny") return "block";
+  }
+  return value;
+}, z.enum(["auto", "ask", "block"]));
 
 export const ActionCategorySchema = z.enum([
   "read",

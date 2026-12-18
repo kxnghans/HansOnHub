@@ -1,0 +1,40 @@
+<!-- AGENT NOTE: Do not modify this file during automated or agentic passes unless explicitly requested by the user. -->
+
+# HansOnHub Product Principles
+
+HansOnHub connects remote AI agents to real, signed-in browser sessions running on machines you control. These principles guide every product, UX, and architecture decision in the project.
+
+## 1. Built for the remote operator
+Assume the operator is away from the host machine—on a phone, a laptop on the road, or triggering an agent from a cloud workspace. Every core workflow (starting a browser, clearing a sign-in wall, approving a sensitive action, or taking over a tab) must work remotely without requiring physical access to the desktop.
+
+## 2. Useful by default, strict on demand
+An agent acts because the user asked it to, and modern AI models already enforce baseline safety. Governance should protect high-stakes boundaries without burying everyday work in approval popups.
+
+- **Opt-out by default:** Sites are accessible unless explicitly denied or caught by built-in guardrails.
+- **Sensible defaults:** `Read` and `Write` start **On**; `Files` and `Submit & delete` start **Off**.
+- **Strict Mode (Site opt-in):** Full per-domain allowlisting is always one toggle away for locked-down environments.
+
+## 3. One inheritance model, zero plumbing noise
+Every control lives in one place and inherits cleanly downward:
+
+`Global → Device → Profile → Site / Client`
+
+Lower scopes inherit parent defaults automatically and can override any individual control (for example, turning `Write` off for a single client or site to make it read-only). Internal browser mechanics—like third-party subresources and asset domains—are handled automatically and never pushed onto the user.
+
+## 4. Sessions and secrets stay on your machine
+HansOnHub is **node-first**. Your browser profiles, cookies, and local vault integrations stay on your own always-on hardware (or your dedicated cloud node) rather than being copied across devices.
+
+- Hosted relays route MCP tool calls, never raw credentials.
+- Local password managers (1Password, Bitwarden, Infisical, KeePassXC) run strictly on the host machine—passwords are never passed through an LLM prompt or stored in the cloud.
+
+## 5. Recover automatically; interrupt only when a human is needed
+When a session expires, the node should resolve it quietly before bothering the operator:
+
+1. **Zero-tap local autofill:** If the host has a mapped local vault entry for the site, authenticate locally and resume the task automatically.
+2. **Interactive remote takeover:** Only escalate to the user when human presence is genuinely required—such as 2FA, CAPTCHAs, or an unmapped sign-in—and provide a live interactive view so it can be resolved from anywhere.
+
+## 6. Stay invisible until visibility is required
+Background execution (`--headless=new`) should be the quiet default, not a rigid trap. Under `Auto` visibility, a profile runs headlessly for routine work, steps up to a visible window only when a site demands a real browser surface to clear sign-in or anti-bot checks, and returns cleanly to the background once idle.
+
+## 7. Treat browser sessions as durable state
+Signed-in sessions are the core asset. HansOnHub protects them by pinning each profile to a consistent browser engine, shutting Chromium down gracefully so storage flushes cleanly to disk, and quietly refreshing active signed-in origins while idle so rolling sessions stay warm.

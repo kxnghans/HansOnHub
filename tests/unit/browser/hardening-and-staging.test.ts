@@ -59,6 +59,9 @@ function createStack(profileOptions?: {
     autoLaunch: profileOptions?.autoLaunch ?? false,
     stagingEnabled: profileOptions?.stagingEnabled ?? false,
   });
+  // Strict Mode keeps these scenarios on the explicit allowlist; opt-out would allow Site B.
+  const { revision, controls } = store.controls.read();
+  store.controls.save(revision, { ...controls, hub: { ...controls.hub, strictMode: true } });
   const created = store.createClient("Hardening Agent");
   const policy = new PolicyEvaluator(store);
   const runtime = new PlaywrightBrowserRuntime({

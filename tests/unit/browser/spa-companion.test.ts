@@ -52,6 +52,9 @@ async function ensureSharedSpaStack(): Promise<{
       name: "SPA Profile",
       userDataDir: path.join(homeDir, "profiles", SHARED_SPA_PROFILE),
     });
+    // These scenarios exercise the site opt-in allowlist; the opt-out default would allow Site B.
+    const { revision, controls } = sharedStore.controls.read();
+    sharedStore.controls.save(revision, { ...controls, hub: { ...controls.hub, strictMode: true } });
     const policy = new PolicyEvaluator(sharedStore);
     sharedRuntime = new PlaywrightBrowserRuntime({
       homeDir,

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { SqliteStateStore, PolicyEvaluator } from "../../../src/core";
-import type { IBrowserRuntime } from "../../../src/contracts";
+import { HansonError, type IBrowserRuntime } from "../../../src/contracts";
 import { relayCompletion } from "../../../src/core/recovery";
 import { deliver } from "../../../src/browser/delivery";
 import { cancelDownloads, registerActiveDownload, startDownloadJob, downloadStatus } from "../../../src/browser/download-jobs";
@@ -90,6 +90,26 @@ test("takeover/resume admin API allows wildcard and revoked pending origins and 
     expect(autoRes.status).toBe(200);
     expect((await autoRes.json()).paused).toBe(true);
 
+    // The same expired-session status must reach a local portal for every takeover operation.
+    const expired = async () => { throw new HansonError("SESSION_EXPIRED", "Session expired"); };
+    browser.autofill = expired;
+    browser.getTakeoverFrame = expired;
+    browser.sendTakeoverInput = expired;
+    for (const [path, body] of [
+      ["autofill", { origin: "https://app.example.org" }],
+      ["takeover/frame", undefined],
+      ["takeover/input", { type: "type", text: "fixture" }],
+    ] as const) {
+      const req = new Request("http://127.0.0.1:4321/api/profiles/work/" + path, {
+        method: body ? "POST" : "GET",
+        headers: { "x-hansonhub-admin-token": "tok", "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const res = await handler.handleRequest(req, new URL(req.url));
+      expect(res.status).toBe(410);
+      expect((await res.json()).error.code).toBe("SESSION_EXPIRED");
+    }
+
     // Revoke policy again and verify resume still clears the pending UNKNOWN_OUTCOME cleanly.
     store.revokePolicy(client.id, "work", "https://*.example.org");
     const resumeReq = new Request("http://127.0.0.1:4321/api/profiles/work/resume", {
@@ -171,6 +191,7 @@ test("controls preserve overrides, protect profiles and enforce resource-only gr
       interactMode: "approve",
     });
     const { controls, revision } = store.controls.read();
+    controls.hub.strictMode = true;
     controls.hub.stagingEnabled = true;
     controls.node.headlessMode = false;
     controls.profiles.locked = { stagingEnabled: false };

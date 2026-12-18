@@ -1178,7 +1178,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
         valueFlags: new Set(["--port"]),
         booleanFlags: new Set(["--json", "--fix"]),
       });
-      requireExactPositionals(positionals, 0, "hansonhub doctor [--json] [--fix]");
+      requireExactPositionals(positionals, 0, "hansonhub doctor [--port <n>] [--json] [--fix]");
       return {
         command: "doctor",
         port: parseOptionalPort(flags),
@@ -1318,7 +1318,7 @@ export function formatHelp(): string {
     "  hansonhub status [--json]                        Show daemon status, RSS memory, and counts",
     "  hansonhub pause [--resume] [--json]              Pause or resume all agent access on this node",
     "  hansonhub stop [--with-browsers]                 Stop daemon (browsers stay open by default)",
-    "  hansonhub doctor [--json] [--fix]                Check local setup and safely repair issues",
+    "  hansonhub doctor [--port <n>] [--json] [--fix]   Check local setup and safely repair issues",
     "  hansonhub service install|uninstall|status [--dry-run] [--port <n>] [--json]",
     "  hansonhub update [--check] [--json]              Check for latest release and print upgrade steps",
     "",

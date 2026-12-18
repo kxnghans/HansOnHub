@@ -1,4 +1,5 @@
-import {resolveControls} from "../contracts/controls";
+import { resolveControls } from "../contracts/controls";
+import { TakeoverInputEventSchema } from "../browser/takeover-session";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -10,6 +11,7 @@ import {
   type CloudCoordinatorStatus,
 } from "../cloud/index.ts";
 import {
+  SafeIdentifierSchema,
   HANSON_DEFAULT_HOST,
   HANSON_DEFAULT_PORT,
   createDisabledRelayStatus,
@@ -46,7 +48,10 @@ import {
   serveDashboardStatic,
 } from "./http.ts";
 import { createMcpHttpHandler, type McpHttpHandler } from "./mcp-http.ts";
+import { IdleAutoUpdater } from "./idle-updater.ts";
+import { ProfileLifecycleGate, takeoverOptionsSchema, validateTakeoverOrigin } from "./takeover-guard.ts";
 import { IdleRssWatchdog } from "./watchdog.ts";
+import type { UpdateCheckResult } from "../cli/update.ts";
 
 export const DAEMON_VERSION: string = packageJson.version;
 export const DEFAULT_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -75,6 +80,12 @@ export interface DaemonServerOptions {
   rssWatchdogThresholdBytes?: number;
   rssWatchdogIntervalMs?: number;
   getRssBytes?: () => number;
+  enableAutoUpdater?: boolean;
+  autoUpdateInstall?: boolean;
+  autoUpdateIntervalMs?: number;
+  autoUpdateInitialDelayMs?: number;
+  checkForUpdatesImpl?: () => Promise<UpdateCheckResult>;
+  installUpdateImpl?: (latestVersion: string) => Promise<boolean>;
   pruneIntervalMs?: number;
 }
 
@@ -165,13 +176,21 @@ export class DaemonServer implements IDaemonServer {
   private relayClient: NodeRelayClient | null = null;
   private cloudSyncCoordinator: CloudSyncCoordinator | null = null;
   private rssWatchdog: IdleRssWatchdog | null = null;
+  private idleUpdater: IdleAutoUpdater | null = null;
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
   private readonly keepAwake = new KeepAwakeController();
+  private readonly lifecycleGate = new ProfileLifecycleGate();
   private inFlightRequests = 0;
   private readonly enableRssWatchdog: boolean;
   private readonly rssWatchdogThresholdBytes?: number;
   private readonly rssWatchdogIntervalMs?: number;
   private readonly getRssBytes?: () => number;
+  private readonly enableAutoUpdater: boolean;
+  private readonly autoUpdateInstall: boolean;
+  private readonly autoUpdateIntervalMs?: number;
+  private readonly autoUpdateInitialDelayMs?: number;
+  private readonly checkForUpdatesImpl?: () => Promise<UpdateCheckResult>;
+  private readonly installUpdateImpl?: (latestVersion: string) => Promise<boolean>;
   private readonly pruneIntervalMs: number;
   private stoppingPromise: Promise<void> | null = null;
 
@@ -221,6 +240,15 @@ export class DaemonServer implements IDaemonServer {
     this.rssWatchdogThresholdBytes = options.rssWatchdogThresholdBytes;
     this.rssWatchdogIntervalMs = options.rssWatchdogIntervalMs;
     this.getRssBytes = options.getRssBytes;
+    // Skip outbound update checks on ephemeral port 0 (test daemons) unless explicitly enabled.
+    this.enableAutoUpdater = options.enableAutoUpdater ?? this.configuredPort !== 0;
+    const rawAutoInstall = (effectiveEnv.HANSONHUB_AUTO_UPDATE ?? "").trim().toLowerCase();
+    this.autoUpdateInstall =
+      options.autoUpdateInstall ?? (rawAutoInstall === "1" || rawAutoInstall === "true");
+    this.autoUpdateIntervalMs = options.autoUpdateIntervalMs;
+    this.autoUpdateInitialDelayMs = options.autoUpdateInitialDelayMs;
+    this.checkForUpdatesImpl = options.checkForUpdatesImpl;
+    this.installUpdateImpl = options.installUpdateImpl;
     this.pruneIntervalMs = Math.max(10, Math.floor(options.pruneIntervalMs ?? DEFAULT_PRUNE_INTERVAL_MS));
     this.adminToken = ensureAdminToken(this.homeDir, options.adminToken);
   }
@@ -243,9 +271,11 @@ export class DaemonServer implements IDaemonServer {
   private unwatchControls?:()=>void;
   private syncKeepAwake(): void {
     const state=this.store.controls?.read().controls;
-    const mode=state && resolveControls(state).awake;
-    const enabled=mode==="always" || (mode==="job" && this.activeJob) ||
-      (!state?.hub.awake && !state?.node.awake && this.store.getKeepAwake());
+    const resolved=state && resolveControls(state);
+    const mode=resolved?.keepAwake;
+    const hasExplicitAwake=Boolean(state?.hub.keepAwake || state?.hub.awake || state?.node.keepAwake || state?.node.awake);
+    const enabled=mode==="always" || (mode==="running" && this.activeJob) ||
+      (!hasExplicitAwake && this.store.getKeepAwake());
     this.keepAwake.sync(enabled,this.store.getPaused());
   }
 
@@ -335,15 +365,101 @@ export class DaemonServer implements IDaemonServer {
       this.relayClient = new NodeRelayClient({
         config: this.relayConfig,
         onStatusChange: () => this.cloudSyncCoordinator?.nudgeSync(0),
-        dispatchLocalMcp: async (request) => {
-          if (!this.mcpHandler) {
-            return jsonResponse(
-              { error: { code: "INTERNAL_ERROR", message: "MCP handler unavailable" } },
-              503
-            );
-          }
-          return this.mcpHandler.handleRequest(request, { trustedRelayOAuth: true });
-        },
+        dispatchLocalMcp: async (request) =>
+          this.trackInFlight(async () => {
+            if (!this.mcpHandler) {
+              return jsonResponse(
+                { error: { code: "INTERNAL_ERROR", message: "MCP handler unavailable" } },
+                503
+              );
+            }
+            return this.mcpHandler.handleRequest(request, { trustedRelayOAuth: true });
+          }),
+        dispatchTakeover: async (frame) =>
+          this.trackInFlight(async () => {
+            const { action, payload } = frame;
+            const id = SafeIdentifierSchema.safeParse(frame.profileId);
+            const input = takeoverOptionsSchema.safeParse(payload ?? {});
+            if (!id.success || !input.success) {
+              return { status: 400, ok: false, error: { code: "VALIDATION_ERROR", message: "Invalid takeover request" } };
+            }
+            const profileId = id.data;
+            try {
+              if (action === "start") {
+                if (!this.browser.takeOver) {
+                  return { status: 503, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "Takeover unavailable" } };
+                }
+                return await this.lifecycleGate.runForProfile(profileId, async () => {
+                  const confirm = input.data.confirm === true;
+                  const origin = validateTakeoverOrigin(this.store, profileId, input.data.origin, "takeover");
+                  await this.browser.takeOver!(profileId, confirm, origin, { remote: true });
+                  const snapshot = await this.browser.getTakeoverFrame?.(profileId);
+                  this.store.appendAudit({ profileId, origin, action: "relay.profile.takeover", decision: "allow", reasonCode: "OK" });
+                  return { status: 200, ok: true, data: { profileId, paused: true, origin, pending: this.store.recovery?.state(profileId).pending ?? null, frame: snapshot ?? null } };
+                });
+              }
+              if (action === "frame") {
+                const snapshot = await this.lifecycleGate.runForProfile(profileId, async () => this.browser.getTakeoverFrame?.(profileId));
+                if (!snapshot) {
+                  return { status: 404, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "No active takeover session" } };
+                }
+                return { status: 200, ok: true, data: snapshot };
+              }
+              if (action === "input") {
+                if (!this.browser.sendTakeoverInput) {
+                  return { status: 503, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "Remote input unavailable" } };
+                }
+                const parsed = TakeoverInputEventSchema.safeParse(payload);
+                if (!parsed.success) {
+                  return { status: 400, ok: false, error: { code: "VALIDATION_ERROR", message: "Invalid remote input event" } };
+                }
+                const frameSnap = await this.lifecycleGate.runForProfile(profileId, () => this.browser.sendTakeoverInput!(profileId, parsed.data));
+                return { status: 200, ok: true, data: { ok: true, profileId, ...(frameSnap ? { frame: frameSnap } : {}) } };
+              }
+              if (action === "autofill") {
+                if (!this.browser.autofill) {
+                  return { status: 400, ok: false, error: { code: "FORBIDDEN", message: "Local sign-in unavailable" } };
+                }
+                return await this.lifecycleGate.runForProfile(profileId, async () => {
+                  const origin = validateTakeoverOrigin(this.store, profileId, input.data.origin, "autofill");
+                  await this.browser.autofill!(profileId, origin!);
+                  this.store.appendAudit({ profileId, origin, action: "relay.profile.autofill", decision: "allow", reasonCode: "OK" });
+                  return { status: 200, ok: true, data: { ok: true, profileId } };
+                });
+              }
+              if (action === "resume") {
+                if (!this.browser.resumeProfile) {
+                  return { status: 503, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "Resume unavailable" } };
+                }
+                return await this.lifecycleGate.runForProfile(profileId, async () => {
+                  const pending = input.data.pending ?? null;
+                  const origin = validateTakeoverOrigin(this.store, profileId, input.data.origin, "resume");
+                  await this.browser.resumeProfile!(profileId, pending, origin);
+                  this.store.appendAudit({ profileId, origin, action: "relay.profile.resume", decision: "allow", reasonCode: "OK" });
+                  return { status: 200, ok: true, data: { ok: true, profileId, paused: false } };
+                });
+              }
+              if (action === "stop") {
+                await this.lifecycleGate.runForProfile(profileId, async () => this.browser.stopTakeoverStream?.(profileId));
+                return { status: 200, ok: true, data: { ok: true, profileId } };
+              }
+              return { status: 400, ok: false, error: { code: "VALIDATION_ERROR", message: "Unsupported takeover action" } };
+            } catch (err) {
+              const code = err && typeof err === "object" && "code" in err && typeof err.code === "string"
+                ? err.code
+                : "TAKEOVER_ERROR";
+              const message = err instanceof Error ? err.message : "Remote takeover operation failed";
+              const status =
+                code === "FORBIDDEN"
+                  ? 403
+                  : code === "SESSION_EXPIRED"
+                    ? 410
+                    : code === "BROWSER_UNAVAILABLE"
+                      ? 503
+                      : 400;
+              return { status, ok: false, error: { code, message } };
+            }
+          }),
       });
       this.relayClient.start();
     }
@@ -389,6 +505,8 @@ export class DaemonServer implements IDaemonServer {
       browser: this.browser,
       getRelayStatus: () => this.getRelayStatus(),
       getKeepAwakeStatus: () => this.keepAwake.getStatus(),
+      getUpdateStatus: () => this.idleUpdater?.getStatus() ?? null,
+      lifecycleGate: this.lifecycleGate,
       onKeepAwakeChange: () => {
         this.syncKeepAwake();
       },
@@ -428,6 +546,29 @@ export class DaemonServer implements IDaemonServer {
       this.rssWatchdog.start();
     }
 
+    if (this.enableAutoUpdater) {
+      this.idleUpdater = new IdleAutoUpdater({
+        currentVersion: this.version,
+        autoInstall: this.autoUpdateInstall,
+        checkIntervalMs: this.autoUpdateIntervalMs,
+        initialDelayMs: this.autoUpdateInitialDelayMs,
+        checkImpl: this.checkForUpdatesImpl,
+        installImpl: this.installUpdateImpl,
+        isIdle: () => this.inFlightRequests === 0 && !(this.browser.hasActiveTakeover?.() ?? false),
+        onUpdateInstalled: async () => {
+          this.store.appendAudit({
+            action: "daemon.autoupdate.restart",
+            decision: "allow",
+            reasonCode: "IDLE_AUTO_UPDATE",
+          });
+          if (this.onRequestStopHook) {
+            await this.onRequestStopHook({ stopBrowsers: false, reason: "watchdog" });
+          }
+        },
+      });
+      this.idleUpdater.start();
+    }
+
     writeDaemonState(this.homeDir, {
       pid: process.pid,
       host: this.host,
@@ -453,6 +594,11 @@ export class DaemonServer implements IDaemonServer {
         if (this.rssWatchdog) {
           this.rssWatchdog.stop();
           this.rssWatchdog = null;
+        }
+
+        if (this.idleUpdater) {
+          this.idleUpdater.stop();
+          this.idleUpdater = null;
         }
 
         if (this.cloudSyncCoordinator) {
@@ -498,13 +644,17 @@ export class DaemonServer implements IDaemonServer {
     return this.stoppingPromise;
   }
 
-  private async handleFetch(request: Request): Promise<Response> {
+  private async trackInFlight<T>(fn: () => Promise<T>): Promise<T> {
     this.inFlightRequests += 1;
     try {
-      return await this.handleFetchInner(request);
+      return await fn();
     } finally {
       this.inFlightRequests = Math.max(0, this.inFlightRequests - 1);
     }
+  }
+
+  private async handleFetch(request: Request): Promise<Response> {
+    return this.trackInFlight(() => this.handleFetchInner(request));
   }
 
   private async handleFetchInner(request: Request): Promise<Response> {
