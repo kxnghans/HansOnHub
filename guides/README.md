@@ -1,8 +1,8 @@
 # HansOnHub user guide
 
-HansOnHub is a self-hosted beta (`@hansonhub/cli` `0.1.0-beta.2` is published on npm and GitHub Releases). It is verified locally on Windows from npm, source, and the compiled binary (`dist/hansonhub.exe`), with CI checks on Ubuntu, macOS, and Windows and a tag-triggered release workflow ([release.yml](../.github/workflows/release.yml)). Physical macOS, Linux, and fresh Windows hardware checks remain open. Start with the [quick start](../README.md#quick-start) or check [delivery status](../docs/checklist.md).
+HansOnHub is a self-hosted beta, available as `@hansonhub/cli@beta` on npm and as prereleases on GitHub. It is verified locally on Windows from npm, source, and the compiled binary (`dist/hansonhub.exe`), with CI checks on Ubuntu, macOS, and Windows and a tag-triggered release workflow ([release.yml](../.github/workflows/release.yml)). Physical macOS, Linux, and fresh Windows hardware checks remain open. Start with the [quick start](../README.md#quick-start) or check [delivery status](../docs/checklist.md).
 
-The commands below use `hansonhub ...` (installed via `npm install -g @hansonhub/cli`). You can also run `npx @hansonhub/cli ...` without installing globally, substitute `bun run cli -- ...` from a source checkout, or substitute `.\dist\hansonhub.exe ...` if you built the Windows executable (`bun run build:exe`).
+The commands below use `hansonhub ...` (installed via `npm install -g @hansonhub/cli@beta`). You can also run `npx @hansonhub/cli@beta ...` without installing globally, substitute `bun run cli -- ...` from a source checkout, or substitute `.\dist\hansonhub.exe ...` if you built the Windows executable (`bun run build:exe`).
 
 ## Connect a client
 
@@ -63,7 +63,8 @@ You can also override relay or Supabase values via `HANSONHUB_*` environment var
 ## Additional guides
 
 - [Hybrid Always-On VPS + Tailscale Exit Node](hybrid-vps-tailscale.md)
-- [T3 Code setup guide](t3-code-setup.md)
+- [Remote client setup: Cursor, Claude Code, T3 Code, and Executor](remote-client-setup.md)
+- [T3 Code local setup](t3-code-setup.md)
 
 ## Share a workflow
 
