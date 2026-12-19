@@ -22,8 +22,8 @@ export const labels: Record<CanonicalControlKey, string> = {
   write: "Write",
   files: "Files",
   submitAndDelete: "Submit & delete",
-  allowAgentsToAddSites: "Allow agents to add sites",
-  agentSecretsSignIn: "Agent secrets & sign-in",
+  allowAgentsToAddSites: "Temporary site additions",
+  agentSecretsSignIn: "Secrets & sign-in",
   runInBackground: "Run in background",
 };
 

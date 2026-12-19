@@ -10,6 +10,8 @@ import {
   type RelayWorkerEnv,
 } from "../../../relay/src/node-relay-do";
 import {
+  RELAY_CATALOG_CAPABILITY_HEADER,
+  RELAY_CATALOG_NOTIFY_SSE,
   RELAY_INTERNAL_TIER_HEADER,
   RELAY_OAUTH_CLIENT_ID_HEADER,
   RELAY_OAUTH_CLIENT_NAME_HEADER,
@@ -454,6 +456,84 @@ describe("Universal /mcp OAuth routing and header spoofing prevention", () => {
       expect(response.headers.get("content-type")).not.toContain("text/event-stream");
     }
     expect(verifierCalls).toBe(0);
+  });
+
+  test("opt-in OAuth catalog listener sends only a fixed event after fresh revalidation", async () => {
+    let revoked = false;
+    let verifies = 0;
+    let releases = 0;
+    const { env, getDO } = createOAuthHarness({
+      supabaseUrl: "https://control.hansonhub.supabase.co",
+      serviceRoleKey: "sb_secret_service_role_test_key_123456",
+    });
+    env.RELAY_CATALOG_NOTIFICATIONS = "1";
+    const worker = createRelayWorker({
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith("/rpc/verify_node_relay_token")) return Response.json({ authorized: true, relay_tier: "pro" });
+        if (url.endsWith("/rpc/verify_oauth_access_token")) {
+          verifies += 1;
+          return Response.json(revoked ? { authorized: false } : {
+            authorized: true, owner_id: "11111111-1111-1111-1111-111111111111", node_id: "fixture",
+            mcp_client_id: "oauth_a1b2c3d4e5f60718", client_name: "Catalog Client", relay_tier: "pro",
+          });
+        }
+        if (url.endsWith("/rpc/reserve_relay_usage")) {
+          return Response.json({ allowed: true, tier: "pro", used: 1, cap: null, nodes_paused: false });
+        }
+        if (url.endsWith("/rpc/release_rejected_relay_usage")) {
+          releases += 1;
+          return Response.json(true);
+        }
+        return new Response("Unexpected", { status: 500 });
+      },
+    });
+    const connect = (capable: boolean) => worker.fetch(new Request(
+      "https://relay.hansonhub.dev/nodes/fixture/connect",
+      { headers: {
+        Upgrade: "websocket",
+        [RELAY_SECRET_HEADER]: "test_node_secret_long_enough_1234567",
+        ...(capable ? { [RELAY_CATALOG_CAPABILITY_HEADER]: "1" } : {}),
+      } }
+    ), env);
+    const listen = () => worker.fetch(new Request("https://relay.hansonhub.dev/mcp", { headers: {
+      Accept: "text/event-stream", "MCP-Protocol-Version": "2025-11-25", "Mcp-Session-Id": "fixture-session",
+      Authorization: "Bearer hsn_oauth_test_1234567890",
+      [RELAY_OAUTH_CLIENT_ID_HEADER]: "spoofed_fixture_id",
+    } }), env);
+    expect((await connect(false)).status).toBe(200);
+    expect((await listen()).status).toBe(405);
+    const node = getDO("fixture");
+    expect(node.serverSockets[0]?.sent).toHaveLength(0);
+    expect((await connect(true)).status).toBe(200);
+    const socket = node.serverSockets[1]!;
+    async function finish(pending: Promise<Response>, payload: string, revoke = false) {
+      const deadline = Date.now() + 500;
+      const expectedLength = socket.sent.length + 1;
+      while (socket.sent.length < expectedLength && Date.now() < deadline) await Bun.sleep(1);
+      const frame = JSON.parse(socket.sent.at(-1)!);
+      expect(frame.method).toBe("GET");
+      expect(frame.headers[RELAY_OAUTH_CLIENT_ID_HEADER]).toBe("oauth_a1b2c3d4e5f60718");
+      if (revoke) revoked = true;
+      node.doInstance.webSocketMessage(socket, JSON.stringify({
+        type: "mcp_response", id: frame.id, status: 200,
+        headers: { "content-type": "text/event-stream" },
+        bodyBase64: Buffer.from(payload).toString("base64"),
+      }));
+      return pending;
+    }
+    const event = await finish(listen(), RELAY_CATALOG_NOTIFY_SSE);
+    expect(event.status).toBe(200);
+    expect(event.headers.has(RELAY_CATALOG_CAPABILITY_HEADER)).toBe(false);
+    expect(await event.text()).toBe(RELAY_CATALOG_NOTIFY_SSE);
+    const invalid = await finish(listen(), "data: private-contents\n\n");
+    expect(invalid.status).toBe(502);
+    expect(await invalid.text()).not.toContain("private-contents");
+    const denied = await finish(listen(), RELAY_CATALOG_NOTIFY_SSE, true);
+    expect(denied.status).toBe(401);
+    expect(await denied.text()).not.toContain("notifications/tools/list_changed");
+    expect(verifies).toBe(6);
+    expect(releases).toBe(4);
   });
 
   test("returns 401 with RFC 9728 WWW-Authenticate challenge on missing or invalid OAuth Bearer token", async () => {

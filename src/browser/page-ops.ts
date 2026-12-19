@@ -1901,6 +1901,59 @@ export async function executeInteraction(params: {
   }
 }
 
+/**
+ * A best-effort, read-only signal for the center of an in-view click target in
+ * the top-level document. No scroll, dispatch, raw DOM text or actionable locator
+ * leaves the probe. Ambiguous hits are left to normal Playwright actionability.
+ */
+async function inspectClickOverlay(handle: TargetHandle, origin: string): Promise<{
+  kind: string;
+  hasForm: boolean;
+  dismissLabels: string;
+} | null> {
+  return handle.evaluate((target, expectedOrigin) => {
+    if (
+      window !== window.top || location.origin !== expectedOrigin ||
+      !target.isConnected || target.getRootNode() !== document
+    ) return null;
+    // Nonrectangular/multiline targets and targets partially outside the viewport
+    // may have a different native click point. Do not guess for those targets.
+    const rects = target.getClientRects();
+    const rect = rects[0];
+    if (!rect || rects.length !== 1 || rect.width <= 0 || rect.height <= 0 ||
+      rect.left < 0 || rect.top < 0 || rect.right > window.innerWidth ||
+      rect.bottom > window.innerHeight) return null;
+    const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    if (!hit || target.contains(hit) || hit.contains(target)) return null;
+    const overlay = hit.closest('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]');
+    if (!overlay || overlay.contains(target)) return null;
+
+    // Convert exact, visibly rendered labels to fixed vocabulary only. Do not
+    // return arbitrary page text/ARIA (which may contain secrets or instructions).
+    // Never advertise a button that submits a form as a likely dismissal.
+    const seen = new Set<string>();
+    const buttons = overlay.querySelectorAll("button, [role=button]");
+    for (let index = 0; index < Math.min(buttons.length, 32); index += 1) {
+      const button = buttons[index];
+      if (!(button instanceof HTMLElement) || button.matches(":disabled, [aria-disabled=true]") ||
+        button.closest("[inert], [aria-hidden=true]") ||
+        (button instanceof HTMLButtonElement && button.form && button.type === "submit")) continue;
+      const style = getComputedStyle(button);
+      if (!button.getClientRects().length || style.visibility !== "visible" || style.opacity === "0") continue;
+      const label = (button.getAttribute("aria-label") ?? button.innerText).trim().toLowerCase();
+      if (label === "close" || label === "×") seen.add("Close");
+      if (label === "cancel") seen.add("Cancel");
+      if (label === "skip") seen.add("Skip");
+    }
+    return {
+      kind: overlay instanceof HTMLDialogElement ? "native_dialog" :
+        overlay.getAttribute("role") === "alertdialog" ? "alert_dialog" : "modal",
+      hasForm: Boolean(overlay.matches("form") || overlay.closest("form") || overlay.querySelector("form")),
+      dismissLabels: ["Close", "Cancel", "Skip"].filter((label) => seen.has(label)).join(", "),
+    };
+  }, origin).catch(() => null);
+}
+
 async function authorizeAndDispatch(params: {
   tab: OwnedClientTab;
   targetPage: Page;
@@ -1936,6 +1989,29 @@ async function authorizeAndDispatch(params: {
     });
   }
   const currentUrl = targetUrl;
+
+  // A confirmed pointer obstruction is known not to have dispatched. Report it
+  // before consuming a one-use approval or creating an unknown-outcome record,
+  // and only when this caller is allowed to read the currently owned document.
+  if (action.type === "click" && targetPage.url() === currentUrl &&
+      policy.evaluateNavigation(clientId, profileId, currentUrl).allowed) {
+    const overlay = await inspectClickOverlay(handle, currentOrigin);
+    if (overlay && targetPage.url() === currentUrl &&
+        policy.evaluateNavigation(clientId, profileId, currentUrl).allowed) {
+      throw new HansonError(
+        "BLOCKED_BY_OVERLAY",
+        "A dialog blocks the target before any click. Inspect the page before choosing what to do.",
+        {
+          origin: currentOrigin,
+          actionType: "click",
+          reasonCode: "BLOCKED_BY_OVERLAY",
+          overlayKind: overlay.kind,
+          overlayHasForm: overlay.hasForm,
+          ...(overlay.dismissLabels ? { possibleDismissLabels: overlay.dismissLabels } : {}),
+        }
+      );
+    }
+  }
 
   // Automatically treat password inputs as redacted so approval cards/summaries never expose secrets.
   let effectiveAction = action;

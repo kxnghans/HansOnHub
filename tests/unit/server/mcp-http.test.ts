@@ -192,6 +192,12 @@ describe("Live MCP Streamable HTTP roundtrip against DaemonServer", () => {
       expect(statusResult.isError).toBeFalsy();
       const statusData = extractFirstTextJson(statusResult);
       expect(statusData.status).toBe("authenticated");
+      expect(statusData.nodeHealth).toMatchObject({ relay: "disabled", cloudSync: "disabled", latestMaintenance: null });
+      const hiddenStatus = await client.callTool({
+        name: "session_status", arguments: { profileId: "personal" },
+      });
+      expect(hiddenStatus.isError).toBe(true);
+      expect(extractFirstTextJson(hiddenStatus)).not.toHaveProperty("nodeHealth");
 
       // 3. navigate — denied for unapproved origin
       const deniedNav = await client.callTool({

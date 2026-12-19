@@ -5,6 +5,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { downloadStatus } from "../browser/download-jobs";
+import { summarizeNodeHealth } from "./node-health";
 import { elicitPolicyDecision } from "./policy-elicitation";
 import { resolveControls } from "../contracts/controls";
 import { listVaultAccountsAsync } from "../browser/credential-provider";
@@ -73,6 +74,7 @@ export interface McpToolsOptions {
   getDiagnosticsContext?: () => McpDiagnosticsContext;
   onApprovalCreated?: (approval: WriteApprovalRecord) => void;
   onPendingRequestCreated?: () => void;
+  onCatalogChanged?: () => void;
 }
 
 function safeOriginFromUrl(url: string | null | undefined): string | null {
@@ -496,7 +498,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     {
       title: "Session Status",
       description:
-        "Check a session using profileId and optional origin. Supply the exact origin to avoid reporting the sign-in state of an unrelated tab.",
+        "Check a session using profileId and optional origin, with minimal node recovery status. Supply the exact origin to avoid reporting the sign-in state of an unrelated tab.",
       inputSchema: SessionStatusInputSchema.shape,
       annotations: { readOnlyHint: true },
     },
@@ -516,13 +518,14 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           }
         }
 
+        const nodeHealth = summarizeNodeHealth(getDiagnosticsContext?.(), store.listAudit(25));
         const recovery = store.recovery?.state(args.profileId);
         const unresolvedPending = store.recovery?.unresolved(args.profileId) ?? null;
         const takeoverUrl = portalUrl("takeover",args.profileId);
         if (recovery?.paused || unresolvedPending) return jsonTextResult({
           runtimeStateReason: unresolvedPending ? "pending" : "paused", canRequestAccess:false,
           status:unresolvedPending ? "UNKNOWN_OUTCOME" : "waiting_for_login", takeoverUrl,
-          resumeUrl:takeoverUrl, retry:false
+          resumeUrl:takeoverUrl, retry:false, nodeHealth
         });
         const status = await browser.sessionStatus(clientId, args.profileId, args.origin);
         const auditedOrigin = status.activeOrigin ?? originHint;
@@ -536,7 +539,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           reasonCode: status.status.toUpperCase(),
         });
 
-        return jsonTextResult({...status, ...await diagnostics(args.profileId,status.status),takeoverUrl});
+        return jsonTextResult({...status, ...await diagnostics(args.profileId,status.status),takeoverUrl,nodeHealth});
       } catch (err) {
         return handleToolError({
           err,
@@ -1695,7 +1698,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
   ));
 
   // Discovery is recomputed for long-lived clients. Keep handlers registered for structured cached-call denials.
-  server.server.setRequestHandler(ListToolsRequestSchema, () => {
+  const currentCatalog = () => {
     // HTTP verifies this before dispatch. Also deny discovery for a revoked
     // client on an already-established stdio transport.
     if (store.getClient(clientId)?.revokedAt !== null) {
@@ -1722,8 +1725,17 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       .update(JSON.stringify([MCP_SERVER_VERSION, tools]))
       .digest("hex");
     return { tools, _meta: { [TOOL_LIST_REVISION_META_KEY]: revision } };
+  };
+  server.server.setRequestHandler(ListToolsRequestSchema, currentCatalog);
+  let previousRevision = currentCatalog()._meta[TOOL_LIST_REVISION_META_KEY];
+  const unsubscribe = store.controls?.subscribe(() => {
+    if (store.getClient(clientId)?.revokedAt !== null) return;
+    const nextRevision = currentCatalog()._meta[TOOL_LIST_REVISION_META_KEY];
+    if (nextRevision === previousRevision) return;
+    previousRevision = nextRevision;
+    options.onCatalogChanged?.();
+    server.sendToolListChanged();
   });
-  const unsubscribe=store.controls?.subscribe(()=>server.sendToolListChanged());
   const close=server.server.onclose;
   server.server.onclose=()=>{unsubscribe?.();close?.();};
   return server;

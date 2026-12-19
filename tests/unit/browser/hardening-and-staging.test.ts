@@ -102,6 +102,21 @@ beforeAll(() => {
     async fetch(req) {
       const url = new URL(req.url);
 
+      if (url.pathname === "/overlay-fixture") {
+        return new Response(`<!doctype html><html><body>
+          <button id="covered" style="position:fixed;left:20px;top:130px;width:100px;height:40px"
+            onclick="document.getElementById('result').textContent='CLICKED'">Action</button>
+          <button id="clear-path" style="position:fixed;left:20px;top:320px;width:130px;height:40px"
+            onclick="document.getElementById('result').textContent='CLEAR_PATH'">Outside</button>
+          <output id="result">NOT_CLICKED</output>
+          <section role="dialog" style="position:fixed;left:0;top:80px;width:350px;height:200px;z-index:9;background:white">
+            <p>PAGE_PRIVATE_TOKEN_DO_NOT_REPORT</p>
+            <form><button id="submit-skip" type="submit">Skip</button></form>
+            <button id="dismiss" type="button" onclick="this.closest('section').remove()">Close</button>
+            <button id="fake-label" type="button" aria-label="Cancel PAGE_PRIVATE_TOKEN_DO_NOT_REPORT">Secret</button>
+          </section></body></html>`, { headers: { "content-type": "text/html; charset=utf-8" } });
+      }
+
       if (url.pathname === "/set-cookie") {
         return new Response("<html><body><p id='cookie-status'>Cookie Set</p></body></html>", {
           headers: {
@@ -254,6 +269,51 @@ describe("Staging path containment unit invariants", () => {
 });
 
 describe("Browser runtime hardening, selector diagnostics, staging primitives, popups, and CDP cookie clear", () => {
+  test("reports a known overlay without clicking, leaking page text, or consuming approval", async () => {
+    const { store, policy, runtime, clientId, profileId } = createStack({ autoLaunch: true });
+    store.upsertPolicy({
+      clientId, profileId, origin: originA, readAllowed: true, interactMode: "approve",
+    });
+    await runtime.navigate(clientId, profileId, `${originA}/overlay-fixture`);
+    const click = async (selector: string) => {
+      const approval = store.createApproval({
+        clientId, profileId, origin: originA, actionType: "click",
+        targetSummary: `click(${selector})`, targetHash: policy.hashActionTarget("click", selector),
+      });
+      store.decideApproval(approval.id, "approved");
+      return { approval, action: { type: "click" as const, selector, approvalId: approval.id } };
+    };
+
+    const covered = await click("#covered");
+    let failure: unknown;
+    try {
+      await runtime.interact(clientId, profileId, covered.action);
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toMatchObject({
+      code: "BLOCKED_BY_OVERLAY", httpStatus: 422,
+      details: { overlayKind: "modal", overlayHasForm: true, possibleDismissLabels: "Close" },
+    });
+    expect(JSON.stringify(failure)).not.toContain("PAGE_PRIVATE_TOKEN_DO_NOT_REPORT");
+    expect(store.getApproval(covered.approval.id)?.status).toBe("approved");
+    expect(JSON.stringify(await runtime.readPage(clientId, profileId))).toContain("NOT_CLICKED");
+
+    // A dialog that does not intercept this click must not block unrelated controls.
+    const clear = await click("#clear-path");
+    await runtime.interact(clientId, profileId, clear.action);
+    expect(JSON.stringify(await runtime.readPage(clientId, profileId))).toContain("CLEAR_PATH");
+
+    // Dismissal is a separate explicitly approved interaction, not an automatic retry.
+    const dismissal = await click("#dismiss");
+    await runtime.interact(clientId, profileId, dismissal.action);
+    await runtime.interact(clientId, profileId, covered.action);
+    const afterRetry = JSON.stringify(await runtime.readPage(clientId, profileId));
+    expect(afterRetry).toContain("CLICKED");
+    expect(afterRetry).not.toContain("NOT_CLICKED");
+    expect(afterRetry).not.toContain("CLEAR_PATH");
+  }, 30_000);
+
   test(
     "enforces opt-in autoLaunch, structured selector diagnostics without burning approvals, SPA blocked-auth detection, and CDP cookie clear",
     async () => {

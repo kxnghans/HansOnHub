@@ -149,7 +149,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
 
   public async listVaultKeys() {
     try {
-      const res = await localFetch<{ keys?: Array<{ vault: string; key: string; folder?: string; boundOrigins: string[] }> }>(
+      const res = await localFetch<{ keys?: Array<{ vault: string; key: string; folder?: string; boundOrigins: string[]; canBind?: true }> }>(
         "/api/vaults/keys",
         { method: "GET" },
       );
@@ -157,6 +157,13 @@ export class LocalDaemonAdapter implements PortalAdapter {
     } catch {
       return [];
     }
+  }
+
+  public async bindVaultKey(input: { profileId: string; origin: string; vault: string; key: string }) {
+    return localFetch<{ bound: true; created: boolean }>("/api/vaults/bindings", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
   }
 
   public readonly mode = "local" as const;

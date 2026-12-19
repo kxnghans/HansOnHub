@@ -1,5 +1,9 @@
 import {
   RELAY_INTERNAL_TIER_HEADER,
+  RELAY_CATALOG_CAPABILITY_HEADER,
+  RELAY_CATALOG_NOTIFY_SSE,
+  RELAY_CATALOG_IDLE_SSE,
+  isCatalogListen,
   RELAY_MAX_BASE64_CHARS,
   RELAY_REQUEST_TIMEOUT_MS,
   RELAY_TIER_LIMITS,
@@ -60,6 +64,7 @@ export interface RelayWorkerEnv {
   RELAY_AUTH_SECRET?: string;
   RELAY_ALLOWED_NODE_ID?: string;
   OAUTH_AUTHORIZATION_ENDPOINT?: string;
+  RELAY_CATALOG_NOTIFICATIONS?: string;
 }
 
 export interface RelayWebSocketPair {
@@ -153,6 +158,8 @@ export class NodeRelayDO {
   private readonly pendingTakeover = new Map<string, PendingTakeoverRequest>();
   private readonly closingSockets = new WeakSet<RelayDurableSocket>();
   private readonly socketTiers = new WeakMap<RelayDurableSocket, RelayTier>();
+  private readonly catalogSockets = new WeakSet<RelayDurableSocket>();
+  private catalogWaiters = 0;
   private readonly requestTimestamps: number[] = [];
   private inFlightForwards = 0;
 
@@ -199,7 +206,7 @@ export class NodeRelayDO {
     }
 
     if (url.pathname === "/mcp") {
-      if (!isAllowedMcpMethod(method)) {
+      if (!isAllowedMcpMethod(method) || (method === "GET" && !isCatalogListen(request.headers))) {
         return jsonSecurityResponse(
           { error: { code: "METHOD_NOT_ALLOWED", message: "Relay supports MCP POST and DELETE" } },
           405,
@@ -394,11 +401,13 @@ export class NodeRelayDO {
     const clientSocket = pair[0];
     const serverSocket = pair[1];
     this.socketTiers.set(serverSocket, tier);
+    const catalogListen = request.headers.get(RELAY_CATALOG_CAPABILITY_HEADER) === "1";
+    if (catalogListen) this.catalogSockets.add(serverSocket);
     this.ctx.acceptWebSocket(serverSocket);
     // Persist the verified tier in Cloudflare's ephemeral per-socket hibernation attachment
     // so Pro/Cloud/Team limits survive Durable Object wakeups without writing to ctx.storage.
     try {
-      serverSocket.serializeAttachment?.({ tier });
+      serverSocket.serializeAttachment?.(catalogListen ? { tier, catalogListen } : { tier });
     } catch {
       // Fall back to in-memory socketTiers when running on a mock socket without attachment support.
     }
@@ -430,6 +439,29 @@ export class NodeRelayDO {
         429,
         { "Retry-After": String(retryAfterSeconds) }
       );
+    }
+
+    if (method === "GET") {
+      let supportsCatalog = this.catalogSockets.has(daemonSocket);
+      try {
+        const attachment = daemonSocket.deserializeAttachment?.() as { catalogListen?: boolean } | undefined;
+        supportsCatalog ||= attachment?.catalogListen === true;
+      } catch {
+        // The current instance still knows its accepted sockets.
+      }
+      if (!supportsCatalog) {
+        return jsonSecurityResponse({ error: { code: "METHOD_NOT_ALLOWED", message: "Node does not support catalog notifications" } }, 405, { Allow: "POST, DELETE" });
+      }
+      if (this.catalogWaiters >= Math.min(2, limits.maxInFlight)) {
+        return jsonSecurityResponse({ error: { code: "RELAY_BUSY", message: "Catalog listener capacity reached" } }, 429, { "Retry-After": "2" });
+      }
+      this.requestTimestamps.push(nowMs);
+      this.catalogWaiters += 1;
+      try {
+        return await this.forwardToDaemon(request, method, daemonSocket, limits.maxBodyBytes);
+      } finally {
+        this.catalogWaiters -= 1;
+      }
     }
 
     // Enforce tier concurrency cap before reading or buffering the incoming HTTP body.
@@ -509,6 +541,23 @@ export class NodeRelayDO {
         requestFrame,
         remainingTimeoutMs
       );
+      if (method === "GET" && responseFrame.status === 200) {
+        const sse = new TextDecoder().decode(decodeBase64ToBytes(responseFrame.bodyBase64, 256));
+        if (sse !== RELAY_CATALOG_NOTIFY_SSE && sse !== RELAY_CATALOG_IDLE_SSE) {
+          return jsonSecurityResponse({ error: { code: "BAD_GATEWAY", message: "Invalid catalog notification" } }, 502);
+        }
+        const headers = new Headers({ "Content-Type": "text/event-stream" });
+        applySecurityHeaders(headers);
+        // Private marker lets the Worker re-check OAuth before returning the event.
+        headers.set(RELAY_CATALOG_CAPABILITY_HEADER, sse === RELAY_CATALOG_NOTIFY_SSE ? "changed" : "idle");
+        return new Response(sse, { headers });
+      }
+      if (method === "GET") {
+        const status = [400, 401, 403, 404, 405, 429, 503].includes(responseFrame.status)
+          ? responseFrame.status : 502;
+        return jsonSecurityResponse({ error: { code: "CATALOG_LISTENER_REJECTED", message: "Catalog listener unavailable for this request" } }, status,
+          status === 405 ? { Allow: "POST, DELETE" } : undefined);
+      }
       const decodedBody = decodeBase64ToBytes(responseFrame.bodyBase64, maxBodyBytes);
       const responseHeaders = new Headers(filterResponseHeaders(responseFrame.headers));
       applySecurityHeaders(responseHeaders);

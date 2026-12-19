@@ -22,6 +22,20 @@ Before publishing:
 - Verify the public homepage on desktop and phone with reduced motion plus a WebGL-unsupported fallback; compare the hero/gradient to the approved reference without changing semantic tokens. Confirm the hosted-browser CTA goes to a waitlist, not a claim that provisioning is live.
 - Record owner-readiness for live Stripe onboarding and an authenticated PostHog connection separately from QA fixtures. Do not imply payments are active or telemetry is connected on the basis of CI, billing copy, or a prior test account.
 
+## Release acceptance scenarios
+
+Record the commit, Portal build, CLI version, client/version, environment, and outcome for each row. Start with an isolated QA node/home and a clean Portal session. Confirm both the Portal and node are on the QA Relay before recording a pass. Bringing a Stable-paired device online does not change its lane.
+
+| Scenario | Passing evidence |
+| --- | --- |
+| Yahoo, Photos, Gemini | Yahoo: read a real inbox without the machine-specific host override; remove it only after the retest passes. Photos: Files Off clearly refuses staging, Files On stages one selected image. Gemini: complete a read or another approved signed-in task, not just open the site. |
+| Two clients and catalog refresh | Pair a fresh second client, verify a public exact-origin read, then change one capability. Confirm the client re-lists (or document manual refresh if push isn't supported). Revoke it and verify its next cached call fails. |
+| Recovery and unknown outcomes | Expire a demo login, get a current phone takeover frame after input, and verify handback. A protected profile remains blocked. After an interrupted write, inspect the site and resolve the pending outcome; `UNKNOWN_OUTCOME` is not approval to retry. |
+| Billing and privacy | On test accounts, verify cancellation without a mandatory survey, optional pause/expiry dates, exports, reset boundary and analytics opt-out. Never confirm a real paid change as a test. |
+| Service lifecycle and memory | On each OS, exercise first sign-in, terminal-close survival, idle recycle, clean stop and browser reattachment. Capture memory and watchdog logs locally over the observed multi-hour window. Test leaves existing Stable pairing intact. |
+
+A source check, synthetic test or green CI can support these gates but cannot substitute for the matching live behavior.
+
 ## 60-second demo shot list
 
 | Time | Show | Claim only after proof |

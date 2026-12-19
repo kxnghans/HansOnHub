@@ -2,7 +2,7 @@ import { discoverLocalProfiles } from "../browser/profile-discovery";
 import {loginSite} from "../browser/local-login";
 import { controlsSchema } from "../contracts/controls";
 import { TakeoverInputEventSchema } from "../browser/takeover-session";
-import { inspectVaultHealth, listVaultKeyNamesForPortal } from "../browser/credential-provider";
+import { bindScopedInfisicalKey, inspectVaultHealth, listVaultKeyNamesForPortal } from "../browser/credential-provider";
 import { ProfileLifecycleGate, takeoverOptionsSchema, validateTakeoverOrigin } from "./takeover-guard.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -55,6 +55,7 @@ import {
   errorResponse,
   formatLoopbackBaseUrl,
   isAllowedExactOriginHeader,
+  isAllowedLoopbackHostHeader,
   isAllowedSecFetchSiteHeader,
   jsonResponse,
   parseCookieValue,
@@ -160,6 +161,7 @@ const JSON_MUTATION_ROUTES = new Set([
   "PATCH /api/privacy/settings",
   "PATCH /api/hub-controls",
   "POST /api/privacy/reset",
+  "POST /api/vaults/bindings",
 ]);
 
 /**
@@ -1268,6 +1270,33 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
       if (pathname === "/api/vaults/keys" && method === "GET") {
         const keys = await listVaultKeyNamesForPortal(homeDir);
         return jsonResponse({ keys }, 200);
+      }
+
+      if (pathname === "/api/vaults/bindings" && method === "POST") {
+        if (url.protocol !== "http:" || Number(url.port || "80") !== getPort() ||
+            !isAllowedLoopbackHostHeader(url.host)) {
+          throw new HansonError("FORBIDDEN", "Vault bindings must be configured from the local dashboard.");
+        }
+        const input = parseInput(z.object({
+          profileId: SafeIdentifierSchema,
+          origin: z.string().max(320),
+          vault: z.string().max(120),
+          key: z.string().max(128),
+        }).strict(), await readJsonBody(request));
+        const assertEligible = () => {
+          const profile = store.getProfile(input.profileId);
+          if (!profile) throw new HansonError("PROFILE_NOT_FOUND", "Select an existing profile.");
+          if (profile.isProtected) throw new HansonError("FORBIDDEN", "Bindings cannot be added to a protected profile.");
+        };
+        assertEligible();
+        const result = await bindScopedInfisicalKey(homeDir, input, undefined, assertEligible);
+        if (result.created) store.appendAudit({
+          profileId: input.profileId,
+          action: "admin.vault.binding.add",
+          decision: "allow",
+          reasonCode: "OK",
+        });
+        return jsonResponse(result, result.created ? 201 : 200);
       }
 
       if (pathname === "/api/challenges" && method === "GET") {

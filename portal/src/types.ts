@@ -48,6 +48,7 @@ export interface PortalVaultKeySummary {
   key: string;
   folder?: string;
   boundOrigins: string[];
+  canBind?: true;
 }
 
 export interface PortalUpdateSummary {
@@ -447,6 +448,12 @@ export interface PortalAdapter {
     nodeId?: string,
   ): Promise<void>;
   listVaultKeys?(): Promise<PortalVaultKeySummary[]>;
+  bindVaultKey?(input: {
+    profileId: string;
+    origin: string;
+    vault: string;
+    key: string;
+  }): Promise<{ bound: true; created: boolean }>;
   readonly mode: PortalMode;
   loadSnapshot(options?: { force?: boolean }): Promise<PortalSnapshot>;
   listPresets(): Promise<readonly CompanionPreset[]>;

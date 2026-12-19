@@ -47,7 +47,7 @@ import {
   jsonResponse,
   serveDashboardStatic,
 } from "./http.ts";
-import { createMcpHttpHandler, type McpHttpHandler } from "./mcp-http.ts";
+import { createMcpHttpHandler, isRelayCatalogListenRequest, type McpHttpHandler } from "./mcp-http.ts";
 import { IdleAutoUpdater } from "./idle-updater.ts";
 import { ProfileLifecycleGate, takeoverOptionsSchema, validateTakeoverOrigin } from "./takeover-guard.ts";
 import { IdleRssWatchdog } from "./watchdog.ts";
@@ -365,8 +365,8 @@ export class DaemonServer implements IDaemonServer {
       this.relayClient = new NodeRelayClient({
         config: this.relayConfig,
         onStatusChange: () => this.cloudSyncCoordinator?.nudgeSync(0),
-        dispatchLocalMcp: async (request) =>
-          this.trackInFlight(async () => {
+        dispatchLocalMcp: async (request) => {
+          const dispatch = async (): Promise<Response> => {
             if (!this.mcpHandler) {
               return jsonResponse(
                 { error: { code: "INTERNAL_ERROR", message: "MCP handler unavailable" } },
@@ -374,7 +374,11 @@ export class DaemonServer implements IDaemonServer {
               );
             }
             return this.mcpHandler.handleRequest(request, { trustedRelayOAuth: true });
-          }),
+          };
+          // A leased notification listener does not perform work or own a browser.
+          // Counting it as busy would make the idle watchdog and updater starvation-prone.
+          return isRelayCatalogListenRequest(request) ? dispatch() : this.trackInFlight(dispatch);
+        },
         dispatchTakeover: async (frame) =>
           this.trackInFlight(async () => {
             const { action, payload } = frame;

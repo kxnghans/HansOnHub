@@ -1,5 +1,6 @@
 import { CommandSetupActions } from "../components/CommandSetupActions";
 import { LocalProfiles } from "../components/LocalProfiles";
+import { VaultBindingForm } from "../components/VaultBindingForm";
 import { useRestoreAction } from "../components/useRestoreAction";
 import { useEffect, useState } from "react";
 import { LAUNCH_COMMAND } from "../data/catalog";
@@ -123,8 +124,8 @@ export function AccountView({
 
   const customDetectedVaults = (status.detectedVaults ?? []).filter((entry) => entry.custom);
 
-  const loadVaultKeysOnce = () => {
-    if (vaultKeysLoaded || !adapter.listVaultKeys) return;
+  const loadVaultKeys = (force = false) => {
+    if ((!force && vaultKeysLoaded) || !adapter.listVaultKeys || mode !== "local") return;
     setVaultKeysLoaded(true);
     void adapter.listVaultKeys().then((rows) => setVaultKeys(rows)).catch(() => {});
   };
@@ -504,7 +505,7 @@ export function AccountView({
         <details
           className="vault-custom-disclosure"
           onToggle={(e) => {
-            if (e.currentTarget.open) loadVaultKeysOnce();
+            if (e.currentTarget.open) loadVaultKeys(true);
           }}
         >
           <summary className="vault-row">
@@ -547,6 +548,14 @@ export function AccountView({
                 </div>
               ))}
             </div>
+          )}
+          {mode === "local" && localNodeId && adapter.bindVaultKey && (
+            <VaultBindingForm
+              keys={vaultKeys}
+              profiles={profiles.filter((profile) => profile.nodeId === localNodeId)}
+              bind={(input) => adapter.bindVaultKey!(input)}
+              onBound={() => loadVaultKeys(true)}
+            />
           )}
           {vaultKeys.length > 0 && (
             <div className="vault-keys-list">

@@ -158,7 +158,11 @@ export const RelayStatusSummarySchema = z.object({
 });
 export type RelayStatusSummary = z.infer<typeof RelayStatusSummarySchema>;
 
-export const RelayMcpMethodSchema = z.enum(["POST", "DELETE"]);
+export const RELAY_CATALOG_CAPABILITY_HEADER = "x-hansonhub-catalog-listen";
+export const RELAY_CATALOG_NOTIFY_SSE = 'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n';
+export const RELAY_CATALOG_IDLE_SSE = "retry: 2000\n: catalog unchanged\n\n";
+
+export const RelayMcpMethodSchema = z.enum(["POST", "DELETE", "GET"]);
 export type RelayMcpMethod = z.infer<typeof RelayMcpMethodSchema>;
 
 export const RelayMcpRequestFrameSchema = z.object({

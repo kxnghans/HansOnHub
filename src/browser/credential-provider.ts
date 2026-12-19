@@ -1,12 +1,12 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { z } from "zod";
-import { parseCanonicalOrigin, type DetectedVaultSummary, type VaultAccountDescriptor } from "../contracts";
+import { HansonError, parseCanonicalOrigin, type DetectedVaultSummary, type VaultAccountDescriptor } from "../contracts";
 
 const name = z.string().regex(/^[a-zA-Z0-9_-]+$/);
 const lookup = z.array(z.union([z.string().min(1), z.number().int().nonnegative()])).max(24);
@@ -277,6 +277,7 @@ const secretBindingSchema = z
     providers: z.array(name).min(1).max(8).optional(),
     secretKey: z.string().min(1).max(512).regex(/^[^-\s\0][^\r\n\0]*$/),
     selector: z.string().min(1).optional(),
+    requiresConfirmation: z.literal(true).optional(),
     projectId: z.string().uuid().optional(),
     environment: z.string().regex(/^[a-z0-9-]+$/).optional(),
     folder: z.string().startsWith("/").optional(),
@@ -1031,6 +1032,7 @@ function loadOriginBoundEntries(
         entry.environment,
         entry.folder,
         JSON.stringify(sources),
+        ...(entry.requiresConfirmation ? ["require_confirmation"] : []),
       ]);
 
       const descriptor: VaultAccountDescriptor = {
@@ -1040,6 +1042,7 @@ function loadOriginBoundEntries(
         username: null,
         origin: canonicalOrigin,
         kind: "secret",
+        ...(entry.requiresConfirmation ? { requires_confirmation: true } : {}),
       };
       results.push({
         descriptor,
@@ -1049,6 +1052,7 @@ function loadOriginBoundEntries(
         username: null,
         secretKey: entry.secretKey,
         selector: entry.selector,
+        ...(entry.requiresConfirmation ? { requiresConfirmation: true } : {}),
         sources,
       });
     }
@@ -1261,6 +1265,7 @@ export interface PortalVaultKeyDescriptor {
   key: string;
   folder?: string;
   boundOrigins: string[];
+  canBind?: true;
 }
 
 /**
@@ -1276,11 +1281,12 @@ export async function listVaultKeyNamesForPortal(home: string): Promise<PortalVa
     return [];
   }
 
-  const recordKey = (vault: string, key: string, origin?: string, folder?: string) => {
+  const recordKey = (vault: string, key: string, origin?: string, folder?: string, canBind?: true) => {
     const id = `${vault}\0${key}`;
     const existing = result.get(id);
     if (existing) {
       if (origin && !existing.boundOrigins.includes(origin)) existing.boundOrigins.push(origin);
+      if (canBind) existing.canBind = true;
       return;
     }
     result.set(id, {
@@ -1288,6 +1294,7 @@ export async function listVaultKeyNamesForPortal(home: string): Promise<PortalVa
       key,
       ...(folder ? { folder } : {}),
       boundOrigins: origin ? [origin] : [],
+      ...(canBind ? { canBind } : {}),
     });
   };
 
@@ -1313,11 +1320,96 @@ export async function listVaultKeyNamesForPortal(home: string): Promise<PortalVa
     if (infisicalEntry && infisicalEntry[1].kind === "cli") {
       const folderKeys = await listScopedInfisicalFolderKeys(infisicalEntry[1], data.infisicalScope);
       for (const key of folderKeys) {
-        recordKey(infisicalEntry[0], key, undefined, data.infisicalScope.folder);
+        if (!key.startsWith("-")) recordKey(infisicalEntry[0], key, undefined, data.infisicalScope.folder, true);
       }
     }
   }
   return Array.from(result.values());
+}
+
+/** Save an operator-picked Infisical reference, never a secret value or policy grant. */
+export async function bindScopedInfisicalKey(
+  home: string,
+  input: { profileId: string; origin: string; vault: string; key: string },
+  listKeys = listScopedInfisicalFolderKeys,
+  assertEligible: () => void = () => {},
+): Promise<{ bound: true; created: boolean }> {
+  const origin = parseCanonicalOrigin(input.origin);
+  if (!origin.startsWith("https://") || origin.includes("*") || (input.origin !== origin && input.origin !== origin + "/")) {
+    throw new HansonError("VALIDATION_ERROR", "Use the exact HTTPS origin (no path, credentials, or wildcard).");
+  }
+  if (!name.safeParse(input.profileId).success || !name.safeParse(input.vault).success ||
+      !SAFE_VAULT_KEY_NAME.test(input.key) || input.key.startsWith("-")) {
+    throw new HansonError("VALIDATION_ERROR", "Select an existing vault key name and profile.");
+  }
+  const configPath = path.join(home, "credential-providers.json");
+  function readConfig(): string {
+    try {
+      const stat = lstatSync(configPath);
+      if (stat.isFile() && stat.nlink === 1 && stat.size <= 1_048_576) return readFileSync(configPath, "utf8");
+    } catch { /* Return one generic error, never provider output or local paths. */ }
+    throw new HansonError("VALIDATION_ERROR", "Local vault configuration is missing or invalid.");
+  }
+  const original = readConfig();
+  let data: z.infer<typeof config>;
+  try {
+    data = config.parse(JSON.parse(original));
+  } catch {
+    throw new HansonError("VALIDATION_ERROR", "Local vault configuration is missing or invalid.");
+  }
+  const source = data.providers[input.vault];
+  const scope = data.infisicalScope;
+  if (!scope || !source || source.kind !== "cli" || !isInfisicalProvider(input.vault, source)) {
+    throw new HansonError("VALIDATION_ERROR", "Choose a configured local Infisical folder.");
+  }
+  const keys = await listKeys(source, scope);
+  if (!keys.includes(input.key)) {
+    throw new HansonError("VALIDATION_ERROR", "The key was not found in the configured folder. Check the device and refresh.");
+  }
+  assertEligible();
+  if (readConfig() !== original) {
+    throw new HansonError("VALIDATION_ERROR", "The vault configuration changed. Refresh before binding.");
+  }
+  const matches = (data.secrets ?? []).filter((entry) => {
+    const providers = entry.providers ?? (entry.provider ? [entry.provider] : (data.providerOrder ?? []));
+    if (entry.profile !== input.profileId || entry.secretKey !== input.key || !providers.includes(input.vault)) return false;
+    try { return parseCanonicalOrigin(entry.origin) === origin; } catch { return false; }
+  });
+  if (matches.length === 1 && matches.some((entry) => entry.provider === input.vault && !entry.providers &&
+    entry.projectId === scope.projectId && entry.environment === scope.environment &&
+    entry.folder === scope.folder && entry.requiresConfirmation === true)) {
+    return { bound: true, created: false };
+  }
+  if (matches.length > 0) {
+    throw new HansonError("VALIDATION_ERROR", "A local binding already exists for this key and origin. Review the device configuration.");
+  }
+  const next = config.parse({
+    ...data,
+    secrets: [...(data.secrets ?? []), {
+      profile: input.profileId,
+      origin,
+      provider: input.vault,
+      secretKey: input.key,
+      projectId: scope.projectId,
+      environment: scope.environment,
+      folder: scope.folder,
+      requiresConfirmation: true,
+    }],
+  });
+  const content = JSON.stringify(next, null, 2) + "\n";
+  if (Buffer.byteLength(content) > 1_048_576) {
+    throw new HansonError("VALIDATION_ERROR", "Local vault configuration is too large to update.");
+  }
+  const temp = path.join(home, ".credential-providers-" + randomUUID() + ".tmp");
+  try {
+    writeFileSync(temp, content, { flag: "wx", mode: 0o600 });
+    renameSync(temp, configPath);
+  } catch {
+    throw new HansonError("INTERNAL_ERROR", "Could not save the local vault binding.");
+  } finally {
+    try { rmSync(temp, { force: true }); } catch { /* Best-effort cleanup. */ }
+  }
+  return { bound: true, created: true };
 }
 
 /**

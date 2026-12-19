@@ -188,7 +188,7 @@ describe("relay contracts and config parsing", () => {
       RelayFrameSchema.safeParse({
         type: "mcp_request",
         id: "req-3",
-        method: "GET",
+        method: "HEAD",
         headers: {},
         bodyBase64: null,
       }).success
