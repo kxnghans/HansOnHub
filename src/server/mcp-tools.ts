@@ -960,7 +960,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     {
       title: "Request Policy Change",
       description:
-        "Request a site policy change. Operators may opt into temporary Ask grants for new HTTPS sites. Other changes require human review.",
+        "Request a site policy change. Operators can allowlist temporary Ask grants for new HTTPS sites. Other changes require human review.",
       inputSchema: RequestPolicyChangeInputSchema.shape,
     },
     async (args, extra) => {
