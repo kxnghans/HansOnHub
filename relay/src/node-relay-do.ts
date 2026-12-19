@@ -59,6 +59,7 @@ export interface RelayWorkerEnv {
   SUPABASE_SERVICE_ROLE_KEY?: string;
   RELAY_AUTH_SECRET?: string;
   RELAY_ALLOWED_NODE_ID?: string;
+  OAUTH_AUTHORIZATION_ENDPOINT?: string;
 }
 
 export interface RelayWebSocketPair {
