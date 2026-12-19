@@ -45,6 +45,7 @@ export interface RunInitOptions {
 
 export interface InitResult {
   daemonStarted: boolean;
+  startup?: string;
   port: number;
   profileId: string;
   client: ClientRecord;
@@ -308,7 +309,7 @@ export async function runInit(options: RunInitOptions): Promise<InitResult> {
     "3. Restart/reload your AI client and run list_profiles, navigate, and read_page.",
     `4. Open the local Dashboard (${onboarding.dashboardUrl}) to review policies, blocked origins, and approvals.`,
     cliInvocation.command === "npx"
-      ? "5. For startup at login, install the standalone or global CLI first, then run hansonhub service install."
+      ? `5. To enable startup at login explicitly: ${command} service install`
       : `5. Optional: keep your node online across terminal closes and reboots: ${command} service install`,
   ];
 
@@ -340,6 +341,8 @@ export function formatInitHuman(result: InitResult): string {
     `Client:     ${result.client.name} (${result.client.id})`,
     `Dashboard:  ${result.dashboardBootstrapUrl}`,
   ];
+
+  if (result.startup) lines.push(`Startup:    ${result.startup}`);
 
   if (result.grantedPolicy) {
     lines.push(

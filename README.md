@@ -57,6 +57,8 @@ hansonhub cloud status --json
 hansonhub relay status --json
 ```
 
+For startup at sign-in, recovery, and the difference between daemon stop and uninstall, see [Background daemon setup](guides/background-daemon.md).
+
 To build the standalone Windows executable instead of running with Bun, run `bun run build:exe`, then invoke `.\dist\hansonhub.exe up` or `.\dist\hansonhub.exe doctor --json`.
 
 Guest mode is the default. It makes no outbound network calls and triggers no OS keychain prompts. For remote MCP clients (Executor, Claude, Cursor, Codex, T3 Code), run `hansonhub login` once to pair your node through the Control Portal (`https://hansonhub.dev/portal/`). Hosted pairing stores a 30-day revocable node secret in your OS keychain (rotated automatically when fewer than 7 days remain while active) for relay and cloud sync rather than an operator session; operator tokens remain supported for manual setup. If the daemon is running, run `hansonhub stop` then `hansonhub up` to load the pairing. Point any OAuth 2.1 MCP client at `https://relay.hansonhub.dev/mcp` (a zero-retention relay bridge with rotating `refresh_token` grants while cookies stay on your machine), or expose your daemon over your own tunnel with `hansonhub up --tunnel tailscale | cloudflared | ngrok`. Optional Supabase, relay, and approval alert webhook settings live in `HANSONHUB_HOME/config.json` and your OS keychain (managed via `hansonhub config`, `hansonhub login`, or `hansonhub pair`) or via `HANSONHUB_*` environment variables in [.env.example](.env.example).

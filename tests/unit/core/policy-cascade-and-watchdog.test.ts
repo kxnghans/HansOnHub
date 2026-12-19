@@ -9,7 +9,7 @@ import {
 } from "../../../src/contracts/index";
 import { PolicyEvaluator } from "../../../src/core/policy";
 import { SqliteStateStore } from "../../../src/core/store";
-import { IdleRssWatchdog } from "../../../src/server/watchdog";
+import { IdleRssWatchdog, type IdleRssDiagnostic } from "../../../src/server/watchdog";
 
 describe("5-level deny-wins policy cascade, proposals, HH-31 sync, watchdog, and telemetry", () => {
   test("locked parent block overrides narrower child auto rule across all 5 levels", () => {
@@ -255,28 +255,59 @@ describe("5-level deny-wins policy cascade, proposals, HH-31 sync, watchdog, and
     }
   });
 
-  test("IdleRssWatchdog waits while busy and triggers cleanly once idle above 250 MB", async () => {
+  test("IdleRssWatchdog samples full memory once, only when idle at the threshold", async () => {
     let busy = true;
-    const rss = 300 * 1024 * 1024;
-    let triggeredWith = 0;
-
+    const thresholdBytes = 250 * 1024 * 1024;
+    let currentRss = thresholdBytes;
+    let memoryReads = 0;
+    const usage = {
+      rss: thresholdBytes + 120,
+      heapTotal: 64 * 1024 * 1024,
+      heapUsed: 32 * 1024 * 1024,
+      external: 8 * 1024 * 1024,
+      arrayBuffers: 2 * 1024 * 1024,
+    };
+    const events: Array<{ rssBytes: number; diagnostic: IdleRssDiagnostic }> = [];
     const watchdog = new IdleRssWatchdog({
-      thresholdBytes: 250 * 1024 * 1024,
-      getRssBytes: () => rss,
+      thresholdBytes,
+      getRssBytes: () => currentRss,
+      getMemoryUsage: () => {
+        memoryReads++;
+        return { ...usage, unwanted: "this field must never be retained" };
+      },
       isIdle: () => !busy,
-      onTrigger: (bytes) => {
-        triggeredWith = bytes;
+      onTrigger: (rssBytes, diagnostic) => {
+        events.push({ rssBytes, diagnostic });
       },
     });
 
     expect(await watchdog.checkOnce()).toBe(false);
-    expect(triggeredWith).toBe(0);
-
     busy = false;
-    expect(await watchdog.checkOnce()).toBe(true);
-    expect(triggeredWith).toBe(rss);
-    // Fires at most once per process lifecycle.
+    currentRss--;
     expect(await watchdog.checkOnce()).toBe(false);
+    expect(memoryReads).toBe(0);
+    expect(events).toEqual([]);
+
+    currentRss++;
+    expect(await watchdog.checkOnce()).toBe(true);
+    expect(await watchdog.checkOnce()).toBe(false);
+    expect(memoryReads).toBe(1);
+    expect(events).toEqual([{ rssBytes: thresholdBytes, diagnostic: { thresholdBytes, memoryUsage: usage } }]);
+  });
+
+  test("IdleRssWatchdog recovers even if full memory sampling fails", async () => {
+    const thresholdBytes = 250 * 1024 * 1024;
+    const events: IdleRssDiagnostic[] = [];
+    const watchdog = new IdleRssWatchdog({
+      thresholdBytes,
+      getRssBytes: () => thresholdBytes + 1,
+      getMemoryUsage: () => { throw new Error("sampling failed"); },
+      isIdle: () => true,
+      onTrigger: (_rss, diagnostic) => { events.push(diagnostic); },
+    });
+
+    expect(await watchdog.checkOnce()).toBe(true);
+    expect(events).toEqual([{ thresholdBytes, memoryUsage: null }]);
   });
 
   test("trackCliEvent makes zero calls in Guest Mode or opt-out and scrubs forbidden fields", async () => {

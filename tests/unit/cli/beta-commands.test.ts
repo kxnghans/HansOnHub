@@ -345,19 +345,19 @@ describe("hansonhub service --dry-run across win32, darwin, and linux", () => {
     const win = await checkPlatform("win32");
     expect(win.dryRun).toBe(true);
     expect(win.plan.manager).toBe("windows_task_scheduler");
-    expect(win.plan.serviceName).toBe("HansOnHubDaemon");
+    expect(win.plan.serviceName).toMatch(/^HansOnHubDaemon-[0-9a-f]{16}$/);
     expect(win.plan.content).toContain("<LogonTrigger>");
 
     const mac = await checkPlatform("darwin");
     expect(mac.dryRun).toBe(true);
     expect(mac.plan.manager).toBe("launchd");
-    expect(mac.plan.serviceName).toBe("com.hansonhub.daemon");
+    expect(mac.plan.serviceName).toMatch(/^com\.hansonhub\.daemon-[0-9a-f]{16}$/);
     expect(mac.plan.content).toContain("<string>Aqua</string>");
 
     const linux = await checkPlatform("linux");
     expect(linux.dryRun).toBe(true);
     expect(linux.plan.manager).toBe("systemd_user");
-    expect(linux.plan.serviceName).toBe("hansonhub.service");
+    expect(linux.plan.serviceName).toMatch(/^hansonhub-[0-9a-f]{16}\.service$/);
     expect(linux.plan.content).toContain("MemoryHigh=250M");
 
     // Verify dry-run never created definition files.
@@ -400,8 +400,7 @@ describe("hansonhub service --dry-run across win32, darwin, and linux", () => {
       spawnImpl: mockSpawn,
     });
     expect(winResult.installed).toBe(true);
-    expect(spawnCalls).toHaveLength(1);
-    expect(spawnCalls[0]?.cmd).toBe("schtasks");
+    expect(spawnCalls.map(({ cmd, args }) => [cmd, args[0]])).toEqual([["schtasks.exe", "/Query"], ["schtasks", "/Create"], ["schtasks", "/Run"]]);
 
     const writtenBytes = fs.readFileSync(winResult.plan.definitionPath);
     expect(writtenBytes[0]).toBe(0xff);
