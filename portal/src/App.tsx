@@ -1411,7 +1411,6 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                 onDecideSettingProposal={handleDecideSettingProposal}
                 onDecideBlockedOrigin={handleDecideBlockedOrigin}
                 onDecideApproval={handleDecideApproval}
-                onTogglePause={handleTogglePause}
                 onOpenAddSite={(profileKey) => setAddSite({ key: profileKey })}
                 onCreateLocalProfile={
                   adapter.createProfile

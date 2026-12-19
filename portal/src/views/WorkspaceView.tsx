@@ -112,7 +112,6 @@ interface WorkspaceViewProps {
     decision: "approved" | "denied",
     remember?: boolean
   ) => Promise<void>;
-  onTogglePause: () => void;
   onOpenAddSite: (profileKey: string) => void;
   onOpenAddRule?: () => void;
   onCreateLocalProfile?: (name: string) => Promise<void>;
@@ -231,7 +230,6 @@ export function WorkspaceView({
   onDecideSettingProposal,
   onDecideBlockedOrigin,
   onDecideApproval,
-  onTogglePause,
   onOpenAddSite,
   onCreateLocalProfile,
   onOpenConnectClient,
@@ -727,9 +725,6 @@ export function WorkspaceView({
       <div className="page-stack">
         <div className="page-head">
           <h1 className="page-title">Workspace &amp; Policies</h1>
-          <button type="button" className="btn-secondary btn-sm" aria-pressed={status.paused} disabled={busy} onClick={onTogglePause}>
-            {status.paused ? "Resume agents" : "Pause all"}
-          </button>
         </div>
         {notifications}
         {blockedSuggestions}
@@ -912,9 +907,6 @@ export function WorkspaceView({
     <div className="page-stack">
       <div className="page-head">
         <h1 className="page-title">Workspace &amp; Policies</h1>
-        <button type="button" className="btn-secondary btn-sm" aria-pressed={status.paused} disabled={busy} onClick={onTogglePause}>
-          {status.paused ? "Resume agents" : "Pause all"}
-        </button>
       </div>
       {notifications}
       {legacyFocusMatches.length > 1 && <p className="empty-inline">
