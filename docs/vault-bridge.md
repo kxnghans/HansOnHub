@@ -15,7 +15,15 @@ Built-in presets execute locally with `shell: false`, isolated environment varia
 - **Bitwarden (`bw`):** Local CLI with password (`bw get password`), TOTP (`bw get totp`), and categorical `bw status` health verification.
 - **KeePassXC (`keepassxc-cli`):** Local `.kdbx` database with optional key file and TOTP support.
 
-Run `hansonhub doctor --fix` to scaffold detected local CLIs non-destructively into `credential-providers.json`.
+Run `hansonhub doctor --fix` to scaffold detected local CLIs non-destructively into `credential-providers.json`, or use the built-in CLI helpers (zero raw secrets handled):
+
+```bash
+hansonhub vault status
+hansonhub vault connect infisical --project-id <uuid> --env dev --folder /browser
+hansonhub vault bind --profile default --origin https://example.com --key SITE_PASSWORD --kind login --username you@example.com
+```
+
+You can also configure Infisical CLI scope, Direct API credentials, and site login/secret bindings directly in the local Guest Console under **Account & Devices -> Password Vaults -> Infisical**.
 
 ### 2. Direct Local-Daemon HTTPS API (`kind: "infisical-api"`)
 

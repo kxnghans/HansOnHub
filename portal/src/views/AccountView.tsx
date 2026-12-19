@@ -480,8 +480,8 @@ export function AccountView({
                   <div className="vault-custom-form vault-copy">
                     <small>{mode === "cloud"
                       ? vault.id === "infisical"
-                        ? "On the device running HansOnHub, open Guest Console → Account & Devices → Password Vaults. Configure Direct API and bind sites there. Do not enter vault credentials in the hosted Portal."
-                        : "Set up and verify this provider in the Guest Console on its device."
+                        ? "On the device running HansOnHub, open Guest Console → Account & Devices → Password Vaults (or run hansonhub vault status) to configure Infisical and bind sites. Do not enter vault credentials in the hosted Portal."
+                        : "Set up and verify this provider in the local Guest Console or via hansonhub vault status on its device."
                       : !deviceVerified
                         ? "Device settings are unavailable. Reconnect the local daemon first."
                         : detectedEntry?.state === "locked"
@@ -506,6 +506,7 @@ export function AccountView({
                     {mode === "local" && vault.id === "infisical" && adapter.configureInfisicalApi && (
                       <InfisicalApiForm
                         configure={(input) => adapter.configureInfisicalApi!(input)}
+                        configureCli={adapter.configureInfisicalCli}
                         onConfigured={() => {
                           void verifyVault();
                           loadVaultKeys(true);

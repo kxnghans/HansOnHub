@@ -14,6 +14,12 @@ import {
   resolveCloudConfig,
 } from "../cloud/index.ts";
 import {
+  bindVaultEntryForCli,
+  configureInfisicalCliScope,
+  inspectVaultHealth,
+  verifyVaultHealth,
+} from "../browser/credential-provider.ts";
+import {
   HANSON_DEFAULT_HOST,
   HANSON_DEFAULT_PORT,
   HansonError,
@@ -21,6 +27,7 @@ import {
   createDisabledRelayStatus,
   getAdminTokenPath,
   getDaemonStatePath,
+  getDbPath,
   parseRelayConfig,
   resolveHansonHome,
   resolveHansonPort,
@@ -29,6 +36,7 @@ import {
   type RelayStatusSummary,
 } from "../contracts/index.ts";
 import {
+  SqliteStateStore,
   getConfigPath,
   isSecretConfigKey,
   mergeConfigIntoEnv,
@@ -1210,6 +1218,90 @@ export async function runCliCommand(
       }
       writeOut(parsed.json ? formatJson(result) : formatInitHuman(result));
       return 0;
+    }
+
+    case "vault": {
+      switch (parsed.subcommand) {
+        case "status": {
+          const vaults = await verifyVaultHealth(homeDir, inspectVaultHealth(homeDir));
+          if (parsed.json) {
+            writeOut(formatJson({ vaults }));
+          } else {
+            const lines = ["Local Password Vaults:"];
+            for (const v of vaults) {
+              const verification = v.verification ?? "unverified";
+              const count = typeof v.mappedCount === "number" ? `, ${v.mappedCount} bound` : "";
+              lines.push(`  - ${v.label} (${v.id}): ${v.state} [${verification}${count}]${v.setupHint ? ` — ${v.setupHint}` : ""}`);
+            }
+            writeOut(lines.join("\n"));
+          }
+          return 0;
+        }
+        case "connect": {
+          const result = configureInfisicalCliScope(homeDir, {
+            projectId: parsed.projectId,
+            environment: parsed.environment,
+            folder: parsed.folder,
+          });
+          const verified = await verifyVaultHealth(homeDir, inspectVaultHealth(homeDir));
+          const inf = verified.find((v) => v.id === "infisical");
+          const payload = {
+            ...result,
+            provider: "infisical",
+            state: inf?.state ?? "needs_setup",
+            verification: inf?.verification ?? "unverified",
+            ...(inf?.setupHint ? { setupHint: inf.setupHint } : {}),
+          };
+          writeOut(
+            parsed.json
+              ? formatJson(payload)
+              : `Connected local Infisical CLI (${result.folder}) — status: ${payload.state} [${payload.verification}]${payload.setupHint ? ` (${payload.setupHint})` : ""}`,
+          );
+          return 0;
+        }
+        case "bind": {
+          const assertEligible = () => {
+            const dbPath = getDbPath(homeDir);
+            if (!fs.existsSync(dbPath)) {
+              throw new HansonError("PROFILE_NOT_FOUND", `Profile "${parsed.profileId}" not found. Run hansonhub init --auto first.`);
+            }
+            const store = new SqliteStateStore(dbPath);
+            try {
+              const profile = store.getProfile(parsed.profileId);
+              if (!profile) {
+                throw new HansonError("PROFILE_NOT_FOUND", `Profile "${parsed.profileId}" not found.`);
+              }
+              if (profile.isProtected) {
+                throw new HansonError("FORBIDDEN", `Profile "${parsed.profileId}" is protected and cannot accept vault bindings.`);
+              }
+            } finally {
+              store.close();
+            }
+          };
+          const result = await bindVaultEntryForCli(
+            homeDir,
+            {
+              profileId: parsed.profileId,
+              origin: parsed.origin,
+              key: parsed.key,
+              ...(parsed.kind ? { kind: parsed.kind } : {}),
+              ...(parsed.username ? { username: parsed.username } : {}),
+              ...(parsed.label ? { label: parsed.label } : {}),
+              ...(parsed.vault ? { vault: parsed.vault } : {}),
+            },
+            assertEligible,
+          );
+          writeOut(
+            parsed.json
+              ? formatJson(result)
+              : result.created
+                ? `Bound ${result.kind} "${parsed.key}" (${result.vault}) -> ${result.origin} on profile "${parsed.profileId}".`
+                : `Binding already exists for "${parsed.key}" (${result.vault}) -> ${result.origin} on profile "${parsed.profileId}".`,
+          );
+          return 0;
+        }
+      }
+      break;
     }
 
     case "service": {

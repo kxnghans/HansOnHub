@@ -2,17 +2,21 @@ import { useState, type FormEvent } from "react";
 import type { PortalAdapter } from "../types";
 
 /**
- * Operator-only local form for Direct Local-Daemon Infisical HTTPS API setup.
- * Credentials are posted strictly to loopback and stored in the OS Keychain; zero cloud custody.
+ * Operator-only local form for Infisical setup on this device.
+ * Supports either Local CLI scope (reusing an existing `infisical login` session with zero tokens)
+ * or Direct Local-Daemon HTTPS API stored strictly in the OS Keychain; zero cloud custody.
  */
 export function InfisicalApiForm({
   configure,
+  configureCli,
   onConfigured,
 }: {
   configure: NonNullable<PortalAdapter["configureInfisicalApi"]>;
+  configureCli?: PortalAdapter["configureInfisicalCli"];
   onConfigured: () => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [setupMode, setSetupMode] = useState<"cli" | "api">(configureCli ? "cli" : "api");
   const [authMode, setAuthMode] = useState<"token" | "universal_auth">("token");
   const [apiUrl, setApiUrl] = useState("https://app.infisical.com");
   const [projectId, setProjectId] = useState("");
@@ -34,7 +38,7 @@ export function InfisicalApiForm({
   if (!open) {
     return (
       <button type="button" className="btn-secondary btn-sm" onClick={() => setOpen(true)}>
-        Configure Direct API (no CLI)
+        {configureCli ? "Configure Infisical" : "Configure Direct API (no CLI)"}
       </button>
     );
   }
@@ -45,20 +49,34 @@ export function InfisicalApiForm({
     setStatus("");
     setSaving(true);
     try {
-      const res = await configure({
-        apiUrl: apiUrl.trim() || "https://app.infisical.com",
-        projectId: projectId.trim(),
-        environment: environment.trim(),
-        folder: folder.trim() || "/browser",
-        authMode,
-        ...(authMode === "token"
-          ? { token: token.trim() }
-          : { clientId: clientId.trim(), clientSecret: clientSecret.trim() }),
-      });
-      setStatus(`Saved Direct API (${res.folder}) to OS Keychain.`);
-      onConfigured();
+      if (setupMode === "cli" && configureCli) {
+        const res = await configureCli({
+          projectId: projectId.trim(),
+          environment: environment.trim(),
+          folder: folder.trim() || "/browser",
+        });
+        setStatus(`Saved Infisical CLI scope (${res.folder}) on this device.`);
+        onConfigured();
+      } else {
+        const res = await configure({
+          apiUrl: apiUrl.trim() || "https://app.infisical.com",
+          projectId: projectId.trim(),
+          environment: environment.trim(),
+          folder: folder.trim() || "/browser",
+          authMode,
+          ...(authMode === "token"
+            ? { token: token.trim() }
+            : { clientId: clientId.trim(), clientSecret: clientSecret.trim() }),
+        });
+        setStatus(`Saved Direct API (${res.folder}) to OS Keychain.`);
+        onConfigured();
+      }
     } catch {
-      setError("Could not save locally. Check the API URL, project, credentials, and that the OS Keychain is available and unlocked.");
+      setError(
+        setupMode === "cli"
+          ? "Could not save CLI scope. Check that infisical CLI is installed, signed in, and the Project ID is a valid UUID."
+          : "Could not save locally. Check the API URL, project, credentials, and that the OS Keychain is available and unlocked.",
+      );
     } finally {
       clearCredentials();
       setSaving(false);
@@ -67,27 +85,54 @@ export function InfisicalApiForm({
 
   return (
     <form className="vault-custom-form" onSubmit={(e) => void submit(e)}>
-      <strong>Direct Local-Daemon Infisical API</strong>
-      <p className="card-sub">Stored in this device’s OS Keychain. Never sent to HansOnHub Cloud.</p>
-      <label className="vault-copy">
-        Auth mode
-        <select
-          className="select-input"
-          value={authMode}
-          onChange={(e) => {
-            clearCredentials();
-            setAuthMode(e.target.value as "token" | "universal_auth");
-          }}
-          disabled={saving}
-        >
-          <option value="token">Read-only token</option>
-          <option value="universal_auth">Machine Identity (Universal Auth)</option>
-        </select>
-      </label>
-      <label className="vault-copy">
-        API URL
-        <input className="text-input" type="url" value={apiUrl} onChange={(e) => setApiUrl(e.target.value)} required disabled={saving} />
-      </label>
+      <strong>{setupMode === "cli" ? "Local Infisical CLI Scope" : "Direct Local-Daemon Infisical API"}</strong>
+      <p className="card-sub">
+        {setupMode === "cli"
+          ? "Uses your local infisical login session. No tokens stored or sent to HansOnHub Cloud."
+          : "Stored in this device’s OS Keychain. Never sent to HansOnHub Cloud."}
+      </p>
+      {configureCli && (
+        <label className="vault-copy">
+          Connection method
+          <select
+            className="select-input"
+            value={setupMode}
+            onChange={(e) => {
+              clearCredentials();
+              setError("");
+              setStatus("");
+              setSetupMode(e.target.value as "cli" | "api");
+            }}
+            disabled={saving}
+          >
+            <option value="cli">Local CLI (infisical login)</option>
+            <option value="api">Direct API (OS Keychain, no CLI)</option>
+          </select>
+        </label>
+      )}
+      {setupMode === "api" && (
+        <>
+          <label className="vault-copy">
+            Auth mode
+            <select
+              className="select-input"
+              value={authMode}
+              onChange={(e) => {
+                clearCredentials();
+                setAuthMode(e.target.value as "token" | "universal_auth");
+              }}
+              disabled={saving}
+            >
+              <option value="token">Read-only token</option>
+              <option value="universal_auth">Machine Identity (Universal Auth)</option>
+            </select>
+          </label>
+          <label className="vault-copy">
+            API URL
+            <input className="text-input" type="url" value={apiUrl} onChange={(e) => setApiUrl(e.target.value)} required disabled={saving} />
+          </label>
+        </>
+      )}
       <label className="vault-copy">
         Project ID (UUID)
         <input className="text-input" value={projectId} onChange={(e) => setProjectId(e.target.value)} placeholder="11111111-1111-4111-8111-111111111111" required disabled={saving} />
@@ -100,7 +145,7 @@ export function InfisicalApiForm({
         Folder
         <input className="text-input" value={folder} onChange={(e) => setFolder(e.target.value)} placeholder="/browser" required disabled={saving} />
       </label>
-      {authMode === "token" ? (
+      {setupMode === "api" && (authMode === "token" ? (
         <label className="vault-copy">
           Read-only token
           <input className="text-input" type="password" value={token} onChange={(e) => setToken(e.target.value)} required disabled={saving} autoComplete="off" />
@@ -116,10 +161,10 @@ export function InfisicalApiForm({
             <input className="text-input" type="password" value={clientSecret} onChange={(e) => setClientSecret(e.target.value)} required disabled={saving} autoComplete="off" />
           </label>
         </>
-      )}
+      ))}
       <div className="row-actions">
         <button type="submit" className="btn-primary btn-sm" disabled={saving}>
-          {saving ? "Saving…" : "Save to Keychain"}
+          {saving ? "Saving…" : setupMode === "cli" ? "Save CLI Scope" : "Save to Keychain"}
         </button>
         <button type="button" className="btn-secondary btn-sm" onClick={() => {
           clearCredentials();

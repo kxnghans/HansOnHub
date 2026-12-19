@@ -456,7 +456,15 @@ export interface PortalAdapter {
     origin: string;
     vault: string;
     key: string;
+    kind?: "secret" | "login";
+    username?: string;
+    label?: string;
   }): Promise<{ bound: true; created: boolean }>;
+  configureInfisicalCli?(input: {
+    projectId: string;
+    environment: string;
+    folder?: string;
+  }): Promise<{ configured: true; folder: string }>;
   configureInfisicalApi?(input: {
     apiUrl?: string;
     projectId: string;

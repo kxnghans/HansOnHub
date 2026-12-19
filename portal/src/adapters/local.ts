@@ -159,8 +159,27 @@ export class LocalDaemonAdapter implements PortalAdapter {
     }
   }
 
-  public async bindVaultKey(input: { profileId: string; origin: string; vault: string; key: string }) {
+  public async bindVaultKey(input: {
+    profileId: string;
+    origin: string;
+    vault: string;
+    key: string;
+    kind?: "secret" | "login";
+    username?: string;
+    label?: string;
+  }) {
     return localFetch<{ bound: true; created: boolean }>("/api/vaults/bindings", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  public async configureInfisicalCli(input: {
+    projectId: string;
+    environment: string;
+    folder?: string;
+  }) {
+    return localFetch<{ configured: true; folder: string }>("/api/vaults/infisical-cli", {
       method: "POST",
       body: JSON.stringify(input),
     });

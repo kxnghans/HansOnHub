@@ -5,6 +5,7 @@ import { TakeoverInputEventSchema } from "../browser/takeover-session";
 import {
   bindScopedInfisicalKey,
   configureInfisicalApiProvider,
+  configureInfisicalCliScope,
   inspectVaultHealth,
   listVaultKeyNamesForPortal,
 } from "../browser/credential-provider";
@@ -169,6 +170,7 @@ const JSON_MUTATION_ROUTES = new Set([
   "POST /api/privacy/reset",
   "POST /api/vaults/bindings",
   "POST /api/vaults/infisical-api",
+  "POST /api/vaults/infisical-cli",
 ]);
 
 /**
@@ -1290,6 +1292,9 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           origin: z.string().max(320),
           vault: z.string().max(120),
           key: z.string().max(128),
+          kind: z.enum(["secret", "login"]).optional(),
+          username: z.string().trim().min(1).max(160).optional(),
+          label: z.string().trim().min(1).max(120).optional(),
         }).strict(), await readJsonBody(request));
         const assertEligible = () => {
           const profile = store.getProfile(input.profileId);
@@ -1305,6 +1310,25 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           reasonCode: "OK",
         });
         return jsonResponse(result, result.created ? 201 : 200);
+      }
+
+      if (pathname === "/api/vaults/infisical-cli" && method === "POST") {
+        if (url.protocol !== "http:" || Number(url.port || "80") !== getPort() ||
+            !isAllowedLoopbackHostHeader(url.host)) {
+          throw new HansonError("FORBIDDEN", "Infisical CLI scope must be configured from the local dashboard.");
+        }
+        const input = parseInput(z.object({
+          projectId: z.string().uuid(),
+          environment: z.string().regex(/^[a-z0-9-]+$/).max(64),
+          folder: z.string().startsWith("/").max(128).optional(),
+        }).strict(), await readJsonBody(request));
+        const result = configureInfisicalCliScope(homeDir, input);
+        store.appendAudit({
+          action: "admin.vault.infisical_cli.configure",
+          decision: "allow",
+          reasonCode: "OK",
+        });
+        return jsonResponse(result, 200);
       }
 
       if (pathname === "/api/vaults/infisical-api" && method === "POST") {
