@@ -768,6 +768,29 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       const url = new URL(request.url);
       const method = request.method.toUpperCase();
 
+      if (url.pathname === "/") {
+        if (method !== "GET" && method !== "HEAD") {
+          return jsonSecurityResponse(
+            { error: { code: "METHOD_NOT_ALLOWED", message: "GET required for /" } },
+            405,
+            { Allow: "GET, HEAD" }
+          );
+        }
+        return jsonSecurityResponse(
+          {
+            ok: true,
+            service: "hansonhub-relay",
+            product: "HansOnHub",
+            category: "Developer Tools",
+            homepage: "https://hansonhub.dev",
+            docs: "https://hansonhub.dev/docs",
+            health: "/health",
+          },
+          200,
+          { "Access-Control-Allow-Origin": "*" }
+        );
+      }
+
       if (url.pathname === "/health") {
         if (method !== "GET") {
           return jsonSecurityResponse(
