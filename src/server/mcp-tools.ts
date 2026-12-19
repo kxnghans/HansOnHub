@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -8,6 +11,7 @@ import { downloadStatus } from "../browser/download-jobs";
 import { summarizeNodeHealth } from "./node-health";
 import { elicitPolicyDecision } from "./policy-elicitation";
 import { resolveControls } from "../contracts/controls";
+import { redactSensitiveValue } from "../core/redaction";
 import { listVaultAccountsAsync } from "../browser/credential-provider";
 import { resolveViewportSpec } from "../browser/page-ops";
 import packageJson from "../../package.json";
@@ -520,14 +524,16 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
 
         const nodeHealth = summarizeNodeHealth(getDiagnosticsContext?.(), store.listAudit(25));
         const recovery = store.recovery?.state(args.profileId);
-        const unresolvedPending = store.recovery?.unresolved(args.profileId) ?? null;
+        const unknownOutcomeAdvisory = store.recovery?.advisory?.(args.profileId) ?? null;
         const takeoverUrl = portalUrl("takeover",args.profileId);
-        if (recovery?.paused || unresolvedPending) return jsonTextResult({
-          runtimeStateReason: unresolvedPending ? "pending" : "paused", canRequestAccess:false,
-          status:unresolvedPending ? "UNKNOWN_OUTCOME" : "waiting_for_login", takeoverUrl,
-          resumeUrl:takeoverUrl, retry:false, nodeHealth
+        if (recovery?.paused) return jsonTextResult({
+          runtimeStateReason: "paused", canRequestAccess:false,
+          status:"waiting_for_login", takeoverUrl,
+          resumeUrl:takeoverUrl, retry:false, nodeHealth,
+          ...(unknownOutcomeAdvisory ? { unknownOutcomeAdvisory } : {}),
         });
         const status = await browser.sessionStatus(clientId, args.profileId, args.origin);
+        const blockingTabs = await browser.listBlockingTabs?.(clientId, args.profileId).catch(() => []) ?? [];
         const auditedOrigin = status.activeOrigin ?? originHint;
 
         store.appendAudit({
@@ -539,7 +545,14 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           reasonCode: status.status.toUpperCase(),
         });
 
-        return jsonTextResult({...status, ...await diagnostics(args.profileId,status.status),takeoverUrl,nodeHealth});
+        return jsonTextResult({
+          ...status,
+          ...await diagnostics(args.profileId,status.status),
+          takeoverUrl,
+          nodeHealth,
+          ...(unknownOutcomeAdvisory ? { unknownOutcomeAdvisory } : {}),
+          ...(blockingTabs.length > 0 ? { blockingTabs } : {}),
+        });
       } catch (err) {
         return handleToolError({
           err,
@@ -838,8 +851,13 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           redact: args.redact,
         };
 
-        if (store.recovery?.unresolved(args.profileId)) throw new HansonError("UNKNOWN_OUTCOME",
-          "Review the prior write before retrying.",{resumeUrl:portalUrl("takeover",args.profileId)});
+        // Operator takeover pause blocks writes; interrupted-write UNKNOWN_OUTCOME is advisory only
+        // so agents can inspect live page state and proceed under normal Submit & delete governance.
+        if (store.recovery?.state(args.profileId).paused) {
+          throw new HansonError("PROFILE_PAUSED", "Profile is paused for operator takeover.", {
+            resumeUrl: portalUrl("takeover", args.profileId),
+          });
+        }
         const result = await browser.interact(
           clientId,
           args.profileId,
@@ -1367,6 +1385,10 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           throw new HansonError("VALIDATION_ERROR", "profile is required");
         }
         const { profile } = assertProfileVisible(targetProfile, false);
+        const effControls = store.controls ? resolveControls(store.controls.read().controls, { profileId: profile.id, clientId }) : null;
+        if (effControls?.systemManagement === "block") {
+          throw new HansonError("FEATURE_DISABLED", "System management actions are blocked for this scope.");
+        }
         if (!browser.restartProfileForClient) {
           throw new HansonError("INTERNAL_ERROR", "Profile restart is unavailable on this runtime");
         }
@@ -1691,6 +1713,90 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           clientId,
           profileId: null,
           action: "mcp.submit_otp",
+          origin: null,
+        });
+      }
+    }
+  ));
+
+  // Always-on read-only daemon logs & node health diagnostics (strictly HansOnHub internals:
+  // zero page DOM, zero cookies, zero secrets; redacted before leaving the local daemon).
+  catalog.set("read_daemon_logs", server.registerTool(
+    "read_daemon_logs",
+    {
+      title: "Read Daemon Logs",
+      description:
+        "Read sanitized HansOnHub daemon/service log lines and node health diagnostics (always on, read-only; never includes page DOM, cookies, or secrets).",
+      inputSchema: {
+        lines: z.number().int().min(1).max(200).optional(),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async (args) => {
+      try {
+        assertActiveClient();
+        const maxLines =
+          typeof args.lines === "number" && Number.isFinite(args.lines)
+            ? Math.max(1, Math.min(200, Math.floor(args.lines)))
+            : 50;
+        const diag = getDiagnosticsContext?.() ?? null;
+        const nodeHealth = summarizeNodeHealth(diag ?? undefined, store.listAudit(25));
+        let logLines: string[] = [];
+        if (options.homeDir) {
+          const logPath = path.join(options.homeDir, "logs", "daemon.log");
+          try {
+            if (fs.existsSync(logPath)) {
+              const stat = fs.statSync(logPath);
+              const readBytes = Math.min(stat.size, 65_536);
+              const fd = fs.openSync(logPath, "r");
+              try {
+                const buf = Buffer.alloc(readBytes);
+                fs.readSync(fd, buf, 0, readBytes, Math.max(0, stat.size - readBytes));
+                const rawLines = buf.toString("utf8").split(/\r?\n/).filter((line) => line.trim().length > 0);
+                const userHome = os.homedir();
+                logLines = rawLines.slice(-maxLines).map((line) => {
+                  const redacted = redactSensitiveValue(line);
+                  let text = typeof redacted === "string" ? redacted : String(redacted);
+                  if (options.homeDir) text = text.replaceAll(options.homeDir, "<HANSONHUB_HOME>");
+                  if (userHome) text = text.replaceAll(userHome, "<USER_HOME>");
+                  return text.slice(0, 400);
+                });
+              } finally {
+                fs.closeSync(fd);
+              }
+            }
+          } catch {
+            // Unavailable log file still returns structured node health.
+          }
+        }
+        const mem = process.memoryUsage();
+        store.appendAudit({
+          clientId,
+          profileId: null,
+          action: "mcp.read_daemon_logs",
+          origin: null,
+          decision: "allow",
+          reasonCode: "OK",
+        });
+        return jsonTextResult({
+          version: MCP_SERVER_VERSION,
+          startedAt: diag?.startedAt ?? null,
+          nodeHealth,
+          memoryMb: {
+            rss: Math.round((mem.rss / 1_048_576) * 10) / 10,
+            heapUsed: Math.round((mem.heapUsed / 1_048_576) * 10) / 10,
+            heapTotal: Math.round((mem.heapTotal / 1_048_576) * 10) / 10,
+          },
+          lineCount: logLines.length,
+          lines: logLines,
+        });
+      } catch (err) {
+        return handleToolError({
+          err,
+          store,
+          clientId,
+          profileId: null,
+          action: "mcp.read_daemon_logs",
           origin: null,
         });
       }

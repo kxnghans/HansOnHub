@@ -44,7 +44,11 @@ import {
 } from "../contracts";
 import { discoverBrowser as discoverLocalBrowser } from "./discovery";
 import { BlockedOriginTracker } from "./interceptor";
-import { describeBrowserInternalPage, restartBlockerHint } from "./internal-page-hints";
+import {
+  classifyInternalChromePolicy,
+  describeBrowserInternalPage,
+  restartBlockerHint,
+} from "./internal-page-hints";
 import { getPageTargetId, ProfileBrowserLauncher, type AttachedBrowserHandle } from "./launcher";
 import {
   captureLazyReviewScreenshot,
@@ -776,27 +780,79 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           };
         }
         const tab = await this.requireExistingClientTab(clientId, safeId);
+        // Execute parallel isolated-tab sign-in when approved accounts target distinct origins
+        // (or distinct multi-account paths); fall back to safe sequential execution on shared URLs.
+        const distinctOrigins = new Set(resolvedFanOut.map((b) => b.origin));
+        const runParallel = distinctOrigins.size === resolvedFanOut.length && resolvedFanOut.length > 1;
         const results: Array<{ account_handle: string; status: AgentAuthBlockerPayload["status"]; summary: string }> = [];
-        for (const binding of resolvedFanOut) {
-          const single = await executeHeuristicSignIn({
-            page: tab.page,
-            binding,
-            expectedOrigin: binding.origin,
-            takeoverUrl,
-            clientId,
-            profileId: safeId,
-            challenges: this.authChallenges,
-            circuitBreaker: this.signInBreaker,
-          });
-          if (single.status === "signed_in") {
-            this.keepAlive.markSignedIn(safeId, binding.origin);
-            this.authChallenges.clearPassiveByOrigin(safeId, binding.origin);
+
+        if (runParallel) {
+          const context = tab.page.context();
+          const settled = await Promise.allSettled(
+            resolvedFanOut.map(async (binding, index) => {
+              const targetPage = index === 0 ? tab.page : await context.newPage();
+              try {
+                const single = await executeHeuristicSignIn({
+                  page: targetPage,
+                  binding,
+                  expectedOrigin: binding.origin,
+                  takeoverUrl,
+                  clientId,
+                  profileId: safeId,
+                  challenges: this.authChallenges,
+                  circuitBreaker: this.signInBreaker,
+                });
+                if (single.status === "signed_in") {
+                  this.keepAlive.markSignedIn(safeId, binding.origin);
+                  this.authChallenges.clearPassiveByOrigin(safeId, binding.origin);
+                }
+                return {
+                  account_handle: binding.descriptor.account_handle,
+                  status: single.status,
+                  summary: single.summary,
+                };
+              } finally {
+                if (index > 0 && !targetPage.isClosed()) {
+                  await targetPage.close().catch(() => {});
+                }
+              }
+            }),
+          );
+          for (let i = 0; i < settled.length; i += 1) {
+            const outcome = settled[i]!;
+            const handle = resolvedFanOut[i]!.descriptor.account_handle;
+            if (outcome.status === "fulfilled") {
+              results.push(outcome.value);
+            } else {
+              results.push({
+                account_handle: handle,
+                status: "blocked",
+                summary: "Sign-in could not complete in isolated account tab.",
+              });
+            }
           }
-          results.push({
-            account_handle: binding.descriptor.account_handle,
-            status: single.status,
-            summary: single.summary,
-          });
+        } else {
+          for (const binding of resolvedFanOut) {
+            const single = await executeHeuristicSignIn({
+              page: tab.page,
+              binding,
+              expectedOrigin: binding.origin,
+              takeoverUrl,
+              clientId,
+              profileId: safeId,
+              challenges: this.authChallenges,
+              circuitBreaker: this.signInBreaker,
+            });
+            if (single.status === "signed_in") {
+              this.keepAlive.markSignedIn(safeId, binding.origin);
+              this.authChallenges.clearPassiveByOrigin(safeId, binding.origin);
+            }
+            results.push({
+              account_handle: binding.descriptor.account_handle,
+              status: single.status,
+              summary: single.summary,
+            });
+          }
         }
         const allOk = results.every((r) => r.status === "signed_in");
         return {
@@ -1671,6 +1727,13 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return headlessPref ? "auto" : "off";
   }
 
+  /** Return sanitized blocking-tab diagnostics for `session_status` and `TAB_OWNERSHIP_VIOLATION`. */
+  public async listBlockingTabs(clientId: string, profileId: string) {
+    const safeId = assertSafeProfileId(profileId);
+    const handle = this.launcher.getAttachedHandle(safeId);
+    return this.tabs.describeBlockingTabs(safeId, clientId, handle?.context.pages());
+  }
+
   /**
    * Policy-guarded agentic profile browser restart/visibility switch (`headed` | `headless` | `restart` | `stop`).
    * Succeeds ONLY when this client is the sole active holder (no other client tabs/queues, no operator tabs/popups)
@@ -1712,34 +1775,53 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
 
       const handle = this.launcher.getAttachedHandle(safeId);
+      const restartControlsSnapshot = this.store?.controls?.read().controls;
+      const effectiveControls = restartControlsSnapshot
+        ? resolveControls(restartControlsSnapshot, { profileId: safeId, clientId })
+        : null;
 
       // Enforce sole-ownership: never disrupt another client, queued work, or an operator's manual tab/popup.
       if (this.tabs.hasOtherActiveClients(safeId, clientId)) {
+        const blockingTabs = await this.tabs.describeBlockingTabs(safeId, clientId, handle?.context.pages());
         throw new HansonError(
           "TAB_OWNERSHIP_VIOLATION",
           "Another MCP client currently holds an active tab on this profile.",
+          { blockingTabCount: blockingTabs.length, blockingTabs: JSON.stringify(blockingTabs) },
         );
       }
       const ownQueueKey = `${safeId}:${clientId}`;
       for (const key of this.opQueues.keys()) {
         if (key.startsWith(`${safeId}:`) && key !== ownQueueKey) {
+          const blockingTabs = await this.tabs.describeBlockingTabs(safeId, clientId, handle?.context.pages());
           throw new HansonError(
             "TAB_OWNERSHIP_VIOLATION",
             "Another client operation is currently queued on this profile.",
+            { blockingTabCount: blockingTabs.length, blockingTabs: JSON.stringify(blockingTabs) },
           );
         }
       }
       if (handle) {
         const ownTab = this.tabs.getExistingTab(safeId, clientId);
+        // When policy permits non-sensitive internal pages (`internalPages === "allow"`),
+        // close harmless browser onboarding/error tabs automatically (never touch sensitive internals).
+        if (effectiveControls?.internalPages === "allow") {
+          for (const page of handle.context.pages()) {
+            if (page.isClosed() || page === ownTab?.page) continue;
+            if (classifyInternalChromePolicy(page.url()) === "non_sensitive") {
+              await page.close().catch(() => {});
+            }
+          }
+        }
         const blockerType = restartBlockerHint(handle.context.pages(), ownTab?.page, handle.startupPage);
         if (blockerType) {
+          const blockingTabs = await this.tabs.describeBlockingTabs(safeId, clientId, handle.context.pages());
           const blockerLabel = blockerType === "operator_tab_or_popup"
             ? "An operator tab or extra popup"
             : describeBrowserInternalPage(blockerType);
           throw new HansonError(
             "TAB_OWNERSHIP_VIOLATION",
             `${blockerLabel} is open in this profile. Ask the operator to review it before restarting.`,
-            { blockerType },
+            { blockerType, blockingTabCount: blockingTabs.length, blockingTabs: JSON.stringify(blockingTabs) },
           );
         }
       }

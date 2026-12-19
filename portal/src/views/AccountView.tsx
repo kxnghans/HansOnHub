@@ -1,4 +1,5 @@
 import { CommandSetupActions } from "../components/CommandSetupActions";
+import { InfisicalApiForm } from "../components/InfisicalApiForm";
 import { LocalProfiles } from "../components/LocalProfiles";
 import { VaultBindingForm } from "../components/VaultBindingForm";
 import { useRestoreAction } from "../components/useRestoreAction";
@@ -467,7 +468,11 @@ export function AccountView({
                     aria-expanded={openVault === vault.id}
                     aria-controls={detailId}
                     aria-label={action + " " + vault.name}
-                    onClick={() => setOpenVault(openVault === vault.id ? null : vault.id)}
+                    onClick={() => {
+                      const nextOpen = openVault === vault.id ? null : vault.id;
+                      setOpenVault(nextOpen);
+                      if (nextOpen === "infisical") loadVaultKeys(true);
+                    }}
                   >{action}</button>
                 </div>
                 </div>
@@ -495,6 +500,23 @@ export function AccountView({
                           </button>
                         )}
                       </div>
+                    )}
+                    {mode === "local" && vault.id === "infisical" && adapter.configureInfisicalApi && (
+                      <InfisicalApiForm
+                        configure={(input) => adapter.configureInfisicalApi!(input)}
+                        onConfigured={() => {
+                          void verifyVault();
+                          loadVaultKeys(true);
+                        }}
+                      />
+                    )}
+                    {mode === "local" && vault.id === "infisical" && localNodeId && adapter.bindVaultKey && (
+                      <VaultBindingForm
+                        keys={vaultKeys}
+                        profiles={profiles.filter((profile) => profile.nodeId === localNodeId)}
+                        bind={(input) => adapter.bindVaultKey!(input)}
+                        onBound={() => loadVaultKeys(true)}
+                      />
                     )}
                   </div>
                 </div>
@@ -548,14 +570,6 @@ export function AccountView({
                 </div>
               ))}
             </div>
-          )}
-          {mode === "local" && localNodeId && adapter.bindVaultKey && (
-            <VaultBindingForm
-              keys={vaultKeys}
-              profiles={profiles.filter((profile) => profile.nodeId === localNodeId)}
-              bind={(input) => adapter.bindVaultKey!(input)}
-              onBound={() => loadVaultKeys(true)}
-            />
           )}
           {vaultKeys.length > 0 && (
             <div className="vault-keys-list">

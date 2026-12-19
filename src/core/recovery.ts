@@ -5,6 +5,14 @@ import { HansonError } from "../contracts";
 // A dropped relay socket must not clear the journal when Chromium finishes locally.
 export const relayCompletion = new AsyncLocalStorage<Array<() => void>>();
 
+export interface UnknownOutcomeAdvisory {
+  operationId: string;
+  origin: string | null;
+  action: string | null;
+  targetSummary: string | null;
+  recordedAt: string | null;
+}
+
 // An unfinished dispatch survives a crash. Never persist arguments, form data or page URLs.
 export class Recovery {
   // Track in-flight operations running in this live process so concurrent clients wait instead of seeing false UNKNOWN_OUTCOME.
@@ -13,27 +21,61 @@ export class Recovery {
   constructor(private readonly db: Database) {
     db.exec(`CREATE TABLE IF NOT EXISTS recovery (
       profile TEXT PRIMARY KEY COLLATE NOCASE REFERENCES profiles(id) ON DELETE CASCADE,
-      paused INTEGER NOT NULL DEFAULT 0, pending TEXT, owner TEXT, origin TEXT)`);
+      paused INTEGER NOT NULL DEFAULT 0, pending TEXT, owner TEXT, origin TEXT,
+      action TEXT, target TEXT, recorded_at TEXT)`);
+    // Upgrade existing SQLite databases idempotently without losing recovery rows.
+    const cols = new Set(
+      db.query<{ name: string }, []>("PRAGMA table_info(recovery)").all().map((col) => col.name),
+    );
+    if (!cols.has("action")) db.exec("ALTER TABLE recovery ADD COLUMN action TEXT");
+    if (!cols.has("target")) db.exec("ALTER TABLE recovery ADD COLUMN target TEXT");
+    if (!cols.has("recorded_at")) db.exec("ALTER TABLE recovery ADD COLUMN recorded_at TEXT");
   }
 
   state(id: string) {
     const row = this.db
       .query<
-        { paused: number; pending: string | null; owner: string | null; origin: string | null },
+        {
+          paused: number;
+          pending: string | null;
+          owner: string | null;
+          origin: string | null;
+          action: string | null;
+          target: string | null;
+          recorded_at: string | null;
+        },
         [string]
-      >("SELECT paused,pending,owner,origin FROM recovery WHERE profile=?")
+      >("SELECT paused,pending,owner,origin,action,target,recorded_at FROM recovery WHERE profile=?")
       .get(id);
     return {
       paused: !!row?.paused,
       pending: row?.pending ?? null,
       owner: row?.owner ?? null,
       origin: row?.paused || row?.pending ? row.origin : null,
+      action: row?.pending ? row.action : null,
+      targetSummary: row?.pending ? row.target : null,
+      recordedAt: row?.pending ? row.recorded_at : null,
     };
   }
 
   unresolved(id: string): string | null {
     const current = this.state(id).pending;
     return current && this.active.get(id.toLowerCase()) !== current ? current : null;
+  }
+
+  /** Return structured advisory metadata for a prior interrupted write without hard-freezing the profile. */
+  advisory(id: string): UnknownOutcomeAdvisory | null {
+    const st = this.state(id);
+    if (!st.pending || this.active.get(id.toLowerCase()) === st.pending) {
+      return null;
+    }
+    return {
+      operationId: st.pending,
+      origin: st.origin,
+      action: st.action,
+      targetSummary: st.targetSummary,
+      recordedAt: st.recordedAt,
+    };
   }
 
   pause(id: string, origin?: string) {
@@ -49,24 +91,45 @@ export class Recovery {
 
   resume(id: string, pending: string | null) {
     const result = this.db
-      .query("UPDATE recovery SET paused=0,pending=NULL,origin=NULL,owner=NULL WHERE profile=? AND paused=1 AND pending IS ?")
+      .query(
+        "UPDATE recovery SET paused=0,pending=NULL,origin=NULL,owner=NULL,action=NULL,target=NULL,recorded_at=NULL WHERE profile=? AND paused=1 AND pending IS ?",
+      )
       .run(id, pending);
     if (!result.changes)
       throw new HansonError("UNKNOWN_OUTCOME", "Review the latest operation before resuming.");
     this.active.delete(id.toLowerCase());
   }
 
-  begin(id: string, owner: string, origin: string) {
+  /**
+   * Record an in-flight write for advisory UNKNOWN_OUTCOME tracking.
+   * Respects explicit operator `paused` state, but does not permanently latch a profile
+   * after an interrupted write once the agent chooses to proceed after inspecting live state.
+   */
+  begin(
+    id: string,
+    owner: string,
+    origin: string,
+    meta?: { action?: string; targetSummary?: string },
+  ) {
     const key = crypto.randomUUID();
+    const safeAction = meta?.action ? meta.action.slice(0, 48) : null;
+    const safeTarget = meta?.targetSummary ? meta.targetSummary.slice(0, 120) : null;
+    const recordedAt = new Date().toISOString();
     const result = this.db
       .query(
-        `INSERT INTO recovery(profile,pending,owner,origin) VALUES (?,?,?,?)
-      ON CONFLICT(profile) DO UPDATE SET pending=excluded.pending,owner=excluded.owner,origin=excluded.origin
-      WHERE paused=0 AND pending IS NULL`,
+        `INSERT INTO recovery(profile,pending,owner,origin,action,target,recorded_at) VALUES (?,?,?,?,?,?,?)
+      ON CONFLICT(profile) DO UPDATE SET pending=excluded.pending,owner=excluded.owner,origin=excluded.origin,
+        action=excluded.action,target=excluded.target,recorded_at=excluded.recorded_at
+      WHERE paused=0 AND (pending IS NULL OR owner=excluded.owner)`,
       )
-      .run(id, key, owner, origin);
-    if (!result.changes)
+      .run(id, key, owner, origin, safeAction, safeTarget, recordedAt);
+    if (!result.changes) {
+      const st = this.state(id);
+      if (st.paused) {
+        throw new HansonError("PROFILE_PAUSED", "Profile is paused for operator takeover.");
+      }
       throw new HansonError("UNKNOWN_OUTCOME", "Check the previous write before continuing.");
+    }
     this.active.set(id.toLowerCase(), key);
     return key;
   }
@@ -75,7 +138,10 @@ export class Recovery {
     const k = id.toLowerCase();
     if (this.active.get(k) === key) this.active.delete(k);
     const commit = () =>
-      this.db.run("UPDATE recovery SET pending=NULL,owner=NULL,origin=CASE WHEN paused=1 THEN origin ELSE NULL END WHERE profile=? AND pending=?", [id, key]);
+      this.db.run(
+        "UPDATE recovery SET pending=NULL,owner=NULL,action=NULL,target=NULL,recorded_at=NULL,origin=CASE WHEN paused=1 THEN origin ELSE NULL END WHERE profile=? AND pending=?",
+        [id, key],
+      );
     const deferred = relayCompletion.getStore();
     if (deferred) deferred.push(commit);
     else commit();

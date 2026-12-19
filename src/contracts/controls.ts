@@ -42,6 +42,7 @@ export const flags = z.object({
   autoLaunchBrowser: autoLaunchBrowserSchema,
   runInBackground: runInBackgroundSchema,
   keepAwake: keepAwakeSchema,
+  autoUpdate: z.boolean(),
 
   // Permission Controls (7 controls synced with permissionsPreset)
   permissionsPreset: permissionsPresetSchema,
@@ -52,6 +53,12 @@ export const flags = z.object({
   submitAndDelete: z.boolean(),
   allowAgentsToAddSites: z.boolean(),
   agentSecretsSignIn: agentSecretsSignInSchema,
+
+  // Unified Agent Actions & internal page governance
+  agentActionsPreset: permissionsPresetSchema,
+  systemManagement: agentSecretsSignInSchema,
+  securityConfig: agentSecretsSignInSchema,
+  internalPages: agentSecretsSignInSchema,
 
   // Backward-compatible legacy & shorthand aliases (safely deserialized and normalized in resolveControls)
   submitDelete: z.boolean(),
@@ -140,14 +147,18 @@ export type Controls = z.infer<typeof controlsSchema>;
 export type Flags = Partial<z.infer<typeof flags>>;
 export type ScopeFlags = z.infer<typeof scope>;
 export {
+  AGENT_ACTIONS_PRESET_CONFIGS,
   PERMISSION_PRESET_CONFIGS,
+  applyAgentActionsPreset,
   applyPermissionsPreset,
   defaults,
+  deriveAgentActionsPreset,
   derivePermissionsPreset,
   normalizeAgentSecretsSignIn,
   normalizeAutoLaunchBrowser,
   resolveControls,
   syncPermissionsPreset,
+  type AgentActionControlSet,
   type ControlScopeTarget,
   type PermissionControlSet,
   type ResolvedControls,

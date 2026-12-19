@@ -1110,8 +1110,16 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     const fallbackHandle = email ? (email.split("@")[0] ?? "") : "";
     const username = String(account.username || authUser?.user_metadata?.username || fallbackHandle);
     const planTier = String(account.plan_tier ?? "free");
+    const paidTierLabel =
+      planTier === "relay" || planTier === "pro"
+        ? "HansOn Relay"
+        : planTier === "cloud"
+          ? "HansOn Cloud"
+          : planTier === "team" || planTier === "teams"
+            ? "HansOn Teams"
+            : "Personal Workspace";
     if (email) {
-      rememberAccountDirectory(email, username, planTier === "relay" ? "HansOn Relay" : "Personal Workspace");
+      rememberAccountDirectory(email, username, paidTierLabel);
     }
 
     const mappedAudit: PortalAuditEvent[] = audit.map((e) => ({
@@ -1212,8 +1220,17 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         paused: account.nodes_paused === true,
         telemetryEnabled: account.telemetry_enabled !== false,
         planTier,
-        maxActiveNodes: Number(account.max_active_nodes ?? (planTier === "relay" ? RELAY_MAX : 1)),
-        maxProfilesPerNode: Number(account.max_profiles_per_node ?? (planTier === "relay" ? 20 : 2)),
+        maxActiveNodes: Number(
+          account.max_active_nodes ??
+            (planTier === "relay" || planTier === "pro"
+              ? RELAY_MAX
+              : planTier === "cloud" || planTier === "team" || planTier === "teams"
+                ? 25
+                : 1),
+        ),
+        maxProfilesPerNode: Number(
+          account.max_profiles_per_node ?? (planTier === "free" ? 2 : 20),
+        ),
         monthlyCallsUsed: Number(account.monthly_relay_calls_used ?? 0),
         monthlyCallCap: Number(account.monthly_relay_call_cap ?? 1000),
         relayPeriodStart:
@@ -1693,7 +1710,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   public async setProfileControls(
     nodeId: string | undefined,
     profileId: string,
-    patch: { autoLaunch?: boolean; stagingEnabled?: boolean }
+    patch: { autoLaunch?: boolean; stagingEnabled?: boolean; name?: string }
   ): Promise<void> {
     if (!nodeId) throw new Error("Paired device not found.");
     await this.supa("/rest/v1/rpc/set_profile_controls", {
@@ -1703,6 +1720,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         p_profile_id: profileId,
         p_auto_launch: patch.autoLaunch ?? null,
         p_staging_enabled: patch.stagingEnabled ?? null,
+        ...(patch.name !== undefined ? { p_display_name: patch.name } : {}),
       }),
     });
   }

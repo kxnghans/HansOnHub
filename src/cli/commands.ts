@@ -1226,9 +1226,31 @@ export async function runCliCommand(
         userHome: context.userHome,
         isolated,
       };
+      const hasLiveDaemonState = (): boolean => {
+        const statePath = getDaemonStatePath(homeDir);
+        if (!fs.existsSync(statePath)) return false;
+        try {
+          const parsedState = JSON.parse(fs.readFileSync(statePath, "utf8")) as { pid?: unknown };
+          const pid = typeof parsedState.pid === "number" ? parsedState.pid : NaN;
+          if (!Number.isInteger(pid) || pid <= 0) return true;
+          try {
+            process.kill(pid, 0);
+            return true;
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === "ESRCH") {
+              // Stale daemon.json left behind by an uncleanly terminated process.
+              fs.rmSync(statePath, { force: true });
+              return false;
+            }
+            return true;
+          }
+        } catch {
+          return true;
+        }
+      };
       switch (parsed.subcommand) {
         case "install": {
-          if (!parsed.dryRun && (await isDaemonHealthy(createClient(port)) || fs.existsSync(getDaemonStatePath(homeDir)))) {
+          if (!parsed.dryRun && (await isDaemonHealthy(createClient(port)) || hasLiveDaemonState())) {
             throw new HansonError("INTERNAL_ERROR", "Stop the running daemon before installing or refreshing its login service.");
           }
           const source = !parsed.dryRun ? inspectManagedNpmSource(CLI_VERSION) : null;
@@ -1251,7 +1273,7 @@ export async function runCliCommand(
               if (await isDaemonHealthy(client)) {
                 await verifyDaemonHome(client, port, homeDir);
                 await client.stopDaemon({ stopBrowsers: parsed.withBrowsers === true });
-              } else if (fs.existsSync(daemonStatePath)) {
+              } else if (hasLiveDaemonState()) {
                 throw new HansonError("INTERNAL_ERROR",
                   "Daemon state is present but its control endpoint is unreachable. Service registration was left intact.");
               }

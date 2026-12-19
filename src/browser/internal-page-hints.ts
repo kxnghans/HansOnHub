@@ -1,5 +1,59 @@
-/** Static diagnostics only. Never return a browser-internal page's URL, title, or contents. */
+/** Static diagnostics only. Never return a sensitive browser-internal page's contents or credentials. */
 export type BrowserInternalPageHint = "browser_onboarding" | "browser_navigation_error";
+export type InternalChromePolicyClass = "locked_sensitive" | "non_sensitive";
+
+const SENSITIVE_INTERNAL_HOSTS = new Set([
+  "password-manager",
+  "flags",
+  "extensions",
+  "wallet",
+  "policy",
+  "net-export",
+  "signin-internals",
+]);
+
+const SENSITIVE_SETTINGS_PREFIXES = [
+  "/passwords",
+  "/security",
+  "/autofill",
+  "/privacy",
+  "/payments",
+  "/syncsetup",
+];
+
+const NON_SENSITIVE_INTERNAL_HOSTS = new Set(["intro", "whats-new", "downloads"]);
+
+/**
+ * Separate locked sensitive browser internals (password manager, security settings, flags, extensions)
+ * from policy-gated non-sensitive onboarding/error pages (intro, whats-new, downloads, chrome-error).
+ */
+export function classifyInternalChromePolicy(value: string): InternalChromePolicyClass | null {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  const proto = url.protocol.toLowerCase();
+  const host = url.hostname.toLowerCase();
+  const pathname = url.pathname.toLowerCase();
+  if (proto === "chrome-error:" && host === "chromewebdata") {
+    return "non_sensitive";
+  }
+  if (proto !== "chrome:" && proto !== "edge:") {
+    return null;
+  }
+  if (SENSITIVE_INTERNAL_HOSTS.has(host)) {
+    return "locked_sensitive";
+  }
+  if (host === "settings" && SENSITIVE_SETTINGS_PREFIXES.some((prefix) => pathname.startsWith(prefix))) {
+    return "locked_sensitive";
+  }
+  if (NON_SENSITIVE_INTERNAL_HOSTS.has(host) && (!url.pathname || url.pathname === "/")) {
+    return "non_sensitive";
+  }
+  return null;
+}
 
 export function classifyBrowserInternalPage(value: string): BrowserInternalPageHint | null {
   let url: URL;

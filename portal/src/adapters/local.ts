@@ -166,6 +166,25 @@ export class LocalDaemonAdapter implements PortalAdapter {
     });
   }
 
+  public async configureInfisicalApi(input: {
+    apiUrl?: string;
+    projectId: string;
+    environment: string;
+    folder?: string;
+    authMode: "token" | "universal_auth";
+    token?: string;
+    clientId?: string;
+    clientSecret?: string;
+  }) {
+    return localFetch<{ configured: true; authMode: "token" | "universal_auth"; folder: string }>(
+      "/api/vaults/infisical-api",
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
   public readonly mode = "local" as const;
   private lastKnownProfileIds: string[] = [];
 

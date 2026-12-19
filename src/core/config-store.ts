@@ -144,6 +144,8 @@ export type LocalConfigKey = (typeof LOCAL_CONFIG_KEYS)[number];
 
 export const SECRET_CONFIG_KEYS = ["relaySecret", "cloudAccessToken"] as const;
 export type SecretConfigKey = (typeof SECRET_CONFIG_KEYS)[number];
+export type VaultSecretKey = "infisicalApiToken" | "infisicalClientId" | "infisicalClientSecret";
+export type KeychainSecretKey = SecretConfigKey | VaultSecretKey;
 
 export const ALL_CONFIG_KEYS = [...LOCAL_CONFIG_KEYS, ...SECRET_CONFIG_KEYS] as const;
 export type AllConfigKey = LocalConfigKey | SecretConfigKey;
@@ -172,9 +174,9 @@ export type LocalConfig = z.infer<typeof LocalConfigSchema>;
 
 export interface KeychainBackend {
   readonly kind: KeychainBackendKind;
-  getSecret(key: SecretConfigKey): string | null;
-  setSecret(key: SecretConfigKey, value: string): void;
-  deleteSecret(key: SecretConfigKey): boolean;
+  getSecret(key: KeychainSecretKey): string | null;
+  setSecret(key: KeychainSecretKey, value: string): void;
+  deleteSecret(key: KeychainSecretKey): boolean;
 }
 
 const KEYCHAIN_SERVICE = "hansonhub";
@@ -199,7 +201,7 @@ function getSecretsDir(homeDir: string): string {
   return path.join(homeDir, "secrets");
 }
 
-function getSecretFilePath(homeDir: string, key: SecretConfigKey, ext: string): string {
+function getSecretFilePath(homeDir: string, key: KeychainSecretKey, ext: string): string {
   return path.join(getSecretsDir(homeDir), `${key}.${ext}`);
 }
 
@@ -387,7 +389,7 @@ function quoteMacOsSecurityArg(value: string): string {
 }
 
 /** Build the `security -i` stdin line so macOS Keychain writes never expose secrets in argv (`ps`). */
-export function buildMacOsKeychainSetCommand(key: SecretConfigKey, value: string): string {
+export function buildMacOsKeychainSetCommand(key: KeychainSecretKey, value: string): string {
   return `add-generic-password -U -s ${quoteMacOsSecurityArg(KEYCHAIN_SERVICE)} -a ${quoteMacOsSecurityArg(key)} -w ${quoteMacOsSecurityArg(value)}\n`;
 }
 

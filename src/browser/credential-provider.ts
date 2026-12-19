@@ -7,24 +7,45 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { z } from "zod";
 import { HansonError, parseCanonicalOrigin, type DetectedVaultSummary, type VaultAccountDescriptor } from "../contracts";
+import { resolveKeychainBackend } from "../core/config-store";
 
 const name = z.string().regex(/^[a-zA-Z0-9_-]+$/);
 const lookup = z.array(z.union([z.string().min(1), z.number().int().nonnegative()])).max(24);
 const executable = z.string().refine(value => path.isAbsolute(value) && !/\.(cmd|bat)$/i.test(value));
+const httpsApiUrl = z.string().url().refine((value) => {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" && !parsed.username && !parsed.password &&
+      !["localhost", "127.0.0.1", "::1"].includes(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}, "Infisical API URL must be a valid non-loopback HTTPS URL");
 const transport = z.object({
   executable, args: z.array(z.string()).default([]),
+  listArgs: z.array(z.string()).max(32).optional(),
   checks: z.array(z.object({ path: lookup, equals: z.union([z.boolean(), z.string()]) }).strict()).default([]),
   valuePath: lookup,
   envAllowlist: z.array(z.string().regex(/^[A-Z0-9_]+$/)).max(16).optional(),
 });
+const infisicalApiProvider = z.object({
+  kind: z.literal("infisical-api"),
+  apiUrl: httpsApiUrl.default("https://app.infisical.com"),
+  authMode: z.enum(["token", "universal_auth"]).default("token"),
+  projectId: z.string().uuid(),
+  environment: z.string().regex(/^[a-z0-9-]+$/),
+  folder: z.string().startsWith("/").default("/browser"),
+}).strict();
 const provider = z.discriminatedUnion("kind", [
   transport.extend({ kind: z.literal("cli") }).strict(),
   transport.extend({
     kind: z.literal("mcp"), tool: z.string().min(1), input: z.record(z.string(), z.unknown()),
     valuePath: lookup.min(1),
   }).strict(),
+  infisicalApiProvider,
 ]);
 export type CredentialProvider = z.infer<typeof provider>;
+type RuntimeCredentialProvider = CredentialProvider & { _homeDir?: string };
 
 export type VaultPresetId = "infisical" | "1password" | "bitwarden" | "keepassxc";
 
@@ -127,7 +148,7 @@ export function buildVaultPresetProvider(
   presetId: VaultPresetId,
   executablePath: string,
   options?: VaultPresetOptions,
-): CredentialProvider {
+): Extract<CredentialProvider, { kind: "cli" }> {
   const meta = VAULT_PRESETS[presetId];
   return provider.parse({
     kind: "cli",
@@ -135,7 +156,7 @@ export function buildVaultPresetProvider(
     args: meta.defaultArgs(options),
     checks: [],
     valuePath: meta.valuePath,
-  });
+  }) as Extract<CredentialProvider, { kind: "cli" }>;
 }
 
 /** Build a TOTP-fetching `CredentialProvider` for built-in presets that support one-time codes (`op`, `bw`). */
@@ -143,7 +164,7 @@ export function buildVaultTotpProvider(
   presetId: VaultPresetId,
   executablePath: string,
   options?: VaultPresetOptions,
-): CredentialProvider | null {
+): Extract<CredentialProvider, { kind: "cli" }> | null {
   const meta = VAULT_PRESETS[presetId];
   if (!meta.totpArgs) return null;
   return provider.parse({
@@ -152,7 +173,7 @@ export function buildVaultTotpProvider(
     args: meta.totpArgs(options),
     checks: [],
     valuePath: meta.valuePath,
-  });
+  }) as Extract<CredentialProvider, { kind: "cli" }>;
 }
 
 function resolveBinaryOnHost(binaryNames: readonly string[], extraPaths: readonly string[] = []): string | null {
@@ -345,16 +366,18 @@ export function mappedAccount(
         const src = data.providers[providerName];
         if (!src) continue;
         // Local mappings may give a built-in CLI a custom name.
-        const binary = path.basename(src.executable).toLowerCase();
-        if (src.kind === "cli" && Object.values(VAULT_PRESETS).some(
-          preset => disabledVaultIds.has(preset.id) && preset.binaryNames.includes(binary),
-        )) continue;
+        if (src.kind === "cli") {
+          const binary = path.basename(src.executable).toLowerCase();
+          if (Object.values(VAULT_PRESETS).some(
+            preset => disabledVaultIds.has(preset.id) && preset.binaryNames.includes(binary),
+          )) continue;
+        }
         const effectiveSrc = isInfisicalProvider(providerName, src)
           ? applyInfisicalScopeToSource(src, data.infisicalScope, {
               projectId: entry.projectId,
               environment: entry.environment,
               folder: entry.folder,
-            })
+            }, home)
           : src;
         primaryName ??= providerName;
         sources.push(effectiveSrc);
@@ -380,6 +403,7 @@ function select(data: unknown, steps: (string | number)[]): unknown {
 }
 
 export function decodeCredential(source: CredentialProvider, data: unknown, key: string) {
+  if (source.kind === "infisical-api") return;
   try {
     for (const check of source.checks) {
       if (select(data, check.path) !== (check.equals === "$key" ? key : check.equals)) return;
@@ -424,7 +448,7 @@ export function buildVaultSubprocessEnv(
     NO_COLOR: "1",
   };
   const presetId = detectPresetForSource(source);
-  const explicitAllow = new Set(source?.envAllowlist ?? []);
+  const explicitAllow = new Set(source && source.kind !== "infisical-api" ? (source.envAllowlist ?? []) : []);
 
   if (presetId === "infisical") {
     env.INFISICAL_DISABLE_UPDATE_CHECK = "true";
@@ -472,11 +496,21 @@ function setOrAppendCliFlag(args: string[], flag: string, value: string): void {
  * Inject effective Infisical `--projectId`, `--env`, and `--path` flags into a local CLI provider
  * so per-entry and root `infisicalScope` bindings actually scope `infisical secrets get`.
  */
-export function applyInfisicalScopeToSource(
-  source: CredentialProvider,
+export function applyInfisicalScopeToSource<T extends CredentialProvider>(
+  source: T,
   rootScope: z.infer<typeof infisicalScopeSchema> | undefined,
   entryScope: { projectId?: string; environment?: string; folder?: string },
-): CredentialProvider {
+  homeDir?: string,
+): T & { _homeDir?: string } {
+  if (source.kind === "infisical-api") {
+    return {
+      ...source,
+      projectId: entryScope.projectId ?? source.projectId ?? rootScope?.projectId ?? source.projectId,
+      environment: entryScope.environment ?? source.environment ?? rootScope?.environment ?? source.environment,
+      folder: entryScope.folder ?? source.folder ?? rootScope?.folder ?? source.folder,
+      ...(homeDir ? { _homeDir: homeDir } : {}),
+    } as T & { _homeDir?: string };
+  }
   if (source.kind !== "cli") return source;
   const projectId = entryScope.projectId ?? rootScope?.projectId;
   const environment = entryScope.environment ?? rootScope?.environment;
@@ -486,7 +520,7 @@ export function applyInfisicalScopeToSource(
   if (projectId) setOrAppendCliFlag(nextArgs, "--projectId", projectId);
   if (environment) setOrAppendCliFlag(nextArgs, "--env", environment);
   if (folder) setOrAppendCliFlag(nextArgs, "--path", folder);
-  return { ...source, args: nextArgs };
+  return { ...source, args: nextArgs } as T & { _homeDir?: string };
 }
 
 async function callProviderWithStatus(
@@ -525,9 +559,111 @@ async function callProvider(source: Extract<CredentialProvider, { kind: "mcp" }>
   return outcome.value;
 }
 
-export async function readCredential(source: CredentialProvider, key: string): Promise<string | undefined> {
+async function resolveInfisicalApiToken(
+  homeDir: string | undefined,
+  source: Extract<CredentialProvider, { kind: "infisical-api" }>,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<{ token?: string; locked: boolean }> {
+  if (!homeDir) return { locked: true };
+  const keychain = resolveKeychainBackend(homeDir);
+  if (source.authMode === "token") {
+    const token = keychain.getSecret("infisicalApiToken");
+    return token ? { token, locked: false } : { locked: true };
+  }
+  const clientId = keychain.getSecret("infisicalClientId");
+  const clientSecret = keychain.getSecret("infisicalClientSecret");
+  if (!clientId || !clientSecret) return { locked: true };
+  try {
+    const res = await fetchImpl(new URL("/api/v1/auth/universal-auth/login", source.apiUrl), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clientId, clientSecret }),
+      redirect: "error",
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (res.status === 401 || res.status === 403) return { locked: true };
+    if (!res.ok) return { locked: false };
+    const body = (await res.json()) as { accessToken?: unknown };
+    return typeof body.accessToken === "string" && body.accessToken.length > 0
+      ? { token: body.accessToken, locked: false }
+      : { locked: true };
+  } catch {
+    return { locked: false };
+  }
+}
+
+async function readInfisicalApiSecret(
+  source: Extract<RuntimeCredentialProvider, { kind: "infisical-api" }>,
+  key: string,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<CredentialReadOutcome> {
+  const auth = await resolveInfisicalApiToken(source._homeDir, source, fetchImpl);
+  if (!auth.token) return { locked: auth.locked };
+  try {
+    const url = new URL(`/api/v3/secrets/raw/${encodeURIComponent(key)}`, source.apiUrl);
+    url.searchParams.set("workspaceId", source.projectId);
+    url.searchParams.set("environment", source.environment);
+    url.searchParams.set("secretPath", source.folder);
+    const res = await fetchImpl(url, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${auth.token}` },
+      redirect: "error",
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (res.status === 401 || res.status === 403) return { locked: true };
+    if (!res.ok) return { locked: false };
+    const payload = (await res.json()) as { secret?: { secretValue?: unknown } };
+    const value = payload?.secret?.secretValue;
+    return typeof value === "string" && value.length > 0 ? { value, locked: false } : { locked: false };
+  } catch {
+    return { locked: false };
+  }
+}
+
+async function listScopedInfisicalApiKeys(
+  homeDir: string,
+  source: Extract<CredentialProvider, { kind: "infisical-api" }>,
+  scope?: z.infer<typeof infisicalScopeSchema>,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<string[]> {
+  const auth = await resolveInfisicalApiToken(homeDir, source, fetchImpl);
+  if (!auth.token) return [];
+  try {
+    const url = new URL("/api/v3/secrets/raw", source.apiUrl);
+    url.searchParams.set("workspaceId", scope?.projectId ?? source.projectId);
+    url.searchParams.set("environment", scope?.environment ?? source.environment);
+    url.searchParams.set("secretPath", scope?.folder ?? source.folder);
+    const res = await fetchImpl(url, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${auth.token}` },
+      redirect: "error",
+      signal: AbortSignal.timeout(6_000),
+    });
+    if (!res.ok) return [];
+    const parsed = (await res.json()) as { secrets?: unknown[] };
+    const rows = Array.isArray(parsed?.secrets) ? parsed.secrets : [];
+    const keys: string[] = [];
+    const seen = new Set<string>();
+    for (const row of rows) {
+      if (!row || typeof row !== "object") continue;
+      const key = (row as Record<string, unknown>).secretKey ?? (row as Record<string, unknown>).key;
+      if (typeof key === "string" && SAFE_VAULT_KEY_NAME.test(key) && !seen.has(key)) {
+        seen.add(key);
+        keys.push(key);
+      }
+    }
+    return keys;
+  } catch {
+    return [];
+  }
+}
+
+export async function readCredential(source: RuntimeCredentialProvider, key: string): Promise<string | undefined> {
   if (process.env.DEBUG || process.env.PWDEBUG) return;
   try {
+    if (source.kind === "infisical-api") {
+      return (await readInfisicalApiSecret(source, key)).value;
+    }
     if (source.kind === "mcp") return await callProvider(source, key);
     const args = source.args.map(arg => arg === "$key" ? key : arg);
     const { stdout } = await promisify(execFile)(source.executable, args, {
@@ -636,11 +772,14 @@ const INTERACTIVE_PROMPT_VAULT_BINARIES = new Set([
  * subprocess failures without ever leaking stderr, stdout, or secret values.
  */
 export async function readCredentialWithStatus(
-  source: CredentialProvider,
+  source: RuntimeCredentialProvider,
   key: string,
 ): Promise<CredentialReadOutcome> {
   if (process.env.DEBUG || process.env.PWDEBUG) return { locked: false };
   try {
+    if (source.kind === "infisical-api") {
+      return await readInfisicalApiSecret(source, key);
+    }
     if (source.kind === "mcp") {
       return await callProviderWithStatus(source, key);
     }
@@ -693,6 +832,7 @@ export async function readCredentialFromProvidersWithStatus(
 }
 
 function isInfisicalProvider(providerName: string, source: CredentialProvider): boolean {
+  if (source.kind === "infisical-api") return true;
   if (providerName.toLowerCase().includes("infisical")) return true;
   if (source.kind === "cli") {
     const base = path.basename(source.executable).toLowerCase();
@@ -706,6 +846,7 @@ function hasScopedInfisicalBinding(
   rootScope: z.infer<typeof infisicalScopeSchema> | undefined,
   entryScope: { projectId?: string; folder?: string },
 ): boolean {
+  if (source.kind === "infisical-api") return Boolean(source.projectId && source.folder);
   if (entryScope.projectId && entryScope.folder) return true;
   if (rootScope?.projectId && rootScope.folder) return true;
   if (source.kind === "cli") {
@@ -721,6 +862,7 @@ function resolveEnabledSourcesForEntry(
   requestedProviderNames: readonly string[],
   vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
   entryScope?: { projectId?: string; environment?: string; folder?: string },
+  home?: string,
 ): { primaryName?: string; sources: CredentialProvider[] } {
   const disabledVaultIds = new Set(
     (vaultControls ?? []).filter((v) => v.enabled === false).map((v) => v.id.toLowerCase()),
@@ -736,14 +878,15 @@ function resolveEnabledSourcesForEntry(
     if (!Object.hasOwn(data.providers, providerName)) continue;
     const src = data.providers[providerName];
     if (!src) continue;
-    const binary = path.basename(src.executable).toLowerCase();
-    if (
-      src.kind === "cli" &&
-      Object.values(VAULT_PRESETS).some(
-        (preset) => disabledVaultIds.has(preset.id) && preset.binaryNames.includes(binary),
-      )
-    ) {
-      continue;
+    if (src.kind === "cli") {
+      const binary = path.basename(src.executable).toLowerCase();
+      if (
+        Object.values(VAULT_PRESETS).some(
+          (preset) => disabledVaultIds.has(preset.id) && preset.binaryNames.includes(binary),
+        )
+      ) {
+        continue;
+      }
     }
     // Enforce strict HansOnHub project/folder scoping for flat Infisical keys.
     if (
@@ -753,7 +896,7 @@ function resolveEnabledSourcesForEntry(
       continue;
     }
     const effectiveSrc = isInfisicalProvider(providerName, src)
-      ? applyInfisicalScopeToSource(src, data.infisicalScope, entryScope ?? {})
+      ? applyInfisicalScopeToSource(src, data.infisicalScope, entryScope ?? {}, home)
       : src;
     primaryName ??= providerName;
     sources.push(effectiveSrc);
@@ -910,7 +1053,7 @@ function loadOriginBoundEntries(
         projectId: entry.projectId,
         environment: entry.environment,
         folder: entry.folder,
-      });
+      }, home);
       if (!primaryName || sources.length === 0) continue;
 
       const handle =
@@ -1001,7 +1144,7 @@ function loadOriginBoundEntries(
         projectId: entry.projectId,
         environment: entry.environment,
         folder: entry.folder,
-      });
+      }, home);
       if (!primaryName || sources.length === 0) continue;
 
       secretDisplayIdx += 1;
@@ -1170,14 +1313,17 @@ async function loadScopedVaultFolderBindings(
   const infisicalEntry = Object.entries(data.providers).find(
     ([providerName, src]) =>
       !disabledVaultIds.has(providerName.toLowerCase()) &&
-      src.kind === "cli" &&
+      (src.kind === "cli" || src.kind === "infisical-api") &&
       isInfisicalProvider(providerName, src),
   );
-  if (!infisicalEntry || infisicalEntry[1].kind !== "cli") return [];
+  if (!infisicalEntry || (infisicalEntry[1].kind !== "cli" && infisicalEntry[1].kind !== "infisical-api")) return [];
 
   const [providerName, rawSource] = infisicalEntry;
-  const scopedSource = applyInfisicalScopeToSource(rawSource, data.infisicalScope, {});
-  const keys = await listScopedInfisicalFolderKeys(rawSource, data.infisicalScope);
+  const scopedSource = applyInfisicalScopeToSource(rawSource, data.infisicalScope, {}, home);
+  const keys =
+    rawSource.kind === "infisical-api"
+      ? await listScopedInfisicalApiKeys(home, rawSource, data.infisicalScope)
+      : await listScopedInfisicalFolderKeys(rawSource, data.infisicalScope);
   return keys.map((secretKey) => {
     const handle = computeStableHandle("secret", providerName, data.infisicalScope!.folder, [
       "vault_folder",
@@ -1224,6 +1370,78 @@ async function loadScopedVaultFolderBindings(
  * trusted first-party IdP accounts (e.g. photos.google.com -> accounts.google.com), and
  * non-secret key names from a configured HansOnHub vault folder (with mandatory 1-tap confirmation).
  */
+const customListDescriptorSchema = z
+  .object({
+    account_handle: z.string().min(1).max(128),
+    label: z.string().min(1).max(120),
+    username: z.string().max(160).nullable().optional(),
+    origin: z.string().min(1).max(320),
+    kind: z.enum(["login", "secret"]),
+  })
+  .strict();
+
+/** Invoke optional custom CLI `listArgs` under a strict descriptor allowlist (rejects/strips all extra fields). */
+async function listCustomCliDescriptors(
+  home: string,
+  originInput: string,
+  vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
+): Promise<VaultAccountDescriptor[]> {
+  let canonicalOrigin: string;
+  try {
+    canonicalOrigin = parseCanonicalOrigin(originInput);
+  } catch {
+    return [];
+  }
+  let data: z.infer<typeof config>;
+  try {
+    data = config.parse(JSON.parse(readFileSync(path.join(home, "credential-providers.json"), "utf8")));
+  } catch {
+    return [];
+  }
+  const disabledVaultIds = new Set(
+    (vaultControls ?? []).filter((v) => v.enabled === false).map((v) => v.id.toLowerCase()),
+  );
+  const out: VaultAccountDescriptor[] = [];
+  for (const [providerName, src] of Object.entries(data.providers)) {
+    if (disabledVaultIds.has(providerName.toLowerCase())) continue;
+    if (src.kind !== "cli" || !src.listArgs || src.listArgs.length === 0) continue;
+    try {
+      const args = src.listArgs.map((arg) => (arg === "$origin" ? canonicalOrigin : arg));
+      const { stdout } = await promisify(execFile)(src.executable, args, {
+        env: buildVaultSubprocessEnv(src),
+        timeout: 4_000,
+        windowsHide: true,
+        maxBuffer: 131_072,
+        shell: false,
+      });
+      const raw = JSON.parse(stdout) as unknown;
+      if (!Array.isArray(raw)) continue;
+      for (const item of raw.slice(0, 64)) {
+        const parsed = customListDescriptorSchema.safeParse(item);
+        if (!parsed.success) continue;
+        let itemOrigin: string;
+        try {
+          itemOrigin = parseCanonicalOrigin(parsed.data.origin);
+        } catch {
+          continue;
+        }
+        if (itemOrigin !== canonicalOrigin) continue;
+        out.push({
+          account_handle: parsed.data.account_handle,
+          vault: providerName,
+          label: parsed.data.label,
+          username: parsed.data.username ?? null,
+          origin: itemOrigin,
+          kind: parsed.data.kind,
+        });
+      }
+    } catch {
+      // Fail-closed: malformed or failing custom list() yields zero descriptors.
+    }
+  }
+  return out;
+}
+
 export async function listVaultAccountsAsync(
   home: string,
   profile: string,
@@ -1231,12 +1449,18 @@ export async function listVaultAccountsAsync(
   vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
 ): Promise<VaultAccountDescriptor[]> {
   const bound = listVaultAccounts(home, profile, origin, vaultControls);
-  const folderBindings = await loadScopedVaultFolderBindings(home, origin, vaultControls);
-  if (folderBindings.length === 0) return bound;
+  const [folderBindings, customListed] = await Promise.all([
+    loadScopedVaultFolderBindings(home, origin, vaultControls),
+    listCustomCliDescriptors(home, origin, vaultControls),
+  ]);
   const seenHandles = new Set(bound.map((item) => item.account_handle));
-  const extra = folderBindings
-    .map((item) => item.descriptor)
-    .filter((item) => !seenHandles.has(item.account_handle));
+  const extra: VaultAccountDescriptor[] = [];
+  for (const item of [...folderBindings.map((b) => b.descriptor), ...customListed]) {
+    if (!seenHandles.has(item.account_handle)) {
+      seenHandles.add(item.account_handle);
+      extra.push(item);
+    }
+  }
   return [...bound, ...extra];
 }
 
@@ -1315,16 +1539,104 @@ export async function listVaultKeyNamesForPortal(home: string): Promise<PortalVa
 
   if (data.infisicalScope) {
     const infisicalEntry = Object.entries(data.providers).find(
-      ([providerName, src]) => src.kind === "cli" && isInfisicalProvider(providerName, src),
+      ([providerName, src]) =>
+        (src.kind === "cli" || src.kind === "infisical-api") && isInfisicalProvider(providerName, src),
     );
-    if (infisicalEntry && infisicalEntry[1].kind === "cli") {
-      const folderKeys = await listScopedInfisicalFolderKeys(infisicalEntry[1], data.infisicalScope);
+    if (infisicalEntry) {
+      const folderKeys =
+        infisicalEntry[1].kind === "infisical-api"
+          ? await listScopedInfisicalApiKeys(home, infisicalEntry[1], data.infisicalScope)
+          : infisicalEntry[1].kind === "cli"
+            ? await listScopedInfisicalFolderKeys(infisicalEntry[1], data.infisicalScope)
+            : [];
       for (const key of folderKeys) {
         if (!key.startsWith("-")) recordKey(infisicalEntry[0], key, undefined, data.infisicalScope.folder, true);
       }
     }
   }
   return Array.from(result.values());
+}
+
+/**
+ * Operator-only local configuration for Direct Local-Daemon Infisical HTTPS API mode.
+ * Stores non-secret project/env/folder metadata in `credential-providers.json` and writes
+ * the token or Universal Auth credentials strictly to the local OS Keychain.
+ */
+export function configureInfisicalApiProvider(
+  home: string,
+  input: {
+    apiUrl?: string;
+    projectId: string;
+    environment: string;
+    folder?: string;
+    authMode: "token" | "universal_auth";
+    token?: string;
+    clientId?: string;
+    clientSecret?: string;
+  },
+): { configured: true; authMode: "token" | "universal_auth"; folder: string } {
+  const folder = input.folder && input.folder.startsWith("/") ? input.folder : "/browser";
+  const validatedProvider = infisicalApiProvider.parse({
+    kind: "infisical-api",
+    apiUrl: input.apiUrl ?? "https://app.infisical.com",
+    authMode: input.authMode,
+    projectId: input.projectId,
+    environment: input.environment,
+    folder,
+  });
+
+  const keychain = resolveKeychainBackend(home);
+  if (input.authMode === "token") {
+    const tok = input.token?.trim() ?? "";
+    if (tok.length < 8) {
+      throw new HansonError("VALIDATION_ERROR", "Infisical read-only token is required.");
+    }
+    keychain.setSecret("infisicalApiToken", tok);
+  } else {
+    const cid = input.clientId?.trim() ?? "";
+    const csec = input.clientSecret?.trim() ?? "";
+    if (cid.length < 8 || csec.length < 8) {
+      throw new HansonError("VALIDATION_ERROR", "Infisical Universal Auth clientId and clientSecret are required.");
+    }
+    keychain.setSecret("infisicalClientId", cid);
+    keychain.setSecret("infisicalClientSecret", csec);
+  }
+
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  const configPath = path.join(home, "credential-providers.json");
+  let existing: z.infer<typeof config> = { providers: {}, providerOrder: [], logins: [] };
+  if (existsSync(configPath)) {
+    try {
+      existing = config.parse(JSON.parse(readFileSync(configPath, "utf8")));
+    } catch {
+      throw new HansonError("VALIDATION_ERROR", "Existing credential-providers.json is invalid.");
+    }
+  }
+
+  const next = config.parse({
+    ...existing,
+    providers: {
+      ...existing.providers,
+      infisical: validatedProvider,
+    },
+    providerOrder: existing.providerOrder?.includes("infisical")
+      ? existing.providerOrder
+      : ["infisical", ...(existing.providerOrder ?? [])],
+    infisicalScope: {
+      projectId: validatedProvider.projectId,
+      environment: validatedProvider.environment,
+      folder: validatedProvider.folder,
+    },
+  });
+
+  const temp = path.join(home, ".credential-providers-" + randomUUID() + ".tmp");
+  try {
+    writeFileSync(temp, `${JSON.stringify(next, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+    renameSync(temp, configPath);
+  } finally {
+    try { rmSync(temp, { force: true }); } catch { /* Best-effort cleanup. */ }
+  }
+  return { configured: true, authMode: validatedProvider.authMode, folder: validatedProvider.folder };
 }
 
 /** Save an operator-picked Infisical reference, never a secret value or policy grant. */
@@ -1359,10 +1671,13 @@ export async function bindScopedInfisicalKey(
   }
   const source = data.providers[input.vault];
   const scope = data.infisicalScope;
-  if (!scope || !source || source.kind !== "cli" || !isInfisicalProvider(input.vault, source)) {
+  if (!scope || !source || (source.kind !== "cli" && source.kind !== "infisical-api") || !isInfisicalProvider(input.vault, source)) {
     throw new HansonError("VALIDATION_ERROR", "Choose a configured local Infisical folder.");
   }
-  const keys = await listKeys(source, scope);
+  const keys =
+    source.kind === "infisical-api"
+      ? await listScopedInfisicalApiKeys(home, source, scope)
+      : await listKeys(source, scope);
   if (!keys.includes(input.key)) {
     throw new HansonError("VALIDATION_ERROR", "The key was not found in the configured folder. Check the device and refresh.");
   }
@@ -1451,9 +1766,10 @@ export function inspectVaultHealth(home: string): DetectedVaultSummary[] {
     const matchingNames = new Set<string>();
     if (parsedConfig) {
       for (const [providerName, src] of Object.entries(parsedConfig.providers)) {
-        const base = path.basename(src.executable).toLowerCase();
+        const base = src.kind === "infisical-api" ? "" : path.basename(src.executable).toLowerCase();
         if (
           providerName.toLowerCase() === presetId ||
+          (presetId === "infisical" && src.kind === "infisical-api") ||
           (src.kind === "cli" && meta.binaryNames.includes(base))
         ) {
           matchingNames.add(providerName);
@@ -1503,7 +1819,7 @@ export function inspectVaultHealth(home: string): DetectedVaultSummary[] {
   if (parsedConfig) {
     for (const [providerName, src] of Object.entries(parsedConfig.providers)) {
       if (matchedConfigProviders.has(providerName)) continue;
-      const installed = existsSync(src.executable);
+      const installed = src.kind === "infisical-api" ? true : existsSync(src.executable);
       const mappedCount = countMappingsForProvider(new Set([providerName]));
       const state = !installed ? "not_installed" : mappedCount > 0 ? "ready" : "needs_setup";
       presetSummaries.push({

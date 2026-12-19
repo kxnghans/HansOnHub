@@ -1,10 +1,38 @@
+import crypto from "node:crypto";
 import type { BrowserContext, Dialog, Page } from "playwright-core";
 import { HansonError, type IPolicyEvaluator } from "../contracts";
+import { classifyInternalChromePolicy } from "./internal-page-hints";
 import {
   ContextPolicyCoordinator,
   PagePolicyInterceptor,
   type BlockedOriginTracker,
 } from "./interceptor";
+
+export interface BlockingTabDescriptor {
+  tabId: string;
+  url: string;
+  title: string | null;
+  ownerClientId: string | null;
+  isPopup: boolean;
+  lastActivityMs: number | null;
+}
+
+function sanitizeTabUrl(rawUrl: string): string {
+  const internalClass = classifyInternalChromePolicy(rawUrl);
+  if (internalClass === "locked_sensitive") return "browser://restricted";
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return `${parsed.origin}${parsed.pathname}`;
+    }
+    if (parsed.protocol === "about:" || parsed.protocol === "chrome:" || parsed.protocol === "edge:" || parsed.protocol === "chrome-error:") {
+      return `${parsed.protocol}//${parsed.hostname}${parsed.pathname === "/" ? "" : parsed.pathname}`;
+    }
+    return `${parsed.protocol}//redacted`;
+  } catch {
+    return "about:blank";
+  }
+}
 
 export interface ArmedDialogRule {
   action: "accept" | "dismiss";
@@ -18,10 +46,13 @@ export interface HandledDialogSummary {
 }
 
 export interface OwnedClientTab {
+  tabId: string;
   profileId: string;
   clientId: string;
   page: Page;
   interceptor: PagePolicyInterceptor;
+  isPopup: boolean;
+  lastActivityMs: number;
   lastHttpStatus: number | null;
   errors?: {consoleErrors:number; networkErrors:number};
   pendingDialog: Dialog | null;
@@ -123,6 +154,66 @@ export class ClientTabManager {
   }
 
   /**
+   * Collect sanitized blocking-tab diagnostics for a profile so agents can explain
+   * what tab/popup is blocking an operation without exposing query secrets or sensitive internals.
+   */
+  public async describeBlockingTabs(
+    profileId: string,
+    requestingClientId: string,
+    contextPages?: readonly Page[],
+  ): Promise<BlockingTabDescriptor[]> {
+    const descriptors: BlockingTabDescriptor[] = [];
+    const seenPages = new Set<Page>();
+    const ownKey = ClientTabManager.makeKey(profileId, requestingClientId);
+    const prefix = `${profileId}:`;
+
+    for (const [key, tab] of this.tabsByKey.entries()) {
+      if (!key.startsWith(prefix) || key === ownKey || tab.page.isClosed()) continue;
+      seenPages.add(tab.page);
+      const rawUrl = tab.page.url();
+      const restricted = classifyInternalChromePolicy(rawUrl) === "locked_sensitive";
+      const title = restricted
+        ? null
+        : await tab.page.title().then((t) => t.trim().slice(0, 80) || null).catch(() => null);
+      descriptors.push({
+        tabId: tab.tabId,
+        url: sanitizeTabUrl(rawUrl),
+        title,
+        ownerClientId: tab.clientId,
+        isPopup: tab.isPopup,
+        lastActivityMs: tab.lastActivityMs,
+      });
+    }
+
+    if (contextPages) {
+      const ownTab = this.getExistingTab(profileId, requestingClientId);
+      if (ownTab) seenPages.add(ownTab.page);
+      let idx = 0;
+      for (const page of contextPages) {
+        idx += 1;
+        if (page.isClosed() || seenPages.has(page)) continue;
+        const rawUrl = page.url();
+        if (rawUrl === "about:blank" || /^chrome:\/\/newtab\/?(?:[?#].*)?$/.test(rawUrl)) continue;
+        const restricted = classifyInternalChromePolicy(rawUrl) === "locked_sensitive";
+        const title = restricted
+          ? null
+          : await page.title().then((t) => t.trim().slice(0, 80) || null).catch(() => null);
+        const hasOpener = await page.opener().then((o) => o !== null).catch(() => false);
+        descriptors.push({
+          tabId: `ext-${idx}`,
+          url: sanitizeTabUrl(rawUrl),
+          title,
+          ownerClientId: null,
+          isPopup: hasOpener,
+          lastActivityMs: null,
+        });
+      }
+    }
+
+    return descriptors;
+  }
+
+  /**
    * Return the client's dedicated tab for `profileId`, creating and arming its
    * default-deny policy interceptor before any navigation occurs.
    * Deduplicates concurrent creation per (profileId, clientId) to prevent duplicate pages.
@@ -185,11 +276,14 @@ export class ClientTabManager {
     page.on("requestfailed", () => { errors.networkErrors++; });
     page.on("response", response => { if (response.status() >= 400) errors.networkErrors++; });
     const ownedTab: OwnedClientTab = {
+      tabId: crypto.randomUUID().slice(0, 12),
       errors,
       profileId,
       clientId,
       page,
       interceptor,
+      isPopup: false,
+      lastActivityMs: Date.now(),
       lastHttpStatus: null,
       pendingDialog: null,
       armedDialog: null,

@@ -197,6 +197,7 @@ export interface IStateStore {
   exportPrivacyData(homeDir: string): PrivacyExport;
   resetGuestData(): void;
   pruneExpiredRequests?(retentionDays?: number): { expiredCount: number; prunedCount: number };
+  checkpointWal?(): void;
 
   // 5-level deny-wins policy cascade & out-of-band proposals
   listPolicyCascadeRules?(filter?: { activeOnly?: boolean }): PolicyCascadeRule[];
@@ -345,6 +346,18 @@ export interface IBrowserRuntime {
     profileId: string,
     options: SetViewportOptions
   ): Promise<SetViewportResult>;
+  /** Sanitized blocking-tab diagnostics for a profile (other client tabs, popups, or onboarding pages). */
+  listBlockingTabs?(
+    clientId: string,
+    profileId: string
+  ): Promise<Array<{
+    tabId: string;
+    url: string;
+    title: string | null;
+    ownerClientId: string | null;
+    isPopup: boolean;
+    lastActivityMs: number | null;
+  }>>;
   /** Policy-guarded profile browser restart/visibility switch when the caller is the sole active holder. */
   restartProfileForClient?(
     clientId: string,

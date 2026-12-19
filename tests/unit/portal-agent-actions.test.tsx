@@ -14,7 +14,9 @@ describe("Portal Agent Actions", () => {
     writeAgentActions(layer, "allow");
     expect(layer).toEqual({
       permissionsPreset: "block", read: true, write: false,
+      agentActionsPreset: "allow",
       allowAgentsToAddSites: true, agentSecretsSignIn: "allow",
+      systemManagement: "allow", securityConfig: "allow",
     });
     const effective = resolveControls(controls);
     expect(effective.write).toBe(false);

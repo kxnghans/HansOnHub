@@ -187,6 +187,7 @@ export class DaemonServer implements IDaemonServer {
   private readonly getRssBytes?: () => number;
   private readonly enableAutoUpdater: boolean;
   private readonly autoUpdateInstall: boolean;
+  private readonly managedRuntime: boolean;
   private readonly autoUpdateIntervalMs?: number;
   private readonly autoUpdateInitialDelayMs?: number;
   private readonly checkForUpdatesImpl?: () => Promise<UpdateCheckResult>;
@@ -243,8 +244,9 @@ export class DaemonServer implements IDaemonServer {
     // Skip outbound update checks on ephemeral port 0 (test daemons) unless explicitly enabled.
     this.enableAutoUpdater = options.enableAutoUpdater ?? this.configuredPort !== 0;
     const rawAutoInstall = (effectiveEnv.HANSONHUB_AUTO_UPDATE ?? "").trim().toLowerCase();
+    this.managedRuntime = effectiveEnv.HANSONHUB_MANAGED_RUNTIME === "1";
     this.autoUpdateInstall =
-      options.autoUpdateInstall ?? (effectiveEnv.HANSONHUB_MANAGED_RUNTIME !== "1" &&
+      options.autoUpdateInstall ?? (!this.managedRuntime &&
         (rawAutoInstall === "1" || rawAutoInstall === "true"));
     this.autoUpdateIntervalMs = options.autoUpdateIntervalMs;
     this.autoUpdateInitialDelayMs = options.autoUpdateInitialDelayMs;
@@ -649,6 +651,10 @@ export class DaemonServer implements IDaemonServer {
         checkIntervalMs: this.rssWatchdogIntervalMs,
         getRssBytes: this.getRssBytes,
         isIdle: () => this.inFlightRequests === 0 && !(this.browser.hasActiveTakeover?.() ?? false),
+        onIdleMaintenance: () => {
+          this.store.pruneExpiredRequests?.();
+          this.store.checkpointWal?.();
+        },
         onTrigger: async (rssBytes, { thresholdBytes, memoryUsage }) => {
           // Local service log only: numeric process-memory metrics, not page data or telemetry.
           console.warn(JSON.stringify({
@@ -678,6 +684,11 @@ export class DaemonServer implements IDaemonServer {
       this.idleUpdater = new IdleAutoUpdater({
         currentVersion: this.version,
         autoInstall: this.autoUpdateInstall,
+        isAutoInstallEnabled: () => {
+          if (this.managedRuntime) return false;
+          const controls = this.store.controls?.read()?.controls;
+          return controls ? resolveControls(controls).autoUpdate === true : false;
+        },
         checkIntervalMs: this.autoUpdateIntervalMs,
         initialDelayMs: this.autoUpdateInitialDelayMs,
         checkImpl: this.checkForUpdatesImpl,

@@ -2,7 +2,12 @@ import { discoverLocalProfiles } from "../browser/profile-discovery";
 import {loginSite} from "../browser/local-login";
 import { controlsSchema } from "../contracts/controls";
 import { TakeoverInputEventSchema } from "../browser/takeover-session";
-import { bindScopedInfisicalKey, inspectVaultHealth, listVaultKeyNamesForPortal } from "../browser/credential-provider";
+import {
+  bindScopedInfisicalKey,
+  configureInfisicalApiProvider,
+  inspectVaultHealth,
+  listVaultKeyNamesForPortal,
+} from "../browser/credential-provider";
 import { ProfileLifecycleGate, takeoverOptionsSchema, validateTakeoverOrigin } from "./takeover-guard.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -162,6 +167,7 @@ const JSON_MUTATION_ROUTES = new Set([
   "PATCH /api/hub-controls",
   "POST /api/privacy/reset",
   "POST /api/vaults/bindings",
+  "POST /api/vaults/infisical-api",
 ]);
 
 /**
@@ -1297,6 +1303,30 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           reasonCode: "OK",
         });
         return jsonResponse(result, result.created ? 201 : 200);
+      }
+
+      if (pathname === "/api/vaults/infisical-api" && method === "POST") {
+        if (url.protocol !== "http:" || Number(url.port || "80") !== getPort() ||
+            !isAllowedLoopbackHostHeader(url.host)) {
+          throw new HansonError("FORBIDDEN", "Infisical Direct API must be configured from the local dashboard.");
+        }
+        const input = parseInput(z.object({
+          apiUrl: z.string().url().max(256).optional(),
+          projectId: z.string().uuid(),
+          environment: z.string().regex(/^[a-z0-9-]+$/).max(64),
+          folder: z.string().startsWith("/").max(128).optional(),
+          authMode: z.enum(["token", "universal_auth"]).default("token"),
+          token: z.string().max(4096).optional(),
+          clientId: z.string().max(512).optional(),
+          clientSecret: z.string().max(4096).optional(),
+        }).strict(), await readJsonBody(request));
+        const result = configureInfisicalApiProvider(homeDir, input);
+        store.appendAudit({
+          action: "admin.vault.infisical_api.configure",
+          decision: "allow",
+          reasonCode: "OK",
+        });
+        return jsonResponse(result, 200);
       }
 
       if (pathname === "/api/challenges" && method === "GET") {

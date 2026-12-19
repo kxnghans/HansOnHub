@@ -1624,23 +1624,34 @@ export async function executeInteraction(params: {
       dashboardBaseUrl,
     });
 
+    const hasSelector = action.selector.trim().length > 0;
+    const hasText = Boolean(action.value && action.value.trim().length > 0);
     try {
-      if (action.selector.trim().length > 0) {
+      if (hasSelector) {
         await targetPage
           .locator(action.selector.trim())
           .first()
           .waitFor({ state: "visible", timeout: timeoutMs });
-      } else if (action.value && action.value.trim().length > 0) {
+      } else if (hasText) {
         await targetPage
-          .getByText(action.value.trim())
+          .getByText(action.value!.trim())
           .first()
           .waitFor({ state: "visible", timeout: timeoutMs });
       } else {
-        await targetPage.waitForLoadState(action.waitUntil ?? "networkidle", {
+        // Default to "load" rather than "networkidle" so streaming SPAs (Gemini, mail apps)
+        // don't hang until timeout and report a misleading SELECTOR_TIMEOUT.
+        await targetPage.waitForLoadState(action.waitUntil ?? "load", {
           timeout: timeoutMs,
         });
       }
     } catch (err) {
+      if (!hasSelector && !hasText) {
+        throw new HansonError(
+          "BROWSER_UNAVAILABLE",
+          `Timed out waiting for page state (${action.waitUntil ?? "load"}). Pass a selector or value text to wait for a specific element.`,
+          { origin: pageOrigin, actionType: "wait", reasonCode: "WAIT_TIMEOUT" },
+        );
+      }
       throw classifyPlaywrightInteractionError(err, pageOrigin, action.type);
     }
 
@@ -1925,7 +1936,32 @@ async function inspectClickOverlay(handle: TargetHandle, origin: string): Promis
       rect.bottom > window.innerHeight) return null;
     const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
     if (!hit || target.contains(hit) || hit.contains(target)) return null;
-    const overlay = hit.closest('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]');
+    let overlay: Element | null = hit.closest('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]');
+    let kind: string = "modal";
+    if (overlay && !overlay.contains(target)) {
+      kind = overlay instanceof HTMLDialogElement ? "native_dialog" :
+        overlay.getAttribute("role") === "alertdialog" ? "alert_dialog" : "modal";
+    } else {
+      // Detect non-dialog high-z-index backdrops, popovers, or feature-tour cards (e.g. Dynadot tours)
+      // that intercept clicks without semantic dialog attributes.
+      overlay = null;
+      let cursor: Element | null = hit;
+      for (let depth = 0; cursor && cursor !== document.body && cursor !== document.documentElement && depth < 12; depth += 1) {
+        if (cursor.contains(target)) break;
+        const st = getComputedStyle(cursor);
+        const z = Number.parseInt(st.zIndex, 10);
+        const positioned = st.position === "fixed" || st.position === "absolute" || st.position === "sticky";
+        const hintAttr = `${cursor.id ?? ""} ${typeof cursor.className === "string" ? cursor.className : ""}`.toLowerCase();
+        const looksTourOrOverlay = /\b(modal|dialog|overlay|backdrop|tour|popover|tooltip|drawer|banner)\b/.test(hintAttr) ||
+          cursor.matches("[popover]");
+        if ((positioned && Number.isFinite(z) && z >= 10) || looksTourOrOverlay) {
+          overlay = cursor;
+          kind = /\b(tour|tooltip|popover)\b/.test(hintAttr) ? "tour_overlay" : "overlay_backdrop";
+          break;
+        }
+        cursor = cursor.parentElement;
+      }
+    }
     if (!overlay || overlay.contains(target)) return null;
 
     // Convert exact, visibly rendered labels to fixed vocabulary only. Do not
@@ -1941,15 +1977,21 @@ async function inspectClickOverlay(handle: TargetHandle, origin: string): Promis
       const style = getComputedStyle(button);
       if (!button.getClientRects().length || style.visibility !== "visible" || style.opacity === "0") continue;
       const label = (button.getAttribute("aria-label") ?? button.innerText).trim().toLowerCase();
-      if (label === "close" || label === "×") seen.add("Close");
+      if (label === "close" || label === "×" || label === "x") seen.add("Close");
       if (label === "cancel") seen.add("Cancel");
       if (label === "skip") seen.add("Skip");
+      if (label === "dismiss") seen.add("Dismiss");
+      if (label === "got it") seen.add("Got it");
+      if (label === "done") seen.add("Done");
+      if (label === "no thanks") seen.add("No thanks");
+      if (label === "not now") seen.add("Not now");
+      if (label === "ok") seen.add("OK");
     }
+    const orderedDismiss = ["Close", "Cancel", "Skip", "Dismiss", "Got it", "Done", "No thanks", "Not now", "OK"];
     return {
-      kind: overlay instanceof HTMLDialogElement ? "native_dialog" :
-        overlay.getAttribute("role") === "alertdialog" ? "alert_dialog" : "modal",
+      kind,
       hasForm: Boolean(overlay.matches("form") || overlay.closest("form") || overlay.querySelector("form")),
-      dismissLabels: ["Close", "Cancel", "Skip"].filter((label) => seen.has(label)).join(", "),
+      dismissLabels: orderedDismiss.filter((label) => seen.has(label)).join(", "),
     };
   }, origin).catch(() => null);
 }
@@ -2058,7 +2100,11 @@ async function authorizeAndDispatch(params: {
   let downloadReceipt: InteractResult["downloadReceipt"];
   let uploadReceipt: InteractResult["uploadReceipt"];
 
-  const dispatch = store?.recovery?.begin(profileId,clientId,currentOrigin);
+  const targetSummary = `${effectiveAction.type}(${effectiveAction.selector ?? ""})`.slice(0, 120);
+  const dispatch = store?.recovery?.begin(profileId, clientId, currentOrigin, {
+    action: effectiveAction.type,
+    targetSummary,
+  });
   const complete = () => { if (dispatch) store?.recovery?.finish(profileId,dispatch); };
   try {
     switch (effectiveAction.type) {
@@ -2239,7 +2285,18 @@ async function authorizeAndDispatch(params: {
       });
     }
     if (targetPage.isClosed() || /disconnected|target closed|browser has been closed|timeout/i.test(String(err))) {
-      throw new HansonError("UNKNOWN_OUTCOME","Check the page before retrying.",{operationId:dispatch ?? null});
+      throw new HansonError(
+        "UNKNOWN_OUTCOME",
+        "The prior write was interrupted before confirmation. Inspect the live page state before deciding whether to retry.",
+        {
+          operationId: dispatch ?? null,
+          origin: currentOrigin,
+          action: effectiveAction.type,
+          targetSummary,
+          recordedAt: new Date().toISOString(),
+          advisory: true,
+        },
+      );
     }
     complete();
     throw classifyPlaywrightInteractionError(err, currentOrigin, effectiveAction.type);

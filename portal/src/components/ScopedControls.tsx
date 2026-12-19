@@ -288,20 +288,49 @@ export function ScopedControls({
     change((c) => writeAgentActions(getLayer(c), preset), scope === "hub");
   };
 
-  const setAgentAction = <K extends "allowAgentsToAddSites" | "agentSecretsSignIn">(
+  const setAgentAction = <
+    K extends "allowAgentsToAddSites" | "agentSecretsSignIn" | "systemManagement" | "securityConfig",
+  >(
     field: K,
     value: K extends "allowAgentsToAddSites" ? boolean : TriStatePermission,
   ) => {
     setAgentCustomScope(scopeExtKey);
     change((c) => {
       const target = getLayer(c);
+      delete target.agentActionsPreset;
       if (scope !== "hub" && value === parentEffective[field] &&
           (!target.permissionsPreset || target.permissionsPreset === "custom")) {
         delete target[field];
-      } else if (field === "agentSecretsSignIn" && typeof value === "string") {
-        target.agentSecretsSignIn = value;
       } else if (field === "allowAgentsToAddSites" && typeof value === "boolean") {
         target.allowAgentsToAddSites = value;
+      } else if (field === "agentSecretsSignIn" && typeof value === "string") {
+        target.agentSecretsSignIn = value;
+      } else if (field === "systemManagement" && typeof value === "string") {
+        target.systemManagement = value;
+      } else if (field === "securityConfig" && typeof value === "string") {
+        target.securityConfig = value;
+      }
+    }, scope === "hub");
+  };
+
+  const setInternalPages = (mode: TriStatePermission) => {
+    change((c) => {
+      const target = getLayer(c);
+      if (scope !== "hub" && mode === parentEffective.internalPages) {
+        delete target.internalPages;
+      } else {
+        target.internalPages = mode;
+      }
+    }, scope === "hub");
+  };
+
+  const setAutoUpdate = (enabled: boolean) => {
+    change((c) => {
+      const target = scope === "node" ? c.node : c.hub;
+      if (scope === "node" && parentEffective.autoUpdate === enabled) {
+        delete target.autoUpdate;
+      } else {
+        target.autoUpdate = enabled;
       }
     }, scope === "hub");
   };
@@ -355,7 +384,6 @@ export function ScopedControls({
     {
       id: "strict-mode",
       label: "Strict mode",
-      sub: "Queues exceptions to Notifications · Max 5/hr",
       checked: effective.strictMode,
       onToggle: () => setPermissionBoolFlag("strictMode", !effective.strictMode),
       disabled: isProfileLocked,
@@ -399,15 +427,6 @@ export function ScopedControls({
         <div className="hub-permissions-head">
           <div className="hub-permissions-copy">
             <strong>Permissions</strong>
-            <small>
-              {activePreset === "block"
-                ? "Locked down · read-only on allowed sites"
-                : activePreset === "allow"
-                  ? "Allow page actions and transfers"
-                  : activePreset === "custom"
-                    ? "Custom permission rules"
-                    : "Review sensitive page actions"}
-            </small>
           </div>
           <div className="hub-permissions-controls">
             <SegmentedControl
@@ -422,8 +441,8 @@ export function ScopedControls({
               onChange={applyPermissionPreset}
               options={[
                 { value: "block", label: "Block", tone: "deny" },
-                { value: "custom", label: "Custom", tone: "accent" },
                 { value: "ask", label: "Ask", tone: "approve" },
+                { value: "custom", label: "Custom", tone: "accent" },
                 { value: "allow", label: "Allow", tone: "allow" },
               ]}
             />
@@ -474,6 +493,25 @@ export function ScopedControls({
             <section className="hub-advanced-rules" aria-labelledby="hub-advanced-rules-heading">
               <h3 className="hub-section-kicker" id="hub-advanced-rules-heading">Advanced rules</h3>
               <p className="card-sub">Global hard stops · Override all site and device policies</p>
+              <div className="hub-runtime-row">
+                <strong className="hub-toggle-label">Internal browser pages</strong>
+                <SegmentedControl
+                  className="compact-seg"
+                  ariaLabel="Non-sensitive internal browser pages"
+                  role="radiogroup"
+                  display="text-only"
+                  size="sm"
+                  equalWidth
+                  disabled={isProfileLocked}
+                  value={effective.internalPages}
+                  onChange={setInternalPages}
+                  options={[
+                    { value: "block", label: "Block", tone: "deny" },
+                    { value: "ask", label: "Ask", tone: "approve" },
+                    { value: "allow", label: "Allow", tone: "allow" },
+                  ]}
+                />
+              </div>
               {["Password changes", "Account deletion"].map((label) => (
                 <div className="hub-advanced-rule" key={label}>
                   <span>{label}</span>
@@ -492,7 +530,6 @@ export function ScopedControls({
         <div className="hub-permissions-head">
           <div className="hub-permissions-copy">
             <strong>Agent Actions</strong>
-            <small>Site additions and local sign-in</small>
           </div>
           <div className="hub-permissions-controls">
             <SegmentedControl
@@ -531,7 +568,7 @@ export function ScopedControls({
               <strong className="hub-toggle-label">Add sites</strong>
               <SegmentedControl
                 className="compact-seg"
-                ariaLabel="Preapproved temporary site additions"
+                ariaLabel="Add sites"
                 role="radiogroup"
                 display="text-only"
                 size="sm"
@@ -564,18 +601,48 @@ export function ScopedControls({
                 ]}
               />
             </div>
-            {["System management", "Security config"].map((label) => (
-              <div className="hub-advanced-rule" key={label}>
-                <span>{label}</span>
-                <span className="badge">
-                  <PortalIcon name="lock" size={12} /> Operator only
-                </span>
-              </div>
-            ))}
-            <p className="card-sub">
-              Site requests still go to review unless you already granted temporary access.
-              Allow does not override site rules or locked actions.
-            </p>
+            <div className="hub-runtime-row">
+              <strong className="hub-toggle-label">System management</strong>
+              <SegmentedControl
+                className="compact-seg"
+                ariaLabel="System management"
+                role="radiogroup"
+                display="text-only"
+                size="sm"
+                equalWidth
+                disabled={isProfileLocked}
+                value={effective.systemManagement}
+                onChange={(value) => setAgentAction("systemManagement", value)}
+                options={[
+                  { value: "block", label: "Block", tone: "deny" },
+                  { value: "ask", label: "Ask", tone: "approve" },
+                  { value: "allow", label: "Allow", tone: "allow" },
+                ]}
+              />
+            </div>
+            <div className="hub-runtime-row">
+              <strong className="hub-toggle-label">Security config</strong>
+              <SegmentedControl
+                className="compact-seg"
+                ariaLabel="Security config"
+                role="radiogroup"
+                display="text-only"
+                size="sm"
+                equalWidth
+                disabled={isProfileLocked}
+                value={effective.securityConfig}
+                onChange={(value) => setAgentAction("securityConfig", value)}
+                options={[
+                  { value: "block", label: "Block", tone: "deny" },
+                  { value: "ask", label: "Ask", tone: "approve" },
+                  { value: "allow", label: "Allow", tone: "allow" },
+                ]}
+              />
+            </div>
+            <div className="hub-advanced-rule">
+              <span>Read-only daemon logs &amp; safe self-healing</span>
+              <span className="badge is-good">Always on</span>
+            </div>
           </div>
         )}
       </section>
@@ -629,27 +696,49 @@ export function ScopedControls({
         </div>
 
         {scope !== "profile" && (
-          <div className="hub-runtime-row">
-            <div className="hub-runtime-copy">
-              <strong>Keep awake</strong>
+          <>
+            <div className="hub-runtime-row">
+              <div className="hub-runtime-copy">
+                <strong>Keep awake</strong>
+              </div>
+              <SegmentedControl
+                className="compact-seg keep-awake-seg"
+                ariaLabel="Keep awake"
+                role="radiogroup"
+                display="text-only"
+                size="sm"
+                equalWidth
+                disabled={busy}
+                value={effective.keepAwake}
+                onChange={setKeepAwake}
+                options={[
+                  { value: "off", label: "Off", tone: "deny" },
+                  { value: "running", label: "While running", tone: "accent" },
+                  { value: "always", label: "Always", tone: "allow" },
+                ]}
+              />
             </div>
-            <SegmentedControl
-              className="compact-seg keep-awake-seg"
-              ariaLabel="Keep awake"
-              role="radiogroup"
-              display="text-only"
-              size="sm"
-              equalWidth
-              disabled={busy}
-              value={effective.keepAwake}
-              onChange={setKeepAwake}
-              options={[
-                { value: "off", label: "Off", tone: "deny" },
-                { value: "running", label: "While running", tone: "accent" },
-                { value: "always", label: "Always", tone: "allow" },
-              ]}
-            />
-          </div>
+            <div className="hub-runtime-row">
+              <div className="hub-runtime-copy">
+                <strong>Auto-update</strong>
+              </div>
+              <SegmentedControl
+                className="compact-seg"
+                ariaLabel="Auto-update"
+                role="radiogroup"
+                display="text-only"
+                size="sm"
+                equalWidth
+                disabled={busy}
+                value={effective.autoUpdate ? "on" : "off"}
+                onChange={(value) => setAutoUpdate(value === "on")}
+                options={[
+                  { value: "off", label: "Off", tone: "deny" },
+                  { value: "on", label: "On", tone: "allow" },
+                ]}
+              />
+            </div>
+          </>
         )}
       </div>
 

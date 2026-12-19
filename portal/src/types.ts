@@ -454,6 +454,16 @@ export interface PortalAdapter {
     vault: string;
     key: string;
   }): Promise<{ bound: true; created: boolean }>;
+  configureInfisicalApi?(input: {
+    apiUrl?: string;
+    projectId: string;
+    environment: string;
+    folder?: string;
+    authMode: "token" | "universal_auth";
+    token?: string;
+    clientId?: string;
+    clientSecret?: string;
+  }): Promise<{ configured: true; authMode: "token" | "universal_auth"; folder: string }>;
   readonly mode: PortalMode;
   loadSnapshot(options?: { force?: boolean }): Promise<PortalSnapshot>;
   listPresets(): Promise<readonly CompanionPreset[]>;

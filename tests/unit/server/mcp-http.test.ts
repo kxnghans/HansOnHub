@@ -151,6 +151,7 @@ describe("Live MCP Streamable HTTP roundtrip against DaemonServer", () => {
         "list_profiles",
         "list_vault_accounts",
         "navigate",
+        "read_daemon_logs",
         "read_page",
         "restart_profile",
         "screenshot",

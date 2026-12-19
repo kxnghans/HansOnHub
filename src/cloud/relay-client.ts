@@ -459,6 +459,7 @@ export class NodeRelayClient {
       this.pendingPingTs = Date.now();
       this.safeSend(ws, { type: "ping", ts: this.pendingPingTs });
     }, this.pingIntervalMs);
+    this.pingTimer.unref?.();
   }
 
   private scheduleReconnect(): void {
@@ -474,6 +475,7 @@ export class NodeRelayClient {
       this.reconnectTimer = null;
       this.connect();
     }, delayMs);
+    this.reconnectTimer.unref?.();
   }
 
   private safeSend(ws: WebSocket, payload: unknown): boolean {

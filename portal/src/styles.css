@@ -7189,3 +7189,23 @@ body:has(.modal-backdrop) {
 .hub-agent-actions .hub-advanced-rule .badge {
   flex-shrink: 0;
 }
+
+@media (max-width: 640px) {
+  .page-stack .hub-runtime-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .page-stack .hub-runtime-row .seg-pill-track,
+  .page-stack .hub-runtime-row .seg-pill-track.is-equal.compact-seg,
+  .page-stack .hub-runtime-row .seg-pill-track.keep-awake-seg {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .page-stack .keep-awake-seg .seg-pill-btn {
+    min-width: 0;
+    white-space: nowrap;
+  }
+}
