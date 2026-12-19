@@ -83,5 +83,8 @@ export function useRestoreAction(adapter: PortalAdapter, nodes: PortalNode[]) {
       return false;
     }
   }
-  return { states, feedback, reset, failed, setClientOverride, canEditClient: Boolean(adapter.readControls && adapter.saveControls) };
+  const rememberControls = (id: string, current: ControlState) => {
+    setStates((prev) => ({ ...prev, [id]: current }));
+  };
+  return { states, feedback, reset, failed, setClientOverride, rememberControls, canEditClient: Boolean(adapter.readControls && adapter.saveControls) };
 }
