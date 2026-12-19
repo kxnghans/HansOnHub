@@ -479,7 +479,9 @@ export function AccountView({
                 <div id={detailId} hidden={openVault !== vault.id}>
                   <div className="vault-custom-form vault-copy">
                     <small>{mode === "cloud"
-                      ? "Set up and verify this provider in the Guest Console on its device."
+                      ? vault.id === "infisical"
+                        ? "On the device running HansOnHub, open Guest Console → Account & Devices → Password Vaults. Configure Direct API and bind sites there. Do not enter vault credentials in the hosted Portal."
+                        : "Set up and verify this provider in the Guest Console on its device."
                       : !deviceVerified
                         ? "Device settings are unavailable. Reconnect the local daemon first."
                         : detectedEntry?.state === "locked"

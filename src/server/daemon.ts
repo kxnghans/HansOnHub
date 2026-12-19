@@ -36,6 +36,7 @@ import {
   type KeychainBackend,
 } from "../core/index.ts";
 import { createAdminApiHandler, type AdminApiHandler } from "./admin-api.ts";
+import { VaultHealthMonitor } from "./vault-health-monitor";
 import { dispatchApprovalWebhook } from "./approval-webhook.ts";
 import {
   assertLoopbackHost,
@@ -194,6 +195,7 @@ export class DaemonServer implements IDaemonServer {
   private readonly installUpdateImpl?: (latestVersion: string) => Promise<boolean>;
   private readonly pruneIntervalMs: number;
   private stoppingPromise: Promise<void> | null = null;
+  private vaultHealth: VaultHealthMonitor | undefined;
 
   constructor(options: DaemonServerOptions) {
     // Reject non-loopback hosts immediately before allocating any server resources.
@@ -615,6 +617,8 @@ export class DaemonServer implements IDaemonServer {
       this.cloudSyncCoordinator.start();
     }
 
+    this.vaultHealth = new VaultHealthMonitor(this.homeDir);
+    this.vaultHealth.start();
     this.adminHandler = createAdminApiHandler({
       homeDir: this.homeDir,
       version: this.version,
@@ -626,6 +630,7 @@ export class DaemonServer implements IDaemonServer {
       store: this.store,
       browser: this.browser,
       getRelayStatus: () => this.getRelayStatus(),
+      getVaultHealth: () => this.vaultHealth?.snapshot() ?? [],
       getKeepAwakeStatus: () => this.keepAwake.getStatus(),
       getUpdateStatus: () => this.idleUpdater?.getStatus() ?? null,
       lifecycleGate: this.lifecycleGate,
@@ -725,6 +730,8 @@ export class DaemonServer implements IDaemonServer {
 
     this.stoppingPromise = (async () => {
       try {
+        this.vaultHealth?.stop();
+        this.vaultHealth = undefined;
         if (this.pruneTimer !== null) {
           clearInterval(this.pruneTimer);
           this.pruneTimer = null;

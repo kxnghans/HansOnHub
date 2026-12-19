@@ -6,7 +6,8 @@ import { SqliteStateStore } from "../../src/core";
 import { relayCompletion } from "../../src/core/recovery";
 import { resolveControls, applyAgentActionsPreset, deriveAgentActionsPreset, type Controls } from "../../src/contracts/controls";
 import { classifyInternalChromePolicy } from "../../src/browser/internal-page-hints";
-import { configureInfisicalApiProvider, inspectVaultHealth } from "../../src/browser/credential-provider";
+import { configureInfisicalApiProvider } from "../../src/browser/credential-provider";
+import type { KeychainBackend, KeychainSecretKey } from "../../src/core/config-store";
 import { IdleRssWatchdog } from "../../src/server/watchdog";
 
 const tempDirs: string[] = [];
@@ -87,31 +88,60 @@ describe("Next Proposal completion invariants", () => {
     expect(classifyInternalChromePolicy("chrome-error://chromewebdata")).toBe("non_sensitive");
   });
 
-  test("Infisical Direct API config stores secret outside JSON and reports ready health", () => {
-    const prevKeychainMode = process.env.HANSONHUB_KEYCHAIN_MODE;
-    process.env.HANSONHUB_KEYCHAIN_MODE = "file";
+  test("Infisical Direct API requires native custody and never writes secrets to config", () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "hh-infisical-api-"));
     tempDirs.push(home);
-    try {
-      const sentinel = "st.secret_token_never_in_json_123456";
-      const res = configureInfisicalApiProvider(home, {
-        projectId: "11111111-1111-4111-8111-111111111111",
-        environment: "dev",
-        folder: "/browser",
-        authMode: "token",
-        token: sentinel,
-      });
-      expect(res).toEqual({ configured: true, authMode: "token", folder: "/browser" });
-      const rawJson = fs.readFileSync(path.join(home, "credential-providers.json"), "utf8");
-      expect(rawJson).not.toContain(sentinel);
-      expect(rawJson).toContain('"kind": "infisical-api"');
-      const health = inspectVaultHealth(home).find((v) => v.id === "infisical");
-      expect(health?.installed).toBe(true);
-      expect(health?.state).toBe("ready");
-    } finally {
-      if (prevKeychainMode === undefined) delete process.env.HANSONHUB_KEYCHAIN_MODE;
-      else process.env.HANSONHUB_KEYCHAIN_MODE = prevKeychainMode;
-    }
+    const values = new Map<KeychainSecretKey, string>();
+    const keychain: KeychainBackend = {
+      kind: "windows_dpapi",
+      getSecret: (key) => values.get(key) ?? null,
+      setSecret: (key, value) => { values.set(key, value); },
+      deleteSecret: (key) => values.delete(key),
+    };
+    const sentinel = "st.secret_token_never_in_json_123456";
+    const input = {
+      projectId: "11111111-1111-4111-8111-111111111111",
+      environment: "dev",
+      folder: "/browser",
+      authMode: "token",
+      token: sentinel,
+    } as const;
+    expect(() => configureInfisicalApiProvider(home, input, { ...keychain, kind: "file_0600_fallback" })).toThrow("OS Keychain");
+    expect(values.size).toBe(0);
+    expect(fs.readdirSync(home)).toEqual([]);
+    expect(configureInfisicalApiProvider(home, input, keychain)).toEqual({ configured: true, authMode: "token", folder: "/browser" });
+    const jsonPath = path.join(home, "credential-providers.json");
+    const rawJson = fs.readFileSync(jsonPath, "utf8");
+    expect(rawJson).not.toContain(sentinel);
+    expect(rawJson).toContain('"kind": "infisical-api"');
+    expect(values.get("infisicalApiToken")).toBe(sentinel);
+    fs.writeFileSync(jsonPath, "{broken");
+    expect(() => configureInfisicalApiProvider(home, { ...input, token: "replacement" }, keychain)).toThrow("invalid");
+    expect(values.get("infisicalApiToken")).toBe(sentinel);
+  });
+
+  test("interrupted Infisical keychain writes restore the prior credential without surfacing provider output", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "hh-infisical-rollback-"));
+    tempDirs.push(home);
+    const values = new Map<KeychainSecretKey, string>([["infisicalClientId", "prior-client"]]);
+    const keychain: KeychainBackend = {
+      kind: "linux_secret_tool",
+      getSecret: (key) => values.get(key) ?? null,
+      setSecret(key, value) {
+        values.set(key, value);
+        if (key === "infisicalClientSecret") throw new Error("private-provider-output");
+      },
+      deleteSecret: (key) => values.delete(key),
+    };
+    expect(() => configureInfisicalApiProvider(home, {
+      projectId: "11111111-1111-4111-8111-111111111111",
+      environment: "dev",
+      authMode: "universal_auth",
+      clientId: "new-client",
+      clientSecret: "new-sensitive-secret",
+    }, keychain)).toThrow("was not configured");
+    expect([...values]).toEqual([["infisicalClientId", "prior-client"]]);
+    expect(fs.readdirSync(home)).toEqual([]);
   });
 
   test("idle RSS watchdog runs idle GC before triggering recycle and skips restart if RSS recovers", async () => {

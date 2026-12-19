@@ -25,6 +25,12 @@ export function InfisicalApiForm({
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
 
+  function clearCredentials() {
+    setToken("");
+    setClientId("");
+    setClientSecret("");
+  }
+
   if (!open) {
     return (
       <button type="button" className="btn-secondary btn-sm" onClick={() => setOpen(true)}>
@@ -49,13 +55,12 @@ export function InfisicalApiForm({
           ? { token: token.trim() }
           : { clientId: clientId.trim(), clientSecret: clientSecret.trim() }),
       });
-      setToken("");
-      setClientSecret("");
       setStatus(`Saved Direct API (${res.folder}) to OS Keychain.`);
       onConfigured();
     } catch {
-      setError("Check your HTTPS API URL, UUID project ID, environment slug, and credentials.");
+      setError("Could not save locally. Check the API URL, project, credentials, and that the OS Keychain is available and unlocked.");
     } finally {
+      clearCredentials();
       setSaving(false);
     }
   }
@@ -69,7 +74,10 @@ export function InfisicalApiForm({
         <select
           className="select-input"
           value={authMode}
-          onChange={(e) => setAuthMode(e.target.value as "token" | "universal_auth")}
+          onChange={(e) => {
+            clearCredentials();
+            setAuthMode(e.target.value as "token" | "universal_auth");
+          }}
           disabled={saving}
         >
           <option value="token">Read-only token</option>
@@ -113,7 +121,12 @@ export function InfisicalApiForm({
         <button type="submit" className="btn-primary btn-sm" disabled={saving}>
           {saving ? "Saving…" : "Save to Keychain"}
         </button>
-        <button type="button" className="btn-secondary btn-sm" onClick={() => setOpen(false)} disabled={saving}>
+        <button type="button" className="btn-secondary btn-sm" onClick={() => {
+          clearCredentials();
+          setError("");
+          setStatus("");
+          setOpen(false);
+        }} disabled={saving}>
           Cancel
         </button>
       </div>

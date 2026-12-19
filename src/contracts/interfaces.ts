@@ -346,18 +346,21 @@ export interface IBrowserRuntime {
     profileId: string,
     options: SetViewportOptions
   ): Promise<SetViewportResult>;
-  /** Sanitized blocking-tab diagnostics for a profile (other client tabs, popups, or onboarding pages). */
+  /** Safe, category-only diagnostics; no foreign tab identifiers, origins or titles. */
   listBlockingTabs?(
     clientId: string,
     profileId: string
-  ): Promise<Array<{
-    tabId: string;
-    url: string;
-    title: string | null;
-    ownerClientId: string | null;
-    isPopup: boolean;
-    lastActivityMs: number | null;
-  }>>;
+  ): Promise<Array<{ category: "another_client" | "extra_owned_tab" | "operator_tab_or_popup" }>>;
+  listTabs?(clientId: string, profileId: string): Promise<{
+    tabs: Array<{ tabId: string; origin: string; active: boolean }>;
+  }>;
+  openTab?(clientId: string, profileId: string, url: string): Promise<NavigateResult & { tabId: string }>;
+  switchTab?(clientId: string, profileId: string, tabId: string): Promise<{
+    tabId: string; origin: string; active: true;
+  }>;
+  closeTab?(clientId: string, profileId: string, tabId: string): Promise<{
+    closed: true; activeTabId: string | null;
+  }>;
   /** Policy-guarded profile browser restart/visibility switch when the caller is the sole active holder. */
   restartProfileForClient?(
     clientId: string,
@@ -403,7 +406,7 @@ export interface IBrowserRuntime {
   listAuthChallenges?(): ReadonlyArray<Record<string, unknown>>;
   respondAuthChallenge?(
     challengeId: string,
-    payload: { action?: string; code?: string; encryptedCode?: string; viaRelay?: boolean; expectedClientId?: string; accountHandle?: string; accountHandles?: string[]; secretHandle?: string }
+    payload: { action?: string; code?: string; encryptedCode?: string; viaRelay?: boolean; expectedClientId?: string; accountHandle?: string; accountHandles?: string[]; secretHandle?: string; rememberAccount?: boolean }
   ): Promise<{ ok: boolean; status: string; challengeId: string }>;
   cancelAuthChallenge?(challengeId: string): boolean;
   /** Hard-terminate all active auth challenges for a revoked or disabled client. */

@@ -323,6 +323,27 @@ function isSignInRoute(url: string): boolean {
     (parsed.hostname === "www.google.com" && /^\/photos\/about(?:\/|$)/.test(parsed.pathname));
 }
 
+/** Advisory only: a real same-origin redirect from an account-only path to a logged-out landing page. */
+export function isSoftAuthRedirect(requestedUrl: string, landedUrl: string, initialRedirectObserved: boolean): boolean {
+  if (!initialRedirectObserved) return false;
+  try {
+    const requested = new URL(requestedUrl);
+    const landed = new URL(landedUrl);
+    if (!safeCanonicalOrigin(requestedUrl) || requested.origin !== landed.origin ||
+        requested.username || requested.password || landed.username || landed.password ||
+        !/^\/(?:account|app|dashboard|inbox|settings|workspace|admin)(?:\/|$)/i.test(requested.pathname) ||
+        !/^\/(?:home\/?)?$/i.test(landed.pathname)) return false;
+    if (landed.searchParams.has("signin_done")) return true;
+    const returnTargets = landed.searchParams.getAll("returnUrl");
+    if (returnTargets.length !== 1 || !returnTargets[0]) return false;
+    const returnTarget = new URL(returnTargets[0], landed.origin);
+    return returnTarget.origin === requested.origin && !returnTarget.username && !returnTarget.password &&
+      returnTarget.pathname === requested.pathname;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Inspect the current page and HTTP status using non-invasive heuristics without
  * returning sensitive page payloads. Retries across fast client-side redirects.
@@ -330,7 +351,8 @@ function isSignInRoute(url: string): boolean {
 async function observePageAuth(
   page: Page,
   lastHttpStatus: number | null,
-  blockedRecords?: readonly BlockedRequestRecord[]
+  blockedRecords?: readonly BlockedRequestRecord[],
+  softRedirectLanding?: string,
 ): Promise<AuthObservation> {
   if (page.isClosed()) {
     return { status: "browser_stopped" };
@@ -408,10 +430,10 @@ async function observePageAuth(
         let hasHeaderLoginCta = false;
         if (!hasExplicitAuthSignal && headerScope.length > 0) {
           for (const container of Array.from(headerScope)) {
-            const links = Array.from(container.querySelectorAll("a[href], button"));
+            const links = Array.from(container.querySelectorAll('a[href], button, [role="button"]'));
             for (const el of links) {
               if (!isVisibleEl(el)) continue;
-              const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+              const text = (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim();
               if (/^(?:sign in|log in|login)$/i.test(text)) {
                 hasHeaderLoginCta = true;
                 break;
@@ -514,6 +536,9 @@ async function observePageAuth(
 
     // A public page often advertises account sign-in without requiring it.
     if (signals.hasHeaderLoginCta && (lastHttpStatus === null || lastHttpStatus < 400)) {
+      if (softRedirectLanding === currentUrl && page.url() === currentUrl) {
+        return authAdvisory("soft_auth_redirect", "needs_reauth");
+      }
       return authAdvisory("header_sign_in_link");
     }
   } catch {
@@ -635,7 +660,13 @@ export async function navigatePage(params: {
 
   await interceptor.ensureAttached();
   interceptor.clearLastBlocked();
+  tab.softAuthRedirectUrl = undefined;
 
+  let initialRedirectObserved = false;
+  const expectedLanding = () => {
+    const landing = page.url();
+    return isSoftAuthRedirect(url, landing, initialRedirectObserved) ? landing : undefined;
+  };
   let httpStatus: number | null = null;
   let latestMainFrameStatus: number | null = null;
   let lastRedirectLocation: string | null = null;
@@ -656,6 +687,14 @@ export async function navigatePage(params: {
             try {
               const baseUrl = typeof res.url === "function" ? res.url() : url;
               lastRedirectLocation = new URL(location, baseUrl).toString();
+              const responseUrl = new URL(baseUrl);
+              const requestedUrl = new URL(url);
+              responseUrl.hash = "";
+              requestedUrl.hash = "";
+              if (responseUrl.href === requestedUrl.href &&
+                  new URL(lastRedirectLocation).origin === requestedUrl.origin) {
+                initialRedirectObserved = true;
+              }
             } catch {
               // Ignore unparseable Location headers.
             }
@@ -755,7 +794,7 @@ export async function navigatePage(params: {
 
     let settledUrl = finalUrl;
     let settledOrigin = finalOrigin;
-    let auth = await observePageAuth(page, httpStatus, interceptor.getRecentBlocked());
+    let auth = await observePageAuth(page, httpStatus, interceptor.getRecentBlocked(), expectedLanding());
 
     // Check unconditionally for a client-side redirect blocked during detectPageAuthStatus
     // (a blocked navigation leaves page.url() unchanged at settledUrl).
@@ -849,7 +888,7 @@ export async function navigatePage(params: {
         }
         settledUrl = postSettleUrl;
         settledOrigin = postSettleOrigin;
-        auth = await observePageAuth(page, httpStatus, interceptor.getRecentBlocked());
+        auth = await observePageAuth(page, httpStatus, interceptor.getRecentBlocked(), expectedLanding());
       }
     }
 
@@ -868,6 +907,9 @@ export async function navigatePage(params: {
     }
     const { value: title } = truncateText(rawTitle.trim(), MAX_TITLE_CHARS);
 
+    if (auth.advisory?.signal_reason === "soft_auth_redirect" && page.url() === settledUrl) {
+      tab.softAuthRedirectUrl = settledUrl;
+    }
     return {
       url: settledUrl,
       origin: settledOrigin,
@@ -983,7 +1025,8 @@ export async function readPage(params: {
   const { status: authStatus, advisory } = await observePageAuth(
     targetPage,
     options?.popupIndex === undefined ? tab.lastHttpStatus : null,
-    interceptor.getRecentBlocked()
+    interceptor.getRecentBlocked(),
+    options?.popupIndex === undefined ? tab.softAuthRedirectUrl : undefined,
   );
   const openPopups = await summarizeOpenPopups(tab);
   // Auth detection waits for slow SPAs. Re-read an initial placeholder so a settled
@@ -1207,10 +1250,11 @@ export async function checkSessionStatus(params: {
     };
   }
 
-  const status = await detectPageAuthStatus(
+  const { status } = await observePageAuth(
     tab.page,
     tab.lastHttpStatus,
-    tab.interceptor.getRecentBlocked()
+    tab.interceptor.getRecentBlocked(),
+    tab.softAuthRedirectUrl,
   );
   const operatorMessage =
     status === "authenticated"

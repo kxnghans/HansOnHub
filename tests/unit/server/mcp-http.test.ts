@@ -79,6 +79,71 @@ describe("Live MCP Streamable HTTP roundtrip against DaemonServer", () => {
     expect(auditSerialized).not.toContain("invalid-token-value");
   });
 
+  it("returns fixed daemon health without releasing unstructured provider logs", async () => {
+    fs.mkdirSync(path.join(homeDir, "logs"));
+    const fakeProviderOutput = "provider line with synthetic credential marker and a private page title";
+    fs.writeFileSync(path.join(homeDir, "logs", "daemon.log"), fakeProviderOutput);
+    const created = store.createClient("Diagnostics");
+    const transport = new StreamableHTTPClientTransport(mcpUrl, {
+      requestInit: { headers: { Authorization: `Bearer ${created.token}` } },
+    });
+    const client = new Client({ name: "diagnostics", version: "1.0.0" });
+    await client.connect(transport);
+    try {
+      const result = extractFirstTextJson(await client.callTool({
+        name: "read_daemon_logs", arguments: { lines: 10 },
+      }));
+      expect(result.lineCount).toBe(0);
+      expect(result.lines).toEqual([]);
+      expect(result.nodeHealth).toBeDefined();
+      expect(JSON.stringify(result)).not.toContain(fakeProviderOutput);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("exposes tab lifecycle only on a supporting runtime and checks the requested origin", async () => {
+    store.createProfile({ id: "work", name: "Work", userDataDir: path.join(homeDir, "work") });
+    const c = store.createClient("Tab client");
+    store.upsertPolicy({
+      clientId: c.client.id, profileId: "work", origin: "https://portal.example.test",
+      readAllowed: true, interactMode: "approve",
+    });
+    let openCount = 0;
+    Object.assign(browser, {
+      listTabs: async () => ({ tabs: [] }),
+      openTab: async (clientId: string, profileId: string) => {
+        expect(clientId).toBe(c.client.id);
+        expect(profileId).toBe("work");
+        openCount++;
+        return { tabId: "owned-tab" };
+      },
+      switchTab: async () => ({ tabId: "owned-tab" }),
+      closeTab: async () => ({ closed: true }),
+    });
+    const client = new Client({ name: "tabs", version: "1.0.0" });
+    await client.connect(new StreamableHTTPClientTransport(mcpUrl, {
+      requestInit: { headers: { Authorization: `Bearer ${c.token}` } },
+    }));
+    try {
+      expect((await client.listTools()).tools.some((t) => t.name === "manage_tabs")).toBe(true);
+      const call = async (args: Record<string, string>) => extractFirstTextJson(
+        await client.callTool({ name: "manage_tabs", arguments: { profileId: "work", ...args } }),
+      );
+      expect(await call({ action: "list" })).toEqual({ tabs: [] });
+      expect((await call({ action: "open", url: "https://blocked.example.test" })).code)
+        .toBe("ORIGIN_NOT_ALLOWED");
+      expect((await call({ action: "open", url: "https://portal.example.test/path", tabId: "bad" })).code)
+        .toBe("VALIDATION_ERROR");
+      expect(openCount).toBe(0);
+      expect(await call({ action: "open", url: "https://portal.example.test/path" }))
+        .toEqual({ tabId: "owned-tab" });
+      expect(openCount).toBe(1);
+    } finally {
+      await client.close();
+    }
+  });
+
   it("prevents cross-client MCP session hijacking with 403 Forbidden", async () => {
     const clientA = store.createClient("Agent A");
     const clientB = store.createClient("Agent B");

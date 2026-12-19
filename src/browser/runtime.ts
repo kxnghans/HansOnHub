@@ -15,6 +15,7 @@ import {
   resolveVaultBindingByHandleAsync,
 } from "./credential-provider";
 import { ChallengeE2eeBox } from "../crypto/challenge-e2ee";
+import { findRememberedVaultAccount, selectRememberedVaultAccount, rememberVaultAccount } from "./remembered-vault-account";
 import { cancelDownloads } from "./download-jobs";
 import { detectPageAuthStatus } from "./page-ops";
 import path from "node:path";
@@ -45,7 +46,6 @@ import {
 import { discoverBrowser as discoverLocalBrowser } from "./discovery";
 import { BlockedOriginTracker } from "./interceptor";
 import {
-  classifyInternalChromePolicy,
   describeBrowserInternalPage,
   restartBlockerHint,
 } from "./internal-page-hints";
@@ -871,11 +871,16 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
 
       const requestedHandle = approvedHandle ?? agentHandle;
+      const bindingScope = { clientId, profileId: safeId, origin };
+      const remembered = requestedHandle || suppliedChallengeId || decision.mode !== "allow"
+        ? undefined
+        : selectRememberedVaultAccount(
+          bindings.filter((item) => item.origin === origin && !item.requiresConfirmation),
+          findRememberedVaultAccount(this.homeDir, bindingScope),
+        );
       const matchedBinding = requestedHandle
         ? resolveVaultBindingByHandle(this.homeDir, safeId, origin, requestedHandle, "login", vaultControls)
-        : bindings.length === 1
-          ? bindings[0]!
-          : null;
+        : remembered ?? (bindings.length === 1 ? bindings[0]! : null);
 
       if (!matchedBinding) {
         if (bindings.length >= 2 && !requestedHandle) {
@@ -987,6 +992,28 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         };
       }
 
+      const fingerprint = matchedBinding.fingerprint;
+      const saveVerifiedPreference = challengeRecord?.rememberAccount === true && fingerprint &&
+        matchedBinding.origin === origin
+        ? () => {
+          const store = this.store;
+          if (
+            !store || store.getClient(clientId)?.revokedAt !== null ||
+            store.getPaused() === true ||
+            store.controls?.read().controls.clients?.[clientId]?.disabled === true ||
+            !this.policy.evaluateNavigation(clientId, safeId, origin).allowed ||
+            this.policy.evaluateAgentSecretsSignIn?.(clientId, safeId, origin)?.mode === "block"
+          ) return;
+          const liveControls = store.controls?.read().controls.vaults;
+          const liveBinding = resolveVaultBindingByHandle(this.homeDir, safeId, origin,
+            matchedBinding.descriptor.account_handle, "login", liveControls);
+          if (!liveBinding || liveBinding.fingerprint !== fingerprint || liveBinding.origin !== origin) return;
+          rememberVaultAccount(this.homeDir, {
+            ...bindingScope, handle: matchedBinding.descriptor.account_handle, fingerprint,
+          });
+        }
+        : undefined;
+
       let tab = await this.requireExistingClientTab(clientId, safeId);
       const initialSignInUrl = tab.page.url();
       let result = await executeHeuristicSignIn({
@@ -998,6 +1025,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         profileId: safeId,
         challenges: this.authChallenges,
         circuitBreaker: this.signInBreaker,
+        onVerifiedCredentialSubmit: saveVerifiedPreference,
       });
 
       // Under `Auto` visibility, automatically step up from headless to a visible window once
@@ -1334,6 +1362,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             kind: "account_select",
             accounts: mappedChoices,
             multiSelect: mappedChoices.length >= 2,
+            rememberOrigin: rec.requestedOrigin ?? rec.origin,
           };
         case "secret_select":
           return { ...base, kind: "secret_select", secrets: mappedChoices };
@@ -1382,7 +1411,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
   public async respondAuthChallenge(
     challengeId: string,
-    payload: { action?: string; code?: string; encryptedCode?: string; viaRelay?: boolean; expectedClientId?: string; accountHandle?: string; accountHandles?: string[]; secretHandle?: string }
+    payload: { action?: string; code?: string; encryptedCode?: string; viaRelay?: boolean; expectedClientId?: string; accountHandle?: string; accountHandles?: string[]; secretHandle?: string; rememberAccount?: boolean }
   ): Promise<{ ok: boolean; status: string; challengeId: string }> {
     const action = typeof payload.action === "string" ? payload.action.trim() : "";
     if (!["approve", "deny", "cancel", "submit"].includes(action)) {
@@ -1445,6 +1474,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     const approved = this.authChallenges.approve(challengeId, {
       selectedHandle: rawSingular,
       selectedHandles,
+      rememberAccount: !payload.viaRelay && payload.rememberAccount === true,
     });
     return { ok: Boolean(approved), status: approved ? "approved" : "invalid_selection", challengeId };
   }
@@ -1727,11 +1757,111 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return headlessPref ? "auto" : "off";
   }
 
+  private canonicalTabProfileId(profileId: string): string {
+    const validated = assertSafeProfileId(profileId);
+    return this.store?.getProfile(validated)?.id ?? validated;
+  }
+
+  private assertTabLifecycleAllowed(clientId: string, profileId: string, changesSelection: boolean) {
+    if (!this.store) return;
+    const client = this.store.getClient(clientId);
+    if (!client || client.revokedAt !== null) {
+      throw new HansonError("FORBIDDEN", "This client is not active.");
+    }
+    const profile = this.store.getProfile(profileId);
+    if (!profile) throw new HansonError("PROFILE_NOT_FOUND", "Browser profile does not exist.");
+    if (this.store.getPaused() || this.store.recovery?.state(profileId).paused ||
+        this.takeoverSessions.isActive(profileId)) {
+      throw new HansonError("PROFILE_PAUSED", "Browser operations are paused.");
+    }
+    if (changesSelection && (profile.isProtected || profile.unmanaged)) {
+      throw new HansonError("FORBIDDEN", "Tab changes require an unprotected managed profile.");
+    }
+    if (changesSelection && this.store.recovery?.state(profileId).pending) {
+      throw new HansonError("UNKNOWN_OUTCOME", "Inspect and reconcile the previous write before changing tabs.");
+    }
+  }
+
+  private describeOwnedTab(tab: OwnedClientTab) {
+    const url = tab.page.url();
+    const origin = this.policy.normalizeOrigin(url);
+    if (!origin || !this.policy.evaluateNavigation(tab.clientId, tab.profileId, url).allowed) return null;
+    return {
+      tabId: tab.tabId,
+      origin,
+      active: this.tabs.getExistingTab(tab.profileId, tab.clientId) === tab,
+    };
+  }
+
+  public async listTabs(clientId: string, profileId: string) {
+    const safeId = this.canonicalTabProfileId(profileId);
+    return this.enqueueClientOp(safeId, clientId, async () => {
+      this.assertTabLifecycleAllowed(clientId, safeId, false);
+      const tabs = this.tabs.ownedTabs(safeId, clientId)
+        .map(tab => this.describeOwnedTab(tab)).filter(tab => tab !== null);
+      return { tabs };
+    });
+  }
+
+  public async openTab(clientId: string, profileId: string, url: string) {
+    const safeId = this.canonicalTabProfileId(profileId);
+    return this.enqueueClientOp(safeId, clientId, () => this.enqueueProfileWrite(safeId, async () => {
+      this.assertTabLifecycleAllowed(clientId, safeId, true);
+      const origin = parseCanonicalOrigin(url);
+      if (!this.policy.evaluateNavigation(clientId, safeId, url).allowed) {
+        throw new HansonError("ORIGIN_NOT_ALLOWED", "Navigation blocked by origin policy.");
+      }
+      const handle = await this.requireAttachedHandle(safeId, { allowAutoLaunch: true, clientId, origin });
+      this.assertTabLifecycleAllowed(clientId, safeId, true);
+      const tab = await this.tabs.openTab(safeId, clientId, handle.context);
+      try {
+        this.assertTabLifecycleAllowed(clientId, safeId, true);
+        // An explicit new tab does not restart the profile or recover credentials automatically.
+        const result = await navigatePage({ tab, policy: this.policy, url });
+        this.assertTabLifecycleAllowed(clientId, safeId, true);
+        if (tab.page.url() !== result.url || !this.describeOwnedTab(tab)) {
+          throw new HansonError("ORIGIN_NOT_ALLOWED", "Tab changed before it could be selected.");
+        }
+        this.tabs.selectTab(tab);
+        return { ...result, tabId: tab.tabId };
+      } catch (error) {
+        await this.tabs.closeOwnedTab(tab).catch(() => {});
+        throw error;
+      }
+    }));
+  }
+
+  public async switchTab(clientId: string, profileId: string, tabId: string) {
+    const safeId = this.canonicalTabProfileId(profileId);
+    return this.enqueueClientOp(safeId, clientId, () => this.enqueueProfileWrite(safeId, async () => {
+      this.assertTabLifecycleAllowed(clientId, safeId, true);
+      const tab = this.tabs.requireOwnedTab(safeId, clientId, tabId);
+      const result = this.describeOwnedTab(tab);
+      if (!result) throw new HansonError("TAB_OWNERSHIP_VIOLATION", "Requested tab is not available to this client.");
+      // Select for this client's following calls only; never raise the page on the operator's screen.
+      this.tabs.selectTab(tab);
+      return { ...result, active: true as const };
+    }));
+  }
+
+  public async closeTab(clientId: string, profileId: string, tabId: string) {
+    const safeId = this.canonicalTabProfileId(profileId);
+    return this.enqueueClientOp(safeId, clientId, () => this.enqueueProfileWrite(safeId, async () => {
+      this.assertTabLifecycleAllowed(clientId, safeId, true);
+      const tab = this.tabs.requireOwnedTab(safeId, clientId, tabId);
+      const selected = this.describeOwnedTab(tab);
+      if (!selected) throw new HansonError("TAB_OWNERSHIP_VIOLATION", "Requested tab is not available to this client.");
+      await this.tabs.closeOwnedTab(tab);
+      const active = this.tabs.getExistingTab(safeId, clientId);
+      return { closed: true as const, activeTabId: active ? this.describeOwnedTab(active)?.tabId ?? null : null };
+    }));
+  }
+
   /** Return sanitized blocking-tab diagnostics for `session_status` and `TAB_OWNERSHIP_VIOLATION`. */
   public async listBlockingTabs(clientId: string, profileId: string) {
-    const safeId = assertSafeProfileId(profileId);
+    const safeId = this.canonicalTabProfileId(profileId);
     const handle = this.launcher.getAttachedHandle(safeId);
-    return this.tabs.describeBlockingTabs(safeId, clientId, handle?.context.pages());
+    return this.tabs.describeBlockingTabs(safeId, clientId, handle?.context.pages(), handle?.startupPage);
   }
 
   /**
@@ -1750,7 +1880,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     restarted: boolean;
     message: string;
   }> {
-    const safeId = assertSafeProfileId(profileId);
+    const safeId = this.canonicalTabProfileId(profileId);
     const requestedMode = options?.mode ?? "restart";
 
     return this.enqueueClientOp(safeId, clientId, async () => {
@@ -1775,14 +1905,13 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
 
       const handle = this.launcher.getAttachedHandle(safeId);
-      const restartControlsSnapshot = this.store?.controls?.read().controls;
-      const effectiveControls = restartControlsSnapshot
-        ? resolveControls(restartControlsSnapshot, { profileId: safeId, clientId })
-        : null;
+      if (this.store?.recovery?.state(safeId).pending) {
+        throw new HansonError("UNKNOWN_OUTCOME", "Inspect and reconcile the previous write before restarting.");
+      }
 
       // Enforce sole-ownership: never disrupt another client, queued work, or an operator's manual tab/popup.
       if (this.tabs.hasOtherActiveClients(safeId, clientId)) {
-        const blockingTabs = await this.tabs.describeBlockingTabs(safeId, clientId, handle?.context.pages());
+        const blockingTabs = await this.tabs.describeBlockingTabs(safeId, clientId, handle?.context.pages(), handle?.startupPage);
         throw new HansonError(
           "TAB_OWNERSHIP_VIOLATION",
           "Another MCP client currently holds an active tab on this profile.",
@@ -1792,7 +1921,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       const ownQueueKey = `${safeId}:${clientId}`;
       for (const key of this.opQueues.keys()) {
         if (key.startsWith(`${safeId}:`) && key !== ownQueueKey) {
-          const blockingTabs = await this.tabs.describeBlockingTabs(safeId, clientId, handle?.context.pages());
+          const blockingTabs = await this.tabs.describeBlockingTabs(safeId, clientId, handle?.context.pages(), handle?.startupPage);
           throw new HansonError(
             "TAB_OWNERSHIP_VIOLATION",
             "Another client operation is currently queued on this profile.",
@@ -1802,19 +1931,9 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
       if (handle) {
         const ownTab = this.tabs.getExistingTab(safeId, clientId);
-        // When policy permits non-sensitive internal pages (`internalPages === "allow"`),
-        // close harmless browser onboarding/error tabs automatically (never touch sensitive internals).
-        if (effectiveControls?.internalPages === "allow") {
-          for (const page of handle.context.pages()) {
-            if (page.isClosed() || page === ownTab?.page) continue;
-            if (classifyInternalChromePolicy(page.url()) === "non_sensitive") {
-              await page.close().catch(() => {});
-            }
-          }
-        }
         const blockerType = restartBlockerHint(handle.context.pages(), ownTab?.page, handle.startupPage);
         if (blockerType) {
-          const blockingTabs = await this.tabs.describeBlockingTabs(safeId, clientId, handle.context.pages());
+          const blockingTabs = await this.tabs.describeBlockingTabs(safeId, clientId, handle.context.pages(), handle.startupPage);
           const blockerLabel = blockerType === "operator_tab_or_popup"
             ? "An operator tab or extra popup"
             : describeBrowserInternalPage(blockerType);

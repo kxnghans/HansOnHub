@@ -7,7 +7,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { z } from "zod";
 import { HansonError, parseCanonicalOrigin, type DetectedVaultSummary, type VaultAccountDescriptor } from "../contracts";
-import { resolveKeychainBackend } from "../core/config-store";
+import { resolveKeychainBackend, type KeychainBackend, type VaultSecretKey } from "../core/config-store";
 
 const name = z.string().regex(/^[a-zA-Z0-9_-]+$/);
 const lookup = z.array(z.union([z.string().min(1), z.number().int().nonnegative()])).max(24);
@@ -24,6 +24,7 @@ const httpsApiUrl = z.string().url().refine((value) => {
 const transport = z.object({
   executable, args: z.array(z.string()).default([]),
   listArgs: z.array(z.string()).max(32).optional(),
+  healthArgs: z.array(z.string().min(1).max(512)).min(1).max(16).optional(),
   checks: z.array(z.object({ path: lookup, equals: z.union([z.boolean(), z.string()]) }).strict()).default([]),
   valuePath: lookup,
   envAllowlist: z.array(z.string().regex(/^[A-Z0-9_]+$/)).max(16).optional(),
@@ -1574,6 +1575,7 @@ export function configureInfisicalApiProvider(
     clientId?: string;
     clientSecret?: string;
   },
+  keychain: KeychainBackend = resolveKeychainBackend(home),
 ): { configured: true; authMode: "token" | "universal_auth"; folder: string } {
   const folder = input.folder && input.folder.startsWith("/") ? input.folder : "/browser";
   const validatedProvider = infisicalApiProvider.parse({
@@ -1585,21 +1587,23 @@ export function configureInfisicalApiProvider(
     folder,
   });
 
-  const keychain = resolveKeychainBackend(home);
+  if (keychain.kind === "file_0600_fallback") {
+    throw new HansonError("FORBIDDEN", "An OS Keychain is required for Infisical Direct API. Use an authenticated local vault CLI when it is unavailable.");
+  }
+  const updates: Array<[VaultSecretKey, string]> = [];
   if (input.authMode === "token") {
     const tok = input.token?.trim() ?? "";
     if (tok.length < 8) {
       throw new HansonError("VALIDATION_ERROR", "Infisical read-only token is required.");
     }
-    keychain.setSecret("infisicalApiToken", tok);
+    updates.push(["infisicalApiToken", tok]);
   } else {
     const cid = input.clientId?.trim() ?? "";
     const csec = input.clientSecret?.trim() ?? "";
     if (cid.length < 8 || csec.length < 8) {
       throw new HansonError("VALIDATION_ERROR", "Infisical Universal Auth clientId and clientSecret are required.");
     }
-    keychain.setSecret("infisicalClientId", cid);
-    keychain.setSecret("infisicalClientSecret", csec);
+    updates.push(["infisicalClientId", cid], ["infisicalClientSecret", csec]);
   }
 
   mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -1630,9 +1634,33 @@ export function configureInfisicalApiProvider(
   });
 
   const temp = path.join(home, ".credential-providers-" + randomUUID() + ".tmp");
+  const rollback: Array<[VaultSecretKey, string | null]> = [];
   try {
     writeFileSync(temp, `${JSON.stringify(next, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+    const before = updates.map(([key]) => [key, keychain.getSecret(key)] as const);
+    for (let i = 0; i < updates.length; i += 1) {
+      const [key, value] = updates[i]!;
+      rollback.push([key, before[i]![1]]);
+      keychain.setSecret(key, value);
+    }
     renameSync(temp, configPath);
+  } catch {
+    let rolledBack = true;
+    for (const [key, prior] of rollback.reverse()) {
+      try {
+        if (prior === null) {
+          if (!keychain.deleteSecret(key) && keychain.getSecret(key) !== null) rolledBack = false;
+        } else {
+          keychain.setSecret(key, prior);
+        }
+      } catch {
+        rolledBack = false;
+      }
+    }
+    // Provider and keychain errors are never printed or returned to the portal.
+    throw new HansonError(rolledBack ? "VALIDATION_ERROR" : "FORBIDDEN", rolledBack
+      ? "Infisical Direct API was not configured. Check local configuration and unlock the OS Keychain."
+      : "Infisical Direct API setup was interrupted. Reconnect on this device before retrying.");
   } finally {
     try { rmSync(temp, { force: true }); } catch { /* Best-effort cleanup. */ }
   }
@@ -1835,6 +1863,86 @@ export function inspectVaultHealth(home: string): DetectedVaultSummary[] {
   }
 
   return presetSummaries;
+}
+
+type VaultProbeResult = NonNullable<DetectedVaultSummary["verification"]>;
+type VaultCliProbe = (
+  source: Extract<CredentialProvider, { kind: "cli" }>, args: readonly string[],
+) => Promise<string>;
+
+const customVaultHealthSchema = z.object({
+  status: z.enum(["verified", "locked", "disconnected"]),
+}).strict();
+
+const runVaultHealthCommand: VaultCliProbe = async (src, args) => {
+  const { stdout } = await promisify(execFile)(src.executable, [...args], {
+    env: buildVaultSubprocessEnv(src),
+    timeout: 2_000,
+    maxBuffer: 8_192,
+    windowsHide: true,
+    shell: false,
+  });
+  return stdout;
+};
+
+/**
+ * Check only configured local CLI providers. Built-in Bitwarden status needs no interactive unlock;
+ * custom scripts opt in via immutable operator-configured arguments. No resolution call or raw
+ * diagnostic output can enter this path. Other providers remain unverified, not authenticated.
+ */
+export async function verifyVaultHealth(
+  home: string,
+  summaries: readonly DetectedVaultSummary[],
+  run: VaultCliProbe = runVaultHealthCommand,
+): Promise<DetectedVaultSummary[]> {
+  let settings: z.infer<typeof config> | null = null;
+  try {
+    const file = path.join(home, "credential-providers.json");
+    const stat = lstatSync(file);
+    if (stat.isFile() && stat.size <= 1_048_576) {
+      settings = config.parse(JSON.parse(readFileSync(file, "utf8")));
+    }
+  } catch { /* Absent or invalid config is never authenticated. */ }
+
+  let remaining = 4;
+  return Promise.all(summaries.map(async (summary) => {
+    const candidates = Object.entries(settings?.providers ?? {}).filter(([id, src]) =>
+      summary.custom ? id === summary.id
+        : id.toLowerCase() === summary.id || detectPresetForSource(src) === summary.id ||
+          (src.kind === "infisical-api" && summary.id === "infisical"));
+    const [, source] = candidates.length === 1 ? candidates[0] ?? [] : [];
+    let verification: VaultProbeResult = "unverified";
+    if (!source || source.kind !== "cli" || !summary.configured) return { ...summary, verification };
+    const isBitwarden = detectPresetForSource(source) === "bitwarden" && summary.id === "bitwarden";
+    const args = isBitwarden ? ["status"] : source.healthArgs;
+    if (!args?.length || remaining === 0) return { ...summary, verification };
+    remaining -= 1;
+    try {
+      if (!existsSync(source.executable)) verification = "disconnected";
+      else {
+        const json: unknown = JSON.parse(await run(source, args));
+        if (isBitwarden) {
+          // Return only the state, never server URL, email, user ID or raw output.
+          const state = z.object({ status: z.enum(["unlocked", "locked", "unauthenticated"]) }).safeParse(json);
+          if (state.success) verification = state.data.status === "unlocked" ? "verified"
+            : state.data.status === "locked" ? "locked" : "disconnected";
+        } else {
+          const state = customVaultHealthSchema.safeParse(json);
+          if (state.success) verification = state.data.status;
+        }
+      }
+    } catch { verification = "disconnected"; }
+    return {
+      ...summary,
+      verification,
+      ...(verification === "locked" || verification === "disconnected" ? {
+        state: verification === "locked" ? "locked" : "needs_setup",
+        setupHint: isBitwarden
+          ? "Reconnect or unlock Bitwarden on this device."
+          : "Check the registered vault provider on this device.",
+      } : {}),
+    };
+  }));
 }
 
 export interface EnsureVaultConfigResult {

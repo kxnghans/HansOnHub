@@ -7,12 +7,13 @@ import {
   resolveCliInvocation,
   getAdminTokenPath,
   type CliInvocation,
+  type DetectedVaultSummary,
   type ClientRecord,
   type OnboardingConfigResponse,
   type OriginPolicyRecord,
 } from "../contracts/index.ts";
 import type { HansonAdminClient } from "./client.ts";
-import { ensureVaultProviderConfig } from "../browser/credential-provider.ts";
+import { ensureVaultProviderConfig, inspectVaultHealth, verifyVaultHealth } from "../browser/credential-provider.ts";
 
 const DEFAULT_PROFILE_ID = "default";
 const DEFAULT_PROFILE_NAME = "Default Guest Profile";
@@ -55,6 +56,7 @@ export interface InitResult {
   dashboardBootstrapUrl: string;
   onboarding: OnboardingConfigResponse;
   aiClients: DetectedAiClient[];
+  vaults?: DetectedVaultSummary[];
   checklist: string[];
 }
 
@@ -328,6 +330,7 @@ export async function runInit(options: RunInitOptions): Promise<InitResult> {
     dashboardBootstrapUrl,
     onboarding,
     aiClients,
+    vaults: await verifyVaultHealth(options.homeDir, inspectVaultHealth(options.homeDir)),
     checklist,
   };
 }
@@ -381,6 +384,17 @@ export function formatInitHuman(result: InitResult): string {
     lines.push(`Client help: ${result.onboarding.guidance.clientId}`);
   }
 
+  const detectedVaults = (result.vaults ?? []).filter((vault) => vault.installed);
+  lines.push("", "Local Password Vaults (optional):");
+  for (const vault of detectedVaults) {
+    const status = vault.verification === "verified" ? "session verified" :
+      vault.verification === "locked" ? "locked" :
+      vault.verification === "disconnected" ? "disconnected" : "detected; not verified";
+    lines.push(`  - ${vault.label}: ${status}`);
+  }
+  lines.push(result.onboarding?.dashboardUrl
+    ? `  Connect or reconnect in the local Dashboard. Infisical also supports Direct API: ${result.onboarding.dashboardUrl}`
+    : "  Connect or reconnect in the local Dashboard. Infisical also supports Direct API.");
   lines.push("", "30-Second First-Read Checklist:", ...result.checklist.map((step) => `  ${step}`));
   return lines.join("\n");
 }

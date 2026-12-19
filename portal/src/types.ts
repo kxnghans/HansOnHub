@@ -39,6 +39,7 @@ export interface PortalDetectedVault {
   state?: PortalVaultHealthState;
   configured?: boolean;
   mappedCount?: number;
+  verification?: "verified" | "locked" | "disconnected" | "unverified";
   custom?: boolean;
   setupHint?: string;
 }
@@ -247,6 +248,7 @@ export type PortalLiveChallenge =
       domain: string;
       accounts: PortalVaultItemChoice[];
       multiSelect?: boolean;
+      rememberOrigin?: string;
     })
   | (PortalLiveChallengeBase & {
       kind: "secret_insert";
@@ -296,6 +298,7 @@ export interface ChallengeResponsePayload {
   encryptedCode?: string;
   selectedIds?: string[];
   selectedId?: string;
+  rememberAccount?: boolean;
 }
 
 export interface PortalPolicyProposal {

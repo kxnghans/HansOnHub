@@ -108,6 +108,7 @@ export interface AdminApiOptions {
   browser: IBrowserRuntime;
   getCloudSyncStatus?: () => DaemonStatusResponse["cloudSync"];
   getRelayStatus?: () => RelayStatusSummary;
+  getVaultHealth?: () => DetectedVaultSummary[];
   getKeepAwakeStatus?: () => KeepAwakeStatusSummary;
   getUpdateStatus?: () => DaemonUpdateStatus | null;
   lifecycleGate?: ProfileLifecycleGate;
@@ -238,6 +239,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
     store,
     browser,
     getRelayStatus,
+    getVaultHealth,
     getCloudSyncStatus,
     getKeepAwakeStatus,
     getUpdateStatus,
@@ -411,7 +413,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const port = getPort();
 
         const settings = store.getSettings();
-        const detectedVaults: DetectedVaultSummary[] = inspectVaultHealth(homeDir);
+        const detectedVaults: DetectedVaultSummary[] = getVaultHealth?.() ?? inspectVaultHealth(homeDir);
         const status: DaemonStatusResponse & { onboarding: OnboardingConfigResponse } = {
           ok: true,
           version,
@@ -1345,6 +1347,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           action: typeof body.action === "string" ? body.action : (typeof body.decision === "string" ? body.decision : undefined),
           code: typeof body.code === "string" ? body.code : undefined,
           encryptedCode: typeof body.encryptedCode === "string" ? body.encryptedCode : undefined,
+          rememberAccount: body.rememberAccount === true,
           accountHandle:
             typeof body.accountHandle === "string"
               ? body.accountHandle
