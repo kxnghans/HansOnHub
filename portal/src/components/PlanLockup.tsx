@@ -12,7 +12,7 @@ export function PlanLockup({ status, onUpgrade }: { status: PortalStatusSummary;
             ? "HansOn Teams"
             : tier === "developer"
               ? "Developer"
-              : "Free Starter";
+              : "HansOnHub Free";
   return (
     <span className="plan-lock">
       <span className="chip-four" aria-hidden="true">
@@ -22,7 +22,7 @@ export function PlanLockup({ status, onUpgrade }: { status: PortalStatusSummary;
         <i />
       </span>
       <strong>{label}</strong>
-      {onUpgrade && (label === "Free Starter" || status.mode === "local") && (
+      {onUpgrade && (label === "HansOnHub Free" || status.mode === "local") && (
         <>
           {" "}
           ·{" "}

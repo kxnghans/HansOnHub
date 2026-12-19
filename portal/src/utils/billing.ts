@@ -1,5 +1,6 @@
-import { RELAY_LIST_PRICE } from "../data/catalog";
-import type { PortalMode, PortalSubscriptionInfo } from "../types";
+import { locationOf } from "./access";
+import { RELAY_LIST_PRICE, RELAY_MAX } from "../data/catalog";
+import type { PortalMode, PortalSubscriptionInfo, PortalNode, PortalStatusSummary } from "../types";
 
 /** Access, the account's subscription, and public offers come from different sources. */
 export function billingPresentation(mode: PortalMode, planTier: string | undefined, subscription: PortalSubscriptionInfo) {
@@ -34,4 +35,23 @@ export function billingPresentation(mode: PortalMode, planTier: string | undefin
     relayBadge: relayIsCurrent ? (hasActiveSubscription ? "Current plan" : hasUnresolvedBilling ? "Current access" : "Included access") : canStartRelay ? "Recommended" : "Plan",
     relayPrice: relayIsCurrent ? (hasActiveSubscription || hasUnresolvedBilling ? null : "Not billed") : RELAY_LIST_PRICE,
   };
+}
+
+
+/** Report observed device inventory; team membership isn't present in Portal status. */
+export function planAllowanceMetrics(status: PortalStatusSummary, nodes: PortalNode[]) {
+  const tier = status.planTier ?? "free";
+  const distinctNodes = [...new Map(nodes.filter((node) => node.status !== "revoked").map((node) => [node.id, node])).values()];
+  const isCloud = tier === "cloud";
+  const isTeam = tier === "team" || tier === "teams";
+  const isRelay = tier === "relay" || tier === "pro";
+  const relayCount = distinctNodes.filter((node) => locationOf(node.transport) === "Relay").length;
+  const cloudCount = distinctNodes.filter((node) => locationOf(node.transport) === "Cloud").length;
+  const devices = isCloud || isTeam ? distinctNodes.length : relayCount;
+  const cap = status.maxActiveNodes ?? (tier === "free" ? 1 : isRelay ? RELAY_MAX : undefined);
+  return [
+    { label: "Devices", value: cap === undefined ? String(devices) : `${devices} / ${cap}` },
+    ...(isCloud ? [{ label: "Cloud VMs", value: String(cloudCount) }] : []),
+    ...(isTeam ? [{ label: "Members", value: "Not reported" }] : []),
+  ];
 }

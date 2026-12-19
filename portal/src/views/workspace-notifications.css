@@ -1,0 +1,28 @@
+.workspace-notifications .disclosure-body {
+  display: grid;
+  gap: 12px;
+}
+
+.workspace-notifications .profile-policies-head:empty,
+.workspace-notifications .profile-policies-title-row:empty {
+  display: none;
+}
+
+@media (max-width: 640px) {
+  .page-stack .hub-tristate-tile {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .page-stack .hub-runtime-row .seg-pill-track,
+  .page-stack .hub-tristate-tile .seg-pill-track {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .page-stack .keep-awake-seg .seg-pill-btn {
+    min-width: 0;
+    white-space: nowrap;
+  }
+}

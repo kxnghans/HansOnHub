@@ -4,6 +4,8 @@ import { expect, test } from "bun:test";
 import {
   verifiedRead,
   clientOverridesFor,
+  changeClientOverride,
+  clientOverrideIsSet,
   deviceOverrides,
   globalScope,
   locationOf,
@@ -170,4 +172,18 @@ test("an allowed page request only earns a receipt when it reached usable conten
     expect(verifiedRead({ ...event, reasonCode })).toBe(false);
   }
   expect(verifiedRead({ ...event, decision: "deny" })).toBe(false);
+});
+
+test("client setting changes only its reviewed override and never grants write", () => {
+  const baseline = { ...controls, clients: { c: { files: true }, other: { disabled: true } } };
+  const readOnly = changeClientOverride(baseline, "c", "write", true);
+  expect(readOnly.clients).toEqual({ c: { files: true, write: false }, other: { disabled: true } });
+  expect(clientOverrideIsSet(readOnly, "c", "write")).toBe(true);
+  expect(changeClientOverride(readOnly, "c", "write", false)).toEqual(baseline);
+  expect(changeClientOverride(readOnly, "c", "disabled", true).clients)
+    .toEqual({ c: { files: true, write: false, disabled: true }, other: { disabled: true } });
+  const coreOnly = changeClientOverride(readOnly, "c", "advanced", false);
+  expect(coreOnly.advanced).toEqual(["other"]);
+  expect(coreOnly.grants).toEqual(baseline.grants);
+  expect(baseline.clients.c).toEqual({ files: true });
 });

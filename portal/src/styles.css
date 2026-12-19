@@ -244,7 +244,7 @@ summary:focus-visible,
   width: 7px;
   height: 7px;
   border-radius: 999px;
-  background: var(--ink-muted);
+  background: var(--status-idle);
   flex-shrink: 0;
 }
 
@@ -7178,5 +7178,5 @@ body:has(.modal-backdrop) {
 
 .plan-specs { margin: var(--space-2, 8px) 0; }
 .plan-specs .line-row { gap: 12px; align-items: baseline; }
-.plan-specs dt { color: var(--muted); min-width: 0; }
+.plan-specs dt { color: var(--ink-muted); min-width: 0; }
 .plan-specs dd { margin: 0; text-align: end; min-width: 0; overflow-wrap: anywhere; }
