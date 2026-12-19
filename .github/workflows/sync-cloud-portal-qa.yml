@@ -59,6 +59,11 @@ jobs:
         with:
           bun-version: 1.5.0
 
+      - name: Install shared Hub contracts
+        if: steps.verify.outputs.current == 'true'
+        working-directory: hub
+        run: bun install --frozen-lockfile
+
       - name: Build only the Portal
         if: steps.verify.outputs.current == 'true'
         working-directory: hub/portal
