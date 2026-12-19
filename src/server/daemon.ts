@@ -244,7 +244,8 @@ export class DaemonServer implements IDaemonServer {
     this.enableAutoUpdater = options.enableAutoUpdater ?? this.configuredPort !== 0;
     const rawAutoInstall = (effectiveEnv.HANSONHUB_AUTO_UPDATE ?? "").trim().toLowerCase();
     this.autoUpdateInstall =
-      options.autoUpdateInstall ?? (rawAutoInstall === "1" || rawAutoInstall === "true");
+      options.autoUpdateInstall ?? (effectiveEnv.HANSONHUB_MANAGED_RUNTIME !== "1" &&
+        (rawAutoInstall === "1" || rawAutoInstall === "true"));
     this.autoUpdateIntervalMs = options.autoUpdateIntervalMs;
     this.autoUpdateInitialDelayMs = options.autoUpdateInitialDelayMs;
     this.checkForUpdatesImpl = options.checkForUpdatesImpl;
@@ -647,8 +648,16 @@ export class DaemonServer implements IDaemonServer {
         thresholdBytes: this.rssWatchdogThresholdBytes,
         checkIntervalMs: this.rssWatchdogIntervalMs,
         getRssBytes: this.getRssBytes,
-        isIdle: () => this.inFlightRequests === 0,
-        onTrigger: async () => {
+        isIdle: () => this.inFlightRequests === 0 && !(this.browser.hasActiveTakeover?.() ?? false),
+        onTrigger: async (rssBytes, { thresholdBytes, memoryUsage }) => {
+          // Local service log only: numeric process-memory metrics, not page data or telemetry.
+          console.warn(JSON.stringify({
+            event: "daemon.watchdog.restart",
+            timestamp: new Date().toISOString(),
+            rssBytes,
+            thresholdBytes,
+            memoryUsage,
+          }));
           this.store.appendAudit({
             action: "daemon.watchdog.restart",
             decision: "allow",
@@ -741,8 +750,6 @@ export class DaemonServer implements IDaemonServer {
         }
 
         this.adminHandler = null;
-        removeDaemonState(this.homeDir);
-
         if (options?.stopBrowsers) {
           const activeIds = await this.browser.listActiveProfileIds();
           await Promise.allSettled(
@@ -753,6 +760,7 @@ export class DaemonServer implements IDaemonServer {
           await this.browser.detachAll();
         }
       } finally {
+        removeDaemonState(this.homeDir);
         this.unwatchControls?.();
         this.browser.onActivity=undefined;
         this.keepAwake.release();

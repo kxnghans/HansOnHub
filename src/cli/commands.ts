@@ -15,6 +15,7 @@ import {
 } from "../cloud/index.ts";
 import {
   HANSON_DEFAULT_HOST,
+  HANSON_DEFAULT_PORT,
   HansonError,
   buildRemoteMcpUrl,
   createDisabledRelayStatus,
@@ -75,9 +76,19 @@ import { formatPairResult, runPair } from "./pair.ts";
 import {
   inspectOsServiceStatus,
   runMatchingWindowsTask,
+  runMatchingOsService,
   installOsService,
+  prepareWindowsServiceStop,
   uninstallOsService,
 } from "./service.ts";
+import {
+  eligibleManagedSetup,
+  installedManagedNpmPrograms,
+  inspectManagedNpmSource,
+  managedNpmServiceOptedOut,
+  setManagedNpmServiceOptOut,
+  stageManagedNpmProgram,
+} from "./managed-npm.ts";
 import { prepareByoTunnelPlan, type TunnelPlan } from "./tunnel.ts";
 import { checkForUpdates, formatUpdateResult } from "./update.ts";
 
@@ -205,19 +216,111 @@ async function ensureDaemonRunning(params: {
     spawnDetachedDaemon(params);
   }
 
+  return waitForDaemon(params.client, params.port);
+}
+
+async function verifyDaemonHome(client: HansonAdminClient, port: number, homeDir: string): Promise<void> {
+  if (readRunningDaemonPortSafe(homeDir) !== port) {
+    throw new HansonError("INTERNAL_ERROR", "A HansOnHub daemon responded on this port without a matching home. No service was started.");
+  }
+  await client.status(); // Authenticated with this home's local admin token.
+}
+
+async function waitForDaemon(client: HansonAdminClient, port: number, managedHome?: string): Promise<boolean> {
   const deadline = Date.now() + DAEMON_BOOT_TIMEOUT_MS;
   while (Date.now() < deadline) {
-    if (await isDaemonHealthy(params.client)) {
+    if (await isDaemonHealthy(client)) {
+      if (managedHome) {
+        // A fresh process can serve health just before its state file is ready.
+        if (readRunningDaemonPortSafe(managedHome) !== port) {
+          await Bun.sleep(DAEMON_BOOT_POLL_MS);
+          continue;
+        }
+        await verifyDaemonHome(client, port, managedHome);
+      }
       return true;
     }
     await Bun.sleep(DAEMON_BOOT_POLL_MS);
   }
-
   throw new HansonError(
     "INTERNAL_ERROR",
-    `Timed out waiting for local HansOnHub daemon on http://${HANSON_DEFAULT_HOST}:${params.port}`
+    `Timed out waiting for local HansOnHub daemon on http://${HANSON_DEFAULT_HOST}:${port}`
   );
 }
+
+async function ensurePackagedSetupDaemon(params: {
+  client: HansonAdminClient;
+  port: number;
+  homeDir: string;
+  env: NodeJS.ProcessEnv;
+  eligible: boolean;
+  enroll?: boolean;
+}): Promise<{ started: boolean; startup?: string }> {
+  const source = params.eligible ? inspectManagedNpmSource(CLI_VERSION) : null;
+  const fallback = async (reason?: string) => ({
+    started: await ensureDaemonRunning(params),
+    ...(reason ? { startup: reason } : {}),
+  });
+  if (!source) return fallback();
+  if (await isDaemonHealthy(params.client)) {
+    await verifyDaemonHome(params.client, params.port, params.homeDir);
+    return { started: false, startup: "Existing daemon reused; startup at login was not changed." };
+  }
+  if (managedNpmServiceOptedOut(params.homeDir)) {
+    return fallback("Startup at login remains disabled. Run service install to re-enable it.");
+  }
+
+  const base = { homeDir: params.homeDir, port: params.port };
+  if (inspectOsServiceStatus(base).definitionExists) {
+    for (const program of installedManagedNpmPrograms(params.homeDir, source)) {
+      if (runMatchingOsService({ ...base, ...program })) {
+        return { started: await waitForDaemon(params.client, params.port, params.homeDir), startup: "Started the existing login service without upgrading it." };
+      }
+    }
+    if (await isDaemonHealthy(params.client)) {
+      await verifyDaemonHome(params.client, params.port, params.homeDir);
+      return { started: false, startup: "Existing daemon reused; startup at login was not changed." };
+    }
+    throw new HansonError("INTERNAL_ERROR",
+      "The existing login service could not be started safely. Check service status; no second daemon was launched.");
+  }
+  if (params.enroll === false) return fallback();
+
+  let program: ReturnType<typeof stageManagedNpmProgram>;
+  try {
+    program = stageManagedNpmProgram(params.homeDir, source);
+  } catch {
+    return fallback("Startup at login could not be enabled: durable npm runtime setup failed.");
+  }
+  // Never replace a registration created during staging.
+  if (inspectOsServiceStatus(base).definitionExists) {
+    return ensurePackagedSetupDaemon({ ...params, enroll: false });
+  }
+  let installed = false;
+  let activationUncertain = true;
+  try {
+    const result = installOsService({ ...base, ...program });
+    installed = result.installed;
+    activationUncertain = result.activationUncertain === true;
+  } catch {
+    // Activation may have succeeded before its final status could be read.
+  }
+  if (!installed) {
+    if (await isDaemonHealthy(params.client)) {
+      await verifyDaemonHome(params.client, params.port, params.homeDir);
+      return { started: true, startup: "Daemon started, but startup at login could not be confirmed. Check service status." };
+    }
+    if (activationUncertain) {
+      // The scheduler may still process a timed-out activation request.
+      const started = await waitForDaemon(params.client, params.port, params.homeDir);
+      return { started, startup: "Daemon started, but startup at login could not be confirmed. Check service status." };
+    }
+    return fallback("Startup at login could not be confirmed. Check service status.");
+  }
+  // A registered service that is slow to start must not race a second detached daemon.
+  return { started: await waitForDaemon(params.client, params.port, params.homeDir), startup: "Startup at login enabled; daemon is running." };
+}
+
 
 function spawnDetachedDaemon(params: { homeDir: string; port: number; env: NodeJS.ProcessEnv }): void {
   const { command, args } = resolveSelfSpawnCommand(params.port);
@@ -331,15 +434,18 @@ export async function runCliCommand(
       // Default `hansonhub start` launches silently in the background unless `--foreground` is passed.
       if (!parsed.foreground) {
         const client = createClient(port);
-        const started = await ensureDaemonRunning({
-          useInstalledTask: process.platform === "win32" && !context.homeDir && parsed.port === undefined &&
-            !parsed.nodeId && !parsed.relayUrl && !Object.keys(env).some((key) =>
-              /^HANSONHUB_/i.test(key) && key.toUpperCase() !== "HANSONHUB_SERVICE" && env[key]),
-          client,
-          port,
-          homeDir,
-          env: childSpawnEnv,
+        const eligible = eligibleManagedSetup({
+          disabled: Boolean(parsed.nodeId || parsed.relayUrl),
+          nonDefaultContext: Boolean(context.homeDir || context.userHome || context.env || context.fetchImpl || context.platform),
+          explicitPort: parsed.port, port, env,
         });
+        const { started, startup } = eligible && inspectManagedNpmSource(CLI_VERSION)
+          ? await ensurePackagedSetupDaemon({ client, port, homeDir, env: childSpawnEnv, eligible, enroll: false })
+          : { started: await ensureDaemonRunning({
+            useInstalledTask: process.platform === "win32" && eligible,
+            client, port, homeDir, env: childSpawnEnv,
+          }), startup: undefined };
+        if (startup) writeOut(`Startup: ${startup}`);
         const logPath = path.join(homeDir, "logs", "daemon.log");
         writeOut(
           started
@@ -447,7 +553,15 @@ export async function runCliCommand(
       }
 
       const client = createClient(port);
-      await ensureDaemonRunning({ client, port, homeDir, env: childSpawnEnv });
+      const setup = await ensurePackagedSetupDaemon({
+        client, port, homeDir, env: childSpawnEnv,
+        eligible: eligibleManagedSetup({
+          disabled: parsed.noService || Boolean(parsed.tunnel || parsed.publicUrl || parsed.relayUrl || parsed.nodeId),
+          nonDefaultContext: Boolean(context.homeDir || context.userHome || context.env || context.fetchImpl || context.platform),
+          explicitPort: parsed.port, port, env,
+        }),
+      });
+      if (setup.startup) writeOut(`Startup: ${setup.startup}`);
 
       // Ensure at least one guest browser profile exists.
       const profiles = await client.listProfiles();
@@ -1054,6 +1168,7 @@ export async function runCliCommand(
       const port = resolvePort(parsed.port);
       const effectiveEnv = mergeConfigIntoEnv(homeDir, env);
       const client = createClient(port);
+      let startup: string | undefined;
       const result = await runInit({
         homeDir,
         port,
@@ -1071,34 +1186,92 @@ export async function runCliCommand(
         env: effectiveEnv,
         userHome: context.userHome,
         client,
-        ensureDaemon: () =>
-          ensureDaemonRunning({ client, port, homeDir, env: effectiveEnv }),
+        ensureDaemon: async () => {
+          let daemon: Awaited<ReturnType<typeof ensurePackagedSetupDaemon>>;
+          const eligible = parsed.auto && eligibleManagedSetup({
+            disabled: parsed.noService,
+            nonDefaultContext: Boolean(context.homeDir || context.userHome || context.env || context.fetchImpl || context.platform || context.cliInvocation),
+            explicitPort: parsed.port, port, env,
+          });
+          if (eligible) {
+            daemon = await ensurePackagedSetupDaemon({ client, port, homeDir, env, eligible });
+          } else {
+            daemon = { started: await ensureDaemonRunning({ client, port, homeDir, env }) };
+          }
+          startup = daemon.startup;
+          return daemon.started;
+        },
         openBrowser: openDashboardInBrowser,
         cliInvocation: context.cliInvocation,
       });
+      if (startup) {
+        result.startup = startup;
+        result.checklist.pop();
+      }
       writeOut(parsed.json ? formatJson(result) : formatInitHuman(result));
       return 0;
     }
 
     case "service": {
       const port = resolvePort(parsed.port);
+      const isolated = homeDir !== path.resolve(resolveHansonHome({ ...env, HANSONHUB_HOME: undefined }));
+      if (port !== HANSON_DEFAULT_PORT && !isolated) {
+        throw new HansonError("VALIDATION_ERROR", "Use a separate HANSONHUB_HOME for a service on a nondefault port.");
+      }
       const serviceOptions = {
         homeDir,
         port,
         dryRun: parsed.dryRun,
         platform: context.platform,
         userHome: context.userHome,
+        isolated,
       };
       switch (parsed.subcommand) {
         case "install": {
-          const result = installOsService(serviceOptions);
+          if (!parsed.dryRun && (await isDaemonHealthy(createClient(port)) || fs.existsSync(getDaemonStatePath(homeDir)))) {
+            throw new HansonError("INTERNAL_ERROR", "Stop the running daemon before installing or refreshing its login service.");
+          }
+          const source = !parsed.dryRun ? inspectManagedNpmSource(CLI_VERSION) : null;
+          const result = installOsService({
+            ...serviceOptions,
+            ...(source ? stageManagedNpmProgram(homeDir, source) : {}),
+          });
+          if (result.installed) setManagedNpmServiceOptOut(homeDir, false);
           writeOut(formatServiceMutation(result, parsed.json));
           return result.dryRun || result.installed ? 0 : 1;
         }
         case "uninstall": {
-          const result = uninstallOsService(serviceOptions);
-          writeOut(formatServiceMutation(result, parsed.json));
-          return 0;
+          let releaseStopIntent = () => {};
+          let removed = false;
+          try {
+            if (!parsed.dryRun && inspectOsServiceStatus(serviceOptions).definitionExists) {
+              const client = createClient(port);
+              const daemonStatePath = getDaemonStatePath(homeDir);
+              releaseStopIntent = prepareWindowsServiceStop(serviceOptions);
+              if (await isDaemonHealthy(client)) {
+                await verifyDaemonHome(client, port, homeDir);
+                await client.stopDaemon({ stopBrowsers: parsed.withBrowsers === true });
+              } else if (fs.existsSync(daemonStatePath)) {
+                throw new HansonError("INTERNAL_ERROR",
+                  "Daemon state is present but its control endpoint is unreachable. Service registration was left intact.");
+              }
+              const deadline = Date.now() + DAEMON_BOOT_TIMEOUT_MS;
+              while (fs.existsSync(daemonStatePath) || await isDaemonHealthy(client)) {
+                if (Date.now() >= deadline) {
+                  throw new HansonError("INTERNAL_ERROR", "Daemon did not stop cleanly. Service registration was left intact.");
+                }
+                await Bun.sleep(DAEMON_BOOT_POLL_MS);
+              }
+            }
+            const result = uninstallOsService(serviceOptions);
+            removed = result.removed;
+            if (!parsed.dryRun && !result.failed) setManagedNpmServiceOptOut(homeDir, true);
+            writeOut(formatServiceMutation(result, parsed.json));
+            return result.failed ? 1 : 0;
+          } finally {
+            // Retain the stop signal after successful removal until explicit reinstall.
+            if (!removed) releaseStopIntent();
+          }
         }
         case "status": {
           const status = inspectOsServiceStatus(serviceOptions);
