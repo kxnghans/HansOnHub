@@ -19,14 +19,16 @@ import type {
 
 declare const __HANSONHUB_VERSION__: string | undefined;
 
-const CLOUD_ENVIRONMENTS: Record<CloudEnvKey, { url: string; publishableKey: string }> = {
+const CLOUD_ENVIRONMENTS: Record<CloudEnvKey, { url: string; publishableKey: string; relayUrl: string }> = {
   prod: {
     url: "https://apunsfabsndizoedcbuv.supabase.co",
     publishableKey: "sb_publishable_rbvVPVOsVbUpLjIfhznhhQ_uQ0EalDq",
+    relayUrl: "https://relay.hansonhub.dev",
   },
   qa: {
     url: "https://mlsvewqfkhqfktwiaebn.supabase.co",
     publishableKey: "sb_publishable_fKBS3o9pxugot8RflQRfZw_LeLlo4kq",
+    relayUrl: "https://qa-relay.hansonhub.dev",
   },
 };
 
@@ -349,7 +351,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       };
     }
     const res = await fetch(
-      `https://relay.hansonhub.dev/nodes/${encodeURIComponent(input.nodeId)}/takeover`,
+      `${this.cfg().relayUrl}/nodes/${encodeURIComponent(input.nodeId)}/takeover`,
       {
         method: "POST",
         headers: {
@@ -403,7 +405,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     const token = this.session?.access_token;
     if (!token || !nodeId) return null;
     const res = await fetch(
-      `https://relay.hansonhub.dev/nodes/${encodeURIComponent(nodeId)}/approvals/${encodeURIComponent(approvalId)}/review-screenshot`,
+      `${this.cfg().relayUrl}/nodes/${encodeURIComponent(nodeId)}/approvals/${encodeURIComponent(approvalId)}/review-screenshot`,
       {
         method: "GET",
         headers: {
@@ -438,7 +440,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     }
     const action = payload.decision === "cancel" || payload.decision === "deny" ? "cancel" : "respond";
     const res = await fetch(
-      `https://relay.hansonhub.dev/nodes/${encodeURIComponent(nodeId)}/challenges/${encodeURIComponent(challengeId)}/${action}`,
+      `${this.cfg().relayUrl}/nodes/${encodeURIComponent(nodeId)}/challenges/${encodeURIComponent(challengeId)}/${action}`,
       {
         method: "POST",
         headers: {
@@ -812,7 +814,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         connected: false,
         mode: "cloud",
         version: typeof __HANSONHUB_VERSION__ === "string" ? __HANSONHUB_VERSION__ : "0.1.0",
-        endpoint: "https://relay.hansonhub.dev/mcp",
+        endpoint: `${CLOUD_ENVIRONMENTS[env].relayUrl}/mcp`,
         paused: false,
         telemetryEnabled: true,
       },
@@ -1183,7 +1185,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         .map(async (node) => {
           try {
             const res = await fetch(
-              `https://relay.hansonhub.dev/nodes/${encodeURIComponent(node.id)}/challenges`,
+              `${this.cfg().relayUrl}/nodes/${encodeURIComponent(node.id)}/challenges`,
               {
                 method: "GET",
                 headers: { Authorization: `Bearer ${activeToken}` },
@@ -1206,7 +1208,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         connected: portalNodes.some((node) => node.status === "online"),
         mode: "cloud",
         version: typeof __HANSONHUB_VERSION__ === "string" ? __HANSONHUB_VERSION__ : "0.1.0",
-        endpoint: "https://relay.hansonhub.dev/mcp",
+        endpoint: `${this.cfg().relayUrl}/mcp`,
         paused: account.nodes_paused === true,
         telemetryEnabled: account.telemetry_enabled !== false,
         planTier,
