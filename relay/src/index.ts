@@ -791,7 +791,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
 
       // RFC 8414 OAuth 2.1 authorization server metadata.
       if (url.pathname === "/.well-known/oauth-authorization-server") {
-        return handleAuthorizationServerMetadata(method, url.origin);
+        return handleAuthorizationServerMetadata(method, url.origin, env.OAUTH_AUTHORIZATION_ENDPOINT);
       }
 
       // RFC 7591 dynamic client registration and OAuth 2.1 + PKCE token exchange.
