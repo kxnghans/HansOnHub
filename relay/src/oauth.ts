@@ -219,7 +219,7 @@ export function handleProtectedResourceMetadata(method: string, origin: string):
 }
 
 /** Serve RFC 8414 OAuth 2.0 Authorization Server Metadata with public CORS. */
-export function handleAuthorizationServerMetadata(method: string, origin: string): Response {
+export function handleAuthorizationServerMetadata(method: string, origin: string, authorizationEndpoint?: string): Response {
   if (method === "OPTIONS") {
     return oauthPreflightResponse("GET, OPTIONS");
   }
@@ -238,7 +238,7 @@ export function handleAuthorizationServerMetadata(method: string, origin: string
   return oauthJsonResponse(
     {
       issuer: origin,
-      authorization_endpoint: OAUTH_AUTHORIZATION_ENDPOINT,
+      authorization_endpoint: authorizationEndpoint?.trim() || OAUTH_AUTHORIZATION_ENDPOINT,
       token_endpoint: `${origin}/oauth/token`,
       registration_endpoint: `${origin}/oauth/register`,
       response_types_supported: ["code"],
