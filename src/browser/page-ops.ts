@@ -1,3 +1,4 @@
+import { classifyBrowserInternalPage, describeBrowserInternalPage } from "./internal-page-hints";
 import { deliver,resolveDestination } from "./delivery";
 import { snapshotRefs, resolveRef } from "./element-refs";
 import type { ElementHandle, Page } from "playwright-core";
@@ -1167,6 +1168,7 @@ export async function checkSessionStatus(params: {
   const currentUrl = tab.page.url();
   const currentOrigin = safeCanonicalOrigin(currentUrl);
   if (!currentOrigin) {
+    const internalHint = classifyBrowserInternalPage(currentUrl);
     return {
       profileId,
       browserRunning: true,
@@ -1174,7 +1176,9 @@ export async function checkSessionStatus(params: {
       activeUrl: null,
       activeOrigin: null,
       status: "unknown",
-      operatorMessage: "Active tab is blank. Navigate to an allowed origin to check session health.",
+      operatorMessage: internalHint
+        ? `${describeBrowserInternalPage(internalHint)}. Navigate to an allowed site or ask the operator to review it.`
+        : "No readable site in this tab. Navigate to an allowed origin to check session health.",
     };
   }
 
