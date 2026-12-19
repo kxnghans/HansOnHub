@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { billingPresentation } from "../../portal/src/utils/billing";
-import type { PortalSubscriptionInfo } from "../../portal/src/types";
+import { billingPresentation, planAllowanceMetrics } from "../../portal/src/utils/billing";
+import type { PortalNode, PortalStatusSummary, PortalSubscriptionInfo } from "../../portal/src/types";
 
 const none = {
   active: false,
@@ -56,5 +56,30 @@ describe("Portal plan access, billing state, and list offer", () => {
     expect(billingPresentation("cloud", "relay", { ...none, status: "past_due" })).toMatchObject({
       canStartRelay: false, hasUnresolvedBilling: true, relayBadge: "Current access", relayPrice: null,
     });
+  });
+});
+
+describe("plan-adaptive hero metrics", () => {
+  const status: PortalStatusSummary = {
+    connected: true, mode: "cloud", version: "test", endpoint: "http://localhost",
+    paused: false, telemetryEnabled: false,
+  };
+  const node = (id: string, transport: string): PortalNode => ({
+    id, transport, name: id, daemonVersion: "test", platform: "linux", status: "online", lastSeenAt: null,
+  });
+  const nodes = [node("local", "local"), node("relay", "relay"), node("vm", "cloud"), node("vm", "cloud"),
+    { ...node("removed", "cloud"), status: "revoked" }, { ...node("revoked-relay", "relay"), status: "revoked" }];
+  test("free and beta Relay report only real Relay devices with their configured cap", () => {
+    expect(planAllowanceMetrics(status, nodes)).toEqual([{ label: "Devices", value: "1 / 1" }]);
+    expect(planAllowanceMetrics({ ...status, planTier: "relay", maxActiveNodes: 3 }, nodes))
+      .toEqual([{ label: "Devices", value: "1 / 3" }]);
+  });
+  test("Cloud counts distinct VMs and Teams never invents members", () => {
+    expect(planAllowanceMetrics({ ...status, planTier: "cloud" }, nodes)).toEqual([
+      { label: "Devices", value: "3" }, { label: "Cloud VMs", value: "1" },
+    ]);
+    expect(planAllowanceMetrics({ ...status, planTier: "teams" }, nodes)).toEqual([
+      { label: "Devices", value: "3" }, { label: "Members", value: "Not reported" },
+    ]);
   });
 });

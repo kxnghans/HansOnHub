@@ -1,9 +1,7 @@
 import type { Scope } from "./ScopePicker";
-import { AgentAccess } from "./AgentAccess";
 import { SegmentedControl } from "./SegmentedControl";
 import { PortalIcon } from "./Icons";
 import type {
-  Navigate,
   PermissionsPreset,
   TriStatePermission,
   PortalSnapshot,
@@ -28,12 +26,8 @@ type Props = Pick<
   "nodes" | "profiles" | "policies" | "clients" | "cascadeRules" | "status"
 > & {
   selection: Scope;
-  navigate: Navigate;
-  focusClient?: string;
   adapter: PortalAdapter;
   onStrictModeChange?: (strictMode: boolean) => void;
-  onTogglePause: () => void;
-  showPolicies: () => void;
   refresh: () => void;
 };
 
@@ -99,9 +93,6 @@ function derivePreset(current: PermissionBundle, forcedCustom: boolean): Permiss
 
 export function ScopedControls({
   selection,
-  navigate,
-  focusClient,
-  showPolicies,
   adapter,
   nodes,
   profiles,
@@ -110,7 +101,6 @@ export function ScopedControls({
   cascadeRules,
   status,
   onStrictModeChange,
-  onTogglePause,
   refresh,
 }: Props) {
   const { node: nodeId, profile: profileId, level: scope } = selection;
@@ -364,46 +354,6 @@ export function ScopedControls({
     }, scope === "hub");
   };
 
-  const handleToggleClientAdvanced = (clientNodeId: string, clientId: string, nextAdvanced: boolean) => {
-    const state = states[clientNodeId];
-    if (!state) return;
-    const nextState = structuredClone(state);
-    nextState.controls.advanced = nextState.controls.advanced.filter((x) => x !== clientId);
-    if (nextAdvanced) nextState.controls.advanced.push(clientId);
-    setDraft({ [clientNodeId]: nextState });
-  };
-
-  // Client-level Write override: Off makes the client read-only; Inherit drops the override.
-  const handleSetClientWrite = (clientNodeId: string, clientId: string, writeOff: boolean) => {
-    const state = states[clientNodeId];
-    if (!state) return;
-    const nextState = structuredClone(state);
-    const clientsMap = (nextState.controls.clients ??= {});
-    const entry = (clientsMap[clientId] ??= {});
-    if (writeOff) entry.write = false;
-    else delete entry.write;
-    if (Object.keys(entry).length === 0) delete clientsMap[clientId];
-    setDraft({ [clientNodeId]: nextState });
-  };
-
-  const handleToggleClientEnabled = (clientNodeId: string, clientId: string, nextEnabled: boolean) => {
-    const state = states[clientNodeId];
-    if (!state) return;
-    const nextState = structuredClone(state);
-    const clientsMap = (nextState.controls.clients ??= {});
-    const entry = (clientsMap[clientId] ??= {});
-    delete entry.enabled;
-    if (nextEnabled) {
-      delete entry.disabled;
-      if (Object.keys(entry).length === 0) {
-        delete clientsMap[clientId];
-      }
-    } else {
-      entry.disabled = true;
-    }
-    setDraft({ [clientNodeId]: nextState });
-  };
-
   const permissionTiles: ReadonlyArray<{
     id: string;
     label: string;
@@ -415,7 +365,7 @@ export function ScopedControls({
     {
       id: "strict-mode",
       label: "Strict mode",
-      sub: effective.strictMode ? "Policy opt-in" : "Policy opt-out",
+      sub: "Queues exceptions to Notifications · Max 5/hr",
       checked: effective.strictMode,
       onToggle: () => setPermissionBoolFlag("strictMode", !effective.strictMode),
       disabled: isProfileLocked,
@@ -543,9 +493,6 @@ export function ScopedControls({
               <div className="hub-toggle-tile is-full hub-tristate-tile">
                 <div className="hub-toggle-copy">
                   <span className="hub-toggle-label">Agent secrets &amp; sign-in</span>
-                  <span className="hub-toggle-sub">
-                    Local vault autofill, API keys &amp; multi-account sign-in
-                  </span>
                 </div>
                 <SegmentedControl
                   className="compact-seg"
@@ -589,7 +536,6 @@ export function ScopedControls({
         <div className="hub-runtime-row">
           <div className="hub-runtime-copy">
             <strong>Auto-launch browser</strong>
-            <small>Launch stopped browser profiles on demand</small>
           </div>
           <SegmentedControl
             className="compact-seg"
@@ -612,7 +558,6 @@ export function ScopedControls({
         <div className="hub-runtime-row">
           <div className="hub-runtime-copy">
             <strong>Run in background</strong>
-            <small>Auto = agent decides</small>
           </div>
           <SegmentedControl
             className="compact-seg"
@@ -636,7 +581,6 @@ export function ScopedControls({
           <div className="hub-runtime-row">
             <div className="hub-runtime-copy">
               <strong>Keep awake</strong>
-              <small>While an agent task runs</small>
             </div>
             <SegmentedControl
               className="compact-seg keep-awake-seg"
@@ -644,7 +588,8 @@ export function ScopedControls({
               role="radiogroup"
               display="text-only"
               size="sm"
-                disabled={busy}
+              equalWidth
+              disabled={busy}
               value={effective.keepAwake}
               onChange={setKeepAwake}
               options={[
@@ -656,26 +601,6 @@ export function ScopedControls({
           </div>
         )}
       </div>
-
-      <AgentAccess
-        {...{
-          selection,
-          states,
-          nodes,
-          profiles,
-          clients,
-          policies,
-          navigate,
-          status,
-          focusClient,
-          showPolicies,
-          busy,
-          onTogglePause,
-          onToggleClientAdvanced: handleToggleClientAdvanced,
-          onToggleClientEnabled: handleToggleClientEnabled,
-          onSetClientWrite: handleSetClientWrite,
-        }}
-      />
 
       {profile && !profile.isProtected && scope === "profile" && (
         <button

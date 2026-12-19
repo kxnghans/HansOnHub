@@ -239,6 +239,16 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     setResolvedBlocked({});
   }, []);
 
+  const clearConfirmedNotifications = useCallback(() => {
+    if (!snapshot.status.connected) return;
+    setResolvedProposals((prev) => Object.fromEntries(Object.entries(prev).filter(([id, entry]) =>
+      entry.state !== "saved" || snapshot.proposals.some((item) => item.id === id && item.status === "pending")
+    )));
+    setResolvedSettings((prev) => Object.fromEntries(Object.entries(prev).filter(([id, entry]) =>
+      entry.state !== "saved" || snapshot.settingProposals.some((item) => item.id === id && item.status === "pending")
+    )));
+  }, [snapshot.status.connected, snapshot.proposals, snapshot.settingProposals]);
+
   const setTransientSaved = useCallback((badgeKey: string) => {
     const existing = savedBadgeTimersRef.current.get(badgeKey);
     if (existing) window.clearTimeout(existing);
@@ -1394,14 +1404,13 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                 resolvedSettings={resolvedSettings}
                 resolvedBlocked={resolvedBlocked}
                 decidingApprovals={decidingApprovals}
-                onClearResolved={clearResolvedPending}
+                onClearResolved={clearConfirmedNotifications}
                 onSelectSiteMode={handleSelectSiteMode}
                 onCustomizeSite={handleCustomizeSite}
                 onDecideProposalTier={handleDecideProposalTier}
                 onDecideSettingProposal={handleDecideSettingProposal}
                 onDecideBlockedOrigin={handleDecideBlockedOrigin}
                 onDecideApproval={handleDecideApproval}
-                onTogglePause={handleTogglePause}
                 onOpenAddSite={(profileKey) => setAddSite({ key: profileKey })}
                 onCreateLocalProfile={
                   adapter.createProfile

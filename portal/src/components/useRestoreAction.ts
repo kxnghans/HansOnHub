@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { PortalAdapter, PortalClient, PortalNode, ControlState } from "../types";
-import { restore, clientOverridesFor, deviceOverrides } from "../utils/access";
+import { restore, clientOverridesFor, deviceOverrides, changeClientOverride, clientOverrideIsSet, type ClientOverrideKey } from "../utils/access";
 
 export function useRestoreAction(adapter: PortalAdapter, nodes: PortalNode[]) {
   const [states, setStates] = useState<Record<string, ControlState | null>>({});
@@ -57,5 +57,34 @@ export function useRestoreAction(adapter: PortalAdapter, nodes: PortalNode[]) {
       setFailed(id);
     }
   }
-  return { states, feedback, reset, failed };
+  async function setClientOverride(
+    id: string, clientId: string, revision: number, key: ClientOverrideKey, enabled: boolean,
+  ) {
+    if (!adapter.readControls || !adapter.saveControls || feedback) return false;
+    const action = id + ":" + clientId + ":setting:" + key;
+    setFeedback({ id: action, saved: false });
+    setFailed("");
+    try {
+      const state = await adapter.readControls(id);
+      if (!state || state.revision !== revision) throw new Error("Controls changed before confirmation");
+      const controls = changeClientOverride(state.controls, clientId, key, enabled);
+      await adapter.saveControls(id, { ...state, controls });
+      const current = await adapter.readControls(id);
+      if (!current || current.revision <= revision || clientOverrideIsSet(current.controls, clientId, key) !== enabled) {
+        throw new Error("Client setting not confirmed");
+      }
+      setStates((prev) => ({ ...prev, [id]: current }));
+      setFeedback({ id: action, saved: true });
+      return true;
+    } catch {
+      setFeedback(undefined);
+      setFailed(id);
+      reload((n) => n + 1);
+      return false;
+    }
+  }
+  const rememberControls = (id: string, current: ControlState) => {
+    setStates((prev) => ({ ...prev, [id]: current }));
+  };
+  return { states, feedback, reset, failed, setClientOverride, rememberControls, canEditClient: Boolean(adapter.readControls && adapter.saveControls) };
 }

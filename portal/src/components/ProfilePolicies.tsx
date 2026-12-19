@@ -27,7 +27,7 @@ import {
 } from "../utils/workspace";
 import { PortalIcon } from "./Icons";
 import { SegmentedControl, type SegmentedOption } from "./SegmentedControl";
-import { SiteFavicon } from "./SiteFavicon";
+import { PolicyRequestActions } from "./PolicyRequestActions";
 import { ClientBadge } from "./ClientBadge";
 
 export interface SiteCustomizePayload {
@@ -81,16 +81,9 @@ export interface ProfilePoliciesProps {
 }
 
 const TIER_OPTIONS: ReadonlyArray<SegmentedOption<"allow" | "approve" | "deny">> = [
-  { value: "allow", label: "Allow", tone: "allow" },
-  { value: "approve", label: "Ask", tone: "approve" },
   { value: "deny", label: "Block", tone: "deny" },
-];
-
-const PENDING_TIER_OPTIONS: ReadonlyArray<SegmentedOption<"allow" | "approve" | "pending" | "deny">> = [
-  { value: "allow", label: "Allow", tone: "allow" },
   { value: "approve", label: "Ask", tone: "approve" },
-  { value: "pending", label: "Pending", tone: "pending" },
-  { value: "deny", label: "Block", tone: "deny" },
+  { value: "allow", label: "Allow", tone: "allow" },
 ];
 
 interface CapabilityGroup {
@@ -191,7 +184,6 @@ function renderInlineStatus(state: "saving" | "saved" | undefined) {
 /* Embedded Policies & Approvals panel scoped directly to the active selected profile. */
 export function ProfilePolicies({
   adapter,
-  mode,
   profile,
   clients,
   activeTab,
@@ -283,12 +275,7 @@ export function ProfilePolicies({
                 >
                   <div className="pending-row-info">
                     <div className="site-origin-line">
-                      <SiteFavicon
-                        originOrHost={item.origin}
-                        mode={mode}
-                        size={15}
-                        className="icon-bay is-sm"
-                      />
+                      <PortalIcon name="globe" size={15} className="icon-bay is-sm" />
                       <strong className="mono">{formatHost(item.origin)}</strong>
                       <span className="badge is-warn">{item.actionType.replaceAll("_", " ")}</span>
                       <ClientBadge client={formatClientName(item.clientId)} size="xs" />
@@ -333,12 +320,7 @@ export function ProfilePolicies({
                 >
                   <div className="pending-row-info" title={item.reason || undefined}>
                     <div className="site-origin-line">
-                      <SiteFavicon
-                        originOrHost={item.origin}
-                        mode={mode}
-                        size={15}
-                        className="icon-bay is-sm"
-                      />
+                      <PortalIcon name="globe" size={15} className="icon-bay is-sm" />
                       <strong className="mono">
                         {useWildcard && wildcardOrigin
                           ? formatSiteDisplayHost(wildcardOrigin)
@@ -390,20 +372,11 @@ export function ProfilePolicies({
                       options={TIER_OPTIONS}
                     />
                   ) : (
-                    <SegmentedControl
-                      className="tier-control is-pending-tier"
-                      ariaLabel={`Choose permission for ${formatHost(item.origin)}`}
-                      role="radiogroup"
-                      display="text-only"
-                      size="sm"
-                      equalWidth
-                      value="pending"
-                      onChange={(nextMode) => {
-                        if (nextMode !== "pending") {
-                          onDecideProposalTier(item, nextMode, { useWildcard });
-                        }
-                      }}
-                      options={PENDING_TIER_OPTIONS}
+                    <PolicyRequestActions
+                      proposal={item}
+                      reviewedScope={useWildcard ? wildcardOrigin ?? undefined : undefined}
+                      onDeny={() => onDecideProposalTier(item, "deny")}
+                      onApprove={(nextMode) => onDecideProposalTier(item, nextMode, { useWildcard })}
                     />
                   )}
                 </div>
@@ -447,7 +420,7 @@ export function ProfilePolicies({
               >
                 <div className="site-row">
                   <div className="site-identity">
-                    <SiteFavicon originOrHost={row.origin} mode={mode} size={16} className="icon-bay" />
+                    <PortalIcon name="globe" size={16} className="icon-bay" />
                     <div className="site-meta">
                       <div className="site-origin-line">
                         <SiteHost host={fullHost} />

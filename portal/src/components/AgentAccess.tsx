@@ -16,7 +16,6 @@ type Props = Pick<PortalSnapshot, "clients" | "nodes" | "policies" | "profiles" 
   focusClient?: string;
   showPolicies: () => void;
   busy?: boolean;
-  onTogglePause?: () => void;
   onToggleClientAdvanced?: (nodeId: string, clientId: string, nextAdvanced: boolean) => void;
   onToggleClientEnabled?: (nodeId: string, clientId: string, nextEnabled: boolean) => void;
   onSetClientWrite?: (nodeId: string, clientId: string, writeOff: boolean) => void;
@@ -34,7 +33,6 @@ export function AgentAccess({
   focusClient,
   showPolicies,
   busy = false,
-  onTogglePause,
   onToggleClientAdvanced,
   onToggleClientEnabled,
   onSetClientWrite,
@@ -104,28 +102,6 @@ export function AgentAccess({
             </div>
           );
         })}
-      </div>
-
-      <div className="agent-access-footer">
-        <p className="agent-access-note">
-          Auto-fills from local vault first; remote takeover when needed.
-        </p>
-        {onTogglePause && (
-          <button
-            type="button"
-            role="switch"
-            aria-checked={status.paused}
-            disabled={busy}
-            className={status.paused ? "control-switch is-danger-on" : "control-switch"}
-            title="Immediately pause all AI browser automation across every paired device"
-            onClick={onTogglePause}
-          >
-            <span className="control-switch-label">Pause all</span>
-            <span className="control-switch-track" aria-hidden="true">
-              <span className="control-switch-thumb" />
-            </span>
-          </button>
-        )}
       </div>
 
       <PortalModal open={open} icon="terminal" title="Agent access" onClose={() => setOpen(false)}>

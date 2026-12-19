@@ -20,7 +20,6 @@ export function ScopePicker({ value, change, nodes, profiles }: Props) {
   return (
     <div className="scope-picker">
       <div className="line-row">
-        <strong>Level</strong>
         <SegmentedControl
           className="scope-seg"
           ariaLabel="Scope level"
@@ -55,7 +54,7 @@ export function ScopePicker({ value, change, nodes, profiles }: Props) {
                   <optgroup label={group} key={group}>
                     {list.map((n) => (
                       <option value={n.id} key={n.id}>
-                        {deviceStatus(n) === "Online" ? "●" : "○"} {n.name} · {deviceStatus(n)}
+                        {deviceStatus(n) === "Online" ? "●" : "○"} {n.name}
                       </option>
                     ))}
                   </optgroup>

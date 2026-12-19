@@ -37,13 +37,13 @@ export function OperatorPassCard({
   navigate,
   onEditAccount,
 }: OperatorPassCardProps) {
-  const unique = [...new Map(nodes.map((n) => [n.id, n])).values()];
+  const unique = [...new Map(nodes.filter((n) => n.status !== "revoked").map((n) => [n.id, n])).values()];
   const count = new Set(getActiveHubClients(clients).map((c) => c.nodeId + "::" + c.id)).size;
   const relayMax =
     status.planTier === "relay" || status.planTier === "pro"
       ? (status.maxActiveNodes ?? RELAY_MAX)
       : (status.maxActiveNodes ?? 1);
-  const cloudLabel = status.planTier === "cloud" || status.planTier === "team" ? "Included" : "Waitlist";
+  const cloudLabel = status.planTier === "cloud" || status.planTier === "team" || status.planTier === "teams" ? "Included" : "Waitlist";
   const primaryName =
     account.displayName.trim() ||
     (account.username ? `@${account.username}` : null) ||
