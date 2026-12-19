@@ -1,0 +1,203 @@
+name: Sync Cloud Portal to QA
+
+on:
+  push:
+    branches: [qa]
+
+permissions: {}
+
+concurrency:
+  group: sync-cloud-portal-qa
+  cancel-in-progress: true
+
+jobs:
+  verify-build:
+    if: github.repository == 'kxnghans/HansOnHub' && github.ref == 'refs/heads/qa'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      current: ${{ steps.verify.outputs.current }}
+    steps:
+      - id: verify
+        name: Wait for CI on the exact, current Hub QA commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HUB_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$HUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          repo=repos/kxnghans/HansOnHub
+          for (( attempt=1; attempt<=110; attempt++ )); do
+            current="$(gh api "$repo/branches/qa" --jq .commit.sha)"
+            if [[ "$current" != "$HUB_SHA" ]]; then
+              echo "Superseded by a newer Hub QA commit. Nothing to sync."
+              exit 0
+            fi
+            check="$(gh api "$repo/actions/workflows/ci.yml/runs?branch=qa&event=push&head_sha=$HUB_SHA&per_page=1" --jq '.workflow_runs[0] | [(.head_sha // "-"), (.status // "-"), (.conclusion // "-")] | join(":")')"
+            case "$check" in
+              "$HUB_SHA:completed:success") echo "current=true" >> "$GITHUB_OUTPUT"; exit 0 ;;
+              "$HUB_SHA:completed:"*) echo "Hub QA CI did not pass: $check" >&2; exit 1 ;;
+            esac
+            sleep 15
+          done
+          echo "No successful Hub QA CI run for $HUB_SHA before timeout." >&2
+          exit 1
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        if: steps.verify.outputs.current == 'true'
+        with:
+          ref: ${{ github.sha }}
+          path: hub
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@3d267786b128fe76c2f16a390aa2448b815359f3 # v2.1.2
+        if: steps.verify.outputs.current == 'true'
+        with:
+          bun-version: 1.5.0
+
+      - name: Build only the Portal
+        if: steps.verify.outputs.current == 'true'
+        working-directory: hub/portal
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun run build:cloud
+          dir="$GITHUB_WORKSPACE/hansonhub-cloud/site/portal"
+          for file in app.js index.html styles.css; do
+            [[ -f "$dir/$file" && ! -L "$dir/$file" && -s "$dir/$file" ]]
+          done
+          [[ "$(find "$dir" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)" == $'app.js\nindex.html\nstyles.css' ]]
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.verify.outputs.current == 'true'
+        with:
+          name: portal-${{ github.sha }}
+          path: hansonhub-cloud/site/portal/
+          if-no-files-found: error
+          retention-days: 1
+
+  propose-cloud-qa:
+    needs: verify-build
+    if: github.repository == 'kxnghans/HansOnHub' && github.ref == 'refs/heads/qa' && needs.verify-build.outputs.current == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    environment: hansonhub-cloud-qa-sync
+    steps:
+      - name: Skip if a newer Hub QA commit is already present
+        id: freshness
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HUB_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          current="$(gh api repos/kxnghans/HansOnHub/branches/qa --jq .commit.sha)"
+          if [[ "$current" == "$HUB_SHA" ]]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create Cloud-only installation token
+        if: steps.freshness.outputs.current == 'true'
+        id: cloud-token
+        uses: actions/create-github-app-token@67018539274d69449ef7c02e8e71183d1719ab42 # v2.1.4
+        with:
+          app-id: ${{ vars.HANSONHUB_CLOUD_SYNC_APP_ID }}
+          private-key: ${{ secrets.HANSONHUB_CLOUD_SYNC_APP_PRIVATE_KEY }}
+          owner: kxnghans
+          repositories: hansonhub-cloud
+          permission-contents: write
+          permission-pull-requests: write
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        if: steps.freshness.outputs.current == 'true'
+        with:
+          repository: kxnghans/hansonhub-cloud
+          ref: refs/heads/qa
+          token: ${{ steps.cloud-token.outputs.token }}
+          path: cloud
+          # Needed only for pushing the bot's feature branch. No repository build or hooks run here.
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: steps.freshness.outputs.current == 'true'
+        with:
+          name: portal-${{ github.sha }}
+          path: portal-artifact
+
+      - name: Propose a prepared QA-only bundle in a draft PR
+        if: steps.freshness.outputs.current == 'true'
+        working-directory: cloud
+        env:
+          GH_TOKEN: ${{ steps.cloud-token.outputs.token }}
+          HUB_READ_TOKEN: ${{ github.token }}
+          HUB_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$HUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          hub_current() {
+            [[ "$(GH_TOKEN="$HUB_READ_TOKEN" gh api repos/kxnghans/HansOnHub/branches/qa --jq .commit.sha)" == "$HUB_SHA" ]]
+          }
+          cloud_qa_current() {
+            [[ "$(gh api repos/kxnghans/hansonhub-cloud/branches/qa --jq .commit.sha)" == "$CLOUD_QA" ]]
+          }
+          CLOUD_QA="$(git rev-parse HEAD)"
+          [[ "$CLOUD_QA" =~ ^[0-9a-f]{40}$ ]]
+          if ! hub_current || ! cloud_qa_current; then
+            echo "A verified base advanced; no PR created. Let the newer Hub QA run sync."
+            exit 0
+          fi
+          dir="$GITHUB_WORKSPACE/portal-artifact"
+          [[ -d site/portal && ! -L site && ! -L site/portal && -d docs && ! -L docs ]]
+          [[ "$(find "$dir" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)" == $'app.js\nindex.html\nstyles.css' ]]
+          for file in app.js index.html styles.css; do
+            [[ -f "$dir/$file" && ! -L "$dir/$file" && -s "$dir/$file" ]]
+            [[ ! -L "site/portal/$file" ]]
+            cp -- "$dir/$file" "site/portal/$file"
+          done
+          git add -- site/portal/app.js site/portal/index.html site/portal/styles.css
+          if git diff --cached --quiet; then
+            echo "Cloud QA already has these Portal bytes."
+            exit 0
+          fi
+          # Use a separate immutable branch per exact pair of verified commits; never force-push.
+          branch="automation/qa-portal-${HUB_SHA}-${CLOUD_QA:0:12}"
+          [[ "$branch" =~ ^automation/qa-portal-[0-9a-f]{40}-[0-9a-f]{12}$ ]]
+          [[ ! -L docs/portal-source.json ]]
+          printf '{"repository":"kxnghans/HansOnHub","branch":"qa","commit":"%s"}\n' "$HUB_SHA" > docs/portal-source.json
+          git add -- docs/portal-source.json
+          git -c core.hooksPath=/dev/null -c user.name='HansOnHub Portal Sync' -c user.email='hansonhub-portal-sync@users.noreply.github.com' commit -m "sync(portal): Hub QA ${HUB_SHA:0:12}"
+          if ! hub_current || ! cloud_qa_current; then
+            echo "A verified base advanced during preparation; no branch pushed."
+            exit 0
+          fi
+          if git ls-remote --exit-code origin "refs/heads/$branch" > /dev/null; then
+            git fetch --no-tags origin "refs/heads/$branch"
+            # A previous run may have pushed this exact tree before its PR was created.
+            [[ "$(git rev-parse FETCH_HEAD^)" == "$CLOUD_QA" ]]
+            [[ "$(git rev-parse 'FETCH_HEAD^{tree}')" == "$(git rev-parse 'HEAD^{tree}')" ]]
+          else
+            result=$?
+            [[ "$result" == 2 ]] || exit "$result"
+            git -c core.hooksPath=/dev/null push origin "HEAD:refs/heads/$branch"
+          fi
+          if ! hub_current || ! cloud_qa_current; then
+            echo "A verified base advanced; no PR opened for the prepared branch."
+            exit 0
+          fi
+          existing_pr="$(gh pr list --repo kxnghans/hansonhub-cloud --base qa --head "$branch" --state open --json url --jq '.[0].url // empty')"
+          if [[ -n "$existing_pr" ]]; then
+            echo "Draft already exists: $existing_pr"
+            exit 0
+          fi
+          gh pr create --repo kxnghans/hansonhub-cloud --draft --base qa --head "$branch" \
+            --title "Sync Portal from Hub QA ${HUB_SHA:0:12}" \
+            --body "Generated Portal only, built from kxnghans/HansOnHub@$HUB_SHA after CI passed on that exact Hub QA commit. Cloud base: $CLOUD_QA. Before merge, confirm this is still the intended Hub QA commit and Cloud checks passed. This workflow never merges or deploys."
