@@ -430,6 +430,32 @@ describe("OAuth 2.1 dynamic client registration and PKCE token exchange", () => 
 });
 
 describe("Universal /mcp OAuth routing and header spoofing prevention", () => {
+  test("declines optional legacy SSE without resolving a node or authenticating a request", async () => {
+    let verifierCalls = 0;
+    const worker = createRelayWorker({
+      fetchImpl: async () => {
+        verifierCalls += 1;
+        return new Response("unexpected upstream call", { status: 500 });
+      },
+    });
+    const { env } = createOAuthHarness();
+    for (const authorization of [undefined, "Bearer hsn_oauth_stream_fixture"]) {
+      const response = await worker.fetch(new Request("https://relay.hansonhub.dev/mcp", {
+        headers: {
+          Accept: "text/event-stream",
+          "MCP-Protocol-Version": "2025-11-25",
+          "Mcp-Session-Id": "fixture-session",
+          ...(authorization ? { Authorization: authorization } : {}),
+        },
+      }), env);
+      expect(response.status).toBe(405);
+      expect(response.headers.get("allow")).toBe("POST, DELETE");
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(response.headers.get("content-type")).not.toContain("text/event-stream");
+    }
+    expect(verifierCalls).toBe(0);
+  });
+
   test("returns 401 with RFC 9728 WWW-Authenticate challenge on missing or invalid OAuth Bearer token", async () => {
     let verifyCalls = 0;
     const worker = createRelayWorker({
