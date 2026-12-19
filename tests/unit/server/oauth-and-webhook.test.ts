@@ -334,7 +334,7 @@ describe("Trusted relay OAuth client handling (zero-trust default-deny)", () => 
           id: 1,
           method: "initialize",
           params: {
-            protocolVersion: "2025-06-18",
+            protocolVersion: "2025-11-25",
             capabilities: {},
             clientInfo: { name: "claude", version: "1.0.0" },
           },
@@ -356,6 +356,8 @@ describe("Trusted relay OAuth client handling (zero-trust default-deny)", () => 
     const otherId = "oauth_other_client_99";
     const responseFrame = await relayCall(frame);
     expect(responseFrame.status).toBe(200);
+    const initialized = JSON.parse(Buffer.from(responseFrame.bodyBase64!, "base64").toString());
+    expect(initialized.result.protocolVersion).toBe("2025-11-25");
     expect(store.getClient(clientId)?.name).toBe("Claude OAuth");
     expect(store.listPolicies({ clientId })).toHaveLength(0);
     const otherInit = await relayCall({
@@ -370,18 +372,25 @@ describe("Trusted relay OAuth client handling (zero-trust default-deny)", () => 
     expect(otherSessionId).toBeTruthy();
 
     let sequence = 0;
-    const list = (id: string, session: string) => relayCall({
+    const request = (
+      id: string,
+      session: string,
+      method: string,
+      params: Record<string, unknown>
+    ) => relayCall({
       ...frame,
-      id: `tools-list-${++sequence}`,
+      id: `catalog-check-${++sequence}`,
       headers: {
         ...frame.headers,
         [RELAY_OAUTH_CLIENT_ID_HEADER]: id,
         "mcp-session-id": session,
+        "mcp-protocol-version": "2025-11-25",
       },
       bodyBase64: Buffer.from(JSON.stringify({
-        jsonrpc: "2.0", id: sequence, method: "tools/list", params: {},
+        jsonrpc: "2.0", id: sequence, method, params,
       })).toString("base64"),
     });
+    const list = (id: string, session: string) => request(id, session, "tools/list", {});
     const getCatalog = (res: RelayMcpResponseFrame) => {
       expect(res.status).toBe(200);
       const body = Buffer.from(res.bodyBase64, "base64").toString();
@@ -415,6 +424,10 @@ describe("Trusted relay OAuth client handling (zero-trust default-deny)", () => 
     const revoked = await list(clientId, sessionId!);
     expect(revoked.status).toBe(401);
     expect(Buffer.from(revoked.bodyBase64, "base64").toString()).not.toContain(revisionKey);
+    const revokedCachedCall = await request(clientId, sessionId!, "tools/call", {
+      name: "list_profiles", arguments: {},
+    });
+    expect(revokedCachedCall.status).toBe(401);
     expect(getCatalog(await list(otherId, otherSessionId!))._meta[revisionKey]).toBe(before);
   });
 });

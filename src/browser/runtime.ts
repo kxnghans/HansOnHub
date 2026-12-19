@@ -44,6 +44,7 @@ import {
 } from "../contracts";
 import { discoverBrowser as discoverLocalBrowser } from "./discovery";
 import { BlockedOriginTracker } from "./interceptor";
+import { describeBrowserInternalPage, restartBlockerHint } from "./internal-page-hints";
 import { getPageTargetId, ProfileBrowserLauncher, type AttachedBrowserHandle } from "./launcher";
 import {
   captureLazyReviewScreenshot,
@@ -1711,8 +1712,6 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
 
       const handle = this.launcher.getAttachedHandle(safeId);
-      const isBlankStartup = (pageUrl: string) =>
-        pageUrl === "about:blank" || pageUrl.startsWith("chrome://newtab");
 
       // Enforce sole-ownership: never disrupt another client, queued work, or an operator's manual tab/popup.
       if (this.tabs.hasOtherActiveClients(safeId, clientId)) {
@@ -1732,16 +1731,15 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
       if (handle) {
         const ownTab = this.tabs.getExistingTab(safeId, clientId);
-        const hasForeignTab = handle.context.pages().some(
-          (page) =>
-            !page.isClosed() &&
-            page !== ownTab?.page &&
-            !(page === handle.startupPage && isBlankStartup(page.url())),
-        );
-        if (hasForeignTab) {
+        const blockerType = restartBlockerHint(handle.context.pages(), ownTab?.page, handle.startupPage);
+        if (blockerType) {
+          const blockerLabel = blockerType === "operator_tab_or_popup"
+            ? "An operator tab or extra popup"
+            : describeBrowserInternalPage(blockerType);
           throw new HansonError(
             "TAB_OWNERSHIP_VIOLATION",
-            "An operator tab or extra popup is open in this profile; cannot restart automatically.",
+            `${blockerLabel} is open in this profile. Ask the operator to review it before restarting.`,
+            { blockerType },
           );
         }
       }
