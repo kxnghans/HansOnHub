@@ -22,7 +22,6 @@ import {
   type WorkspaceJumpTarget,
 } from "../utils/workspace";
 import { PortalIcon, type IconName } from "./Icons";
-import { SiteFavicon } from "./SiteFavicon";
 
 interface PortalSearchModalProps {
   mode: PortalMode;
@@ -77,7 +76,6 @@ function highlightMatches(text: string, terms: readonly string[]) {
 
 /* Unified inline header search pill + anchored dropdown (and mobile top-bar sheet) matching hansonhub.dev. */
 export function PortalSearchModal({
-  mode,
   open,
   onOpenChange,
   nodes,
@@ -557,18 +555,9 @@ export function PortalSearchModal({
                           closeSearch(false);
                         }}
                       >
-                        {item.origin ? (
-                          <SiteFavicon
-                            originOrHost={item.origin}
-                            mode={mode}
-                            size={14}
-                            className="hh-search-item-icon"
-                          />
-                        ) : (
-                          <span className="hh-search-item-icon" aria-hidden="true">
-                            <PortalIcon name={item.icon} size={13} />
-                          </span>
-                        )}
+                        <span className="hh-search-item-icon" aria-hidden="true">
+                          <PortalIcon name={item.origin ? "globe" : item.icon} size={13} />
+                        </span>
                         <span className="hh-search-item-body">
                           <span
                             className={`hh-search-item-title${

@@ -7180,3 +7180,32 @@ body:has(.modal-backdrop) {
 .plan-specs .line-row { gap: 12px; align-items: baseline; }
 .plan-specs dt { color: var(--ink-muted); min-width: 0; }
 .plan-specs dd { margin: 0; text-align: end; min-width: 0; overflow-wrap: anywhere; }
+
+.hub-agent-actions {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+
+.hub-agent-actions .hub-advanced-rule .badge {
+  flex-shrink: 0;
+}
+
+@media (max-width: 640px) {
+  .page-stack .hub-runtime-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .page-stack .hub-runtime-row .seg-pill-track,
+  .page-stack .hub-runtime-row .seg-pill-track.is-equal.compact-seg,
+  .page-stack .hub-runtime-row .seg-pill-track.keep-awake-seg {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .page-stack .keep-awake-seg .seg-pill-btn {
+    min-width: 0;
+    white-space: nowrap;
+  }
+}

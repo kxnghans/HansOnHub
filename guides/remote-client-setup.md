@@ -36,6 +36,6 @@ The Cursor installer URL encodes only that public server URL. Install adds confi
 
 At the HansOnHub consent screen, check the site is `hansonhub.dev`, choose your intended device, and review before approving. Select one non-protected test profile, grant a public test site exact-origin read access, and verify a harmless read. Keep writes blocked during the test. In [Control Portal](https://hansonhub.dev/portal/) → **Account & Devices → Clients**, revoke the test client and check that its next call is denied without reconnecting it. Remove the test grant after verification.
 
-Install syntax and link formatting are documented; working OAuth, a fresh read and revocation need proof for each target app/version before making a cross-client launch claim. A client that caches tools may need to re-list them or reconnect; hosted automatic catalog refresh is not a setup promise.
+Install syntax and link formatting are documented; working OAuth, a fresh read and revocation need proof for each target app/version before making a cross-client launch claim. A client that caches tools may need to re-list them or reconnect; hosted automatic catalog refresh is not a setup promise. The Relay’s experimental stateful MCP notification path is disabled by default. Only claim it for a verified client/version that receives `notifications/tools/list_changed` and re-lists successfully.
 
 [Back to User Guide](README.md)

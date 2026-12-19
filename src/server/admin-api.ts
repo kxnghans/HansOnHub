@@ -2,7 +2,12 @@ import { discoverLocalProfiles } from "../browser/profile-discovery";
 import {loginSite} from "../browser/local-login";
 import { controlsSchema } from "../contracts/controls";
 import { TakeoverInputEventSchema } from "../browser/takeover-session";
-import { inspectVaultHealth, listVaultKeyNamesForPortal } from "../browser/credential-provider";
+import {
+  bindScopedInfisicalKey,
+  configureInfisicalApiProvider,
+  inspectVaultHealth,
+  listVaultKeyNamesForPortal,
+} from "../browser/credential-provider";
 import { ProfileLifecycleGate, takeoverOptionsSchema, validateTakeoverOrigin } from "./takeover-guard.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -55,6 +60,7 @@ import {
   errorResponse,
   formatLoopbackBaseUrl,
   isAllowedExactOriginHeader,
+  isAllowedLoopbackHostHeader,
   isAllowedSecFetchSiteHeader,
   jsonResponse,
   parseCookieValue,
@@ -102,6 +108,7 @@ export interface AdminApiOptions {
   browser: IBrowserRuntime;
   getCloudSyncStatus?: () => DaemonStatusResponse["cloudSync"];
   getRelayStatus?: () => RelayStatusSummary;
+  getVaultHealth?: () => DetectedVaultSummary[];
   getKeepAwakeStatus?: () => KeepAwakeStatusSummary;
   getUpdateStatus?: () => DaemonUpdateStatus | null;
   lifecycleGate?: ProfileLifecycleGate;
@@ -160,6 +167,8 @@ const JSON_MUTATION_ROUTES = new Set([
   "PATCH /api/privacy/settings",
   "PATCH /api/hub-controls",
   "POST /api/privacy/reset",
+  "POST /api/vaults/bindings",
+  "POST /api/vaults/infisical-api",
 ]);
 
 /**
@@ -230,6 +239,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
     store,
     browser,
     getRelayStatus,
+    getVaultHealth,
     getCloudSyncStatus,
     getKeepAwakeStatus,
     getUpdateStatus,
@@ -403,7 +413,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const port = getPort();
 
         const settings = store.getSettings();
-        const detectedVaults: DetectedVaultSummary[] = inspectVaultHealth(homeDir);
+        const detectedVaults: DetectedVaultSummary[] = getVaultHealth?.() ?? inspectVaultHealth(homeDir);
         const status: DaemonStatusResponse & { onboarding: OnboardingConfigResponse } = {
           ok: true,
           version,
@@ -1270,6 +1280,57 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         return jsonResponse({ keys }, 200);
       }
 
+      if (pathname === "/api/vaults/bindings" && method === "POST") {
+        if (url.protocol !== "http:" || Number(url.port || "80") !== getPort() ||
+            !isAllowedLoopbackHostHeader(url.host)) {
+          throw new HansonError("FORBIDDEN", "Vault bindings must be configured from the local dashboard.");
+        }
+        const input = parseInput(z.object({
+          profileId: SafeIdentifierSchema,
+          origin: z.string().max(320),
+          vault: z.string().max(120),
+          key: z.string().max(128),
+        }).strict(), await readJsonBody(request));
+        const assertEligible = () => {
+          const profile = store.getProfile(input.profileId);
+          if (!profile) throw new HansonError("PROFILE_NOT_FOUND", "Select an existing profile.");
+          if (profile.isProtected) throw new HansonError("FORBIDDEN", "Bindings cannot be added to a protected profile.");
+        };
+        assertEligible();
+        const result = await bindScopedInfisicalKey(homeDir, input, undefined, assertEligible);
+        if (result.created) store.appendAudit({
+          profileId: input.profileId,
+          action: "admin.vault.binding.add",
+          decision: "allow",
+          reasonCode: "OK",
+        });
+        return jsonResponse(result, result.created ? 201 : 200);
+      }
+
+      if (pathname === "/api/vaults/infisical-api" && method === "POST") {
+        if (url.protocol !== "http:" || Number(url.port || "80") !== getPort() ||
+            !isAllowedLoopbackHostHeader(url.host)) {
+          throw new HansonError("FORBIDDEN", "Infisical Direct API must be configured from the local dashboard.");
+        }
+        const input = parseInput(z.object({
+          apiUrl: z.string().url().max(256).optional(),
+          projectId: z.string().uuid(),
+          environment: z.string().regex(/^[a-z0-9-]+$/).max(64),
+          folder: z.string().startsWith("/").max(128).optional(),
+          authMode: z.enum(["token", "universal_auth"]).default("token"),
+          token: z.string().max(4096).optional(),
+          clientId: z.string().max(512).optional(),
+          clientSecret: z.string().max(4096).optional(),
+        }).strict(), await readJsonBody(request));
+        const result = configureInfisicalApiProvider(homeDir, input);
+        store.appendAudit({
+          action: "admin.vault.infisical_api.configure",
+          decision: "allow",
+          reasonCode: "OK",
+        });
+        return jsonResponse(result, 200);
+      }
+
       if (pathname === "/api/challenges" && method === "GET") {
         const challenges = browser.listAuthChallenges?.() ?? [];
         return jsonResponse({ challenges }, 200);
@@ -1286,6 +1347,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           action: typeof body.action === "string" ? body.action : (typeof body.decision === "string" ? body.decision : undefined),
           code: typeof body.code === "string" ? body.code : undefined,
           encryptedCode: typeof body.encryptedCode === "string" ? body.encryptedCode : undefined,
+          rememberAccount: body.rememberAccount === true,
           accountHandle:
             typeof body.accountHandle === "string"
               ? body.accountHandle

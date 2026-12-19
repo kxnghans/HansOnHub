@@ -407,8 +407,28 @@ describe("Trusted relay OAuth client handling (zero-trust default-deny)", () => 
     const before = initial._meta[revisionKey];
     expect(before).toMatch(/^[0-9a-f]{64}$/);
     expect(getCatalog(await list(clientId, sessionId!))._meta[revisionKey]).toBe(before);
+    const listen = (id: string, session: string, version = "2025-11-25") =>
+      relayCall({
+        ...frame,
+        id: `catalog-listener-${++sequence}`,
+        method: "GET",
+        headers: {
+          accept: "text/event-stream",
+          [RELAY_OAUTH_CLIENT_ID_HEADER]: id,
+          "mcp-session-id": session,
+          "mcp-protocol-version": version,
+        },
+        bodyBase64: null,
+      });
+    expect((await listen(otherId, sessionId!)).status).toBe(403);
+    expect((await listen(clientId, sessionId!, "2025-06-18")).status).toBe(405);
+    const pendingListen = listen(clientId, sessionId!);
     const controls = store.controls.read();
     store.controls.save(controls.revision, { ...controls.controls, advanced: [clientId] });
+    const notification = await pendingListen;
+    expect(notification.status).toBe(200);
+    expect(Buffer.from(notification.bodyBase64, "base64").toString())
+      .toBe('event: message\ndata: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n');
     const updated = getCatalog(await list(clientId, sessionId!));
     expect(updated._meta[revisionKey]).not.toBe(before);
     expect(updated.tools.map((tool) => tool.name)).toContain("node_diagnostics");
@@ -421,6 +441,7 @@ describe("Trusted relay OAuth client handling (zero-trust default-deny)", () => 
     expect(wrongSession.status).toBe(403);
     expect(Buffer.from(wrongSession.bodyBase64, "base64").toString()).not.toContain(revisionKey);
     expect(store.revokeClient(clientId)).toBe(true);
+    expect((await listen(clientId, sessionId!)).status).toBe(401);
     const revoked = await list(clientId, sessionId!);
     expect(revoked.status).toBe(401);
     expect(Buffer.from(revoked.bodyBase64, "base64").toString()).not.toContain(revisionKey);

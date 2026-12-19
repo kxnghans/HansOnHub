@@ -2497,13 +2497,32 @@ export class SqliteStateStore implements IStateStore {
            WHERE status <> 'pending' AND COALESCE(decided_at, expires_at, created_at) < ?`
         )
         .run(cutoff).changes;
+      // Cap audit_logs retention so long-running always-on daemons do not grow SQLite unbounded.
+      const delAuditAge = this.db
+        .query(`DELETE FROM audit_logs WHERE ts < ?`)
+        .run(cutoff).changes;
+      const delAuditCap = this.db
+        .query(
+          `DELETE FROM audit_logs
+           WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY id DESC LIMIT 10000)`
+        )
+        .run().changes;
 
       return {
         expiredCount: expA + expP + expS,
-        prunedCount: delA + delP + delS,
+        prunedCount: delA + delP + delS + delAuditAge + delAuditCap,
       };
     });
 
     return sweepTx();
+  }
+
+  /** Reclaim WAL pages during idle periods without blocking active traffic. */
+  public checkpointWal(): void {
+    try {
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    } catch {
+      // Best-effort WAL maintenance only.
+    }
   }
 }

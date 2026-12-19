@@ -65,6 +65,7 @@ function ChallengeCard({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [otpCode, setOtpCode] = useState("");
+  const [rememberAccount, setRememberAccount] = useState(false);
   const [selectedAccounts, setSelectedAccounts] = useState<string[]>(() =>
     challenge.kind === "account_select" && challenge.accounts.length > 0 ? [challenge.accounts[0]!.id] : []
   );
@@ -179,7 +180,11 @@ function ChallengeCard({
   if (challenge.kind === "account_select") {
     const groups = groupByVault(challenge.accounts);
     const multi = Boolean(challenge.multiSelect);
+    const canRemember = adapter.mode === "local" && selectedAccounts.length === 1 &&
+      Boolean(challenge.rememberOrigin) && challenge.accounts.some((account) =>
+        account.id === selectedAccounts[0] && Boolean(account.username) && account.origin === challenge.rememberOrigin);
     const toggleAccount = (id: string) => {
+      setRememberAccount(false);
       if (!multi) {
         setSelectedAccounts([id]);
         return;
@@ -247,6 +252,13 @@ function ChallengeCard({
           ))}
         </div>
 
+        {canRemember && (
+          <label className="needs-you-choice-row">
+            <input type="checkbox" checked={rememberAccount} disabled={busy}
+              onChange={(event) => setRememberAccount(event.currentTarget.checked)} />
+            <span>Remember this account for this client and site after sign-in is verified</span>
+          </label>
+        )}
         <div className="needs-you-footer is-end">
           <button
             type="button"
@@ -263,8 +275,8 @@ function ChallengeCard({
             onClick={() =>
               void respond(
                 multi
-                  ? { decision: "approve", selectedIds: selectedAccounts }
-                  : { decision: "approve", selectedId: selectedAccounts[0] },
+                  ? { decision: "approve", selectedIds: selectedAccounts, ...(canRemember && rememberAccount ? { rememberAccount: true } : {}) }
+                  : { decision: "approve", selectedId: selectedAccounts[0], ...(canRemember && rememberAccount ? { rememberAccount: true } : {}) },
               )
             }
           >

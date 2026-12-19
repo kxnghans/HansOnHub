@@ -50,15 +50,52 @@ export const PERMISSION_PRESET_CONFIGS: Readonly<
   },
 };
 
+/** The 4 Agent Actions sub-controls governed by `agentActionsPreset`. */
+export interface AgentActionControlSet {
+  allowAgentsToAddSites: boolean;
+  agentSecretsSignIn: TriStateControlMode;
+  systemManagement: TriStateControlMode;
+  securityConfig: TriStateControlMode;
+}
+
+export const AGENT_ACTIONS_PRESET_CONFIGS: Readonly<
+  Record<Exclude<PermissionsPreset, "custom">, AgentActionControlSet>
+> = {
+  block: {
+    allowAgentsToAddSites: false,
+    agentSecretsSignIn: "block",
+    systemManagement: "block",
+    securityConfig: "block",
+  },
+  ask: {
+    allowAgentsToAddSites: true,
+    agentSecretsSignIn: "ask",
+    systemManagement: "ask",
+    securityConfig: "ask",
+  },
+  allow: {
+    allowAgentsToAddSites: true,
+    agentSecretsSignIn: "allow",
+    systemManagement: "allow",
+    securityConfig: "allow",
+  },
+};
+
 export interface ResolvedControls extends PermissionControlSet {
   // Canonical Runtime Controls (never altered by permissionsPreset)
   autoLaunch: boolean;
   autoLaunchBrowser: TriStateControlMode;
   runInBackground: RunInBackgroundMode;
   keepAwake: KeepAwakeMode;
+  /** Daemon-level idle auto-update toggle (Global -> Device scope only). */
+  autoUpdate: boolean;
 
-  // Derived/synced Permissions Preset
+  // Derived/synced Permissions Preset & Agent Actions Preset
   permissionsPreset: PermissionsPreset;
+  agentActionsPreset: PermissionsPreset;
+  systemManagement: TriStateControlMode;
+  securityConfig: TriStateControlMode;
+  internalPages: TriStateControlMode;
 
   // Shorthand mirror for submitAndDelete
   submitDelete: boolean;
@@ -82,6 +119,7 @@ export const defaults: ResolvedControls = {
   autoLaunchBrowser: "allow",
   runInBackground: "auto",
   keepAwake: "running",
+  autoUpdate: false,
 
   // Permission defaults (matches `ask` preset)
   permissionsPreset: "ask",
@@ -93,6 +131,12 @@ export const defaults: ResolvedControls = {
   submitDelete: false,
   allowAgentsToAddSites: true,
   agentSecretsSignIn: "ask",
+
+  // Unified Agent Actions & internal page defaults
+  agentActionsPreset: "ask",
+  systemManagement: "ask",
+  securityConfig: "ask",
+  internalPages: "ask",
 
   // Legacy mirrors
   headlessMode: true,
@@ -194,16 +238,60 @@ export function applyPermissionsPreset<T extends ScopeFlags>(
   };
 }
 
+/**
+ * Derive `agentActionsPreset` from the 4 Agent Actions controls.
+ */
+export function deriveAgentActionsPreset(controls: AgentActionControlSet): PermissionsPreset {
+  for (const preset of ["block", "ask", "allow"] as const) {
+    const target = AGENT_ACTIONS_PRESET_CONFIGS[preset];
+    if (
+      controls.allowAgentsToAddSites === target.allowAgentsToAddSites &&
+      controls.agentSecretsSignIn === target.agentSecretsSignIn &&
+      controls.systemManagement === target.systemManagement &&
+      controls.securityConfig === target.securityConfig
+    ) {
+      return preset;
+    }
+  }
+  return "custom";
+}
+
+/**
+ * Apply an `agentActionsPreset` (`block | ask | allow | custom`) to a scope flags object.
+ */
+export function applyAgentActionsPreset<T extends ScopeFlags>(
+  scope: T,
+  preset: PermissionsPreset,
+): T & ScopeFlags {
+  if (preset === "custom") {
+    return { ...scope, agentActionsPreset: "custom" };
+  }
+  const presetValues = AGENT_ACTIONS_PRESET_CONFIGS[preset];
+  return {
+    ...scope,
+    agentActionsPreset: preset,
+    allowAgentsToAddSites: presetValues.allowAgentsToAddSites,
+    agentSecretsSignIn: presetValues.agentSecretsSignIn,
+    systemManagement: presetValues.systemManagement,
+    securityConfig: presetValues.securityConfig,
+  };
+}
+
 /** Recompute and synchronize `permissionsPreset` on a resolved controls snapshot. */
 export function syncPermissionsPreset(resolved: ResolvedControls): ResolvedControls {
   return {
     ...resolved,
     submitDelete: resolved.submitAndDelete,
     permissionsPreset: derivePermissionsPreset(resolved),
+    agentActionsPreset: deriveAgentActionsPreset(resolved),
   };
 }
 
-function applyScopeLayer(acc: ResolvedControls, layer?: ScopeFlags): void {
+function applyScopeLayer(
+  acc: ResolvedControls,
+  layer?: ScopeFlags,
+  options?: { allowDaemonFlags?: boolean },
+): void {
   if (!layer) return;
 
   // --- Runtime Controls (isolated from permissionsPreset) ---
@@ -229,6 +317,10 @@ function applyScopeLayer(acc: ResolvedControls, layer?: ScopeFlags): void {
     acc.awake = nextAwake;
   }
 
+  if (options?.allowDaemonFlags && layer.autoUpdate !== undefined) {
+    acc.autoUpdate = layer.autoUpdate;
+  }
+
   // --- Permission Preset (applied before explicit per-control overrides in the same layer) ---
   if (
     layer.permissionsPreset === "block" ||
@@ -245,6 +337,19 @@ function applyScopeLayer(acc: ResolvedControls, layer?: ScopeFlags): void {
     acc.submitDelete = presetValues.submitAndDelete;
     acc.allowAgentsToAddSites = presetValues.allowAgentsToAddSites;
     acc.agentSecretsSignIn = presetValues.agentSecretsSignIn;
+  }
+
+  // --- Agent Actions Preset (applied before explicit per-control overrides in the same layer) ---
+  if (
+    layer.agentActionsPreset === "block" ||
+    layer.agentActionsPreset === "ask" ||
+    layer.agentActionsPreset === "allow"
+  ) {
+    const presetValues = AGENT_ACTIONS_PRESET_CONFIGS[layer.agentActionsPreset];
+    acc.allowAgentsToAddSites = presetValues.allowAgentsToAddSites;
+    acc.agentSecretsSignIn = presetValues.agentSecretsSignIn;
+    acc.systemManagement = presetValues.systemManagement;
+    acc.securityConfig = presetValues.securityConfig;
   }
 
   // --- Explicit Permission Control Overrides ---
@@ -282,6 +387,21 @@ function applyScopeLayer(acc: ResolvedControls, layer?: ScopeFlags): void {
   if (nextSecretsSignIn !== undefined) {
     acc.agentSecretsSignIn = nextSecretsSignIn;
   }
+
+  const nextSystemManagement = normalizeAgentSecretsSignIn(layer.systemManagement);
+  if (nextSystemManagement !== undefined) {
+    acc.systemManagement = nextSystemManagement;
+  }
+
+  const nextSecurityConfig = normalizeAgentSecretsSignIn(layer.securityConfig);
+  if (nextSecurityConfig !== undefined) {
+    acc.securityConfig = nextSecurityConfig;
+  }
+
+  const nextInternalPages = normalizeAgentSecretsSignIn(layer.internalPages);
+  if (nextInternalPages !== undefined) {
+    acc.internalPages = nextInternalPages;
+  }
 }
 
 /**
@@ -297,8 +417,8 @@ export function resolveControls(
     typeof target === "string" ? { profileId: target } : (target ?? {});
 
   const resolved: ResolvedControls = { ...defaults };
-  applyScopeLayer(resolved, c.hub);
-  applyScopeLayer(resolved, c.node);
+  applyScopeLayer(resolved, c.hub, { allowDaemonFlags: true });
+  applyScopeLayer(resolved, c.node, { allowDaemonFlags: true });
   if (scopeTarget.profileId) {
     applyScopeLayer(resolved, c.profiles[scopeTarget.profileId]);
   }
@@ -309,5 +429,6 @@ export function resolveControls(
     applyScopeLayer(resolved, c.clients[scopeTarget.clientId]);
   }
   resolved.permissionsPreset = derivePermissionsPreset(resolved);
+  resolved.agentActionsPreset = deriveAgentActionsPreset(resolved);
   return resolved;
 }

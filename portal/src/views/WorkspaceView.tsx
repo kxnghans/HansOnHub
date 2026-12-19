@@ -49,7 +49,6 @@ import { ScopedControls } from "../components/ScopedControls";
 import { OperatorPassCard } from "../components/OperatorPassCard";
 import { ProfilePolicies, type SiteCustomizePayload } from "../components/ProfilePolicies";
 import { SegmentedControl, type SegmentedOption } from "../components/SegmentedControl";
-import { SiteFavicon } from "../components/SiteFavicon";
 import { ClientBadge } from "../components/ClientBadge";
 import { LiveChallengeBanner } from "../components/LiveChallengeBanner";
 import { PolicyRequestActions } from "../components/PolicyRequestActions";
@@ -138,21 +137,21 @@ const TIER_OPTIONS: ReadonlyArray<SegmentedOption<"allow" | "approve" | "deny">>
 ];
 
 const PENDING_TIER_OPTIONS: ReadonlyArray<SegmentedOption<"allow" | "approve" | "pending" | "deny">> = [
-  { value: "allow", label: "Allow", tone: "allow" },
-  { value: "approve", label: "Ask", tone: "approve" },
-  { value: "pending", label: "Pending", tone: "pending" },
   { value: "deny", label: "Block", tone: "deny" },
+  { value: "pending", label: "Pending", tone: "pending" },
+  { value: "approve", label: "Ask", tone: "approve" },
+  { value: "allow", label: "Allow", tone: "allow" },
 ];
 
 const SETTING_DECISION_OPTIONS: ReadonlyArray<SegmentedOption<"approved" | "denied">> = [
-  { value: "approved", label: "Allow", tone: "allow" },
   { value: "denied", label: "Decline", tone: "deny" },
+  { value: "approved", label: "Allow", tone: "allow" },
 ];
 
 const PENDING_SETTING_OPTIONS: ReadonlyArray<SegmentedOption<"approved" | "pending" | "denied">> = [
-  { value: "approved", label: "Allow", tone: "allow" },
-  { value: "pending", label: "Pending", tone: "pending" },
   { value: "denied", label: "Decline", tone: "deny" },
+  { value: "pending", label: "Pending", tone: "pending" },
+  { value: "approved", label: "Allow", tone: "allow" },
 ];
 
 const AUDIT_PREVIEW_COUNT = 4;
@@ -536,11 +535,24 @@ export function WorkspaceView({
               <span className="badge is-warn tabular-nums">{notificationIds.length}</span>
             )}
           </div>
-          <PortalIcon name="chevronDown" size={15} className="disclosure-caret" />
+          <div className="row-actions">
+            {confirmedResolved && (
+              <button
+                type="button"
+                className="btn-ghost btn-sm"
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onClearResolved();
+                }}
+              >
+                Clear all
+              </button>
+            )}
+            <PortalIcon name="chevronDown" size={15} className="disclosure-caret" />
+          </div>
         </summary>
         <div className="disclosure-body">
-          {confirmedResolved &&
-            <button type="button" className="btn-secondary btn-sm" onClick={onClearResolved}>Clear resolved</button>}
           <LiveChallengeBanner
             challenges={pendingChallenges}
             adapter={adapter}
@@ -586,12 +598,7 @@ export function WorkspaceView({
                 >
                   <div className="pending-row-info">
                     <div className="site-origin-line">
-                      <SiteFavicon
-                        originOrHost={item.origin}
-                        mode={mode}
-                        size={15}
-                        className="icon-bay is-sm"
-                      />
+                      <span className="icon-bay is-sm" aria-hidden="true"><PortalIcon name="globe" size={15} /></span>
                       <strong className="mono">{formatHost(item.origin)}</strong>
                       {renderInlineStatus(resolved?.state)}
                       <span className="badge is-muted">Requested: {formatTierLabel(item.requestedTier)}</span>
@@ -636,12 +643,7 @@ export function WorkspaceView({
                 >
                   <div className="pending-row-info">
                     <div className="site-origin-line">
-                      <SiteFavicon
-                        originOrHost={item.origin}
-                        mode={mode}
-                        size={15}
-                        className="icon-bay is-sm"
-                      />
+                      <span className="icon-bay is-sm" aria-hidden="true"><PortalIcon name="globe" size={15} /></span>
                       <strong className="mono">{formatHost(item.origin)}</strong>
                       <span className="badge is-warn">{item.actionType.replaceAll("_", " ")}</span>
                       <ClientBadge client={formatClientName(item.clientId)} size="xs" />
@@ -675,12 +677,7 @@ export function WorkspaceView({
                 <div key={key} data-focus-id={`blocked:${key}`} role="listitem" className="pending-row">
                   <div className="pending-row-info">
                     <div className="site-origin-line">
-                      <SiteFavicon
-                        originOrHost={item.origin}
-                        mode={mode}
-                        size={15}
-                        className="icon-bay is-sm"
-                      />
+                      <span className="icon-bay is-sm" aria-hidden="true"><PortalIcon name="globe" size={15} /></span>
                       <strong className="mono">{formatHost(item.origin)}</strong>
                       {renderInlineStatus(resolved?.state)}
                       <span className="badge is-muted">Blocked {item.count}×</span>
@@ -877,7 +874,7 @@ export function WorkspaceView({
               return (
                 <div key={item.origin} className="site-row is-preview-row" role="listitem">
                   <div className="site-identity">
-                    <SiteFavicon originOrHost={item.origin} mode={mode} size={16} className="icon-bay" />
+                    <span className="icon-bay" aria-hidden="true"><PortalIcon name="globe" size={16} /></span>
                     <div className="site-meta">
                       <strong className="mono">{item.host}</strong>
                     </div>

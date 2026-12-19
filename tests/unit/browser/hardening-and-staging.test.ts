@@ -102,6 +102,44 @@ beforeAll(() => {
     async fetch(req) {
       const url = new URL(req.url);
 
+      if (url.pathname === "/dashboard/account") {
+        return new Response(null, { status: 302, headers: { location: "/?returnUrl=%2Fdashboard%2Faccount" } });
+      }
+      if (url.pathname === "/workspace/reauth") {
+        return new Response(null, { status: 302, headers: { location: "/home?signin_done=" } });
+      }
+      if (url.pathname === "/account/no-cta") {
+        return new Response(null, { status: 302, headers: { location: "/?signin_done=&no_cta=1" } });
+      }
+      if (url.pathname === "/dashboard/bad-return") {
+        return new Response(null, { status: 302, headers: { location: "/?returnUrl=https%3A%2F%2Fexample.com%2Fdashboard%2Fbad-return" } });
+      }
+      if (url.pathname === "/public/redirect") {
+        return new Response(null, { status: 302, headers: { location: "/?signin_done=" } });
+      }
+      if ((url.pathname === "/" || url.pathname === "/home") &&
+          (url.searchParams.has("signin_done") || url.searchParams.has("returnUrl"))) {
+        return new Response(url.searchParams.has("no_cta")
+          ? '<!doctype html><main>Public page</main>'
+          : '<!doctype html><header><button>Login</button></header><main>Public page</main>',
+          { headers: { "content-type": "text/html" } });
+      }
+
+      if (url.pathname === "/overlay-fixture") {
+        return new Response(`<!doctype html><html><body>
+          <button id="covered" style="position:fixed;left:20px;top:130px;width:100px;height:40px"
+            onclick="document.getElementById('result').textContent='CLICKED'">Action</button>
+          <button id="clear-path" style="position:fixed;left:20px;top:320px;width:130px;height:40px"
+            onclick="document.getElementById('result').textContent='CLEAR_PATH'">Outside</button>
+          <output id="result">NOT_CLICKED</output>
+          <section role="dialog" style="position:fixed;left:0;top:80px;width:350px;height:200px;z-index:9;background:white">
+            <p>PAGE_PRIVATE_TOKEN_DO_NOT_REPORT</p>
+            <form><button id="submit-skip" type="submit">Skip</button></form>
+            <button id="dismiss" type="button" onclick="this.closest('section').remove()">Close</button>
+            <button id="fake-label" type="button" aria-label="Cancel PAGE_PRIVATE_TOKEN_DO_NOT_REPORT">Secret</button>
+          </section></body></html>`, { headers: { "content-type": "text/html; charset=utf-8" } });
+      }
+
       if (url.pathname === "/set-cookie") {
         return new Response("<html><body><p id='cookie-status'>Cookie Set</p></body></html>", {
           headers: {
@@ -254,6 +292,109 @@ describe("Staging path containment unit invariants", () => {
 });
 
 describe("Browser runtime hardening, selector diagnostics, staging primitives, popups, and CDP cookie clear", () => {
+  test("switches and closes only caller-owned tabs and never reveals foreign tab metadata", async () => {
+    const { store, runtime, clientId, profileId } = createStack({ autoLaunch: true });
+    const otherId = store.createClient("Other agent").client.id;
+    for (const id of [clientId, otherId]) {
+      store.upsertPolicy({ clientId: id, profileId, origin: originA, readAllowed: true, interactMode: "deny" });
+    }
+    expect(await runtime.listTabs(clientId, profileId)).toEqual({ tabs: [] });
+    await expect(runtime.openTab(clientId, profileId, `${originB}/deny`)).rejects.toMatchObject({ code: "ORIGIN_NOT_ALLOWED" });
+    await expect(runtime.openTab(clientId, profileId, "chrome://password-manager/")).rejects.toBeInstanceOf(HansonError);
+    const first = await runtime.openTab(clientId, profileId, `${originA}/settled?client-token=MY_SECRET`);
+    const other = await runtime.openTab(otherId, profileId, `${originA}/popup-child?private=OTHER_SECRET`);
+    const second = await runtime.openTab(clientId, profileId, `${originA}/overlay-fixture`);
+    const listed = await runtime.listTabs(clientId, profileId);
+    expect(listed).toEqual({ tabs: [
+      { tabId: first.tabId, origin: originA, active: false },
+      { tabId: second.tabId, origin: originA, active: true },
+    ] });
+    expect(await runtime.listTabs(clientId, profileId.toUpperCase())).toEqual(listed);
+    expect(await runtime.listBlockingTabs(clientId, profileId)).toEqual([
+      { category: "extra_owned_tab" }, { category: "another_client" },
+    ]);
+    expect((await runtime.readPage(clientId, profileId)).text).toContain("NOT_CLICKED");
+    await expect(runtime.switchTab(clientId, profileId, other.tabId)).rejects.toMatchObject({ code: "TAB_OWNERSHIP_VIOLATION" });
+    await expect(runtime.closeTab(clientId, profileId, other.tabId)).rejects.toMatchObject({ code: "TAB_OWNERSHIP_VIOLATION" });
+    await expect(runtime.switchTab(clientId, profileId, "missing-id")).rejects.toMatchObject({ code: "TAB_OWNERSHIP_VIOLATION" });
+    expect(await runtime.switchTab(clientId, profileId, first.tabId)).toEqual({ tabId: first.tabId, origin: originA, active: true });
+    expect((await runtime.readPage(clientId, profileId)).text).toContain("Settled OK");
+    const pending = store.recovery.begin(profileId, otherId, originA, { action: "click" });
+    await expect(runtime.closeTab(clientId, profileId, second.tabId)).rejects.toMatchObject({ code: "UNKNOWN_OUTCOME" });
+    store.recovery.finish(profileId, pending);
+    expect(await runtime.closeTab(clientId, profileId, second.tabId)).toEqual({ closed: true, activeTabId: first.tabId });
+    expect(await runtime.closeTab(clientId, profileId, first.tabId)).toEqual({ closed: true, activeTabId: null });
+    expect(await runtime.listTabs(clientId, profileId)).toEqual({ tabs: [] });
+    expect((await runtime.readPage(otherId, profileId)).text).toContain("Popup Workspace");
+    store.revokeClient(otherId);
+    await expect(runtime.listTabs(otherId, profileId)).rejects.toMatchObject({ code: "FORBIDDEN" });
+  }, 30_000);
+
+  test("requires actual protected-path redirect plus Login CTA for soft re-auth status", async () => {
+    const { store, runtime, clientId, profileId } = createStack({ autoLaunch: true });
+    store.upsertPolicy({ clientId, profileId, origin: originA, readAllowed: true, interactMode: "deny" });
+    for (const pathname of ["/dashboard/account", "/workspace/reauth"]) {
+      expect(await runtime.navigate(clientId, profileId, originA + pathname)).toMatchObject({
+        authStatus: "needs_reauth", signal_reason: "soft_auth_redirect",
+      });
+      expect(await runtime.readPage(clientId, profileId)).toMatchObject({
+        authStatus: "needs_reauth", signal_reason: "soft_auth_redirect", text: "Login\nPublic page",
+      });
+      expect((await runtime.sessionStatus(clientId, profileId, originA)).status).toBe("needs_reauth");
+    }
+    for (const pathname of ["/?returnUrl=%2Fdashboard%2Faccount", "/public/redirect", "/dashboard/bad-return"]) {
+      expect(await runtime.navigate(clientId, profileId, originA + pathname)).toMatchObject({
+        authStatus: "unknown", signal_reason: "header_sign_in_link",
+      });
+    }
+    expect((await runtime.navigate(clientId, profileId, originA + "/account/no-cta")).signal_reason).toBeUndefined();
+  }, 30_000);
+
+  test("reports a known overlay without clicking, leaking page text, or consuming approval", async () => {
+    const { store, policy, runtime, clientId, profileId } = createStack({ autoLaunch: true });
+    store.upsertPolicy({
+      clientId, profileId, origin: originA, readAllowed: true, interactMode: "approve",
+    });
+    await runtime.navigate(clientId, profileId, `${originA}/overlay-fixture`);
+    const click = async (selector: string) => {
+      const approval = store.createApproval({
+        clientId, profileId, origin: originA, actionType: "click",
+        targetSummary: `click(${selector})`, targetHash: policy.hashActionTarget("click", selector),
+      });
+      store.decideApproval(approval.id, "approved");
+      return { approval, action: { type: "click" as const, selector, approvalId: approval.id } };
+    };
+
+    const covered = await click("#covered");
+    let failure: unknown;
+    try {
+      await runtime.interact(clientId, profileId, covered.action);
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toMatchObject({
+      code: "BLOCKED_BY_OVERLAY", httpStatus: 422,
+      details: { overlayKind: "modal", overlayHasForm: true, possibleDismissLabels: "Close" },
+    });
+    expect(JSON.stringify(failure)).not.toContain("PAGE_PRIVATE_TOKEN_DO_NOT_REPORT");
+    expect(store.getApproval(covered.approval.id)?.status).toBe("approved");
+    expect(JSON.stringify(await runtime.readPage(clientId, profileId))).toContain("NOT_CLICKED");
+
+    // A dialog that does not intercept this click must not block unrelated controls.
+    const clear = await click("#clear-path");
+    await runtime.interact(clientId, profileId, clear.action);
+    expect(JSON.stringify(await runtime.readPage(clientId, profileId))).toContain("CLEAR_PATH");
+
+    // Dismissal is a separate explicitly approved interaction, not an automatic retry.
+    const dismissal = await click("#dismiss");
+    await runtime.interact(clientId, profileId, dismissal.action);
+    await runtime.interact(clientId, profileId, covered.action);
+    const afterRetry = JSON.stringify(await runtime.readPage(clientId, profileId));
+    expect(afterRetry).toContain("CLICKED");
+    expect(afterRetry).not.toContain("NOT_CLICKED");
+    expect(afterRetry).not.toContain("CLEAR_PATH");
+  }, 30_000);
+
   test(
     "enforces opt-in autoLaunch, structured selector diagnostics without burning approvals, SPA blocked-auth detection, and CDP cookie clear",
     async () => {

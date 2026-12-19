@@ -1,6 +1,6 @@
 # HansOnHub
 
-Sign in once in your normal Chromium browser and let local or remote MCP agents reuse that live session without handing over passwords or cookies. Because traffic runs through your real local browser profile instead of a headless datacenter scraper, sites see your normal session and trigger far fewer bot blocks. Everything stays yours on your machine: cookies and profiles never leave your computer, opt-out defaults let agents `Read` and `Write` right away while keeping `Files` and `Submit & delete` off by default (with Strict Mode site opt-in one toggle away), local password vaults (1Password, Bitwarden, Infisical, KeePassXC) recover expired sessions quietly before escalating to Remote Interactive Takeover, and the optional managed relay passes traffic through with zero payload storage. 1Password holds your credentials, Executor connects your APIs, and Tailscale connects your machines; HansOnHub is the browser layer for logged-in sites that have no usable API.
+Sign in once in your normal Chromium browser and let local or remote MCP agents reuse that live session without handing over passwords or cookies. Because traffic runs through your real local browser profile instead of a headless datacenter scraper, sites see your normal session and trigger far fewer bot blocks. Everything stays yours on your machine: cookies and profiles never leave your computer, blocklist defaults let agents `Read` and `Write` right away while keeping `Files` and `Submit & delete` off by default (with Strict Mode site allowlisting one toggle away), local password vaults (1Password, Bitwarden, Infisical, KeePassXC) recover expired sessions quietly before escalating to Remote Interactive Takeover, and the optional managed relay passes traffic through with zero payload storage. 1Password holds your credentials, Executor connects your APIs, and Tailscale connects your machines; HansOnHub is the browser layer for logged-in sites that have no usable API.
 
 > [!NOTE]
 > **Self-hosted beta.** `@hansonhub/cli` `0.1.0-beta.13` is the current release on npm via GitHub Actions trusted publishing. HansOnHub is verified locally on Windows from source, the compiled binary (`dist/hansonhub.exe`), and npm, with automated CI checks on Ubuntu, macOS, and Windows ([ci.yml](.github/workflows/ci.yml)) and a tag-triggered release workflow ([release.yml](.github/workflows/release.yml)). Physical macOS, Linux, and fresh Windows hardware checks remain open. See [delivery status](docs/checklist.md).
@@ -56,6 +56,8 @@ hansonhub pair --json
 hansonhub cloud status --json
 hansonhub relay status --json
 ```
+
+For startup at sign-in, recovery, and the difference between daemon stop and uninstall, see [Background daemon setup](guides/background-daemon.md).
 
 To build the standalone Windows executable instead of running with Bun, run `bun run build:exe`, then invoke `.\dist\hansonhub.exe up` or `.\dist\hansonhub.exe doctor --json`.
 

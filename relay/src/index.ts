@@ -19,6 +19,8 @@ import {
   RELAY_SECRET_HEADER,
   constantTimeEqual,
   isAllowedMcpMethod,
+  isCatalogListen,
+  RELAY_CATALOG_CAPABILITY_HEADER,
   isValidNodeId,
   jsonSecurityResponse,
   normalizeRelayTier,
@@ -98,6 +100,7 @@ export interface RelayWorkerDeps {
 function stripInternalRelayHeaders(headers: Headers): void {
   headers.delete(RELAY_SECRET_HEADER);
   headers.delete(RELAY_INTERNAL_TIER_HEADER);
+  headers.delete(RELAY_CATALOG_CAPABILITY_HEADER);
   headers.delete(RELAY_OAUTH_CLIENT_ID_HEADER);
   headers.delete(RELAY_OAUTH_CLIENT_NAME_HEADER);
 }
@@ -674,9 +677,10 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
   async function settleAdmission(
     env: RelayWorkerEnv,
     receipt: string | undefined,
-    response: Response
+    response: Response,
+    releaseReadOnly = false
   ): Promise<Response> {
-    if (!receipt || ![400, 401, 408, 413, 429, 503].includes(response.status)) return response;
+    if (!receipt || (!releaseReadOnly && ![400, 401, 408, 413, 429, 503].includes(response.status))) return response;
     const config = resolveSupabaseConfig(env);
     if (!config.ok) return response;
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -697,7 +701,8 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     method: string,
     origin: string
   ): Promise<Response> {
-    if (!isAllowedMcpMethod(method)) {
+    const isListen = method === "GET" && env.RELAY_CATALOG_NOTIFICATIONS === "1" && isCatalogListen(request.headers);
+    if (!isAllowedMcpMethod(method) || (method === "GET" && !isListen)) {
       return jsonSecurityResponse(
         { error: { code: "METHOD_NOT_ALLOWED", message: "Relay supports MCP POST and DELETE" } },
         405,
@@ -716,7 +721,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       );
     }
 
-    const verified = await oauthTokenVerifier.verify(bearerToken, env);
+    const verified = await oauthTokenVerifier.verify(bearerToken, env, isListen);
     if (!verified.ok) {
       if (verified.status === 401) {
         return jsonSecurityResponse(
@@ -754,8 +759,24 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     if (method === "POST") {
       forwardInit.body = request.body;
     }
-    return settleAdmission(env, usageCheck.receipt,
-      await stub.fetch(new Request("https://node-relay.internal/mcp", forwardInit)));
+    const forwarded = await stub.fetch(new Request("https://node-relay.internal/mcp", forwardInit));
+    if (!isListen) return settleAdmission(env, usageCheck.receipt, forwarded);
+    const mark = forwarded.headers.get(RELAY_CATALOG_CAPABILITY_HEADER);
+    if (mark === "changed") {
+      const rechecked = await oauthTokenVerifier.verify(bearerToken, env, true);
+      if (!rechecked.ok || rechecked.token.mcpClientId !== verified.token.mcpClientId ||
+        rechecked.token.nodeId !== verified.token.nodeId) {
+        return settleAdmission(env, usageCheck.receipt,
+          jsonSecurityResponse({ error: { code: "UNAUTHORIZED", message: "Catalog session authorization ended" } },
+            401, { "WWW-Authenticate": buildOAuthChallengeHeader(origin) }), true);
+      }
+    }
+    const seHeaders = new Headers(forwarded.headers);
+    seHeaders.delete(RELAY_CATALOG_CAPABILITY_HEADER);
+    return settleAdmission(env, usageCheck.receipt, new Response(forwarded.body, {
+      status: forwarded.status,
+      headers: seHeaders,
+    }), true);
   }
 
   return {
@@ -1021,13 +1042,16 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
         stripInternalRelayHeaders(forwardHeaders);
         if (action === "connect") {
           forwardHeaders.set(RELAY_INTERNAL_TIER_HEADER, authResult.relayTier);
+          if (request.headers.get(RELAY_CATALOG_CAPABILITY_HEADER) === "1") {
+            forwardHeaders.set(RELAY_CATALOG_CAPABILITY_HEADER, "1");
+          }
         }
         const forwardUrl = `https://node-relay.internal/${action}`;
         return stub.fetch(new Request(forwardUrl, { method: "GET", headers: forwardHeaders }));
       }
 
       if (action === "mcp") {
-        if (!isAllowedMcpMethod(method)) {
+        if (!isAllowedMcpMethod(method) || method === "GET") {
           return jsonSecurityResponse(
             { error: { code: "METHOD_NOT_ALLOWED", message: "Relay supports MCP POST and DELETE" } },
             405,

@@ -17,7 +17,7 @@ export async function snapshotRefs(page: Page, allowed: (url: string) => boolean
     if (!allowed(url)) continue;
     const handles = await frame
       .$$(
-        "a[href]:visible,button:visible,input:visible,textarea:visible,select:visible,[role=button]:visible",
+        'a[href]:visible,button:visible,input:visible,textarea:visible,select:visible,[role=button]:visible,[role=textbox]:visible,[contenteditable="true"]:visible,[contenteditable=""]:visible',
       )
       .catch(() => []);
     const selected = handles.splice(0, 60 - refs.length);

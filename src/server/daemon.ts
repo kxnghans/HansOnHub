@@ -36,6 +36,7 @@ import {
   type KeychainBackend,
 } from "../core/index.ts";
 import { createAdminApiHandler, type AdminApiHandler } from "./admin-api.ts";
+import { VaultHealthMonitor } from "./vault-health-monitor";
 import { dispatchApprovalWebhook } from "./approval-webhook.ts";
 import {
   assertLoopbackHost,
@@ -47,7 +48,7 @@ import {
   jsonResponse,
   serveDashboardStatic,
 } from "./http.ts";
-import { createMcpHttpHandler, type McpHttpHandler } from "./mcp-http.ts";
+import { createMcpHttpHandler, isRelayCatalogListenRequest, type McpHttpHandler } from "./mcp-http.ts";
 import { IdleAutoUpdater } from "./idle-updater.ts";
 import { ProfileLifecycleGate, takeoverOptionsSchema, validateTakeoverOrigin } from "./takeover-guard.ts";
 import { IdleRssWatchdog } from "./watchdog.ts";
@@ -187,12 +188,14 @@ export class DaemonServer implements IDaemonServer {
   private readonly getRssBytes?: () => number;
   private readonly enableAutoUpdater: boolean;
   private readonly autoUpdateInstall: boolean;
+  private readonly managedRuntime: boolean;
   private readonly autoUpdateIntervalMs?: number;
   private readonly autoUpdateInitialDelayMs?: number;
   private readonly checkForUpdatesImpl?: () => Promise<UpdateCheckResult>;
   private readonly installUpdateImpl?: (latestVersion: string) => Promise<boolean>;
   private readonly pruneIntervalMs: number;
   private stoppingPromise: Promise<void> | null = null;
+  private vaultHealth: VaultHealthMonitor | undefined;
 
   constructor(options: DaemonServerOptions) {
     // Reject non-loopback hosts immediately before allocating any server resources.
@@ -243,8 +246,10 @@ export class DaemonServer implements IDaemonServer {
     // Skip outbound update checks on ephemeral port 0 (test daemons) unless explicitly enabled.
     this.enableAutoUpdater = options.enableAutoUpdater ?? this.configuredPort !== 0;
     const rawAutoInstall = (effectiveEnv.HANSONHUB_AUTO_UPDATE ?? "").trim().toLowerCase();
+    this.managedRuntime = effectiveEnv.HANSONHUB_MANAGED_RUNTIME === "1";
     this.autoUpdateInstall =
-      options.autoUpdateInstall ?? (rawAutoInstall === "1" || rawAutoInstall === "true");
+      options.autoUpdateInstall ?? (!this.managedRuntime &&
+        (rawAutoInstall === "1" || rawAutoInstall === "true"));
     this.autoUpdateIntervalMs = options.autoUpdateIntervalMs;
     this.autoUpdateInitialDelayMs = options.autoUpdateInitialDelayMs;
     this.checkForUpdatesImpl = options.checkForUpdatesImpl;
@@ -365,8 +370,8 @@ export class DaemonServer implements IDaemonServer {
       this.relayClient = new NodeRelayClient({
         config: this.relayConfig,
         onStatusChange: () => this.cloudSyncCoordinator?.nudgeSync(0),
-        dispatchLocalMcp: async (request) =>
-          this.trackInFlight(async () => {
+        dispatchLocalMcp: async (request) => {
+          const dispatch = async (): Promise<Response> => {
             if (!this.mcpHandler) {
               return jsonResponse(
                 { error: { code: "INTERNAL_ERROR", message: "MCP handler unavailable" } },
@@ -374,7 +379,11 @@ export class DaemonServer implements IDaemonServer {
               );
             }
             return this.mcpHandler.handleRequest(request, { trustedRelayOAuth: true });
-          }),
+          };
+          // A leased notification listener does not perform work or own a browser.
+          // Counting it as busy would make the idle watchdog and updater starvation-prone.
+          return isRelayCatalogListenRequest(request) ? dispatch() : this.trackInFlight(dispatch);
+        },
         dispatchTakeover: async (frame) =>
           this.trackInFlight(async () => {
             const { action, payload } = frame;
@@ -608,6 +617,8 @@ export class DaemonServer implements IDaemonServer {
       this.cloudSyncCoordinator.start();
     }
 
+    this.vaultHealth = new VaultHealthMonitor(this.homeDir);
+    this.vaultHealth.start();
     this.adminHandler = createAdminApiHandler({
       homeDir: this.homeDir,
       version: this.version,
@@ -619,6 +630,7 @@ export class DaemonServer implements IDaemonServer {
       store: this.store,
       browser: this.browser,
       getRelayStatus: () => this.getRelayStatus(),
+      getVaultHealth: () => this.vaultHealth?.snapshot() ?? [],
       getKeepAwakeStatus: () => this.keepAwake.getStatus(),
       getUpdateStatus: () => this.idleUpdater?.getStatus() ?? null,
       lifecycleGate: this.lifecycleGate,
@@ -643,8 +655,20 @@ export class DaemonServer implements IDaemonServer {
         thresholdBytes: this.rssWatchdogThresholdBytes,
         checkIntervalMs: this.rssWatchdogIntervalMs,
         getRssBytes: this.getRssBytes,
-        isIdle: () => this.inFlightRequests === 0,
-        onTrigger: async () => {
+        isIdle: () => this.inFlightRequests === 0 && !(this.browser.hasActiveTakeover?.() ?? false),
+        onIdleMaintenance: () => {
+          this.store.pruneExpiredRequests?.();
+          this.store.checkpointWal?.();
+        },
+        onTrigger: async (rssBytes, { thresholdBytes, memoryUsage }) => {
+          // Local service log only: numeric process-memory metrics, not page data or telemetry.
+          console.warn(JSON.stringify({
+            event: "daemon.watchdog.restart",
+            timestamp: new Date().toISOString(),
+            rssBytes,
+            thresholdBytes,
+            memoryUsage,
+          }));
           this.store.appendAudit({
             action: "daemon.watchdog.restart",
             decision: "allow",
@@ -665,6 +689,11 @@ export class DaemonServer implements IDaemonServer {
       this.idleUpdater = new IdleAutoUpdater({
         currentVersion: this.version,
         autoInstall: this.autoUpdateInstall,
+        isAutoInstallEnabled: () => {
+          if (this.managedRuntime) return false;
+          const controls = this.store.controls?.read()?.controls;
+          return controls ? resolveControls(controls).autoUpdate === true : false;
+        },
         checkIntervalMs: this.autoUpdateIntervalMs,
         initialDelayMs: this.autoUpdateInitialDelayMs,
         checkImpl: this.checkForUpdatesImpl,
@@ -701,6 +730,8 @@ export class DaemonServer implements IDaemonServer {
 
     this.stoppingPromise = (async () => {
       try {
+        this.vaultHealth?.stop();
+        this.vaultHealth = undefined;
         if (this.pruneTimer !== null) {
           clearInterval(this.pruneTimer);
           this.pruneTimer = null;
@@ -737,8 +768,6 @@ export class DaemonServer implements IDaemonServer {
         }
 
         this.adminHandler = null;
-        removeDaemonState(this.homeDir);
-
         if (options?.stopBrowsers) {
           const activeIds = await this.browser.listActiveProfileIds();
           await Promise.allSettled(
@@ -749,6 +778,7 @@ export class DaemonServer implements IDaemonServer {
           await this.browser.detachAll();
         }
       } finally {
+        removeDaemonState(this.homeDir);
         this.unwatchControls?.();
         this.browser.onActivity=undefined;
         this.keepAwake.release();

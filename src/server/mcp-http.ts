@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import {
+  RELAY_CATALOG_NOTIFY_SSE,
+  RELAY_CATALOG_IDLE_SSE,
   RELAY_OAUTH_CLIENT_ID_HEADER,
   RELAY_OAUTH_CLIENT_NAME_HEADER,
   SafeIdentifierSchema,
@@ -18,6 +20,18 @@ const MCP_SESSION_HEADER = "mcp-session-id";
 const ALLOWED_MCP_METHODS = new Set(["POST", "GET", "DELETE"]);
 const MAX_ACTIVE_SESSIONS = 64;
 const SESSION_IDLE_TTL_MS = 30 * 60 * 1000;
+const RELAY_CATALOG_WINDOW_MS = 20_000;
+const RELAY_CATALOG_PROTOCOLS = new Set(["2025-03-26", "2025-06-18", "2025-11-25"]);
+
+/** Only the trusted relay client may call this for its private synthetic request. */
+export function isRelayCatalogListenRequest(request: Request): boolean {
+  return request.method === "GET" &&
+    Boolean(request.headers.get(RELAY_OAUTH_CLIENT_ID_HEADER)) &&
+    /^[A-Za-z0-9_-]{1,128}$/.test(request.headers.get(MCP_SESSION_HEADER)?.trim() ?? "") &&
+    RELAY_CATALOG_PROTOCOLS.has(request.headers.get("mcp-protocol-version") ?? "2025-03-26") &&
+    request.headers.get("accept")?.split(",").some((value) => value.trim() === "text/event-stream") === true &&
+    !request.headers.has("last-event-id");
+}
 
 interface BoundMcpSession {
   clientId: string;
@@ -25,6 +39,9 @@ interface BoundMcpSession {
   transport: WebStandardStreamableHTTPServerTransport;
   lastActivityAt: number;
   inFlightCount: number;
+  relayProtocol?: string;
+  relayCatalogListener?: (changed: boolean) => void;
+  relayCatalogDirty?: boolean;
 }
 
 export interface McpHttpHandlerOptions {
@@ -109,6 +126,7 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
   const sessions = new Map<string, BoundMcpSession>();
 
   const closeSessionResources = async (session: BoundMcpSession): Promise<void> => {
+    session.relayCatalogListener?.(false);
     await session.transport.close().catch(() => undefined);
     await session.server.close().catch(() => undefined);
   };
@@ -119,6 +137,7 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       return;
     }
     sessions.delete(sessionId);
+    existing.relayCatalogListener?.(false);
     void existing.server.close().catch(() => undefined);
   };
 
@@ -252,6 +271,40 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       existing.lastActivityAt = Date.now();
       existing.inFlightCount += 1;
       try {
+        if (method === "GET" && handleOptions?.trustedRelayOAuth) {
+          const protocol = request.headers.get("mcp-protocol-version") ?? "2025-03-26";
+          if (!isRelayCatalogListenRequest(request) || existing.relayProtocol !== protocol) {
+            return jsonResponse({ error: { code: "METHOD_NOT_ALLOWED", message: "No compatible catalog subscription" } }, 405, { Allow: "POST, DELETE" });
+          }
+          if (existing.relayCatalogListener) {
+            return jsonResponse({ error: { code: "RELAY_BUSY", message: "Catalog listener already open for this session" } }, 429);
+          }
+          if (existing.relayCatalogDirty) {
+            existing.relayCatalogDirty = false;
+            return new Response(RELAY_CATALOG_NOTIFY_SSE, {
+              headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store" },
+            });
+          }
+          const changed = await new Promise<boolean>((resolve) => {
+            const finish = (hasChanged: boolean) => {
+              clearTimeout(timer);
+              request.signal.removeEventListener("abort", onAbort);
+              existing.relayCatalogListener = undefined;
+              resolve(hasChanged);
+            };
+            const onAbort = () => finish(false);
+            const timer = setTimeout(onAbort, RELAY_CATALOG_WINDOW_MS);
+            existing.relayCatalogListener = finish;
+            request.signal.addEventListener("abort", onAbort, { once: true });
+            if (request.signal.aborted) onAbort();
+          });
+          if (sessions.get(sessionId) !== existing || store.getClient(client.id)?.revokedAt !== null) {
+            return jsonResponse({ error: { code: "UNAUTHORIZED", message: "Catalog session ended" } }, 401);
+          }
+          return new Response(changed ? RELAY_CATALOG_NOTIFY_SSE : RELAY_CATALOG_IDLE_SSE, {
+            headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store" },
+          });
+        }
         const response = await existing.transport.handleRequest(request);
         if (method === "DELETE") {
           cleanupSession(sessionId);
@@ -275,6 +328,7 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       );
     }
 
+    let catalogSession: BoundMcpSession | undefined;
     const server = createMcpServerForClient({
       clientId: client.id,
       viaRelay: handleOptions?.trustedRelayOAuth === true,
@@ -290,6 +344,11 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       getDiagnosticsContext,
       onApprovalCreated,
       onPendingRequestCreated,
+      onCatalogChanged: () => {
+        if (!catalogSession) return;
+        if (catalogSession.relayCatalogListener) catalogSession.relayCatalogListener(true);
+        else catalogSession.relayCatalogDirty = true;
+      },
     });
 
     let capacityRejected = false;
@@ -301,13 +360,14 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
           capacityRejected = true;
           return;
         }
-        sessions.set(newSessionId, {
+        catalogSession = {
           clientId: client.id,
           server,
           transport,
           lastActivityAt: Date.now(),
           inFlightCount: 0,
-        });
+        };
+        sessions.set(newSessionId, catalogSession);
       },
       onsessionclosed: (closedSessionId) => {
         cleanupSession(closedSessionId);
@@ -337,6 +397,19 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       );
     }
 
+    if (catalogSession && handleOptions?.trustedRelayOAuth && response.ok) {
+      try {
+        // SDK v1 advertises the negotiated version in the JSON initialize result.
+        const envelope = await response.clone().json() as { result?: { protocolVersion?: unknown } };
+        const version = envelope.result?.protocolVersion;
+        if (typeof version === "string" && RELAY_CATALOG_PROTOCOLS.has(version)) {
+          (catalogSession as BoundMcpSession).relayProtocol = version;
+        }
+      } catch {
+        // No negotiated protocol means no compatible catalog listener.
+      }
+    }
+
     // Avoid retaining an uninitialized server/transport if the POST was rejected.
     if (!transport.sessionId || !sessions.has(transport.sessionId)) {
       await transport.close().catch(() => undefined);
@@ -349,6 +422,7 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
   const closeAll = async (): Promise<void> => {
     const active = Array.from(sessions.values());
     sessions.clear();
+    for (const session of active) session.relayCatalogListener?.(false);
     await Promise.all(
       active.map(async ({ transport, server }) => {
         await transport.close().catch(() => undefined);

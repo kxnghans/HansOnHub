@@ -1,5 +1,6 @@
 import { relayCompletion } from "../core/recovery";
 import {
+  RELAY_CATALOG_CAPABILITY_HEADER,
   RELAY_MAX_BASE64_CHARS,
   RELAY_MAX_BODY_BYTES,
   RELAY_REQUEST_HEADER_ALLOWLIST,
@@ -349,6 +350,8 @@ export class NodeRelayClient {
   }
 
   private clearTimers(): void {
+    for (const listener of this.catalogWaiters.values()) listener.abort();
+    this.catalogWaiters.clear();
     // Queued calls belong to this socket only. Never replay them after a reconnect.
     for (const item of this.waiting.splice(0)) clearTimeout(item.timer);
     this.pendingPingTs = null;
@@ -376,6 +379,7 @@ export class NodeRelayClient {
       ws = new BunWebSocket(this.wsUrl, {
         headers: {
           [RELAY_SECRET_HEADER]: this.relaySecret,
+          [RELAY_CATALOG_CAPABILITY_HEADER]: "1",
         },
       });
     } catch (err) {
@@ -455,6 +459,7 @@ export class NodeRelayClient {
       this.pendingPingTs = Date.now();
       this.safeSend(ws, { type: "ping", ts: this.pendingPingTs });
     }, this.pingIntervalMs);
+    this.pingTimer.unref?.();
   }
 
   private scheduleReconnect(): void {
@@ -470,6 +475,7 @@ export class NodeRelayClient {
       this.reconnectTimer = null;
       this.connect();
     }, delayMs);
+    this.reconnectTimer.unref?.();
   }
 
   private safeSend(ws: WebSocket, payload: unknown): boolean {
@@ -558,7 +564,38 @@ export class NodeRelayClient {
     }
   }
 
+  // Catalog listeners use a separate small pool so a pending listener never
+  // consumes the ordinary tools/list or tools/call queue.
+  private readonly catalogWaiters = new Map<string, AbortController>();
+
+  private async handleCatalogListen(ws: WebSocket, frame: RelayMcpRequestFrame): Promise<void> {
+    if (this.catalogWaiters.size >= 2 || this.catalogWaiters.has(frame.id)) {
+      this.safeSend(ws, buildJsonErrorFrame(frame.id, 429, "RELAY_BUSY", "Catalog listener capacity reached"));
+      return;
+    }
+    const controller = new AbortController();
+    this.catalogWaiters.set(frame.id, controller);
+    try {
+      const response = await this.dispatchLocalMcp(new Request(LOCAL_LOOPBACK_MCP_URL, {
+        method: "GET",
+        signal: controller.signal,
+        headers: filterAllowedHeaders(frame.headers, REQUEST_HEADER_ALLOWLIST),
+      }));
+      const body = await readBoundedResponseBytes(response);
+      this.safeSend(ws, {
+        type: "mcp_response", id: frame.id, status: response.status,
+        headers: filterAllowedHeaders(response.headers, RESPONSE_HEADER_ALLOWLIST),
+        bodyBase64: Buffer.from(body).toString("base64"),
+      });
+    } catch {
+      this.safeSend(ws, buildJsonErrorFrame(frame.id, 502, "BAD_GATEWAY", "Catalog listener failed"));
+    } finally {
+      if (this.catalogWaiters.get(frame.id) === controller) this.catalogWaiters.delete(frame.id);
+    }
+  }
+
   private async handleMcpRequest(ws: WebSocket, frame: RelayMcpRequestFrame): Promise<void> {
+    if (frame.method === "GET") return this.handleCatalogListen(ws, frame);
     if (this.inFlightMcpRequests >= this.maxInFlightRequests) {
       const busy = () => this.safeSend(ws, buildJsonErrorFrame(
         frame.id, 429, "RELAY_BUSY", "Local request queue full or timed out", { "retry-after": "1" }

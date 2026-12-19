@@ -39,6 +39,7 @@ export interface PortalDetectedVault {
   state?: PortalVaultHealthState;
   configured?: boolean;
   mappedCount?: number;
+  verification?: "verified" | "locked" | "disconnected" | "unverified";
   custom?: boolean;
   setupHint?: string;
 }
@@ -48,6 +49,7 @@ export interface PortalVaultKeySummary {
   key: string;
   folder?: string;
   boundOrigins: string[];
+  canBind?: true;
 }
 
 export interface PortalUpdateSummary {
@@ -246,6 +248,7 @@ export type PortalLiveChallenge =
       domain: string;
       accounts: PortalVaultItemChoice[];
       multiSelect?: boolean;
+      rememberOrigin?: string;
     })
   | (PortalLiveChallengeBase & {
       kind: "secret_insert";
@@ -295,6 +298,7 @@ export interface ChallengeResponsePayload {
   encryptedCode?: string;
   selectedIds?: string[];
   selectedId?: string;
+  rememberAccount?: boolean;
 }
 
 export interface PortalPolicyProposal {
@@ -447,6 +451,22 @@ export interface PortalAdapter {
     nodeId?: string,
   ): Promise<void>;
   listVaultKeys?(): Promise<PortalVaultKeySummary[]>;
+  bindVaultKey?(input: {
+    profileId: string;
+    origin: string;
+    vault: string;
+    key: string;
+  }): Promise<{ bound: true; created: boolean }>;
+  configureInfisicalApi?(input: {
+    apiUrl?: string;
+    projectId: string;
+    environment: string;
+    folder?: string;
+    authMode: "token" | "universal_auth";
+    token?: string;
+    clientId?: string;
+    clientSecret?: string;
+  }): Promise<{ configured: true; authMode: "token" | "universal_auth"; folder: string }>;
   readonly mode: PortalMode;
   loadSnapshot(options?: { force?: boolean }): Promise<PortalSnapshot>;
   listPresets(): Promise<readonly CompanionPreset[]>;

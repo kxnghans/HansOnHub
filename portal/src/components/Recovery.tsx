@@ -8,7 +8,6 @@ import type {
 } from "../types";
 import { PortalModal } from "./Modals";
 import { PortalIcon } from "./Icons";
-import { SiteFavicon } from "./SiteFavicon";
 import { ClientBadge } from "./ClientBadge";
 import { matchesPolicyOrigin } from "../utils/origin-scope";
 import { formatHost, normalizeSiteOriginInput } from "../utils/workspace";
@@ -418,7 +417,7 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
             )}
           </strong>
           <small>
-            {origin && <SiteFavicon originOrHost={origin} mode={adapter.mode} size={14} />}{" "}
+            {origin && <PortalIcon name="globe" size={14} />}{" "}
             {origin ? formatHost(origin) : p.name}
           </small>
         </div>

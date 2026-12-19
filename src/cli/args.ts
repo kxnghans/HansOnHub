@@ -34,6 +34,7 @@ export type ParsedCliCommand =
   | {
       command: "up";
       port?: number;
+      noService?: boolean;
       openDashboard: boolean;
       relayUrl?: string;
       nodeId?: string;
@@ -143,6 +144,7 @@ export type ParsedCliCommand =
   | {
       command: "init";
       auto: boolean;
+      noService?: boolean;
       origin?: string;
       port?: number;
       openDashboard: boolean;
@@ -151,6 +153,7 @@ export type ParsedCliCommand =
   | {
       command: "service";
       subcommand: "install" | "uninstall" | "status";
+      withBrowsers?: boolean;
       dryRun: boolean;
       port?: number;
       json: boolean;
@@ -503,7 +506,7 @@ function parseServiceCommand(rest: readonly string[]): ParsedCliCommand {
 
   const { positionals, flags } = extractArgs(rest.slice(1), {
     valueFlags: new Set(["--port"]),
-    booleanFlags: new Set(["--dry-run", "--json"]),
+    booleanFlags: new Set(["--dry-run", "--json", ...(subcommand === "uninstall" ? ["--with-browsers"] : [])]),
   });
   requireExactPositionals(
     positionals,
@@ -513,6 +516,7 @@ function parseServiceCommand(rest: readonly string[]): ParsedCliCommand {
   return {
     command: "service",
     subcommand,
+    ...(getBooleanFlag(flags, "--with-browsers") ? { withBrowsers: true } : {}),
     dryRun: getBooleanFlag(flags, "--dry-run"),
     port: parseOptionalPort(flags),
     json: getBooleanFlag(flags, "--json"),
@@ -967,12 +971,12 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
     case "up": {
       const { positionals, flags } = extractArgs(rest, {
         valueFlags: new Set(["--port", "--relay-url", "--node-id", "--tunnel", "--public-url"]),
-        booleanFlags: new Set(["--no-open"]),
+        booleanFlags: new Set(["--no-open", "--no-service"]),
       });
       requireExactPositionals(
         positionals,
         0,
-        "hansonhub up [--port <n>] [--no-open] [--relay-url <url>] [--node-id <id>] [--tunnel tailscale|cloudflared|ngrok] [--public-url <https-url>]"
+        "hansonhub up [--port <n>] [--no-open] [--no-service] [--relay-url <url>] [--node-id <id>] [--tunnel tailscale|cloudflared|ngrok] [--public-url <https-url>]"
       );
       const relayUrl = parseOptionalRelayUrl(flags);
       const nodeId = parseOptionalRelayNodeId(flags);
@@ -983,6 +987,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
       return {
         command: "up",
         port: parseOptionalPort(flags),
+        ...(getBooleanFlag(flags, "--no-service") ? { noService: true } : {}),
         openDashboard: !getBooleanFlag(flags, "--no-open"),
         ...(relayUrl !== undefined ? { relayUrl } : {}),
         ...(nodeId !== undefined ? { nodeId } : {}),
@@ -1193,18 +1198,19 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
     case "init": {
       const { positionals, flags } = extractArgs(rest, {
         valueFlags: new Set(["--origin", "--port"]),
-        booleanFlags: new Set(["--auto", "--no-open", "--json"]),
+        booleanFlags: new Set(["--auto", "--no-open", "--no-service", "--json"]),
       });
       requireExactPositionals(
         positionals,
         0,
-        "hansonhub init [--auto] [--origin <url>] [--port <n>] [--no-open] [--json]"
+        "hansonhub init [--auto] [--origin <url>] [--port <n>] [--no-open] [--no-service] [--json]"
       );
       const rawOrigin = getStringFlag(flags, "--origin");
       const origin = rawOrigin !== undefined ? parseCanonicalOrigin(rawOrigin) : undefined;
       return {
         command: "init",
         auto: getBooleanFlag(flags, "--auto"),
+        ...(getBooleanFlag(flags, "--no-service") ? { noService: true } : {}),
         ...(origin !== undefined ? { origin } : {}),
         port: parseOptionalPort(flags),
         openDashboard: !getBooleanFlag(flags, "--no-open"),
@@ -1312,8 +1318,8 @@ export function formatHelp(): string {
     "  hansonhub <command> [options]",
     "",
     "Setup & Daemon:",
-    "  hansonhub init [--auto] [--origin <url>] [--port <n>] [--no-open] [--json]",
-    "  hansonhub up [--port <n>] [--no-open] [--relay-url <url>] [--node-id <id>] [--tunnel tailscale|cloudflared|ngrok] [--public-url <https-url>]",
+    "  hansonhub init [--auto] [--origin <url>] [--port <n>] [--no-open] [--no-service] [--json]",
+    "  hansonhub up [--port <n>] [--no-open] [--no-service] [--relay-url <url>] [--node-id <id>] [--tunnel tailscale|cloudflared|ngrok] [--public-url <https-url>]",
     "  hansonhub start [--port <n>] [--foreground] [--relay-url <url>] [--node-id <id>]",
     "  hansonhub status [--json]                        Show daemon status, RSS memory, and counts",
     "  hansonhub pause [--resume] [--json]              Pause or resume all agent access on this node",

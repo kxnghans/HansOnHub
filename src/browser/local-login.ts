@@ -933,6 +933,7 @@ export interface AuthChallengeRecord {
   bindingFingerprints?: Record<string, string>;
   selectedHandle: string | null;
   selectedHandles?: string[];
+  rememberAccount?: true;
   accounts?: VaultAccountDescriptor[];
   secretLabel?: string | null;
   vaultName?: string | null;
@@ -1053,7 +1054,7 @@ export class SignInChallengeRegistry {
 
   public approve(
     challengeId: string,
-    selection?: { selectedHandle?: string | null; selectedHandles?: string[] },
+    selection?: { selectedHandle?: string | null; selectedHandles?: string[]; rememberAccount?: boolean },
   ): AuthChallengeRecord | null {
     const rec = this.challenges.get(challengeId);
     if (!rec) return null;
@@ -1110,6 +1111,15 @@ export class SignInChallengeRegistry {
     if (rec.selectedHandle && rec.bindingFingerprints?.[rec.selectedHandle]) {
       rec.bindingFingerprint = rec.bindingFingerprints[rec.selectedHandle];
     }
+
+    if (
+      selection?.rememberAccount === true && rec.kind === "sign_in" &&
+      rec.portalKind === "account_select" && requestedHandles.length === 1 &&
+      rec.selectedHandles?.length === 1 && rec.bindingFingerprint &&
+      rec.accounts?.some((account) =>
+        account.kind === "login" && account.account_handle === rec.selectedHandle && Boolean(account.username) &&
+        account.origin === (rec.requestedOrigin ?? rec.origin))
+    ) rec.rememberAccount = true;
 
     rec.status = "approved";
     return { ...rec };
@@ -1301,6 +1311,7 @@ export async function executeHeuristicSignIn(params: {
   challenges: SignInChallengeRegistry;
   circuitBreaker: SignInCircuitBreaker;
   vaultReader?: HeuristicVaultReader;
+  onVerifiedCredentialSubmit?: () => void;
 }): Promise<AgentAuthBlockerPayload> {
   const {
     page,
@@ -2029,6 +2040,33 @@ export async function executeHeuristicSignIn(params: {
         takeover_url: takeoverUrl,
       };
     }
+  }
+
+  // Only learn after a direct credential submit and positive same-site identity evidence.
+  if (params.onVerifiedCredentialSubmit && postWall.originMatches && binding.username) {
+    const verified = await page.evaluate(({ origin, username }) => {
+      if (location.origin !== origin) return false;
+      const normalize = (value: string) => value.trim().toLowerCase();
+      const visible = (element: Element) => {
+        const rect = element.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0 && getComputedStyle(element).visibility === "visible";
+      };
+      const target = normalize(username);
+      let hasIdentity = false;
+      let hasSignOut = false;
+      for (const element of Array.from(document.querySelectorAll("a,button,[role=button],[aria-label],span")).slice(0, 2000)) {
+        if (!visible(element)) continue;
+        const label = normalize(element.getAttribute("aria-label") ?? element.textContent ?? "");
+        if (label === target) hasIdentity = true;
+        if (
+          element.matches("a,button,[role=button]") && /^(sign out|log out|logout)$/.test(label) &&
+          (!(element instanceof HTMLAnchorElement) || new URL(element.href).origin === origin)
+        ) hasSignOut = true;
+        if (hasIdentity && hasSignOut) return true;
+      }
+      return false;
+    }, { origin: expectedOrigin, username: binding.username }).catch(() => false);
+    if (verified) params.onVerifiedCredentialSubmit();
   }
 
   circuitBreaker.reset(profileId, expectedOrigin);

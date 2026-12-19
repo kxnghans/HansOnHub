@@ -163,22 +163,7 @@ export function DataPrivacyView({
       </section>
 
       <section className="privacy-grid">
-        <article className="panel-card has-bg-art">
-          <svg className="card-bg-art is-corner" viewBox="0 0 160 110" fill="none" aria-hidden="true">
-            <path
-              d="M24 82 Q 52 54, 78 66 T 136 32"
-              className="stat-art-accent"
-              stroke="currentColor"
-              strokeWidth="1.4"
-            />
-            <path
-              d="M24 94 Q 56 72, 84 80 T 136 56"
-              stroke="currentColor"
-              strokeWidth="1"
-              strokeDasharray="3 4"
-            />
-            <circle cx="136" cy="32" r="3.5" className="stat-art-accent" fill="currentColor" />
-          </svg>
+        <article className="panel-card">
           <div className="switch-header-row">
             <h2 className="card-title">Allow telemetry</h2>
             <button
@@ -207,12 +192,10 @@ export function DataPrivacyView({
               <span className="badge is-danger">Never sent</span>
               <span>IPs, cookies, URLs, secrets, screenshots, HTML, or prompts</span>
             </div>
-            <details>
-              <summary>Privacy preferences honored</summary>
-              <p className="card-sub">
-                Do Not Track, Global Privacy Control, and host telemetry opt-out settings.
-              </p>
-            </details>
+            <div className="pill-meta-row">
+              <span className="badge is-muted">Honors</span>
+              <span>DNT, Sec-GPC, and host TELEMETRY=0</span>
+            </div>
           </div>
         </article>
 

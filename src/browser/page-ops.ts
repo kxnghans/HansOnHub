@@ -323,6 +323,27 @@ function isSignInRoute(url: string): boolean {
     (parsed.hostname === "www.google.com" && /^\/photos\/about(?:\/|$)/.test(parsed.pathname));
 }
 
+/** Advisory only: a real same-origin redirect from an account-only path to a logged-out landing page. */
+export function isSoftAuthRedirect(requestedUrl: string, landedUrl: string, initialRedirectObserved: boolean): boolean {
+  if (!initialRedirectObserved) return false;
+  try {
+    const requested = new URL(requestedUrl);
+    const landed = new URL(landedUrl);
+    if (!safeCanonicalOrigin(requestedUrl) || requested.origin !== landed.origin ||
+        requested.username || requested.password || landed.username || landed.password ||
+        !/^\/(?:account|app|dashboard|inbox|settings|workspace|admin)(?:\/|$)/i.test(requested.pathname) ||
+        !/^\/(?:home\/?)?$/i.test(landed.pathname)) return false;
+    if (landed.searchParams.has("signin_done")) return true;
+    const returnTargets = landed.searchParams.getAll("returnUrl");
+    if (returnTargets.length !== 1 || !returnTargets[0]) return false;
+    const returnTarget = new URL(returnTargets[0], landed.origin);
+    return returnTarget.origin === requested.origin && !returnTarget.username && !returnTarget.password &&
+      returnTarget.pathname === requested.pathname;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Inspect the current page and HTTP status using non-invasive heuristics without
  * returning sensitive page payloads. Retries across fast client-side redirects.
@@ -330,7 +351,8 @@ function isSignInRoute(url: string): boolean {
 async function observePageAuth(
   page: Page,
   lastHttpStatus: number | null,
-  blockedRecords?: readonly BlockedRequestRecord[]
+  blockedRecords?: readonly BlockedRequestRecord[],
+  softRedirectLanding?: string,
 ): Promise<AuthObservation> {
   if (page.isClosed()) {
     return { status: "browser_stopped" };
@@ -408,10 +430,10 @@ async function observePageAuth(
         let hasHeaderLoginCta = false;
         if (!hasExplicitAuthSignal && headerScope.length > 0) {
           for (const container of Array.from(headerScope)) {
-            const links = Array.from(container.querySelectorAll("a[href], button"));
+            const links = Array.from(container.querySelectorAll('a[href], button, [role="button"]'));
             for (const el of links) {
               if (!isVisibleEl(el)) continue;
-              const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+              const text = (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim();
               if (/^(?:sign in|log in|login)$/i.test(text)) {
                 hasHeaderLoginCta = true;
                 break;
@@ -514,6 +536,9 @@ async function observePageAuth(
 
     // A public page often advertises account sign-in without requiring it.
     if (signals.hasHeaderLoginCta && (lastHttpStatus === null || lastHttpStatus < 400)) {
+      if (softRedirectLanding === currentUrl && page.url() === currentUrl) {
+        return authAdvisory("soft_auth_redirect", "needs_reauth");
+      }
       return authAdvisory("header_sign_in_link");
     }
   } catch {
@@ -635,7 +660,13 @@ export async function navigatePage(params: {
 
   await interceptor.ensureAttached();
   interceptor.clearLastBlocked();
+  tab.softAuthRedirectUrl = undefined;
 
+  let initialRedirectObserved = false;
+  const expectedLanding = () => {
+    const landing = page.url();
+    return isSoftAuthRedirect(url, landing, initialRedirectObserved) ? landing : undefined;
+  };
   let httpStatus: number | null = null;
   let latestMainFrameStatus: number | null = null;
   let lastRedirectLocation: string | null = null;
@@ -656,6 +687,14 @@ export async function navigatePage(params: {
             try {
               const baseUrl = typeof res.url === "function" ? res.url() : url;
               lastRedirectLocation = new URL(location, baseUrl).toString();
+              const responseUrl = new URL(baseUrl);
+              const requestedUrl = new URL(url);
+              responseUrl.hash = "";
+              requestedUrl.hash = "";
+              if (responseUrl.href === requestedUrl.href &&
+                  new URL(lastRedirectLocation).origin === requestedUrl.origin) {
+                initialRedirectObserved = true;
+              }
             } catch {
               // Ignore unparseable Location headers.
             }
@@ -755,7 +794,7 @@ export async function navigatePage(params: {
 
     let settledUrl = finalUrl;
     let settledOrigin = finalOrigin;
-    let auth = await observePageAuth(page, httpStatus, interceptor.getRecentBlocked());
+    let auth = await observePageAuth(page, httpStatus, interceptor.getRecentBlocked(), expectedLanding());
 
     // Check unconditionally for a client-side redirect blocked during detectPageAuthStatus
     // (a blocked navigation leaves page.url() unchanged at settledUrl).
@@ -849,7 +888,7 @@ export async function navigatePage(params: {
         }
         settledUrl = postSettleUrl;
         settledOrigin = postSettleOrigin;
-        auth = await observePageAuth(page, httpStatus, interceptor.getRecentBlocked());
+        auth = await observePageAuth(page, httpStatus, interceptor.getRecentBlocked(), expectedLanding());
       }
     }
 
@@ -868,6 +907,9 @@ export async function navigatePage(params: {
     }
     const { value: title } = truncateText(rawTitle.trim(), MAX_TITLE_CHARS);
 
+    if (auth.advisory?.signal_reason === "soft_auth_redirect" && page.url() === settledUrl) {
+      tab.softAuthRedirectUrl = settledUrl;
+    }
     return {
       url: settledUrl,
       origin: settledOrigin,
@@ -983,7 +1025,8 @@ export async function readPage(params: {
   const { status: authStatus, advisory } = await observePageAuth(
     targetPage,
     options?.popupIndex === undefined ? tab.lastHttpStatus : null,
-    interceptor.getRecentBlocked()
+    interceptor.getRecentBlocked(),
+    options?.popupIndex === undefined ? tab.softAuthRedirectUrl : undefined,
   );
   const openPopups = await summarizeOpenPopups(tab);
   // Auth detection waits for slow SPAs. Re-read an initial placeholder so a settled
@@ -1207,10 +1250,11 @@ export async function checkSessionStatus(params: {
     };
   }
 
-  const status = await detectPageAuthStatus(
+  const { status } = await observePageAuth(
     tab.page,
     tab.lastHttpStatus,
-    tab.interceptor.getRecentBlocked()
+    tab.interceptor.getRecentBlocked(),
+    tab.softAuthRedirectUrl,
   );
   const operatorMessage =
     status === "authenticated"
@@ -1624,23 +1668,34 @@ export async function executeInteraction(params: {
       dashboardBaseUrl,
     });
 
+    const hasSelector = action.selector.trim().length > 0;
+    const hasText = Boolean(action.value && action.value.trim().length > 0);
     try {
-      if (action.selector.trim().length > 0) {
+      if (hasSelector) {
         await targetPage
           .locator(action.selector.trim())
           .first()
           .waitFor({ state: "visible", timeout: timeoutMs });
-      } else if (action.value && action.value.trim().length > 0) {
+      } else if (hasText) {
         await targetPage
-          .getByText(action.value.trim())
+          .getByText(action.value!.trim())
           .first()
           .waitFor({ state: "visible", timeout: timeoutMs });
       } else {
-        await targetPage.waitForLoadState(action.waitUntil ?? "networkidle", {
+        // Default to "load" rather than "networkidle" so streaming SPAs (Gemini, mail apps)
+        // don't hang until timeout and report a misleading SELECTOR_TIMEOUT.
+        await targetPage.waitForLoadState(action.waitUntil ?? "load", {
           timeout: timeoutMs,
         });
       }
     } catch (err) {
+      if (!hasSelector && !hasText) {
+        throw new HansonError(
+          "BROWSER_UNAVAILABLE",
+          `Timed out waiting for page state (${action.waitUntil ?? "load"}). Pass a selector or value text to wait for a specific element.`,
+          { origin: pageOrigin, actionType: "wait", reasonCode: "WAIT_TIMEOUT" },
+        );
+      }
       throw classifyPlaywrightInteractionError(err, pageOrigin, action.type);
     }
 
@@ -1901,6 +1956,90 @@ export async function executeInteraction(params: {
   }
 }
 
+/**
+ * A best-effort, read-only signal for the center of an in-view click target in
+ * the top-level document. No scroll, dispatch, raw DOM text or actionable locator
+ * leaves the probe. Ambiguous hits are left to normal Playwright actionability.
+ */
+async function inspectClickOverlay(handle: TargetHandle, origin: string): Promise<{
+  kind: string;
+  hasForm: boolean;
+  dismissLabels: string;
+} | null> {
+  return handle.evaluate((target, expectedOrigin) => {
+    if (
+      window !== window.top || location.origin !== expectedOrigin ||
+      !target.isConnected || target.getRootNode() !== document
+    ) return null;
+    // Nonrectangular/multiline targets and targets partially outside the viewport
+    // may have a different native click point. Do not guess for those targets.
+    const rects = target.getClientRects();
+    const rect = rects[0];
+    if (!rect || rects.length !== 1 || rect.width <= 0 || rect.height <= 0 ||
+      rect.left < 0 || rect.top < 0 || rect.right > window.innerWidth ||
+      rect.bottom > window.innerHeight) return null;
+    const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    if (!hit || target.contains(hit) || hit.contains(target)) return null;
+    let overlay: Element | null = hit.closest('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]');
+    let kind: string = "modal";
+    if (overlay && !overlay.contains(target)) {
+      kind = overlay instanceof HTMLDialogElement ? "native_dialog" :
+        overlay.getAttribute("role") === "alertdialog" ? "alert_dialog" : "modal";
+    } else {
+      // Detect non-dialog high-z-index backdrops, popovers, or feature-tour cards (e.g. Dynadot tours)
+      // that intercept clicks without semantic dialog attributes.
+      overlay = null;
+      let cursor: Element | null = hit;
+      for (let depth = 0; cursor && cursor !== document.body && cursor !== document.documentElement && depth < 12; depth += 1) {
+        if (cursor.contains(target)) break;
+        const st = getComputedStyle(cursor);
+        const z = Number.parseInt(st.zIndex, 10);
+        const positioned = st.position === "fixed" || st.position === "absolute" || st.position === "sticky";
+        const hintAttr = `${cursor.id ?? ""} ${typeof cursor.className === "string" ? cursor.className : ""}`.toLowerCase();
+        const looksTourOrOverlay = /\b(modal|dialog|overlay|backdrop|tour|popover|tooltip|drawer|banner)\b/.test(hintAttr) ||
+          cursor.matches("[popover]");
+        if ((positioned && Number.isFinite(z) && z >= 10) || looksTourOrOverlay) {
+          overlay = cursor;
+          kind = /\b(tour|tooltip|popover)\b/.test(hintAttr) ? "tour_overlay" : "overlay_backdrop";
+          break;
+        }
+        cursor = cursor.parentElement;
+      }
+    }
+    if (!overlay || overlay.contains(target)) return null;
+
+    // Convert exact, visibly rendered labels to fixed vocabulary only. Do not
+    // return arbitrary page text/ARIA (which may contain secrets or instructions).
+    // Never advertise a button that submits a form as a likely dismissal.
+    const seen = new Set<string>();
+    const buttons = overlay.querySelectorAll("button, [role=button]");
+    for (let index = 0; index < Math.min(buttons.length, 32); index += 1) {
+      const button = buttons[index];
+      if (!(button instanceof HTMLElement) || button.matches(":disabled, [aria-disabled=true]") ||
+        button.closest("[inert], [aria-hidden=true]") ||
+        (button instanceof HTMLButtonElement && button.form && button.type === "submit")) continue;
+      const style = getComputedStyle(button);
+      if (!button.getClientRects().length || style.visibility !== "visible" || style.opacity === "0") continue;
+      const label = (button.getAttribute("aria-label") ?? button.innerText).trim().toLowerCase();
+      if (label === "close" || label === "×" || label === "x") seen.add("Close");
+      if (label === "cancel") seen.add("Cancel");
+      if (label === "skip") seen.add("Skip");
+      if (label === "dismiss") seen.add("Dismiss");
+      if (label === "got it") seen.add("Got it");
+      if (label === "done") seen.add("Done");
+      if (label === "no thanks") seen.add("No thanks");
+      if (label === "not now") seen.add("Not now");
+      if (label === "ok") seen.add("OK");
+    }
+    const orderedDismiss = ["Close", "Cancel", "Skip", "Dismiss", "Got it", "Done", "No thanks", "Not now", "OK"];
+    return {
+      kind,
+      hasForm: Boolean(overlay.matches("form") || overlay.closest("form") || overlay.querySelector("form")),
+      dismissLabels: orderedDismiss.filter((label) => seen.has(label)).join(", "),
+    };
+  }, origin).catch(() => null);
+}
+
 async function authorizeAndDispatch(params: {
   tab: OwnedClientTab;
   targetPage: Page;
@@ -1936,6 +2075,29 @@ async function authorizeAndDispatch(params: {
     });
   }
   const currentUrl = targetUrl;
+
+  // A confirmed pointer obstruction is known not to have dispatched. Report it
+  // before consuming a one-use approval or creating an unknown-outcome record,
+  // and only when this caller is allowed to read the currently owned document.
+  if (action.type === "click" && targetPage.url() === currentUrl &&
+      policy.evaluateNavigation(clientId, profileId, currentUrl).allowed) {
+    const overlay = await inspectClickOverlay(handle, currentOrigin);
+    if (overlay && targetPage.url() === currentUrl &&
+        policy.evaluateNavigation(clientId, profileId, currentUrl).allowed) {
+      throw new HansonError(
+        "BLOCKED_BY_OVERLAY",
+        "A dialog blocks the target before any click. Inspect the page before choosing what to do.",
+        {
+          origin: currentOrigin,
+          actionType: "click",
+          reasonCode: "BLOCKED_BY_OVERLAY",
+          overlayKind: overlay.kind,
+          overlayHasForm: overlay.hasForm,
+          ...(overlay.dismissLabels ? { possibleDismissLabels: overlay.dismissLabels } : {}),
+        }
+      );
+    }
+  }
 
   // Automatically treat password inputs as redacted so approval cards/summaries never expose secrets.
   let effectiveAction = action;
@@ -1982,7 +2144,11 @@ async function authorizeAndDispatch(params: {
   let downloadReceipt: InteractResult["downloadReceipt"];
   let uploadReceipt: InteractResult["uploadReceipt"];
 
-  const dispatch = store?.recovery?.begin(profileId,clientId,currentOrigin);
+  const targetSummary = `${effectiveAction.type}(${effectiveAction.selector ?? ""})`.slice(0, 120);
+  const dispatch = store?.recovery?.begin(profileId, clientId, currentOrigin, {
+    action: effectiveAction.type,
+    targetSummary,
+  });
   const complete = () => { if (dispatch) store?.recovery?.finish(profileId,dispatch); };
   try {
     switch (effectiveAction.type) {
@@ -2163,7 +2329,18 @@ async function authorizeAndDispatch(params: {
       });
     }
     if (targetPage.isClosed() || /disconnected|target closed|browser has been closed|timeout/i.test(String(err))) {
-      throw new HansonError("UNKNOWN_OUTCOME","Check the page before retrying.",{operationId:dispatch ?? null});
+      throw new HansonError(
+        "UNKNOWN_OUTCOME",
+        "The prior write was interrupted before confirmation. Inspect the live page state before deciding whether to retry.",
+        {
+          operationId: dispatch ?? null,
+          origin: currentOrigin,
+          action: effectiveAction.type,
+          targetSummary,
+          recordedAt: new Date().toISOString(),
+          advisory: true,
+        },
+      );
     }
     complete();
     throw classifyPlaywrightInteractionError(err, currentOrigin, effectiveAction.type);

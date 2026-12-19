@@ -364,7 +364,7 @@ export function formatRelayStatus(status: RelayStatusSummary, json = false): str
   if (!status.enabled) {
     return [
       "Relay:      Off (local loopback)",
-      "Config:     Set HANSONHUB_RELAY_URL, HANSONHUB_RELAY_NODE_ID (or HANSONHUB_CLOUD_NODE_ID), and HANSONHUB_RELAY_SECRET to opt in.",
+      "Config:     Set HANSONHUB_RELAY_URL, HANSONHUB_RELAY_NODE_ID (or HANSONHUB_CLOUD_NODE_ID), and HANSONHUB_RELAY_SECRET to enable Relay.",
     ].join("\n");
   }
 

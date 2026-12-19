@@ -13,6 +13,8 @@ export interface IdleAutoUpdaterOptions {
   isIdle: () => boolean;
   /** When true, runs `npm i -g @hansonhub/cli@latest` while idle upon finding a newer version. */
   autoInstall?: boolean;
+  /** Optional live predicate synced from Control Portal `autoUpdate` (Global -> Device). */
+  isAutoInstallEnabled?: () => boolean;
   checkIntervalMs?: number;
   initialDelayMs?: number;
   checkImpl?: () => Promise<UpdateCheckResult>;
@@ -43,6 +45,7 @@ export class IdleAutoUpdater {
   private readonly currentVersion: string;
   private readonly isIdle: () => boolean;
   private readonly autoInstall: boolean;
+  private readonly isAutoInstallEnabled?: () => boolean;
   private readonly checkIntervalMs: number;
   private readonly initialDelayMs: number;
   private readonly checkImpl: () => Promise<UpdateCheckResult>;
@@ -61,6 +64,7 @@ export class IdleAutoUpdater {
     this.currentVersion = options.currentVersion;
     this.isIdle = options.isIdle;
     this.autoInstall = options.autoInstall === true;
+    this.isAutoInstallEnabled = options.isAutoInstallEnabled;
     this.checkIntervalMs = Math.max(1_000, options.checkIntervalMs ?? DEFAULT_UPDATE_INTERVAL_MS);
     this.initialDelayMs = Math.max(0, options.initialDelayMs ?? DEFAULT_INITIAL_DELAY_MS);
     this.checkImpl = options.checkImpl ?? (() => checkForUpdates({ currentVersion: this.currentVersion }));
@@ -70,15 +74,22 @@ export class IdleAutoUpdater {
       currentVersion: this.currentVersion,
       latestVersion: null,
       updateAvailable: false,
-      autoInstallEnabled: this.autoInstall,
+      autoInstallEnabled: this.resolveAutoInstall(),
       checkedAt: null,
       releaseUrl: null,
       installedVersion: null,
     };
   }
 
+  private resolveAutoInstall(): boolean {
+    if (this.isAutoInstallEnabled) {
+      return this.autoInstall || this.isAutoInstallEnabled();
+    }
+    return this.autoInstall;
+  }
+
   public getStatus(): DaemonUpdateStatus {
-    return { ...this.status };
+    return { ...this.status, autoInstallEnabled: this.resolveAutoInstall() };
   }
 
   public start(): void {
@@ -148,7 +159,7 @@ export class IdleAutoUpdater {
 
       // Re-check idle right before installing so an arriving task or takeover is never interrupted.
       if (
-        !this.stopped && this.autoInstall &&
+        !this.stopped && this.resolveAutoInstall() &&
         result.updateAvailable &&
         result.latestVersion &&
         this.status.installedVersion !== result.latestVersion &&

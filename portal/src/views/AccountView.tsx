@@ -1,5 +1,7 @@
 import { CommandSetupActions } from "../components/CommandSetupActions";
+import { InfisicalApiForm } from "../components/InfisicalApiForm";
 import { LocalProfiles } from "../components/LocalProfiles";
+import { VaultBindingForm } from "../components/VaultBindingForm";
 import { useRestoreAction } from "../components/useRestoreAction";
 import { useEffect, useState } from "react";
 import { LAUNCH_COMMAND } from "../data/catalog";
@@ -123,8 +125,8 @@ export function AccountView({
 
   const customDetectedVaults = (status.detectedVaults ?? []).filter((entry) => entry.custom);
 
-  const loadVaultKeysOnce = () => {
-    if (vaultKeysLoaded || !adapter.listVaultKeys) return;
+  const loadVaultKeys = (force = false) => {
+    if ((!force && vaultKeysLoaded) || !adapter.listVaultKeys || mode !== "local") return;
     setVaultKeysLoaded(true);
     void adapter.listVaultKeys().then((rows) => setVaultKeys(rows)).catch(() => {});
   };
@@ -466,14 +468,20 @@ export function AccountView({
                     aria-expanded={openVault === vault.id}
                     aria-controls={detailId}
                     aria-label={action + " " + vault.name}
-                    onClick={() => setOpenVault(openVault === vault.id ? null : vault.id)}
+                    onClick={() => {
+                      const nextOpen = openVault === vault.id ? null : vault.id;
+                      setOpenVault(nextOpen);
+                      if (nextOpen === "infisical") loadVaultKeys(true);
+                    }}
                   >{action}</button>
                 </div>
                 </div>
                 <div id={detailId} hidden={openVault !== vault.id}>
                   <div className="vault-custom-form vault-copy">
                     <small>{mode === "cloud"
-                      ? "Set up and verify this provider in the Guest Console on its device."
+                      ? vault.id === "infisical"
+                        ? "On the device running HansOnHub, open Guest Console → Account & Devices → Password Vaults. Configure Direct API and bind sites there. Do not enter vault credentials in the hosted Portal."
+                        : "Set up and verify this provider in the Guest Console on its device."
                       : !deviceVerified
                         ? "Device settings are unavailable. Reconnect the local daemon first."
                         : detectedEntry?.state === "locked"
@@ -495,6 +503,23 @@ export function AccountView({
                         )}
                       </div>
                     )}
+                    {mode === "local" && vault.id === "infisical" && adapter.configureInfisicalApi && (
+                      <InfisicalApiForm
+                        configure={(input) => adapter.configureInfisicalApi!(input)}
+                        onConfigured={() => {
+                          void verifyVault();
+                          loadVaultKeys(true);
+                        }}
+                      />
+                    )}
+                    {mode === "local" && vault.id === "infisical" && localNodeId && adapter.bindVaultKey && (
+                      <VaultBindingForm
+                        keys={vaultKeys}
+                        profiles={profiles.filter((profile) => profile.nodeId === localNodeId)}
+                        bind={(input) => adapter.bindVaultKey!(input)}
+                        onBound={() => loadVaultKeys(true)}
+                      />
+                    )}
                   </div>
                 </div>
               </div>
@@ -504,7 +529,7 @@ export function AccountView({
         <details
           className="vault-custom-disclosure"
           onToggle={(e) => {
-            if (e.currentTarget.open) loadVaultKeysOnce();
+            if (e.currentTarget.open) loadVaultKeys(true);
           }}
         >
           <summary className="vault-row">
