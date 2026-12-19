@@ -96,6 +96,7 @@ export const VAULT_PRESETS: Readonly<Record<VaultPresetId, VaultPresetMetadata>>
       "$key",
       "--plain",
       "--expand=false",
+      "--silent",
       ...(opts?.projectId ? ["--projectId", opts.projectId] : []),
       ...(opts?.environment ? ["--env", opts.environment] : []),
       ...(opts?.folder ? ["--path", opts.folder] : []),
@@ -1246,6 +1247,7 @@ async function listScopedInfisicalFolderKeys(
     const args = [
       "secrets",
       "--output=json",
+      "--silent",
       "--projectId",
       scope.projectId,
       "--env",
@@ -1255,7 +1257,7 @@ async function listScopedInfisicalFolderKeys(
     ];
     const { stdout } = await promisify(execFile)(source.executable, args, {
       env: buildVaultSubprocessEnv(source),
-      timeout: 4_000,
+      timeout: 6_000,
       windowsHide: true,
       maxBuffer: 262_144,
       shell: false,
@@ -1885,15 +1887,57 @@ const runVaultHealthCommand: VaultCliProbe = async (src, args) => {
   return stdout;
 };
 
+/** Parse categorical session state from `infisical profile list --silent` without leaking profile details. */
+function parseInfisicalProfileListStatus(stdout: string): VaultProbeResult {
+  const lines = stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !/^CURRENT\b/i.test(line));
+  if (lines.length === 0) return "disconnected";
+  const currentLine = lines.find((line) => line.startsWith("*")) ?? (lines.length === 1 ? lines[0] : undefined);
+  if (!currentLine) return "disconnected";
+  if (/\bactive\b/i.test(currentLine)) return "verified";
+  if (/\bexpired\b/i.test(currentLine)) return "locked";
+  return "disconnected";
+}
+
+/** Probe Infisical Direct API credentials without retaining or returning secret values. */
+async function probeInfisicalApiHealth(
+  home: string,
+  source: Extract<CredentialProvider, { kind: "infisical-api" }>,
+  fetchImpl: typeof fetch,
+): Promise<VaultProbeResult> {
+  const auth = await resolveInfisicalApiToken(home, source, fetchImpl);
+  if (!auth.token) return auth.locked ? "locked" : "disconnected";
+  try {
+    const url = new URL("/api/v3/secrets/raw", source.apiUrl);
+    url.searchParams.set("workspaceId", source.projectId);
+    url.searchParams.set("environment", source.environment);
+    url.searchParams.set("secretPath", source.folder);
+    const res = await fetchImpl(url, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${auth.token}` },
+      redirect: "error",
+      signal: AbortSignal.timeout(4_000),
+    });
+    if (res.status === 401 || res.status === 403) return "locked";
+    return res.ok ? "verified" : "disconnected";
+  } catch {
+    return "disconnected";
+  }
+}
+
 /**
- * Check only configured local CLI providers. Built-in Bitwarden status needs no interactive unlock;
- * custom scripts opt in via immutable operator-configured arguments. No resolution call or raw
- * diagnostic output can enter this path. Other providers remain unverified, not authenticated.
+ * Check only configured local vault providers. Built-in Bitwarden (`status`), Infisical CLI
+ * (`profile list --silent`), and Infisical Direct API run non-secret probes; custom scripts enable
+ * health checks via immutable operator-configured `healthArgs`. No secret values or raw diagnostic
+ * output can enter this path. Other providers remain unverified, not authenticated.
  */
 export async function verifyVaultHealth(
   home: string,
   summaries: readonly DetectedVaultSummary[],
   run: VaultCliProbe = runVaultHealthCommand,
+  fetchImpl: typeof fetch = globalThis.fetch,
 ): Promise<DetectedVaultSummary[]> {
   let settings: z.infer<typeof config> | null = null;
   try {
@@ -1912,14 +1956,34 @@ export async function verifyVaultHealth(
           (src.kind === "infisical-api" && summary.id === "infisical"));
     const [, source] = candidates.length === 1 ? candidates[0] ?? [] : [];
     let verification: VaultProbeResult = "unverified";
-    if (!source || source.kind !== "cli" || !summary.configured) return { ...summary, verification };
+    if (!source || !summary.configured) return { ...summary, verification };
+    if (source.kind === "infisical-api" && summary.id === "infisical") {
+      if (remaining === 0) return { ...summary, verification };
+      remaining -= 1;
+      verification = await probeInfisicalApiHealth(home, source, fetchImpl);
+      return {
+        ...summary,
+        verification,
+        ...(verification === "locked" || verification === "disconnected" ? {
+          state: verification === "locked" ? "locked" : "needs_setup",
+          setupHint: verification === "locked"
+            ? "Check or rotate the Infisical Direct API credentials in the local Guest Console."
+            : "Check network connectivity to the configured Infisical API host.",
+        } : {}),
+      };
+    }
+    if (source.kind !== "cli") return { ...summary, verification };
     const isBitwarden = detectPresetForSource(source) === "bitwarden" && summary.id === "bitwarden";
-    const args = isBitwarden ? ["status"] : source.healthArgs;
+    const isInfisicalCli = detectPresetForSource(source) === "infisical" && summary.id === "infisical";
+    const args = isBitwarden ? ["status"] : isInfisicalCli ? ["profile", "list", "--silent"] : source.healthArgs;
     if (!args?.length || remaining === 0) return { ...summary, verification };
     remaining -= 1;
     try {
       if (!existsSync(source.executable)) verification = "disconnected";
-      else {
+      else if (isInfisicalCli) {
+        // Parse only active/expired session status; never surface emails, orgs, or domains.
+        verification = parseInfisicalProfileListStatus(await run(source, args));
+      } else {
         const json: unknown = JSON.parse(await run(source, args));
         if (isBitwarden) {
           // Return only the state, never server URL, email, user ID or raw output.
@@ -1939,7 +2003,11 @@ export async function verifyVaultHealth(
         state: verification === "locked" ? "locked" : "needs_setup",
         setupHint: isBitwarden
           ? "Reconnect or unlock Bitwarden on this device."
-          : "Check the registered vault provider on this device.",
+          : isInfisicalCli
+            ? verification === "locked"
+              ? "Run infisical login on this device to refresh your session."
+              : "Run infisical login on this device."
+            : "Check the registered vault provider on this device.",
       } : {}),
     };
   }));

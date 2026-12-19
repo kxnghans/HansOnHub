@@ -62,6 +62,7 @@ You can also override relay or Supabase values via `HANSONHUB_*` environment var
 
 ## Additional guides
 
+- [Extensible local vault bridge (CLI, Direct API, custom CLI, MCP)](../docs/vault-bridge.md)
 - [Hybrid Always-On VPS + Tailscale Exit Node](hybrid-vps-tailscale.md)
 - [Remote client setup: Cursor, Claude Code, T3 Code, and Executor](remote-client-setup.md)
 - [T3 Code local setup](t3-code-setup.md)

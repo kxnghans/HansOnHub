@@ -68,4 +68,48 @@ describe("local vault health", () => {
       expect(monitor.snapshot()).toEqual([]);
     } finally { monitor.stop(); }
   });
+
+  test("verifies built-in Infisical CLI session status without leaking profile details", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "vault-health-inf-"));
+    try {
+      const exe = path.join(root, process.platform === "win32" ? "infisical.exe" : "infisical");
+      writeFileSync(exe, "", { mode: 0o700 });
+      writeFileSync(path.join(root, "credential-providers.json"), JSON.stringify({
+        providers: {
+          infisical: {
+            kind: "cli",
+            executable: exe,
+            args: ["secrets", "get", "$key", "--plain", "--expand=false", "--silent"],
+            healthArgs: ["do-not-use"],
+            valuePath: [],
+          },
+        },
+        infisicalScope: {
+          projectId: "11111111-1111-4111-8111-111111111111",
+          environment: "dev",
+          folder: "/browser",
+        },
+        logins: [],
+      }));
+
+      const calls: string[][] = [];
+      const activeTable = [
+        "CURRENT  NAME           EMAIL               ORG    SESSION  DOMAIN",
+        "         old@test.dev   old@test.dev        OrgA   expired  https://app.infisical.com",
+        "*        live@test.dev  live@test.dev       OrgB   active   https://app.infisical.com",
+      ].join("\n");
+      const activeRes = await verifyVaultHealth(root, [entry("infisical")], async (_src, args) => {
+        calls.push([...args]);
+        return activeTable;
+      });
+      expect(calls).toEqual([["profile", "list", "--silent"]]);
+      expect(activeRes[0]?.verification).toBe("verified");
+      expect(JSON.stringify(activeRes)).not.toContain("live@test.dev");
+
+      const expiredTable = "*  live@test.dev  live@test.dev  OrgB  expired  https://app.infisical.com";
+      const expiredRes = await verifyVaultHealth(root, [entry("infisical")], async () => expiredTable);
+      expect(expiredRes[0]?.verification).toBe("locked");
+      expect(expiredRes[0]?.state).toBe("locked");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
 });

@@ -59,6 +59,7 @@ Identify which operating context applies before acting:
    - `qr_required`: for URL QRs, show a tap-friendly link clearly labeled `Vetted` or `Unvetted` with the destination host; for `qr_kind: "opaque"`, display the cropped QR and app-scanner prompt.
    - `vault_locked`, `captcha_required`, or `passkey_required` (unless `passkey_fallback_available: true` lets you click `"Try another way"`): escalate directly with `takeover_url`.
 4. **Post-login verification:** After sign-in clears, inspect the landed account with `read_page` before continuing.
+5. **Unsupported or custom vaults:** To connect an unsupported password manager, OAuth token broker, internal API, or local stdio MCP vault without exposing secrets to agents, follow the local provider contract (`cli` with `listArgs`/`healthArgs`/`envAllowlist`, `infisical-api`, or `mcp`) in [docs/vault-bridge.md](../../docs/vault-bridge.md).
 
 ## Recovery and completion
 

@@ -1534,14 +1534,19 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           reasonCode: "OK",
         });
 
+        const hasLoginAccounts = accounts.some((a) => a.kind === "login");
+        const guidance =
+          accounts.length > 1
+            ? hasLoginAccounts
+              ? "Multiple non-secret vault descriptors match. Clarify with the user which account/key to use, or call sign_in without account_handle to open HansOnHub's native picker."
+              : "Scoped vault_folder keys only (not sign-in bindings). Clarify with the user which secret_handle to pass to insert_secret; every folder key requires explicit operator confirmation."
+            : "Non-secret descriptors only. A vault_folder key is not a sign-in binding. Its use still requires explicit operator confirmation.";
+
         return jsonTextResult({
           profile: profile.id,
           origin,
           accounts,
-          guidance:
-            accounts.length > 1
-              ? "Multiple non-secret vault descriptors match. Clarify with the user which account/key to use, or call sign_in without account_handle to open HansOnHub's native picker."
-              : "Non-secret descriptors only. A vault_folder key is not a sign-in binding. Its use still requires explicit operator confirmation.",
+          guidance,
         });
       } catch (err) {
         return handleToolError({
