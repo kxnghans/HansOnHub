@@ -1,0 +1,15 @@
+# Automatic Cloud Portal QA handoff
+
+After this workflow file is approved and lands on HansOnHub **qa**, every push to that branch waits for the existing `ci.yml` push run on the **same commit**. On success, a read-only job builds the hosted Portal from that SHA using the committed lockfile. A separate job, with no Hub source checkout, opens a **draft** in `kxnghans/hansonhub-cloud` targeting **qa** containing only `site/portal/{app.js,index.html,styles.css}` and `docs/portal-source.json`. An identical bundle is skipped. Cloud owns its CSS tokens, marketing assets, and deploy configuration.
+
+## One-time activation (owner)
+
+- Protect Hub and Cloud `qa` and `main`; require review for Hub workflow changes. No workflow or App bypass of protected branches. Keep Cloud `main` and release/deploy workflows out of this change.
+- Install a dedicated GitHub App **only** on `kxnghans/hansonhub-cloud` with repository **Contents: write** and **Pull requests: write**, plus GitHub’s intrinsic Metadata read permission. Do not grant Actions, Administration, Deployments, Secrets, or other repository permissions. No reusable personal access token or broad organization credential.
+- In the Hub GitHub environment named `hansonhub-cloud-qa-sync`, restrict deployment branches to **qa** and set variable `HANSONHUB_CLOUD_SYNC_APP_ID` and secret `HANSONHUB_CLOUD_SYNC_APP_PRIVATE_KEY`. Keep the private key only in the protected environment; never put it in workflow files, source, or logs. The installation token is minted only after build and freshness checks, scoped to Cloud, and revoked by its action after the job.
+- If Cloudflare Pages currently deploys arbitrary preview branches, the owner should exclude `automation/qa-portal-*` before activation if only the Cloud `qa` branch should deploy preview builds. GitHub draft PR creation itself is not an instruction to deploy; a Cloud integration may separately react to branch pushes.
+- On the first authorized Hub QA push, verify the generated Cloud draft sees its normal CI checks (the App credential is used so PR checks run), that only the three bundle files and provenance doc changed, and that no stable release/deploy ran.
+
+## Promotion and recovery
+
+The bot verifies the current Hub and Cloud QA heads before branch push and before opening the draft. It never force-pushes, creates a tag, merges, or deploys. If a repository advances after a draft was opened, **do not merge a stale draft**: close it and use a newly built draft for the current QA heads. Before taking a draft out of review, compare its provenance SHA to the intended Hub QA commit and require green Cloud CI. A later successful Hub QA push produces a new immutable draft; an advanced Cloud-only base or a transient error can be retried by rerunning the existing verified Hub QA run if Hub QA is still at that SHA. A rerun can reuse a previously pushed branch only if it matches the expected Cloud parent and generated tree byte for byte; otherwise it stops without overwriting that branch. For rollback, use the normal Cloud QA PR process to revert the bundle commit.
