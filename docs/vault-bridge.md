@@ -15,7 +15,9 @@ Built-in presets execute locally with `shell: false`, isolated environment varia
 - **Bitwarden (`bw`):** Local CLI with password (`bw get password`), TOTP (`bw get totp`), and categorical `bw status` health verification.
 - **KeePassXC (`keepassxc-cli`):** Local `.kdbx` database with optional key file and TOTP support.
 
-Run `hansonhub doctor --fix` to scaffold detected local CLIs non-destructively into `credential-providers.json`, or use the built-in CLI helpers (zero raw secrets handled):
+During interactive `npx @hansonhub/cli init`, discovery checks for the four supported provider executables without running them. Select a detected vault or choose Infisical Direct API even if no CLI is installed. The wizard opens the selected provider in the local Guest Console; it scaffolds only the selected CLI, never changes bindings or marks it authenticated. KeePassXC additionally needs an operator-configured local database (and key file, if used). Finish provider sign-in or setup locally, then explicitly verify and bind the site. Press Enter to skip. `--auto`, `--json`, CI, and non-interactive terminals do not prompt; init alone does not actively verify credentials. If the console did not open, sign into it locally and use the vault setup link.
+
+Outside the wizard, run `hansonhub doctor --fix` to scaffold detected compatible local CLIs non-destructively into `credential-providers.json`, or use the built-in CLI helpers (zero raw secrets handled):
 
 ```bash
 hansonhub vault status
@@ -84,3 +86,59 @@ Use `providerOrder` or per-binding `providers: ["infisical", "local-mcp-vault"]`
 - **Exact-origin bindings (`logins` and `secrets`):** Bound to one `(profile, origin)` pair (plus trusted first-party Google IdP reuse where configured).
 - **Scoped folder keys (`vault_folder`):** Flat keys listed from `infisicalScope` are never treated as implicit sign-in accounts and always require 1-tap operator destination confirmation before `insert_secret` fills a field.
 - **Blind injection and redaction:** Filled fields are tagged with `data-hansonhub-secret-field="1"` so `read_page` and `screenshot` redact them until cleared, and raw secret values never enter audit rows, diagnostics, or MCP responses.
+
+
+## Chrome Password Manager boundary
+
+Native Chrome Password Manager is not a HansOnHub vault provider. Chrome's [public extension API reference](https://developer.chrome.com/docs/extensions/reference/api) does not provide an API for listing or selecting saved password entries for blind injection. Chromium's [private password API](https://chromium.googlesource.com/chromium/src/+/refs/heads/main/chrome/common/extensions/api/_api_features.json) is scoped to internal WebUI and privileged extension contexts, with its [extension permission restricted to Chromium components](https://chromium.googlesource.com/chromium/src/+/refs/heads/main/chrome/common/extensions/api/_permission_features.json). The OS credential store used for HansOnHub's own entries is not a supported interface to Chrome's saved accounts. HansOnHub does not read Chrome's password database or keys, export passwords, or expose `chrome://password-manager` through MCP. If Chrome offers native autofill in the visible session, the operator can use it during Take Over; availability and OS authentication remain controlled by Chrome.
+## Agent-requested local adapter review
+
+A device operator can pre-review a small local adapter and list it in
+`HANSONHUB_HOME/reviewed-vault-adapters.json`. This is a separate, inactive
+catalog: it is not merged into the node's default vault configuration.
+Each record uses a unique UUID and names exactly one existing MCP client,
+profile, canonical HTTPS origin, local provider configuration, vault key
+reference (not the actual credential), and visible field selector.
+
+```json
+[
+  {
+    "id": "c3b548f5-bd43-4c80-a699-0597e88179b6",
+    "clientId": "my-mcp-client-id",
+    "profileId": "my-profile-id",
+    "origin": "https://example.com",
+    "provider": {
+      "kind": "mcp",
+      "executable": "/absolute/path/to/reviewed-vault-bridge",
+      "args": ["mcp", "--quiet"],
+      "tool": "get_secret",
+      "input": {"secretName": "$key"},
+      "valuePath": ["value"]
+    },
+    "secretKey": "example-credential-reference",
+    "selector": "#password"
+  }
+]
+```
+
+With Advanced tools enabled, an agent can call `propose_vault_plugin` with the
+exact profile and origin to list opaque adapter IDs, then specify an ID to
+draft an approval. Review it in **Notifications** on the host device's
+authenticated local Guest Console. Approval makes one **secret descriptor**
+available to that client at that origin until the proposal's ten-minute
+expiry; it does not authorize use, unlock a provider, or create a login
+binding. Use the existing `insert_secret` flow, which still requires a
+separate approval for each fill. Protected profiles, paused or revoked
+clients, navigation denies, and a Block sign-in policy stay blocked.
+
+The approval matches the exact local configuration and reviewed executable
+content; mismatches are rejected at review and again before and after any
+credential fetch. Expiry, daemon exit, and local data reset invalidate
+approvals. Approved executables must be regular files at most 16 MiB; put a
+small operator-owned wrapper in front of a larger implementation (inspect
+and manage its dependencies locally). The executable and its dependencies
+remain trusted local software; this does not make running unknown plugins
+safe. Agents cannot provide commands, environments, paths, credentials,
+or endpoint URLs. Use an operator-installed stdio wrapper for an HTTP-backed
+vault; native arbitrary HTTP adapters and hosted Portal approvals are not
+supported by this flow.

@@ -932,10 +932,12 @@ export async function readPage(params: {
   tab: OwnedClientTab;
   policy: IPolicyEvaluator;
   options?: ReadPageOptions;
+  onTargetPage?: (page: Page) => void;
 }): Promise<ReadPageResult> {
   const { tab, policy, options } = params;
   const { clientId, profileId, interceptor } = tab;
   const targetPage = resolveTargetPage(tab, options?.popupIndex);
+  params.onTargetPage?.(targetPage);
 
   const currentUrl = targetPage.url();
   const origin = safeCanonicalOrigin(currentUrl);

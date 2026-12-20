@@ -39,6 +39,7 @@ import {
 import { BurgerMenu } from "./components/BurgerMenu";
 import { PortalIcon } from "./components/Icons";
 import { ConnectClientModal } from "./components/Modals";
+import { parseTakeoverFocus } from "./utils/takeover-target";
 import { PortalHeader } from "./components/PortalHeader";
 import { PortalSearchModal } from "./components/PortalSearchModal";
 import type { SiteCustomizePayload } from "./components/ProfilePolicies";
@@ -339,6 +340,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     device?: string;
     client?: string;
     takeover?: string;
+    takeoverHandoffId?: string;
   }>({});
   const selectPage = useCallback(
     (page: PortalPage) => {
@@ -627,12 +629,15 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     const focus = url.searchParams.get("focus");
     if (focus === null) return;
     if (focus.startsWith("takeover:") || focus.startsWith("controls:")) {
-      const id = focus.slice(focus.indexOf(":") + 1);
-      if (focus.startsWith("controls:") || snapshot.profiles.some((p) => p.id === id)) {
+      const takeover = parseTakeoverFocus(focus);
+      if (focus.startsWith("controls:") || (takeover && snapshot.profiles.some((p) =>
+        p.id === takeover.profileId && (!takeover.nodeId || p.nodeId === takeover.nodeId)))) {
         url.searchParams.delete("focus");
         window.history.replaceState(window.history.state, "", url);
         selectPage("workspace");
-        setTarget(focus.startsWith("takeover:") ? { takeover: id } : { section: "scope" });
+        setTarget(takeover
+          ? { takeover: takeover.profileId, device: takeover.nodeId, takeoverHandoffId: takeover.handoffId }
+          : { section: "scope" });
         return;
       }
     }

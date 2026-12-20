@@ -1189,6 +1189,14 @@ export async function runCliCommand(
             return Number(await input.question("Attach a protected profile by number, or Enter for the default: "));
           } finally { input.close(); }
         } : undefined,
+        chooseVault: !parsed.auto && !parsed.json && effectiveEnv.CI !== "true" && process.stdin.isTTY ? async choices => {
+          const { createInterface } = await import("node:readline/promises");
+          const input = createInterface({ input: process.stdin, output: process.stdout });
+          try {
+            choices.forEach(({ label }, i) => writeOut(`${i + 1}. ${label}`));
+            return Number(await input.question("Set up a local password vault by number, or Enter to skip: "));
+          } finally { input.close(); }
+        } : undefined,
         origin: parsed.origin,
         openDashboard: parsed.openDashboard,
         env: effectiveEnv,

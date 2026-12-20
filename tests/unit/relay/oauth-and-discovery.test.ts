@@ -136,7 +136,8 @@ function createOAuthHarness(options?: {
 /** Auto-resolve the latest forwarded MCP request frame on a fake daemon socket. */
 function respondToLatestFrame(
   doInstance: NodeRelayDO,
-  socket: FakeDurableSocket
+  socket: FakeDurableSocket,
+  result: Record<string, unknown> = { ok: true }
 ): { id: string; method: string; headers: Record<string, string>; bodyBase64: string | null } {
   const raw = socket.sent[socket.sent.length - 1];
   if (!raw) {
@@ -155,7 +156,7 @@ function respondToLatestFrame(
       id: frame.id,
       status: 200,
       headers: { "content-type": "application/json" },
-      bodyBase64: Buffer.from('{"jsonrpc":"2.0","id":1,"result":{"ok":true}}').toString("base64"),
+      bodyBase64: Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 1, result })).toString("base64"),
     })
   );
   return frame;
@@ -462,6 +463,7 @@ describe("Universal /mcp OAuth routing and header spoofing prevention", () => {
     let revoked = false;
     let verifies = 0;
     let releases = 0;
+    let revokeDuringRelease = false;
     const { env, getDO } = createOAuthHarness({
       supabaseUrl: "https://control.hansonhub.supabase.co",
       serviceRoleKey: "sb_secret_service_role_test_key_123456",
@@ -483,6 +485,7 @@ describe("Universal /mcp OAuth routing and header spoofing prevention", () => {
         }
         if (url.endsWith("/rpc/release_rejected_relay_usage")) {
           releases += 1;
+          if (revokeDuringRelease) revoked = true;
           return Response.json(true);
         }
         return new Response("Unexpected", { status: 500 });
@@ -507,14 +510,13 @@ describe("Universal /mcp OAuth routing and header spoofing prevention", () => {
     expect(node.serverSockets[0]?.sent).toHaveLength(0);
     expect((await connect(true)).status).toBe(200);
     const socket = node.serverSockets[1]!;
-    async function finish(pending: Promise<Response>, payload: string, revoke = false) {
+    async function finish(pending: Promise<Response>, payload: string) {
       const deadline = Date.now() + 500;
       const expectedLength = socket.sent.length + 1;
       while (socket.sent.length < expectedLength && Date.now() < deadline) await Bun.sleep(1);
       const frame = JSON.parse(socket.sent.at(-1)!);
       expect(frame.method).toBe("GET");
       expect(frame.headers[RELAY_OAUTH_CLIENT_ID_HEADER]).toBe("oauth_a1b2c3d4e5f60718");
-      if (revoke) revoked = true;
       node.doInstance.webSocketMessage(socket, JSON.stringify({
         type: "mcp_response", id: frame.id, status: 200,
         headers: { "content-type": "text/event-stream" },
@@ -529,7 +531,9 @@ describe("Universal /mcp OAuth routing and header spoofing prevention", () => {
     const invalid = await finish(listen(), "data: private-contents\n\n");
     expect(invalid.status).toBe(502);
     expect(await invalid.text()).not.toContain("private-contents");
-    const denied = await finish(listen(), RELAY_CATALOG_NOTIFY_SSE, true);
+    // A revocation during quota release must still bar the final event.
+    revokeDuringRelease = true;
+    const denied = await finish(listen(), RELAY_CATALOG_NOTIFY_SSE);
     expect(denied.status).toBe(401);
     expect(await denied.text()).not.toContain("notifications/tools/list_changed");
     expect(verifies).toBe(6);
@@ -686,15 +690,22 @@ describe("Universal /mcp OAuth routing and header spoofing prevention", () => {
           [RELAY_INTERNAL_TIER_HEADER]: "team",
           [RELAY_SECRET_HEADER]: "spoof-secret",
         },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
       }),
       env
     );
     await Bun.sleep(10);
-    const forwardedOAuthFrame = respondToLatestFrame(doEntry.doInstance, socket);
+    const daemonInitialize = {
+      protocolVersion: "2025-11-25",
+      instructions: "Read the live catalog. Use operator takeover last.",
+      serverInfo: { name: "hansonhub", version: "0.1.0" },
+      capabilities: { tools: { listChanged: true } },
+    };
+    const forwardedOAuthFrame = respondToLatestFrame(doEntry.doInstance, socket, daemonInitialize);
     const oauthMcpRes = await oauthMcpPromise;
 
     expect(oauthMcpRes.status).toBe(200);
+    expect(await oauthMcpRes.json()).toEqual({ jsonrpc: "2.0", id: 1, result: daemonInitialize });
     expect(oauthVerifyCalls).toBe(1);
     // Worker -> DO received trusted OAuth identity + verified tier headers.
     expect(doEntry.observedMcpHeaders[0]?.get(RELAY_OAUTH_CLIENT_ID_HEADER)).toBe(

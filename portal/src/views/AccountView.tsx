@@ -1,3 +1,4 @@
+import { VaultRemoteSetup } from "../components/VaultRemoteSetup";
 import { CommandSetupActions } from "../components/CommandSetupActions";
 import { InfisicalApiForm } from "../components/InfisicalApiForm";
 import { LocalProfiles } from "../components/LocalProfiles";
@@ -119,7 +120,25 @@ export function AccountView({
   const [savingVaults, setSavingVaults] = useState(false);
   const [vaultKeys, setVaultKeys] = useState<PortalVaultKeySummary[]>([]);
   const [vaultKeysLoaded, setVaultKeysLoaded] = useState(false);
-  const [openVault, setOpenVault] = useState<string | null>(null);
+  const [openVault, setOpenVault] = useState<string | null>(() => {
+    if (mode !== "local") return null;
+    const setup = new URLSearchParams(window.location.search).get("vaultSetup");
+    if (setup === "infisical-direct") return "infisical";
+    return DEFAULT_VAULTS.some(({ id }) => id === setup) ? setup : null;
+  });
+  useEffect(() => {
+    if (mode !== "local") return;
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has("vaultSetup")) return;
+    url.searchParams.delete("vaultSetup");
+    window.history.replaceState(window.history.state, "", url);
+    const id = window.requestAnimationFrame(() => {
+      const section = document.getElementById("vaults");
+      section?.scrollIntoView({ block: "start" });
+      section?.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(id);
+  }, [mode]);
   const [verifyingVault, setVerifyingVault] = useState(false);
   const actions = useRestoreAction(adapter, nodes);
 
@@ -480,7 +499,7 @@ export function AccountView({
                   <div className="vault-custom-form vault-copy">
                     <small>{mode === "cloud"
                       ? vault.id === "infisical"
-                        ? "On the device running HansOnHub, open Guest Console → Account & Devices → Password Vaults (or run hansonhub vault status) to configure Infisical and bind sites. Do not enter vault credentials in the hosted Portal."
+                        ? "On the device running HansOnHub, open Guest Console → Account & Devices → Password Vaults (or run hansonhub vault status) to configure Infisical and bind sites, or verify a one-time setup code from that device below."
                         : "Set up and verify this provider in the local Guest Console or via hansonhub vault status on its device."
                       : !deviceVerified
                         ? "Device settings are unavailable. Reconnect the local daemon first."
@@ -527,6 +546,7 @@ export function AccountView({
             );
           })}
         </div>
+        <VaultRemoteSetup adapter={adapter} devices={nodes} profiles={profiles} />
         <details
           className="vault-custom-disclosure"
           onToggle={(e) => {

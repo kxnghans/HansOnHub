@@ -1,3 +1,6 @@
+import type { VaultSetupEnrollment } from "./vault-setup";
+import { PolicyEvaluator } from "../core/policy";
+import { allowedVaultPluginScope, clearVaultPluginRequests, decideVaultPluginProposal, listVaultPluginProposals, VaultPluginIdSchema } from "../browser/vault-plugin-proposals";
 import { discoverLocalProfiles } from "../browser/profile-discovery";
 import {loginSite} from "../browser/local-login";
 import { controlsSchema } from "../contracts/controls";
@@ -109,6 +112,7 @@ export interface AdminApiOptions {
   browser: IBrowserRuntime;
   getCloudSyncStatus?: () => DaemonStatusResponse["cloudSync"];
   getRelayStatus?: () => RelayStatusSummary;
+  vaultSetupEnrollment?: VaultSetupEnrollment;
   getVaultHealth?: () => DetectedVaultSummary[];
   getKeepAwakeStatus?: () => KeepAwakeStatusSummary;
   getUpdateStatus?: () => DaemonUpdateStatus | null;
@@ -169,6 +173,7 @@ const JSON_MUTATION_ROUTES = new Set([
   "PATCH /api/hub-controls",
   "POST /api/privacy/reset",
   "POST /api/vaults/bindings",
+  "POST /api/vaults/setup-ticket",
   "POST /api/vaults/infisical-api",
   "POST /api/vaults/infisical-cli",
 ]);
@@ -252,6 +257,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
   } = options;
 
   const lifecycleGate = providedLifecycleGate ?? new ProfileLifecycleGate();
+  const vaultPluginPolicy = new PolicyEvaluator(store);
 
   // The CLI header carries the persistent admin token; the browser cookie carries only the
   // per-daemon session secret, so another service on a loopback port that receives the
@@ -629,7 +635,9 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             let initialFrame: unknown;
             let targetId: string | undefined;
             if (actionName === "takeover") {
-              await browser.takeOver(profileId, !!input.confirm, origin, { remote: !!input.remote });
+              await browser.takeOver(profileId, !!input.confirm, origin, {
+                remote: !!input.remote, handoffId: input.handoffId,
+              });
               if (!input.remote && !origin) targetId = await browser.getTakeoverTargetId?.(profileId);
               if (input.remote && browser.getTakeoverFrame) {
                 initialFrame = (await browser.getTakeoverFrame(profileId)) ?? null;
@@ -644,6 +652,9 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             return jsonResponse({
               profileId,
               paused: store.recovery?.state(profileId).paused ?? (actionName === "takeover"),
+              ...(actionName === "takeover" && input.handoffId
+                ? { origin: store.recovery?.state(profileId).origin, pending: store.recovery?.state(profileId).pending }
+                : {}),
               ...(targetId ? { targetId } : {}),
               ...(initialFrame !== undefined ? { frame: initialFrame } : {}),
             });
@@ -1277,6 +1288,16 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         return jsonResponse({ ...screenshot, screenshot }, 200);
       }
 
+      if (pathname === "/api/vaults/setup-ticket" && method === "POST") {
+        if (url.protocol !== "http:" || Number(url.port || "80") !== getPort() ||
+            !isAllowedLoopbackHostHeader(url.host) || !options.vaultSetupEnrollment ||
+            getRelayStatus?.().state !== "connected") {
+          throw new HansonError("FORBIDDEN", "Generate a setup code on the paired device while its Relay is connected.");
+        }
+        const input = parseInput(z.object({ purpose: z.enum(["connect", "bind"]) }).strict(), await readJsonBody(request));
+        return jsonResponse(await options.vaultSetupEnrollment.issue(input.purpose), 201);
+      }
+
       if (pathname === "/api/vaults/keys" && method === "GET") {
         const keys = await listVaultKeyNamesForPortal(homeDir);
         return jsonResponse({ keys }, 200);
@@ -1541,6 +1562,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
 
           browser.clearBlockedOrigins?.();
           store.resetGuestData();
+          clearVaultPluginRequests(homeDir);
           onKeepAwakeChange?.();
           return jsonResponse({ ok: true, reset: true });
         });
@@ -1645,6 +1667,23 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           reasonCode: decision === "approved" ? "PROPOSAL_APPROVED" : "PROPOSAL_DENIED",
         });
         return jsonResponse({ proposal });
+      }
+
+      // These transient local plugin decisions are never copied to Cloud or passed through Relay.
+      if (pathname === "/api/vaults/plugin-proposals" && method === "GET") {
+        return jsonResponse({ proposals: listVaultPluginProposals(homeDir,
+          (scope) => allowedVaultPluginScope(store, vaultPluginPolicy, scope)) });
+      }
+      const vaultPluginDecision = /^\/api\/vaults\/plugin-proposals\/([^/]+)\/(approve|deny)$/.exec(pathname);
+      if (vaultPluginDecision && method === "POST") {
+        const id = parseInput(VaultPluginIdSchema, safeDecodePathParam(vaultPluginDecision[1], "adapter request"));
+        const approve = vaultPluginDecision[2] === "approve";
+        const proposal = decideVaultPluginProposal(homeDir, id, approve,
+          (scope) => allowedVaultPluginScope(store, vaultPluginPolicy, scope));
+        store.appendAudit({ clientId: proposal.clientId, profileId: proposal.profileId,
+          origin: proposal.origin, action: "admin.vault_plugin.decision",
+          decision: approve ? "allow" : "deny", reasonCode: approve ? "LOCAL_ADAPTER_APPROVED" : "LOCAL_ADAPTER_DENIED" });
+        return jsonResponse({ ok: true });
       }
 
       // --- Out-of-Band `request_setting_change` Proposals ---

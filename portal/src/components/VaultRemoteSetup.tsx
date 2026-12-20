@@ -1,0 +1,118 @@
+import { useState, type FormEvent } from "react";
+import type { VaultSetupMessage, VaultSetupTicket } from "../../../src/contracts/vault-setup";
+import { VaultSetupBindingSchema, VaultSetupConnectSchema } from "../../../src/contracts/vault-setup";
+import type { PortalAdapter } from "../types";
+import { newVaultSetupChallenge, parseDeviceSetupCode, sealVaultSetup } from "../utils/vault-setup";
+import { InfisicalApiForm } from "./InfisicalApiForm";
+
+export function VaultRemoteSetup({
+  adapter, devices, profiles,
+}: {
+  adapter: PortalAdapter;
+  devices: Array<{ id: string; name: string }>;
+  profiles: Array<{ id: string; nodeId?: string; name: string; isProtected?: boolean }>;
+}) {
+  const [raw, setRaw] = useState("");
+  const [ticket, setTicket] = useState<VaultSetupTicket>();
+  const [purpose, setPurpose] = useState<"connect" | "bind">("connect");
+  const [status, setStatus] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [didComplete, setDidComplete] = useState(false);
+  const [bindProfile, setBindProfile] = useState("");
+  const [bindOrigin, setBindOrigin] = useState("");
+  const [bindKey, setBindKey] = useState("");
+  const [bindVault, setBindVault] = useState("infisical-api");
+
+  async function send(address: VaultSetupTicket, message: VaultSetupMessage) {
+    if (!adapter.sendVaultSetupEnvelope) throw new Error("Remote setup unavailable.");
+    return adapter.sendVaultSetupEnvelope(address.nodeId, await sealVaultSetup(address, message));
+  }
+  async function createCode() {
+    setBusy(true); setRaw(""); setStatus("");
+    try { setRaw(JSON.stringify(await adapter.createVaultSetupTicket?.(purpose))); }
+    catch { setStatus("Connect this device to Relay before generating a setup code."); }
+    finally { setBusy(false); }
+  }
+  async function verify(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true); setTicket(undefined); setStatus(""); setDidComplete(false);
+    try {
+      const code = parseDeviceSetupCode(raw);
+      if (!devices.some(device => device.id === code.nodeId)) throw new Error("Unpaired device.");
+      const challenge = newVaultSetupChallenge();
+      const proof = await send(code, { action: "check", nodeId: code.nodeId, secret: code.secret, challenge });
+      if (proof.challenge !== challenge) throw new Error("Device did not prove possession.");
+      setTicket(code);
+    } catch {
+      setStatus("Could not verify the paired device. Generate a fresh code in that device’s Guest Console.");
+    } finally { setBusy(false); setRaw(""); }
+  }
+  async function apply(message:
+    { action: "connect"; input: ReturnType<typeof VaultSetupConnectSchema.parse> } |
+    { action: "bind"; input: ReturnType<typeof VaultSetupBindingSchema.parse> }
+  ) {
+    if (!ticket || message.action !== ticket.purpose) throw new Error("Verify a new setup code.");
+    const nonce = newVaultSetupChallenge();
+    let confirmation: Record<string, unknown>;
+    try {
+      confirmation = await send(ticket, { ...message, nodeId: ticket.nodeId, secret: ticket.secret, receipt: nonce });
+    } catch (err) {
+      setStatus("The device did not confirm the save. Check its local vault settings before retrying.");
+      throw err;
+    } finally {
+      setTicket(undefined);
+    }
+    if (confirmation.complete !== true || confirmation.receipt !== nonce) {
+      setStatus("The device did not confirm the save. Check its local vault settings before retrying.");
+      throw new Error("Device did not confirm the update.");
+    }
+    setDidComplete(true);
+  }
+  if (!adapter.createVaultSetupTicket && !adapter.sendVaultSetupEnvelope) return null;
+  return <details className="vault-custom-form">
+    <summary>Set up from another device</summary>
+    {adapter.createVaultSetupTicket ? <>
+      <small>Generate a one-use code on the device that owns this vault. Paste it only into your own signed-in HansOnHub Portal. A new code invalidates the last.</small>
+      <select className="select-input" aria-label="Setup purpose" value={purpose} onChange={e => { setPurpose(e.target.value === "bind" ? "bind" : "connect"); setRaw(""); }}>
+        <option value="connect">Connect Infisical</option><option value="bind">Bind a site</option>
+      </select>
+      <button type="button" className="btn-secondary btn-sm" disabled={busy} onClick={() => void createCode()}>Generate 5-minute code</button>
+      {raw && <textarea className="text-input" aria-label="One-time device setup code" readOnly value={raw} onFocus={e => e.target.select()} />}
+    </> : <>
+      {!ticket && !didComplete && <form className="vault-custom-form" onSubmit={e => void verify(e)}>
+        <label>Code generated in the target device’s Guest Console
+          <input className="text-input" type="password" autoComplete="off" maxLength={2048} required value={raw} onChange={e => setRaw(e.target.value)} />
+        </label>
+        <button className="btn-secondary btn-sm" type="submit" disabled={busy}>{busy ? "Verifying…" : "Verify device"}</button>
+      </form>}
+      {didComplete && <p role="status">The paired device confirmed the update. <button className="btn-secondary btn-sm" type="button" onClick={() => setDidComplete(false)}>Use another code</button></p>}
+      {ticket && <small>Verified: {devices.find(device => device.id === ticket.nodeId)?.name}. <button className="btn-secondary btn-sm" type="button" onClick={() => setTicket(undefined)}>Cancel remote setup</button></small>}
+      {ticket?.purpose === "connect" && <InfisicalApiForm sealedRemote onConfigured={() => undefined} configure={async input => {
+        const parsed = VaultSetupConnectSchema.parse(input);
+        await apply({ action: "connect", input: parsed });
+        return { configured: true, authMode: parsed.authMode, folder: parsed.folder ?? "/browser" };
+      }} />}
+      {ticket?.purpose === "bind" && <form className="vault-custom-form" onSubmit={event => {
+        event.preventDefault();
+        setBusy(true); setStatus("");
+        void Promise.resolve().then(() => apply({ action: "bind", input: VaultSetupBindingSchema.parse({
+          profileId: bindProfile, origin: bindOrigin, vault: bindVault, key: bindKey,
+        }) })).catch(() => setStatus("The device did not confirm the binding. Check the exact site and scoped key on the device.")).finally(() => {
+          setBusy(false); setBindKey(""); setTicket(undefined);
+        });
+      }}>
+        <label>Profile <select className="select-input" value={bindProfile} required onChange={e => setBindProfile(e.target.value)}>
+          <option value="">Choose profile</option>{profiles.filter(profile => profile.nodeId === ticket.nodeId && !profile.isProtected).map(profile =>
+            <option key={profile.id} value={profile.id}>{profile.name}</option>)}
+        </select></label>
+        <label>Exact HTTPS origin <input className="text-input" type="url" value={bindOrigin} required onChange={e => setBindOrigin(e.target.value)} /></label>
+        <label>Provider <select className="select-input" value={bindVault} onChange={e => setBindVault(e.target.value)}>
+          <option value="infisical-api">Infisical Direct API</option><option value="infisical">Infisical CLI</option>
+        </select></label>
+        <label>Scoped key name (not the secret) <input className="text-input" required value={bindKey} maxLength={128} autoComplete="off" onChange={e => setBindKey(e.target.value)} /></label>
+        <button className="btn-primary btn-sm" type="submit" disabled={busy}>Bind site on device</button>
+      </form>}
+    </>}
+    {status && <p role="status">{status}</p>}
+  </details>;
+}

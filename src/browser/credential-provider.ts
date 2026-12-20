@@ -45,6 +45,7 @@ const provider = z.discriminatedUnion("kind", [
   }).strict(),
   infisicalApiProvider,
 ]);
+export { provider as LocalCredentialProviderSchema };
 export type CredentialProvider = z.infer<typeof provider>;
 type RuntimeCredentialProvider = CredentialProvider & { _homeDir?: string };
 
@@ -181,7 +182,7 @@ export function buildVaultTotpProvider(
 function resolveBinaryOnHost(binaryNames: readonly string[], extraPaths: readonly string[] = []): string | null {
   for (const bin of binaryNames) {
     try {
-      const found = typeof Bun !== "undefined" && typeof Bun.which === "function" ? Bun.which(bin) : null;
+      const found = typeof Bun !== "undefined" && typeof Bun.which === "function" ? Bun.which(bin, { PATH: process.env.PATH }) : null;
       if (found && path.isAbsolute(found) && !/\.(cmd|bat)$/i.test(found) && existsSync(found)) {
         return path.resolve(found);
       }
@@ -2288,9 +2289,11 @@ export interface EnsureVaultConfigResult {
  * Non-destructively scaffold or add detected local vault CLI providers into `credential-providers.json`.
  * Never overwrites existing custom providers, `infisicalScope`, logins, or secrets.
  */
-export function ensureVaultProviderConfig(home: string): EnsureVaultConfigResult {
+export function ensureVaultProviderConfig(home: string, onlyPreset?: VaultPresetId): EnsureVaultConfigResult {
   const configPath = path.join(home, "credential-providers.json");
-  const detected = detectInstalledVaultProviders().filter((item) => item.id !== "keepassxc");
+  const detected = detectInstalledVaultProviders().filter((item) =>
+    item.id !== "keepassxc" && (onlyPreset === undefined || item.id === onlyPreset),
+  );
 
   let existing: z.infer<typeof config> | null = null;
   if (existsSync(configPath)) {

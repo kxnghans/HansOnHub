@@ -10,10 +10,12 @@ export function InfisicalApiForm({
   configure,
   configureCli,
   onConfigured,
+  sealedRemote = false,
 }: {
   configure: NonNullable<PortalAdapter["configureInfisicalApi"]>;
   configureCli?: PortalAdapter["configureInfisicalCli"];
   onConfigured: () => void;
+  sealedRemote?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [setupMode, setSetupMode] = useState<"cli" | "api">(configureCli ? "cli" : "api");
@@ -73,9 +75,11 @@ export function InfisicalApiForm({
       }
     } catch {
       setError(
-        setupMode === "cli"
-          ? "Could not save CLI scope. Check that infisical CLI is installed, signed in, and the Project ID is a valid UUID."
-          : "Could not save locally. Check the API URL, project, credentials, and that the OS Keychain is available and unlocked.",
+        sealedRemote
+          ? "The device did not confirm the save. Check its local vault settings and generate a fresh code before retrying."
+          : setupMode === "cli"
+            ? "Could not save CLI scope. Check that infisical CLI is installed, signed in, and the Project ID is a valid UUID."
+            : "Could not save locally. Check the API URL, project, credentials, and that the OS Keychain is available and unlocked.",
       );
     } finally {
       clearCredentials();
@@ -85,13 +89,15 @@ export function InfisicalApiForm({
 
   return (
     <form className="vault-custom-form" onSubmit={(e) => void submit(e)}>
-      <strong>{setupMode === "cli" ? "Local Infisical CLI Scope" : "Direct Local-Daemon Infisical API"}</strong>
+      <strong>{setupMode === "cli" && !sealedRemote ? "Local Infisical CLI Scope" : "Direct Local-Daemon Infisical API"}</strong>
       <p className="card-sub">
-        {setupMode === "cli"
-          ? "Uses your local infisical login session. No tokens stored or sent to HansOnHub Cloud."
-          : "Stored in this device’s OS Keychain. Never sent to HansOnHub Cloud."}
+        {sealedRemote
+          ? "Encrypted for the paired device before sending. Stored in its OS Keychain."
+          : setupMode === "cli"
+            ? "Uses your local infisical login session. No tokens stored or sent to HansOnHub Cloud."
+            : "Stored in this device’s OS Keychain. Never sent to HansOnHub Cloud."}
       </p>
-      {configureCli && (
+      {configureCli && !sealedRemote && (
         <label className="vault-copy">
           Connection method
           <select
@@ -110,7 +116,7 @@ export function InfisicalApiForm({
           </select>
         </label>
       )}
-      {setupMode === "api" && (
+      {(setupMode === "api" || sealedRemote) && (
         <>
           <label className="vault-copy">
             Auth mode
@@ -127,10 +133,12 @@ export function InfisicalApiForm({
               <option value="universal_auth">Machine Identity (Universal Auth)</option>
             </select>
           </label>
-          <label className="vault-copy">
-            API URL
-            <input className="text-input" type="url" value={apiUrl} onChange={(e) => setApiUrl(e.target.value)} required disabled={saving} />
-          </label>
+          {!sealedRemote && (
+            <label className="vault-copy">
+              API URL
+              <input className="text-input" type="url" value={apiUrl} onChange={(e) => setApiUrl(e.target.value)} required disabled={saving} />
+            </label>
+          )}
         </>
       )}
       <label className="vault-copy">

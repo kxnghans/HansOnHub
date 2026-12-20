@@ -412,6 +412,7 @@ export type TakeoverInputEvent =
   | { type: "key"; key: string; code?: string; modifiers?: number };
 
 export interface TakeoverCallInput {
+  handoffId?: string;
   nodeId?: string;
   origin?: string;
   pending?: string | null;
@@ -433,7 +434,18 @@ export type TakeoverCallResult =
     }
   | void;
 
+export interface PortalVaultPluginProposal {
+  id: string;
+  clientId: string;
+  profileId: string;
+  origin: string;
+  adapterId: string;
+  expiresAt: string;
+}
+
 export interface PortalAdapter {
+  listVaultPluginProposals?(): Promise<PortalVaultPluginProposal[]>;
+  decideVaultPluginProposal?(id: string, decision: "approve" | "deny"): Promise<void>;
   readControls?(node:string):Promise<ControlState | null>;
   saveControls?(node:string,state:ControlState):Promise<unknown>;
   takeover?(
@@ -450,6 +462,8 @@ export interface PortalAdapter {
     payload: ChallengeResponsePayload,
     nodeId?: string,
   ): Promise<void>;
+  createVaultSetupTicket?(purpose: "connect" | "bind"): Promise<unknown>;
+  sendVaultSetupEnvelope?(nodeId: string, sealed: string): Promise<Record<string, unknown>>;
   listVaultKeys?(): Promise<PortalVaultKeySummary[]>;
   bindVaultKey?(input: {
     profileId: string;

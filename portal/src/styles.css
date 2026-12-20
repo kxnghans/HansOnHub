@@ -241,11 +241,18 @@ summary:focus-visible,
 }
 
 .status-dot {
+  display: inline-block;
   width: 7px;
   height: 7px;
   border-radius: 999px;
   background: var(--status-idle);
   flex-shrink: 0;
+}
+
+.sign-strip .needs-you-site {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .is-good > .status-dot {

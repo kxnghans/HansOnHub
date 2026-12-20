@@ -532,6 +532,7 @@ export interface DetectedAuthWall {
   ssoOptions?: string[];
   /** True when a Passkey prompt also offers a visible "Try another way" / password fallback. */
   hasPasskeyFallback?: boolean;
+  availableAuthOptions?: AgentAuthBlockerPayload["available_auth_options"];
   /** True when a detected QR appears to be a sensitive TOTP/2FA provisioning seed and was suppressed. */
   qrSuppressed?: boolean;
   /** True when the IdP explicitly rejected automated/headless sign-in (e.g. Google /v3/signin/rejected). */
@@ -640,15 +641,23 @@ export async function detectAuthWallHeuristics(
         return true;
       });
 
-      const hasPasskeyFallback =
-        hasPasskey &&
-        Array.from(document.querySelectorAll('button,a,[role="button"],[role="link"]')).some((el) => {
-          if (!isVisible(el)) return false;
-          const text = (el.textContent ?? "").trim();
-          return /^(try another way|use (?:your )?password(?: instead)?|other ways to sign in|sign in with password)$/i.test(
-            text,
-          );
-        });
+      const availableAuthOptions: NonNullable<AgentAuthBlockerPayload["available_auth_options"]> = [];
+      if (!hasCaptcha) {
+        const choices = new Set<NonNullable<AgentAuthBlockerPayload["available_auth_options"]>[number]>();
+        for (const el of Array.from(document.querySelectorAll('button,a,[role="button"],[role="link"]')).slice(0, 500)) {
+          if (!isVisible(el) || el.matches(':disabled,[aria-disabled="true"]')) continue;
+          const text = (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim();
+          if (/^try signing in another way$/i.test(text)) choices.add("try_signing_in_another_way");
+          else if (/^(try another way|other ways to sign in)$/i.test(text)) choices.add("try_another_way");
+          else if (/^(use (?:your )?password(?: instead)?|sign in with password)$/i.test(text)) choices.add("use_password");
+          else if (/^email (?:me )?a code$/i.test(text)) choices.add("email_code");
+          else if (/^send (?:an? )?sms(?: code)?$/i.test(text)) choices.add("send_sms");
+        }
+        availableAuthOptions.push(...choices);
+      }
+      const hasPasskeyFallback = hasPasskey && availableAuthOptions.some(option =>
+        option === "try_another_way" || option === "try_signing_in_another_way" || option === "use_password"
+      );
 
       const qrEl = Array.from(
         document.querySelectorAll(
@@ -817,6 +826,7 @@ export async function detectAuthWallHeuristics(
         hasAccountChooser,
         ssoOptions,
         hasPasskeyFallback,
+        availableAuthOptions,
         hasHeadlessRejection,
       };
     },
@@ -847,6 +857,7 @@ export async function detectAuthWallHeuristics(
     hasAccountChooser: raw.hasAccountChooser,
     ssoOptions: raw.ssoOptions,
     hasPasskeyFallback: raw.hasPasskeyFallback,
+    availableAuthOptions: raw.availableAuthOptions,
     hasHeadlessRejection: raw.hasHeadlessRejection,
   };
 }
@@ -1512,6 +1523,7 @@ export async function executeHeuristicSignIn(params: {
         : "Navigate to the sign-in form or sign in manually via Take Over.",
       takeover_url: takeoverUrl,
       ...(wall.ssoOptions?.length ? { sso_options: wall.ssoOptions } : {}),
+      ...(wall.availableAuthOptions?.length ? { available_auth_options: wall.availableAuthOptions } : {}),
     };
   }
 
@@ -1532,12 +1544,13 @@ export async function executeHeuristicSignIn(params: {
         challenge_id: null,
         origin: expectedOrigin,
         summary: activeWall.hasPasskeyFallback
-          ? 'Passkey / WebAuthn prompt detected ("Try another way" password fallback is available).'
+          ? "Passkey / WebAuthn prompt detected; an alternative sign-in control is available."
           : "Passkey / WebAuthn prompt detected on sign-in wall.",
         next_action: activeWall.hasPasskeyFallback
-          ? 'Click "Try another way" to switch to password sign-in, or complete passkey verification via Take Over.'
+          ? "Inspect the available sign-in options before using Take Over."
           : "Complete the passkey verification on device via Take Over.",
         takeover_url: takeoverUrl,
+        ...(activeWall.availableAuthOptions?.length ? { available_auth_options: activeWall.availableAuthOptions } : {}),
         ...(activeWall.hasPasskeyFallback ? { passkey_fallback_available: true } : {}),
         ...(activeWall.ssoOptions?.length ? { sso_options: activeWall.ssoOptions } : {}),
       };
@@ -1658,7 +1671,8 @@ export async function executeHeuristicSignIn(params: {
       challenge_id: otpChallenge.challengeId,
       origin: expectedOrigin,
       summary: "One-time verification code required to complete sign-in.",
-      next_action: "Call submit_otp with challenge_id and the verification code, or use Take Over.",
+      next_action: "Have the operator respond in the Portal challenge card; never request codes in chat.",
+      ...(wall.availableAuthOptions?.length ? { available_auth_options: wall.availableAuthOptions } : {}),
       takeover_url: takeoverUrl,
     };
   }
@@ -1841,8 +1855,10 @@ export async function executeHeuristicSignIn(params: {
         challenge_id: null,
         origin: expectedOrigin,
         summary: "Two-step sign-in did not reveal a password input on the bound origin.",
-        next_action: "Complete sign-in via Take Over.",
+        next_action: "Inspect available sign-in options or ask the operator to take over.",
         takeover_url: takeoverUrl,
+        ...(step1Post?.originMatches && step1Post.availableAuthOptions?.length
+          ? { available_auth_options: step1Post.availableAuthOptions } : {}),
       };
     }
     const step2Result = await page.evaluate(
@@ -1997,7 +2013,8 @@ export async function executeHeuristicSignIn(params: {
         challenge_id: otpChallenge.challengeId,
         origin: expectedOrigin,
         summary: "Credentials submitted; one-time code required to finish sign-in.",
-        next_action: "Call submit_otp with challenge_id and the 6-8 digit code.",
+        next_action: "Have the operator respond in the Portal challenge card; never request codes in chat.",
+        ...(postWall.availableAuthOptions?.length ? { available_auth_options: postWall.availableAuthOptions } : {}),
         takeover_url: takeoverUrl,
       };
     }
@@ -2089,6 +2106,8 @@ export async function executeHeuristicInsertSecret(params: {
   expectedOrigin: string;
   takeoverUrl: string;
   vaultReader?: HeuristicVaultReader;
+  /** Recheck device-local plugin authorization around asynchronous provider work. */
+  authorize?: () => boolean;
 }): Promise<AgentAuthBlockerPayload> {
   const {
     page,
@@ -2116,7 +2135,15 @@ export async function executeHeuristicInsertSecret(params: {
     };
   }
 
+  const policyChanged = () => ({
+    status: "blocked" as const, challenge_id: null, origin: expectedOrigin,
+    summary: "Local adapter approval or scope changed.",
+    next_action: "Request fresh operator review on this device.",
+    takeover_url: takeoverUrl,
+  });
+  if (params.authorize && !params.authorize()) return policyChanged();
   const secretOutcome = await vaultReader.readSecret(binding);
+  if (params.authorize && !params.authorize()) return policyChanged();
   if (secretOutcome.locked) {
     return {
       status: "vault_locked",

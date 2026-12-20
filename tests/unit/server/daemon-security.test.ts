@@ -167,6 +167,21 @@ describe("DaemonServer security, loopback enforcement, and lifecycle", () => {
     expect(setCookie).toContain("HttpOnly");
     expect(setCookie).toContain("SameSite=Strict");
 
+    const selectedVault = await fetch(
+      `${baseUrl}/?token=${encodeURIComponent(daemon.adminToken)}&vaultSetup=infisical-direct`,
+      { redirect: "manual" },
+    );
+    expect(selectedVault.headers.get("location")).toBe("/?vaultSetup=infisical-direct#account");
+    expect(selectedVault.headers.get("location")).not.toContain(daemon.adminToken);
+    const rejectedVault = await fetch(
+      `${baseUrl}/?token=${encodeURIComponent(daemon.adminToken)}&vaultSetup=https%3A%2F%2Fexample.com`,
+      { redirect: "manual" },
+    );
+    expect(rejectedVault.headers.get("location")).toBe("/");
+    const unauthVault = await fetch(`${baseUrl}/?token=bad&vaultSetup=infisical-direct`, { redirect: "manual" });
+    expect(unauthVault.headers.get("location")).toBe("/");
+    expect(unauthVault.headers.get("set-cookie")).toBeNull();
+
     // Cookie authorizes subsequent /api/status call
     const cookiePair = setCookie.split(";")[0] ?? "";
     const authedStatus = await fetch(`${baseUrl}/api/status`, {

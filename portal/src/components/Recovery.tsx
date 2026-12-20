@@ -15,6 +15,8 @@ import { formatHost, normalizeSiteOriginInput } from "../utils/workspace";
 type Props = Pick<PortalSnapshot, "profiles" | "clients" | "nodes" | "policies"> & {
   focus?: string;
   manual?: string;
+  autoStart?: boolean;
+  handoffId?: string;
   adapter: PortalAdapter;
   refresh: () => void;
 };
@@ -69,7 +71,7 @@ function classifyTakeoverFailure(err: unknown): "expired" | "disconnected" | "tr
   return "transient";
 }
 
-export function Recovery({ focus, manual, profiles, clients, nodes, policies, adapter, refresh }: Props) {
+export function Recovery({ focus, manual, autoStart, handoffId, profiles, clients, nodes, policies, adapter, refresh }: Props) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -79,6 +81,7 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
   const [connState, setConnState] = useState<TakeoverConnectionState>("idle");
   const [frame, setFrame] = useState<TakeoverFrameSnapshot | null>(null);
   const [remoteRecovery, setRemoteRecovery] = useState<{ pending: string | null; origin?: string } | null>(null);
+  const autoStartKeyRef = useRef<string | null>(null);
   const cleanupRef = useRef<Promise<void>>(Promise.resolve());
   const takeoverSessionSeqRef = useRef(0);
   const frameKickRef = useRef<(() => void) | null>(null);
@@ -201,15 +204,13 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
     };
   }, [dispatchStop, activeProfileKey]);
 
-  if (!p) return null;
-
-  const pending = remoteRecovery?.pending ?? p.recovery?.pending;
+  const pending = remoteRecovery?.pending ?? p?.recovery?.pending;
   const optional =
-    !pending && !p.recovery?.paused && !["waiting_for_login", "needs_reauth"].includes(p.healthStatus);
+    !handoffId && !pending && !p?.recovery?.paused && !["waiting_for_login", "needs_reauth"].includes(p?.healthStatus ?? "");
   const readable = policies.filter(
     (r) =>
-      r.profileId === p.id &&
-      r.nodeId === p.nodeId &&
+      r.profileId === p?.id &&
+      r.nodeId === p?.nodeId &&
       r.readAllowed &&
       !r.revokedAt &&
       (!r.expiresAt || Date.parse(r.expiresAt) > Date.now()) &&
@@ -220,7 +221,7 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
   const wildcard = readable.some((r) => r.origin.includes("*"));
   // A profile in opt-out mode can have no saved sites. The daemon makes the final authorization decision.
   const needsHost = wildcard || sites.length === 0;
-  const fixedOrigin = remoteRecovery?.origin ?? (pending || p.recovery?.paused ? p.recovery?.origin : undefined);
+  const fixedOrigin = remoteRecovery?.origin ?? (pending || p?.recovery?.paused ? p?.recovery?.origin : undefined);
   const parsed = normalizeSiteOriginInput(destination);
   const selected =
     parsed.ok && !parsed.isWildcard && parsed.origin.startsWith("https://") &&
@@ -229,15 +230,15 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
       : undefined;
   const origin =
     fixedOrigin ??
-    (destination ? selected : p.loginOrigin ?? sites[0]);
+    (destination ? selected : p?.loginOrigin ?? sites[0]);
   const invalidSite = !fixedOrigin && !!destination && !selected;
-  const device = nodes.find((n) => n.id === p.nodeId);
+  const device = nodes.find((n) => n.id === p?.nodeId);
   const matches = policies.filter(
-    (r) => r.nodeId === p.nodeId && r.profileId === p.id && r.origin === origin && !r.revokedAt
+    (r) => r.nodeId === p?.nodeId && r.profileId === p?.id && r.origin === origin && !r.revokedAt
   );
   const client =
     matches.length === 1
-      ? clients.find((c) => c.nodeId === p.nodeId && c.id === matches[0]?.clientId)
+      ? clients.find((c) => c.nodeId === p?.nodeId && c.id === matches[0]?.clientId)
       : undefined;
   const canTakeover = Boolean(adapter.takeover);
 
@@ -248,7 +249,7 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
   };
 
   const runAction = async (kind: "start" | "autofill" | "resume") => {
-    if (!adapter.takeover || busy) return;
+    if (!p || !adapter.takeover || busy) return;
     const sessionSeq = kind === "start" ? ++takeoverSessionSeqRef.current : takeoverSessionSeqRef.current;
     setBusy(true);
     setError("");
@@ -262,7 +263,8 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
       if (takeoverSessionSeqRef.current !== sessionSeq) return;
       const request = adapter.takeover(p.id, kind, {
         nodeId: p.nodeId,
-        origin,
+        origin: kind === "start" && handoffId ? undefined : origin,
+        ...(kind === "start" && handoffId ? { handoffId } : {}),
         pending,
         confirm: true,
         remote: true,
@@ -281,11 +283,11 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
         clearInputRefreshTimer();
         inputRefreshTimerRef.current = window.setTimeout(() => frameKickRef.current?.(), 400);
       } else if (kind === "start") {
-        if (res && "pending" in res) {
+        if (res && !("base64" in res)) {
           setRemoteRecovery({ pending: res.pending ?? null, origin: res.origin });
         }
         setTakeover(true);
-        setConnState("connected");
+        setConnState(snap ? "connected" : "connecting");
       } else if (kind === "resume") {
         profileRef.current = null;
         setRemoteRecovery(null);
@@ -308,8 +310,29 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
     }
   };
 
+  // Explicit links open one modal. Deferring until after mount avoids a duplicate
+  // start on React's development mount/cleanup replay; do not auto-retry failures.
+  const canPickDefault = Boolean(handoffId || (!invalidSite && (fixedOrigin || (!wildcard && sites.length === 1) || p?.loginOrigin)));
+  useEffect(() => {
+    if (!autoStart || !activeProfileKey || !canTakeover) return;
+    const key = JSON.stringify([activeProfileKey, handoffId]);
+    if (autoStartKeyRef.current === key) return;
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled || autoStartKeyRef.current === key) return;
+      autoStartKeyRef.current = key;
+      setOpen(true);
+      // A bare profile link has no daemon-issued correlation and cannot start
+      // an operator session merely because an external page linked to it.
+      if (handoffId) void runAction("start");
+    });
+    return () => { cancelled = true; };
+  });
+
+  if (!p) return null;
+
   const sendInput = async (event: TakeoverInputEvent) => {
-    if (!adapter.takeover || !takeover) return;
+    if (!p || !adapter.takeover || !takeover) return;
     const sessionSeq = takeoverSessionSeqRef.current;
     try {
       const res = await adapter.takeover(p.id, "input", { nodeId: p.nodeId, event });
@@ -416,7 +439,7 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
               </>
             )}
           </strong>
-          <small>
+          <small className="needs-you-site">
             {origin && <PortalIcon name="globe" size={14} />}{" "}
             {origin ? formatHost(origin) : p.name}
           </small>
@@ -426,7 +449,7 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
           className="btn-primary btn-sm"
           onClick={() => {
             setOpen(true);
-            if (!takeover && canTakeover && origin && (fixedOrigin || (!wildcard && sites.length === 1))) {
+            if (!takeover && canTakeover && canPickDefault) {
               void runAction("start");
             }
           }}
@@ -450,7 +473,7 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
             </small>
           </div>
 
-          {!takeover && !fixedOrigin && needsHost && (
+          {!takeover && !handoffId && !fixedOrigin && needsHost && (
             <label>
               Approved site
               <input
@@ -468,7 +491,7 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
               {invalidSite && <small>Choose an exact HTTPS site covered by this profile.</small>}
             </label>
           )}
-          {!takeover && !fixedOrigin && !needsHost && sites.length > 1 && (
+          {!takeover && !handoffId && !fixedOrigin && !needsHost && sites.length > 1 && (
             <label>
               Approved site
               <select
@@ -508,29 +531,27 @@ export function Recovery({ focus, manual, profiles, clients, nodes, policies, ad
                 <div className="takeover-stage-placeholder">
                   <PortalIcon name="monitor" size={24} />
                   <span>
-                    {busy
+                    {busy || connState === "connecting"
                       ? "Connecting to remote browser…"
                       : connState === "expired"
                         ? "This takeover session expired. Restart takeover to capture a fresh snapshot."
                         : connState === "disconnected"
                           ? "Connection to the remote browser dropped. Reconnect when the device is online."
-                          : "Start remote takeover to view snapshots and interact, or autofill from your local vault."}
+                          : "Choose an approved site to open its live browser view."}
                   </span>
-                  <button
-                    type="button"
-                    className="btn-secondary btn-sm"
-                    disabled={busy || invalidSite || !origin || !canTakeover}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void runAction("start");
-                    }}
-                  >
-                    {connState === "expired" || connState === "disconnected"
-                      ? "Reconnect takeover"
-                      : takeover
-                        ? "Refresh view"
-                        : "Start takeover"}
-                  </button>
+                  {!busy && (error || (!takeover && (!canPickDefault || (autoStart && !handoffId)))) && (
+                    <button
+                      type="button"
+                      className="btn-secondary btn-sm"
+                      disabled={invalidSite || (!origin && !handoffId) || !canTakeover}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void runAction("start");
+                      }}
+                    >
+                      {error ? "Retry takeover" : "Open selected site"}
+                    </button>
+                  )}
                 </div>
               )}
             </div>

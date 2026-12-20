@@ -230,6 +230,7 @@ export interface LaunchProfileOptions {
 }
 
 export interface NavigateResult extends Partial<ReadPageAuthAdvisory> {
+  takeoverHandoffId?: string;
   untrustedContentNotice?: string;
   url: string;
   origin: string;
@@ -276,6 +277,7 @@ export interface ReadPageAuthAdvisory {
 }
 
 export interface ReadPageResult extends Partial<ReadPageAuthAdvisory> {
+  takeoverHandoffId?: string;
   challengeDetected?: boolean;
   refs?: Array<{ref:string; role:string; name:string}>;
   blockedResourceTypes?: NetworkResourceType[];

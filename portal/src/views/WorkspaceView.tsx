@@ -16,6 +16,7 @@ import type {
   PortalAccountInfo,
   PortalApproval,
   PortalLiveChallenge,
+  PortalVaultPluginProposal,
   PortalAuditEvent,
   PortalBlockedOrigin,
   PortalCascadeRule,
@@ -56,7 +57,7 @@ import { WorkflowApproval } from "../components/WorkflowApproval";
 
 interface WorkspaceViewProps {
   navigate: Navigate;
-  target: { device?: string; client?: string; takeover?: string };
+  target: { device?: string; client?: string; takeover?: string; takeoverHandoffId?: string };
   adapter: import("../types").PortalAdapter;
   mode: PortalMode;
   account: PortalAccountInfo;
@@ -422,7 +423,40 @@ export function WorkspaceView({
     const ownerKey = resolveOwningProfileKey(profiles, item.nodeId, item.profileId);
     return ownerKey && profiles.some((p) => p.isProtected && makeProfileKey(p.nodeId, p.id) === ownerKey);
   };
+  const [vaultPluginProposals, setVaultPluginProposals] = useState<PortalVaultPluginProposal[]>([]);
+  const [vaultPluginError, setVaultPluginError] = useState(false);
+  const [vaultPluginDecision, setVaultPluginDecision] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    if (document.visibilityState !== "visible") return;
+    if (adapter.listVaultPluginProposals) {
+      void adapter.listVaultPluginProposals().then((items) => {
+        if (!cancelled) setVaultPluginProposals(items);
+      }).catch(() => {
+        if (!cancelled) setVaultPluginProposals([]);
+      });
+    } else {
+      setVaultPluginProposals([]);
+    }
+    return () => { cancelled = true; };
+  }, [adapter, nowTick]);
+  const pendingVaultPlugins = vaultPluginProposals.filter((item) => isNotExpired(item.expiresAt));
+  const decideVaultPlugin = async (id: string, decision: "approve" | "deny") => {
+    if (!adapter.decideVaultPluginProposal || vaultPluginDecision) return;
+    setVaultPluginDecision(id);
+    setVaultPluginError(false);
+    try {
+      await adapter.decideVaultPluginProposal(id, decision);
+      onRefresh();
+    } catch {
+      setVaultPluginError(true);
+    } finally {
+      setVaultPluginProposals((items) => items.filter((item) => item.id !== id));
+      setVaultPluginDecision(null);
+    }
+  };
   const notificationIds = [
+    ...pendingVaultPlugins.map((item) => `vault-plugin:${item.id}`),
     ...approvals.filter((a) => !isProtectedRequest(a) && a.status === "pending" && isNotExpired(a.expiresAt)).map((a) => `approval:${a.id}`),
     ...proposals.filter((p) => !isProtectedRequest(p) && p.status === "pending" && isNotExpired(p.expiresAt) && !resolvedProposals[p.id]).map((p) => `proposal:${p.id}`),
     ...settingProposals.filter((p) => p.status === "pending" && isNotExpired(p.expiresAt) && !resolvedSettings[p.id]).map((p) => `setting:${p.id}`),
@@ -553,13 +587,29 @@ export function WorkspaceView({
           </div>
         </summary>
         <div className="disclosure-body">
+          {vaultPluginError && <p role="alert">The local adapter could not be authorized. Request fresh review.</p>}
+          {pendingVaultPlugins.map((item) => (
+            <div key={item.id} className="pending-row">
+              <div className="pending-row-info">
+                <strong>Use local vault adapter {item.adapterId.slice(0, 8)}</strong>
+                <div>{formatClientName(item.clientId)} · {profiles.find((profile) => profile.id === item.profileId)?.name ?? item.profileId} · {item.origin}</div>
+                <div className="muted-tag">This device only. Expires shortly. Each secret fill still requires approval.</div>
+              </div>
+              <div className="row-actions">
+                <button type="button" className="btn-ghost btn-sm" disabled={vaultPluginDecision !== null}
+                  onClick={() => void decideVaultPlugin(item.id, "deny")}>Deny</button>
+                <button type="button" className="btn-ghost btn-sm" disabled={vaultPluginDecision !== null}
+                  onClick={() => void decideVaultPlugin(item.id, "approve")}>Approve</button>
+              </div>
+            </div>
+          ))}
           <LiveChallengeBanner
             challenges={pendingChallenges}
             adapter={adapter}
             formatClientName={formatClientName}
             onRefresh={onRefresh}
           />
-          {recoveries.map((profile) => (
+          {recoveries.filter((profile) => !target.takeover || manualTakeover !== profile).map((profile) => (
             <Recovery key={makeProfileKey(profile.nodeId, profile.id)}
               {...{ adapter, clients, nodes, policies }} profiles={[profile]}
               focus={profile.id} refresh={onRefresh} />
@@ -909,9 +959,10 @@ export function WorkspaceView({
       {legacyFocusMatches.length > 1 && <p className="empty-inline">
         More than one device has this profile. Open the exact device and profile from Account &amp; Devices.
       </p>}
-      {manualTakeover && !recoveries.includes(manualTakeover) && (
+      {manualTakeover && (target.takeover || !recoveries.includes(manualTakeover)) && (
         <Recovery {...{ adapter, clients, nodes, policies }} profiles={[manualTakeover]}
-          manual={manualTakeover.id} refresh={onRefresh} />
+          manual={manualTakeover.id} autoStart={!!target.takeover} handoffId={target.takeoverHandoffId}
+          refresh={onRefresh} />
       )}
       <OperatorPassCard
         mode={mode}

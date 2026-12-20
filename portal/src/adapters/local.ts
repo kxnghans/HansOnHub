@@ -82,6 +82,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
           remote: input.remote ?? true,
           confirm: input.confirm ?? true,
           ...(input.origin ? { origin: input.origin } : {}),
+          ...(input.handoffId ? { handoffId: input.handoffId } : {}),
         }),
       });
     }
@@ -147,6 +148,10 @@ export class LocalDaemonAdapter implements PortalAdapter {
     });
   }
 
+  public async createVaultSetupTicket(purpose: "connect" | "bind"): Promise<unknown> {
+    return localFetch("/api/vaults/setup-ticket", { method: "POST", body: JSON.stringify({ purpose }) });
+  }
+
   public async listVaultKeys() {
     try {
       const res = await localFetch<{ keys?: Array<{ vault: string; key: string; folder?: string; boundOrigins: string[]; canBind?: true }> }>(
@@ -183,6 +188,15 @@ export class LocalDaemonAdapter implements PortalAdapter {
       method: "POST",
       body: JSON.stringify(input),
     });
+  }
+
+  public async listVaultPluginProposals() {
+    const result = await localFetch<{ proposals: import("../types").PortalVaultPluginProposal[] }>("/api/vaults/plugin-proposals");
+    return result.proposals;
+  }
+
+  public async decideVaultPluginProposal(id: string, decision: "approve" | "deny") {
+    await localFetch(`/api/vaults/plugin-proposals/${encodeURIComponent(id)}/${decision}`, { method: "POST" });
   }
 
   public async configureInfisicalApi(input: {

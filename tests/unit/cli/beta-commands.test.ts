@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { parseCliArgs } from "../../../src/cli/args";
 import { runCliCommand } from "../../../src/cli/commands";
+import { HansonAdminClient } from "../../../src/cli/client";
+import { runInit } from "../../../src/cli/init";
 import { buildServicePlan, encodeServiceDefinition, installOsService } from "../../../src/cli/service";
 import { checkForUpdates, compareSemver, formatUpdateResult } from "../../../src/cli/update";
 import {
@@ -315,6 +317,61 @@ describe("hansonhub init --auto", () => {
     expect(codexText).toContain("[mcp_servers.other]");
     expect(codexText).toContain("[mcp_servers.hansonhub]");
     expect(codexText).toContain(`"--client", "${clientId}"`);
+  });
+});
+
+describe("first-run local vault setup", () => {
+  test.skipIf(process.platform === "win32")("detects without execution, skips unattended, and scaffolds only the selected provider", async () => {
+    const homeDir = createTempDir("hanson-init-vault-");
+    const bin = createTempDir("hanson-init-vault-bin-");
+    const marker = path.join(bin, "executed");
+    for (const name of ["infisical", "op", "bw", "keepassxc-cli"]) {
+      fs.writeFileSync(path.join(bin, name), `#!/bin/sh
+touch "${marker}"
+`, { mode: 0o700 });
+    }
+    const oldPath = process.env.PATH;
+    process.env.PATH = bin + path.delimiter + (oldPath ?? "");
+    try {
+      const store = new FakeStateStore();
+      const policy = new FakePolicyEvaluator(store);
+      const daemon = new DaemonServer({ homeDir, host: "127.0.0.1", port: 0, store,
+        policy, browser: new FakeBrowserRuntime(store, policy), env: { HANSONHUB_KEYCHAIN_MODE: "file" } });
+      await daemon.start();
+      activeDaemons.push(daemon);
+      const opened: string[] = [];
+      const configPath = path.join(homeDir, "credential-providers.json");
+      const options = { homeDir, userHome: homeDir, port: daemon.port, env: {}, openDashboard: true,
+        ensureDaemon: async () => false,
+        openBrowser: (url: string) => opened.push(url),
+        client: new HansonAdminClient({ homeDir, baseUrl: `http://127.0.0.1:${daemon.port}` }) };
+      const unattended = await runInit({ ...options, auto: true, chooseVault: async () => {
+        throw new Error("must not prompt in auto mode");
+      } });
+      expect(unattended.vaults?.filter(({ installed }) => installed)).toHaveLength(4);
+      expect(fs.existsSync(configPath)).toBe(false);
+
+      const chosen = await runInit({ ...options, auto: false, chooseVault: async (choices) => {
+        expect(choices.map(({ id }) => id)).toEqual(["1password", "bitwarden", "infisical", "keepassxc", "infisical-direct"]);
+        return 2;
+      } });
+      const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+      expect(Object.keys(config.providers)).toEqual(["bitwarden"]);
+      expect(config.logins).toEqual([]);
+      expect(chosen.vaults?.find(({ id }) => id === "bitwarden")?.verification).toBe("unverified");
+      expect(chosen.vaultSetup?.url).toContain("?vaultSetup=bitwarden#account");
+      expect(chosen.vaultSetup?.url).not.toContain("token");
+      expect(opened.at(-1)).toContain("vaultSetup=bitwarden");
+
+      const direct = await runInit({ ...options, auto: false, chooseVault: async (choices) => choices.length });
+      expect(direct.vaultSetup?.selected).toBe("infisical-direct");
+      expect(direct.vaultSetup?.scaffolded).toBe(false);
+      expect(JSON.parse(fs.readFileSync(configPath, "utf8"))).toEqual(config);
+      expect(fs.existsSync(marker)).toBe(false);
+    } finally {
+      if (oldPath === undefined) delete process.env.PATH;
+      else process.env.PATH = oldPath;
+    }
   });
 });
 

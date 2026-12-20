@@ -325,6 +325,19 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       p_node:node,p_revision:state.revision,p_controls:state.controls
     })});
   }
+  async sendVaultSetupEnvelope(nodeId: string, sealed: string): Promise<Record<string, unknown>> {
+    const token = this.session?.access_token;
+    if (!token) throw new Error("Sign in before setting up a device vault.");
+    const res = await fetch(`${this.cfg().relayUrl}/nodes/${encodeURIComponent(nodeId)}/vault-setup`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      cache: "no-store",
+      body: JSON.stringify({ sealed }),
+    });
+    if (!res.ok) throw new Error("The paired device did not accept the setup code.");
+    return await res.json() as Record<string, unknown>;
+  }
+
   async takeover(
     id: string,
     action: import("../types").TakeoverAction,
@@ -339,6 +352,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         remote: input.remote ?? true,
         confirm: input.confirm ?? true,
         ...(input.origin ? { origin: input.origin } : {}),
+          ...(input.handoffId ? { handoffId: input.handoffId } : {}),
       };
     } else if (action === "input") {
       payload = input.event ? (input.event as unknown as Record<string, unknown>) : undefined;

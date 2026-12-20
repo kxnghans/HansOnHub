@@ -206,6 +206,7 @@ export const RelayTakeoverActionSchema = z.enum([
   "challenges_list",
   "challenge_respond",
   "challenge_cancel",
+  "vault_setup",
 ]);
 export type RelayTakeoverAction = z.infer<typeof RelayTakeoverActionSchema>;
 

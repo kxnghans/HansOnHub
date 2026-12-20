@@ -5,6 +5,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { ElicitRequestSchema, type ElicitResult } from "@modelcontextprotocol/sdk/types.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { HansonError } from "../../../src/contracts/index.ts";
+import { MCP_RECOVERY_INSTRUCTIONS } from "../../../src/contracts/mcp-guidance";
 import { PolicyEvaluator } from "../../../src/core/policy.ts";
 import { SqliteStateStore } from "../../../src/core/store.ts";
 import { DaemonServer, startStdioMcpServer } from "../../../src/server/index.ts";
@@ -77,6 +79,62 @@ describe("Live MCP Streamable HTTP roundtrip against DaemonServer", () => {
     // Ensure raw invalid bearer token is never stored in audit logs.
     const auditSerialized = JSON.stringify(store.listAudit(50));
     expect(auditSerialized).not.toContain("invalid-token-value");
+  });
+
+  it("advertises recovery in initialize and emits bounded policy-aware hints over MCP", async () => {
+    const origin = "https://portal.example.test";
+    store.createProfile({ id: "work", name: "Work", userDataDir: path.join(homeDir, "work") });
+    const { client: created, token } = store.createClient("Recovery");
+    store.upsertPolicy({ clientId: created.id, profileId: "work", origin, readAllowed: true, interactMode: "approve" });
+    let mode: "ask" | "block" = "ask";
+    Object.assign(policy, { evaluateAgentSecretsSignIn: () => ({
+      mode, allowed: false, requiresApproval: mode === "ask", reasonCode: "TEST", origin,
+    }) });
+    Object.assign(browser, {
+      navigate: async () => ({ origin, url: origin, title: "demo", httpStatus: 200, authStatus: "needs_reauth" }),
+      readPage: async () => ({ origin, url: origin, title: "demo", text: "", accessibilitySnapshot: null,
+        authStatus: "needs_reauth", truncated: false }),
+      signInWithVault: async () => ({
+        status: "passkey_required", challenge_id: null, origin, summary: "Challenge",
+        next_action: "Wait", takeover_url: origin, available_auth_options: ["try_signing_in_another_way", "PII-marker"],
+      }),
+      interact: async () => { throw new HansonError("UNKNOWN_OUTCOME", "Reconcile first."); },
+    });
+    const client = new Client({ name: "recovery", version: "1.0.0" });
+    await client.connect(new StreamableHTTPClientTransport(mcpUrl, {
+      requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    }));
+    const call = async (name: string, args: Record<string, string>) =>
+      extractFirstTextJson(await client.callTool({ name, arguments: args }));
+    try {
+      expect(client.getInstructions()).toBe(MCP_RECOVERY_INSTRUCTIONS);
+      expect((await call("list_profiles", {})).nodeCapabilities).toEqual({
+        vaultsReady: false, supportsOtp: false, supportsTabManagement: false,
+        supportsDaemonLogs: true, supportsTakeover: false,
+      });
+      for (const [name, args] of [
+        ["navigate", { profileId: "work", url: origin }],
+        ["read_page", { profileId: "work" }],
+      ] as const) {
+        const result = await call(name, args);
+        expect(result.vaultHint).toEqual({ connected: false, providers: [], hasBoundLogin: false, folderKeyCount: 0 });
+        expect((result.recommended_next_steps as string[])[0]).toContain("list_vault_accounts");
+        expect((result.recommended_next_steps as string[]).length).toBeLessThanOrEqual(3);
+      }
+      const signIn = await call("sign_in", { profileId: "work", origin });
+      expect(signIn.available_auth_options).toEqual(["try_signing_in_another_way"]);
+      expect(JSON.stringify(signIn)).not.toContain("PII-marker");
+      expect((signIn.recommended_next_steps as string[])[0]).toContain("read_page");
+      const uncertain = await call("interact", { profileId: "work", type: "click", selector: "button" });
+      expect(uncertain.retry).toBe(false);
+      expect((uncertain.recommended_next_steps as string[])[0]).toContain("read_daemon_logs");
+      mode = "block";
+      expect((await call("read_page", { profileId: "work" })).recommended_next_steps).not.toEqual(
+        expect.arrayContaining([expect.stringContaining("list_vault_accounts")]),
+      );
+    } finally {
+      await client.close();
+    }
   });
 
   it("returns fixed daemon health without releasing unstructured provider logs", async () => {
