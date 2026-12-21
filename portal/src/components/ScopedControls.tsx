@@ -13,6 +13,7 @@ import type { KeepAwakeMode, RunInBackgroundMode } from "../../../src/contracts/
 import { resolveControls } from "../../../src/contracts/resolve-controls";
 import { ControlImpact } from "./ControlImpact";
 import { agentActionsPreset, writeAgentActions, type AgentActionsPreset } from "../utils/agent-actions";
+import { sanitizeControlsForDaemon, supportsExtendedControls } from "../utils/controls-compat";
 
 type PermissionBooleanKey =
   | "strictMode"
@@ -503,12 +504,12 @@ export function ScopedControls({
                   size="sm"
                   equalWidth
                   disabled={isProfileLocked}
-                  value={effective.internalPages}
+                  value="block"
                   onChange={setInternalPages}
                   options={[
                     { value: "block", label: "Block", tone: "deny" },
-                    { value: "ask", label: "Ask", tone: "approve" },
-                    { value: "allow", label: "Allow", tone: "allow" },
+                    { value: "ask", label: "Ask", tone: "approve", disabled: true, title: "Internal browser pages are blocked by the origin allowlist" },
+                    { value: "allow", label: "Allow", tone: "allow", disabled: true, title: "Internal browser pages are blocked by the origin allowlist" },
                   ]}
                 />
               </div>
@@ -634,12 +635,12 @@ export function ScopedControls({
                 size="sm"
                 equalWidth
                 disabled={isProfileLocked}
-                value={effective.securityConfig}
+                value={effective.securityConfig === "allow" ? "ask" : effective.securityConfig}
                 onChange={(value) => setAgentAction("securityConfig", value)}
                 options={[
                   { value: "block", label: "Block", tone: "deny" },
                   { value: "ask", label: "Ask", tone: "approve" },
-                  { value: "allow", label: "Allow", tone: "allow" },
+                  { value: "allow", label: "Allow", tone: "allow", disabled: true, title: "Security changes always require operator review" },
                 ]}
               />
             </div>
@@ -769,8 +770,16 @@ export function ScopedControls({
             void run(async () => {
               if (!adapter.saveControls) return;
               try {
-                for (const [machine, state] of Object.entries(next))
-                  await adapter.saveControls(machine, state);
+                for (const [machine, state] of Object.entries(next)) {
+                  const targetNode = nodes.find((n) => n.id === machine);
+                  const compatibleState = local || supportsExtendedControls(targetNode?.daemonVersion)
+                    ? state
+                    : {
+                        ...state,
+                        controls: sanitizeControlsForDaemon(state.controls, targetNode?.daemonVersion),
+                      };
+                  await adapter.saveControls(machine, compatibleState);
+                }
                 setMessage(local ? "Applied" : "");
               } finally {
                 setDraft(undefined);

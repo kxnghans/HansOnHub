@@ -1092,15 +1092,17 @@ export async function readPage(params: {
   );
   const includeSnapshot = options?.includeSnapshot ?? true;
 
-  const rawTitle = await retryOnContextDestroyed(targetPage, () => targetPage.title()).catch(
-    () => ""
+  // Wait for auth/SPA settlement FIRST so delayed-render push numbers or QR challenges are in DOM
+  // before we scan redactions, extract text, capture aria snapshots, or read titles/refs.
+  const { status: authStatus, advisory } = await observePageAuth(
+    targetPage,
+    options?.popupIndex === undefined ? tab.lastHttpStatus : null,
+    interceptor.getRecentBlocked(),
+    options?.popupIndex === undefined ? tab.softAuthRedirectUrl : undefined,
   );
 
-  // Collect secret field values AND tag/collect active auth challenge content (push numbers, QR payloads)
-  // so title, page text, accessibility snapshots, and refs are redacted BEFORE any truncation.
-  const redactionScan = await scanPageRedactions(targetPage);
+  let redactionScan = await scanPageRedactions(targetPage);
   const redactSecretValues = (text: string): string => applyPageRedactions(text, redactionScan);
-  const { value: title } = truncateText(redactSecretValues(rawTitle.trim()), MAX_TITLE_CHARS);
 
   // Redact secret field values AND challenge payloads inside the browser context BEFORE slicing
   // so partial URLs or push numbers never survive truncation.
@@ -1142,10 +1144,18 @@ export async function readPage(params: {
       )
     );
   let rawText = redactSecretValues(await extractText());
-  if (!rawText) {
-    await new Promise(resolve => setTimeout(resolve,250));
+  if (!rawText || EMPTY_SPA_SHELL_LOADING_PATTERN.test(rawText)) {
+    await new Promise(resolve => setTimeout(resolve, 250));
+    // Re-scan redactions after any delayed render wait before re-extracting text/title/snapshot/refs.
+    redactionScan = await scanPageRedactions(targetPage);
     rawText = redactSecretValues(await extractText());
   }
+
+  const rawTitle = await retryOnContextDestroyed(targetPage, () => targetPage.title()).catch(
+    () => ""
+  );
+  const { value: title } = truncateText(redactSecretValues(rawTitle.trim()), MAX_TITLE_CHARS);
+
   let accessibilitySnapshot: string | null = null;
   let snapshotTruncated = false;
 
@@ -1163,16 +1173,7 @@ export async function readPage(params: {
     snapshotTruncated = snapSlice.truncated;
   }
 
-  const { status: authStatus, advisory } = await observePageAuth(
-    targetPage,
-    options?.popupIndex === undefined ? tab.lastHttpStatus : null,
-    interceptor.getRecentBlocked(),
-    options?.popupIndex === undefined ? tab.softAuthRedirectUrl : undefined,
-  );
   const openPopups = await summarizeOpenPopups(tab);
-  // Auth detection waits for slow SPAs. Re-read an initial placeholder so a settled
-  // login form is never paired with stale blank text from before that wait.
-  if (!rawText || EMPTY_SPA_SHELL_LOADING_PATTERN.test(rawText)) rawText = redactSecretValues(await extractText());
   if (safeCanonicalOrigin(targetPage.url()) !== origin ||
       !policy.evaluateNavigation(clientId, profileId, targetPage.url()).allowed) {
     throw new HansonError("ORIGIN_NOT_ALLOWED", "Page origin changed during read");
@@ -1259,9 +1260,9 @@ export async function takeScreenshot(params: {
     DEFAULT_SCREENSHOT_MAX_BYTES
   );
 
-  // Tag any live QR or push-number challenge elements before capture so agent screenshots never expose them.
-  await page
-    .evaluate(
+  // Tag any live QR or push-number challenge elements before capture; fail closed if scanning fails.
+  try {
+    await page.evaluate(
       ({ qrSel, pushSel, pushTextSource }: { qrSel: string; pushSel: string; pushTextSource: string }) => {
         const isVisibleEl = (el: Element | null): el is HTMLElement => {
           if (!(el instanceof HTMLElement)) return false;
@@ -1298,8 +1299,13 @@ export async function takeScreenshot(params: {
         pushSel: PUSH_CHALLENGE_SELECTOR,
         pushTextSource: PUSH_CHALLENGE_TEXT_SOURCE,
       },
-    )
-    .catch(() => undefined);
+    );
+  } catch {
+    throw new HansonError(
+      "BROWSER_UNAVAILABLE",
+      "Could not verify challenge redaction before screenshot capture",
+    );
+  }
 
   // Always pass Playwright's native locator masks unconditionally on every capture (no check-then-capture race).
   const secretFieldMask = page.locator('[data-hansonhub-secret-field="1"]');

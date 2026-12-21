@@ -655,14 +655,20 @@ export class CloudSyncCoordinator {
       if (local.isProtected === true && (remote.autoLaunch || remote.stagingEnabled)) {
         continue;
       }
+      const nextName =
+        typeof remote.displayName === "string" && remote.displayName.trim().length > 0
+          ? remote.displayName.trim()
+          : local.name;
       const alreadyMatches =
         (local.autoLaunch === true) === remote.autoLaunch &&
-        (local.stagingEnabled === true) === remote.stagingEnabled;
+        (local.stagingEnabled === true) === remote.stagingEnabled &&
+        local.name === nextName;
       if (alreadyMatches) {
         continue;
       }
       try {
         this.store.updateProfile(local.id, {
+          ...(local.name !== nextName ? { name: nextName } : {}),
           autoLaunch: remote.autoLaunch,
           stagingEnabled: remote.stagingEnabled,
         });
