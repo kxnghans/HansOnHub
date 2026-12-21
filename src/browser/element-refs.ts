@@ -36,9 +36,7 @@ export async function snapshotRefs(
               el.getAttribute("placeholder") ||
               (el instanceof HTMLInputElement ? el.labels?.[0]?.textContent : el.textContent) ||
               ""
-            )
-              .trim()
-              .slice(0, 2048),
+            ).trim(),
           }))
           .catch(() => null),
       ),

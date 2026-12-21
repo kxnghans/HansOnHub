@@ -146,15 +146,31 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   }
 
   private readonly watchedChallengePages = new WeakSet<Page>();
-  private readonly pendingBreakerResets = new WeakMap<Page, Set<string>>();
+  private readonly pendingBreakerResets = new WeakMap<
+    Page,
+    Array<{ profileId: string; challengeOrigin: string; requestedOrigin?: string }>
+  >();
 
-  private rememberBreakerReset(page: Page, profileId: string, origin: string): void {
-    let set = this.pendingBreakerResets.get(page);
-    if (!set) {
-      set = new Set<string>();
-      this.pendingBreakerResets.set(page, set);
+  private rememberBreakerReset(
+    page: Page,
+    profileId: string,
+    challengeOrigin: string,
+    requestedOrigin?: string,
+  ): void {
+    let entries = this.pendingBreakerResets.get(page);
+    if (!entries) {
+      entries = [];
+      this.pendingBreakerResets.set(page, entries);
     }
-    set.add(`${profileId}::${origin}`);
+    const exists = entries.some(
+      (e) =>
+        e.profileId === profileId &&
+        e.challengeOrigin === challengeOrigin &&
+        e.requestedOrigin === requestedOrigin,
+    );
+    if (!exists) {
+      entries.push({ profileId, challengeOrigin, ...(requestedOrigin ? { requestedOrigin } : {}) });
+    }
   }
 
   private watchPageChallenges(page: Page): void {
@@ -173,10 +189,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           retired.kind === "qr_link" ||
           retired.kind === "qr_opaque"
         ) {
-          this.rememberBreakerReset(page, retired.profileId, retired.origin);
-          if (retired.requestedOrigin) {
-            this.rememberBreakerReset(page, retired.profileId, retired.requestedOrigin);
-          }
+          this.rememberBreakerReset(page, retired.profileId, retired.origin, retired.requestedOrigin);
         }
       });
     });
@@ -196,16 +209,25 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   private clearPassiveAndResetBreakers(profileId: string, origin: string, page: Page): void {
     const requestedOrigins = this.authChallenges.clearPassiveByOrigin(profileId, origin, getPageId(page));
     const pending = this.pendingBreakerResets.get(page);
-    if (pending && pending.size > 0) {
-      const prefix = `${profileId}::`;
-      for (const entry of [...pending]) {
-        if (entry.startsWith(prefix)) {
-          const rememberedOrigin = entry.slice(prefix.length);
-          this.signInBreaker.reset(profileId, rememberedOrigin);
-          this.keepAlive.markSignedIn(profileId, rememberedOrigin);
-          pending.delete(entry);
+    if (pending && pending.length > 0) {
+      const remaining: typeof pending = [];
+      for (const entry of pending) {
+        if (
+          entry.profileId === profileId &&
+          (entry.challengeOrigin === origin || entry.requestedOrigin === origin)
+        ) {
+          this.signInBreaker.reset(profileId, entry.challengeOrigin);
+          this.keepAlive.markSignedIn(profileId, entry.challengeOrigin);
+          if (entry.requestedOrigin) {
+            this.signInBreaker.reset(profileId, entry.requestedOrigin);
+            this.keepAlive.markSignedIn(profileId, entry.requestedOrigin);
+          }
+        } else {
+          remaining.push(entry);
         }
       }
+      if (remaining.length > 0) this.pendingBreakerResets.set(page, remaining);
+      else this.pendingBreakerResets.delete(page);
     }
     if (requestedOrigins.length > 0) {
       this.signInBreaker.reset(profileId, origin);

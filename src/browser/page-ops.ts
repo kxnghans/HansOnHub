@@ -394,7 +394,8 @@ async function summarizeOpenPopups(tab: OwnedClientTab): Promise<PopupTabSummary
     }
     const rawTitle = await popup.title().catch(() => "");
     const scan = await scanPageRedactions(popup).catch(() => null);
-    const cleanTitle = scan ? applyPageRedactions(rawTitle.trim(), scan) : rawTitle.trim().replace(/\botpauth:\/\/[^\s"'<>]+/gi, "[REDACTED_CHALLENGE]");
+    // Fail closed if redaction scan failed so challenge numbers or QR payloads never leak in popup titles.
+    const cleanTitle = scan ? applyPageRedactions(rawTitle.trim(), scan) : "";
     summaries.push({
       index,
       url,
@@ -1034,9 +1035,10 @@ export async function navigatePage(params: {
       });
     }
     const navRedactionScan = await scanPageRedactions(page).catch(() => null);
+    // Fail closed on redaction scan failure so unscanned challenge titles never leak to MCP clients.
     const cleanNavTitle = navRedactionScan
       ? applyPageRedactions(rawTitle.trim(), navRedactionScan)
-      : rawTitle.trim().replace(/\botpauth:\/\/[^\s"'<>]+/gi, "[REDACTED_CHALLENGE]");
+      : "";
     const { value: title } = truncateText(cleanNavTitle, MAX_TITLE_CHARS);
 
     if (auth.advisory?.signal_reason === "soft_auth_redirect" && page.url() === settledUrl) {
