@@ -208,13 +208,14 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
   private clearPassiveAndResetBreakers(profileId: string, origin: string, page: Page): void {
     const requestedOrigins = this.authChallenges.clearPassiveByOrigin(profileId, origin, getPageId(page));
+    const settledOrigin = !page.isClosed() ? this.policy.normalizeOrigin(page.url()) : null;
     const pending = this.pendingBreakerResets.get(page);
-    if (pending && pending.length > 0) {
+    if (pending && pending.length > 0 && settledOrigin) {
       const remaining: typeof pending = [];
       for (const entry of pending) {
         if (
           entry.profileId === profileId &&
-          (entry.challengeOrigin === origin || entry.requestedOrigin === origin)
+          (entry.challengeOrigin === settledOrigin || entry.requestedOrigin === settledOrigin)
         ) {
           this.signInBreaker.reset(profileId, entry.challengeOrigin);
           this.keepAlive.markSignedIn(profileId, entry.challengeOrigin);
@@ -229,7 +230,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       if (remaining.length > 0) this.pendingBreakerResets.set(page, remaining);
       else this.pendingBreakerResets.delete(page);
     }
-    if (requestedOrigins.length > 0) {
+    if (requestedOrigins.length > 0 && settledOrigin === origin) {
       this.signInBreaker.reset(profileId, origin);
       for (const reqOrigin of requestedOrigins) {
         this.signInBreaker.reset(profileId, reqOrigin);
