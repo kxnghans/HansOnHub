@@ -1062,7 +1062,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         const parsed = parseToolInput(RequestPolicyChangeInputSchema, args);
         const { profile } = assertProfileVisible(parsed.profileId);
         if (profile.isProtected) throw new HansonError("FORBIDDEN", "Protected profile");
-        const effControls = store.controls ? resolveControls(store.controls.read().controls, { profileId: profile.id, clientId }) : null;
+        const effControls = store.controls ? resolveControls(store.controls.read().controls, { profileId: profile.id, clientId, origin: parsed.origin }) : null;
         if (effControls?.securityConfig === "block") {
           throw new HansonError("FEATURE_DISABLED", "Security configuration requests are blocked for this scope.");
         }
@@ -1582,11 +1582,11 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       try {
         if (!advanced() || !homeDir) throw disabled("Local vault adapter proposals");
         const { profile } = assertProfileVisible(args.profileId, true);
-        const effControls = store.controls ? resolveControls(store.controls.read().controls, { profileId: profile.id, clientId }) : null;
+        const origin = parseCanonicalOrigin(args.origin);
+        const effControls = store.controls ? resolveControls(store.controls.read().controls, { profileId: profile.id, clientId, origin }) : null;
         if (effControls?.securityConfig === "block") {
           throw new HansonError("FEATURE_DISABLED", "Security configuration requests are blocked for this scope.");
         }
-        const origin = parseCanonicalOrigin(args.origin);
         const scope = { clientId, profileId: profile.id, origin };
         if (!allowedVaultPluginScope(store, policy, scope)) {
           throw new HansonError("FORBIDDEN", "Local adapter proposals are not permitted for this scope.");

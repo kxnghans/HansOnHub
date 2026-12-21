@@ -485,6 +485,10 @@ export class CloudSyncCoordinator {
         }
       }
 
+      // Reconcile cloud-updated profile display names unconditionally so remote renames
+      // never get overwritten by local SQLite uploads when desired controlState is active.
+      this.reconcileRemoteProfileNames(remoteProfileControls);
+
       // Reconcile cloud-updated profile controls (autoLaunch / stagingEnabled) and client controls
       // (scope_mode / monotonic revoked_at) before applying policies or pushing local metadata.
       const desired=accountState.controlState;
@@ -638,6 +642,40 @@ export class CloudSyncCoordinator {
       decision: "allow",
       reasonCode: remoteKeepAwake ? "CLOUD_KEEP_AWAKE_ENABLED" : "CLOUD_KEEP_AWAKE_DISABLED",
     });
+  }
+
+  /**
+   * Reconcile cloud-managed browser profile display names onto existing local profiles
+   * unconditionally, even when scoped `controlState` governs runtime/permission controls.
+   */
+  private reconcileRemoteProfileNames(controls: readonly CloudRemoteProfileControl[]): number {
+    let applied = 0;
+    for (const remote of controls) {
+      const local = this.store.getProfile(remote.profileId);
+      if (!local) {
+        continue;
+      }
+      const nextName =
+        typeof remote.displayName === "string" && remote.displayName.trim().length > 0
+          ? remote.displayName.trim()
+          : local.name;
+      if (local.name === nextName) {
+        continue;
+      }
+      try {
+        this.store.updateProfile(local.id, { name: nextName });
+        this.store.appendAudit({
+          profileId: local.id,
+          action: "cloud.profile_name.reconcile",
+          decision: "allow",
+          reasonCode: "CLOUD_PROFILE_NAME_SYNCED",
+        });
+        applied += 1;
+      } catch {
+        // Ignore concurrent profile updates or removals safely.
+      }
+    }
+    return applied;
   }
 
   /**

@@ -23,6 +23,13 @@ const beta15ScopeSchema = z
   })
   .strict();
 
+const beta15ClientScopeSchema = beta15ScopeSchema
+  .extend({
+    disabled: z.boolean().optional(),
+    enabled: z.boolean().optional(),
+  })
+  .strict();
+
 describe("Portal controls backward compatibility with v0.1.0-beta.15 daemons", () => {
   test("detects extended control support strictly for >= 0.1.0-beta.16 and stable >= 0.1.0", () => {
     expect(supportsExtendedControls("0.1.0-beta.15")).toBe(false);
@@ -34,7 +41,7 @@ describe("Portal controls backward compatibility with v0.1.0-beta.15 daemons", (
     expect(supportsExtendedControls("0.2.0")).toBe(true);
   });
 
-  test("strips post-beta.15 keys across hub, node, and profiles for beta.15 daemons while keeping compatible restrictions", () => {
+  test("strips post-beta.15 keys across hub, node, profiles, sites, and clients for beta.15 daemons", () => {
     const doc: Controls = {
       hub: {
         strictMode: true,
@@ -59,6 +66,20 @@ describe("Portal controls backward compatibility with v0.1.0-beta.15 daemons", (
           internalPages: "block",
         },
       },
+      sites: {
+        "https://example.com": {
+          write: false,
+          securityConfig: "block",
+          internalPages: "block",
+        },
+      },
+      clients: {
+        "claude-desktop": {
+          enabled: true,
+          systemManagement: "block",
+          agentActionsPreset: "block",
+        },
+      },
       advanced: [],
       grants: [],
     };
@@ -67,12 +88,18 @@ describe("Portal controls backward compatibility with v0.1.0-beta.15 daemons", (
     expect(() => beta15ScopeSchema.parse(sanitized.hub)).not.toThrow();
     expect(() => beta15ScopeSchema.parse(sanitized.node)).not.toThrow();
     expect(() => beta15ScopeSchema.parse(sanitized.profiles.work)).not.toThrow();
+    expect(() => beta15ScopeSchema.parse(sanitized.sites?.["https://example.com"])).not.toThrow();
+    expect(() => beta15ClientScopeSchema.parse(sanitized.clients?.["claude-desktop"])).not.toThrow();
     expect(sanitized.hub.strictMode).toBe(true);
     expect(sanitized.hub.allowAgentsToAddSites).toBe(false);
     expect(sanitized.hub.agentSecretsSignIn).toBe("block");
+    expect(sanitized.sites?.["https://example.com"]?.write).toBe(false);
+    expect(sanitized.clients?.["claude-desktop"]?.enabled).toBe(true);
 
     const preserved = sanitizeControlsForDaemon(doc, "0.1.0-beta.16");
     expect(preserved.hub.systemManagement).toBe("block");
     expect(preserved.hub.autoUpdate).toBe(true);
+    expect(preserved.sites?.["https://example.com"]?.securityConfig).toBe("block");
+    expect(preserved.clients?.["claude-desktop"]?.systemManagement).toBe("block");
   });
 });

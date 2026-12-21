@@ -41,16 +41,17 @@ export function supportsExtendedControls(daemonVersion?: string | null): boolean
   return false;
 }
 
-function stripPostBeta15Scope(scope: ScopeLayer): ScopeLayer {
+function stripPostBeta15Scope<T extends Record<string, unknown>>(scope: T): T {
   const next: Record<string, unknown> = { ...scope };
   for (const key of POST_BETA15_KEYS) {
     delete next[key];
   }
-  return next as ScopeLayer;
+  return next as T;
 }
 
 /**
  * Return a control document guaranteed to validate cleanly against the target daemon version.
+ * Sanitizes every scope layer (`hub`, `node`, `profiles`, `sites`, and `clients`).
  */
 export function sanitizeControlsForDaemon(
   controls: Controls,
@@ -63,10 +64,22 @@ export function sanitizeControlsForDaemon(
   for (const [profileId, layer] of Object.entries(controls.profiles)) {
     cleanProfiles[profileId] = stripPostBeta15Scope(layer);
   }
+  const cleanSites = controls.sites
+    ? Object.fromEntries(
+        Object.entries(controls.sites).map(([origin, layer]) => [origin, stripPostBeta15Scope(layer)]),
+      )
+    : undefined;
+  const cleanClients = controls.clients
+    ? Object.fromEntries(
+        Object.entries(controls.clients).map(([clientId, layer]) => [clientId, stripPostBeta15Scope(layer)]),
+      )
+    : undefined;
   return {
     ...controls,
     hub: stripPostBeta15Scope(controls.hub),
     node: stripPostBeta15Scope(controls.node),
     profiles: cleanProfiles,
+    ...(cleanSites ? { sites: cleanSites } : {}),
+    ...(cleanClients ? { clients: cleanClients } : {}),
   };
 }

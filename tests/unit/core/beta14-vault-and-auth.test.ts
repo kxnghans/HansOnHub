@@ -489,8 +489,8 @@ describe("beta.14 vault automation, IdP discovery, E2EE, and auth carryover", ()
       // Default systemManagement ("ask") requires explicit operator approval before restarting.
       await expect(
         runtime.restartProfileForClient("client-a", profile.id, { mode: "restart" }),
-      ).rejects.toThrow("Approve restarting or stopping this profile browser");
-      expect(runtime.listAuthChallenges().some((c) => c.kind === "auto_launch" && c.profileId === profile.id)).toBe(true);
+      ).rejects.toThrow("Approve restarting this browser profile");
+      expect(runtime.listAuthChallenges().some((c) => c.kind === "auto_launch" && c.profileId === profile.id && c.operation === "system:restart")).toBe(true);
     } finally {
       await runtime.detachAll();
       store.close();

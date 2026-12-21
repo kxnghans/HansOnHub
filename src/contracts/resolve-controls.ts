@@ -77,7 +77,7 @@ export const AGENT_ACTIONS_PRESET_CONFIGS: Readonly<
     allowAgentsToAddSites: true,
     agentSecretsSignIn: "allow",
     systemManagement: "allow",
-    securityConfig: "allow",
+    securityConfig: "ask",
   },
 };
 
