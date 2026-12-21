@@ -1082,23 +1082,44 @@ export async function readPage(params: {
     return out;
   };
 
-  // Redact secret field values inside the browser context BEFORE slicing so partial prefixes never leak.
+  // Redact secret field values AND challenge payloads inside the browser context BEFORE slicing
+  // so partial URLs or push numbers never survive truncation.
   const extractText = () =>
     retryOnContextDestroyed(targetPage, () =>
-      targetPage.evaluate((limit: number) => {
-        const secrets = Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))
-          .map((el) =>
-            el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : ""
-          )
-          .filter((v) => v.length >= 3);
-        let text = (document.body?.innerText ?? "").trim();
-        for (const secret of secrets) {
-          if (secret && text.includes(secret)) {
-            text = text.split(secret).join("[REDACTED]");
+      targetPage.evaluate(
+        ({ limit, qrPayloads, hasPush, pushNumbers }: { limit: number; qrPayloads: string[]; hasPush: boolean; pushNumbers: string[] }) => {
+          const secrets = Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))
+            .map((el) =>
+              el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : ""
+            )
+            .filter((v) => v.length >= 3);
+          let text = (document.body?.innerText ?? "").trim();
+          for (const secret of secrets) {
+            if (secret && text.includes(secret)) {
+              text = text.split(secret).join("[REDACTED]");
+            }
           }
-        }
-        return text.slice(0, limit + 1);
-      }, maxTextChars)
+          for (const payload of qrPayloads) {
+            if (payload && text.includes(payload)) {
+              text = text.split(payload).join("[REDACTED_CHALLENGE]");
+            }
+          }
+          text = text.replace(/\botpauth:\/\/[^\s"'<>]+/gi, "[REDACTED_CHALLENGE]");
+          if (hasPush && pushNumbers.length > 0) {
+            for (const num of pushNumbers) {
+              const escaped = num.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              text = text.replace(new RegExp(`(^|[\\s"'(:])${escaped}(?=$|[\\s"').,:;!?])`, "gm"), "$1[REDACTED_CHALLENGE]");
+            }
+          }
+          return text.slice(0, limit + 1);
+        },
+        {
+          limit: maxTextChars,
+          qrPayloads: redactionScan.qrPayloads,
+          hasPush: redactionScan.hasPush,
+          pushNumbers: redactionScan.pushNumbers,
+        },
+      )
     );
   let rawText = redactSecretValues(await extractText());
   if (!rawText) {
@@ -1142,13 +1163,20 @@ export async function readPage(params: {
     ? [...new Set(interceptor.getRecentBlocked().filter(isBlockedDependency).map((r) => r.resourceType))]
     : [];
 
+  const safeTitle = truncateText(redactSecretValues(title), MAX_TITLE_CHARS).value;
+  const rawRefs = await snapshotRefs(targetPage, url => policy.evaluateNavigation(clientId, profileId, url).allowed);
+  const safeRefs = rawRefs.map((ref) => ({
+    ...ref,
+    name: redactSecretValues(ref.name),
+  }));
+
   return {
     url: currentUrl,
     origin,
-    title,
+    title: safeTitle,
     authStatus,
     ...advisory,
-    refs: await snapshotRefs(targetPage, url => policy.evaluateNavigation(clientId, profileId, url).allowed),
+    refs: safeRefs,
     challengeDetected:
       authStatus === "needs_reauth" && advisory?.signal_reason === "auth_challenge_detected"
         ? true
@@ -1233,8 +1261,14 @@ export async function takeScreenshot(params: {
           new RegExp(pushTextSource, "i").test(bodyText);
         if (hasPush) {
           for (const el of pushEls) el.setAttribute("data-hansonhub-challenge-redact", "1");
-          for (const el of Array.from(document.querySelectorAll("samp,[data-challengetype] span,strong"))) {
-            if (isVisibleEl(el) && /^\d{1,3}$/.test((el.textContent ?? "").trim())) {
+          const pushPhraseRe = /(?:tap|enter|match|number)\s+(?:the\s+number\s+)?\d{1,3}\b/i;
+          for (const el of Array.from(document.querySelectorAll("samp,[data-challengetype] span,strong,b,p,div,span,h1,h2,h3,h4,li,td,label"))) {
+            if (!isVisibleEl(el)) continue;
+            const text = (el.textContent ?? "").trim();
+            if (!text || text.length > 160) continue;
+            if (/^\d{1,3}$/.test(text)) {
+              el.setAttribute("data-hansonhub-challenge-redact", "1");
+            } else if (pushPhraseRe.test(text) && el.children.length === 0) {
               el.setAttribute("data-hansonhub-challenge-redact", "1");
             }
           }

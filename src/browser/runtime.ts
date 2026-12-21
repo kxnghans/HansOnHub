@@ -156,22 +156,30 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     });
     page.on("framenavigated", (frame) => {
       if (frame !== page.mainFrame()) return;
-      const nextOrigin = this.policy.normalizeOrigin(frame.url());
-      this.authChallenges.invalidateByPage(pageId, nextOrigin);
+      this.authChallenges.invalidateByPage(pageId, frame.url());
     });
   }
 
   private resolveBoundChallengePage(tab: OwnedClientTab, pageId?: string): Page | null {
+    if (!pageId) return null;
     const candidates: Page[] = [tab.page, ...tab.interceptor.getAllowedPopups()];
-    if (!pageId) {
-      return !tab.page.isClosed() ? tab.page : null;
-    }
     for (const candidate of candidates) {
       if (!candidate.isClosed() && getPageId(candidate) === pageId) {
         return candidate;
       }
     }
     return null;
+  }
+
+  private clearPassiveAndResetBreakers(profileId: string, origin: string, page: Page): void {
+    const requestedOrigins = this.authChallenges.clearPassiveByOrigin(profileId, origin, getPageId(page));
+    if (requestedOrigins.length > 0) {
+      this.signInBreaker.reset(profileId, origin);
+      for (const reqOrigin of requestedOrigins) {
+        this.signInBreaker.reset(profileId, reqOrigin);
+        this.keepAlive.markSignedIn(profileId, reqOrigin);
+      }
+    }
   }
 
   private rememberTakeoverTarget(tab: OwnedClientTab, page: Page = tab.page): string | undefined {
@@ -579,14 +587,14 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
       if (result.authStatus === "authenticated") {
         this.keepAlive.markSignedIn(safeId, result.origin);
-        this.authChallenges.clearPassiveByOrigin(safeId, result.origin);
+        this.clearPassiveAndResetBreakers(safeId, result.origin, tab.page);
       } else if (result.signal_reason === "visible_login_form") {
         const recovered = await this.tryZeroTapLocalLogin(clientId, safeId, tab, result.origin, url);
         if (recovered) {
           const retried = await navigatePage({ tab, policy: this.policy, url });
           if (retried.authStatus === "authenticated") {
             this.keepAlive.markSignedIn(safeId, retried.origin);
-            this.authChallenges.clearPassiveByOrigin(safeId, retried.origin);
+            this.clearPassiveAndResetBreakers(safeId, retried.origin, tab.page);
           }
           return this.attachTakeoverTarget(retried, tab);
         }
@@ -627,7 +635,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
       if (result.authStatus === "authenticated") {
         this.keepAlive.markSignedIn(safeId, result.origin);
-        this.authChallenges.clearPassiveByOrigin(safeId, result.origin);
+        this.clearPassiveAndResetBreakers(safeId, result.origin, targetPage);
       } else if (options?.popupIndex === undefined && result.signal_reason === "visible_login_form" && !result.challengeDetected) {
         const recovered = await this.tryZeroTapLocalLogin(
           clientId,
@@ -641,7 +649,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           const refreshed = await readPage({ tab, policy: this.policy, options, onTargetPage });
           if (refreshed.authStatus === "authenticated") {
             this.keepAlive.markSignedIn(safeId, refreshed.origin);
-            this.authChallenges.clearPassiveByOrigin(safeId, refreshed.origin);
+            this.clearPassiveAndResetBreakers(safeId, refreshed.origin, targetPage);
           }
           return this.attachTakeoverTarget(refreshed, tab, targetPage);
         }
@@ -1494,12 +1502,15 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
 
       const pending = this.authChallenges.get(challengeId);
-      if (!pending || pending.kind !== "otp" || pending.clientId !== clientId || pending.profileId !== profileId || pending.origin !== origin) {
+      if (!pending || pending.kind !== "otp" || !pending.pageId || pending.clientId !== clientId || pending.profileId !== profileId || pending.origin !== origin) {
+        if (pending && !pending.pageId) {
+          this.authChallenges.cancel(challengeId);
+        }
         return {
           status: "blocked",
           challenge_id: null,
           origin,
-          summary: "OTP challenge is no longer valid for this client or origin.",
+          summary: "OTP challenge is no longer valid for this client, tab, or origin.",
           next_action: "Start a fresh sign-in or complete verification via Take Over.",
           takeover_url: this.buildTakeoverUrl(profileId, options?.dashboardBaseUrl),
         };

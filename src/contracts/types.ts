@@ -192,6 +192,8 @@ export interface DaemonState {
   startedAt: string;
   version: string;
   homeDir: string;
+  /** Per-boot non-secret identifier echoed by /api/health so CLI verifies ownership before sending admin tokens. */
+  instanceId?: string;
 }
 
 /** Persisted per-profile CDP endpoint metadata so daemon restarts can reattach to Chromium. */

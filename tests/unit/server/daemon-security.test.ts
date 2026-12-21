@@ -129,7 +129,10 @@ describe("DaemonServer security, loopback enforcement, and lifecycle", () => {
 
     const validHealth = await fetch(`${baseUrl}/api/health`);
     expect(validHealth.status).toBe(200);
-    expect(await validHealth.json()).toEqual({ ok: true, service: "hansonhub" });
+    const healthJson = await validHealth.json();
+    expect(healthJson).toMatchObject({ ok: true, service: "hansonhub" });
+    expect(typeof healthJson.instanceId).toBe("string");
+    expect(healthJson.instanceId.length).toBeGreaterThanOrEqual(16);
   });
 
   it("enforces admin auth, supports ?token= cookie bootstrap redirect, and serves dashboard with strict CSP", async () => {

@@ -102,6 +102,7 @@ const PolicyProposalDecisionInputSchema = z.object({
 export interface AdminApiOptions {
   homeDir: string;
   version: string;
+  instanceId?: string;
   getHost: () => string;
   getPort: () => number;
   getStartedAt: () => string;
@@ -305,7 +306,11 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
     try {
       // Minimal unauthenticated liveness check for CLI startup probing.
       if (pathname === "/api/health" && method === "GET") {
-        return jsonResponse({ ok: true, service: "hansonhub" });
+        return jsonResponse({
+          ok: true,
+          service: "hansonhub",
+          ...(options.instanceId ? { instanceId: options.instanceId } : {}),
+        });
       }
 
       // Guard all mutating requests against cross-origin and cross-port loopback CSRF.

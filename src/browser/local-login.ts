@@ -38,6 +38,14 @@ export const PUSH_CHALLENGE_TEXT_SOURCE =
 const pageIds = new WeakMap<Page, string>();
 
 /** Stable process-local identifier bound to a Playwright Page instance (zero memory retention). */
+function safePageUrl(page: Page, fallbackOrigin: string): string {
+  try {
+    return typeof page.url === "function" ? page.url() : fallbackOrigin;
+  } catch {
+    return fallbackOrigin;
+  }
+}
+
 export function getPageId(page: Page): string {
   let id = pageIds.get(page);
   if (!id) {
@@ -969,6 +977,8 @@ export interface AuthChallengeRecord {
   requestedOrigin?: string;
   /** Process-local Page identifier binding live challenges strictly to their originating tab/popup. */
   pageId?: string;
+  /** Exact URL where the challenge was observed so even same-origin navigation retires stale prompts. */
+  pageUrl?: string;
   kind: AuthChallengeKind;
   portalKind: PortalChallengeKind;
   accountHandle: string | null;
@@ -1037,6 +1047,7 @@ export class SignInChallengeRegistry {
     origin: string;
     requestedOrigin?: string;
     pageId?: string;
+    pageUrl?: string;
     kind: AuthChallengeKind;
     portalKind?: PortalChallengeKind;
     accountHandle?: string | null;
@@ -1074,6 +1085,7 @@ export class SignInChallengeRegistry {
         ) {
           existing.expiresAt = now + (params.ttlMs ?? DEFAULT_CHALLENGE_TTL_MS);
           if (params.requestedOrigin !== undefined) existing.requestedOrigin = params.requestedOrigin;
+          if (params.pageUrl !== undefined) existing.pageUrl = params.pageUrl;
           if (params.qrUrl !== undefined) existing.qrUrl = params.qrUrl;
           if (params.qrHost !== undefined) existing.qrHost = params.qrHost;
           if (params.qrVetted !== undefined) existing.qrVetted = params.qrVetted;
@@ -1092,6 +1104,7 @@ export class SignInChallengeRegistry {
       origin: params.origin,
       ...(params.requestedOrigin ? { requestedOrigin: params.requestedOrigin } : {}),
       ...(params.pageId ? { pageId: params.pageId } : {}),
+      ...(params.pageUrl ? { pageUrl: params.pageUrl } : {}),
       kind: params.kind,
       portalKind: params.portalKind ?? defaultPortalKindFor(params.kind),
       accountHandle: params.accountHandle ?? null,
@@ -1214,20 +1227,26 @@ export class SignInChallengeRegistry {
     return active;
   }
 
-  /** Clear active QR / push challenges for a profile+origin once authentication succeeds. */
-  public clearPassiveByOrigin(profileId: string, origin: string): number {
-    let count = 0;
-    for (const [id, rec] of this.challenges.entries()) {
+  /**
+   * Clear active QR / push challenges for a profile+origin once authentication succeeds.
+   * When `pageId` is supplied, only retires challenges bound to that exact page (or legacy unbound ones)
+   * so other tabs on the same origin keep their active prompts. Returns any distinct `requestedOrigin`
+   * values retired so callers can also reset redirected sign-in circuit breakers.
+   */
+  public clearPassiveByOrigin(profileId: string, origin: string, pageId?: string): string[] {
+    const requestedOrigins = new Set<string>();
+    for (const [id, rec] of [...this.challenges.entries()]) {
       if (
         rec.profileId === profileId &&
         rec.origin === origin &&
-        (rec.kind === "qr_link" || rec.kind === "qr_opaque" || rec.kind === "phone_push")
+        (rec.kind === "qr_link" || rec.kind === "qr_opaque" || rec.kind === "phone_push") &&
+        (!pageId || !rec.pageId || rec.pageId === pageId)
       ) {
+        if (rec.requestedOrigin) requestedOrigins.add(rec.requestedOrigin);
         this.retire(id, "consumed");
-        count += 1;
       }
     }
-    return count;
+    return [...requestedOrigins];
   }
 
   public findApproved(expected: {
@@ -1284,9 +1303,9 @@ export class SignInChallengeRegistry {
 
   /**
    * Invalidate live page-bound challenges when their owning tab closes or navigates
-   * away from the bound challenge origin.
+   * to a different URL (including same-origin post-auth redirects).
    */
-  public invalidateByPage(pageId: string, currentOrigin?: string | null): number {
+  public invalidateByPage(pageId: string, currentUrl?: string | null): number {
     let count = 0;
     for (const [id, rec] of [...this.challenges.entries()]) {
       if (rec.pageId !== pageId) continue;
@@ -1298,7 +1317,7 @@ export class SignInChallengeRegistry {
       ) {
         continue;
       }
-      if (currentOrigin && rec.origin === currentOrigin) continue;
+      if (currentUrl && rec.pageUrl && rec.pageUrl === currentUrl) continue;
       this.retire(id, "canceled");
       count += 1;
     }
@@ -1348,7 +1367,10 @@ export class SignInChallengeRegistry {
     if (expected.origin && rec.origin !== expected.origin) {
       return { ok: false, reason: "CHALLENGE_ORIGIN_MISMATCH" };
     }
-    if (rec.pageId && expected.pageId && rec.pageId !== expected.pageId) {
+    if (expected.pageId !== undefined && (!rec.pageId || rec.pageId !== expected.pageId)) {
+      return { ok: false, reason: "CHALLENGE_TAB_MISMATCH" };
+    }
+    if (rec.pageId && expected.pageId === undefined && expected.kind === "otp") {
       return { ok: false, reason: "CHALLENGE_TAB_MISMATCH" };
     }
     if (rec.kind !== expected.kind) {
@@ -1670,6 +1692,7 @@ export async function executeHeuristicSignIn(params: {
         profileId,
         origin: expectedOrigin,
         pageId,
+        pageUrl: page.url(),
         kind: isUrlQr ? "qr_link" : "qr_opaque",
         portalKind: isUrlQr ? "qr_link" : "qr_opaque",
         qrUrl: qrMeta.qr_payload_url,
@@ -1696,6 +1719,7 @@ export async function executeHeuristicSignIn(params: {
         profileId,
         origin: expectedOrigin,
         pageId,
+        pageUrl: page.url(),
         kind: "phone_push",
         portalKind: "phone_push",
         promptText: "Approve sign-in on your trusted device",
@@ -1752,6 +1776,8 @@ export async function executeHeuristicSignIn(params: {
       clientId,
       profileId,
       origin: expectedOrigin,
+      pageId,
+      pageUrl: page.url(),
       kind: "otp",
       portalKind: "otp",
       accountHandle: binding.descriptor.account_handle,
@@ -2106,6 +2132,7 @@ export async function executeHeuristicSignIn(params: {
         profileId,
         origin: expectedOrigin,
         pageId,
+        pageUrl: page.url(),
         kind: "otp",
         portalKind: "otp",
         accountHandle: binding.descriptor.account_handle,
@@ -2181,6 +2208,7 @@ export async function executeHeuristicSignIn(params: {
             origin: settledOrigin,
             requestedOrigin: expectedOrigin,
             pageId,
+            pageUrl: page.url(),
             kind: isUrlQr ? "qr_link" : "qr_opaque",
             portalKind: isUrlQr ? "qr_link" : "qr_opaque",
             qrUrl: qrMeta.qr_payload_url,
@@ -2208,6 +2236,7 @@ export async function executeHeuristicSignIn(params: {
             origin: settledOrigin,
             requestedOrigin: expectedOrigin,
             pageId,
+            pageUrl: page.url(),
             kind: "phone_push",
             portalKind: "phone_push",
             promptText: "Approve sign-in on your trusted device",
@@ -2230,6 +2259,7 @@ export async function executeHeuristicSignIn(params: {
             origin: settledOrigin,
             requestedOrigin: expectedOrigin,
             pageId,
+            pageUrl: page.url(),
             kind: "otp",
             portalKind: "otp",
             accountHandle: binding.descriptor.account_handle,
@@ -2729,6 +2759,7 @@ export async function detectAndSurfaceActiveChallenge(params: {
   const wall = await detectAuthWallHeuristics(page, expectedOrigin).catch(() => null);
   if (!wall || !wall.originMatches) return null;
   const pageId = getPageId(page);
+  const pageUrl = safePageUrl(page, expectedOrigin);
 
   if (wall.blocker === "qr_required") {
     if (wall.qrSuppressed) return null;
@@ -2741,6 +2772,7 @@ export async function detectAndSurfaceActiveChallenge(params: {
       origin: expectedOrigin,
       ...(requestedOrigin ? { requestedOrigin } : {}),
       pageId,
+      pageUrl,
       kind,
       portalKind: kind,
       qrUrl: qrMeta.qr_payload_url,
@@ -2758,6 +2790,7 @@ export async function detectAndSurfaceActiveChallenge(params: {
       origin: expectedOrigin,
       ...(requestedOrigin ? { requestedOrigin } : {}),
       pageId,
+      pageUrl,
       kind: "phone_push",
       portalKind: "phone_push",
       promptText: "Approve sign-in on your trusted device",
@@ -2773,6 +2806,7 @@ export async function detectAndSurfaceActiveChallenge(params: {
       origin: expectedOrigin,
       ...(requestedOrigin ? { requestedOrigin } : {}),
       pageId,
+      pageUrl,
       kind: "otp",
       portalKind: "otp",
       hint: new URL(expectedOrigin).host,

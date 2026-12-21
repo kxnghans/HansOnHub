@@ -349,7 +349,8 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     const cfg = this.cfg();
     const callbackUrl = `http://127.0.0.1:${input.port}/callback`;
 
-    // Verify the local CLI callback listener is alive and matches state before rotating credentials.
+    // Verify the local CLI callback listener is alive and returns a recognized CLI readiness/validation payload
+    // before rotating pairing credentials.
     let probeRes: Response;
     try {
       probeRes = await fetch(callbackUrl, {
@@ -368,9 +369,17 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     if (probeRes.status === 403 || probeRes.status === 409) {
       throw new Error("Local CLI login session expired or mismatched. Re-run `hansonhub login`.");
     }
-    // 200 confirms probe support; 400 from older CLIs still proves Origin + state matched without rotating.
-    if (!probeRes.ok && probeRes.status !== 400) {
-      throw new Error("Local CLI listener rejected pairing preflight. Re-run `hansonhub login`.");
+    const probeJson = (await probeRes.json().catch(() => null)) as
+      | { ok?: unknown; ready?: unknown; error?: { code?: unknown; message?: unknown } }
+      | null;
+    const isNewCliReady = probeRes.status === 200 && probeJson?.ok === true && probeJson?.ready === true;
+    const isLegacyCliReady =
+      probeRes.status === 400 &&
+      probeJson?.error?.code === "VALIDATION_ERROR" &&
+      typeof probeJson?.error?.message === "string" &&
+      probeJson.error.message.includes("pairingToken");
+    if (!isNewCliReady && !isLegacyCliReady) {
+      throw new Error("Local CLI listener did not confirm pairing readiness. Re-run `hansonhub login`.");
     }
 
     const issued = await this.supa<{ node_id?: string; pairing_token?: string }>(

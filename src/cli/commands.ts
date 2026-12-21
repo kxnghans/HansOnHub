@@ -461,8 +461,16 @@ async function ensureDaemonRunning(params: {
 }
 
 async function verifyDaemonHome(client: HansonAdminClient, port: number, homeDir: string): Promise<void> {
-  if (readRunningDaemonPortSafe(homeDir) !== port) {
-    throw new HansonError("INTERNAL_ERROR", "A HansOnHub daemon responded on this port without a matching home. No service was started.");
+  const state = readRunningDaemonStateSafe(homeDir);
+  if (!state || state.port !== port) {
+    throw new HansonError("INTERNAL_ERROR", "A HansOnHub daemon responded on this port without a matching live home. No credentials were sent.");
+  }
+  const health = await client.health();
+  if (!health?.ok || health.service !== "hansonhub") {
+    throw new HansonError("INTERNAL_ERROR", "Service on this port is not a verified HansOnHub daemon. No credentials were sent.");
+  }
+  if (state.instanceId && health.instanceId !== state.instanceId) {
+    throw new HansonError("INTERNAL_ERROR", "Daemon instance mismatch on this port. Refusing to send admin credentials.");
   }
   await client.status(); // Authenticated with this home's local admin token.
 }
@@ -603,27 +611,48 @@ function readAdminTokenSafe(homeDir: string): string | null {
   return token.length > 0 ? token : null;
 }
 
-/**
- * Read the bound loopback port from daemon.json when a daemon is active so `hansonhub mcp`
- * generates accurate dashboard approval URLs without requiring `--port`.
- */
-function readRunningDaemonPortSafe(homeDir: string): number | null {
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+function readRunningDaemonStateSafe(homeDir: string): { pid: number; port: number; instanceId?: string } | null {
   const statePath = getDaemonStatePath(homeDir);
   if (!fs.existsSync(statePath)) {
     return null;
   }
   try {
     const parsed = JSON.parse(fs.readFileSync(statePath, "utf8")) as unknown;
-    if (typeof parsed === "object" && parsed !== null && "port" in parsed) {
-      const port = (parsed as { port?: unknown }).port;
-      if (typeof port === "number" && Number.isInteger(port) && port >= 1 && port <= 65535) {
-        return port;
-      }
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const rec = parsed as { pid?: unknown; port?: unknown; instanceId?: unknown };
+    const port = rec.port;
+    const pid = rec.pid;
+    if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535) {
+      return null;
     }
+    if (typeof pid !== "number" || !isPidAlive(pid)) {
+      return null;
+    }
+    const instanceId = typeof rec.instanceId === "string" && rec.instanceId.trim().length > 0
+      ? rec.instanceId.trim()
+      : undefined;
+    return { pid, port, ...(instanceId ? { instanceId } : {}) };
   } catch {
     return null;
   }
-  return null;
+}
+
+/**
+ * Read the bound loopback port from daemon.json when a live daemon is active so `hansonhub mcp`
+ * generates accurate dashboard approval URLs without requiring `--port`.
+ */
+function readRunningDaemonPortSafe(homeDir: string): number | null {
+  return readRunningDaemonStateSafe(homeDir)?.port ?? null;
 }
 
 /**

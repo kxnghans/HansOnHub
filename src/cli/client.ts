@@ -52,6 +52,7 @@ export interface HealthResponse {
   ok: boolean;
   service: string;
   version?: string;
+  instanceId?: string;
 }
 
 export interface DaemonStatusApiResponse extends DaemonStatusResponse {

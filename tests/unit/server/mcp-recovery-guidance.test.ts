@@ -245,10 +245,20 @@ describe("privacy-safe MCP recovery guidance", () => {
       }),
     ).toEqual({ ok: false, reason: "CHALLENGE_TAB_MISMATCH" });
 
-    // Navigating pageA away invalidates chA1 without affecting pageB's chB
-    expect(registry.invalidateByPage(getPageId(pageA), "https://other.example.com")).toBe(1);
+    // Navigating pageA to another URL even on the same origin invalidates chA1 without affecting pageB's chB
+    expect(registry.invalidateByPage(getPageId(pageA), "https://login.example.com/dashboard")).toBe(1);
     expect(registry.get(chA1!.id)).toBeNull();
     expect(registry.get(chB!.id)).not.toBeNull();
+
+    // Missing pageId on OTP consume is rejected strictly
+    expect(
+      registry.consume(chB!.id, {
+        clientId: "cli_1",
+        profileId: "mac",
+        origin: "https://login.example.com",
+        kind: "otp",
+      }),
+    ).toEqual({ ok: false, reason: "CHALLENGE_TAB_MISMATCH" });
   });
 
   it("rejects plaintext HTTP origins for OTP surfacing and submission", async () => {

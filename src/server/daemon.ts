@@ -151,6 +151,8 @@ export class DaemonServer implements IDaemonServer {
   public readonly adminToken: string;
   // Regenerated per daemon process so a leaked dashboard cookie dies with the daemon.
   private readonly dashboardSessionSecret = crypto.randomBytes(32).toString("hex");
+  // Non-secret per-boot ID persisted to 0600 daemon.json and echoed on /api/health.
+  private readonly instanceId = crypto.randomBytes(16).toString("hex");
 
   private readonly configuredPort: number;
   private readonly store: IStateStore;
@@ -653,6 +655,7 @@ export class DaemonServer implements IDaemonServer {
     this.adminHandler = createAdminApiHandler({
       homeDir: this.homeDir,
       version: this.version,
+      instanceId: this.instanceId,
       getHost: () => this.host,
       getPort: () => this.boundPort,
       getStartedAt: () => this.startedAt ?? new Date().toISOString(),
@@ -752,6 +755,7 @@ export class DaemonServer implements IDaemonServer {
       startedAt: this.startedAt,
       version: this.version,
       homeDir: this.homeDir,
+      instanceId: this.instanceId,
     });
   }
 
