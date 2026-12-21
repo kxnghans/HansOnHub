@@ -337,6 +337,54 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     if (!res.ok) throw new Error("The paired device did not accept the setup code.");
     return await res.json() as Record<string, unknown>;
   }
+  async pairCliDevice(input: {
+    port: number;
+    state: string;
+    nodeId: string;
+    name: string;
+    platform: string;
+  }): Promise<{ nodeId: string }> {
+    const token = this.session?.access_token;
+    if (!token) throw new Error("Sign in to pair this computer.");
+    const cfg = this.cfg();
+    const issued = await this.supa<{ node_id?: string; pairing_token?: string }>(
+      "/rest/v1/rpc/issue_node_pairing_token",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          p_node_id: input.nodeId,
+          p_name: input.name,
+          p_platform: input.platform,
+          p_daemon_version: __HANSONHUB_VERSION__ ?? "0.1.0",
+          p_ttl_hours: 720,
+        }),
+      }
+    );
+    const pairingToken = typeof issued?.pairing_token === "string" ? issued.pairing_token : "";
+    const resolvedNodeId = typeof issued?.node_id === "string" && issued.node_id ? issued.node_id : input.nodeId;
+    if (!pairingToken) {
+      throw new Error("Pairing RPC did not return a pairing token.");
+    }
+    const callbackRes = await fetch(`http://127.0.0.1:${input.port}/callback`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      cache: "no-store",
+      body: JSON.stringify({
+        state: input.state,
+        nodeId: resolvedNodeId,
+        pairingToken,
+        relayUrl: cfg.relayUrl,
+        supabaseUrl: cfg.url,
+        supabaseAnonKey: cfg.publishableKey,
+        accessToken: null,
+        cloudEnv: this.env === "qa" ? "qa" : "production",
+      }),
+    });
+    if (!callbackRes.ok) {
+      throw new Error("Local CLI callback failed. Re-run `hansonhub login` if the listener timed out.");
+    }
+    return { nodeId: resolvedNodeId };
+  }
 
   async takeover(
     id: string,

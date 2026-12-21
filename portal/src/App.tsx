@@ -37,8 +37,14 @@ import {
   type WorkspaceJumpTarget,
 } from "./utils/workspace";
 import { BurgerMenu } from "./components/BurgerMenu";
+import { CliPairingModal } from "./components/CliPairingModal";
 import { PortalIcon } from "./components/Icons";
 import { ConnectClientModal } from "./components/Modals";
+import {
+  clearPendingCliPairing,
+  loadPendingCliPairing,
+  type CliPairingParams,
+} from "./utils/cli-pairing";
 import { parseTakeoverFocus } from "./utils/takeover-target";
 import { PortalHeader } from "./components/PortalHeader";
 import { PortalSearchModal } from "./components/PortalSearchModal";
@@ -187,6 +193,9 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
   const [authError, setAuthError] = useState<string | null>(null);
   const [signingIn, setSigningIn] = useState(false);
   const [setupWizardOpen, setSetupWizardOpen] = useState(false);
+  const [cliPairing, setCliPairing] = useState<CliPairingParams | null>(() =>
+    adapter.mode === "cloud" ? loadPendingCliPairing() : null
+  );
   const wizardCheckedAccountRef = useRef<string | null>(null);
 
   const markSetupWizardSeen = useCallback((accountId: string | null) => {
@@ -1619,7 +1628,24 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
         }
       />
 
-      {setupWizardOpen && !connectModalOpen && (
+      {cliPairing && adapter.mode === "cloud" && adapter.pairCliDevice && !snapshot.auth.requiresSignIn && (
+        <CliPairingModal
+          params={cliPairing}
+          onPair={async (input) => {
+            const res = await adapter.pairCliDevice!(input);
+            clearPendingCliPairing();
+            await refresh(true);
+            showToast({ message: `Paired ${res.nodeId}`, tone: "good" });
+            return res;
+          }}
+          onClose={() => {
+            clearPendingCliPairing();
+            setCliPairing(null);
+          }}
+        />
+      )}
+
+      {setupWizardOpen && !connectModalOpen && !cliPairing && (
         <SetupWizardModal
           adapter={adapter}
           snapshot={snapshot}

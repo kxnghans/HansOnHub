@@ -464,6 +464,13 @@ export interface PortalAdapter {
   ): Promise<void>;
   createVaultSetupTicket?(purpose: "connect" | "bind"): Promise<unknown>;
   sendVaultSetupEnvelope?(nodeId: string, sealed: string): Promise<Record<string, unknown>>;
+  pairCliDevice?(input: {
+    port: number;
+    state: string;
+    nodeId: string;
+    name: string;
+    platform: string;
+  }): Promise<{ nodeId: string }>;
   listVaultKeys?(): Promise<PortalVaultKeySummary[]>;
   bindVaultKey?(input: {
     profileId: string;

@@ -1834,8 +1834,15 @@ export async function executeHeuristicSignIn(params: {
     if (!passVisible) {
       const step1Post = await detectAuthWallHeuristics(page, expectedOrigin).catch(() => null);
       if (step1Post?.originMatches) {
+        const hasAlternatives = Boolean(step1Post.availableAuthOptions?.length);
         const step1Blocker = buildBlockerOutcome(step1Post);
-        if (step1Blocker) return step1Blocker;
+        if (step1Blocker) {
+          if (step1Blocker.status === "passkey_required" && hasAlternatives) {
+            // No password was submitted yet; allow one follow-up sign_in after switching to a password fallback.
+            circuitBreaker.reset(profileId, expectedOrigin);
+          }
+          return step1Blocker;
+        }
         if (step1Post.hasHeadlessRejection) {
           // No password was submitted; clear the 1-try reservation so an automatic headed step-up can run once.
           circuitBreaker.reset(profileId, expectedOrigin);
@@ -1848,6 +1855,10 @@ export async function executeHeuristicSignIn(params: {
             takeover_url: takeoverUrl,
             headless_rejected: true,
           };
+        }
+        if (hasAlternatives) {
+          // No password was submitted yet; allow one follow-up sign_in after switching to a password fallback.
+          circuitBreaker.reset(profileId, expectedOrigin);
         }
       }
       return {
