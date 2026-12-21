@@ -153,6 +153,7 @@ function buildCorsHeaders(allowedOrigin: string): Record<string, string> {
     "Access-Control-Allow-Origin": allowedOrigin,
     "Access-Control-Allow-Methods": "POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Allow-Private-Network": "true",
     "Access-Control-Max-Age": "60",
     Vary: "Origin",
     "Cache-Control": "no-store",
