@@ -289,6 +289,8 @@ export type PortalLiveChallenge =
       nodeName: string;
       browserName: string;
       profileName: string;
+      promptText?: string;
+      operation?: string;
     });
 
 export interface ChallengeResponsePayload {

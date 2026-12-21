@@ -10,7 +10,9 @@ export async function snapshotRefs(
   page: Page,
   allowed: (url: string) => boolean,
   sanitize?: (text: string) => string,
+  options?: { maxNameChars?: number },
 ) {
+  const maxNameChars = options?.maxNameChars ?? 100;
   const previous = snapshots.get(page);
   if (previous) for (const { handle } of previous.values()) void handle.dispose().catch(() => {});
   const entries = new Map<string, Entry>();
@@ -49,7 +51,7 @@ export async function snapshotRefs(
       }
       const ref = "@e" + ++sequence;
       entries.set(ref, { handle, frame, url });
-      const cleanName = (sanitize ? sanitize(label.name) : label.name).slice(0, 100);
+      const cleanName = (sanitize ? sanitize(label.name) : label.name).slice(0, maxNameChars);
       refs.push({ ref, role: label.role, name: cleanName });
     });
     if (refs.length === 60) break;

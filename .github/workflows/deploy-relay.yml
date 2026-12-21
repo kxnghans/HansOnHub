@@ -37,13 +37,22 @@ jobs:
       - name: Run relay unit tests
         run: bun test tests/unit/relay
 
+      - name: Verify allowed deployment ref
+        run: |
+          if [ "${{ github.ref }}" != "refs/heads/qa" ] && [ "${{ github.ref }}" != "refs/heads/main" ]; then
+            echo "Ref '${{ github.ref }}' is not permitted for Relay deployment. Only 'qa' and 'main' are allowed." >&2
+            exit 1
+          fi
+
       - name: Dry-run wrangler bundle
         working-directory: relay
         run: |
           if [ "${{ github.ref }}" = "refs/heads/qa" ]; then
             bunx wrangler deploy --env qa --dry-run --outdir .wrangler/dry-run
-          else
+          elif [ "${{ github.ref }}" = "refs/heads/main" ]; then
             bunx wrangler deploy --dry-run --outdir .wrangler/dry-run
+          else
+            exit 1
           fi
 
       - name: Deploy Worker + SQLite Durable Objects to Cloudflare
@@ -54,6 +63,8 @@ jobs:
         run: |
           if [ "${{ github.ref }}" = "refs/heads/qa" ]; then
             bunx wrangler deploy --env qa
-          else
+          elif [ "${{ github.ref }}" = "refs/heads/main" ]; then
             bunx wrangler deploy
+          else
+            exit 1
           fi

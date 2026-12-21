@@ -1254,15 +1254,18 @@ export class SignInChallengeRegistry {
     profileId: string;
     kind: AuthChallengeKind;
     origin?: string;
+    expectedHandle?: string | null;
   }): AuthChallengeRecord | null {
     this.pruneExpired();
     for (const rec of this.challenges.values()) {
+      const boundHandle = rec.selectedHandle ?? rec.accountHandle;
       if (
         rec.status === "approved" &&
         rec.clientId === expected.clientId &&
         rec.profileId === expected.profileId &&
         rec.kind === expected.kind &&
-        (!expected.origin || rec.origin === expected.origin)
+        (!expected.origin || rec.origin === expected.origin) &&
+        (expected.expectedHandle === undefined || boundHandle === expected.expectedHandle)
       ) {
         return { ...rec };
       }
@@ -1387,13 +1390,19 @@ export class SignInChallengeRegistry {
     }
     const boundHandle = rec.selectedHandle ?? rec.accountHandle;
     if (expected.expectedHandle) {
-      const allowedHandles = rec.selectedHandles?.length
-        ? rec.selectedHandles
-        : boundHandle
-          ? [boundHandle]
-          : [];
-      if (allowedHandles.length > 0 && !allowedHandles.includes(expected.expectedHandle)) {
-        return { ok: false, reason: "CHALLENGE_HANDLE_MISMATCH" };
+      if (expected.kind === "auto_launch") {
+        if (!boundHandle || boundHandle !== expected.expectedHandle) {
+          return { ok: false, reason: "CHALLENGE_HANDLE_MISMATCH" };
+        }
+      } else {
+        const allowedHandles = rec.selectedHandles?.length
+          ? rec.selectedHandles
+          : boundHandle
+            ? [boundHandle]
+            : [];
+        if (allowedHandles.length > 0 && !allowedHandles.includes(expected.expectedHandle)) {
+          return { ok: false, reason: "CHALLENGE_HANDLE_MISMATCH" };
+        }
       }
     }
     if (rec.bindingFingerprint && expected.expectedFingerprint !== rec.bindingFingerprint) {

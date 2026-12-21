@@ -283,76 +283,365 @@ interface PageRedactionScan {
   hasPush: boolean;
 }
 
-async function scanPageRedactions(page: Page): Promise<PageRedactionScan> {
-  return retryOnContextDestroyed(page, () =>
-    page.evaluate(
-      ({ qrSel, pushSel, pushTextSource }: { qrSel: string; pushSel: string; pushTextSource: string }) => {
-        const isVisibleEl = (el: Element | null): el is HTMLElement => {
-          if (!(el instanceof HTMLElement)) return false;
-          if (!el.getClientRects().length) return false;
-          const style = getComputedStyle(el);
-          return style.visibility !== "hidden" && style.display !== "none";
-        };
-        const secrets = Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))
-          .map((el) =>
-            el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : ""
-          )
-          .filter((v) => v.length >= 3);
+const EMPTY_REDACTION_SCAN: PageRedactionScan = {
+  secrets: [],
+  qrPayloads: [],
+  pushNumbers: [],
+  hasPush: false,
+};
 
-        const qrPayloads: string[] = [];
-        for (const el of Array.from(document.querySelectorAll(qrSel))) {
-          if (!isVisibleEl(el)) continue;
-          el.setAttribute("data-hansonhub-challenge-redact", "1");
-          const raw =
-            el.getAttribute("data-qr-url") ||
-            el.getAttribute("data-qr-payload") ||
-            el.closest("a")?.getAttribute("href") ||
-            "";
-          if (raw && raw.length >= 4) qrPayloads.push(raw);
-        }
+function mergeRedactionScans(a: PageRedactionScan, b: PageRedactionScan): PageRedactionScan {
+  return {
+    secrets: [...new Set([...a.secrets, ...b.secrets])],
+    qrPayloads: [...new Set([...a.qrPayloads, ...b.qrPayloads])],
+    pushNumbers: [...new Set([...a.pushNumbers, ...b.pushNumbers])],
+    hasPush: a.hasPush || b.hasPush,
+  };
+}
 
-        const bodyText = (document.body?.innerText ?? "").slice(0, 4000);
-        const pushEl = Array.from(document.querySelectorAll(pushSel)).find(isVisibleEl);
-        const hasPush =
-          Boolean(pushEl) ||
-          /\/challenge\/dp\b/i.test(document.location.pathname) ||
-          new RegExp(pushTextSource, "i").test(bodyText);
-        const pushNumbers: string[] = [];
-        if (hasPush) {
-          if (pushEl) {
-            pushEl.setAttribute("data-hansonhub-challenge-redact", "1");
-            const attrNum =
-              pushEl.getAttribute("data-push-number") ?? pushEl.getAttribute("data-challenge-number");
-            if (attrNum && /^\d{1,4}$/.test(attrNum.trim())) pushNumbers.push(attrNum.trim());
-          }
-          for (const el of Array.from(document.querySelectorAll("samp,[data-challengetype] span,strong"))) {
-            if (!isVisibleEl(el)) continue;
-            const t = (el.textContent ?? "").trim();
-            if (/^\d{1,3}$/.test(t)) {
-              el.setAttribute("data-hansonhub-challenge-redact", "1");
-              pushNumbers.push(t);
-            }
-          }
-          const matchNum =
-            /(?:tap|enter|match|number)\s+(?:the\s+number\s+)?(\d{1,3})\b/i.exec(bodyText) ??
-            /\n(\d{1,3})\n\s*check\s+your\s+(?:device|phone)/i.exec(bodyText);
-          if (matchNum?.[1]) pushNumbers.push(matchNum[1]);
-        }
-
-        return {
-          secrets,
-          qrPayloads: [...new Set(qrPayloads)],
-          pushNumbers: [...new Set(pushNumbers)],
-          hasPush,
-        };
-      },
-      {
-        qrSel: QR_CHALLENGE_SELECTOR,
-        pushSel: PUSH_CHALLENGE_SELECTOR,
-        pushTextSource: PUSH_CHALLENGE_TEXT_SOURCE,
-      },
+function scanDocumentInContext({
+  qrSel,
+  pushSel,
+  pushTextSource,
+}: {
+  qrSel: string;
+  pushSel: string;
+  pushTextSource: string;
+}): PageRedactionScan {
+  const isVisibleEl = (el: Element | null): el is HTMLElement => {
+    if (!(el instanceof HTMLElement)) return false;
+    if (!el.getClientRects().length) return false;
+    const style = getComputedStyle(el);
+    return style.visibility !== "hidden" && style.display !== "none";
+  };
+  const secrets = Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))
+    .map((el) =>
+      el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : ""
     )
+    .filter((v) => v.length >= 3);
+
+  const qrPayloads: string[] = [];
+  for (const el of Array.from(document.querySelectorAll(qrSel))) {
+    if (!isVisibleEl(el)) continue;
+    el.setAttribute("data-hansonhub-challenge-redact", "1");
+    const raw =
+      el.getAttribute("data-qr-url") ||
+      el.getAttribute("data-qr-payload") ||
+      el.closest("a")?.getAttribute("href") ||
+      "";
+    if (raw && raw.length >= 4) qrPayloads.push(raw);
+  }
+
+  const bodyText = (document.body?.innerText ?? "").slice(0, 4000);
+  const pushEls = Array.from(document.querySelectorAll(pushSel)).filter(isVisibleEl);
+  const hasPush =
+    pushEls.length > 0 ||
+    /\/challenge\/dp\b/i.test(document.location.pathname) ||
+    new RegExp(pushTextSource, "i").test(bodyText);
+  const pushNumbers: string[] = [];
+  if (hasPush) {
+    for (const pushEl of pushEls) {
+      pushEl.setAttribute("data-hansonhub-challenge-redact", "1");
+      const attrNum =
+        pushEl.getAttribute("data-push-number") ?? pushEl.getAttribute("data-challenge-number");
+      if (attrNum && /^\d{1,4}$/.test(attrNum.trim())) pushNumbers.push(attrNum.trim());
+      const pushElText = (pushEl.textContent ?? "").trim();
+      const pushElBracketed = /^[[\](){}<>"']?(\d{1,3})[[\](){}<>"']?$/.exec(pushElText);
+      if (pushElBracketed?.[1]) pushNumbers.push(pushElBracketed[1]);
+    }
+    for (const el of Array.from(document.querySelectorAll("samp,[data-challengetype] span,strong"))) {
+      if (!isVisibleEl(el)) continue;
+      const t = (el.textContent ?? "").trim();
+      const bracketed = /^[[\](){}<>"']?(\d{1,3})[[\](){}<>"']?$/.exec(t);
+      if (bracketed?.[1]) {
+        el.setAttribute("data-hansonhub-challenge-redact", "1");
+        pushNumbers.push(bracketed[1]);
+      }
+    }
+    const matchNum =
+      /(?:tap|enter|match|number)\s+(?:the\s+number\s+)?[[\](){}<>"']?(\d{1,3})\b/i.exec(bodyText) ??
+      /\n[[\](){}<>"']?(\d{1,3})[[\](){}<>"']?\n\s*check\s+your\s+(?:device|phone)/i.exec(bodyText);
+    if (matchNum?.[1]) pushNumbers.push(matchNum[1]);
+  }
+
+  return {
+    secrets,
+    qrPayloads: [...new Set(qrPayloads)],
+    pushNumbers: [...new Set(pushNumbers)],
+    hasPush,
+  };
+}
+
+function listScannableChildFrames(page: Page, allowed?: (url: string) => boolean) {
+  const frames = typeof page.frames === "function" ? page.frames().slice(0, 12) : [];
+  const mainFrame = typeof page.mainFrame === "function" ? page.mainFrame() : frames[0];
+  const pageOrigin = safeCanonicalOrigin(page.url());
+  return frames.filter((frame) => {
+    if (!frame || frame === mainFrame) return false;
+    if (typeof frame.isDetached === "function" && frame.isDetached()) return false;
+    if (typeof frame.evaluate !== "function") return false;
+    const frameUrl = typeof frame.url === "function" ? frame.url() : "";
+    if (allowed) return allowed(frameUrl);
+    const frameOrigin = safeCanonicalOrigin(frameUrl);
+    return Boolean(pageOrigin && frameOrigin && frameOrigin === pageOrigin);
+  });
+}
+
+async function scanPageRedactions(
+  page: Page,
+  allowed?: (url: string) => boolean,
+): Promise<PageRedactionScan> {
+  const scanArg = {
+    qrSel: QR_CHALLENGE_SELECTOR,
+    pushSel: PUSH_CHALLENGE_SELECTOR,
+    pushTextSource: PUSH_CHALLENGE_TEXT_SOURCE,
+  };
+  let combined = await retryOnContextDestroyed(page, () =>
+    page.evaluate(scanDocumentInContext, scanArg),
   );
+  const childFrames = listScannableChildFrames(page, allowed);
+  if (childFrames.length > 0) {
+    const childScans = await Promise.all(
+      childFrames.map((frame) =>
+        frame.evaluate(scanDocumentInContext, scanArg).catch(() => EMPTY_REDACTION_SCAN),
+      ),
+    );
+    for (const childScan of childScans) {
+      combined = mergeRedactionScans(combined, childScan);
+    }
+  }
+  return combined;
+}
+
+/**
+ * Install a temporary MutationObserver across the main document and accessible frames so
+ * challenges or marked secret fields that appear during ARIA/ref capture and disappear
+ * before the post-capture scan are still recorded and redacted.
+ */
+async function installTransientRedactionObserver(
+  page: Page,
+  allowed?: (url: string) => boolean,
+): Promise<void> {
+  const observerArg = {
+    qrSel: QR_CHALLENGE_SELECTOR,
+    pushSel: PUSH_CHALLENGE_SELECTOR,
+    pushTextSource: PUSH_CHALLENGE_TEXT_SOURCE,
+  };
+  const installFn = ({
+    qrSel,
+    pushSel,
+    pushTextSource,
+  }: {
+    qrSel: string;
+    pushSel: string;
+    pushTextSource: string;
+  }) => {
+    const sym = Symbol.for("__hansonhubTransientRedaction");
+    const g = globalThis as Record<symbol, {
+      secrets: Set<string>;
+      qrPayloads: Set<string>;
+      pushNumbers: Set<string>;
+      hasPush: boolean;
+      observer?: MutationObserver;
+      onInput?: () => void;
+      restoreValueProps?: () => void;
+    }>;
+    const prior = g[sym];
+    if (prior?.observer) {
+      try { prior.observer.disconnect(); } catch { /* ignore */ }
+    }
+    if (prior?.onInput) {
+      try { document.removeEventListener("input", prior.onInput, true); } catch { /* ignore */ }
+    }
+    if (prior?.restoreValueProps) {
+      try { prior.restoreValueProps(); } catch { /* ignore */ }
+    }
+    const bag = {
+      secrets: new Set<string>(),
+      qrPayloads: new Set<string>(),
+      pushNumbers: new Set<string>(),
+      hasPush: false,
+      observer: undefined as MutationObserver | undefined,
+      onInput: undefined as (() => void) | undefined,
+      restoreValueProps: undefined as (() => void) | undefined,
+    };
+    const pushTextRe = new RegExp(pushTextSource, "i");
+    const captureNow = () => {
+      for (const el of Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))) {
+        const val = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : "";
+        if (val.length >= 3) bag.secrets.add(val);
+      }
+      for (const el of Array.from(document.querySelectorAll(qrSel))) {
+        const raw =
+          el.getAttribute("data-qr-url") ||
+          el.getAttribute("data-qr-payload") ||
+          el.closest("a")?.getAttribute("href") ||
+          "";
+        if (raw && raw.length >= 4) bag.qrPayloads.add(raw);
+      }
+      const bodyText = (document.body?.innerText ?? "").slice(0, 4000);
+      const pushEls = Array.from(document.querySelectorAll(pushSel));
+      const hasPush =
+        pushEls.length > 0 ||
+        /\/challenge\/dp\b/i.test(document.location.pathname) ||
+        pushTextRe.test(bodyText);
+      if (hasPush) {
+        bag.hasPush = true;
+        for (const pushEl of pushEls) {
+          const attrNum =
+            pushEl.getAttribute("data-push-number") ?? pushEl.getAttribute("data-challenge-number");
+          if (attrNum && /^\d{1,4}$/.test(attrNum.trim())) bag.pushNumbers.add(attrNum.trim());
+          const pushElText = (pushEl.textContent ?? "").trim();
+          const pushElBracketed = /^[[\](){}<>"']?(\d{1,3})[[\](){}<>"']?$/.exec(pushElText);
+          if (pushElBracketed?.[1]) bag.pushNumbers.add(pushElBracketed[1]);
+        }
+        for (const el of Array.from(document.querySelectorAll("samp,[data-challengetype] span,strong"))) {
+          const t = (el.textContent ?? "").trim();
+          const bracketed = /^[[\](){}<>"']?(\d{1,3})[[\](){}<>"']?$/.exec(t);
+          if (bracketed?.[1]) bag.pushNumbers.add(bracketed[1]);
+        }
+        const matchNum =
+          /(?:tap|enter|match|number)\s+(?:the\s+number\s+)?[[\](){}<>"']?(\d{1,3})\b/i.exec(bodyText) ??
+          /\n[[\](){}<>"']?(\d{1,3})[[\](){}<>"']?\n\s*check\s+your\s+(?:device|phone)/i.exec(bodyText);
+        if (matchNum?.[1]) bag.pushNumbers.add(matchNum[1]);
+      }
+    };
+    captureNow();
+    // Intercept programmatic .value writes on marked secret fields (which emit neither DOM mutations nor input events).
+    const restorers: Array<() => void> = [];
+    for (const proto of [HTMLInputElement?.prototype, HTMLTextAreaElement?.prototype]) {
+      if (!proto) continue;
+      const desc = Object.getOwnPropertyDescriptor(proto, "value");
+      if (!desc?.configurable || !desc.set || !desc.get) continue;
+      const origGet = desc.get;
+      const origSet = desc.set;
+      Object.defineProperty(proto, "value", {
+        configurable: true,
+        enumerable: desc.enumerable,
+        get(this: HTMLInputElement | HTMLTextAreaElement) {
+          return origGet.call(this);
+        },
+        set(this: HTMLInputElement | HTMLTextAreaElement, nextVal: string) {
+          if (this.getAttribute("data-hansonhub-secret-field") === "1") {
+            const prev = String(origGet.call(this) ?? "");
+            if (prev.length >= 3) bag.secrets.add(prev);
+            const nextStr = String(nextVal ?? "");
+            if (nextStr.length >= 3) bag.secrets.add(nextStr);
+          }
+          origSet.call(this, nextVal);
+        },
+      });
+      restorers.push(() => {
+        try { Object.defineProperty(proto, "value", desc); } catch { /* ignore */ }
+      });
+    }
+    bag.restoreValueProps = () => {
+      for (const restore of restorers) restore();
+    };
+    if (typeof MutationObserver === "function" && document.documentElement) {
+      const observer = new MutationObserver(() => {
+        try { captureNow(); } catch { /* ignore */ }
+      });
+      observer.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: [
+          "data-hansonhub-secret-field",
+          "data-qr-url",
+          "data-qr-payload",
+          "data-push-number",
+          "data-challenge-number",
+          "href",
+          "value",
+        ],
+      });
+      bag.observer = observer;
+    }
+    const onInput = () => {
+      try { captureNow(); } catch { /* ignore */ }
+    };
+    document.addEventListener("input", onInput, true);
+    bag.onInput = onInput;
+    g[sym] = bag;
+  };
+  await page.evaluate(installFn, observerArg).catch(() => {});
+  const childFrames = listScannableChildFrames(page, allowed);
+  if (childFrames.length > 0) {
+    await Promise.all(
+      childFrames.map((frame) => frame.evaluate(installFn, observerArg).catch(() => {})),
+    );
+  }
+}
+
+async function drainTransientRedactionObserver(
+  page: Page,
+  allowed?: (url: string) => boolean,
+): Promise<PageRedactionScan> {
+  const drainFn = (): PageRedactionScan => {
+    const sym = Symbol.for("__hansonhubTransientRedaction");
+    const g = globalThis as Record<symbol, {
+      secrets: Set<string>;
+      qrPayloads: Set<string>;
+      pushNumbers: Set<string>;
+      hasPush: boolean;
+      observer?: MutationObserver;
+      onInput?: () => void;
+      restoreValueProps?: () => void;
+    } | undefined>;
+    const bag = g[sym];
+    if (!bag) {
+      return { secrets: [], qrPayloads: [], pushNumbers: [], hasPush: false };
+    }
+    if (bag.observer) {
+      try { bag.observer.disconnect(); } catch { /* ignore */ }
+    }
+    if (bag.onInput) {
+      try { document.removeEventListener("input", bag.onInput, true); } catch { /* ignore */ }
+    }
+    if (bag.restoreValueProps) {
+      try { bag.restoreValueProps(); } catch { /* ignore */ }
+    }
+    delete g[sym];
+    return {
+      secrets: [...bag.secrets],
+      qrPayloads: [...bag.qrPayloads],
+      pushNumbers: [...bag.pushNumbers],
+      hasPush: bag.hasPush,
+    };
+  };
+  let combined = await page.evaluate(drainFn).catch(() => EMPTY_REDACTION_SCAN);
+  const childFrames = listScannableChildFrames(page, allowed);
+  if (childFrames.length > 0) {
+    const childScans = await Promise.all(
+      childFrames.map((frame) => frame.evaluate(drainFn).catch(() => EMPTY_REDACTION_SCAN)),
+    );
+    for (const childScan of childScans) {
+      combined = mergeRedactionScans(combined, childScan);
+    }
+  }
+  return combined;
+}
+
+/** Extract push-challenge indicators directly from captured text/ARIA snapshot as a defense-in-depth fallback. */
+function scanCapturedTextForChallenges(text: string): PageRedactionScan {
+  if (!text) return EMPTY_REDACTION_SCAN;
+  const pushNumbers: string[] = [];
+  const hasPush = new RegExp(PUSH_CHALLENGE_TEXT_SOURCE, "i").test(text);
+  if (hasPush) {
+    const re = /(?:tap|enter|match|number)\s+(?:the\s+number\s+)?[[\](){}<>"']?(\d{1,3})\b/gi;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      if (m[1]) pushNumbers.push(m[1]);
+    }
+  }
+  return {
+    secrets: [],
+    qrPayloads: [],
+    pushNumbers: [...new Set(pushNumbers)],
+    hasPush,
+  };
 }
 
 function applyPageRedactions(text: string, scan: PageRedactionScan): string {
@@ -372,7 +661,7 @@ function applyPageRedactions(text: string, scan: PageRedactionScan): string {
   if (scan.hasPush && scan.pushNumbers.length > 0) {
     for (const num of scan.pushNumbers) {
       const escaped = num.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      out = out.replace(new RegExp(`(^|[\\s"'(:])${escaped}(?=$|[\\s"').,:;!?])`, "gm"), "$1[REDACTED_CHALLENGE]");
+      out = out.replace(new RegExp(`(^|[^0-9A-Za-z_])${escaped}(?=$|[^0-9A-Za-z_])`, "gm"), "$1[REDACTED_CHALLENGE]");
     }
   }
   return out;
@@ -1092,102 +1381,223 @@ export async function readPage(params: {
   );
   const includeSnapshot = options?.includeSnapshot ?? true;
 
-  const rawTitle = await retryOnContextDestroyed(targetPage, () => targetPage.title()).catch(
-    () => ""
-  );
-
-  // Collect secret field values AND tag/collect active auth challenge content (push numbers, QR payloads)
-  // so title, page text, accessibility snapshots, and refs are redacted BEFORE any truncation.
-  const redactionScan = await scanPageRedactions(targetPage);
-  const redactSecretValues = (text: string): string => applyPageRedactions(text, redactionScan);
-  const { value: title } = truncateText(redactSecretValues(rawTitle.trim()), MAX_TITLE_CHARS);
-
-  // Redact secret field values AND challenge payloads inside the browser context BEFORE slicing
-  // so partial URLs or push numbers never survive truncation.
-  const extractText = () =>
-    retryOnContextDestroyed(targetPage, () =>
-      targetPage.evaluate(
-        ({ limit, qrPayloads, hasPush, pushNumbers }: { limit: number; qrPayloads: string[]; hasPush: boolean; pushNumbers: string[] }) => {
-          const secrets = Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))
-            .map((el) =>
-              el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : ""
-            )
-            .filter((v) => v.length >= 3);
-          let text = (document.body?.innerText ?? "").trim();
-          for (const secret of secrets) {
-            if (secret && text.includes(secret)) {
-              text = text.split(secret).join("[REDACTED]");
-            }
-          }
-          for (const payload of qrPayloads) {
-            if (payload && text.includes(payload)) {
-              text = text.split(payload).join("[REDACTED_CHALLENGE]");
-            }
-          }
-          text = text.replace(/\botpauth:\/\/[^\s"'<>]+/gi, "[REDACTED_CHALLENGE]");
-          if (hasPush && pushNumbers.length > 0) {
-            for (const num of pushNumbers) {
-              const escaped = num.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-              text = text.replace(new RegExp(`(^|[\\s"'(:])${escaped}(?=$|[\\s"').,:;!?])`, "gm"), "$1[REDACTED_CHALLENGE]");
-            }
-          }
-          return text.slice(0, limit + 1);
-        },
-        {
-          limit: maxTextChars,
-          qrPayloads: redactionScan.qrPayloads,
-          hasPush: redactionScan.hasPush,
-          pushNumbers: redactionScan.pushNumbers,
-        },
-      )
-    );
-  let rawText = redactSecretValues(await extractText());
-  if (!rawText) {
-    await new Promise(resolve => setTimeout(resolve,250));
-    rawText = redactSecretValues(await extractText());
-  }
-  let accessibilitySnapshot: string | null = null;
-  let snapshotTruncated = false;
-
-  if (includeSnapshot) {
-    let rawSnapshot = "";
-    try {
-      rawSnapshot = await targetPage
-        .locator("body")
-        .ariaSnapshot({ timeout: SNAPSHOT_TIMEOUT_MS });
-    } catch {
-      rawSnapshot = await extractFallbackLandmarks(targetPage);
-    }
-    const snapSlice = truncateText(redactSecretValues(rawSnapshot.trim()), maxSnapshotChars);
-    accessibilitySnapshot = snapSlice.value;
-    snapshotTruncated = snapSlice.truncated;
-  }
-
+  // Wait for auth/SPA settlement FIRST so delayed-render push numbers or QR challenges are in DOM
+  // before we scan redactions, extract text, capture aria snapshots, or read titles/refs.
   const { status: authStatus, advisory } = await observePageAuth(
     targetPage,
     options?.popupIndex === undefined ? tab.lastHttpStatus : null,
     interceptor.getRecentBlocked(),
     options?.popupIndex === undefined ? tab.softAuthRedirectUrl : undefined,
   );
-  const openPopups = await summarizeOpenPopups(tab);
-  // Auth detection waits for slow SPAs. Re-read an initial placeholder so a settled
-  // login form is never paired with stale blank text from before that wait.
-  if (!rawText || EMPTY_SPA_SHELL_LOADING_PATTERN.test(rawText)) rawText = redactSecretValues(await extractText());
-  if (safeCanonicalOrigin(targetPage.url()) !== origin ||
-      !policy.evaluateNavigation(clientId, profileId, targetPage.url()).allowed) {
-    throw new HansonError("ORIGIN_NOT_ALLOWED", "Page origin changed during read");
+
+  const isFrameAllowed = (url: string) => policy.evaluateNavigation(clientId, profileId, url).allowed;
+  let redactionScan = await scanPageRedactions(targetPage, isFrameAllowed);
+
+  // Atomically scan challenges AND redact secret/challenge content inside the exact same
+  // page.evaluate() call as text extraction so execution-context retries or delayed renders
+  // never pair new DOM text with a stale pre-navigation redaction scan.
+  const extractTextWithScan = () =>
+    retryOnContextDestroyed(targetPage, () =>
+      targetPage.evaluate(
+        ({
+          limit,
+          qrSel,
+          pushSel,
+          pushTextSource,
+          priorQrPayloads,
+          priorHasPush,
+          priorPushNumbers,
+        }: {
+          limit: number;
+          qrSel: string;
+          pushSel: string;
+          pushTextSource: string;
+          priorQrPayloads: string[];
+          priorHasPush: boolean;
+          priorPushNumbers: string[];
+        }) => {
+          const isVisibleEl = (el: Element | null): el is HTMLElement => {
+            if (!(el instanceof HTMLElement)) return false;
+            if (!el.getClientRects().length) return false;
+            const style = getComputedStyle(el);
+            return style.visibility !== "hidden" && style.display !== "none";
+          };
+          const secrets = Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))
+            .map((el) =>
+              el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : ""
+            )
+            .filter((v) => v.length >= 3);
+
+          const qrPayloads: string[] = [];
+          for (const el of Array.from(document.querySelectorAll(qrSel))) {
+            if (!isVisibleEl(el)) continue;
+            el.setAttribute("data-hansonhub-challenge-redact", "1");
+            const raw =
+              el.getAttribute("data-qr-url") ||
+              el.getAttribute("data-qr-payload") ||
+              el.closest("a")?.getAttribute("href") ||
+              "";
+            if (raw && raw.length >= 4) qrPayloads.push(raw);
+          }
+
+          let text = (document.body?.innerText ?? "").trim();
+          const bodySnippet = text.slice(0, 4000);
+          const pushEls = Array.from(document.querySelectorAll(pushSel)).filter(isVisibleEl);
+          const hasPush =
+            pushEls.length > 0 ||
+            /\/challenge\/dp\b/i.test(document.location.pathname) ||
+            new RegExp(pushTextSource, "i").test(bodySnippet);
+          const pushNumbers: string[] = [];
+          if (hasPush) {
+            for (const pushEl of pushEls) {
+              pushEl.setAttribute("data-hansonhub-challenge-redact", "1");
+              const attrNum =
+                pushEl.getAttribute("data-push-number") ?? pushEl.getAttribute("data-challenge-number");
+              if (attrNum && /^\d{1,4}$/.test(attrNum.trim())) pushNumbers.push(attrNum.trim());
+              const pushElText = (pushEl.textContent ?? "").trim();
+              const pushElBracketed = /^[[\](){}<>"']?(\d{1,3})[[\](){}<>"']?$/.exec(pushElText);
+              if (pushElBracketed?.[1]) pushNumbers.push(pushElBracketed[1]);
+            }
+            for (const el of Array.from(document.querySelectorAll("samp,[data-challengetype] span,strong"))) {
+              if (!isVisibleEl(el)) continue;
+              const t = (el.textContent ?? "").trim();
+              const bracketed = /^[[\](){}<>"']?(\d{1,3})[[\](){}<>"']?$/.exec(t);
+              if (bracketed?.[1]) {
+                el.setAttribute("data-hansonhub-challenge-redact", "1");
+                pushNumbers.push(bracketed[1]);
+              }
+            }
+            const matchNum =
+              /(?:tap|enter|match|number)\s+(?:the\s+number\s+)?[[\](){}<>"']?(\d{1,3})\b/i.exec(bodySnippet) ??
+              /\n[[\](){}<>"']?(\d{1,3})[[\](){}<>"']?\n\s*check\s+your\s+(?:device|phone)/i.exec(bodySnippet);
+            if (matchNum?.[1]) pushNumbers.push(matchNum[1]);
+          }
+
+          const allQrPayloads = [...new Set([...priorQrPayloads, ...qrPayloads])];
+          const allPushNumbers = [...new Set([...priorPushNumbers, ...pushNumbers])];
+          const effectiveHasPush = priorHasPush || hasPush;
+
+          for (const secret of secrets) {
+            if (secret && text.includes(secret)) {
+              text = text.split(secret).join("[REDACTED]");
+            }
+          }
+          for (const payload of allQrPayloads) {
+            if (payload && text.includes(payload)) {
+              text = text.split(payload).join("[REDACTED_CHALLENGE]");
+            }
+          }
+          text = text.replace(/\botpauth:\/\/[^\s"'<>]+/gi, "[REDACTED_CHALLENGE]");
+          if (effectiveHasPush && allPushNumbers.length > 0) {
+            for (const num of allPushNumbers) {
+              const escaped = num.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              text = text.replace(new RegExp(`(^|[^0-9A-Za-z_])${escaped}(?=$|[^0-9A-Za-z_])`, "gm"), "$1[REDACTED_CHALLENGE]");
+            }
+          }
+          return {
+            text: text.slice(0, limit + 1),
+            scan: {
+              secrets,
+              qrPayloads: [...new Set(qrPayloads)],
+              pushNumbers: [...new Set(pushNumbers)],
+              hasPush,
+            },
+          };
+        },
+        {
+          limit: maxTextChars,
+          qrSel: QR_CHALLENGE_SELECTOR,
+          pushSel: PUSH_CHALLENGE_SELECTOR,
+          pushTextSource: PUSH_CHALLENGE_TEXT_SOURCE,
+          priorQrPayloads: redactionScan.qrPayloads,
+          priorHasPush: redactionScan.hasPush,
+          priorPushNumbers: redactionScan.pushNumbers,
+        },
+      )
+    );
+
+  let extracted = await extractTextWithScan();
+  redactionScan = mergeRedactionScans(redactionScan, extracted.scan);
+  let rawText = applyPageRedactions(extracted.text, redactionScan);
+  if (!rawText || EMPTY_SPA_SHELL_LOADING_PATTERN.test(rawText)) {
+    await new Promise(resolve => setTimeout(resolve, 250));
+    extracted = await extractTextWithScan();
+    redactionScan = mergeRedactionScans(redactionScan, extracted.scan);
+    rawText = applyPageRedactions(extracted.text, redactionScan);
   }
-  const textSlice = truncateText(rawText, maxTextChars);
-  const shell = !rawText || EMPTY_SPA_SHELL_LOADING_PATTERN.test(rawText);
+
+  let rawTitle = "";
+  let rawSnapshot: string | null = null;
+  let openPopups: PopupTabSummary[] = [];
+  let rawRefs: Array<{ ref: string; role: string; name: string }> = [];
+
+  await installTransientRedactionObserver(targetPage, isFrameAllowed);
+  try {
+    rawTitle = (await retryOnContextDestroyed(targetPage, () => targetPage.title()).catch(
+      () => ""
+    )).trim();
+
+    if (includeSnapshot) {
+      try {
+        rawSnapshot = (await targetPage
+          .locator("body")
+          .ariaSnapshot({ timeout: SNAPSHOT_TIMEOUT_MS })).trim();
+      } catch {
+        rawSnapshot = (await extractFallbackLandmarks(targetPage)).trim();
+      }
+    }
+
+    // Re-scan main + same-origin frames after ARIA capture so challenges rendered mid-capture
+    // are captured before building refs.
+    const postSnapshotScan = await scanPageRedactions(targetPage, isFrameAllowed);
+    redactionScan = mergeRedactionScans(redactionScan, postSnapshotScan);
+
+    openPopups = await summarizeOpenPopups(tab);
+    if (safeCanonicalOrigin(targetPage.url()) !== origin ||
+        !policy.evaluateNavigation(clientId, profileId, targetPage.url()).allowed) {
+      throw new HansonError("ORIGIN_NOT_ALLOWED", "Page origin changed during read");
+    }
+
+    // Defer both redaction and 100-char ref-name truncation until after post-refs scan & observer drain
+    // so early push-number replacement never mutates a late-rendered QR URL (e.g., ending in ?n=47)
+    // before full exact-match QR redaction runs.
+    rawRefs = await snapshotRefs(targetPage, isFrameAllowed, undefined, { maxNameChars: 100_000 });
+
+    const postRefsScan = await scanPageRedactions(targetPage, isFrameAllowed);
+    redactionScan = mergeRedactionScans(redactionScan, postRefsScan);
+  } finally {
+    const transientScan = await drainTransientRedactionObserver(targetPage, isFrameAllowed);
+    redactionScan = mergeRedactionScans(redactionScan, transientScan);
+  }
+
+  // Defense-in-depth: also extract any push challenge tokens present directly in captured snapshot/title.
+  if (rawSnapshot) {
+    redactionScan = mergeRedactionScans(redactionScan, scanCapturedTextForChallenges(rawSnapshot));
+  }
+  if (rawTitle) {
+    redactionScan = mergeRedactionScans(redactionScan, scanCapturedTextForChallenges(rawTitle));
+  }
+
+  const finalRedact = (text: string): string => applyPageRedactions(text, redactionScan);
+  const finalRawText = finalRedact(rawText);
+  const textSlice = truncateText(finalRawText, maxTextChars);
+  const { value: title } = truncateText(finalRedact(rawTitle), MAX_TITLE_CHARS);
+  let accessibilitySnapshot: string | null = null;
+  let snapshotTruncated = false;
+  if (rawSnapshot !== null) {
+    const snapSlice = truncateText(finalRedact(rawSnapshot), maxSnapshotChars);
+    accessibilitySnapshot = snapSlice.value;
+    snapshotTruncated = snapSlice.truncated;
+  }
+  const safeRefs = rawRefs.map((ref) => ({
+    ...ref,
+    name: finalRedact(ref.name).slice(0, 100),
+  }));
+
+  const shell = !finalRawText || EMPTY_SPA_SHELL_LOADING_PATTERN.test(finalRawText);
   const blockedResourceTypes = shell && options?.popupIndex === undefined
     ? [...new Set(interceptor.getRecentBlocked().filter(isBlockedDependency).map((r) => r.resourceType))]
     : [];
-
-  const safeRefs = await snapshotRefs(
-    targetPage,
-    (url) => policy.evaluateNavigation(clientId, profileId, url).allowed,
-    redactSecretValues,
-  );
 
   return {
     url: currentUrl,
@@ -1197,7 +1607,9 @@ export async function readPage(params: {
     ...advisory,
     refs: safeRefs,
     challengeDetected:
-      authStatus === "needs_reauth" && advisory?.signal_reason === "auth_challenge_detected"
+      (authStatus === "needs_reauth" && advisory?.signal_reason === "auth_challenge_detected") ||
+      redactionScan.hasPush ||
+      redactionScan.qrPayloads.length > 0
         ? true
         : await targetPage
             .locator(
@@ -1208,7 +1620,7 @@ export async function readPage(params: {
             .catch(() => false),
     classification: blockedResourceTypes.length ? "blocked_companion"
       : authStatus === "needs_reauth" ? "sign_in_wall"
-      : shell && (!accessibilitySnapshot || !!rawText) ? "empty_dom"
+      : shell && (!accessibilitySnapshot || !!finalRawText) ? "empty_dom"
       : authStatus === "unknown" && advisory?.signal_reason !== "header_sign_in_link" &&
         advisory?.signal_reason !== "login_controls" ? "unavailable" : "ready",
     ...(blockedResourceTypes.length ? { blockedResourceTypes } : {}),
@@ -1259,9 +1671,9 @@ export async function takeScreenshot(params: {
     DEFAULT_SCREENSHOT_MAX_BYTES
   );
 
-  // Tag any live QR or push-number challenge elements before capture so agent screenshots never expose them.
-  await page
-    .evaluate(
+  // Tag any live QR or push-number challenge elements before capture; fail closed if scanning fails.
+  try {
+    await page.evaluate(
       ({ qrSel, pushSel, pushTextSource }: { qrSel: string; pushSel: string; pushTextSource: string }) => {
         const isVisibleEl = (el: Element | null): el is HTMLElement => {
           if (!(el instanceof HTMLElement)) return false;
@@ -1298,8 +1710,13 @@ export async function takeScreenshot(params: {
         pushSel: PUSH_CHALLENGE_SELECTOR,
         pushTextSource: PUSH_CHALLENGE_TEXT_SOURCE,
       },
-    )
-    .catch(() => undefined);
+    );
+  } catch {
+    throw new HansonError(
+      "BROWSER_UNAVAILABLE",
+      "Could not verify challenge redaction before screenshot capture",
+    );
+  }
 
   // Always pass Playwright's native locator masks unconditionally on every capture (no check-then-capture race).
   const secretFieldMask = page.locator('[data-hansonhub-secret-field="1"]');

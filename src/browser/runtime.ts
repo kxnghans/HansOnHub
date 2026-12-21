@@ -1719,6 +1719,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             nodeName: "Local workstation",
             browserName: "Chrome",
             profileName,
+            ...(rec.promptText ? { promptText: rec.promptText } : {}),
+            ...(rec.accountHandle ? { operation: rec.accountHandle } : {}),
           };
       }
     });
@@ -2045,11 +2047,13 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       let shouldLaunch = autoLaunchMode === "allow";
       if (autoLaunchMode === "ask" && options.clientId) {
         const launchOrigin = options.origin ?? "https://localhost";
+        const launchHandle = "system:launch";
         const approvedLaunch = this.authChallenges.findApproved({
           clientId: options.clientId,
           profileId,
           kind: "auto_launch",
           origin: launchOrigin,
+          expectedHandle: launchHandle,
         });
         if (approvedLaunch) {
           const consumed = this.authChallenges.consume(approvedLaunch.challengeId, {
@@ -2057,6 +2061,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             profileId,
             origin: launchOrigin,
             kind: "auto_launch",
+            expectedHandle: launchHandle,
           });
           shouldLaunch = consumed.ok;
         } else {
@@ -2066,6 +2071,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             origin: launchOrigin,
             kind: "auto_launch",
             portalKind: "auto_launch",
+            accountHandle: launchHandle,
+            promptText: "Approve launching this browser profile",
           });
           throw new HansonError(
             "APPROVAL_REQUIRED",
@@ -2310,6 +2317,70 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         }
       }
 
+      const enforceSystemManagementApproval = (): void => {
+        const restartControlsSnapshot = this.store?.controls?.read().controls;
+        const systemManagementMode = restartControlsSnapshot
+          ? resolveControls(restartControlsSnapshot, { profileId: safeId, clientId }).systemManagement
+          : "ask";
+        if (systemManagementMode === "block") {
+          throw new HansonError("FEATURE_DISABLED", "System management actions are blocked for this scope.");
+        }
+        if (systemManagementMode === "ask") {
+          const restartOrigin = "https://localhost";
+          const operationHandle = `system:${requestedMode}`;
+          const promptByMode: Record<string, string> = {
+            stop: "Approve stopping this browser profile",
+            headed: "Approve restarting this browser profile in a visible window",
+            headless: "Approve restarting this browser profile in the background",
+            restart: "Approve restarting this browser profile",
+          };
+          const promptText = promptByMode[requestedMode] ?? "Approve restarting this browser profile";
+          const approvedRestart = this.authChallenges.findApproved({
+            clientId,
+            profileId: safeId,
+            kind: "auto_launch",
+            origin: restartOrigin,
+            expectedHandle: operationHandle,
+          });
+          if (approvedRestart) {
+            const consumed = this.authChallenges.consume(approvedRestart.challengeId, {
+              clientId,
+              profileId: safeId,
+              origin: restartOrigin,
+              kind: "auto_launch",
+              expectedHandle: operationHandle,
+            });
+            if (!consumed.ok) {
+              throw new HansonError(
+                "APPROVAL_REQUIRED",
+                `${promptText} in the Control Portal.`,
+                { profileId: safeId, reasonCode: "SYSTEM_MANAGEMENT_ASK_REQUIRED" },
+              );
+            }
+          } else {
+            const restartChallenge = this.authChallenges.create({
+              clientId,
+              profileId: safeId,
+              origin: restartOrigin,
+              kind: "auto_launch",
+              portalKind: "auto_launch",
+              accountHandle: operationHandle,
+              promptText,
+            });
+            throw new HansonError(
+              "APPROVAL_REQUIRED",
+              `${promptText} in the Control Portal.`,
+              {
+                profileId: safeId,
+                origin: restartOrigin,
+                challengeId: restartChallenge.challengeId,
+                reasonCode: "SYSTEM_MANAGEMENT_ASK_REQUIRED",
+              },
+            );
+          }
+        }
+      };
+
       if (requestedMode === "stop") {
         if (!handle) {
           return {
@@ -2320,6 +2391,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             message: `Profile "${safeId}" is already stopped.`,
           };
         }
+        enforceSystemManagementApproval();
         let releaseStop!: () => void;
         const stopBarrier = new Promise<void>((resolve) => {
           releaseStop = resolve;
@@ -2404,6 +2476,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           message: `Profile "${safeId}" is already running in ${targetHeadless ? "headless" : "headed"} mode.`,
         };
       }
+
+      enforceSystemManagementApproval();
 
       let releaseRestart!: () => void;
       const restartBarrier = new Promise<void>((resolve) => {

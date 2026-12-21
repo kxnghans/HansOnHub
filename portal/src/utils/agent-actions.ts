@@ -25,7 +25,7 @@ const settingsByPreset: Record<Exclude<AgentActionsPreset, "custom">, Required<A
     allowAgentsToAddSites: true,
     agentSecretsSignIn: "allow",
     systemManagement: "allow",
-    securityConfig: "allow",
+    securityConfig: "ask",
   },
 };
 

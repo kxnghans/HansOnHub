@@ -37,14 +37,14 @@ describe("Next Proposal completion invariants", () => {
       allowAgentsToAddSites: true,
       agentSecretsSignIn: "allow",
       systemManagement: "allow",
-      securityConfig: "allow",
+      securityConfig: "ask",
     });
     expect(
       deriveAgentActionsPreset({
         allowAgentsToAddSites: true,
         agentSecretsSignIn: "allow",
         systemManagement: "ask",
-        securityConfig: "allow",
+        securityConfig: "ask",
       }),
     ).toBe("custom");
   });

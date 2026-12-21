@@ -627,15 +627,29 @@ function ChallengeCard({
     );
   }
 
-  /* 10: Auto-Launch Browser (Ask) */
+  /* 10: Auto-Launch / System Management Browser Approval (Ask) */
+  const systemActionTitle =
+    challenge.operation === "system:stop"
+      ? "Stop browser"
+      : challenge.operation === "system:headed"
+        ? "Restart browser (visible)"
+        : challenge.operation === "system:headless"
+          ? "Restart browser (background)"
+          : challenge.operation === "system:restart"
+            ? "Restart browser"
+            : challenge.promptText && /stop/i.test(challenge.promptText)
+              ? "Stop browser"
+              : challenge.promptText && /restart/i.test(challenge.promptText)
+                ? "Restart browser"
+                : "Launch browser";
   return (
-    <section className="panel-card needs-you-strip" aria-label="Auto-launch browser approval">
+    <section className="panel-card needs-you-strip" aria-label={`${systemActionTitle} approval`}>
       <div className="needs-you-head">
         <div className="needs-you-title-row">
           <span className="needs-you-icon" aria-hidden="true">
             <PortalIcon name="monitor" size={14} />
           </span>
-          <strong>Launch browser</strong>
+          <strong>{systemActionTitle}</strong>
           <span className="needs-you-sep" aria-hidden="true">·</span>
           <ClientBadge client={clientLabel} size="xs" />
         </div>
@@ -647,6 +661,9 @@ function ChallengeCard({
         <span className="needs-you-vdivider" aria-hidden="true" />
         <span>{challenge.browserName}</span>
       </div>
+      {challenge.promptText && (
+        <p className="needs-you-detail">{challenge.promptText}</p>
+      )}
 
       <div className="needs-you-footer">
         <span className="needs-you-profile-label mono">{challenge.profileName}</span>

@@ -485,6 +485,10 @@ export class CloudSyncCoordinator {
         }
       }
 
+      // Reconcile cloud-updated profile display names unconditionally so remote renames
+      // never get overwritten by local SQLite uploads when desired controlState is active.
+      this.reconcileRemoteProfileNames(remoteProfileControls);
+
       // Reconcile cloud-updated profile controls (autoLaunch / stagingEnabled) and client controls
       // (scope_mode / monotonic revoked_at) before applying policies or pushing local metadata.
       const desired=accountState.controlState;
@@ -641,6 +645,46 @@ export class CloudSyncCoordinator {
   }
 
   /**
+   * Reconcile cloud-managed browser profile display names onto existing local profiles
+   * unconditionally, even when scoped `controlState` governs runtime/permission controls,
+   * while respecting monotonic timestamps so an older cloud name never overwrites a newer local rename.
+   */
+  private reconcileRemoteProfileNames(controls: readonly CloudRemoteProfileControl[]): number {
+    let applied = 0;
+    for (const remote of controls) {
+      const local = this.store.getProfile(remote.profileId);
+      if (!local) {
+        continue;
+      }
+      const nextName =
+        typeof remote.displayName === "string" && remote.displayName.trim().length > 0
+          ? remote.displayName.trim()
+          : local.name;
+      if (local.name === nextName) {
+        continue;
+      }
+      const remoteTs = remote.updatedAt ? Date.parse(remote.updatedAt) : Number.NaN;
+      const localTs = local.updatedAt ? Date.parse(local.updatedAt) : Number.NaN;
+      if (!Number.isFinite(remoteTs) || (Number.isFinite(localTs) && remoteTs <= localTs)) {
+        continue;
+      }
+      try {
+        this.store.updateProfile(local.id, { name: nextName });
+        this.store.appendAudit({
+          profileId: local.id,
+          action: "cloud.profile_name.reconcile",
+          decision: "allow",
+          reasonCode: "CLOUD_PROFILE_NAME_SYNCED",
+        });
+        applied += 1;
+      } catch {
+        // Ignore concurrent profile updates or removals safely.
+      }
+    }
+    return applied;
+  }
+
+  /**
    * Reconcile cloud-managed browser profile control flags (`auto_launch` / `staging_enabled`)
    * onto existing local profiles without modifying local-only profile fields.
    */
@@ -655,14 +699,25 @@ export class CloudSyncCoordinator {
       if (local.isProtected === true && (remote.autoLaunch || remote.stagingEnabled)) {
         continue;
       }
+      const remoteTs = remote.updatedAt ? Date.parse(remote.updatedAt) : Number.NaN;
+      const localTs = local.updatedAt ? Date.parse(local.updatedAt) : Number.NaN;
+      const nextName =
+        typeof remote.displayName === "string" &&
+        remote.displayName.trim().length > 0 &&
+        Number.isFinite(remoteTs) &&
+        (!Number.isFinite(localTs) || remoteTs > localTs)
+          ? remote.displayName.trim()
+          : local.name;
       const alreadyMatches =
         (local.autoLaunch === true) === remote.autoLaunch &&
-        (local.stagingEnabled === true) === remote.stagingEnabled;
+        (local.stagingEnabled === true) === remote.stagingEnabled &&
+        local.name === nextName;
       if (alreadyMatches) {
         continue;
       }
       try {
         this.store.updateProfile(local.id, {
+          ...(local.name !== nextName ? { name: nextName } : {}),
           autoLaunch: remote.autoLaunch,
           stagingEnabled: remote.stagingEnabled,
         });
