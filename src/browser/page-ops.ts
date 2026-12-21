@@ -333,18 +333,21 @@ function scanDocumentInContext({
   }
 
   const bodyText = (document.body?.innerText ?? "").slice(0, 4000);
-  const pushEl = Array.from(document.querySelectorAll(pushSel)).find(isVisibleEl);
+  const pushEls = Array.from(document.querySelectorAll(pushSel)).filter(isVisibleEl);
   const hasPush =
-    Boolean(pushEl) ||
+    pushEls.length > 0 ||
     /\/challenge\/dp\b/i.test(document.location.pathname) ||
     new RegExp(pushTextSource, "i").test(bodyText);
   const pushNumbers: string[] = [];
   if (hasPush) {
-    if (pushEl) {
+    for (const pushEl of pushEls) {
       pushEl.setAttribute("data-hansonhub-challenge-redact", "1");
       const attrNum =
         pushEl.getAttribute("data-push-number") ?? pushEl.getAttribute("data-challenge-number");
       if (attrNum && /^\d{1,4}$/.test(attrNum.trim())) pushNumbers.push(attrNum.trim());
+      const pushElText = (pushEl.textContent ?? "").trim();
+      const pushElBracketed = /^[[\](){}<>"']?(\d{1,3})[[\](){}<>"']?$/.exec(pushElText);
+      if (pushElBracketed?.[1]) pushNumbers.push(pushElBracketed[1]);
     }
     for (const el of Array.from(document.querySelectorAll("samp,[data-challengetype] span,strong"))) {
       if (!isVisibleEl(el)) continue;
@@ -441,6 +444,7 @@ async function installTransientRedactionObserver(
       hasPush: boolean;
       observer?: MutationObserver;
       onInput?: () => void;
+      restoreValueProps?: () => void;
     }>;
     const prior = g[sym];
     if (prior?.observer) {
@@ -449,6 +453,9 @@ async function installTransientRedactionObserver(
     if (prior?.onInput) {
       try { document.removeEventListener("input", prior.onInput, true); } catch { /* ignore */ }
     }
+    if (prior?.restoreValueProps) {
+      try { prior.restoreValueProps(); } catch { /* ignore */ }
+    }
     const bag = {
       secrets: new Set<string>(),
       qrPayloads: new Set<string>(),
@@ -456,6 +463,7 @@ async function installTransientRedactionObserver(
       hasPush: false,
       observer: undefined as MutationObserver | undefined,
       onInput: undefined as (() => void) | undefined,
+      restoreValueProps: undefined as (() => void) | undefined,
     };
     const pushTextRe = new RegExp(pushTextSource, "i");
     const captureNow = () => {
@@ -472,17 +480,20 @@ async function installTransientRedactionObserver(
         if (raw && raw.length >= 4) bag.qrPayloads.add(raw);
       }
       const bodyText = (document.body?.innerText ?? "").slice(0, 4000);
-      const pushEl = document.querySelector(pushSel);
+      const pushEls = Array.from(document.querySelectorAll(pushSel));
       const hasPush =
-        Boolean(pushEl) ||
+        pushEls.length > 0 ||
         /\/challenge\/dp\b/i.test(document.location.pathname) ||
         pushTextRe.test(bodyText);
       if (hasPush) {
         bag.hasPush = true;
-        if (pushEl) {
+        for (const pushEl of pushEls) {
           const attrNum =
             pushEl.getAttribute("data-push-number") ?? pushEl.getAttribute("data-challenge-number");
           if (attrNum && /^\d{1,4}$/.test(attrNum.trim())) bag.pushNumbers.add(attrNum.trim());
+          const pushElText = (pushEl.textContent ?? "").trim();
+          const pushElBracketed = /^[[\](){}<>"']?(\d{1,3})[[\](){}<>"']?$/.exec(pushElText);
+          if (pushElBracketed?.[1]) bag.pushNumbers.add(pushElBracketed[1]);
         }
         for (const el of Array.from(document.querySelectorAll("samp,[data-challengetype] span,strong"))) {
           const t = (el.textContent ?? "").trim();
@@ -496,6 +507,37 @@ async function installTransientRedactionObserver(
       }
     };
     captureNow();
+    // Intercept programmatic .value writes on marked secret fields (which emit neither DOM mutations nor input events).
+    const restorers: Array<() => void> = [];
+    for (const proto of [HTMLInputElement?.prototype, HTMLTextAreaElement?.prototype]) {
+      if (!proto) continue;
+      const desc = Object.getOwnPropertyDescriptor(proto, "value");
+      if (!desc?.configurable || !desc.set || !desc.get) continue;
+      const origGet = desc.get;
+      const origSet = desc.set;
+      Object.defineProperty(proto, "value", {
+        configurable: true,
+        enumerable: desc.enumerable,
+        get(this: HTMLInputElement | HTMLTextAreaElement) {
+          return origGet.call(this);
+        },
+        set(this: HTMLInputElement | HTMLTextAreaElement, nextVal: string) {
+          if (this.getAttribute("data-hansonhub-secret-field") === "1") {
+            const prev = String(origGet.call(this) ?? "");
+            if (prev.length >= 3) bag.secrets.add(prev);
+            const nextStr = String(nextVal ?? "");
+            if (nextStr.length >= 3) bag.secrets.add(nextStr);
+          }
+          origSet.call(this, nextVal);
+        },
+      });
+      restorers.push(() => {
+        try { Object.defineProperty(proto, "value", desc); } catch { /* ignore */ }
+      });
+    }
+    bag.restoreValueProps = () => {
+      for (const restore of restorers) restore();
+    };
     if (typeof MutationObserver === "function" && document.documentElement) {
       const observer = new MutationObserver(() => {
         try { captureNow(); } catch { /* ignore */ }
@@ -546,6 +588,7 @@ async function drainTransientRedactionObserver(
       hasPush: boolean;
       observer?: MutationObserver;
       onInput?: () => void;
+      restoreValueProps?: () => void;
     } | undefined>;
     const bag = g[sym];
     if (!bag) {
@@ -556,6 +599,9 @@ async function drainTransientRedactionObserver(
     }
     if (bag.onInput) {
       try { document.removeEventListener("input", bag.onInput, true); } catch { /* ignore */ }
+    }
+    if (bag.restoreValueProps) {
+      try { bag.restoreValueProps(); } catch { /* ignore */ }
     }
     delete g[sym];
     return {
@@ -1396,18 +1442,21 @@ export async function readPage(params: {
 
           let text = (document.body?.innerText ?? "").trim();
           const bodySnippet = text.slice(0, 4000);
-          const pushEl = Array.from(document.querySelectorAll(pushSel)).find(isVisibleEl);
+          const pushEls = Array.from(document.querySelectorAll(pushSel)).filter(isVisibleEl);
           const hasPush =
-            Boolean(pushEl) ||
+            pushEls.length > 0 ||
             /\/challenge\/dp\b/i.test(document.location.pathname) ||
             new RegExp(pushTextSource, "i").test(bodySnippet);
           const pushNumbers: string[] = [];
           if (hasPush) {
-            if (pushEl) {
+            for (const pushEl of pushEls) {
               pushEl.setAttribute("data-hansonhub-challenge-redact", "1");
               const attrNum =
                 pushEl.getAttribute("data-push-number") ?? pushEl.getAttribute("data-challenge-number");
               if (attrNum && /^\d{1,4}$/.test(attrNum.trim())) pushNumbers.push(attrNum.trim());
+              const pushElText = (pushEl.textContent ?? "").trim();
+              const pushElBracketed = /^[[\](){}<>"']?(\d{1,3})[[\](){}<>"']?$/.exec(pushElText);
+              if (pushElBracketed?.[1]) pushNumbers.push(pushElBracketed[1]);
             }
             for (const el of Array.from(document.querySelectorAll("samp,[data-challengetype] span,strong"))) {
               if (!isVisibleEl(el)) continue;
@@ -1509,10 +1558,10 @@ export async function readPage(params: {
       throw new HansonError("ORIGIN_NOT_ALLOWED", "Page origin changed during read");
     }
 
-    const redactCurrent = (text: string): string => applyPageRedactions(text, redactionScan);
-    // Defer 100-char ref-name truncation until after post-refs scan & observer drain so late-rendered
-    // long QR payloads are redacted in full before slicing.
-    rawRefs = await snapshotRefs(targetPage, isFrameAllowed, redactCurrent, { maxNameChars: 100_000 });
+    // Defer both redaction and 100-char ref-name truncation until after post-refs scan & observer drain
+    // so early push-number replacement never mutates a late-rendered QR URL (e.g., ending in ?n=47)
+    // before full exact-match QR redaction runs.
+    rawRefs = await snapshotRefs(targetPage, isFrameAllowed, undefined, { maxNameChars: 100_000 });
 
     const postRefsScan = await scanPageRedactions(targetPage, isFrameAllowed);
     redactionScan = mergeRedactionScans(redactionScan, postRefsScan);
