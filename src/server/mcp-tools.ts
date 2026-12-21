@@ -10,7 +10,13 @@ import { elicitPolicyDecision } from "./policy-elicitation";
 import { resolveControls } from "../contracts/controls";
 import { listVaultAccounts, listVaultAccountsAsync } from "../browser/credential-provider";
 import { MCP_RECOVERY_INSTRUCTIONS } from "../contracts/mcp-guidance";
-import { agentAuthResponse, authReadSteps, frictionSteps, verifiedVaultProviders } from "./mcp-recovery-guidance";
+import {
+  agentAuthResponse,
+  activeChallengeSteps,
+  authReadSteps,
+  frictionSteps,
+  verifiedVaultProviders,
+} from "./mcp-recovery-guidance";
 import { allowedVaultPluginScope, listReviewedVaultAdapters, listVaultPluginBindings, proposeVaultPlugin, VaultPluginIdSchema } from "../browser/vault-plugin-proposals";
 import { resolveViewportSpec } from "../browser/page-ops";
 import packageJson from "../../package.json";
@@ -390,7 +396,23 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     supportsDaemonLogs: true,
     supportsTakeover: Boolean(browser.startTakeoverStream),
   });
-  function authReadGuidance(profileId: string, origin: string, status: string | undefined) {
+  function authReadGuidance(
+    profileId: string,
+    origin: string,
+    status: string | undefined,
+    activeChallenge?: { id: string; kind: "otp" | "phone_push" | "qr_link" | "qr_opaque"; status: "otp_required" | "push_approval_required" | "qr_required" },
+  ) {
+    if (activeChallenge) {
+      const capabilities = nodeCapabilities(true);
+      return {
+        activeChallenge,
+        recommended_next_steps: activeChallengeSteps(
+          activeChallenge,
+          capabilities.supportsOtp,
+          capabilities.supportsTakeover,
+        ),
+      };
+    }
     if (status !== "needs_reauth") return {};
     // This passive hint must not execute a provider, fetch credentials, or disclose account labels.
     assertProfileVisible(profileId, true);
@@ -688,7 +710,12 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           reasonCode: decision.reasonCode,
         });
 
-        return jsonTextResult({...result,...await diagnostics(args.profileId,result.authStatus),...authReadGuidance(args.profileId,result.origin,result.authStatus),takeoverUrl:observedTakeoverUrl(profile.id, result.takeoverHandoffId)});
+        return jsonTextResult({
+          ...result,
+          ...await diagnostics(args.profileId, result.authStatus, undefined, result.challengeDetected),
+          ...authReadGuidance(args.profileId, result.origin, result.authStatus, result.activeChallenge),
+          takeoverUrl: observedTakeoverUrl(profile.id, result.takeoverHandoffId),
+        });
       } catch (err) {
         return handleToolError({
           err,
@@ -758,7 +785,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         return jsonTextResult({
           ...result,
           ...await diagnostics(args.profileId,result.authStatus,result.blockedResourceTypes,result.challengeDetected),
-          ...authReadGuidance(args.profileId, result.origin, result.authStatus),
+          ...authReadGuidance(args.profileId, result.origin, result.authStatus, result.activeChallenge),
           takeoverUrl: observedTakeoverUrl(store.getProfile(args.profileId)?.id ?? args.profileId, result.takeoverHandoffId),
           ...(result.classification === "blocked_companion" ? {
             retry: false,
@@ -932,7 +959,13 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
             reasonCode: result.reasonCode,
           });
 
-          return jsonTextResult(result, false);
+          const challengeGuidance = result.activeChallenge
+            ? {
+                ...authReadGuidance(args.profileId, result.origin, "needs_reauth", result.activeChallenge),
+                takeoverUrl: observedTakeoverUrl(args.profileId, result.takeoverHandoffId),
+              }
+            : {};
+          return jsonTextResult({ ...result, ...challengeGuidance }, false);
         }
 
         if (result.status === "approval_required") {

@@ -1,5 +1,17 @@
 import { describe, expect, it } from "bun:test";
-import { agentAuthResponse, authOutcomeGuidance, authReadSteps, frictionSteps, verifiedVaultProviders } from "../../../src/server/mcp-recovery-guidance";
+import type { Page } from "playwright-core";
+import {
+  activeChallengeSteps,
+  agentAuthResponse,
+  authOutcomeGuidance,
+  authReadSteps,
+  frictionSteps,
+  verifiedVaultProviders,
+} from "../../../src/server/mcp-recovery-guidance";
+import {
+  detectAndSurfaceActiveChallenge,
+  SignInChallengeRegistry,
+} from "../../../src/browser/local-login";
 import type { AgentAuthBlockerPayload } from "../../../src/contracts";
 
 describe("privacy-safe MCP recovery guidance", () => {
@@ -58,5 +70,96 @@ describe("privacy-safe MCP recovery guidance", () => {
     expect(guidance.recommended_next_steps).toHaveLength(2);
     expect(guidance.recommended_next_steps?.[0]).toContain("restart_profile");
     expect(guidance.recommended_next_steps?.[1]).toContain("takeover_url");
+  });
+
+  it("guides agents cleanly for surfaced active challenges on navigate/read_page/interact", () => {
+    const otpSteps = activeChallengeSteps({ id: "chg_1", kind: "otp", status: "otp_required" }, true, true);
+    expect(otpSteps[0]).toContain("Portal");
+    expect(otpSteps[0]).toContain("never ask for codes in chat");
+
+    const pushSteps = activeChallengeSteps({ id: "chg_2", kind: "phone_push", status: "push_approval_required" }, true, true);
+    expect(pushSteps[0]).toContain("Phone approval");
+    expect(pushSteps[0]).toContain("read_page");
+
+    const qrSteps = activeChallengeSteps({ id: "chg_3", kind: "qr_link", status: "qr_required" }, false, true);
+    expect(qrSteps[0]).toContain("QR sign-in");
+    expect(qrSteps[0]).toContain("never open raw QR payloads");
+  });
+
+  it("deduplicates repeated active OTP, push, and QR challenges per client/profile/origin/kind", () => {
+    const registry = new SignInChallengeRegistry();
+    const first = registry.create({
+      clientId: "cli_1",
+      profileId: "mac",
+      origin: "https://accounts.google.com",
+      kind: "phone_push",
+      promptText: "Approve sign-in on your trusted device",
+      challengeNumber: null,
+    });
+    const second = registry.create({
+      clientId: "cli_1",
+      profileId: "mac",
+      origin: "https://accounts.google.com",
+      kind: "phone_push",
+      promptText: "Approve sign-in on your trusted device",
+      challengeNumber: "42",
+    });
+    expect(second.challengeId).toBe(first.challengeId);
+    expect(registry.listPending()).toHaveLength(1);
+    expect(registry.get(first.challengeId)?.challengeNumber).toBe("42");
+  });
+
+  it("detectAndSurfaceActiveChallenge surfaces push/QR/OTP to Portal while keeping secret values off the agent summary", async () => {
+    const registry = new SignInChallengeRegistry();
+    const fakePushPage = {
+      evaluate: async () => ({
+        originMatches: true,
+        blocker: "push_approval_required",
+        qrRawPayload: null,
+        hasUsername: false,
+        hasPassword: false,
+        hasOtp: false,
+        hasNextOrSubmit: false,
+        pushNumber: "87",
+      }),
+    } as unknown as Page;
+
+    const pushSummary = await detectAndSurfaceActiveChallenge({
+      page: fakePushPage,
+      expectedOrigin: "https://accounts.google.com",
+      clientId: "cli_1",
+      profileId: "mac",
+      challenges: registry,
+    });
+    expect(pushSummary).not.toBeNull();
+    expect(pushSummary?.kind).toBe("phone_push");
+    expect(pushSummary?.status).toBe("push_approval_required");
+    expect(JSON.stringify(pushSummary)).not.toContain("87");
+    expect(registry.get(pushSummary!.id)?.challengeNumber).toBe("87");
+
+    const fakeQrPage = {
+      evaluate: async () => ({
+        originMatches: true,
+        blocker: "qr_required",
+        qrRawPayload: "https://discord.com/ra/secret-token-xyz",
+        hasUsername: false,
+        hasPassword: false,
+        hasOtp: false,
+        hasNextOrSubmit: false,
+      }),
+    } as unknown as Page;
+
+    const qrSummary = await detectAndSurfaceActiveChallenge({
+      page: fakeQrPage,
+      expectedOrigin: "https://discord.com",
+      clientId: "cli_1",
+      profileId: "mac",
+      challenges: registry,
+    });
+    expect(qrSummary).not.toBeNull();
+    expect(qrSummary?.kind).toBe("qr_link");
+    expect(qrSummary?.status).toBe("qr_required");
+    expect(JSON.stringify(qrSummary)).not.toContain("secret-token-xyz");
+    expect(registry.get(qrSummary!.id)?.qrUrl).toBe("https://discord.com/ra/secret-token-xyz");
   });
 });

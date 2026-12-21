@@ -586,7 +586,7 @@ function ChallengeCard({
         : "Approve sign-in on your phone");
     return (
       <section className="panel-card needs-you-strip" aria-label="Phone push approval">
-        <div className="needs-you-head">
+        <div className="needs-you-head is-single-line">
           <div className="needs-you-title-row">
             <span className="needs-you-icon" aria-hidden="true">
               <PortalIcon name="smartphone" size={14} />
@@ -600,7 +600,7 @@ function ChallengeCard({
 
         {challenge.domain && (
           <div className="needs-you-meta-line">
-            <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
+            <SiteFavicon originOrHost={challenge.domain} mode={adapter.mode} size={13} className="site-favicon-inline" />
             <span className="mono">{formatHost(challenge.domain)}</span>
           </div>
         )}

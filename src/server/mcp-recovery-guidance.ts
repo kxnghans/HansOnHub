@@ -81,6 +81,32 @@ export function authOutcomeGuidance(
   return {};
 }
 
+export function activeChallengeSteps(
+  challenge: { id: string; kind: "otp" | "phone_push" | "qr_link" | "qr_opaque"; status: "otp_required" | "push_approval_required" | "qr_required" },
+  canSubmitOtp: boolean,
+  canTakeOver: boolean,
+): string[] {
+  const takeover = "Use takeoverUrl only if the operator needs to finish sign-in.";
+  if (challenge.status === "otp_required") {
+    return [
+      canSubmitOtp
+        ? "An OTP challenge card is active in the operator's Portal. Ask the operator to submit the code there (or use submit_otp only with an authorized encrypted response), then confirm with read_page; never ask for codes in chat."
+        : "An OTP challenge card is active in the operator's Portal. Ask the operator to submit the code there, then confirm with read_page; never ask for codes in chat.",
+      ...(canTakeOver ? [takeover] : []),
+    ];
+  }
+  if (challenge.status === "push_approval_required") {
+    return [
+      "A Phone approval challenge card is active in the operator's Portal. Ask the operator to approve on their trusted device, then confirm sign-in with read_page.",
+      ...(canTakeOver ? [takeover] : []),
+    ];
+  }
+  return [
+    "A QR sign-in challenge card is active in the operator's Portal. Ask the operator to review or scan it there (never open raw QR payloads), then confirm with read_page.",
+    ...(canTakeOver ? [takeover] : []),
+  ];
+}
+
 export function frictionSteps(code: string): string[] | undefined {
   switch (code) {
     case "BLOCKED_BY_OVERLAY":

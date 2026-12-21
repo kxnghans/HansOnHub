@@ -231,6 +231,8 @@ export interface LaunchProfileOptions {
 
 export interface NavigateResult extends Partial<ReadPageAuthAdvisory> {
   takeoverHandoffId?: string;
+  challengeDetected?: boolean;
+  activeChallenge?: ActiveChallengeHint;
   untrustedContentNotice?: string;
   url: string;
   origin: string;
@@ -276,9 +278,17 @@ export interface ReadPageAuthAdvisory {
     "http_forbidden" | "soft_auth_redirect" | "sign_in_route" | "login_controls" | "blocked_auth_companion" | "unsettled_page";
 }
 
+/** Non-secret summary of a live challenge surfaced during navigate / read_page / interact. */
+export interface ActiveChallengeHint {
+  id: string;
+  kind: "otp" | "phone_push" | "qr_link" | "qr_opaque";
+  status: "otp_required" | "push_approval_required" | "qr_required";
+}
+
 export interface ReadPageResult extends Partial<ReadPageAuthAdvisory> {
   takeoverHandoffId?: string;
   challengeDetected?: boolean;
+  activeChallenge?: ActiveChallengeHint;
   refs?: Array<{ref:string; role:string; name:string}>;
   blockedResourceTypes?: NetworkResourceType[];
   classification?: "blocked_companion" | "sign_in_wall" | "empty_dom" | "unavailable" | "ready";
@@ -363,6 +373,9 @@ export interface InteractResult {
   status: "executed" | "approval_required" | "denied";
   approvalId?: string;
   dashboardUrl?: string;
+  takeoverHandoffId?: string;
+  challengeDetected?: boolean;
+  activeChallenge?: ActiveChallengeHint;
   url: string;
   origin: string;
   reasonCode: string;

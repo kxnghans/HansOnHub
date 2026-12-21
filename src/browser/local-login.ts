@@ -714,7 +714,7 @@ export async function detectAuthWallHeuristics(
       const hasPush =
         Boolean(pushEl) ||
         /\/challenge\/dp\b/i.test(document.location.pathname) ||
-        /approve\s+(?:this\s+)?sign[\s-]?in\s+on\s+your|check\s+your\s+(?:phone|device|authenticator\s+app)|push\s+notification\s+sent|sent\s+a\s+notification\s+to\s+your/i.test(
+        /approve\s+(?:this\s+)?sign[\s-]?in|check\s+your\s+(?:phone|device|authenticator\s+app)|push\s+notification\s+sent|sent\s+a\s+notification\s+to\s+your|open\s+the\s+(?:yahoo|google|microsoft)\s+(?:mail\s+)?app|tap\s+yes\s+on\s+your/i.test(
           bodyText,
         );
       let pushNumber: string | null = null;
@@ -740,9 +740,9 @@ export async function detectAuthWallHeuristics(
 
       const hasOtp = Array.from(
         document.querySelectorAll(
-          'input[autocomplete~="one-time-code" i],input[name*="otp" i],input[name*="totp" i],input[inputmode="numeric"][maxlength="6"]',
+          'input[autocomplete~="one-time-code" i],input[name*="otp" i],input[name*="totp" i],input[inputmode="numeric"][maxlength="6"],input[inputmode="numeric"][maxlength="8"],input[name*="code" i][maxlength="6"],input[aria-label*="verification code" i],input[aria-label*="security code" i]',
         ),
-      ).some(isVisible);
+      ).some((el) => isVisible(el) && el instanceof HTMLInputElement && !el.disabled && !el.readOnly);
 
       const hasUsername = Array.from(
         document.querySelectorAll(
@@ -1023,6 +1023,33 @@ export class SignInChallengeRegistry {
   }): AuthChallengeRecord {
     const now = Date.now();
     this.pruneExpired(now);
+    const dedupable =
+      params.kind === "otp" ||
+      params.kind === "phone_push" ||
+      params.kind === "qr_link" ||
+      params.kind === "qr_opaque";
+    if (dedupable) {
+      for (const existing of this.challenges.values()) {
+        if (
+          existing.status === "pending" &&
+          existing.expiresAt > now &&
+          existing.clientId === params.clientId &&
+          existing.profileId === params.profileId &&
+          existing.origin === params.origin &&
+          existing.kind === params.kind
+        ) {
+          existing.expiresAt = now + (params.ttlMs ?? DEFAULT_CHALLENGE_TTL_MS);
+          if (params.qrUrl !== undefined) existing.qrUrl = params.qrUrl;
+          if (params.qrHost !== undefined) existing.qrHost = params.qrHost;
+          if (params.qrVetted !== undefined) existing.qrVetted = params.qrVetted;
+          if (params.qrDataUrl !== undefined) existing.qrDataUrl = params.qrDataUrl;
+          if (params.promptText !== undefined) existing.promptText = params.promptText;
+          if (params.challengeNumber !== undefined) existing.challengeNumber = params.challengeNumber;
+          if (params.hint !== undefined) existing.hint = params.hint;
+          return { ...existing };
+        }
+      }
+    }
     const record: AuthChallengeRecord = {
       challengeId: `chg_${crypto.randomBytes(12).toString("hex")}`,
       clientId: params.clientId,
@@ -2059,6 +2086,89 @@ export async function executeHeuristicSignIn(params: {
       settledWall.hasOtp ||
       settledWall.blocker !== null
     ) {
+      if (settledWall && settledOrigin && settledWall.originMatches) {
+        if (settledWall.blocker === "qr_required") {
+          if (settledWall.qrSuppressed) {
+            return {
+              status: "qr_required",
+              challenge_id: null,
+              origin: settledOrigin,
+              summary: "Sensitive authenticator provisioning QR detected and withheld from remote relay.",
+              next_action: "Complete authenticator setup directly on the host via Take Over.",
+              takeover_url: takeoverUrl,
+              qr_kind: "opaque",
+              qr_payload_url: null,
+              qr_trust: "unvetted",
+              destination_host: null,
+            };
+          }
+          const qrMeta = classifyQrPayload(settledWall.qrRawPayload, settledOrigin);
+          const isUrlQr = qrMeta.qr_kind === "url" && Boolean(qrMeta.qr_payload_url);
+          const qrChallenge = challenges.create({
+            clientId,
+            profileId,
+            origin: settledOrigin,
+            kind: isUrlQr ? "qr_link" : "qr_opaque",
+            portalKind: isUrlQr ? "qr_link" : "qr_opaque",
+            qrUrl: qrMeta.qr_payload_url,
+            qrHost: qrMeta.destination_host ?? new URL(settledOrigin).host,
+            qrVetted: qrMeta.qr_trust === "vetted",
+            qrDataUrl: settledWall.qrDataUrl ?? null,
+          });
+          return {
+            status: "qr_required",
+            challenge_id: qrChallenge.challengeId,
+            origin: settledOrigin,
+            summary:
+              qrMeta.qr_kind === "url" && qrMeta.destination_host
+                ? `QR sign-in detected (${qrMeta.qr_trust} host: ${qrMeta.destination_host}).`
+                : "Opaque QR sign-in challenge detected.",
+            next_action: "Ask the operator to review the QR challenge in the Portal.",
+            takeover_url: takeoverUrl,
+            ...qrMeta,
+          };
+        }
+        if (settledWall.blocker === "push_approval_required") {
+          const pushChallenge = challenges.create({
+            clientId,
+            profileId,
+            origin: settledOrigin,
+            kind: "phone_push",
+            portalKind: "phone_push",
+            promptText: "Approve sign-in on your trusted device",
+            challengeNumber: settledWall.pushNumber ?? null,
+          });
+          return {
+            status: "push_approval_required",
+            challenge_id: pushChallenge.challengeId,
+            origin: settledOrigin,
+            summary: "Push approval required on your trusted device.",
+            next_action: "Ask the operator to approve on their device via the Portal challenge card.",
+            takeover_url: takeoverUrl,
+            ...(settledWall.pushNumber ? { challenge_number: settledWall.pushNumber } : {}),
+          };
+        }
+        if (settledWall.blocker === "otp_required" || settledWall.hasOtp) {
+          const otpChallenge = challenges.create({
+            clientId,
+            profileId,
+            origin: settledOrigin,
+            kind: "otp",
+            portalKind: "otp",
+            accountHandle: binding.descriptor.account_handle,
+            hint: binding.descriptor.label,
+          });
+          return {
+            status: "otp_required",
+            challenge_id: otpChallenge.challengeId,
+            origin: settledOrigin,
+            summary: "Credentials submitted; one-time code required to finish sign-in.",
+            next_action: "Have the operator respond in the Portal challenge card; never request codes in chat.",
+            ...(settledWall.availableAuthOptions?.length ? { available_auth_options: settledWall.availableAuthOptions } : {}),
+            takeover_url: takeoverUrl,
+          };
+        }
+      }
       return {
         status: "blocked",
         challenge_id: null,
@@ -2513,4 +2623,72 @@ export async function executeHeuristicSubmitOtp(params: {
     next_action: "Continue browsing on this profile.",
     takeover_url: takeoverUrl,
   };
+}
+
+/**
+ * Detect and surface an active in-page OTP, QR, or phone-push challenge into the
+ * operator's Portal challenge registry (deduplicated per client/profile/origin/kind).
+ * Returns ONLY a non-secret summary suitable for agent responses — raw QR URLs and
+ * push challenge numbers stay strictly on the Portal surface.
+ */
+export async function detectAndSurfaceActiveChallenge(params: {
+  page: Page;
+  expectedOrigin: string;
+  clientId: string;
+  profileId: string;
+  challenges: SignInChallengeRegistry;
+}): Promise<{
+  id: string;
+  kind: "otp" | "phone_push" | "qr_link" | "qr_opaque";
+  status: "otp_required" | "push_approval_required" | "qr_required";
+} | null> {
+  const { page, expectedOrigin, clientId, profileId, challenges } = params;
+  const wall = await detectAuthWallHeuristics(page, expectedOrigin).catch(() => null);
+  if (!wall || !wall.originMatches) return null;
+
+  if (wall.blocker === "qr_required") {
+    if (wall.qrSuppressed) return null;
+    const qrMeta = classifyQrPayload(wall.qrRawPayload, expectedOrigin);
+    const isUrlQr = qrMeta.qr_kind === "url" && Boolean(qrMeta.qr_payload_url);
+    const kind = isUrlQr ? "qr_link" : "qr_opaque";
+    const rec = challenges.create({
+      clientId,
+      profileId,
+      origin: expectedOrigin,
+      kind,
+      portalKind: kind,
+      qrUrl: qrMeta.qr_payload_url,
+      qrHost: qrMeta.destination_host ?? new URL(expectedOrigin).host,
+      qrVetted: qrMeta.qr_trust === "vetted",
+      qrDataUrl: wall.qrDataUrl ?? null,
+    });
+    return { id: rec.challengeId, kind, status: "qr_required" };
+  }
+
+  if (wall.blocker === "push_approval_required") {
+    const rec = challenges.create({
+      clientId,
+      profileId,
+      origin: expectedOrigin,
+      kind: "phone_push",
+      portalKind: "phone_push",
+      promptText: "Approve sign-in on your trusted device",
+      challengeNumber: wall.pushNumber ?? null,
+    });
+    return { id: rec.challengeId, kind: "phone_push", status: "push_approval_required" };
+  }
+
+  if (wall.blocker === "otp_required" || wall.hasOtp) {
+    const rec = challenges.create({
+      clientId,
+      profileId,
+      origin: expectedOrigin,
+      kind: "otp",
+      portalKind: "otp",
+      hint: new URL(expectedOrigin).host,
+    });
+    return { id: rec.challengeId, kind: "otp", status: "otp_required" };
+  }
+
+  return null;
 }

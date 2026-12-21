@@ -1,5 +1,6 @@
 import type { Page } from "playwright-core";
 import {
+  detectAndSurfaceActiveChallenge,
   detectAuthWallHeuristics,
   executeHeuristicInsertSecret,
   executeHeuristicSignIn,
@@ -560,6 +561,12 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           return this.attachTakeoverTarget(retried, tab);
         }
       }
+      if (result.authStatus !== "authenticated") {
+        const surfaced = await this.surfacePageAuthChallenge(clientId, safeId, tab.page, result.origin);
+        if (surfaced) {
+          result = { ...result, challengeDetected: true, activeChallenge: surfaced };
+        }
+      }
       return this.attachTakeoverTarget(result, tab);
     });
   }
@@ -607,6 +614,12 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             this.authChallenges.clearPassiveByOrigin(safeId, refreshed.origin);
           }
           return this.attachTakeoverTarget(refreshed, tab, targetPage);
+        }
+      }
+      if (options?.popupIndex === undefined && result.authStatus !== "authenticated") {
+        const surfaced = await this.surfacePageAuthChallenge(clientId, safeId, targetPage, result.origin);
+        if (surfaced) {
+          result = { ...result, challengeDetected: true, activeChallenge: surfaced };
         }
       }
       return this.attachTakeoverTarget(result, tab, targetPage);
@@ -727,6 +740,25 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       const vaultControls = this.store?.controls?.read().controls.vaults;
       const bindings = listResolvedVaultBindings(this.homeDir, safeId, origin, "login", vaultControls);
       if (bindings.length === 0) {
+        if (activeAtRequest && activeAtRequest.page.url() === currentUrl) {
+          const surfaced = await this.surfacePageAuthChallenge(clientId, safeId, activeAtRequest.page, origin);
+          if (surfaced) {
+            return {
+              status: surfaced.status,
+              challenge_id: surfaced.id,
+              origin,
+              ...attachCurrent(),
+              summary:
+                surfaced.status === "qr_required"
+                  ? "QR sign-in challenge surfaced to the operator's Portal."
+                  : surfaced.status === "push_approval_required"
+                    ? "Push approval is required on the operator's trusted device."
+                    : "One-time verification code required to complete sign-in.",
+              next_action: "Ask the operator to review the active challenge in the Portal.",
+              takeover_url: takeoverUrl,
+            };
+          }
+        }
         return {
           status: "blocked",
           challenge_id: null,
@@ -1636,7 +1668,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         if (targetOrigin) {
           await this.pacer.pace(safeId, targetOrigin);
         }
-        return executeInteraction({
+        const res = await executeInteraction({
           tab,
           policy: this.policy,
           store: this.store,
@@ -1644,8 +1676,47 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           action,
           dashboardBaseUrl,
         });
+        if (res.status === "executed" && res.origin) {
+          const surfaced = await this.surfacePageAuthChallenge(clientId, safeId, tab.page, res.origin);
+          if (surfaced) {
+            const handoff = this.rememberTakeoverTarget(tab);
+            return {
+              ...res,
+              challengeDetected: true,
+              activeChallenge: surfaced,
+              ...(handoff ? { takeoverHandoffId: handoff } : {}),
+            };
+          }
+        }
+        return res;
       })
     );
+  }
+
+  /**
+   * Detect an active in-page OTP, QR, or phone-push screen on an already policy-allowed
+   * page and surface it to the operator's Portal (deduplicated per client/profile/origin/kind).
+   */
+  private async surfacePageAuthChallenge(
+    clientId: string,
+    profileId: string,
+    page: Page,
+    origin: string,
+  ): Promise<{
+    id: string;
+    kind: "otp" | "phone_push" | "qr_link" | "qr_opaque";
+    status: "otp_required" | "push_approval_required" | "qr_required";
+  } | null> {
+    if (!origin || !origin.startsWith("http")) return null;
+    if (this.store?.getProfile(profileId)?.isProtected) return null;
+    if (!this.policy.evaluateNavigation(clientId, profileId, origin).allowed) return null;
+    return detectAndSurfaceActiveChallenge({
+      page,
+      expectedOrigin: origin,
+      clientId,
+      profileId,
+      challenges: this.authChallenges,
+    });
   }
 
   public listBlockedOrigins(filter?: {
