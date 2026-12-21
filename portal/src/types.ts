@@ -137,7 +137,8 @@ export interface PortalProfile {
   local?: { unmanaged: boolean; browserKind?: string; fallback?: boolean; consoleErrors: number; networkErrors:number };
   groupSubdomains?:boolean;
   loginOrigin?:string;
-  recovery?: { paused: boolean; pending: string | null; origin?: string | null };
+  recovery?: { paused: boolean; pending: string | null; origin?: string | null; pausedAt?: string | null; recordedAt?: string | null };
+  updatedAt?: string | null;
   id: string;
   nodeId?: string;
   name: string;
@@ -199,6 +200,7 @@ export interface PortalApproval {
   actionType: string;
   targetSummary: string;
   status: string;
+  createdAt?: string | null;
   expiresAt: string;
 }
 
@@ -230,6 +232,7 @@ export interface PortalLiveChallengeBase {
   clientId?: string;
   clientName?: string;
   origin?: string;
+  createdAt?: string | null;
   expiresAt?: string;
   status?: "pending" | "resolved" | "cancelled" | "expired";
   /** Ephemeral RSA-OAEP public key advertised by the local node for E2EE portal-typed secrets. */
@@ -314,6 +317,7 @@ export interface PortalPolicyProposal {
   decidedTier?: PermissionTier | null;
   reason: string;
   status: string;
+  createdAt?: string | null;
   expiresAt: string;
 }
 
@@ -326,6 +330,7 @@ export interface PortalSettingProposal {
   requestedValue: boolean;
   reason: string;
   status: string;
+  createdAt?: string | null;
   expiresAt: string;
 }
 
@@ -420,6 +425,7 @@ export interface TakeoverCallInput {
   pending?: string | null;
   confirm?: boolean;
   remote?: boolean;
+  force?: boolean;
   event?: TakeoverInputEvent;
 }
 
@@ -442,6 +448,7 @@ export interface PortalVaultPluginProposal {
   profileId: string;
   origin: string;
   adapterId: string;
+  createdAt?: string | null;
   expiresAt: string;
 }
 

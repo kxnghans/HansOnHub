@@ -11,6 +11,9 @@ export function PortalModal({
   title,
   icon,
   wide,
+  fullscreen,
+  className,
+  headerActions,
   onClose,
   children,
 }: {
@@ -18,6 +21,9 @@ export function PortalModal({
   title: string;
   icon?: IconName;
   wide?: boolean;
+  fullscreen?: boolean;
+  className?: string;
+  headerActions?: ReactNode;
   onClose: () => void;
   children: ReactNode;
 }) {
@@ -62,10 +68,20 @@ export function PortalModal({
     return null;
   }
 
+  const backdropClass = fullscreen ? "modal-backdrop is-fullscreen" : "modal-backdrop";
+  const cardClass = [
+    "modal-card",
+    wide ? "modal-wide" : "",
+    fullscreen ? "is-fullscreen" : "",
+    className ?? "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
   return createPortal(
-    <div className="modal-backdrop" onClick={onClose} role="presentation">
+    <div className={backdropClass} onClick={onClose} role="presentation">
       <div
-        className={wide ? "modal-card modal-wide" : "modal-card"}
+        className={cardClass}
         ref={dialog}
         tabIndex={-1}
         role="dialog"
@@ -84,9 +100,12 @@ export function PortalModal({
               {title}
             </h3>
           </div>
-          <button type="button" className="icon-btn" aria-label="Close dialog" onClick={onClose}>
-            <PortalIcon name="close" size={16} />
-          </button>
+          <div className="modal-header-actions">
+            {headerActions}
+            <button type="button" className="icon-btn" aria-label="Close dialog" onClick={onClose}>
+              <PortalIcon name="close" size={16} />
+            </button>
+          </div>
         </div>
         {children}
       </div>

@@ -22,6 +22,7 @@ import type {
 import { formatAuthError, formatPortalError } from "./utils/errors";
 import { initPortalHaptics } from "./utils/haptics";
 import { initPortalMotion } from "./utils/motion";
+import { snapshotsEqual } from "./utils/snapshot-diff";
 import { deriveWildcardBaseOrigin } from "./utils/origin-scope";
 import {
   getActiveHubClients,
@@ -186,6 +187,8 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
   const refreshSeqRef = useRef(0);
   const refreshInFlightRef = useRef(false);
   const lastRefreshAtRef = useRef(0);
+  const snapshotRef = useRef<PortalSnapshot>(snapshot);
+  snapshotRef.current = snapshot;
 
   const [addSite, setAddSite] = useState<{ key: string; site?: string; client?: string } | null>(null);
   const [connectModalOpen, setConnectModalOpen] = useState(false);
@@ -467,8 +470,11 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
       try {
         const next = await adapter.loadSnapshot({ force });
         if (seq !== refreshSeqRef.current) return;
-        setSnapshot(next);
-        setNowTick(Date.now());
+        if (force || !snapshotsEqual(snapshotRef.current, next)) {
+          snapshotRef.current = next;
+          setSnapshot(next);
+          setNowTick(Date.now());
+        }
       } catch (err) {
         if (seq !== refreshSeqRef.current) return;
         if (err instanceof Error && err.name === "StaleSessionError") return;
@@ -500,16 +506,22 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
       void refresh();
     };
     const timer = window.setInterval(() => {
-      setNowTick(Date.now());
       if (document.visibilityState === "visible") {
         void refresh();
       }
     }, 4_000);
+    // Refresh relative timestamps quietly on a 30s cadence instead of re-rendering every 4s poll.
+    const clockTimer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        setNowTick(Date.now());
+      }
+    }, 30_000);
     document.addEventListener("visibilitychange", triggerImmediateRefresh);
     window.addEventListener("focus", triggerImmediateRefresh);
     window.addEventListener("online", triggerImmediateRefresh);
     return () => {
       window.clearInterval(timer);
+      window.clearInterval(clockTimer);
       document.removeEventListener("visibilitychange", triggerImmediateRefresh);
       window.removeEventListener("focus", triggerImmediateRefresh);
       window.removeEventListener("online", triggerImmediateRefresh);

@@ -1045,6 +1045,42 @@ export async function runCliCommand(
           );
           return 0;
         }
+        case "resume": {
+          const profiles = await client.listProfiles();
+          const target = profiles.find((p) => p.id.toLowerCase() === parsed.profileId.toLowerCase()) as
+            | (typeof profiles[number] & { recovery?: { paused?: boolean; pending?: string | null; origin?: string | null } })
+            | undefined;
+          if (!target) {
+            throw new HansonError("PROFILE_NOT_FOUND", `Profile "${parsed.profileId}" not found.`);
+          }
+          if (target.recovery && !target.recovery.paused) {
+            writeOut(
+              parsed.json
+                ? formatJson({ profileId: target.id, paused: false, resumed: false })
+                : `Profile "${target.id}" is already active (not paused).`
+            );
+            return 0;
+          }
+          if (target.recovery?.pending) {
+            throw new HansonError(
+              "UNKNOWN_OUTCOME",
+              `Profile "${target.id}" has an interrupted write (${target.recovery.origin ?? "unknown origin"}). Inspect the site and resume from the Control Portal.`,
+            );
+          }
+          // When no interrupted write is pending, explicit local operator CLI resume may force-clear a latched pause.
+          const effectiveOrigin = parsed.origin ?? target.recovery?.origin ?? undefined;
+          const result = await client.resumeProfile(target.id, {
+            ...(effectiveOrigin ? { origin: effectiveOrigin } : {}),
+            pending: null,
+            force: parsed.force || target.recovery?.pending == null,
+          });
+          writeOut(
+            parsed.json
+              ? formatJson({ ...result, resumed: true })
+              : `Resumed profile "${target.id}". Agents can now access this profile again.`
+          );
+          return 0;
+        }
       }
       break;
     }

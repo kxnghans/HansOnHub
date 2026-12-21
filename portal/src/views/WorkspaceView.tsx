@@ -34,17 +34,22 @@ import {
   buildProfileSiteRows,
   formatExpiry,
   formatHost,
+  formatRelativeTime,
   formatSettingLabel,
   formatTierLabel,
   isBlockedAlreadyCovered,
+  isLiveTakeoverProfile,
   isNotExpired,
   makeBlockedKey,
   makeProfileKey,
+  partitionNotificationRecoveries,
   resolveOwningProfileKey,
+  sortByRecencyDesc,
   type ResolvedBlockedEntry,
   type ResolvedProposalEntry,
   type ResolvedSettingEntry,
 } from "../utils/workspace";
+import { jsonEqual } from "../utils/snapshot-diff";
 import { PortalIcon } from "../components/Icons";
 import { SiteFavicon } from "../components/SiteFavicon";
 import { ScopedControls } from "../components/ScopedControls";
@@ -409,12 +414,16 @@ export function WorkspaceView({
     }
 
     return {
-      approvalsByProfile,
-      proposalsByProfile,
+      approvalsByProfile: new Map(
+        Array.from(approvalsByProfile.entries()).map(([k, list]) => [k, sortByRecencyDesc(list)]),
+      ),
+      proposalsByProfile: new Map(
+        Array.from(proposalsByProfile.entries()).map(([k, list]) => [k, sortByRecencyDesc(list)]),
+      ),
       blockedByProfile,
-      otherApprovals,
-      otherProposals,
-      otherSettings,
+      otherApprovals: sortByRecencyDesc(otherApprovals),
+      otherProposals: sortByRecencyDesc(otherProposals),
+      otherSettings: sortByRecencyDesc(otherSettings),
       otherBlocked,
     };
   }, [
@@ -430,15 +439,37 @@ export function WorkspaceView({
     nowTick,
   ]);
 
-  const pendingChallenges = challenges.filter(
-    (item) => (!item.status || item.status === "pending") && (!item.expiresAt || isNotExpired(item.expiresAt))
+  const pendingChallenges = sortByRecencyDesc(
+    challenges.filter(
+      (item) => (!item.status || item.status === "pending") && (!item.expiresAt || isNotExpired(item.expiresAt))
+    ),
   );
   // Bind recovery cards to a single exact device and profile; bare profile IDs can collide.
   const eligibleProfiles = profiles.filter((profile) => !profile.isProtected);
   const recoveries = eligibleProfiles.filter((profile) => profile.recovery?.pending ||
     profile.recovery?.paused || ["waiting_for_login", "needs_reauth"].includes(profile.healthStatus));
-  const visibleRecoveries = recoveries.filter((profile) => !dismissedSignatures.has(recoverySignature(profile)));
+  const legacyFocusMatches = target.takeover
+    ? profiles.filter((profile) => profile.id === target.takeover &&
+        (!target.device || profile.nodeId === target.device))
+    : [];
+  const manualTakeover = target.takeover
+    ? legacyFocusMatches.length === 1 && !legacyFocusMatches[0]?.isProtected ? legacyFocusMatches[0] : undefined
+    : adapter.mode === "local" && selection.level === "profile" && scopedProfiles.length === 1 &&
+      !scopedProfiles[0]?.isProtected ? scopedProfiles[0] : undefined;
+
+  // Unify every active or requested takeover card inside the Notifications pane (never floating outside).
+  const unifiedRecoveryPool = manualTakeover && !recoveries.includes(manualTakeover)
+    ? [...recoveries, manualTakeover]
+    : recoveries;
+  const {
+    visible: visibleRecoveries,
+    live: liveRecoveries,
+    clearable: clearableRecoveries,
+  } = partitionNotificationRecoveries(unifiedRecoveryPool, dismissedSignatures, recoverySignature);
+
   const dismissRecovery = (profile: PortalProfile) => {
+    // Live paused/pending takeovers cannot be dismissed; operator must act or resume.
+    if (isLiveTakeoverProfile(profile)) return;
     const sig = recoverySignature(profile);
     setDismissedSignatures((prev) => {
       const next = new Set(prev);
@@ -447,11 +478,18 @@ export function WorkspaceView({
       return next;
     });
   };
+  const confirmedResolved = status.connected && (
+    Object.values(resolvedProposals).some(({item, state}) => state === "saved" &&
+      !proposals.some((proposal) => proposal.id === item.id && proposal.status === "pending")) ||
+    Object.values(resolvedSettings).some(({item, state}) => state === "saved" &&
+      !settingProposals.some((proposal) => proposal.id === item.id && proposal.status === "pending"))
+  );
   const clearAllNotifications = () => {
-    if (visibleRecoveries.length > 0) {
+    // Protect live paused/pending takeovers: only dismiss informational/stale recoveries and confirmed resolved items.
+    if (clearableRecoveries.length > 0) {
       setDismissedSignatures((prev) => {
         const next = new Set(prev);
-        for (const profile of visibleRecoveries) {
+        for (const profile of clearableRecoveries) {
           next.add(recoverySignature(profile));
         }
         saveDismissedSignatures(next);
@@ -462,20 +500,6 @@ export function WorkspaceView({
       onClearResolved();
     }
   };
-  const legacyFocusMatches = target.takeover
-    ? profiles.filter((profile) => profile.id === target.takeover &&
-        (!target.device || profile.nodeId === target.device))
-    : [];
-  const manualTakeover = target.takeover
-    ? legacyFocusMatches.length === 1 && !legacyFocusMatches[0]?.isProtected ? legacyFocusMatches[0] : undefined
-    : adapter.mode === "local" && selection.level === "profile" && scopedProfiles.length === 1 &&
-      !scopedProfiles[0]?.isProtected ? scopedProfiles[0] : undefined;
-  const confirmedResolved = status.connected && (
-    Object.values(resolvedProposals).some(({item, state}) => state === "saved" &&
-      !proposals.some((proposal) => proposal.id === item.id && proposal.status === "pending")) ||
-    Object.values(resolvedSettings).some(({item, state}) => state === "saved" &&
-      !settingProposals.some((proposal) => proposal.id === item.id && proposal.status === "pending"))
-  );
   const isProtectedRequest = (item: { profileId?: string | null; nodeId?: string | null }) => {
     const ownerKey = resolveOwningProfileKey(profiles, item.nodeId, item.profileId);
     return ownerKey && profiles.some((p) => p.isProtected && makeProfileKey(p.nodeId, p.id) === ownerKey);
@@ -488,16 +512,22 @@ export function WorkspaceView({
     if (document.visibilityState !== "visible") return;
     if (adapter.listVaultPluginProposals) {
       void adapter.listVaultPluginProposals().then((items) => {
-        if (!cancelled) setVaultPluginProposals(items);
+        if (!cancelled) {
+          setVaultPluginProposals((prev) => (jsonEqual(prev, items) ? prev : items));
+        }
       }).catch(() => {
-        if (!cancelled) setVaultPluginProposals([]);
+        if (!cancelled) {
+          setVaultPluginProposals((prev) => (prev.length === 0 ? prev : []));
+        }
       });
     } else {
-      setVaultPluginProposals([]);
+      setVaultPluginProposals((prev) => (prev.length === 0 ? prev : []));
     }
     return () => { cancelled = true; };
   }, [adapter, nowTick]);
-  const pendingVaultPlugins = vaultPluginProposals.filter((item) => isNotExpired(item.expiresAt));
+  const pendingVaultPlugins = sortByRecencyDesc(
+    vaultPluginProposals.filter((item) => isNotExpired(item.expiresAt)),
+  );
   const decideVaultPlugin = async (id: string, decision: "approve" | "deny") => {
     if (!adapter.decideVaultPluginProposal || vaultPluginDecision) return;
     setVaultPluginDecision(id);
@@ -513,23 +543,29 @@ export function WorkspaceView({
     }
   };
   const notificationIds = [
+    ...visibleRecoveries.map((profile) => `recovery:${makeProfileKey(profile.nodeId, profile.id)}`),
+    ...pendingChallenges.map((c) => `challenge:${c.id}`),
     ...pendingVaultPlugins.map((item) => `vault-plugin:${item.id}`),
     ...approvals.filter((a) => !isProtectedRequest(a) && a.status === "pending" && isNotExpired(a.expiresAt)).map((a) => `approval:${a.id}`),
     ...proposals.filter((p) => !isProtectedRequest(p) && p.status === "pending" && isNotExpired(p.expiresAt) && !resolvedProposals[p.id]).map((p) => `proposal:${p.id}`),
     ...settingProposals.filter((p) => p.status === "pending" && isNotExpired(p.expiresAt) && !resolvedSettings[p.id]).map((p) => `setting:${p.id}`),
-    ...pendingChallenges.map((c) => `challenge:${c.id}`),
-    ...visibleRecoveries.map((profile) => `recovery:${makeProfileKey(profile.nodeId, profile.id)}`),
   ];
-  const hasClearableNotifications = visibleRecoveries.length > 0 || confirmedResolved;
-  const [notificationsOpen, setNotificationsOpen] = useState(notificationIds.length > 0);
+  const hasClearableNotifications = clearableRecoveries.length > 0 || confirmedResolved;
+  const [notificationsOpen, setNotificationsOpen] = useState(
+    notificationIds.length > 0 || Boolean(target.takeover),
+  );
   const previousNotifications = useRef<string[]>([]);
   const notificationKey = JSON.stringify(notificationIds);
   useEffect(() => {
     const nextIds = JSON.parse(notificationKey) as string[];
-    if (nextIds.some((id) => !previousNotifications.current.includes(id))) setNotificationsOpen(true);
-    if (!nextIds.length && previousNotifications.current.length) setNotificationsOpen(false);
+    if (nextIds.some((id) => !previousNotifications.current.includes(id)) || target.takeover) {
+      setNotificationsOpen(true);
+    }
+    if (!nextIds.length && previousNotifications.current.length && liveRecoveries.length === 0) {
+      setNotificationsOpen(false);
+    }
     previousNotifications.current = nextIds;
-  }, [notificationKey]);
+  }, [notificationKey, target.takeover, liveRecoveries.length]);
   useLayoutEffect(() => {
     if (highlightId && /^(approval|proposal|setting):/.test(highlightId)) setNotificationsOpen(true);
   }, [highlightId]);
@@ -579,6 +615,11 @@ export function WorkspaceView({
             <strong>{settingLabel}</strong>
             {renderInlineStatus(resolved?.state)}
             <span className="badge is-muted">Turn {item.requestedValue ? "On" : "Off"}</span>
+            {item.createdAt && (
+              <span className="notif-age" title={item.createdAt}>
+                {formatRelativeTime(item.createdAt)}
+              </span>
+            )}
             {expiry && <span className="muted-tag">{expiry}</span>}
           </div>
         </div>
@@ -626,12 +667,19 @@ export function WorkspaceView({
             <span
               className={
                 notificationIds.length > 0
-                  ? "notif-count tabular-nums"
+                  ? liveRecoveries.length > 0
+                    ? "notif-count is-urgent tabular-nums"
+                    : "notif-count tabular-nums"
                   : "notif-count is-empty tabular-nums"
               }
             >
               {notificationIds.length}
             </span>
+            {liveRecoveries.length > 0 && (
+              <span className="notif-active-pill tabular-nums">
+                {liveRecoveries.length} active
+              </span>
+            )}
           </div>
           <div className="notif-header-right">
             {hasClearableNotifications && (
@@ -652,10 +700,41 @@ export function WorkspaceView({
         </summary>
         <div className="disclosure-body">
           {vaultPluginError && <p role="alert">The local adapter could not be authorized. Request fresh review.</p>}
+          {/* Urgency 1: Live paused/pending takeovers (sorted pending -> paused -> newest first) */}
+          {visibleRecoveries.filter(isLiveTakeoverProfile).map((profile) => {
+            const isTarget = Boolean(target.takeover && manualTakeover === profile);
+            return (
+              <Recovery
+                key={makeProfileKey(profile.nodeId, profile.id)}
+                {...{ adapter, clients, nodes, policies }}
+                profiles={[profile]}
+                focus={profile.id}
+                manual={isTarget ? profile.id : undefined}
+                autoStart={isTarget && Boolean(target.takeover)}
+                handoffId={isTarget ? target.takeoverHandoffId : undefined}
+                refresh={onRefresh}
+              />
+            );
+          })}
+          {/* Urgency 1b: Live interactive challenges (OTP / Push / QR / Account Select) */}
+          <LiveChallengeBanner
+            challenges={pendingChallenges}
+            adapter={adapter}
+            formatClientName={formatClientName}
+            onRefresh={onRefresh}
+          />
+          {/* Urgency 2: Vault plugin proposals, profile approvals, and policy/setting requests */}
           {pendingVaultPlugins.map((item) => (
             <div key={item.id} className="pending-row">
               <div className="pending-row-info">
-                <strong>Use local vault adapter {item.adapterId.slice(0, 8)}</strong>
+                <div className="site-origin-line">
+                  <strong>Use local vault adapter {item.adapterId.slice(0, 8)}</strong>
+                  {item.createdAt && (
+                    <span className="notif-age" title={item.createdAt}>
+                      {formatRelativeTime(item.createdAt)}
+                    </span>
+                  )}
+                </div>
                 <div>{formatClientName(item.clientId)} · {profiles.find((profile) => profile.id === item.profileId)?.name ?? item.profileId} · {item.origin}</div>
                 <div className="muted-tag">This device only. Expires shortly. Each secret fill still requires approval.</div>
               </div>
@@ -666,17 +745,6 @@ export function WorkspaceView({
                   onClick={() => void decideVaultPlugin(item.id, "approve")}>Approve</button>
               </div>
             </div>
-          ))}
-          <LiveChallengeBanner
-            challenges={pendingChallenges}
-            adapter={adapter}
-            formatClientName={formatClientName}
-            onRefresh={onRefresh}
-          />
-          {visibleRecoveries.filter((profile) => !target.takeover || manualTakeover !== profile).map((profile) => (
-            <Recovery key={makeProfileKey(profile.nodeId, profile.id)}
-              {...{ adapter, clients, nodes, policies }} profiles={[profile]}
-              focus={profile.id} refresh={onRefresh} onDismiss={() => dismissRecovery(profile)} />
           ))}
           {profiles.filter((profile) => !profile.isProtected).map((profile) => {
             const pKey = makeProfileKey(profile.nodeId, profile.id);
@@ -718,6 +786,11 @@ export function WorkspaceView({
                     </div>
                     <div className="notif-card-top-meta">
                       {renderInlineStatus(resolved?.state)}
+                      {item.createdAt && (
+                        <span className="notif-age" title={item.createdAt}>
+                          {formatRelativeTime(item.createdAt)}
+                        </span>
+                      )}
                       <span className="badge is-muted">Requested: {formatTierLabel(item.requestedTier)}</span>
                       {expiry && <span className="muted-tag">{expiry}</span>}
                     </div>
@@ -772,6 +845,11 @@ export function WorkspaceView({
                       <ClientBadge client={formatClientName(item.clientId)} size="xs" />
                     </div>
                     <div className="notif-card-top-meta">
+                      {item.createdAt && (
+                        <span className="notif-age" title={item.createdAt}>
+                          {formatRelativeTime(item.createdAt)}
+                        </span>
+                      )}
                       <span className="badge is-warn">{item.actionType.replaceAll("_", " ")}</span>
                     </div>
                   </div>
@@ -797,6 +875,22 @@ export function WorkspaceView({
               );
             })}
           </div>
+          {/* Urgency 3: Informational / manual non-paused takeover shortcuts */}
+          {visibleRecoveries.filter((profile) => !isLiveTakeoverProfile(profile)).map((profile) => {
+            const isTarget = Boolean(target.takeover && manualTakeover === profile);
+            return (
+              <Recovery
+                key={makeProfileKey(profile.nodeId, profile.id)}
+                {...{ adapter, clients, nodes, policies }}
+                profiles={[profile]}
+                manual={profile.id}
+                autoStart={isTarget && Boolean(target.takeover)}
+                handoffId={isTarget ? target.takeoverHandoffId : undefined}
+                refresh={onRefresh}
+                onDismiss={() => dismissRecovery(profile)}
+              />
+            );
+          })}
         </div>
       </details>
   );
@@ -1044,11 +1138,6 @@ export function WorkspaceView({
       {legacyFocusMatches.length > 1 && <p className="empty-inline">
         More than one device has this profile. Open the exact device and profile from Account &amp; Devices.
       </p>}
-      {manualTakeover && (target.takeover || !recoveries.includes(manualTakeover)) && (
-        <Recovery {...{ adapter, clients, nodes, policies }} profiles={[manualTakeover]}
-          manual={manualTakeover.id} autoStart={!!target.takeover} handoffId={target.takeoverHandoffId}
-          refresh={onRefresh} />
-      )}
       <OperatorPassCard
         mode={mode}
         account={account}

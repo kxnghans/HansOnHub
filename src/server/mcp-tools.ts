@@ -938,9 +938,13 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         // Operator takeover pause blocks writes; interrupted-write UNKNOWN_OUTCOME is advisory only
         // so agents can inspect live page state and proceed under normal Submit & delete governance.
         if (store.recovery?.state(args.profileId).paused) {
-          throw new HansonError("PROFILE_PAUSED", "Profile is paused for operator takeover.", {
-            resumeUrl: portalUrl("takeover", args.profileId),
-          });
+          throw new HansonError(
+            "PROFILE_PAUSED",
+            `Profile "${args.profileId}" is paused for operator takeover. Complete sign-in in the Control Portal or run \`hansonhub profile resume ${args.profileId}\`.`,
+            {
+              resumeUrl: portalUrl("takeover", args.profileId),
+            },
+          );
         }
         const result = await browser.interact(
           clientId,
@@ -1339,7 +1343,12 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     async (args) => {
       try {
         const { profile } = assertProfileVisible(args.profileId, true);
-        if (store.recovery?.state(profile.id).paused) throw new HansonError("PROFILE_PAUSED","Waiting for login.");
+        if (store.recovery?.state(profile.id).paused) {
+          throw new HansonError(
+            "PROFILE_PAUSED",
+            `Profile "${profile.id}" is paused for operator sign-in. Resume from the Control Portal or run \`hansonhub profile resume ${profile.id}\`.`,
+          );
+        }
         if (!profile.stagingEnabled) throw disabled("File staging");
         if (!homeDir) {
           throw new HansonError("INTERNAL_ERROR", "Staging home directory is not configured");

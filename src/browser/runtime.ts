@@ -13,10 +13,13 @@ import {
   verifiedAccount,
 } from "./local-login";
 import {
+  diagnoseMappedAccount,
   listResolvedVaultBindings,
+  readCredentialFromProviders,
   resolveVaultBindingByHandle,
   resolveVaultBindingByHandleAsync,
 } from "./credential-provider";
+import { signInGoogle } from "./google-login";
 import { allowedVaultPluginScope, listVaultPluginBindings } from "./vault-plugin-proposals";
 import { ChallengeE2eeBox } from "../crypto/challenge-e2ee";
 import { findRememberedVaultAccount, selectRememberedVaultAccount, rememberVaultAccount } from "./remembered-vault-account";
@@ -294,8 +297,9 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       this.takeoverPages.set(id, page);
       await page.bringToFront();
       check();
-      await this.takeoverSessions.start(id, page, { hasVaultEntry: Boolean(currentOrigin &&
-        loginSite(this.homeDir, id, currentOrigin, this.store?.controls?.read().controls.vaults)) });
+      await this.takeoverSessions.start(id, page, {
+        hasVaultEntry: Boolean(currentOrigin && this.hasTakeoverVaultEntry(id, currentOrigin)),
+      });
     } catch {
       if (this.takeoverPages.get(id) === page) this.takeoverPages.delete(id);
       await this.takeoverSessions.stop(id).catch(() => {});
@@ -349,9 +353,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     }
     await page.bringToFront();
     if (remote) {
-      const hasVaultEntry = Boolean(
-        origin && loginSite(this.homeDir, id, origin, this.store?.controls?.read().controls.vaults)
-      );
+      const hasVaultEntry = Boolean(origin && this.hasTakeoverVaultEntry(id, origin));
       await this.takeoverSessions.start(id, page, { hasVaultEntry });
     }
   }
@@ -374,8 +376,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     }
     const origin = this.policy.normalizeOrigin(page.url()) ?? this.store.recovery.state(id).origin ?? undefined;
     const hasVaultEntry =
-      options?.hasVaultEntry ??
-      Boolean(origin && loginSite(this.homeDir, id, origin, this.store?.controls?.read().controls.vaults));
+      options?.hasVaultEntry ?? Boolean(origin && this.hasTakeoverVaultEntry(id, origin));
     return this.takeoverSessions.start(id, page, { ...options, hasVaultEntry });
   }
 
@@ -419,42 +420,270 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return undefined;
   }
 
-  public async autofill(id:string,origin:string) {
-    const site=loginSite(this.homeDir,id,origin,this.store?.controls?.read().controls.vaults);
-    const page=this.getDedicatedTakeoverPage(id);
-    if (!site || !page || !this.store?.recovery?.state(id).paused || this.store.getPaused() ||
-        !await localLogin(page,site,false)) {
-      throw new HansonError("SESSION_EXPIRED","Continue sign-in manually on the browser machine.");
+  private isGoogleSignInOrigin(origin: string | null | undefined): boolean {
+    if (!origin) return false;
+    try {
+      const host = new URL(origin).hostname.toLowerCase();
+      return host === "accounts.google.com" || host === "google.com" || host.endsWith(".google.com");
+    } catch {
+      return false;
     }
   }
 
-  public async resumeProfile(id: string, pending: string|null, origin?: string) {
-    const recovery = this.store?.recovery;
-    if (!recovery || this.store?.getPaused()) throw new HansonError("PROFILE_PAUSED","Hub paused.");
-    await this.attachProfile(id);
-    const state=recovery.state(id);
-    if (!state.paused || pending !== state.pending || (state.origin && origin!==state.origin)) {
-      throw new HansonError("UNKNOWN_OUTCOME","Check the site where the interrupted write occurred.");
+  private hasTakeoverVaultEntry(id: string, origin: string): boolean {
+    const vaults = this.store?.controls?.read().controls.vaults;
+    if (loginSite(this.homeDir, id, origin, vaults)) return true;
+    if (this.isGoogleSignInOrigin(origin)) {
+      const diag = diagnoseMappedAccount(this.homeDir, id, undefined, vaults);
+      return diag.ok && diag.binding.flow === "google";
     }
-    const originAllowed = Boolean(
-      origin &&
-      (this.store?.getProfile(id)?.browseMode === "open_browsing" ||
-        this.store?.listPolicies({ profileId: id, activeOnly: true }).some(
-          (p) => p.readAllowed && (p.origin === origin || this.policy.evaluateNavigation(p.clientId, id, origin).allowed)
-        ))
+    return false;
+  }
+
+  private isOriginAllowedForProfile(id: string, origin: string): boolean {
+    const profile = this.store?.getProfile(id);
+    if (!profile) return false;
+    const controls = this.store?.controls?.read().controls;
+    const resolved = controls && resolveControls(controls, { profileId: id, origin });
+    const optOutAllowed = !profile.isProtected && (resolved
+      ? resolved.read && !resolved.strictMode
+      : profile.browseMode === "open_browsing");
+    if (optOutAllowed) return true;
+    return (
+      this.store?.listPolicies({ profileId: id, activeOnly: true }).some(
+        (p) => p.readAllowed && (p.origin === origin || this.policy.evaluateNavigation(p.clientId, id, origin).allowed),
+      ) ?? false
     );
-    // If reconciling an interrupted write whose origin grant was since revoked, allow explicit pending confirmation without requiring a live tab on the revoked site.
-    if (!(state.pending && pending === state.pending && origin && !originAllowed)) {
-      const page = this.getDedicatedTakeoverPage(id);
-      if (!page || (origin && this.policy.normalizeOrigin(page.url()) !== origin) ||
-          await detectPageAuthStatus(page, null) !== "authenticated") {
-        throw new HansonError("SESSION_EXPIRED","Open the signed-in site on this node before selecting Done.");
+  }
+
+  private isPostLoginRedirectAllowed(id: string, fromOrigin: string, toOrigin: string | null): boolean {
+    if (!toOrigin || !toOrigin.startsWith("https://")) return false;
+    if (fromOrigin === toOrigin) return true;
+    try {
+      const fromHost = new URL(fromOrigin).hostname.toLowerCase();
+      const toHost = new URL(toOrigin).hostname.toLowerCase();
+      const isIdpHost =
+        fromHost === "accounts.google.com" ||
+        fromHost === "login.yahoo.com" ||
+        fromHost === "login.microsoftonline.com" ||
+        fromHost === "login.live.com" ||
+        fromHost === "appleid.apple.com" ||
+        fromHost === "idmsa.apple.com" ||
+        /^(accounts|login|auth|sso|signin)\./.test(fromHost);
+      const fromParts = fromHost.split(".");
+      const toParts = toHost.split(".");
+      const sameRegistrableSite =
+        fromParts.length >= 2 &&
+        toParts.length >= 2 &&
+        fromParts.slice(-2).join(".") === toParts.slice(-2).join(".");
+      if (sameRegistrableSite) return true;
+      if (isIdpHost && this.isOriginAllowedForProfile(id, toOrigin)) return true;
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  public async autofill(id: string, origin: string) {
+    if (!this.store?.recovery?.state(id).paused || this.store.getPaused()) {
+      throw new HansonError("FORBIDDEN", "Profile must be paused for operator takeover before autofill.");
+    }
+    const page = this.getDedicatedTakeoverPage(id);
+    if (!page) {
+      throw new HansonError("BROWSER_UNAVAILABLE", "No active takeover tab available. Start takeover first.");
+    }
+    const vaults = this.store.controls?.read().controls.vaults;
+    const pageOrigin = this.policy.normalizeOrigin(page.url());
+    const site = loginSite(this.homeDir, id, origin, vaults);
+    if (site) {
+      if (await localLogin(page, site, false)) {
+        return;
       }
-      const site=loginSite(this.homeDir,id,origin,this.store?.controls?.read().controls.vaults);
-      if (site && !await verifiedAccount(page,site)) throw new HansonError("SESSION_EXPIRED","Confirm the configured account before resuming.");
+      const wall = pageOrigin ? await detectAuthWallHeuristics(page, pageOrigin).catch(() => null) : null;
+      if (wall?.blocker) {
+        throw new HansonError(
+          "SESSION_EXPIRED",
+          "MFA, passkey, or CAPTCHA detected. Complete verification directly in the takeover view.",
+          { reasonCode: "mfa_or_captcha" },
+        );
+      }
+      if (wall?.hasAccountChooser) {
+        throw new HansonError(
+          "SESSION_EXPIRED",
+          "Account chooser detected. Select your account in the takeover view, then retry autofill.",
+          { reasonCode: "account_chooser" },
+        );
+      }
+      throw new HansonError(
+        "SESSION_EXPIRED",
+        "Local autofill could not match the sign-in fields on this page. Type or paste directly in the takeover view.",
+        { reasonCode: "form_mismatch" },
+      );
+    }
+
+    if (this.isGoogleSignInOrigin(origin) || this.isGoogleSignInOrigin(pageOrigin)) {
+      const diag = diagnoseMappedAccount(this.homeDir, id, undefined, vaults);
+      if (diag.ok && diag.binding.flow === "google") {
+        const googleBinding = diag.binding;
+        const alreadyOnGoogleAuth = pageOrigin === "https://accounts.google.com";
+        const status = await signInGoogle(
+          page,
+          googleBinding.username,
+          false,
+          () => readCredentialFromProviders(googleBinding.sources, googleBinding.passwordKey),
+          { skipNavigate: alreadyOnGoogleAuth },
+        );
+        if (status === "verified") return;
+        if (status === "unexpected-origin") {
+          const landedOrigin = this.policy.normalizeOrigin(page.url());
+          if (
+            landedOrigin &&
+            landedOrigin !== "https://accounts.google.com" &&
+            (await detectPageAuthStatus(page, null)) === "authenticated"
+          ) {
+            return;
+          }
+        }
+        if (status === "chooser") {
+          throw new HansonError(
+            "SESSION_EXPIRED",
+            "Account chooser detected. Select your account in the takeover view, then retry autofill.",
+            { reasonCode: "account_chooser" },
+          );
+        }
+        if (status === "challenge") {
+          throw new HansonError(
+            "SESSION_EXPIRED",
+            "2-Step Verification or CAPTCHA required. Complete verification directly in the takeover view.",
+            { reasonCode: "mfa_or_captcha" },
+          );
+        }
+        if (status === "vault-unavailable") {
+          throw new HansonError(
+            "SESSION_EXPIRED",
+            "Local password vault is locked or unavailable. Unlock your vault or type directly in the takeover view.",
+            { reasonCode: "vault_unavailable" },
+          );
+        }
+        if (status === "different-account") {
+          throw new HansonError(
+            "SESSION_EXPIRED",
+            "A different Google account is shown on this page. Switch accounts in the takeover view.",
+            { reasonCode: "different_account" },
+          );
+        }
+        const landedOrigin = this.policy.normalizeOrigin(page.url());
+        const wall = landedOrigin ? await detectAuthWallHeuristics(page, landedOrigin).catch(() => null) : null;
+        if (wall?.blocker) {
+          throw new HansonError(
+            "SESSION_EXPIRED",
+            "2-Step Verification or CAPTCHA required. Complete verification directly in the takeover view.",
+            { reasonCode: "mfa_or_captcha" },
+          );
+        }
+        if (wall?.hasAccountChooser) {
+          throw new HansonError(
+            "SESSION_EXPIRED",
+            "Account chooser detected. Select your account in the takeover view, then retry autofill.",
+            { reasonCode: "account_chooser" },
+          );
+        }
+        throw new HansonError(
+          "SESSION_EXPIRED",
+          "Google sign-in needs manual input to finish. Type or tap directly in the takeover view.",
+          { reasonCode: status },
+        );
+      }
+      if (!diag.ok && diag.reason === "ambiguous-binding") {
+        throw new HansonError(
+          "SESSION_EXPIRED",
+          `Multiple Google vault bindings (${diag.matchedCount}) match this profile. Sign in manually or keep a single Google binding.`,
+          { reasonCode: "ambiguous_binding" },
+        );
+      }
+      if (!diag.ok && diag.reason === "provider-disabled") {
+        throw new HansonError(
+          "SESSION_EXPIRED",
+          "The configured local password vault is disabled in Hub controls. Enable it or type directly in the takeover view.",
+          { reasonCode: "provider_disabled" },
+        );
+      }
+    }
+
+    throw new HansonError(
+      "SESSION_EXPIRED",
+      "No local vault login binding is configured for this site. Use the keyboard or Send text bar to sign in.",
+      { reasonCode: "no_binding" },
+    );
+  }
+
+  public async resumeProfile(
+    id: string,
+    pending: string | null,
+    origin?: string,
+    options?: { force?: boolean },
+  ) {
+    const recovery = this.store?.recovery;
+    if (!recovery || this.store?.getPaused()) throw new HansonError("PROFILE_PAUSED", "Hub paused.");
+    await this.attachProfile(id);
+    const state = recovery.state(id);
+    if (!state.paused || pending !== state.pending) {
+      throw new HansonError("UNKNOWN_OUTCOME", "Check the site where the interrupted write occurred.");
+    }
+    // Strict reconciliation whenever an interrupted write is pending.
+    if (state.pending !== null) {
+      if (state.origin && origin !== state.origin) {
+        throw new HansonError("UNKNOWN_OUTCOME", "Check the site where the interrupted write occurred.");
+      }
+      const originAllowed = Boolean(origin && this.isOriginAllowedForProfile(id, origin));
+      // If reconciling an interrupted write whose origin grant was since revoked, allow explicit pending confirmation without requiring a live tab on the revoked site.
+      if (!(origin && !originAllowed)) {
+        const page = this.getDedicatedTakeoverPage(id);
+        if (
+          !page ||
+          (origin && this.policy.normalizeOrigin(page.url()) !== origin) ||
+          (await detectPageAuthStatus(page, null)) !== "authenticated"
+        ) {
+          throw new HansonError("SESSION_EXPIRED", "Open the signed-in site on this node before selecting Done.");
+        }
+        const site = loginSite(this.homeDir, id, origin, this.store?.controls?.read().controls.vaults);
+        if (site && !(await verifiedAccount(page, site))) {
+          throw new HansonError("SESSION_EXPIRED", "Confirm the configured account before resuming.");
+        }
+      }
+      await this.stopTakeoverStream(id);
+      recovery.resume(id, pending);
+      return;
+    }
+
+    // Pure sign-in pause (state.pending === null): explicit operator force-resume clears the pause cleanly.
+    if (options?.force === true) {
+      await this.stopTakeoverStream(id);
+      recovery.resume(id, null);
+      return;
+    }
+
+    if (state.origin && origin && origin !== state.origin) {
+      throw new HansonError("UNKNOWN_OUTCOME", "Check the site where the interrupted write occurred.");
+    }
+    const effectiveOrigin = origin ?? state.origin ?? undefined;
+    const page = this.getDedicatedTakeoverPage(id);
+    const pageOrigin = page ? this.policy.normalizeOrigin(page.url()) : null;
+    const originMatches =
+      !effectiveOrigin ||
+      pageOrigin === effectiveOrigin ||
+      this.isPostLoginRedirectAllowed(id, effectiveOrigin, pageOrigin);
+    if (!page || !originMatches || (await detectPageAuthStatus(page, null)) !== "authenticated") {
+      throw new HansonError("SESSION_EXPIRED", "Open the signed-in site on this node before selecting Done.");
+    }
+    if (effectiveOrigin && pageOrigin === effectiveOrigin) {
+      const site = loginSite(this.homeDir, id, effectiveOrigin, this.store?.controls?.read().controls.vaults);
+      if (site && !(await verifiedAccount(page, site))) {
+        throw new HansonError("SESSION_EXPIRED", "Confirm the configured account before resuming.");
+      }
     }
     await this.stopTakeoverStream(id);
-    recovery.resume(id,pending);
+    recovery.resume(id, null);
   }
 
   public async discoverBrowser(): Promise<DiscoveredBrowser | null> {
@@ -2255,31 +2484,46 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     const safeId = this.canonicalTabProfileId(profileId);
     const requestedMode = options?.mode ?? "restart";
 
-    return this.enqueueClientOp(safeId, clientId, async () => {
-      if (this.store?.getPaused()) {
-        throw new HansonError("PROFILE_PAUSED", "Node is paused; cannot restart profile browser.");
-      }
-      const storedProfile = this.store?.getProfile(safeId);
-      if (!storedProfile) {
-        throw new HansonError("PROFILE_NOT_FOUND", `Profile "${safeId}" not found.`);
-      }
-      if (storedProfile.isProtected) {
-        throw new HansonError("FORBIDDEN", "Protected profiles cannot be restarted by agents.");
-      }
-      if (storedProfile.unmanaged) {
-        throw new HansonError("BROWSER_UNAVAILABLE", "Unmanaged attached browsers cannot be restarted by agents.");
-      }
-      if (this.store?.recovery?.state(safeId).paused || this.takeoverSessions.isActive(safeId)) {
-        throw new HansonError("PROFILE_PAUSED", "Profile is paused or in active operator takeover.");
-      }
-      if (this.profileRestarts.has(safeId)) {
-        throw new HansonError("TAB_OWNERSHIP_VIOLATION", "Profile restart is already in progress.");
-      }
-
-      const handle = this.launcher.getAttachedHandle(safeId);
-      if (this.store?.recovery?.state(safeId).pending) {
-        throw new HansonError("UNKNOWN_OUTCOME", "Inspect and reconcile the previous write before restarting.");
-      }
+    return this.enqueueClientOp(
+      safeId,
+      clientId,
+      async () => {
+        if (this.store?.getPaused()) {
+          throw new HansonError("PROFILE_PAUSED", "Node is paused; cannot restart profile browser.");
+        }
+        const storedProfile = this.store?.getProfile(safeId);
+        if (!storedProfile) {
+          throw new HansonError("PROFILE_NOT_FOUND", `Profile "${safeId}" not found.`);
+        }
+        if (storedProfile.isProtected) {
+          throw new HansonError("FORBIDDEN", "Protected profiles cannot be restarted by agents.");
+        }
+        if (storedProfile.unmanaged) {
+          throw new HansonError("BROWSER_UNAVAILABLE", "Unmanaged attached browsers cannot be restarted by agents.");
+        }
+        const handle = this.launcher.getAttachedHandle(safeId);
+        const recoveryState = this.store?.recovery?.state(safeId);
+        if (recoveryState?.pending) {
+          throw new HansonError("UNKNOWN_OUTCOME", "Inspect and reconcile the previous write before restarting.");
+        }
+        if (this.takeoverSessions.isActive(safeId) || this.getDedicatedTakeoverPage(safeId)) {
+          throw new HansonError(
+            "PROFILE_PAUSED",
+            `Profile "${safeId}" is in active operator takeover. Finish takeover or run \`hansonhub profile resume ${safeId}\`.`,
+          );
+        }
+        // Avoid a headed-reopen catch-22: allow switching a headless paused profile to visible when no active takeover or pending write exists.
+        const allowPausedHeadedSwitch =
+          requestedMode === "headed" && Boolean(handle?.state.headless) && !recoveryState?.pending;
+        if (recoveryState?.paused && !allowPausedHeadedSwitch) {
+          throw new HansonError(
+            "PROFILE_PAUSED",
+            `Profile "${safeId}" is paused for operator sign-in. Resume from the Control Portal or run \`hansonhub profile resume ${safeId}\`.`,
+          );
+        }
+        if (this.profileRestarts.has(safeId)) {
+          throw new HansonError("TAB_OWNERSHIP_VIOLATION", "Profile restart is already in progress.");
+        }
 
       // Enforce sole-ownership: never disrupt another client, queued work, or an operator's manual tab/popup.
       if (this.tabs.hasOtherActiveClients(safeId, clientId)) {
@@ -2511,7 +2755,9 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         }
         releaseRestart();
       }
-    });
+      },
+      { allowPausedHeadedRecovery: requestedMode === "headed" },
+    );
   }
 
   private async isHeadlessBlock(tab: OwnedClientTab, blocked: boolean): Promise<boolean> {
@@ -2640,7 +2886,12 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   private enqueueProfileWrite<T>(profileId: string, operation: () => Promise<T>): Promise<T> {
     const prior = this.profileWriteQueues.get(profileId) ?? Promise.resolve();
     const next = prior.catch(() => {}).then(() => {
-      if (this.store?.recovery?.state(profileId).paused) throw new HansonError("PROFILE_PAUSED", "Waiting for login.");
+      if (this.store?.recovery?.state(profileId).paused) {
+        throw new HansonError(
+          "PROFILE_PAUSED",
+          `Profile "${profileId}" is paused for operator sign-in. Resume from the Control Portal or run \`hansonhub profile resume ${profileId}\`.`,
+        );
+      }
       return operation();
     });
     const tail = next.then(() => undefined, () => undefined);
@@ -2660,7 +2911,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   private enqueueClientOp<T>(
     profileId: string,
     clientId: string,
-    operation: () => Promise<T>
+    operation: () => Promise<T>,
+    options?: { allowPausedHeadedRecovery?: boolean },
   ): Promise<T> {
     const key = `${profileId}:${clientId}`;
     const prior = this.opQueues.get(key) ?? Promise.resolve();
@@ -2669,7 +2921,12 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       while (this.profileRestarts.has(profileId)) {
         await this.profileRestarts.get(profileId);
       }
-      if (this.store?.recovery?.state(profileId).paused) throw new HansonError("PROFILE_PAUSED","Waiting for login.");
+      if (!options?.allowPausedHeadedRecovery && this.store?.recovery?.state(profileId).paused) {
+        throw new HansonError(
+          "PROFILE_PAUSED",
+          `Profile "${profileId}" is paused for operator sign-in. Resume from the Control Portal or run \`hansonhub profile resume ${profileId}\`.`,
+        );
+      }
       return operation();
     });
     const tail = next.then(
@@ -2758,8 +3015,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       return false;
     }
     this.store.recovery.pause(safeId, origin);
-    const login = await tab.page.context().newPage();
+    let login: Page | undefined;
+    let resumed = false;
     try {
+      login = await tab.page.context().newPage();
       if (
         (await localLogin(login, site, true)) &&
         !this.store.getPaused() &&
@@ -2767,11 +3026,21 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       ) {
         this.signInBreaker.reset(safeId, origin);
         this.store.recovery.resume(safeId, null);
+        resumed = true;
         return true;
       }
       return false;
     } finally {
-      await login.close().catch(() => {});
+      if (login) {
+        await login.close().catch(() => {});
+      }
+      // Never leave `recovery.paused = 1` latched if zero-tap autofill failed or threw with no pending write.
+      if (!resumed) {
+        const st = this.store.recovery.state(safeId);
+        if (st.paused && !st.pending) {
+          this.store.recovery.resume(safeId, null);
+        }
+      }
     }
   }
 

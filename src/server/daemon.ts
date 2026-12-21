@@ -591,7 +591,9 @@ export class DaemonServer implements IDaemonServer {
                 return await this.lifecycleGate.runForProfile(profileId, async () => {
                   const pending = input.data.pending ?? null;
                   const origin = validateTakeoverOrigin(this.store, profileId, input.data.origin, "resume");
-                  await this.browser.resumeProfile!(profileId, pending, origin);
+                  await this.browser.resumeProfile!(profileId, pending, origin, {
+                    force: input.data.force === true,
+                  });
                   this.store.appendAudit({ profileId, origin, action: "relay.profile.resume", decision: "allow", reasonCode: "OK" });
                   return { status: 200, ok: true, data: { ok: true, profileId, paused: false } };
                 });

@@ -40,7 +40,9 @@ export type IconName =
   | "smartphone"
   | "eye"
   | "externalLink"
-  | "expand";
+  | "expand"
+  | "minimize"
+  | "keyboard";
 
 export function PortalIcon({ name, size = 15, className }: { name: IconName; size?: number; className?: string }) {
   if (name === "github") {
@@ -155,5 +157,9 @@ export function PortalIcon({ name, size = 15, className }: { name: IconName; siz
       return <svg {...common}><path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /></svg>;
     case "expand":
       return <svg {...common}><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" /></svg>;
+    case "minimize":
+      return <svg {...common}><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7" /></svg>;
+    case "keyboard":
+      return <svg {...common}><rect x="2" y="5" width="20" height="14" rx="2" /><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M10 13h.01M14 13h.01M18 13h.01M8 16h8" /></svg>;
   }
 }

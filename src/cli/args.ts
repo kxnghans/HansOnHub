@@ -93,6 +93,15 @@ export type ParsedCliCommand =
       port?: number;
       json: boolean;
     }
+  | {
+      command: "profile";
+      subcommand: "resume";
+      profileId: string;
+      origin?: string;
+      force: boolean;
+      port?: number;
+      json: boolean;
+    }
   | { command: "token"; subcommand: "create"; name: string; port?: number; json: boolean }
   | { command: "token"; subcommand: "list"; port?: number; json: boolean }
   | { command: "token"; subcommand: "rotate"; clientId: string; port?: number; json: boolean }
@@ -877,6 +886,28 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
       };
     }
 
+    case "resume": {
+      const { positionals, flags } = extractArgs(subRest, {
+        valueFlags: new Set(["--origin", "--port"]),
+        booleanFlags: new Set(["--force", "--json"]),
+      });
+      requireExactPositionals(
+        positionals,
+        1,
+        "hansonhub profile resume <id> [--force] [--origin <origin>] [--json]"
+      );
+      const rawOrigin = getStringFlag(flags, "--origin");
+      return {
+        command: "profile",
+        subcommand: "resume",
+        profileId: parseProfileId(positionals[0] ?? ""),
+        ...(rawOrigin !== undefined ? { origin: parseCanonicalOrigin(rawOrigin) } : {}),
+        force: getBooleanFlag(flags, "--force"),
+        port: parseOptionalPort(flags),
+        json: getBooleanFlag(flags, "--json"),
+      };
+    }
+
     default:
       throw new HansonError(
         "VALIDATION_ERROR",
@@ -1490,6 +1521,7 @@ export function formatHelp(): string {
     "  hansonhub profile launch <id> [--browser-path <absolute-path>] [--headless] [--url <url>]  Launch or reattach a browser",
     "  hansonhub profile stop <id>                      Stop the profile's browser",
     "  hansonhub profile status <id> [--json]           Show profile status",
+    "  hansonhub profile resume <id> [--force] [--origin <origin>] [--json]  Resume a paused profile",
     "  hansonhub profile clear-cookies <id> --origin <origin> [--json]",
     "  hansonhub profile delete <id> [--json]           Delete profile and browser data",
     "",

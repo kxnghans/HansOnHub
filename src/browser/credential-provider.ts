@@ -326,6 +326,134 @@ const config = z.object({
   secrets: z.array(secretBindingSchema).optional(),
 }).strict();
 
+export type MappedAccountDiagnostic =
+  | {
+      ok: true;
+      binding: (z.infer<typeof googleLoginSchema> | z.infer<typeof formLoginSchema> | z.infer<typeof heuristicLoginSchema>) & {
+        provider: string;
+        source: CredentialProvider;
+        sources: CredentialProvider[];
+      };
+    }
+  | {
+      ok: false;
+      reason: "missing-binding" | "ambiguous-binding" | "provider-disabled" | "invalid-config";
+      matchedCount: number;
+      matchedAccounts: string[];
+      disabledProviders?: string[];
+    };
+
+/**
+ * Diagnose why a local credential mapping succeeded or failed without leaking secrets.
+ * Distinguishes `missing-binding`, `ambiguous-binding` (with matched count/accounts),
+ * `provider-disabled`, and `invalid-config`.
+ */
+export function diagnoseMappedAccount(
+  home: string,
+  profile: string,
+  origin?: string,
+  vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
+): MappedAccountDiagnostic {
+  let data: z.infer<typeof config>;
+  const filePath = path.join(home, "credential-providers.json");
+  if (!existsSync(filePath)) {
+    return { ok: false, reason: "missing-binding", matchedCount: 0, matchedAccounts: [] };
+  }
+  try {
+    data = config.parse(JSON.parse(readFileSync(filePath, "utf8")));
+  } catch {
+    return { ok: false, reason: "invalid-config", matchedCount: 0, matchedAccounts: [] };
+  }
+
+  const matches = data.logins.filter((entry) => {
+    if (entry.profile !== profile) return false;
+    if (entry.flow === "google") return !origin;
+    if (entry.flow === "form") return new URL(entry.loginUrl).origin === origin;
+    return false;
+  });
+
+  if (matches.length === 0) {
+    return { ok: false, reason: "missing-binding", matchedCount: 0, matchedAccounts: [] };
+  }
+  if (matches.length > 1) {
+    return {
+      ok: false,
+      reason: "ambiguous-binding",
+      matchedCount: matches.length,
+      matchedAccounts: matches.map((m) => m.username),
+    };
+  }
+
+  const entry = matches[0]!;
+  const requestedProviderNames: string[] = [];
+  if (entry.providers && entry.providers.length > 0) {
+    requestedProviderNames.push(...entry.providers);
+  } else if (entry.provider) {
+    requestedProviderNames.push(entry.provider);
+  } else if (data.providerOrder && data.providerOrder.length > 0) {
+    requestedProviderNames.push(...data.providerOrder);
+  }
+
+  const disabledVaultIds = new Set(
+    (vaultControls ?? []).filter((v) => v.enabled === false).map((v) => v.id.toLowerCase()),
+  );
+
+  const sources: CredentialProvider[] = [];
+  const disabledProviders: string[] = [];
+  const seen = new Set<string>();
+  let primaryName: string | undefined;
+  for (const providerName of requestedProviderNames) {
+    if (seen.has(providerName)) continue;
+    seen.add(providerName);
+    if (disabledVaultIds.has(providerName.toLowerCase())) {
+      disabledProviders.push(providerName);
+      continue;
+    }
+    if (Object.hasOwn(data.providers, providerName)) {
+      const src = data.providers[providerName];
+      if (!src) continue;
+      // Local mappings may give a built-in CLI a custom name.
+      if (src.kind === "cli") {
+        const binary = path.basename(src.executable).toLowerCase();
+        if (
+          Object.values(VAULT_PRESETS).some(
+            (preset) => disabledVaultIds.has(preset.id) && preset.binaryNames.includes(binary),
+          )
+        ) {
+          disabledProviders.push(providerName);
+          continue;
+        }
+      }
+      const effectiveSrc = isInfisicalProvider(providerName, src)
+        ? applyInfisicalScopeToSource(
+            src,
+            data.infisicalScope,
+            {
+              projectId: entry.projectId,
+              environment: entry.environment,
+              folder: entry.folder,
+            },
+            home,
+          )
+        : src;
+      primaryName ??= providerName;
+      sources.push(effectiveSrc);
+    }
+  }
+
+  const primary = sources[0];
+  if (!primary || !primaryName) {
+    return {
+      ok: false,
+      reason: "provider-disabled",
+      matchedCount: 1,
+      matchedAccounts: [entry.username],
+      ...(disabledProviders.length > 0 ? { disabledProviders } : {}),
+    };
+  }
+  return { ok: true, binding: { ...entry, provider: primaryName, source: primary, sources } };
+}
+
 // Only local configuration selects a process, tool, arguments, reference and target.
 // Remote callers cannot override these or ask the provider to enumerate credentials.
 export function mappedAccount(
@@ -334,65 +462,8 @@ export function mappedAccount(
   origin?: string,
   vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
 ) {
-  try {
-    const data = config.parse(JSON.parse(readFileSync(path.join(home, "credential-providers.json"), "utf8")));
-    const matches = data.logins.filter(entry => {
-      if (entry.profile !== profile) return false;
-      if (entry.flow === "google") return !origin;
-      if (entry.flow === "form") return new URL(entry.loginUrl).origin === origin;
-      return false;
-    });
-    const entry = matches[0];
-    if (!entry || matches.length !== 1) return;
-
-    const requestedProviderNames: string[] = [];
-    if (entry.providers && entry.providers.length > 0) {
-      requestedProviderNames.push(...entry.providers);
-    } else if (entry.provider) {
-      requestedProviderNames.push(entry.provider);
-    } else if (data.providerOrder && data.providerOrder.length > 0) {
-      requestedProviderNames.push(...data.providerOrder);
-    }
-
-    const disabledVaultIds = new Set(
-      (vaultControls ?? []).filter((v) => v.enabled === false).map((v) => v.id.toLowerCase()),
-    );
-
-    const sources: CredentialProvider[] = [];
-    const seen = new Set<string>();
-    let primaryName: string | undefined;
-    for (const providerName of requestedProviderNames) {
-      if (seen.has(providerName)) continue;
-      seen.add(providerName);
-      if (disabledVaultIds.has(providerName.toLowerCase())) continue;
-      if (Object.hasOwn(data.providers, providerName)) {
-        const src = data.providers[providerName];
-        if (!src) continue;
-        // Local mappings may give a built-in CLI a custom name.
-        if (src.kind === "cli") {
-          const binary = path.basename(src.executable).toLowerCase();
-          if (Object.values(VAULT_PRESETS).some(
-            preset => disabledVaultIds.has(preset.id) && preset.binaryNames.includes(binary),
-          )) continue;
-        }
-        const effectiveSrc = isInfisicalProvider(providerName, src)
-          ? applyInfisicalScopeToSource(src, data.infisicalScope, {
-              projectId: entry.projectId,
-              environment: entry.environment,
-              folder: entry.folder,
-            }, home)
-          : src;
-        primaryName ??= providerName;
-        sources.push(effectiveSrc);
-      }
-    }
-
-    const primary = sources[0];
-    if (!primary || !primaryName) return;
-    return { ...entry, provider: primaryName, source: primary, sources };
-  } catch {
-    // Missing or invalid files disable brokered sign-in. Never print validation inputs.
-  }
+  const result = diagnoseMappedAccount(home, profile, origin, vaultControls);
+  return result.ok ? result.binding : undefined;
 }
 
 function select(data: unknown, steps: (string | number)[]): unknown {

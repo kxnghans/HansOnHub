@@ -467,6 +467,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       payload = {
         pending: input.pending ?? null,
         ...(input.origin ? { origin: input.origin } : {}),
+        ...(input.force ? { force: true } : {}),
       };
     }
     const res = await fetch(
@@ -1068,7 +1069,11 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         ).catch(() => [])
       ),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled&order=updated_at.desc"
+        "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled,updated_at&order=updated_at.desc"
+      ).catch(() =>
+        this.supa<Array<Record<string, unknown>>>(
+          "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled&order=updated_at.desc"
+        )
       ).catch(() =>
         this.supa<Array<Record<string, unknown>>>(
           "/rest/v1/node_profiles?select=node_id,profile_id,display_name,health_status,auto_launch,staging_enabled&order=updated_at.desc"
@@ -1100,30 +1105,30 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       ).catch(() => []),
       // Query unexpired pending rows separately so newer reviewed history never crowds them out.
       this.supa<Array<Record<string, unknown>>>(
-        `/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
+        `/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
       ).catch(() => []),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,expires_at&status=neq.pending&order=created_at.desc&limit=50"
+        "/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
       ).catch(() => []),
       this.supa<Array<Record<string, unknown>>>(
-        `/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,decided_tier,reason,status,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
+        `/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,decided_tier,reason,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
       ).catch(() =>
         this.supa<Array<Record<string, unknown>>>(
-          `/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,reason,status,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
+          `/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,reason,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
         ).catch(() => [])
       ),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,decided_tier,reason,status,expires_at&status=neq.pending&order=created_at.desc&limit=50"
+        "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,decided_tier,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
       ).catch(() =>
         this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,reason,status,expires_at&status=neq.pending&order=created_at.desc&limit=50"
+          "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
         ).catch(() => [])
       ),
       this.supa<Array<Record<string, unknown>>>(
-        `/rest/v1/setting_change_requests?select=id,node_id,client_id,setting,profile_id,requested_value,reason,status,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
+        `/rest/v1/setting_change_requests?select=id,node_id,client_id,setting,profile_id,requested_value,reason,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
       ).catch(() => []),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/setting_change_requests?select=id,node_id,client_id,setting,profile_id,requested_value,reason,status,expires_at&status=neq.pending&order=created_at.desc&limit=50"
+        "/rest/v1/setting_change_requests?select=id,node_id,client_id,setting,profile_id,requested_value,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
       ).catch(() => []),
       this.supa<Array<Record<string, unknown>>>(
         "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,resource_types,is_tracker,hit_count,last_seen_at&order=last_seen_at.desc&limit=100"
@@ -1416,6 +1421,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         nodeId: String(p.node_id),
         name: String(p.display_name || p.profile_id),
         healthStatus: String(p.health_status || "unknown"),
+        updatedAt: typeof p.updated_at === "string" ? p.updated_at : null,
         autoLaunch: p.auto_launch === true,
         stagingEnabled: p.staging_enabled === true,
         isProtected: typeof p.is_protected === "boolean" ? p.is_protected : undefined,
@@ -1466,6 +1472,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         actionType: String(a.action_type),
         targetSummary: String(a.target_summary),
         status: String(a.status),
+        createdAt: typeof a.created_at === "string" ? a.created_at : null,
         expiresAt: String(a.expires_at),
       })),
       challenges: liveChallenges,
@@ -1483,6 +1490,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
             : null,
         reason: String(pr.reason),
         status: String(pr.status),
+        createdAt: typeof pr.created_at === "string" ? pr.created_at : null,
         expiresAt: String(pr.expires_at),
       })),
       settingProposals: settingProposals.map((sp) => ({
@@ -1494,6 +1502,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         requestedValue: sp.requested_value === true,
         reason: String(sp.reason ?? ""),
         status: String(sp.status),
+        createdAt: typeof sp.created_at === "string" ? sp.created_at : null,
         expiresAt: String(sp.expires_at),
       })),
       blockedOrigins: blocked.map((b) => ({

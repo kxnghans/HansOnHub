@@ -382,6 +382,24 @@ export class HansonAdminClient {
     );
   }
 
+  public async resumeProfile(
+    profileId: string,
+    options?: { origin?: string; force?: boolean; pending?: string | null }
+  ): Promise<{ profileId: string; paused: boolean }> {
+    return this.request<{ profileId: string; paused: boolean }>(
+      "POST",
+      `/api/profiles/${encodeURIComponent(profileId)}/resume`,
+      {
+        body: {
+          pending: options?.pending ?? null,
+          ...(options?.origin ? { origin: options.origin } : {}),
+          ...(options?.force ? { force: true } : {}),
+        },
+        timeoutMs: Math.max(this.timeoutMs, 35_000),
+      }
+    );
+  }
+
   public async createProfile(input: { id?: string; name: string }): Promise<ProfileRecord> {
     const data = await this.request<unknown>("POST", "/api/profiles", { body: input });
     return unwrapEnvelope<ProfileRecord>(data, "profile");
