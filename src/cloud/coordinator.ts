@@ -646,7 +646,8 @@ export class CloudSyncCoordinator {
 
   /**
    * Reconcile cloud-managed browser profile display names onto existing local profiles
-   * unconditionally, even when scoped `controlState` governs runtime/permission controls.
+   * unconditionally, even when scoped `controlState` governs runtime/permission controls,
+   * while respecting monotonic timestamps so an older cloud name never overwrites a newer local rename.
    */
   private reconcileRemoteProfileNames(controls: readonly CloudRemoteProfileControl[]): number {
     let applied = 0;
@@ -660,6 +661,11 @@ export class CloudSyncCoordinator {
           ? remote.displayName.trim()
           : local.name;
       if (local.name === nextName) {
+        continue;
+      }
+      const remoteTs = remote.updatedAt ? Date.parse(remote.updatedAt) : Number.NaN;
+      const localTs = local.updatedAt ? Date.parse(local.updatedAt) : Number.NaN;
+      if (!Number.isFinite(remoteTs) || (Number.isFinite(localTs) && remoteTs <= localTs)) {
         continue;
       }
       try {
@@ -693,8 +699,13 @@ export class CloudSyncCoordinator {
       if (local.isProtected === true && (remote.autoLaunch || remote.stagingEnabled)) {
         continue;
       }
+      const remoteTs = remote.updatedAt ? Date.parse(remote.updatedAt) : Number.NaN;
+      const localTs = local.updatedAt ? Date.parse(local.updatedAt) : Number.NaN;
       const nextName =
-        typeof remote.displayName === "string" && remote.displayName.trim().length > 0
+        typeof remote.displayName === "string" &&
+        remote.displayName.trim().length > 0 &&
+        Number.isFinite(remoteTs) &&
+        (!Number.isFinite(localTs) || remoteTs > localTs)
           ? remote.displayName.trim()
           : local.name;
       const alreadyMatches =

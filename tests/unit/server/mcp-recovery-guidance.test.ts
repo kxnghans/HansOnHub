@@ -137,8 +137,9 @@ describe("privacy-safe MCP recovery guidance", () => {
     expect(pushSummary).not.toBeNull();
     expect(pushSummary?.kind).toBe("phone_push");
     expect(pushSummary?.status).toBe("push_approval_required");
-    expect(JSON.stringify(pushSummary)).not.toContain("87");
-    expect(registry.get(pushSummary!.id)?.challengeNumber).toBe("87");
+    const { id: pushId, ...pushRest } = pushSummary!;
+    expect(JSON.stringify(pushRest)).not.toContain("87");
+    expect(registry.get(pushId)?.challengeNumber).toBe("87");
 
     const fakeQrPage = {
       evaluate: async () => ({

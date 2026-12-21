@@ -63,6 +63,9 @@ function createAsyncChallengePage(scenario: "context-retry" | "post-scan" | "mid
     evaluate: async (fn: unknown, arg?: Record<string, unknown>) => {
       evaluateCalls += 1;
       const fnSource = String(fn);
+      if (fnSource.includes("__hansonhubTransientRedaction")) {
+        return { secrets: [], qrPayloads: [], pushNumbers: [], hasPush: false };
+      }
       // Auth/SPA observer evaluate calls (returns signals object)
       if (fnSource.includes("hasPasswordInput")) {
         return {
@@ -264,26 +267,125 @@ describe("Production release blocker regressions", () => {
     }
   });
 
-  test("CloudSyncCoordinator reconciles remote profile renames even when controlState is present and acknowledged", async () => {
+  test("readPage redacts bracketed push numbers ([47]), same-origin iframe challenges, and long QR payloads in refs", async () => {
+    const longQr = `https://auth.example.com/qr/${"x".repeat(180)}`;
+    const makeRefHandle = (text: string) => ({
+      evaluate: async () => ({ role: "button", name: text }),
+      dispose: async () => {},
+    });
+    const mainFrame = {
+      url: () => "https://accounts.example.com/verify",
+      isDetached: () => false,
+      $$: async () => [makeRefHandle(`Tap [47] to approve`)],
+      evaluate: async () => ({ secrets: [], qrPayloads: [], pushNumbers: [], hasPush: false }),
+    };
+    const childFrame = {
+      url: () => "https://accounts.example.com/embed-challenge",
+      isDetached: () => false,
+      $$: async () => [makeRefHandle(`Scan ${longQr} now`)],
+      evaluate: async (fn: unknown) => {
+        const src = String(fn);
+        if (src.includes("__hansonhubTransientRedaction")) {
+          return { secrets: [], qrPayloads: [], pushNumbers: [], hasPush: false };
+        }
+        return {
+          secrets: [],
+          qrPayloads: [longQr],
+          pushNumbers: ["47"],
+          hasPush: true,
+        };
+      },
+    };
+    const page = {
+      url: () => "https://accounts.example.com/verify",
+      isClosed: () => false,
+      waitForLoadState: async () => {},
+      title: async () => "Approve sign-in [47]",
+      mainFrame: () => mainFrame,
+      frames: () => [mainFrame, childFrame],
+      context: () => ({ pages: () => [page] }),
+      locator: () => ({
+        ariaSnapshot: async () => `- heading "Check your phone. Tap [47] or open ${longQr}"`,
+        first: () => ({ isVisible: async () => false }),
+      }),
+      evaluate: async (fn: unknown, arg?: Record<string, unknown>) => {
+        const src = String(fn);
+        if (src.includes("hasPasswordInput")) {
+          return {
+            hasPasswordInput: false,
+            hasEmailInput: false,
+            hasSignInHeading: false,
+            hasHeaderSignInLink: false,
+            hasSignOutIndicator: false,
+            hasCaptcha: false,
+            hasOtpChallenge: false,
+            hasQrChallenge: false,
+            hasPushChallenge: false,
+            hasSsoButtons: false,
+            hasVisibleLoginForm: false,
+            hasUnauthBanner: false,
+            visibleTextLength: 40,
+            bodySnippet: "Check your phone. Tap [47]",
+          };
+        }
+        if (src.includes("__hansonhubTransientRedaction")) {
+          return { secrets: [], qrPayloads: [], pushNumbers: [], hasPush: false };
+        }
+        if (arg && typeof arg.limit === "number") {
+          return {
+            text: "Check your phone. Tap [47]",
+            scan: { secrets: [], qrPayloads: [], pushNumbers: ["47"], hasPush: true },
+          };
+        }
+        return { secrets: [], qrPayloads: [], pushNumbers: ["47"], hasPush: true };
+      },
+    } as unknown as Page;
+
+    const tab = {
+      clientId: "agent-1",
+      profileId: "work",
+      page,
+      popups: [],
+      lastHttpStatus: 200,
+      interceptor: { getRecentBlocked: () => [], getAllowedPopups: () => [] },
+    } as unknown as Parameters<typeof readPage>[0]["tab"];
+    const policy = {
+      evaluateNavigation: () => ({ allowed: true, origin: "https://accounts.example.com", reasonCode: "OK" }),
+    } as unknown as Parameters<typeof readPage>[0]["policy"];
+
+    const res = await readPage({ tab, policy, options: { includeSnapshot: true } });
+    expect(res.text).not.toContain("47");
+    expect(res.title).not.toContain("47");
+    expect(res.accessibilitySnapshot ?? "").not.toContain("47");
+    expect(res.accessibilitySnapshot ?? "").not.toContain("auth.example.com/qr/");
+    const refNames = (res.refs ?? []).map((r) => r.name).join(" ");
+    expect(refNames).not.toContain("47");
+    expect(refNames).not.toContain("auth.example.com/qr/");
+    expect(res.challengeDetected).toBe(true);
+  });
+
+  test("CloudSyncCoordinator reconciles newer remote renames with acknowledged operator_accounts.control_state and preserves newer local renames", async () => {
     const store = new SqliteStateStore(":memory:");
     const policy = new PolicyEvaluator(store);
     const browser = new FakeBrowserRuntime(store, policy);
-    store.createProfile({ id: "work", name: "Work", userDataDir: "/tmp/hanson-work" });
+    store.createProfile({ id: "work", name: "Work", userDataDir: "/tmp/hanson-work", autoLaunch: false });
     const uploadedProfiles: Array<{ profile_id?: string; display_name?: string }> = [];
+
+    let remoteDisplayName = "Work Renamed";
+    let remoteUpdatedAt = new Date(Date.now() + 60_000).toISOString();
 
     const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input));
       const method = init?.method ?? "GET";
       if (url.pathname === "/rest/v1/operator_accounts" && method === "GET") {
-        return Response.json([{ nodes_paused: false }]);
-      }
-      if (url.pathname === "/rest/v1/nodes" && method === "GET") {
         return Response.json([
           {
-            id: "node-rename-1",
-            desired_controls: store.controls.read().controls,
-            controls_revision: 1,
-            controls_applied: 1,
+            nodes_paused: false,
+            control_state: {
+              controls: store.controls.read().controls,
+              revision: 1,
+              applied: 1,
+            },
           },
         ]);
       }
@@ -295,11 +397,11 @@ describe("Production release blocker regressions", () => {
           {
             node_id: "node-rename-1",
             profile_id: "work",
-            display_name: "Work Renamed",
-            auto_launch: false,
-            staging_enabled: false,
+            display_name: remoteDisplayName,
+            auto_launch: true,
+            staging_enabled: true,
             settings_source: "cloud",
-            updated_at: new Date().toISOString(),
+            updated_at: remoteUpdatedAt,
           },
         ]);
       }
@@ -328,10 +430,22 @@ describe("Production release blocker regressions", () => {
       fetchImpl: mockFetch,
     });
 
-    const result = await coordinator.syncOnce();
-    expect(result.synced).toBe(true);
+    // 1. Newer cloud display name reconciles cleanly even with acknowledged control_state,
+    // without clobbering scoped autoLaunch/stagingEnabled.
+    const result1 = await coordinator.syncOnce();
+    expect(result1.synced).toBe(true);
     expect(store.getProfile("work")?.name).toBe("Work Renamed");
-    expect(uploadedProfiles.every((p) => p.display_name === "Work Renamed")).toBe(true);
+    expect(store.getProfile("work")?.autoLaunch).toBe(false);
+    expect(uploadedProfiles.at(-1)?.display_name).toBe("Work Renamed");
+
+    // 2. Older cloud display name must NOT overwrite a newer local rename.
+    store.updateProfile("work", { name: "Local Newer Name" });
+    remoteDisplayName = "Stale Cloud Name";
+    remoteUpdatedAt = new Date(Date.now() - 60_000).toISOString();
+    const result2 = await coordinator.syncOnce();
+    expect(result2.synced).toBe(true);
+    expect(store.getProfile("work")?.name).toBe("Local Newer Name");
+    expect(uploadedProfiles.at(-1)?.display_name).toBe("Local Newer Name");
   });
 
   test("resolveControls enforces site-level securityConfig block when origin is supplied", () => {
