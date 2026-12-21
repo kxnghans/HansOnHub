@@ -129,7 +129,10 @@ describe("DaemonServer security, loopback enforcement, and lifecycle", () => {
 
     const validHealth = await fetch(`${baseUrl}/api/health`);
     expect(validHealth.status).toBe(200);
-    expect(await validHealth.json()).toEqual({ ok: true, service: "hansonhub" });
+    const healthJson = await validHealth.json();
+    expect(healthJson).toMatchObject({ ok: true, service: "hansonhub" });
+    expect(typeof healthJson.instanceId).toBe("string");
+    expect(healthJson.instanceId.length).toBeGreaterThanOrEqual(16);
   });
 
   it("enforces admin auth, supports ?token= cookie bootstrap redirect, and serves dashboard with strict CSP", async () => {
@@ -166,6 +169,21 @@ describe("DaemonServer security, loopback enforcement, and lifecycle", () => {
     expect(setCookie).toContain("hansonhub_admin=");
     expect(setCookie).toContain("HttpOnly");
     expect(setCookie).toContain("SameSite=Strict");
+
+    const selectedVault = await fetch(
+      `${baseUrl}/?token=${encodeURIComponent(daemon.adminToken)}&vaultSetup=infisical-direct`,
+      { redirect: "manual" },
+    );
+    expect(selectedVault.headers.get("location")).toBe("/?vaultSetup=infisical-direct#account");
+    expect(selectedVault.headers.get("location")).not.toContain(daemon.adminToken);
+    const rejectedVault = await fetch(
+      `${baseUrl}/?token=${encodeURIComponent(daemon.adminToken)}&vaultSetup=https%3A%2F%2Fexample.com`,
+      { redirect: "manual" },
+    );
+    expect(rejectedVault.headers.get("location")).toBe("/");
+    const unauthVault = await fetch(`${baseUrl}/?token=bad&vaultSetup=infisical-direct`, { redirect: "manual" });
+    expect(unauthVault.headers.get("location")).toBe("/");
+    expect(unauthVault.headers.get("set-cookie")).toBeNull();
 
     // Cookie authorizes subsequent /api/status call
     const cookiePair = setCookie.split(";")[0] ?? "";
@@ -308,5 +326,78 @@ describe("DaemonServer security, loopback enforcement, and lifecycle", () => {
           allowedHosts: ["*.tailbeb795.ts.net"],
         })
     ).toThrow(/Invalid hostname/i);
+  });
+
+  it("local stdio bridge auth on /mcp requires loopback Host, exact admin token, and active non-revoked client", async () => {
+    const homeDir = createTempHome();
+    const store = new FakeStateStore();
+    const policy = new FakePolicyEvaluator(store);
+    const browser = new FakeBrowserRuntime(store, policy);
+    const { client } = store.createClient("stdio-bridge-client");
+
+    const daemon = new DaemonServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      store,
+      policy,
+      browser,
+      allowedHosts: ["workstation.tailbeb795.ts.net"],
+    });
+    await daemon.start();
+    runningServers.push(daemon);
+
+    const initBody = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "test-stdio", version: "1.0.0" },
+      },
+    });
+    const baseHeaders = {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      "X-HansonHub-Stdio-Client-Id": client.id,
+    };
+
+    // Wrong admin token -> 401
+    const badTokenRes = await fetch(`http://127.0.0.1:${daemon.port}/mcp`, {
+      method: "POST",
+      headers: { ...baseHeaders, "X-HansonHub-Admin-Token": "wrong-token" },
+      body: initBody,
+    });
+    expect(badTokenRes.status).toBe(401);
+
+    // Non-loopback allowlisted tunnel Host -> 401 (never honored outside loopback)
+    const tunnelHostRes = await fetch(`http://127.0.0.1:${daemon.port}/mcp`, {
+      method: "POST",
+      headers: {
+        ...baseHeaders,
+        Host: "workstation.tailbeb795.ts.net",
+        "X-HansonHub-Admin-Token": daemon.adminToken,
+      },
+      body: initBody,
+    });
+    expect(tunnelHostRes.status).toBe(401);
+
+    // Exact loopback + admin token + active client -> 200
+    const okRes = await fetch(`http://127.0.0.1:${daemon.port}/mcp`, {
+      method: "POST",
+      headers: { ...baseHeaders, "X-HansonHub-Admin-Token": daemon.adminToken },
+      body: initBody,
+    });
+    expect(okRes.status).toBe(200);
+
+    // Revoked client -> 401 even with exact admin token
+    store.revokeClient(client.id);
+    const revokedRes = await fetch(`http://127.0.0.1:${daemon.port}/mcp`, {
+      method: "POST",
+      headers: { ...baseHeaders, "X-HansonHub-Admin-Token": daemon.adminToken },
+      body: initBody,
+    });
+    expect(revokedRes.status).toBe(401);
   });
 });

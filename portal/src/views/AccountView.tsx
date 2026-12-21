@@ -1,3 +1,4 @@
+import { VaultRemoteSetup } from "../components/VaultRemoteSetup";
 import { CommandSetupActions } from "../components/CommandSetupActions";
 import { InfisicalApiForm } from "../components/InfisicalApiForm";
 import { LocalProfiles } from "../components/LocalProfiles";
@@ -119,7 +120,25 @@ export function AccountView({
   const [savingVaults, setSavingVaults] = useState(false);
   const [vaultKeys, setVaultKeys] = useState<PortalVaultKeySummary[]>([]);
   const [vaultKeysLoaded, setVaultKeysLoaded] = useState(false);
-  const [openVault, setOpenVault] = useState<string | null>(null);
+  const [openVault, setOpenVault] = useState<string | null>(() => {
+    if (mode !== "local") return null;
+    const setup = new URLSearchParams(window.location.search).get("vaultSetup");
+    if (setup === "infisical-direct") return "infisical";
+    return DEFAULT_VAULTS.some(({ id }) => id === setup) ? setup : null;
+  });
+  useEffect(() => {
+    if (mode !== "local") return;
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has("vaultSetup")) return;
+    url.searchParams.delete("vaultSetup");
+    window.history.replaceState(window.history.state, "", url);
+    const id = window.requestAnimationFrame(() => {
+      const section = document.getElementById("vaults");
+      section?.scrollIntoView({ block: "start" });
+      section?.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(id);
+  }, [mode]);
   const [verifyingVault, setVerifyingVault] = useState(false);
   const actions = useRestoreAction(adapter, nodes);
 
@@ -352,7 +371,9 @@ export function AccountView({
             <div className="provider-list">
               <div className="provider-row">
                 <div className="provider-label">
-                  <PortalIcon name="google" size={16} />
+                  <span className="icon-bay" aria-hidden="true">
+                    <PortalIcon name="google" size={16} />
+                  </span>
                   <span>Google</span>
                 </div>
                 <span className={account.providers.includes("google") ? "badge is-good" : "badge is-muted"}>
@@ -362,7 +383,9 @@ export function AccountView({
 
               <div className="provider-row">
                 <div className="provider-label">
-                  <PortalIcon name="github" size={16} />
+                  <span className="icon-bay" aria-hidden="true">
+                    <PortalIcon name="github" size={16} />
+                  </span>
                   <span>GitHub</span>
                 </div>
                 <span className={account.providers.includes("github") ? "badge is-good" : "badge is-muted"}>
@@ -373,7 +396,9 @@ export function AccountView({
               <div className="provider-divider" role="separator" />
               <div className="provider-row">
                 <div className="provider-label">
-                  <PortalIcon name="lock" size={16} />
+                  <span className="icon-bay" aria-hidden="true">
+                    <PortalIcon name="lock" size={16} />
+                  </span>
                   <span>Password</span>
                 </div>
                 <span className={account.hasPassword ? "badge is-good" : "badge is-muted"}>
@@ -476,12 +501,12 @@ export function AccountView({
                   >{action}</button>
                 </div>
                 </div>
-                <div id={detailId} hidden={openVault !== vault.id}>
+                <div id={detailId} hidden={openVault !== vault.id} className={openVault === vault.id ? "vault-detail-panel" : undefined}>
                   <div className="vault-custom-form vault-copy">
                     <small>{mode === "cloud"
                       ? vault.id === "infisical"
-                        ? "On the device running HansOnHub, open Guest Console → Account & Devices → Password Vaults. Configure Direct API and bind sites there. Do not enter vault credentials in the hosted Portal."
-                        : "Set up and verify this provider in the Guest Console on its device."
+                        ? "On the device running HansOnHub, open Guest Console → Account & Devices → Password Vaults (or run hansonhub vault status) to configure Infisical and bind sites, or verify a one-time setup code from that device below."
+                        : "Set up and verify this provider in the local Guest Console or via hansonhub vault status on its device."
                       : !deviceVerified
                         ? "Device settings are unavailable. Reconnect the local daemon first."
                         : detectedEntry?.state === "locked"
@@ -506,6 +531,7 @@ export function AccountView({
                     {mode === "local" && vault.id === "infisical" && adapter.configureInfisicalApi && (
                       <InfisicalApiForm
                         configure={(input) => adapter.configureInfisicalApi!(input)}
+                        configureCli={adapter.configureInfisicalCli}
                         onConfigured={() => {
                           void verifyVault();
                           loadVaultKeys(true);
@@ -526,6 +552,7 @@ export function AccountView({
             );
           })}
         </div>
+        <VaultRemoteSetup adapter={adapter} devices={nodes} profiles={profiles} />
         <details
           className="vault-custom-disclosure"
           onToggle={(e) => {

@@ -1,3 +1,5 @@
+import { bindScopedInfisicalKey, configureInfisicalApiProvider } from "../browser/credential-provider";
+import { VaultSetupEnrollment } from "./vault-setup";
 import { resolveControls } from "../contracts/controls";
 import { TakeoverInputEventSchema } from "../browser/takeover-session";
 import crypto from "node:crypto";
@@ -149,6 +151,8 @@ export class DaemonServer implements IDaemonServer {
   public readonly adminToken: string;
   // Regenerated per daemon process so a leaked dashboard cookie dies with the daemon.
   private readonly dashboardSessionSecret = crypto.randomBytes(32).toString("hex");
+  // Non-secret per-boot ID persisted to 0600 daemon.json and echoed on /api/health.
+  private readonly instanceId = crypto.randomBytes(16).toString("hex");
 
   private readonly configuredPort: number;
   private readonly store: IStateStore;
@@ -328,6 +332,7 @@ export class DaemonServer implements IDaemonServer {
       onPendingRequestCreated: () => {
         this.cloudSyncCoordinator?.nudgeSync();
       },
+      getVaultHealth: () => this.vaultHealth?.snapshot() ?? [],
       getDiagnosticsContext: () => {
         const relayStatus = this.getRelayStatus();
         const cloudStatus = this.getCloudSyncStatus();
@@ -364,13 +369,14 @@ export class DaemonServer implements IDaemonServer {
         : {}),
     });
 
+    const vaultSetupEnrollment = this.relayConfig ? new VaultSetupEnrollment(this.relayConfig.nodeId) : undefined;
     if (this.relayConfig) {
       // Forward tunneled MCP frames straight into the local MCP handler so bearer auth,
       // trusted relay OAuth identity, origin policies, tab ownership, and write approvals remain strictly local.
       this.relayClient = new NodeRelayClient({
         config: this.relayConfig,
         onStatusChange: () => this.cloudSyncCoordinator?.nudgeSync(0),
-        dispatchLocalMcp: async (request) => {
+        dispatchLocalMcp: async (request, relayConnectionGeneration) => {
           const dispatch = async (): Promise<Response> => {
             if (!this.mcpHandler) {
               return jsonResponse(
@@ -378,7 +384,7 @@ export class DaemonServer implements IDaemonServer {
                 503
               );
             }
-            return this.mcpHandler.handleRequest(request, { trustedRelayOAuth: true });
+            return this.mcpHandler.handleRequest(request, { trustedRelayOAuth: true, relayConnectionGeneration });
           };
           // A leased notification listener does not perform work or own a browser.
           // Counting it as busy would make the idle watchdog and updater starvation-prone.
@@ -388,6 +394,33 @@ export class DaemonServer implements IDaemonServer {
           this.trackInFlight(async () => {
             const { action, payload } = frame;
             // Handle beta.13 operator relay actions (review screenshots & live auth challenges)
+            if (action === "vault_setup") {
+              const denied = { status: 403, ok: false, error: { code: "FORBIDDEN", message: "Vault setup code unavailable or expired." } };
+              if (!vaultSetupEnrollment || !this.relayConfig || frame.profileId !== "vault-setup" || this.store.getSettings().paused) return denied;
+              try {
+                const result = await vaultSetupEnrollment.receive(payload, async (operation) => {
+                  if (this.store.getSettings().paused) throw new Error("paused");
+                  if (operation.action === "connect") {
+                    configureInfisicalApiProvider(this.homeDir, operation.input, this.keychainBackend);
+                  } else {
+                    const requireProfile = () => {
+                      const profile = this.store.getProfile(operation.input.profileId);
+                      if (!profile || profile.isProtected || this.store.getSettings().paused) throw new Error("unavailable");
+                    };
+                    requireProfile();
+                    await bindScopedInfisicalKey(this.homeDir, operation.input, undefined, requireProfile);
+                  }
+                  this.store.appendAudit({
+                    action: "relay.vault.setup",
+                    decision: "allow",
+                    reasonCode: "OK",
+                  });
+                });
+                return result ? { status: 200, ok: true, data: result } : denied;
+              } catch {
+                return { status: 400, ok: false, error: { code: "VALIDATION_ERROR", message: "Local vault setup failed. Check the selected profile and keychain on the device; generate a fresh code to retry." } };
+              }
+            }
             if (action === "review_screenshot") {
               const approvalId = typeof payload?.approvalId === "string" ? payload.approvalId.trim() : "";
               if (!approvalId) {
@@ -516,10 +549,10 @@ export class DaemonServer implements IDaemonServer {
                 return await this.lifecycleGate.runForProfile(profileId, async () => {
                   const confirm = input.data.confirm === true;
                   const origin = validateTakeoverOrigin(this.store, profileId, input.data.origin, "takeover");
-                  await this.browser.takeOver!(profileId, confirm, origin, { remote: true });
+                  await this.browser.takeOver!(profileId, confirm, origin, { remote: true, handoffId: input.data.handoffId });
                   const snapshot = await this.browser.getTakeoverFrame?.(profileId);
                   this.store.appendAudit({ profileId, origin, action: "relay.profile.takeover", decision: "allow", reasonCode: "OK" });
-                  return { status: 200, ok: true, data: { profileId, paused: true, origin, pending: this.store.recovery?.state(profileId).pending ?? null, frame: snapshot ?? null } };
+                  return { status: 200, ok: true, data: { profileId, paused: true, origin: this.store.recovery?.state(profileId).origin ?? origin, pending: this.store.recovery?.state(profileId).pending ?? null, frame: snapshot ?? null } };
                 });
               }
               if (action === "frame") {
@@ -622,6 +655,7 @@ export class DaemonServer implements IDaemonServer {
     this.adminHandler = createAdminApiHandler({
       homeDir: this.homeDir,
       version: this.version,
+      instanceId: this.instanceId,
       getHost: () => this.host,
       getPort: () => this.boundPort,
       getStartedAt: () => this.startedAt ?? new Date().toISOString(),
@@ -630,6 +664,7 @@ export class DaemonServer implements IDaemonServer {
       store: this.store,
       browser: this.browser,
       getRelayStatus: () => this.getRelayStatus(),
+      vaultSetupEnrollment,
       getVaultHealth: () => this.vaultHealth?.snapshot() ?? [],
       getKeepAwakeStatus: () => this.keepAwake.getStatus(),
       getUpdateStatus: () => this.idleUpdater?.getStatus() ?? null,
@@ -720,6 +755,7 @@ export class DaemonServer implements IDaemonServer {
       startedAt: this.startedAt,
       version: this.version,
       homeDir: this.homeDir,
+      instanceId: this.instanceId,
     });
   }
 
@@ -824,7 +860,18 @@ export class DaemonServer implements IDaemonServer {
           503
         );
       }
-      return this.mcpHandler.handleRequest(request);
+      let trustedLocalClientId: string | undefined;
+      const stdioClientHeader = request.headers.get("x-hansonhub-stdio-client-id")?.trim();
+      const adminTokenHeader = request.headers.get("x-hansonhub-admin-token")?.trim();
+      if (stdioClientHeader && adminTokenHeader && isAllowedLoopbackHostHeader(hostHeader)) {
+        if (constantTimeTokenEquals(adminTokenHeader, this.adminToken)) {
+          trustedLocalClientId = stdioClientHeader;
+        }
+      }
+      return this.mcpHandler.handleRequest(
+        request,
+        trustedLocalClientId ? { trustedLocalClientId } : undefined
+      );
     }
 
     // Loopback Admin REST API
@@ -848,6 +895,10 @@ export class DaemonServer implements IDaemonServer {
         });
 
         if (constantTimeTokenEquals(bootstrapToken.trim(), this.adminToken)) {
+          const vaultSetup = url.searchParams.get("vaultSetup");
+          if (vaultSetup && /^(1password|bitwarden|infisical|infisical-direct|keepassxc)$/.test(vaultSetup)) {
+            headers.set("Location", `/?vaultSetup=${vaultSetup}#account`);
+          }
           headers.set("Set-Cookie", buildAdminSessionCookie(this.dashboardSessionSecret));
           this.store.appendAudit({
             action: "admin.auth.bootstrap",

@@ -325,6 +325,104 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       p_node:node,p_revision:state.revision,p_controls:state.controls
     })});
   }
+  async sendVaultSetupEnvelope(nodeId: string, sealed: string): Promise<Record<string, unknown>> {
+    const token = this.session?.access_token;
+    if (!token) throw new Error("Sign in before setting up a device vault.");
+    const res = await fetch(`${this.cfg().relayUrl}/nodes/${encodeURIComponent(nodeId)}/vault-setup`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      cache: "no-store",
+      body: JSON.stringify({ sealed }),
+    });
+    if (!res.ok) throw new Error("The paired device did not accept the setup code.");
+    return await res.json() as Record<string, unknown>;
+  }
+  async pairCliDevice(input: {
+    port: number;
+    state: string;
+    nodeId: string;
+    name: string;
+    platform: string;
+  }): Promise<{ nodeId: string }> {
+    const token = this.session?.access_token;
+    if (!token) throw new Error("Sign in to pair this computer.");
+    const cfg = this.cfg();
+    const callbackUrl = `http://127.0.0.1:${input.port}/callback`;
+
+    // Verify the local CLI callback listener is alive and returns a recognized CLI readiness/validation payload
+    // before rotating pairing credentials.
+    let probeRes: Response;
+    try {
+      probeRes = await fetch(callbackUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        cache: "no-store",
+        redirect: "error",
+        body: JSON.stringify({
+          probe: true,
+          state: input.state,
+          nodeId: input.nodeId,
+        }),
+      });
+    } catch {
+      throw new Error("Local CLI listener is unreachable. Re-run `hansonhub login` and try again.");
+    }
+    if (probeRes.status === 403 || probeRes.status === 409) {
+      throw new Error("Local CLI login session expired or mismatched. Re-run `hansonhub login`.");
+    }
+    const probeJson = (await probeRes.json().catch(() => null)) as
+      | { ok?: unknown; ready?: unknown; error?: { code?: unknown; message?: unknown } }
+      | null;
+    const isNewCliReady = probeRes.status === 200 && probeJson?.ok === true && probeJson?.ready === true;
+    const isLegacyCliReady =
+      probeRes.status === 400 &&
+      probeJson?.error?.code === "VALIDATION_ERROR" &&
+      typeof probeJson?.error?.message === "string" &&
+      probeJson.error.message.includes("pairingToken");
+    if (!isNewCliReady && !isLegacyCliReady) {
+      throw new Error("Local CLI listener did not confirm pairing readiness. Re-run `hansonhub login`.");
+    }
+
+    const issued = await this.supa<{ node_id?: string; pairing_token?: string }>(
+      "/rest/v1/rpc/issue_node_pairing_token",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          p_node_id: input.nodeId,
+          p_name: input.name,
+          p_platform: input.platform,
+          p_daemon_version: __HANSONHUB_VERSION__ ?? "0.1.0",
+          p_ttl_hours: 720,
+        }),
+      }
+    );
+    const pairingToken = typeof issued?.pairing_token === "string" ? issued.pairing_token : "";
+    const resolvedNodeId = typeof issued?.node_id === "string" && issued.node_id ? issued.node_id : input.nodeId;
+    if (!pairingToken) {
+      throw new Error("Pairing RPC did not return a pairing token.");
+    }
+    const callbackRes = await fetch(callbackUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      cache: "no-store",
+      redirect: "error",
+      body: JSON.stringify({
+        state: input.state,
+        nodeId: resolvedNodeId,
+        pairingToken,
+        relayUrl: cfg.relayUrl,
+        supabaseUrl: cfg.url,
+        supabaseAnonKey: cfg.publishableKey,
+        accessToken: null,
+        cloudEnv: this.env === "qa" ? "qa" : "production",
+      }),
+    });
+    if (!callbackRes.ok) {
+      throw new Error("Local CLI callback failed. Re-run `hansonhub login` if the listener timed out.");
+    }
+    return { nodeId: resolvedNodeId };
+  }
+
   async takeover(
     id: string,
     action: import("../types").TakeoverAction,
@@ -339,6 +437,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         remote: input.remote ?? true,
         confirm: input.confirm ?? true,
         ...(input.origin ? { origin: input.origin } : {}),
+          ...(input.handoffId ? { handoffId: input.handoffId } : {}),
       };
     } else if (action === "input") {
       payload = input.event ? (input.event as unknown as Record<string, unknown>) : undefined;

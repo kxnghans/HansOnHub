@@ -50,8 +50,8 @@ function ClientGlyphSvg({ glyph, size }: { glyph: McpClientGlyph; size: number }
       );
     case "executor":
       return (
-        <svg {...common}>
-          <polygon points="13 2.5 4 13.5 11.5 13.5 10.5 21.5 20 10.5 12.5 10.5 13 2.5" />
+        <svg {...common} fill="currentColor" stroke="none">
+          <path d="M5 4.5h14v3.4H9.4v2.6h8.2v3.2H9.4v2.9H19V20H5V4.5Z" />
         </svg>
       );
     case "t3-code":

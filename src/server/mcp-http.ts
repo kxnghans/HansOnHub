@@ -13,8 +13,9 @@ import {
   type IStateStore,
   type WriteApprovalRecord,
 } from "../contracts/index.ts";
+import { relayCompletion } from "../core/recovery.ts";
 import { extractBearerToken, jsonResponse } from "./http.ts";
-import { createMcpServerForClient, type McpDiagnosticsContext } from "./mcp-tools.ts";
+import { createMcpServerForClient, type McpDiagnosticsContext, type McpToolsOptions } from "./mcp-tools.ts";
 
 const MCP_SESSION_HEADER = "mcp-session-id";
 const ALLOWED_MCP_METHODS = new Set(["POST", "GET", "DELETE"]);
@@ -40,8 +41,10 @@ interface BoundMcpSession {
   lastActivityAt: number;
   inFlightCount: number;
   relayProtocol?: string;
-  relayCatalogListener?: (changed: boolean) => void;
-  relayCatalogDirty?: boolean;
+  relayCatalogListener?: () => void;
+  relayCatalogRevision?: string;
+  relayListedRevision?: string;
+  relayLastNotice?: { revision: string; generation?: symbol };
 }
 
 export interface McpHttpHandlerOptions {
@@ -52,12 +55,17 @@ export interface McpHttpHandlerOptions {
   dashboardBaseUrl?: string;
   trustedElicitationClients?: ReadonlySet<string>;
   getDiagnosticsContext?: () => McpDiagnosticsContext;
+  getVaultHealth?: McpToolsOptions["getVaultHealth"];
   onApprovalCreated?: (approval: WriteApprovalRecord) => void;
   onPendingRequestCreated?: () => void;
 }
 
 export interface McpHandleRequestOptions {
   trustedRelayOAuth?: boolean;
+  /** Loopback-only trusted local client ID authenticated via local admin token. */
+  trustedLocalClientId?: string;
+  /** Local-only socket generation; never sourced from caller-supplied headers. */
+  relayConnectionGeneration?: symbol;
 }
 
 export interface McpHttpHandler {
@@ -126,7 +134,7 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
   const sessions = new Map<string, BoundMcpSession>();
 
   const closeSessionResources = async (session: BoundMcpSession): Promise<void> => {
-    session.relayCatalogListener?.(false);
+    session.relayCatalogListener?.();
     await session.transport.close().catch(() => undefined);
     await session.server.close().catch(() => undefined);
   };
@@ -137,7 +145,7 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       return;
     }
     sessions.delete(sessionId);
-    existing.relayCatalogListener?.(false);
+    existing.relayCatalogListener?.();
     void existing.server.close().catch(() => undefined);
   };
 
@@ -214,6 +222,11 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
         const token = extractBearerToken(request.headers.get("authorization"));
         client = token ? store.verifyClientToken(token) : null;
       }
+    } else if (handleOptions?.trustedLocalClientId) {
+      const parsedClientId = SafeIdentifierSchema.safeParse(handleOptions.trustedLocalClientId);
+      if (parsedClientId.success) {
+        client = store.getClient(parsedClientId.data);
+      }
     } else {
       // Direct loopback HTTP strictly ignores OAuth relay headers and requires a local bearer token.
       const token = extractBearerToken(request.headers.get("authorization"));
@@ -279,29 +292,34 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
           if (existing.relayCatalogListener) {
             return jsonResponse({ error: { code: "RELAY_BUSY", message: "Catalog listener already open for this session" } }, 429);
           }
-          if (existing.relayCatalogDirty) {
-            existing.relayCatalogDirty = false;
-            return new Response(RELAY_CATALOG_NOTIFY_SSE, {
-              headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store" },
+          const generation = handleOptions.relayConnectionGeneration;
+          const pendingRevision = () => {
+            const revision = existing.relayCatalogRevision;
+            if (!revision || revision === existing.relayListedRevision) return undefined;
+            const last = existing.relayLastNotice;
+            return last?.revision === revision && last.generation === generation ? undefined : revision;
+          };
+          if (!pendingRevision()) {
+            await new Promise<void>((resolve) => {
+              const finish = () => {
+                clearTimeout(timer);
+                request.signal.removeEventListener("abort", finish);
+                existing.relayCatalogListener = undefined;
+                resolve();
+              };
+              const timer = setTimeout(finish, RELAY_CATALOG_WINDOW_MS);
+              existing.relayCatalogListener = finish;
+              request.signal.addEventListener("abort", finish, { once: true });
+              if (request.signal.aborted) finish();
             });
           }
-          const changed = await new Promise<boolean>((resolve) => {
-            const finish = (hasChanged: boolean) => {
-              clearTimeout(timer);
-              request.signal.removeEventListener("abort", onAbort);
-              existing.relayCatalogListener = undefined;
-              resolve(hasChanged);
-            };
-            const onAbort = () => finish(false);
-            const timer = setTimeout(onAbort, RELAY_CATALOG_WINDOW_MS);
-            existing.relayCatalogListener = finish;
-            request.signal.addEventListener("abort", onAbort, { once: true });
-            if (request.signal.aborted) onAbort();
-          });
           if (sessions.get(sessionId) !== existing || store.getClient(client.id)?.revokedAt !== null) {
             return jsonResponse({ error: { code: "UNAUTHORIZED", message: "Catalog session ended" } }, 401);
           }
-          return new Response(changed ? RELAY_CATALOG_NOTIFY_SSE : RELAY_CATALOG_IDLE_SSE, {
+          if (request.signal.aborted) return new Response(null, { status: 503 });
+          const revision = pendingRevision();
+          if (revision) existing.relayLastNotice = { revision, generation };
+          return new Response(revision ? RELAY_CATALOG_NOTIFY_SSE : RELAY_CATALOG_IDLE_SSE, {
             headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store" },
           });
         }
@@ -342,12 +360,27 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       homeDir,
       dashboardBaseUrl,
       getDiagnosticsContext,
+      getVaultHealth: options.getVaultHealth,
       onApprovalCreated,
       onPendingRequestCreated,
-      onCatalogChanged: () => {
-        if (!catalogSession) return;
-        if (catalogSession.relayCatalogListener) catalogSession.relayCatalogListener(true);
-        else catalogSession.relayCatalogDirty = true;
+      onCatalogChanged: (revision) => {
+        if (!catalogSession || !handleOptions?.trustedRelayOAuth) return;
+        catalogSession.relayCatalogRevision = revision;
+        catalogSession.relayCatalogListener?.();
+      },
+      onCatalogListed: (revision) => {
+        if (!catalogSession || !handleOptions?.trustedRelayOAuth) return;
+        const session = catalogSession;
+        // Treat tools/list as an acknowledgement only once its response is sent
+        // to the tunnel. A lost response must not clear a pending refresh.
+        const observedNotice = session.relayLastNotice;
+        const acknowledge = () => {
+          session.relayListedRevision = revision;
+          if (session.relayLastNotice === observedNotice) session.relayLastNotice = undefined;
+        };
+        const delivered = relayCompletion.getStore();
+        if (delivered) delivered.push(acknowledge);
+        else acknowledge();
       },
     });
 
@@ -422,7 +455,7 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
   const closeAll = async (): Promise<void> => {
     const active = Array.from(sessions.values());
     sessions.clear();
-    for (const session of active) session.relayCatalogListener?.(false);
+    for (const session of active) session.relayCatalogListener?.();
     await Promise.all(
       active.map(async ({ transport, server }) => {
         await transport.close().catch(() => undefined);

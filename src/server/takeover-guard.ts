@@ -53,6 +53,7 @@ export class ProfileLifecycleGate {
 
 export const takeoverOptionsSchema = z.object({
   confirm: z.boolean().optional(),
+  handoffId: z.string().uuid().optional(),
   pending: z.string().uuid().nullable().optional(),
   origin: z.string().optional(),
   remote: z.boolean().optional(),

@@ -455,9 +455,9 @@ export function ScopedControls({
             >
               <span>Details</span>
               <PortalIcon
-                name={detailsOpen ? "chevronDown" : "chevronRight"}
+                name="chevronRight"
                 size={14}
-                className="details-disclosure-chevron"
+                className={detailsOpen ? "details-disclosure-chevron is-open" : "details-disclosure-chevron"}
               />
             </button>
           </div>
@@ -558,7 +558,11 @@ export function ScopedControls({
               onClick={() => setAgentDetailsOpen((prev) => !prev)}
             >
               <span>Details</span>
-              <PortalIcon name={agentDetailsOpen ? "chevronDown" : "chevronRight"} size={14} />
+              <PortalIcon
+                name="chevronRight"
+                size={14}
+                className={agentDetailsOpen ? "details-disclosure-chevron is-open" : "details-disclosure-chevron"}
+              />
             </button>
           </div>
         </div>

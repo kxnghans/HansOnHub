@@ -660,6 +660,10 @@ export class NodeRelayDO {
       );
     }
 
+    if (rec.action === "vault_setup" && request.headers.get("x-hansonhub-internal-vault-setup") !== "1") {
+      return jsonSecurityResponse({ error: { code: "FORBIDDEN", message: "Dedicated vault setup route required" } }, 403);
+    }
+
     let payload: Record<string, unknown> | undefined;
     if (
       rec.payload !== undefined &&

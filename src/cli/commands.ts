@@ -14,14 +14,25 @@ import {
   resolveCloudConfig,
 } from "../cloud/index.ts";
 import {
+  bindVaultEntryForCli,
+  configureInfisicalCliScope,
+  detectInstalledVaultProviders,
+  ensureVaultProviderConfig,
+  inspectVaultHealth,
+  verifyVaultHealth,
+} from "../browser/credential-provider.ts";
+import {
   HANSON_DEFAULT_HOST,
   HANSON_DEFAULT_PORT,
   HansonError,
+  buildOnboardingConfig,
   buildRemoteMcpUrl,
   createDisabledRelayStatus,
   getAdminTokenPath,
   getDaemonStatePath,
+  getDbPath,
   parseRelayConfig,
+  resolveCliInvocation,
   resolveHansonHome,
   resolveHansonPort,
   type CliInvocation,
@@ -29,6 +40,7 @@ import {
   type RelayStatusSummary,
 } from "../contracts/index.ts";
 import {
+  SqliteStateStore,
   getConfigPath,
   isSecretConfigKey,
   mergeConfigIntoEnv,
@@ -39,7 +51,7 @@ import {
   writeLocalConfig,
   type LocalConfig,
 } from "../core/index.ts";
-import { startStdioMcpServer, type DaemonStopReason } from "../server/index.ts";
+import { startStdioBridgeToDaemon, startStdioMcpServer, type DaemonStopReason } from "../server/index.ts";
 import { CLI_VERSION, formatHelp, type ParsedCliCommand } from "./args.ts";
 import { HansonAdminClient } from "./client.ts";
 import {
@@ -70,7 +82,14 @@ import {
   formatUpSummary,
   type StatusDiagnostics,
 } from "./format.ts";
-import { formatInitHuman, runInit } from "./init.ts";
+import {
+  detectInstalledAiClients,
+  formatInitHuman,
+  runInit,
+  vaultSetupChoices,
+  writeDetectedAiClientConfigs,
+  type InfisicalScopePromptResult,
+} from "./init.ts";
 import { formatLoginResult, runLogin, type LoginListeningInfo } from "./login.ts";
 import { formatPairResult, runPair } from "./pair.ts";
 import {
@@ -109,6 +128,7 @@ export interface CliExecutionContext {
   cliInvocation?: CliInvocation;
   openBrowser?: (url: string) => void;
   onLoginListening?: (info: LoginListeningInfo) => void;
+  promptQuestion?: (question: string) => Promise<string>;
   detectTailscaleHostFn?: () => string | null;
   daemonOptions?: Pick<
     StartLocalDaemonOptions,
@@ -145,6 +165,227 @@ function resolveSelfSpawnCommand(port: number): { command: string; args: string[
     command: process.execPath,
     args: ["start", "--foreground", "--port", String(port)],
   };
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const INFISICAL_ENV_RE = /^[a-z0-9-]+$/;
+
+async function promptInfisicalScope(
+  ask: (question: string) => Promise<string>,
+  writeOut: (line: string) => void
+): Promise<InfisicalScopePromptResult | null> {
+  const rawProjectId = (
+    await ask("Infisical Project ID (UUID, or Enter to configure later in Guest Console): ")
+  ).trim();
+  if (!rawProjectId) {
+    return null;
+  }
+  if (!UUID_RE.test(rawProjectId)) {
+    writeOut("Skipped Infisical scope (Project ID must be a UUID; configure later via `hansonhub vault connect infisical`).");
+    return null;
+  }
+  const rawEnv = (await ask("Infisical environment [dev]: ")).trim() || "dev";
+  if (!INFISICAL_ENV_RE.test(rawEnv)) {
+    writeOut("Skipped Infisical scope (environment slug must be lowercase letters, digits, or hyphens).");
+    return null;
+  }
+  const rawFolder = (await ask("Infisical folder [/browser]: ")).trim() || "/browser";
+  const folder = rawFolder.startsWith("/") ? rawFolder : `/${rawFolder}`;
+  return { projectId: rawProjectId, environment: rawEnv, folder };
+}
+
+function parseYesNo(answer: string, defaultYes: boolean): boolean {
+  const normalized = answer.trim().toLowerCase();
+  if (!normalized) return defaultYes;
+  if (normalized === "y" || normalized === "yes") return true;
+  if (normalized === "n" || normalized === "no") return false;
+  return defaultYes;
+}
+
+async function runPostLoginOnboarding(params: {
+  homeDir: string;
+  port: number;
+  env: NodeJS.ProcessEnv;
+  userHome?: string;
+  cliInvocation?: CliInvocation;
+  createClient: (port: number) => HansonAdminClient;
+  ask: (question: string) => Promise<string>;
+  writeOut: (line: string) => void;
+  nonDefaultContext: boolean;
+  explicitPort?: number;
+  remoteMcpUrl: string;
+}): Promise<void> {
+  const { homeDir, port, env, createClient, ask, writeOut } = params;
+  const command = (params.cliInvocation ?? resolveCliInvocation()).displayCommand;
+  writeOut("");
+  writeOut("Guided Device Setup (press Enter to accept defaults or skip optional steps):");
+
+  const client = createClient(port);
+  const startNow = parseYesNo(
+    await ask("Start or reload the HansOnHub daemon now to bring this node online? [Y/n]: "),
+    true
+  );
+
+  let daemonReady = false;
+  let activeClient: ClientRecord | undefined;
+  let activeProfileId: string | undefined;
+
+  if (startNow) {
+    let daemonHomeUntrusted = false;
+    if (await isDaemonHealthy(client)) {
+      try {
+        await verifyDaemonHome(client, port, homeDir);
+        await client.stopDaemon({ stopBrowsers: false });
+        const deadline = Date.now() + DAEMON_BOOT_TIMEOUT_MS;
+        while (await isDaemonHealthy(client)) {
+          if (Date.now() >= deadline) break;
+          await Bun.sleep(DAEMON_BOOT_POLL_MS);
+        }
+      } catch {
+        daemonHomeUntrusted = true;
+        writeOut(`Daemon on port ${port} could not be verified or reloaded automatically; run "${command} stop" then "${command} up".`);
+      }
+    }
+
+    if (!daemonHomeUntrusted && !(await isDaemonHealthy(client))) {
+      const setup = await ensurePackagedSetupDaemon({
+        client,
+        port,
+        homeDir,
+        env,
+        eligible: eligibleManagedSetup({
+          disabled: false,
+          nonDefaultContext: params.nonDefaultContext,
+          explicitPort: params.explicitPort,
+          port,
+          env,
+        }),
+      });
+      if (setup.startup) {
+        writeOut(`Startup: ${setup.startup}`);
+      }
+    }
+
+    if (!daemonHomeUntrusted && (await isDaemonHealthy(client))) {
+      try {
+        await verifyDaemonHome(client, port, homeDir);
+        daemonReady = true;
+      } catch {
+        daemonReady = false;
+        writeOut(`Refused to send admin credentials to unverified service on port ${port}; run "${command} stop" then "${command} up".`);
+      }
+    }
+    if (daemonReady) {
+      const profiles = await client.listProfiles();
+      let selected = profiles[0];
+      try {
+        const { profiles: discovered } = await client.discoverProfiles();
+        if (discovered.length > 0 && profiles.length === 0) {
+          writeOut("");
+          discovered.forEach((item, index) => writeOut(`  ${index + 1}. ${item.name}`));
+          const chosenIndex = Number(
+            (await ask("Attach an existing browser profile by number (protected), or Enter for a fresh default profile: ")).trim()
+          );
+          const choice = Number.isInteger(chosenIndex) && chosenIndex > 0 ? discovered[chosenIndex - 1] : undefined;
+          if (choice) {
+            selected = await client.attachProfile({ ...choice, isProtected: true });
+          }
+        }
+      } catch {
+        // Discovery is optional; fall back cleanly to the default managed profile.
+      }
+      if (!selected) {
+        selected = await client.createProfile({
+          id: DEFAULT_GUEST_PROFILE_ID,
+          name: DEFAULT_GUEST_PROFILE_NAME,
+        });
+      }
+      activeProfileId = selected.id;
+
+      const existingClients = (await client.listClients()).filter((c) => c.revokedAt === null);
+      if (existingClients[0]) {
+        activeClient = existingClients[0];
+      } else {
+        const created = await client.createClient(DEFAULT_GUEST_CLIENT_NAME);
+        activeClient = created.client;
+      }
+      writeOut(`Daemon ready on http://${HANSON_DEFAULT_HOST}:${port} (profile: ${activeProfileId}).`);
+    }
+  }
+
+  // Auto-detect local password vault CLIs (read-only; never runs provider commands during discovery).
+  const detectedVaults = detectInstalledVaultProviders();
+  const choices = vaultSetupChoices(detectedVaults);
+  writeOut("");
+  writeOut("Local Password Vault (optional — secrets stay strictly on this device):");
+  choices.forEach(({ label }, index) => writeOut(`  ${index + 1}. ${label}`));
+  const vaultAnswer = (await ask("Choose a password vault by number, or Enter to skip: ")).trim();
+  const vaultIndex = Number(vaultAnswer);
+  const selectedVault =
+    Number.isInteger(vaultIndex) && vaultIndex > 0 ? choices[vaultIndex - 1]?.id ?? null : null;
+
+  if (selectedVault) {
+    if (selectedVault === "infisical") {
+      try {
+        ensureVaultProviderConfig(homeDir, "infisical");
+        const scope = await promptInfisicalScope(ask, writeOut);
+        if (scope) {
+          configureInfisicalCliScope(homeDir, scope);
+          const verified = await verifyVaultHealth(homeDir, inspectVaultHealth(homeDir));
+          const inf = verified.find((v) => v.id === "infisical");
+          writeOut(
+            `Connected local Infisical CLI (${scope.folder}) — status: ${inf?.state ?? "needs_setup"} [${inf?.verification ?? "unverified"}]${inf?.setupHint ? ` (${inf.setupHint})` : ""}`
+          );
+        } else {
+          writeOut(`Infisical CLI preset scaffolded. Finish scope setup in Guest Console or via "${command} vault connect infisical --project-id <uuid>".`);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Could not save Infisical CLI setup.";
+        writeOut(`Infisical setup note: ${msg}`);
+      }
+    } else if (selectedVault === "1password" || selectedVault === "bitwarden") {
+      try {
+        ensureVaultProviderConfig(homeDir, selectedVault);
+        writeOut(`Local CLI preset scaffolded for ${selectedVault}. Sign in/unlock locally and verify in Guest Console -> Account & Devices -> Password Vaults.`);
+      } catch {
+        writeOut(`Finish ${selectedVault} setup in Guest Console -> Account & Devices -> Password Vaults.`);
+      }
+    } else {
+      writeOut(`Finish ${selectedVault} setup in the local Guest Console (http://${HANSON_DEFAULT_HOST}:${port}/#account) so credentials stay strictly on this device.`);
+    }
+  }
+
+  const userHome = params.userHome;
+  const detectedAi = detectInstalledAiClients(userHome).filter((item) => item.detected);
+  if (detectedAi.length > 0 && activeClient) {
+    const names = detectedAi.map((item) => item.label).join(", ");
+    const wireClients = parseYesNo(
+      await ask(`Configure detected local AI clients (${names}) for HansOnHub MCP? [y/N]: `),
+      false
+    );
+    if (wireClients) {
+      const onboarding = buildOnboardingConfig({
+        port,
+        clientId: activeClient.id,
+        cliInvocation: params.cliInvocation ?? resolveCliInvocation(),
+      });
+      const results = writeDetectedAiClientConfigs(
+        userHome ?? (await import("node:os")).default.homedir(),
+        onboarding.stdioConfig.command,
+        onboarding.stdioConfig.args
+      );
+      for (const item of results) {
+        writeOut(`  - ${item.label}: ${item.action === "written" ? "configured" : "skipped (invalid config)"}`);
+      }
+    }
+  }
+
+  writeOut("");
+  writeOut(`Remote MCP:    ${params.remoteMcpUrl}`);
+  writeOut(`Guest Console: http://${HANSON_DEFAULT_HOST}:${port}/`);
+  if (daemonReady) {
+    writeOut(`Tip:           Bind site logins with "${command} vault bind --profile ${activeProfileId ?? DEFAULT_GUEST_PROFILE_ID} --origin https://example.com --key <KEY> --kind login".`);
+  }
 }
 
 /**
@@ -220,8 +461,16 @@ async function ensureDaemonRunning(params: {
 }
 
 async function verifyDaemonHome(client: HansonAdminClient, port: number, homeDir: string): Promise<void> {
-  if (readRunningDaemonPortSafe(homeDir) !== port) {
-    throw new HansonError("INTERNAL_ERROR", "A HansOnHub daemon responded on this port without a matching home. No service was started.");
+  const state = readRunningDaemonStateSafe(homeDir);
+  if (!state || state.port !== port) {
+    throw new HansonError("INTERNAL_ERROR", "A HansOnHub daemon responded on this port without a matching live home. No credentials were sent.");
+  }
+  const health = await client.health();
+  if (!health?.ok || health.service !== "hansonhub") {
+    throw new HansonError("INTERNAL_ERROR", "Service on this port is not a verified HansOnHub daemon. No credentials were sent.");
+  }
+  if (!state.instanceId || !health.instanceId || health.instanceId !== state.instanceId) {
+    throw new HansonError("INTERNAL_ERROR", "Daemon instance identity could not be verified on this port. Refusing to send admin credentials.");
   }
   await client.status(); // Authenticated with this home's local admin token.
 }
@@ -362,27 +611,51 @@ function readAdminTokenSafe(homeDir: string): string | null {
   return token.length > 0 ? token : null;
 }
 
-/**
- * Read the bound loopback port from daemon.json when a daemon is active so `hansonhub mcp`
- * generates accurate dashboard approval URLs without requiring `--port`.
- */
-function readRunningDaemonPortSafe(homeDir: string): number | null {
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+function readRunningDaemonStateSafe(homeDir: string): { pid: number; port: number; instanceId?: string } | null {
   const statePath = getDaemonStatePath(homeDir);
   if (!fs.existsSync(statePath)) {
     return null;
   }
   try {
     const parsed = JSON.parse(fs.readFileSync(statePath, "utf8")) as unknown;
-    if (typeof parsed === "object" && parsed !== null && "port" in parsed) {
-      const port = (parsed as { port?: unknown }).port;
-      if (typeof port === "number" && Number.isInteger(port) && port >= 1 && port <= 65535) {
-        return port;
-      }
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const rec = parsed as { pid?: unknown; port?: unknown; instanceId?: unknown };
+    const port = rec.port;
+    const pid = rec.pid;
+    if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535) {
+      return null;
     }
+    if (typeof pid !== "number" || !isPidAlive(pid)) {
+      return null;
+    }
+    const instanceId = typeof rec.instanceId === "string" && rec.instanceId.trim().length >= 16
+      ? rec.instanceId.trim()
+      : undefined;
+    if (!instanceId) {
+      return null;
+    }
+    return { pid, port, instanceId };
   } catch {
     return null;
   }
-  return null;
+}
+
+/**
+ * Read the bound loopback port from daemon.json when a live daemon is active so `hansonhub mcp`
+ * generates accurate dashboard approval URLs without requiring `--port`.
+ */
+function readRunningDaemonPortSafe(homeDir: string): number | null {
+  return readRunningDaemonStateSafe(homeDir)?.port ?? null;
 }
 
 /**
@@ -902,9 +1175,26 @@ export async function runCliCommand(
     }
 
     case "mcp": {
-      const runtime = createLocalRuntime({ homeDir });
       const port = parsed.port ?? readRunningDaemonPortSafe(homeDir) ?? resolvePort();
       const dashboardBaseUrl = `http://${HANSON_DEFAULT_HOST}:${port}`;
+
+      // When a matching local daemon is already running on loopback, bridge stdio MCP directly to
+      // it so stdio clients share BrowserRuntime, TakeoverTargets, vault health, and tab ownership.
+      const adminToken = readAdminTokenSafe(homeDir);
+      let bridgeToDaemon = false;
+      if (adminToken) {
+        const daemonClient = createClient(port);
+        if (await isDaemonHealthy(daemonClient)) {
+          try {
+            await verifyDaemonHome(daemonClient, port, homeDir);
+            bridgeToDaemon = true;
+          } catch {
+            // Fall back to standalone stdio runtime if the port belongs to another home.
+          }
+        }
+      }
+
+      const runtime = bridgeToDaemon ? null : createLocalRuntime({ homeDir });
 
       let resolveClosed: (() => void) | null = null;
       const closedPromise = new Promise<void>((resolve) => {
@@ -930,7 +1220,7 @@ export async function runCliCommand(
           try {
             await stdioHandle?.close();
           } finally {
-            await runtime.dispose({ stopBrowsers: false });
+            await runtime?.dispose({ stopBrowsers: false });
             resolveClosed?.();
           }
         })();
@@ -950,17 +1240,28 @@ export async function runCliCommand(
       process.stdout.on("error", handleStdoutError);
 
       try {
-        const cloud = inspectCloudEnv(mergeConfigIntoEnv(homeDir, env));
-        stdioHandle = await startStdioMcpServer({
-          pairedNodeId: cloud.state === "configured" ? cloud.config.nodeId ?? undefined : undefined,
-          clientId: parsed.clientId,
-          store: runtime.store,
-          policy: runtime.policy,
-          browser: runtime.browser,
-          dashboardBaseUrl,
-          onClose: shutdown,
-          onError: shutdown,
-        });
+        if (bridgeToDaemon && adminToken) {
+          stdioHandle = await startStdioBridgeToDaemon({
+            clientId: parsed.clientId,
+            port,
+            adminToken,
+            onClose: shutdown,
+            onError: shutdown,
+          });
+        } else if (runtime) {
+          const cloud = inspectCloudEnv(mergeConfigIntoEnv(homeDir, env));
+          stdioHandle = await startStdioMcpServer({
+            pairedNodeId: cloud.state === "configured" ? cloud.config.nodeId ?? undefined : undefined,
+            clientId: parsed.clientId,
+            store: runtime.store,
+            policy: runtime.policy,
+            browser: runtime.browser,
+            homeDir,
+            dashboardBaseUrl,
+            onClose: shutdown,
+            onError: shutdown,
+          });
+        }
       } catch (err) {
         shutdown();
         await closedPromise;
@@ -1181,6 +1482,21 @@ export async function runCliCommand(
             return Number(await input.question("Attach a protected profile by number, or Enter for the default: "));
           } finally { input.close(); }
         } : undefined,
+        chooseVault: !parsed.auto && !parsed.json && effectiveEnv.CI !== "true" && process.stdin.isTTY ? async choices => {
+          const { createInterface } = await import("node:readline/promises");
+          const input = createInterface({ input: process.stdin, output: process.stdout });
+          try {
+            choices.forEach(({ label }, i) => writeOut(`${i + 1}. ${label}`));
+            return Number(await input.question("Set up a local password vault by number, or Enter to skip: "));
+          } finally { input.close(); }
+        } : undefined,
+        configureInfisicalScope: !parsed.auto && !parsed.json && effectiveEnv.CI !== "true" && process.stdin.isTTY ? async () => {
+          const { createInterface } = await import("node:readline/promises");
+          const input = createInterface({ input: process.stdin, output: process.stdout });
+          try {
+            return await promptInfisicalScope((q) => input.question(q), writeOut);
+          } finally { input.close(); }
+        } : undefined,
         origin: parsed.origin,
         openDashboard: parsed.openDashboard,
         env: effectiveEnv,
@@ -1210,6 +1526,90 @@ export async function runCliCommand(
       }
       writeOut(parsed.json ? formatJson(result) : formatInitHuman(result));
       return 0;
+    }
+
+    case "vault": {
+      switch (parsed.subcommand) {
+        case "status": {
+          const vaults = await verifyVaultHealth(homeDir, inspectVaultHealth(homeDir));
+          if (parsed.json) {
+            writeOut(formatJson({ vaults }));
+          } else {
+            const lines = ["Local Password Vaults:"];
+            for (const v of vaults) {
+              const verification = v.verification ?? "unverified";
+              const count = typeof v.mappedCount === "number" ? `, ${v.mappedCount} bound` : "";
+              lines.push(`  - ${v.label} (${v.id}): ${v.state} [${verification}${count}]${v.setupHint ? ` — ${v.setupHint}` : ""}`);
+            }
+            writeOut(lines.join("\n"));
+          }
+          return 0;
+        }
+        case "connect": {
+          const result = configureInfisicalCliScope(homeDir, {
+            projectId: parsed.projectId,
+            environment: parsed.environment,
+            folder: parsed.folder,
+          });
+          const verified = await verifyVaultHealth(homeDir, inspectVaultHealth(homeDir));
+          const inf = verified.find((v) => v.id === "infisical");
+          const payload = {
+            ...result,
+            provider: "infisical",
+            state: inf?.state ?? "needs_setup",
+            verification: inf?.verification ?? "unverified",
+            ...(inf?.setupHint ? { setupHint: inf.setupHint } : {}),
+          };
+          writeOut(
+            parsed.json
+              ? formatJson(payload)
+              : `Connected local Infisical CLI (${result.folder}) — status: ${payload.state} [${payload.verification}]${payload.setupHint ? ` (${payload.setupHint})` : ""}`,
+          );
+          return 0;
+        }
+        case "bind": {
+          const assertEligible = () => {
+            const dbPath = getDbPath(homeDir);
+            if (!fs.existsSync(dbPath)) {
+              throw new HansonError("PROFILE_NOT_FOUND", `Profile "${parsed.profileId}" not found. Run hansonhub init --auto first.`);
+            }
+            const store = new SqliteStateStore(dbPath);
+            try {
+              const profile = store.getProfile(parsed.profileId);
+              if (!profile) {
+                throw new HansonError("PROFILE_NOT_FOUND", `Profile "${parsed.profileId}" not found.`);
+              }
+              if (profile.isProtected) {
+                throw new HansonError("FORBIDDEN", `Profile "${parsed.profileId}" is protected and cannot accept vault bindings.`);
+              }
+            } finally {
+              store.close();
+            }
+          };
+          const result = await bindVaultEntryForCli(
+            homeDir,
+            {
+              profileId: parsed.profileId,
+              origin: parsed.origin,
+              key: parsed.key,
+              ...(parsed.kind ? { kind: parsed.kind } : {}),
+              ...(parsed.username ? { username: parsed.username } : {}),
+              ...(parsed.label ? { label: parsed.label } : {}),
+              ...(parsed.vault ? { vault: parsed.vault } : {}),
+            },
+            assertEligible,
+          );
+          writeOut(
+            parsed.json
+              ? formatJson(result)
+              : result.created
+                ? `Bound ${result.kind} "${parsed.key}" (${result.vault}) -> ${result.origin} on profile "${parsed.profileId}".`
+                : `Binding already exists for "${parsed.key}" (${result.vault}) -> ${result.origin} on profile "${parsed.profileId}".`,
+          );
+          return 0;
+        }
+      }
+      break;
     }
 
     case "service": {
@@ -1330,6 +1730,41 @@ export async function runCliCommand(
         },
       });
       writeOut(formatLoginResult(result, parsed.json));
+
+      const interactiveOnboard =
+        !parsed.json &&
+        !parsed.noOnboard &&
+        env.CI !== "true" &&
+        (context.promptQuestion !== undefined || (process.stdin.isTTY && process.stdout.isTTY));
+
+      if (interactiveOnboard) {
+        const ask =
+          context.promptQuestion ??
+          (async (question: string) => {
+            const { createInterface } = await import("node:readline/promises");
+            const rl = createInterface({ input: process.stdin, output: process.stdout });
+            try {
+              return await rl.question(question);
+            } finally {
+              rl.close();
+            }
+          });
+        await runPostLoginOnboarding({
+          homeDir,
+          port: resolvePort(parsed.port),
+          env,
+          userHome: context.userHome,
+          cliInvocation: context.cliInvocation,
+          createClient,
+          ask,
+          writeOut,
+          nonDefaultContext: Boolean(
+            context.homeDir || context.userHome || context.env || context.fetchImpl || context.platform || context.cliInvocation
+          ),
+          explicitPort: parsed.port,
+          remoteMcpUrl: result.remoteMcpUrl,
+        });
+      }
       return 0;
     }
 

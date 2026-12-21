@@ -45,6 +45,7 @@ const provider = z.discriminatedUnion("kind", [
   }).strict(),
   infisicalApiProvider,
 ]);
+export { provider as LocalCredentialProviderSchema };
 export type CredentialProvider = z.infer<typeof provider>;
 type RuntimeCredentialProvider = CredentialProvider & { _homeDir?: string };
 
@@ -181,7 +182,7 @@ export function buildVaultTotpProvider(
 function resolveBinaryOnHost(binaryNames: readonly string[], extraPaths: readonly string[] = []): string | null {
   for (const bin of binaryNames) {
     try {
-      const found = typeof Bun !== "undefined" && typeof Bun.which === "function" ? Bun.which(bin) : null;
+      const found = typeof Bun !== "undefined" && typeof Bun.which === "function" ? Bun.which(bin, { PATH: process.env.PATH }) : null;
       if (found && path.isAbsolute(found) && !/\.(cmd|bat)$/i.test(found) && existsSync(found)) {
         return path.resolve(found);
       }
@@ -1669,10 +1670,90 @@ export function configureInfisicalApiProvider(
   return { configured: true, authMode: validatedProvider.authMode, folder: validatedProvider.folder };
 }
 
-/** Save an operator-picked Infisical reference, never a secret value or policy grant. */
+/**
+ * Operator-only local configuration for Infisical CLI mode (`infisical login` session).
+ * Writes only non-secret `infisicalScope` metadata and ensures the detected `infisical` CLI
+ * provider exists in `credential-providers.json` without touching other providers or logins.
+ */
+export function configureInfisicalCliScope(
+  home: string,
+  input: {
+    projectId: string;
+    environment: string;
+    folder?: string;
+  },
+  detectInstalled: () => DetectedVaultProvider[] = detectInstalledVaultProviders,
+): { configured: true; folder: string } {
+  const scope = infisicalScopeSchema.parse({
+    projectId: input.projectId.trim(),
+    environment: input.environment.trim(),
+    folder: input.folder?.trim() ? input.folder.trim() : "/browser",
+  });
+
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  const configPath = path.join(home, "credential-providers.json");
+  let existing: z.infer<typeof config> = { providers: {}, providerOrder: [], logins: [] };
+  if (existsSync(configPath)) {
+    try {
+      existing = config.parse(JSON.parse(readFileSync(configPath, "utf8")));
+    } catch {
+      throw new HansonError("VALIDATION_ERROR", "Existing credential-providers.json is invalid.");
+    }
+  }
+
+  const existingInfisicalCli = Object.entries(existing.providers).find(
+    ([id, src]) => src.kind === "cli" && isInfisicalProvider(id, src),
+  );
+  const detectedInfisical = detectInstalled().find((item) => item.id === "infisical");
+  const providerEntry = existingInfisicalCli?.[1] ?? detectedInfisical?.provider;
+  if (!providerEntry) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "Infisical CLI was not found on this device. Install @infisical/cli and run infisical login, or configure Direct API.",
+    );
+  }
+  const providerKey = existingInfisicalCli?.[0] ?? "infisical";
+
+  const next = config.parse({
+    ...existing,
+    providers: {
+      ...existing.providers,
+      [providerKey]: providerEntry,
+    },
+    providerOrder: existing.providerOrder?.includes(providerKey)
+      ? existing.providerOrder
+      : [providerKey, ...(existing.providerOrder ?? [])],
+    infisicalScope: scope,
+  });
+
+  const content = `${JSON.stringify(next, null, 2)}\n`;
+  if (Buffer.byteLength(content) > 1_048_576) {
+    throw new HansonError("VALIDATION_ERROR", "Local vault configuration is too large to update.");
+  }
+  const temp = path.join(home, ".credential-providers-" + randomUUID() + ".tmp");
+  try {
+    writeFileSync(temp, content, { flag: "wx", mode: 0o600 });
+    renameSync(temp, configPath);
+  } catch {
+    throw new HansonError("INTERNAL_ERROR", "Could not save local Infisical CLI scope.");
+  } finally {
+    try { rmSync(temp, { force: true }); } catch { /* Best-effort cleanup. */ }
+  }
+  return { configured: true, folder: scope.folder };
+}
+
+/** Save an operator-picked Infisical reference (secret or site login), never a secret value or policy grant. */
 export async function bindScopedInfisicalKey(
   home: string,
-  input: { profileId: string; origin: string; vault: string; key: string },
+  input: {
+    profileId: string;
+    origin: string;
+    vault: string;
+    key: string;
+    kind?: "secret" | "login";
+    username?: string;
+    label?: string;
+  },
   listKeys = listScopedInfisicalFolderKeys,
   assertEligible: () => void = () => {},
 ): Promise<{ bound: true; created: boolean }> {
@@ -1683,6 +1764,15 @@ export async function bindScopedInfisicalKey(
   if (!name.safeParse(input.profileId).success || !name.safeParse(input.vault).success ||
       !SAFE_VAULT_KEY_NAME.test(input.key) || input.key.startsWith("-")) {
     throw new HansonError("VALIDATION_ERROR", "Select an existing vault key name and profile.");
+  }
+  const kind = input.kind ?? "secret";
+  const username = input.username?.trim();
+  const label = input.label?.trim();
+  if (kind === "login" && (!username || username.length > 160)) {
+    throw new HansonError("VALIDATION_ERROR", "Username or email is required for a site login binding.");
+  }
+  if (label && label.length > 120) {
+    throw new HansonError("VALIDATION_ERROR", "Label must be 120 characters or fewer.");
   }
   const configPath = path.join(home, "credential-providers.json");
   function readConfig(): string {
@@ -1715,32 +1805,78 @@ export async function bindScopedInfisicalKey(
   if (readConfig() !== original) {
     throw new HansonError("VALIDATION_ERROR", "The vault configuration changed. Refresh before binding.");
   }
-  const matches = (data.secrets ?? []).filter((entry) => {
-    const providers = entry.providers ?? (entry.provider ? [entry.provider] : (data.providerOrder ?? []));
-    if (entry.profile !== input.profileId || entry.secretKey !== input.key || !providers.includes(input.vault)) return false;
-    try { return parseCanonicalOrigin(entry.origin) === origin; } catch { return false; }
-  });
-  if (matches.length === 1 && matches.some((entry) => entry.provider === input.vault && !entry.providers &&
-    entry.projectId === scope.projectId && entry.environment === scope.environment &&
-    entry.folder === scope.folder && entry.requiresConfirmation === true)) {
-    return { bound: true, created: false };
+
+  let next: z.infer<typeof config>;
+  if (kind === "login") {
+    const loginMatches = data.logins.filter((entry) => {
+      if (entry.flow !== "heuristic" || entry.profile !== input.profileId) return false;
+      try {
+        return parseCanonicalOrigin(entry.origin) === origin && entry.username.toLowerCase() === username!.toLowerCase();
+      } catch {
+        return false;
+      }
+    });
+    if (
+      loginMatches.length === 1 &&
+      loginMatches.some(
+        (entry) =>
+          entry.passwordKey === input.key &&
+          (entry.provider === input.vault || entry.providers?.includes(input.vault)),
+      )
+    ) {
+      return { bound: true, created: false };
+    }
+    if (loginMatches.length > 0) {
+      throw new HansonError("VALIDATION_ERROR", "A login binding already exists for this username and origin. Review the device configuration.");
+    }
+    next = config.parse({
+      ...data,
+      logins: [
+        ...data.logins,
+        {
+          flow: "heuristic",
+          profile: input.profileId,
+          origin,
+          provider: input.vault,
+          username: username!,
+          passwordKey: input.key,
+          ...(label ? { label } : {}),
+          projectId: scope.projectId,
+          environment: scope.environment,
+          folder: scope.folder,
+        },
+      ],
+    });
+  } else {
+    const matches = (data.secrets ?? []).filter((entry) => {
+      const providers = entry.providers ?? (entry.provider ? [entry.provider] : (data.providerOrder ?? []));
+      if (entry.profile !== input.profileId || entry.secretKey !== input.key || !providers.includes(input.vault)) return false;
+      try { return parseCanonicalOrigin(entry.origin) === origin; } catch { return false; }
+    });
+    if (matches.length === 1 && matches.some((entry) => entry.provider === input.vault && !entry.providers &&
+      entry.projectId === scope.projectId && entry.environment === scope.environment &&
+      entry.folder === scope.folder && entry.requiresConfirmation === true)) {
+      return { bound: true, created: false };
+    }
+    if (matches.length > 0) {
+      throw new HansonError("VALIDATION_ERROR", "A local binding already exists for this key and origin. Review the device configuration.");
+    }
+    next = config.parse({
+      ...data,
+      secrets: [...(data.secrets ?? []), {
+        profile: input.profileId,
+        origin,
+        provider: input.vault,
+        secretKey: input.key,
+        ...(label ? { label } : {}),
+        projectId: scope.projectId,
+        environment: scope.environment,
+        folder: scope.folder,
+        requiresConfirmation: true,
+      }],
+    });
   }
-  if (matches.length > 0) {
-    throw new HansonError("VALIDATION_ERROR", "A local binding already exists for this key and origin. Review the device configuration.");
-  }
-  const next = config.parse({
-    ...data,
-    secrets: [...(data.secrets ?? []), {
-      profile: input.profileId,
-      origin,
-      provider: input.vault,
-      secretKey: input.key,
-      projectId: scope.projectId,
-      environment: scope.environment,
-      folder: scope.folder,
-      requiresConfirmation: true,
-    }],
-  });
+
   const content = JSON.stringify(next, null, 2) + "\n";
   if (Buffer.byteLength(content) > 1_048_576) {
     throw new HansonError("VALIDATION_ERROR", "Local vault configuration is too large to update.");
@@ -1755,6 +1891,135 @@ export async function bindScopedInfisicalKey(
     try { rmSync(temp, { force: true }); } catch { /* Best-effort cleanup. */ }
   }
   return { bound: true, created: true };
+}
+
+/**
+ * CLI-oriented local vault binder supporting both scoped Infisical vaults (verifies key existence)
+ * and any other configured local CLI/MCP vault provider (`1password`, `bitwarden`, custom bridges).
+ */
+export async function bindVaultEntryForCli(
+  home: string,
+  input: {
+    profileId: string;
+    origin: string;
+    vault?: string;
+    key: string;
+    kind?: "secret" | "login";
+    username?: string;
+    label?: string;
+  },
+  assertEligible: () => void = () => {},
+): Promise<{ bound: true; created: boolean; vault: string; kind: "secret" | "login"; origin: string }> {
+  const origin = parseCanonicalOrigin(input.origin);
+  if (!origin.startsWith("https://") || origin.includes("*") || (input.origin !== origin && input.origin !== origin + "/")) {
+    throw new HansonError("VALIDATION_ERROR", "Use one exact HTTPS origin (no path, credentials, or wildcard).");
+  }
+  const configPath = path.join(home, "credential-providers.json");
+  let data: z.infer<typeof config>;
+  try {
+    data = config.parse(JSON.parse(readFileSync(configPath, "utf8")));
+  } catch {
+    throw new HansonError("VALIDATION_ERROR", "No valid credential-providers.json found. Run hansonhub doctor --fix or hansonhub vault connect infisical first.");
+  }
+  const vaultName = input.vault?.trim() || data.providerOrder?.[0] || Object.keys(data.providers)[0];
+  if (!vaultName || !data.providers[vaultName]) {
+    throw new HansonError("VALIDATION_ERROR", `Vault provider "${vaultName ?? ""}" is not configured locally.`);
+  }
+  const source = data.providers[vaultName]!;
+  const kind = input.kind ?? (input.username?.trim() ? "login" : "secret");
+
+  // Reuse verified Infisical folder binding whenever the target provider is scoped Infisical.
+  if ((source.kind === "cli" || source.kind === "infisical-api") && isInfisicalProvider(vaultName, source) && data.infisicalScope) {
+    const res = await bindScopedInfisicalKey(
+      home,
+      {
+        profileId: input.profileId,
+        origin,
+        vault: vaultName,
+        key: input.key,
+        kind,
+        ...(input.username ? { username: input.username } : {}),
+        ...(input.label ? { label: input.label } : {}),
+      },
+      undefined,
+      assertEligible,
+    );
+    return { ...res, vault: vaultName, kind, origin };
+  }
+
+  if (!name.safeParse(input.profileId).success || !input.key.trim() || input.key.startsWith("-")) {
+    throw new HansonError("VALIDATION_ERROR", "Provide a valid profile ID and non-empty vault key.");
+  }
+  const username = input.username?.trim();
+  const label = input.label?.trim();
+  if (kind === "login" && (!username || username.length > 160)) {
+    throw new HansonError("VALIDATION_ERROR", "Username or email (--username) is required for a login binding.");
+  }
+  assertEligible();
+
+  let next: z.infer<typeof config>;
+  if (kind === "login") {
+    const exists = data.logins.some((entry) => {
+      if (entry.flow !== "heuristic" || entry.profile !== input.profileId) return false;
+      try {
+        return parseCanonicalOrigin(entry.origin) === origin && entry.username.toLowerCase() === username!.toLowerCase();
+      } catch {
+        return false;
+      }
+    });
+    if (exists) return { bound: true, created: false, vault: vaultName, kind, origin };
+    next = config.parse({
+      ...data,
+      logins: [
+        ...data.logins,
+        {
+          flow: "heuristic",
+          profile: input.profileId,
+          origin,
+          provider: vaultName,
+          username: username!,
+          passwordKey: input.key.trim(),
+          ...(label ? { label } : {}),
+        },
+      ],
+    });
+  } else {
+    const exists = (data.secrets ?? []).some((entry) => {
+      const providers = entry.providers ?? (entry.provider ? [entry.provider] : (data.providerOrder ?? []));
+      if (entry.profile !== input.profileId || entry.secretKey !== input.key.trim() || !providers.includes(vaultName)) return false;
+      try { return parseCanonicalOrigin(entry.origin) === origin; } catch { return false; }
+    });
+    if (exists) return { bound: true, created: false, vault: vaultName, kind, origin };
+    next = config.parse({
+      ...data,
+      secrets: [
+        ...(data.secrets ?? []),
+        {
+          profile: input.profileId,
+          origin,
+          provider: vaultName,
+          secretKey: input.key.trim(),
+          ...(label ? { label } : {}),
+          requiresConfirmation: true,
+        },
+      ],
+    });
+  }
+
+  const content = `${JSON.stringify(next, null, 2)}\n`;
+  if (Buffer.byteLength(content) > 1_048_576) {
+    throw new HansonError("VALIDATION_ERROR", "Local vault configuration is too large to update.");
+  }
+  const temp = path.join(home, ".credential-providers-" + randomUUID() + ".tmp");
+  try {
+    writeFileSync(temp, content, { flag: "wx", mode: 0o600 });
+    renameSync(temp, configPath);
+  } catch {
+    throw new HansonError("INTERNAL_ERROR", "Could not save the local vault binding.");
+  } finally {
+    try { rmSync(temp, { force: true }); } catch { /* Best-effort cleanup. */ }
+  }
+  return { bound: true, created: true, vault: vaultName, kind, origin };
 }
 
 /**
@@ -2024,9 +2289,11 @@ export interface EnsureVaultConfigResult {
  * Non-destructively scaffold or add detected local vault CLI providers into `credential-providers.json`.
  * Never overwrites existing custom providers, `infisicalScope`, logins, or secrets.
  */
-export function ensureVaultProviderConfig(home: string): EnsureVaultConfigResult {
+export function ensureVaultProviderConfig(home: string, onlyPreset?: VaultPresetId): EnsureVaultConfigResult {
   const configPath = path.join(home, "credential-providers.json");
-  const detected = detectInstalledVaultProviders().filter((item) => item.id !== "keepassxc");
+  const detected = detectInstalledVaultProviders().filter((item) =>
+    item.id !== "keepassxc" && (onlyPreset === undefined || item.id === onlyPreset),
+  );
 
   let existing: z.infer<typeof config> | null = null;
   if (existsSync(configPath)) {

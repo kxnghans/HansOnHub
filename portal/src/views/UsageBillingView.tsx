@@ -260,10 +260,13 @@ export function UsageBillingView({
                   </span>
                 </span>
                 {planPrice && <span className="plan-price">{planPrice}</span>}
-                <PortalIcon name="chevronDown" />
+                <PortalIcon
+                  name="chevronDown"
+                  className={expanded === id ? "disclosure-caret is-open" : "disclosure-caret"}
+                />
               </button>
               {expanded === id && (
-                <>
+                <div className="plan-expand-body">
                   <dl className="plan-specs" aria-label={(tier?.name ?? "HansOn Relay") + " plan details"}>
                     {specs.map(({ label, value }) => (
                       <div className="line-row" key={label}>
@@ -300,7 +303,7 @@ export function UsageBillingView({
                       </>
                     )
                   )}
-                </>
+                </div>
               )}
             </article>
           );

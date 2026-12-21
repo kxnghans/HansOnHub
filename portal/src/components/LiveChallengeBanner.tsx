@@ -7,6 +7,7 @@ import type {
 } from "../types";
 import { ClientBadge } from "./ClientBadge";
 import { PortalIcon } from "./Icons";
+import { SiteFavicon } from "./SiteFavicon";
 import { PortalModal } from "./Modals";
 import { encryptChallengeSecret } from "../utils/challenge-e2ee";
 import { formatHost } from "../utils/workspace";
@@ -109,7 +110,7 @@ function ChallengeCard({
         </div>
 
         <div className="needs-you-meta-line">
-          <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
+          <SiteFavicon originOrHost={challenge.domain} mode={adapter.mode} size={13} className="site-favicon-inline" />
           <span className="mono">{formatHost(challenge.domain)}</span>
           {challenge.hint && (
             <>
@@ -207,7 +208,7 @@ function ChallengeCard({
           </div>
         </div>
         <div className="needs-you-meta-line">
-          <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
+          <SiteFavicon originOrHost={challenge.origin || challenge.domain} mode={adapter.mode} size={13} className="site-favicon-inline" />
           <span className="mono">{challenge.origin || formatHost(challenge.domain)}</span>
         </div>
 
@@ -304,7 +305,7 @@ function ChallengeCard({
           <span className="badge is-warn">Ask</span>
         </div>
         <div className="needs-you-meta-line">
-          <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
+          <SiteFavicon originOrHost={challenge.origin || challenge.domain} mode={adapter.mode} size={13} className="site-favicon-inline" />
           <span className="mono">{challenge.origin || formatHost(challenge.domain)}</span>
           {challenge.vaultName && (
             <>
@@ -362,7 +363,7 @@ function ChallengeCard({
           </div>
         </div>
         <div className="needs-you-meta-line">
-          <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
+          <SiteFavicon originOrHost={challenge.origin || challenge.domain} mode={adapter.mode} size={13} className="site-favicon-inline" />
           <span className="mono">{challenge.origin || formatHost(challenge.domain)}</span>
         </div>
 
@@ -469,7 +470,7 @@ function ChallengeCard({
           </div>
 
           <div className="needs-you-url-row">
-            <PortalIcon name="globe" size={13} className="needs-you-url-globe" />
+            <SiteFavicon originOrHost={displayHost} mode={adapter.mode} size={13} className="site-favicon-inline" />
             <span className={urlExpanded ? "needs-you-url-text is-expanded mono" : "needs-you-url-text mono"}>
               {challenge.url}
             </span>
@@ -534,7 +535,7 @@ function ChallengeCard({
           <div className="needs-you-qr-opaque-copy">
             <strong>{challenge.title || "Scan with mobile app"}</strong>
             <div className="needs-you-url-row">
-              <PortalIcon name="globe" size={13} className="needs-you-url-globe" />
+              <SiteFavicon originOrHost={challenge.host} mode={adapter.mode} size={13} className="site-favicon-inline" />
               <span className="mono">{formatHost(challenge.host)}</span>
             </div>
             <small className="needs-you-subnote">Camera scan required · No web link</small>
@@ -585,7 +586,7 @@ function ChallengeCard({
         : "Approve sign-in on your phone");
     return (
       <section className="panel-card needs-you-strip" aria-label="Phone push approval">
-        <div className="needs-you-head">
+        <div className="needs-you-head is-single-line">
           <div className="needs-you-title-row">
             <span className="needs-you-icon" aria-hidden="true">
               <PortalIcon name="smartphone" size={14} />
@@ -599,7 +600,7 @@ function ChallengeCard({
 
         {challenge.domain && (
           <div className="needs-you-meta-line">
-            <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
+            <SiteFavicon originOrHost={challenge.domain} mode={adapter.mode} size={13} className="site-favicon-inline" />
             <span className="mono">{formatHost(challenge.domain)}</span>
           </div>
         )}

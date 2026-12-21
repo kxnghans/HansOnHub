@@ -429,12 +429,31 @@ describe("Trusted relay OAuth client handling (zero-trust default-deny)", () => 
     expect(notification.status).toBe(200);
     expect(Buffer.from(notification.bodyBase64, "base64").toString())
       .toBe('event: message\ndata: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n');
+    // Replacing only the relay WebSocket preserves the authenticated daemon
+    // session. Refresh an unacknowledged change on the next eligible listener.
+    const beforeReconnect = activeSocket;
+    (beforeReconnect as ServerWebSocket<{ nodeId: string }> | null)?.close(1012, "test relay restart");
+    await waitUntil(() => activeSocket !== null && activeSocket !== beforeReconnect);
+    const reconnectNotice = await listen(clientId, sessionId!);
+    expect(reconnectNotice.status).toBe(200);
+    expect(Buffer.from(reconnectNotice.bodyBase64, "base64").toString()).toBe(
+      'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n'
+    );
     const updated = getCatalog(await list(clientId, sessionId!));
     expect(updated._meta[revisionKey]).not.toBe(before);
     expect(updated.tools.map((tool) => tool.name)).toContain("node_diagnostics");
     expect(getCatalog(await list(otherId, otherSessionId!))._meta[revisionKey]).toBe(before);
+    // A fresh list acknowledges the revision. After another transient socket
+    // reconnect, only a genuinely new change should wake the listener.
+    const afterAcknowledgement = activeSocket;
+    (afterAcknowledgement as ServerWebSocket<{ nodeId: string }> | null)?.close(1012, "another relay restart");
+    await waitUntil(() => activeSocket !== null && activeSocket !== afterAcknowledgement);
+    const postAckListen = listen(clientId, sessionId!);
+    const winner = await Promise.race([postAckListen.then(() => "notification"), Bun.sleep(50).then(() => "waiting")]);
+    expect(winner).toBe("waiting");
     const activeControls = store.controls.read();
     store.controls.save(activeControls.revision, { ...activeControls.controls, advanced: [] });
+    expect((await postAckListen).status).toBe(200);
     expect(getCatalog(await list(clientId, sessionId!))._meta[revisionKey]).toBe(before);
 
     const wrongSession = await list(otherId, sessionId!);

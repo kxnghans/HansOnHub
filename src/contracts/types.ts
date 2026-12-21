@@ -192,6 +192,8 @@ export interface DaemonState {
   startedAt: string;
   version: string;
   homeDir: string;
+  /** Per-boot non-secret identifier echoed by /api/health so CLI verifies ownership before sending admin tokens. */
+  instanceId?: string;
 }
 
 /** Persisted per-profile CDP endpoint metadata so daemon restarts can reattach to Chromium. */
@@ -230,6 +232,9 @@ export interface LaunchProfileOptions {
 }
 
 export interface NavigateResult extends Partial<ReadPageAuthAdvisory> {
+  takeoverHandoffId?: string;
+  challengeDetected?: boolean;
+  activeChallenge?: ActiveChallengeHint;
   untrustedContentNotice?: string;
   url: string;
   origin: string;
@@ -272,11 +277,20 @@ export interface ReadPageOptions {
 export interface ReadPageAuthAdvisory {
   auth_signal: "sign_in_link" | "possible_sign_in_wall";
   signal_reason: "header_sign_in_link" | "visible_login_form" | "http_auth_status" |
-    "http_forbidden" | "soft_auth_redirect" | "sign_in_route" | "login_controls" | "blocked_auth_companion" | "unsettled_page";
+    "http_forbidden" | "soft_auth_redirect" | "sign_in_route" | "login_controls" | "blocked_auth_companion" | "unsettled_page" | "auth_challenge_detected";
+}
+
+/** Non-secret summary of a live challenge surfaced during navigate / read_page / interact. */
+export interface ActiveChallengeHint {
+  id: string;
+  kind: "otp" | "phone_push" | "qr_link" | "qr_opaque";
+  status: "otp_required" | "push_approval_required" | "qr_required";
 }
 
 export interface ReadPageResult extends Partial<ReadPageAuthAdvisory> {
+  takeoverHandoffId?: string;
   challengeDetected?: boolean;
+  activeChallenge?: ActiveChallengeHint;
   refs?: Array<{ref:string; role:string; name:string}>;
   blockedResourceTypes?: NetworkResourceType[];
   classification?: "blocked_companion" | "sign_in_wall" | "empty_dom" | "unavailable" | "ready";
@@ -361,6 +375,9 @@ export interface InteractResult {
   status: "executed" | "approval_required" | "denied";
   approvalId?: string;
   dashboardUrl?: string;
+  takeoverHandoffId?: string;
+  challengeDetected?: boolean;
+  activeChallenge?: ActiveChallengeHint;
   url: string;
   origin: string;
   reasonCode: string;

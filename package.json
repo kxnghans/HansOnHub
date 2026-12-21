@@ -42,6 +42,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "jose": "6.2.3",
     "jsqr": "^1.4.0",
     "playwright-core": "^1.65.2",
     "zod": "^4.6.7"

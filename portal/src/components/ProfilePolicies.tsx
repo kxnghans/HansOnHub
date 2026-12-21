@@ -26,6 +26,7 @@ import {
   type SiteRow,
 } from "../utils/workspace";
 import { PortalIcon } from "./Icons";
+import { SiteFavicon } from "./SiteFavicon";
 import { SegmentedControl, type SegmentedOption } from "./SegmentedControl";
 import { PolicyRequestActions } from "./PolicyRequestActions";
 import { ClientBadge } from "./ClientBadge";
@@ -184,6 +185,7 @@ function renderInlineStatus(state: "saving" | "saved" | undefined) {
 /* Embedded Policies & Approvals panel scoped directly to the active selected profile. */
 export function ProfilePolicies({
   adapter,
+  mode,
   profile,
   clients,
   activeTab,
@@ -269,29 +271,40 @@ export function ProfilePolicies({
                   role="listitem"
                   className={
                     highlightId === focusId
-                      ? "pending-row is-approval-card is-search-highlight"
-                      : "pending-row is-approval-card"
+                      ? "notif-card is-policy pending-row is-approval-card is-search-highlight"
+                      : "notif-card is-policy pending-row is-approval-card"
                   }
                 >
-                  <div className="pending-row-info">
-                    <div className="site-origin-line">
-                      <PortalIcon name="globe" size={15} className="icon-bay is-sm" />
-                      <strong className="mono">{formatHost(item.origin)}</strong>
-                      <span className="badge is-warn">{item.actionType.replaceAll("_", " ")}</span>
+                  <div className="notif-card-top">
+                    <div className="needs-you-title-row">
+                      <strong>Approval</strong>
+                      <span className="needs-you-sep" aria-hidden="true">·</span>
                       <ClientBadge client={formatClientName(item.clientId)} size="xs" />
+                    </div>
+                    <div className="notif-card-top-meta">
+                      <span className="badge is-warn">{item.actionType.replaceAll("_", " ")}</span>
                       {expiry && <span className="muted-tag">{expiry}</span>}
                     </div>
-                    {item.targetSummary && (
-                      <p className="pending-reason">{item.targetSummary}</p>
-                    )}
                   </div>
+                  <div className="notif-divider" aria-hidden="true" />
+                  <div className="notif-card-body is-stacked">
+                    <div className="pending-row-info">
+                      <div className="site-origin-line">
+                        <SiteFavicon originOrHost={item.origin} mode={mode} size={14} className="site-favicon-inline" />
+                        <strong className="mono">{formatHost(item.origin)}</strong>
+                      </div>
+                      {item.targetSummary && (
+                        <p className="pending-reason">{item.targetSummary}</p>
+                      )}
+                    </div>
 
-                  <WorkflowApproval
-                    item={item}
-                    adapter={adapter}
-                    isWorking={isWorking}
-                    onDecideApproval={onDecideApproval}
-                  />
+                    <WorkflowApproval
+                      item={item}
+                      adapter={adapter}
+                      isWorking={isWorking}
+                      onDecideApproval={onDecideApproval}
+                    />
+                  </div>
                 </div>
               );
             })}
@@ -311,74 +324,85 @@ export function ProfilePolicies({
                   data-focus-id={focusId}
                   role="listitem"
                   className={[
-                    "pending-row",
+                    "notif-card is-policy pending-row is-policy-card",
                     resolved ? "is-resolved" : "",
                     highlightId === focusId ? "is-search-highlight" : "",
                   ]
                     .filter(Boolean)
                     .join(" ")}
                 >
-                  <div className="pending-row-info" title={item.reason || undefined}>
-                    <div className="site-origin-line">
-                      <PortalIcon name="globe" size={15} className="icon-bay is-sm" />
-                      <strong className="mono">
-                        {useWildcard && wildcardOrigin
-                          ? formatSiteDisplayHost(wildcardOrigin)
-                          : formatHost(item.origin)}
-                      </strong>
+                  <div className="notif-card-top">
+                    <div className="needs-you-title-row">
+                      <strong>Policy</strong>
+                      <span className="needs-you-sep" aria-hidden="true">·</span>
+                      <ClientBadge client={formatClientName(item.clientId)} size="xs" />
+                    </div>
+                    <div className="notif-card-top-meta">
                       {renderInlineStatus(resolved?.state)}
                       {item.actionCategory && (
                         <span className="badge is-warn">
                           {formatActionCategoryLabel(item.actionCategory)}
                         </span>
                       )}
-                      <ClientBadge client={formatClientName(item.clientId)} size="xs" />
                       <span className="badge is-muted">Requested: {formatTierLabel(item.requestedTier)}</span>
                       {expiry && <span className="muted-tag">{expiry}</span>}
                     </div>
-                    {wildcardOrigin && (
-                      <label className="wildcard-optin-chip">
-                        <input
-                          type="checkbox"
-                          checked={useWildcard}
-                          onChange={(e) =>
-                            setWildcardProposalIds((prev) => ({
-                              ...prev,
-                              [item.id]: e.target.checked,
-                            }))
-                          }
-                        />
-                        <span>Apply to {formatSiteDisplayHost(wildcardOrigin)}</span>
-                      </label>
+                  </div>
+                  <div className="notif-divider" aria-hidden="true" />
+                  <div className="notif-card-body is-stacked">
+                    <div className="pending-row-info" title={item.reason || undefined}>
+                      <div className="site-origin-line">
+                        <SiteFavicon originOrHost={item.origin} mode={mode} size={14} className="site-favicon-inline" />
+                        <strong className="mono">
+                          {useWildcard && wildcardOrigin
+                            ? formatSiteDisplayHost(wildcardOrigin)
+                            : formatHost(item.origin)}
+                        </strong>
+                      </div>
+                      {wildcardOrigin && (
+                        <label className="wildcard-optin-chip">
+                          <input
+                            type="checkbox"
+                            checked={useWildcard}
+                            onChange={(e) =>
+                              setWildcardProposalIds((prev) => ({
+                                ...prev,
+                                [item.id]: e.target.checked,
+                              }))
+                            }
+                          />
+                          <span>Apply to {formatSiteDisplayHost(wildcardOrigin)}</span>
+                        </label>
+                      )}
+                    </div>
+
+                    {resolved ? (
+                      <SegmentedControl
+                        className="tier-control"
+                        ariaLabel={`Choose permission for ${formatHost(item.origin)}`}
+                        role="radiogroup"
+                        display="text-only"
+                        size="sm"
+                        equalWidth
+                        disabled={isScoped}
+                        title={
+                          isScoped
+                            ? `Scoped ${item.actionCategory} rule saved; edit custom action rules in Advanced rules`
+                            : undefined
+                        }
+                        value={resolved.mode}
+                        onChange={(nextMode) => onDecideProposalTier(item, nextMode)}
+                        options={TIER_OPTIONS}
+                      />
+                    ) : (
+                      <PolicyRequestActions
+                        proposal={item}
+                        reviewedScope={useWildcard ? wildcardOrigin ?? undefined : undefined}
+                        onDeny={() => onDecideProposalTier(item, "deny")}
+                        onApprove={(nextMode) => onDecideProposalTier(item, nextMode, { useWildcard })}
+                      />
                     )}
                   </div>
-
-                  {resolved ? (
-                    <SegmentedControl
-                      className="tier-control"
-                      ariaLabel={`Choose permission for ${formatHost(item.origin)}`}
-                      role="radiogroup"
-                      display="text-only"
-                      size="sm"
-                      equalWidth
-                      disabled={isScoped}
-                      title={
-                        isScoped
-                          ? `Scoped ${item.actionCategory} rule saved; edit custom action rules in Advanced rules`
-                          : undefined
-                      }
-                      value={resolved.mode}
-                      onChange={(nextMode) => onDecideProposalTier(item, nextMode)}
-                      options={TIER_OPTIONS}
-                    />
-                  ) : (
-                    <PolicyRequestActions
-                      proposal={item}
-                      reviewedScope={useWildcard ? wildcardOrigin ?? undefined : undefined}
-                      onDeny={() => onDecideProposalTier(item, "deny")}
-                      onApprove={(nextMode) => onDecideProposalTier(item, nextMode, { useWildcard })}
-                    />
-                  )}
                 </div>
               );
             })}
@@ -420,7 +444,7 @@ export function ProfilePolicies({
               >
                 <div className="site-row">
                   <div className="site-identity">
-                    <PortalIcon name="globe" size={16} className="icon-bay" />
+                    <SiteFavicon originOrHost={row.origin} mode={mode} size={16} className="icon-bay" />
                     <div className="site-meta">
                       <div className="site-origin-line">
                         <SiteHost host={fullHost} />

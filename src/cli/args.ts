@@ -141,6 +141,28 @@ export type ParsedCliCommand =
   | { command: "config"; subcommand: "get"; key: AllConfigKey; json: boolean }
   | { command: "config"; subcommand: "set"; key: AllConfigKey; value: string; json: boolean }
   | { command: "config"; subcommand: "unset"; key: AllConfigKey; json: boolean }
+  | { command: "vault"; subcommand: "status"; json: boolean }
+  | {
+      command: "vault";
+      subcommand: "connect";
+      provider: "infisical";
+      projectId: string;
+      environment: string;
+      folder: string;
+      json: boolean;
+    }
+  | {
+      command: "vault";
+      subcommand: "bind";
+      profileId: string;
+      origin: string;
+      key: string;
+      kind?: "secret" | "login";
+      username?: string;
+      label?: string;
+      vault?: string;
+      json: boolean;
+    }
   | {
       command: "init";
       auto: boolean;
@@ -164,6 +186,8 @@ export type ParsedCliCommand =
       nodeId?: string;
       consoleUrl?: string;
       openBrowser: boolean;
+      noOnboard?: boolean;
+      port?: number;
       timeoutMs?: number;
       json: boolean;
     }
@@ -492,6 +516,118 @@ function parseConfigCommand(rest: readonly string[]): ParsedCliCommand {
 }
 
 /** Parse `hansonhub service install | uninstall | status` subcommands. */
+function parseVaultCommand(rest: readonly string[]): ParsedCliCommand {
+  const [sub, ...tail] = rest;
+  if (!sub || sub === "help" || sub === "--help" || sub === "-h") {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "Usage: hansonhub vault status|connect infisical|bind ...",
+    );
+  }
+  switch (sub) {
+    case "status": {
+      const { positionals, flags } = extractArgs(tail, {
+        valueFlags: new Set(),
+        booleanFlags: new Set(["--json"]),
+      });
+      requireExactPositionals(positionals, 0, "hansonhub vault status [--json]");
+      return { command: "vault", subcommand: "status", json: getBooleanFlag(flags, "--json") };
+    }
+    case "connect": {
+      const { positionals, flags } = extractArgs(tail, {
+        valueFlags: new Set(["--project-id", "--env", "--folder"]),
+        booleanFlags: new Set(["--json"]),
+      });
+      requireExactPositionals(
+        positionals,
+        1,
+        "hansonhub vault connect infisical --project-id <uuid> [--env <slug>] [--folder </path>] [--json]",
+      );
+      const providerName = (positionals[0] ?? "").trim().toLowerCase();
+      if (providerName !== "infisical") {
+        throw new HansonError(
+          "VALIDATION_ERROR",
+          `Unsupported vault connect target "${positionals[0] ?? ""}". Use "infisical" or see docs/vault-bridge.md for custom bridges.`,
+        );
+      }
+      const projectId = getStringFlag(flags, "--project-id")?.trim() ?? "";
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(projectId)) {
+        throw new HansonError("VALIDATION_ERROR", "--project-id must be a valid Infisical project UUID");
+      }
+      const environment = (getStringFlag(flags, "--env") ?? "dev").trim();
+      if (!/^[a-z0-9-]+$/.test(environment)) {
+        throw new HansonError("VALIDATION_ERROR", "--env must match ^[a-z0-9-]+$");
+      }
+      const folder = (getStringFlag(flags, "--folder") ?? "/browser").trim();
+      if (!folder.startsWith("/")) {
+        throw new HansonError("VALIDATION_ERROR", "--folder must start with '/'");
+      }
+      return {
+        command: "vault",
+        subcommand: "connect",
+        provider: "infisical",
+        projectId,
+        environment,
+        folder,
+        json: getBooleanFlag(flags, "--json"),
+      };
+    }
+    case "bind": {
+      const { positionals, flags } = extractArgs(tail, {
+        valueFlags: new Set(["--profile", "--origin", "--key", "--kind", "--username", "--label", "--vault"]),
+        booleanFlags: new Set(["--json"]),
+      });
+      requireExactPositionals(
+        positionals,
+        0,
+        "hansonhub vault bind --profile <id> --origin <https://...> --key <KEY> [--kind login|secret] [--username <user>] [--label <label>] [--vault <name>] [--json]",
+      );
+      const rawProfile = getStringFlag(flags, "--profile");
+      const rawOrigin = getStringFlag(flags, "--origin");
+      const rawKey = getStringFlag(flags, "--key")?.trim();
+      if (!rawProfile || !rawOrigin || !rawKey) {
+        throw new HansonError(
+          "VALIDATION_ERROR",
+          "--profile, --origin, and --key are required for hansonhub vault bind",
+        );
+      }
+      const rawKind = getStringFlag(flags, "--kind")?.trim().toLowerCase();
+      if (rawKind && rawKind !== "secret" && rawKind !== "login") {
+        throw new HansonError("VALIDATION_ERROR", '--kind must be "login" or "secret"');
+      }
+      const username = getStringFlag(flags, "--username")?.trim();
+      const label = getStringFlag(flags, "--label")?.trim();
+      const vault = getStringFlag(flags, "--vault")?.trim();
+      const trimmedOrigin = rawOrigin.trim();
+      const canonicalOrigin = parseCanonicalOrigin(trimmedOrigin);
+      if (
+        !canonicalOrigin.startsWith("https://") ||
+        trimmedOrigin.includes("*") ||
+        (trimmedOrigin !== canonicalOrigin && trimmedOrigin !== `${canonicalOrigin}/`)
+      ) {
+        throw new HansonError(
+          "VALIDATION_ERROR",
+          "Use one exact HTTPS origin (no path, credentials, or wildcard).",
+        );
+      }
+      return {
+        command: "vault",
+        subcommand: "bind",
+        profileId: parseProfileId(rawProfile),
+        origin: canonicalOrigin,
+        key: rawKey,
+        ...(rawKind ? { kind: rawKind as "secret" | "login" } : {}),
+        ...(username ? { username } : {}),
+        ...(label ? { label } : {}),
+        ...(vault ? { vault } : {}),
+        json: getBooleanFlag(flags, "--json"),
+      };
+    }
+    default:
+      throw new HansonError("VALIDATION_ERROR", `Unknown vault subcommand "${sub}". Use status, connect, or bind.`);
+  }
+}
+
 function parseServiceCommand(rest: readonly string[]): ParsedCliCommand {
   const subcommand = rest[0];
   if (!subcommand || subcommand === "--help" || subcommand === "-h") {
@@ -1195,6 +1331,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
     case "config":
       return parseConfigCommand(rest);
 
+    case "vault":
+      return parseVaultCommand(rest);
+
     case "init": {
       const { positionals, flags } = extractArgs(rest, {
         valueFlags: new Set(["--origin", "--port"]),
@@ -1236,22 +1375,25 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
 
     case "login": {
       const { positionals, flags } = extractArgs(rest, {
-        valueFlags: new Set(["--node-id", "--console-url", "--timeout-ms"]),
-        booleanFlags: new Set(["--no-open", "--json"]),
+        valueFlags: new Set(["--node-id", "--console-url", "--timeout-ms", "--port"]),
+        booleanFlags: new Set(["--no-open", "--no-onboard", "--json"]),
       });
       requireExactPositionals(
         positionals,
         0,
-        "hansonhub login [--node-id <id>] [--console-url <url>] [--no-open] [--timeout-ms <n>] [--json]"
+        "hansonhub login [--node-id <id>] [--console-url <url>] [--port <n>] [--no-open] [--no-onboard] [--timeout-ms <n>] [--json]"
       );
       const nodeId = parseOptionalRelayNodeId(flags);
       const consoleUrl = parseOptionalConsoleUrl(flags);
       const timeoutMs = parseOptionalTimeoutMs(flags);
+      const port = parseOptionalPort(flags);
       return {
         command: "login",
         ...(nodeId !== undefined ? { nodeId } : {}),
         ...(consoleUrl !== undefined ? { consoleUrl } : {}),
         openBrowser: !getBooleanFlag(flags, "--no-open"),
+        ...(getBooleanFlag(flags, "--no-onboard") ? { noOnboard: true } : {}),
+        ...(port !== undefined ? { port } : {}),
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         json: getBooleanFlag(flags, "--json"),
       };
@@ -1334,6 +1476,11 @@ export function formatHelp(): string {
     "  hansonhub config set <key> <value> [--json]      Save a config value or OS Keychain secret",
     "  hansonhub config unset <key> [--json]            Remove a config value or OS Keychain secret",
     "",
+    "Password Vaults:",
+    "  hansonhub vault status [--json]                  Check detected and verified local vault providers",
+    "  hansonhub vault connect infisical --project-id <uuid> [--env dev] [--folder /browser] [--json]",
+    "  hansonhub vault bind --profile <id> --origin <https://...> --key <KEY> [--kind login|secret] [--username <user>] [--label <label>] [--vault <name>]",
+    "",
     "Profiles:",
     "  hansonhub profile list [--json]                  List profiles",
     "  hansonhub profile rename <id> <name>             Change the display name",
@@ -1363,7 +1510,7 @@ export function formatHelp(): string {
     "  hansonhub mcp --client <id>                      Start MCP over stdio",
     "",
     "Cloud and relay:",
-    "  hansonhub login [--node-id <id>] [--console-url <url>] [--no-open] [--timeout-ms <n>] [--json]",
+    "  hansonhub login [--node-id <id>] [--console-url <url>] [--port <n>] [--no-open] [--no-onboard] [--timeout-ms <n>] [--json]",
     "  hansonhub pair [--node-id <id>] [--name <name>] [--relay-url <url>] [--supabase-url <url>] [--anon-key <key>] [--ttl-hours <n>] [--json]",
     "  hansonhub cloud status [--json] [--check]        Show Supabase setup (add --check to probe endpoint)",
     "  hansonhub relay status [--json]                  Show local relay tunnel status and remote MCP URL",

@@ -41,7 +41,7 @@ export type RelayTakeoverDispatcher = (
 
 export interface NodeRelayClientOptions {
   config: RelayConfig;
-  dispatchLocalMcp: (request: Request) => Promise<Response>;
+  dispatchLocalMcp: (request: Request, connectionGeneration: symbol) => Promise<Response>;
   dispatchTakeover?: RelayTakeoverDispatcher;
   onStatusChange?: (status: RelayStatusSummary) => void;
   pingIntervalMs?: number;
@@ -199,7 +199,7 @@ function buildJsonErrorFrame(
  */
 export class NodeRelayClient {
   private readonly config: RelayConfig;
-  private readonly dispatchLocalMcp: (request: Request) => Promise<Response>;
+  private readonly dispatchLocalMcp: (request: Request, connectionGeneration: symbol) => Promise<Response>;
   private readonly dispatchTakeover?: RelayTakeoverDispatcher;
   private readonly onStatusChange?: (status: RelayStatusSummary) => void;
   private readonly pingIntervalMs: number;
@@ -215,6 +215,7 @@ export class NodeRelayClient {
   private lastConnectedAt: string | null = null;
   private lastError: string | null = null;
   private socket: WebSocket | null = null;
+  private readonly catalogGeneration = new WeakMap<WebSocket, symbol>();
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private pendingPingTs: number | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -389,6 +390,7 @@ export class NodeRelayClient {
       return;
     }
 
+    this.catalogGeneration.set(ws, Symbol("relay-connection"));
     this.socket = ws;
 
     ws.addEventListener("open", () => {
@@ -580,7 +582,7 @@ export class NodeRelayClient {
         method: "GET",
         signal: controller.signal,
         headers: filterAllowedHeaders(frame.headers, REQUEST_HEADER_ALLOWLIST),
-      }));
+      }), this.catalogGeneration.get(ws)!);
       const body = await readBoundedResponseBytes(response);
       this.safeSend(ws, {
         type: "mcp_response", id: frame.id, status: response.status,
@@ -647,7 +649,7 @@ export class NodeRelayClient {
 
       try {
         const delivered:Array<()=>void>=[];
-        const localResponse = await relayCompletion.run(delivered,()=>this.dispatchLocalMcp(syntheticRequest));
+        const localResponse = await relayCompletion.run(delivered,()=>this.dispatchLocalMcp(syntheticRequest, this.catalogGeneration.get(ws)!));
         const responseBytes = await readBoundedResponseBytes(localResponse);
         const responseHeaders = filterAllowedHeaders(localResponse.headers, RESPONSE_HEADER_ALLOWLIST);
         const responseFrame: RelayMcpResponseFrame = {

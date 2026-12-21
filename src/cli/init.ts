@@ -13,7 +13,13 @@ import {
   type OriginPolicyRecord,
 } from "../contracts/index.ts";
 import type { HansonAdminClient } from "./client.ts";
-import { ensureVaultProviderConfig, inspectVaultHealth, verifyVaultHealth } from "../browser/credential-provider.ts";
+import {
+  configureInfisicalCliScope,
+  detectInstalledVaultProviders,
+  ensureVaultProviderConfig,
+  inspectVaultHealth,
+  type VaultPresetId,
+} from "../browser/credential-provider.ts";
 
 const DEFAULT_PROFILE_ID = "default";
 const DEFAULT_PROFILE_NAME = "Default Guest Profile";
@@ -29,11 +35,19 @@ export interface DetectedAiClient {
   action: "written" | "detected_only" | "skipped_invalid";
 }
 
+export interface InfisicalScopePromptResult {
+  projectId: string;
+  environment: string;
+  folder: string;
+}
+
 export interface RunInitOptions {
   homeDir: string;
   port: number;
   auto: boolean;
   chooseProfile?: (choices:string[]) => Promise<number>;
+  chooseVault?: (choices: readonly VaultSetupChoice[]) => Promise<number>;
+  configureInfisicalScope?: () => Promise<InfisicalScopePromptResult | null>;
   origin?: string;
   openDashboard: boolean;
   env?: NodeJS.ProcessEnv;
@@ -42,6 +56,23 @@ export interface RunInitOptions {
   ensureDaemon: () => Promise<boolean>;
   openBrowser?: (url: string) => void;
   cliInvocation?: CliInvocation;
+}
+
+export interface VaultSetupChoice {
+  id: VaultPresetId | "infisical-direct";
+  label: string;
+}
+
+export function vaultSetupChoices(
+  detected: readonly Pick<VaultSetupChoice, "id" | "label">[],
+): VaultSetupChoice[] {
+  return [
+    ...detected.map(({ id, label }) => ({
+      id,
+      label: id === "keepassxc" ? label + " (requires local database setup)" : label + " (local CLI)",
+    })),
+    { id: "infisical-direct", label: "Infisical Direct API (no CLI required)" },
+  ];
 }
 
 export interface InitResult {
@@ -57,6 +88,7 @@ export interface InitResult {
   onboarding: OnboardingConfigResponse;
   aiClients: DetectedAiClient[];
   vaults?: DetectedVaultSummary[];
+  vaultSetup?: { selected: VaultSetupChoice["id"] | null; url: string; scaffolded: boolean };
   checklist: string[];
 }
 
@@ -208,6 +240,27 @@ function writeCodexTomlEntry(
   return "written";
 }
 
+/** Write the local `hansonhub` stdio MCP server entry into detected AI client config files. */
+export function writeDetectedAiClientConfigs(
+  userHome: string,
+  command: string,
+  args: readonly string[]
+): DetectedAiClient[] {
+  const detected = detectInstalledAiClients(userHome);
+  const results: DetectedAiClient[] = [];
+  for (const item of detected) {
+    if (!item.detected) {
+      continue;
+    }
+    const writeResult =
+      item.id === "codex"
+        ? writeCodexTomlEntry(item.configPath, command, args)
+        : writeJsonMcpEntry(item.configPath, command, args);
+    results.push({ ...item, action: writeResult });
+  }
+  return results;
+}
+
 /**
  * Orchestrate `hansonhub init [--auto] [--origin <url>] [--port <n>] [--no-open] [--json]`:
  * boots the daemon, ensures a default profile + active MCP client, optionally grants read-only
@@ -287,18 +340,39 @@ export async function runInit(options: RunInitOptions): Promise<InitResult> {
     aiClients.push({ ...item, action: writeResult });
   }
 
-  if (options.auto) {
+  // Discovery is read-only. Do not run provider commands or silently register a CLI on init --auto.
+  const detectedVaults = detectInstalledVaultProviders();
+  const choices = vaultSetupChoices(detectedVaults);
+  const selectedVault = !options.auto && options.chooseVault
+    ? choices[(await options.chooseVault(choices)) - 1]?.id ?? null
+    : null;
+  let scaffolded = false;
+  if (selectedVault && selectedVault !== "infisical-direct" && selectedVault !== "keepassxc") {
     try {
-      ensureVaultProviderConfig(options.homeDir);
+      scaffolded = ensureVaultProviderConfig(options.homeDir, selectedVault).changed;
+      if (selectedVault === "infisical" && options.configureInfisicalScope) {
+        const scope = await options.configureInfisicalScope();
+        if (scope) {
+          configureInfisicalCliScope(options.homeDir, scope);
+          scaffolded = true;
+        }
+      }
     } catch {
-      // Vault auto-wiring is strictly best-effort and must never fail Guest Mode init.
+      // The local console remains available when configuration cannot be written.
     }
   }
 
   const adminToken = readAdminTokenSafe(options.homeDir);
-  const dashboardBootstrapUrl = adminToken
-    ? `http://${HANSON_DEFAULT_HOST}:${options.port}/?token=${encodeURIComponent(adminToken)}`
-    : `http://${HANSON_DEFAULT_HOST}:${options.port}/`;
+  const dashboardUrl = new URL(`http://${HANSON_DEFAULT_HOST}:${options.port}/`);
+  if (adminToken) dashboardUrl.searchParams.set("token", adminToken);
+  const dashboardBootstrapUrl = dashboardUrl.toString();
+  const vaultUrl = new URL(dashboardBootstrapUrl);
+  if (selectedVault) {
+    vaultUrl.searchParams.set("vaultSetup", selectedVault);
+    vaultUrl.hash = "account";
+  }
+  const vaultLink = new URL(vaultUrl);
+  vaultLink.searchParams.delete("token");
 
   const command = cliInvocation.displayCommand;
   const grantStep = grantedPolicy
@@ -316,7 +390,7 @@ export async function runInit(options: RunInitOptions): Promise<InitResult> {
   ];
 
   if (options.openDashboard && env.CI !== "true" && options.openBrowser) {
-    options.openBrowser(dashboardBootstrapUrl);
+    options.openBrowser(selectedVault ? vaultUrl.toString() : dashboardBootstrapUrl);
   }
 
   return {
@@ -330,7 +404,8 @@ export async function runInit(options: RunInitOptions): Promise<InitResult> {
     dashboardBootstrapUrl,
     onboarding,
     aiClients,
-    vaults: await verifyVaultHealth(options.homeDir, inspectVaultHealth(options.homeDir)),
+    vaults: inspectVaultHealth(options.homeDir).map((vault) => ({ ...vault, verification: "unverified" })),
+    vaultSetup: { selected: selectedVault, url: vaultLink.toString(), scaffolded },
     checklist,
   };
 }
@@ -392,7 +467,10 @@ export function formatInitHuman(result: InitResult): string {
       vault.verification === "disconnected" ? "disconnected" : "detected; not verified";
     lines.push(`  - ${vault.label}: ${status}`);
   }
-  lines.push(result.onboarding?.dashboardUrl
+  if (result.vaultSetup?.selected) {
+    if (result.vaultSetup.scaffolded) lines.push("  Local CLI setup created. It is not verified or bound to any site yet.");
+    lines.push(`  Finish selected setup in the local Guest Console: ${result.vaultSetup.url}`);
+  } else lines.push(result.onboarding?.dashboardUrl
     ? `  Connect or reconnect in the local Dashboard. Infisical also supports Direct API: ${result.onboarding.dashboardUrl}`
     : "  Connect or reconnect in the local Dashboard. Infisical also supports Direct API.");
   lines.push("", "30-Second First-Read Checklist:", ...result.checklist.map((step) => `  ${step}`));

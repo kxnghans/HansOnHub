@@ -16,6 +16,7 @@ import type {
   PortalAccountInfo,
   PortalApproval,
   PortalLiveChallenge,
+  PortalVaultPluginProposal,
   PortalAuditEvent,
   PortalBlockedOrigin,
   PortalCascadeRule,
@@ -45,6 +46,7 @@ import {
   type ResolvedSettingEntry,
 } from "../utils/workspace";
 import { PortalIcon } from "../components/Icons";
+import { SiteFavicon } from "../components/SiteFavicon";
 import { ScopedControls } from "../components/ScopedControls";
 import { OperatorPassCard } from "../components/OperatorPassCard";
 import { ProfilePolicies, type SiteCustomizePayload } from "../components/ProfilePolicies";
@@ -56,7 +58,7 @@ import { WorkflowApproval } from "../components/WorkflowApproval";
 
 interface WorkspaceViewProps {
   navigate: Navigate;
-  target: { device?: string; client?: string; takeover?: string };
+  target: { device?: string; client?: string; takeover?: string; takeoverHandoffId?: string };
   adapter: import("../types").PortalAdapter;
   mode: PortalMode;
   account: PortalAccountInfo;
@@ -155,6 +157,36 @@ const PENDING_SETTING_OPTIONS: ReadonlyArray<SegmentedOption<"approved" | "pendi
 ];
 
 const AUDIT_PREVIEW_COUNT = 4;
+const DISMISSED_NOTIFICATIONS_KEY = "hansonhub.portal.dismissedNotifications";
+
+function recoverySignature(profile: PortalProfile): string {
+  return [
+    makeProfileKey(profile.nodeId, profile.id),
+    profile.healthStatus,
+    profile.recovery?.pending ?? "",
+    profile.recovery?.origin ?? profile.loginOrigin ?? "",
+    profile.recovery?.paused ? "1" : "0",
+  ].join("|");
+}
+
+function loadDismissedSignatures(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(DISMISSED_NOTIFICATIONS_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? new Set(parsed.filter((item): item is string => typeof item === "string")) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function saveDismissedSignatures(next: Set<string>): void {
+  try {
+    window.localStorage.setItem(DISMISSED_NOTIFICATIONS_KEY, JSON.stringify([...next].slice(-64)));
+  } catch {
+    // Ignore storage restrictions.
+  }
+}
 
 function formatAuditAge(iso: string, now: number): string {
   const timestamp = Date.parse(iso);
@@ -242,6 +274,7 @@ export function WorkspaceView({
   const [receipt, setReceipt] = useState<PortalAuditEvent>();
   const [showAllAudit, setShowAllAudit] = useState(false);
   const [auditFilter, setAuditFilter] = useState<"all" | "allowed" | "pending" | "blocked">("all");
+  const [dismissedSignatures, setDismissedSignatures] = useState<Set<string>>(() => loadDismissedSignatures());
   const [previewModes, setPreviewModes] = useState<Record<string, "allow" | "approve" | "deny">>(() =>
     Object.fromEntries(SAMPLE_PREVIEW_SITES.map((item) => [item.origin, item.defaultMode]))
   );
@@ -404,6 +437,31 @@ export function WorkspaceView({
   const eligibleProfiles = profiles.filter((profile) => !profile.isProtected);
   const recoveries = eligibleProfiles.filter((profile) => profile.recovery?.pending ||
     profile.recovery?.paused || ["waiting_for_login", "needs_reauth"].includes(profile.healthStatus));
+  const visibleRecoveries = recoveries.filter((profile) => !dismissedSignatures.has(recoverySignature(profile)));
+  const dismissRecovery = (profile: PortalProfile) => {
+    const sig = recoverySignature(profile);
+    setDismissedSignatures((prev) => {
+      const next = new Set(prev);
+      next.add(sig);
+      saveDismissedSignatures(next);
+      return next;
+    });
+  };
+  const clearAllNotifications = () => {
+    if (visibleRecoveries.length > 0) {
+      setDismissedSignatures((prev) => {
+        const next = new Set(prev);
+        for (const profile of visibleRecoveries) {
+          next.add(recoverySignature(profile));
+        }
+        saveDismissedSignatures(next);
+        return next;
+      });
+    }
+    if (confirmedResolved) {
+      onClearResolved();
+    }
+  };
   const legacyFocusMatches = target.takeover
     ? profiles.filter((profile) => profile.id === target.takeover &&
         (!target.device || profile.nodeId === target.device))
@@ -422,13 +480,47 @@ export function WorkspaceView({
     const ownerKey = resolveOwningProfileKey(profiles, item.nodeId, item.profileId);
     return ownerKey && profiles.some((p) => p.isProtected && makeProfileKey(p.nodeId, p.id) === ownerKey);
   };
+  const [vaultPluginProposals, setVaultPluginProposals] = useState<PortalVaultPluginProposal[]>([]);
+  const [vaultPluginError, setVaultPluginError] = useState(false);
+  const [vaultPluginDecision, setVaultPluginDecision] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    if (document.visibilityState !== "visible") return;
+    if (adapter.listVaultPluginProposals) {
+      void adapter.listVaultPluginProposals().then((items) => {
+        if (!cancelled) setVaultPluginProposals(items);
+      }).catch(() => {
+        if (!cancelled) setVaultPluginProposals([]);
+      });
+    } else {
+      setVaultPluginProposals([]);
+    }
+    return () => { cancelled = true; };
+  }, [adapter, nowTick]);
+  const pendingVaultPlugins = vaultPluginProposals.filter((item) => isNotExpired(item.expiresAt));
+  const decideVaultPlugin = async (id: string, decision: "approve" | "deny") => {
+    if (!adapter.decideVaultPluginProposal || vaultPluginDecision) return;
+    setVaultPluginDecision(id);
+    setVaultPluginError(false);
+    try {
+      await adapter.decideVaultPluginProposal(id, decision);
+      onRefresh();
+    } catch {
+      setVaultPluginError(true);
+    } finally {
+      setVaultPluginProposals((items) => items.filter((item) => item.id !== id));
+      setVaultPluginDecision(null);
+    }
+  };
   const notificationIds = [
+    ...pendingVaultPlugins.map((item) => `vault-plugin:${item.id}`),
     ...approvals.filter((a) => !isProtectedRequest(a) && a.status === "pending" && isNotExpired(a.expiresAt)).map((a) => `approval:${a.id}`),
     ...proposals.filter((p) => !isProtectedRequest(p) && p.status === "pending" && isNotExpired(p.expiresAt) && !resolvedProposals[p.id]).map((p) => `proposal:${p.id}`),
     ...settingProposals.filter((p) => p.status === "pending" && isNotExpired(p.expiresAt) && !resolvedSettings[p.id]).map((p) => `setting:${p.id}`),
     ...pendingChallenges.map((c) => `challenge:${c.id}`),
-    ...recoveries.map((profile) => `recovery:${makeProfileKey(profile.nodeId, profile.id)}`),
+    ...visibleRecoveries.map((profile) => `recovery:${makeProfileKey(profile.nodeId, profile.id)}`),
   ];
+  const hasClearableNotifications = visibleRecoveries.length > 0 || confirmedResolved;
   const [notificationsOpen, setNotificationsOpen] = useState(notificationIds.length > 0);
   const previousNotifications = useRef<string[]>([]);
   const notificationKey = JSON.stringify(notificationIds);
@@ -531,19 +623,25 @@ export function WorkspaceView({
         <summary className="disclosure-summary is-compact">
           <div className="disclosure-title-inline">
             <strong>Notifications</strong>
-            {notificationIds.length > 0 && (
-              <span className="badge is-warn tabular-nums">{notificationIds.length}</span>
-            )}
+            <span
+              className={
+                notificationIds.length > 0
+                  ? "notif-count tabular-nums"
+                  : "notif-count is-empty tabular-nums"
+              }
+            >
+              {notificationIds.length}
+            </span>
           </div>
-          <div className="row-actions">
-            {confirmedResolved && (
+          <div className="notif-header-right">
+            {hasClearableNotifications && (
               <button
                 type="button"
-                className="btn-ghost btn-sm"
+                className="btn-ghost btn-sm notif-clear-all"
                 onClick={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
-                  onClearResolved();
+                  clearAllNotifications();
                 }}
               >
                 Clear all
@@ -553,16 +651,32 @@ export function WorkspaceView({
           </div>
         </summary>
         <div className="disclosure-body">
+          {vaultPluginError && <p role="alert">The local adapter could not be authorized. Request fresh review.</p>}
+          {pendingVaultPlugins.map((item) => (
+            <div key={item.id} className="pending-row">
+              <div className="pending-row-info">
+                <strong>Use local vault adapter {item.adapterId.slice(0, 8)}</strong>
+                <div>{formatClientName(item.clientId)} · {profiles.find((profile) => profile.id === item.profileId)?.name ?? item.profileId} · {item.origin}</div>
+                <div className="muted-tag">This device only. Expires shortly. Each secret fill still requires approval.</div>
+              </div>
+              <div className="row-actions">
+                <button type="button" className="btn-ghost btn-sm" disabled={vaultPluginDecision !== null}
+                  onClick={() => void decideVaultPlugin(item.id, "deny")}>Deny</button>
+                <button type="button" className="btn-ghost btn-sm" disabled={vaultPluginDecision !== null}
+                  onClick={() => void decideVaultPlugin(item.id, "approve")}>Approve</button>
+              </div>
+            </div>
+          ))}
           <LiveChallengeBanner
             challenges={pendingChallenges}
             adapter={adapter}
             formatClientName={formatClientName}
             onRefresh={onRefresh}
           />
-          {recoveries.map((profile) => (
+          {visibleRecoveries.filter((profile) => !target.takeover || manualTakeover !== profile).map((profile) => (
             <Recovery key={makeProfileKey(profile.nodeId, profile.id)}
               {...{ adapter, clients, nodes, policies }} profiles={[profile]}
-              focus={profile.id} refresh={onRefresh} />
+              focus={profile.id} refresh={onRefresh} onDismiss={() => dismissRecovery(profile)} />
           ))}
           {profiles.filter((profile) => !profile.isProtected).map((profile) => {
             const pKey = makeProfileKey(profile.nodeId, profile.id);
@@ -594,41 +708,51 @@ export function WorkspaceView({
                   key={item.id}
                   data-focus-id={focusId}
                   role="listitem"
-                  className={resolved ? "pending-row is-resolved" : "pending-row"}
+                  className={resolved ? "notif-card is-policy pending-row is-policy-card is-resolved" : "notif-card is-policy pending-row is-policy-card"}
                 >
-                  <div className="pending-row-info">
-                    <div className="site-origin-line">
-                      <span className="icon-bay is-sm" aria-hidden="true"><PortalIcon name="globe" size={15} /></span>
-                      <strong className="mono">{formatHost(item.origin)}</strong>
+                  <div className="notif-card-top">
+                    <div className="needs-you-title-row">
+                      <strong>Policy</strong>
+                      <span className="needs-you-sep" aria-hidden="true">·</span>
+                      <ClientBadge client={formatClientName(item.clientId)} size="xs" />
+                    </div>
+                    <div className="notif-card-top-meta">
                       {renderInlineStatus(resolved?.state)}
                       <span className="badge is-muted">Requested: {formatTierLabel(item.requestedTier)}</span>
                       {expiry && <span className="muted-tag">{expiry}</span>}
                     </div>
-                    {item.reason && (
-                      <p className="pending-reason">
-                        {formatClientName(item.clientId)}: {item.reason}
-                      </p>
+                  </div>
+                  <div className="notif-divider" aria-hidden="true" />
+                  <div className="notif-card-body is-stacked">
+                    <div className="pending-row-info">
+                      <div className="site-origin-line">
+                        <SiteFavicon originOrHost={item.origin} mode={mode} size={14} className="site-favicon-inline" />
+                        <strong className="mono">{formatHost(item.origin)}</strong>
+                      </div>
+                      {item.reason && (
+                        <p className="pending-reason">{item.reason}</p>
+                      )}
+                    </div>
+                    {resolved ? (
+                      <SegmentedControl
+                        className="tier-control"
+                        ariaLabel={`Choose permission for ${formatHost(item.origin)}`}
+                        role="radiogroup"
+                        display="text-only"
+                        size="sm"
+                        equalWidth
+                        value={resolved.mode}
+                        onChange={(nextMode) => onDecideProposalTier(item, nextMode)}
+                        options={TIER_OPTIONS}
+                      />
+                    ) : (
+                      <PolicyRequestActions
+                        proposal={item}
+                        onDeny={() => onDecideProposalTier(item, "deny")}
+                        onApprove={(nextMode) => onDecideProposalTier(item, nextMode)}
+                      />
                     )}
                   </div>
-                  {resolved ? (
-                    <SegmentedControl
-                      className="tier-control"
-                      ariaLabel={`Choose permission for ${formatHost(item.origin)}`}
-                      role="radiogroup"
-                      display="text-only"
-                      size="sm"
-                      equalWidth
-                      value={resolved.mode}
-                      onChange={(nextMode) => onDecideProposalTier(item, nextMode)}
-                      options={TIER_OPTIONS}
-                    />
-                  ) : (
-                    <PolicyRequestActions
-                      proposal={item}
-                      onDeny={() => onDecideProposalTier(item, "deny")}
-                      onApprove={(nextMode) => onDecideProposalTier(item, nextMode)}
-                    />
-                  )}
                 </div>
               );
             })}
@@ -639,25 +763,36 @@ export function WorkspaceView({
                   key={item.id}
                   data-focus-id={`approval:${item.id}`}
                   role="listitem"
-                  className="pending-row"
+                  className="notif-card is-policy pending-row is-approval-card"
                 >
-                  <div className="pending-row-info">
-                    <div className="site-origin-line">
-                      <span className="icon-bay is-sm" aria-hidden="true"><PortalIcon name="globe" size={15} /></span>
-                      <strong className="mono">{formatHost(item.origin)}</strong>
-                      <span className="badge is-warn">{item.actionType.replaceAll("_", " ")}</span>
+                  <div className="notif-card-top">
+                    <div className="needs-you-title-row">
+                      <strong>Approval</strong>
+                      <span className="needs-you-sep" aria-hidden="true">·</span>
                       <ClientBadge client={formatClientName(item.clientId)} size="xs" />
                     </div>
-                    {item.targetSummary && (
-                      <p className="pending-reason">{item.targetSummary}</p>
-                    )}
+                    <div className="notif-card-top-meta">
+                      <span className="badge is-warn">{item.actionType.replaceAll("_", " ")}</span>
+                    </div>
                   </div>
-                  <WorkflowApproval
-                    item={item}
-                    adapter={adapter}
-                    isWorking={isWorking}
-                    onDecideApproval={onDecideApproval}
-                  />
+                  <div className="notif-divider" aria-hidden="true" />
+                  <div className="notif-card-body is-stacked">
+                    <div className="pending-row-info">
+                      <div className="site-origin-line">
+                        <SiteFavicon originOrHost={item.origin} mode={mode} size={14} className="site-favicon-inline" />
+                        <strong className="mono">{formatHost(item.origin)}</strong>
+                      </div>
+                      {item.targetSummary && (
+                        <p className="pending-reason">{item.targetSummary}</p>
+                      )}
+                    </div>
+                    <WorkflowApproval
+                      item={item}
+                      adapter={adapter}
+                      isWorking={isWorking}
+                      onDecideApproval={onDecideApproval}
+                    />
+                  </div>
                 </div>
               );
             })}
@@ -677,7 +812,7 @@ export function WorkspaceView({
                 <div key={key} data-focus-id={`blocked:${key}`} role="listitem" className="pending-row">
                   <div className="pending-row-info">
                     <div className="site-origin-line">
-                      <span className="icon-bay is-sm" aria-hidden="true"><PortalIcon name="globe" size={15} /></span>
+                      <SiteFavicon originOrHost={item.origin} mode={mode} size={14} className="icon-bay is-sm" />
                       <strong className="mono">{formatHost(item.origin)}</strong>
                       {renderInlineStatus(resolved?.state)}
                       <span className="badge is-muted">Blocked {item.count}×</span>
@@ -874,7 +1009,7 @@ export function WorkspaceView({
               return (
                 <div key={item.origin} className="site-row is-preview-row" role="listitem">
                   <div className="site-identity">
-                    <span className="icon-bay" aria-hidden="true"><PortalIcon name="globe" size={16} /></span>
+                    <SiteFavicon originOrHost={item.origin} mode={mode} size={16} className="icon-bay" />
                     <div className="site-meta">
                       <strong className="mono">{item.host}</strong>
                     </div>
@@ -909,9 +1044,10 @@ export function WorkspaceView({
       {legacyFocusMatches.length > 1 && <p className="empty-inline">
         More than one device has this profile. Open the exact device and profile from Account &amp; Devices.
       </p>}
-      {manualTakeover && !recoveries.includes(manualTakeover) && (
+      {manualTakeover && (target.takeover || !recoveries.includes(manualTakeover)) && (
         <Recovery {...{ adapter, clients, nodes, policies }} profiles={[manualTakeover]}
-          manual={manualTakeover.id} refresh={onRefresh} />
+          manual={manualTakeover.id} autoStart={!!target.takeover} handoffId={target.takeoverHandoffId}
+          refresh={onRefresh} />
       )}
       <OperatorPassCard
         mode={mode}
@@ -1086,15 +1222,19 @@ export function WorkspaceView({
                         {verifiedRead(row) && row.origin && row.profileId && row.clientId && row.nodeId ? (
                           <button
                             type="button"
-                            className="audit-origin mono-truncate link-action"
+                            className="audit-origin audit-origin-with-icon link-action"
                             aria-label={"View verified read for " + formatHost(row.origin)}
                             onClick={() => setReceipt(row)}
                           >
-                            {formatHost(row.origin)} ›
+                            <SiteFavicon originOrHost={row.origin} mode={mode} size={13} className="audit-site-favicon" />
+                            <span className="mono-truncate">{formatHost(row.origin)} ›</span>
                           </button>
                         ) : (
-                          <span className="audit-origin mono-truncate" title={row.origin || undefined}>
-                            {row.origin ? formatHost(row.origin) : "local"}
+                          <span className="audit-origin audit-origin-with-icon" title={row.origin || undefined}>
+                            {row.origin && (
+                              <SiteFavicon originOrHost={row.origin} mode={mode} size={13} className="audit-site-favicon" />
+                            )}
+                            <span className="mono-truncate">{row.origin ? formatHost(row.origin) : "local"}</span>
                           </span>
                         )}
                         <span className={("badge " + badgeTone).trim()}>{label}</span>

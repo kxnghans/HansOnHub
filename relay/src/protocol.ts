@@ -143,6 +143,7 @@ export const ALLOWED_TAKEOVER_ACTIONS = new Set<string>([
   "challenges_list",
   "challenge_respond",
   "challenge_cancel",
+  "vault_setup",
 ]);
 
 export type RelayTakeoverAction =
@@ -155,7 +156,8 @@ export type RelayTakeoverAction =
   | "review_screenshot"
   | "challenges_list"
   | "challenge_respond"
-  | "challenge_cancel";
+  | "challenge_cancel"
+  | "vault_setup";
 
 export function isAllowedTakeoverAction(value: unknown): value is RelayTakeoverAction {
   return typeof value === "string" && ALLOWED_TAKEOVER_ACTIONS.has(value);

@@ -6,7 +6,11 @@ const snapshots = new WeakMap<Page, Map<string, Entry>>();
 let sequence = crypto.getRandomValues(new Uint32Array(1))[0] ?? 0;
 
 // Keep actual element identity outside page JS. Re-querying a selector after a render can hit a different button.
-export async function snapshotRefs(page: Page, allowed: (url: string) => boolean) {
+export async function snapshotRefs(
+  page: Page,
+  allowed: (url: string) => boolean,
+  sanitize?: (text: string) => string,
+) {
   const previous = snapshots.get(page);
   if (previous) for (const { handle } of previous.values()) void handle.dispose().catch(() => {});
   const entries = new Map<string, Entry>();
@@ -32,9 +36,7 @@ export async function snapshotRefs(page: Page, allowed: (url: string) => boolean
               el.getAttribute("placeholder") ||
               (el instanceof HTMLInputElement ? el.labels?.[0]?.textContent : el.textContent) ||
               ""
-            )
-              .trim()
-              .slice(0, 100),
+            ).trim(),
           }))
           .catch(() => null),
       ),
@@ -47,7 +49,8 @@ export async function snapshotRefs(page: Page, allowed: (url: string) => boolean
       }
       const ref = "@e" + ++sequence;
       entries.set(ref, { handle, frame, url });
-      refs.push({ ref, ...label });
+      const cleanName = (sanitize ? sanitize(label.name) : label.name).slice(0, 100);
+      refs.push({ ref, role: label.role, name: cleanName });
     });
     if (refs.length === 60) break;
   }
