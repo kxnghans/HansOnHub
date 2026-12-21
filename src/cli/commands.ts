@@ -231,6 +231,7 @@ async function runPostLoginOnboarding(params: {
   let activeProfileId: string | undefined;
 
   if (startNow) {
+    let daemonHomeUntrusted = false;
     if (await isDaemonHealthy(client)) {
       try {
         await verifyDaemonHome(client, port, homeDir);
@@ -241,11 +242,12 @@ async function runPostLoginOnboarding(params: {
           await Bun.sleep(DAEMON_BOOT_POLL_MS);
         }
       } catch {
-        writeOut(`Daemon on port ${port} could not be reloaded automatically; run "${command} stop" then "${command} up".`);
+        daemonHomeUntrusted = true;
+        writeOut(`Daemon on port ${port} could not be verified or reloaded automatically; run "${command} stop" then "${command} up".`);
       }
     }
 
-    if (!(await isDaemonHealthy(client))) {
+    if (!daemonHomeUntrusted && !(await isDaemonHealthy(client))) {
       const setup = await ensurePackagedSetupDaemon({
         client,
         port,
@@ -264,7 +266,15 @@ async function runPostLoginOnboarding(params: {
       }
     }
 
-    daemonReady = await isDaemonHealthy(client);
+    if (!daemonHomeUntrusted && (await isDaemonHealthy(client))) {
+      try {
+        await verifyDaemonHome(client, port, homeDir);
+        daemonReady = true;
+      } catch {
+        daemonReady = false;
+        writeOut(`Refused to send admin credentials to unverified service on port ${port}; run "${command} stop" then "${command} up".`);
+      }
+    }
     if (daemonReady) {
       const profiles = await client.listProfiles();
       let selected = profiles[0];

@@ -347,6 +347,32 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     const token = this.session?.access_token;
     if (!token) throw new Error("Sign in to pair this computer.");
     const cfg = this.cfg();
+    const callbackUrl = `http://127.0.0.1:${input.port}/callback`;
+
+    // Verify the local CLI callback listener is alive and matches state before rotating credentials.
+    let probeRes: Response;
+    try {
+      probeRes = await fetch(callbackUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        cache: "no-store",
+        redirect: "error",
+        body: JSON.stringify({
+          probe: true,
+          state: input.state,
+        }),
+      });
+    } catch {
+      throw new Error("Local CLI listener is unreachable. Re-run `hansonhub login` and try again.");
+    }
+    if (probeRes.status === 403 || probeRes.status === 409) {
+      throw new Error("Local CLI login session expired or mismatched. Re-run `hansonhub login`.");
+    }
+    // 200 confirms probe support; 400 from older CLIs still proves Origin + state matched without rotating.
+    if (!probeRes.ok && probeRes.status !== 400) {
+      throw new Error("Local CLI listener rejected pairing preflight. Re-run `hansonhub login`.");
+    }
+
     const issued = await this.supa<{ node_id?: string; pairing_token?: string }>(
       "/rest/v1/rpc/issue_node_pairing_token",
       {
@@ -365,10 +391,11 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     if (!pairingToken) {
       throw new Error("Pairing RPC did not return a pairing token.");
     }
-    const callbackRes = await fetch(`http://127.0.0.1:${input.port}/callback`, {
+    const callbackRes = await fetch(callbackUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       cache: "no-store",
+      redirect: "error",
       body: JSON.stringify({
         state: input.state,
         nodeId: resolvedNodeId,

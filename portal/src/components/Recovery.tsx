@@ -570,7 +570,7 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
                           ? (error || "Connection to the remote browser dropped. Reconnect when the device is online.")
                           : "Choose an approved site to open its live browser view."}
                   </span>
-                  {!busy && (error || (!takeover && (!canImmediateStart || (autoStart && !handoffId)))) && (
+                  {!busy && (error || (!takeover && (!autoStart || !canImmediateStart || !handoffId))) && (
                     <button
                       type="button"
                       className="btn-secondary btn-sm"

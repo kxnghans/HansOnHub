@@ -130,5 +130,22 @@ export function agentAuthResponse(outcome: AgentAuthBlockerPayload, canSubmitOtp
     response.summary = "Push approval is required on the operator's trusted device.";
     response.next_action = "Ask the operator to review the Portal challenge card.";
   }
+  if (Array.isArray(outcome.results)) {
+    response.results = outcome.results.map((entry) => {
+      if (entry.status === "push_approval_required") {
+        return {
+          ...entry,
+          summary: "Push approval is required on the operator's trusted device.",
+        };
+      }
+      if (entry.status === "qr_required") {
+        return {
+          ...entry,
+          summary: "QR sign-in challenge is active on the operator's Portal.",
+        };
+      }
+      return { ...entry };
+    });
+  }
   return { ...response, ...authOutcomeGuidance(outcome, canSubmitOtp) };
 }

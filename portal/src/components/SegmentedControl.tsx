@@ -131,20 +131,46 @@ export function SegmentedControl<T extends string>({
       return () => window.cancelAnimationFrame(raf);
     }
 
-    // Observe only the outer track so viewport resizes snap cleanly without cancelling tab-switch morphs.
+    // Observe both the outer track and active button so resizes, font loads, and <details> toggles never leave the thumb hidden.
     let lastTrackW = track.offsetWidth;
     let lastTrackH = track.offsetHeight;
+    let lastBtnW = btnRefs.current.get(value ?? "")?.offsetWidth ?? 0;
     const ro = new ResizeObserver(() => {
-      if (track.offsetWidth !== lastTrackW || track.offsetHeight !== lastTrackH) {
+      const activeBtn = value !== null ? btnRefs.current.get(value) : null;
+      const btnW = activeBtn?.offsetWidth ?? 0;
+      const needsReady = value !== null && track.dataset.thumbReady !== "true" && btnW > 0;
+      if (needsReady || track.offsetWidth !== lastTrackW || track.offsetHeight !== lastTrackH || btnW !== lastBtnW) {
         lastTrackW = track.offsetWidth;
         lastTrackH = track.offsetHeight;
+        lastBtnW = btnW;
         syncThumb(true, false);
       }
     });
     ro.observe(track);
+    const activeBtnForRo = value !== null ? btnRefs.current.get(value) : null;
+    if (activeBtnForRo) ro.observe(activeBtnForRo);
+
+    const parentDetails = track.closest("details");
+    const onDetailsToggle = () => {
+      if (parentDetails?.open) {
+        window.requestAnimationFrame(() => syncThumb(true, false));
+      }
+    };
+    parentDetails?.addEventListener("toggle", onDetailsToggle);
+
+    let fontsAlive = true;
+    if (typeof document !== "undefined" && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (fontsAlive && track.isConnected) {
+          syncThumb(true, false);
+        }
+      });
+    }
 
     return () => {
+      fontsAlive = false;
       window.cancelAnimationFrame(raf);
+      parentDetails?.removeEventListener("toggle", onDetailsToggle);
       ro.disconnect();
     };
   }, [syncThumb, options.length, display, mobileCollapse, size, value]);

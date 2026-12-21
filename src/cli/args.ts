@@ -598,11 +598,23 @@ function parseVaultCommand(rest: readonly string[]): ParsedCliCommand {
       const username = getStringFlag(flags, "--username")?.trim();
       const label = getStringFlag(flags, "--label")?.trim();
       const vault = getStringFlag(flags, "--vault")?.trim();
+      const trimmedOrigin = rawOrigin.trim();
+      const canonicalOrigin = parseCanonicalOrigin(trimmedOrigin);
+      if (
+        !canonicalOrigin.startsWith("https://") ||
+        trimmedOrigin.includes("*") ||
+        (trimmedOrigin !== canonicalOrigin && trimmedOrigin !== `${canonicalOrigin}/`)
+      ) {
+        throw new HansonError(
+          "VALIDATION_ERROR",
+          "Use one exact HTTPS origin (no path, credentials, or wildcard).",
+        );
+      }
       return {
         command: "vault",
         subcommand: "bind",
         profileId: parseProfileId(rawProfile),
-        origin: parseCanonicalOrigin(rawOrigin),
+        origin: canonicalOrigin,
         key: rawKey,
         ...(rawKind ? { kind: rawKind as "secret" | "login" } : {}),
         ...(username ? { username } : {}),

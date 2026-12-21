@@ -300,6 +300,15 @@ export async function runLogin(options: RunLoginOptions): Promise<LoginResult> {
         );
       }
 
+      // Allow Portal to confirm listener readiness + state match before rotating pairing credentials.
+      if (
+        typeof parsedJson === "object" &&
+        parsedJson !== null &&
+        (parsedJson as { probe?: unknown }).probe === true
+      ) {
+        return jsonCallbackResponse(200, { ok: true, ready: true }, consoleOrigin);
+      }
+
       const validated = LoginCallbackPayloadSchema.safeParse(parsedJson);
       if (!validated.success) {
         const firstIssue = validated.error.issues[0];

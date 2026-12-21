@@ -7268,3 +7268,121 @@ body:has(.modal-backdrop) {
   word-break: normal;
   flex-shrink: 0;
 }
+
+/* ==========================================================================
+   Portal ScrollCraft Reveal, Smooth Accordions, & Modal/Sheet Transitions
+   GPU-only (transform + opacity), 100% tokenized, reduced-motion safe.
+   ========================================================================== */
+
+.portal-scroll-reveal:not(.is-revealed) {
+  opacity: 0;
+  transform: translate3d(0, 14px, 0) scale(0.988);
+}
+
+.portal-scroll-reveal {
+  transition:
+    opacity 360ms cubic-bezier(0.16, 1, 0.3, 1) var(--portal-reveal-delay, 0ms),
+    transform 420ms cubic-bezier(0.16, 1, 0.3, 1) var(--portal-reveal-delay, 0ms);
+}
+
+.portal-scroll-reveal.is-revealed {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+}
+
+@keyframes portalRevealDown {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes modalPopIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes sheetSlideUp {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 28px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.hub-permissions-details,
+.policy-review-panel,
+.approval-review-panel,
+.plan-expand-body,
+.vault-detail-panel,
+.disclosure-card[open] > .disclosure-body,
+.disclosure-card[open] > .pending-list,
+.vault-custom-disclosure[open] > .vault-custom-form,
+.vault-custom-disclosure[open] > .vault-list,
+.vault-custom-disclosure[open] > .vault-keys-list {
+  animation: portalRevealDown 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.modal-card {
+  animation: modalPopIn 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (max-width: 640px) {
+  .modal-card {
+    animation: sheetSlideUp 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+}
+
+.details-disclosure-chevron,
+.disclosure-caret {
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.details-disclosure-chevron.is-open {
+  transform: rotate(90deg);
+}
+
+.disclosure-caret.is-open {
+  transform: rotate(180deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .portal-scroll-reveal,
+  .portal-scroll-reveal:not(.is-revealed) {
+    opacity: 1;
+    transform: none;
+    transition: none;
+  }
+
+  .hub-permissions-details,
+  .policy-review-panel,
+  .approval-review-panel,
+  .plan-expand-body,
+  .vault-detail-panel,
+  .disclosure-card[open] > .disclosure-body,
+  .disclosure-card[open] > .pending-list,
+  .vault-custom-disclosure[open] > .vault-custom-form,
+  .vault-custom-disclosure[open] > .vault-list,
+  .vault-custom-disclosure[open] > .vault-keys-list,
+  .modal-card {
+    animation: none;
+  }
+
+  .details-disclosure-chevron,
+  .disclosure-caret {
+    transition: none;
+  }
+}

@@ -21,6 +21,7 @@ import type {
 } from "./types";
 import { formatAuthError, formatPortalError } from "./utils/errors";
 import { initPortalHaptics } from "./utils/haptics";
+import { initPortalMotion } from "./utils/motion";
 import { deriveWildcardBaseOrigin } from "./utils/origin-scope";
 import {
   getActiveHubClients,
@@ -202,6 +203,12 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
   useEffect(() => {
     initPortalHaptics();
   }, []);
+
+  useEffect(() => {
+    if (loading || snapshot.auth.requiresSignIn) return;
+    const mainEl = document.querySelector<HTMLElement>(".portal-main");
+    return initPortalMotion(mainEl);
+  }, [activePage, loading, snapshot.auth.requiresSignIn, snapshot.profiles.length, snapshot.nodes.length]);
 
   const markSetupWizardSeen = useCallback((accountId: string | null) => {
     if (!accountId) return;

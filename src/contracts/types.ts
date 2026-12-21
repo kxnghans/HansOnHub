@@ -275,7 +275,7 @@ export interface ReadPageOptions {
 export interface ReadPageAuthAdvisory {
   auth_signal: "sign_in_link" | "possible_sign_in_wall";
   signal_reason: "header_sign_in_link" | "visible_login_form" | "http_auth_status" |
-    "http_forbidden" | "soft_auth_redirect" | "sign_in_route" | "login_controls" | "blocked_auth_companion" | "unsettled_page";
+    "http_forbidden" | "soft_auth_redirect" | "sign_in_route" | "login_controls" | "blocked_auth_companion" | "unsettled_page" | "auth_challenge_detected";
 }
 
 /** Non-secret summary of a live challenge surfaced during navigate / read_page / interact. */

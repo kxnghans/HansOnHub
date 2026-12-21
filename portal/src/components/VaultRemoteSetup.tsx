@@ -3,6 +3,7 @@ import type { VaultSetupMessage, VaultSetupTicket } from "../../../src/contracts
 import { VaultSetupBindingSchema, VaultSetupConnectSchema } from "../../../src/contracts/vault-setup";
 import type { PortalAdapter } from "../types";
 import { newVaultSetupChallenge, parseDeviceSetupCode, sealVaultSetup } from "../utils/vault-setup";
+import { PortalIcon } from "./Icons";
 import { InfisicalApiForm } from "./InfisicalApiForm";
 
 export function VaultRemoteSetup({
@@ -69,8 +70,20 @@ export function VaultRemoteSetup({
     setDidComplete(true);
   }
   if (!adapter.createVaultSetupTicket && !adapter.sendVaultSetupEnvelope) return null;
-  return <details className="vault-custom-form">
-    <summary>Set up from another device</summary>
+  return <details className="vault-custom-disclosure">
+    <summary className="vault-row">
+      <span className="vault-identity">
+        <span className="icon-bay" aria-hidden="true"><PortalIcon name="smartphone" size={16} /></span>
+        <span className="vault-copy">
+          <strong>Set up from another device</strong>
+          <small>One-time encrypted setup code</small>
+        </span>
+      </span>
+      <div className="vault-actions">
+        <PortalIcon name="chevronDown" className="disclosure-caret" />
+      </div>
+    </summary>
+    <div className="vault-custom-form vault-detail-panel">
     {adapter.createVaultSetupTicket ? <>
       <small>Generate a one-use code on the device that owns this vault. Paste it only into your own signed-in HansOnHub Portal. A new code invalidates the last.</small>
       <select className="select-input" aria-label="Setup purpose" value={purpose} onChange={e => { setPurpose(e.target.value === "bind" ? "bind" : "connect"); setRaw(""); }}>
@@ -114,5 +127,6 @@ export function VaultRemoteSetup({
       </form>}
     </>}
     {status && <p role="status">{status}</p>}
+    </div>
   </details>;
 }

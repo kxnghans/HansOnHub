@@ -501,7 +501,7 @@ export function AccountView({
                   >{action}</button>
                 </div>
                 </div>
-                <div id={detailId} hidden={openVault !== vault.id}>
+                <div id={detailId} hidden={openVault !== vault.id} className={openVault === vault.id ? "vault-detail-panel" : undefined}>
                   <div className="vault-custom-form vault-copy">
                     <small>{mode === "cloud"
                       ? vault.id === "infisical"
