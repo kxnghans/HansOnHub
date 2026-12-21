@@ -1305,7 +1305,11 @@ export class SignInChallengeRegistry {
    * Invalidate live page-bound challenges when their owning tab closes or navigates
    * to a different URL (including same-origin post-auth redirects).
    */
-  public invalidateByPage(pageId: string, currentUrl?: string | null): number {
+  public invalidateByPage(
+    pageId: string,
+    currentUrl?: string | null,
+    onRetired?: (rec: AuthChallengeRecord) => void,
+  ): number {
     let count = 0;
     for (const [id, rec] of [...this.challenges.entries()]) {
       if (rec.pageId !== pageId) continue;
@@ -1318,6 +1322,7 @@ export class SignInChallengeRegistry {
         continue;
       }
       if (currentUrl && rec.pageUrl && rec.pageUrl === currentUrl) continue;
+      onRetired?.({ ...rec });
       this.retire(id, "canceled");
       count += 1;
     }
@@ -1367,10 +1372,11 @@ export class SignInChallengeRegistry {
     if (expected.origin && rec.origin !== expected.origin) {
       return { ok: false, reason: "CHALLENGE_ORIGIN_MISMATCH" };
     }
-    if (expected.pageId !== undefined && (!rec.pageId || rec.pageId !== expected.pageId)) {
-      return { ok: false, reason: "CHALLENGE_TAB_MISMATCH" };
-    }
-    if (rec.pageId && expected.pageId === undefined && expected.kind === "otp") {
+    if (expected.kind === "otp") {
+      if (!rec.pageId || !expected.pageId || rec.pageId !== expected.pageId) {
+        return { ok: false, reason: "CHALLENGE_TAB_MISMATCH" };
+      }
+    } else if (expected.pageId !== undefined && (!rec.pageId || rec.pageId !== expected.pageId)) {
       return { ok: false, reason: "CHALLENGE_TAB_MISMATCH" };
     }
     if (rec.kind !== expected.kind) {

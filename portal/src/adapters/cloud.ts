@@ -361,6 +361,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         body: JSON.stringify({
           probe: true,
           state: input.state,
+          nodeId: input.nodeId,
         }),
       });
     } catch {

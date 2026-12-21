@@ -276,6 +276,108 @@ async function retryOnContextDestroyed<T>(
   throw lastError;
 }
 
+interface PageRedactionScan {
+  secrets: string[];
+  qrPayloads: string[];
+  pushNumbers: string[];
+  hasPush: boolean;
+}
+
+async function scanPageRedactions(page: Page): Promise<PageRedactionScan> {
+  return retryOnContextDestroyed(page, () =>
+    page.evaluate(
+      ({ qrSel, pushSel, pushTextSource }: { qrSel: string; pushSel: string; pushTextSource: string }) => {
+        const isVisibleEl = (el: Element | null): el is HTMLElement => {
+          if (!(el instanceof HTMLElement)) return false;
+          if (!el.getClientRects().length) return false;
+          const style = getComputedStyle(el);
+          return style.visibility !== "hidden" && style.display !== "none";
+        };
+        const secrets = Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))
+          .map((el) =>
+            el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : ""
+          )
+          .filter((v) => v.length >= 3);
+
+        const qrPayloads: string[] = [];
+        for (const el of Array.from(document.querySelectorAll(qrSel))) {
+          if (!isVisibleEl(el)) continue;
+          el.setAttribute("data-hansonhub-challenge-redact", "1");
+          const raw =
+            el.getAttribute("data-qr-url") ||
+            el.getAttribute("data-qr-payload") ||
+            el.closest("a")?.getAttribute("href") ||
+            "";
+          if (raw && raw.length >= 4) qrPayloads.push(raw);
+        }
+
+        const bodyText = (document.body?.innerText ?? "").slice(0, 4000);
+        const pushEl = Array.from(document.querySelectorAll(pushSel)).find(isVisibleEl);
+        const hasPush =
+          Boolean(pushEl) ||
+          /\/challenge\/dp\b/i.test(document.location.pathname) ||
+          new RegExp(pushTextSource, "i").test(bodyText);
+        const pushNumbers: string[] = [];
+        if (hasPush) {
+          if (pushEl) {
+            pushEl.setAttribute("data-hansonhub-challenge-redact", "1");
+            const attrNum =
+              pushEl.getAttribute("data-push-number") ?? pushEl.getAttribute("data-challenge-number");
+            if (attrNum && /^\d{1,4}$/.test(attrNum.trim())) pushNumbers.push(attrNum.trim());
+          }
+          for (const el of Array.from(document.querySelectorAll("samp,[data-challengetype] span,strong"))) {
+            if (!isVisibleEl(el)) continue;
+            const t = (el.textContent ?? "").trim();
+            if (/^\d{1,3}$/.test(t)) {
+              el.setAttribute("data-hansonhub-challenge-redact", "1");
+              pushNumbers.push(t);
+            }
+          }
+          const matchNum =
+            /(?:tap|enter|match|number)\s+(?:the\s+number\s+)?(\d{1,3})\b/i.exec(bodyText) ??
+            /\n(\d{1,3})\n\s*check\s+your\s+(?:device|phone)/i.exec(bodyText);
+          if (matchNum?.[1]) pushNumbers.push(matchNum[1]);
+        }
+
+        return {
+          secrets,
+          qrPayloads: [...new Set(qrPayloads)],
+          pushNumbers: [...new Set(pushNumbers)],
+          hasPush,
+        };
+      },
+      {
+        qrSel: QR_CHALLENGE_SELECTOR,
+        pushSel: PUSH_CHALLENGE_SELECTOR,
+        pushTextSource: PUSH_CHALLENGE_TEXT_SOURCE,
+      },
+    )
+  );
+}
+
+function applyPageRedactions(text: string, scan: PageRedactionScan): string {
+  if (!text) return text;
+  let out = text;
+  for (const secret of scan.secrets) {
+    if (secret && out.includes(secret)) {
+      out = out.split(secret).join("[REDACTED]");
+    }
+  }
+  for (const payload of scan.qrPayloads) {
+    if (payload && out.includes(payload)) {
+      out = out.split(payload).join("[REDACTED_CHALLENGE]");
+    }
+  }
+  out = out.replace(/\botpauth:\/\/[^\s"'<>]+/gi, "[REDACTED_CHALLENGE]");
+  if (scan.hasPush && scan.pushNumbers.length > 0) {
+    for (const num of scan.pushNumbers) {
+      const escaped = num.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      out = out.replace(new RegExp(`(^|[\\s"'(:])${escaped}(?=$|[\\s"').,:;!?])`, "gm"), "$1[REDACTED_CHALLENGE]");
+    }
+  }
+  return out;
+}
+
 /** Summarize open policy-allowed popup tabs owned by this client without leaking paths/secrets. */
 async function summarizeOpenPopups(tab: OwnedClientTab): Promise<PopupTabSummary[]> {
   const popups = tab.interceptor.getAllowedPopups();
@@ -291,11 +393,13 @@ async function summarizeOpenPopups(tab: OwnedClientTab): Promise<PopupTabSummary
       continue;
     }
     const rawTitle = await popup.title().catch(() => "");
+    const scan = await scanPageRedactions(popup).catch(() => null);
+    const cleanTitle = scan ? applyPageRedactions(rawTitle.trim(), scan) : rawTitle.trim().replace(/\botpauth:\/\/[^\s"'<>]+/gi, "[REDACTED_CHALLENGE]");
     summaries.push({
       index,
       url,
       origin,
-      title: truncateText(rawTitle.trim(), MAX_TITLE_CHARS).value,
+      title: truncateText(cleanTitle, MAX_TITLE_CHARS).value,
     });
   }
   return summaries;
@@ -929,7 +1033,11 @@ export async function navigatePage(params: {
         redirectUrl: lastRedirectLocation,
       });
     }
-    const { value: title } = truncateText(rawTitle.trim(), MAX_TITLE_CHARS);
+    const navRedactionScan = await scanPageRedactions(page).catch(() => null);
+    const cleanNavTitle = navRedactionScan
+      ? applyPageRedactions(rawTitle.trim(), navRedactionScan)
+      : rawTitle.trim().replace(/\botpauth:\/\/[^\s"'<>]+/gi, "[REDACTED_CHALLENGE]");
+    const { value: title } = truncateText(cleanNavTitle, MAX_TITLE_CHARS);
 
     if (auth.advisory?.signal_reason === "soft_auth_redirect" && page.url() === settledUrl) {
       tab.softAuthRedirectUrl = settledUrl;
@@ -985,102 +1093,12 @@ export async function readPage(params: {
   const rawTitle = await retryOnContextDestroyed(targetPage, () => targetPage.title()).catch(
     () => ""
   );
-  const { value: title } = truncateText(rawTitle.trim(), MAX_TITLE_CHARS);
 
   // Collect secret field values AND tag/collect active auth challenge content (push numbers, QR payloads)
-  // so neither page text nor accessibility snapshots leak Portal-only challenge artifacts to MCP clients.
-  const redactionScan = await retryOnContextDestroyed(targetPage, () =>
-    targetPage.evaluate(
-      ({ qrSel, pushSel, pushTextSource }: { qrSel: string; pushSel: string; pushTextSource: string }) => {
-        const isVisibleEl = (el: Element | null): el is HTMLElement => {
-          if (!(el instanceof HTMLElement)) return false;
-          if (!el.getClientRects().length) return false;
-          const style = getComputedStyle(el);
-          return style.visibility !== "hidden" && style.display !== "none";
-        };
-        const secrets = Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))
-          .map((el) =>
-            el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : ""
-          )
-          .filter((v) => v.length >= 3);
-
-        const qrPayloads: string[] = [];
-        for (const el of Array.from(document.querySelectorAll(qrSel))) {
-          if (!isVisibleEl(el)) continue;
-          el.setAttribute("data-hansonhub-challenge-redact", "1");
-          const raw =
-            el.getAttribute("data-qr-url") ||
-            el.getAttribute("data-qr-payload") ||
-            el.closest("a")?.getAttribute("href") ||
-            "";
-          if (raw && raw.length >= 4) qrPayloads.push(raw);
-        }
-
-        const bodyText = (document.body?.innerText ?? "").slice(0, 4000);
-        const pushEl = Array.from(document.querySelectorAll(pushSel)).find(isVisibleEl);
-        const hasPush =
-          Boolean(pushEl) ||
-          /\/challenge\/dp\b/i.test(document.location.pathname) ||
-          new RegExp(pushTextSource, "i").test(bodyText);
-        const pushNumbers: string[] = [];
-        if (hasPush) {
-          if (pushEl) {
-            pushEl.setAttribute("data-hansonhub-challenge-redact", "1");
-            const attrNum =
-              pushEl.getAttribute("data-push-number") ?? pushEl.getAttribute("data-challenge-number");
-            if (attrNum && /^\d{1,4}$/.test(attrNum.trim())) pushNumbers.push(attrNum.trim());
-          }
-          for (const el of Array.from(document.querySelectorAll("samp,[data-challengetype] span,strong"))) {
-            if (!isVisibleEl(el)) continue;
-            const t = (el.textContent ?? "").trim();
-            if (/^\d{1,3}$/.test(t)) {
-              el.setAttribute("data-hansonhub-challenge-redact", "1");
-              pushNumbers.push(t);
-            }
-          }
-          const matchNum =
-            /(?:tap|enter|match|number)\s+(?:the\s+number\s+)?(\d{1,3})\b/i.exec(bodyText) ??
-            /\n(\d{1,3})\n\s*check\s+your\s+(?:device|phone)/i.exec(bodyText);
-          if (matchNum?.[1]) pushNumbers.push(matchNum[1]);
-        }
-
-        return {
-          secrets,
-          qrPayloads: [...new Set(qrPayloads)],
-          pushNumbers: [...new Set(pushNumbers)],
-          hasPush,
-        };
-      },
-      {
-        qrSel: QR_CHALLENGE_SELECTOR,
-        pushSel: PUSH_CHALLENGE_SELECTOR,
-        pushTextSource: PUSH_CHALLENGE_TEXT_SOURCE,
-      },
-    )
-  );
-  const secretFieldValues = redactionScan.secrets;
-  const redactSecretValues = (text: string): string => {
-    if (!text) return text;
-    let out = text;
-    for (const secret of secretFieldValues) {
-      if (secret && out.includes(secret)) {
-        out = out.split(secret).join("[REDACTED]");
-      }
-    }
-    for (const payload of redactionScan.qrPayloads) {
-      if (payload && out.includes(payload)) {
-        out = out.split(payload).join("[REDACTED_CHALLENGE]");
-      }
-    }
-    out = out.replace(/\botpauth:\/\/[^\s"'<>]+/gi, "[REDACTED_CHALLENGE]");
-    if (redactionScan.hasPush && redactionScan.pushNumbers.length > 0) {
-      for (const num of redactionScan.pushNumbers) {
-        const escaped = num.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        out = out.replace(new RegExp(`(^|[\\s"'(:])${escaped}(?=$|[\\s"').,:;!?])`, "gm"), "$1[REDACTED_CHALLENGE]");
-      }
-    }
-    return out;
-  };
+  // so title, page text, accessibility snapshots, and refs are redacted BEFORE any truncation.
+  const redactionScan = await scanPageRedactions(targetPage);
+  const redactSecretValues = (text: string): string => applyPageRedactions(text, redactionScan);
+  const { value: title } = truncateText(redactSecretValues(rawTitle.trim()), MAX_TITLE_CHARS);
 
   // Redact secret field values AND challenge payloads inside the browser context BEFORE slicing
   // so partial URLs or push numbers never survive truncation.
@@ -1163,17 +1181,16 @@ export async function readPage(params: {
     ? [...new Set(interceptor.getRecentBlocked().filter(isBlockedDependency).map((r) => r.resourceType))]
     : [];
 
-  const safeTitle = truncateText(redactSecretValues(title), MAX_TITLE_CHARS).value;
-  const rawRefs = await snapshotRefs(targetPage, url => policy.evaluateNavigation(clientId, profileId, url).allowed);
-  const safeRefs = rawRefs.map((ref) => ({
-    ...ref,
-    name: redactSecretValues(ref.name),
-  }));
+  const safeRefs = await snapshotRefs(
+    targetPage,
+    (url) => policy.evaluateNavigation(clientId, profileId, url).allowed,
+    redactSecretValues,
+  );
 
   return {
     url: currentUrl,
     origin,
-    title: safeTitle,
+    title,
     authStatus,
     ...advisory,
     refs: safeRefs,
@@ -1268,7 +1285,7 @@ export async function takeScreenshot(params: {
             if (!text || text.length > 160) continue;
             if (/^\d{1,3}$/.test(text)) {
               el.setAttribute("data-hansonhub-challenge-redact", "1");
-            } else if (pushPhraseRe.test(text) && el.children.length === 0) {
+            } else if (pushPhraseRe.test(text) && !el.querySelector("p,div,section,article,main,form,ul,ol,table")) {
               el.setAttribute("data-hansonhub-challenge-redact", "1");
             }
           }

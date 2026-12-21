@@ -146,17 +146,39 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   }
 
   private readonly watchedChallengePages = new WeakSet<Page>();
+  private readonly pendingBreakerResets = new WeakMap<Page, Set<string>>();
+
+  private rememberBreakerReset(page: Page, profileId: string, origin: string): void {
+    let set = this.pendingBreakerResets.get(page);
+    if (!set) {
+      set = new Set<string>();
+      this.pendingBreakerResets.set(page, set);
+    }
+    set.add(`${profileId}::${origin}`);
+  }
 
   private watchPageChallenges(page: Page): void {
     if (this.watchedChallengePages.has(page)) return;
     this.watchedChallengePages.add(page);
     const pageId = getPageId(page);
     page.on("close", () => {
+      this.pendingBreakerResets.delete(page);
       this.authChallenges.invalidateByPage(pageId, null);
     });
     page.on("framenavigated", (frame) => {
       if (frame !== page.mainFrame()) return;
-      this.authChallenges.invalidateByPage(pageId, frame.url());
+      this.authChallenges.invalidateByPage(pageId, frame.url(), (retired) => {
+        if (
+          retired.kind === "phone_push" ||
+          retired.kind === "qr_link" ||
+          retired.kind === "qr_opaque"
+        ) {
+          this.rememberBreakerReset(page, retired.profileId, retired.origin);
+          if (retired.requestedOrigin) {
+            this.rememberBreakerReset(page, retired.profileId, retired.requestedOrigin);
+          }
+        }
+      });
     });
   }
 
@@ -173,6 +195,18 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
   private clearPassiveAndResetBreakers(profileId: string, origin: string, page: Page): void {
     const requestedOrigins = this.authChallenges.clearPassiveByOrigin(profileId, origin, getPageId(page));
+    const pending = this.pendingBreakerResets.get(page);
+    if (pending && pending.size > 0) {
+      const prefix = `${profileId}::`;
+      for (const entry of [...pending]) {
+        if (entry.startsWith(prefix)) {
+          const rememberedOrigin = entry.slice(prefix.length);
+          this.signInBreaker.reset(profileId, rememberedOrigin);
+          this.keepAlive.markSignedIn(profileId, rememberedOrigin);
+          pending.delete(entry);
+        }
+      }
+    }
     if (requestedOrigins.length > 0) {
       this.signInBreaker.reset(profileId, origin);
       for (const reqOrigin of requestedOrigins) {
@@ -985,7 +1019,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
                 });
                 if (single.status === "signed_in") {
                   this.keepAlive.markSignedIn(safeId, binding.origin);
-                  this.authChallenges.clearPassiveByOrigin(safeId, binding.origin);
+                  this.clearPassiveAndResetBreakers(safeId, binding.origin, targetPage);
                 } else if (single.challenge_id) {
                   this.watchPageChallenges(targetPage);
                 }
@@ -1029,7 +1063,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             });
             if (single.status === "signed_in") {
               this.keepAlive.markSignedIn(safeId, binding.origin);
-              this.authChallenges.clearPassiveByOrigin(safeId, binding.origin);
+              this.clearPassiveAndResetBreakers(safeId, binding.origin, tab.page);
             } else if (single.challenge_id) {
               this.watchPageChallenges(tab.page);
             }
@@ -1257,7 +1291,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
       if (result.status === "signed_in") {
         this.keepAlive.markSignedIn(safeId, matchedBinding.origin);
-        this.authChallenges.clearPassiveByOrigin(safeId, matchedBinding.origin);
+        this.clearPassiveAndResetBreakers(safeId, matchedBinding.origin, tab.page);
       } else if (result.challenge_id) {
         this.watchPageChallenges(tab.page);
       }
@@ -1559,13 +1593,14 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         profileId,
       });
       if (result.status === "signed_in") {
+        const boundPageId = getPageId(boundPage);
         this.signInBreaker.reset(profileId, origin);
         this.keepAlive.markSignedIn(profileId, origin);
-        this.authChallenges.clearPassiveByOrigin(profileId, origin);
+        this.authChallenges.clearPassiveByOrigin(profileId, origin, boundPageId);
         if (consumed.record.requestedOrigin && consumed.record.requestedOrigin !== origin) {
           this.signInBreaker.reset(profileId, consumed.record.requestedOrigin);
           this.keepAlive.markSignedIn(profileId, consumed.record.requestedOrigin);
-          this.authChallenges.clearPassiveByOrigin(profileId, consumed.record.requestedOrigin);
+          this.authChallenges.clearPassiveByOrigin(profileId, consumed.record.requestedOrigin, boundPageId);
         }
       } else if (result.challenge_id) {
         this.watchPageChallenges(boundPage);

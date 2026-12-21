@@ -469,8 +469,8 @@ async function verifyDaemonHome(client: HansonAdminClient, port: number, homeDir
   if (!health?.ok || health.service !== "hansonhub") {
     throw new HansonError("INTERNAL_ERROR", "Service on this port is not a verified HansOnHub daemon. No credentials were sent.");
   }
-  if (state.instanceId && health.instanceId !== state.instanceId) {
-    throw new HansonError("INTERNAL_ERROR", "Daemon instance mismatch on this port. Refusing to send admin credentials.");
+  if (!state.instanceId || !health.instanceId || health.instanceId !== state.instanceId) {
+    throw new HansonError("INTERNAL_ERROR", "Daemon instance identity could not be verified on this port. Refusing to send admin credentials.");
   }
   await client.status(); // Authenticated with this home's local admin token.
 }
@@ -638,10 +638,13 @@ function readRunningDaemonStateSafe(homeDir: string): { pid: number; port: numbe
     if (typeof pid !== "number" || !isPidAlive(pid)) {
       return null;
     }
-    const instanceId = typeof rec.instanceId === "string" && rec.instanceId.trim().length > 0
+    const instanceId = typeof rec.instanceId === "string" && rec.instanceId.trim().length >= 16
       ? rec.instanceId.trim()
       : undefined;
-    return { pid, port, ...(instanceId ? { instanceId } : {}) };
+    if (!instanceId) {
+      return null;
+    }
+    return { pid, port, instanceId };
   } catch {
     return null;
   }
