@@ -250,7 +250,7 @@ summary:focus-visible,
 }
 
 .sign-strip .needs-you-site {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 6px;
 }
@@ -7215,4 +7215,15 @@ body:has(.modal-backdrop) {
     min-width: 0;
     white-space: nowrap;
   }
+}
+
+.takeover-modal-head {
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.takeover-modal-host {
+  overflow-wrap: normal;
+  word-break: normal;
+  flex-shrink: 0;
 }

@@ -324,4 +324,77 @@ describe("DaemonServer security, loopback enforcement, and lifecycle", () => {
         })
     ).toThrow(/Invalid hostname/i);
   });
+
+  it("local stdio bridge auth on /mcp requires loopback Host, exact admin token, and active non-revoked client", async () => {
+    const homeDir = createTempHome();
+    const store = new FakeStateStore();
+    const policy = new FakePolicyEvaluator(store);
+    const browser = new FakeBrowserRuntime(store, policy);
+    const { client } = store.createClient("stdio-bridge-client");
+
+    const daemon = new DaemonServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      store,
+      policy,
+      browser,
+      allowedHosts: ["workstation.tailbeb795.ts.net"],
+    });
+    await daemon.start();
+    runningServers.push(daemon);
+
+    const initBody = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "test-stdio", version: "1.0.0" },
+      },
+    });
+    const baseHeaders = {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      "X-HansonHub-Stdio-Client-Id": client.id,
+    };
+
+    // Wrong admin token -> 401
+    const badTokenRes = await fetch(`http://127.0.0.1:${daemon.port}/mcp`, {
+      method: "POST",
+      headers: { ...baseHeaders, "X-HansonHub-Admin-Token": "wrong-token" },
+      body: initBody,
+    });
+    expect(badTokenRes.status).toBe(401);
+
+    // Non-loopback allowlisted tunnel Host -> 401 (never honored outside loopback)
+    const tunnelHostRes = await fetch(`http://127.0.0.1:${daemon.port}/mcp`, {
+      method: "POST",
+      headers: {
+        ...baseHeaders,
+        Host: "workstation.tailbeb795.ts.net",
+        "X-HansonHub-Admin-Token": daemon.adminToken,
+      },
+      body: initBody,
+    });
+    expect(tunnelHostRes.status).toBe(401);
+
+    // Exact loopback + admin token + active client -> 200
+    const okRes = await fetch(`http://127.0.0.1:${daemon.port}/mcp`, {
+      method: "POST",
+      headers: { ...baseHeaders, "X-HansonHub-Admin-Token": daemon.adminToken },
+      body: initBody,
+    });
+    expect(okRes.status).toBe(200);
+
+    // Revoked client -> 401 even with exact admin token
+    store.revokeClient(client.id);
+    const revokedRes = await fetch(`http://127.0.0.1:${daemon.port}/mcp`, {
+      method: "POST",
+      headers: { ...baseHeaders, "X-HansonHub-Admin-Token": daemon.adminToken },
+      body: initBody,
+    });
+    expect(revokedRes.status).toBe(401);
+  });
 });

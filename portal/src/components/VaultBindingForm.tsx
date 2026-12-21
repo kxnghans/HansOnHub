@@ -116,9 +116,11 @@ export function VaultBindingForm({
           {eligible.map((item) => <option key={idOf(item)} value={idOf(item)}>{item.key}{item.folder ? ` (${item.folder})` : ""}</option>)}
         </select>
       </label>
-      <button type="submit" className="btn-primary btn-sm" disabled={saving}>
-        {saving ? "Saving…" : "Save binding"}
-      </button>
+      <div className="row-actions">
+        <button type="submit" className="btn-primary btn-sm" disabled={saving}>
+          {saving ? "Saving…" : "Save binding"}
+        </button>
+      </div>
       {error && <p role="alert">{error}</p>}
       {result && <p role="status">{result}</p>}
     </form>

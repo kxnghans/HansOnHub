@@ -465,8 +465,8 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
         title={pending ? "Check before retrying" : "Remote Interactive Takeover"}
       >
         <div className="modal-body">
-          <div className="line-row">
-            <strong>{displayHost}</strong>
+          <div className="line-row takeover-modal-head">
+            <strong className="takeover-modal-host">{displayHost}</strong>
             <small>
               {device?.name ? `${device.name} · ` : ""}
               {p.name}
@@ -536,7 +536,7 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
                       : connState === "expired"
                         ? "This takeover session expired. Restart takeover to capture a fresh snapshot."
                         : connState === "disconnected"
-                          ? "Connection to the remote browser dropped. Reconnect when the device is online."
+                          ? (error || "Connection to the remote browser dropped. Reconnect when the device is online.")
                           : "Choose an approved site to open its live browser view."}
                   </span>
                   {!busy && (error || (!takeover && (!canPickDefault || (autoStart && !handoffId)))) && (

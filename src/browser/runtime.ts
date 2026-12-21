@@ -147,7 +147,11 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     const url = page.url();
     if (page.isClosed() || !url.startsWith("https://") ||
         !this.policy.evaluateNavigation(tab.clientId, tab.profileId, url).allowed) return undefined;
-    return this.takeoverTargets.remember({ tab, page, url });
+    return this.takeoverTargets.remember(
+      { tab, page, url },
+      Date.now(),
+      (existing, next) => existing.tab === next.tab && existing.page === next.page && existing.url === next.url,
+    );
   }
 
   private attachTakeoverTarget<T extends NavigateResult | ReadPageResult>(result: T, tab: OwnedClientTab, page: Page = tab.page): T {

@@ -51,7 +51,7 @@ import {
   writeLocalConfig,
   type LocalConfig,
 } from "../core/index.ts";
-import { startStdioMcpServer, type DaemonStopReason } from "../server/index.ts";
+import { startStdioBridgeToDaemon, startStdioMcpServer, type DaemonStopReason } from "../server/index.ts";
 import { CLI_VERSION, formatHelp, type ParsedCliCommand } from "./args.ts";
 import { HansonAdminClient } from "./client.ts";
 import {
@@ -1133,9 +1133,26 @@ export async function runCliCommand(
     }
 
     case "mcp": {
-      const runtime = createLocalRuntime({ homeDir });
       const port = parsed.port ?? readRunningDaemonPortSafe(homeDir) ?? resolvePort();
       const dashboardBaseUrl = `http://${HANSON_DEFAULT_HOST}:${port}`;
+
+      // When a matching local daemon is already running on loopback, bridge stdio MCP directly to
+      // it so stdio clients share BrowserRuntime, TakeoverTargets, vault health, and tab ownership.
+      const adminToken = readAdminTokenSafe(homeDir);
+      let bridgeToDaemon = false;
+      if (adminToken) {
+        const daemonClient = createClient(port);
+        if (await isDaemonHealthy(daemonClient)) {
+          try {
+            await verifyDaemonHome(daemonClient, port, homeDir);
+            bridgeToDaemon = true;
+          } catch {
+            // Fall back to standalone stdio runtime if the port belongs to another home.
+          }
+        }
+      }
+
+      const runtime = bridgeToDaemon ? null : createLocalRuntime({ homeDir });
 
       let resolveClosed: (() => void) | null = null;
       const closedPromise = new Promise<void>((resolve) => {
@@ -1161,7 +1178,7 @@ export async function runCliCommand(
           try {
             await stdioHandle?.close();
           } finally {
-            await runtime.dispose({ stopBrowsers: false });
+            await runtime?.dispose({ stopBrowsers: false });
             resolveClosed?.();
           }
         })();
@@ -1181,17 +1198,28 @@ export async function runCliCommand(
       process.stdout.on("error", handleStdoutError);
 
       try {
-        const cloud = inspectCloudEnv(mergeConfigIntoEnv(homeDir, env));
-        stdioHandle = await startStdioMcpServer({
-          pairedNodeId: cloud.state === "configured" ? cloud.config.nodeId ?? undefined : undefined,
-          clientId: parsed.clientId,
-          store: runtime.store,
-          policy: runtime.policy,
-          browser: runtime.browser,
-          dashboardBaseUrl,
-          onClose: shutdown,
-          onError: shutdown,
-        });
+        if (bridgeToDaemon && adminToken) {
+          stdioHandle = await startStdioBridgeToDaemon({
+            clientId: parsed.clientId,
+            port,
+            adminToken,
+            onClose: shutdown,
+            onError: shutdown,
+          });
+        } else if (runtime) {
+          const cloud = inspectCloudEnv(mergeConfigIntoEnv(homeDir, env));
+          stdioHandle = await startStdioMcpServer({
+            pairedNodeId: cloud.state === "configured" ? cloud.config.nodeId ?? undefined : undefined,
+            clientId: parsed.clientId,
+            store: runtime.store,
+            policy: runtime.policy,
+            browser: runtime.browser,
+            homeDir,
+            dashboardBaseUrl,
+            onClose: shutdown,
+            onError: shutdown,
+          });
+        }
       } catch (err) {
         shutdown();
         await closedPromise;

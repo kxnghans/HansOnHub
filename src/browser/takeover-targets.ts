@@ -7,9 +7,18 @@ const MAX_TARGETS = 64;
 export class TakeoverTargets<T> {
   private readonly targets = new Map<string, { target: T; expiresAt: number }>();
 
-  remember(target: T, now = Date.now()): string {
+  remember(target: T, now = Date.now(), equals?: (existing: T, next: T) => boolean): string {
     for (const [id, ref] of this.targets) {
       if (ref.expiresAt <= now) this.targets.delete(id);
+    }
+    if (equals) {
+      for (const [id, ref] of this.targets) {
+        if (equals(ref.target, target)) {
+          ref.target = target;
+          ref.expiresAt = now + TAKEOVER_TARGET_TTL_MS;
+          return id;
+        }
+      }
     }
     if (this.targets.size >= MAX_TARGETS) {
       const oldest = this.targets.keys().next().value;

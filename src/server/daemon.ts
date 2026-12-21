@@ -856,7 +856,18 @@ export class DaemonServer implements IDaemonServer {
           503
         );
       }
-      return this.mcpHandler.handleRequest(request);
+      let trustedLocalClientId: string | undefined;
+      const stdioClientHeader = request.headers.get("x-hansonhub-stdio-client-id")?.trim();
+      const adminTokenHeader = request.headers.get("x-hansonhub-admin-token")?.trim();
+      if (stdioClientHeader && adminTokenHeader && isAllowedLoopbackHostHeader(hostHeader)) {
+        if (constantTimeTokenEquals(adminTokenHeader, this.adminToken)) {
+          trustedLocalClientId = stdioClientHeader;
+        }
+      }
+      return this.mcpHandler.handleRequest(
+        request,
+        trustedLocalClientId ? { trustedLocalClientId } : undefined
+      );
     }
 
     // Loopback Admin REST API

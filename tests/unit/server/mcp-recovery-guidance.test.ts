@@ -52,4 +52,11 @@ describe("privacy-safe MCP recovery guidance", () => {
     expect(frictionSteps("UNKNOWN_OUTCOME")?.[0]).toContain("read_daemon_logs");
     expect(frictionSteps("FORBIDDEN")).toBeUndefined();
   });
+
+  it("guides headless_rejected sign_in blocks toward visible restart_profile or takeover", () => {
+    const guidance = authOutcomeGuidance({ ...outcome("blocked"), headless_rejected: true }, true);
+    expect(guidance.recommended_next_steps).toHaveLength(2);
+    expect(guidance.recommended_next_steps?.[0]).toContain("restart_profile");
+    expect(guidance.recommended_next_steps?.[1]).toContain("takeover_url");
+  });
 });

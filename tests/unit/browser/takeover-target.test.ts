@@ -66,6 +66,7 @@ test("exact auth handoff streams the observed owned tab without navigation or cl
     expect(result.takeoverHandoffId).toBeTruthy();
     const read = await runtime.readPage(client.id, "work", { includeSnapshot: false });
     expect(read.authStatus).toBe("needs_reauth");
+    expect(read.takeoverHandoffId).toBe(result.takeoverHandoffId);
     const handoffId = read.takeoverHandoffId!;
     expect(handoffId).toBeTruthy();
     const exact = context.pages().find((page) => page.url() === login)!;

@@ -68,6 +68,15 @@ export function authOutcomeGuidance(
       ],
     };
   }
+  if (outcome.status === "blocked" && outcome.headless_rejected) {
+    return {
+      ...(options.length ? { available_auth_options: options } : {}),
+      recommended_next_steps: [
+        "This site rejected headless mode. If you are the sole holder and Hub Controls allow it, switch the profile to visible mode with restart_profile and retry sign_in.",
+        takeover,
+      ],
+    };
+  }
   if (outcome.status === "passkey_required") return { recommended_next_steps: [takeover] };
   return {};
 }

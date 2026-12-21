@@ -62,6 +62,8 @@ export interface McpHttpHandlerOptions {
 
 export interface McpHandleRequestOptions {
   trustedRelayOAuth?: boolean;
+  /** Loopback-only trusted local client ID authenticated via local admin token. */
+  trustedLocalClientId?: string;
   /** Local-only socket generation; never sourced from caller-supplied headers. */
   relayConnectionGeneration?: symbol;
 }
@@ -219,6 +221,11 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       } else {
         const token = extractBearerToken(request.headers.get("authorization"));
         client = token ? store.verifyClientToken(token) : null;
+      }
+    } else if (handleOptions?.trustedLocalClientId) {
+      const parsedClientId = SafeIdentifierSchema.safeParse(handleOptions.trustedLocalClientId);
+      if (parsedClientId.success) {
+        client = store.getClient(parsedClientId.data);
       }
     } else {
       // Direct loopback HTTP strictly ignores OAuth relay headers and requires a local bearer token.
