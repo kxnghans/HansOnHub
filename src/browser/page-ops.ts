@@ -2822,7 +2822,57 @@ async function authorizeAndDispatch(params: {
         };
         checkUpload();
         if (isFileInput) {
-          await handle.setInputFiles(filePayload);
+          const totalBytes = resolvedUploads.reduce((sum, item) => sum + item.bytes, 0);
+          const needsCdpUpload = totalBytes > 40 * 1024 * 1024;
+          let usedCdp = false;
+          if (needsCdpUpload) {
+            const ctx = typeof targetPage.context === "function" ? targetPage.context() : null;
+            if (ctx && typeof ctx.newCDPSession === "function") {
+              const marker = `hh-upload-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+              let cdp: Awaited<ReturnType<typeof ctx.newCDPSession>> | null = null;
+              try {
+                await handle.evaluate((el, id) => {
+                  el.setAttribute("data-hansonhub-upload-target", id);
+                }, marker);
+                cdp = await ctx.newCDPSession(targetPage);
+                const evalRes = (await cdp.send("Runtime.evaluate", {
+                  expression: `(() => {
+                    const sel = '[data-hansonhub-upload-target="${marker}"]';
+                    const find = (root) => {
+                      const direct = root.querySelector?.(sel);
+                      if (direct) return direct;
+                      for (const el of root.querySelectorAll?.("*") ?? []) {
+                        if (el.shadowRoot) {
+                          const nested = find(el.shadowRoot);
+                          if (nested) return nested;
+                        }
+                      }
+                      return null;
+                    };
+                    return find(document);
+                  })()`,
+                })) as { result?: { objectId?: string } };
+                const objectId = evalRes?.result?.objectId;
+                if (objectId) {
+                  await cdp.send("DOM.setFileInputFiles", {
+                    files: absolutePaths,
+                    objectId,
+                  });
+                  usedCdp = true;
+                }
+              } finally {
+                if (cdp) {
+                  await cdp.detach().catch(() => {});
+                }
+                await handle
+                  .evaluate((el) => el.removeAttribute("data-hansonhub-upload-target"))
+                  .catch(() => {});
+              }
+            }
+          }
+          if (!usedCdp) {
+            await handle.setInputFiles(filePayload);
+          }
           uploadReceipt = {
             files: resolvedUploads.map(({ stagingRelativePath, bytes }) => ({
               stagingRelativePath,
