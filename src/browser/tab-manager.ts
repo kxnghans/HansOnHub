@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import type { BrowserContext, Dialog, Page } from "playwright-core";
 import { HansonError, type IPolicyEvaluator } from "../contracts";
 import {
@@ -5,6 +6,12 @@ import {
   PagePolicyInterceptor,
   type BlockedOriginTracker,
 } from "./interceptor";
+
+export interface BlockingTabDescriptor {
+  category: "another_client" | "extra_owned_tab" | "operator_tab_or_popup";
+}
+
+const MAX_TABS_PER_CLIENT_PROFILE = 8;
 
 export interface ArmedDialogRule {
   action: "accept" | "dismiss";
@@ -18,11 +25,15 @@ export interface HandledDialogSummary {
 }
 
 export interface OwnedClientTab {
+  tabId: string;
   profileId: string;
   clientId: string;
   page: Page;
   interceptor: PagePolicyInterceptor;
+  isPopup: boolean;
+  lastActivityMs: number;
   lastHttpStatus: number | null;
+  softAuthRedirectUrl?: string;
   errors?: {consoleErrors:number; networkErrors:number};
   pendingDialog: Dialog | null;
   armedDialog: ArmedDialogRule | null;
@@ -31,14 +42,15 @@ export interface OwnedClientTab {
 
 /**
  * Enforces strict per-client tab isolation within shared browser profiles.
- * Each `(profileId, clientId)` pair owns a dedicated Playwright `Page` and its
- * own live `PagePolicyInterceptor`, ensuring concurrent agents cannot inspect,
+ * Each `(profileId, clientId)` pair owns dedicated Playwright pages and their
+ * own live `PagePolicyInterceptor` instances, ensuring concurrent agents cannot inspect,
  * navigate, or mutate each other's tabs.
  */
 export class ClientTabManager {
   private readonly policy: IPolicyEvaluator;
   private readonly blockedOrigins?: BlockedOriginTracker;
   private readonly tabsByKey = new Map<string, OwnedClientTab>();
+  private readonly tabsById = new Map<string, OwnedClientTab>();
   private readonly ownerByPage = new Map<Page, { profileId: string; clientId: string }>();
   private readonly coordinators = new WeakMap<BrowserContext, ContextPolicyCoordinator>();
   private readonly coordinatorsByProfile = new Map<string, ContextPolicyCoordinator>();
@@ -51,7 +63,7 @@ export class ClientTabManager {
 
   public localErrors(profileId: string) {
     const totals = {consoleErrors:0, networkErrors:0};
-    for (const tab of this.tabsByKey.values()) {
+    for (const tab of this.tabsById.values()) {
       if (tab.profileId !== profileId || !tab.errors) continue;
       totals.consoleErrors += tab.errors.consoleErrors;
       totals.networkErrors += tab.errors.networkErrors;
@@ -107,19 +119,63 @@ export class ClientTabManager {
 
   /** Return true if any other MCP client currently holds or is creating a live tab on `profileId`. */
   public hasOtherActiveClients(profileId: string, clientId: string): boolean {
-    const ownKey = ClientTabManager.makeKey(profileId, clientId);
-    const prefix = `${profileId}:`;
-    for (const [key, tab] of this.tabsByKey.entries()) {
-      if (key.startsWith(prefix) && key !== ownKey && !tab.page.isClosed()) {
-        return true;
-      }
+    return [...this.tabsById.values()].some(tab =>
+      tab.profileId === profileId && tab.clientId !== clientId && !tab.page.isClosed())
+      || [...this.inFlightTabs.keys()].some(key =>
+        key.startsWith(`${profileId}:`) && key !== ClientTabManager.makeKey(profileId, clientId));
+  }
+
+  public ownedTabs(profileId: string, clientId: string): OwnedClientTab[] {
+    return [...this.tabsById.values()].filter(tab =>
+      tab.profileId === profileId && tab.clientId === clientId && !tab.page.isClosed());
+  }
+
+  public requireOwnedTab(profileId: string, clientId: string, tabId: string): OwnedClientTab {
+    const tab = this.tabsById.get(tabId);
+    if (!tab || tab.profileId !== profileId || tab.clientId !== clientId || tab.page.isClosed()) {
+      throw new HansonError("TAB_OWNERSHIP_VIOLATION", "Requested tab is not available to this client.");
     }
-    for (const key of this.inFlightTabs.keys()) {
-      if (key.startsWith(prefix) && key !== ownKey) {
-        return true;
-      }
+    this.assertTabOwnership(tab.page, profileId, clientId);
+    return tab;
+  }
+
+  public selectTab(tab: OwnedClientTab): void {
+    this.assertTabOwnership(tab.page, tab.profileId, tab.clientId);
+    this.tabsByKey.set(ClientTabManager.makeKey(tab.profileId, tab.clientId), tab);
+  }
+
+  public async openTab(profileId: string, clientId: string, context: BrowserContext): Promise<OwnedClientTab> {
+    if (this.ownedTabs(profileId, clientId).length >= MAX_TABS_PER_CLIENT_PROFILE) {
+      throw new HansonError("VALIDATION_ERROR", "Close one of your tabs before opening another.");
     }
-    return false;
+    return this.createTabInternal(profileId, clientId, ClientTabManager.makeKey(profileId, clientId), context);
+  }
+
+  public async closeOwnedTab(tab: OwnedClientTab): Promise<void> {
+    this.assertTabOwnership(tab.page, tab.profileId, tab.clientId);
+    await tab.interceptor.closeAgentPages();
+    if (!tab.page.isClosed()) {
+      throw new HansonError("BROWSER_UNAVAILABLE", "Tab could not be closed. Inspect live state before retrying.");
+    }
+    await tab.interceptor.detach().catch(() => {});
+  }
+
+  /** Browser privacy boundary: no foreign tab titles, URLs, IDs, owner IDs or timing. */
+  public async describeBlockingTabs(
+    profileId: string,
+    requestingClientId: string,
+    contextPages?: readonly Page[],
+    startupPage?: Page,
+  ): Promise<BlockingTabDescriptor[]> {
+    const activePage = this.getExistingTab(profileId, requestingClientId)?.page;
+    const pages = contextPages ?? [...this.tabsById.values()]
+      .filter(tab => tab.profileId === profileId).map(tab => tab.page);
+    return pages.flatMap<BlockingTabDescriptor>(page => {
+      if (page.isClosed() || page === activePage || page === startupPage) return [];
+      const owner = this.ownerByPage.get(page);
+      return [{ category: owner?.clientId === requestingClientId && owner.profileId === profileId
+        ? "extra_owned_tab" : owner ? "another_client" : "operator_tab_or_popup" }];
+    });
   }
 
   /**
@@ -145,7 +201,10 @@ export class ClientTabManager {
       return pending;
     }
 
-    const creationPromise = this.createTabInternal(profileId, clientId, key, context).finally(
+    const creationPromise = this.createTabInternal(profileId, clientId, key, context).then(tab => {
+      this.selectTab(tab);
+      return tab;
+    }).finally(
       () => {
         if (this.inFlightTabs.get(key) === creationPromise) {
           this.inFlightTabs.delete(key);
@@ -185,18 +244,21 @@ export class ClientTabManager {
     page.on("requestfailed", () => { errors.networkErrors++; });
     page.on("response", response => { if (response.status() >= 400) errors.networkErrors++; });
     const ownedTab: OwnedClientTab = {
+      tabId: crypto.randomUUID().slice(0, 12),
       errors,
       profileId,
       clientId,
       page,
       interceptor,
+      isPopup: false,
+      lastActivityMs: Date.now(),
       lastHttpStatus: null,
       pendingDialog: null,
       armedDialog: null,
       lastHandledDialog: null,
     };
 
-    this.tabsByKey.set(key, ownedTab);
+    this.tabsById.set(ownedTab.tabId, ownedTab);
     this.ownerByPage.set(page, { profileId, clientId });
 
     // Handle native JS alert/confirm/prompt dialogs via armed rule or hold as pendingDialog.
@@ -224,7 +286,18 @@ export class ClientTabManager {
     });
 
     // Arm both context routing and page CDP Fetch/WebSocket interception before returning the tab.
-    await interceptor.ensureAttached();
+    try {
+      await interceptor.ensureAttached();
+    } catch (error) {
+      await interceptor.closeAgentPages().catch(() => {});
+      this.tabsById.delete(ownedTab.tabId);
+      this.ownerByPage.delete(page);
+      throw error;
+    }
+
+    page.on("framenavigated", frame => {
+      if (frame === page.mainFrame()) ownedTab.softAuthRedirectUrl = undefined;
+    });
 
     // Track main-frame HTTP response status for accurate auth health detection (401/403).
     page.on("response", (response) => {
@@ -241,6 +314,7 @@ export class ClientTabManager {
       if (this.tabsByKey.get(key) === ownedTab) {
         this.tabsByKey.delete(key);
       }
+      this.tabsById.delete(ownedTab.tabId);
       this.ownerByPage.delete(page);
     });
 
@@ -253,10 +327,11 @@ export class ClientTabManager {
    */
   public async releaseProfile(profileId: string): Promise<void> {
     const matching: OwnedClientTab[] = [];
-    for (const [key, tab] of this.tabsByKey.entries()) {
+    for (const [tabId, tab] of this.tabsById.entries()) {
       if (tab.profileId === profileId) {
         matching.push(tab);
-        this.tabsByKey.delete(key);
+        this.tabsById.delete(tabId);
+        this.tabsByKey.delete(ClientTabManager.makeKey(profileId, tab.clientId));
         this.ownerByPage.delete(tab.page);
       }
     }
@@ -274,7 +349,8 @@ export class ClientTabManager {
    * Close every agent tab and release all bindings across profiles during `detachAll()`.
    */
   public async releaseAll(): Promise<void> {
-    const tabs = Array.from(this.tabsByKey.values());
+    const tabs = Array.from(this.tabsById.values());
+    this.tabsById.clear();
     this.tabsByKey.clear();
     this.ownerByPage.clear();
 

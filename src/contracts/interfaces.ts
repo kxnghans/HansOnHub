@@ -197,6 +197,7 @@ export interface IStateStore {
   exportPrivacyData(homeDir: string): PrivacyExport;
   resetGuestData(): void;
   pruneExpiredRequests?(retentionDays?: number): { expiredCount: number; prunedCount: number };
+  checkpointWal?(): void;
 
   // 5-level deny-wins policy cascade & out-of-band proposals
   listPolicyCascadeRules?(filter?: { activeOnly?: boolean }): PolicyCascadeRule[];
@@ -283,7 +284,7 @@ export interface IPolicyEvaluator {
 export interface IBrowserRuntime {
   onActivity?: (active:boolean)=>void;
   autofill?(id:string,origin:string):Promise<void>;
-  takeOver?(profileId: string, confirm: boolean, origin?: string, options?: { remote?: boolean }): Promise<void>;
+  takeOver?(profileId: string, confirm: boolean, origin?: string, options?: { remote?: boolean; handoffId?: string }): Promise<void>;
   getTakeoverTargetId?(profileId: string): Promise<string | undefined>;
   startTakeoverStream?(profileId: string, options?: TakeoverStreamOptions): Promise<TakeoverFrameSnapshot>;
   getTakeoverFrame?(profileId: string): Promise<TakeoverFrameSnapshot | null>;
@@ -345,6 +346,21 @@ export interface IBrowserRuntime {
     profileId: string,
     options: SetViewportOptions
   ): Promise<SetViewportResult>;
+  /** Safe, category-only diagnostics; no foreign tab identifiers, origins or titles. */
+  listBlockingTabs?(
+    clientId: string,
+    profileId: string
+  ): Promise<Array<{ category: "another_client" | "extra_owned_tab" | "operator_tab_or_popup" }>>;
+  listTabs?(clientId: string, profileId: string): Promise<{
+    tabs: Array<{ tabId: string; origin: string; active: boolean }>;
+  }>;
+  openTab?(clientId: string, profileId: string, url: string): Promise<NavigateResult & { tabId: string }>;
+  switchTab?(clientId: string, profileId: string, tabId: string): Promise<{
+    tabId: string; origin: string; active: true;
+  }>;
+  closeTab?(clientId: string, profileId: string, tabId: string): Promise<{
+    closed: true; activeTabId: string | null;
+  }>;
   /** Policy-guarded profile browser restart/visibility switch when the caller is the sole active holder. */
   restartProfileForClient?(
     clientId: string,
@@ -390,7 +406,7 @@ export interface IBrowserRuntime {
   listAuthChallenges?(): ReadonlyArray<Record<string, unknown>>;
   respondAuthChallenge?(
     challengeId: string,
-    payload: { action?: string; code?: string; encryptedCode?: string; viaRelay?: boolean; expectedClientId?: string; accountHandle?: string; accountHandles?: string[]; secretHandle?: string }
+    payload: { action?: string; code?: string; encryptedCode?: string; viaRelay?: boolean; expectedClientId?: string; accountHandle?: string; accountHandles?: string[]; secretHandle?: string; rememberAccount?: boolean }
   ): Promise<{ ok: boolean; status: string; challengeId: string }>;
   cancelAuthChallenge?(challengeId: string): boolean;
   /** Hard-terminate all active auth challenges for a revoked or disabled client. */

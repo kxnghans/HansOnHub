@@ -122,12 +122,7 @@ export function DataPrivacyView({
   return (
     <div className="page-stack">
       <div className="page-head">
-        <div>
-          <h1 className="page-title">Data &amp; Privacy</h1>
-          <p className="page-sub">
-            What stays local, what syncs, and export or wipe controls.
-          </p>
-        </div>
+        <h1 className="page-title">Data &amp; Privacy</h1>
       </div>
 
       <section className="panel-card boundary-hero hoh-hero-grid">
@@ -138,9 +133,6 @@ export function DataPrivacyView({
             </div>
             <div>
               <h2 className="card-title">Local-first data boundary</h2>
-              <p className="card-sub">
-                Your browser session stays on your device. Hosted relay traffic is never stored.
-              </p>
             </div>
           </div>
 
@@ -149,7 +141,7 @@ export function DataPrivacyView({
             ["Stays on device", "Cookies, secrets, profiles, HTML"],
             ["Relay transit", "In-memory pass-through, never stored"],
             ["Cloud sync", "Names, policies, audit metadata"],
-            ["Analytics", "Optional cookieless /api/t counts"],
+            ["Analytics", "Optional usage counts"],
           ].map(([label, value]) => (
             <div className="line-row" key={label}>
               <strong>{label}</strong>
@@ -171,22 +163,7 @@ export function DataPrivacyView({
       </section>
 
       <section className="privacy-grid">
-        <article className="panel-card has-bg-art">
-          <svg className="card-bg-art is-corner" viewBox="0 0 160 110" fill="none" aria-hidden="true">
-            <path
-              d="M24 82 Q 52 54, 78 66 T 136 32"
-              className="stat-art-accent"
-              stroke="currentColor"
-              strokeWidth="1.4"
-            />
-            <path
-              d="M24 94 Q 56 72, 84 80 T 136 56"
-              stroke="currentColor"
-              strokeWidth="1"
-              strokeDasharray="3 4"
-            />
-            <circle cx="136" cy="32" r="3.5" className="stat-art-accent" fill="currentColor" />
-          </svg>
+        <article className="panel-card">
           <div className="switch-header-row">
             <h2 className="card-title">Allow telemetry</h2>
             <button
@@ -203,8 +180,8 @@ export function DataPrivacyView({
           </div>
           <p className="card-sub">
             {mode === "local"
-              ? "Guest Mode is offline. Applies only after pairing a device."
-              : "Cookieless, IP-free events via /api/t. Usage charts stay intact when off."}
+              ? "Applies after you pair a device."
+              : "Optional analytics. Turning them off keeps your usage charts."}
           </p>
           <div className="pill-meta-group privacy-ledger">
             <div className="pill-meta-row">
@@ -217,7 +194,7 @@ export function DataPrivacyView({
             </div>
             <div className="pill-meta-row">
               <span className="badge is-muted">Honors</span>
-              <span>DNT, Sec-GPC, DO_NOT_TRACK=1 &amp; HANSONHUB_TELEMETRY=0</span>
+              <span>DNT, Sec-GPC, and host TELEMETRY=0</span>
             </div>
           </div>
         </article>

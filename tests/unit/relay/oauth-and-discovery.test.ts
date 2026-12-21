@@ -10,6 +10,8 @@ import {
   type RelayWorkerEnv,
 } from "../../../relay/src/node-relay-do";
 import {
+  RELAY_CATALOG_CAPABILITY_HEADER,
+  RELAY_CATALOG_NOTIFY_SSE,
   RELAY_INTERNAL_TIER_HEADER,
   RELAY_OAUTH_CLIENT_ID_HEADER,
   RELAY_OAUTH_CLIENT_NAME_HEADER,
@@ -134,7 +136,8 @@ function createOAuthHarness(options?: {
 /** Auto-resolve the latest forwarded MCP request frame on a fake daemon socket. */
 function respondToLatestFrame(
   doInstance: NodeRelayDO,
-  socket: FakeDurableSocket
+  socket: FakeDurableSocket,
+  result: Record<string, unknown> = { ok: true }
 ): { id: string; method: string; headers: Record<string, string>; bodyBase64: string | null } {
   const raw = socket.sent[socket.sent.length - 1];
   if (!raw) {
@@ -153,7 +156,7 @@ function respondToLatestFrame(
       id: frame.id,
       status: 200,
       headers: { "content-type": "application/json" },
-      bodyBase64: Buffer.from('{"jsonrpc":"2.0","id":1,"result":{"ok":true}}').toString("base64"),
+      bodyBase64: Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 1, result })).toString("base64"),
     })
   );
   return frame;
@@ -430,6 +433,113 @@ describe("OAuth 2.1 dynamic client registration and PKCE token exchange", () => 
 });
 
 describe("Universal /mcp OAuth routing and header spoofing prevention", () => {
+  test("declines optional legacy SSE without resolving a node or authenticating a request", async () => {
+    let verifierCalls = 0;
+    const worker = createRelayWorker({
+      fetchImpl: async () => {
+        verifierCalls += 1;
+        return new Response("unexpected upstream call", { status: 500 });
+      },
+    });
+    const { env } = createOAuthHarness();
+    for (const authorization of [undefined, "Bearer hsn_oauth_stream_fixture"]) {
+      const response = await worker.fetch(new Request("https://relay.hansonhub.dev/mcp", {
+        headers: {
+          Accept: "text/event-stream",
+          "MCP-Protocol-Version": "2025-11-25",
+          "Mcp-Session-Id": "fixture-session",
+          ...(authorization ? { Authorization: authorization } : {}),
+        },
+      }), env);
+      expect(response.status).toBe(405);
+      expect(response.headers.get("allow")).toBe("POST, DELETE");
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(response.headers.get("content-type")).not.toContain("text/event-stream");
+    }
+    expect(verifierCalls).toBe(0);
+  });
+
+  test("opt-in OAuth catalog listener sends only a fixed event after fresh revalidation", async () => {
+    let revoked = false;
+    let verifies = 0;
+    let releases = 0;
+    let revokeDuringRelease = false;
+    const { env, getDO } = createOAuthHarness({
+      supabaseUrl: "https://control.hansonhub.supabase.co",
+      serviceRoleKey: "sb_secret_service_role_test_key_123456",
+    });
+    env.RELAY_CATALOG_NOTIFICATIONS = "1";
+    const worker = createRelayWorker({
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith("/rpc/verify_node_relay_token")) return Response.json({ authorized: true, relay_tier: "pro" });
+        if (url.endsWith("/rpc/verify_oauth_access_token")) {
+          verifies += 1;
+          return Response.json(revoked ? { authorized: false } : {
+            authorized: true, owner_id: "11111111-1111-1111-1111-111111111111", node_id: "fixture",
+            mcp_client_id: "oauth_a1b2c3d4e5f60718", client_name: "Catalog Client", relay_tier: "pro",
+          });
+        }
+        if (url.endsWith("/rpc/reserve_relay_usage")) {
+          return Response.json({ allowed: true, tier: "pro", used: 1, cap: null, nodes_paused: false });
+        }
+        if (url.endsWith("/rpc/release_rejected_relay_usage")) {
+          releases += 1;
+          if (revokeDuringRelease) revoked = true;
+          return Response.json(true);
+        }
+        return new Response("Unexpected", { status: 500 });
+      },
+    });
+    const connect = (capable: boolean) => worker.fetch(new Request(
+      "https://relay.hansonhub.dev/nodes/fixture/connect",
+      { headers: {
+        Upgrade: "websocket",
+        [RELAY_SECRET_HEADER]: "test_node_secret_long_enough_1234567",
+        ...(capable ? { [RELAY_CATALOG_CAPABILITY_HEADER]: "1" } : {}),
+      } }
+    ), env);
+    const listen = () => worker.fetch(new Request("https://relay.hansonhub.dev/mcp", { headers: {
+      Accept: "text/event-stream", "MCP-Protocol-Version": "2025-11-25", "Mcp-Session-Id": "fixture-session",
+      Authorization: "Bearer hsn_oauth_test_1234567890",
+      [RELAY_OAUTH_CLIENT_ID_HEADER]: "spoofed_fixture_id",
+    } }), env);
+    expect((await connect(false)).status).toBe(200);
+    expect((await listen()).status).toBe(405);
+    const node = getDO("fixture");
+    expect(node.serverSockets[0]?.sent).toHaveLength(0);
+    expect((await connect(true)).status).toBe(200);
+    const socket = node.serverSockets[1]!;
+    async function finish(pending: Promise<Response>, payload: string) {
+      const deadline = Date.now() + 500;
+      const expectedLength = socket.sent.length + 1;
+      while (socket.sent.length < expectedLength && Date.now() < deadline) await Bun.sleep(1);
+      const frame = JSON.parse(socket.sent.at(-1)!);
+      expect(frame.method).toBe("GET");
+      expect(frame.headers[RELAY_OAUTH_CLIENT_ID_HEADER]).toBe("oauth_a1b2c3d4e5f60718");
+      node.doInstance.webSocketMessage(socket, JSON.stringify({
+        type: "mcp_response", id: frame.id, status: 200,
+        headers: { "content-type": "text/event-stream" },
+        bodyBase64: Buffer.from(payload).toString("base64"),
+      }));
+      return pending;
+    }
+    const event = await finish(listen(), RELAY_CATALOG_NOTIFY_SSE);
+    expect(event.status).toBe(200);
+    expect(event.headers.has(RELAY_CATALOG_CAPABILITY_HEADER)).toBe(false);
+    expect(await event.text()).toBe(RELAY_CATALOG_NOTIFY_SSE);
+    const invalid = await finish(listen(), "data: private-contents\n\n");
+    expect(invalid.status).toBe(502);
+    expect(await invalid.text()).not.toContain("private-contents");
+    // A revocation during quota release must still bar the final event.
+    revokeDuringRelease = true;
+    const denied = await finish(listen(), RELAY_CATALOG_NOTIFY_SSE);
+    expect(denied.status).toBe(401);
+    expect(await denied.text()).not.toContain("notifications/tools/list_changed");
+    expect(verifies).toBe(6);
+    expect(releases).toBe(4);
+  });
+
   test("returns 401 with RFC 9728 WWW-Authenticate challenge on missing or invalid OAuth Bearer token", async () => {
     let verifyCalls = 0;
     const worker = createRelayWorker({
@@ -580,15 +690,22 @@ describe("Universal /mcp OAuth routing and header spoofing prevention", () => {
           [RELAY_INTERNAL_TIER_HEADER]: "team",
           [RELAY_SECRET_HEADER]: "spoof-secret",
         },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
       }),
       env
     );
     await Bun.sleep(10);
-    const forwardedOAuthFrame = respondToLatestFrame(doEntry.doInstance, socket);
+    const daemonInitialize = {
+      protocolVersion: "2025-11-25",
+      instructions: "Read the live catalog. Use operator takeover last.",
+      serverInfo: { name: "hansonhub", version: "0.1.0" },
+      capabilities: { tools: { listChanged: true } },
+    };
+    const forwardedOAuthFrame = respondToLatestFrame(doEntry.doInstance, socket, daemonInitialize);
     const oauthMcpRes = await oauthMcpPromise;
 
     expect(oauthMcpRes.status).toBe(200);
+    expect(await oauthMcpRes.json()).toEqual({ jsonrpc: "2.0", id: 1, result: daemonInitialize });
     expect(oauthVerifyCalls).toBe(1);
     // Worker -> DO received trusted OAuth identity + verified tier headers.
     expect(doEntry.observedMcpHeaders[0]?.get(RELAY_OAUTH_CLIENT_ID_HEADER)).toBe(

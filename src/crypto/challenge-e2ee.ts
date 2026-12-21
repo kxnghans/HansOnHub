@@ -1,3 +1,5 @@
+import { compactDecrypt } from "jose";
+
 /**
  * Ephemeral per-daemon WebCrypto RSA-OAEP (SHA-256) end-to-end encryption helper.
  * Allows hosted Portal browsers to encrypt typed one-time codes or raw passwords
@@ -76,6 +78,21 @@ export class ChallengeE2eeBox {
   public async getPublicKeyJwk(): Promise<JsonWebKey> {
     const { publicJwk } = await this.ensureKeyPair();
     return publicJwk;
+  }
+
+  /** Only the dedicated one-time vault enrollment uses this labeled JWE path. */
+  public async decryptVaultSetup(sealed: string): Promise<string | null> {
+    try {
+      const { privateKey } = await this.ensureKeyPair();
+      const result = await compactDecrypt(sealed, privateKey, {
+        keyManagementAlgorithms: ["RSA-OAEP-256"],
+        contentEncryptionAlgorithms: ["A256GCM"],
+      });
+      if (result.protectedHeader.typ !== "hansonhub-vault-setup-v1" || result.plaintext.length > 16000) return null;
+      return new TextDecoder("utf-8", { fatal: true }).decode(result.plaintext);
+    } catch {
+      return null;
+    }
   }
 
   /** Decrypt an RSA-OAEP base64url envelope locally inside the daemon; returns null on tamper/failure. */

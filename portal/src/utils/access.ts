@@ -41,6 +41,30 @@ export function clientOverridesFor(c: Controls, id: string, now = Date.now()) {
       .map((g) => "grant:" + g.profileId),
   ];
 }
+export type ClientOverrideKey = "advanced" | "disabled" | "write";
+
+export function clientOverrideIsSet(controls: Controls, clientId: string, key: ClientOverrideKey): boolean {
+  if (key === "advanced") return controls.advanced.includes(clientId);
+  const entry = controls.clients?.[clientId];
+  return key === "disabled" ? entry?.disabled === true : entry?.write === false;
+}
+
+export function changeClientOverride(controls: Controls, clientId: string, key: ClientOverrideKey, enabled: boolean) {
+  if (!enabled) return restore(controls, { id: clientId, name: "", revokedAt: null }, key);
+  const next = structuredClone(controls);
+  if (key === "advanced") {
+    if (!next.advanced.includes(clientId)) next.advanced.push(clientId);
+  } else {
+    const entries = (next.clients ??= {});
+    const entry = (entries[clientId] ??= {});
+    if (key === "disabled") {
+      delete entry.enabled;
+      entry.disabled = true;
+    } else entry.write = false;
+  }
+  return next;
+}
+
 export function restore(c: Controls, client?: PortalClient, key?: string) {
   const next = structuredClone(c);
   if (!client) {
@@ -49,7 +73,10 @@ export function restore(c: Controls, client?: PortalClient, key?: string) {
   } else {
     const overrides = next.clients?.[client.id];
     if (overrides) {
-      if (!key || key === "disabled") delete overrides.disabled;
+      if (!key || key === "disabled") {
+        delete overrides.disabled;
+        delete overrides.enabled;
+      }
       if (!key || key === "write") delete overrides.write;
       if (!Object.keys(overrides).length) delete next.clients?.[client.id];
     }

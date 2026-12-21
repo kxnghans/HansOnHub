@@ -39,6 +39,7 @@ export interface PortalDetectedVault {
   state?: PortalVaultHealthState;
   configured?: boolean;
   mappedCount?: number;
+  verification?: "verified" | "locked" | "disconnected" | "unverified";
   custom?: boolean;
   setupHint?: string;
 }
@@ -48,6 +49,7 @@ export interface PortalVaultKeySummary {
   key: string;
   folder?: string;
   boundOrigins: string[];
+  canBind?: true;
 }
 
 export interface PortalUpdateSummary {
@@ -246,6 +248,7 @@ export type PortalLiveChallenge =
       domain: string;
       accounts: PortalVaultItemChoice[];
       multiSelect?: boolean;
+      rememberOrigin?: string;
     })
   | (PortalLiveChallengeBase & {
       kind: "secret_insert";
@@ -286,6 +289,8 @@ export type PortalLiveChallenge =
       nodeName: string;
       browserName: string;
       profileName: string;
+      promptText?: string;
+      operation?: string;
     });
 
 export interface ChallengeResponsePayload {
@@ -295,6 +300,7 @@ export interface ChallengeResponsePayload {
   encryptedCode?: string;
   selectedIds?: string[];
   selectedId?: string;
+  rememberAccount?: boolean;
 }
 
 export interface PortalPolicyProposal {
@@ -408,6 +414,7 @@ export type TakeoverInputEvent =
   | { type: "key"; key: string; code?: string; modifiers?: number };
 
 export interface TakeoverCallInput {
+  handoffId?: string;
   nodeId?: string;
   origin?: string;
   pending?: string | null;
@@ -429,7 +436,18 @@ export type TakeoverCallResult =
     }
   | void;
 
+export interface PortalVaultPluginProposal {
+  id: string;
+  clientId: string;
+  profileId: string;
+  origin: string;
+  adapterId: string;
+  expiresAt: string;
+}
+
 export interface PortalAdapter {
+  listVaultPluginProposals?(): Promise<PortalVaultPluginProposal[]>;
+  decideVaultPluginProposal?(id: string, decision: "approve" | "deny"): Promise<void>;
   readControls?(node:string):Promise<ControlState | null>;
   saveControls?(node:string,state:ControlState):Promise<unknown>;
   takeover?(
@@ -446,7 +464,40 @@ export interface PortalAdapter {
     payload: ChallengeResponsePayload,
     nodeId?: string,
   ): Promise<void>;
+  createVaultSetupTicket?(purpose: "connect" | "bind"): Promise<unknown>;
+  sendVaultSetupEnvelope?(nodeId: string, sealed: string): Promise<Record<string, unknown>>;
+  pairCliDevice?(input: {
+    port: number;
+    state: string;
+    nodeId: string;
+    name: string;
+    platform: string;
+  }): Promise<{ nodeId: string }>;
   listVaultKeys?(): Promise<PortalVaultKeySummary[]>;
+  bindVaultKey?(input: {
+    profileId: string;
+    origin: string;
+    vault: string;
+    key: string;
+    kind?: "secret" | "login";
+    username?: string;
+    label?: string;
+  }): Promise<{ bound: true; created: boolean }>;
+  configureInfisicalCli?(input: {
+    projectId: string;
+    environment: string;
+    folder?: string;
+  }): Promise<{ configured: true; folder: string }>;
+  configureInfisicalApi?(input: {
+    apiUrl?: string;
+    projectId: string;
+    environment: string;
+    folder?: string;
+    authMode: "token" | "universal_auth";
+    token?: string;
+    clientId?: string;
+    clientSecret?: string;
+  }): Promise<{ configured: true; authMode: "token" | "universal_auth"; folder: string }>;
   readonly mode: PortalMode;
   loadSnapshot(options?: { force?: boolean }): Promise<PortalSnapshot>;
   listPresets(): Promise<readonly CompanionPreset[]>;

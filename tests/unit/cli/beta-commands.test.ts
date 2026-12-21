@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { parseCliArgs } from "../../../src/cli/args";
 import { runCliCommand } from "../../../src/cli/commands";
+import { HansonAdminClient } from "../../../src/cli/client";
+import { runInit } from "../../../src/cli/init";
 import { buildServicePlan, encodeServiceDefinition, installOsService } from "../../../src/cli/service";
 import { checkForUpdates, compareSemver, formatUpdateResult } from "../../../src/cli/update";
 import {
@@ -318,6 +320,61 @@ describe("hansonhub init --auto", () => {
   });
 });
 
+describe("first-run local vault setup", () => {
+  test.skipIf(process.platform === "win32")("detects without execution, skips unattended, and scaffolds only the selected provider", async () => {
+    const homeDir = createTempDir("hanson-init-vault-");
+    const bin = createTempDir("hanson-init-vault-bin-");
+    const marker = path.join(bin, "executed");
+    for (const name of ["infisical", "op", "bw", "keepassxc-cli"]) {
+      fs.writeFileSync(path.join(bin, name), `#!/bin/sh
+touch "${marker}"
+`, { mode: 0o700 });
+    }
+    const oldPath = process.env.PATH;
+    process.env.PATH = bin + path.delimiter + (oldPath ?? "");
+    try {
+      const store = new FakeStateStore();
+      const policy = new FakePolicyEvaluator(store);
+      const daemon = new DaemonServer({ homeDir, host: "127.0.0.1", port: 0, store,
+        policy, browser: new FakeBrowserRuntime(store, policy), env: { HANSONHUB_KEYCHAIN_MODE: "file" } });
+      await daemon.start();
+      activeDaemons.push(daemon);
+      const opened: string[] = [];
+      const configPath = path.join(homeDir, "credential-providers.json");
+      const options = { homeDir, userHome: homeDir, port: daemon.port, env: {}, openDashboard: true,
+        ensureDaemon: async () => false,
+        openBrowser: (url: string) => opened.push(url),
+        client: new HansonAdminClient({ homeDir, baseUrl: `http://127.0.0.1:${daemon.port}` }) };
+      const unattended = await runInit({ ...options, auto: true, chooseVault: async () => {
+        throw new Error("must not prompt in auto mode");
+      } });
+      expect(unattended.vaults?.filter(({ installed }) => installed)).toHaveLength(4);
+      expect(fs.existsSync(configPath)).toBe(false);
+
+      const chosen = await runInit({ ...options, auto: false, chooseVault: async (choices) => {
+        expect(choices.map(({ id }) => id)).toEqual(["1password", "bitwarden", "infisical", "keepassxc", "infisical-direct"]);
+        return 2;
+      } });
+      const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+      expect(Object.keys(config.providers)).toEqual(["bitwarden"]);
+      expect(config.logins).toEqual([]);
+      expect(chosen.vaults?.find(({ id }) => id === "bitwarden")?.verification).toBe("unverified");
+      expect(chosen.vaultSetup?.url).toContain("?vaultSetup=bitwarden#account");
+      expect(chosen.vaultSetup?.url).not.toContain("token");
+      expect(opened.at(-1)).toContain("vaultSetup=bitwarden");
+
+      const direct = await runInit({ ...options, auto: false, chooseVault: async (choices) => choices.length });
+      expect(direct.vaultSetup?.selected).toBe("infisical-direct");
+      expect(direct.vaultSetup?.scaffolded).toBe(false);
+      expect(JSON.parse(fs.readFileSync(configPath, "utf8"))).toEqual(config);
+      expect(fs.existsSync(marker)).toBe(false);
+    } finally {
+      if (oldPath === undefined) delete process.env.PATH;
+      else process.env.PATH = oldPath;
+    }
+  });
+});
+
 describe("hansonhub service --dry-run across win32, darwin, and linux", () => {
   test("generates OS-native service definitions without touching OS service managers on --dry-run", async () => {
     const homeDir = createTempDir("hanson-service-home-");
@@ -345,19 +402,19 @@ describe("hansonhub service --dry-run across win32, darwin, and linux", () => {
     const win = await checkPlatform("win32");
     expect(win.dryRun).toBe(true);
     expect(win.plan.manager).toBe("windows_task_scheduler");
-    expect(win.plan.serviceName).toBe("HansOnHubDaemon");
+    expect(win.plan.serviceName).toMatch(/^HansOnHubDaemon-[0-9a-f]{16}$/);
     expect(win.plan.content).toContain("<LogonTrigger>");
 
     const mac = await checkPlatform("darwin");
     expect(mac.dryRun).toBe(true);
     expect(mac.plan.manager).toBe("launchd");
-    expect(mac.plan.serviceName).toBe("com.hansonhub.daemon");
+    expect(mac.plan.serviceName).toMatch(/^com\.hansonhub\.daemon-[0-9a-f]{16}$/);
     expect(mac.plan.content).toContain("<string>Aqua</string>");
 
     const linux = await checkPlatform("linux");
     expect(linux.dryRun).toBe(true);
     expect(linux.plan.manager).toBe("systemd_user");
-    expect(linux.plan.serviceName).toBe("hansonhub.service");
+    expect(linux.plan.serviceName).toMatch(/^hansonhub-[0-9a-f]{16}\.service$/);
     expect(linux.plan.content).toContain("MemoryHigh=250M");
 
     // Verify dry-run never created definition files.
@@ -400,8 +457,7 @@ describe("hansonhub service --dry-run across win32, darwin, and linux", () => {
       spawnImpl: mockSpawn,
     });
     expect(winResult.installed).toBe(true);
-    expect(spawnCalls).toHaveLength(1);
-    expect(spawnCalls[0]?.cmd).toBe("schtasks");
+    expect(spawnCalls.map(({ cmd, args }) => [cmd, args[0]])).toEqual([["schtasks.exe", "/Query"], ["schtasks", "/Create"], ["schtasks", "/Run"]]);
 
     const writtenBytes = fs.readFileSync(winResult.plan.definitionPath);
     expect(writtenBytes[0]).toBe(0xff);

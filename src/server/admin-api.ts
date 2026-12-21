@@ -1,8 +1,17 @@
+import type { VaultSetupEnrollment } from "./vault-setup";
+import { PolicyEvaluator } from "../core/policy";
+import { allowedVaultPluginScope, clearVaultPluginRequests, decideVaultPluginProposal, listVaultPluginProposals, VaultPluginIdSchema } from "../browser/vault-plugin-proposals";
 import { discoverLocalProfiles } from "../browser/profile-discovery";
 import {loginSite} from "../browser/local-login";
 import { controlsSchema } from "../contracts/controls";
 import { TakeoverInputEventSchema } from "../browser/takeover-session";
-import { inspectVaultHealth, listVaultKeyNamesForPortal } from "../browser/credential-provider";
+import {
+  bindScopedInfisicalKey,
+  configureInfisicalApiProvider,
+  configureInfisicalCliScope,
+  inspectVaultHealth,
+  listVaultKeyNamesForPortal,
+} from "../browser/credential-provider";
 import { ProfileLifecycleGate, takeoverOptionsSchema, validateTakeoverOrigin } from "./takeover-guard.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -55,6 +64,7 @@ import {
   errorResponse,
   formatLoopbackBaseUrl,
   isAllowedExactOriginHeader,
+  isAllowedLoopbackHostHeader,
   isAllowedSecFetchSiteHeader,
   jsonResponse,
   parseCookieValue,
@@ -92,6 +102,7 @@ const PolicyProposalDecisionInputSchema = z.object({
 export interface AdminApiOptions {
   homeDir: string;
   version: string;
+  instanceId?: string;
   getHost: () => string;
   getPort: () => number;
   getStartedAt: () => string;
@@ -102,6 +113,8 @@ export interface AdminApiOptions {
   browser: IBrowserRuntime;
   getCloudSyncStatus?: () => DaemonStatusResponse["cloudSync"];
   getRelayStatus?: () => RelayStatusSummary;
+  vaultSetupEnrollment?: VaultSetupEnrollment;
+  getVaultHealth?: () => DetectedVaultSummary[];
   getKeepAwakeStatus?: () => KeepAwakeStatusSummary;
   getUpdateStatus?: () => DaemonUpdateStatus | null;
   lifecycleGate?: ProfileLifecycleGate;
@@ -160,6 +173,10 @@ const JSON_MUTATION_ROUTES = new Set([
   "PATCH /api/privacy/settings",
   "PATCH /api/hub-controls",
   "POST /api/privacy/reset",
+  "POST /api/vaults/bindings",
+  "POST /api/vaults/setup-ticket",
+  "POST /api/vaults/infisical-api",
+  "POST /api/vaults/infisical-cli",
 ]);
 
 /**
@@ -230,6 +247,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
     store,
     browser,
     getRelayStatus,
+    getVaultHealth,
     getCloudSyncStatus,
     getKeepAwakeStatus,
     getUpdateStatus,
@@ -240,6 +258,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
   } = options;
 
   const lifecycleGate = providedLifecycleGate ?? new ProfileLifecycleGate();
+  const vaultPluginPolicy = new PolicyEvaluator(store);
 
   // The CLI header carries the persistent admin token; the browser cookie carries only the
   // per-daemon session secret, so another service on a loopback port that receives the
@@ -287,7 +306,11 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
     try {
       // Minimal unauthenticated liveness check for CLI startup probing.
       if (pathname === "/api/health" && method === "GET") {
-        return jsonResponse({ ok: true, service: "hansonhub" });
+        return jsonResponse({
+          ok: true,
+          service: "hansonhub",
+          ...(options.instanceId ? { instanceId: options.instanceId } : {}),
+        });
       }
 
       // Guard all mutating requests against cross-origin and cross-port loopback CSRF.
@@ -403,7 +426,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const port = getPort();
 
         const settings = store.getSettings();
-        const detectedVaults: DetectedVaultSummary[] = inspectVaultHealth(homeDir);
+        const detectedVaults: DetectedVaultSummary[] = getVaultHealth?.() ?? inspectVaultHealth(homeDir);
         const status: DaemonStatusResponse & { onboarding: OnboardingConfigResponse } = {
           ok: true,
           version,
@@ -617,7 +640,9 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             let initialFrame: unknown;
             let targetId: string | undefined;
             if (actionName === "takeover") {
-              await browser.takeOver(profileId, !!input.confirm, origin, { remote: !!input.remote });
+              await browser.takeOver(profileId, !!input.confirm, origin, {
+                remote: !!input.remote, handoffId: input.handoffId,
+              });
               if (!input.remote && !origin) targetId = await browser.getTakeoverTargetId?.(profileId);
               if (input.remote && browser.getTakeoverFrame) {
                 initialFrame = (await browser.getTakeoverFrame(profileId)) ?? null;
@@ -632,6 +657,9 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             return jsonResponse({
               profileId,
               paused: store.recovery?.state(profileId).paused ?? (actionName === "takeover"),
+              ...(actionName === "takeover" && input.handoffId
+                ? { origin: store.recovery?.state(profileId).origin, pending: store.recovery?.state(profileId).pending }
+                : {}),
               ...(targetId ? { targetId } : {}),
               ...(initialFrame !== undefined ? { frame: initialFrame } : {}),
             });
@@ -1265,9 +1293,92 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         return jsonResponse({ ...screenshot, screenshot }, 200);
       }
 
+      if (pathname === "/api/vaults/setup-ticket" && method === "POST") {
+        if (url.protocol !== "http:" || Number(url.port || "80") !== getPort() ||
+            !isAllowedLoopbackHostHeader(url.host) || !options.vaultSetupEnrollment ||
+            getRelayStatus?.().state !== "connected") {
+          throw new HansonError("FORBIDDEN", "Generate a setup code on the paired device while its Relay is connected.");
+        }
+        const input = parseInput(z.object({ purpose: z.enum(["connect", "bind"]) }).strict(), await readJsonBody(request));
+        return jsonResponse(await options.vaultSetupEnrollment.issue(input.purpose), 201);
+      }
+
       if (pathname === "/api/vaults/keys" && method === "GET") {
         const keys = await listVaultKeyNamesForPortal(homeDir);
         return jsonResponse({ keys }, 200);
+      }
+
+      if (pathname === "/api/vaults/bindings" && method === "POST") {
+        if (url.protocol !== "http:" || Number(url.port || "80") !== getPort() ||
+            !isAllowedLoopbackHostHeader(url.host)) {
+          throw new HansonError("FORBIDDEN", "Vault bindings must be configured from the local dashboard.");
+        }
+        const input = parseInput(z.object({
+          profileId: SafeIdentifierSchema,
+          origin: z.string().max(320),
+          vault: z.string().max(120),
+          key: z.string().max(128),
+          kind: z.enum(["secret", "login"]).optional(),
+          username: z.string().trim().min(1).max(160).optional(),
+          label: z.string().trim().min(1).max(120).optional(),
+        }).strict(), await readJsonBody(request));
+        const assertEligible = () => {
+          const profile = store.getProfile(input.profileId);
+          if (!profile) throw new HansonError("PROFILE_NOT_FOUND", "Select an existing profile.");
+          if (profile.isProtected) throw new HansonError("FORBIDDEN", "Bindings cannot be added to a protected profile.");
+        };
+        assertEligible();
+        const result = await bindScopedInfisicalKey(homeDir, input, undefined, assertEligible);
+        if (result.created) store.appendAudit({
+          profileId: input.profileId,
+          action: "admin.vault.binding.add",
+          decision: "allow",
+          reasonCode: "OK",
+        });
+        return jsonResponse(result, result.created ? 201 : 200);
+      }
+
+      if (pathname === "/api/vaults/infisical-cli" && method === "POST") {
+        if (url.protocol !== "http:" || Number(url.port || "80") !== getPort() ||
+            !isAllowedLoopbackHostHeader(url.host)) {
+          throw new HansonError("FORBIDDEN", "Infisical CLI scope must be configured from the local dashboard.");
+        }
+        const input = parseInput(z.object({
+          projectId: z.string().uuid(),
+          environment: z.string().regex(/^[a-z0-9-]+$/).max(64),
+          folder: z.string().startsWith("/").max(128).optional(),
+        }).strict(), await readJsonBody(request));
+        const result = configureInfisicalCliScope(homeDir, input);
+        store.appendAudit({
+          action: "admin.vault.infisical_cli.configure",
+          decision: "allow",
+          reasonCode: "OK",
+        });
+        return jsonResponse(result, 200);
+      }
+
+      if (pathname === "/api/vaults/infisical-api" && method === "POST") {
+        if (url.protocol !== "http:" || Number(url.port || "80") !== getPort() ||
+            !isAllowedLoopbackHostHeader(url.host)) {
+          throw new HansonError("FORBIDDEN", "Infisical Direct API must be configured from the local dashboard.");
+        }
+        const input = parseInput(z.object({
+          apiUrl: z.string().url().max(256).optional(),
+          projectId: z.string().uuid(),
+          environment: z.string().regex(/^[a-z0-9-]+$/).max(64),
+          folder: z.string().startsWith("/").max(128).optional(),
+          authMode: z.enum(["token", "universal_auth"]).default("token"),
+          token: z.string().max(4096).optional(),
+          clientId: z.string().max(512).optional(),
+          clientSecret: z.string().max(4096).optional(),
+        }).strict(), await readJsonBody(request));
+        const result = configureInfisicalApiProvider(homeDir, input);
+        store.appendAudit({
+          action: "admin.vault.infisical_api.configure",
+          decision: "allow",
+          reasonCode: "OK",
+        });
+        return jsonResponse(result, 200);
       }
 
       if (pathname === "/api/challenges" && method === "GET") {
@@ -1286,6 +1397,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           action: typeof body.action === "string" ? body.action : (typeof body.decision === "string" ? body.decision : undefined),
           code: typeof body.code === "string" ? body.code : undefined,
           encryptedCode: typeof body.encryptedCode === "string" ? body.encryptedCode : undefined,
+          rememberAccount: body.rememberAccount === true,
           accountHandle:
             typeof body.accountHandle === "string"
               ? body.accountHandle
@@ -1455,6 +1567,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
 
           browser.clearBlockedOrigins?.();
           store.resetGuestData();
+          clearVaultPluginRequests(homeDir);
           onKeepAwakeChange?.();
           return jsonResponse({ ok: true, reset: true });
         });
@@ -1559,6 +1672,23 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           reasonCode: decision === "approved" ? "PROPOSAL_APPROVED" : "PROPOSAL_DENIED",
         });
         return jsonResponse({ proposal });
+      }
+
+      // These transient local plugin decisions are never copied to Cloud or passed through Relay.
+      if (pathname === "/api/vaults/plugin-proposals" && method === "GET") {
+        return jsonResponse({ proposals: listVaultPluginProposals(homeDir,
+          (scope) => allowedVaultPluginScope(store, vaultPluginPolicy, scope)) });
+      }
+      const vaultPluginDecision = /^\/api\/vaults\/plugin-proposals\/([^/]+)\/(approve|deny)$/.exec(pathname);
+      if (vaultPluginDecision && method === "POST") {
+        const id = parseInput(VaultPluginIdSchema, safeDecodePathParam(vaultPluginDecision[1], "adapter request"));
+        const approve = vaultPluginDecision[2] === "approve";
+        const proposal = decideVaultPluginProposal(homeDir, id, approve,
+          (scope) => allowedVaultPluginScope(store, vaultPluginPolicy, scope));
+        store.appendAudit({ clientId: proposal.clientId, profileId: proposal.profileId,
+          origin: proposal.origin, action: "admin.vault_plugin.decision",
+          decision: approve ? "allow" : "deny", reasonCode: approve ? "LOCAL_ADAPTER_APPROVED" : "LOCAL_ADAPTER_DENIED" });
+        return jsonResponse({ ok: true });
       }
 
       // --- Out-of-Band `request_setting_change` Proposals ---

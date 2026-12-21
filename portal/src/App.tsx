@@ -20,6 +20,8 @@ import type {
   ThemeMode,
 } from "./types";
 import { formatAuthError, formatPortalError } from "./utils/errors";
+import { initPortalHaptics } from "./utils/haptics";
+import { initPortalMotion } from "./utils/motion";
 import { deriveWildcardBaseOrigin } from "./utils/origin-scope";
 import {
   getActiveHubClients,
@@ -37,8 +39,15 @@ import {
   type WorkspaceJumpTarget,
 } from "./utils/workspace";
 import { BurgerMenu } from "./components/BurgerMenu";
+import { CliPairingModal } from "./components/CliPairingModal";
 import { PortalIcon } from "./components/Icons";
 import { ConnectClientModal } from "./components/Modals";
+import {
+  clearPendingCliPairing,
+  loadPendingCliPairing,
+  type CliPairingParams,
+} from "./utils/cli-pairing";
+import { parseTakeoverFocus } from "./utils/takeover-target";
 import { PortalHeader } from "./components/PortalHeader";
 import { PortalSearchModal } from "./components/PortalSearchModal";
 import type { SiteCustomizePayload } from "./components/ProfilePolicies";
@@ -186,7 +195,20 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
   const [authError, setAuthError] = useState<string | null>(null);
   const [signingIn, setSigningIn] = useState(false);
   const [setupWizardOpen, setSetupWizardOpen] = useState(false);
+  const [cliPairing, setCliPairing] = useState<CliPairingParams | null>(() =>
+    adapter.mode === "cloud" ? loadPendingCliPairing() : null
+  );
   const wizardCheckedAccountRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    initPortalHaptics();
+  }, []);
+
+  useEffect(() => {
+    if (loading || snapshot.auth.requiresSignIn) return;
+    const mainEl = document.querySelector<HTMLElement>(".portal-main");
+    return initPortalMotion(mainEl);
+  }, [activePage, loading, snapshot.auth.requiresSignIn, snapshot.profiles.length, snapshot.nodes.length]);
 
   const markSetupWizardSeen = useCallback((accountId: string | null) => {
     if (!accountId) return;
@@ -238,6 +260,16 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     setResolvedSettings({});
     setResolvedBlocked({});
   }, []);
+
+  const clearConfirmedNotifications = useCallback(() => {
+    if (!snapshot.status.connected) return;
+    setResolvedProposals((prev) => Object.fromEntries(Object.entries(prev).filter(([id, entry]) =>
+      entry.state !== "saved" || snapshot.proposals.some((item) => item.id === id && item.status === "pending")
+    )));
+    setResolvedSettings((prev) => Object.fromEntries(Object.entries(prev).filter(([id, entry]) =>
+      entry.state !== "saved" || snapshot.settingProposals.some((item) => item.id === id && item.status === "pending")
+    )));
+  }, [snapshot.status.connected, snapshot.proposals, snapshot.settingProposals]);
 
   const setTransientSaved = useCallback((badgeKey: string) => {
     const existing = savedBadgeTimersRef.current.get(badgeKey);
@@ -329,6 +361,7 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     device?: string;
     client?: string;
     takeover?: string;
+    takeoverHandoffId?: string;
   }>({});
   const selectPage = useCallback(
     (page: PortalPage) => {
@@ -617,12 +650,15 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     const focus = url.searchParams.get("focus");
     if (focus === null) return;
     if (focus.startsWith("takeover:") || focus.startsWith("controls:")) {
-      const id = focus.slice(focus.indexOf(":") + 1);
-      if (focus.startsWith("controls:") || snapshot.profiles.some((p) => p.id === id)) {
+      const takeover = parseTakeoverFocus(focus);
+      if (focus.startsWith("controls:") || (takeover && snapshot.profiles.some((p) =>
+        p.id === takeover.profileId && (!takeover.nodeId || p.nodeId === takeover.nodeId)))) {
         url.searchParams.delete("focus");
         window.history.replaceState(window.history.state, "", url);
         selectPage("workspace");
-        setTarget(focus.startsWith("takeover:") ? { takeover: id } : { section: "scope" });
+        setTarget(takeover
+          ? { takeover: takeover.profileId, device: takeover.nodeId, takeoverHandoffId: takeover.handoffId }
+          : { section: "scope" });
         return;
       }
     }
@@ -1394,14 +1430,13 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
                 resolvedSettings={resolvedSettings}
                 resolvedBlocked={resolvedBlocked}
                 decidingApprovals={decidingApprovals}
-                onClearResolved={clearResolvedPending}
+                onClearResolved={clearConfirmedNotifications}
                 onSelectSiteMode={handleSelectSiteMode}
                 onCustomizeSite={handleCustomizeSite}
                 onDecideProposalTier={handleDecideProposalTier}
                 onDecideSettingProposal={handleDecideSettingProposal}
                 onDecideBlockedOrigin={handleDecideBlockedOrigin}
                 onDecideApproval={handleDecideApproval}
-                onTogglePause={handleTogglePause}
                 onOpenAddSite={(profileKey) => setAddSite({ key: profileKey })}
                 onCreateLocalProfile={
                   adapter.createProfile
@@ -1605,7 +1640,24 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
         }
       />
 
-      {setupWizardOpen && !connectModalOpen && (
+      {cliPairing && adapter.mode === "cloud" && adapter.pairCliDevice && !snapshot.auth.requiresSignIn && (
+        <CliPairingModal
+          params={cliPairing}
+          onPair={async (input) => {
+            const res = await adapter.pairCliDevice!(input);
+            clearPendingCliPairing();
+            await refresh(true);
+            showToast({ message: `Paired ${res.nodeId}`, tone: "good" });
+            return res;
+          }}
+          onClose={() => {
+            clearPendingCliPairing();
+            setCliPairing(null);
+          }}
+        />
+      )}
+
+      {setupWizardOpen && !connectModalOpen && !cliPairing && (
         <SetupWizardModal
           adapter={adapter}
           snapshot={snapshot}

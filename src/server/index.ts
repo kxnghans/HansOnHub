@@ -6,7 +6,9 @@ export {
 } from "./daemon.ts";
 export { createMcpServerForClient, type McpToolsOptions } from "./mcp-tools.ts";
 export {
+  startStdioBridgeToDaemon,
   startStdioMcpServer,
+  type StdioBridgeHandle,
   type StdioMcpServerHandle,
   type StdioMcpServerOptions,
 } from "./mcp-stdio.ts";

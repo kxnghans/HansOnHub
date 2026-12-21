@@ -1,5 +1,4 @@
-import { locationOf } from "../utils/access";
-import { billingPresentation } from "../utils/billing";
+import { billingPresentation, planAllowanceMetrics } from "../utils/billing";
 import { PlanLockup } from "../components/PlanLockup";
 import { useState } from "react";
 import { RELAY_MAX, RELAY_PLAN_SPECS, WAITLIST_TIERS } from "../data/catalog";
@@ -81,9 +80,15 @@ export function UsageBillingView({
       } : undefined}
     />
   );
-  const { hasActiveSubscription, hasHostedEntitlement, isTrial, isPaused: isPausedSub, isCanceling } = billing;
+  const { hasActiveSubscription, isTrial, isPaused: isPausedSub, isCanceling } = billing;
 
-  const relayDevices = nodes.filter((n) => locationOf(n.transport) === "Relay").length;
+  const allowances = (
+    <div className="plan-allowance-grid">
+      {planAllowanceMetrics(status, nodes).map(({ label, value }) => (
+        <div key={label}><span>{label}</span><strong>{value}</strong></div>
+      ))}
+    </div>
+  );
   const callsUsed = status.monthlyCallsUsed ?? 0;
   const callCap = status.monthlyCallCap;
   const hasMonthlyCap = typeof callCap === "number" && Number.isFinite(callCap) && callCap > 0;
@@ -198,10 +203,7 @@ export function UsageBillingView({
           </div>
 
           {quota}
-          <div className="plan-allowance-grid">
-            <div><span>Devices</span><strong>{relayDevices} / {status.maxActiveNodes ?? RELAY_MAX}</strong></div>
-            <div><span>Profiles per device</span><strong>{status.maxProfilesPerNode ?? 20} max</strong></div>
-          </div>
+          {allowances}
         </section>
       ) : (
         <section className="panel-card plan-hero hoh-hero-grid">
@@ -224,10 +226,7 @@ export function UsageBillingView({
           </div>
           {quota}
 
-          <div className="plan-allowance-grid">
-            <div><span>Devices</span><strong>{relayDevices} / {status.maxActiveNodes ?? (hasHostedEntitlement ? RELAY_MAX : 1)}</strong></div>
-            <div><span>Profiles per device</span><strong>{status.maxProfilesPerNode ?? (hasHostedEntitlement ? 20 : 2)} max</strong></div>
-          </div>
+          {allowances}
         </section>
       )}
 
@@ -261,10 +260,13 @@ export function UsageBillingView({
                   </span>
                 </span>
                 {planPrice && <span className="plan-price">{planPrice}</span>}
-                <PortalIcon name="chevronDown" />
+                <PortalIcon
+                  name="chevronDown"
+                  className={expanded === id ? "disclosure-caret is-open" : "disclosure-caret"}
+                />
               </button>
               {expanded === id && (
-                <>
+                <div className="plan-expand-body">
                   <dl className="plan-specs" aria-label={(tier?.name ?? "HansOn Relay") + " plan details"}>
                     {specs.map(({ label, value }) => (
                       <div className="line-row" key={label}>
@@ -301,7 +303,7 @@ export function UsageBillingView({
                       </>
                     )
                   )}
-                </>
+                </div>
               )}
             </article>
           );

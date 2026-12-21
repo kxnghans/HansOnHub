@@ -108,7 +108,7 @@ export function CancelPauseModal({ onClose, subscription, onManageSubscription }
                       Relay access ends <strong>{date(subscription.currentPeriodEnd)}</strong>
                     </div>
                     <div className="line-row">
-                      After Relay ends <strong>Free Starter</strong>
+                      After Relay ends <strong>HansOnHub Free</strong>
                     </div>
                   </>
                 ) : (

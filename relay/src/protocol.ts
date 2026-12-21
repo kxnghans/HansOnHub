@@ -63,7 +63,19 @@ const HEADER_CONTROL_CHAR_PATTERN = /[\r\n\0]/;
 const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const BASE64_ENCODE_CHUNK_BYTES = 32 * 1024;
 
-export const ALLOWED_MCP_METHODS = new Set<string>(["POST", "DELETE"]);
+export const ALLOWED_MCP_METHODS = new Set<string>(["POST", "DELETE", "GET"]);
+export const RELAY_CATALOG_CAPABILITY_HEADER = "x-hansonhub-catalog-listen";
+export const RELAY_CATALOG_NOTIFY_SSE = 'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n';
+export const RELAY_CATALOG_IDLE_SSE = "retry: 2000\n: catalog unchanged\n\n";
+const CATALOG_PROTOCOLS = new Set(["2025-03-26", "2025-06-18", "2025-11-25"]);
+
+export function isCatalogListen(headers: Headers): boolean {
+  const session = headers.get("mcp-session-id")?.trim() ?? "";
+  return /^[A-Za-z0-9_-]{1,128}$/.test(session) &&
+    headers.get("accept")?.split(",").some((value) => value.trim() === "text/event-stream") === true &&
+    !headers.has("last-event-id") &&
+    CATALOG_PROTOCOLS.has(headers.get("mcp-protocol-version") ?? "2025-03-26");
+}
 
 export const FORWARDED_REQUEST_HEADERS = new Set<string>([
   "authorization",
@@ -92,7 +104,7 @@ export const SECURITY_RESPONSE_HEADERS: Readonly<Record<string, string>> = {
   "X-Frame-Options": "DENY",
 };
 
-export type RelayMcpMethod = "POST" | "DELETE";
+export type RelayMcpMethod = "POST" | "DELETE" | "GET";
 
 export interface RelayMcpRequestFrame {
   type: "mcp_request";
@@ -131,6 +143,7 @@ export const ALLOWED_TAKEOVER_ACTIONS = new Set<string>([
   "challenges_list",
   "challenge_respond",
   "challenge_cancel",
+  "vault_setup",
 ]);
 
 export type RelayTakeoverAction =
@@ -143,7 +156,8 @@ export type RelayTakeoverAction =
   | "review_screenshot"
   | "challenges_list"
   | "challenge_respond"
-  | "challenge_cancel";
+  | "challenge_cancel"
+  | "vault_setup";
 
 export function isAllowedTakeoverAction(value: unknown): value is RelayTakeoverAction {
   return typeof value === "string" && ALLOWED_TAKEOVER_ACTIONS.has(value);

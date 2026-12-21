@@ -47,7 +47,7 @@ hansonhub login
 hansonhub up
 ```
 
-Then add `https://relay.hansonhub.dev/mcp` as an OAuth MCP server in T3 Code. Approve the consent screen on `https://hansonhub.dev/oauth` and select your node.
+Then follow the [T3 Code row in the remote client setup guide](remote-client-setup.md#choose-your-client) to add the public Relay URL. Review the consent screen on `https://hansonhub.dev/oauth` and select your node.
 
 ## 3. Grant your first site
 

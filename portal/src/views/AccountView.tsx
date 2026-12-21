@@ -1,5 +1,8 @@
+import { VaultRemoteSetup } from "../components/VaultRemoteSetup";
 import { CommandSetupActions } from "../components/CommandSetupActions";
+import { InfisicalApiForm } from "../components/InfisicalApiForm";
 import { LocalProfiles } from "../components/LocalProfiles";
+import { VaultBindingForm } from "../components/VaultBindingForm";
 import { useRestoreAction } from "../components/useRestoreAction";
 import { useEffect, useState } from "react";
 import { LAUNCH_COMMAND } from "../data/catalog";
@@ -17,6 +20,7 @@ import { ByoTunnelPanel } from "../components/Modals";
 import type { Navigate, PortalProfile, PortalAdapter } from "../types";
 import { Connections } from "../components/Connections";
 import { PlanLockup } from "../components/PlanLockup";
+import { setVaultAccess, vaultPresentation } from "../utils/vault-presentation";
 import { getActiveHubClients } from "../utils/workspace";
 
 interface AccountViewProps {
@@ -48,14 +52,15 @@ interface LocalVaultEntry {
   name: string;
   subtitle: string;
   enabled: boolean;
+  explicitlyEnabled?: boolean;
   custom?: boolean;
 }
 
 const DEFAULT_VAULTS: ReadonlyArray<LocalVaultEntry> = [
-  { id: "infisical", kind: "infisical", name: "Infisical", subtitle: "Self-hosted or Cloud CLI", enabled: true },
-  { id: "1password", kind: "1password", name: "1Password", subtitle: "op CLI biometric unlock", enabled: false },
-  { id: "bitwarden", kind: "bitwarden", name: "Bitwarden", subtitle: "bw CLI local session", enabled: false },
-  { id: "keepassxc", kind: "keepassxc", name: "KeePassXC", subtitle: "keepassxc-cli local database", enabled: false },
+  { id: "infisical", kind: "infisical", name: "Infisical", subtitle: "Scoped secret access", enabled: true },
+  { id: "1password", kind: "1password", name: "1Password", subtitle: "Biometric unlock", enabled: true },
+  { id: "bitwarden", kind: "bitwarden", name: "Bitwarden", subtitle: "Local session", enabled: true },
+  { id: "keepassxc", kind: "keepassxc", name: "KeePassXC", subtitle: "Local database", enabled: true },
 ];
 
 function mergeVaultsFromControls(saved?: VaultProviderEntry[]): LocalVaultEntry[] {
@@ -63,7 +68,7 @@ function mergeVaultsFromControls(saved?: VaultProviderEntry[]): LocalVaultEntry[
   const byId = new Map(saved.map((entry) => [entry.id, entry]));
   const merged: LocalVaultEntry[] = DEFAULT_VAULTS.map((def) => {
     const match = byId.get(def.id);
-    return match ? { ...def, enabled: Boolean(match.enabled) } : def;
+    return match ? { ...def, enabled: match.enabled, explicitlyEnabled: match.enabled } : def;
   });
   for (const entry of saved) {
     if (!DEFAULT_VAULTS.some((def) => def.id === entry.id)) {
@@ -72,21 +77,13 @@ function mergeVaultsFromControls(saved?: VaultProviderEntry[]): LocalVaultEntry[
         kind: entry.kind,
         name: entry.label || entry.id,
         subtitle: entry.kind === "mcp" ? "Local MCP vault" : "Custom CLI vault",
-        enabled: Boolean(entry.enabled),
+        enabled: entry.enabled,
+        explicitlyEnabled: entry.enabled,
         custom: true,
       });
     }
   }
   return merged;
-}
-
-function toControlVaultEntries(list: LocalVaultEntry[]): VaultProviderEntry[] {
-  return list.map((item) => ({
-    id: item.id,
-    kind: item.kind,
-    label: item.name.slice(0, 80),
-    enabled: item.enabled,
-  }));
 }
 
 export function AccountView({
@@ -123,91 +120,95 @@ export function AccountView({
   const [savingVaults, setSavingVaults] = useState(false);
   const [vaultKeys, setVaultKeys] = useState<PortalVaultKeySummary[]>([]);
   const [vaultKeysLoaded, setVaultKeysLoaded] = useState(false);
-  const [otherSessionsSignedOut, setOtherSessionsSignedOut] = useState(false);
+  const [openVault, setOpenVault] = useState<string | null>(() => {
+    if (mode !== "local") return null;
+    const setup = new URLSearchParams(window.location.search).get("vaultSetup");
+    if (setup === "infisical-direct") return "infisical";
+    return DEFAULT_VAULTS.some(({ id }) => id === setup) ? setup : null;
+  });
+  useEffect(() => {
+    if (mode !== "local") return;
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has("vaultSetup")) return;
+    url.searchParams.delete("vaultSetup");
+    window.history.replaceState(window.history.state, "", url);
+    const id = window.requestAnimationFrame(() => {
+      const section = document.getElementById("vaults");
+      section?.scrollIntoView({ block: "start" });
+      section?.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(id);
+  }, [mode]);
+  const [verifyingVault, setVerifyingVault] = useState(false);
+  const actions = useRestoreAction(adapter, nodes);
 
   const customDetectedVaults = (status.detectedVaults ?? []).filter((entry) => entry.custom);
 
-  const loadVaultKeysOnce = () => {
-    if (vaultKeysLoaded || !adapter.listVaultKeys) return;
+  const loadVaultKeys = (force = false) => {
+    if ((!force && vaultKeysLoaded) || !adapter.listVaultKeys || mode !== "local") return;
     setVaultKeysLoaded(true);
     void adapter.listVaultKeys().then((rows) => setVaultKeys(rows)).catch(() => {});
   };
 
-  const nodeIdsKey = nodes.map((n) => n.id).join(",");
-
+  // Device-side provider verification is only reported by the local adapter.
+  // Do not apply unverified provider changes to every hosted device.
+  const localNodeId = mode === "local" && nodes.length === 1 ? nodes[0]?.id : undefined;
   useEffect(() => {
     let active = true;
-    if (!nodeIdsKey || !adapter.readControls) return;
-    const ids = nodeIdsKey.split(",").filter(Boolean);
-    void Promise.all(
-      ids.map(async (nodeId) => {
-        const state = await adapter.readControls?.(nodeId);
-        return [
-          nodeId,
-          state ?? {
-            revision: 0,
-            controls: { hub: {}, node: {}, profiles: {}, advanced: [], grants: [] },
-          },
-        ] as const;
-      }),
-    )
-      .then((rows) => {
-        if (!active) return;
-        const map = Object.fromEntries(rows);
-        setControlStates(map);
-        const primary = rows[0]?.[1];
-        if (primary) {
-          setVaults(mergeVaultsFromControls(primary.controls.vaults));
-        }
-      })
-      .catch(() => {
-        // Keep defaults if device controls are temporarily unavailable.
-      });
-    return () => {
-      active = false;
-    };
-  }, [nodeIdsKey, adapter]);
+    setControlStates({});
+    if (!localNodeId || !adapter.readControls) return;
+    void adapter.readControls(localNodeId).then((current) => {
+      if (!active || !current) return;
+      setControlStates({ [localNodeId]: current });
+      setVaults(mergeVaultsFromControls(current.controls.vaults));
+    }).catch(() => {
+      if (active) setVaultError("Could not verify device settings.");
+    });
+    return () => { active = false; };
+  }, [localNodeId, adapter]);
 
-  const persistVaults = (next: LocalVaultEntry[]) => {
-    if (!adapter.saveControls || !Object.keys(controlStates).length) {
-      setVaultError("Wait for device settings to load, then try again.");
-      return;
-    }
+  const changeVaultAccess = async (id: string, enabled: boolean) => {
+    if (!localNodeId || !adapter.readControls || !adapter.saveControls) return;
     setVaultError("");
-    setVaults(next);
-    const entries = toControlVaultEntries(next);
-    const targetIds = Object.keys(controlStates);
     setSavingVaults(true);
-    void Promise.all(
-      targetIds.map(async (nodeId) => {
-        const current = controlStates[nodeId] ?? {
-          revision: 0,
-          controls: { hub: {}, node: {}, profiles: {}, advanced: [], grants: [] },
-        };
-        const updated: ControlState = {
-          ...current,
-          controls: {
-            ...current.controls,
-            vaults: entries,
-          },
-        };
-        await adapter.saveControls?.(nodeId, updated);
-        return [nodeId, { ...updated, revision: updated.revision + 1 }] as const;
-      }),
-    )
-      .then((rows) => {
-        setControlStates((prev) => ({ ...prev, ...Object.fromEntries(rows) }));
-      })
-      .catch(() => {
-        setVaults(vaults);
-        setVaultError("Some devices could not save the vault settings. Refresh before retrying.");
-      })
-      .finally(() => {
-        setSavingVaults(false);
+    try {
+      const current = await adapter.readControls(localNodeId);
+      if (!current) throw new Error("Device settings unavailable");
+      const selected = mergeVaultsFromControls(current.controls.vaults).find((entry) => entry.id === id);
+      if (!selected) throw new Error("Provider not found");
+      const next = setVaultAccess(
+        current.controls.vaults,
+        { id: selected.id, kind: selected.kind, label: selected.name.slice(0, 80) },
+        enabled,
+      );
+      await adapter.saveControls(localNodeId, {
+        ...current,
+        controls: { ...current.controls, vaults: next },
       });
+      const confirmed = await adapter.readControls(localNodeId);
+      if (!confirmed || confirmed.controls.vaults?.find((entry) => entry.id === id)?.enabled !== enabled) {
+        throw new Error("Change not confirmed");
+      }
+      actions.rememberControls(localNodeId, confirmed);
+      setControlStates({ [localNodeId]: confirmed });
+      setVaults(mergeVaultsFromControls(confirmed.controls.vaults));
+    } catch {
+      setVaultError("Couldn't confirm the vault change. Check device settings before retrying.");
+    } finally {
+      setSavingVaults(false);
+    }
   };
-  const toggleVault = (id: string) => {
-    persistVaults(vaults.map((v) => (v.id === id ? { ...v, enabled: !v.enabled } : v)));
+
+  const verifyVault = async () => {
+    setVaultError("");
+    setVerifyingVault(true);
+    try {
+      await refresh();
+    } catch {
+      setVaultError("Couldn't verify the vault. Check the device and try again.");
+    } finally {
+      setVerifyingVault(false);
+    }
   };
 
   useEffect(() => {
@@ -215,7 +216,6 @@ export function AccountView({
     setUsername(account.username);
   }, [account.displayName, account.username]);
 
-  const actions = useRestoreAction(adapter, nodes);
   const activeClients = getActiveHubClients(clients);
   const workspaceHandle = username.trim().replace(/^@+/, "") || account.email?.split("@")[0] || "personal";
 
@@ -360,8 +360,7 @@ export function AccountView({
       </section>
 
       {mode === "cloud" && (
-        <section className="account-grid">
-          <article className="panel-card">
+        <section className="panel-card">
             <div className="card-head-inline">
               <div>
                 <h2 className="card-title">Sign-in &amp; Password</h2>
@@ -372,32 +371,38 @@ export function AccountView({
             <div className="provider-list">
               <div className="provider-row">
                 <div className="provider-label">
-                  <PortalIcon name="google" size={16} />
+                  <span className="icon-bay" aria-hidden="true">
+                    <PortalIcon name="google" size={16} />
+                  </span>
                   <span>Google</span>
                 </div>
                 <span className={account.providers.includes("google") ? "badge is-good" : "badge is-muted"}>
-                  {account.providers.includes("google") ? "Connected" : "Not linked"}
+                  {account.providers.includes("google") ? "Connected" : "OAuth sign-in"}
                 </span>
               </div>
 
               <div className="provider-row">
                 <div className="provider-label">
-                  <PortalIcon name="github" size={16} />
+                  <span className="icon-bay" aria-hidden="true">
+                    <PortalIcon name="github" size={16} />
+                  </span>
                   <span>GitHub</span>
                 </div>
                 <span className={account.providers.includes("github") ? "badge is-good" : "badge is-muted"}>
-                  {account.providers.includes("github") ? "Connected" : "Not linked"}
+                  {account.providers.includes("github") ? "Connected" : "OAuth sign-in"}
                 </span>
               </div>
 
               <div className="provider-divider" role="separator" />
               <div className="provider-row">
                 <div className="provider-label">
-                  <PortalIcon name="lock" size={16} />
+                  <span className="icon-bay" aria-hidden="true">
+                    <PortalIcon name="lock" size={16} />
+                  </span>
                   <span>Password</span>
                 </div>
                 <span className={account.hasPassword ? "badge is-good" : "badge is-muted"}>
-                  {account.hasPassword ? "Enabled" : "OAuth only"}
+                  {account.hasPassword ? "Enabled" : "Optional for CLI"}
                 </span>
               </div>
             </div>
@@ -451,48 +456,18 @@ export function AccountView({
                 </div>
               </form>
             )}
-            <div className="session-footer-line">
-              <span>{otherSessionsSignedOut ? "1 portal session active" : "2 portal sessions active"}</span>
-              <span aria-hidden="true">·</span>
-              <button type="button" className="link-action" disabled={busy || otherSessionsSignedOut} onClick={() => setOtherSessionsSignedOut(true)}>
-                {otherSessionsSignedOut ? "Other sessions signed out" : "Sign out other sessions"}
-              </button>
-              {onSignOut && (<><span aria-hidden="true">·</span><button type="button" className="link-action" disabled={busy} onClick={onSignOut}>Sign out</button></>)}
-            </div>
-          </article>
-
-          <article className="panel-card">
-            <div className="card-head-inline">
-              <div>
-                <h2 className="card-title">Team &amp; Workspace</h2>
-                <p className="card-sub mono">@{workspaceHandle}</p>
+            {onSignOut && (
+              <div className="session-footer-line">
+                <button type="button" className="link-action" disabled={busy} onClick={onSignOut}>Sign out</button>
               </div>
-            </div>
-
-            <div className="workspace-row">
-              <div className="workspace-identity">
-                <span className="icon-bay" aria-hidden="true">
-                  <PortalIcon name="users" size={16} />
-                </span>
-                <div>
-                  <strong>{displayName.trim() || `@${workspaceHandle}`} Workspace</strong>
-                  <span className="card-sub">Current workspace</span>
-                </div>
-              </div>
-            </div>
-            <div className="line-row">
-              <button className="link-action" onClick={() => navigate("billing", "teams")}>
-                See Teams plan ›
-              </button>
-            </div>
-          </article>
+            )}
         </section>
       )}
       <section className="panel-card" id="vaults" tabIndex={-1}>
         <div className="card-head-inline">
           <div>
-            <h2 className="card-title">Local Password Vault</h2>
-            <p className="card-sub">Fills credentials locally before remote takeover. Multiple vaults can stay enabled.</p>
+            <h2 className="card-title">Password Vaults</h2>
+            <p className="card-sub">Credentials stay on the device.</p>
           </div>
           <span className="icon-bay" aria-hidden="true"><PortalIcon name="key" size={16} /></span>
         </div>
@@ -500,57 +475,88 @@ export function AccountView({
         <div className="vault-list" role="list">
           {vaults.map((vault) => {
             const detectedEntry = status.detectedVaults?.find((entry) => entry.id === vault.id);
-            const hasDetection = detectedEntry !== undefined;
-            const healthState = detectedEntry?.state;
-            const mappedCount = detectedEntry?.mappedCount ?? 0;
-            const badgeClass = hasDetection
-              ? healthState === "ready" || (!healthState && detectedEntry.installed)
-                ? vault.enabled
-                  ? "badge is-good"
-                  : "badge is-muted"
-                : healthState === "locked" || healthState === "needs_setup"
-                  ? "badge is-warn"
-                  : vault.enabled && !detectedEntry.installed
-                    ? "badge is-warn"
-                    : "badge is-muted"
-              : "badge is-muted";
-            const badgeText = hasDetection
-              ? healthState === "ready"
-                ? mappedCount > 0
-                  ? `Ready (${mappedCount})`
-                  : vault.enabled
-                    ? "Ready · On"
-                    : "Ready"
-                : healthState === "locked"
-                  ? "Locked"
-                  : healthState === "needs_setup"
-                    ? "Needs setup"
-                    : healthState === "not_installed" || !detectedEntry.installed
-                      ? "Not installed"
-                      : vault.enabled
-                        ? "Ready · On"
-                        : "Ready"
-              : vault.enabled
-                ? "Allowed · Not verified"
-                : "Off";
+            const deviceVerified = Boolean(localNodeId && controlStates[localNodeId]);
+            const { ready, connected, action, badge } = vaultPresentation(deviceVerified, vault.enabled, detectedEntry, vault.explicitlyEnabled === true);
+            const detailId = "vault-detail-" + vault.id;
             return (
-              <div key={vault.id} className="vault-row" role="listitem">
+              <div key={vault.id} role="listitem">
+                <div className="vault-row">
                 <div className="vault-identity">
                   <span className="icon-bay" aria-hidden="true"><PortalIcon name={vault.custom ? "terminal" : "key"} size={16} /></span>
                   <div className="vault-copy"><strong>{vault.name}</strong><small>{vault.subtitle}</small></div>
                 </div>
                 <div className="vault-actions">
-                  <span className={badgeClass} title={detectedEntry?.setupHint}>{badgeText}</span>
-                  <button type="button" role="switch" aria-checked={vault.enabled} aria-label={`Toggle ${vault.name} vault`} className={vault.enabled ? "toggle-switch is-on" : "toggle-switch"} disabled={busy || savingVaults} onClick={() => toggleVault(vault.id)}><span className="toggle-thumb" /></button>
+                  {badge && <span className={connected ? "badge is-good" : "badge is-warn"}>{badge}</span>}
+                  <button
+                    type="button"
+                    className="btn-secondary btn-sm"
+                    aria-expanded={openVault === vault.id}
+                    aria-controls={detailId}
+                    aria-label={action + " " + vault.name}
+                    onClick={() => {
+                      const nextOpen = openVault === vault.id ? null : vault.id;
+                      setOpenVault(nextOpen);
+                      if (nextOpen === "infisical") loadVaultKeys(true);
+                    }}
+                  >{action}</button>
+                </div>
+                </div>
+                <div id={detailId} hidden={openVault !== vault.id} className={openVault === vault.id ? "vault-detail-panel" : undefined}>
+                  <div className="vault-custom-form vault-copy">
+                    <small>{mode === "cloud"
+                      ? vault.id === "infisical"
+                        ? "On the device running HansOnHub, open Guest Console → Account & Devices → Password Vaults (or run hansonhub vault status) to configure Infisical and bind sites, or verify a one-time setup code from that device below."
+                        : "Set up and verify this provider in the local Guest Console or via hansonhub vault status on its device."
+                      : !deviceVerified
+                        ? "Device settings are unavailable. Reconnect the local daemon first."
+                        : detectedEntry?.state === "locked"
+                          ? "Unlock the provider on this device, then verify again."
+                          : !ready
+                            ? "Set up the provider and its site bindings on this device, then verify again."
+                            : "Site bindings are managed on this device."}</small>
+                    {mode === "local" && (
+                      <div className="row-actions">
+                        {!ready && (
+                          <button type="button" className="btn-secondary btn-sm" disabled={busy || verifyingVault} onClick={() => void verifyVault()}>
+                            {verifyingVault ? "Checking…" : "Verify now"}
+                          </button>
+                        )}
+                        {deviceVerified && (ready || vault.explicitlyEnabled || (vault.enabled && detectedEntry?.configured)) && (
+                          <button type="button" className="btn-secondary btn-sm" disabled={busy || savingVaults} onClick={() => void changeVaultAccess(vault.id, !vault.enabled)}>
+                            {vault.enabled ? "Disconnect access" : "Enable local access"}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {mode === "local" && vault.id === "infisical" && adapter.configureInfisicalApi && (
+                      <InfisicalApiForm
+                        configure={(input) => adapter.configureInfisicalApi!(input)}
+                        configureCli={adapter.configureInfisicalCli}
+                        onConfigured={() => {
+                          void verifyVault();
+                          loadVaultKeys(true);
+                        }}
+                      />
+                    )}
+                    {mode === "local" && vault.id === "infisical" && localNodeId && adapter.bindVaultKey && (
+                      <VaultBindingForm
+                        keys={vaultKeys}
+                        profiles={profiles.filter((profile) => profile.nodeId === localNodeId)}
+                        bind={(input) => adapter.bindVaultKey!(input)}
+                        onBound={() => loadVaultKeys(true)}
+                      />
+                    )}
+                  </div>
                 </div>
               </div>
             );
           })}
         </div>
+        <VaultRemoteSetup adapter={adapter} devices={nodes} profiles={profiles} />
         <details
           className="vault-custom-disclosure"
           onToggle={(e) => {
-            if (e.currentTarget.open) loadVaultKeysOnce();
+            if (e.currentTarget.open) loadVaultKeys(true);
           }}
         >
           <summary className="vault-row">

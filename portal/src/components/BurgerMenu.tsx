@@ -195,11 +195,11 @@ export function BurgerMenu({
                   {isFreeCloud ? (
                     <>
                       <span>{callsLeft.toLocaleString()} / {callCap.toLocaleString()} relay calls left</span>
-                      <span className="burger-quota-cta">Upgrade</span>
+                      <span className="burger-quota-cta">View plan</span>
                     </>
                   ) : (
                     <>
-                      <span>HansOn Relay · Active</span>
+                      <span>Plan &amp; usage</span>
                       <span className="burger-quota-cta">Manage</span>
                     </>
                   )}

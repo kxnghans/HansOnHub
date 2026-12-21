@@ -219,7 +219,7 @@ export function handleProtectedResourceMetadata(method: string, origin: string):
 }
 
 /** Serve RFC 8414 OAuth 2.0 Authorization Server Metadata with public CORS. */
-export function handleAuthorizationServerMetadata(method: string, origin: string): Response {
+export function handleAuthorizationServerMetadata(method: string, origin: string, authorizationEndpoint?: string): Response {
   if (method === "OPTIONS") {
     return oauthPreflightResponse("GET, OPTIONS");
   }
@@ -238,7 +238,7 @@ export function handleAuthorizationServerMetadata(method: string, origin: string
   return oauthJsonResponse(
     {
       issuer: origin,
-      authorization_endpoint: OAUTH_AUTHORIZATION_ENDPOINT,
+      authorization_endpoint: authorizationEndpoint?.trim() || OAUTH_AUTHORIZATION_ENDPOINT,
       token_endpoint: `${origin}/oauth/token`,
       registration_endpoint: `${origin}/oauth/register`,
       response_types_supported: ["code"],
@@ -797,7 +797,7 @@ function parseVerifyOAuthTokenPayload(
  * `verify_oauth_access_token` with a bounded 60s / 500-entry positive-only cache.
  */
 export function createOAuthTokenVerifier(config: OAuthRuntimeConfig): {
-  verify(bearerToken: string, env: RelayWorkerEnv): Promise<VerifyOAuthTokenResult>;
+  verify(bearerToken: string, env: RelayWorkerEnv, fresh?: boolean): Promise<VerifyOAuthTokenResult>;
   clear(): void;
 } {
   const tokenCache = new Map<string, CachedOAuthToken>();
@@ -839,7 +839,7 @@ export function createOAuthTokenVerifier(config: OAuthRuntimeConfig): {
       tokenCache.clear();
     },
 
-    async verify(bearerToken: string, env: RelayWorkerEnv): Promise<VerifyOAuthTokenResult> {
+    async verify(bearerToken: string, env: RelayWorkerEnv, fresh = false): Promise<VerifyOAuthTokenResult> {
       const trimmedToken = bearerToken.trim();
       if (trimmedToken.length === 0) {
         return { ok: false, status: 401 };
@@ -856,7 +856,7 @@ export function createOAuthTokenVerifier(config: OAuthRuntimeConfig): {
       }
 
       const tokenHash = await sha256Hex(trimmedToken);
-      const cached = getCachedToken(tokenHash, config.now());
+      const cached = fresh ? null : getCachedToken(tokenHash, config.now());
       if (cached) {
         return { ok: true, token: cached };
       }
@@ -893,6 +893,7 @@ export function createOAuthTokenVerifier(config: OAuthRuntimeConfig): {
       }
 
       if (!parsed.authorized) {
+        tokenCache.delete(tokenHash);
         return { ok: false, status: 401 };
       }
 

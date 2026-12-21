@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import type { CloudEnvKey, PortalMode, PortalNode, PortalPage, PortalStatusSummary } from "../types";
+import { computePortalStatusBadge } from "../utils/portal-status";
 import { BrandLogo } from "./BrandLogo";
 import { PortalIcon } from "./Icons";
 import { SegmentedControl } from "./SegmentedControl";
@@ -29,29 +30,6 @@ const NAV_ITEMS: ReadonlyArray<{ id: PortalPage; label: string }> = [
   { id: "privacy", label: "Data & Privacy" },
 ];
 
-/* Derive a calm connection tone and tooltip for the compact status dot inside the Portal/Local label. */
-function computeStatusBadge(mode: PortalMode, status: PortalStatusSummary, nodes: PortalNode[]) {
-  if (status.paused) {
-    return { tone: "warn" as const, label: "Paused" };
-  }
-  if (mode === "local") {
-    return status.connected
-      ? { tone: "good" as const, label: "Online" }
-      : { tone: "muted" as const, label: "Offline" };
-  }
-  const onlineCount = nodes.filter((node) => node.status === "online").length;
-  if (onlineCount > 0) {
-    return {
-      tone: "good" as const,
-      label: onlineCount === 1 ? "1 device online" : `${onlineCount} devices online`,
-    };
-  }
-  if (nodes.length === 0) {
-    return { tone: "muted" as const, label: "No device paired" };
-  }
-  return { tone: "warn" as const, label: "Paired devices offline" };
-}
-
 export function PortalHeader({
   mode,
   env,
@@ -69,8 +47,7 @@ export function PortalHeader({
   drawerOpen,
   onToggleDrawer,
 }: PortalHeaderProps) {
-  const badge = computeStatusBadge(mode, status, nodes);
-  const showStatusDot = !requiresSignIn;
+  const badge = computePortalStatusBadge(mode, status, nodes, requiresSignIn);
 
   return (
     <header className="portal-header">
@@ -104,10 +81,11 @@ export function PortalHeader({
                 type="button"
                 className={`surface-switch-item is-active is-${badge.tone}`}
                 aria-current="page"
-                title={showStatusDot ? `Control Portal (${badge.label})` : "Control Portal"}
+                title={`Control Portal (${badge.label})`}
+                aria-label={`Control Portal, ${badge.label}`}
                 onClick={onBrandClick}
               >
-                {showStatusDot && <span className="status-dot" aria-hidden="true" />}
+                <span className="status-dot" aria-hidden="true" />
                 <span>Portal</span>
               </button>
             </div>
@@ -117,7 +95,7 @@ export function PortalHeader({
               title={badge.label}
               aria-label={badge.label}
             >
-              {showStatusDot && <span className="status-dot" aria-hidden="true" />}
+              <span className="status-dot" aria-hidden="true" />
               <span>Local</span>
             </span>
           )}

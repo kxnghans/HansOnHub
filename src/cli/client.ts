@@ -37,6 +37,7 @@ const KNOWN_ERROR_CODES = new Set<HansonErrorCode>([
   "APPROVAL_REQUIRED",
   "APPROVAL_INVALID",
   "TAB_OWNERSHIP_VIOLATION",
+  "BLOCKED_BY_OVERLAY",
   "PROFILE_NOT_FOUND",
   "PROFILE_ALREADY_EXISTS",
   "CLIENT_NOT_FOUND",
@@ -51,6 +52,7 @@ export interface HealthResponse {
   ok: boolean;
   service: string;
   version?: string;
+  instanceId?: string;
 }
 
 export interface DaemonStatusApiResponse extends DaemonStatusResponse {

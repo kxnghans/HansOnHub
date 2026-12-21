@@ -334,7 +334,7 @@ describe("Trusted relay OAuth client handling (zero-trust default-deny)", () => 
           id: 1,
           method: "initialize",
           params: {
-            protocolVersion: "2025-06-18",
+            protocolVersion: "2025-11-25",
             capabilities: {},
             clientInfo: { name: "claude", version: "1.0.0" },
           },
@@ -356,6 +356,8 @@ describe("Trusted relay OAuth client handling (zero-trust default-deny)", () => 
     const otherId = "oauth_other_client_99";
     const responseFrame = await relayCall(frame);
     expect(responseFrame.status).toBe(200);
+    const initialized = JSON.parse(Buffer.from(responseFrame.bodyBase64!, "base64").toString());
+    expect(initialized.result.protocolVersion).toBe("2025-11-25");
     expect(store.getClient(clientId)?.name).toBe("Claude OAuth");
     expect(store.listPolicies({ clientId })).toHaveLength(0);
     const otherInit = await relayCall({
@@ -370,18 +372,25 @@ describe("Trusted relay OAuth client handling (zero-trust default-deny)", () => 
     expect(otherSessionId).toBeTruthy();
 
     let sequence = 0;
-    const list = (id: string, session: string) => relayCall({
+    const request = (
+      id: string,
+      session: string,
+      method: string,
+      params: Record<string, unknown>
+    ) => relayCall({
       ...frame,
-      id: `tools-list-${++sequence}`,
+      id: `catalog-check-${++sequence}`,
       headers: {
         ...frame.headers,
         [RELAY_OAUTH_CLIENT_ID_HEADER]: id,
         "mcp-session-id": session,
+        "mcp-protocol-version": "2025-11-25",
       },
       bodyBase64: Buffer.from(JSON.stringify({
-        jsonrpc: "2.0", id: sequence, method: "tools/list", params: {},
+        jsonrpc: "2.0", id: sequence, method, params,
       })).toString("base64"),
     });
+    const list = (id: string, session: string) => request(id, session, "tools/list", {});
     const getCatalog = (res: RelayMcpResponseFrame) => {
       expect(res.status).toBe(200);
       const body = Buffer.from(res.bodyBase64, "base64").toString();
@@ -398,23 +407,67 @@ describe("Trusted relay OAuth client handling (zero-trust default-deny)", () => 
     const before = initial._meta[revisionKey];
     expect(before).toMatch(/^[0-9a-f]{64}$/);
     expect(getCatalog(await list(clientId, sessionId!))._meta[revisionKey]).toBe(before);
+    const listen = (id: string, session: string, version = "2025-11-25") =>
+      relayCall({
+        ...frame,
+        id: `catalog-listener-${++sequence}`,
+        method: "GET",
+        headers: {
+          accept: "text/event-stream",
+          [RELAY_OAUTH_CLIENT_ID_HEADER]: id,
+          "mcp-session-id": session,
+          "mcp-protocol-version": version,
+        },
+        bodyBase64: null,
+      });
+    expect((await listen(otherId, sessionId!)).status).toBe(403);
+    expect((await listen(clientId, sessionId!, "2025-06-18")).status).toBe(405);
+    const pendingListen = listen(clientId, sessionId!);
     const controls = store.controls.read();
     store.controls.save(controls.revision, { ...controls.controls, advanced: [clientId] });
+    const notification = await pendingListen;
+    expect(notification.status).toBe(200);
+    expect(Buffer.from(notification.bodyBase64, "base64").toString())
+      .toBe('event: message\ndata: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n');
+    // Replacing only the relay WebSocket preserves the authenticated daemon
+    // session. Refresh an unacknowledged change on the next eligible listener.
+    const beforeReconnect = activeSocket;
+    (beforeReconnect as ServerWebSocket<{ nodeId: string }> | null)?.close(1012, "test relay restart");
+    await waitUntil(() => activeSocket !== null && activeSocket !== beforeReconnect);
+    const reconnectNotice = await listen(clientId, sessionId!);
+    expect(reconnectNotice.status).toBe(200);
+    expect(Buffer.from(reconnectNotice.bodyBase64, "base64").toString()).toBe(
+      'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n'
+    );
     const updated = getCatalog(await list(clientId, sessionId!));
     expect(updated._meta[revisionKey]).not.toBe(before);
     expect(updated.tools.map((tool) => tool.name)).toContain("node_diagnostics");
     expect(getCatalog(await list(otherId, otherSessionId!))._meta[revisionKey]).toBe(before);
+    // A fresh list acknowledges the revision. After another transient socket
+    // reconnect, only a genuinely new change should wake the listener.
+    const afterAcknowledgement = activeSocket;
+    (afterAcknowledgement as ServerWebSocket<{ nodeId: string }> | null)?.close(1012, "another relay restart");
+    await waitUntil(() => activeSocket !== null && activeSocket !== afterAcknowledgement);
+    const postAckListen = listen(clientId, sessionId!);
+    const winner = await Promise.race([postAckListen.then(() => "notification"), Bun.sleep(50).then(() => "waiting")]);
+    expect(winner).toBe("waiting");
     const activeControls = store.controls.read();
     store.controls.save(activeControls.revision, { ...activeControls.controls, advanced: [] });
+    expect((await postAckListen).status).toBe(200);
     expect(getCatalog(await list(clientId, sessionId!))._meta[revisionKey]).toBe(before);
 
     const wrongSession = await list(otherId, sessionId!);
     expect(wrongSession.status).toBe(403);
     expect(Buffer.from(wrongSession.bodyBase64, "base64").toString()).not.toContain(revisionKey);
     expect(store.revokeClient(clientId)).toBe(true);
+    expect((await listen(clientId, sessionId!)).status).toBe(401);
     const revoked = await list(clientId, sessionId!);
     expect(revoked.status).toBe(401);
     expect(Buffer.from(revoked.bodyBase64, "base64").toString()).not.toContain(revisionKey);
+    const revokedCachedCall = await request(clientId, sessionId!, "tools/call", {
+      name: "list_profiles", arguments: {},
+    });
+    expect(revokedCachedCall.status).toBe(401);
     expect(getCatalog(await list(otherId, otherSessionId!))._meta[revisionKey]).toBe(before);
   });
 });

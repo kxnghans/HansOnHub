@@ -13,6 +13,9 @@ type CanonicalControlKey =
   | "submitAndDelete"
   | "allowAgentsToAddSites"
   | "agentSecretsSignIn"
+  | "systemManagement"
+  | "securityConfig"
+  | "internalPages"
   | "runInBackground";
 
 export const labels: Record<CanonicalControlKey, string> = {
@@ -22,8 +25,11 @@ export const labels: Record<CanonicalControlKey, string> = {
   write: "Write",
   files: "Files",
   submitAndDelete: "Submit & delete",
-  allowAgentsToAddSites: "Allow agents to add sites",
-  agentSecretsSignIn: "Agent secrets & sign-in",
+  allowAgentsToAddSites: "Add sites",
+  agentSecretsSignIn: "Secrets & sign-in",
+  systemManagement: "System management",
+  securityConfig: "Security config",
+  internalPages: "Internal browser pages",
   runInBackground: "Run in background",
 };
 
@@ -36,6 +42,9 @@ export const activeControlKeys: ReadonlyArray<CanonicalControlKey> = [
   "submitAndDelete",
   "allowAgentsToAddSites",
   "agentSecretsSignIn",
+  "systemManagement",
+  "securityConfig",
+  "internalPages",
   "runInBackground",
 ];
 
@@ -75,7 +84,13 @@ function formatControlChange(key: CanonicalControlKey, resolved: ResolvedControl
   if (key === "runInBackground") {
     return `${labels[key]} ${formatRunInBackgroundLabel(resolved.runInBackground)}`;
   }
-  if (key === "agentSecretsSignIn" || key === "autoLaunchBrowser") {
+  if (
+    key === "agentSecretsSignIn" ||
+    key === "autoLaunchBrowser" ||
+    key === "systemManagement" ||
+    key === "securityConfig" ||
+    key === "internalPages"
+  ) {
     return `${labels[key]} ${formatTriStateLabel(resolved[key])}`;
   }
   return `${labels[key]} ${resolved[key] ? "on" : "off"}`;
@@ -109,8 +124,13 @@ export function ControlImpact({
             const target = (state.controls.profiles[p.id] ??= {});
             if (k === "runInBackground") {
               target.runInBackground = old.runInBackground;
-            } else if (k === "agentSecretsSignIn") {
-              target.agentSecretsSignIn = old.agentSecretsSignIn;
+            } else if (
+              k === "agentSecretsSignIn" ||
+              k === "systemManagement" ||
+              k === "securityConfig" ||
+              k === "internalPages"
+            ) {
+              target[k] = old[k];
             } else if (k === "autoLaunchBrowser") {
               target.autoLaunchBrowser = old.autoLaunchBrowser;
               target.autoLaunch = old.autoLaunch;
@@ -162,6 +182,9 @@ export function ControlImpact({
                   ))}
                 {before && resolveControls(before).keepAwake !== resolveControls(state.controls).keepAwake && (
                   <p>Keep awake &middot; {formatAwakeLabel(resolveControls(state.controls).keepAwake)}</p>
+                )}
+                {before && resolveControls(before).autoUpdate !== resolveControls(state.controls).autoUpdate && (
+                  <p>Auto-update &middot; {resolveControls(state.controls).autoUpdate ? "On" : "Off"}</p>
                 )}
                 {before && JSON.stringify(before.grants) !== JSON.stringify(state.controls.grants) && (
                   <p>{grantText}</p>

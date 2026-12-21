@@ -299,6 +299,10 @@ describe("CLI reliability, token rotate, BYO tunnels, profile attach/clear-cooki
     expect(plan.content).toContain("<LogonTrigger>");
     expect(plan.content).toContain("<UserId>LAPTOP\\kobby&amp;test</UserId>");
     expect(plan.content).toContain("<Hidden>true</Hidden>");
+    expect(plan.content).toContain("<LogonType>InteractiveToken</LogonType>");
+    expect(plan.content).toContain("<RunLevel>LeastPrivilege</RunLevel>");
+    expect(plan.content).not.toContain("<RestartOnFailure>");
+    expect(plan.launcherContent).toContain("__service-supervise");
     expect(plan.content).toContain("<Command>wscript.exe</Command>");
     expect(plan.content).toContain("//B //Nologo");
     expect(plan.launcherPath).toBe(path.join(homeDir, "service", "HansOnHubDaemon.vbs"));
@@ -315,6 +319,7 @@ describe("CLI reliability, token rotate, BYO tunnels, profile attach/clear-cooki
     });
     expect(macPlan.content).toContain("<key>HANSONHUB_SERVICE</key>");
     expect(macPlan.content).toContain("<string>1</string>");
+    expect(macPlan.content).toContain("<key>ThrottleInterval</key>");
 
     const linuxPlan = buildServicePlan({
       platform: "linux",
@@ -323,6 +328,9 @@ describe("CLI reliability, token rotate, BYO tunnels, profile attach/clear-cooki
       userHome: "/home/operator",
     });
     expect(linuxPlan.content).toContain("Environment=HANSONHUB_SERVICE=1");
+    expect(linuxPlan.content).toContain("StartLimitIntervalSec=60");
+    expect(linuxPlan.content).toContain("Restart=on-failure");
+    expect(linuxPlan.reloadCommand).toEqual(["systemctl", "--user", "daemon-reload"]);
   });
 
   test("installOsService writes UTF-16LE BOM for Windows HansOnHubDaemon.vbs and preserves Unicode paths (HH-37)", () => {

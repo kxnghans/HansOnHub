@@ -18,7 +18,10 @@ import {
   RELAY_OAUTH_CLIENT_NAME_HEADER,
   RELAY_SECRET_HEADER,
   constantTimeEqual,
+  readBoundedBodyBytes,
   isAllowedMcpMethod,
+  isCatalogListen,
+  RELAY_CATALOG_CAPABILITY_HEADER,
   isValidNodeId,
   jsonSecurityResponse,
   normalizeRelayTier,
@@ -29,6 +32,7 @@ import {
 export { NodeRelayDO };
 export type { RelayFetchFn, RelayWorkerEnv };
 
+const NODE_VAULT_SETUP_PATTERN = /^\/nodes\/([^/]+)\/vault-setup$/;
 const NODE_ROUTE_PATTERN = /^\/nodes\/([^/]+)\/(connect|status|mcp|takeover)$/;
 const NODE_REVIEW_SHOT_PATTERN = /^\/nodes\/([^/]+)\/approvals\/([^/]+)\/review-screenshot$/;
 const NODE_CHALLENGES_LIST_PATTERN = /^\/nodes\/([^/]+)\/challenges$/;
@@ -98,6 +102,8 @@ export interface RelayWorkerDeps {
 function stripInternalRelayHeaders(headers: Headers): void {
   headers.delete(RELAY_SECRET_HEADER);
   headers.delete(RELAY_INTERNAL_TIER_HEADER);
+  headers.delete("x-hansonhub-internal-vault-setup");
+  headers.delete(RELAY_CATALOG_CAPABILITY_HEADER);
   headers.delete(RELAY_OAUTH_CLIENT_ID_HEADER);
   headers.delete(RELAY_OAUTH_CLIENT_NAME_HEADER);
 }
@@ -674,9 +680,10 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
   async function settleAdmission(
     env: RelayWorkerEnv,
     receipt: string | undefined,
-    response: Response
+    response: Response,
+    releaseReadOnly = false
   ): Promise<Response> {
-    if (!receipt || ![400, 401, 408, 413, 429, 503].includes(response.status)) return response;
+    if (!receipt || (!releaseReadOnly && ![400, 401, 408, 413, 429, 503].includes(response.status))) return response;
     const config = resolveSupabaseConfig(env);
     if (!config.ok) return response;
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -697,7 +704,8 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     method: string,
     origin: string
   ): Promise<Response> {
-    if (!isAllowedMcpMethod(method)) {
+    const isListen = method === "GET" && env.RELAY_CATALOG_NOTIFICATIONS === "1" && isCatalogListen(request.headers);
+    if (!isAllowedMcpMethod(method) || (method === "GET" && !isListen)) {
       return jsonSecurityResponse(
         { error: { code: "METHOD_NOT_ALLOWED", message: "Relay supports MCP POST and DELETE" } },
         405,
@@ -716,7 +724,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       );
     }
 
-    const verified = await oauthTokenVerifier.verify(bearerToken, env);
+    const verified = await oauthTokenVerifier.verify(bearerToken, env, isListen);
     if (!verified.ok) {
       if (verified.status === 401) {
         return jsonSecurityResponse(
@@ -754,8 +762,23 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     if (method === "POST") {
       forwardInit.body = request.body;
     }
-    return settleAdmission(env, usageCheck.receipt,
-      await stub.fetch(new Request("https://node-relay.internal/mcp", forwardInit)));
+    const forwarded = await stub.fetch(new Request("https://node-relay.internal/mcp", forwardInit));
+    if (!isListen) return settleAdmission(env, usageCheck.receipt, forwarded);
+    // Settle quota before the final authorization check, so its network
+    // round trips cannot delay releasing an event after a grant is revoked.
+    const settled = await settleAdmission(env, usageCheck.receipt, forwarded, true);
+    const mark = settled.headers.get(RELAY_CATALOG_CAPABILITY_HEADER);
+    if (mark === "changed") {
+      const rechecked = await oauthTokenVerifier.verify(bearerToken, env, true);
+      if (!rechecked.ok || rechecked.token.mcpClientId !== verified.token.mcpClientId ||
+        rechecked.token.nodeId !== verified.token.nodeId) {
+        return jsonSecurityResponse({ error: { code: "UNAUTHORIZED", message: "Catalog session authorization ended" } },
+          401, { "WWW-Authenticate": buildOAuthChallengeHeader(origin) });
+      }
+    }
+    const sseHeaders = new Headers(settled.headers);
+    sseHeaders.delete(RELAY_CATALOG_CAPABILITY_HEADER);
+    return new Response(settled.body, { status: settled.status, headers: sseHeaders });
   }
 
   return {
@@ -814,7 +837,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
 
       // RFC 8414 OAuth 2.1 authorization server metadata.
       if (url.pathname === "/.well-known/oauth-authorization-server") {
-        return handleAuthorizationServerMetadata(method, url.origin);
+        return handleAuthorizationServerMetadata(method, url.origin, env.OAUTH_AUTHORIZATION_ENDPOINT);
       }
 
       // RFC 7591 dynamic client registration and OAuth 2.1 + PKCE token exchange.
@@ -942,6 +965,37 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
         return withTakeoverCors(request, doResponse);
       }
 
+      const vaultSetupNode = NODE_VAULT_SETUP_PATTERN.exec(url.pathname)?.[1];
+      if (vaultSetupNode) {
+        const respond = (response: Response) => withTakeoverCors(request, response);
+        const invalid = () => respond(jsonSecurityResponse({ error: { code: "VALIDATION_ERROR", message: "Invalid sealed setup request" } }, 400));
+        if (!isValidNodeId(vaultSetupNode)) return invalid();
+        if (method === "OPTIONS") return respond(new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } }));
+        if (method !== "POST") return respond(jsonSecurityResponse({ error: { code: "METHOD_NOT_ALLOWED", message: "POST required" } }, 405));
+        const config = resolveSupabaseConfig(env);
+        const token = BEARER_HEADER_PATTERN.exec(request.headers.get("authorization") ?? "")?.[1];
+        if (!config.ok || !token || request.headers.has(RELAY_SECRET_HEADER)) {
+          return respond(jsonSecurityResponse({ error: { code: "FORBIDDEN", message: "Operator session required" } }, 403));
+        }
+        const auth = await authenticateTakeoverWithSupabaseJwt(config.origin, config.serviceRoleKey, vaultSetupNode, token);
+        if (!auth.ok) return respond(auth.response);
+        let sealed: unknown;
+        try {
+          const raw = await readBoundedBodyBytes(request, 25000, 3000);
+          const body = JSON.parse(new TextDecoder().decode(raw)) as Record<string, unknown>;
+          if (Object.keys(body).length !== 1) return invalid();
+          sealed = body.sealed;
+        } catch { return invalid(); }
+        if (typeof sealed !== "string" || sealed.length > 24000 ||
+            !/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){4}$/.test(sealed)) return invalid();
+        const stub = env.NODE_RELAY.get(env.NODE_RELAY.idFromName(vaultSetupNode));
+        return respond(await stub.fetch(new Request("https://node-relay.internal/takeover", {
+          method: "POST",
+          headers: { "content-type": "application/json", [RELAY_INTERNAL_TIER_HEADER]: auth.relayTier, "x-hansonhub-internal-vault-setup": "1" },
+          body: JSON.stringify({ profileId: "vault-setup", action: "vault_setup", payload: { sealed } }),
+        })));
+      }
+
       const match = NODE_ROUTE_PATTERN.exec(url.pathname);
       if (!match) {
         return jsonSecurityResponse({ error: { code: "NOT_FOUND", message: "Route not found" } }, 404);
@@ -991,6 +1045,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
         const forwardHeaders = new Headers(request.headers);
         stripInternalRelayHeaders(forwardHeaders);
         forwardHeaders.delete("authorization");
+        forwardHeaders.delete("x-hansonhub-internal-vault-setup");
         forwardHeaders.set(RELAY_INTERNAL_TIER_HEADER, authResult.relayTier);
         const doResponse = await stub.fetch(
           new Request("https://node-relay.internal/takeover", {
@@ -1021,13 +1076,16 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
         stripInternalRelayHeaders(forwardHeaders);
         if (action === "connect") {
           forwardHeaders.set(RELAY_INTERNAL_TIER_HEADER, authResult.relayTier);
+          if (request.headers.get(RELAY_CATALOG_CAPABILITY_HEADER) === "1") {
+            forwardHeaders.set(RELAY_CATALOG_CAPABILITY_HEADER, "1");
+          }
         }
         const forwardUrl = `https://node-relay.internal/${action}`;
         return stub.fetch(new Request(forwardUrl, { method: "GET", headers: forwardHeaders }));
       }
 
       if (action === "mcp") {
-        if (!isAllowedMcpMethod(method)) {
+        if (!isAllowedMcpMethod(method) || method === "GET") {
           return jsonSecurityResponse(
             { error: { code: "METHOD_NOT_ALLOWED", message: "Relay supports MCP POST and DELETE" } },
             405,

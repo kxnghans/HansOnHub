@@ -1,4 +1,5 @@
 import { RELAY_MAX } from "../data/catalog";
+import { sanitizeControlsForDaemon } from "../utils/controls-compat";
 import type {
   CascadeLevel,
   CloudEnvKey,
@@ -19,14 +20,16 @@ import type {
 
 declare const __HANSONHUB_VERSION__: string | undefined;
 
-const CLOUD_ENVIRONMENTS: Record<CloudEnvKey, { url: string; publishableKey: string }> = {
+const CLOUD_ENVIRONMENTS: Record<CloudEnvKey, { url: string; publishableKey: string; relayUrl: string }> = {
   prod: {
     url: "https://apunsfabsndizoedcbuv.supabase.co",
     publishableKey: "sb_publishable_rbvVPVOsVbUpLjIfhznhhQ_uQ0EalDq",
+    relayUrl: "https://relay.hansonhub.dev",
   },
   qa: {
     url: "https://mlsvewqfkhqfktwiaebn.supabase.co",
     publishableKey: "sb_publishable_fKBS3o9pxugot8RflQRfZw_LeLlo4kq",
+    relayUrl: "https://qa-relay.hansonhub.dev",
   },
 };
 
@@ -313,16 +316,133 @@ function parseActionRules(raw: unknown): Record<string, PermissionTier> | undefi
 }
 
 export class CloudSupabaseAdapter implements PortalAdapter {
+  private readonly nodeVersions = new Map<string, string>();
+
   async readControls(node:string) {
     const [row]=await this.supa<Array<{desired_controls:import("../types").ControlState["controls"]|null;
-      controls_applied:number;controls_revision:number}>>("/rest/v1/nodes?select=desired_controls,controls_revision,controls_applied&id=eq."+encodeURIComponent(node));
+      controls_applied:number;controls_revision:number;daemon_version?:string|null}>>("/rest/v1/nodes?select=desired_controls,controls_revision,controls_applied,daemon_version&id=eq."+encodeURIComponent(node));
+    if (row && typeof row.daemon_version === "string") {
+      this.nodeVersions.set(node, row.daemon_version);
+    }
     return row?.desired_controls ? {controls:row.desired_controls,revision:row.controls_revision,applied:row.controls_applied} : null;
   }
-  saveControls(node:string,state:import("../types").ControlState) {
+  async saveControls(node:string,state:import("../types").ControlState) {
+    let daemonVersion = this.nodeVersions.get(node);
+    if (daemonVersion === undefined) {
+      try {
+        const [row] = await this.supa<Array<{ daemon_version?: string | null }>>(
+          "/rest/v1/nodes?select=daemon_version&id=eq." + encodeURIComponent(node),
+        );
+        daemonVersion = typeof row?.daemon_version === "string" ? row.daemon_version : "";
+        this.nodeVersions.set(node, daemonVersion);
+      } catch {
+        // Conservatively treat unknown daemon versions as <= beta.15 so older daemons never drop desired state.
+        daemonVersion = "";
+      }
+    }
+    const safeControls = sanitizeControlsForDaemon(state.controls, daemonVersion);
     return this.supa("/rest/v1/rpc/save_node_controls",{method:"POST",body:JSON.stringify({
-      p_node:node,p_revision:state.revision,p_controls:state.controls
+      p_node:node,p_revision:state.revision,p_controls:safeControls
     })});
   }
+  async sendVaultSetupEnvelope(nodeId: string, sealed: string): Promise<Record<string, unknown>> {
+    const token = this.session?.access_token;
+    if (!token) throw new Error("Sign in before setting up a device vault.");
+    const res = await fetch(`${this.cfg().relayUrl}/nodes/${encodeURIComponent(nodeId)}/vault-setup`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      cache: "no-store",
+      body: JSON.stringify({ sealed }),
+    });
+    if (!res.ok) throw new Error("The paired device did not accept the setup code.");
+    return await res.json() as Record<string, unknown>;
+  }
+  async pairCliDevice(input: {
+    port: number;
+    state: string;
+    nodeId: string;
+    name: string;
+    platform: string;
+  }): Promise<{ nodeId: string }> {
+    const token = this.session?.access_token;
+    if (!token) throw new Error("Sign in to pair this computer.");
+    const cfg = this.cfg();
+    const callbackUrl = `http://127.0.0.1:${input.port}/callback`;
+
+    // Verify the local CLI callback listener is alive and returns a recognized CLI readiness/validation payload
+    // before rotating pairing credentials.
+    let probeRes: Response;
+    try {
+      probeRes = await fetch(callbackUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        cache: "no-store",
+        redirect: "error",
+        body: JSON.stringify({
+          probe: true,
+          state: input.state,
+          nodeId: input.nodeId,
+        }),
+      });
+    } catch {
+      throw new Error("Local CLI listener is unreachable. Re-run `hansonhub login` and try again.");
+    }
+    if (probeRes.status === 403 || probeRes.status === 409) {
+      throw new Error("Local CLI login session expired or mismatched. Re-run `hansonhub login`.");
+    }
+    const probeJson = (await probeRes.json().catch(() => null)) as
+      | { ok?: unknown; ready?: unknown; error?: { code?: unknown; message?: unknown } }
+      | null;
+    const isNewCliReady = probeRes.status === 200 && probeJson?.ok === true && probeJson?.ready === true;
+    const isLegacyCliReady =
+      probeRes.status === 400 &&
+      probeJson?.error?.code === "VALIDATION_ERROR" &&
+      typeof probeJson?.error?.message === "string" &&
+      probeJson.error.message.includes("pairingToken");
+    if (!isNewCliReady && !isLegacyCliReady) {
+      throw new Error("Local CLI listener did not confirm pairing readiness. Re-run `hansonhub login`.");
+    }
+
+    const issued = await this.supa<{ node_id?: string; pairing_token?: string }>(
+      "/rest/v1/rpc/issue_node_pairing_token",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          p_node_id: input.nodeId,
+          p_name: input.name,
+          p_platform: input.platform,
+          p_daemon_version: __HANSONHUB_VERSION__ ?? "0.1.0",
+          p_ttl_hours: 720,
+        }),
+      }
+    );
+    const pairingToken = typeof issued?.pairing_token === "string" ? issued.pairing_token : "";
+    const resolvedNodeId = typeof issued?.node_id === "string" && issued.node_id ? issued.node_id : input.nodeId;
+    if (!pairingToken) {
+      throw new Error("Pairing RPC did not return a pairing token.");
+    }
+    const callbackRes = await fetch(callbackUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      cache: "no-store",
+      redirect: "error",
+      body: JSON.stringify({
+        state: input.state,
+        nodeId: resolvedNodeId,
+        pairingToken,
+        relayUrl: cfg.relayUrl,
+        supabaseUrl: cfg.url,
+        supabaseAnonKey: cfg.publishableKey,
+        accessToken: null,
+        cloudEnv: this.env === "qa" ? "qa" : "production",
+      }),
+    });
+    if (!callbackRes.ok) {
+      throw new Error("Local CLI callback failed. Re-run `hansonhub login` if the listener timed out.");
+    }
+    return { nodeId: resolvedNodeId };
+  }
+
   async takeover(
     id: string,
     action: import("../types").TakeoverAction,
@@ -337,6 +457,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         remote: input.remote ?? true,
         confirm: input.confirm ?? true,
         ...(input.origin ? { origin: input.origin } : {}),
+          ...(input.handoffId ? { handoffId: input.handoffId } : {}),
       };
     } else if (action === "input") {
       payload = input.event ? (input.event as unknown as Record<string, unknown>) : undefined;
@@ -349,7 +470,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       };
     }
     const res = await fetch(
-      `https://relay.hansonhub.dev/nodes/${encodeURIComponent(input.nodeId)}/takeover`,
+      `${this.cfg().relayUrl}/nodes/${encodeURIComponent(input.nodeId)}/takeover`,
       {
         method: "POST",
         headers: {
@@ -403,7 +524,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     const token = this.session?.access_token;
     if (!token || !nodeId) return null;
     const res = await fetch(
-      `https://relay.hansonhub.dev/nodes/${encodeURIComponent(nodeId)}/approvals/${encodeURIComponent(approvalId)}/review-screenshot`,
+      `${this.cfg().relayUrl}/nodes/${encodeURIComponent(nodeId)}/approvals/${encodeURIComponent(approvalId)}/review-screenshot`,
       {
         method: "GET",
         headers: {
@@ -438,7 +559,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     }
     const action = payload.decision === "cancel" || payload.decision === "deny" ? "cancel" : "respond";
     const res = await fetch(
-      `https://relay.hansonhub.dev/nodes/${encodeURIComponent(nodeId)}/challenges/${encodeURIComponent(challengeId)}/${action}`,
+      `${this.cfg().relayUrl}/nodes/${encodeURIComponent(nodeId)}/challenges/${encodeURIComponent(challengeId)}/${action}`,
       {
         method: "POST",
         headers: {
@@ -812,7 +933,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         connected: false,
         mode: "cloud",
         version: typeof __HANSONHUB_VERSION__ === "string" ? __HANSONHUB_VERSION__ : "0.1.0",
-        endpoint: "https://relay.hansonhub.dev/mcp",
+        endpoint: `${CLOUD_ENVIRONMENTS[env].relayUrl}/mcp`,
         paused: false,
         telemetryEnabled: true,
       },
@@ -1080,16 +1201,21 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         : null;
     const account = accountRow ?? {};
     const now = Date.now();
-    const portalNodes = nodes.map((n) => ({
-      id: String(n.id),
-      name: String(n.name || n.id),
-      platform: String(n.platform || "unknown"),
-      daemonVersion: String(n.daemon_version || ""),
-      status: nodePresence(n.status, n.last_seen_at, account.nodes_paused === true, now),
-      transport: typeof n.transport === "string" ? n.transport : "relay",
-      lastSeenAt: typeof n.last_seen_at === "string" ? n.last_seen_at : null,
-      keepAwake: n.keep_awake === true,
-    }));
+    const portalNodes = nodes.map((n) => {
+      const nodeId = String(n.id);
+      const version = String(n.daemon_version || "");
+      this.nodeVersions.set(nodeId, version);
+      return {
+        id: nodeId,
+        name: String(n.name || n.id),
+        platform: String(n.platform || "unknown"),
+        daemonVersion: version,
+        status: nodePresence(n.status, n.last_seen_at, account.nodes_paused === true, now),
+        transport: typeof n.transport === "string" ? n.transport : "relay",
+        lastSeenAt: typeof n.last_seen_at === "string" ? n.last_seen_at : null,
+        keepAwake: n.keep_awake === true,
+      };
+    });
     const email = authUser?.email ?? this.session.user?.email ?? null;
     const identityProviders = Array.from(
       new Set([
@@ -1108,8 +1234,16 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     const fallbackHandle = email ? (email.split("@")[0] ?? "") : "";
     const username = String(account.username || authUser?.user_metadata?.username || fallbackHandle);
     const planTier = String(account.plan_tier ?? "free");
+    const paidTierLabel =
+      planTier === "relay" || planTier === "pro"
+        ? "HansOn Relay"
+        : planTier === "cloud"
+          ? "HansOn Cloud"
+          : planTier === "team" || planTier === "teams"
+            ? "HansOn Teams"
+            : "Personal Workspace";
     if (email) {
-      rememberAccountDirectory(email, username, planTier === "relay" ? "HansOn Relay" : "Personal Workspace");
+      rememberAccountDirectory(email, username, paidTierLabel);
     }
 
     const mappedAudit: PortalAuditEvent[] = audit.map((e) => ({
@@ -1183,7 +1317,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         .map(async (node) => {
           try {
             const res = await fetch(
-              `https://relay.hansonhub.dev/nodes/${encodeURIComponent(node.id)}/challenges`,
+              `${this.cfg().relayUrl}/nodes/${encodeURIComponent(node.id)}/challenges`,
               {
                 method: "GET",
                 headers: { Authorization: `Bearer ${activeToken}` },
@@ -1206,12 +1340,21 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         connected: portalNodes.some((node) => node.status === "online"),
         mode: "cloud",
         version: typeof __HANSONHUB_VERSION__ === "string" ? __HANSONHUB_VERSION__ : "0.1.0",
-        endpoint: "https://relay.hansonhub.dev/mcp",
+        endpoint: `${this.cfg().relayUrl}/mcp`,
         paused: account.nodes_paused === true,
         telemetryEnabled: account.telemetry_enabled !== false,
         planTier,
-        maxActiveNodes: Number(account.max_active_nodes ?? (planTier === "relay" ? RELAY_MAX : 1)),
-        maxProfilesPerNode: Number(account.max_profiles_per_node ?? (planTier === "relay" ? 20 : 2)),
+        maxActiveNodes: Number(
+          account.max_active_nodes ??
+            (planTier === "relay" || planTier === "pro"
+              ? RELAY_MAX
+              : planTier === "cloud" || planTier === "team" || planTier === "teams"
+                ? 25
+                : 1),
+        ),
+        maxProfilesPerNode: Number(
+          account.max_profiles_per_node ?? (planTier === "free" ? 2 : 20),
+        ),
         monthlyCallsUsed: Number(account.monthly_relay_calls_used ?? 0),
         monthlyCallCap: Number(account.monthly_relay_call_cap ?? 1000),
         relayPeriodStart:
@@ -1691,7 +1834,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   public async setProfileControls(
     nodeId: string | undefined,
     profileId: string,
-    patch: { autoLaunch?: boolean; stagingEnabled?: boolean }
+    patch: { autoLaunch?: boolean; stagingEnabled?: boolean; name?: string }
   ): Promise<void> {
     if (!nodeId) throw new Error("Paired device not found.");
     await this.supa("/rest/v1/rpc/set_profile_controls", {
@@ -1701,6 +1844,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         p_profile_id: profileId,
         p_auto_launch: patch.autoLaunch ?? null,
         p_staging_enabled: patch.stagingEnabled ?? null,
+        ...(patch.name !== undefined ? { p_display_name: patch.name } : {}),
       }),
     });
   }

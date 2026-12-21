@@ -5,6 +5,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { ElicitRequestSchema, type ElicitResult } from "@modelcontextprotocol/sdk/types.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { HansonError } from "../../../src/contracts/index.ts";
+import { MCP_RECOVERY_INSTRUCTIONS } from "../../../src/contracts/mcp-guidance";
 import { PolicyEvaluator } from "../../../src/core/policy.ts";
 import { SqliteStateStore } from "../../../src/core/store.ts";
 import { DaemonServer, startStdioMcpServer } from "../../../src/server/index.ts";
@@ -79,6 +81,127 @@ describe("Live MCP Streamable HTTP roundtrip against DaemonServer", () => {
     expect(auditSerialized).not.toContain("invalid-token-value");
   });
 
+  it("advertises recovery in initialize and emits bounded policy-aware hints over MCP", async () => {
+    const origin = "https://portal.example.test";
+    store.createProfile({ id: "work", name: "Work", userDataDir: path.join(homeDir, "work") });
+    const { client: created, token } = store.createClient("Recovery");
+    store.upsertPolicy({ clientId: created.id, profileId: "work", origin, readAllowed: true, interactMode: "approve" });
+    let mode: "ask" | "block" = "ask";
+    Object.assign(policy, { evaluateAgentSecretsSignIn: () => ({
+      mode, allowed: false, requiresApproval: mode === "ask", reasonCode: "TEST", origin,
+    }) });
+    Object.assign(browser, {
+      navigate: async () => ({ origin, url: origin, title: "demo", httpStatus: 200, authStatus: "needs_reauth" }),
+      readPage: async () => ({ origin, url: origin, title: "demo", text: "", accessibilitySnapshot: null,
+        authStatus: "needs_reauth", truncated: false }),
+      signInWithVault: async () => ({
+        status: "passkey_required", challenge_id: null, origin, summary: "Challenge",
+        next_action: "Wait", takeover_url: origin, available_auth_options: ["try_signing_in_another_way", "PII-marker"],
+      }),
+      interact: async () => { throw new HansonError("UNKNOWN_OUTCOME", "Reconcile first."); },
+    });
+    const client = new Client({ name: "recovery", version: "1.0.0" });
+    await client.connect(new StreamableHTTPClientTransport(mcpUrl, {
+      requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    }));
+    const call = async (name: string, args: Record<string, string>) =>
+      extractFirstTextJson(await client.callTool({ name, arguments: args }));
+    try {
+      expect(client.getInstructions()).toBe(MCP_RECOVERY_INSTRUCTIONS);
+      expect((await call("list_profiles", {})).nodeCapabilities).toEqual({
+        vaultsReady: false, supportsOtp: false, supportsTabManagement: false,
+        supportsDaemonLogs: true, supportsTakeover: false,
+      });
+      for (const [name, args] of [
+        ["navigate", { profileId: "work", url: origin }],
+        ["read_page", { profileId: "work" }],
+      ] as const) {
+        const result = await call(name, args);
+        expect(result.vaultHint).toEqual({ connected: false, providers: [], hasBoundLogin: false, folderKeyCount: 0 });
+        expect((result.recommended_next_steps as string[])[0]).toContain("list_vault_accounts");
+        expect((result.recommended_next_steps as string[]).length).toBeLessThanOrEqual(3);
+      }
+      const signIn = await call("sign_in", { profileId: "work", origin });
+      expect(signIn.available_auth_options).toEqual(["try_signing_in_another_way"]);
+      expect(JSON.stringify(signIn)).not.toContain("PII-marker");
+      expect((signIn.recommended_next_steps as string[])[0]).toContain("read_page");
+      const uncertain = await call("interact", { profileId: "work", type: "click", selector: "button" });
+      expect(uncertain.retry).toBe(false);
+      expect((uncertain.recommended_next_steps as string[])[0]).toContain("read_daemon_logs");
+      mode = "block";
+      expect((await call("read_page", { profileId: "work" })).recommended_next_steps).not.toEqual(
+        expect.arrayContaining([expect.stringContaining("list_vault_accounts")]),
+      );
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("returns fixed daemon health without releasing unstructured provider logs", async () => {
+    fs.mkdirSync(path.join(homeDir, "logs"));
+    const fakeProviderOutput = "provider line with synthetic credential marker and a private page title";
+    fs.writeFileSync(path.join(homeDir, "logs", "daemon.log"), fakeProviderOutput);
+    const created = store.createClient("Diagnostics");
+    const transport = new StreamableHTTPClientTransport(mcpUrl, {
+      requestInit: { headers: { Authorization: `Bearer ${created.token}` } },
+    });
+    const client = new Client({ name: "diagnostics", version: "1.0.0" });
+    await client.connect(transport);
+    try {
+      const result = extractFirstTextJson(await client.callTool({
+        name: "read_daemon_logs", arguments: { lines: 10 },
+      }));
+      expect(result.lineCount).toBe(0);
+      expect(result.lines).toEqual([]);
+      expect(result.nodeHealth).toBeDefined();
+      expect(JSON.stringify(result)).not.toContain(fakeProviderOutput);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("exposes tab lifecycle only on a supporting runtime and checks the requested origin", async () => {
+    store.createProfile({ id: "work", name: "Work", userDataDir: path.join(homeDir, "work") });
+    const c = store.createClient("Tab client");
+    store.upsertPolicy({
+      clientId: c.client.id, profileId: "work", origin: "https://portal.example.test",
+      readAllowed: true, interactMode: "approve",
+    });
+    let openCount = 0;
+    Object.assign(browser, {
+      listTabs: async () => ({ tabs: [] }),
+      openTab: async (clientId: string, profileId: string) => {
+        expect(clientId).toBe(c.client.id);
+        expect(profileId).toBe("work");
+        openCount++;
+        return { tabId: "owned-tab" };
+      },
+      switchTab: async () => ({ tabId: "owned-tab" }),
+      closeTab: async () => ({ closed: true }),
+    });
+    const client = new Client({ name: "tabs", version: "1.0.0" });
+    await client.connect(new StreamableHTTPClientTransport(mcpUrl, {
+      requestInit: { headers: { Authorization: `Bearer ${c.token}` } },
+    }));
+    try {
+      expect((await client.listTools()).tools.some((t) => t.name === "manage_tabs")).toBe(true);
+      const call = async (args: Record<string, string>) => extractFirstTextJson(
+        await client.callTool({ name: "manage_tabs", arguments: { profileId: "work", ...args } }),
+      );
+      expect(await call({ action: "list" })).toEqual({ tabs: [] });
+      expect((await call({ action: "open", url: "https://blocked.example.test" })).code)
+        .toBe("ORIGIN_NOT_ALLOWED");
+      expect((await call({ action: "open", url: "https://portal.example.test/path", tabId: "bad" })).code)
+        .toBe("VALIDATION_ERROR");
+      expect(openCount).toBe(0);
+      expect(await call({ action: "open", url: "https://portal.example.test/path" }))
+        .toEqual({ tabId: "owned-tab" });
+      expect(openCount).toBe(1);
+    } finally {
+      await client.close();
+    }
+  });
+
   it("prevents cross-client MCP session hijacking with 403 Forbidden", async () => {
     const clientA = store.createClient("Agent A");
     const clientB = store.createClient("Agent B");
@@ -151,6 +274,7 @@ describe("Live MCP Streamable HTTP roundtrip against DaemonServer", () => {
         "list_profiles",
         "list_vault_accounts",
         "navigate",
+        "read_daemon_logs",
         "read_page",
         "restart_profile",
         "screenshot",
@@ -192,6 +316,12 @@ describe("Live MCP Streamable HTTP roundtrip against DaemonServer", () => {
       expect(statusResult.isError).toBeFalsy();
       const statusData = extractFirstTextJson(statusResult);
       expect(statusData.status).toBe("authenticated");
+      expect(statusData.nodeHealth).toMatchObject({ relay: "disabled", cloudSync: "disabled", latestMaintenance: null });
+      const hiddenStatus = await client.callTool({
+        name: "session_status", arguments: { profileId: "personal" },
+      });
+      expect(hiddenStatus.isError).toBe(true);
+      expect(extractFirstTextJson(hiddenStatus)).not.toHaveProperty("nodeHealth");
 
       // 3. navigate — denied for unapproved origin
       const deniedNav = await client.callTool({

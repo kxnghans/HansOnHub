@@ -772,7 +772,10 @@ describe("beta.13 lazy on-demand GET /api/approvals/:id/review-screenshot", () =
 
     const resolved = resolveVaultBindingByHandle(dir, "work", "https://app.example", "inf-work", "login");
     expect(resolved).not.toBeNull();
-    expect(resolved!.sources[0]!.args).toEqual([
+    const firstSource = resolved!.sources[0]!;
+    expect(firstSource.kind).toBe("cli");
+    if (firstSource.kind !== "cli") throw new Error("Expected CLI source");
+    expect(firstSource.args).toEqual([
       "secrets",
       "get",
       "$key",

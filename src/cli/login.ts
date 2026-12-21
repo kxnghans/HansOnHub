@@ -153,6 +153,7 @@ function buildCorsHeaders(allowedOrigin: string): Record<string, string> {
     "Access-Control-Allow-Origin": allowedOrigin,
     "Access-Control-Allow-Methods": "POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Allow-Private-Network": "true",
     "Access-Control-Max-Age": "60",
     Vary: "Origin",
     "Cache-Control": "no-store",
@@ -297,6 +298,15 @@ export async function runLogin(options: RunLoginOptions): Promise<LoginResult> {
           { error: { code: "FORBIDDEN", message: "Invalid login state nonce" } },
           consoleOrigin
         );
+      }
+
+      // Allow Portal to confirm listener readiness + state match before rotating pairing credentials.
+      if (
+        typeof parsedJson === "object" &&
+        parsedJson !== null &&
+        (parsedJson as { probe?: unknown }).probe === true
+      ) {
+        return jsonCallbackResponse(200, { ok: true, ready: true }, consoleOrigin);
       }
 
       const validated = LoginCallbackPayloadSchema.safeParse(parsedJson);

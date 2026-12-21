@@ -114,6 +114,8 @@ export interface QrChallengeMetadata {
   destination_host: string | null;
 }
 
+export type VisibleAuthOption = "try_another_way" | "try_signing_in_another_way" | "use_password" | "email_code" | "send_sms";
+
 /**
  * Structured blocker / outcome payload for origin-bound `sign_in`, `insert_secret`, and `submit_otp`.
  * Unvetted QR links are NEVER blocked — they are labeled `qr_trust: 'unvetted'` with `destination_host` visible.
@@ -125,6 +127,7 @@ export interface AgentAuthBlockerPayload {
   summary: string;
   next_action: string;
   takeover_url: string;
+  takeoverHandoffId?: string;
   qr_kind?: QrKind;
   qr_payload_url?: string | null;
   qr_trust?: QrTrustLevel;
@@ -140,6 +143,8 @@ export interface AgentAuthBlockerPayload {
   sso_options?: string[];
   /** True when a Passkey/WebAuthn prompt also offers a visible "Try another way" / password fallback. */
   passkey_fallback_available?: boolean;
+  /** Advisory, fixed categories for visible controls; never includes raw page text. */
+  available_auth_options?: VisibleAuthOption[];
   /** True when the IdP rejected automated sign-in due to headless browser detection. */
   headless_rejected?: boolean;
   /** Number-matching prompt code when push approval requires tapping a number on a trusted device. */

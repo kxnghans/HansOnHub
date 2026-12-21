@@ -1,10 +1,13 @@
+import { useState } from "react";
 import type { Navigate, PortalClient, PortalNode, PortalProfile, PortalUpdateSummary } from "../types";
-import { clientOverridesFor, deviceOverrides, deviceStatus, locationOf } from "../utils/access";
+import { clientOverrideIsSet, type ClientOverrideKey, clientOverridesFor, deviceOverrides, deviceStatus, locationOf } from "../utils/access";
 import type { useRestoreAction } from "./useRestoreAction";
 import { labels } from "./ControlImpact";
 import { OverrideBadge } from "./OverrideBadge";
 import { PortalIcon } from "./Icons";
 import { ClientBadge } from "./ClientBadge";
+import { PortalModal } from "./Modals";
+import { SegmentedControl } from "./SegmentedControl";
 
 type Props = {
   clientSection?: boolean;
@@ -38,6 +41,12 @@ function format(value: unknown): string {
   return typeof value === "string" ? CONTROL_VALUES[value] ?? value : "Inherit";
 }
 
+const CLIENT_SETTING_OPTIONS = {
+  disabled: { label: "Client access", restricted: "Paused", permissive: "Inherit", restrictiveSet: true },
+  write: { label: "Write", restricted: "Off", permissive: "Inherit", restrictiveSet: true },
+  advanced: { label: "Advanced tools", restricted: "Off", permissive: "On", restrictiveSet: false },
+} satisfies Record<ClientOverrideKey, { label: string; restricted: string; permissive: string; restrictiveSet: boolean }>;
+
 function platformLabel(platform: string): string {
   switch (platform.toLowerCase()) {
     case "win32": return "Windows";
@@ -64,7 +73,8 @@ function Connection({
   update,
   onRevokeClient,
 }: Props & { node: PortalNode }) {
-  const { states, failed, feedback, reset } = actions;
+  const { states, failed, feedback, reset, setClientOverride, canEditClient } = actions;
+  const [review, setReview] = useState<{ client: PortalClient; key: ClientOverrideKey; enabled: boolean; revision: number } | null>(null);
   const state = states[node.id];
   const error =
     failed === node.id ? "Couldn't verify controls. Refresh and check the current overrides." : "";
@@ -87,12 +97,13 @@ function Connection({
             label: key === "advanced" ? "Advanced tools" : key === "disabled" ? "Client access"
               : key === "write" ? "Write" : "Site additions · " + (owned.find((p) => p.id === key.slice(6))?.name ?? key.slice(6)),
             value: key === "disabled" ? "Paused" : key === "write" ? "Off" : "On",
+            parent: key === "advanced" || key.startsWith("grant:") ? "Off" : undefined,
           }))
         : deviceRows;
     const prefix = node.id + ":" + (client?.id ?? "device") + ":";
     const active = feedback?.id.startsWith(prefix);
     const status = deviceStatus(node, paused);
-    const isAdvanced = Boolean(client && controls?.advanced.includes(client.id));
+    const clientState = controls && client ? controls.clients?.[client.id] : undefined;
     const versionDisplay = node.daemonVersion || "Not reported";
 
     return (
@@ -109,24 +120,18 @@ function Connection({
             <strong>{client?.name ?? node.name}</strong>
             <small className="connection-caption">
               <span>{client ? node.name : platformLabel(node.platform)}</span>
+              <span className="connection-sep" aria-hidden="true">·</span>
               <OverrideBadge count={controls ? rows.length : undefined} />
             </small>
           </div>
-          <span
-            className={
-              client
-                ? isAdvanced
-                  ? "badge is-good"
-                  : "badge is-muted"
-                : status === "Online"
-                  ? "badge is-good"
-                  : status === "Paused"
-                    ? "badge is-warn"
-                    : "badge is-muted"
-            }
-          >
-            {client ? (!controls ? "Not synced" : isAdvanced ? "Advanced" : "Core") : status}
-          </span>
+          {client ? (
+            clientState?.disabled ? <span className="badge is-warn">Paused</span>
+              : clientState?.write === false ? <span className="badge is-muted">Write off</span> : null
+          ) : (
+            <span className={status === "Online" ? "badge is-good" : status === "Paused" ? "badge is-warn" : "badge is-muted"}>
+              {status}
+            </span>
+          )}
           <PortalIcon name="chevronDown" />
         </summary>
         {!client && (
@@ -141,6 +146,47 @@ function Connection({
           </div>
         )}
         {client && <div className="line-row"><span>Connection</span><span>{locationOf(node.transport)}</span></div>}
+        {client && state && (Object.keys(CLIENT_SETTING_OPTIONS) as ClientOverrideKey[]).map((key) => {
+          const setting = CLIENT_SETTING_OPTIONS[key];
+          const restrictive = clientOverrideIsSet(state.controls, client.id, key) === setting.restrictiveSet;
+          return (
+            <div className="line-row" key={key}>
+              <span>{setting.label}</span>
+              <SegmentedControl
+                ariaLabel={setting.label + " for " + client.name}
+                role="radiogroup"
+                size="sm"
+                value={restrictive ? "restricted" : "permissive"}
+                disabled={busy || Boolean(feedback) || !canEditClient || node.status === "revoked" || (key === "disabled" && paused)}
+                onChange={(next) => setReview({ client, key, enabled: (next === "restricted") === setting.restrictiveSet, revision: state.revision })}
+                options={[
+                  { value: "restricted", label: setting.restricted, tone: "deny" },
+                  { value: "permissive", label: setting.permissive, tone: "accent" },
+                ]}
+              />
+            </div>
+          );
+        })}
+        {review && review.client.id === client?.id && (() => {
+          const setting = CLIENT_SETTING_OPTIONS[review.key];
+          const value = review.enabled === setting.restrictiveSet ? setting.restricted : setting.permissive;
+          return (
+            <PortalModal icon="shield" open title="Review client change" onClose={() => { if (!feedback) setReview(null); }}>
+              <div className="modal-body">
+                <p><strong>{review.client.name}</strong> on {node.name}: {setting.label} → {value}.</p>
+                <p>Global, device, profile, and site restrictions still apply.</p>
+                {error && <p role="alert">{error}</p>}
+                <div className="row-actions">
+                  <button type="button" className="btn-secondary" disabled={Boolean(feedback)} onClick={() => setReview(null)}>Cancel</button>
+                  <button type="button" className="btn-primary" disabled={Boolean(feedback) || state?.revision !== review.revision} onClick={() => {
+                    void setClientOverride(node.id, review.client.id, review.revision, review.key, review.enabled)
+                      .then((saved) => { if (saved) setReview(null); });
+                  }}>Apply change</button>
+                </div>
+              </div>
+            </PortalModal>
+          );
+        })()}
         <div className="line-row">
           <strong>{client ? "Client" : "Device"} overrides</strong>
           <button
@@ -162,11 +208,11 @@ function Connection({
             <button
               type="button"
               className="link-action"
-              aria-label={"Reset " + r.label}
+              aria-label={r.parent ? `Reset ${r.label} to ${r.parent}` : `Clear ${r.label} override`}
               disabled={busy || !!feedback}
               onClick={() => void reset(node.id, client, r.key)}
             >
-              {feedback?.id === prefix + r.key ? "Saving…" : "Reset"}
+              {feedback?.id === prefix + r.key ? "Saving…" : r.parent ? `Reset to ${r.parent}` : "Clear override"}
             </button>
           </div>
         ))}
@@ -213,13 +259,15 @@ function Connection({
           </>
         )}
         <div className="line-row">
-          <button
-            type="button"
-            className="link-action"
-            onClick={() => navigate("workspace", client ? "agent-access" : "scope", node.id, client?.id)}
-          >
-            Edit in Workspace ›
-          </button>
+          {!client && (
+            <button
+              type="button"
+              className="link-action"
+              onClick={() => navigate("workspace", "scope", node.id)}
+            >
+              Edit in Workspace ›
+            </button>
+          )}
           {client && (
             <button
               type="button"

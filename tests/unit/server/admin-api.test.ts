@@ -47,6 +47,16 @@ describe("Admin REST API CRUD, approvals, privacy export, and telemetry toggle",
     }
   });
 
+  it("requires local authenticated admin and a nonprotected profile for vault binding", async () => {
+    store.createProfile({ id: "protected", name: "protected", userDataDir: "protected", isProtected: true });
+    const endpoint = `${baseUrl}/api/vaults/bindings`;
+    const body = JSON.stringify({profileId:"protected", origin:"https://example.com", vault:"infisical", key:"EXAMPLE_KEY"});
+    const request = (headers: Record<string, string>) => fetch(endpoint, {method:"POST",headers,body});
+    expect((await request({"Content-Type":"application/json", Origin:baseUrl})).status).toBe(401);
+    expect((await request(adminHeaders({Origin:"https://example.com"}))).status).toBe(403);
+    expect((await request(adminHeaders())).status).toBe(403);
+  });
+
   it("supports cookie session auth via POST /api/auth/session", async () => {
     const badRes = await fetch(`${baseUrl}/api/auth/session`, {
       method: "POST",

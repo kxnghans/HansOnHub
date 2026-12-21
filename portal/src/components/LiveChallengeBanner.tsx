@@ -7,6 +7,7 @@ import type {
 } from "../types";
 import { ClientBadge } from "./ClientBadge";
 import { PortalIcon } from "./Icons";
+import { SiteFavicon } from "./SiteFavicon";
 import { PortalModal } from "./Modals";
 import { encryptChallengeSecret } from "../utils/challenge-e2ee";
 import { formatHost } from "../utils/workspace";
@@ -65,6 +66,7 @@ function ChallengeCard({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [otpCode, setOtpCode] = useState("");
+  const [rememberAccount, setRememberAccount] = useState(false);
   const [selectedAccounts, setSelectedAccounts] = useState<string[]>(() =>
     challenge.kind === "account_select" && challenge.accounts.length > 0 ? [challenge.accounts[0]!.id] : []
   );
@@ -108,7 +110,7 @@ function ChallengeCard({
         </div>
 
         <div className="needs-you-meta-line">
-          <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
+          <SiteFavicon originOrHost={challenge.domain} mode={adapter.mode} size={13} className="site-favicon-inline" />
           <span className="mono">{formatHost(challenge.domain)}</span>
           {challenge.hint && (
             <>
@@ -179,7 +181,11 @@ function ChallengeCard({
   if (challenge.kind === "account_select") {
     const groups = groupByVault(challenge.accounts);
     const multi = Boolean(challenge.multiSelect);
+    const canRemember = adapter.mode === "local" && selectedAccounts.length === 1 &&
+      Boolean(challenge.rememberOrigin) && challenge.accounts.some((account) =>
+        account.id === selectedAccounts[0] && Boolean(account.username) && account.origin === challenge.rememberOrigin);
     const toggleAccount = (id: string) => {
+      setRememberAccount(false);
       if (!multi) {
         setSelectedAccounts([id]);
         return;
@@ -202,7 +208,7 @@ function ChallengeCard({
           </div>
         </div>
         <div className="needs-you-meta-line">
-          <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
+          <SiteFavicon originOrHost={challenge.origin || challenge.domain} mode={adapter.mode} size={13} className="site-favicon-inline" />
           <span className="mono">{challenge.origin || formatHost(challenge.domain)}</span>
         </div>
 
@@ -247,6 +253,13 @@ function ChallengeCard({
           ))}
         </div>
 
+        {canRemember && (
+          <label className="needs-you-choice-row">
+            <input type="checkbox" checked={rememberAccount} disabled={busy}
+              onChange={(event) => setRememberAccount(event.currentTarget.checked)} />
+            <span>Remember this account for this client and site after sign-in is verified</span>
+          </label>
+        )}
         <div className="needs-you-footer is-end">
           <button
             type="button"
@@ -263,8 +276,8 @@ function ChallengeCard({
             onClick={() =>
               void respond(
                 multi
-                  ? { decision: "approve", selectedIds: selectedAccounts }
-                  : { decision: "approve", selectedId: selectedAccounts[0] },
+                  ? { decision: "approve", selectedIds: selectedAccounts, ...(canRemember && rememberAccount ? { rememberAccount: true } : {}) }
+                  : { decision: "approve", selectedId: selectedAccounts[0], ...(canRemember && rememberAccount ? { rememberAccount: true } : {}) },
               )
             }
           >
@@ -292,7 +305,7 @@ function ChallengeCard({
           <span className="badge is-warn">Ask</span>
         </div>
         <div className="needs-you-meta-line">
-          <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
+          <SiteFavicon originOrHost={challenge.origin || challenge.domain} mode={adapter.mode} size={13} className="site-favicon-inline" />
           <span className="mono">{challenge.origin || formatHost(challenge.domain)}</span>
           {challenge.vaultName && (
             <>
@@ -350,7 +363,7 @@ function ChallengeCard({
           </div>
         </div>
         <div className="needs-you-meta-line">
-          <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
+          <SiteFavicon originOrHost={challenge.origin || challenge.domain} mode={adapter.mode} size={13} className="site-favicon-inline" />
           <span className="mono">{challenge.origin || formatHost(challenge.domain)}</span>
         </div>
 
@@ -457,7 +470,7 @@ function ChallengeCard({
           </div>
 
           <div className="needs-you-url-row">
-            <PortalIcon name="globe" size={13} className="needs-you-url-globe" />
+            <SiteFavicon originOrHost={displayHost} mode={adapter.mode} size={13} className="site-favicon-inline" />
             <span className={urlExpanded ? "needs-you-url-text is-expanded mono" : "needs-you-url-text mono"}>
               {challenge.url}
             </span>
@@ -522,7 +535,7 @@ function ChallengeCard({
           <div className="needs-you-qr-opaque-copy">
             <strong>{challenge.title || "Scan with mobile app"}</strong>
             <div className="needs-you-url-row">
-              <PortalIcon name="globe" size={13} className="needs-you-url-globe" />
+              <SiteFavicon originOrHost={challenge.host} mode={adapter.mode} size={13} className="site-favicon-inline" />
               <span className="mono">{formatHost(challenge.host)}</span>
             </div>
             <small className="needs-you-subnote">Camera scan required · No web link</small>
@@ -573,7 +586,7 @@ function ChallengeCard({
         : "Approve sign-in on your phone");
     return (
       <section className="panel-card needs-you-strip" aria-label="Phone push approval">
-        <div className="needs-you-head">
+        <div className="needs-you-head is-single-line">
           <div className="needs-you-title-row">
             <span className="needs-you-icon" aria-hidden="true">
               <PortalIcon name="smartphone" size={14} />
@@ -587,7 +600,7 @@ function ChallengeCard({
 
         {challenge.domain && (
           <div className="needs-you-meta-line">
-            <PortalIcon name="globe" size={12} className="needs-you-url-globe" />
+            <SiteFavicon originOrHost={challenge.domain} mode={adapter.mode} size={13} className="site-favicon-inline" />
             <span className="mono">{formatHost(challenge.domain)}</span>
           </div>
         )}
@@ -614,15 +627,29 @@ function ChallengeCard({
     );
   }
 
-  /* 10: Auto-Launch Browser (Ask) */
+  /* 10: Auto-Launch / System Management Browser Approval (Ask) */
+  const systemActionTitle =
+    challenge.operation === "system:stop"
+      ? "Stop browser"
+      : challenge.operation === "system:headed"
+        ? "Restart browser (visible)"
+        : challenge.operation === "system:headless"
+          ? "Restart browser (background)"
+          : challenge.operation === "system:restart"
+            ? "Restart browser"
+            : challenge.promptText && /stop/i.test(challenge.promptText)
+              ? "Stop browser"
+              : challenge.promptText && /restart/i.test(challenge.promptText)
+                ? "Restart browser"
+                : "Launch browser";
   return (
-    <section className="panel-card needs-you-strip" aria-label="Auto-launch browser approval">
+    <section className="panel-card needs-you-strip" aria-label={`${systemActionTitle} approval`}>
       <div className="needs-you-head">
         <div className="needs-you-title-row">
           <span className="needs-you-icon" aria-hidden="true">
             <PortalIcon name="monitor" size={14} />
           </span>
-          <strong>Launch browser</strong>
+          <strong>{systemActionTitle}</strong>
           <span className="needs-you-sep" aria-hidden="true">·</span>
           <ClientBadge client={clientLabel} size="xs" />
         </div>
@@ -634,6 +661,9 @@ function ChallengeCard({
         <span className="needs-you-vdivider" aria-hidden="true" />
         <span>{challenge.browserName}</span>
       </div>
+      {challenge.promptText && (
+        <p className="needs-you-detail">{challenge.promptText}</p>
+      )}
 
       <div className="needs-you-footer">
         <span className="needs-you-profile-label mono">{challenge.profileName}</span>
