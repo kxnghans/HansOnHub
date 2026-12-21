@@ -9,6 +9,7 @@ import type {
 import { PortalModal } from "./Modals";
 import { PortalIcon } from "./Icons";
 import { ClientBadge } from "./ClientBadge";
+import { SiteFavicon } from "./SiteFavicon";
 import { matchesPolicyOrigin } from "../utils/origin-scope";
 import { formatHost, normalizeSiteOriginInput } from "../utils/workspace";
 
@@ -19,6 +20,7 @@ type Props = Pick<PortalSnapshot, "profiles" | "clients" | "nodes" | "policies">
   handoffId?: string;
   adapter: PortalAdapter;
   refresh: () => void;
+  onDismiss?: () => void;
 };
 
 function extractFrame(res: TakeoverCallResult): TakeoverFrameSnapshot | null {
@@ -71,7 +73,7 @@ function classifyTakeoverFailure(err: unknown): "expired" | "disconnected" | "tr
   return "transient";
 }
 
-export function Recovery({ focus, manual, autoStart, handoffId, profiles, clients, nodes, policies, adapter, refresh }: Props) {
+export function Recovery({ focus, manual, autoStart, handoffId, profiles, clients, nodes, policies, adapter, refresh, onDismiss }: Props) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -133,7 +135,7 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
       setConnState(kind);
       setError(
         kind === "expired"
-          ? "Takeover session expired. Start takeover again to continue. No pending writes were replayed."
+          ? "Takeover session expired. Retry takeover to continue. No pending writes were replayed."
           : "Disconnected from the remote browser. Reconnect takeover when the device is online. No pending writes were replayed."
       );
     },
@@ -248,8 +250,9 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     setOpen(false);
   };
 
-  const runAction = async (kind: "start" | "autofill" | "resume") => {
+  const runAction = async (kind: "start" | "autofill" | "resume", explicitOrigin?: string) => {
     if (!p || !adapter.takeover || busy) return;
+    const effectiveOrigin = explicitOrigin ?? origin;
     const sessionSeq = kind === "start" ? ++takeoverSessionSeqRef.current : takeoverSessionSeqRef.current;
     setBusy(true);
     setError("");
@@ -263,7 +266,7 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
       if (takeoverSessionSeqRef.current !== sessionSeq) return;
       const request = adapter.takeover(p.id, kind, {
         nodeId: p.nodeId,
-        origin: kind === "start" && handoffId ? undefined : origin,
+        origin: kind === "start" && handoffId ? undefined : effectiveOrigin,
         ...(kind === "start" && handoffId ? { handoffId } : {}),
         pending,
         confirm: true,
@@ -312,7 +315,7 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
 
   // Explicit links open one modal. Deferring until after mount avoids a duplicate
   // start on React's development mount/cleanup replay; do not auto-retry failures.
-  const canPickDefault = Boolean(handoffId || (!invalidSite && (fixedOrigin || (!wildcard && sites.length === 1) || p?.loginOrigin)));
+  const canImmediateStart = Boolean(handoffId || (origin && !invalidSite));
   useEffect(() => {
     if (!autoStart || !activeProfileKey || !canTakeover) return;
     const key = JSON.stringify([activeProfileKey, handoffId]);
@@ -426,22 +429,50 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
           ? "takeover-status-badge"
           : "takeover-status-badge is-muted";
 
+  const titleLabel = pending ? "Verify outcome" : optional ? "Browser session" : "Sign in";
+  const contextLabel = !client && device?.name ? device.name : "";
+
   return (
-    <section className="panel-card sign-strip">
-      <div className="line-row">
+    <section className="notif-card sign-strip">
+      <div className="notif-card-top">
+        <div className="needs-you-title-row">
+          <strong>{titleLabel}</strong>
+          {client ? (
+            <>
+              <span className="needs-you-sep" aria-hidden="true">·</span>
+              <ClientBadge client={client.name} size="xs" />
+            </>
+          ) : contextLabel ? (
+            <>
+              <span className="needs-you-sep" aria-hidden="true">·</span>
+              <span className="notif-context-label">{contextLabel}</span>
+            </>
+          ) : null}
+        </div>
+        {onDismiss && (
+          <button
+            type="button"
+            className="notif-dismiss"
+            aria-label={`Clear ${titleLabel.toLowerCase()} notification for ${origin ? formatHost(origin) : p.name}`}
+            title="Clear"
+            onClick={onDismiss}
+          >
+            ×
+          </button>
+        )}
+      </div>
+      <div className="notif-divider" aria-hidden="true" />
+      <div className="notif-card-body">
         <div className="person">
-          <strong className="needs-you-title-row">
-            <span>{pending ? "Verify outcome" : optional ? "Browser session" : "Sign-in required"}</span>
-            {client && (
-              <>
-                <span className="needs-you-sep" aria-hidden="true">·</span>
-                <ClientBadge client={client.name} size="xs" />
-              </>
-            )}
-          </strong>
           <small className="needs-you-site">
-            {origin && <PortalIcon name="globe" size={14} />}{" "}
-            {origin ? formatHost(origin) : p.name}
+            {origin ? (
+              <SiteFavicon originOrHost={origin} mode={adapter.mode} size={14} className="site-favicon-inline" />
+            ) : (
+              <PortalIcon name="globe" size={14} className="needs-you-url-globe" />
+            )}
+            <span className={origin ? "mono needs-you-site-host" : "needs-you-site-host"}>
+              {origin ? formatHost(origin) : p.name}
+            </span>
           </small>
         </div>
         <button
@@ -449,8 +480,8 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
           className="btn-primary btn-sm"
           onClick={() => {
             setOpen(true);
-            if (!takeover && canTakeover && canPickDefault) {
-              void runAction("start");
+            if (!takeover && canTakeover && canImmediateStart) {
+              void runAction("start", origin);
             }
           }}
         >
@@ -539,7 +570,7 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
                           ? (error || "Connection to the remote browser dropped. Reconnect when the device is online.")
                           : "Choose an approved site to open its live browser view."}
                   </span>
-                  {!busy && (error || (!takeover && (!canPickDefault || (autoStart && !handoffId)))) && (
+                  {!busy && (error || (!takeover && (!canImmediateStart || (autoStart && !handoffId)))) && (
                     <button
                       type="button"
                       className="btn-secondary btn-sm"

@@ -120,6 +120,7 @@ function Connection({
             <strong>{client?.name ?? node.name}</strong>
             <small className="connection-caption">
               <span>{client ? node.name : platformLabel(node.platform)}</span>
+              <span className="connection-sep" aria-hidden="true">·</span>
               <OverrideBadge count={controls ? rows.length : undefined} />
             </small>
           </div>

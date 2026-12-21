@@ -1388,6 +1388,8 @@ summary:focus-visible,
   gap: 14px;
   padding: 13px 0;
   border-bottom: 1px solid var(--line);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .site-row:last-child {
@@ -1399,7 +1401,9 @@ summary:focus-visible,
   display: flex;
   align-items: flex-start;
   gap: 12px;
+  flex: 1 1 auto;
   min-width: 0;
+  max-width: 100%;
 }
 
 .icon-bay {
@@ -1490,7 +1494,9 @@ summary:focus-visible,
   display: flex;
   flex-direction: column;
   gap: 2px;
+  flex: 1 1 auto;
   min-width: 0;
+  max-width: 100%;
 }
 
 .site-origin-line {
@@ -1499,6 +1505,7 @@ summary:focus-visible,
   gap: 8px;
   flex-wrap: nowrap;
   min-width: 0;
+  max-width: 100%;
 }
 
 .pending-row .site-origin-line {
@@ -1510,6 +1517,8 @@ summary:focus-visible,
 .site-host {
   display: flex;
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   white-space: nowrap;
 }
 
@@ -4543,6 +4552,8 @@ summary:focus-visible,
 /* Grouped Site Row + Expandable Customize Drawer */
 .site-row-card {
   border-bottom: 1px solid var(--line);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .site-row-card:last-child {
@@ -5917,9 +5928,13 @@ summary:focus-visible,
   flex: none;
 }
 .override-count {
-  width: 21px;
-  height: 21px;
-  font-size: 12px;
+  width: 20px;
+  height: 20px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1;
+  color: var(--ink-muted);
+  border-color: var(--line);
 }
 .override-count.active,
 .amber {
@@ -5927,6 +5942,7 @@ summary:focus-visible,
 }
 .override-count.active {
   background: var(--warm-wash);
+  border-color: color-mix(in srgb, var(--warm) 36%, var(--line-strong));
 }
 .identity-pass {
   gap: 10px;
@@ -6051,9 +6067,16 @@ summary {
 }
 .policy-group {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   min-width: 0;
+  max-width: 100%;
   overflow-wrap: anywhere;
+}
+.profile-policies-wrap,
+.site-list {
+  min-width: 0;
+  max-width: 100%;
 }
 .policy-group .customize-checks:has(.line-row) {
   display: block;
