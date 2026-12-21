@@ -623,9 +623,15 @@ export function WorkspaceView({
         <summary className="disclosure-summary is-compact">
           <div className="disclosure-title-inline">
             <strong>Notifications</strong>
-            {notificationIds.length > 0 && (
-              <span className="notif-count tabular-nums">{notificationIds.length}</span>
-            )}
+            <span
+              className={
+                notificationIds.length > 0
+                  ? "notif-count tabular-nums"
+                  : "notif-count is-empty tabular-nums"
+              }
+            >
+              {notificationIds.length}
+            </span>
           </div>
           <div className="notif-header-right">
             {hasClearableNotifications && (

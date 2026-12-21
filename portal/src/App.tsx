@@ -20,6 +20,7 @@ import type {
   ThemeMode,
 } from "./types";
 import { formatAuthError, formatPortalError } from "./utils/errors";
+import { initPortalHaptics } from "./utils/haptics";
 import { deriveWildcardBaseOrigin } from "./utils/origin-scope";
 import {
   getActiveHubClients,
@@ -197,6 +198,10 @@ export function App({ adapter }: { adapter: PortalAdapter }) {
     adapter.mode === "cloud" ? loadPendingCliPairing() : null
   );
   const wizardCheckedAccountRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    initPortalHaptics();
+  }, []);
 
   const markSetupWizardSeen = useCallback((accountId: string | null) => {
     if (!accountId) return;

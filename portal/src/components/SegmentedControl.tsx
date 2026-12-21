@@ -1,5 +1,6 @@
 import { useCallback, useLayoutEffect, useRef } from "react";
 import { PortalIcon, type IconName } from "./Icons";
+import { portalHaptic } from "../utils/haptics";
 
 export type SegmentedTone = "default" | "accent" | "allow" | "approve" | "deny" | "pending";
 export type SegmentedDisplay = "text-only" | "icon-text" | "icon-only";
@@ -180,6 +181,7 @@ export function SegmentedControl<T extends string>({
 
     const target = options[targetIdx];
     if (target && target.value !== value) {
+      portalHaptic("select");
       onChange(target.value);
       btnRefs.current.get(target.value)?.focus();
     }
@@ -233,6 +235,7 @@ export function SegmentedControl<T extends string>({
             className={active ? `seg-pill-btn is-active is-tone-${tone}` : "seg-pill-btn"}
             onClick={() => {
               if (!isDisabled && opt.value !== value) {
+                portalHaptic("select");
                 onChange(opt.value);
               }
             }}

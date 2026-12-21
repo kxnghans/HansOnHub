@@ -371,7 +371,9 @@ export function AccountView({
             <div className="provider-list">
               <div className="provider-row">
                 <div className="provider-label">
-                  <PortalIcon name="google" size={16} />
+                  <span className="icon-bay" aria-hidden="true">
+                    <PortalIcon name="google" size={16} />
+                  </span>
                   <span>Google</span>
                 </div>
                 <span className={account.providers.includes("google") ? "badge is-good" : "badge is-muted"}>
@@ -381,7 +383,9 @@ export function AccountView({
 
               <div className="provider-row">
                 <div className="provider-label">
-                  <PortalIcon name="github" size={16} />
+                  <span className="icon-bay" aria-hidden="true">
+                    <PortalIcon name="github" size={16} />
+                  </span>
                   <span>GitHub</span>
                 </div>
                 <span className={account.providers.includes("github") ? "badge is-good" : "badge is-muted"}>
@@ -392,7 +396,9 @@ export function AccountView({
               <div className="provider-divider" role="separator" />
               <div className="provider-row">
                 <div className="provider-label">
-                  <PortalIcon name="lock" size={16} />
+                  <span className="icon-bay" aria-hidden="true">
+                    <PortalIcon name="lock" size={16} />
+                  </span>
                   <span>Password</span>
                 </div>
                 <span className={account.hasPassword ? "badge is-good" : "badge is-muted"}>

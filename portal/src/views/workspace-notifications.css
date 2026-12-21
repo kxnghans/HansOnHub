@@ -43,9 +43,16 @@
   background: color-mix(in srgb, var(--accent) 16%, transparent);
   border: 1px solid color-mix(in srgb, var(--accent) 36%, transparent);
   color: var(--accent);
+  font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 600;
   line-height: 1;
+}
+
+.notif-count.is-empty {
+  background: var(--surface-hover);
+  border-color: var(--line);
+  color: var(--ink-muted);
 }
 
 .notif-clear-all {
@@ -197,10 +204,14 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 16px;
-  height: 16px;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  background: var(--icon-bay-bg);
+  border: 1px solid var(--icon-bay-border);
   flex-shrink: 0;
   color: var(--ink-muted);
+  overflow: hidden;
 }
 
 .icon-bay {
@@ -217,10 +228,27 @@
 
 .site-favicon-inline .site-favicon-img,
 .audit-site-favicon .site-favicon-img {
-  width: 14px;
-  height: 14px;
-  border-radius: 3px;
+  width: 13px;
+  height: 13px;
+  border-radius: 2px;
   object-fit: contain;
+}
+
+.needs-you-head.is-single-line .needs-you-title-row strong {
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
+  }
+}
+
+@media (max-width: 420px) {
+  .needs-you-head.is-single-line .needs-you-title-row {
+    gap: 5px;
+    font-size: 13px;
+  }
 }
 
 .audit-origin-with-icon {

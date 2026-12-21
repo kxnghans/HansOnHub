@@ -765,11 +765,11 @@ summary:focus-visible,
   z-index: 0;
   will-change: transform, width;
   transition:
-    transform 340ms cubic-bezier(0.22, 1.08, 0.36, 1),
-    width 340ms cubic-bezier(0.22, 1.08, 0.36, 1),
-    height 340ms cubic-bezier(0.22, 1.08, 0.36, 1),
-    background-color 220ms var(--ease-out),
-    border-color 220ms var(--ease-out),
+    transform 280ms cubic-bezier(0.22, 1, 0.36, 1),
+    width 280ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 280ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 200ms var(--ease-out),
+    border-color 200ms var(--ease-out),
     opacity 160ms var(--ease-out);
 }
 
@@ -1378,15 +1378,16 @@ summary:focus-visible,
 .site-list {
   display: flex;
   flex-direction: column;
-  border-top: 1px solid var(--line);
+  gap: 8px;
+  border-top: 0;
 }
 
 .site-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
-  padding: 13px 0;
+  gap: 12px;
+  padding: 11px 0;
   border-bottom: 1px solid var(--line);
   min-width: 0;
   max-width: 100%;
@@ -1399,11 +1400,23 @@ summary:focus-visible,
 
 .site-identity {
   display: flex;
-  align-items: flex-start;
-  gap: 12px;
+  align-items: center;
+  gap: 10px;
   flex: 1 1 auto;
   min-width: 0;
   max-width: 100%;
+}
+
+.site-identity > .icon-bay {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+}
+
+.site-identity > .icon-bay .site-favicon-img {
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
 }
 
 .icon-bay {
@@ -4549,18 +4562,23 @@ summary:focus-visible,
   gap: 8px 10px;
 }
 
-/* Grouped Site Row + Expandable Customize Drawer */
+/* Grouped Site Row + Expandable Customize Drawer (Stitch self-contained card rhythm) */
 .site-row-card {
-  border-bottom: 1px solid var(--line);
+  background: var(--well-bg);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 11px 12px;
   min-width: 0;
   max-width: 100%;
+  transition: border-color var(--dur-fast) var(--ease-out);
 }
 
-.site-row-card:last-child {
-  border-bottom: 0;
+.site-row-card.is-expanded {
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--line));
 }
 
 .site-row-card > .site-row {
+  padding: 0;
   border-bottom: 0;
 }
 
@@ -4568,8 +4586,8 @@ summary:focus-visible,
   padding-bottom: 0;
 }
 
-.site-row-card.is-expanded:last-child > .site-row {
-  padding-bottom: 13px;
+.site-row-card.is-expanded > .site-row {
+  padding-bottom: 10px;
 }
 
 .site-row-controls {
@@ -4583,8 +4601,8 @@ summary:focus-visible,
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 32px;
-  height: 32px;
+  width: 34px;
+  height: 34px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--line);
   background: var(--surface-alt);
@@ -5595,12 +5613,12 @@ summary:focus-visible,
   }
 
   .seg-pill-track.is-size-sm .seg-pill-btn {
-    height: 44px;
-    min-height: 44px;
+    height: 32px;
+    min-height: 32px;
   }
 
   .seg-pill-track.is-size-sm[data-dividers="true"] > .seg-pill-btn:not(.is-active) + .seg-pill-btn:not(.is-active)::before {
-    height: 18px;
+    height: 15px;
   }
 
   .seg-pill-track[data-four-col="true"] .seg-pill-btn {
@@ -5786,8 +5804,8 @@ summary:focus-visible,
   }
 
   .site-customize-btn {
-    width: 44px;
-    height: 44px;
+    width: 40px;
+    height: 40px;
     flex-shrink: 0;
   }
 }
@@ -6301,18 +6319,18 @@ body:has(.modal-backdrop) {
 }
 
 @media (max-width: 640px) {
-  /* Collapsed labels can change width after measurement. Anchor selection to the button. */
-  .seg-pill-track .seg-pill-thumb { display: none; }
-  .seg-pill-track .seg-pill-btn.is-active {
+  /* Only icon+label collapse tracks hide the thumb; standard segmented tracks glide smoothly on mobile too. */
+  .seg-pill-track.is-mobile-collapse .seg-pill-thumb { display: none; }
+  .seg-pill-track.is-mobile-collapse .seg-pill-btn.is-active {
     background: var(--surface-elevated);
     border: 1px solid var(--line-strong);
     box-shadow: var(--btn-press-shadow), var(--specular-inset);
   }
-  .seg-pill-track .seg-pill-btn.is-active.is-tone-accent { background: color-mix(in srgb, var(--accent) 14%, var(--surface-elevated)); border-color: color-mix(in srgb, var(--accent) 42%, var(--line-strong)); color: var(--accent); }
-  .seg-pill-track .seg-pill-btn.is-active.is-tone-allow { background: color-mix(in srgb, var(--good) 14%, var(--surface-elevated)); border-color: color-mix(in srgb, var(--good) 44%, var(--line-strong)); color: var(--good); }
-  .seg-pill-track .seg-pill-btn.is-active.is-tone-approve { background: color-mix(in srgb, var(--warm) 14%, var(--surface-elevated)); border-color: color-mix(in srgb, var(--warm) 44%, var(--line-strong)); color: var(--warm); }
-  .seg-pill-track .seg-pill-btn.is-active.is-tone-deny { background: color-mix(in srgb, var(--danger) 14%, var(--surface-elevated)); border-color: color-mix(in srgb, var(--danger) 44%, var(--line-strong)); color: var(--danger); }
-  .seg-pill-track .seg-pill-btn.is-active.is-tone-pending { background: var(--surface-elevated); border-color: var(--line-strong); color: var(--ink); }
+  .seg-pill-track.is-mobile-collapse .seg-pill-btn.is-active.is-tone-accent { background: color-mix(in srgb, var(--accent) 14%, var(--surface-elevated)); border-color: color-mix(in srgb, var(--accent) 42%, var(--line-strong)); color: var(--accent); }
+  .seg-pill-track.is-mobile-collapse .seg-pill-btn.is-active.is-tone-allow { background: color-mix(in srgb, var(--good) 14%, var(--surface-elevated)); border-color: color-mix(in srgb, var(--good) 44%, var(--line-strong)); color: var(--good); }
+  .seg-pill-track.is-mobile-collapse .seg-pill-btn.is-active.is-tone-approve { background: color-mix(in srgb, var(--warm) 14%, var(--surface-elevated)); border-color: color-mix(in srgb, var(--warm) 44%, var(--line-strong)); color: var(--warm); }
+  .seg-pill-track.is-mobile-collapse .seg-pill-btn.is-active.is-tone-deny { background: color-mix(in srgb, var(--danger) 14%, var(--surface-elevated)); border-color: color-mix(in srgb, var(--danger) 44%, var(--line-strong)); color: var(--danger); }
+  .seg-pill-track.is-mobile-collapse .seg-pill-btn.is-active.is-tone-pending { background: var(--surface-elevated); border-color: var(--line-strong); color: var(--ink); }
   .surface-switch-item, .profile-clear-link { min-height: 34px; min-width: 34px; }
   .scoped-controls .toggle-switch,
   .toggle-switch {
