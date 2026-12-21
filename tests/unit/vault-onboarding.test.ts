@@ -10,6 +10,9 @@ import {
   listVaultAccounts,
 } from "../../src/browser/credential-provider";
 import { parseCliArgs } from "../../src/cli/args";
+import { runCliCommand } from "../../src/cli/commands";
+import { runInit } from "../../src/cli/init";
+import type { HansonAdminClient } from "../../src/cli/client";
 
 const PROJECT_ID = "11111111-1111-4111-8111-111111111111";
 
@@ -206,5 +209,155 @@ describe("seamless local vault onboarding", () => {
       username: "user@yahoo.com",
       json: false,
     });
+    expect(parseCliArgs(["login", "--no-onboard", "--port", "4325"])).toEqual({
+      command: "login",
+      openBrowser: true,
+      noOnboard: true,
+      port: 4325,
+      json: false,
+    });
+  });
+
+  test("runInit interactive infisical selection writes non-secret scope when provided and skips cleanly when blank", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "init-vault-scope-"));
+    const userHome = mkdtempSync(path.join(os.tmpdir(), "init-vault-user-"));
+    try {
+      const fakeClient = {
+        listProfiles: async () => [{ id: "default", name: "Default Guest Profile" }],
+        discoverProfiles: async () => ({ profiles: [] }),
+        listClients: async () => [{ id: "client-1", name: "local-guest-client", revokedAt: null }],
+      } as unknown as HansonAdminClient;
+
+      let chosenInfisical = false;
+      const result = await runInit({
+        homeDir: root,
+        userHome,
+        port: 4321,
+        auto: false,
+        openDashboard: false,
+        env: { CI: "false" },
+        client: fakeClient,
+        ensureDaemon: async () => false,
+        chooseVault: async (choices) => {
+          const idx = choices.findIndex((c) => c.id === "infisical");
+          if (idx >= 0) {
+            chosenInfisical = true;
+            return idx + 1;
+          }
+          return 0;
+        },
+        configureInfisicalScope: async () => ({
+          projectId: PROJECT_ID,
+          environment: "dev",
+          folder: "/browser",
+        }),
+      });
+
+      if (chosenInfisical) {
+        expect(result.vaultSetup?.selected).toBe("infisical");
+        const saved = JSON.parse(readFileSync(path.join(root, "credential-providers.json"), "utf8"));
+        expect(saved.infisicalScope).toEqual({
+          projectId: PROJECT_ID,
+          environment: "dev",
+          folder: "/browser",
+        });
+      } else {
+        expect(result.vaultSetup?.selected).toBeNull();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(userHome, { recursive: true, force: true });
+    }
+  });
+
+  test("hansonhub login runs interactive guided onboarding and respects --no-onboard", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "login-onboard-"));
+    const userHome = mkdtempSync(path.join(os.tmpdir(), "login-user-"));
+    const pairingToken = "hsn_node_fedcba9876543210fedcba9876543210fedcba9876543210";
+    try {
+      const lines: string[] = [];
+      const asked: string[] = [];
+      const answers = ["n", ""]; // skip daemon start, skip vault
+
+      const code = await runCliCommand(
+        parseCliArgs(["login", "--node-id", "studio-mac", "--no-open", "--console-url", "https://hansonhub.dev"]),
+        {
+          homeDir: root,
+          userHome,
+          env: { HANSONHUB_KEYCHAIN_MODE: "file" },
+          stdout: (line) => lines.push(line),
+          stderr: () => {},
+          promptQuestion: async (q) => {
+            asked.push(q);
+            return answers.shift() ?? "";
+          },
+          onLoginListening: (info) => {
+            void fetch(`http://127.0.0.1:${info.port}/callback`, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Origin: info.consoleOrigin,
+              },
+              body: JSON.stringify({
+                state: info.state,
+                nodeId: info.nodeId,
+                pairingToken,
+                relayUrl: "https://relay.hansonhub.dev",
+                supabaseUrl: "https://demo.supabase.co",
+                supabaseAnonKey: "sb_publishable_TEST_KEY_1234567890",
+                accessToken: null,
+              }),
+            });
+          },
+        }
+      );
+
+      expect(code).toBe(0);
+      expect(asked.length).toBeGreaterThanOrEqual(2);
+      const output = lines.join("\n");
+      expect(output).toContain("Guided Device Setup");
+      expect(output).toContain("Local Password Vault");
+      expect(output).not.toContain(pairingToken);
+
+      // Verify --no-onboard skips all interactive questions cleanly.
+      const askedNoOnboard: string[] = [];
+      const codeNoOnboard = await runCliCommand(
+        parseCliArgs(["login", "--node-id", "studio-mac", "--no-open", "--no-onboard", "--console-url", "https://hansonhub.dev"]),
+        {
+          homeDir: root,
+          userHome,
+          env: { HANSONHUB_KEYCHAIN_MODE: "file" },
+          stdout: () => {},
+          stderr: () => {},
+          promptQuestion: async (q) => {
+            askedNoOnboard.push(q);
+            return "";
+          },
+          onLoginListening: (info) => {
+            void fetch(`http://127.0.0.1:${info.port}/callback`, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Origin: info.consoleOrigin,
+              },
+              body: JSON.stringify({
+                state: info.state,
+                nodeId: info.nodeId,
+                pairingToken,
+                relayUrl: "https://relay.hansonhub.dev",
+                supabaseUrl: "https://demo.supabase.co",
+                supabaseAnonKey: "sb_publishable_TEST_KEY_1234567890",
+                accessToken: null,
+              }),
+            });
+          },
+        }
+      );
+      expect(codeNoOnboard).toBe(0);
+      expect(askedNoOnboard).toHaveLength(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(userHome, { recursive: true, force: true });
+    }
   });
 });

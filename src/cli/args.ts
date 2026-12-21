@@ -186,6 +186,8 @@ export type ParsedCliCommand =
       nodeId?: string;
       consoleUrl?: string;
       openBrowser: boolean;
+      noOnboard?: boolean;
+      port?: number;
       timeoutMs?: number;
       json: boolean;
     }
@@ -1361,22 +1363,25 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
 
     case "login": {
       const { positionals, flags } = extractArgs(rest, {
-        valueFlags: new Set(["--node-id", "--console-url", "--timeout-ms"]),
-        booleanFlags: new Set(["--no-open", "--json"]),
+        valueFlags: new Set(["--node-id", "--console-url", "--timeout-ms", "--port"]),
+        booleanFlags: new Set(["--no-open", "--no-onboard", "--json"]),
       });
       requireExactPositionals(
         positionals,
         0,
-        "hansonhub login [--node-id <id>] [--console-url <url>] [--no-open] [--timeout-ms <n>] [--json]"
+        "hansonhub login [--node-id <id>] [--console-url <url>] [--port <n>] [--no-open] [--no-onboard] [--timeout-ms <n>] [--json]"
       );
       const nodeId = parseOptionalRelayNodeId(flags);
       const consoleUrl = parseOptionalConsoleUrl(flags);
       const timeoutMs = parseOptionalTimeoutMs(flags);
+      const port = parseOptionalPort(flags);
       return {
         command: "login",
         ...(nodeId !== undefined ? { nodeId } : {}),
         ...(consoleUrl !== undefined ? { consoleUrl } : {}),
         openBrowser: !getBooleanFlag(flags, "--no-open"),
+        ...(getBooleanFlag(flags, "--no-onboard") ? { noOnboard: true } : {}),
+        ...(port !== undefined ? { port } : {}),
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         json: getBooleanFlag(flags, "--json"),
       };
@@ -1493,7 +1498,7 @@ export function formatHelp(): string {
     "  hansonhub mcp --client <id>                      Start MCP over stdio",
     "",
     "Cloud and relay:",
-    "  hansonhub login [--node-id <id>] [--console-url <url>] [--no-open] [--timeout-ms <n>] [--json]",
+    "  hansonhub login [--node-id <id>] [--console-url <url>] [--port <n>] [--no-open] [--no-onboard] [--timeout-ms <n>] [--json]",
     "  hansonhub pair [--node-id <id>] [--name <name>] [--relay-url <url>] [--supabase-url <url>] [--anon-key <key>] [--ttl-hours <n>] [--json]",
     "  hansonhub cloud status [--json] [--check]        Show Supabase setup (add --check to probe endpoint)",
     "  hansonhub relay status [--json]                  Show local relay tunnel status and remote MCP URL",

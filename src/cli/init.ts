@@ -13,7 +13,13 @@ import {
   type OriginPolicyRecord,
 } from "../contracts/index.ts";
 import type { HansonAdminClient } from "./client.ts";
-import { detectInstalledVaultProviders, ensureVaultProviderConfig, inspectVaultHealth, type VaultPresetId } from "../browser/credential-provider.ts";
+import {
+  configureInfisicalCliScope,
+  detectInstalledVaultProviders,
+  ensureVaultProviderConfig,
+  inspectVaultHealth,
+  type VaultPresetId,
+} from "../browser/credential-provider.ts";
 
 const DEFAULT_PROFILE_ID = "default";
 const DEFAULT_PROFILE_NAME = "Default Guest Profile";
@@ -29,12 +35,19 @@ export interface DetectedAiClient {
   action: "written" | "detected_only" | "skipped_invalid";
 }
 
+export interface InfisicalScopePromptResult {
+  projectId: string;
+  environment: string;
+  folder: string;
+}
+
 export interface RunInitOptions {
   homeDir: string;
   port: number;
   auto: boolean;
   chooseProfile?: (choices:string[]) => Promise<number>;
   chooseVault?: (choices: readonly VaultSetupChoice[]) => Promise<number>;
+  configureInfisicalScope?: () => Promise<InfisicalScopePromptResult | null>;
   origin?: string;
   openDashboard: boolean;
   env?: NodeJS.ProcessEnv;
@@ -227,6 +240,27 @@ function writeCodexTomlEntry(
   return "written";
 }
 
+/** Write the local `hansonhub` stdio MCP server entry into detected AI client config files. */
+export function writeDetectedAiClientConfigs(
+  userHome: string,
+  command: string,
+  args: readonly string[]
+): DetectedAiClient[] {
+  const detected = detectInstalledAiClients(userHome);
+  const results: DetectedAiClient[] = [];
+  for (const item of detected) {
+    if (!item.detected) {
+      continue;
+    }
+    const writeResult =
+      item.id === "codex"
+        ? writeCodexTomlEntry(item.configPath, command, args)
+        : writeJsonMcpEntry(item.configPath, command, args);
+    results.push({ ...item, action: writeResult });
+  }
+  return results;
+}
+
 /**
  * Orchestrate `hansonhub init [--auto] [--origin <url>] [--port <n>] [--no-open] [--json]`:
  * boots the daemon, ensures a default profile + active MCP client, optionally grants read-only
@@ -316,6 +350,13 @@ export async function runInit(options: RunInitOptions): Promise<InitResult> {
   if (selectedVault && selectedVault !== "infisical-direct" && selectedVault !== "keepassxc") {
     try {
       scaffolded = ensureVaultProviderConfig(options.homeDir, selectedVault).changed;
+      if (selectedVault === "infisical" && options.configureInfisicalScope) {
+        const scope = await options.configureInfisicalScope();
+        if (scope) {
+          configureInfisicalCliScope(options.homeDir, scope);
+          scaffolded = true;
+        }
+      }
     } catch {
       // The local console remains available when configuration cannot be written.
     }
