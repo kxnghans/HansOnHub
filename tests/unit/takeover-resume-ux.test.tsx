@@ -21,6 +21,7 @@ import { WorkspaceView } from "../../portal/src/views/WorkspaceView";
 import type { PortalAdapter, PortalProfile, PortalSnapshot } from "../../portal/src/types";
 import {
   formatRelativeTime,
+  getRecoveryNotificationState,
   isLiveTakeoverProfile,
   partitionNotificationRecoveries,
   sortByRecencyDesc,
@@ -633,6 +634,84 @@ describe("Track C & D — Unified Notifications, protected Clear all, timestamps
     expect(html).toContain("Take over");
     expect(html).toContain(formatRelativeTime(pausedAt));
     expect(html).not.toContain("notif-dismiss");
+  });
+
+  test("Expired (>30m) and offline-device notifications show badges, exact times, deterministic labels, and remain clearable", () => {
+    const now = Date.now();
+    const elevenHoursAgo = new Date(now - 11 * 60 * 60 * 1000).toISOString();
+    const nodes = [
+      { id: "mac-studio", name: "kxbs-macstu", platform: "darwin", status: "online", daemonVersion: "0.1.0-beta.17", transport: "relay", lastSeenAt: null },
+      { id: "kobby-pc", name: "kxbs-asus-zen", platform: "win32", status: "offline", daemonVersion: "0.1.0-beta.17", transport: "relay", lastSeenAt: elevenHoursAgo },
+    ];
+    const expiredProfile = makeProfile({
+      id: "default",
+      nodeId: "mac-studio",
+      name: "Default Guest Profile",
+      healthStatus: "needs_reauth",
+      updatedAt: elevenHoursAgo,
+    });
+    const offlineProfile = makeProfile({
+      id: "gdrive",
+      nodeId: "kobby-pc",
+      name: "Google Drive",
+      healthStatus: "needs_reauth",
+      updatedAt: elevenHoursAgo,
+    });
+
+    expect(getRecoveryNotificationState(expiredProfile, nodes, now)).toBe("expired");
+    expect(getRecoveryNotificationState(offlineProfile, nodes, now)).toBe("offline");
+
+    const sig = (p: PortalProfile) => `${p.nodeId}:${p.id}`;
+    const partitioned = partitionNotificationRecoveries([expiredProfile, offlineProfile], new Set(), sig, nodes, now);
+    expect(partitioned.live).toEqual([]);
+    expect(partitioned.clearable.map((p) => p.id)).toEqual(["default", "gdrive"]);
+
+    // Dismissing clears both expired and offline notifications cleanly.
+    const afterClear = partitionNotificationRecoveries(
+      [expiredProfile, offlineProfile],
+      new Set([sig(expiredProfile), sig(offlineProfile)]),
+      sig,
+      nodes,
+      now,
+    );
+    expect(afterClear.visible).toEqual([]);
+
+    const adapter = { mode: "cloud", takeover: async () => ({}) } as unknown as PortalAdapter;
+    const expiredHtml = renderToStaticMarkup(
+      createElement(PortalRecovery, {
+        adapter,
+        profiles: [expiredProfile],
+        nodes,
+        clients: [],
+        policies: [
+          { id: "p1", nodeId: "mac-studio", clientId: "c1", profileId: "default", origin: "https://apunsfabsndizoedcbuv.supabase.co", readAllowed: true, interactMode: "allow", revokedAt: null, expiresAt: null },
+          { id: "p2", nodeId: "mac-studio", clientId: "c1", profileId: "default", origin: "https://hansonhub.dev", readAllowed: true, interactMode: "allow", revokedAt: null, expiresAt: null },
+        ],
+        focus: "default",
+        refresh: () => {},
+        onDismiss: () => {},
+      }),
+    );
+    expect(expiredHtml).toContain("Expired");
+    expect(expiredHtml).toContain("notif-dismiss");
+    expect(expiredHtml).toContain("Default Guest Profile");
+    expect(expiredHtml).not.toContain("apunsfabsndizoedcbuv.supabase.co");
+
+    const offlineHtml = renderToStaticMarkup(
+      createElement(PortalRecovery, {
+        adapter,
+        profiles: [offlineProfile],
+        nodes,
+        clients: [],
+        policies: [],
+        focus: "gdrive",
+        refresh: () => {},
+        onDismiss: () => {},
+      }),
+    );
+    expect(offlineHtml).toContain("Device offline");
+    expect(offlineHtml).toContain("notif-dismiss");
+    expect(offlineHtml).toContain("disabled");
   });
 
   test("WorkspaceView renders takeover cards strictly inside unified Notifications and hides Clear all when only live takeovers exist", () => {

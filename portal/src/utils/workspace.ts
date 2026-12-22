@@ -128,6 +128,10 @@ export function formatSettingLabel(setting: PortalSettingKey): string {
   }
 }
 
+export const NOTIFICATION_STALE_MS = 30 * 60 * 1000;
+
+export type RecoveryNotificationState = "live" | "expired" | "offline" | "informational";
+
 export function formatRelativeTime(iso: string | null): string {
   if (!iso) return "never";
   const ts = Date.parse(iso);
@@ -142,7 +146,30 @@ export function formatRelativeTime(iso: string | null): string {
   return `${days}d ago`;
 }
 
-/** True when a profile has an active, live paused or pending takeover that must not be dismissed or cleared. */
+/** Format both relative age and exact local fire time (e.g. "11h ago · 3:33 AM"). */
+export function formatNotificationTimestamp(iso: string | null, nowMs = Date.now()): string {
+  if (!iso) return "";
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "";
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  const rel =
+    diffSec < 60
+      ? "just now"
+      : diffSec < 3600
+        ? `${Math.floor(diffSec / 60)}m ago`
+        : diffSec < 86400
+          ? `${Math.floor(diffSec / 3600)}h ago`
+          : `${Math.floor(diffSec / 86400)}d ago`;
+  const d = new Date(ts);
+  const timeStr = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  if (diffSec >= 86400) {
+    const dateStr = d.toLocaleDateString([], { month: "short", day: "numeric" });
+    return `${rel} · ${dateStr}, ${timeStr}`;
+  }
+  return `${rel} · ${timeStr}`;
+}
+
+/** True when a profile has a paused/pending or needs_reauth takeover signal. */
 export function isLiveTakeoverProfile(profile: PortalProfile): boolean {
   return Boolean(
     profile.recovery?.paused ||
@@ -164,14 +191,42 @@ function parseTimestampMs(iso: string | null | undefined): number {
 }
 
 /**
- * Sort takeover/recovery notifications by urgency first (pending interrupted write -> active paused takeover -> informational),
- * then newest-first within each urgency tier.
+ * Classify a takeover/recovery notification as truly active (`live`), `expired` (>30m without a
+ * pending write), `offline` (device unreachable), or `informational`.
  */
-export function sortNotificationRecoveries(profiles: readonly PortalProfile[]): PortalProfile[] {
+export function getRecoveryNotificationState(
+  profile: PortalProfile,
+  nodes?: ReadonlyArray<{ id: string; status: string }>,
+  nowMs = Date.now(),
+): RecoveryNotificationState {
+  if (!isLiveTakeoverProfile(profile)) return "informational";
+  if (nodes && profile.nodeId) {
+    const ownerNode = nodes.find((n) => n.id === profile.nodeId);
+    if (ownerNode && ownerNode.status !== "online") return "offline";
+  }
+  if (!profile.recovery?.pending) {
+    const ts = parseTimestampMs(getRecoveryTimestamp(profile));
+    if (ts > 0 && nowMs - ts >= NOTIFICATION_STALE_MS) return "expired";
+  }
+  return "live";
+}
+
+/**
+ * Sort takeover/recovery notifications by urgency first (pending interrupted write -> live takeover ->
+ * expired -> offline -> informational), then newest-first within each urgency tier.
+ */
+export function sortNotificationRecoveries(
+  profiles: readonly PortalProfile[],
+  nodes?: ReadonlyArray<{ id: string; status: string }>,
+  nowMs = Date.now(),
+): PortalProfile[] {
   const urgency = (p: PortalProfile): number => {
-    if (p.recovery?.pending) return 0;
-    if (p.recovery?.paused || p.healthStatus === "waiting_for_login" || p.healthStatus === "needs_reauth") return 1;
-    return 2;
+    const state = getRecoveryNotificationState(p, nodes, nowMs);
+    if (state === "live" && p.recovery?.pending) return 0;
+    if (state === "live") return 1;
+    if (state === "expired") return 2;
+    if (state === "offline") return 3;
+    return 4;
   };
   return [...profiles].sort((a, b) => {
     const uDiff = urgency(a) - urgency(b);
@@ -194,21 +249,24 @@ export function sortByRecencyDesc<T extends { createdAt?: string | null; expires
 }
 
 /**
- * Partition recovery notifications into visible items and clearable items.
- * Live paused/pending takeovers are protected: they stay visible regardless of dismissed signatures
- * and are excluded from `clearable` so "Clear all" never hides an active takeover.
+ * Partition recovery notifications into visible items, truly active (`live`) items, and clearable items.
+ * Live (online + unexpired or pending write) takeovers are protected from accidental dismissal;
+ * expired, offline, and informational cards remain visible with clear status labels until cleared.
  */
 export function partitionNotificationRecoveries(
   profiles: readonly PortalProfile[],
   dismissed: ReadonlySet<string>,
   signatureOf: (profile: PortalProfile) => string,
+  nodes?: ReadonlyArray<{ id: string; status: string }>,
+  nowMs = Date.now(),
 ): { visible: PortalProfile[]; live: PortalProfile[]; clearable: PortalProfile[] } {
-  const sorted = sortNotificationRecoveries(profiles);
+  const sorted = sortNotificationRecoveries(profiles, nodes, nowMs);
   const visible: PortalProfile[] = [];
   const live: PortalProfile[] = [];
   const clearable: PortalProfile[] = [];
   for (const profile of sorted) {
-    if (isLiveTakeoverProfile(profile)) {
+    const state = getRecoveryNotificationState(profile, nodes, nowMs);
+    if (state === "live") {
       live.push(profile);
       visible.push(profile);
     } else if (!dismissed.has(signatureOf(profile))) {

@@ -34,11 +34,11 @@ import {
   buildProfileSiteRows,
   formatExpiry,
   formatHost,
-  formatRelativeTime,
+  formatNotificationTimestamp,
   formatSettingLabel,
   formatTierLabel,
+  getRecoveryNotificationState,
   isBlockedAlreadyCovered,
-  isLiveTakeoverProfile,
   isNotExpired,
   makeBlockedKey,
   makeProfileKey,
@@ -457,7 +457,7 @@ export function WorkspaceView({
     : adapter.mode === "local" && selection.level === "profile" && scopedProfiles.length === 1 &&
       !scopedProfiles[0]?.isProtected ? scopedProfiles[0] : undefined;
 
-  // Unify every active or requested takeover card inside the Notifications pane (never floating outside).
+  // Unify every active, expired, offline, or requested takeover card inside the Notifications pane.
   const unifiedRecoveryPool = manualTakeover && !recoveries.includes(manualTakeover)
     ? [...recoveries, manualTakeover]
     : recoveries;
@@ -465,11 +465,11 @@ export function WorkspaceView({
     visible: visibleRecoveries,
     live: liveRecoveries,
     clearable: clearableRecoveries,
-  } = partitionNotificationRecoveries(unifiedRecoveryPool, dismissedSignatures, recoverySignature);
+  } = partitionNotificationRecoveries(unifiedRecoveryPool, dismissedSignatures, recoverySignature, nodes, nowTick);
 
   const dismissRecovery = (profile: PortalProfile) => {
-    // Live paused/pending takeovers cannot be dismissed; operator must act or resume.
-    if (isLiveTakeoverProfile(profile)) return;
+    // Only genuinely live (online + unexpired or pending write) takeovers are protected from dismissal.
+    if (getRecoveryNotificationState(profile, nodes, nowTick) === "live") return;
     const sig = recoverySignature(profile);
     setDismissedSignatures((prev) => {
       const next = new Set(prev);
@@ -617,7 +617,7 @@ export function WorkspaceView({
             <span className="badge is-muted">Turn {item.requestedValue ? "On" : "Off"}</span>
             {item.createdAt && (
               <span className="notif-age" title={item.createdAt}>
-                {formatRelativeTime(item.createdAt)}
+                {formatNotificationTimestamp(item.createdAt, nowTick)}
               </span>
             )}
             {expiry && <span className="muted-tag">{expiry}</span>}
@@ -700,8 +700,8 @@ export function WorkspaceView({
         </summary>
         <div className="disclosure-body">
           {vaultPluginError && <p role="alert">The local adapter could not be authorized. Request fresh review.</p>}
-          {/* Urgency 1: Live paused/pending takeovers (sorted pending -> paused -> newest first) */}
-          {visibleRecoveries.filter(isLiveTakeoverProfile).map((profile) => {
+          {/* Urgency 1: Live paused/pending takeovers (online + unexpired or pending write) */}
+          {liveRecoveries.map((profile) => {
             const isTarget = Boolean(target.takeover && manualTakeover === profile);
             return (
               <Recovery
@@ -875,14 +875,15 @@ export function WorkspaceView({
               );
             })}
           </div>
-          {/* Urgency 3: Informational / manual non-paused takeover shortcuts */}
-          {visibleRecoveries.filter((profile) => !isLiveTakeoverProfile(profile)).map((profile) => {
+          {/* Urgency 3: Expired, offline, or informational takeover notifications (clearable individually or via Clear all) */}
+          {clearableRecoveries.map((profile) => {
             const isTarget = Boolean(target.takeover && manualTakeover === profile);
             return (
               <Recovery
                 key={makeProfileKey(profile.nodeId, profile.id)}
                 {...{ adapter, clients, nodes, policies }}
                 profiles={[profile]}
+                focus={profile.id}
                 manual={profile.id}
                 autoStart={isTarget && Boolean(target.takeover)}
                 handoffId={isTarget ? target.takeoverHandoffId : undefined}

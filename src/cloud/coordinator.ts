@@ -973,19 +973,25 @@ export class CloudSyncCoordinator {
     const activeIds = new Set(await this.browser.listActiveProfileIds());
     const nowIso = new Date(nowMs).toISOString();
 
-    const profiles = this.store.listProfiles().map((profile) => ({
-      profileId: profile.id,
-      displayName: profile.name,
-      healthStatus: this.store.recovery?.state(profile.id).paused
-        ? ("needs_reauth" as const)
-        : activeIds.has(profile.id)
-          ? ("unknown" as const)
-          : ("browser_stopped" as const),
-      lastHealthCheckAt: nowIso,
-      autoLaunch: profile.autoLaunch === true,
-      stagingEnabled: profile.stagingEnabled === true,
-      isProtected: profile.isProtected === true,
-    }));
+    const profiles = this.store.listProfiles().map((profile) => {
+      const recovery = this.store.recovery?.state(profile.id);
+      const isRunning = activeIds.has(profile.id);
+      // Do not keep broadcasting needs_reauth on every heartbeat for a stopped browser with no pending write.
+      const hasLiveReauth = Boolean(recovery?.pending) || (isRunning && Boolean(recovery?.paused));
+      return {
+        profileId: profile.id,
+        displayName: profile.name,
+        healthStatus: hasLiveReauth
+          ? ("needs_reauth" as const)
+          : isRunning
+            ? ("unknown" as const)
+            : ("browser_stopped" as const),
+        lastHealthCheckAt: nowIso,
+        autoLaunch: profile.autoLaunch === true,
+        stagingEnabled: profile.stagingEnabled === true,
+        isProtected: profile.isProtected === true,
+      };
+    });
 
     const blockedOrigins = this.getBlockedOrigins
       ? this.getBlockedOrigins()

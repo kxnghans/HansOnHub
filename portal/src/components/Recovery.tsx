@@ -14,7 +14,8 @@ import { SiteFavicon } from "./SiteFavicon";
 import { matchesPolicyOrigin } from "../utils/origin-scope";
 import {
   formatHost,
-  formatRelativeTime,
+  formatNotificationTimestamp,
+  getRecoveryNotificationState,
   getRecoveryTimestamp,
   normalizeSiteOriginInput,
 } from "../utils/workspace";
@@ -242,7 +243,8 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
       r.origin.startsWith("https://") &&
       r.actionRules?.read !== "block"
   );
-  const sites = [...new Set(readable.filter((r) => !r.origin.includes("*")).map((r) => r.origin))];
+  // Sort deterministically so tied Postgres updated_at timestamps never flicker the card across polls.
+  const sites = [...new Set(readable.filter((r) => !r.origin.includes("*")).map((r) => r.origin))].sort();
   const wildcard = readable.some((r) => r.origin.includes("*"));
   // A profile in opt-out mode can have no saved sites. The daemon makes the final authorization decision.
   const needsHost = wildcard || sites.length === 0;
@@ -253,9 +255,11 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     (readable.length === 0 || readable.some((r) => matchesPolicyOrigin(r.origin, parsed.origin)))
       ? parsed.origin
       : undefined;
+  // Only fall back to a policy origin when there is a single unambiguous site; otherwise show profile name
+  // instead of picking an arbitrary unrelated origin from a multi-site profile.
   const origin =
     fixedOrigin ??
-    (destination ? selected : p?.loginOrigin ?? sites[0]);
+    (destination ? selected : p?.loginOrigin ?? (sites.length === 1 ? sites[0] : undefined));
   const invalidSite = !fixedOrigin && !!destination && !selected;
   const device = nodes.find((n) => n.id === p?.nodeId);
   const matches = policies.filter(
@@ -560,13 +564,27 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
   const titleLabel = pending ? "Verify outcome" : optional ? "Browser session" : "Sign in";
   const contextLabel = !client && device?.name ? device.name : "";
   const recoveryTimestamp = getRecoveryTimestamp(p);
-  const relativeAge = recoveryTimestamp ? formatRelativeTime(recoveryTimestamp) : "";
-  const isLivePaused = Boolean(p.recovery?.paused || p.recovery?.pending);
-  const showQuickResume = Boolean(p.recovery?.paused && !pending && !takeover && canTakeover);
+  const formattedTime = recoveryTimestamp ? formatNotificationTimestamp(recoveryTimestamp) : "";
+  const notifState = getRecoveryNotificationState(p, nodes);
+  const isLiveTakeover = notifState === "live";
+  const isExpired = notifState === "expired";
+  const isOffline = notifState === "offline";
+  const isLivePaused = Boolean(isLiveTakeover && (p.recovery?.paused || p.recovery?.pending));
+  const showQuickResume = Boolean(p.recovery?.paused && !pending && !takeover && canTakeover && !isOffline);
   const showDismiss = Boolean(onDismiss && !isLivePaused);
 
+  const cardClass = [
+    "notif-card",
+    "sign-strip",
+    isLiveTakeover ? "is-live-takeover" : "",
+    isExpired ? "is-expired" : "",
+    isOffline ? "is-offline" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
   return (
-    <section className={isLivePaused ? "notif-card sign-strip is-live-takeover" : "notif-card sign-strip"}>
+    <section className={cardClass}>
       <div className="notif-card-top">
         <div className="needs-you-title-row">
           <strong>{titleLabel}</strong>
@@ -581,11 +599,13 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
               <span className="notif-context-label">{contextLabel}</span>
             </>
           ) : null}
+          {isExpired && <span className="notif-state-pill is-expired">Expired</span>}
+          {isOffline && <span className="notif-state-pill is-offline">Device offline</span>}
         </div>
         <div className="notif-card-top-meta">
-          {relativeAge && (
+          {formattedTime && (
             <span className="notif-age" title={recoveryTimestamp ?? undefined}>
-              {relativeAge}
+              {formattedTime}
             </span>
           )}
           {showDismiss && onDismiss && (
@@ -628,7 +648,9 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
           )}
           <button
             type="button"
-            className="btn-primary btn-sm"
+            className={isExpired || isOffline ? "btn-secondary btn-sm" : "btn-primary btn-sm"}
+            disabled={isOffline}
+            title={isOffline ? "Device is offline" : undefined}
             onClick={() => {
               setOpen(true);
               if (!takeover && canTakeover && canImmediateStart) {
