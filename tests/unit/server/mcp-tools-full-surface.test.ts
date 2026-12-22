@@ -314,12 +314,27 @@ describe("Full MCP agent tool surface & live takeover/challenge API proof", () =
     );
 
     try {
-      // 1. Verify full advertised tool list includes all 16 tools when advanced + staging are enabled
+      // 1. Verify full advertised tool list includes all 16 tools with real JSON Schema properties (not empty `{ type: "object" }`)
       const listed = await mcpClient.listTools();
-      const toolNames = new Set(listed.tools.map((t) => t.name));
+      const toolsByName = new Map(listed.tools.map((t) => [t.name, t]));
       for (const expectedName of REQUIRED_MCP_TOOLS) {
-        expect(toolNames.has(expectedName)).toBe(true);
+        expect(toolsByName.has(expectedName)).toBe(true);
       }
+      const interactProps = (toolsByName.get("interact")?.inputSchema?.properties ?? {}) as Record<string, unknown>;
+      expect(Object.keys(interactProps)).toContain("profileId");
+      expect(Object.keys(interactProps)).toContain("type");
+      expect(Object.keys(interactProps)).toContain("ref");
+      const navProps = (toolsByName.get("navigate")?.inputSchema?.properties ?? {}) as Record<string, unknown>;
+      expect(Object.keys(navProps)).toContain("profileId");
+      expect(Object.keys(navProps)).toContain("url");
+      const tabsProps = (toolsByName.get("manage_tabs")?.inputSchema?.properties ?? {}) as Record<string, unknown>;
+      expect(Object.keys(tabsProps)).toContain("action");
+      const signInProps = (toolsByName.get("sign_in")?.inputSchema?.properties ?? {}) as Record<string, unknown>;
+      expect(Object.keys(signInProps)).toContain("origin");
+      expect(Object.keys(signInProps)).toContain("account_handle");
+      const otpProps = (toolsByName.get("submit_otp")?.inputSchema?.properties ?? {}) as Record<string, unknown>;
+      expect(Object.keys(otpProps)).toContain("challenge_id");
+      expect(Object.keys(otpProps)).toContain("encrypted_code");
 
       // 2. Verify capability gating hides advanced tools when client is removed from advanced[]
       controlsRef.save(1, { ...controlsRef.read().controls, advanced: [] });

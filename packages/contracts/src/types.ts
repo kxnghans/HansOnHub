@@ -329,6 +329,7 @@ export interface SessionStatusResult {
   activeOrigin: string | null;
   status: SessionHealthStatus;
   operatorMessage: string;
+  challengeDetected?: boolean;
 }
 
 export interface ScrollReceipt {

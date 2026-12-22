@@ -338,12 +338,14 @@ export async function runtimeIsHeadlessBlock(
         const bodyText = (document.body?.innerText ?? "").slice(0, 2000);
         const idpRejected =
           /\/signin\/rejected\b/i.test(document.location.pathname) ||
-          /this browser or app may not be secure/i.test(bodyText);
+          /this browser or app may not be secure/i.test(bodyText) ||
+          /your browser does not support the security verification/i.test(bodyText) ||
+          /performing security verification/i.test(bodyText);
         return (
           otherSignal ||
           idpRejected ||
           !!document.querySelector(
-            'iframe[src*="captcha" i],[data-sitekey],#challenge-running,#cf-challenge-running,.cf-turnstile'
+            'iframe[src*="captcha" i],iframe[src*="turnstile" i],iframe[src*="challenges.cloudflare.com" i],iframe[src*="hcaptcha" i],iframe[title*="hcaptcha" i],[data-sitekey],#challenge-running,#cf-challenge-running,.cf-turnstile,.h-captcha'
           )
         );
       }, blocked);

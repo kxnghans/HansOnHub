@@ -31,7 +31,11 @@ import {
 } from "./trusted-frames";
 
 export interface HeuristicVaultReader {
-  readSecret(binding: ResolvedVaultBinding): Promise<{ value?: string; locked: boolean }>;
+  readSecret(binding: ResolvedVaultBinding): Promise<{
+    value?: string;
+    locked: boolean;
+    errorCode?: AgentAuthBlockerPayload["error_code"];
+  }>;
   readTotp?(binding: ResolvedVaultBinding): Promise<string | undefined>;
 }
 
@@ -475,12 +479,28 @@ export async function executeHeuristicSignIn(params: {
     };
   }
   if (!secretOutcome.value) {
+    const errorCode = secretOutcome.errorCode ?? "VAULT_PROVIDER_ERROR";
+    const summaryByCode: Record<NonNullable<AgentAuthBlockerPayload["error_code"]>, string> = {
+      VAULT_SECRET_NOT_FOUND: `Vault key "${binding.secretKey}" was not found in local vault "${binding.descriptor.vault}".`,
+      VAULT_TIMEOUT: `Local vault "${binding.descriptor.vault}" timed out while reading "${binding.secretKey}".`,
+      VAULT_EXECUTABLE_MISSING: `Local vault executable for "${binding.descriptor.vault}" was not found on the host.`,
+      VAULT_PROVIDER_ERROR: `Could not retrieve credential "${binding.secretKey}" from local vault "${binding.descriptor.vault}".`,
+    };
+    const nextActionByCode: Record<NonNullable<AgentAuthBlockerPayload["error_code"]>, string> = {
+      VAULT_SECRET_NOT_FOUND:
+        "Verify the key name in your local vault or re-bind this login with `hansonhub vault bind`, or sign in via Take Over.",
+      VAULT_TIMEOUT: "Confirm the local vault CLI is responsive on the host and retry, or sign in via Take Over.",
+      VAULT_EXECUTABLE_MISSING:
+        "Re-verify vault setup with `hansonhub vault status` on the host, or sign in via Take Over.",
+      VAULT_PROVIDER_ERROR: "Verify vault configuration (`hansonhub vault status`) or sign in via Take Over.",
+    };
     return {
       status: "blocked",
       challenge_id: null,
       origin: expectedOrigin,
-      summary: "Could not retrieve credential from local vault.",
-      next_action: "Verify vault configuration or sign in via Take Over.",
+      error_code: errorCode,
+      summary: summaryByCode[errorCode],
+      next_action: nextActionByCode[errorCode],
       takeover_url: takeoverUrl,
     };
   }

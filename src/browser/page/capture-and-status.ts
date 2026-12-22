@@ -262,18 +262,21 @@ export async function checkSessionStatus(params: {
     };
   }
 
-  const { status } = await observePageAuth(
+  const { status, advisory } = await observePageAuth(
     tab.page,
     tab.lastHttpStatus,
     tab.interceptor.getRecentBlocked(),
     tab.softAuthRedirectUrl,
   );
+  const challengeDetected = status === "needs_reauth" && advisory?.signal_reason === "auth_challenge_detected";
   const operatorMessage =
     status === "authenticated"
       ? "Session appears authenticated on the active allowed origin."
-      : status === "needs_reauth"
-        ? "Session requires re-authentication. Open the profile browser to sign in."
-        : "Unable to confirm session authentication status on the current page.";
+      : challengeDetected
+        ? "Security verification or authentication challenge detected. Switch to visible mode or complete via Take Over."
+        : status === "needs_reauth"
+          ? "Session requires re-authentication. Open the profile browser to sign in."
+          : "Unable to confirm session authentication status on the current page.";
 
   return {
     profileId,
@@ -283,6 +286,7 @@ export async function checkSessionStatus(params: {
     activeOrigin: currentOrigin,
     status,
     operatorMessage,
+    ...(challengeDetected ? { challengeDetected: true } : {}),
   };
 }
 

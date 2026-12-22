@@ -189,11 +189,23 @@ async function detectAuthWallOnTarget(
         };
       }
 
-      const hasCaptcha = Array.from(
-        document.querySelectorAll(
-          'iframe[src*="captcha" i],iframe[src*="turnstile" i],[data-sitekey],#captchaimg',
-        ),
-      ).some(isVisible);
+      const bodyText = (document.body?.innerText ?? "").slice(0, 4000);
+      const cfChallengeText =
+        /\b(?:performing security verification|your browser does not support the security verification|checking if the site connection is secure|verify you are human)\b/i.test(
+          bodyText,
+        ) ||
+        (/just a moment/i.test(document.title) &&
+          /(?:__cf_chl_rt_tk=|\/cdn-cgi\/challenge-platform)/i.test(document.location.href));
+      const hcaptchaText = /\babout hcaptcha\b/i.test(bodyText);
+
+      const hasCaptcha =
+        cfChallengeText ||
+        hcaptchaText ||
+        Array.from(
+          document.querySelectorAll(
+            'iframe[src*="captcha" i],iframe[src*="turnstile" i],iframe[src*="challenges.cloudflare.com" i],iframe[src*="hcaptcha" i],iframe[src*="recaptcha" i],iframe[title*="hcaptcha" i],iframe[title*="recaptcha" i],[data-sitekey],#captchaimg,#challenge-running,#cf-challenge-running,.cf-turnstile,.h-captcha,.g-recaptcha',
+          ),
+        ).some(isVisible);
 
       const hasPasskey = Array.from(
         document.querySelectorAll('input[autocomplete~="webauthn" i],[data-webauthn]'),
@@ -286,7 +298,6 @@ async function detectAuthWallOnTarget(
         }
       }
 
-      const bodyText = (document.body?.innerText ?? "").slice(0, 4000);
       const pushEl = Array.from(document.querySelectorAll(pushSel)).find(isVisible);
       const hasPush =
         Boolean(pushEl) ||
@@ -369,7 +380,8 @@ async function detectAuthWallOnTarget(
 
       const hasHeadlessRejection =
         /\/signin\/rejected\b/i.test(document.location.pathname) ||
-        /this browser or app may not be secure/i.test(bodyText);
+        /this browser or app may not be secure/i.test(bodyText) ||
+        /your browser does not support the security verification/i.test(bodyText);
 
       const isOtpWall = (hasOtp && !hasPassword) || (!hasPassword && !hasUsername && hasTwoFactorText);
 

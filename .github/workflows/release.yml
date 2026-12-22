@@ -46,7 +46,8 @@ jobs:
             asset_name: hansonhub-macos-arm64
             target: bun-darwin-arm64
             run_smoke: true
-          - os: macos-latest
+          # Pure Bun cross-compile (run_smoke: false); running on ubuntu-latest avoids macOS arm64 runner queue starvation.
+          - os: ubuntu-latest
             asset_name: hansonhub-macos-x64
             target: bun-darwin-x64
             run_smoke: false
@@ -358,13 +359,12 @@ jobs:
         run: |
           bun install --frozen-lockfile
 
-      - name: Stage platform npm packages & inject optionalDependencies
+      - name: Stage platform npm packages
         shell: bash
         run: |
           bun scripts/package-platform-bins.ts \
             --input-dir release-assets \
-            --output-dir dist/npm-platform-pkgs \
-            --inject-optional-deps package.json
+            --output-dir dist/npm-platform-pkgs
 
       - name: Publish platform packages and @hansonhub/cli with provenance
         shell: bash
@@ -374,9 +374,29 @@ jobs:
           if [[ "$TAG_NAME" == *-* ]]; then
             TAG_ARGS="--tag beta"
           fi
+          PUBLISHED_PKGS=()
           for pkg_dir in dist/npm-platform-pkgs/*/; do
-            echo "Publishing $(node -p "require('./${pkg_dir}package.json').name")..."
-            (cd "$pkg_dir" && npm publish --provenance --access public $TAG_ARGS)
+            pkg_name="$(node -p "require('./${pkg_dir}package.json').name")"
+            pkg_version="$(node -p "require('./${pkg_dir}package.json').version")"
+            echo "Publishing ${pkg_name}@${pkg_version}..."
+            if (cd "$pkg_dir" && npm publish --provenance --access public $TAG_ARGS); then
+              PUBLISHED_PKGS+=("${pkg_name}=${pkg_version}")
+            else
+              echo "::warning::Skipping optionalDependencies entry for ${pkg_name}@${pkg_version} (npm publish failed; bootstrap package + OIDC Trusted Publishing on npmjs.com if new)."
+            fi
           done
+          if [ "${#PUBLISHED_PKGS[@]}" -gt 0 ]; then
+            node -e '
+              const fs = require("fs");
+              const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+              const deps = {};
+              for (const entry of process.argv.slice(1)) {
+                const idx = entry.lastIndexOf("=");
+                deps[entry.slice(0, idx)] = entry.slice(idx + 1);
+              }
+              pkg.optionalDependencies = deps;
+              fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+            ' "${PUBLISHED_PKGS[@]}"
+          fi
           echo "Publishing @hansonhub/cli..."
           npm publish --provenance --access public $TAG_ARGS

@@ -407,6 +407,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     origin: string,
     status: string | undefined,
     activeChallenge?: { id: string; kind: "otp" | "phone_push" | "qr_link" | "qr_opaque"; status: "otp_required" | "push_approval_required" | "qr_required" },
+    challengeDetected?: boolean,
   ) {
     if (activeChallenge) {
       const capabilities = nodeCapabilities(true);
@@ -417,6 +418,16 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           capabilities.supportsOtp,
           capabilities.supportsTakeover,
         ),
+      };
+    }
+    if (challengeDetected && status === "needs_reauth") {
+      const capabilities = nodeCapabilities(true);
+      return {
+        recommended_next_steps: [
+          "A security verification or CAPTCHA challenge is blocking this page. Do not treat it as authenticated or attempt to bypass it.",
+          "If the profile is headless and Hub Controls permit it for the sole holder, try restart_profile(mode: 'headed') once; otherwise hand off immediately to the operator.",
+          ...(capabilities.supportsTakeover ? ["Use takeoverUrl to hand the verification to the operator."] : []),
+        ],
       };
     }
     if (status !== "needs_reauth") return {};
@@ -631,7 +642,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
 
         return jsonTextResult({
           ...status,
-          ...await diagnostics(args.profileId,status.status),
+          ...await diagnostics(args.profileId, status.status, undefined, status.challengeDetected === true),
           takeoverUrl,
           nodeHealth,
           ...(unknownOutcomeAdvisory ? { unknownOutcomeAdvisory } : {}),
@@ -718,8 +729,8 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
 
         return jsonTextResult({
           ...result,
-          ...await diagnostics(args.profileId, result.authStatus, undefined, result.challengeDetected),
-          ...authReadGuidance(args.profileId, result.origin, result.authStatus, result.activeChallenge),
+          ...await diagnostics(args.profileId, result.authStatus, undefined, result.challengeDetected === true),
+          ...authReadGuidance(args.profileId, result.origin, result.authStatus, result.activeChallenge, result.challengeDetected === true),
           takeoverUrl: observedTakeoverUrl(profile.id, result.takeoverHandoffId),
         });
       } catch (err) {
@@ -790,8 +801,8 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
 
         return jsonTextResult({
           ...result,
-          ...await diagnostics(args.profileId,result.authStatus,result.blockedResourceTypes,result.challengeDetected),
-          ...authReadGuidance(args.profileId, result.origin, result.authStatus, result.activeChallenge),
+          ...await diagnostics(args.profileId,result.authStatus,result.blockedResourceTypes,result.challengeDetected === true),
+          ...authReadGuidance(args.profileId, result.origin, result.authStatus, result.activeChallenge, result.challengeDetected === true),
           takeoverUrl: observedTakeoverUrl(store.getProfile(args.profileId)?.id ?? args.profileId, result.takeoverHandoffId),
           ...(result.classification === "blocked_companion" ? {
             retry: false,
@@ -1696,13 +1707,16 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           const oldest = folderCounts.keys().next().value;
           if (oldest) folderCounts.delete(oldest);
         }
+        const boundLogins = accounts.filter((a) => a.kind === "login");
+        const boundSecrets = accounts.filter((a) => a.kind === "secret" && a.scope !== "vault_folder");
+        const folderKeys = accounts.filter((a) => a.kind === "secret" && a.scope === "vault_folder");
         const cacheKey = folderKey(profile.id, origin);
         folderCounts.delete(cacheKey);
         folderCounts.set(cacheKey, {
-          count: accounts.filter(a => a.kind === "secret" && a.scope === "vault_folder").length,
+          count: folderKeys.length,
           expires: Date.now() + 60_000,
         });
-        const hasLoginAccounts = accounts.some((a) => a.kind === "login");
+        const hasLoginAccounts = boundLogins.length > 0;
         const suggestedBindings: VaultFolderBindingSuggestion[] = [];
         if (!hasLoginAccounts) {
           const seenKeys = new Set<string>();
@@ -1719,17 +1733,26 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           }
         }
         const guidance =
-          suggestedBindings.length > 0
-            ? `Found unbound vault folder key(s) matching ${origin}. Bind as a login first with "${suggestedBindings[0]!.cliHint}", then call sign_in.`
-            : accounts.length > 1
-              ? hasLoginAccounts
-                ? "Multiple non-secret vault descriptors match. Clarify with the user which account/key to use, or call sign_in without account_handle to open HansOnHub's native picker."
-                : "Scoped vault_folder keys only (not sign-in bindings). Clarify with the user which secret_handle to pass to insert_secret; every folder key requires explicit operator confirmation."
-              : "Non-secret descriptors only. A vault_folder key is not a sign-in binding. Its use still requires explicit operator confirmation.";
+          boundLogins.length === 1
+            ? `Found 1 origin-bound login (${boundLogins[0]!.account_handle}) for ${origin}. Pass this account_handle to sign_in.`
+            : boundLogins.length > 1
+              ? `Found ${boundLogins.length} origin-bound logins for ${origin}. Ask the operator which account_handle to use, then call sign_in with that account_handle.`
+              : suggestedBindings.length > 0
+                ? `Found unbound vault folder key(s) matching ${origin}. Bind as a login first with "${suggestedBindings[0]!.cliHint}", then call sign_in.`
+                : boundSecrets.length > 0
+                  ? `Found ${boundSecrets.length} origin-bound secret(s) for ${origin}. Pass a matching secret_handle to insert_secret.`
+                  : folderKeys.length > 0
+                    ? `No origin-bound login exists for ${origin}. The returned vault_folder keys are shared folder keys (not sign-in bindings). Clarify with the operator before passing a secret_handle to insert_secret (requires explicit confirmation), or bind a login first with hansonhub vault bind.`
+                    : `No vault accounts or folder keys found for ${origin}. Sign in via Take Over or bind a local vault account.`;
 
         return jsonTextResult({
           profile: profile.id,
           origin,
+          summary: {
+            boundLoginCount: boundLogins.length,
+            boundSecretCount: boundSecrets.length,
+            folderKeyCount: folderKeys.length,
+          },
           accounts,
           ...(suggestedBindings.length > 0 ? { suggestedBindings } : {}),
           guidance,
@@ -1791,13 +1814,18 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           action: "mcp.sign_in",
           origin,
           decision,
-          reasonCode: result.status.toUpperCase(),
+          reasonCode: result.error_code ?? result.status.toUpperCase(),
         });
 
         const guided = agentAuthResponse(result, nodeCapabilities(true).supportsOtp);
-        return jsonTextResult(result.takeoverHandoffId
-          ? { ...guided, takeover_url: observedTakeoverUrl(profile.id, result.takeoverHandoffId) }
-          : guided);
+        const resolvedTakeoverUrl = result.takeoverHandoffId
+          ? observedTakeoverUrl(profile.id, result.takeoverHandoffId)
+          : guided.takeover_url;
+        return jsonTextResult({
+          ...guided,
+          takeover_url: resolvedTakeoverUrl,
+          takeoverUrl: resolvedTakeoverUrl,
+        });
       } catch (err) {
         return handleToolError({
           err,
@@ -2042,7 +2070,10 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       if ((!extra && ["node_diagnostics","request_policy_change","propose_vault_plugin"].includes(name)) ||
           (!files && name==="read_staged_file")) return [];
       const schema = tool.inputSchema;
-      const inputSchema: z.core.JSONSchema.JSONSchema = schema instanceof z.ZodType ? z.toJSONSchema(schema,{io:"input",unrepresentable:"any"}) : {};
+      const isZodSchema = Boolean(schema && typeof schema === "object" && "_zod" in schema);
+      const inputSchema: z.core.JSONSchema.JSONSchema = isZodSchema
+        ? z.toJSONSchema(schema as z.core.$ZodType, { io: "input", unrepresentable: "any" })
+        : {};
       if (!files && name==="interact" && inputSchema.properties) {
         inputSchema.properties.type={type:"string",enum:InteractToolInputShape.type.options.filter(t=>t!=="upload_file" && t!=="capture_download")};
         for (const key of ["async","destination","stagingPath","stagingPaths","maxBytes"]) delete inputSchema.properties[key];
