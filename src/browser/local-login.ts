@@ -2247,8 +2247,13 @@ export async function executeHeuristicSignIn(params: {
       const pEl = Array.from(document.querySelectorAll(pSel)).find(isVisible) ?? null;
 
       const findSubmitButton = (inputEl: HTMLInputElement): HTMLElement | null => {
+        const isAlternativeAuthBtn = (el: HTMLElement): boolean => {
+          const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+          return /\b(passkey|security key|webauthn)\b/i.test(text) || el.id === "swp";
+        };
         const isClickable = (el: Element | null): el is HTMLElement => {
           if (!(el instanceof HTMLElement)) return false;
+          if (isAlternativeAuthBtn(el)) return false;
           if ((el as HTMLButtonElement).disabled || el.matches(':disabled,[aria-disabled="true"]')) return false;
           if (!el.getClientRects().length) return false;
           const st = getComputedStyle(el);
@@ -2334,7 +2339,7 @@ export async function executeHeuristicSignIn(params: {
     }
     const submitBtnSelector =
       binding.submitSelector ??
-      '#sign-in, button[type="submit"], input[type="submit"], button:has-text("Sign In"), button:has-text("Log In"), button:has-text("Continue")';
+      '#sign-in:not(:disabled), button[type="submit"]:not(#swp):not(:disabled):not(:has-text("Passkey")), input[type="submit"]:not(:disabled), button:has-text("Sign In"):not(:disabled), button:has-text("Log In"):not(:disabled), button:has-text("Continue"):not(:disabled)';
     const clickedAfterFill = await activeTarget
       .locator(submitBtnSelector)
       .first()
@@ -2523,8 +2528,13 @@ export async function executeHeuristicSignIn(params: {
             el.getClientRects().length > 0,
         );
         if (!pEl) return "failed";
+        const isAlternativeAuthBtn = (el: HTMLElement): boolean => {
+          const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+          return /\b(passkey|security key|webauthn)\b/i.test(text) || el.id === "swp";
+        };
         const isClickable = (el: Element | null): el is HTMLElement => {
           if (!(el instanceof HTMLElement)) return false;
+          if (isAlternativeAuthBtn(el)) return false;
           if ((el as HTMLButtonElement).disabled || el.matches(':disabled,[aria-disabled="true"]')) return false;
           if (!el.getClientRects().length) return false;
           const st = getComputedStyle(el);
@@ -3067,8 +3077,13 @@ export async function executeHeuristicSubmitOtp(params: {
           return true;
         };
 
+        const isAlternativeAuthBtn = (el: HTMLElement): boolean => {
+          const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+          return /\b(passkey|security key|webauthn)\b/i.test(text) || el.id === "swp";
+        };
         const isClickable = (el: Element | null): el is HTMLElement => {
           if (!(el instanceof HTMLElement)) return false;
+          if (isAlternativeAuthBtn(el)) return false;
           if ((el as HTMLButtonElement).disabled || el.matches(':disabled,[aria-disabled="true"]')) return false;
           if (!el.getClientRects().length) return false;
           const st = getComputedStyle(el);
