@@ -2339,7 +2339,7 @@ export async function executeHeuristicSignIn(params: {
     }
     const submitBtnSelector =
       binding.submitSelector ??
-      '#sign-in:not(:disabled), button[type="submit"]:not(#swp):not(:disabled):not(:has-text("Passkey")), input[type="submit"]:not(:disabled), button:has-text("Sign In"):not(:disabled), button:has-text("Log In"):not(:disabled), button:has-text("Continue"):not(:disabled)';
+      '#sign-in:not(:disabled), button[type="submit"]:not(#swp):not(:disabled):not(:has-text("Passkey")), input[type="submit"]:not(:disabled), button:has-text("Sign In"):not(#swp):not(:disabled):not(:has-text("Passkey")), button:has-text("Log In"):not(:disabled), button:has-text("Continue"):not(:disabled)';
     const clickedAfterFill = await activeTarget
       .locator(submitBtnSelector)
       .first()
