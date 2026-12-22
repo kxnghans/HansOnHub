@@ -114,9 +114,12 @@ export async function runtimeRestartProfileForClient(
       }
       if (handle) {
         const ownTab = host.tabs.getExistingTab(safeId, clientId);
-        const blockerType = restartBlockerHint(handle.context.pages(), ownTab?.page, handle.startupPage);
+        const livePages = handle.reattachedOrphanPages
+          ? handle.context.pages().filter((p) => !handle.reattachedOrphanPages!.has(p))
+          : handle.context.pages();
+        const blockerType = restartBlockerHint(livePages, ownTab?.page, handle.startupPage);
         if (blockerType) {
-          const blockingTabs = await host.tabs.describeBlockingTabs(safeId, clientId, handle.context.pages(), handle.startupPage);
+          const blockingTabs = await host.tabs.describeBlockingTabs(safeId, clientId, livePages, handle.startupPage);
           const blockerLabel = blockerType === "operator_tab_or_popup"
             ? "An operator tab or extra popup"
             : describeBrowserInternalPage(blockerType);
@@ -256,7 +259,7 @@ export async function runtimeRestartProfileForClient(
       if (!targetHeadless && bgMode === "on") {
         throw new HansonError(
           "FORBIDDEN",
-          `Run in background is locked to "on" (headless-only) for profile "${safeId}".`,
+          `Run in background is locked to "on" (headless-only) for profile "${safeId}". Switch Run in background to "auto" or "off" in the Control Portal to allow visible browser fallback.`,
         );
       }
       if (targetHeadless && bgMode === "off") {
@@ -410,11 +413,13 @@ export async function runtimeTryAutoHeadedFallback(
     if (host.tabs.hasOtherActiveClients(profileId, clientId)) {
       return null;
     }
-    // Preserve manually opened operator tabs and any popups owned outside this client's single main tab.
+    // Preserve manually opened operator tabs and any live popups owned outside this client's single main tab,
+    // while ignoring orphaned pre-restart tabs left inside a reattached headless browser.
     const ownTab = host.tabs.getExistingTab(profileId, clientId);
     if (!ownTab || handle.context.pages().some(page =>
       !page.isClosed() &&
       page !== ownTab.page &&
+      !handle.reattachedOrphanPages?.has(page) &&
       !(page === handle.startupPage && (page.url() === "about:blank" || page.url().startsWith("chrome://newtab")))
     )) return null;
     const ownQueueKey = `${profileId}:${clientId}`;

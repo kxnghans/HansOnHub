@@ -80,6 +80,8 @@ export interface AttachedBrowserHandle {
   context: BrowserContext;
   state: BrowserRuntimeState;
   startupPage?: Page;
+  /** Pages already open inside a headless managed browser before daemon reattach (cannot be manual operator tabs). */
+  reattachedOrphanPages?: ReadonlySet<Page>;
 }
 
 /**
@@ -814,7 +816,10 @@ export class ProfileBrowserLauncher {
       return null;
     }
 
-    await this.connectAndCache(safeId, persisted);
+    const handle = await this.connectAndCache(safeId, persisted);
+    if (persisted.headless) {
+      handle.reattachedOrphanPages = new Set(handle.context.pages());
+    }
     return persisted;
   }
 

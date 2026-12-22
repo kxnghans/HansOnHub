@@ -557,11 +557,26 @@ export async function executeHeuristicSignIn(params: {
       submitSel?: string;
     }) => {
       if (document.location.origin !== origin) return "origin_mismatch";
-      const isVisible = (el: Element): el is HTMLInputElement =>
-        el instanceof HTMLInputElement &&
-        !el.disabled &&
-        !el.readOnly &&
-        el.getClientRects().length > 0;
+      const isVisible = (el: Element): el is HTMLInputElement => {
+        if (!(el instanceof HTMLInputElement) || el.disabled || el.readOnly) return false;
+        if (!el.getClientRects().length) return false;
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 1 || rect.height <= 1) return false;
+        let cur: Element | null = el;
+        while (cur && cur instanceof HTMLElement) {
+          if (cur.hidden || cur.getAttribute("aria-hidden") === "true") return false;
+          const st = getComputedStyle(cur);
+          if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity || "1") <= 0.01) {
+            return false;
+          }
+          if (cur !== el && (st.overflow === "hidden" || st.overflowY === "hidden" || st.overflow === "clip")) {
+            const cRect = cur.getBoundingClientRect();
+            if (cRect.height <= 1 || cRect.width <= 1) return false;
+          }
+          cur = cur.parentElement;
+        }
+        return true;
+      };
       const sameOriginForm = (el: HTMLInputElement, btn?: HTMLElement | null): boolean => {
         try {
           if (el.form?.action && new URL(el.form.action, document.baseURI).origin !== origin) {
@@ -627,8 +642,10 @@ export async function executeHeuristicSignIn(params: {
         setNative(pEl, pVal);
         const btn = findSubmitButton(pEl);
         if (btn && !sameOriginForm(pEl, btn)) return "origin_mismatch";
+        const btnLabel = (btn?.getAttribute("aria-label") || btn?.textContent || "").replace(/\s+/g, " ").trim();
         if (btn) btn.click();
-        return btn ? "submitted_combined" : "submitted_combined_no_btn";
+        if (!btn) return "submitted_combined_no_btn";
+        return /^(?:next|continue)$/i.test(btnLabel) ? "submitted_combined_continue" : "submitted_combined";
       }
       if (uEl && !pEl) {
         if (!sameOriginForm(uEl, findSubmitButton(uEl))) return "origin_mismatch";
@@ -664,7 +681,30 @@ export async function executeHeuristicSignIn(params: {
 
   // Fall back to pressing Enter on the active input when a login wall uses a key handler instead of a submit button.
   let step1Status = fillAndSubmitCombined;
-  if (step1Status === "missing_next") {
+  if (step1Status === "submitted_combined_continue") {
+    // Some 2-step SPAs (e.g. Apple idmsa.apple.com) keep the password input mounted during step 1
+    // while the primary button says "Continue"; clicking Continue reveals/resets step 2 instead of signing in.
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    const stillNeedsStep2 = await activeTarget
+      .evaluate(
+        ({ pSel }: { pSel: string }) => {
+          const pEl = Array.from(document.querySelectorAll(pSel)).find(
+            (el): el is HTMLInputElement =>
+              el instanceof HTMLInputElement && !el.disabled && !el.readOnly && el.getClientRects().length > 0,
+          );
+          if (!pEl) return false;
+          const signInBtn = Array.from(document.querySelectorAll('button, input[type="submit"]')).some((b) => {
+            if (!(b instanceof HTMLElement) || !b.getClientRects().length) return false;
+            const txt = (b.getAttribute("aria-label") || b.textContent || "").replace(/\s+/g, " ").trim();
+            return /^(?:sign in|log in)$/i.test(txt);
+          });
+          return pEl.value.length === 0 || signInBtn;
+        },
+        { pSel: passSelector },
+      )
+      .catch(() => false);
+    step1Status = stillNeedsStep2 ? "clicked_next" : "submitted_combined";
+  } else if (step1Status === "missing_next") {
     const pressed = await activeTarget
       .locator(userSelector)
       .first()
@@ -732,8 +772,22 @@ export async function executeHeuristicSignIn(params: {
               if (document.location.origin !== expected) return "origin_mismatch";
               const isVis = (el: Element | null): el is HTMLElement => {
                 if (!(el instanceof HTMLElement) || !el.getClientRects().length) return false;
-                const st = getComputedStyle(el);
-                return st.visibility !== "hidden" && st.display !== "none";
+                const rect = el.getBoundingClientRect();
+                if (rect.width <= 1 || rect.height <= 1) return false;
+                let cur: Element | null = el;
+                while (cur && cur instanceof HTMLElement) {
+                  if (cur.hidden || cur.getAttribute("aria-hidden") === "true") return false;
+                  const st = getComputedStyle(cur);
+                  if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity || "1") <= 0.01) {
+                    return false;
+                  }
+                  if (cur !== el && (st.overflow === "hidden" || st.overflowY === "hidden" || st.overflow === "clip")) {
+                    const cRect = cur.getBoundingClientRect();
+                    if (cRect.height <= 1 || cRect.width <= 1) return false;
+                  }
+                  cur = cur.parentElement;
+                }
+                return true;
               };
               const hasPass = Array.from(document.querySelectorAll(pSel)).some(
                 (el) => el instanceof HTMLInputElement && !el.disabled && !el.readOnly && isVis(el),
@@ -931,11 +985,24 @@ export async function executeHeuristicSignIn(params: {
       },
     );
     if (step2Result === "submitted_no_btn") {
-      await activeTarget
-        .locator(passSelector)
+      // Ensure modern SPA frameworks (Ember/Apple, React, Vue) register the password value and enable submit.
+      const passLoc = activeTarget.locator(passSelector).first();
+      const currentPassLen = await passLoc.inputValue({ timeout: 1000 }).then((v) => v.length).catch(() => 0);
+      if (currentPassLen === 0 && password) {
+        await passLoc.fill(password, { timeout: 2000 }).catch(() => undefined);
+      }
+      const submitBtnSelector =
+        binding.submitSelector ??
+        '#sign-in:not(:disabled), button[type="submit"]:not(#swp):not(:disabled):not(:has-text("Passkey")), input[type="submit"]:not(:disabled), button:has-text("Sign In"):not(#swp):not(:disabled):not(:has-text("Passkey")), button:has-text("Log In"):not(:disabled)';
+      const clickedAfterFill = await activeTarget
+        .locator(submitBtnSelector)
         .first()
-        .press("Enter", { timeout: 2000 })
-        .catch(() => undefined);
+        .click({ timeout: 2000 })
+        .then(() => true)
+        .catch(() => false);
+      if (!clickedAfterFill) {
+        await passLoc.press("Enter", { timeout: 2000 }).catch(() => undefined);
+      }
     } else if (step2Result !== "submitted") {
       return {
         status: "blocked",
@@ -945,6 +1012,27 @@ export async function executeHeuristicSignIn(params: {
         next_action: "Complete sign-in via Take Over.",
         takeover_url: takeoverUrl,
       };
+    } else {
+      // Some SPAs clear or ignore synthetic `input` events on step 2; verify briefly that either
+      // submit initiated or retry once with Playwright `.fill()` + submit if password field stayed blank.
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      const passLoc = activeTarget.locator(passSelector).first();
+      const stillEmpty = await passLoc.inputValue({ timeout: 600 }).then((v) => v.length === 0).catch(() => false);
+      if (stillEmpty && password) {
+        await passLoc.fill(password, { timeout: 2000 }).catch(() => undefined);
+        const submitBtnSelector =
+          binding.submitSelector ??
+          '#sign-in:not(:disabled), button[type="submit"]:not(#swp):not(:disabled):not(:has-text("Passkey")), input[type="submit"]:not(:disabled), button:has-text("Sign In"):not(#swp):not(:disabled):not(:has-text("Passkey")), button:has-text("Log In"):not(:disabled)';
+        const clickedRetry = await activeTarget
+          .locator(submitBtnSelector)
+          .first()
+          .click({ timeout: 1500 })
+          .then(() => true)
+          .catch(() => false);
+        if (!clickedRetry) {
+          await passLoc.press("Enter", { timeout: 1500 }).catch(() => undefined);
+        }
+      }
     }
   } else if (
     step1Status !== "submitted_combined" &&
@@ -963,17 +1051,22 @@ export async function executeHeuristicSignIn(params: {
     };
   }
 
-  // Allow brief navigation/SPA transition after submitting credentials before inspecting postWall.
+  // Allow navigation, 2FA challenge render, or login-form dismissal before inspecting postWall.
   const preSubmitUrl = page.url();
   const postChallengeSelector = `${OTP_INPUT_SELECTOR},${SPLIT_OTP_INPUT_SELECTOR},[data-push-approval],[data-challenge-number],iframe[src*="captcha" i]`;
   await Promise.race([
-    page.waitForURL((u) => u.href !== preSubmitUrl, { timeout: 4500 }).catch(() => undefined),
+    page.waitForURL((u) => u.href !== preSubmitUrl, { timeout: 5000 }).catch(() => undefined),
     activeTarget
       .locator(postChallengeSelector)
       .first()
-      .waitFor({ state: "visible", timeout: 4500 })
+      .waitFor({ state: "visible", timeout: 5000 })
       .catch(() => undefined),
-    new Promise((resolve) => setTimeout(resolve, 1500)),
+    activeTarget
+      .locator(passSelector)
+      .first()
+      .waitFor({ state: "hidden", timeout: 5000 })
+      .catch(() => undefined),
+    new Promise((resolve) => setTimeout(resolve, 2500)),
   ]);
 
   // Post-submit verification: route QR/push/CAPTCHA/passkey/OTP blockers and only reset breaker on verified auth.

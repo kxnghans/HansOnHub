@@ -168,6 +168,18 @@ describe("Remote-agent auth classification & vault diagnostic fixes", () => {
     expect(obs.advisory?.signal_reason).toBe("auth_challenge_detected");
   });
 
+  it("classifies Google /v3/signin/rejected headless rejection as auth_challenge_detected", async () => {
+    const page = createMockPage({
+      url: "https://accounts.google.com/v3/signin/rejected?idnf=test@gmail.com",
+      title: "Sign in - Google Accounts",
+      bodyText: "Couldn’t sign you in This browser or app may not be secure.",
+    });
+
+    const obs = await observePageAuth(page, 200);
+    expect(obs.status).toBe("needs_reauth");
+    expect(obs.advisory?.signal_reason).toBe("auth_challenge_detected");
+  });
+
   it("classifies modern SPA full-page login walls (e.g. Control Portal /portal/) as visible_login_form + needs_reauth", async () => {
     const page = createMockPage({
       url: "https://hansonhub.dev/portal/",

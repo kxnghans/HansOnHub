@@ -213,9 +213,10 @@ export async function observePageAuth(
         ).some(isVisibleEl);
         const hasAntiBotInterstitialText =
           !hasExplicitAuthSignal &&
-          (/\b(?:performing security verification|your browser does not support the security verification|checking if the site connection is secure|verify you are human|about hcaptcha)\b/i.test(
+          (/\b(?:performing security verification|your browser does not support the security verification|checking if the site connection is secure|verify you are human|about hcaptcha|this browser or app may not be secure)\b/i.test(
             trimmedText,
           ) ||
+            /\/signin\/rejected\b/i.test(location.pathname) ||
             (/just a moment/i.test(document.title) &&
               /(?:__cf_chl_rt_tk=|\/cdn-cgi\/challenge-platform)/i.test(location.href)));
 
