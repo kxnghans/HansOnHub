@@ -433,6 +433,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   private hasTakeoverVaultEntry(id: string, origin: string): boolean {
     const vaults = this.store?.controls?.read().controls.vaults;
     if (loginSite(this.homeDir, id, origin, vaults)) return true;
+    if (listResolvedVaultBindings(this.homeDir, id, origin, "login", vaults).length > 0) return true;
     if (this.isGoogleSignInOrigin(origin)) {
       const diag = diagnoseMappedAccount(this.homeDir, id, undefined, vaults);
       return diag.ok && diag.binding.flow === "google";

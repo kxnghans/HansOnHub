@@ -1007,6 +1007,149 @@ const GOOGLE_IDP_ORIGIN = "https://accounts.google.com";
  * (e.g. photos.google.com -> accounts.google.com). Returned bindings always retain their real
  * IdP origin so sign-in execution still enforces exact document.location.origin equality.
  */
+export interface VaultFolderBindingSuggestion {
+  service: string;
+  origin: string;
+  kind: "login";
+  key: string;
+  /** Optional vault provider ID (Infisical, 1Password, Bitwarden, KeePassXC, or plugin ID). */
+  vault?: string;
+  cliHint: string;
+}
+
+/**
+ * Extract the non-secret item/key name from a normalized `vault_folder` descriptor label
+ * across any vault provider (Infisical `/browser`, Bitwarden folders, 1Password vaults, plugins).
+ */
+export function extractUnboundVaultKeyName(descriptor: VaultAccountDescriptor): string | null {
+  if (descriptor.kind !== "secret" || descriptor.scope !== "vault_folder") return null;
+  const cleaned = descriptor.label.replace(/\s+\([^()]+\)$/, "").trim();
+  return cleaned && SAFE_VAULT_KEY_NAME.test(cleaned) ? cleaned : null;
+}
+
+const KNOWN_SERVICE_HOST_RULES: ReadonlyArray<{
+  service: string;
+  keyTokens: readonly string[];
+  hostSuffixes: readonly string[];
+}> = [
+  {
+    service: "apple",
+    keyTokens: ["apple", "appstoreconnect", "itunes", "icloud"],
+    hostSuffixes: ["apple.com", "icloud.com"],
+  },
+  { service: "google", keyTokens: ["google", "gmail", "gdrive", "gcp"], hostSuffixes: ["google.com"] },
+  { service: "yahoo", keyTokens: ["yahoo"], hostSuffixes: ["yahoo.com"] },
+  {
+    service: "microsoft",
+    keyTokens: ["microsoft", "azure", "office", "outlook", "entra"],
+    hostSuffixes: ["microsoft.com", "microsoftonline.com", "office.com", "office365.com", "live.com"],
+  },
+  { service: "github", keyTokens: ["github"], hostSuffixes: ["github.com"] },
+  { service: "cloudflare", keyTokens: ["cloudflare"], hostSuffixes: ["cloudflare.com"] },
+  { service: "dynadot", keyTokens: ["dynadot"], hostSuffixes: ["dynadot.com"] },
+  { service: "expo", keyTokens: ["expo"], hostSuffixes: ["expo.dev"] },
+  { service: "supabase", keyTokens: ["supabase"], hostSuffixes: ["supabase.com", "supabase.co"] },
+  { service: "vercel", keyTokens: ["vercel"], hostSuffixes: ["vercel.com"] },
+  { service: "stripe", keyTokens: ["stripe"], hostSuffixes: ["stripe.com"] },
+  { service: "slack", keyTokens: ["slack"], hostSuffixes: ["slack.com"] },
+  { service: "notion", keyTokens: ["notion"], hostSuffixes: ["notion.so", "notion.com"] },
+  { service: "linear", keyTokens: ["linear"], hostSuffixes: ["linear.app"] },
+  { service: "netlify", keyTokens: ["netlify"], hostSuffixes: ["netlify.com"] },
+  { service: "aws", keyTokens: ["aws", "amazon"], hostSuffixes: ["aws.amazon.com", "amazon.com"] },
+];
+
+/**
+ * Infer a non-secret login-binding suggestion when an unbound vault folder/item key
+ * (from any vault provider: Infisical, 1Password, Bitwarden, KeePassXC, or plugin)
+ * matches the active HTTPS origin (e.g. `BROWSER_APPLE_HANSONCREATION` on `appstoreconnect.apple.com`).
+ * Never reads or returns secret values.
+ */
+export function inferVaultFolderLoginSuggestion(
+  keyName: string,
+  currentOrigin: string,
+  profileId?: string,
+  vault?: string,
+): VaultFolderBindingSuggestion | null {
+  const cleanedKey = keyName.trim();
+  if (!cleanedKey || !SAFE_VAULT_KEY_NAME.test(cleanedKey)) return null;
+  let canonicalOrigin: string;
+  let host: string;
+  try {
+    canonicalOrigin = parseCanonicalOrigin(currentOrigin);
+    const parsed = new URL(canonicalOrigin);
+    if (parsed.protocol !== "https:" || parsed.port !== "") return null;
+    host = parsed.hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+
+  const tokens = cleanedKey
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((tok) => tok.length >= 2 && tok !== "browser" && tok !== "login" && tok !== "pass" && tok !== "password");
+  if (tokens.length === 0) return null;
+
+  for (const rule of KNOWN_SERVICE_HOST_RULES) {
+    const hostMatches = rule.hostSuffixes.some(
+      (suffix) => host === suffix || host.endsWith(`.${suffix}`),
+    );
+    if (!hostMatches) continue;
+    if (tokens.some((tok) => rule.keyTokens.includes(tok))) {
+      const targetProfile = profileId?.trim() || "<profile>";
+      const cleanVault = vault?.trim() && name.safeParse(vault.trim()).success ? vault.trim() : undefined;
+      const vaultFlag = cleanVault ? ` --vault ${cleanVault}` : "";
+      return {
+        service: rule.service,
+        origin: canonicalOrigin,
+        kind: "login",
+        key: cleanedKey,
+        ...(cleanVault ? { vault: cleanVault } : {}),
+        cliHint: `hansonhub vault bind --profile ${targetProfile} --origin ${canonicalOrigin} --key ${cleanedKey} --kind login --username <email>${vaultFlag}`,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Parse a `kind: "login"` credential payload retrieved from a local vault.
+ * Supports both plain password strings (paired with `entry.username`) and single-line JSON
+ * objects shaped like `{"username": "...", "password": "..."}` (or `email` / `password`).
+ * Never throws and leaves non-matching values completely unchanged.
+ */
+export function parseLoginSecretValue(
+  raw: string,
+  fallbackUsername: string | null,
+): { username: string | null; password: string } {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const pwd = typeof parsed.password === "string" ? parsed.password : "";
+        if (pwd && /^[^\r\n\0]+$/.test(pwd)) {
+          const jsonUser =
+            typeof parsed.username === "string" && parsed.username.trim()
+              ? parsed.username.trim()
+              : typeof parsed.email === "string" && parsed.email.trim()
+                ? parsed.email.trim()
+                : null;
+          return {
+            username: fallbackUsername?.trim() ? fallbackUsername.trim() : jsonUser,
+            password: pwd,
+          };
+        }
+      }
+    } catch {
+      // Not valid JSON; treat raw value as a plain password string.
+    }
+  }
+  return {
+    username: fallbackUsername,
+    password: raw,
+  };
+}
+
 export function resolveIdpOriginsForOrigin(canonicalOrigin: string): string[] {
   try {
     const parsed = new URL(canonicalOrigin);
@@ -1027,8 +1170,10 @@ export function resolveIdpOriginsForOrigin(canonicalOrigin: string): string[] {
     if (host === "yahoo.com" || (host.endsWith(".yahoo.com") && host !== "login.yahoo.com")) {
       return ["https://login.yahoo.com"];
     }
-    if (host === "icloud.com" || host.endsWith(".icloud.com") || host.endsWith(".apple.com")) {
-      return ["https://idmsa.apple.com"];
+    if (host === "icloud.com" || host.endsWith(".icloud.com") || host === "apple.com" || host.endsWith(".apple.com")) {
+      return ["https://idmsa.apple.com", "https://appleid.apple.com"].filter(
+        (origin) => origin !== canonicalOrigin,
+      );
     }
   } catch {
     // Ignore malformed origins.

@@ -34,10 +34,14 @@ import {
 } from "../contracts";
 import { isSilentTrackerOrigin, type BlockedRequestRecord } from "./interceptor";
 import {
+  GENERIC_2FA_TEXT_SOURCE,
   OTP_INPUT_SELECTOR,
   PUSH_CHALLENGE_SELECTOR,
   PUSH_CHALLENGE_TEXT_SOURCE,
   QR_CHALLENGE_SELECTOR,
+  SPLIT_OTP_INPUT_SELECTOR,
+  getTrustedAuthFrameRuleForChildOrigin,
+  isTrustedAuthFrameOrigin,
 } from "./local-login";
 import { registerActiveDownload, startDownloadJob } from "./download-jobs";
 import { resolveStagedUploadFile, saveCapturedDownload } from "./staging";
@@ -381,10 +385,31 @@ function listScannableChildFrames(page: Page, allowed?: (url: string) => boolean
     if (typeof frame.isDetached === "function" && frame.isDetached()) return false;
     if (typeof frame.evaluate !== "function") return false;
     const frameUrl = typeof frame.url === "function" ? frame.url() : "";
-    if (allowed) return allowed(frameUrl);
     const frameOrigin = safeCanonicalOrigin(frameUrl);
+    if (pageOrigin && frameOrigin && isTrustedAuthFrameOrigin(pageOrigin, frameOrigin)) {
+      return true;
+    }
+    if (allowed) return allowed(frameUrl);
     return Boolean(pageOrigin && frameOrigin && frameOrigin === pageOrigin);
   });
+}
+
+function listTrustedAuthChildFrames(page: Page, parentOrigin: string) {
+  const frames = typeof page.frames === "function" ? page.frames().slice(0, 12) : [];
+  const mainFrame = typeof page.mainFrame === "function" ? page.mainFrame() : frames[0];
+  return frames
+    .filter((frame) => {
+      if (!frame || frame === mainFrame) return false;
+      if (typeof frame.isDetached === "function" && frame.isDetached()) return false;
+      if (typeof frame.evaluate !== "function") return false;
+      const frameUrl = typeof frame.url === "function" ? frame.url() : "";
+      const frameOrigin = safeCanonicalOrigin(frameUrl);
+      return Boolean(frameOrigin && isTrustedAuthFrameOrigin(parentOrigin, frameOrigin));
+    })
+    .map((frame) => ({
+      frame,
+      origin: safeCanonicalOrigin(typeof frame.url === "function" ? frame.url() : "")!,
+    }));
 }
 
 async function scanPageRedactions(
@@ -917,6 +942,90 @@ async function observePageAuth(
       return undefined;
     };
     const initialLogin = observedLogin();
+    const initialReason = initialLogin?.advisory?.signal_reason;
+    if (
+      initialLogin?.status === "needs_reauth" &&
+      (initialReason === "visible_login_form" ||
+        initialReason === "auth_challenge_detected" ||
+        initialReason === "http_auth_status")
+    ) {
+      return initialLogin;
+    }
+
+    // Inspect explicitly allowlisted first-party auth iframes (driven by TRUSTED_AUTH_FRAME_RULES)
+    // when top-level DOM has no definitive password or challenge signal yet (including on /login shells).
+    const trustedFrames = listTrustedAuthChildFrames(page, origin);
+    for (const { frame, origin: frameOrigin } of trustedFrames) {
+      const rule = getTrustedAuthFrameRuleForChildOrigin(frameOrigin);
+      const frameSignals = await frame
+        .evaluate(
+          ({
+            otpSel,
+            splitOtpSel,
+            twoFactorTextSource,
+            qrSel,
+            pushSel,
+            pushTextSource,
+          }: {
+            otpSel: string;
+            splitOtpSel: string;
+            twoFactorTextSource: string;
+            qrSel: string;
+            pushSel: string;
+            pushTextSource: string;
+          }) => {
+            const isVisibleEl = (el: Element): boolean => {
+              const htmlEl = el as HTMLElement;
+              const style = window.getComputedStyle(htmlEl);
+              return (
+                style.display !== "none" &&
+                style.visibility !== "hidden" &&
+                (htmlEl.offsetWidth > 0 || htmlEl.offsetHeight > 0 || htmlEl.getClientRects().length > 0)
+              );
+            };
+            const hasVisiblePassword = Array.from(
+              document.querySelectorAll('#password_text_field,input[type="password"]'),
+            ).some(isVisibleEl);
+            const hasVisibleUsername = Array.from(
+              document.querySelectorAll(
+                '#account_name_text_field,input[name="accountName" i],input[autocomplete~="username" i],input[type="email"]',
+              ),
+            ).some(isVisibleEl);
+            const trimmedText = (document.body?.innerText ?? "").slice(0, 4000);
+            const hasVisibleOtp = Array.from(document.querySelectorAll(`${otpSel},${splitOtpSel}`)).some(
+              (el) => el instanceof HTMLInputElement && !el.disabled && !el.readOnly && isVisibleEl(el),
+            );
+            const hasTwoFactorText = new RegExp(twoFactorTextSource, "i").test(trimmedText);
+            const hasVisibleQr = Array.from(document.querySelectorAll(qrSel)).some(isVisibleEl);
+            const hasVisiblePush =
+              Array.from(document.querySelectorAll(pushSel)).some(isVisibleEl) ||
+              new RegExp(pushTextSource, "i").test(trimmedText);
+            return {
+              hasVisiblePassword,
+              hasVisibleUsername,
+              hasVisibleChallenge:
+                hasVisibleOtp || hasVisibleQr || hasVisiblePush || (!hasVisiblePassword && !hasVisibleUsername && hasTwoFactorText),
+            };
+          },
+          {
+            otpSel: OTP_INPUT_SELECTOR,
+            splitOtpSel: SPLIT_OTP_INPUT_SELECTOR,
+            twoFactorTextSource: rule?.authContext2faTextSource ?? GENERIC_2FA_TEXT_SOURCE,
+            qrSel: QR_CHALLENGE_SELECTOR,
+            pushSel: PUSH_CHALLENGE_SELECTOR,
+            pushTextSource: PUSH_CHALLENGE_TEXT_SOURCE,
+          },
+        )
+        .catch(() => null);
+      if (!frameSignals) continue;
+      if (frameSignals.hasVisibleChallenge) {
+        return authAdvisory("auth_challenge_detected", "needs_reauth");
+      }
+      if (frameSignals.hasVisiblePassword || frameSignals.hasVisibleUsername) {
+        return authAdvisory("visible_login_form", "needs_reauth");
+      }
+    }
+
     if (initialLogin) return initialLogin;
 
     // Detect HTTP 200 SPA shells left blank/loading because their auth/SSO companion fetch was blocked.
@@ -1391,7 +1500,12 @@ export async function readPage(params: {
   );
 
   const isFrameAllowed = (url: string) => policy.evaluateNavigation(clientId, profileId, url).allowed;
-  let redactionScan = await scanPageRedactions(targetPage, isFrameAllowed);
+  const isFrameAllowedForRead = (url: string) => {
+    if (isFrameAllowed(url)) return true;
+    const frameOrigin = safeCanonicalOrigin(url);
+    return Boolean(origin && frameOrigin && isTrustedAuthFrameOrigin(origin, frameOrigin));
+  };
+  let redactionScan = await scanPageRedactions(targetPage, isFrameAllowedForRead);
 
   // Atomically scan challenges AND redact secret/challenge content inside the exact same
   // page.evaluate() call as text extraction so execution-context retries or delayed renders
@@ -1526,12 +1640,88 @@ export async function readPage(params: {
     rawText = applyPageRedactions(extracted.text, redactionScan);
   }
 
+  // Surface bounded visible text from explicitly allowlisted first-party auth iframes (e.g.
+  // idmsa.apple.com) without ever exposing password input values or untrusted third-party frames.
+  const trustedAuthFrames = listTrustedAuthChildFrames(targetPage, origin);
+  if (trustedAuthFrames.length > 0) {
+    const authFrameTexts: string[] = [];
+    for (const { frame } of trustedAuthFrames) {
+      const frameResult = await frame
+        .evaluate(
+          ({
+            limit,
+            qrSel,
+            pushSel,
+            pushTextSource,
+          }: {
+            limit: number;
+            qrSel: string;
+            pushSel: string;
+            pushTextSource: string;
+          }) => {
+            const isVisibleEl = (el: Element | null): el is HTMLElement => {
+              if (!(el instanceof HTMLElement)) return false;
+              if (!el.getClientRects().length) return false;
+              const style = getComputedStyle(el);
+              return style.visibility !== "hidden" && style.display !== "none";
+            };
+            const secrets = Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))
+              .map((el) =>
+                el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : ""
+              )
+              .filter((v) => v.length >= 3);
+            const qrPayloads: string[] = [];
+            for (const el of Array.from(document.querySelectorAll(qrSel))) {
+              if (!isVisibleEl(el)) continue;
+              const raw =
+                el.getAttribute("data-qr-url") ||
+                el.getAttribute("data-qr-payload") ||
+                el.closest("a")?.getAttribute("href") ||
+                "";
+              if (raw && raw.length >= 4) qrPayloads.push(raw);
+            }
+            const text = (document.body?.innerText ?? "").trim().slice(0, limit);
+            const pushEls = Array.from(document.querySelectorAll(pushSel)).filter(isVisibleEl);
+            const hasPush =
+              pushEls.length > 0 ||
+              new RegExp(pushTextSource, "i").test(text.slice(0, 4000));
+            return {
+              text,
+              scan: {
+                secrets,
+                qrPayloads: [...new Set(qrPayloads)],
+                pushNumbers: [] as string[],
+                hasPush,
+              },
+            };
+          },
+          {
+            limit: Math.min(maxTextChars, 4096),
+            qrSel: QR_CHALLENGE_SELECTOR,
+            pushSel: PUSH_CHALLENGE_SELECTOR,
+            pushTextSource: PUSH_CHALLENGE_TEXT_SOURCE,
+          },
+        )
+        .catch(() => null);
+      if (frameResult) {
+        redactionScan = mergeRedactionScans(redactionScan, frameResult.scan);
+        if (frameResult.text) {
+          authFrameTexts.push(frameResult.text);
+        }
+      }
+    }
+    if (authFrameTexts.length > 0) {
+      const combined = rawText ? `${rawText}\n\n${authFrameTexts.join("\n\n")}` : authFrameTexts.join("\n\n");
+      rawText = applyPageRedactions(combined, redactionScan);
+    }
+  }
+
   let rawTitle = "";
   let rawSnapshot: string | null = null;
   let openPopups: PopupTabSummary[] = [];
   let rawRefs: Array<{ ref: string; role: string; name: string }> = [];
 
-  await installTransientRedactionObserver(targetPage, isFrameAllowed);
+  await installTransientRedactionObserver(targetPage, isFrameAllowedForRead);
   try {
     rawTitle = (await retryOnContextDestroyed(targetPage, () => targetPage.title()).catch(
       () => ""
@@ -1547,9 +1737,9 @@ export async function readPage(params: {
       }
     }
 
-    // Re-scan main + same-origin frames after ARIA capture so challenges rendered mid-capture
+    // Re-scan main + same-origin/trusted-auth frames after ARIA capture so challenges rendered mid-capture
     // are captured before building refs.
-    const postSnapshotScan = await scanPageRedactions(targetPage, isFrameAllowed);
+    const postSnapshotScan = await scanPageRedactions(targetPage, isFrameAllowedForRead);
     redactionScan = mergeRedactionScans(redactionScan, postSnapshotScan);
 
     openPopups = await summarizeOpenPopups(tab);
@@ -1561,12 +1751,12 @@ export async function readPage(params: {
     // Defer both redaction and 100-char ref-name truncation until after post-refs scan & observer drain
     // so early push-number replacement never mutates a late-rendered QR URL (e.g., ending in ?n=47)
     // before full exact-match QR redaction runs.
-    rawRefs = await snapshotRefs(targetPage, isFrameAllowed, undefined, { maxNameChars: 100_000 });
+    rawRefs = await snapshotRefs(targetPage, isFrameAllowedForRead, undefined, { maxNameChars: 100_000 });
 
-    const postRefsScan = await scanPageRedactions(targetPage, isFrameAllowed);
+    const postRefsScan = await scanPageRedactions(targetPage, isFrameAllowedForRead);
     redactionScan = mergeRedactionScans(redactionScan, postRefsScan);
   } finally {
-    const transientScan = await drainTransientRedactionObserver(targetPage, isFrameAllowed);
+    const transientScan = await drainTransientRedactionObserver(targetPage, isFrameAllowedForRead);
     redactionScan = mergeRedactionScans(redactionScan, transientScan);
   }
 
