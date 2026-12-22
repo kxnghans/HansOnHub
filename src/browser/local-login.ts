@@ -2272,18 +2272,20 @@ export async function executeHeuristicSignIn(params: {
       };
 
       if (uEl && pEl) {
-        const btn = findSubmitButton(pEl);
-        if (!sameOriginForm(pEl, btn)) return "origin_mismatch";
+        if (!sameOriginForm(pEl, findSubmitButton(pEl))) return "origin_mismatch";
         if (uVal) setNative(uEl, uVal);
         pEl.setAttribute("data-hansonhub-secret-field", "1");
         setNative(pEl, pVal);
+        const btn = findSubmitButton(pEl);
+        if (btn && !sameOriginForm(pEl, btn)) return "origin_mismatch";
         if (btn) btn.click();
         return btn ? "submitted_combined" : "submitted_combined_no_btn";
       }
       if (uEl && !pEl) {
-        const nextBtn = findSubmitButton(uEl);
-        if (!sameOriginForm(uEl, nextBtn)) return "origin_mismatch";
+        if (!sameOriginForm(uEl, findSubmitButton(uEl))) return "origin_mismatch";
         if (uVal) setNative(uEl, uVal);
+        const nextBtn = findSubmitButton(uEl);
+        if (nextBtn && !sameOriginForm(uEl, nextBtn)) return "origin_mismatch";
         if (nextBtn) {
           nextBtn.click();
           return "clicked_next";
@@ -2291,10 +2293,11 @@ export async function executeHeuristicSignIn(params: {
         return "missing_next";
       }
       if (!uEl && pEl) {
-        const btn = findSubmitButton(pEl);
-        if (!sameOriginForm(pEl, btn)) return "origin_mismatch";
+        if (!sameOriginForm(pEl, findSubmitButton(pEl))) return "origin_mismatch";
         pEl.setAttribute("data-hansonhub-secret-field", "1");
         setNative(pEl, pVal);
+        const btn = findSubmitButton(pEl);
+        if (btn && !sameOriginForm(pEl, btn)) return "origin_mismatch";
         if (btn) btn.click();
         return btn ? "submitted_password_only" : "submitted_password_only_no_btn";
       }
@@ -2321,11 +2324,26 @@ export async function executeHeuristicSignIn(params: {
       .catch(() => false);
     if (pressed) step1Status = "clicked_next";
   } else if (step1Status === "submitted_combined_no_btn" || step1Status === "submitted_password_only_no_btn") {
-    await activeTarget
-      .locator(passSelector)
+    // Modern SPA login widgets (e.g. Apple idmsa) may reset or enable submit asynchronously after
+    // native input events; ensure the password field actually holds the secret via Playwright fill,
+    // wait briefly for an enabled submit button, and click it (falling back to Enter).
+    const passLoc = activeTarget.locator(passSelector).first();
+    const currentPassLen = await passLoc.inputValue({ timeout: 1000 }).then((v) => v.length).catch(() => 0);
+    if (currentPassLen === 0 && password) {
+      await passLoc.fill(password, { timeout: 2000 }).catch(() => undefined);
+    }
+    const submitBtnSelector =
+      binding.submitSelector ??
+      '#sign-in, button[type="submit"], input[type="submit"], button:has-text("Sign In"), button:has-text("Log In"), button:has-text("Continue")';
+    const clickedAfterFill = await activeTarget
+      .locator(submitBtnSelector)
       .first()
-      .press("Enter", { timeout: 2000 })
-      .catch(() => undefined);
+      .click({ timeout: 1500 })
+      .then(() => true)
+      .catch(() => false);
+    if (!clickedAfterFill) {
+      await passLoc.press("Enter", { timeout: 2000 }).catch(() => undefined);
+    }
     step1Status =
       step1Status === "submitted_combined_no_btn" ? "submitted_combined" : "submitted_password_only";
   }
