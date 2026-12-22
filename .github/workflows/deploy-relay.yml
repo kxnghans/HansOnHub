@@ -5,6 +5,7 @@ on:
     branches: [main, qa]
     paths:
       - "relay/**"
+      - "packages/contracts/**"
       - ".github/workflows/deploy-relay.yml"
   workflow_dispatch:
 

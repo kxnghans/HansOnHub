@@ -215,6 +215,36 @@ export function getUpgradeCommandForSource(source: InstallSource): string {
   }
 }
 
+/** Detect whether the current Linux host uses musl libc (Alpine, etc.). */
+export function detectLinuxMusl(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+  existsSyncFn: (p: string) => boolean = fs.existsSync
+): boolean {
+  if (platform !== "linux") {
+    return false;
+  }
+  try {
+    const report =
+      typeof process.report?.getReport === "function"
+        ? (process.report.getReport() as { header?: { glibcVersionRuntime?: string } } | null)
+        : null;
+    const header = report?.header;
+    if (header) {
+      if (typeof header.glibcVersionRuntime === "string" && header.glibcVersionRuntime.length > 0) {
+        return false;
+      }
+      if ("glibcVersionRuntime" in header && !header.glibcVersionRuntime) {
+        return true;
+      }
+    }
+  } catch {
+    // Fall through to dynamic loader inspection.
+  }
+  const loader = arch === "arm64" ? "/lib/ld-musl-aarch64.so.1" : "/lib/ld-musl-x86_64.so.1";
+  return existsSyncFn(loader);
+}
+
 /** Map platform, architecture, and libc flavor to the signed release asset name. */
 export function resolvePlatformReleaseAsset(
   platform: NodeJS.Platform = process.platform,
@@ -814,7 +844,9 @@ export async function performUpdate(
     };
   }
 
-  const assetName = options.assetName ?? resolvePlatformReleaseAsset(platform, process.arch);
+  const assetName =
+    options.assetName ??
+    resolvePlatformReleaseAsset(platform, process.arch, detectLinuxMusl(platform, process.arch));
   if (!assetName) {
     return {
       status: "verification_failed",

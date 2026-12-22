@@ -11,6 +11,7 @@ import type { PortalAdapter, PortalNode } from "../types";
 import {
   buildOAuthRedirectUrl,
   clearPendingOAuthRequest,
+  isSafeUnverifiedDenyRedirectUri,
   loadPendingOAuthRequest,
   parseOAuthRequestFromParams,
   savePendingAuthReturn,
@@ -235,13 +236,17 @@ export function OAuthConsentView({
 
   const handleDeny = () => {
     clearPendingOAuthRequest();
-    performRedirect(
-      buildOAuthRedirectUrl(req.redirectUri, {
-        error: "access_denied",
-        errorDescription: "Operator denied access.",
-        state: req.state || undefined,
-      })
-    );
+    if (isSafeUnverifiedDenyRedirectUri(req.redirectUri)) {
+      performRedirect(
+        buildOAuthRedirectUrl(req.redirectUri, {
+          error: "access_denied",
+          errorDescription: "Operator denied access.",
+          state: req.state || undefined,
+        })
+      );
+      return;
+    }
+    onCancelToWorkspace?.();
   };
 
   const subtitle = requiresSignIn

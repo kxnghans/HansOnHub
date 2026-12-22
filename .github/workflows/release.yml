@@ -29,7 +29,6 @@ jobs:
           version="$(node -p "require('./package.json').version")"
           test "$GITHUB_REF_NAME" = "v$version"
           bun install --frozen-lockfile
-          bun install --frozen-lockfile --cwd portal
           archive="$(npm pack --silent --pack-destination "$RUNNER_TEMP" | tail -n 1)"
           cd "$(mktemp -d)"
           npm install --no-audit --no-fund "$RUNNER_TEMP/$archive"
@@ -93,7 +92,6 @@ jobs:
         shell: bash
         run: |
           bun install --frozen-lockfile
-          bun install --frozen-lockfile --cwd portal
 
       - name: Compile standalone binary
         shell: bash
@@ -217,6 +215,21 @@ jobs:
         with:
           node-version: "24"
 
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
+
+      - name: Build versioned Control Portal artifact
+        shell: bash
+        run: |
+          bun install --frozen-lockfile
+          bun run build:portal-artifact
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p release-assets
+          cp "dist/hansonhub-portal-cloud-v${VERSION}.tar.gz" release-assets/
+          cp "dist/hansonhub-portal-cloud-v${VERSION}.tar.gz.sha256" release-assets/
+
       - name: Download release binaries
         uses: actions/download-artifact@v4
         with:
@@ -308,6 +321,8 @@ jobs:
             release-assets/SHA256SUMS.txt
             release-assets/SHA256SUMS.txt.sig
             release-assets/hansonhub.rb
+            release-assets/hansonhub-portal-cloud-*.tar.gz
+            release-assets/hansonhub-portal-cloud-*.tar.gz.sha256
 
   npm-publish:
     name: Publish @hansonhub/cli and platform binaries to npm (OIDC Trusted Publishing)
@@ -342,7 +357,6 @@ jobs:
         shell: bash
         run: |
           bun install --frozen-lockfile
-          bun install --frozen-lockfile --cwd portal
 
       - name: Stage platform npm packages & inject optionalDependencies
         shell: bash

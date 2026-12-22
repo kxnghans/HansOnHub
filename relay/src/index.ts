@@ -48,6 +48,7 @@ export type { RelayEnv, RelayFetchFn, RelayWorkerEnv };
 
 const TAKEOVER_CORS_ALLOWED_ORIGINS = new Set([
   "https://hansonhub.dev",
+  "https://app.hansonhub.dev",
   "https://qa.hansonhub.dev",
 ]);
 

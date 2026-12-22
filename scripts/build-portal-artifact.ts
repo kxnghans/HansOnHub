@@ -17,6 +17,7 @@ export interface PortalArtifactManifest {
   schemaVersion: 1;
   package: "@hansonhub/portal-ui";
   version: string;
+  commit: string;
   gitCommit: string;
   protocolVersion: number;
   minCompatibleProtocolVersion: number;
@@ -40,6 +41,17 @@ function readPackageVersion(): string {
     throw new Error("Missing valid version in HansOnHub/package.json");
   }
   return pkg.version.trim();
+}
+
+function readFullGitCommit(): string {
+  const result = spawnSync("git", ["rev-parse", "HEAD"], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+  });
+  if (result.status === 0 && typeof result.stdout === "string" && /^[a-f0-9]{40}$/i.test(result.stdout.trim())) {
+    return result.stdout.trim();
+  }
+  return "0".repeat(40);
 }
 
 function readGitCommit(): string {
@@ -147,6 +159,7 @@ function buildDeterministicTarGz(baseDir: string, relPaths: readonly string[]): 
 
 function main(): void {
   const version = readPackageVersion();
+  const commit = readFullGitCommit();
   const gitCommit = readGitCommit();
 
   const buildResult = spawnSync("bun", ["run", "build:portal-cloud"], {
@@ -181,6 +194,7 @@ function main(): void {
     schemaVersion: 1,
     package: "@hansonhub/portal-ui",
     version,
+    commit,
     gitCommit,
     protocolVersion: PROTOCOL_VERSION,
     minCompatibleProtocolVersion: MIN_COMPATIBLE_PROTOCOL_VERSION,

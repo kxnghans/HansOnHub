@@ -708,12 +708,6 @@
     min-width: 0;
   }
 
-  .pending-row {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 10px;
-  }
-
   .seg-pill-track.is-equal.tier-control,
   .seg-pill-track.is-equal.decision-control,
   .seg-pill-track.is-equal.is-pending-tier,
@@ -722,28 +716,10 @@
     min-width: 0;
   }
 
-  .site-row {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 10px;
-  }
-
-  .site-row-controls {
-    display: flex;
-    width: 100%;
-    min-width: 0;
-  }
-
   .site-row-controls > .seg-pill-track.is-equal.tier-control {
     flex: 1 1 0;
     width: auto;
     min-width: 0;
-  }
-
-  .site-customize-btn {
-    width: 40px;
-    height: 40px;
-    flex-shrink: 0;
   }
 }
 

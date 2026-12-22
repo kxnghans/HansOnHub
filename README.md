@@ -163,6 +163,6 @@ hansonhub update --check
 
 ## Status and license
 
-`@hansonhub/cli` is currently in self-hosted beta (`0.1.0-beta.16`) on npm, tested in CI across Ubuntu, macOS, and Windows ([ci.yml](.github/workflows/ci.yml)) and verified live on macOS and Windows. See [delivery status](docs/checklist.md) for remaining platform checks.
+`@hansonhub/cli` is currently in self-hosted beta (`0.1.0-beta.17`) on npm, tested in CI across Ubuntu, macOS, and Windows ([ci.yml](.github/workflows/ci.yml)) and verified live on macOS and Windows. See [delivery status](docs/checklist.md) for remaining platform checks.
 
 The open-source core (`src/`, `packages/`, `portal/`, `relay/`, `guides/`, `docs/`) is licensed under the [MIT License](LICENSE). The hosted website (`https://hansonhub.dev`), billing Functions, and Supabase migrations live in private `kxnghans/hansonhub-cloud`.

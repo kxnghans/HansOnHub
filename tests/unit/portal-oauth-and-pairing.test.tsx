@@ -8,6 +8,7 @@ import {
   consumePendingAuthReturn,
   isAllowedOAuthRedirectUri,
   isDevicePairLocation,
+  isSafeUnverifiedDenyRedirectUri,
   isValidDeviceUserCode,
   loadPendingDevicePairCode,
   loadPendingOAuthRequest,
@@ -219,6 +220,12 @@ describe("PA-02 OAuth 2.1 + PKCE consent & return handoff", () => {
     expect(isAllowedOAuthRedirectUri("cursor://hansonhub/oauth")).toBe(true);
     expect(isAllowedOAuthRedirectUri("javascript:alert(1)")).toBe(false);
     expect(isAllowedOAuthRedirectUri("data:text/html,hi")).toBe(false);
+    expect(isAllowedOAuthRedirectUri("vbscript:msgbox(1)")).toBe(false);
+    expect(isAllowedOAuthRedirectUri("https://claude.ai/oauth/cb#frag")).toBe(false);
+    expect(isAllowedOAuthRedirectUri("https://user:pass@claude.ai/oauth/cb")).toBe(false);
+    expect(isSafeUnverifiedDenyRedirectUri("http://localhost:8765/callback")).toBe(true);
+    expect(isSafeUnverifiedDenyRedirectUri("cursor://hansonhub/oauth")).toBe(true);
+    expect(isSafeUnverifiedDenyRedirectUri("https://evil.example/cb")).toBe(false);
 
     const badParams = new URLSearchParams(params);
     badParams.set("code_challenge_method", "plain");

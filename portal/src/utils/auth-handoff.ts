@@ -56,14 +56,24 @@ export type ParsedOAuthRequest =
 
 const PKCE_CHALLENGE_RE = /^[A-Za-z0-9_-]{43,128}$/;
 const SCOPE_RE = /^[A-Za-z0-9_.: -]{1,64}$/;
+const ALLOWED_DESKTOP_REDIRECT_SCHEMES = new Set([
+  "cursor:",
+  "vscode:",
+  "vscode-insiders:",
+  "windsurf:",
+  "claude:",
+  "t3:",
+]);
 
 export function isAllowedOAuthRedirectUri(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return false;
   try {
-    const parsed = new URL(raw);
-    const protocol = parsed.protocol.toLowerCase();
-    if (protocol === "javascript:" || protocol === "data:" || protocol === "file:") {
+    const parsed = new URL(trimmed);
+    if (parsed.hash.length > 0 || parsed.username.length > 0 || parsed.password.length > 0) {
       return false;
     }
+    const protocol = parsed.protocol.toLowerCase();
     if (protocol === "https:") return true;
     if (
       protocol === "http:" &&
@@ -71,8 +81,28 @@ export function isAllowedOAuthRedirectUri(raw: string): boolean {
     ) {
       return true;
     }
-    // Permit registered native desktop custom URL schemes (e.g., cursor://, vscode://).
-    return /^[a-z][a-z0-9+.-]*:$/.test(protocol) && protocol !== "http:";
+    return ALLOWED_DESKTOP_REDIRECT_SCHEMES.has(protocol);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Only redirect on Deny without backend client_id verification for loopback or allowlisted
+ * local desktop custom schemes; never redirect unverified external HTTPS URLs (RFC 6749 §4.1.2.1).
+ */
+export function isSafeUnverifiedDenyRedirectUri(raw: string): boolean {
+  if (!isAllowedOAuthRedirectUri(raw)) return false;
+  try {
+    const parsed = new URL(raw.trim());
+    const protocol = parsed.protocol.toLowerCase();
+    if (
+      protocol === "http:" &&
+      (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "[::1]")
+    ) {
+      return true;
+    }
+    return ALLOWED_DESKTOP_REDIRECT_SCHEMES.has(protocol);
   } catch {
     return false;
   }
