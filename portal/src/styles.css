@@ -1,7 +1,7 @@
 /* Modular HansOnHub Portal stylesheets mapped to canonical @hansonhub/ui tokens & Tailwind v4. */
 @import "@hansonhub/ui/theme.css";
 @import "./styles/base.css" layer(components);
-@import "./styles/layout.css" layer(components);
 @import "./styles/controls.css" layer(components);
 @import "./styles/modals.css" layer(components);
 @import "./styles/workspace.css" layer(components);
+@import "./styles/layout.css" layer(components);

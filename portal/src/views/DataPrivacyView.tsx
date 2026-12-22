@@ -165,25 +165,27 @@ export function DataPrivacyView({
 
       <section className="privacy-grid">
         <Card className="gap-3.5 min-w-0">
-          <div className="switch-header-row">
-            <h2 className="card-title">Allow telemetry</h2>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={telemetryOn}
-              aria-label="Allow telemetry"
-              disabled={busy}
-              className={telemetryOn ? "toggle-switch is-on" : "toggle-switch"}
-              onClick={() => onToggleTelemetry(!telemetryOn)}
-            >
-              <span className="toggle-thumb" />
-            </button>
+          <div className="switch-header-stack">
+            <div className="switch-header-row">
+              <h2 className="card-title">Allow telemetry</h2>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={telemetryOn}
+                aria-label="Allow telemetry"
+                disabled={busy}
+                className={telemetryOn ? "toggle-switch is-on" : "toggle-switch"}
+                onClick={() => onToggleTelemetry(!telemetryOn)}
+              >
+                <span className="toggle-thumb" />
+              </button>
+            </div>
+            <p className="card-sub">
+              {mode === "local"
+                ? "Applies after you pair a device."
+                : "Optional analytics. Turning them off keeps your usage charts."}
+            </p>
           </div>
-          <p className="card-sub">
-            {mode === "local"
-              ? "Applies after you pair a device."
-              : "Optional analytics. Turning them off keeps your usage charts."}
-          </p>
           <div className="pill-meta-group privacy-ledger">
             <div className="pill-meta-row">
               <Badge tone="good" className="border-0">Sent</Badge>
@@ -201,17 +203,19 @@ export function DataPrivacyView({
         </Card>
 
         <Card className="gap-3.5 min-w-0">
-          <div className="line-row">
+          <div className="export-row">
             <h2 className="card-title">Export your data</h2>
-            <SegmentedControl className="compact-seg" ariaLabel="Export format" role="radiogroup" display="text-only" size="sm" equalWidth value={format} onChange={setFormat} options={[{ value: "json", label: "JSON", tone: "accent" }, { value: "csv", label: "CSV", tone: "accent" }]} />
-            <Button
-              variant="primary"
-              aria-label={"Download " + format}
-              disabled={busy}
-              onClick={() => onExportData(format)}
-            >
-              <PortalIcon name="download" />
-            </Button>
+            <div className="export-controls">
+              <SegmentedControl className="compact-seg" ariaLabel="Export format" role="radiogroup" display="text-only" size="sm" equalWidth value={format} onChange={setFormat} options={[{ value: "json", label: "JSON", tone: "accent" }, { value: "csv", label: "CSV", tone: "accent" }]} />
+              <Button
+                variant="primary"
+                aria-label={"Download " + format}
+                disabled={busy}
+                onClick={() => onExportData(format)}
+              >
+                <PortalIcon name="download" />
+              </Button>
+            </div>
           </div>
         </Card>
       </section>
