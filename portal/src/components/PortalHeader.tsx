@@ -101,7 +101,18 @@ export function PortalHeader({
           )}
         </div>
 
-        {!requiresSignIn && (
+        {!requiresSignIn && (activePage === "oauth" || activePage === "pair" ? (
+          <nav className="portal-nav" aria-label="Return to workspace">
+            <button
+              type="button"
+              className="header-back-link"
+              onClick={() => onSelectPage("workspace")}
+            >
+              <span aria-hidden="true">←</span>
+              <span>Workspace</span>
+            </button>
+          </nav>
+        ) : (
           <nav className="portal-nav" aria-label="Control Portal Navigation">
             <SegmentedControl
               className="portal-nav-pill"
@@ -119,10 +130,10 @@ export function PortalHeader({
               }))}
             />
           </nav>
-        )}
+        ))}
 
         <div className="portal-header-right">
-          {!requiresSignIn && (
+          {!requiresSignIn && activePage !== "oauth" && activePage !== "pair" && (
             <>
               {searchSlot}
 

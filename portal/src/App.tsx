@@ -1,12 +1,11 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AddSitePolicy } from "./components/AddSitePolicy";
-import { CliPairingModal } from "./components/CliPairingModal";
 import { ConnectClientModal } from "./components/Modals";
 import { PortalSearchModal } from "./components/PortalSearchModal";
 import { PortalShell } from "./components/PortalShell";
 import { SetupWizardModal } from "./components/SetupWizardModal";
-import { SignInScreen } from "./components/SignInScreen";
+import { SignInScreen, type SignInFormProps } from "./components/SignInScreen";
 import { usePortalActions, type ToastState } from "./hooks/usePortalActions";
 import { usePortalSnapshot } from "./hooks/usePortalSnapshot";
 import { createPortalQueryClient } from "./query-client";
@@ -31,9 +30,8 @@ import {
   savePendingDevicePairCode,
 } from "./utils/auth-handoff";
 import {
-  clearPendingCliPairing,
-  loadPendingCliPairing,
-  type CliPairingParams,
+  clearLegacyCliPairingQuery,
+  hasLegacyCliPairingQuery,
 } from "./utils/cli-pairing";
 import { formatAuthError } from "./utils/errors";
 import { initPortalHaptics } from "./utils/haptics";
@@ -130,9 +128,6 @@ function PortalAppContent({
   const [authError, setAuthError] = useState<string | null>(null);
   const [signingIn, setSigningIn] = useState(false);
   const [setupWizardOpen, setSetupWizardOpen] = useState(false);
-  const [cliPairing, setCliPairing] = useState<CliPairingParams | null>(() =>
-    adapter.mode === "cloud" ? loadPendingCliPairing() : null
-  );
   const wizardCheckedAccountRef = useRef<string | null>(null);
 
   const [target, setTarget] = useState<{
@@ -253,6 +248,17 @@ function PortalAppContent({
       }
     }
   }, [adapter.mode, activePage, snapshot.auth.requiresSignIn]);
+
+  // Retire legacy loopback ?cli_pair=1 / ?cli_port=...&cli_state=... links with a clear upgrade notice.
+  useEffect(() => {
+    if (adapter.mode !== "cloud") return;
+    if (!hasLegacyCliPairingQuery(window.location.search, window.location.hash)) return;
+    clearLegacyCliPairingQuery();
+    showToast({
+      message: "Loopback pairing is retired. Update the CLI, run `hansonhub login`, and approve at /portal/pair.",
+      tone: "info",
+    });
+  }, [adapter.mode, showToast]);
 
   const markSetupWizardSeen = useCallback((accountId: string | null) => {
     if (!accountId) return;
@@ -583,7 +589,20 @@ function PortalAppContent({
         }, "Signed out")
     : undefined;
 
-  const showSignIn = snapshot.auth.requiresSignIn && !loading;
+  const isAuthFlowRoute = activePage === "oauth" || activePage === "pair";
+  const showSignIn = snapshot.auth.requiresSignIn && !loading && !isAuthFlowRoute;
+  const signInProps: SignInFormProps = {
+    adapter,
+    auth: snapshot.auth,
+    emailInput,
+    passwordInput,
+    authError,
+    signingIn,
+    onEmailChange: setEmailInput,
+    onPasswordChange: setPasswordInput,
+    onSubmit: handlePasswordSignIn,
+    onSwitchEnv: handleSwitchEnv,
+  };
 
   return (
     <>
@@ -642,18 +661,7 @@ function PortalAppContent({
             <div className="skeleton-card is-short" />
           </section>
         ) : showSignIn ? (
-          <SignInScreen
-            adapter={adapter}
-            auth={snapshot.auth}
-            emailInput={emailInput}
-            passwordInput={passwordInput}
-            authError={authError}
-            signingIn={signingIn}
-            onEmailChange={setEmailInput}
-            onPasswordChange={setPasswordInput}
-            onSubmit={handlePasswordSignIn}
-            onSwitchEnv={handleSwitchEnv}
-          />
+          <SignInScreen {...signInProps} />
         ) : (
           <div key={activePage} className="page-transition">
             <Suspense
@@ -670,7 +678,9 @@ function PortalAppContent({
                 adapter={adapter}
                 nodes={snapshot.nodes}
                 requiresSignIn={snapshot.auth.requiresSignIn}
+                signInProps={signInProps}
                 onCancelToWorkspace={() => selectPage("workspace")}
+                onOpenPairDevice={() => selectPage("pair")}
               />
             )}
 
@@ -683,6 +693,7 @@ function PortalAppContent({
                     : undefined
                 }
                 requiresSignIn={snapshot.auth.requiresSignIn}
+                signInProps={signInProps}
                 onDone={() => {
                   void refresh(true);
                   selectPage("workspace");
@@ -924,24 +935,7 @@ function PortalAppContent({
         }
       />
 
-      {cliPairing && adapter.mode === "cloud" && adapter.pairCliDevice && !snapshot.auth.requiresSignIn && (
-        <CliPairingModal
-          params={cliPairing}
-          onPair={async (input) => {
-            const res = await adapter.pairCliDevice!(input);
-            clearPendingCliPairing();
-            await refresh(true);
-            showToast({ message: `Paired ${res.nodeId}`, tone: "good" });
-            return res;
-          }}
-          onClose={() => {
-            clearPendingCliPairing();
-            setCliPairing(null);
-          }}
-        />
-      )}
-
-      {setupWizardOpen && !connectModalOpen && !cliPairing && activePage !== "oauth" && activePage !== "pair" && (
+      {setupWizardOpen && !connectModalOpen && activePage !== "oauth" && activePage !== "pair" && (
         <SetupWizardModal
           adapter={adapter}
           snapshot={snapshot}

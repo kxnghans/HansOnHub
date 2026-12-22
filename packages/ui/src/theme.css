@@ -48,3 +48,19 @@
   --shadow-sm: var(--shadow-sm);
   --shadow-md: var(--shadow-md);
 }
+
+@layer components {
+  .hoh-hero-grid {
+    background-color: var(--surface);
+    background-image:
+      radial-gradient(var(--line) 0.8px, transparent 0.9px),
+      radial-gradient(ellipse at 90% 0%, color-mix(in srgb, var(--accent) 8%, transparent), transparent 65%);
+    background-size:
+      14px 14px,
+      100% 100%;
+  }
+
+  .hoh-specular {
+    box-shadow: var(--shadow-sm), var(--specular-inset);
+  }
+}

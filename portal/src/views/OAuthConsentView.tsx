@@ -3,7 +3,10 @@ import { Badge } from "@hansonhub/ui/components/Badge";
 import { Button } from "@hansonhub/ui/components/Button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@hansonhub/ui/components/Card";
 import { Input } from "@hansonhub/ui/components/Input";
+import { Select } from "@hansonhub/ui/components/Select";
 import { PortalIcon } from "@hansonhub/ui/icons";
+import { ClientBadge } from "../components/ClientBadge";
+import { SignInCardContent, type SignInFormProps } from "../components/SignInScreen";
 import type { PortalAdapter, PortalNode } from "../types";
 import {
   buildOAuthRedirectUrl,
@@ -19,20 +22,36 @@ export interface OAuthConsentViewProps {
   adapter: PortalAdapter;
   nodes: PortalNode[];
   requiresSignIn: boolean;
+  signInProps?: SignInFormProps;
   searchParams?: URLSearchParams;
   onRequireSignIn?: () => void;
   onRedirect?: (url: string) => void;
   onCancelToWorkspace?: () => void;
+  onOpenPairDevice?: () => void;
+}
+
+function formatClientDisplayName(clientId: string): string {
+  const lower = clientId.toLowerCase();
+  if (lower.includes("claude")) return "Claude Desktop";
+  if (lower.includes("cursor")) return "Cursor IDE";
+  if (lower.includes("vscode") || lower.includes("vs-code")) return "VS Code";
+  if (lower.includes("windsurf")) return "Windsurf";
+  if (lower.includes("gemini")) return "Gemini CLI";
+  if (lower.includes("codex")) return "Codex CLI";
+  if (lower === "demo") return "Local MCP Client";
+  return clientId;
 }
 
 export function OAuthConsentView({
   adapter,
   nodes,
   requiresSignIn,
+  signInProps,
   searchParams,
   onRequireSignIn,
   onRedirect,
   onCancelToWorkspace,
+  onOpenPairDevice,
 }: OAuthConsentViewProps) {
   const effectiveSearch = useMemo(() => {
     if (searchParams) return searchParams;
@@ -109,21 +128,61 @@ export function OAuthConsentView({
 
   if (!parsedResult.valid) {
     return (
-      <section className="mx-auto flex w-full max-w-lg flex-col gap-4 py-10">
-        <Card>
-          <CardHeader>
-            <div className="flex items-center gap-2">
-              <PortalIcon name="alert" size={16} className="text-danger" />
-              <CardTitle>Invalid authorization request</CardTitle>
-            </div>
-            <CardDescription>{parsedResult.error}</CardDescription>
+      <section className="page-stack" aria-label="Authorize MCP Client">
+        <div className="page-head auth-page-head">
+          <div>
+            <h1 className="page-title">Authorize MCP Client</h1>
+            <p className="page-sub">
+              Start from your MCP client using{" "}
+              <code className="font-mono text-ink">https://relay.hansonhub.dev/mcp</code>.
+            </p>
+          </div>
+        </div>
+
+        <Card heroGrid className="p-6 sm:p-7">
+          <CardHeader className="pb-5">
+            <CardTitle className="text-[18px]">Restart from your MCP client</CardTitle>
+            <CardDescription>
+              This authorization link is incomplete or expired.
+            </CardDescription>
           </CardHeader>
-          <CardContent>
-            {onCancelToWorkspace && (
-              <Button variant="secondary" onClick={onCancelToWorkspace}>
-                Back to workspace
+
+          <CardContent className="gap-5">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <Button
+                variant="primary"
+                onClick={() => {
+                  if (onCancelToWorkspace) {
+                    onCancelToWorkspace();
+                  } else if (typeof window !== "undefined") {
+                    window.location.assign("/portal/");
+                  }
+                }}
+              >
+                <PortalIcon name="monitor" size={15} />
+                <span>Open Control Portal</span>
               </Button>
-            )}
+              <a
+                href="/docs"
+                className="inline-flex h-[38px] min-h-[38px] items-center justify-center gap-2 rounded-[var(--radius-sm)] border border-line-strong bg-surface-alt px-3.5 text-[13.5px] font-semibold text-ink transition-[background-color,border-color] duration-150 hover:bg-surface-hover"
+              >
+                <PortalIcon name="terminal" size={15} />
+                <span>Quick start</span>
+              </a>
+            </div>
+
+            <div className="border-t border-line pt-4">
+              <p className="m-0 mb-2.5 font-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-ink-muted">
+                Validation Detail
+              </p>
+              <div
+                role="alert"
+                className="flex items-center gap-2.5 rounded-[var(--radius-sm)] border border-warm/40 bg-warm-wash px-3.5 py-2.5 text-[13px] text-warm"
+              >
+                <PortalIcon name="alert" size={15} className="shrink-0" />
+                <span>{parsedResult.error}</span>
+              </div>
+            </div>
           </CardContent>
         </Card>
       </section>
@@ -131,13 +190,6 @@ export function OAuthConsentView({
   }
 
   const req: PendingOAuthRequest = parsedResult.request;
-  const redirectHost = (() => {
-    try {
-      return new URL(req.redirectUri).host || req.redirectUri;
-    } catch {
-      return req.redirectUri;
-    }
-  })();
 
   const handleApprove = async (event: FormEvent) => {
     event.preventDefault();
@@ -192,99 +244,170 @@ export function OAuthConsentView({
     );
   };
 
+  const subtitle = requiresSignIn
+    ? "Sign in to select a paired workstation for this OAuth 2.1 request."
+    : "Confirm which paired device this AI client can reach through HansOnHub.";
+
   return (
-    <section
-      className="mx-auto flex w-full max-w-lg flex-col gap-4 py-8"
-      aria-label="Authorize MCP Client"
-    >
-      <Card>
-        <CardHeader>
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <PortalIcon name="shield" size={18} className="text-accent" />
-              <CardTitle>Authorize MCP client</CardTitle>
-            </div>
-            <Badge tone="accent">PKCE {req.codeChallengeMethod}</Badge>
-          </div>
-          <CardDescription>
-            Confirm which device this AI client can reach through HansOnHub.
-          </CardDescription>
-        </CardHeader>
+    <section className="page-stack" aria-label="Authorize MCP Client">
+      <div className="page-head auth-page-head">
+        <div>
+          <h1 className="page-title">Authorize MCP Client</h1>
+          <p className="page-sub">{subtitle}</p>
+        </div>
+      </div>
 
-        <CardContent>
-          <div className="flex flex-col gap-2 rounded-lg border border-line bg-well p-3 text-sm">
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-ink-muted">Client ID</span>
-              <code className="font-mono text-xs text-ink">{req.clientId}</code>
-            </div>
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-ink-muted">Redirect</span>
-              <code className="font-mono text-xs text-ink">{redirectHost}</code>
-            </div>
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-ink-muted">Scope</span>
-              <Badge tone="neutral">{req.scope}</Badge>
-            </div>
-          </div>
+      <div className="auth-split-grid">
+        <Card heroGrid className="p-6">
+          <CardHeader className="pb-2">
+            <CardTitle className="text-[18px]">Requesting client</CardTitle>
+            <CardDescription>
+              {requiresSignIn
+                ? "Your OAuth parameters are preserved while you sign in."
+                : "Review the client identity and redirect target before granting access."}
+            </CardDescription>
+          </CardHeader>
 
-          {error && (
-            <div
-              role="alert"
-              className="rounded-lg border border-danger/40 bg-danger-wash px-3 py-2 text-xs text-danger"
-            >
-              {error}
-            </div>
-          )}
+          <CardContent className="gap-0">
+            <dl className="kv-list">
+              <div className="kv-row">
+                <dt className="kv-label">Client</dt>
+                <dd className="kv-value">
+                  <ClientBadge
+                    client={req.clientId}
+                    label={formatClientDisplayName(req.clientId)}
+                    size="sm"
+                  />
+                </dd>
+              </div>
+              <div className="kv-row">
+                <dt className="kv-label">Client ID</dt>
+                <dd className="kv-value font-mono text-[13px] font-semibold">{req.clientId}</dd>
+              </div>
+              <div className="kv-row">
+                <dt className="kv-label">Redirect URI</dt>
+                <dd className="kv-value font-mono text-[13px] font-semibold">{req.redirectUri}</dd>
+              </div>
+              <div className="kv-row">
+                <dt className="kv-label">Scope</dt>
+                <dd className="kv-value font-mono text-[13px] font-semibold">{req.scope}</dd>
+              </div>
+              <div className="kv-row">
+                <dt className="kv-label">PKCE</dt>
+                <dd className="kv-value">
+                  <Badge tone="good" mono>
+                    <PortalIcon name="shield" size={12} />
+                    <span>{req.codeChallengeMethod} verified</span>
+                  </Badge>
+                </dd>
+              </div>
+            </dl>
+          </CardContent>
+        </Card>
 
-          <form className="flex flex-col gap-3" onSubmit={(e) => void handleApprove(e)}>
-            <label className="flex flex-col gap-1.5 text-xs font-medium text-ink-muted">
-              <span>Client label</span>
-              <Input
-                value={clientName}
-                onChange={(e) => setClientName(e.target.value)}
-                maxLength={80}
-                required
-                disabled={busy}
-              />
-            </label>
+        {requiresSignIn && signInProps ? (
+          <Card heroGrid className="p-6 sm:p-7 gap-[18px]">
+            <SignInCardContent
+              {...signInProps}
+              title="Sign in to authorize"
+              subtitle="Sign in to continue to your Control Portal."
+              footnote="Cookies stay on your machine. Website sign-ins stay local."
+            />
+          </Card>
+        ) : (
+          <Card heroGrid className="p-6">
+            <CardHeader className="pb-3">
+              <CardTitle className="text-[18px]">Authorize access</CardTitle>
+              <CardDescription>
+                Choose which paired workstation should handle requests from this client.
+              </CardDescription>
+            </CardHeader>
 
-            <label className="flex flex-col gap-1.5 text-xs font-medium text-ink-muted">
-              <span>Target device</span>
-              {activeNodes.length > 0 ? (
-                <select
-                  className="flex h-9 w-full rounded-[var(--radius-sm)] border border-line-strong bg-well px-3 py-1.5 text-sm text-ink focus-visible:border-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/35"
-                  value={selectedNodeId}
-                  onChange={(e) => setSelectedNodeId(e.target.value)}
-                  disabled={busy}
+            <CardContent className="gap-4">
+              {error && (
+                <div
+                  role="alert"
+                  className="flex items-center gap-2 rounded-[var(--radius-sm)] border border-danger/40 bg-danger-wash px-3 py-2 text-[13px] text-danger"
                 >
-                  {activeNodes.map((node) => (
-                    <option key={node.id} value={node.id}>
-                      {node.name} ({node.id})
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <p className="rounded-lg border border-warm/40 bg-warm-wash px-3 py-2 text-xs text-warm">
-                  No paired devices found. Pair a device with <code>hansonhub login</code> first.
-                </p>
+                  <PortalIcon name="alert" size={14} className="shrink-0" />
+                  <span>{error}</span>
+                </div>
               )}
-            </label>
 
-            <div className="flex items-center justify-end gap-2 pt-2">
-              <Button variant="secondary" onClick={handleDeny} disabled={busy}>
-                Deny
-              </Button>
-              <Button
-                type="submit"
-                variant="primary"
-                disabled={busy || activeNodes.length === 0}
-              >
-                {busy ? "Authorizing..." : "Approve & authorize"}
-              </Button>
-            </div>
-          </form>
-        </CardContent>
-      </Card>
+              <form className="flex flex-col gap-4" onSubmit={(e) => void handleApprove(e)}>
+                <label className="field-group">
+                  <span className="field-label">Client label</span>
+                  <Input
+                    value={clientName}
+                    onChange={(e) => setClientName(e.target.value)}
+                    maxLength={80}
+                    required
+                    disabled={busy}
+                  />
+                </label>
+
+                <label className="field-group">
+                  <span className="field-label">Target device</span>
+                  {activeNodes.length > 0 ? (
+                    <Select
+                      value={selectedNodeId}
+                      onChange={(e) => setSelectedNodeId(e.target.value)}
+                      disabled={busy}
+                    >
+                      {activeNodes.map((node) => (
+                        <option key={node.id} value={node.id}>
+                          {node.name} ({node.id})
+                        </option>
+                      ))}
+                    </Select>
+                  ) : (
+                    <div className="flex flex-col gap-2.5 rounded-[var(--radius-sm)] border border-warm/40 bg-warm-wash p-3 text-[13px] text-warm">
+                      <div className="flex items-start gap-2">
+                        <PortalIcon name="alert" size={15} className="mt-0.5 shrink-0" />
+                        <span>
+                          No paired devices found. Run{" "}
+                          <code className="font-mono font-semibold">hansonhub login</code> in your
+                          terminal to pair a workstation first.
+                        </span>
+                      </div>
+                      <div>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => {
+                            if (onOpenPairDevice) {
+                              onOpenPairDevice();
+                            } else if (typeof window !== "undefined") {
+                              window.location.assign("/portal/pair");
+                            }
+                          }}
+                        >
+                          <PortalIcon name="laptop" size={14} />
+                          <span>Pair a device</span>
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                </label>
+
+                <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-line pt-4">
+                  <Button variant="dangerGhost" onClick={handleDeny} disabled={busy}>
+                    Deny
+                  </Button>
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    disabled={busy || activeNodes.length === 0}
+                  >
+                    <PortalIcon name="check" size={15} />
+                    <span>{busy ? "Authorizing..." : "Approve & authorize"}</span>
+                  </Button>
+                </div>
+              </form>
+            </CardContent>
+          </Card>
+        )}
+      </div>
     </section>
   );
 }

@@ -1,12 +1,20 @@
 import { forwardRef, type HTMLAttributes } from "react";
 import { cn } from "../cn";
 
-export const Card = forwardRef<HTMLDivElement, HTMLAttributes<HTMLDivElement>>(
-  ({ className, ...props }, ref) => (
+export interface CardProps extends HTMLAttributes<HTMLDivElement> {
+  /** Apply HansOnHub's drafting-grid surface and subtle top specular rim. */
+  heroGrid?: boolean;
+}
+
+export const Card = forwardRef<HTMLDivElement, CardProps>(
+  ({ className, heroGrid = false, ...props }, ref) => (
     <div
       ref={ref}
       className={cn(
-        "rounded-xl border border-line bg-surface p-5 text-ink shadow-sm",
+        "flex flex-col rounded-[var(--radius-md)] border bg-surface p-5 text-ink",
+        heroGrid
+          ? "hoh-hero-grid hoh-specular border-line-strong"
+          : "border-line shadow-sm",
         className
       )}
       {...props}
@@ -27,7 +35,7 @@ export const CardTitle = forwardRef<HTMLHeadingElement, HTMLAttributes<HTMLHeadi
     <h2
       ref={ref}
       className={cn(
-        "font-display text-lg font-semibold leading-snug tracking-[-0.02em] text-ink",
+        "m-0 font-display text-base font-semibold leading-snug tracking-[-0.015em] text-ink",
         className
       )}
       {...props}
@@ -38,14 +46,14 @@ CardTitle.displayName = "CardTitle";
 
 export const CardDescription = forwardRef<HTMLParagraphElement, HTMLAttributes<HTMLParagraphElement>>(
   ({ className, ...props }, ref) => (
-    <p ref={ref} className={cn("text-sm leading-relaxed text-ink-muted", className)} {...props} />
+    <p ref={ref} className={cn("m-0 text-[13.5px] leading-relaxed text-ink-muted", className)} {...props} />
   )
 );
 CardDescription.displayName = "CardDescription";
 
 export const CardContent = forwardRef<HTMLDivElement, HTMLAttributes<HTMLDivElement>>(
   ({ className, ...props }, ref) => (
-    <div ref={ref} className={cn("flex flex-col gap-3", className)} {...props} />
+    <div ref={ref} className={cn("flex flex-col gap-3.5", className)} {...props} />
   )
 );
 CardContent.displayName = "CardContent";

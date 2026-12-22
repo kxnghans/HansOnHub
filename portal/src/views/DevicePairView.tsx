@@ -4,6 +4,7 @@ import { Button } from "@hansonhub/ui/components/Button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@hansonhub/ui/components/Card";
 import { Input } from "@hansonhub/ui/components/Input";
 import { PortalIcon } from "@hansonhub/ui/icons";
+import { SignInCardContent, type SignInFormProps } from "../components/SignInScreen";
 import type { DevicePairingDetails, PortalAdapter } from "../types";
 import {
   clearPendingDevicePairCode,
@@ -18,6 +19,7 @@ export interface DevicePairViewProps {
   adapter: PortalAdapter;
   initialCode?: string;
   requiresSignIn: boolean;
+  signInProps?: SignInFormProps;
   onRequireSignIn?: () => void;
   onDone?: () => void;
 }
@@ -36,6 +38,7 @@ export function DevicePairView({
   adapter,
   initialCode,
   requiresSignIn,
+  signInProps,
   onRequireSignIn,
   onDone,
 }: DevicePairViewProps) {
@@ -50,6 +53,10 @@ export function DevicePairView({
   const [decision, setDecision] = useState<"approved" | "denied" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const pendingValidCode = isValidDeviceUserCode(normalizeDeviceUserCode(initialCode ?? codeInput))
+    ? normalizeDeviceUserCode(initialCode ?? codeInput)
+    : null;
 
   // Persist pending ?code=... across signed-out PKCE sign-in handoff.
   useEffect(() => {
@@ -149,149 +156,285 @@ export function DevicePairView({
   const isExpired = details ? Date.parse(details.expires_at) <= nowMs || details.status === "expired" : false;
   const isActionable = details !== null && details.status === "pending" && !isExpired;
 
-  return (
-    <section
-      className="mx-auto flex w-full max-w-lg flex-col gap-4 py-8"
-      aria-label="Pair a device"
-    >
-      <Card>
-        <CardHeader>
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <PortalIcon name="laptop" size={18} className="text-accent" />
-              <CardTitle>Pair a device</CardTitle>
-            </div>
-            <Badge tone="neutral">RFC 8628</Badge>
+  if (requiresSignIn && signInProps) {
+    return (
+      <section className="page-stack" aria-label="Pair a device">
+        <div className="page-head auth-page-head">
+          <div>
+            <h1 className="page-title">Pair a device</h1>
+            <p className="page-sub">
+              Confirm the pairing code and workstation details from your terminal.
+            </p>
           </div>
-          <CardDescription>
-            Verify the code and host details from your terminal before approving access.
-          </CardDescription>
-        </CardHeader>
+        </div>
 
-        <CardContent>
-          {decision === "approved" && details ? (
-            <div className="flex flex-col gap-3 rounded-lg border border-good/40 bg-good-wash p-4 text-sm text-ink">
-              <div className="flex items-center gap-2 font-semibold text-good">
-                <PortalIcon name="check" size={16} />
-                <span>Device approved</span>
+        <div className="auth-split-grid">
+          <Card heroGrid className="p-6">
+            <CardHeader className="pb-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <CardTitle className="text-[18px]">Workstation pairing request</CardTitle>
+                <Badge tone="neutral">
+                  <PortalIcon name="laptop" size={12} />
+                  <span>Device Pairing</span>
+                </Badge>
               </div>
-              <p className="text-ink-muted">
-                <strong>{details.node_name}</strong> ({details.node_id}) is now authorized.
-                Return to your terminal to finish setup.
-              </p>
-              {onDone && (
-                <div>
-                  <Button variant="primary" size="sm" onClick={onDone}>
-                    Go to workspace
-                  </Button>
-                </div>
-              )}
-            </div>
-          ) : decision === "denied" && details ? (
-            <div className="flex flex-col gap-3 rounded-lg border border-danger/40 bg-danger-wash p-4 text-sm text-ink">
-              <div className="flex items-center gap-2 font-semibold text-danger">
-                <PortalIcon name="close" size={16} />
-                <span>Pairing request denied</span>
-              </div>
-              <p className="text-ink-muted">
-                Access was denied for <strong>{details.node_name}</strong> ({details.node_id}).
-              </p>
-              {onDone && (
-                <div>
-                  <Button variant="secondary" size="sm" onClick={onDone}>
-                    Back to workspace
-                  </Button>
-                </div>
-              )}
-            </div>
-          ) : (
-            <>
-              <form className="flex items-end gap-2" onSubmit={handleLookupSubmit}>
-                <label className="flex flex-1 flex-col gap-1.5 text-xs font-medium text-ink-muted">
-                  <span>Pairing code</span>
-                  <Input
-                    value={codeInput}
-                    onChange={(e) => setCodeInput(normalizeDeviceUserCode(e.target.value))}
-                    placeholder="XXXX-XXXX"
-                    autoComplete="off"
-                    spellCheck={false}
-                    className="font-mono tracking-[0.12em]"
-                    disabled={loading || deciding}
-                  />
-                </label>
-                <Button type="submit" variant="secondary" disabled={loading || deciding}>
-                  {loading ? "Checking..." : "Verify"}
-                </Button>
-              </form>
+              <CardDescription>
+                Your pairing code is preserved while you sign in to verify this workstation.
+              </CardDescription>
+            </CardHeader>
 
-              {error && (
-                <div
-                  role="alert"
-                  className="rounded-lg border border-danger/40 bg-danger-wash px-3 py-2 text-xs text-danger"
-                >
-                  {error}
-                </div>
-              )}
-
-              {details && (
-                <div className="flex flex-col gap-3 rounded-lg border border-line-strong bg-well p-4 text-sm">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-ink">Verify host identity</span>
-                    <Badge tone={isExpired ? "danger" : isActionable ? "warm" : "neutral"}>
-                      {isExpired
-                        ? "Expired"
-                        : isActionable
-                          ? `Expires in ${formatExpiryCountdown(details.expires_at, nowMs)}`
-                          : details.status}
+            <CardContent className="gap-4">
+              {pendingValidCode ? (
+                <div className="flex flex-col gap-2 rounded-[var(--radius-sm)] border border-line-strong bg-well p-4 [box-shadow:var(--well-shadow)]">
+                  <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-ink-muted">
+                    Pending pairing code
+                  </span>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <code className="font-mono text-[22px] font-bold tracking-[0.14em] text-ink tabular-nums">
+                      {pendingValidCode}
+                    </code>
+                    <Badge tone="warm" mono>
+                      <PortalIcon name="clock" size={12} />
+                      <span>Awaiting sign-in</span>
                     </Badge>
                   </div>
-
-                  <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-xs">
-                    <dt className="text-ink-muted">Code</dt>
-                    <dd className="font-mono font-semibold text-ink">{details.user_code}</dd>
-                    <dt className="text-ink-muted">Device</dt>
-                    <dd className="text-ink">{details.node_name}</dd>
-                    <dt className="text-ink-muted">Node ID</dt>
-                    <dd className="font-mono text-ink">{details.node_id}</dd>
-                    <dt className="text-ink-muted">OS / Platform</dt>
-                    <dd className="text-ink">{details.platform}</dd>
-                    <dt className="text-ink-muted">CLI Version</dt>
-                    <dd className="font-mono text-ink">{details.daemon_version}</dd>
-                    <dt className="text-ink-muted">IP Address</dt>
-                    <dd className="font-mono text-ink">{details.client_ip ?? "Unavailable"}</dd>
-                    <dt className="text-ink-muted">Location</dt>
-                    <dd className="text-ink">{details.client_geo ?? "Unavailable"}</dd>
-                  </dl>
-
-                  <p className="text-xs text-ink-muted">
-                    Only approve if this matches the computer and location where you ran{" "}
-                    <code>hansonhub login</code>.
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2.5 rounded-[var(--radius-sm)] border border-line-strong bg-well p-4 [box-shadow:var(--well-shadow)]">
+                  <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-ink-muted">
+                    Start from your terminal
+                  </span>
+                  <p className="m-0 text-[13.5px] leading-relaxed text-ink-muted">
+                    Run the login command on the workstation you want to pair to receive an
+                    8-character code:
                   </p>
-
-                  <div className="flex items-center justify-end gap-2 pt-1">
-                    <Button
-                      variant="danger"
-                      size="sm"
-                      onClick={() => void handleDeny()}
-                      disabled={deciding || !isActionable}
-                    >
-                      Deny
-                    </Button>
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      onClick={() => void handleApprove()}
-                      disabled={deciding || !isActionable}
-                    >
-                      {deciding ? "Approving..." : "Approve device"}
-                    </Button>
-                  </div>
+                  <code className="rounded-[var(--radius-sm)] border border-line bg-surface-alt px-3 py-2 font-mono text-[13px] text-ink">
+                    hansonhub login
+                  </code>
                 </div>
               )}
-            </>
-          )}
-        </CardContent>
-      </Card>
+
+              <div className="flex items-start gap-2.5 rounded-[var(--radius-sm)] border border-line bg-surface-alt p-3.5 text-[13px] leading-relaxed text-ink-muted">
+                <PortalIcon name="alert" size={15} className="mt-0.5 shrink-0 text-warm" />
+                <span>
+                  After signing in, verify that the device name, OS platform, IP address, and
+                  location match the computer where you ran{" "}
+                  <code className="font-mono text-ink">hansonhub login</code>.
+                </span>
+              </div>
+
+              <p className="m-0 flex items-center gap-1.5 text-[12.5px] text-ink-muted">
+                <PortalIcon name="shield" size={13} className="shrink-0 text-good" />
+                <span>Only a revocable node credential is sent to your terminal.</span>
+              </p>
+            </CardContent>
+          </Card>
+
+          <Card heroGrid className="p-6 sm:p-7 gap-[18px]">
+            <SignInCardContent
+              {...signInProps}
+              title="Sign in to pair"
+              subtitle="Sign in to continue to your Control Portal."
+              footnote="Cookies stay on your machine. Website sign-ins stay local."
+            />
+          </Card>
+        </div>
+      </section>
+    );
+  }
+
+  return (
+    <section className="page-stack" aria-label="Pair a device">
+      <div className="page-head auth-page-head">
+        <div>
+          <h1 className="page-title">Pair a device</h1>
+          <p className="page-sub">
+            Confirm the pairing code and workstation details from your terminal.
+          </p>
+        </div>
+      </div>
+
+      <div className="auth-split-grid is-single">
+        <Card heroGrid className="p-6">
+          <CardHeader className="pb-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <span className="modal-icon-bay" aria-hidden="true">
+                  <PortalIcon name="laptop" size={15} />
+                </span>
+                <CardTitle className="text-[18px]">Verify workstation</CardTitle>
+              </div>
+              <Badge tone="neutral">
+                <PortalIcon name="shield" size={12} />
+                <span>Device Pairing</span>
+              </Badge>
+            </div>
+            <CardDescription>
+              Enter the 8-character code displayed by{" "}
+              <code className="font-mono text-ink">hansonhub login</code> to inspect the host
+              before authorizing access.
+            </CardDescription>
+          </CardHeader>
+
+          <CardContent className="gap-4">
+            {decision === "approved" && details ? (
+              <div className="flex flex-col gap-3.5 rounded-[var(--radius-sm)] border border-good/40 bg-good-wash p-5 text-[14px] text-ink">
+                <div className="flex items-center gap-2 font-semibold text-good">
+                  <PortalIcon name="check" size={16} />
+                  <span>Device approved</span>
+                </div>
+                <p className="m-0 text-[13.5px] leading-relaxed text-ink-muted">
+                  <strong className="text-ink">{details.node_name}</strong>{" "}
+                  (<code className="font-mono text-ink">{details.node_id}</code>) is now paired to
+                  your account. Return to your terminal to finish setup.
+                </p>
+                {onDone && (
+                  <div className="pt-1">
+                    <Button variant="primary" onClick={onDone}>
+                      <span>Open Workspace</span>
+                    </Button>
+                  </div>
+                )}
+              </div>
+            ) : decision === "denied" && details ? (
+              <div className="flex flex-col gap-3.5 rounded-[var(--radius-sm)] border border-danger/40 bg-danger-wash p-5 text-[14px] text-ink">
+                <div className="flex items-center gap-2 font-semibold text-danger">
+                  <PortalIcon name="close" size={16} />
+                  <span>Pairing request denied</span>
+                </div>
+                <p className="m-0 text-[13.5px] leading-relaxed text-ink-muted">
+                  Access was denied for <strong className="text-ink">{details.node_name}</strong>{" "}
+                  (<code className="font-mono text-ink">{details.node_id}</code>). No credential
+                  was sent to that terminal.
+                </p>
+                {onDone && (
+                  <div className="pt-1">
+                    <Button variant="secondary" onClick={onDone}>
+                      <span>Open Workspace</span>
+                    </Button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <>
+                <form className="flex items-end gap-2.5" onSubmit={handleLookupSubmit}>
+                  <label className="field-group flex-1">
+                    <span className="field-label">Pairing code</span>
+                    <Input
+                      value={codeInput}
+                      onChange={(e) => setCodeInput(normalizeDeviceUserCode(e.target.value))}
+                      placeholder="XXXX-XXXX"
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="font-mono text-[14px] tracking-[0.14em] tabular-nums"
+                      disabled={loading || deciding}
+                    />
+                  </label>
+                  <Button type="submit" variant="secondary" disabled={loading || deciding}>
+                    {loading ? "Checking..." : "Verify"}
+                  </Button>
+                </form>
+
+                {error && (
+                  <div
+                    role="alert"
+                    className="flex items-center gap-2 rounded-[var(--radius-sm)] border border-danger/40 bg-danger-wash px-3 py-2 text-[13px] text-danger"
+                  >
+                    <PortalIcon name="alert" size={14} className="shrink-0" />
+                    <span>{error}</span>
+                  </div>
+                )}
+
+                {details && (
+                  <div className="flex flex-col gap-3 rounded-[var(--radius-sm)] border border-line-strong bg-well p-4 [box-shadow:var(--well-shadow)]">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-3">
+                      <span className="font-display text-[14.5px] font-semibold text-ink">
+                        Verify host identity
+                      </span>
+                      <Badge tone={isExpired ? "danger" : isActionable ? "warm" : "neutral"} mono>
+                        <PortalIcon name="clock" size={12} />
+                        <span>
+                          {isExpired
+                            ? "Expired"
+                            : isActionable
+                              ? `Expires in ${formatExpiryCountdown(details.expires_at, nowMs)}`
+                              : details.status}
+                        </span>
+                      </Badge>
+                    </div>
+
+                    <dl className="kv-list">
+                      <div className="kv-row">
+                        <dt className="kv-label">Code</dt>
+                        <dd className="kv-value font-mono text-[13px] font-bold tracking-[0.06em] tabular-nums">
+                          {details.user_code}
+                        </dd>
+                      </div>
+                      <div className="kv-row">
+                        <dt className="kv-label">Device</dt>
+                        <dd className="kv-value font-semibold">{details.node_name}</dd>
+                      </div>
+                      <div className="kv-row">
+                        <dt className="kv-label">Node ID</dt>
+                        <dd className="kv-value font-mono text-[13px]">{details.node_id}</dd>
+                      </div>
+                      <div className="kv-row">
+                        <dt className="kv-label">OS / Platform</dt>
+                        <dd className="kv-value">{details.platform}</dd>
+                      </div>
+                      <div className="kv-row">
+                        <dt className="kv-label">CLI Version</dt>
+                        <dd className="kv-value font-mono text-[13px]">{details.daemon_version}</dd>
+                      </div>
+                      <div className="kv-row">
+                        <dt className="kv-label">IP Address</dt>
+                        <dd className="kv-value font-mono text-[13px]">
+                          {details.client_ip ?? "Unavailable"}
+                        </dd>
+                      </div>
+                      <div className="kv-row">
+                        <dt className="kv-label">Location</dt>
+                        <dd className="kv-value">{details.client_geo ?? "Unavailable"}</dd>
+                      </div>
+                    </dl>
+
+                    <div className="flex items-start gap-2 rounded-[var(--radius-sm)] border border-warm/35 bg-warm-wash px-3 py-2.5 text-[12.5px] leading-relaxed text-warm">
+                      <PortalIcon name="alert" size={14} className="mt-0.5 shrink-0" />
+                      <span>
+                        Only approve if this matches the computer and location where you ran{" "}
+                        <code className="font-mono font-semibold">hansonhub login</code>.
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-line pt-3.5">
+                      <Button
+                        variant="dangerGhost"
+                        onClick={() => void handleDeny()}
+                        disabled={deciding || !isActionable}
+                      >
+                        Deny
+                      </Button>
+                      <Button
+                        variant="primary"
+                        onClick={() => void handleApprove()}
+                        disabled={deciding || !isActionable}
+                      >
+                        <PortalIcon name="check" size={15} />
+                        <span>{deciding ? "Approving..." : "Approve device"}</span>
+                      </Button>
+                    </div>
+                  </div>
+                )}
+
+                <p className="m-0 flex items-center gap-1.5 text-[12.5px] text-ink-muted">
+                  <PortalIcon name="shield" size={13} className="shrink-0 text-good" />
+                  <span>Only a revocable node credential is sent to your terminal.</span>
+                </p>
+              </>
+            )}
+          </CardContent>
+        </Card>
+      </div>
     </section>
   );
 }

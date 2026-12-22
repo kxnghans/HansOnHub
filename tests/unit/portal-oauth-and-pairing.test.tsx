@@ -285,12 +285,33 @@ describe("PA-02 OAuth 2.1 + PKCE consent & return handoff", () => {
         searchParams,
       })
     );
-    expect(html).toContain("Authorize MCP client");
-    expect(html).toContain("PKCE S256");
+    expect(html).toContain("Authorize MCP Client");
+    expect(html).toContain("S256 verified");
     expect(html).toContain("claude-desktop");
     expect(html).toContain("Mac Studio (mac-studio)");
     expect(html).toContain("Approve &amp; authorize");
     expect(html).toContain("Deny");
+  });
+
+  test("renders OAuthConsentView invalid challenge card with VALIDATION DETAIL amber callout", () => {
+    installMockWindow("/oauth");
+    const searchParams = new URLSearchParams({
+      client_id: "demo",
+      redirect_uri: "http://localhost:9999/cb",
+      code_challenge: "short",
+      code_challenge_method: "plain",
+    });
+    const html = renderToStaticMarkup(
+      createElement(OAuthConsentView, {
+        adapter: makeStubAdapter(),
+        nodes: [],
+        requiresSignIn: false,
+        searchParams,
+      })
+    );
+    expect(html).toContain("Restart from your MCP client");
+    expect(html).toContain("Validation Detail");
+    expect(html).toContain("PKCE code_challenge_method must be S256.");
   });
 });
 
@@ -312,7 +333,7 @@ describe("PA-03 RFC 8628 DevicePairView & anti-phishing helpers", () => {
     expect(loadPendingDevicePairCode()).toBeNull();
   });
 
-  test("renders DevicePairView with manual code input and RFC 8628 verification badge", () => {
+  test("renders DevicePairView with manual code input and Device Pairing badge (no RFC 8628 jargon)", () => {
     installMockWindow("/pair", "?code=KLMN-2345");
     const html = renderToStaticMarkup(
       createElement(DevicePairView, {
@@ -322,7 +343,8 @@ describe("PA-03 RFC 8628 DevicePairView & anti-phishing helpers", () => {
       })
     );
     expect(html).toContain("Pair a device");
-    expect(html).toContain("RFC 8628");
+    expect(html).toContain("Device Pairing");
+    expect(html).not.toContain("RFC 8628");
     expect(html).toContain("KLMN-2345");
     expect(html).toContain("Verify");
   });
