@@ -63,8 +63,10 @@
   --radius-md: 10px;
   --header-h: 64px;
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
-  --dur-fast: 140ms;
-  --dur-med: 220ms;
+  --ease-silk: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-fast: 150ms;
+  --dur-med: 240ms;
+  --dur-slow: 360ms;
   --font-display: Inter, "Segoe UI Variable Display", "Bahnschrift", "DIN Alternate", "Segoe UI", system-ui, -apple-system, sans-serif;
   --font-sans: Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Mono", "SFMono-Regular", Consolas, ui-monospace, monospace;

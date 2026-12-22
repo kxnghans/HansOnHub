@@ -1,4 +1,5 @@
 import type { FormEvent } from "react";
+import { Button, Card, Input } from "@hansonhub/ui";
 import type { CloudEnvKey, PortalAdapter, PortalAuthState } from "../types";
 import { isProductionHostname } from "../utils/runtime-config";
 import { PortalIcon } from "./Icons";
@@ -69,24 +70,26 @@ export function SignInCardContent({
       {hasOAuth && (
         <div className="oauth-stack">
           {auth.googleEnabled && adapter.startOAuth && (
-            <button
+            <Button
               type="button"
-              className={primaryEmailSubmit ? "btn-secondary oauth-btn" : "btn-primary oauth-btn"}
+              variant={primaryEmailSubmit ? "secondary" : "primary"}
+              className="h-10 w-full"
               onClick={() => adapter.startOAuth?.("google")}
             >
               <PortalIcon name="google" size={16} />
               <span>Continue with Google</span>
-            </button>
+            </Button>
           )}
           {auth.githubEnabled && adapter.startOAuth && (
-            <button
+            <Button
               type="button"
-              className="btn-secondary oauth-btn"
+              variant="secondary"
+              className="h-10 w-full"
               onClick={() => adapter.startOAuth?.("github")}
             >
               <PortalIcon name="github" size={16} />
               <span>Continue with GitHub</span>
-            </button>
+            </Button>
           )}
         </div>
       )}
@@ -100,8 +103,7 @@ export function SignInCardContent({
       <form className="form-stack" onSubmit={onSubmit}>
         <label className="field-group">
           <span className="field-label">Email</span>
-          <input
-            className="text-input"
+          <Input
             type="email"
             autoComplete="email"
             required
@@ -113,8 +115,7 @@ export function SignInCardContent({
 
         <label className="field-group">
           <span className="field-label">Password</span>
-          <input
-            className="text-input"
+          <Input
             type="password"
             autoComplete="current-password"
             required
@@ -124,14 +125,15 @@ export function SignInCardContent({
           />
         </label>
 
-        <button
+        <Button
           type="submit"
-          className={primaryEmailSubmit ? "btn-primary oauth-btn" : "btn-secondary oauth-btn"}
+          variant={primaryEmailSubmit ? "primary" : "secondary"}
+          className="h-10 w-full"
           disabled={signingIn}
         >
           <PortalIcon name="mail" size={15} />
           <span>{signingIn ? "Signing in..." : "Sign in"}</span>
-        </button>
+        </Button>
       </form>
 
       {footnote && (
@@ -167,13 +169,13 @@ export function SignInCardContent({
 export function SignInScreen(props: SignInScreenProps) {
   return (
     <section className="signin-stage">
-      <div className="panel-card signin-card hoh-hero-grid hoh-specular">
+      <Card heroGrid className="signin-card">
         <SignInCardContent
           {...props}
           title="Sign in to HansOnHub"
           subtitle="Open your Control Portal."
         />
-      </div>
+      </Card>
     </section>
   );
 }

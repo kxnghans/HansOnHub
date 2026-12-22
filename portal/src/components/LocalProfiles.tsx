@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Select } from "@hansonhub/ui";
 import type { LocalProfileChoice, PortalAdapter, PortalProfile } from "../types";
 
 export function LocalProfiles({ adapter, profiles, refresh }: {
@@ -43,14 +44,14 @@ export function LocalProfiles({ adapter, profiles, refresh }: {
     <summary>Manage local browser profiles</summary>
     <form className="form-stack" onSubmit={event => { event.preventDefault(); void run("save"); }}>
       <label>Browser profile
-        <select className="select-input" disabled={busy} value={selection} onChange={event => {
+        <Select className="select-input" disabled={busy} value={selection} onChange={event => {
           setSelection(event.target.value);
           setName(event.target.selectedIndex ? event.target.selectedOptions[0]?.text ?? "" : "");
         }}>
           <option value="">Create a managed profile</option>
           {profiles.map(p => <option value={p.id} key={p.id}>{p.name}</option>)}
           {choices?.map((entry, i) => <option key={i} value={"attach:" + i}>{entry.name}</option>)}
-        </select>
+        </Select>
       </label>
       <label>Display name
         <input className="text-input" value={name} disabled={busy} required maxLength={80}

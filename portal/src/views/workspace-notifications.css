@@ -354,18 +354,11 @@
 }
 
 .connection-sep {
-  color: var(--ink-faint);
+  color: var(--ink-muted);
 }
 
 @media (max-width: 640px) {
-  .page-stack .hub-tristate-tile {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 8px;
-  }
-
-  .page-stack .hub-runtime-row .seg-pill-track,
-  .page-stack .hub-tristate-tile .seg-pill-track {
+  .page-stack .hub-runtime-row .seg-pill-track {
     width: 100%;
     min-width: 0;
   }

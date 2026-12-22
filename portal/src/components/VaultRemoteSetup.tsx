@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import { Select } from "@hansonhub/ui";
 import type { VaultSetupMessage, VaultSetupTicket } from "../../../src/contracts/vault-setup";
 import { VaultSetupBindingSchema, VaultSetupConnectSchema } from "../../../src/contracts/vault-setup";
 import type { PortalAdapter } from "../types";
@@ -86,9 +87,9 @@ export function VaultRemoteSetup({
     <div className="vault-custom-form vault-detail-panel">
     {adapter.createVaultSetupTicket ? <>
       <small>Generate a one-use code on the device that owns this vault. Paste it only into your own signed-in HansOnHub Portal. A new code invalidates the last.</small>
-      <select className="select-input" aria-label="Setup purpose" value={purpose} onChange={e => { setPurpose(e.target.value === "bind" ? "bind" : "connect"); setRaw(""); }}>
+      <Select className="select-input" aria-label="Setup purpose" value={purpose} onChange={e => { setPurpose(e.target.value === "bind" ? "bind" : "connect"); setRaw(""); }}>
         <option value="connect">Connect Infisical</option><option value="bind">Bind a site</option>
-      </select>
+      </Select>
       <button type="button" className="btn-secondary btn-sm" disabled={busy} onClick={() => void createCode()}>Generate 5-minute code</button>
       {raw && <textarea className="text-input" aria-label="One-time device setup code" readOnly value={raw} onFocus={e => e.target.select()} />}
     </> : <>
@@ -114,14 +115,14 @@ export function VaultRemoteSetup({
           setBusy(false); setBindKey(""); setTicket(undefined);
         });
       }}>
-        <label>Profile <select className="select-input" value={bindProfile} required onChange={e => setBindProfile(e.target.value)}>
+        <label>Profile <Select className="select-input" value={bindProfile} required onChange={e => setBindProfile(e.target.value)}>
           <option value="">Choose profile</option>{profiles.filter(profile => profile.nodeId === ticket.nodeId && !profile.isProtected).map(profile =>
             <option key={profile.id} value={profile.id}>{profile.name}</option>)}
-        </select></label>
+        </Select></label>
         <label>Exact HTTPS origin <input className="text-input" type="url" value={bindOrigin} required onChange={e => setBindOrigin(e.target.value)} /></label>
-        <label>Provider <select className="select-input" value={bindVault} onChange={e => setBindVault(e.target.value)}>
+        <label>Provider <Select className="select-input" value={bindVault} onChange={e => setBindVault(e.target.value)}>
           <option value="infisical-api">Infisical Direct API</option><option value="infisical">Infisical CLI</option>
-        </select></label>
+        </Select></label>
         <label>Scoped key name (not the secret) <input className="text-input" required value={bindKey} maxLength={128} autoComplete="off" onChange={e => setBindKey(e.target.value)} /></label>
         <button className="btn-primary btn-sm" type="submit" disabled={busy}>Bind site on device</button>
       </form>}

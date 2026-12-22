@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Badge, Button, Card } from "@hansonhub/ui";
 import type { PortalMode, PortalSnapshot } from "../types";
 import { PortalIcon } from "../components/Icons";
 import { SegmentedControl } from "../components/SegmentedControl";
@@ -125,7 +126,7 @@ export function DataPrivacyView({
         <h1 className="page-title">Data &amp; Privacy</h1>
       </div>
 
-      <section className="panel-card boundary-hero hoh-hero-grid">
+      <Card heroGrid className="boundary-hero gap-4">
         <div className="boundary-main">
           <div className="boundary-head">
             <div className="icon-bay-lg" aria-hidden="true">
@@ -150,7 +151,7 @@ export function DataPrivacyView({
           ))}
           </div>
         </div>
-      </section>
+      </Card>
 
       <section className="stat-strip privacy-stat-strip" aria-label="Stored metadata summary">
         {stats.map((stat) => (
@@ -163,7 +164,7 @@ export function DataPrivacyView({
       </section>
 
       <section className="privacy-grid">
-        <article className="panel-card">
+        <Card className="gap-3.5 min-w-0">
           <div className="switch-header-row">
             <h2 className="card-title">Allow telemetry</h2>
             <button
@@ -185,37 +186,37 @@ export function DataPrivacyView({
           </p>
           <div className="pill-meta-group privacy-ledger">
             <div className="pill-meta-row">
-              <span className="badge is-good">Sent</span>
+              <Badge tone="good" className="border-0">Sent</Badge>
               <span>Allowlisted event names, route, tier, decision &amp; app version</span>
             </div>
             <div className="pill-meta-row">
-              <span className="badge is-danger">Never sent</span>
+              <Badge tone="danger" className="border-0">Never sent</Badge>
               <span>IPs, cookies, URLs, secrets, screenshots, HTML, or prompts</span>
             </div>
             <div className="pill-meta-row">
-              <span className="badge is-muted">Honors</span>
+              <Badge tone="neutral" className="border-0 bg-accent-wash">Honors</Badge>
               <span>DNT, Sec-GPC, and host TELEMETRY=0</span>
             </div>
           </div>
-        </article>
+        </Card>
 
-        <article className="panel-card">
+        <Card className="gap-3.5 min-w-0">
           <div className="line-row">
             <h2 className="card-title">Export your data</h2>
             <SegmentedControl className="compact-seg" ariaLabel="Export format" role="radiogroup" display="text-only" size="sm" equalWidth value={format} onChange={setFormat} options={[{ value: "json", label: "JSON", tone: "accent" }, { value: "csv", label: "CSV", tone: "accent" }]} />
-            <button
-              className="btn-primary"
+            <Button
+              variant="primary"
               aria-label={"Download " + format}
               disabled={busy}
               onClick={() => onExportData(format)}
             >
               <PortalIcon name="download" />
-            </button>
+            </Button>
           </div>
-        </article>
+        </Card>
       </section>
 
-      <section className="panel-card danger-card">
+      <Card className="border-danger gap-3.5 min-w-0">
         <div className="danger-head">
           <div>
             <h2 className="card-title">Danger Zone</h2>
@@ -226,32 +227,32 @@ export function DataPrivacyView({
             </p>
           </div>
           {!confirmPurge ? (
-            <button
-              type="button"
-              className="btn-danger-outline"
+            <Button
+              variant="danger"
               disabled={busy}
               onClick={() => setConfirmPurge(true)}
             >
               <PortalIcon name="trash" size={15} />
               <span>{mode === "cloud" ? "Wipe cloud data" : "Reset guest data"}</span>
-            </button>
+            </Button>
           ) : (
             <div className="row-actions">
-              <button type="button" className="btn-secondary btn-sm" onClick={() => setConfirmPurge(false)}>
+              <Button variant="secondary" size="sm" onClick={() => setConfirmPurge(false)}>
                 Cancel
-              </button>
-              <button
-                type="button"
-                className="btn-danger btn-sm"
+              </Button>
+              <Button
+                variant="danger"
+                size="sm"
+                className="border-danger bg-danger text-accent-ink hover:brightness-105"
                 disabled={busy}
                 onClick={handleConfirmPurge}
               >
                 Yes, wipe permanently
-              </button>
+              </Button>
             </div>
           )}
         </div>
-      </section>
+      </Card>
     </div>
   );
 }

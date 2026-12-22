@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Badge, Button } from "@hansonhub/ui";
 import type { PortalAdapter, PortalSubscriptionInfo } from "../types";
 import { PortalModal } from "./Modals";
 type Action = Parameters<NonNullable<PortalAdapter["manageSubscription"]>>[0];
@@ -56,16 +57,16 @@ export function CancelPauseModal({ onClose, subscription, onManageSubscription }
       <div className="modal-body">
         {confirmed ? (
           <>
-            <strong>Confirmed ✓</strong>
+            <Badge tone="good" className="self-start">Confirmed ✓</Badge>
             <p>
               {step === "cancel"
                 ? "Your plan won't renew. Relay access ends " + date(confirmed.currentPeriodEnd)
                 : "Billing resumes " + date(confirmed.pauseResumesAt)}
               . Local Hub and browser profiles stay as they are.
             </p>
-            <button className="btn-primary" onClick={onClose}>
+            <Button variant="primary" onClick={onClose}>
               Back to billing
-            </button>
+            </Button>
           </>
         ) : (
           <>
@@ -75,28 +76,31 @@ export function CancelPauseModal({ onClose, subscription, onManageSubscription }
                 : "Check what changes before you confirm."}
             </p>
             <div className="line-row">
-              Local Hub &amp; browser profiles <strong>Unchanged</strong>
+              Local Hub &amp; browser profiles <Badge tone="neutral">Unchanged</Badge>
             </div>
             {step === "options" ? (
               <>
                 <div className="line-row">
-                  Hosted Relay <strong>{subscription.pauseResumesAt ? "Paused" : "Active"}</strong>
+                  Hosted Relay{" "}
+                  <Badge tone={subscription.pauseResumesAt ? "warm" : "good"}>
+                    {subscription.pauseResumesAt ? "Paused" : "Active"}
+                  </Badge>
                 </div>
                 <div className="line-row">
-                  <button className="btn-secondary" onClick={onClose}>
+                  <Button variant="secondary" onClick={onClose}>
                     Keep my plan
-                  </button>
-                  <button className="btn-primary" onClick={() => setStep("cancel")}>
+                  </Button>
+                  <Button variant="primary" onClick={() => setStep("cancel")}>
                     Continue to cancel
-                  </button>
+                  </Button>
                 </div>
                 {subscription.active && !subscription.pauseResumesAt && (
                   <>
                     <strong>Pause instead</strong>
                     <p>Billing resumes automatically after 30 days.</p>
-                    <button className="btn-secondary" onClick={() => setStep("pause")}>
+                    <Button variant="secondary" onClick={() => setStep("pause")}>
                       Review pause
-                    </button>
+                    </Button>
                   </>
                 )}
               </>
@@ -108,15 +112,15 @@ export function CancelPauseModal({ onClose, subscription, onManageSubscription }
                       Relay access ends <strong>{date(subscription.currentPeriodEnd)}</strong>
                     </div>
                     <div className="line-row">
-                      After Relay ends <strong>HansOnHub Free</strong>
+                      After Relay ends <Badge tone="neutral">HansOnHub Free</Badge>
                     </div>
                   </>
                 ) : (
                   <p>Pause billing for 30 days. Billing resumes automatically.</p>
                 )}
                 <div className="line-row">
-                  <button
-                    className="btn-secondary"
+                  <Button
+                    variant="secondary"
                     disabled={busy}
                     onClick={() => {
                       setStep("options");
@@ -124,10 +128,10 @@ export function CancelPauseModal({ onClose, subscription, onManageSubscription }
                     }}
                   >
                     Back
-                  </button>
-                  <button className="btn-primary" disabled={busy} onClick={() => void submit()}>
+                  </Button>
+                  <Button variant="primary" disabled={busy} onClick={() => void submit()}>
                     {busy ? "Saving…" : step === "cancel" ? "Confirm cancellation" : "Confirm pause"}
-                  </button>
+                  </Button>
                 </div>
               </>
             )}

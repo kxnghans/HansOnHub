@@ -1,3 +1,4 @@
+import { Badge, Button, Card, Input } from "@hansonhub/ui";
 import { VaultRemoteSetup } from "../components/VaultRemoteSetup";
 import { CommandSetupActions } from "../components/CommandSetupActions";
 import { InfisicalApiForm } from "../components/InfisicalApiForm";
@@ -269,15 +270,15 @@ export function AccountView({
           <h1 className="page-title">Account &amp; Devices</h1>
         </div>
         {onOpenSetupWizard && (
-          <button type="button" className="btn-secondary btn-sm" onClick={onOpenSetupWizard}>
+          <Button variant="secondary" size="sm" onClick={onOpenSetupWizard}>
             <PortalIcon name="sliders" size={14} />
             <span>Quick setup</span>
-          </button>
+          </Button>
         )}
       </div>
 
       <section>
-        <article className="panel-card hoh-hero-grid info-card">
+        <Card heroGrid className="info-card gap-3.5 min-w-0">
           <div className="line-row">
             <div>
               <h2 className="card-title">Personal Info</h2>
@@ -296,8 +297,7 @@ export function AccountView({
             <div className="field-row-2">
               <label className="field-group">
                 <span className="field-label">Display name</span>
-                <input
-                  className="text-input"
+                <Input
                   value={displayName}
                   placeholder="Your name"
                   onChange={(e) => setDisplayName(e.target.value)}
@@ -310,8 +310,8 @@ export function AccountView({
                   <span className="prefix-glyph" aria-hidden="true">
                     @
                   </span>
-                  <input
-                    className="text-input mono"
+                  <Input
+                    className="mono pl-[26px]"
                     value={username}
                     placeholder="username"
                     onChange={(e) => setUsername(e.target.value)}
@@ -330,13 +330,13 @@ export function AccountView({
             )}
 
             <div className="form-actions">
-              <button
+              <Button
                 type="submit"
-                className="btn-primary"
+                variant="primary"
                 disabled={busy || savingProfile || !onSaveProfile}
               >
                 {savingProfile ? "Saving..." : "Save changes"}
-              </button>
+              </Button>
             </div>
           </form>
           {mode === "cloud" && account.id && (
@@ -344,23 +344,23 @@ export function AccountView({
               <summary>Support details</summary>
               <div className="readonly-well">
                 <code className="mono-truncate" aria-label="Account ID">{account.id}</code>
-                <button
-                  type="button"
-                  className="btn-ghost btn-sm"
+                <Button
+                  variant="ghost"
+                  size="sm"
                   onClick={() => onCopy(account.id ?? "", "Account ID")}
                 >
                   <PortalIcon name="copy" size={14} />
                   <span>Copy</span>
-                </button>
+                </Button>
               </div>
             </details>
           )}
 
-        </article>
+        </Card>
       </section>
 
       {mode === "cloud" && (
-        <section className="panel-card">
+        <Card className="gap-3.5 min-w-0">
             <div className="card-head-inline">
               <div>
                 <h2 className="card-title">Sign-in &amp; Password</h2>
@@ -376,9 +376,9 @@ export function AccountView({
                   </span>
                   <span>Google</span>
                 </div>
-                <span className={account.providers.includes("google") ? "badge is-good" : "badge is-muted"}>
+                <Badge tone={account.providers.includes("google") ? "good" : "neutral"} className="border-0">
                   {account.providers.includes("google") ? "Connected" : "OAuth sign-in"}
-                </span>
+                </Badge>
               </div>
 
               <div className="provider-row">
@@ -388,9 +388,9 @@ export function AccountView({
                   </span>
                   <span>GitHub</span>
                 </div>
-                <span className={account.providers.includes("github") ? "badge is-good" : "badge is-muted"}>
+                <Badge tone={account.providers.includes("github") ? "good" : "neutral"} className="border-0">
                   {account.providers.includes("github") ? "Connected" : "OAuth sign-in"}
-                </span>
+                </Badge>
               </div>
 
               <div className="provider-divider" role="separator" />
@@ -401,25 +401,24 @@ export function AccountView({
                   </span>
                   <span>Password</span>
                 </div>
-                <span className={account.hasPassword ? "badge is-good" : "badge is-muted"}>
+                <Badge tone={account.hasPassword ? "good" : "neutral"} className="border-0">
                   {account.hasPassword ? "Enabled" : "Optional for CLI"}
-                </span>
+                </Badge>
               </div>
             </div>
             {!passwordOpen ? (
               <div className="security-actions">
-                <button type="button" className="btn-secondary" onClick={() => setPasswordOpen(true)}>
+                <Button variant="secondary" onClick={() => setPasswordOpen(true)}>
                   {account.hasPassword ? "Change password" : "Set a password"}
-                </button>
+                </Button>
               </div>
             ) : (
               <form className="password-box" onSubmit={handlePasswordSubmit}>
                 {passwordError && <div className="inline-alert is-danger">{passwordError}</div>}
                 <label className="field-group">
                   <span className="field-label">New password</span>
-                  <input
+                  <Input
                     type="password"
-                    className="text-input"
                     autoComplete="new-password"
                     minLength={8}
                     required
@@ -429,9 +428,8 @@ export function AccountView({
                 </label>
                 <label className="field-group">
                   <span className="field-label">Confirm new password</span>
-                  <input
+                  <Input
                     type="password"
-                    className="text-input"
                     autoComplete="new-password"
                     minLength={8}
                     required
@@ -440,19 +438,19 @@ export function AccountView({
                   />
                 </label>
                 <div className="row-actions">
-                  <button
-                    type="button"
-                    className="btn-secondary btn-sm"
+                  <Button
+                    variant="secondary"
+                    size="sm"
                     onClick={() => {
                       setPasswordOpen(false);
                       setPasswordError(null);
                     }}
                   >
                     Cancel
-                  </button>
-                  <button type="submit" className="btn-primary btn-sm" disabled={savingPassword}>
+                  </Button>
+                  <Button type="submit" variant="primary" size="sm" disabled={savingPassword}>
                     {savingPassword ? "Updating..." : "Update password"}
-                  </button>
+                  </Button>
                 </div>
               </form>
             )}
@@ -461,7 +459,7 @@ export function AccountView({
                 <button type="button" className="link-action" disabled={busy} onClick={onSignOut}>Sign out</button>
               </div>
             )}
-        </section>
+        </Card>
       )}
       <section className="panel-card" id="vaults" tabIndex={-1}>
         <div className="card-head-inline">

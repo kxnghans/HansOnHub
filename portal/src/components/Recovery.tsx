@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Select } from "@hansonhub/ui";
 import type {
   PortalSnapshot,
   PortalAdapter,
@@ -696,7 +697,7 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
           {!takeover && !handoffId && !fixedOrigin && !needsHost && sites.length > 1 && (
             <label>
               Approved site
-              <select
+              <Select
                 className="select-input"
                 value={origin}
                 onChange={(e) => setDestination(e.target.value)}
@@ -706,7 +707,7 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
                     {formatHost(site)}
                   </option>
                 ))}
-              </select>
+              </Select>
             </label>
           )}
 

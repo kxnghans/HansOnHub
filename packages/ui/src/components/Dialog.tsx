@@ -14,7 +14,7 @@ export const DialogOverlay = forwardRef<
   <DialogPrimitive.Overlay
     ref={ref}
     className={cn(
-      "fixed inset-0 z-50 bg-backdrop backdrop-blur-sm transition-opacity duration-150",
+      "fixed inset-0 z-50 bg-backdrop backdrop-blur-sm [animation:hoh-fade-in_220ms_var(--ease-silk)_both]",
       className
     )}
     {...props}
@@ -31,7 +31,7 @@ export const DialogContent = forwardRef<
     <DialogPrimitive.Content
       ref={ref}
       className={cn(
-        "fixed left-1/2 top-1/2 z-50 w-[min(92vw,34rem)] -translate-x-1/2 -translate-y-1/2 rounded-xl border border-line-strong bg-drawer p-5 text-ink shadow-md focus:outline-none",
+        "fixed left-1/2 top-1/2 z-50 w-[min(92vw,34rem)] -translate-x-1/2 -translate-y-1/2 rounded-xl border border-line-strong bg-drawer p-5 text-ink shadow-md [animation:hoh-pop-in_260ms_var(--ease-silk)_both] focus:outline-none",
         className
       )}
       {...props}

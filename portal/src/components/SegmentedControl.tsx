@@ -106,7 +106,7 @@ export function SegmentedControl<T extends string>({
           if (track.isConnected) {
             delete track.dataset.thumbAppear;
           }
-        }, 200);
+        }, 240);
         return;
       }
 

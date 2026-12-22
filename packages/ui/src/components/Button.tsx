@@ -11,15 +11,15 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const VARIANT_CLASSES: Record<ButtonVariant, string> = {
   primary:
-    "bg-accent text-accent-ink border border-accent font-semibold hover:brightness-105 active:translate-y-px",
+    "bg-accent text-accent-ink border border-accent font-semibold hover:brightness-105 active:scale-[0.985]",
   secondary:
-    "bg-surface-alt text-ink border border-line-strong font-semibold hover:bg-surface-hover active:translate-y-px",
+    "bg-surface-alt text-ink border border-line-strong font-semibold hover:bg-surface-hover active:scale-[0.985]",
   ghost:
-    "bg-transparent text-ink-muted border border-transparent font-medium hover:bg-accent-wash hover:text-ink active:translate-y-px",
+    "bg-transparent text-ink-muted border border-transparent font-medium hover:bg-accent-wash hover:text-ink active:scale-[0.985]",
   danger:
-    "bg-danger-wash text-danger border border-danger/45 font-semibold hover:border-danger active:translate-y-px",
+    "bg-danger-wash text-danger border border-danger/45 font-semibold hover:border-danger active:scale-[0.985]",
   dangerGhost:
-    "bg-transparent text-danger border border-danger/30 font-semibold hover:bg-danger-wash hover:border-danger/60 active:translate-y-px",
+    "bg-transparent text-danger border border-danger/30 font-semibold hover:bg-danger-wash hover:border-danger/60 active:scale-[0.985]",
 };
 
 const SIZE_CLASSES: Record<ButtonSize, string> = {
@@ -35,7 +35,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
       ref={ref}
       type={type}
       className={cn(
-        "inline-flex shrink-0 cursor-pointer items-center justify-center whitespace-nowrap transition-[background-color,border-color,color,transform,filter,opacity] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-55 disabled:transform-none",
+        "inline-flex shrink-0 cursor-pointer items-center justify-center whitespace-nowrap transition-[background-color,border-color,color,box-shadow,transform,filter,opacity] duration-[var(--dur-fast)] ease-[var(--ease-silk)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-55 disabled:transform-none",
         VARIANT_CLASSES[variant],
         SIZE_CLASSES[size],
         className

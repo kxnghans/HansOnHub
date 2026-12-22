@@ -8,7 +8,7 @@
   display: flex;
   justify-content: flex-end;
   will-change: opacity;
-  animation: backdropIn 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: backdropIn 220ms var(--ease-silk) both;
 }
 
 @keyframes backdropIn {
@@ -30,13 +30,13 @@
   display: flex;
   flex-direction: column;
   will-change: transform, opacity;
-  animation: drawerSlideIn 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: drawerSlideIn 280ms var(--ease-silk) both;
 }
 
 @keyframes drawerSlideIn {
   from {
-    transform: translate3d(32px, 0, 0);
-    opacity: 0;
+    transform: translate3d(100%, 0, 0);
+    opacity: 0.92;
   }
   to {
     transform: translate3d(0, 0, 0);
@@ -169,7 +169,14 @@
   font-weight: 500;
   text-align: left;
   cursor: pointer;
-  transition: background var(--dur-fast) var(--ease-out);
+  transition:
+    background-color var(--dur-fast) var(--ease-silk),
+    color var(--dur-fast) var(--ease-silk),
+    transform var(--dur-fast) var(--ease-silk);
+}
+
+.burger-item:active:not(:disabled) {
+  transform: scale(0.985);
 }
 
 .burger-item:hover {
@@ -284,7 +291,7 @@
   font-weight: 500;
   line-height: 1.4;
   white-space: normal;
-  animation: portalFadeSlide var(--dur-fast) var(--ease-out);
+  animation: portalFadeSlide var(--dur-med) var(--ease-silk) both;
 }
 
 .toast-bar.is-good {
@@ -294,15 +301,6 @@
 .toast-bar.is-danger {
   border-color: var(--danger);
   color: var(--danger);
-}
-
-.toast-undo {
-  border: 0;
-  background: transparent;
-  color: var(--accent);
-  font-weight: 700;
-  cursor: pointer;
-  padding: 0;
 }
 
 /* Responsive (Tablet & Mobile 375px-390px) */
@@ -321,11 +319,7 @@
   }
 
   .analytics-grid,
-  .analytics-subgrid,
-  .queue-grid,
-  .privacy-grid,
-  .account-grid,
-  .waitlist-grid {
+  .privacy-grid {
     grid-template-columns: 1fr;
   }
 
@@ -333,16 +327,8 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .cascade-strip {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-
   .stat-strip {
     grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-
-  .check-list {
-    grid-template-columns: 1fr;
   }
 }
 
@@ -368,18 +354,15 @@
   }
 
   .field-row-2,
-  .setup-steps,
-  .recap-strip {
+  .setup-steps {
     grid-template-columns: 1fr;
   }
 
-  .cascade-strip,
   .stat-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .site-row,
-  .urgent-row {
+  .site-row {
     flex-direction: column;
     align-items: stretch;
   }
@@ -393,11 +376,6 @@
   }
 
   .audit-origin {
-    min-width: 0;
-  }
-
-  .search-well {
-    width: 100%;
     min-width: 0;
   }
 

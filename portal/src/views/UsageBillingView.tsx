@@ -1,3 +1,4 @@
+import { Badge, Button, Card } from "@hansonhub/ui";
 import { billingPresentation, planAllowanceMetrics } from "../utils/billing";
 import { PlanLockup } from "../components/PlanLockup";
 import { useState } from "react";
@@ -126,13 +127,13 @@ export function UsageBillingView({
       </div>
 
       {mode === "local" ? (
-        <section className="panel-card plan-hero hoh-hero-grid">
+        <Card heroGrid className="plan-hero gap-3.5">
           <div className="plan-hero-head">
             <div>
               <p className="hub-section-kicker plan-hero-kicker">Current plan</p>
               <div className="plan-title-row">
                 {lockup}
-                <span className="badge is-good">Uncapped</span>
+                <Badge tone="good" className="border-0">Uncapped</Badge>
               </div>
               <p className="card-sub">
                 Running locally on {status.endpoint}. Local daemon calls and Custom tunnels stay free.
@@ -147,17 +148,17 @@ export function UsageBillingView({
               Open Cloud Portal
             </a>
           </div>
-        </section>
+        </Card>
       ) : hasActiveSubscription ? (
-        <section className="panel-card plan-hero hoh-hero-grid">
+        <Card heroGrid className="plan-hero gap-3.5">
           <div className="plan-hero-head">
             <div>
               <p className="hub-section-kicker plan-hero-kicker">Active subscription</p>
               <div className="plan-title-row">
                 {lockup}
-                <span className={isPausedSub || isCanceling ? "badge is-warn" : "badge is-good"}>
+                <Badge tone={isPausedSub || isCanceling ? "warm" : "good"} className="border-0">
                   {billing.statusLabel}
-                </span>
+                </Badge>
               </div>
               <p className="card-sub">
                 {isPausedSub && subscription.pauseResumesAt
@@ -175,59 +176,58 @@ export function UsageBillingView({
 
             <div className="plan-hero-actions">
               {(isPausedSub || isCanceling) && onManageSubscription && (
-                <button
-                  type="button"
-                  className="btn-primary"
+                <Button
+                  variant="primary"
                   disabled={busy}
                   onClick={() => onManageSubscription({ action: "resume" })}
                 >
                   Resume plan
-                </button>
+                </Button>
               )}
               {onOpenStripePortal && (
-                <button type="button" className="btn-secondary" disabled={busy} onClick={onOpenStripePortal}>
+                <Button variant="secondary" disabled={busy} onClick={onOpenStripePortal}>
                   Manage billing
-                </button>
+                </Button>
               )}
               {!isCanceling && onManageSubscription && (
-                <button
-                  type="button"
-                  className="btn-danger-outline plan-cancel"
+                <Button
+                  variant="dangerGhost"
+                  className="plan-cancel"
                   disabled={busy}
                   onClick={() => setCancelOpen(true)}
                 >
                   Pause or cancel Relay
-                </button>
+                </Button>
               )}
             </div>
           </div>
 
           {quota}
           {allowances}
-        </section>
+        </Card>
       ) : (
-        <section className="panel-card plan-hero hoh-hero-grid">
+        <Card heroGrid className="plan-hero gap-3.5">
           <div className="plan-hero-head">
             <div>
               <p className="hub-section-kicker plan-hero-kicker">Current plan</p>
               <div className="plan-title-row">
                 {lockup}
-                <span className="badge is-muted">{billing.statusLabel}</span>
+                <Badge tone="neutral" className="border-0 bg-accent-wash">{billing.statusLabel}</Badge>
               </div>
               <p className="card-sub">
                 {billing.accessDetail}
               </p>
             </div>
             {billing.hasUnresolvedBilling && onOpenStripePortal && (
-              <button type="button" className="btn-secondary" disabled={busy} onClick={onOpenStripePortal}>
+              <Button variant="secondary" disabled={busy} onClick={onOpenStripePortal}>
                 Manage billing
-              </button>
+              </Button>
             )}
           </div>
           {quota}
 
           {allowances}
-        </section>
+        </Card>
       )}
 
       <UsageAnalyticsBoard
@@ -246,7 +246,7 @@ export function UsageBillingView({
           const specs = tier?.specs ?? RELAY_PLAN_SPECS;
           const planPrice = tier?.price ?? billing.relayPrice;
           return (
-            <article key={id} id={id} tabIndex={-1} className="panel-card">
+            <Card key={id} id={id} tabIndex={-1} className="gap-3.5 min-w-0">
               <button
                 className="line-row plan-head"
                 aria-expanded={expanded === id}
@@ -255,9 +255,9 @@ export function UsageBillingView({
                 <span className="icon-bay"><PortalIcon name={i === 0 ? "zap" : i === 1 ? "globe" : "users"} /></span>
                 <span className="plan-heading-label">
                   <strong>{tier?.name ?? "HansOn Relay"}</strong>
-                  <span className="badge is-muted">
+                  <Badge tone="neutral" className="border-0 bg-accent-wash">
                     {tier ? (joined ? "On waitlist" : "Waitlist") : billing.relayBadge}
-                  </span>
+                  </Badge>
                 </span>
                 {planPrice && <span className="plan-price">{planPrice}</span>}
                 <PortalIcon
@@ -280,32 +280,32 @@ export function UsageBillingView({
                       Open hosted billing ›
                     </a>
                   ) : tier ? (
-                    <button
-                      className="btn-secondary"
+                    <Button
+                      variant="secondary"
                       disabled={busy || !(joined ? onLeaveWaitlist : onJoinWaitlist)}
                       onClick={() =>
                         joined ? onLeaveWaitlist?.(tier.tierKey) : onJoinWaitlist?.(tier.tierKey)
                       }
                     >
                       {joined ? "Leave waitlist" : "Join waitlist"}
-                    </button>
+                    </Button>
                   ) : (
                     billing.canStartRelay && onUpgradeRelay && (
                       <>
-                        <button
-                          className="btn-primary"
+                        <Button
+                          variant="primary"
                           disabled={busy}
                           onClick={onUpgradeRelay}
                         >
                           Upgrade to HansOn Relay ›
-                        </button>
+                        </Button>
                         <p className="card-sub">Cancel anytime · Runs through end date · Local stays free</p>
                       </>
                     )
                   )}
                 </div>
               )}
-            </article>
+            </Card>
           );
         })}
       </section>
