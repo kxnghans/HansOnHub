@@ -8,6 +8,7 @@ import {
   parseRelayOrigin,
 } from "../contracts/relay";
 import {
+  DefaultBrowserSelectorSchema,
   DisplayNameSchema,
   HansonError,
   HttpUrlInputSchema,
@@ -82,6 +83,7 @@ export type ParsedCliCommand =
       cdpUrl?: string;
       userDataDir?: string;
       profileDirectory?: string;
+      defaultBrowser?: string;
       port?: number;
       json: boolean;
     }
@@ -498,8 +500,8 @@ export const CLI_COMMAND_SPECS = [
     subcommand: "attach",
     section: "Profiles",
     usage:
-      "hansonhub profile attach <id> --name <name> [--cdp <url> | --user-data-dir <path> [--profile-directory <name>]]",
-    valueFlags: ["--name", "--cdp", "--user-data-dir", "--profile-directory", "--port"],
+      "hansonhub profile attach <id> --name <name> [--default-browser <auto|chrome|brave|edge|chromium> | --cdp <url> | --user-data-dir <path> [--profile-directory <name>]]",
+    valueFlags: ["--name", "--default-browser", "--cdp", "--user-data-dir", "--profile-directory", "--port"],
     booleanFlags: ["--json"],
     exactPositionals: 1,
   },
@@ -1321,17 +1323,31 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
       const name = parseDisplayName(rawName, "profile name");
       const rawCdp = getStringFlag(flags, "--cdp")?.trim();
       const rawUserDataDir = getStringFlag(flags, "--user-data-dir")?.trim();
-      if (!rawCdp && !rawUserDataDir) {
+      const rawDefaultBrowser = getStringFlag(flags, "--default-browser")?.trim().toLowerCase();
+      const targetCount =
+        Number(Boolean(rawCdp)) + Number(Boolean(rawUserDataDir)) + Number(Boolean(rawDefaultBrowser));
+      if (targetCount === 0) {
         throw new HansonError(
           "VALIDATION_ERROR",
-          "Specify either --cdp <url> or --user-data-dir <path> when attaching a profile"
+          "Specify --default-browser <auto|chrome|brave|edge|chromium>, --cdp <url>, or --user-data-dir <path> when attaching a profile"
         );
       }
-      if (rawCdp && rawUserDataDir) {
+      if (targetCount > 1) {
         throw new HansonError(
           "VALIDATION_ERROR",
-          "Pass either --cdp <url> or --user-data-dir <path>, not both"
+          "Pass only one of --default-browser, --cdp, or --user-data-dir"
         );
+      }
+      let defaultBrowser: string | undefined;
+      if (rawDefaultBrowser) {
+        const parsedBrowser = DefaultBrowserSelectorSchema.safeParse(rawDefaultBrowser);
+        if (!parsedBrowser.success) {
+          throw new HansonError(
+            "VALIDATION_ERROR",
+            `Invalid --default-browser "${rawDefaultBrowser}". Use auto, chrome, chrome-beta, chrome-canary, chrome-dev, chromium, edge, brave, or vivaldi.`
+          );
+        }
+        defaultBrowser = parsedBrowser.data;
       }
       let cdpUrl: string | undefined;
       if (rawCdp) {
@@ -1357,6 +1373,7 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
         profileId,
         name,
         ...(cdpUrl !== undefined ? { cdpUrl } : {}),
+        ...(defaultBrowser !== undefined ? { defaultBrowser } : {}),
         profileDirectory: getStringFlag(flags, "--profile-directory"),
         ...(rawUserDataDir ? { userDataDir: rawUserDataDir } : {}),
         port: parseOptionalPort(flags),

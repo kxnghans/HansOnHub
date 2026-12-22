@@ -78,6 +78,10 @@ export interface LocalProfileChoice {
   userDataDir?: string;
   profileDirectory?: string;
   cdpUrl?: string;
+  browserKind?: BrowserKind;
+  attachMode?: "devtools_active_port" | "cdp_url" | "profile_directory";
+  remoteDebuggingActive?: boolean;
+  inspectUrl?: string;
 }
 
 export interface ProfileRecord {
@@ -291,6 +295,8 @@ export interface ReadPageResult extends Partial<ReadPageAuthAdvisory> {
   takeoverHandoffId?: string;
   challengeDetected?: boolean;
   activeChallenge?: ActiveChallengeHint;
+  humanActive?: boolean;
+  humanIdleInMs?: number;
   refs?: Array<{ref:string; role:string; name:string}>;
   blockedResourceTypes?: NetworkResourceType[];
   classification?: "blocked_companion" | "sign_in_wall" | "empty_dom" | "unavailable" | "ready";
@@ -330,6 +336,8 @@ export interface SessionStatusResult {
   status: SessionHealthStatus;
   operatorMessage: string;
   challengeDetected?: boolean;
+  humanActive?: boolean;
+  humanIdleInMs?: number;
 }
 
 export interface ScrollReceipt {

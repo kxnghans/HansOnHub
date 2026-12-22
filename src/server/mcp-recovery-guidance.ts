@@ -109,6 +109,10 @@ export function activeChallengeSteps(
 
 export function frictionSteps(code: string): string[] | undefined {
   switch (code) {
+    case "HUMAN_ACTIVE":
+      return [
+        "The operator is actively interacting with this browser tab. Wait briefly until they finish, call read_page to inspect the updated page state, and then continue.",
+      ];
     case "BLOCKED_BY_OVERLAY":
       return ["Use read_page for a fresh dismiss ref, then interact only with a clearly harmless overlay. Hand off any auth or consent prompt."];
     case "TAB_OWNERSHIP_VIOLATION":

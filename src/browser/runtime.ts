@@ -44,8 +44,19 @@ import {
   type SetViewportResult,
 } from "../contracts";
 import { discoverBrowser as discoverLocalBrowser } from "./discovery";
+import {
+  buildRemoteDebuggingRequiredError,
+  inferBrowserKindFromUserDataDir,
+  probeDevToolsActivePort,
+} from "./default-browser-attach";
 import { BlockedOriginTracker } from "./interceptor";
-import { getPageTargetId, ProfileBrowserLauncher, type AttachedBrowserHandle } from "./launcher";
+import {
+  getPageTargetId,
+  probeExternalCdpUrl,
+  ProfileBrowserLauncher,
+  type AttachedBrowserHandle,
+} from "./launcher";
+import { resolveTargetPage } from "./page/common";
 import {
   captureLazyReviewScreenshot,
   checkSessionStatus,
@@ -503,6 +514,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       surfacePageAuthChallenge: (clientId, profileId, page, origin) => this.surfacePageAuthChallenge(clientId, profileId, page, origin),
       tryAutoHeadedFallback: (clientId, profileId, context) => this.tryAutoHeadedFallback(clientId, profileId, context),
       watchPageChallenges: (page) => this.watchPageChallenges(page),
+      yieldForHumanActivity: (tab, targetPage) => this.yieldForHumanActivity(tab, targetPage ? { targetPage } : undefined),
     };
   }
 
@@ -524,6 +536,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       requireExistingClientTab: (clientId, profileId) => this.requireExistingClientTab(clientId, profileId),
       resolveBoundChallengePage: (tab, pageId) => this.resolveBoundChallengePage(tab, pageId),
       watchPageChallenges: (page) => this.watchPageChallenges(page),
+      yieldForHumanActivity: (tab, targetPage) => this.yieldForHumanActivity(tab, targetPage ? { targetPage } : undefined),
     };
   }
 
@@ -823,22 +836,141 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return discoverLocalBrowser();
   }
 
+  private async tryAttachUnmanagedProfile(
+    safeId: string,
+    storedProfile: {
+      userDataDir: string;
+      cdpUrl?: string | null;
+      profileDirectory?: string;
+      browserKind?: BrowserRuntimeState["browserKind"];
+    },
+  ): Promise<BrowserRuntimeState | null> {
+    // Explicit sub-profile directory launches must NEVER silently attach to an arbitrary
+    // DevToolsActivePort session (which may belong to a different signed-in sub-profile).
+    if (storedProfile.profileDirectory) {
+      return null;
+    }
+    if (storedProfile.userDataDir && !storedProfile.userDataDir.startsWith("external-cdp:")) {
+      const fromActivePort = await this.launcher.attachExternalUserDataDir(safeId, storedProfile.userDataDir, {
+        browserKind: storedProfile.browserKind,
+      });
+      if (fromActivePort) {
+        return fromActivePort;
+      }
+    }
+    if (storedProfile.cdpUrl) {
+      return this.launcher.attachExternalCdp(safeId, storedProfile.cdpUrl, {
+        browserKind: storedProfile.browserKind,
+        ...(storedProfile.userDataDir && !storedProfile.userDataDir.startsWith("external-cdp:")
+          ? { userDataDir: storedProfile.userDataDir }
+          : {}),
+      });
+    }
+    return null;
+  }
+
+  /**
+   * Unmanaged profiles without an explicit `profileDirectory` are strictly attach-only
+   * (everyday browser DevToolsActivePort or explicit CDP URL): they must NEVER enter
+   * managed Chromium spawning, lock-file removal, or Playwright Chromium fallback.
+   */
+  private isExternalAttachOnlyProfile(
+    storedProfile?: { unmanaged?: boolean; profileDirectory?: string } | null,
+  ): boolean {
+    return Boolean(storedProfile?.unmanaged && !storedProfile.profileDirectory);
+  }
+
+  private async yieldForHumanActivity(
+    tab: OwnedClientTab,
+    options?: {
+      targetPage?: Page;
+      requireSameTarget?: boolean;
+      preUrl?: string;
+      popupIndex?: number;
+    },
+  ): Promise<void> {
+    const tracker = tab.humanActivity;
+    const targetPage = options?.targetPage ?? tab.page;
+    if (!tracker || !tracker.isHumanActive(targetPage)) {
+      return;
+    }
+
+    const waitResult = await tracker.waitForHumanIdle({
+      page: targetPage,
+      shouldAbort: () =>
+        targetPage.isClosed() ||
+        tab.page.isClosed() ||
+        Boolean(this.store?.getPaused()) ||
+        Boolean(this.store?.recovery?.state(tab.profileId).paused),
+    });
+
+    if (!waitResult.resumed) {
+      if (this.store?.getPaused() || this.store?.recovery?.state(tab.profileId).paused) {
+        throw new HansonError(
+          "PROFILE_PAUSED",
+          `Profile "${tab.profileId}" was paused while waiting for the operator.`,
+        );
+      }
+      if (targetPage.isClosed() || tab.page.isClosed()) {
+        throw new HansonError("BROWSER_UNAVAILABLE", "Browser tab closed while the operator was active.");
+      }
+      throw new HansonError(
+        "HUMAN_ACTIVE",
+        "The operator is actively interacting with this browser tab. Wait briefly, call read_page to inspect their changes, and continue once they finish.",
+        {
+          reasonCode: "HUMAN_ACTIVE",
+          retryAfterMs: Math.max(500, waitResult.remainingMs),
+          humanActive: true,
+        },
+      );
+    }
+
+    if (waitResult.waited && options?.requireSameTarget) {
+      const currentTarget = (() => {
+        try {
+          return resolveTargetPage(tab, options.popupIndex);
+        } catch {
+          return null;
+        }
+      })();
+      if (
+        !currentTarget ||
+        currentTarget !== targetPage ||
+        targetPage.isClosed() ||
+        (options.preUrl && targetPage.url() !== options.preUrl)
+      ) {
+        throw new HansonError(
+          "STALE_REF",
+          "The target page changed while the operator interacted with this tab. Call read_page to inspect the updated page before acting.",
+          { reasonCode: "HUMAN_CHANGED_PAGE" },
+        );
+      }
+    }
+  }
+
   public async launchProfile(
     profileId: string,
     options?: LaunchProfileOptions
   ): Promise<BrowserRuntimeState> {
     const safeId = assertSafeProfileId(profileId);
     const storedProfile = this.store?.getProfile(safeId);
-    if (storedProfile?.unmanaged && storedProfile.cdpUrl) {
-      const attached = await this.launcher.attachExternalCdp(safeId, storedProfile.cdpUrl);
-      if (!attached) {
+    if (this.isExternalAttachOnlyProfile(storedProfile)) {
+      const attached = await this.tryAttachUnmanagedProfile(safeId, storedProfile!);
+      if (attached) {
+        return attached;
+      }
+      if (storedProfile!.cdpUrl) {
         throw new HansonError(
           "BROWSER_UNAVAILABLE",
           "Unable to attach to external unmanaged CDP endpoint",
           { profileId: safeId }
         );
       }
-      return attached;
+      throw buildRemoteDebuggingRequiredError(
+        safeId,
+        storedProfile!.userDataDir,
+        storedProfile!.browserKind,
+      );
     }
     // Chromium owns a single process lock per user-data root, even for different subprofiles.
     const root = storedProfile?.profileDirectory ? storedProfile.userDataDir.toLowerCase() : undefined;
@@ -885,8 +1017,11 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   public async attachProfile(profileId: string): Promise<BrowserRuntimeState | null> {
     const safeId = assertSafeProfileId(profileId);
     const storedProfile = this.store?.getProfile(safeId);
-    if (storedProfile?.unmanaged && storedProfile.cdpUrl) {
-      return this.launcher.attachExternalCdp(safeId, storedProfile.cdpUrl);
+    if (storedProfile?.unmanaged) {
+      const attached = await this.tryAttachUnmanagedProfile(safeId, storedProfile);
+      if (attached || this.isExternalAttachOnlyProfile(storedProfile)) {
+        return attached;
+      }
     }
     return this.launcher.attachProfile(safeId);
   }
@@ -900,11 +1035,76 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     attached: boolean;
     runtime: BrowserRuntimeState | null;
   }> {
-    return this.launcher.getProfileRuntimeStatus(profileId);
+    const safeId = assertSafeProfileId(profileId);
+    const baseStatus = await this.launcher.getProfileRuntimeStatus(safeId);
+    if (baseStatus.running) {
+      return baseStatus;
+    }
+
+    const storedProfile = this.store?.getProfile(safeId);
+    if (!this.isExternalAttachOnlyProfile(storedProfile)) {
+      return baseStatus;
+    }
+
+    if (storedProfile!.userDataDir && !storedProfile!.userDataDir.startsWith("external-cdp:")) {
+      const probe = await probeDevToolsActivePort(storedProfile!.userDataDir, 350);
+      if (probe.live && probe.activePort) {
+        const inferredKind =
+          storedProfile!.browserKind ?? inferBrowserKindFromUserDataDir(storedProfile!.userDataDir);
+        return {
+          running: true,
+          attached: false,
+          runtime: {
+            profileId: safeId,
+            pid: 0,
+            cdpPort: probe.activePort.port,
+            wsEndpoint: probe.activePort.wsEndpoint,
+            executablePath: `external-cdp:${storedProfile!.userDataDir}`,
+            ...(inferredKind ? { browserKind: inferredKind } : {}),
+            headless: false,
+            startedAt: storedProfile!.updatedAt,
+          },
+        };
+      }
+    }
+
+    if (storedProfile!.cdpUrl) {
+      const probed = await probeExternalCdpUrl(storedProfile!.cdpUrl, 400);
+      if (probed?.reachable) {
+        return {
+          running: true,
+          attached: false,
+          runtime: {
+            profileId: safeId,
+            pid: 0,
+            cdpPort: probed.cdpPort,
+            wsEndpoint: probed.wsEndpoint,
+            executablePath: "external-cdp",
+            ...(storedProfile!.browserKind ? { browserKind: storedProfile!.browserKind } : {}),
+            headless: false,
+            startedAt: storedProfile!.updatedAt,
+          },
+        };
+      }
+    }
+
+    return baseStatus;
   }
 
   public async listActiveProfileIds(): Promise<string[]> {
-    return this.launcher.listActiveProfileIds();
+    const active = new Set<string>(await this.launcher.listActiveProfileIds());
+    const storedProfiles = this.store?.listProfiles() ?? [];
+    await Promise.all(
+      storedProfiles
+        .filter((profile) => profile.unmanaged && !active.has(profile.id))
+        .map(async (profile) => {
+          const status = await this.getProfileRuntimeStatus(profile.id).catch(() => null);
+          if (status?.running) {
+            active.add(profile.id);
+          }
+        }),
+    );
+    return Array.from(active).sort();
   }
 
   public async detachAll(): Promise<void> {
@@ -917,6 +1117,14 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
   public async stopProfileBrowser(profileId: string): Promise<boolean> {
     const safeId = assertSafeProfileId(profileId);
+    const storedProfile = this.store?.getProfile(safeId);
+    // Unmanaged external browsers (user's everyday Chrome/Brave/Edge) must NEVER be killed:
+    // detach HansOnHub's isolated agent tabs and CDP client only.
+    if (storedProfile?.unmanaged) {
+      const wasAttached = Boolean(this.launcher.getAttachedHandle(safeId));
+      await this.detachProfile(safeId);
+      return wasAttached;
+    }
     this.pacer.clear(safeId);
     this.keepAlive.clearProfile(safeId);
     this.signInBreaker.reset(safeId);
@@ -995,6 +1203,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         allowAutoLaunch: true,
         origin: preflight.origin ?? undefined,
       });
+      await this.yieldForHumanActivity(tab);
       let result = await navigatePage({ tab, policy: this.policy, url });
       const headedTab = await this.tryAutoHeadedFallback(clientId, safeId, {
         origin: result.origin,
@@ -1078,6 +1287,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         if (surfaced) {
           result = { ...result, challengeDetected: true, activeChallenge: surfaced };
         }
+      }
+      const humanState = tab.humanActivity?.getState(targetPage);
+      if (humanState?.humanActive) {
+        result = { ...result, humanActive: true, humanIdleInMs: humanState.idleInMs };
       }
       return this.attachTakeoverTarget(result, tab, targetPage);
     });
@@ -1193,13 +1406,26 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     targetOrigin?: string
   ): Promise<SessionStatusResult> {
     const safeId = assertSafeProfileId(profileId);
-    const runtimeStatus = await this.launcher.getProfileRuntimeStatus(safeId);
-    if (runtimeStatus.running && !runtimeStatus.attached) {
-      await this.launcher.attachProfile(safeId);
+    const storedProfile = this.store?.getProfile(safeId);
+    const runtimeStatus = await this.getProfileRuntimeStatus(safeId);
+    // Keep unmanaged everyday-browser status checks strictly passive (never initiate a CDP
+    // WebSocket handshake that could pop up Chrome's remote-debugging authorization prompt).
+    if (runtimeStatus.running && !runtimeStatus.attached && !this.isExternalAttachOnlyProfile(storedProfile)) {
+      await this.attachProfile(safeId);
     }
 
-    const refreshed = await this.launcher.getProfileRuntimeStatus(safeId);
+    const refreshed = await this.getProfileRuntimeStatus(safeId);
     const existingTab = this.tabs.getExistingTab(safeId, clientId);
+    const stoppedOperatorMessage =
+      !refreshed.running &&
+      this.isExternalAttachOnlyProfile(storedProfile) &&
+      !storedProfile?.cdpUrl
+        ? buildRemoteDebuggingRequiredError(
+            safeId,
+            storedProfile!.userDataDir,
+            storedProfile!.browserKind,
+          ).message
+        : undefined;
     return checkSessionStatus({
       profileId: safeId,
       running: refreshed.running,
@@ -1208,6 +1434,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       policy: this.policy,
       clientId,
       targetOrigin,
+      ...(stoppedOperatorMessage ? { stoppedOperatorMessage } : {}),
     });
   }
 
@@ -1221,11 +1448,45 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return this.enqueueClientOp(safeId, clientId, () =>
       this.enqueueProfileWrite(safeId, async () => {
         const tab = await this.requireExistingClientTab(clientId, safeId);
-        const targetOrigin = await this.resolvePacedInteractionOrigin(tab, action);
+        const initialTargetPage = resolveTargetPage(tab, action.popupIndex);
+        const preUrl = initialTargetPage.url();
+        const verifyTargetStable = async (currentPage: Page): Promise<void> => {
+          if (action.type === "wait") return;
+          await this.yieldForHumanActivity(tab, {
+            targetPage: currentPage,
+            requireSameTarget: true,
+            preUrl,
+            popupIndex: action.popupIndex,
+          });
+          const resolvedNow = (() => {
+            try {
+              return resolveTargetPage(tab, action.popupIndex);
+            } catch {
+              return null;
+            }
+          })();
+          if (
+            !resolvedNow ||
+            resolvedNow !== initialTargetPage ||
+            initialTargetPage.isClosed() ||
+            initialTargetPage.url() !== preUrl
+          ) {
+            throw new HansonError(
+              "STALE_REF",
+              "The target page changed before interaction dispatch. Call read_page to inspect the updated page before acting.",
+              { reasonCode: "HUMAN_CHANGED_PAGE" },
+            );
+          }
+        };
+
+        if (action.type !== "wait") {
+          await verifyTargetStable(initialTargetPage);
+        }
+        const targetOrigin = await this.resolvePacedInteractionOrigin(tab, action, initialTargetPage);
         if (targetOrigin) {
           await this.pacer.pace(safeId, targetOrigin);
         }
-        let targetPage: Page = tab.page;
+        let targetPage: Page = initialTargetPage;
         const res = await executeInteraction({
           tab,
           policy: this.policy,
@@ -1236,6 +1497,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           onTargetPage: (page) => {
             targetPage = page;
           },
+          beforeDispatch: action.type === "wait" ? undefined : verifyTargetStable,
         });
         if (res.status === "executed" && res.origin) {
           const surfaced = await this.surfacePageAuthChallenge(clientId, safeId, targetPage, res.origin);
@@ -1319,9 +1581,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
    */
   private async resolvePacedInteractionOrigin(
     tab: OwnedClientTab,
-    action: InteractAction
+    action: InteractAction,
+    targetPage: Page = tab.page,
   ): Promise<string | null> {
-    const pageUrl = tab.page.url();
+    const pageUrl = targetPage.url();
     if (!this.policy.normalizeOrigin(pageUrl)) {
       return null;
     }
@@ -1332,7 +1595,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
     let targetUrl = pageUrl;
     if (!action.selector.startsWith("@e") && action.selector.trim().length > 0) {
-      const handle = await tab.page
+      const handle = await targetPage
         .locator(action.selector)
         .first()
         .elementHandle({ timeout: 250 })
@@ -1341,7 +1604,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         try {
           const ownerFrame = await handle.ownerFrame().catch(() => null);
           if (ownerFrame) {
-            targetUrl = ownerFrame === tab.page.mainFrame() ? pageUrl : ownerFrame.url();
+            targetUrl = ownerFrame === targetPage.mainFrame() ? pageUrl : ownerFrame.url();
           }
         } finally {
           await handle.dispose().catch(() => {});
@@ -1409,13 +1672,17 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
     const storedProfile = this.store?.getProfile(profileId);
     let attachedState: BrowserRuntimeState | null = null;
-    if (storedProfile?.unmanaged && storedProfile.cdpUrl) {
-      attachedState = await this.launcher.attachExternalCdp(profileId, storedProfile.cdpUrl);
+    const isExternalAttachOnly = this.isExternalAttachOnlyProfile(storedProfile);
+    if (storedProfile?.unmanaged) {
+      attachedState = await this.tryAttachUnmanagedProfile(profileId, storedProfile);
+      if (!attachedState && !isExternalAttachOnly) {
+        attachedState = await this.launcher.attachProfile(profileId);
+      }
     } else {
       attachedState = await this.launcher.attachProfile(profileId);
     }
 
-    if (!attachedState && options?.allowAutoLaunch === true && !(storedProfile?.unmanaged && storedProfile?.cdpUrl)) {
+    if (!attachedState && options?.allowAutoLaunch === true && !isExternalAttachOnly) {
       const controlsSnapshot = this.store?.controls?.read().controls;
       const autoLaunchMode: "block" | "ask" | "allow" = controlsSnapshot
         ? resolveControls(controlsSnapshot, {
@@ -1484,6 +1751,13 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     }
 
     if (!attachedState) {
+      if (isExternalAttachOnly && storedProfile && !storedProfile.cdpUrl) {
+        throw buildRemoteDebuggingRequiredError(
+          profileId,
+          storedProfile.userDataDir,
+          storedProfile.browserKind,
+        );
+      }
       throw new HansonError(
         "BROWSER_UNAVAILABLE",
         "Browser is not running for this profile. Launch the profile first.",
@@ -1568,7 +1842,11 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
       const handle = await this.requireAttachedHandle(safeId, { allowAutoLaunch: true, clientId, origin });
       this.assertTabLifecycleAllowed(clientId, safeId, true);
-      const tab = await this.tabs.openTab(safeId, clientId, handle.context);
+      const storedProfile = this.store?.getProfile(safeId);
+      const tab = await this.tabs.openTab(safeId, clientId, handle.context, {
+        headless: handle.state.headless,
+        externalBrowser: this.isExternalAttachOnlyProfile(storedProfile),
+      });
       try {
         this.assertTabLifecycleAllowed(clientId, safeId, true);
         // An explicit new tab does not restart the profile or recover credentials automatically.
@@ -1726,7 +2004,11 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     options?: { allowAutoLaunch?: boolean; origin?: string }
   ): Promise<OwnedClientTab> {
     const handle = await this.requireAttachedHandle(profileId, { ...options, clientId });
-    return this.tabs.getOrCreateTab(profileId, clientId, handle.context);
+    const storedProfile = this.store?.getProfile(profileId);
+    return this.tabs.getOrCreateTab(profileId, clientId, handle.context, {
+      headless: handle.state.headless,
+      externalBrowser: this.isExternalAttachOnlyProfile(storedProfile),
+    });
   }
 
   /**

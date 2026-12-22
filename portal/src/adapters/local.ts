@@ -424,7 +424,16 @@ export class LocalDaemonAdapter implements PortalAdapter {
   }
 
   public async attachProfile(choice: import("../types").LocalProfileChoice) {
-    await localFetch("/api/profiles/attach", {method:"POST", body:JSON.stringify({...choice, isProtected:true})});
+    await localFetch("/api/profiles/attach", {
+      method: "POST",
+      body: JSON.stringify({
+        name: choice.name,
+        ...(choice.cdpUrl ? { cdpUrl: choice.cdpUrl } : {}),
+        ...(choice.userDataDir ? { userDataDir: choice.userDataDir } : {}),
+        ...(choice.profileDirectory ? { profileDirectory: choice.profileDirectory } : {}),
+        isProtected: true,
+      }),
+    });
   }
 
   public async renameProfile(id:string, name:string) {

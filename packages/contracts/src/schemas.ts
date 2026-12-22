@@ -6,7 +6,7 @@ import type { ScalarDetailValue } from "./types";
  * Runtime-agnostic error codes and Zod schemas shared across daemon, relay, and Portal.
  */
 export type HansonErrorCode =
-  | "UNKNOWN_OUTCOME" | "STALE_REF" | "FEATURE_DISABLED" | "PROFILE_PAUSED"
+  | "UNKNOWN_OUTCOME" | "STALE_REF" | "FEATURE_DISABLED" | "PROFILE_PAUSED" | "HUMAN_ACTIVE"
   | "UNAUTHORIZED"
   | "FORBIDDEN"
   | "ORIGIN_NOT_ALLOWED"
@@ -26,7 +26,7 @@ export type HansonErrorCode =
   | "INTERNAL_ERROR";
 
 const ERROR_HTTP_STATUS: Record<HansonErrorCode, number> = {
-  UNKNOWN_OUTCOME: 409, STALE_REF: 409, FEATURE_DISABLED: 403, PROFILE_PAUSED: 409,
+  UNKNOWN_OUTCOME: 409, STALE_REF: 409, FEATURE_DISABLED: 403, PROFILE_PAUSED: 409, HUMAN_ACTIVE: 409,
   UNAUTHORIZED: 401,
   FORBIDDEN: 403,
   ORIGIN_NOT_ALLOWED: 403,
@@ -502,6 +502,18 @@ export const UpdateProfileInputSchema = z
 export const ProfileDirectorySchema = z.string().min(1).max(100)
   .regex(/^[\p{L}\p{N}_-][\p{L}\p{N} _.-]*$/u).refine((value) => !/[. ]$/.test(value));
 
+export const DefaultBrowserSelectorSchema = z.enum([
+  "auto",
+  "chrome",
+  "chrome-beta",
+  "chrome-canary",
+  "chrome-dev",
+  "chromium",
+  "edge",
+  "brave",
+  "vivaldi",
+]);
+
 export const AttachProfileInputSchema = z
   .object({
     id: SafeIdentifierSchema.optional(),
@@ -524,14 +536,23 @@ export const AttachProfileInputSchema = z
       .optional(),
     profileDirectory: ProfileDirectorySchema.optional(),
     userDataDir: z.string().trim().min(1).max(1024).optional(),
+    defaultBrowser: DefaultBrowserSelectorSchema.optional(),
     autoLaunch: z.boolean().optional(),
     isProtected: z.boolean().optional(),
     browseMode: ProfileBrowseModeSchema.optional(),
     stagingEnabled: z.boolean().optional(),
   })
   .refine(
-    (val) => Boolean(val.userDataDir || val.cdpUrl) && (!val.profileDirectory || (!!val.userDataDir && !val.cdpUrl)),
-    "Either cdpUrl or userDataDir must be provided to attach an unmanaged profile",
+    (val) => {
+      if (val.defaultBrowser) {
+        return !val.userDataDir && !val.cdpUrl && !val.profileDirectory;
+      }
+      return (
+        Boolean(val.userDataDir || val.cdpUrl) &&
+        (!val.profileDirectory || (Boolean(val.userDataDir) && !val.cdpUrl))
+      );
+    },
+    "Provide defaultBrowser, cdpUrl, or userDataDir (defaultBrowser cannot be combined with cdpUrl or userDataDir)",
   );
 
 export const ClearCookiesInputSchema = z.object({

@@ -45,6 +45,7 @@ export interface RuntimeVaultSignInHost {
   } | null>;
   tryAutoHeadedFallback(clientId: string, profileId: string, context: { origin: string; blocked: boolean }): Promise<OwnedClientTab | null>;
   watchPageChallenges(page: Page): void;
+  yieldForHumanActivity?(tab: OwnedClientTab, targetPage?: Page): Promise<void>;
 }
 
 export async function runtimeSignInWithVault(
@@ -256,6 +257,9 @@ export async function runtimeSignInWithVault(
             };
           }
         }
+        // Wait for any active operator input BEFORE consuming the one-shot multi-account challenge.
+        const tab = await host.requireExistingClientTab(clientId, safeId);
+        await host.yieldForHumanActivity?.(tab);
         const consumedFanOut = host.authChallenges.consume(suppliedChallengeId, {
           clientId,
           profileId: safeId,
@@ -274,7 +278,6 @@ export async function runtimeSignInWithVault(
             takeover_url: takeoverUrl,
           };
         }
-        const tab = await host.requireExistingClientTab(clientId, safeId);
         // Execute parallel isolated-tab sign-in when approved accounts target distinct origins
         // (or distinct multi-account paths); fall back to safe sequential execution on shared URLs.
         const distinctOrigins = new Set(resolvedFanOut.map((b) => b.origin));
@@ -301,17 +304,21 @@ export async function runtimeSignInWithVault(
             resolvedFanOut.map(async (binding, index) => {
               const targetPage = index === 0 ? tab.page : await context.newPage();
               try {
-                const single = await executeHeuristicSignIn({
-                  page: targetPage,
-                  binding,
-                  expectedOrigin: binding.origin,
-                  takeoverUrl,
-                  clientId,
-                  profileId: safeId,
-                  challenges: host.authChallenges,
-                  circuitBreaker: host.signInBreaker,
-                  canSurfaceOrigin,
-                });
+                const runSingle = () =>
+                  executeHeuristicSignIn({
+                    page: targetPage,
+                    binding,
+                    expectedOrigin: binding.origin,
+                    takeoverUrl,
+                    clientId,
+                    profileId: safeId,
+                    challenges: host.authChallenges,
+                    circuitBreaker: host.signInBreaker,
+                    canSurfaceOrigin,
+                  });
+                const single = await (index === 0 && tab.humanActivity
+                  ? tab.humanActivity.runAsAgent(runSingle)
+                  : runSingle());
                 if (single.status === "signed_in") {
                   host.keepAlive.markSignedIn(safeId, binding.origin);
                   host.clearPassiveAndResetBreakers(safeId, binding.origin, targetPage);
@@ -450,9 +457,10 @@ export async function runtimeSignInWithVault(
       }
 
       const mustAsk = destCheck.mode === "ask" || matchedBinding.requiresConfirmation === true;
+      let tab: OwnedClientTab | null = null;
       if (suppliedChallengeId) {
-        // Always validate and atomically consume any supplied challenge once (even under Allow),
-        // binding strictly to the original requesting origin so shared-IdP approvals cannot cross apps.
+        // Always validate and wait for any active operator input BEFORE consuming the one-shot
+        // challenge so a HUMAN_ACTIVE timeout never burns valid operator consent.
         const expectedReqOrigin = challengeRecord!.requestedOrigin ?? challengeRecord!.origin;
         const challengeOriginAllowed =
           expectedReqOrigin === origin &&
@@ -467,6 +475,8 @@ export async function runtimeSignInWithVault(
             takeover_url: takeoverUrl,
           };
         }
+        tab = await host.requireExistingClientTab(clientId, safeId);
+        await host.yieldForHumanActivity?.(tab);
         const consumed = host.authChallenges.consume(suppliedChallengeId, {
           clientId,
           profileId: safeId,
@@ -538,20 +548,26 @@ export async function runtimeSignInWithVault(
         host.policy.evaluateNavigation(clientId, safeId, candidateOrigin).allowed &&
         (host.policy.evaluateAgentSecretsSignIn?.(clientId, safeId, candidateOrigin).mode ?? "ask") !== "block";
 
-      let tab = await host.requireExistingClientTab(clientId, safeId);
-      const initialSignInUrl = tab.page.url();
-      let result = await executeHeuristicSignIn({
-        page: tab.page,
-        binding: matchedBinding,
-        expectedOrigin: matchedBinding.origin,
-        takeoverUrl,
-        clientId,
-        profileId: safeId,
-        challenges: host.authChallenges,
-        circuitBreaker: host.signInBreaker,
-        onVerifiedCredentialSubmit: saveVerifiedPreference,
-        canSurfaceOrigin: canSurfaceMfaOrigin,
-      });
+      if (!tab) {
+        tab = await host.requireExistingClientTab(clientId, safeId);
+        await host.yieldForHumanActivity?.(tab);
+      }
+      const activeTab = tab;
+      const initialSignInUrl = activeTab.page.url();
+      const runHeuristic = () =>
+        executeHeuristicSignIn({
+          page: activeTab.page,
+          binding: matchedBinding,
+          expectedOrigin: matchedBinding.origin,
+          takeoverUrl,
+          clientId,
+          profileId: safeId,
+          challenges: host.authChallenges,
+          circuitBreaker: host.signInBreaker,
+          onVerifiedCredentialSubmit: saveVerifiedPreference,
+          canSurfaceOrigin: canSurfaceMfaOrigin,
+        });
+      let result = await (activeTab.humanActivity ? activeTab.humanActivity.runAsAgent(runHeuristic) : runHeuristic());
 
       // Under `Auto` visibility, automatically step up from headless to a visible window once
       // when an IdP rejects headless sign-in (e.g. Google /v3/signin/rejected) and no other client/operator shares the profile.
@@ -603,27 +619,31 @@ export async function runtimeSignInWithVault(
             };
           }
 
-          result = await executeHeuristicSignIn({
-            page: tab.page,
-            binding: matchedBinding,
-            expectedOrigin: matchedBinding.origin,
-            takeoverUrl,
-            clientId,
-            profileId: safeId,
-            challenges: host.authChallenges,
-            circuitBreaker: host.signInBreaker,
-            canSurfaceOrigin: canSurfaceMfaOrigin,
-          });
+          const retryTab = headedTab;
+          const runHeadedRetry = () =>
+            executeHeuristicSignIn({
+              page: retryTab.page,
+              binding: matchedBinding,
+              expectedOrigin: matchedBinding.origin,
+              takeoverUrl,
+              clientId,
+              profileId: safeId,
+              challenges: host.authChallenges,
+              circuitBreaker: host.signInBreaker,
+              canSurfaceOrigin: canSurfaceMfaOrigin,
+            });
+          result = await (retryTab.humanActivity ? retryTab.humanActivity.runAsAgent(runHeadedRetry) : runHeadedRetry());
         }
       }
 
+      const finalTab = tab;
       if (result.status === "signed_in") {
         host.keepAlive.markSignedIn(safeId, matchedBinding.origin);
-        host.clearPassiveAndResetBreakers(safeId, matchedBinding.origin, tab.page);
+        host.clearPassiveAndResetBreakers(safeId, matchedBinding.origin, finalTab.page);
       } else if (result.challenge_id) {
-        host.watchPageChallenges(tab.page);
+        host.watchPageChallenges(finalTab.page);
       }
-      const currentPostSignInOrigin = host.policy.normalizeOrigin(tab.page.url());
+      const currentPostSignInOrigin = host.policy.normalizeOrigin(finalTab.page.url());
       if (
         result.status !== "signed_in" &&
         currentPostSignInOrigin &&
@@ -631,7 +651,7 @@ export async function runtimeSignInWithVault(
           (currentPostSignInOrigin.startsWith("https://") &&
             host.policy.evaluateNavigation(clientId, safeId, currentPostSignInOrigin).allowed))
       ) {
-        const id = host.rememberTakeoverTarget(tab);
+        const id = host.rememberTakeoverTarget(finalTab);
         if (id) return { ...result, takeoverHandoffId: id };
       }
       return result;

@@ -8,6 +8,7 @@ export const MCP_RECOVERY_INSTRUCTIONS = [
   "When multiple origin-bound logins match, ask the operator which account_handle to use before calling sign_in; never guess or loop failed vault attempts.",
   "For OTP, phone push, or in-page QR challenges, direct the operator to the Control Portal challenge card (over hosted Relay, plaintext submit_otp codes are rejected; never ask for raw verification codes in chat).",
   "On headless anti-bot/Cloudflare walls (challengeDetected=true or headless_rejected=true), never treat the page as authenticated: switch to visible mode via restart_profile(mode: 'headed') if permitted and sole holder, or hand off via takeoverUrl.",
+  "When co-browsing a visible or attached everyday browser, if an action returns HUMAN_ACTIVE, pause briefly for the operator to finish, call read_page to inspect their updated state, and continue seamlessly.",
   "Use Take Over for CAPTCHAs, native passkeys, or human verification; never bypass a challenge.",
   "For unknown writes, reconcile with read_page and read_daemon_logs before deciding whether to retry.",
 ].join("\n");

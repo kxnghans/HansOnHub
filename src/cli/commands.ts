@@ -1044,18 +1044,35 @@ export async function runCliCommand(
           return 0;
         }
         case "attach": {
-          const profile = await client.attachProfile({
+          const attached = await client.attachProfileDetailed({
             id: parsed.profileId,
             name: parsed.name,
             ...(parsed.cdpUrl !== undefined ? { cdpUrl: parsed.cdpUrl } : {}),
+            ...(parsed.defaultBrowser !== undefined ? { defaultBrowser: parsed.defaultBrowser } : {}),
             profileDirectory: parsed.profileDirectory,
             ...(parsed.userDataDir !== undefined ? { userDataDir: parsed.userDataDir } : {}),
           });
-          writeOut(
-            parsed.json
-              ? formatJson(profile)
-              : `Attached unmanaged profile "${profile.id}" (${profile.name})`
-          );
+          if (parsed.json) {
+            // Preserve the top-level ProfileRecord JSON shape for backwards compatibility while
+            // appending optional everyday-browser discovery metadata.
+            writeOut(
+              formatJson({
+                ...attached.profile,
+                ...(attached.remoteDebuggingActive !== undefined
+                  ? { remoteDebuggingActive: attached.remoteDebuggingActive }
+                  : {}),
+                ...(attached.inspectUrl ? { inspectUrl: attached.inspectUrl } : {}),
+              })
+            );
+          } else {
+            const lines = [`Attached unmanaged profile "${attached.profile.id}" (${attached.profile.name})`];
+            if (attached.remoteDebuggingActive === true) {
+              lines.push("Live remote debugging detected — ready to co-browse in an isolated HansOnHub tab.");
+            } else if (attached.remoteDebuggingActive === false && attached.inspectUrl) {
+              lines.push(`Next step: open ${attached.inspectUrl} in that browser and toggle Remote debugging on (no restart needed).`);
+            }
+            writeOut(lines.join("\n"));
+          }
           return 0;
         }
         case "clear-cookies": {

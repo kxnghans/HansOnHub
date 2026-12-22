@@ -44,6 +44,11 @@ const KNOWN_ERROR_CODES = new Set<HansonErrorCode>([
   "POLICY_NOT_FOUND",
   "BROWSER_UNAVAILABLE",
   "SESSION_EXPIRED",
+  "HUMAN_ACTIVE",
+  "PROFILE_PAUSED",
+  "UNKNOWN_OUTCOME",
+  "STALE_REF",
+  "FEATURE_DISABLED",
   "VALIDATION_ERROR",
   "INTERNAL_ERROR",
 ]);
@@ -82,6 +87,13 @@ export interface AttachProfileInput {
   cdpUrl?: string;
   userDataDir?: string;
   profileDirectory?: string;
+  defaultBrowser?: string;
+}
+
+export interface AttachProfileResponse {
+  profile: ProfileRecord;
+  remoteDebuggingActive?: boolean;
+  inspectUrl?: string;
 }
 
 export interface ClearProfileCookiesResponse {
@@ -408,6 +420,17 @@ export class HansonAdminClient {
   public async attachProfile(input: AttachProfileInput): Promise<ProfileRecord> {
     const data = await this.request<unknown>("POST", "/api/profiles/attach", { body: input });
     return unwrapEnvelope<ProfileRecord>(data, "profile");
+  }
+
+  public async attachProfileDetailed(input: AttachProfileInput): Promise<AttachProfileResponse> {
+    const data = await this.request<Record<string, unknown>>("POST", "/api/profiles/attach", { body: input });
+    return {
+      profile: unwrapEnvelope<ProfileRecord>(data, "profile"),
+      ...(typeof data?.remoteDebuggingActive === "boolean"
+        ? { remoteDebuggingActive: data.remoteDebuggingActive }
+        : {}),
+      ...(typeof data?.inspectUrl === "string" ? { inspectUrl: data.inspectUrl } : {}),
+    };
   }
 
   public async updateProfile(

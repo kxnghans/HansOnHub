@@ -1191,6 +1191,7 @@ export class PagePolicyInterceptor {
 export class ContextPolicyCoordinator {
   private readonly context: BrowserContext;
   private readonly policy: IPolicyEvaluator;
+  private readonly externalBrowser: boolean;
   private readonly operatorPages = new WeakSet<Page>();
   private readonly ownedPages = new Map<Page, PagePolicyInterceptor>();
   private readonly popupOwners = new WeakMap<Page, PagePolicyInterceptor>();
@@ -1215,9 +1216,14 @@ export class ContextPolicyCoordinator {
   private pendingAgentCreations = 0;
   private readonly deferredNewPages: Page[] = [];
 
-  constructor(context: BrowserContext, policy: IPolicyEvaluator) {
+  constructor(
+    context: BrowserContext,
+    policy: IPolicyEvaluator,
+    options?: { externalBrowser?: boolean },
+  ) {
     this.context = context;
     this.policy = policy;
+    this.externalBrowser = options?.externalBrowser === true;
 
     // Preserve pre-existing operator tabs so human sign-in flows remain unobstructed.
     for (const existingPage of context.pages()) {
@@ -1400,6 +1406,16 @@ export class ContextPolicyCoordinator {
 
   private async installInternal(): Promise<void> {
     await this.installBrowserCdpDiscovery();
+
+    // On an unmanaged everyday browser, browser-level CDP target discovery is mandatory so we
+    // can distinguish agent-owned pages/popups from the operator's personal tabs reliably.
+    if (this.externalBrowser && !this.cdpDiscoveryAvailable) {
+      await this.uninstallBrowserCdpDiscovery();
+      throw new HansonError(
+        "BROWSER_UNAVAILABLE",
+        "Unable to establish safe personal-tab isolation on this external browser (CDP target discovery unavailable).",
+      );
+    }
 
     this.routeHandler = async (route: Route) => {
       await this.handleContextRoute(route);
@@ -1749,6 +1765,12 @@ export class ContextPolicyCoordinator {
       return;
     }
 
+    // On an unmanaged everyday browser, NEVER close an unattributed page — only pages with
+    // positive agent ownership (direct or DOM/CDP opener chain) are governed by agent policy.
+    if (this.externalBrowser) {
+      return;
+    }
+
     // If client tabs are active and an unattributed non-operator popup opens to an external URL,
     // fail closed by closing it so `noopener` popups cannot escape policy.
     if (this.ownedPages.size > 0 && !isBlankUrl(newPage.url())) {
@@ -1788,10 +1810,11 @@ export class ContextPolicyCoordinator {
     let classification: PageClassification;
     if (reqPage) {
       classification = await this.classifyPage(reqPage, refererHeader);
-    } else if (refererHeader) {
-      // On a popup's very first document navigation, Playwright may not have attached a Page yet.
-      // Attribute uniquely via Referer so policy-allowed same-origin/companion popups can proceed
-      // while unapproved or ambiguous popups still abort fail-closed before a byte leaves Chromium.
+    } else if (refererHeader && !this.externalBrowser) {
+      // On a popup's very first document navigation in a managed profile, Playwright may not have
+      // attached a Page yet. Attribute uniquely via Referer so policy-allowed same-origin/companion
+      // popups can proceed while unapproved or ambiguous popups still abort fail-closed.
+      // Never use Referer attribution on an external everyday browser where a personal tab may share an origin.
       const refererMatch = this.matchRefererOwner(refererHeader);
       classification =
         refererMatch.kind === "matched"
@@ -1809,8 +1832,8 @@ export class ContextPolicyCoordinator {
     const owner = classification.kind === "agent" ? classification.owner : null;
 
     if (!owner) {
-      // No active client tabs at all -> allow operator-initiated browsing.
-      if (this.ownedPages.size === 0) {
+      // On an unmanaged everyday browser, never block or close pages lacking positive agent ownership.
+      if (this.externalBrowser || this.ownedPages.size === 0) {
         await route.continue().catch(() => {});
         return;
       }
@@ -2038,8 +2061,10 @@ export class ContextPolicyCoordinator {
       }
     }
 
-    // 3. Fallback `Referer` matching for `rel="noopener"` popups when CDP did not match an owner.
-    if (referer) {
+    // 3. Fallback `Referer` matching for `rel="noopener"` popups in managed profiles when CDP did
+    //    not match an owner. Disabled on external everyday browsers so a personal tab visiting the
+    //    same origin as an active agent can never be misattributed and closed.
+    if (referer && !this.externalBrowser) {
       const refererMatch = this.matchRefererOwner(referer);
       if (refererMatch.kind === "ambiguous") {
         // Fail closed when multiple distinct clients share the same Referer origin/URL.

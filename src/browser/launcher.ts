@@ -13,9 +13,17 @@ import {
   HansonError,
   parseCanonicalOrigin,
   parseLoopbackCdpUrl,
+  type BrowserKind,
   type BrowserRuntimeState,
   type LaunchProfileOptions,
 } from "../contracts";
+import {
+  inferBrowserKindFromUserDataDir,
+  isLoopbackTcpPortListening,
+  isLoopbackWsUrlListening,
+  readDevToolsActivePort,
+  resolveUrlPort,
+} from "./default-browser-attach";
 import { selectBrowser } from "./discovery";
 import {
   assessBrowserAvailability,
@@ -133,6 +141,54 @@ export function isProcessAlive(pid: number): boolean {
  * Probe a loopback Chromium CDP endpoint and return its live WebSocket URL.
  * Returns `null` when the port is unreachable or does not speak CDP.
  */
+/**
+ * Probe a configured external loopback CDP URL (preserving exact protocol, host, port, and path).
+ * Uses `/json/version` with `redirect: "error"` for HTTP(S) URLs and non-intrusive TCP reachability
+ * for WebSocket-only URLs (`ws:`/`wss:`).
+ */
+export async function probeExternalCdpUrl(
+  cdpUrl: string,
+  timeoutMs: number = CDP_PROBE_TIMEOUT_MS,
+): Promise<{ reachable: boolean; cdpPort: number; wsEndpoint: string } | null> {
+  let normalized: string;
+  let parsed: URL;
+  try {
+    normalized = parseLoopbackCdpUrl(cdpUrl);
+    parsed = new URL(normalized);
+  } catch {
+    return null;
+  }
+
+  const cdpPort = resolveUrlPort(parsed);
+  if (parsed.protocol === "ws:" || parsed.protocol === "wss:") {
+    const reachable = await isLoopbackWsUrlListening(normalized, timeoutMs);
+    return reachable ? { reachable: true, cdpPort, wsEndpoint: normalized } : null;
+  }
+
+  try {
+    const base = normalized.replace(/\/+$/, "");
+    const probeRes = await fetch(`${base}/json/version`, {
+      signal: AbortSignal.timeout(timeoutMs),
+      redirect: "error",
+    });
+    if (!probeRes.ok) {
+      return null;
+    }
+    const parsedJson = CdpVersionResponseSchema.safeParse(await probeRes.json());
+    if (!parsedJson.success) {
+      return null;
+    }
+    const wsEndpoint = parseLoopbackCdpUrl(parsedJson.data.webSocketDebuggerUrl);
+    const websocket = new URL(wsEndpoint);
+    if (!["ws:", "wss:"].includes(websocket.protocol) || resolveUrlPort(websocket) !== cdpPort) {
+      return null;
+    }
+    return { reachable: true, cdpPort, wsEndpoint };
+  } catch {
+    return null;
+  }
+}
+
 export async function probeCdpEndpoint(
   cdpPort: number,
   timeoutMs: number = CDP_PROBE_TIMEOUT_MS
@@ -461,6 +517,17 @@ export class ProfileBrowserLauncher {
   private readonly onDisconnectCallbacks = new Set<(profileId: string) => void>();
   private readonly inFlightLaunches = new Map<string, Promise<BrowserRuntimeState>>();
   private readonly inFlightAttaches = new Map<string, Promise<BrowserRuntimeState | null>>();
+  private readonly detachGeneration = new Map<string, number>();
+
+  private bumpGeneration(profileId: string): number {
+    const next = (this.detachGeneration.get(profileId) ?? 0) + 1;
+    this.detachGeneration.set(profileId, next);
+    return next;
+  }
+
+  private currentGeneration(profileId: string): number {
+    return this.detachGeneration.get(profileId) ?? 0;
+  }
 
   constructor(homeDir: string) {
     this.homeDir = path.resolve(homeDir);
@@ -701,11 +768,14 @@ export class ProfileBrowserLauncher {
 
   /**
    * Attach to an external unmanaged Chromium instance listening on a loopback CDP URL
-   * without spawning or assuming process-kill ownership over the user's browser.
+   * (either HTTP `/json/version` or WebSocket-only `ws://` as used by Chrome 144+
+   * `chrome://inspect/#remote-debugging`) without spawning or assuming process-kill
+   * ownership over the user's browser.
    */
   public async attachExternalCdp(
     profileId: string,
-    cdpUrl: string
+    cdpUrl: string,
+    options?: { browserKind?: BrowserKind; userDataDir?: string },
   ): Promise<BrowserRuntimeState | null> {
     const safeId = assertSafeProfileId(profileId);
     const cached = this.getAttachedHandle(safeId);
@@ -713,48 +783,100 @@ export class ProfileBrowserLauncher {
       return cached.state;
     }
 
-    let wsEndpoint = parseLoopbackCdpUrl(cdpUrl);
-    let cdpPort = 9222;
-    try {
-      const parsed = new URL(wsEndpoint);
-      if (parsed.port) {
-        cdpPort = Number(parsed.port);
+    const pending = this.inFlightAttaches.get(safeId);
+    if (pending) {
+      return pending;
+    }
+
+    const gen = this.currentGeneration(safeId);
+    const attachPromise = this.attachExternalCdpInternal(safeId, cdpUrl, gen, options).finally(() => {
+      if (this.inFlightAttaches.get(safeId) === attachPromise) {
+        this.inFlightAttaches.delete(safeId);
       }
-      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-        const probeRes = await fetch(`${wsEndpoint.replace(/\/+$/, "")}/json/version`, {
-          signal: AbortSignal.timeout(CDP_PROBE_TIMEOUT_MS), redirect:"error",
-        });
-        if (!probeRes.ok) {
-          return null;
-        }
-        const parsedJson = CdpVersionResponseSchema.safeParse(await probeRes.json());
-        if (!parsedJson.success) {
-          return null;
-        }
-        wsEndpoint = parseLoopbackCdpUrl(parsedJson.data.webSocketDebuggerUrl);
-        const websocket = new URL(wsEndpoint);
-        if (!["ws:","wss:"].includes(websocket.protocol) || Number(websocket.port) !== cdpPort) return null;
-      }
-    } catch {
+    });
+    this.inFlightAttaches.set(safeId, attachPromise);
+    return attachPromise;
+  }
+
+  private async attachExternalCdpInternal(
+    safeId: string,
+    cdpUrl: string,
+    expectedGeneration: number,
+    options?: { browserKind?: BrowserKind; userDataDir?: string },
+  ): Promise<BrowserRuntimeState | null> {
+    const probed = await probeExternalCdpUrl(cdpUrl, CDP_PROBE_TIMEOUT_MS);
+    if (!probed || this.currentGeneration(safeId) !== expectedGeneration) {
       return null;
     }
+
+    const inferredKind =
+      options?.browserKind ??
+      (options?.userDataDir ? inferBrowserKindFromUserDataDir(options.userDataDir) : undefined);
 
     const state: BrowserRuntimeState = {
       profileId: safeId,
       pid: 0,
-      cdpPort,
-      wsEndpoint,
-      executablePath: "external-cdp",
+      cdpPort: probed.cdpPort,
+      wsEndpoint: probed.wsEndpoint,
+      executablePath: options?.userDataDir ? `external-cdp:${options.userDataDir}` : "external-cdp",
+      ...(inferredKind ? { browserKind: inferredKind } : {}),
       headless: false,
       startedAt: new Date().toISOString(),
     };
 
     try {
-      await this.connectAndCache(safeId, state);
-      return state;
+      const handle = await this.connectAndCache(safeId, state, {
+        isExternal: true,
+        expectedGeneration,
+      });
+      return handle ? state : null;
     } catch {
       return null;
     }
+  }
+
+  /**
+   * Dynamically resolve `<userDataDir>/DevToolsActivePort` and attach over WebSocket CDP
+   * so restarting the user's everyday Chrome/Brave/Edge/Chromium browser automatically
+   * picks up the new ephemeral port and browser WebSocket UUID.
+   */
+  public async attachExternalUserDataDir(
+    profileId: string,
+    userDataDir: string,
+    options?: { browserKind?: BrowserKind },
+  ): Promise<BrowserRuntimeState | null> {
+    const safeId = assertSafeProfileId(profileId);
+    const cached = this.getAttachedHandle(safeId);
+    if (cached && cached.browser.isConnected()) {
+      return cached.state;
+    }
+
+    const pending = this.inFlightAttaches.get(safeId);
+    if (pending) {
+      return pending;
+    }
+
+    const gen = this.currentGeneration(safeId);
+    const attachPromise = (async (): Promise<BrowserRuntimeState | null> => {
+      const activePort = readDevToolsActivePort(userDataDir);
+      if (!activePort) {
+        return null;
+      }
+      const listening = await isLoopbackTcpPortListening(activePort.port, "127.0.0.1", 500);
+      if (!listening || this.currentGeneration(safeId) !== gen) {
+        return null;
+      }
+      return this.attachExternalCdpInternal(safeId, activePort.wsEndpoint, gen, {
+        browserKind: options?.browserKind ?? inferBrowserKindFromUserDataDir(userDataDir),
+        userDataDir,
+      });
+    })().finally(() => {
+      if (this.inFlightAttaches.get(safeId) === attachPromise) {
+        this.inFlightAttaches.delete(safeId);
+      }
+    });
+    this.inFlightAttaches.set(safeId, attachPromise);
+    return attachPromise;
   }
 
   /**
@@ -763,6 +885,8 @@ export class ProfileBrowserLauncher {
    */
   public async detachProfile(profileId: string): Promise<void> {
     const safeId = assertSafeProfileId(profileId);
+    this.bumpGeneration(safeId);
+    await Promise.allSettled([this.inFlightAttaches.get(safeId)]);
     const handle = this.handles.get(safeId);
     this.handles.delete(safeId);
     if (handle) {
@@ -834,11 +958,20 @@ export class ProfileBrowserLauncher {
     const safeId = assertSafeProfileId(profileId);
     const cached = this.getAttachedHandle(safeId);
     if (cached) {
-      const ws = await probeCdpEndpoint(cached.state.cdpPort, 800);
-      if (ws === cached.state.wsEndpoint && Number(new URL(ws).port) === cached.state.cdpPort) {
-        return { running: true, attached: true, runtime: cached.state };
+      // Unmanaged/external CDP connections (e.g. Chrome 144+ DevToolsActivePort WebSocket-only)
+      // do not expose /json/version; check the live Playwright CDP connection directly.
+      if (cached.state.pid === 0 || cached.state.executablePath.startsWith("external-cdp")) {
+        if (cached.browser.isConnected()) {
+          return { running: true, attached: true, runtime: cached.state };
+        }
+        this.handles.delete(safeId);
+      } else {
+        const ws = await probeCdpEndpoint(cached.state.cdpPort, 800);
+        if (ws === cached.state.wsEndpoint && Number(new URL(ws).port) === cached.state.cdpPort) {
+          return { running: true, attached: true, runtime: cached.state };
+        }
+        this.handles.delete(safeId);
       }
-      this.handles.delete(safeId);
     }
 
     const persisted = readRuntimeState(safeId, this.homeDir);
@@ -889,6 +1022,10 @@ export class ProfileBrowserLauncher {
    * Chromium processes so authenticated user sessions survive daemon restarts.
    */
   public async detachAll(): Promise<void> {
+    for (const profileId of new Set([...this.handles.keys(), ...this.inFlightAttaches.keys()])) {
+      this.bumpGeneration(profileId);
+    }
+    await Promise.allSettled(Array.from(this.inFlightAttaches.values()));
     const handles = Array.from(this.handles.values());
     this.handles.clear();
 
@@ -921,6 +1058,17 @@ export class ProfileBrowserLauncher {
     const runtimePath = getBrowserRuntimePath(safeId, this.homeDir);
     const cached = this.handles.get(safeId);
     const persisted = cached?.state ?? readRuntimeState(safeId, this.homeDir);
+    // Never send Browser.close or terminate an unmanaged external browser (e.g. the user's
+    // everyday Chrome/Brave/Edge attached via DevToolsActivePort or --cdp): detach only.
+    if (
+      cached?.state.pid === 0 ||
+      cached?.state.executablePath.startsWith("external-cdp") ||
+      persisted?.executablePath.startsWith("external-cdp")
+    ) {
+      const wasAttached = Boolean(cached);
+      await this.detachProfile(safeId);
+      return wasAttached;
+    }
     this.handles.delete(safeId);
 
     let stopped = false;
@@ -1076,9 +1224,27 @@ export class ProfileBrowserLauncher {
 
   private async connectAndCache(
     profileId: string,
-    state: BrowserRuntimeState
+    state: BrowserRuntimeState,
+    options?: { isExternal?: boolean; expectedGeneration?: number },
   ): Promise<AttachedBrowserHandle> {
-    const browser = await chromium.connectOverCDP(state.wsEndpoint, { timeout: 5_000 });
+    const isExternal =
+      options?.isExternal === true ||
+      state.pid === 0 ||
+      state.executablePath.startsWith("external-cdp");
+    // Pass `noDefaults: true` when attaching to an external everyday browser so Playwright
+    // never overrides the user's personal Downloads folder, focus emulation, or media settings.
+    const browser = await chromium.connectOverCDP(state.wsEndpoint, {
+      timeout: 5_000,
+      ...(isExternal ? { noDefaults: true } : {}),
+    });
+    if (
+      options?.expectedGeneration !== undefined &&
+      this.currentGeneration(profileId) !== options.expectedGeneration
+    ) {
+      await browser.close().catch(() => {});
+      throw new HansonError("BROWSER_UNAVAILABLE", "Profile was detached during CDP connection");
+    }
+
     const context = browser.contexts()[0] ?? (await browser.newContext());
     const handle: AttachedBrowserHandle = {
       profileId,
@@ -1087,7 +1253,11 @@ export class ProfileBrowserLauncher {
       state,
     };
 
+    const previous = this.handles.get(profileId);
     this.handles.set(profileId, handle);
+    if (previous && previous.browser !== browser && previous.browser.isConnected()) {
+      void previous.browser.close().catch(() => {});
+    }
     browser.once("disconnected", () => {
       if (this.handles.get(profileId)?.browser === browser) {
         this.handles.delete(profileId);

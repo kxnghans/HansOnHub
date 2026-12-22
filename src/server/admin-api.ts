@@ -1,6 +1,13 @@
 import type { VaultSetupEnrollment } from "./vault-setup";
 import { PolicyEvaluator } from "../core/policy";
 import { allowedVaultPluginScope, clearVaultPluginRequests, decideVaultPluginProposal, listVaultPluginProposals, VaultPluginIdSchema } from "../browser/vault-plugin-proposals";
+import {
+  getRemoteDebuggingInspectUrl,
+  inferBrowserKindFromUserDataDir,
+  matchDefaultBrowserSpec,
+  probeDevToolsActivePort,
+  resolveDefaultBrowserTarget,
+} from "../browser/default-browser-attach";
 import { discoverLocalProfiles } from "../browser/profile-discovery";
 import {loginSite} from "../browser/local-login";
 import { controlsSchema } from "../contracts/controls";
@@ -566,9 +573,29 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             );
           }
 
-          const resolvedUserDataDir = parsed.userDataDir
+          let resolvedUserDataDir = parsed.userDataDir
             ? path.resolve(parsed.userDataDir)
             : `external-cdp:${profileId}`;
+          let resolvedBrowserKind = parsed.userDataDir
+            ? inferBrowserKindFromUserDataDir(resolvedUserDataDir)
+            : undefined;
+          let remoteDebuggingActive: boolean | undefined;
+          let inspectUrl: string | undefined;
+
+          if (parsed.defaultBrowser) {
+            const target = await resolveDefaultBrowserTarget(parsed.defaultBrowser);
+            resolvedUserDataDir = target.userDataDir;
+            resolvedBrowserKind = target.browserKind;
+            remoteDebuggingActive = target.remoteDebuggingActive;
+            inspectUrl = target.inspectUrl;
+          } else if (parsed.userDataDir && !parsed.profileDirectory) {
+            const probe = await probeDevToolsActivePort(resolvedUserDataDir);
+            const matched = matchDefaultBrowserSpec(resolvedUserDataDir);
+            if (probe.live || matched) {
+              remoteDebuggingActive = probe.live;
+              inspectUrl = matched?.inspectUrl ?? getRemoteDebuggingInspectUrl(resolvedBrowserKind);
+            }
+          }
 
           const profile = store.createProfile({
             id: profileId,
@@ -576,12 +603,15 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             userDataDir: resolvedUserDataDir,
             profileDirectory: parsed.profileDirectory,
             autoLaunch: parsed.autoLaunch,
-            isProtected: parsed.isProtected,
+            isProtected: parsed.isProtected ?? true,
             browseMode: parsed.browseMode,
             stagingEnabled: parsed.stagingEnabled,
             unmanaged: true,
             cdpUrl: parsed.cdpUrl ?? null,
           });
+          if (resolvedBrowserKind) {
+            store.pinBrowser?.(profile.id, resolvedBrowserKind, `external-cdp:${resolvedUserDataDir}`);
+          }
 
           store.appendAudit({
             profileId: profile.id,
@@ -590,7 +620,14 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             reasonCode: "OK",
           });
 
-          return jsonResponse({ profile }, 201);
+          return jsonResponse(
+            {
+              profile: store.getProfile(profile.id) ?? profile,
+              ...(remoteDebuggingActive !== undefined ? { remoteDebuggingActive } : {}),
+              ...(inspectUrl ? { inspectUrl } : {}),
+            },
+            201
+          );
         });
       }
 

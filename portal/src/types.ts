@@ -394,6 +394,10 @@ export interface LocalProfileChoice {
   userDataDir?: string;
   profileDirectory?: string;
   cdpUrl?: string;
+  browserKind?: string;
+  attachMode?: "devtools_active_port" | "cdp_url" | "profile_directory";
+  remoteDebuggingActive?: boolean;
+  inspectUrl?: string;
 }
 
 export type TakeoverAction = "start" | "frame" | "input" | "autofill" | "resume" | "stop";

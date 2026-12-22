@@ -38,8 +38,10 @@ export async function executeInteraction(params: {
   action: InteractAction;
   dashboardBaseUrl?: string;
   onTargetPage?: (page: Page) => void;
+  /** Optional pre-dispatch hook invoked right before policy approval consumption & synthetic input. */
+  beforeDispatch?: (targetPage: Page) => Promise<void>;
 }): Promise<InteractResult> {
-  const { tab, policy, store, homeDir, action, dashboardBaseUrl } = params;
+  const { tab, policy, store, homeDir, action, dashboardBaseUrl, beforeDispatch } = params;
   const { interceptor, clientId, profileId } = tab;
   const targetPage = resolveTargetPage(tab, action.popupIndex);
   params.onTargetPage?.(targetPage);
@@ -120,6 +122,7 @@ export async function executeInteraction(params: {
 
   // Page-level read-only `scroll` primitive (direction/delta or scroll selector into view).
   if (action.type === "scroll") {
+    await beforeDispatch?.(targetPage);
     const { reasonCode } = enforceInteractionPolicy({
       policy,
       store,
@@ -131,7 +134,7 @@ export async function executeInteraction(params: {
       dashboardBaseUrl,
     });
 
-    try {
+    const runScroll = async () => {
       if (action.selector.trim().length > 0) {
         await targetPage
           .locator(action.selector.trim())
@@ -174,6 +177,10 @@ export async function executeInteraction(params: {
         );
       }
       await new Promise((resolve) => setTimeout(resolve, 60));
+    };
+
+    try {
+      await (tab.humanActivity ? tab.humanActivity.runAsAgent(runScroll) : runScroll());
     } catch (err) {
       throw classifyPlaywrightInteractionError(err, pageOrigin, action.type);
     }
@@ -348,6 +355,7 @@ export async function executeInteraction(params: {
       targetUrl,
       timeoutMs,
       resolvedUploads,
+      beforeDispatch,
     });
   } finally {
     if (!action.selector.startsWith("@e")) await handle.dispose().catch(() => {});
@@ -372,6 +380,7 @@ async function authorizeAndDispatch(params: {
   targetUrl: string;
   timeoutMs: number;
   resolvedUploads: Array<{ absolutePath: string; stagingRelativePath: string; bytes: number }>;
+  beforeDispatch?: (targetPage: Page) => Promise<void>;
 }): Promise<InteractResult> {
   const {
     tab,
@@ -385,6 +394,7 @@ async function authorizeAndDispatch(params: {
     targetUrl,
     timeoutMs,
     resolvedUploads,
+    beforeDispatch,
   } = params;
   const { interceptor, clientId, profileId } = tab;
 
@@ -447,6 +457,8 @@ async function authorizeAndDispatch(params: {
     effectiveAction.type,
     effectiveAction.selector + " " + target
   );
+  // Re-check human activity right before consuming any single-use approval or dispatching input.
+  await beforeDispatch?.(targetPage);
   const { reasonCode } = enforceInteractionPolicy({
     policy,
     store,
@@ -470,37 +482,43 @@ async function authorizeAndDispatch(params: {
     targetSummary,
   });
   const complete = () => { if (dispatch) store?.recovery?.finish(profileId,dispatch); };
+  const runAgentInput = <T>(fn: () => Promise<T>): Promise<T> =>
+    tab.humanActivity ? tab.humanActivity.runAsAgent(fn) : fn();
   try {
     switch (effectiveAction.type) {
       case "click":
-        await handle.click({ timeout: timeoutMs });
+        await runAgentInput(() => handle.click({ timeout: timeoutMs }));
         break;
       case "fill":
-        await handle.fill(effectiveAction.value ?? "", { timeout: timeoutMs });
+        await runAgentInput(() => handle.fill(effectiveAction.value ?? "", { timeout: timeoutMs }));
         break;
       case "select":
-        await handle.selectOption(effectiveAction.value ?? "", { timeout: timeoutMs });
+        await runAgentInput(() => handle.selectOption(effectiveAction.value ?? "", { timeout: timeoutMs }));
         break;
       case "press":
-        await handle.press(effectiveAction.key ?? effectiveAction.value ?? "Enter", {
-          timeout: timeoutMs,
-        });
+        await runAgentInput(() =>
+          handle.press(effectiveAction.key ?? effectiveAction.value ?? "Enter", {
+            timeout: timeoutMs,
+          })
+        );
         break;
       case "submit": {
-        const submitted = await handle.evaluate((element) => {
-          if (element instanceof HTMLFormElement) {
-            element.requestSubmit();
-            return true;
-          }
-          const closestForm = element.closest("form");
-          if (closestForm) {
-            closestForm.requestSubmit();
-            return true;
-          }
-          return false;
-        });
+        const submitted = await runAgentInput(() =>
+          handle.evaluate((element) => {
+            if (element instanceof HTMLFormElement) {
+              element.requestSubmit();
+              return true;
+            }
+            const closestForm = element.closest("form");
+            if (closestForm) {
+              closestForm.requestSubmit();
+              return true;
+            }
+            return false;
+          })
+        );
         if (!submitted) {
-          await handle.click({ timeout: timeoutMs });
+          await runAgentInput(() => handle.click({ timeout: timeoutMs }));
         }
         break;
       }

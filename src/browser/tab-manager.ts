@@ -6,6 +6,7 @@ import {
   PagePolicyInterceptor,
   type BlockedOriginTracker,
 } from "./interceptor";
+import { TabHumanActivityTracker } from "./human-activity";
 
 export interface BlockingTabDescriptor {
   category: "another_client" | "extra_owned_tab" | "operator_tab_or_popup";
@@ -38,6 +39,7 @@ export interface OwnedClientTab {
   pendingDialog: Dialog | null;
   armedDialog: ArmedDialogRule | null;
   lastHandledDialog: HandledDialogSummary | null;
+  humanActivity?: TabHumanActivityTracker;
 }
 
 /**
@@ -144,15 +146,21 @@ export class ClientTabManager {
     this.tabsByKey.set(ClientTabManager.makeKey(tab.profileId, tab.clientId), tab);
   }
 
-  public async openTab(profileId: string, clientId: string, context: BrowserContext): Promise<OwnedClientTab> {
+  public async openTab(
+    profileId: string,
+    clientId: string,
+    context: BrowserContext,
+    options?: { headless?: boolean; externalBrowser?: boolean },
+  ): Promise<OwnedClientTab> {
     if (this.ownedTabs(profileId, clientId).length >= MAX_TABS_PER_CLIENT_PROFILE) {
       throw new HansonError("VALIDATION_ERROR", "Close one of your tabs before opening another.");
     }
-    return this.createTabInternal(profileId, clientId, ClientTabManager.makeKey(profileId, clientId), context);
+    return this.createTabInternal(profileId, clientId, ClientTabManager.makeKey(profileId, clientId), context, options);
   }
 
   public async closeOwnedTab(tab: OwnedClientTab): Promise<void> {
     this.assertTabOwnership(tab.page, tab.profileId, tab.clientId);
+    await tab.humanActivity?.detachAll().catch(() => {});
     await tab.interceptor.closeAgentPages();
     if (!tab.page.isClosed()) {
       throw new HansonError("BROWSER_UNAVAILABLE", "Tab could not be closed. Inspect live state before retrying.");
@@ -186,7 +194,8 @@ export class ClientTabManager {
   public async getOrCreateTab(
     profileId: string,
     clientId: string,
-    context: BrowserContext
+    context: BrowserContext,
+    options?: { headless?: boolean; externalBrowser?: boolean },
   ): Promise<OwnedClientTab> {
     const existing = this.getExistingTab(profileId, clientId);
     if (existing) {
@@ -201,7 +210,7 @@ export class ClientTabManager {
       return pending;
     }
 
-    const creationPromise = this.createTabInternal(profileId, clientId, key, context).then(tab => {
+    const creationPromise = this.createTabInternal(profileId, clientId, key, context, options).then(tab => {
       this.selectTab(tab);
       return tab;
     }).finally(
@@ -219,9 +228,10 @@ export class ClientTabManager {
     profileId: string,
     clientId: string,
     key: string,
-    context: BrowserContext
+    context: BrowserContext,
+    options?: { headless?: boolean; externalBrowser?: boolean },
   ): Promise<OwnedClientTab> {
-    const coordinator = this.getOrCreateCoordinator(profileId, context);
+    const coordinator = this.getOrCreateCoordinator(profileId, context, options?.externalBrowser === true);
     await coordinator.ensureInstalled();
 
     const { page, interceptor } = await coordinator.createOwnedPage(
@@ -293,6 +303,17 @@ export class ClientTabManager {
       this.tabsById.delete(ownedTab.tabId);
       this.ownerByPage.delete(page);
       throw error;
+    }
+
+    // On headed / attached browser tabs, arm lightweight zero-PII human activity detection
+    // so co-browsing automatically yields to the operator and seamlessly auto-resumes on idle.
+    if (options?.headless !== true) {
+      const tracker = new TabHumanActivityTracker();
+      ownedTab.humanActivity = tracker;
+      await tracker.attachToPage(page).catch(() => {});
+      page.on("popup", (popup) => {
+        void tracker.attachToPage(popup).catch(() => {});
+      });
     }
 
     page.on("framenavigated", frame => {
@@ -367,6 +388,7 @@ export class ClientTabManager {
    */
   private static async closeAndDetach(tabs: OwnedClientTab[]): Promise<void> {
     for (const tab of tabs) {
+      await tab.humanActivity?.detachAll().catch(() => {});
       await tab.interceptor.closeAgentPages().catch(() => {});
     }
     await Promise.all(tabs.map((tab) => tab.interceptor.detach().catch(() => {})));
@@ -374,7 +396,8 @@ export class ClientTabManager {
 
   private getOrCreateCoordinator(
     profileId: string,
-    context: BrowserContext
+    context: BrowserContext,
+    externalBrowser: boolean,
   ): ContextPolicyCoordinator {
     const existing = this.coordinators.get(context);
     if (existing) {
@@ -382,7 +405,7 @@ export class ClientTabManager {
       return existing;
     }
 
-    const coordinator = new ContextPolicyCoordinator(context, this.policy);
+    const coordinator = new ContextPolicyCoordinator(context, this.policy, { externalBrowser });
     this.coordinators.set(context, coordinator);
     this.coordinatorsByProfile.set(profileId, coordinator);
     return coordinator;
