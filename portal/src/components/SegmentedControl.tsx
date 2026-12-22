@@ -124,6 +124,8 @@ export function SegmentedControl<T extends string>({
     []
   );
 
+  const optionsSignature = options.map((opt) => `${opt.value}:${opt.label}:${opt.count ?? ""}`).join("|");
+
   // Smoothly animate thumb whenever the selected value changes (instant only on first mount).
   useLayoutEffect(() => {
     const isInitial = !mountedRef.current;
@@ -135,6 +137,8 @@ export function SegmentedControl<T extends string>({
     const revealFromNull = !isInitial && wasNull && value !== null;
     if (isInitial || valueChanged) {
       syncThumb(value, isInitial, revealFromNull);
+    } else {
+      syncThumb(value, true, false);
     }
 
     // On initial mount only, re-measure one frame later if flex layout settled after paint.
@@ -143,7 +147,7 @@ export function SegmentedControl<T extends string>({
       syncThumb(valueRef.current, true, false);
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [syncThumb, value]);
+  }, [syncThumb, value, optionsSignature]);
 
   // Persistent geometry observers mounted once per structural layout (never torn down on value taps).
   useLayoutEffect(() => {

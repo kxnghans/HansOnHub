@@ -230,7 +230,8 @@
   align-items: center;
   justify-content: center;
   padding: 18px;
-  animation: backdropIn var(--dur-fast) var(--ease-out);
+  will-change: opacity;
+  animation: backdropIn 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .modal-card {
@@ -774,6 +775,9 @@
   border-radius: var(--radius-md);
   background: var(--surface);
   box-shadow: var(--specular-inset), var(--shadow-md);
+  transform-origin: top right;
+  will-change: transform, opacity;
+  animation: portalRevealDown 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .hh-search-dropdown[hidden] {
@@ -1030,6 +1034,11 @@
 @media (prefers-reduced-motion: reduce) {
   .is-search-highlight {
     box-shadow: 0 0 0 2px var(--accent);
+  }
+
+  .modal-backdrop,
+  .hh-search-dropdown {
+    animation: none;
   }
 }
 

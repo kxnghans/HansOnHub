@@ -4430,12 +4430,21 @@ body:has(.modal-backdrop) {
 }
 
 .modal-card {
-  animation: modalPopIn 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  will-change: transform, opacity;
+  animation: modalPopIn 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.modal-card.is-fullscreen {
+  animation: backdropIn 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 @media (max-width: 640px) {
   .modal-card {
-    animation: sheetSlideUp 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+    animation: sheetSlideUp 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .modal-card.is-fullscreen {
+    animation: backdropIn 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
 }
 
@@ -4470,7 +4479,8 @@ body:has(.modal-backdrop) {
   .vault-custom-disclosure[open] > .vault-custom-form,
   .vault-custom-disclosure[open] > .vault-list,
   .vault-custom-disclosure[open] > .vault-keys-list,
-  .modal-card {
+  .modal-card,
+  .modal-card.is-fullscreen {
     animation: none;
   }
 

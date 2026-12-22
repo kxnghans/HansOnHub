@@ -286,10 +286,21 @@ describe("Track A — PROFILE_PAUSED deadlock, operator resume & binding diagnos
       ).rejects.toThrow(/hansonhub profile resume work/);
 
       // Switching headless -> headed succeeds without throwing PROFILE_PAUSED catch-22.
-      const result = await runtime.restartProfileForClient("client-a", "work", { mode: "headed" });
-      expect(result.restarted).toBe(true);
-      expect(result.mode).toBe("headed");
-      expect(result.headless).toBe(false);
+      const prevDisplay = process.env.DISPLAY;
+      const prevHeadless = process.env.HANSONHUB_HEADLESS;
+      process.env.DISPLAY = prevDisplay || ":99";
+      delete process.env.HANSONHUB_HEADLESS;
+      try {
+        const result = await runtime.restartProfileForClient("client-a", "work", { mode: "headed" });
+        expect(result.restarted).toBe(true);
+        expect(result.mode).toBe("headed");
+        expect(result.headless).toBe(false);
+      } finally {
+        if (prevDisplay === undefined) delete process.env.DISPLAY;
+        else process.env.DISPLAY = prevDisplay;
+        if (prevHeadless === undefined) delete process.env.HANSONHUB_HEADLESS;
+        else process.env.HANSONHUB_HEADLESS = prevHeadless;
+      }
     } finally {
       store.close();
       rmSync(homeDir, { recursive: true, force: true });

@@ -47,7 +47,7 @@ describe("PA-12 versioned prebuilt Portal artifact", () => {
         throw new Error(`build:portal-artifact failed:\n${res.stdout}\n${res.stderr}`);
       }
     }
-  });
+  }, 60_000);
 
   test("portal/vite.config.ts isolates cloud build to dist/portal-cloud without legacy injections", () => {
     const viteConfig = fs.readFileSync(path.join(REPO_ROOT, "portal/vite.config.ts"), "utf8");

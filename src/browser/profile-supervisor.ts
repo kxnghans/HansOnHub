@@ -192,16 +192,19 @@ function getProfileLockPath(profileId: string, homeDir: string): string {
 }
 
 function normalizePathForCompare(targetPath: string, platform: NodeJS.Platform): string {
-  let resolved = path.resolve(targetPath);
-  try {
-    resolved = fs.realpathSync(resolved);
-  } catch {
-    // Non-existent path: normalize parent when possible so macOS /var -> /private/var resolves cleanly.
-    const parent = path.dirname(resolved);
+  const pathApi = platform === "win32" ? path.win32 : path.posix;
+  let resolved = pathApi.resolve(targetPath);
+  if (platform === process.platform) {
     try {
-      resolved = path.join(fs.realpathSync(parent), path.basename(resolved));
+      resolved = fs.realpathSync(resolved);
     } catch {
-      // Keep resolved path as-is.
+      // Non-existent path: normalize parent when possible so macOS /var -> /private/var resolves cleanly.
+      const parent = pathApi.dirname(resolved);
+      try {
+        resolved = pathApi.join(fs.realpathSync(parent), pathApi.basename(resolved));
+      } catch {
+        // Keep resolved path as-is.
+      }
     }
   }
   const trimmed = resolved.replace(/[\\/]+$/, "");
@@ -394,36 +397,37 @@ export function getDefaultChromeUserDataDirs(options?: {
   env?: NodeJS.ProcessEnv;
 }): string[] {
   const platform = options?.platform ?? process.platform;
+  const pathApi = platform === "win32" ? path.win32 : path.posix;
   const home = options?.homeDir ?? os.homedir();
   const env = options?.env ?? process.env;
 
   if (platform === "darwin") {
-    const appSupport = path.join(home, "Library", "Application Support");
+    const appSupport = pathApi.join(home, "Library", "Application Support");
     return [
-      path.join(appSupport, "Google", "Chrome"),
-      path.join(appSupport, "Google", "Chrome Beta"),
-      path.join(appSupport, "Google", "Chrome Canary"),
-      path.join(appSupport, "Google", "Chrome Dev"),
-      path.join(appSupport, "Chromium"),
+      pathApi.join(appSupport, "Google", "Chrome"),
+      pathApi.join(appSupport, "Google", "Chrome Beta"),
+      pathApi.join(appSupport, "Google", "Chrome Canary"),
+      pathApi.join(appSupport, "Google", "Chrome Dev"),
+      pathApi.join(appSupport, "Chromium"),
     ];
   }
 
   if (platform === "win32") {
-    const localAppData = env.LOCALAPPDATA ?? path.join(home, "AppData", "Local");
+    const localAppData = env.LOCALAPPDATA ?? pathApi.join(home, "AppData", "Local");
     return [
-      path.join(localAppData, "Google", "Chrome", "User Data"),
-      path.join(localAppData, "Google", "Chrome Beta", "User Data"),
-      path.join(localAppData, "Google", "Chrome SxS", "User Data"),
-      path.join(localAppData, "Chromium", "User Data"),
+      pathApi.join(localAppData, "Google", "Chrome", "User Data"),
+      pathApi.join(localAppData, "Google", "Chrome Beta", "User Data"),
+      pathApi.join(localAppData, "Google", "Chrome SxS", "User Data"),
+      pathApi.join(localAppData, "Chromium", "User Data"),
     ];
   }
 
-  const xdgConfig = env.XDG_CONFIG_HOME?.trim() || path.join(home, ".config");
+  const xdgConfig = env.XDG_CONFIG_HOME?.trim() || pathApi.join(home, ".config");
   return [
-    path.join(xdgConfig, "google-chrome"),
-    path.join(xdgConfig, "google-chrome-beta"),
-    path.join(xdgConfig, "google-chrome-unstable"),
-    path.join(xdgConfig, "chromium"),
+    pathApi.join(xdgConfig, "google-chrome"),
+    pathApi.join(xdgConfig, "google-chrome-beta"),
+    pathApi.join(xdgConfig, "google-chrome-unstable"),
+    pathApi.join(xdgConfig, "chromium"),
   ];
 }
 

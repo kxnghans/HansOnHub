@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@source "./components";
 
 /*
  * Tailwind v4 semantic bridge mapped directly onto canonical CSS custom properties
