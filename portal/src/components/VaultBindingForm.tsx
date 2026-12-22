@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import { Select } from "@hansonhub/ui";
 import type { PortalAdapter, PortalProfile, PortalVaultKeySummary } from "../types";
 
 export function VaultBindingForm({
@@ -78,17 +79,17 @@ export function VaultBindingForm({
       </p>
       <label className="vault-copy">
         Binding type
-        <select className="select-input" value={kind} onChange={(e) => setKind(e.target.value as "secret" | "login")} disabled={saving}>
+        <Select className="select-input" value={kind} onChange={(e) => setKind(e.target.value as "secret" | "login")} disabled={saving}>
           <option value="secret">Secret (insert_secret)</option>
           <option value="login">Site login (sign_in)</option>
-        </select>
+        </Select>
       </label>
       <label className="vault-copy">
         Profile
-        <select className="select-input" value={profileId} onChange={(e) => setProfileId(e.target.value)} required disabled={saving}>
+        <Select className="select-input" value={profileId} onChange={(e) => setProfileId(e.target.value)} required disabled={saving}>
           <option value="">Choose a profile</option>
           {eligibleProfiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
-        </select>
+        </Select>
       </label>
       <label className="vault-copy">
         Site origin
@@ -111,10 +112,10 @@ export function VaultBindingForm({
       )}
       <label className="vault-copy">
         Scoped key
-        <select className="select-input" value={keyId} onChange={(e) => setKeyId(e.target.value)} required disabled={saving}>
+        <Select className="select-input" value={keyId} onChange={(e) => setKeyId(e.target.value)} required disabled={saving}>
           <option value="">Choose a key</option>
           {eligible.map((item) => <option key={idOf(item)} value={idOf(item)}>{item.key}{item.folder ? ` (${item.folder})` : ""}</option>)}
-        </select>
+        </Select>
       </label>
       <div className="row-actions">
         <button type="submit" className="btn-primary btn-sm" disabled={saving}>

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { CLI_VERSION, formatHelp, parseCliArgs } from "../../../src/cli/args";
+import { CLI_COMMAND_SPECS, CLI_VERSION, formatHelp, parseCliArgs } from "../../../src/cli/args";
 import { HansonError } from "../../../src/contracts/schemas";
 
 describe("parseCliArgs", () => {
@@ -355,6 +355,21 @@ describe("parseCliArgs", () => {
     expect(formatHelp()).toContain("hansonhub pause");
     expect(formatHelp()).toContain("hansonhub profile attach");
     expect(formatHelp()).toContain("hansonhub profile clear-cookies");
+  });
+
+  test("keeps CLI_COMMAND_SPECS unique and synchronized with formatHelp output", () => {
+    const ids = CLI_COMMAND_SPECS.map((spec) => spec.id);
+    expect(new Set(ids).size).toBe(ids.length);
+
+    const help = formatHelp();
+    for (const spec of CLI_COMMAND_SPECS) {
+      expect(spec.usage.startsWith("hansonhub ")).toBe(true);
+      if ("includeInHelp" in spec && spec.includeInHelp === false) {
+        continue;
+      }
+      const renderedUsage = "helpUsage" in spec ? spec.helpUsage : spec.usage;
+      expect(help).toContain(renderedUsage);
+    }
   });
 
   test("parses token rotate, BYO tunnels, profile attach/clear-cookies, and pause commands", () => {

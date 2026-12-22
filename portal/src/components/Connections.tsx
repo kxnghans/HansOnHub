@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Navigate, PortalClient, PortalNode, PortalProfile, PortalUpdateSummary } from "../types";
 import { clientOverrideIsSet, type ClientOverrideKey, clientOverridesFor, deviceOverrides, deviceStatus, locationOf } from "../utils/access";
 import type { useRestoreAction } from "./useRestoreAction";
@@ -75,6 +75,37 @@ function Connection({
 }: Props & { node: PortalNode }) {
   const { states, failed, feedback, reset, setClientOverride, canEditClient } = actions;
   const [review, setReview] = useState<{ client: PortalClient; key: ClientOverrideKey; enabled: boolean; revision: number } | null>(null);
+  const [reviewModalOpen, setReviewModalOpen] = useState(false);
+  const reviewTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (reviewTimerRef.current !== null) {
+        window.clearTimeout(reviewTimerRef.current);
+      }
+    };
+  }, []);
+
+  const cancelReview = () => {
+    if (reviewTimerRef.current !== null) {
+      window.clearTimeout(reviewTimerRef.current);
+      reviewTimerRef.current = null;
+    }
+    setReviewModalOpen(false);
+    setReview(null);
+  };
+
+  const scheduleReview = (next: { client: PortalClient; key: ClientOverrideKey; enabled: boolean; revision: number }) => {
+    setReview(next);
+    setReviewModalOpen(false);
+    if (reviewTimerRef.current !== null) {
+      window.clearTimeout(reviewTimerRef.current);
+    }
+    reviewTimerRef.current = window.setTimeout(() => {
+      reviewTimerRef.current = null;
+      setReviewModalOpen(true);
+    }, 220);
+  };
   const state = states[node.id];
   const error =
     failed === node.id ? "Couldn't verify controls. Refresh and check the current overrides." : "";
@@ -148,7 +179,9 @@ function Connection({
         {client && <div className="line-row"><span>Connection</span><span>{locationOf(node.transport)}</span></div>}
         {client && state && (Object.keys(CLIENT_SETTING_OPTIONS) as ClientOverrideKey[]).map((key) => {
           const setting = CLIENT_SETTING_OPTIONS[key];
-          const restrictive = clientOverrideIsSet(state.controls, client.id, key) === setting.restrictiveSet;
+          const pendingMatch = review && review.client.id === client.id && review.key === key ? review : null;
+          const isSet = pendingMatch ? pendingMatch.enabled : clientOverrideIsSet(state.controls, client.id, key);
+          const restrictive = isSet === setting.restrictiveSet;
           return (
             <div className="line-row" key={key}>
               <span>{setting.label}</span>
@@ -158,7 +191,7 @@ function Connection({
                 size="sm"
                 value={restrictive ? "restricted" : "permissive"}
                 disabled={busy || Boolean(feedback) || !canEditClient || node.status === "revoked" || (key === "disabled" && paused)}
-                onChange={(next) => setReview({ client, key, enabled: (next === "restricted") === setting.restrictiveSet, revision: state.revision })}
+                onChange={(next) => scheduleReview({ client, key, enabled: (next === "restricted") === setting.restrictiveSet, revision: state.revision })}
                 options={[
                   { value: "restricted", label: setting.restricted, tone: "deny" },
                   { value: "permissive", label: setting.permissive, tone: "accent" },
@@ -167,20 +200,20 @@ function Connection({
             </div>
           );
         })}
-        {review && review.client.id === client?.id && (() => {
+        {review && reviewModalOpen && review.client.id === client?.id && (() => {
           const setting = CLIENT_SETTING_OPTIONS[review.key];
           const value = review.enabled === setting.restrictiveSet ? setting.restricted : setting.permissive;
           return (
-            <PortalModal icon="shield" open title="Review client change" onClose={() => { if (!feedback) setReview(null); }}>
+            <PortalModal icon="shield" open title="Review client change" onClose={() => { if (!feedback) cancelReview(); }}>
               <div className="modal-body">
                 <p><strong>{review.client.name}</strong> on {node.name}: {setting.label} → {value}.</p>
                 <p>Global, device, profile, and site restrictions still apply.</p>
                 {error && <p role="alert">{error}</p>}
                 <div className="row-actions">
-                  <button type="button" className="btn-secondary" disabled={Boolean(feedback)} onClick={() => setReview(null)}>Cancel</button>
+                  <button type="button" className="btn-secondary" disabled={Boolean(feedback)} onClick={cancelReview}>Cancel</button>
                   <button type="button" className="btn-primary" disabled={Boolean(feedback) || state?.revision !== review.revision} onClick={() => {
                     void setClientOverride(node.id, review.client.id, review.revision, review.key, review.enabled)
-                      .then((saved) => { if (saved) setReview(null); });
+                      .then((saved) => { if (saved) cancelReview(); });
                   }}>Apply change</button>
                 </div>
               </div>

@@ -1,0 +1,765 @@
+import {
+  evaluatePolicyCascade,
+  isSsrfBlockedHostname,
+  matchesPolicyOrigin,
+  parseCanonicalOrigin,
+  type ActionCategory,
+  type ActionRuleMap,
+  type PermissionTier,
+  type PolicyCascadeLevel,
+} from "@hansonhub/contracts";
+import { buildPolicyExplanation } from "./explain";
+import { resolvePolicyControls } from "./resolve";
+import type {
+  ControlProvenanceMap,
+  PolicyEvaluationInput,
+  PolicyEvaluationResult,
+  PolicyReasonCode,
+  PolicySiblingConflict,
+  PolicySiteGrant,
+  PolicyTemporaryGrant,
+  PolicyWinningScope,
+} from "./types";
+
+const HARD_BLOCKED_CATEGORIES: ReadonlySet<ActionCategory> = new Set([
+  "password_change",
+  "account_delete",
+]);
+
+function classifyOriginError(raw: string): PolicyReasonCode {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return "INVALID_URL";
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return "UNSUPPORTED_SCHEME";
+    }
+    if (parsed.username || parsed.password) {
+      return "URL_CREDENTIALS_NOT_ALLOWED";
+    }
+    if (isSsrfBlockedHostname(parsed.hostname, { allowLoopback: false })) {
+      return "SSRF_BLOCKED";
+    }
+    return "INVALID_URL";
+  } catch {
+    return "INVALID_URL";
+  }
+}
+
+function isTimestampExpired(expiresAt: string | null | undefined, nowIso: string | undefined): boolean {
+  if (!expiresAt) {
+    return false;
+  }
+  if (!nowIso) {
+    return false;
+  }
+  const expiresMs = Date.parse(expiresAt);
+  const nowMs = Date.parse(nowIso);
+  if (!Number.isFinite(expiresMs) || !Number.isFinite(nowMs)) {
+    return true;
+  }
+  return nowMs >= expiresMs;
+}
+
+function isSiteGrantActive(
+  grant: PolicySiteGrant | null | undefined,
+  nowIso: string | undefined,
+): grant is PolicySiteGrant {
+  if (!grant) {
+    return false;
+  }
+  if (grant.revokedAt) {
+    return false;
+  }
+  return !isTimestampExpired(grant.expiresAt, nowIso);
+}
+
+function findActiveTemporaryGrant(params: {
+  grants: readonly PolicyTemporaryGrant[] | undefined;
+  clientId: string;
+  profileId: string;
+  origin: string;
+  action: ActionCategory;
+  nowIso: string | undefined;
+}): PolicyTemporaryGrant | null {
+  const { grants, clientId, profileId, origin, action, nowIso } = params;
+  if (!grants || grants.length === 0) {
+    return null;
+  }
+
+  for (const grant of grants) {
+    if (grant.clientId !== clientId || grant.profileId !== profileId) {
+      continue;
+    }
+    if (grant.remaining !== undefined && grant.remaining <= 0) {
+      continue;
+    }
+    if (isTimestampExpired(grant.expiresAt, nowIso)) {
+      continue;
+    }
+    if (grant.origin && !matchesPolicyOrigin(grant.origin, origin)) {
+      continue;
+    }
+    if (grant.categories && grant.categories.length > 0 && !grant.categories.includes(action)) {
+      continue;
+    }
+    return grant;
+  }
+
+  return null;
+}
+
+function mapCascadeLevelToScope(level: PolicyCascadeLevel | null): PolicyWinningScope {
+  switch (level) {
+    case "global_org":
+      return "global";
+    case "node":
+      return "device";
+    case "profile":
+      return "profile";
+    case "origin":
+    case "action":
+      return "site";
+    default:
+      return "cascade";
+  }
+}
+
+function makeDecision(params: {
+  allowed: boolean;
+  requiresApproval: boolean;
+  tier: PermissionTier;
+  reasonCode: PolicyReasonCode;
+  winningScope: PolicyWinningScope;
+  action: ActionCategory;
+  origin: string | null;
+  policyId?: string | null;
+  conflict?: PolicySiblingConflict | null;
+  provenance: ControlProvenanceMap;
+}): PolicyEvaluationResult {
+  const conflict = params.conflict ?? null;
+  return {
+    allowed: params.allowed,
+    requiresApproval: params.requiresApproval,
+    tier: params.tier,
+    reasonCode: params.reasonCode,
+    winningScope: params.winningScope,
+    explanation: buildPolicyExplanation({
+      reasonCode: params.reasonCode,
+      winningScope: params.winningScope,
+      action: params.action,
+      conflict,
+    }),
+    policyId: params.policyId ?? null,
+    origin: params.origin,
+    action: params.action,
+    conflict,
+    provenance: params.provenance,
+  };
+}
+
+function resolveEffectiveSiteTier(params: {
+  policy: PolicySiteGrant;
+  category: ActionCategory;
+  globalDefaults: ActionRuleMap;
+  cascadeTier: PermissionTier | null;
+}): PermissionTier {
+  const { policy, category, globalDefaults, cascadeTier } = params;
+
+  const explicit = policy.actionRules?.[category];
+  if (explicit) {
+    // Non-escalation invariant: global defaults can still restrict, never loosen.
+    const globalRule = globalDefaults[category];
+    if (globalRule === "block") {
+      return "block";
+    }
+    if (globalRule === "ask" && explicit === "auto") {
+      return "ask";
+    }
+    return explicit;
+  }
+
+  let tier: PermissionTier =
+    category === "wait" || category === "scroll"
+      ? (globalDefaults[category] ?? "auto")
+      : policy.interactMode === "allow"
+        ? "auto"
+        : policy.interactMode === "approve"
+          ? "ask"
+          : "block";
+
+  if (cascadeTier) {
+    tier = cascadeTier;
+  }
+
+  const globalTier = globalDefaults[category];
+  if (globalTier === "block") {
+    return "block";
+  }
+  if (globalTier === "ask" && tier === "auto") {
+    return "ask";
+  }
+
+  // Agent-granted site policies cannot escalate mutating actions to unattended `auto`.
+  if (policy.grantedBy === "agent" && tier === "auto" && category !== "wait" && category !== "scroll") {
+    return "ask";
+  }
+
+  return tier;
+}
+
+/**
+ * Pure, deterministic policy evaluator for HansOnHub.
+ *
+ * Enforces:
+ * - SSRF & canonical origin validation
+ * - Global pause & revoked/disabled client guards
+ * - Hard-blocked `password_change` / `account_delete` categories (never overridable)
+ * - Locked higher-level `Block` precedence in cascade rules
+ * - `Protected` profile lock (no opt-out fallback)
+ * - `Global -> Device -> Profile -> Site / Client` inheritance with restrictive sibling conflict resolution
+ * - Time-bounded temporary grants (non-escalating against locks/blocks/disabled controls)
+ * - Plain-language explanations on every result
+ */
+export function evaluatePolicy(input: PolicyEvaluationInput): PolicyEvaluationResult {
+  const { action, target, controls, now } = input;
+  const globalDefaults = input.defaultActionRules ?? {
+    read: "auto",
+    wait: "auto",
+    scroll: "auto",
+    password_change: "block",
+    account_delete: "block",
+  };
+
+  let normalizedOrigin: string | null = null;
+  try {
+    normalizedOrigin = parseCanonicalOrigin(target.origin, {
+      allowLoopback: input.allowLoopback ?? false,
+    });
+  } catch {
+    normalizedOrigin = null;
+  }
+
+  const resolvedState = resolvePolicyControls(controls, {
+    profileId: target.profileId,
+    origin: normalizedOrigin ?? target.origin,
+    clientId: target.clientId,
+  });
+  const { controls: resolved, provenance } = resolvedState;
+
+  if (!normalizedOrigin) {
+    return makeDecision({
+      allowed: false,
+      requiresApproval: false,
+      tier: "block",
+      reasonCode: classifyOriginError(target.origin),
+      winningScope: "system",
+      action,
+      origin: null,
+      provenance,
+    });
+  }
+
+  if (input.globalPaused === true) {
+    return makeDecision({
+      allowed: false,
+      requiresApproval: false,
+      tier: "block",
+      reasonCode: "NODES_PAUSED",
+      winningScope: "global",
+      action,
+      origin: normalizedOrigin,
+      provenance,
+    });
+  }
+
+  if (input.clientRevoked === true) {
+    return makeDecision({
+      allowed: false,
+      requiresApproval: false,
+      tier: "block",
+      reasonCode: "CLIENT_REVOKED",
+      winningScope: "client",
+      action,
+      origin: normalizedOrigin,
+      provenance,
+    });
+  }
+
+  if (controls.clients?.[target.clientId]?.disabled === true) {
+    return makeDecision({
+      allowed: false,
+      requiresApproval: false,
+      tier: "block",
+      reasonCode: "CLIENT_DISABLED",
+      winningScope: "client",
+      action,
+      origin: normalizedOrigin,
+      provenance,
+    });
+  }
+
+  // Hard-blocked categories are permanently denied regardless of overrides or grants.
+  if (HARD_BLOCKED_CATEGORIES.has(action)) {
+    return makeDecision({
+      allowed: false,
+      requiresApproval: false,
+      tier: "block",
+      reasonCode: "HARD_BLOCKED",
+      winningScope: "system",
+      action,
+      origin: normalizedOrigin,
+      provenance,
+    });
+  }
+
+  const cascadeRules = input.cascadeRules ?? [];
+  const readCascade =
+    cascadeRules.length > 0
+      ? evaluatePolicyCascade(cascadeRules, {
+          nodeId: input.nodeId ?? null,
+          profileId: target.profileId,
+          origin: normalizedOrigin,
+          actionCategory: "read",
+        })
+      : null;
+
+  if (readCascade?.lockedByRuleId !== null && readCascade?.tier === "block") {
+    return makeDecision({
+      allowed: false,
+      requiresApproval: false,
+      tier: "block",
+      reasonCode: "CASCADE_LOCKED_BLOCK",
+      winningScope: mapCascadeLevelToScope(readCascade.lockedByLevel),
+      action,
+      origin: normalizedOrigin,
+      policyId: readCascade.lockedByRuleId,
+      provenance,
+    });
+  }
+
+  const actionCascade =
+    cascadeRules.length > 0
+      ? evaluatePolicyCascade(cascadeRules, {
+          nodeId: input.nodeId ?? null,
+          profileId: target.profileId,
+          origin: normalizedOrigin,
+          actionCategory: action,
+        })
+      : null;
+
+  if (actionCascade?.lockedByRuleId !== null && actionCascade?.tier === "block") {
+    return makeDecision({
+      allowed: false,
+      requiresApproval: false,
+      tier: "block",
+      reasonCode: "CASCADE_LOCKED_BLOCK",
+      winningScope: mapCascadeLevelToScope(actionCascade.lockedByLevel),
+      action,
+      origin: normalizedOrigin,
+      policyId: actionCascade.lockedByRuleId,
+      provenance,
+    });
+  }
+
+  // Check Read toggle across inherited controls (with restrictive sibling conflict resolution).
+  if (!resolved.read) {
+    return makeDecision({
+      allowed: false,
+      requiresApproval: false,
+      tier: "block",
+      reasonCode: "READ_DISABLED",
+      winningScope: provenance.read.sourceScope,
+      action,
+      origin: normalizedOrigin,
+      conflict: provenance.read.conflict,
+      provenance,
+    });
+  }
+
+  const activeSitePolicy = isSiteGrantActive(input.sitePolicy, now) ? input.sitePolicy : null;
+
+  if (activeSitePolicy && (!activeSitePolicy.readAllowed || activeSitePolicy.actionRules?.read === "block")) {
+    return makeDecision({
+      allowed: false,
+      requiresApproval: false,
+      tier: "block",
+      reasonCode: "READ_NOT_ALLOWED",
+      winningScope: "site_policy",
+      action,
+      origin: normalizedOrigin,
+      policyId: activeSitePolicy.id ?? null,
+      provenance,
+    });
+  }
+
+  if (!activeSitePolicy) {
+    if (input.profileProtected === true) {
+      return makeDecision({
+        allowed: false,
+        requiresApproval: false,
+        tier: "block",
+        reasonCode: "PROFILE_PROTECTED",
+        winningScope: "profile",
+        action,
+        origin: normalizedOrigin,
+        provenance,
+      });
+    }
+
+    if (resolved.strictMode) {
+      return makeDecision({
+        allowed: false,
+        requiresApproval: false,
+        tier: "block",
+        reasonCode: "ORIGIN_NOT_ALLOWED",
+        winningScope: provenance.strictMode.sourceScope,
+        action,
+        origin: normalizedOrigin,
+        conflict: provenance.strictMode.conflict,
+        provenance,
+      });
+    }
+  }
+
+  if (action === "read") {
+    if (globalDefaults.read === "block" || actionCascade?.tier === "block") {
+      return makeDecision({
+        allowed: false,
+        requiresApproval: false,
+        tier: "block",
+        reasonCode: "READ_NOT_ALLOWED",
+        winningScope: actionCascade?.tier === "block" ? mapCascadeLevelToScope(actionCascade.effectiveLevel) : "global",
+        action,
+        origin: normalizedOrigin,
+        policyId: actionCascade?.matchedRuleId ?? activeSitePolicy?.id ?? null,
+        provenance,
+      });
+    }
+    return makeDecision({
+      allowed: true,
+      requiresApproval: false,
+      tier: "auto",
+      reasonCode: activeSitePolicy ? "ALLOWED" : "OPT_OUT_READ_ALLOW",
+      winningScope: activeSitePolicy ? "site_policy" : provenance.strictMode.sourceScope,
+      action,
+      origin: normalizedOrigin,
+      policyId: activeSitePolicy?.id ?? null,
+      provenance,
+    });
+  }
+
+  if (action === "screenshot") {
+    if (activeSitePolicy?.actionRules?.screenshot === "block") {
+      return makeDecision({
+        allowed: false,
+        requiresApproval: false,
+        tier: "block",
+        reasonCode: "SCREENSHOT_BLOCKED",
+        winningScope: "site_policy",
+        action,
+        origin: normalizedOrigin,
+        policyId: activeSitePolicy.id ?? null,
+        provenance,
+      });
+    }
+    if (actionCascade?.tier === "block") {
+      return makeDecision({
+        allowed: false,
+        requiresApproval: false,
+        tier: "block",
+        reasonCode: "SCREENSHOT_BLOCKED",
+        winningScope: mapCascadeLevelToScope(actionCascade.effectiveLevel),
+        action,
+        origin: normalizedOrigin,
+        policyId: actionCascade.matchedRuleId,
+        provenance,
+      });
+    }
+    return makeDecision({
+      allowed: true,
+      requiresApproval: false,
+      tier: "auto",
+      reasonCode: "ALLOWED",
+      winningScope: activeSitePolicy ? "site_policy" : provenance.read.sourceScope,
+      action,
+      origin: normalizedOrigin,
+      policyId: activeSitePolicy?.id ?? null,
+      provenance,
+    });
+  }
+
+  if (action === "wait" || action === "scroll") {
+    if (
+      activeSitePolicy?.actionRules?.[action] === "block" ||
+      globalDefaults[action] === "block" ||
+      actionCascade?.tier === "block"
+    ) {
+      return makeDecision({
+        allowed: false,
+        requiresApproval: false,
+        tier: "block",
+        reasonCode: "ACTION_BLOCKED",
+        winningScope:
+          activeSitePolicy?.actionRules?.[action] === "block"
+            ? "site_policy"
+            : actionCascade?.tier === "block"
+              ? mapCascadeLevelToScope(actionCascade.effectiveLevel)
+              : "global",
+        action,
+        origin: normalizedOrigin,
+        policyId: actionCascade?.matchedRuleId ?? activeSitePolicy?.id ?? null,
+        provenance,
+      });
+    }
+    return makeDecision({
+      allowed: true,
+      requiresApproval: false,
+      tier: "auto",
+      reasonCode: "ALLOWED",
+      winningScope: activeSitePolicy ? "site_policy" : provenance.read.sourceScope,
+      action,
+      origin: normalizedOrigin,
+      policyId: activeSitePolicy?.id ?? null,
+      provenance,
+    });
+  }
+
+  // Write=Off outranks site policies and temporary grants for mutating actions.
+  if (action !== "download" && !resolved.write) {
+    return makeDecision({
+      allowed: false,
+      requiresApproval: false,
+      tier: "block",
+      reasonCode: "WRITE_DISABLED",
+      winningScope: provenance.write.sourceScope,
+      action,
+      origin: normalizedOrigin,
+      policyId: activeSitePolicy?.id ?? null,
+      conflict: provenance.write.conflict,
+      provenance,
+    });
+  }
+
+  if (globalDefaults[action] === "block") {
+    return makeDecision({
+      allowed: false,
+      requiresApproval: false,
+      tier: "block",
+      reasonCode: "ACTION_BLOCKED",
+      winningScope: "global",
+      action,
+      origin: normalizedOrigin,
+      policyId: activeSitePolicy?.id ?? null,
+      provenance,
+    });
+  }
+
+  const activeTempGrant = findActiveTemporaryGrant({
+    grants: input.temporaryGrants,
+    clientId: target.clientId,
+    profileId: target.profileId,
+    origin: normalizedOrigin,
+    action,
+    nowIso: now,
+  });
+
+  if (activeSitePolicy) {
+    const tier = resolveEffectiveSiteTier({
+      policy: activeSitePolicy,
+      category: action,
+      globalDefaults,
+      cascadeTier: actionCascade?.tier ?? null,
+    });
+
+    if (tier === "block") {
+      return makeDecision({
+        allowed: false,
+        requiresApproval: false,
+        tier: "block",
+        reasonCode: "INTERACTION_DENIED",
+        winningScope: "site_policy",
+        action,
+        origin: normalizedOrigin,
+        policyId: activeSitePolicy.id ?? null,
+        provenance,
+      });
+    }
+
+    if (tier === "auto") {
+      return makeDecision({
+        allowed: true,
+        requiresApproval: false,
+        tier: "auto",
+        reasonCode: "ALLOWED",
+        winningScope: "site_policy",
+        action,
+        origin: normalizedOrigin,
+        policyId: activeSitePolicy.id ?? null,
+        provenance,
+      });
+    }
+
+    if (activeTempGrant) {
+      return makeDecision({
+        allowed: true,
+        requiresApproval: false,
+        tier: "auto",
+        reasonCode: "TEMPORARY_GRANT_ALLOWED",
+        winningScope: "temporary_grant",
+        action,
+        origin: normalizedOrigin,
+        policyId: activeTempGrant.id,
+        provenance,
+      });
+    }
+
+    return makeDecision({
+      allowed: false,
+      requiresApproval: true,
+      tier: "ask",
+      reasonCode: "APPROVAL_REQUIRED",
+      winningScope: "site_policy",
+      action,
+      origin: normalizedOrigin,
+      policyId: activeSitePolicy.id ?? null,
+      provenance,
+    });
+  }
+
+  // Opt-out mode without an explicit site policy: apply resolved inherited controls.
+  if (actionCascade?.tier === "block") {
+    return makeDecision({
+      allowed: false,
+      requiresApproval: false,
+      tier: "block",
+      reasonCode: "ACTION_BLOCKED",
+      winningScope: mapCascadeLevelToScope(actionCascade.effectiveLevel),
+      action,
+      origin: normalizedOrigin,
+      policyId: actionCascade.matchedRuleId,
+      provenance,
+    });
+  }
+
+  if (action === "upload" || action === "download") {
+    if (resolved.files) {
+      return makeDecision({
+        allowed: true,
+        requiresApproval: false,
+        tier: "auto",
+        reasonCode: "ALLOWED",
+        winningScope: provenance.files.sourceScope,
+        action,
+        origin: normalizedOrigin,
+        conflict: provenance.files.conflict,
+        provenance,
+      });
+    }
+    if (activeTempGrant) {
+      return makeDecision({
+        allowed: true,
+        requiresApproval: false,
+        tier: "auto",
+        reasonCode: "TEMPORARY_GRANT_ALLOWED",
+        winningScope: "temporary_grant",
+        action,
+        origin: normalizedOrigin,
+        policyId: activeTempGrant.id,
+        provenance,
+      });
+    }
+    return makeDecision({
+      allowed: false,
+      requiresApproval: false,
+      tier: "block",
+      reasonCode: "FILES_DISABLED",
+      winningScope: provenance.files.sourceScope,
+      action,
+      origin: normalizedOrigin,
+      conflict: provenance.files.conflict,
+      provenance,
+    });
+  }
+
+  if (action === "submit") {
+    if (resolved.submitAndDelete) {
+      return makeDecision({
+        allowed: true,
+        requiresApproval: false,
+        tier: "auto",
+        reasonCode: "ALLOWED",
+        winningScope: provenance.submitAndDelete.sourceScope,
+        action,
+        origin: normalizedOrigin,
+        conflict: provenance.submitAndDelete.conflict,
+        provenance,
+      });
+    }
+    if (activeTempGrant) {
+      return makeDecision({
+        allowed: true,
+        requiresApproval: false,
+        tier: "auto",
+        reasonCode: "TEMPORARY_GRANT_ALLOWED",
+        winningScope: "temporary_grant",
+        action,
+        origin: normalizedOrigin,
+        policyId: activeTempGrant.id,
+        provenance,
+      });
+    }
+    return makeDecision({
+      allowed: false,
+      requiresApproval: true,
+      tier: "ask",
+      reasonCode: "APPROVAL_REQUIRED",
+      winningScope: provenance.submitAndDelete.sourceScope,
+      action,
+      origin: normalizedOrigin,
+      conflict: provenance.submitAndDelete.conflict,
+      provenance,
+    });
+  }
+
+  if (globalDefaults[action] === "ask" || actionCascade?.tier === "ask") {
+    if (activeTempGrant) {
+      return makeDecision({
+        allowed: true,
+        requiresApproval: false,
+        tier: "auto",
+        reasonCode: "TEMPORARY_GRANT_ALLOWED",
+        winningScope: "temporary_grant",
+        action,
+        origin: normalizedOrigin,
+        policyId: activeTempGrant.id,
+        provenance,
+      });
+    }
+    return makeDecision({
+      allowed: false,
+      requiresApproval: true,
+      tier: "ask",
+      reasonCode: "APPROVAL_REQUIRED",
+      winningScope: actionCascade?.tier === "ask" ? mapCascadeLevelToScope(actionCascade.effectiveLevel) : "global",
+      action,
+      origin: normalizedOrigin,
+      policyId: actionCascade?.matchedRuleId ?? null,
+      provenance,
+    });
+  }
+
+  return makeDecision({
+    allowed: true,
+    requiresApproval: false,
+    tier: "auto",
+    reasonCode: "ALLOWED",
+    winningScope: provenance.write.sourceScope,
+    action,
+    origin: normalizedOrigin,
+    conflict: provenance.write.conflict,
+    provenance,
+  });
+}

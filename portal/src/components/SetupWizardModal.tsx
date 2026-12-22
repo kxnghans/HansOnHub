@@ -4,6 +4,7 @@ import { verifiedRead } from "../utils/access";
 import { matchesPolicyOrigin } from "../utils/origin-scope";
 import { siteRules } from "../utils/site-policy";
 import { useState } from "react";
+import { Select } from "@hansonhub/ui";
 import { PortalModal } from "./Modals";
 import type { PortalAdapter, PortalSnapshot } from "../types";
 import { normalizeSiteOriginInput } from "../utils/workspace";
@@ -137,7 +138,7 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, onCopy, re
             {client && (
               <label className="field-group">
                 <span className="field-label">AI client</span>
-                <select
+                <Select
                   className="select-input"
                   value={clientKey(client)}
                   onChange={(e) => setClient(e.target.value)}
@@ -147,14 +148,14 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, onCopy, re
                       {c.name}
                     </option>
                   ))}
-                </select>
+                </Select>
               </label>
             )}
             {profile && (
               <>
                 <label className="field-group">
                   <span className="field-label">Profile</span>
-                  <select
+                  <Select
                     className="select-input"
                     value={profile.id}
                     onChange={(e) => setProfile(e.target.value)}
@@ -164,7 +165,7 @@ export function SetupWizardModal({ adapter, snapshot, close, connect, onCopy, re
                         {p.name}
                       </option>
                     ))}
-                  </select>
+                  </Select>
                 </label>
                 <label className="field-group">
                   <span className="field-label">Website</span>

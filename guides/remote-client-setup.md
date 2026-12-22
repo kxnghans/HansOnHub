@@ -1,24 +1,27 @@
 # Connect a remote AI client to HansOnHub
 
-No repository access is needed. Start with the published beta CLI on the machine that owns the browser profile:
+You do not need a source checkout to connect a remote MCP client. Start with the published CLI on the device that owns your browser profiles:
 
 ```bash
 npx @hansonhub/cli@beta login
 npx @hansonhub/cli@beta up
 ```
 
-Open the [Control Portal](https://hansonhub.dev/portal/) to verify the device is online. These examples all configure the public HansOnHub Relay at `https://relay.hansonhub.dev/mcp`. A client running elsewhere cannot use your PC's loopback URL. This is the server URL, not the authorization screen or Executor’s own MCP endpoint.
+Open the [Control Portal](https://hansonhub.dev/portal/) to confirm your device is online. The examples below point your client at the public HansOn Relay endpoint, `https://relay.hansonhub.dev/mcp` (remote clients cannot reach your local `127.0.0.1:4321` address directly).
 
 ## Choose your client
 
 | Client | Setup | Finish the connection |
 | --- | --- | --- |
-| Cursor | [Open MCP installer](https://cursor.com/install-mcp?config=eyJ1cmwiOiJodHRwczovL3JlbGF5LmhhbnNvbmh1Yi5kZXYvbWNwIn0%3D&name=hansonhub) or add the JSON below to your personal MCP config. | Review the install prompt. Connect through Cursor's MCP settings and approve the HansOnHub sign-in in your browser. |
-| Claude Code | Run `claude mcp add --transport http hansonhub https://relay.hansonhub.dev/mcp` in the project that should have access. Add `--scope user` if you explicitly want it across your projects. | In Claude Code, open `/mcp`, select **hansonhub**, and authenticate. [Claude Code MCP docs](https://code.claude.com/docs/en/mcp). |
-| T3 Code | In **Settings → Tools**, add an MCP server named **hansonhub** with the URL above. Use project-only scope where possible. See [T3 Code's MCP setup](https://t3.codes/docs/tools). | Sign in for that server when T3 Code prompts. Check that your selected agent supports URL servers or use T3 Code’s MCP gateway where required by that agent. |
-| Executor | In **Apps → Add app → From an MCP server**, import the URL above as **HansOnHub**. [Executor import docs](https://executor.sh/docs/apps/add). | Use the imported app’s account connection and complete the browser consent. This is a supported import path, not a claim that a public HansOnHub listing is available. |
+| Claude Code | Run `claude mcp add --transport http hansonhub https://relay.hansonhub.dev/mcp` in the project that should have access (add `--scope user` to share across projects). | Run `/mcp`, pick **hansonhub**, and approve sign-in in your browser. [Claude Code MCP docs](https://code.claude.com/docs/en/mcp). |
+| Cursor | [Open MCP installer](https://cursor.com/install-mcp?config=eyJ1cmwiOiJodHRwczovL3JlbGF5LmhhbnNvbmh1Yi5kZXYvbWNwIn0%3D&name=hansonhub) or add the JSON snippet below to your MCP config. | Review the prompt, connect from Cursor's MCP settings, and complete HansOnHub sign-in in your browser. |
+| T3 Code | In **Settings > Tools**, add an MCP server named **hansonhub** with `https://relay.hansonhub.dev/mcp` (use project scope when possible). [T3 Code MCP docs](https://t3.codes/docs/tools). | Sign in when prompted. Verify that your active agent supports remote HTTP MCP servers or routes through T3 Code's MCP gateway. |
+| Codex | Add `[mcp_servers.hansonhub]` with `url = "https://relay.hansonhub.dev/mcp"` to your Codex config. | Authenticate when Codex connects to the server and select your device on the consent screen. |
+| Executor | In **Apps > Add app > From an MCP server**, import `https://relay.hansonhub.dev/mcp` as **HansOnHub**. [Executor import docs](https://executor.sh/docs/apps/add). | Connect the imported app's account and complete browser consent. |
 
-Cursor manual fallback (merge only the `hansonhub` entry into your existing MCP configuration):
+Any other OAuth 2.1 MCP client works the same way: point it at `https://relay.hansonhub.dev/mcp` and complete consent on `https://hansonhub.dev/portal/oauth`.
+
+Generic MCP JSON config (merge only the `hansonhub` entry into your existing file):
 
 ```json
 {
@@ -30,12 +33,14 @@ Cursor manual fallback (merge only the `hansonhub` entry into your existing MCP 
 }
 ```
 
-The Cursor installer URL encodes only that public server URL. Install adds configuration; it does not sign you in, assign a device, or grant profile/site permissions. Never paste a daemon bearer, pairing secret, callback URL, or credential into a shared link or issue.
+The Cursor installer link encodes only the public relay URL. Installing config adds the server entry; it never signs you in, picks a device, or grants site permissions. Never paste a daemon bearer token, pairing secret, or credential into a shared link or issue.
 
-## Verify, then revoke
+## Verify and test revocation
 
-At the HansOnHub consent screen, check the site is `hansonhub.dev`, choose your intended device, and review before approving. Select one non-protected test profile, grant a public test site exact-origin read access, and verify a harmless read. Keep writes blocked during the test. In [Control Portal](https://hansonhub.dev/portal/) → **Account & Devices → Clients**, revoke the test client and check that its next call is denied without reconnecting it. Remove the test grant after verification.
+1. On the consent screen (`https://hansonhub.dev/portal/oauth`), verify the host is `hansonhub.dev`, choose your device, and approve.
+2. Select a non-protected browser profile and verify a harmless read on a test site.
+3. In the [Control Portal](https://hansonhub.dev/portal/) under **Account & Devices > Clients**, revoke the test client and confirm its next tool call is denied without reconnecting.
 
-Install syntax and link formatting are documented; working OAuth, a fresh read and revocation need proof for each target app/version before making a cross-client launch claim. A client that caches tools may need to re-list them or reconnect; hosted automatic catalog refresh is not a setup promise. The Relay’s experimental stateful MCP notification path is disabled by default. Only claim it for a verified client/version that receives `notifications/tools/list_changed` and re-lists successfully.
+Clients that cache MCP tool lists may require a refresh or reconnect after capability changes. The relay's experimental stateful `notifications/tools/list_changed` path is off by default.
 
 [Back to User Guide](README.md)

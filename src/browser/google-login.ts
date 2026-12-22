@@ -64,10 +64,10 @@ function googleStep(doc: Document, args: { email: string; submit?: Step; passwor
 }
 
 export async function signInGoogle(page: Page, email: string, verifyOnly: boolean,
-  read: () => Promise<string | undefined>) {
+  read: () => Promise<string | undefined>, options?: { skipNavigate?: boolean }) {
   const attempted = new Set<Step>();
   try {
-    if (!verifyOnly) {
+    if (!verifyOnly && !options?.skipNavigate) {
       await page.goto("https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fmyaccount.google.com%2F",
         { waitUntil: "domcontentloaded", timeout: 25000 });
     }

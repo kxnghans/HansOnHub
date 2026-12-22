@@ -49,7 +49,7 @@ export function McpConnectBox({ endpoint, onCopy, compact = false }: McpConnectB
       </div>
 
       {tab === "json" ? (
-        <div className="code-well mcp-syntax-well">
+        <div key="json" className="code-well mcp-connect-well mcp-syntax-well portal-swap-in">
           <pre aria-label="Standard MCP JSON configuration">
             <code>
               <span className="tok-punct">{"{"}</span>
@@ -83,7 +83,7 @@ export function McpConnectBox({ endpoint, onCopy, compact = false }: McpConnectB
           </div>
         </div>
       ) : (
-        <div className="code-well mcp-prompt-well">
+        <div key="prompt" className="code-well mcp-connect-well mcp-prompt-well portal-swap-in">
           <p className="mcp-prompt-text">{agentPrompt}</p>
           <div className="code-well-actions">
             <button

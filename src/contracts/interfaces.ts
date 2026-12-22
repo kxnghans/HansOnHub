@@ -294,7 +294,7 @@ export interface IBrowserRuntime {
   ): Promise<TakeoverFrameSnapshot | null | void>;
   stopTakeoverStream?(profileId: string): Promise<void>;
   hasActiveTakeover?(): boolean;
-  resumeProfile?(profileId: string, pending: string|null, origin?: string): Promise<void>;
+  resumeProfile?(profileId: string, pending: string|null, origin?: string, options?: { force?: boolean }): Promise<void>;
   discoverBrowser(): Promise<DiscoveredBrowser | null>;
   launchProfile(profileId: string, options?: LaunchProfileOptions): Promise<BrowserRuntimeState>;
   attachProfile(profileId: string): Promise<BrowserRuntimeState | null>;

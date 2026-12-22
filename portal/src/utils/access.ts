@@ -25,18 +25,21 @@ export function deviceStatus(node: PortalNode, paused = false) {
   return paused || node.status === "paused" ? "Paused" : node.status === "online" ? "Online" : "Offline";
 }
 export function deviceOverrides(c: Controls) {
+  const node = c.node ?? {};
   const parent = resolveControls({ ...c, node: {}, profiles: {} }) as unknown as Record<string, unknown>;
-  const nodeRec = c.node as unknown as Record<string, unknown>;
-  return (Object.keys(c.node) as (keyof Controls["node"])[])
+  const nodeRec = node as unknown as Record<string, unknown>;
+  return (Object.keys(node) as (keyof Controls["node"])[])
     .filter((k) => k in parent && nodeRec[k] !== parent[k])
     .map((key) => ({ key, value: nodeRec[key], parent: parent[key] }));
 }
 export function clientOverridesFor(c: Controls, id: string, now = Date.now()) {
+  const advanced = Array.isArray(c.advanced) ? c.advanced : [];
+  const grants = Array.isArray(c.grants) ? c.grants : [];
   return [
-    ...(c.advanced.includes(id) ? ["advanced"] : []),
+    ...(advanced.includes(id) ? ["advanced"] : []),
     ...(c.clients?.[id]?.disabled ? ["disabled"] : []),
     ...(c.clients?.[id]?.write === false ? ["write"] : []),
-    ...c.grants
+    ...grants
       .filter((g) => g.clientId === id && g.remaining > 0 && Date.parse(g.until) > now)
       .map((g) => "grant:" + g.profileId),
   ];

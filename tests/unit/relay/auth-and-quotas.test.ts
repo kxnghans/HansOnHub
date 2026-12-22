@@ -691,7 +691,7 @@ describe("tier-aware fair-use quotas in NodeRelayDO", () => {
     const serverSockets: FakeDurableSocket[] = [];
     const env = {} as RelayWorkerEnv;
 
-    // 1. Initial DO instance accepts a pro-tier /connect and persists `{ tier: "pro" }` attachment.
+    // 1. Initial DO instance accepts a pro-tier /connect and persists tier + generation attachment.
     const initialDO = new NodeRelayDO(state, env, {
       requestTimeoutMs: 400,
       createWebSocketPair(): RelayWebSocketPair {
@@ -715,7 +715,10 @@ describe("tier-aware fair-use quotas in NodeRelayDO", () => {
     );
     expect(connectRes.status).toBe(200);
     const hibernatedSocket = serverSockets[0]!;
-    expect(hibernatedSocket.deserializeAttachment()).toEqual({ tier: "pro" });
+    expect(hibernatedSocket.deserializeAttachment()).toEqual({
+      tier: "pro",
+      connectionGeneration: 1,
+    });
 
     // 2. Simulate DO hibernation wakeup: fresh NodeRelayDO with empty WeakMap and existing socket.
     const wokenDO = new NodeRelayDO(state, env, { requestTimeoutMs: 400 });

@@ -19,6 +19,7 @@ import {
   formatActionCategoryLabel,
   formatExpiry,
   formatHost,
+  formatRelativeTime,
   formatShortExpiry,
   formatTierLabel,
   getActiveHubClients,
@@ -282,6 +283,11 @@ export function ProfilePolicies({
                       <ClientBadge client={formatClientName(item.clientId)} size="xs" />
                     </div>
                     <div className="notif-card-top-meta">
+                      {item.createdAt && (
+                        <span className="notif-age" title={item.createdAt}>
+                          {formatRelativeTime(item.createdAt)}
+                        </span>
+                      )}
                       <span className="badge is-warn">{item.actionType.replaceAll("_", " ")}</span>
                       {expiry && <span className="muted-tag">{expiry}</span>}
                     </div>
@@ -339,6 +345,11 @@ export function ProfilePolicies({
                     </div>
                     <div className="notif-card-top-meta">
                       {renderInlineStatus(resolved?.state)}
+                      {item.createdAt && (
+                        <span className="notif-age" title={item.createdAt}>
+                          {formatRelativeTime(item.createdAt)}
+                        </span>
+                      )}
                       {item.actionCategory && (
                         <span className="badge is-warn">
                           {formatActionCategoryLabel(item.actionCategory)}

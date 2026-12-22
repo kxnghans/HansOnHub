@@ -1,0 +1,160 @@
+@import "tailwindcss";
+@source "./components";
+
+/*
+ * Tailwind v4 semantic bridge mapped directly onto canonical CSS custom properties
+ * in tokens.css. Zero duplicate palette values: dark/light/reduced-motion switching
+ * stays 100% single-source.
+ */
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-alt: var(--surface-alt);
+  --color-surface-elevated: var(--surface-elevated);
+  --color-surface-hover: var(--surface-hover);
+  --color-table-bg: var(--table-bg);
+  --color-table-line: var(--table-line);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-ink: var(--ink);
+  --color-ink-muted: var(--ink-muted);
+  --color-status-idle: var(--status-idle);
+  --color-accent: var(--accent);
+  --color-accent-ink: var(--accent-ink);
+  --color-accent-wash: var(--accent-wash);
+  --color-good: var(--good);
+  --color-good-wash: var(--good-wash);
+  --color-warm: var(--warm);
+  --color-warm-wash: var(--warm-wash);
+  --color-danger: var(--danger);
+  --color-danger-wash: var(--danger-wash);
+  --color-well: var(--well-bg);
+  --color-strip: var(--strip-bg);
+  --color-icon-bay: var(--icon-bay-bg);
+  --color-icon-bay-border: var(--icon-bay-border);
+  --color-header: var(--header-bg);
+  --color-drawer: var(--drawer-bg);
+  --color-backdrop: var(--backdrop);
+  --color-glass: var(--glass-bg);
+  --color-glass-dense: var(--glass-bg-dense);
+
+  --font-display: var(--font-display);
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-mono);
+
+  --radius-xs: var(--radius-xs);
+  --radius-sm: var(--radius-sm);
+  --radius-md: var(--radius-md);
+  --radius-lg: var(--radius-lg);
+  --radius-xl: var(--radius-xl);
+
+  --ease-out: var(--ease-out);
+  --ease-silk: var(--ease-silk);
+  --ease-glide: var(--ease-glide);
+  --ease-in-out: var(--ease-in-out);
+
+  --shadow-sm: var(--shadow-sm);
+  --shadow-md: var(--shadow-md);
+}
+
+/* Browser surfaces themed from the palette instead of shipping UA defaults (shared with hansonhub.dev). */
+@layer base {
+  ::selection {
+    background: color-mix(in srgb, var(--accent) 26%, transparent);
+    color: var(--ink);
+  }
+
+  :where(input, textarea) {
+    caret-color: var(--accent);
+  }
+
+  :root {
+    scrollbar-color: var(--line-strong) transparent;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  :where(h1, h2, h3, h4) {
+    text-wrap: balance;
+  }
+
+  :where(p, li, dd, figcaption) {
+    text-wrap: pretty;
+  }
+
+  :where(code, kbd, samp, pre, .mono, .tabular, time, td, [data-numeric]) {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@layer components {
+  .hoh-hero-grid {
+    background-color: var(--surface);
+    background-image:
+      radial-gradient(var(--line) 0.8px, transparent 0.9px),
+      radial-gradient(ellipse at 90% 0%, color-mix(in srgb, var(--accent) 8%, transparent), transparent 65%);
+    background-size:
+      14px 14px,
+      100% 100%;
+  }
+
+  .hoh-specular {
+    box-shadow: var(--shadow-sm), var(--specular-inset);
+  }
+}
+
+@keyframes hoh-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes hoh-reveal-down {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+/* Dialog arrival: short rise + near-imperceptible scale, settling with expo-out (no overshoot). */
+@keyframes hoh-dialog-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+/* Popovers/menus grow from their Radix trigger origin rather than sliding from a fixed edge. */
+@keyframes hoh-popover-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes hoh-pop-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}

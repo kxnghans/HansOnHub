@@ -4,7 +4,7 @@ import type { CompanionPreset } from "../../src/contracts/presets";
 export type PortalMode = "local" | "cloud";
 export type CloudEnvKey = "prod" | "qa";
 export type Navigate=(page:PortalPage,section?:string,device?:string,client?:string)=>void;
-export type PortalPage = "workspace" | "billing" | "privacy" | "account";
+export type PortalPage = "workspace" | "billing" | "privacy" | "account" | "oauth" | "pair";
 export type ThemeMode = "system" | "light" | "dark";
 export type PermissionTier = "auto" | "ask" | "block";
 export type PermissionsPreset = "block" | "custom" | "ask" | "allow";
@@ -137,7 +137,8 @@ export interface PortalProfile {
   local?: { unmanaged: boolean; browserKind?: string; fallback?: boolean; consoleErrors: number; networkErrors:number };
   groupSubdomains?:boolean;
   loginOrigin?:string;
-  recovery?: { paused: boolean; pending: string | null; origin?: string | null };
+  recovery?: { paused: boolean; pending: string | null; origin?: string | null; pausedAt?: string | null; recordedAt?: string | null };
+  updatedAt?: string | null;
   id: string;
   nodeId?: string;
   name: string;
@@ -199,6 +200,7 @@ export interface PortalApproval {
   actionType: string;
   targetSummary: string;
   status: string;
+  createdAt?: string | null;
   expiresAt: string;
 }
 
@@ -230,6 +232,7 @@ export interface PortalLiveChallengeBase {
   clientId?: string;
   clientName?: string;
   origin?: string;
+  createdAt?: string | null;
   expiresAt?: string;
   status?: "pending" | "resolved" | "cancelled" | "expired";
   /** Ephemeral RSA-OAEP public key advertised by the local node for E2EE portal-typed secrets. */
@@ -314,6 +317,7 @@ export interface PortalPolicyProposal {
   decidedTier?: PermissionTier | null;
   reason: string;
   status: string;
+  createdAt?: string | null;
   expiresAt: string;
 }
 
@@ -326,6 +330,7 @@ export interface PortalSettingProposal {
   requestedValue: boolean;
   reason: string;
   status: string;
+  createdAt?: string | null;
   expiresAt: string;
 }
 
@@ -420,6 +425,7 @@ export interface TakeoverCallInput {
   pending?: string | null;
   confirm?: boolean;
   remote?: boolean;
+  force?: boolean;
   event?: TakeoverInputEvent;
 }
 
@@ -442,10 +448,48 @@ export interface PortalVaultPluginProposal {
   profileId: string;
   origin: string;
   adapterId: string;
+  createdAt?: string | null;
   expiresAt: string;
 }
 
+export interface OAuthAuthorizeInput {
+  nodeId: string;
+  oauthClientId: string;
+  clientName: string;
+  redirectUri: string;
+  codeChallenge: string;
+  scope: string;
+  previousToken?: string;
+}
+
+export interface DevicePairingDetails {
+  user_code: string;
+  node_id: string;
+  node_name: string;
+  platform: string;
+  daemon_version: string;
+  client_ip: string | null;
+  client_geo: string | null;
+  expires_at: string;
+  status: string;
+}
+
+export interface DevicePairingDecisionResult {
+  user_code: string;
+  node_id?: string;
+  node_name?: string;
+  status: string;
+  expires_at?: string;
+}
+
 export interface PortalAdapter {
+  getAccessToken?(): string | null;
+  createOAuthAuthorizationCode?(
+    input: OAuthAuthorizeInput
+  ): Promise<{ code: string; mcpClientId?: string; expiresAt?: string }>;
+  lookupDevicePair?(userCode: string): Promise<DevicePairingDetails>;
+  approveDevicePair?(userCode: string): Promise<DevicePairingDecisionResult>;
+  denyDevicePair?(userCode: string): Promise<DevicePairingDecisionResult>;
   listVaultPluginProposals?(): Promise<PortalVaultPluginProposal[]>;
   decideVaultPluginProposal?(id: string, decision: "approve" | "deny"): Promise<void>;
   readControls?(node:string):Promise<ControlState | null>;
@@ -466,13 +510,6 @@ export interface PortalAdapter {
   ): Promise<void>;
   createVaultSetupTicket?(purpose: "connect" | "bind"): Promise<unknown>;
   sendVaultSetupEnvelope?(nodeId: string, sealed: string): Promise<Record<string, unknown>>;
-  pairCliDevice?(input: {
-    port: number;
-    state: string;
-    nodeId: string;
-    name: string;
-    platform: string;
-  }): Promise<{ nodeId: string }>;
   listVaultKeys?(): Promise<PortalVaultKeySummary[]>;
   bindVaultKey?(input: {
     profileId: string;

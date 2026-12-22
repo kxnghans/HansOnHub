@@ -1,0 +1,21 @@
+{
+  "name": "@hansonhub/contracts",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Runtime-agnostic shared contracts, Zod schemas, protocol version negotiation, and canonical relay wire protocol for HansOnHub",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./*": "./src/*.ts"
+  },
+  "dependencies": {
+    "zod": "catalog:"
+  },
+  "devDependencies": {
+    "typescript": "catalog:"
+  }
+}

@@ -1,0 +1,43 @@
+/* ==========================================================================
+   Unified Workspace, Node/Profile Controls, & Disclosure Helpers
+   Zero raw color literals: 100% canonical CSS custom properties.
+   ========================================================================== */
+
+.local-profile-inline {
+  max-width: 300px;
+}
+
+.text-input-sm {
+  height: 32px;
+  font-size: 13px;
+}
+
+.node-section-divider {
+  height: 1px;
+  background: var(--line);
+}
+
+.disclosure-title-inline,
+.disclosure-summary > .disclosure-title-inline {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.site-expiry-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--ink-muted);
+  margin-top: 2px;
+}
+
+.customize-host-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+

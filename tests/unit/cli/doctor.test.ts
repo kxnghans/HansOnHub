@@ -380,8 +380,47 @@ describe("runDoctor", () => {
     const keychainCheck = report.checks.find((c) => c.name === "keychain");
     expect(keychainCheck?.status).toBe("ok");
     expect(keychainCheck?.details?.backend).toBe("windows_dpapi");
+    expect(keychainCheck?.details?.encryptedAtRest).toBe(true);
+    expect(keychainCheck?.details?.degradedPlaintextFallback).toBe(false);
     expect(keychainCheck?.details?.opCliAvailable).toBe(true);
     expect(keychainCheck?.details?.bwCliAvailable).toBe(false);
+  });
+
+  test("warns honestly when file_0600_fallback is active without leaking stored secrets", async () => {
+    const homeDir = createTempHome();
+    const freePort = await getFreeLoopbackPort();
+    const sentinel = "relay_PLAINTEXT_FALLBACK_SENTINEL_4422";
+
+    fs.mkdirSync(path.join(homeDir, "secrets"), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(homeDir, "secrets", "relaySecret.secret"), `${sentinel}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+
+    const report = await runDoctor({
+      homeDir,
+      port: freePort,
+      userHome: homeDir,
+      platform: "linux",
+      env: {},
+      discoverBrowserFn: fastDoctorStubs.discoverBrowserFn,
+      commandExistsFn: () => false,
+    });
+
+    expect(report.ok).toBe(true);
+    const keychainCheck = report.checks.find((c) => c.name === "keychain");
+    expect(keychainCheck?.status).toBe("warn");
+    expect(keychainCheck?.details?.backend).toBe("file_0600_fallback");
+    expect(keychainCheck?.details?.degradedPlaintextFallback).toBe(true);
+    expect(keychainCheck?.details?.encryptedAtRest).toBe(false);
+    expect(keychainCheck?.summary).toContain("0600 plaintext file");
+    expect(keychainCheck?.summary).toContain("secret-tool");
+
+    const serialized = JSON.stringify(report);
+    const human = formatDoctorHuman(report);
+    expect(serialized).not.toContain(sentinel);
+    expect(human).not.toContain(sentinel);
+    expect(human).toContain("[WARN] keychain:");
   });
 
   test("never leaks admin tokens, bearer tokens, hashes, or cookies into report JSON or human output", async () => {

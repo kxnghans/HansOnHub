@@ -1,0 +1,777 @@
+import { describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import type { Page } from "playwright-core";
+import { createElement } from "../../portal/node_modules/react";
+import { renderToStaticMarkup } from "../../portal/node_modules/react-dom/server";
+import { diagnoseMappedAccount, type CredentialProvider } from "../../src/browser/credential-provider";
+import { PlaywrightBrowserRuntime } from "../../src/browser/runtime";
+import { parseCliArgs, formatHelp } from "../../src/cli/args";
+import { runCliCommand } from "../../src/cli/commands";
+import { operatorSignIn } from "../../src/cli/operator-sign-in";
+import type { HansonAdminClient } from "../../src/cli/client";
+import { PolicyEvaluator, SqliteStateStore } from "../../src/core";
+import { Recovery } from "../../src/core/recovery";
+import { DaemonServer } from "../../src/server";
+import { Recovery as PortalRecovery } from "../../portal/src/components/Recovery";
+import { SegmentedControl } from "../../portal/src/components/SegmentedControl";
+import { WorkspaceView } from "../../portal/src/views/WorkspaceView";
+import type { PortalAdapter, PortalProfile, PortalSnapshot } from "../../portal/src/types";
+import {
+  formatRelativeTime,
+  isLiveTakeoverProfile,
+  partitionNotificationRecoveries,
+  sortByRecencyDesc,
+  sortNotificationRecoveries,
+} from "../../portal/src/utils/workspace";
+import { snapshotsEqual } from "../../portal/src/utils/snapshot-diff";
+
+const mockCliProvider: CredentialProvider = {
+  kind: "cli",
+  executable: process.execPath,
+  args: ["-e", "console.log('fixture-secret')"],
+  checks: [],
+  valuePath: [],
+};
+
+describe("Track A — PROFILE_PAUSED deadlock, operator resume & binding diagnostics", () => {
+  test("Recovery migrates legacy table to add paused_at and tracks pause/resume timestamps", () => {
+    const db = new Database(":memory:");
+    try {
+      db.exec(`CREATE TABLE profiles (id TEXT PRIMARY KEY COLLATE NOCASE)`);
+      db.exec(`INSERT INTO profiles(id) VALUES ('work')`);
+      // Simulate pre-migration recovery table without paused_at.
+      db.exec(`CREATE TABLE recovery (
+        profile TEXT PRIMARY KEY COLLATE NOCASE REFERENCES profiles(id) ON DELETE CASCADE,
+        paused INTEGER NOT NULL DEFAULT 0, pending TEXT, owner TEXT, origin TEXT,
+        action TEXT, target TEXT, recorded_at TEXT)`);
+
+      const recovery = new Recovery(db);
+      expect(recovery.state("work").paused).toBe(false);
+      expect(recovery.state("work").pausedAt).toBeNull();
+
+      recovery.pause("work", "https://accounts.google.com");
+      const pausedState = recovery.state("work");
+      expect(pausedState.paused).toBe(true);
+      expect(pausedState.origin).toBe("https://accounts.google.com");
+      expect(typeof pausedState.pausedAt).toBe("string");
+      expect(Number.isFinite(Date.parse(pausedState.pausedAt!))).toBe(true);
+
+      // Pausing again preserves original pausedAt timestamp.
+      const firstPausedAt = pausedState.pausedAt;
+      recovery.pause("work", "https://play.google.com");
+      expect(recovery.state("work").pausedAt).toBe(firstPausedAt);
+
+      // begin() while paused emits actionable PROFILE_PAUSED guidance.
+      expect(() => recovery.begin("work", "client-a", "https://play.google.com")).toThrow(
+        /hansonhub profile resume work/,
+      );
+
+      recovery.resume("work", null);
+      expect(recovery.state("work").paused).toBe(false);
+      expect(recovery.state("work").pausedAt).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  test("tryZeroTapLocalLogin clears recovery.paused when localLogin fails or throws", async () => {
+    const store = new SqliteStateStore(":memory:");
+    const homeDir = mkdtempSync(path.join(tmpdir(), "hh-zerotap-clean-"));
+    try {
+      store.createProfile({ id: "work", name: "Work", userDataDir: homeDir });
+      const created = store.createClient("CLI");
+      const clientId = created.client.id;
+      store.upsertPolicy({
+        clientId,
+        profileId: "work",
+        origin: "https://example.test",
+        readAllowed: true,
+        interactMode: "approve",
+        grantedBy: "operator",
+      });
+      const ctrl = store.controls.read();
+      store.controls.save(ctrl.revision, {
+        ...ctrl.controls,
+        hub: { ...ctrl.controls.hub, agentSecretsSignIn: "allow" },
+      });
+      writeFileSync(
+        path.join(homeDir, "credential-providers.json"),
+        JSON.stringify({
+          providers: { test: mockCliProvider },
+          logins: [
+            {
+              profile: "work",
+              provider: "test",
+              flow: "form",
+              username: "tester",
+              passwordKey: "pw",
+              loginUrl: "https://example.test/login",
+              usernameSelector: "#u",
+              passwordSelector: "#p",
+              accountSelector: "#a",
+              submitSelector: "#go",
+              unattended: true,
+            },
+          ],
+        }),
+      );
+
+      const policy = new PolicyEvaluator(store);
+      const runtime = new PlaywrightBrowserRuntime({ homeDir, store, policy });
+      const internal = runtime as unknown as {
+        opQueues: Map<string, Promise<unknown>>;
+        tryZeroTapLocalLogin: (
+          clientId: string,
+          safeId: string,
+          tab: { page: { context: () => { newPage: () => Promise<Page> } } },
+          origin: string,
+          targetUrl: string,
+        ) => Promise<boolean>;
+      };
+      internal.opQueues.set(`work:${clientId}`, Promise.resolve());
+
+      // Case 1: newPage returns a page whose goto throws (simulating localLogin failure).
+      let closed = false;
+      const failingPage = {
+        goto: async () => {
+          throw new Error("Navigation aborted");
+        },
+        close: async () => {
+          closed = true;
+        },
+      } as unknown as Page;
+
+      const ok1 = await internal.tryZeroTapLocalLogin(
+        clientId,
+        "work",
+        { page: { context: () => ({ newPage: async () => failingPage }) } },
+        "https://example.test",
+        "https://example.test/dashboard",
+      );
+      expect(ok1).toBe(false);
+      expect(closed).toBe(true);
+      expect(store.recovery.state("work").paused).toBe(false);
+      expect(store.recovery.state("work").pausedAt).toBeNull();
+
+      // Case 2: context().newPage() itself throws after pause().
+      const runtime2 = new PlaywrightBrowserRuntime({ homeDir, store, policy });
+      const internal2 = runtime2 as unknown as typeof internal;
+      internal2.opQueues.set(`work:${clientId}`, Promise.resolve());
+      await expect(
+        internal2.tryZeroTapLocalLogin(
+          clientId,
+          "work",
+          {
+            page: {
+              context: () => ({
+                newPage: async () => {
+                  throw new Error("Context crashed");
+                },
+              }),
+            },
+          },
+          "https://example.test",
+          "https://example.test/dashboard",
+        ),
+      ).rejects.toThrow("Context crashed");
+      expect(store.recovery.state("work").paused).toBe(false);
+    } finally {
+      store.close();
+      rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  test("resumeProfile supports post-login Google redirect and explicit force-resume while preserving strict pending writes", async () => {
+    const store = new SqliteStateStore(":memory:");
+    const homeDir = mkdtempSync(path.join(tmpdir(), "hh-resume-redirect-"));
+    try {
+      store.createProfile({ id: "work", name: "Work", userDataDir: homeDir });
+      const runtime = new PlaywrightBrowserRuntime({ homeDir, store, policy: new PolicyEvaluator(store) });
+
+      const fakeContext = { pages: () => [] as Page[] };
+      const redirectedAuthPage = {
+        isClosed: () => false,
+        context: () => fakeContext,
+        url: () => "https://play.google.com/console/u/0/developers",
+        title: async () => "Google Play Console",
+        evaluate: async () => ({
+          hasPasswordInput: false,
+          hasEmailOnlyLogin: false,
+          hasLoginForm: false,
+          hasSignOutIndicator: true,
+          hasSignInButton: false,
+          hasAccountIndicator: true,
+          bodyText: "Account settings Sign out",
+        }),
+        close: async () => {},
+        goto: async () => {},
+      } as unknown as Page;
+
+      const internal = runtime as unknown as {
+        launcher: unknown;
+        takeoverPages: Map<string, Page>;
+        takeoverSessions: { stop: (id: string) => Promise<void>; isActive: (id: string) => boolean };
+      };
+      internal.launcher = {
+        attachProfile: async () => ({ headless: true }),
+        getAttachedHandle: () => ({ context: fakeContext, state: { headless: true } }),
+        detachAll: async () => {},
+      };
+
+      // 1. Post-login redirect from accounts.google.com -> play.google.com resumes cleanly without force.
+      store.recovery.pause("work", "https://accounts.google.com");
+      internal.takeoverPages.set("work", redirectedAuthPage);
+      await runtime.resumeProfile("work", null, "https://accounts.google.com");
+      expect(store.recovery.state("work").paused).toBe(false);
+
+      // 2. Force-resume with pending === null clears a pause even with no dedicated takeover tab.
+      store.recovery.pause("work", "https://accounts.google.com");
+      internal.takeoverPages.delete("work");
+      await expect(runtime.resumeProfile("work", null, "https://accounts.google.com")).rejects.toThrow(
+        /signed-in site/,
+      );
+      await runtime.resumeProfile("work", null, "https://accounts.google.com", { force: true });
+      expect(store.recovery.state("work").paused).toBe(false);
+
+      // 3. Strict pending-write enforcement: force: true NEVER bypasses pending !== state.pending.
+      const opId = store.recovery.begin("work", "client-a", "https://example.test", { action: "click" });
+      store.recovery.pause("work", "https://example.test");
+      await expect(
+        runtime.resumeProfile("work", null, "https://example.test", { force: true }),
+      ).rejects.toThrow(/interrupted write/);
+      expect(store.recovery.state("work").paused).toBe(true);
+      expect(store.recovery.state("work").pending).toBe(opId);
+    } finally {
+      store.close();
+      rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  test("restartProfileForClient allows headed recovery from a headless paused profile without deadlocking", async () => {
+    const store = new SqliteStateStore(":memory:");
+    const homeDir = mkdtempSync(path.join(tmpdir(), "hh-headed-recovery-"));
+    try {
+      store.createProfile({ id: "work", name: "Work", userDataDir: homeDir });
+      const ctrl = store.controls.read();
+      store.controls.save(ctrl.revision, {
+        ...ctrl.controls,
+        hub: { ...ctrl.controls.hub, systemManagement: "allow", runInBackground: "auto" },
+      });
+      const runtime = new PlaywrightBrowserRuntime({ homeDir, store, policy: new PolicyEvaluator(store) });
+      const fakeContext = { pages: () => [] as Page[] };
+      let currentHeadless = true;
+      const internal = runtime as unknown as {
+        launcher: unknown;
+        stopProfileBrowser: (id: string) => Promise<boolean>;
+        launchProfile: (id: string, opts?: { headless?: boolean }) => Promise<{ headless: boolean }>;
+      };
+      internal.launcher = {
+        getAttachedHandle: () => ({ context: fakeContext, state: { headless: currentHeadless } }),
+        detachAll: async () => {},
+      };
+      internal.stopProfileBrowser = async () => true;
+      internal.launchProfile = async (_id, opts) => {
+        currentHeadless = opts?.headless === true;
+        return { headless: currentHeadless };
+      };
+
+      store.recovery.pause("work", "https://accounts.google.com");
+
+      // Non-headed restart still rejects with actionable PROFILE_PAUSED copy.
+      await expect(
+        runtime.restartProfileForClient("client-a", "work", { mode: "headless" }),
+      ).rejects.toThrow(/hansonhub profile resume work/);
+
+      // Switching headless -> headed succeeds without throwing PROFILE_PAUSED catch-22.
+      const prevDisplay = process.env.DISPLAY;
+      const prevHeadless = process.env.HANSONHUB_HEADLESS;
+      process.env.DISPLAY = prevDisplay || ":99";
+      delete process.env.HANSONHUB_HEADLESS;
+      try {
+        const result = await runtime.restartProfileForClient("client-a", "work", { mode: "headed" });
+        expect(result.restarted).toBe(true);
+        expect(result.mode).toBe("headed");
+        expect(result.headless).toBe(false);
+      } finally {
+        if (prevDisplay === undefined) delete process.env.DISPLAY;
+        else process.env.DISPLAY = prevDisplay;
+        if (prevHeadless === undefined) delete process.env.HANSONHUB_HEADLESS;
+        else process.env.HANSONHUB_HEADLESS = prevHeadless;
+      }
+    } finally {
+      store.close();
+      rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  test("CLI args/help/commands support `hansonhub profile resume <id> [--force] [--json]` against loopback Admin API", async () => {
+    expect(parseCliArgs(["profile", "resume", "mac"])).toEqual({
+      command: "profile",
+      subcommand: "resume",
+      profileId: "mac",
+      force: false,
+      port: undefined,
+      json: false,
+    });
+    expect(
+      parseCliArgs(["profile", "resume", "mac", "--force", "--origin", "https://accounts.google.com", "--json"]),
+    ).toEqual({
+      command: "profile",
+      subcommand: "resume",
+      profileId: "mac",
+      origin: "https://accounts.google.com",
+      force: true,
+      port: undefined,
+      json: true,
+    });
+    expect(formatHelp()).toContain("hansonhub profile resume <id>");
+
+    const homeDir = mkdtempSync(path.join(tmpdir(), "hh-cli-resume-"));
+    const store = new SqliteStateStore(path.join(homeDir, "state.sqlite"));
+    const policy = new PolicyEvaluator(store);
+    const runtime = new PlaywrightBrowserRuntime({ homeDir, store, policy });
+    // Stub attachProfile so the in-process daemon test never spawns Chromium.
+    runtime.attachProfile = async () => null;
+    const daemon = new DaemonServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      store,
+      policy,
+      browser: runtime,
+    });
+    await daemon.start();
+    try {
+      store.createProfile({ id: "mac", name: "Mac", userDataDir: path.join(homeDir, "mac") });
+      store.recovery.pause("mac", "https://accounts.google.com");
+      expect(store.recovery.state("mac").paused).toBe(true);
+
+      let out = "";
+      const code = await runCliCommand(
+        {
+          command: "profile",
+          subcommand: "resume",
+          profileId: "mac",
+          force: true,
+          port: daemon.port,
+          json: true,
+        },
+        { homeDir, stdout: (chunk) => { out += chunk; } },
+      );
+      expect(code).toBe(0);
+      const parsed = JSON.parse(out) as { profileId: string; paused: boolean; resumed: boolean };
+      expect(parsed.profileId).toBe("mac");
+      expect(parsed.paused).toBe(false);
+      expect(parsed.resumed).toBe(true);
+      expect(store.recovery.state("mac").paused).toBe(false);
+
+      // Pending write is NOT cleared by CLI resume.
+      store.recovery.begin("mac", "client-a", "https://example.test", { action: "click" });
+      store.recovery.pause("mac", "https://example.test");
+      await expect(
+        runCliCommand(
+          {
+            command: "profile",
+            subcommand: "resume",
+            profileId: "mac",
+            force: true,
+            port: daemon.port,
+            json: true,
+          },
+          { homeDir, stdout: () => {} },
+        ),
+      ).rejects.toThrow(/interrupted write/);
+      expect(store.recovery.state("mac").paused).toBe(true);
+    } finally {
+      await daemon.stop();
+      store.close();
+      rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  test("diagnoseMappedAccount & operatorSignIn split missing-binding, ambiguous-binding, and provider-disabled", async () => {
+    const home = mkdtempSync(path.join(tmpdir(), "hh-google-diag-"));
+    const fakeClient = {
+      vaultControls: async () => [] as Array<{ id: string; enabled: boolean }>,
+    } as unknown as HansonAdminClient;
+    try {
+      // 1. Missing config -> missing-binding.
+      expect(diagnoseMappedAccount(home, "work")).toEqual({
+        ok: false,
+        reason: "missing-binding",
+        matchedCount: 0,
+        matchedAccounts: [],
+      });
+      expect(await operatorSignIn(fakeClient, home, "work", false)).toBe("missing-binding");
+
+      // 2. Ambiguous Google bindings -> ambiguous-binding with matched count & accounts.
+      writeFileSync(
+        path.join(home, "credential-providers.json"),
+        JSON.stringify({
+          providers: { vaultA: mockCliProvider },
+          logins: [
+            { profile: "work", provider: "vaultA", flow: "google", username: "one@example.com", passwordKey: "k1" },
+            { profile: "work", provider: "vaultA", flow: "google", username: "two@example.com", passwordKey: "k2" },
+          ],
+        }),
+      );
+      const amb = diagnoseMappedAccount(home, "work");
+      expect(amb).toEqual({
+        ok: false,
+        reason: "ambiguous-binding",
+        matchedCount: 2,
+        matchedAccounts: ["one@example.com", "two@example.com"],
+      });
+      expect(await operatorSignIn(fakeClient, home, "work", false)).toBe(
+        "ambiguous-binding (2 accounts: one@example.com, two@example.com)",
+      );
+
+      // 3. Disabled provider -> provider-disabled.
+      writeFileSync(
+        path.join(home, "credential-providers.json"),
+        JSON.stringify({
+          providers: { vaultA: mockCliProvider },
+          logins: [
+            { profile: "work", provider: "vaultA", flow: "google", username: "one@example.com", passwordKey: "k1" },
+          ],
+        }),
+      );
+      const disabledDiag = diagnoseMappedAccount(home, "work", undefined, [{ id: "vaultA", enabled: false }]);
+      expect(disabledDiag.ok).toBe(false);
+      if (!disabledDiag.ok) {
+        expect(disabledDiag.reason).toBe("provider-disabled");
+        expect(disabledDiag.disabledProviders).toEqual(["vaultA"]);
+      }
+      const disabledClient = {
+        vaultControls: async () => [{ id: "vaultA", enabled: false }],
+      } as unknown as HansonAdminClient;
+      expect(await operatorSignIn(disabledClient, home, "work", false)).toBe("provider-disabled");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Track B — Autofill Google awareness & specific error diagnostics", () => {
+  test("autofill returns specific no_binding and ambiguous_binding error codes instead of generic copy", async () => {
+    const store = new SqliteStateStore(":memory:");
+    const homeDir = mkdtempSync(path.join(tmpdir(), "hh-autofill-diag-"));
+    try {
+      store.createProfile({ id: "work", name: "Work", userDataDir: homeDir });
+      const runtime = new PlaywrightBrowserRuntime({ homeDir, store, policy: new PolicyEvaluator(store) });
+      const fakeContext = { pages: () => [] as Page[] };
+      const fakePage = {
+        isClosed: () => false,
+        context: () => fakeContext,
+        url: () => "https://accounts.google.com/v3/signin",
+      } as unknown as Page;
+
+      const internal = runtime as unknown as {
+        launcher: unknown;
+        takeoverPages: Map<string, Page>;
+      };
+      internal.launcher = {
+        getAttachedHandle: () => ({ context: fakeContext, state: { headless: true } }),
+      };
+      store.recovery.pause("work", "https://accounts.google.com");
+      internal.takeoverPages.set("work", fakePage);
+
+      // No binding configured -> no_binding.
+      try {
+        await runtime.autofill("work", "https://accounts.google.com");
+        throw new Error("Expected autofill to throw");
+      } catch (err) {
+        const he = err as { code?: string; message?: string; details?: { reasonCode?: string } };
+        expect(he.code).toBe("SESSION_EXPIRED");
+        expect(he.details?.reasonCode).toBe("no_binding");
+        expect(he.message).toContain("No local vault login binding");
+      }
+
+      // Ambiguous Google bindings -> ambiguous_binding.
+      writeFileSync(
+        path.join(homeDir, "credential-providers.json"),
+        JSON.stringify({
+          providers: { vaultA: mockCliProvider },
+          logins: [
+            { profile: "work", provider: "vaultA", flow: "google", username: "a@example.com", passwordKey: "k1" },
+            { profile: "work", provider: "vaultA", flow: "google", username: "b@example.com", passwordKey: "k2" },
+          ],
+        }),
+      );
+      try {
+        await runtime.autofill("work", "https://accounts.google.com");
+        throw new Error("Expected autofill to throw");
+      } catch (err) {
+        const he = err as { details?: { reasonCode?: string }; message?: string };
+        expect(he.details?.reasonCode).toBe("ambiguous_binding");
+        expect(he.message).toContain("Multiple Google vault bindings");
+      }
+    } finally {
+      store.close();
+      rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Track C & D — Unified Notifications, protected Clear all, timestamps & silent polling", () => {
+  const makeProfile = (overrides: Partial<PortalProfile>): PortalProfile => ({
+    id: "work",
+    nodeId: "node-1",
+    name: "Work",
+    healthStatus: "authenticated",
+    ...overrides,
+  });
+
+  test("partitionNotificationRecoveries protects live paused/pending takeovers from dismissal and sorts by urgency + recency", () => {
+    const now = Date.now();
+    const olderPaused = makeProfile({
+      id: "older-paused",
+      name: "Older Paused",
+      healthStatus: "waiting_for_login",
+      recovery: { paused: true, pending: null, pausedAt: new Date(now - 600_000).toISOString() },
+    });
+    const newerPaused = makeProfile({
+      id: "newer-paused",
+      name: "Newer Paused",
+      healthStatus: "waiting_for_login",
+      recovery: { paused: true, pending: null, pausedAt: new Date(now - 60_000).toISOString() },
+    });
+    const pendingWrite = makeProfile({
+      id: "pending-write",
+      name: "Pending Write",
+      healthStatus: "waiting_for_login",
+      recovery: {
+        paused: true,
+        pending: "00000000-0000-4000-8000-000000000001",
+        recordedAt: new Date(now - 180_000).toISOString(),
+      },
+    });
+    const infoProfile = makeProfile({
+      id: "info-manual",
+      name: "Manual Session",
+      healthStatus: "authenticated",
+    });
+
+    const sig = (p: PortalProfile) => `${p.nodeId}:${p.id}`;
+    // Even if every signature is placed in dismissed, live paused/pending profiles MUST remain visible!
+    const dismissedAll = new Set([sig(olderPaused), sig(newerPaused), sig(pendingWrite), sig(infoProfile)]);
+    const { visible, live, clearable } = partitionNotificationRecoveries(
+      [infoProfile, olderPaused, newerPaused, pendingWrite],
+      dismissedAll,
+      sig,
+    );
+
+    expect(live.map((p) => p.id)).toEqual(["pending-write", "newer-paused", "older-paused"]);
+    expect(visible.map((p) => p.id)).toEqual(["pending-write", "newer-paused", "older-paused"]);
+    expect(clearable).toEqual([]);
+    expect(isLiveTakeoverProfile(pendingWrite)).toBe(true);
+    expect(isLiveTakeoverProfile(infoProfile)).toBe(false);
+
+    // Without dismissal, infoProfile appears last and IS clearable.
+    const undismissed = partitionNotificationRecoveries(
+      [infoProfile, olderPaused, newerPaused, pendingWrite],
+      new Set(),
+      sig,
+    );
+    expect(undismissed.visible.map((p) => p.id)).toEqual([
+      "pending-write",
+      "newer-paused",
+      "older-paused",
+      "info-manual",
+    ]);
+    expect(undismissed.clearable.map((p) => p.id)).toEqual(["info-manual"]);
+
+    // Recency sorting for approvals/proposals puts newest createdAt first.
+    const sortedItems = sortByRecencyDesc([
+      { id: "old", createdAt: new Date(now - 300_000).toISOString() },
+      { id: "new", createdAt: new Date(now - 30_000).toISOString() },
+    ]);
+    expect(sortedItems.map((i) => i.id)).toEqual(["new", "old"]);
+    expect(sortNotificationRecoveries([olderPaused, newerPaused]).map((p) => p.id)).toEqual([
+      "newer-paused",
+      "older-paused",
+    ]);
+  });
+
+  test("Recovery card shows 1-tap Resume agents, relative timestamp, and hides dismiss button for live paused takeovers", () => {
+    const adapter = { mode: "local", takeover: async () => ({}) } as unknown as PortalAdapter;
+    const pausedAt = new Date(Date.now() - 120_000).toISOString();
+    const html = renderToStaticMarkup(
+      createElement(PortalRecovery, {
+        adapter,
+        profiles: [
+          makeProfile({
+            id: "mac",
+            nodeId: "local-node",
+            name: "Mac",
+            healthStatus: "waiting_for_login",
+            recovery: { paused: true, pending: null, origin: "https://accounts.google.com", pausedAt },
+          }),
+        ],
+        nodes: [
+          {
+            id: "local-node",
+            name: "Mac Studio",
+            platform: "darwin",
+            status: "online",
+            daemonVersion: "0.1.0-beta.16",
+            transport: "local",
+            lastSeenAt: null,
+          },
+        ],
+        clients: [],
+        policies: [],
+        focus: "mac",
+        refresh: () => {},
+        onDismiss: () => {},
+      }),
+    );
+    expect(html).toContain("Resume agents");
+    expect(html).toContain("Take over");
+    expect(html).toContain(formatRelativeTime(pausedAt));
+    expect(html).not.toContain("notif-dismiss");
+  });
+
+  test("WorkspaceView renders takeover cards strictly inside unified Notifications and hides Clear all when only live takeovers exist", () => {
+    const pausedAt = new Date(Date.now() - 180_000).toISOString();
+    const adapter = { mode: "cloud", takeover: async () => ({}) } as unknown as PortalAdapter;
+    const html = renderToStaticMarkup(
+      createElement(WorkspaceView, {
+        navigate: () => {},
+        target: { takeover: "mac", device: "node-1" },
+        adapter,
+        mode: "cloud",
+        account: {
+          id: "u1",
+          email: "op@example.com",
+          displayName: "Operator",
+          username: "op",
+          providers: ["email"],
+          hasPassword: true,
+          createdAt: null,
+        },
+        status: {
+          connected: true,
+          mode: "cloud",
+          version: "0.1.0-beta.16",
+          endpoint: "https://relay.hansonhub.dev/mcp",
+          paused: false,
+          telemetryEnabled: false,
+        },
+        nodes: [
+          {
+            id: "node-1",
+            name: "Mac Studio",
+            platform: "darwin",
+            status: "online",
+            daemonVersion: "0.1.0-beta.16",
+            transport: "relay",
+            lastSeenAt: null,
+          },
+        ],
+        profiles: [
+          makeProfile({
+            id: "mac",
+            nodeId: "node-1",
+            name: "Mac",
+            healthStatus: "waiting_for_login",
+            recovery: { paused: true, pending: null, origin: "https://accounts.google.com", pausedAt },
+          }),
+        ],
+        profileDomains: [],
+        clients: [],
+        policies: [],
+        cascadeRules: [],
+        approvals: [],
+        challenges: [],
+        proposals: [],
+        settingProposals: [],
+        blockedOrigins: [],
+        audit: [],
+        busy: false,
+        selectedProfileKey: "node-1::mac",
+        onSelectProfileKey: () => {},
+        activeTab: "reviewed",
+        onSelectTab: () => {},
+        nowTick: Date.now(),
+        highlightId: null,
+        optimisticSiteModes: {},
+        rowSaveStates: {},
+        resolvedProposals: {},
+        resolvedSettings: {},
+        resolvedBlocked: {},
+        decidingApprovals: {},
+        onClearResolved: () => {},
+        onSelectSiteMode: () => {},
+        onCustomizeSite: () => {},
+        onDecideProposalTier: () => {},
+        onDecideSettingProposal: () => {},
+        onDecideBlockedOrigin: () => {},
+        onDecideApproval: async () => {},
+        onOpenAddSite: () => {},
+        onOpenConnectClient: () => {},
+        onOpenAccount: () => {},
+        onCopyCommand: () => {},
+        onRefresh: () => {},
+      }),
+    );
+
+    const notifStart = html.indexOf("workspace-notifications");
+    const notifEnd = html.indexOf("</details>", notifStart);
+    const signStripIdx = html.indexOf("sign-strip");
+    expect(notifStart).toBeGreaterThan(-1);
+    expect(signStripIdx).toBeGreaterThan(notifStart);
+    expect(signStripIdx).toBeLessThan(notifEnd);
+    // Only one sign-strip rendered (never duplicated outside Notifications).
+    expect(html.indexOf("sign-strip", signStripIdx + 1)).toBe(-1);
+    // Active badge visible, Clear all hidden because no clearable items exist.
+    expect(html).toContain("1 active");
+    expect(html).not.toContain("Clear all");
+  });
+
+  test("snapshotsEqual detects identical background poll payloads and SegmentedControl renders persistent sliding thumb", () => {
+    const snapA = {
+      status: { connected: true, mode: "local", version: "0.1.0", endpoint: "http://127.0.0.1:4321/mcp", paused: false, telemetryEnabled: false },
+      hubControls: { agentAutoApprove: false, agentAutoApproveExpiresAt: null, autoLaunch: false, headlessMode: true, fileStaging: false, keepAwake: false },
+      auth: { requiresSignIn: false, email: null, env: "prod", googleEnabled: false, githubEnabled: false },
+      account: { id: "local", email: null, displayName: "Op", username: "op", providers: [], hasPassword: false, createdAt: null },
+      subscription: { active: false, status: null, currentPeriodEnd: null, cancelAtPeriodEnd: false, pauseResumesAt: null },
+      waitlist: [],
+      usageAnalytics: { days: 14, daily: [], decisions: { autoReads: 0, approvedWrites: 0, blocked: 0 }, topClients: [], topOrigins: [] },
+      nodes: [],
+      profiles: [],
+      profileDomains: [],
+      clients: [],
+      policies: [],
+      cascadeRules: [],
+      approvals: [],
+      proposals: [],
+      settingProposals: [],
+      blockedOrigins: [],
+      audit: [],
+    } as PortalSnapshot;
+    const snapClone = structuredClone(snapA);
+    expect(snapshotsEqual(snapA, snapClone)).toBe(true);
+    const snapChanged = structuredClone(snapA);
+    snapChanged.status.paused = true;
+    expect(snapshotsEqual(snapA, snapChanged)).toBe(false);
+
+    const segHtml = renderToStaticMarkup(
+      createElement(SegmentedControl, {
+        ariaLabel: "Permissions preset",
+        value: "ask",
+        onChange: () => {},
+        options: [
+          { value: "block", label: "Block", tone: "deny" },
+          { value: "ask", label: "Ask", tone: "approve" },
+          { value: "allow", label: "Allow", tone: "allow" },
+        ],
+      }),
+    );
+    expect(segHtml).toContain("seg-pill-thumb");
+    expect(segHtml).toContain('data-active-tone="approve"');
+  });
+});

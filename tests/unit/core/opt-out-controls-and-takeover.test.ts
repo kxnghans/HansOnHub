@@ -526,12 +526,13 @@ describe("Multi-vault presets and ordered fallback", () => {
   });
 });
 
-describe("Idle-only auto-updater", () => {
-  it("skips checks while busy, surfaces update status when idle, and installs only when opted in and idle", async () => {
+describe("Idle-only notify updater", () => {
+  it("skips checks while busy, surfaces notify-only update status when idle, and never auto-installs", async () => {
     let idle = false;
     let checks = 0;
     let installs = 0;
     const restarted: string[] = [];
+    const warnings: string[] = [];
 
     const updater = new IdleAutoUpdater({
       currentVersion: "0.1.0-beta.11",
@@ -554,12 +555,14 @@ describe("Idle-only auto-updater", () => {
         installs += 1;
         return true;
       },
+      warnImpl: (msg) => warnings.push(msg),
     });
 
     // Busy: no outbound check runs.
     await updater.tick();
     expect(checks).toBe(0);
     expect(updater.getStatus().updateAvailable).toBe(false);
+    expect(updater.getStatus().autoInstallEnabled).toBe(false);
 
     // Idle with autoInstall=false: surfaces badge status without installing.
     idle = true;
@@ -567,9 +570,10 @@ describe("Idle-only auto-updater", () => {
     expect(checks).toBe(1);
     expect(status.updateAvailable).toBe(true);
     expect(status.latestVersion).toBe("0.1.0-beta.12");
+    expect(status.autoInstallEnabled).toBe(false);
     expect(installs).toBe(0);
 
-    // Idle with autoInstall=true: installs and invokes idle recycle hook.
+    // Even when autoInstall=true is passed, daemon stays strictly notify-only (Principle #4).
     const autoUpdater = new IdleAutoUpdater({
       currentVersion: "0.1.0-beta.11",
       autoInstall: true,
@@ -591,50 +595,15 @@ describe("Idle-only auto-updater", () => {
       onUpdateInstalled: (v) => {
         restarted.push(v);
       },
+      warnImpl: (msg) => warnings.push(msg),
     });
-    const afterInstall = await autoUpdater.tick();
-    expect(installs).toBe(1);
-    expect(afterInstall.installedVersion).toBe("0.1.0-beta.12");
-    expect(restarted).toEqual(["0.1.0-beta.12"]);
-
-    // If work arrives while install is running, restart is deferred and fires once idle returns.
-    const deferredRestarts: string[] = [];
-    let busyDuringInstall = false;
-    const deferredUpdater = new IdleAutoUpdater({
-      currentVersion: "0.1.0-beta.11",
-      autoInstall: true,
-      isIdle: () => !busyDuringInstall,
-      checkImpl: async () => ({
-        currentVersion: "0.1.0-beta.11",
-        latestVersion: "0.1.0-beta.12",
-        updateAvailable: true,
-        source: "npm",
-        status: "update_available",
-        releaseUrl: null,
-        upgradeCommands: ["npm i -g @hansonhub/cli@latest", "npx @hansonhub/cli@latest up"],
-        error: null,
-      }),
-      installImpl: async () => {
-        busyDuringInstall = true;
-        return true;
-      },
-      onUpdateInstalled: (v) => {
-        deferredRestarts.push(v);
-      },
-    });
-    await deferredUpdater.tick();
-    expect(deferredRestarts).toEqual([]);
-    // The retry must rearm while still busy, independent of the six-hour registry interval.
-    const retry = deferredUpdater as unknown as { retryRestartTimer: ReturnType<typeof setTimeout> | null };
-    expect(retry.retryRestartTimer).not.toBeNull();
-    clearTimeout(retry.retryRestartTimer!);
-    retry.retryRestartTimer = null;
-    await deferredUpdater.tick();
-    expect(retry.retryRestartTimer).not.toBeNull();
-    busyDuringInstall = false;
-    await deferredUpdater.tick();
-    expect(deferredRestarts).toEqual(["0.1.0-beta.12"]);
-    deferredUpdater.stop();
+    const afterTick = await autoUpdater.tick();
+    expect(installs).toBe(0);
+    expect(afterTick.autoInstallEnabled).toBe(false);
+    expect(afterTick.installedVersion).toBeNull();
+    expect(restarted).toEqual([]);
+    expect(warnings.some((w) => w.includes("notify-only"))).toBe(true);
+    autoUpdater.stop();
   });
 });
 

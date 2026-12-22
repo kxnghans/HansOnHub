@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { mappedAccount, readCredential } from "../browser/credential-provider";
+import { diagnoseMappedAccount, readCredential } from "../browser/credential-provider";
 import { signInGoogle } from "../browser/google-login";
 import { getPageTargetId, ProfileBrowserLauncher } from "../browser/launcher";
 import type { HansonAdminClient } from "./client";
@@ -8,8 +8,21 @@ export async function operatorSignIn(client: HansonAdminClient, home: string, id
   if (process.env.DEBUG || process.env.PWDEBUG) return "disable-debug-logging";
   const launcher = new ProfileBrowserLauncher(home);
   try {
-    const binding = mappedAccount(home, id, undefined, await client.vaultControls());
-    if (binding?.flow !== "google") return "missing-or-ambiguous-binding";
+    const diag = diagnoseMappedAccount(home, id, undefined, await client.vaultControls());
+    if (!diag.ok) {
+      if (diag.reason === "ambiguous-binding") {
+        return `ambiguous-binding (${diag.matchedCount} accounts: ${diag.matchedAccounts.join(", ")})`;
+      }
+      if (diag.reason === "provider-disabled") {
+        return "provider-disabled";
+      }
+      if (diag.reason === "invalid-config") {
+        return "invalid-binding-config";
+      }
+      return "missing-binding";
+    }
+    const binding = diag.binding;
+    if (binding.flow !== "google") return "missing-binding";
     const available = async (paused: boolean) => {
       const profile = (await client.listProfiles()).find(p => p.id === id);
       if (!profile || profile.unmanaged || profile.browseMode !== "locked" || (await client.status()).paused)

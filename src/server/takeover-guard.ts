@@ -57,6 +57,7 @@ export const takeoverOptionsSchema = z.object({
   pending: z.string().uuid().nullable().optional(),
   origin: z.string().optional(),
   remote: z.boolean().optional(),
+  force: z.boolean().optional(),
 });
 
 /**

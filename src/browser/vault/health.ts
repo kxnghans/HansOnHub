@@ -1,0 +1,345 @@
+import { execFile } from "node:child_process";
+import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { promisify } from "node:util";
+import { z } from "zod";
+import { type DetectedVaultSummary } from "../../contracts";
+import {
+  buildVaultSubprocessEnv,
+  config,
+  detectInstalledVaultProviders,
+  detectPresetForSource,
+  hasScopedInfisicalBinding,
+  VAULT_PRESETS,
+  type CredentialProvider,
+  type VaultPresetId,
+} from "./schemas-and-presets";
+import { resolveInfisicalApiToken } from "./readers";
+
+/**
+ * Inspect honest local readiness of built-in and custom vaults without blocking on network calls.
+ * Distinguishes `not_installed`, `needs_setup`, and `ready` (with mapped account counts).
+ */
+export function inspectVaultHealth(home: string): DetectedVaultSummary[] {
+  const detectedMap = new Map(detectInstalledVaultProviders().map((item) => [item.id, item]));
+  let parsedConfig: z.infer<typeof config> | null = null;
+  try {
+    const filePath = path.join(home, "credential-providers.json");
+    if (existsSync(filePath)) {
+      parsedConfig = config.parse(JSON.parse(readFileSync(filePath, "utf8")));
+    }
+  } catch {
+    parsedConfig = null;
+  }
+
+  const countMappingsForProvider = (providerNames: Set<string>): number => {
+    if (!parsedConfig) return 0;
+    let count = 0;
+    for (const login of parsedConfig.logins) {
+      const names = login.providers ?? (login.provider ? [login.provider] : (parsedConfig.providerOrder ?? []));
+      if (names.some((n) => providerNames.has(n))) count += 1;
+    }
+    for (const secret of parsedConfig.secrets ?? []) {
+      const names = secret.providers ?? (secret.provider ? [secret.provider] : (parsedConfig.providerOrder ?? []));
+      if (names.some((n) => providerNames.has(n))) count += 1;
+    }
+    return count;
+  };
+
+  const presetSummaries: DetectedVaultSummary[] = [];
+  const matchedConfigProviders = new Set<string>();
+
+  for (const presetId of ["infisical", "1password", "bitwarden", "keepassxc"] as const) {
+    const meta = VAULT_PRESETS[presetId];
+    const detected = detectedMap.get(presetId);
+    const matchingNames = new Set<string>();
+    if (parsedConfig) {
+      for (const [providerName, src] of Object.entries(parsedConfig.providers)) {
+        const base = src.kind === "infisical-api" ? "" : path.basename(src.executable).toLowerCase();
+        if (
+          providerName.toLowerCase() === presetId ||
+          (presetId === "infisical" && src.kind === "infisical-api") ||
+          (src.kind === "cli" && meta.binaryNames.includes(base))
+        ) {
+          matchingNames.add(providerName);
+          matchedConfigProviders.add(providerName);
+        }
+      }
+    }
+
+    const installed = Boolean(detected) || matchingNames.size > 0;
+    const mappedCount = countMappingsForProvider(matchingNames);
+    const hasInfisicalScope =
+      presetId === "infisical"
+        ? Boolean(
+            parsedConfig?.infisicalScope ||
+              Array.from(matchingNames).some((name) => {
+                const src = parsedConfig?.providers[name];
+                return src ? hasScopedInfisicalBinding(src, parsedConfig?.infisicalScope, {}) : false;
+              }) ||
+              mappedCount > 0,
+          )
+        : true;
+    const configured = matchingNames.size > 0 && hasInfisicalScope;
+    const state = !installed
+      ? "not_installed"
+      : configured && (mappedCount > 0 || (presetId === "infisical" && Boolean(parsedConfig?.infisicalScope)))
+        ? "ready"
+        : "needs_setup";
+    const setupHint =
+      state === "needs_setup"
+        ? presetId === "infisical"
+          ? "Run hansonhub doctor --fix and set infisicalScope in credential-providers.json"
+          : "Run hansonhub doctor --fix or bind an account in credential-providers.json"
+        : undefined;
+
+    presetSummaries.push({
+      id: presetId,
+      label: meta.label,
+      installed,
+      state,
+      configured,
+      mappedCount,
+      ...(setupHint ? { setupHint } : {}),
+    });
+  }
+
+  // Surface configured custom CLI/MCP vaults honestly.
+  if (parsedConfig) {
+    for (const [providerName, src] of Object.entries(parsedConfig.providers)) {
+      if (matchedConfigProviders.has(providerName)) continue;
+      const installed = src.kind === "infisical-api" ? true : existsSync(src.executable);
+      const mappedCount = countMappingsForProvider(new Set([providerName]));
+      const state = !installed ? "not_installed" : mappedCount > 0 ? "ready" : "needs_setup";
+      presetSummaries.push({
+        id: providerName,
+        label: providerName,
+        installed,
+        state,
+        configured: true,
+        mappedCount,
+        custom: true,
+      });
+    }
+  }
+
+  return presetSummaries;
+}
+
+type VaultProbeResult = NonNullable<DetectedVaultSummary["verification"]>;
+type VaultCliProbe = (
+  source: Extract<CredentialProvider, { kind: "cli" }>, args: readonly string[],
+) => Promise<string>;
+
+const customVaultHealthSchema = z.object({
+  status: z.enum(["verified", "locked", "disconnected"]),
+}).strict();
+
+const runVaultHealthCommand: VaultCliProbe = async (src, args) => {
+  const { stdout } = await promisify(execFile)(src.executable, [...args], {
+    env: buildVaultSubprocessEnv(src),
+    timeout: 2_000,
+    maxBuffer: 8_192,
+    windowsHide: true,
+    shell: false,
+  });
+  return stdout;
+};
+
+/** Parse categorical session state from `infisical profile list --silent` without leaking profile details. */
+function parseInfisicalProfileListStatus(stdout: string): VaultProbeResult {
+  const lines = stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !/^CURRENT\b/i.test(line));
+  if (lines.length === 0) return "disconnected";
+  const currentLine = lines.find((line) => line.startsWith("*")) ?? (lines.length === 1 ? lines[0] : undefined);
+  if (!currentLine) return "disconnected";
+  if (/\bactive\b/i.test(currentLine)) return "verified";
+  if (/\bexpired\b/i.test(currentLine)) return "locked";
+  return "disconnected";
+}
+
+/** Probe Infisical Direct API credentials without retaining or returning secret values. */
+async function probeInfisicalApiHealth(
+  home: string,
+  source: Extract<CredentialProvider, { kind: "infisical-api" }>,
+  fetchImpl: typeof fetch,
+): Promise<VaultProbeResult> {
+  const auth = await resolveInfisicalApiToken(home, source, fetchImpl);
+  if (!auth.token) return auth.locked ? "locked" : "disconnected";
+  try {
+    const url = new URL("/api/v3/secrets/raw", source.apiUrl);
+    url.searchParams.set("workspaceId", source.projectId);
+    url.searchParams.set("environment", source.environment);
+    url.searchParams.set("secretPath", source.folder);
+    const res = await fetchImpl(url, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${auth.token}` },
+      redirect: "error",
+      signal: AbortSignal.timeout(4_000),
+    });
+    if (res.status === 401 || res.status === 403) return "locked";
+    return res.ok ? "verified" : "disconnected";
+  } catch {
+    return "disconnected";
+  }
+}
+
+/**
+ * Check only configured local vault providers. Built-in Bitwarden (`status`), Infisical CLI
+ * (`profile list --silent`), and Infisical Direct API run non-secret probes; custom scripts enable
+ * health checks via immutable operator-configured `healthArgs`. No secret values or raw diagnostic
+ * output can enter this path. Other providers remain unverified, not authenticated.
+ */
+export async function verifyVaultHealth(
+  home: string,
+  summaries: readonly DetectedVaultSummary[],
+  run: VaultCliProbe = runVaultHealthCommand,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<DetectedVaultSummary[]> {
+  let settings: z.infer<typeof config> | null = null;
+  try {
+    const file = path.join(home, "credential-providers.json");
+    const stat = lstatSync(file);
+    if (stat.isFile() && stat.size <= 1_048_576) {
+      settings = config.parse(JSON.parse(readFileSync(file, "utf8")));
+    }
+  } catch { /* Absent or invalid config is never authenticated. */ }
+
+  let remaining = 4;
+  return Promise.all(summaries.map(async (summary) => {
+    const candidates = Object.entries(settings?.providers ?? {}).filter(([id, src]) =>
+      summary.custom ? id === summary.id
+        : id.toLowerCase() === summary.id || detectPresetForSource(src) === summary.id ||
+          (src.kind === "infisical-api" && summary.id === "infisical"));
+    const [, source] = candidates.length === 1 ? candidates[0] ?? [] : [];
+    let verification: VaultProbeResult = "unverified";
+    if (!source || !summary.configured) return { ...summary, verification };
+    if (source.kind === "infisical-api" && summary.id === "infisical") {
+      if (remaining === 0) return { ...summary, verification };
+      remaining -= 1;
+      verification = await probeInfisicalApiHealth(home, source, fetchImpl);
+      return {
+        ...summary,
+        verification,
+        ...(verification === "locked" || verification === "disconnected" ? {
+          state: verification === "locked" ? "locked" : "needs_setup",
+          setupHint: verification === "locked"
+            ? "Check or rotate the Infisical Direct API credentials in the local Guest Console."
+            : "Check network connectivity to the configured Infisical API host.",
+        } : {}),
+      };
+    }
+    if (source.kind !== "cli") return { ...summary, verification };
+    const isBitwarden = detectPresetForSource(source) === "bitwarden" && summary.id === "bitwarden";
+    const isInfisicalCli = detectPresetForSource(source) === "infisical" && summary.id === "infisical";
+    const args = isBitwarden ? ["status"] : isInfisicalCli ? ["profile", "list", "--silent"] : source.healthArgs;
+    if (!args?.length || remaining === 0) return { ...summary, verification };
+    remaining -= 1;
+    try {
+      if (!existsSync(source.executable)) verification = "disconnected";
+      else if (isInfisicalCli) {
+        // Parse only active/expired session status; never surface emails, orgs, or domains.
+        verification = parseInfisicalProfileListStatus(await run(source, args));
+      } else {
+        const json: unknown = JSON.parse(await run(source, args));
+        if (isBitwarden) {
+          // Return only the state, never server URL, email, user ID or raw output.
+          const state = z.object({ status: z.enum(["unlocked", "locked", "unauthenticated"]) }).safeParse(json);
+          if (state.success) verification = state.data.status === "unlocked" ? "verified"
+            : state.data.status === "locked" ? "locked" : "disconnected";
+        } else {
+          const state = customVaultHealthSchema.safeParse(json);
+          if (state.success) verification = state.data.status;
+        }
+      }
+    } catch { verification = "disconnected"; }
+    return {
+      ...summary,
+      verification,
+      ...(verification === "locked" || verification === "disconnected" ? {
+        state: verification === "locked" ? "locked" : "needs_setup",
+        setupHint: isBitwarden
+          ? "Reconnect or unlock Bitwarden on this device."
+          : isInfisicalCli
+            ? verification === "locked"
+              ? "Run infisical login on this device to refresh your session."
+              : "Run infisical login on this device."
+            : "Check the registered vault provider on this device.",
+      } : {}),
+    };
+  }));
+}
+
+export interface EnsureVaultConfigResult {
+  changed: boolean;
+  addedProviders: string[];
+  existingProviders: string[];
+  configPath: string;
+}
+
+/**
+ * Non-destructively scaffold or add detected local vault CLI providers into `credential-providers.json`.
+ * Never overwrites existing custom providers, `infisicalScope`, logins, or secrets.
+ */
+export function ensureVaultProviderConfig(home: string, onlyPreset?: VaultPresetId): EnsureVaultConfigResult {
+  const configPath = path.join(home, "credential-providers.json");
+  const detected = detectInstalledVaultProviders().filter((item) =>
+    item.id !== "keepassxc" && (onlyPreset === undefined || item.id === onlyPreset),
+  );
+
+  let existing: z.infer<typeof config> | null = null;
+  if (existsSync(configPath)) {
+    try {
+      existing = config.parse(JSON.parse(readFileSync(configPath, "utf8")));
+    } catch {
+      // Do not clobber a manually edited file that failed validation.
+      return { changed: false, addedProviders: [], existingProviders: [], configPath };
+    }
+  }
+
+  if (!existing && detected.length === 0) {
+    return { changed: false, addedProviders: [], existingProviders: [], configPath };
+  }
+
+  const next: z.infer<typeof config> = existing
+    ? {
+        ...existing,
+        providers: { ...existing.providers },
+        logins: [...existing.logins],
+        ...(existing.secrets ? { secrets: [...existing.secrets] } : {}),
+      }
+    : {
+        providers: {},
+        providerOrder: [],
+        logins: [],
+      };
+
+  const existingProviders = Object.keys(next.providers);
+  const addedProviders: string[] = [];
+
+  for (const item of detected) {
+    const alreadyConfigured = Object.entries(next.providers).some(
+      ([providerName, src]) =>
+        providerName.toLowerCase() === item.id ||
+        (src.kind === "cli" &&
+          VAULT_PRESETS[item.id].binaryNames.includes(path.basename(src.executable).toLowerCase())),
+    );
+    if (alreadyConfigured) continue;
+    next.providers[item.id] = item.provider;
+    addedProviders.push(item.id);
+    if (next.providerOrder && !next.providerOrder.includes(item.id)) {
+      next.providerOrder.push(item.id);
+    }
+  }
+
+  if (addedProviders.length === 0) {
+    return { changed: false, addedProviders: [], existingProviders, configPath };
+  }
+
+  mkdirSync(home, { recursive: true });
+  writeFileSync(configPath, `${JSON.stringify(next, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  return { changed: true, addedProviders, existingProviders, configPath };
+}
+

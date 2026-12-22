@@ -1,4 +1,4 @@
-import crypto from "node:crypto";
+import os from "node:os";
 import { z } from "zod";
 import {
   CloudEnvNameSchema,
@@ -21,33 +21,58 @@ import {
   type KeychainBackendKind,
 } from "../core/index.ts";
 import { resolveCliInvocation } from "../contracts/onboarding.ts";
+import { CLI_VERSION } from "./args.ts";
 import { deriveDefaultNodeId, maskPairingToken } from "./pair.ts";
 
 export const DEFAULT_CONSOLE_ORIGIN = "https://hansonhub.dev";
-export const DEFAULT_LOGIN_TIMEOUT_MS = 180_000;
-const MAX_CALLBACK_BODY_BYTES = 32 * 1024;
+export const DEFAULT_LOGIN_TIMEOUT_MS = 600_000;
+export const DEFAULT_DEVICE_POLL_INTERVAL_SECONDS = 5;
+const DEVICE_POLL_SLOW_DOWN_INCREMENT_MS = 5_000;
+const REQUEST_TIMEOUT_MS = 15_000;
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const USER_CODE_RE = /^[A-Z0-9]{4}-[A-Z0-9]{4}$/;
 
-const OptionalAccessTokenSchema = z
-  .string()
-  .trim()
-  .min(16, "accessToken must be at least 16 characters")
-  .max(4096, "accessToken exceeds maximum length")
-  .refine((value) => !/\s/.test(value), "accessToken must not contain whitespace");
-
-const LoginCallbackPayloadSchema = z.object({
-  state: z.string().trim().min(1, "state is required").max(256),
-  nodeId: RelayNodeIdSchema,
-  pairingToken: RelaySecretSchema,
-  relayUrl: RelayOriginSchema,
-  supabaseUrl: SupabaseUrlSchema,
-  supabaseAnonKey: SupabaseAnonKeySchema,
-  accessToken: z
-    .union([OptionalAccessTokenSchema, z.literal(""), z.null(), z.undefined()])
-    .transform((value) => (typeof value === "string" && value.length > 0 ? value : undefined)),
-  cloudEnv: CloudEnvNameSchema.optional(),
+const DeviceAuthStartResponseSchema = z.object({
+  device_code: z.string().trim().min(16, "device_code is missing").max(256),
+  user_code: z
+    .string()
+    .trim()
+    .transform((value) => value.toUpperCase())
+    .refine((value) => USER_CODE_RE.test(value), "Invalid user_code format"),
+  verification_uri: z.string().trim().min(1),
+  verification_uri_complete: z.string().trim().min(1),
+  expires_in: z.number().finite().positive(),
+  interval: z.number().finite().positive().optional(),
 });
 
+const DeviceAuthPollApprovedSchema = z.object({
+  node_id: RelayNodeIdSchema,
+  pairing_token: RelaySecretSchema,
+  expires_at: z.string().nullable().optional(),
+  relay_tier: z.string().optional(),
+  relay_url: RelayOriginSchema,
+  supabase_url: SupabaseUrlSchema,
+  supabase_publishable_key: z.union([SupabaseAnonKeySchema, z.null(), z.undefined()]),
+  env: z.string().trim().optional(),
+});
+
+const DeviceAuthPollErrorSchema = z.object({
+  error: z.string().trim().min(1),
+  retry_after: z.number().finite().positive().optional(),
+});
+
+/** Non-secret device pairing prompt metadata safe for stdout display and callbacks. */
+export interface LoginDeviceAuthInfo {
+  nodeId: string;
+  consoleOrigin: string;
+  userCode: string;
+  verificationUri: string;
+  verificationUriComplete: string;
+  expiresIn: number;
+  interval: number;
+}
+
+/** @deprecated Legacy loopback callback info type retained for compatibility. */
 export interface LoginListeningInfo {
   port: number;
   state: string;
@@ -59,14 +84,18 @@ export interface LoginListeningInfo {
 export interface RunLoginOptions {
   homeDir: string;
   nodeId?: string;
+  nodeName?: string;
   consoleUrl?: string;
   openBrowser?: boolean;
   timeoutMs?: number;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   keychain?: KeychainBackend;
+  fetchImpl?: typeof fetch;
+  sleepImpl?: (ms: number) => Promise<void>;
+  nowImpl?: () => number;
   openUrl?: (url: string) => void;
-  onListening?: (info: LoginListeningInfo) => void;
+  onDeviceCode?: (info: LoginDeviceAuthInfo) => void;
 }
 
 /** Secret-free login result safe for both human terminal output and `--json`. */
@@ -78,7 +107,7 @@ export interface LoginResult {
   supabaseOrigin: string;
   cloudEnv: CloudEnvName;
   tokenPrefix: string;
-  cloudAccessTokenStored: boolean;
+  cloudAccessTokenStored: false;
   keychainBackend: KeychainBackendKind;
   configPath: string;
 }
@@ -123,7 +152,43 @@ export function parseConsoleOrigin(input: string): string {
   return parsed.origin;
 }
 
-/** Build the browser console pairing URL targeting the ephemeral loopback callback port. */
+/**
+ * Validate a verification URL returned by the pairing server before displaying or opening it.
+ * Accepts HTTPS globally and HTTP strictly on loopback hosts for local tests.
+ */
+function parseVerificationUrl(input: string, label: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(input.trim());
+  } catch {
+    throw new HansonError("VALIDATION_ERROR", `Invalid ${label} returned by pairing server`);
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      `${label} must not contain embedded credentials`
+    );
+  }
+
+  const isHttps = parsed.protocol === "https:";
+  const isLoopbackHttp =
+    parsed.protocol === "http:" && LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase());
+
+  if (!isHttps && !isLoopbackHttp) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      `${label} must use https:// (or http://127.0.0.1 / http://localhost for local tests)`
+    );
+  }
+
+  return parsed.toString();
+}
+
+/**
+ * @deprecated Legacy loopback callback URL builder retained for backwards compatibility.
+ * `runLogin` now uses RFC 8628 device-code pairing (`/api/device-auth/start` & `/poll`).
+ */
 export function buildConsoleLoginUrl(params: {
   consoleOrigin: string;
   port: number;
@@ -139,51 +204,99 @@ export function buildConsoleLoginUrl(params: {
   return `${origin}/#console?${query.toString()}`;
 }
 
-function constantTimeEquals(a: string, b: string): boolean {
-  const left = Buffer.from(a, "utf8");
-  const right = Buffer.from(b, "utf8");
-  if (left.length !== right.length) {
-    return false;
+function normalizeCloudEnv(raw: string | undefined, fallback: CloudEnvName): CloudEnvName {
+  if (!raw) {
+    return fallback;
   }
-  return crypto.timingSafeEqual(left, right);
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "prod") return "production";
+  if (normalized === "dev") return "development";
+  const parsed = CloudEnvNameSchema.safeParse(normalized);
+  return parsed.success ? parsed.data : fallback;
 }
 
-function buildCorsHeaders(allowedOrigin: string): Record<string, string> {
-  return {
-    "Access-Control-Allow-Origin": allowedOrigin,
-    "Access-Control-Allow-Methods": "POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type",
-    "Access-Control-Allow-Private-Network": "true",
-    "Access-Control-Max-Age": "60",
-    Vary: "Origin",
-    "Cache-Control": "no-store",
-  };
+function defaultNodeName(nodeId: string): string {
+  const raw = os.hostname().trim().slice(0, 128);
+  return raw.length > 0 ? raw : nodeId;
 }
 
-function jsonCallbackResponse(
-  status: number,
+async function postJson(
+  fetchImpl: typeof fetch,
+  url: string,
   body: Record<string, unknown>,
-  corsOrigin?: string
-): Response {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
-    ...(corsOrigin ? buildCorsHeaders(corsOrigin) : { Vary: "Origin" }),
-  };
-  return new Response(JSON.stringify(body), { status, headers });
+  signal?: AbortSignal
+): Promise<{ ok: boolean; status: number; data: unknown }> {
+  const timeoutController = new AbortController();
+  const timeoutId = setTimeout(() => timeoutController.abort(), REQUEST_TIMEOUT_MS);
+  const onExternalAbort = () => timeoutController.abort();
+  signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+  try {
+    const response = await fetchImpl(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(body),
+      signal: timeoutController.signal,
+    });
+    const text = await response.text();
+    let data: unknown = null;
+    if (text.trim().length > 0) {
+      try {
+        data = JSON.parse(text) as unknown;
+      } catch {
+        data = { error: text.slice(0, 200) };
+      }
+    }
+    return { ok: response.ok, status: response.status, data };
+  } finally {
+    clearTimeout(timeoutId);
+    signal?.removeEventListener("abort", onExternalAbort);
+  }
+}
+
+function extractErrorMessage(data: unknown, fallback: string): string {
+  if (typeof data === "object" && data !== null && "error" in data) {
+    const err = (data as { error?: unknown }).error;
+    if (typeof err === "string" && err.trim().length > 0) {
+      return err.trim().slice(0, 200);
+    }
+  }
+  return fallback;
+}
+
+/** Format the RFC 8628 device-code verification prompt for terminal stdout. */
+export function formatDeviceCodePrompt(info: LoginDeviceAuthInfo): string {
+  const minutes = Math.max(1, Math.round(info.expiresIn / 60));
+  return [
+    `Pairing node "${info.nodeId}" with ${info.consoleOrigin}`,
+    `User code:   ${info.userCode}`,
+    `Verify URL:  ${info.verificationUriComplete}`,
+    `Expires in:  ${minutes} min (${info.expiresIn}s)`,
+    "Waiting for browser approval...",
+  ].join("\n");
 }
 
 /**
- * Run 1-command per-user browser pairing (`hansonhub login`):
- * starts an ephemeral `127.0.0.1:0` callback server guarded by strict `Origin` matching
- * and a 32-byte constant-time `state` nonce, persists non-secret metadata to `config.json`,
- * and saves `relaySecret` (+ optional `cloudAccessToken`) strictly in the OS Keychain.
+ * Run RFC 8628 device-code pairing (`hansonhub login`):
+ * - Calls `POST ${consoleOrigin}/api/device-auth/start` to obtain a short-lived user code.
+ * - Works on both interactive desktops (optionally opening `verification_uri_complete`) and
+ *   headless SSH / VPS sessions without binding any local HTTP callback port.
+ * - Polls `POST ${consoleOrigin}/api/device-auth/poll`, respecting `interval`, `slow_down`,
+ *   `authorization_pending`, `access_denied`, `expired_token`, and `invalid_grant`.
+ * - Persists ONLY the revocable `hsn_node_...` `pairing_token` in the OS keychain (`relaySecret`)
+ *   and public config in `config.json`. Never requests or stores operator Supabase tokens.
  */
 export async function runLogin(options: RunLoginOptions): Promise<LoginResult> {
   const rawEnv = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
   const backend = options.keychain ?? resolveKeychainBackend(options.homeDir, rawEnv, platform);
   const mergedEnv = mergeConfigIntoEnv(options.homeDir, rawEnv, backend);
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const sleepImpl = options.sleepImpl ?? ((ms: number) => Bun.sleep(ms));
+  const nowImpl = options.nowImpl ?? (() => Date.now());
 
   const consoleOrigin = parseConsoleOrigin(options.consoleUrl ?? DEFAULT_CONSOLE_ORIGIN);
   const timeoutMs = options.timeoutMs ?? DEFAULT_LOGIN_TIMEOUT_MS;
@@ -199,236 +312,215 @@ export async function runLogin(options: RunLoginOptions): Promise<LoginResult> {
     ((mergedEnv.HANSONHUB_CLOUD_NODE_ID ?? "").trim() ||
       (mergedEnv.HANSONHUB_RELAY_NODE_ID ?? "").trim() ||
       undefined);
-  const defaultNodeId = existingNodeId
+  const nodeId = existingNodeId
     ? RelayNodeIdSchema.parse(existingNodeId)
     : deriveDefaultNodeId();
+  const nodeName = (options.nodeName ?? defaultNodeName(nodeId)).trim().slice(0, 128) || nodeId;
 
-  const expectedState = crypto.randomBytes(32).toString("hex");
-  let settled = false;
-  let resolveLogin: ((result: LoginResult) => void) | null = null;
-  let rejectLogin: ((err: Error) => void) | null = null;
+  const startUrl = `${consoleOrigin}/api/device-auth/start`;
+  let startResponse: { ok: boolean; status: number; data: unknown };
+  try {
+    startResponse = await postJson(fetchImpl, startUrl, {
+      node_id: nodeId,
+      node_name: nodeName,
+      platform: String(platform).slice(0, 64) || "unknown",
+      daemon_version: CLI_VERSION.slice(0, 64) || "0.1.0",
+    });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new HansonError(
+      "INTERNAL_ERROR",
+      `Failed to contact device pairing endpoint at ${startUrl}: ${detail}`
+    );
+  }
 
-  const completionPromise = new Promise<LoginResult>((resolve, reject) => {
-    resolveLogin = resolve;
-    rejectLogin = reject;
-  });
+  if (!startResponse.ok) {
+    const message = extractErrorMessage(
+      startResponse.data,
+      `HTTP ${startResponse.status} from device pairing start endpoint`
+    );
+    throw new HansonError(
+      "INTERNAL_ERROR",
+      `Unable to start device pairing: ${message}`
+    );
+  }
 
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    async fetch(request) {
-      const url = new URL(request.url);
-      if (url.pathname !== "/callback") {
-        return jsonCallbackResponse(404, {
-          error: { code: "VALIDATION_ERROR", message: "Not found" },
-        });
-      }
+  const parsedStart = DeviceAuthStartResponseSchema.safeParse(startResponse.data);
+  if (!parsedStart.success) {
+    const issue = parsedStart.error.issues[0];
+    const field = issue?.path.join(".") || "response";
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      `Invalid device pairing start response (${field}): ${issue?.message ?? "unexpected format"}`
+    );
+  }
 
-      const method = request.method.toUpperCase();
-      if (method !== "OPTIONS" && method !== "POST") {
-        return jsonCallbackResponse(405, {
-          error: { code: "VALIDATION_ERROR", message: "Method not allowed" },
-        });
-      }
+  const start = parsedStart.data;
+  const verificationUri = parseVerificationUrl(start.verification_uri, "verification_uri");
+  const verificationUriComplete = parseVerificationUrl(
+    start.verification_uri_complete,
+    "verification_uri_complete"
+  );
+  const intervalSeconds = start.interval ?? DEFAULT_DEVICE_POLL_INTERVAL_SECONDS;
+  let pollIntervalMs = Math.max(100, Math.round(intervalSeconds * 1000));
 
-      // Strictly enforce exact Origin match before acknowledging preflight or processing payloads.
-      const requestOrigin = (request.headers.get("origin") ?? "").trim();
-      if (requestOrigin !== consoleOrigin) {
-        return jsonCallbackResponse(403, {
-          error: { code: "FORBIDDEN", message: "Origin not allowed" },
-        });
-      }
+  const deviceInfo: LoginDeviceAuthInfo = {
+    nodeId,
+    consoleOrigin,
+    userCode: start.user_code,
+    verificationUri,
+    verificationUriComplete,
+    expiresIn: start.expires_in,
+    interval: intervalSeconds,
+  };
 
-      if (method === "OPTIONS") {
-        return new Response(null, {
-          status: 204,
-          headers: buildCorsHeaders(consoleOrigin),
-        });
-      }
+  options.onDeviceCode?.(deviceInfo);
 
-      if (settled) {
-        return jsonCallbackResponse(
-          409,
-          { error: { code: "VALIDATION_ERROR", message: "Login callback already completed" } },
-          consoleOrigin
+  if (options.openBrowser !== false && rawEnv.CI !== "true") {
+    options.openUrl?.(verificationUriComplete);
+  }
+
+  const effectiveTimeoutMs = Math.min(timeoutMs, Math.round(start.expires_in * 1000));
+  const deadline = nowImpl() + effectiveTimeoutMs;
+  const pollUrl = `${consoleOrigin}/api/device-auth/poll`;
+
+  while (true) {
+    const remainingMs = deadline - nowImpl();
+    if (remainingMs <= 0) {
+      throw new HansonError(
+        "INTERNAL_ERROR",
+        `Login timed out after ${Math.max(1, Math.round(effectiveTimeoutMs / 1000))}s waiting for device authorization`
+      );
+    }
+
+    const waitMs = Math.min(pollIntervalMs, remainingMs);
+    await sleepImpl(waitMs);
+
+    if (nowImpl() >= deadline) {
+      throw new HansonError(
+        "INTERNAL_ERROR",
+        `Login timed out after ${Math.max(1, Math.round(effectiveTimeoutMs / 1000))}s waiting for device authorization`
+      );
+    }
+
+    let pollResponse: { ok: boolean; status: number; data: unknown };
+    try {
+      pollResponse = await postJson(fetchImpl, pollUrl, {
+        device_code: start.device_code,
+      });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new HansonError(
+        "INTERNAL_ERROR",
+        `Failed to poll device pairing endpoint at ${pollUrl}: ${detail}`
+      );
+    }
+
+    if (pollResponse.ok) {
+      const approved = DeviceAuthPollApprovedSchema.safeParse(pollResponse.data);
+      if (!approved.success) {
+        const issue = approved.error.issues[0];
+        const field = issue?.path.join(".") || "response";
+        throw new HansonError(
+          "VALIDATION_ERROR",
+          `Invalid device pairing approval response (${field}): ${issue?.message ?? "unexpected format"}`
         );
       }
 
-      let rawBody: string;
-      try {
-        rawBody = await request.text();
-      } catch {
-        return jsonCallbackResponse(
-          400,
-          { error: { code: "VALIDATION_ERROR", message: "Unable to read callback body" } },
-          consoleOrigin
-        );
-      }
-
-      if (Buffer.byteLength(rawBody, "utf8") > MAX_CALLBACK_BODY_BYTES) {
-        return jsonCallbackResponse(
-          413,
-          { error: { code: "VALIDATION_ERROR", message: "Callback payload too large" } },
-          consoleOrigin
-        );
-      }
-
-      let parsedJson: unknown;
-      try {
-        parsedJson = JSON.parse(rawBody) as unknown;
-      } catch {
-        return jsonCallbackResponse(
-          400,
-          { error: { code: "VALIDATION_ERROR", message: "Callback body must be valid JSON" } },
-          consoleOrigin
-        );
-      }
-
-      // Verify state nonce in constant time before validating or persisting any fields.
-      const rawState =
-        typeof parsedJson === "object" &&
-        parsedJson !== null &&
-        "state" in parsedJson &&
-        typeof (parsedJson as { state?: unknown }).state === "string"
-          ? (parsedJson as { state: string }).state.trim()
-          : "";
-      if (!rawState || !constantTimeEquals(rawState, expectedState)) {
-        return jsonCallbackResponse(
-          403,
-          { error: { code: "FORBIDDEN", message: "Invalid login state nonce" } },
-          consoleOrigin
-        );
-      }
-
-      // Allow Portal to confirm listener readiness + state match before rotating pairing credentials.
-      if (
-        typeof parsedJson === "object" &&
-        parsedJson !== null &&
-        (parsedJson as { probe?: unknown }).probe === true
-      ) {
-        return jsonCallbackResponse(200, { ok: true, ready: true }, consoleOrigin);
-      }
-
-      const validated = LoginCallbackPayloadSchema.safeParse(parsedJson);
-      if (!validated.success) {
-        const firstIssue = validated.error.issues[0];
-        const field = firstIssue?.path.join(".") || "payload";
-        const message = firstIssue?.message ?? "Invalid callback payload";
-        return jsonCallbackResponse(
-          400,
-          { error: { code: "VALIDATION_ERROR", message: `${field}: ${message}` } },
-          consoleOrigin
-        );
-      }
-
-      const payload = validated.data;
+      const payload = approved.data;
       const currentConfig = readLocalConfig(options.homeDir);
-      const cloudEnv: CloudEnvName = payload.cloudEnv ?? currentConfig.cloudEnv ?? "production";
-
-      try {
-        writeLocalConfig(options.homeDir, {
-          ...currentConfig,
-          relayUrl: payload.relayUrl,
-          relayNodeId: payload.nodeId,
-          supabaseUrl: payload.supabaseUrl,
-          supabaseAnonKey: payload.supabaseAnonKey,
-          cloudNodeId: payload.nodeId,
-          cloudEnv,
-        });
-
-        // Persist secrets strictly in the OS Keychain, never in config.json or stdout.
-        backend.setSecret("relaySecret", payload.pairingToken);
-        if (!payload.accessToken) {
-          backend.deleteSecret("cloudAccessToken");
-        } else {
-          backend.setSecret("cloudAccessToken", payload.accessToken);
-        }
-      } catch (err) {
-        const message =
-          err instanceof HansonError ? err.message : "Failed to save pairing credentials locally";
-        return jsonCallbackResponse(
-          500,
-          { error: { code: "INTERNAL_ERROR", message } },
-          consoleOrigin
+      const resolvedAnonKey =
+        payload.supabase_publishable_key ??
+        currentConfig.supabaseAnonKey ??
+        (mergedEnv.HANSONHUB_SUPABASE_ANON_KEY ?? "").trim();
+      const parsedAnonKey = SupabaseAnonKeySchema.safeParse(resolvedAnonKey);
+      if (!parsedAnonKey.success) {
+        throw new HansonError(
+          "VALIDATION_ERROR",
+          "Device pairing approval did not include a valid supabase_publishable_key"
         );
       }
 
-      const remoteMcpUrl = buildRemoteMcpUrl(payload.relayUrl, payload.nodeId);
-      const result: LoginResult = {
-        paired: true,
-        nodeId: payload.nodeId,
-        relayOrigin: payload.relayUrl,
-        remoteMcpUrl,
-        supabaseOrigin: payload.supabaseUrl,
+      const cloudEnv = normalizeCloudEnv(payload.env, currentConfig.cloudEnv ?? "production");
+
+      writeLocalConfig(options.homeDir, {
+        ...currentConfig,
+        relayUrl: payload.relay_url,
+        relayNodeId: payload.node_id,
+        supabaseUrl: payload.supabase_url,
+        supabaseAnonKey: parsedAnonKey.data,
+        cloudNodeId: payload.node_id,
         cloudEnv,
-        tokenPrefix: maskPairingToken(payload.pairingToken),
-        cloudAccessTokenStored: payload.accessToken !== undefined,
+      });
+
+      // Persist ONLY the revocable node pairing token in the OS Keychain.
+      // Never request or retain operator Supabase access/refresh tokens.
+      backend.setSecret("relaySecret", payload.pairing_token);
+      backend.deleteSecret("cloudAccessToken");
+
+      const remoteMcpUrl = buildRemoteMcpUrl(payload.relay_url, payload.node_id);
+      return {
+        paired: true,
+        nodeId: payload.node_id,
+        relayOrigin: payload.relay_url,
+        remoteMcpUrl,
+        supabaseOrigin: payload.supabase_url,
+        cloudEnv,
+        tokenPrefix: maskPairingToken(payload.pairing_token),
+        cloudAccessTokenStored: false,
         keychainBackend: backend.kind,
         configPath: getConfigPath(options.homeDir),
       };
-
-      settled = true;
-      // Resolve after returning the HTTP 200 response so the browser receives clean confirmation.
-      setTimeout(() => resolveLogin?.(result), 15);
-
-      return jsonCallbackResponse(
-        200,
-        {
-          ok: true,
-          nodeId: payload.nodeId,
-          remoteMcpUrl,
-        },
-        consoleOrigin
-      );
-    },
-  });
-
-  const boundPort = server.port;
-  if (typeof boundPort !== "number" || boundPort <= 0) {
-    server.stop(true);
-    throw new HansonError("INTERNAL_ERROR", "Failed to bind loopback login callback port");
-  }
-
-  const loginUrl = buildConsoleLoginUrl({
-    consoleOrigin,
-    port: boundPort,
-    state: expectedState,
-    nodeId: defaultNodeId,
-  });
-
-  const timer = setTimeout(() => {
-    if (!settled) {
-      settled = true;
-      rejectLogin?.(
-        new HansonError(
-          "INTERNAL_ERROR",
-          `Login timed out after ${Math.round(timeoutMs / 1000)}s waiting for browser authorization`
-        )
-      );
-    }
-  }, timeoutMs);
-
-  try {
-    options.onListening?.({
-      port: boundPort,
-      state: expectedState,
-      nodeId: defaultNodeId,
-      consoleOrigin,
-      loginUrl,
-    });
-
-    if (options.openBrowser !== false && rawEnv.CI !== "true") {
-      options.openUrl?.(loginUrl);
     }
 
-    return await completionPromise;
-  } finally {
-    clearTimeout(timer);
-    server.stop(true);
+    const parsedErr = DeviceAuthPollErrorSchema.safeParse(pollResponse.data);
+    const errorCode = parsedErr.success ? parsedErr.data.error : "server_error";
+
+    if (errorCode === "authorization_pending") {
+      continue;
+    }
+
+    if (errorCode === "slow_down") {
+      const retryAfterMs =
+        parsedErr.success && parsedErr.data.retry_after !== undefined
+          ? Math.round(parsedErr.data.retry_after * 1000)
+          : undefined;
+      pollIntervalMs =
+        retryAfterMs !== undefined && retryAfterMs > pollIntervalMs
+          ? retryAfterMs
+          : pollIntervalMs + DEVICE_POLL_SLOW_DOWN_INCREMENT_MS;
+      continue;
+    }
+
+    if (errorCode === "access_denied") {
+      throw new HansonError(
+        "FORBIDDEN",
+        "Device pairing was denied in the browser."
+      );
+    }
+
+    if (errorCode === "expired_token") {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "Device pairing code expired before it was approved. Run hansonhub login again."
+      );
+    }
+
+    if (errorCode === "invalid_grant") {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "Device pairing code is invalid or was already consumed. Run hansonhub login again."
+      );
+    }
+
+    throw new HansonError(
+      "INTERNAL_ERROR",
+      `Device pairing failed (HTTP ${pollResponse.status}): ${errorCode}`
+    );
   }
 }
 
-/** Format secret-free browser login confirmation output for terminal or `--json`. */
+/** Format secret-free device pairing confirmation output for terminal or `--json`. */
 export function formatLoginResult(result: LoginResult, json = false): string {
   if (json) {
     return JSON.stringify(result, null, 2);
@@ -441,7 +533,7 @@ export function formatLoginResult(result: LoginResult, json = false): string {
     `Relay:       ${result.relayOrigin}`,
     `Remote MCP:  ${result.remoteMcpUrl}`,
     `Token:       ${result.tokenPrefix} (stored securely in ${result.keychainBackend})`,
-    `Cloud sync:  ${result.cloudAccessTokenStored ? "access token stored in keychain" : "uses the paired node credential"}`,
+    "Cloud sync:  uses the paired node credential (no operator token stored)",
     `Config file: ${result.configPath}`,
     `Next:        If already running, run "${command} stop". Then run "${command} up" to load this pairing.`,
   ];

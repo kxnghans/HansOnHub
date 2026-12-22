@@ -8,7 +8,13 @@ import { downloadStatus } from "../browser/download-jobs";
 import { summarizeNodeHealth } from "./node-health";
 import { elicitPolicyDecision } from "./policy-elicitation";
 import { resolveControls } from "../contracts/controls";
-import { listVaultAccounts, listVaultAccountsAsync } from "../browser/credential-provider";
+import {
+  extractUnboundVaultKeyName,
+  inferVaultFolderLoginSuggestion,
+  listVaultAccounts,
+  listVaultAccountsAsync,
+  type VaultFolderBindingSuggestion,
+} from "../browser/credential-provider";
 import { MCP_RECOVERY_INSTRUCTIONS } from "../contracts/mcp-guidance";
 import {
   agentAuthResponse,
@@ -938,9 +944,13 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         // Operator takeover pause blocks writes; interrupted-write UNKNOWN_OUTCOME is advisory only
         // so agents can inspect live page state and proceed under normal Submit & delete governance.
         if (store.recovery?.state(args.profileId).paused) {
-          throw new HansonError("PROFILE_PAUSED", "Profile is paused for operator takeover.", {
-            resumeUrl: portalUrl("takeover", args.profileId),
-          });
+          throw new HansonError(
+            "PROFILE_PAUSED",
+            `Profile "${args.profileId}" is paused for operator takeover. Complete sign-in in the Control Portal or run \`hansonhub profile resume ${args.profileId}\`.`,
+            {
+              resumeUrl: portalUrl("takeover", args.profileId),
+            },
+          );
         }
         const result = await browser.interact(
           clientId,
@@ -1339,7 +1349,12 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     async (args) => {
       try {
         const { profile } = assertProfileVisible(args.profileId, true);
-        if (store.recovery?.state(profile.id).paused) throw new HansonError("PROFILE_PAUSED","Waiting for login.");
+        if (store.recovery?.state(profile.id).paused) {
+          throw new HansonError(
+            "PROFILE_PAUSED",
+            `Profile "${profile.id}" is paused for operator sign-in. Resume from the Control Portal or run \`hansonhub profile resume ${profile.id}\`.`,
+          );
+        }
         if (!profile.stagingEnabled) throw disabled("File staging");
         if (!homeDir) {
           throw new HansonError("INTERNAL_ERROR", "Staging home directory is not configured");
@@ -1688,17 +1703,35 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           expires: Date.now() + 60_000,
         });
         const hasLoginAccounts = accounts.some((a) => a.kind === "login");
+        const suggestedBindings: VaultFolderBindingSuggestion[] = [];
+        if (!hasLoginAccounts) {
+          const seenKeys = new Set<string>();
+          for (const account of accounts) {
+            const keyName = extractUnboundVaultKeyName(account);
+            if (!keyName) continue;
+            const dedupeId = `${account.vault}\0${keyName}`;
+            if (seenKeys.has(dedupeId)) continue;
+            const suggestion = inferVaultFolderLoginSuggestion(keyName, origin, profile.id, account.vault);
+            if (suggestion) {
+              seenKeys.add(dedupeId);
+              suggestedBindings.push(suggestion);
+            }
+          }
+        }
         const guidance =
-          accounts.length > 1
-            ? hasLoginAccounts
-              ? "Multiple non-secret vault descriptors match. Clarify with the user which account/key to use, or call sign_in without account_handle to open HansOnHub's native picker."
-              : "Scoped vault_folder keys only (not sign-in bindings). Clarify with the user which secret_handle to pass to insert_secret; every folder key requires explicit operator confirmation."
-            : "Non-secret descriptors only. A vault_folder key is not a sign-in binding. Its use still requires explicit operator confirmation.";
+          suggestedBindings.length > 0
+            ? `Found unbound vault folder key(s) matching ${origin}. Bind as a login first with "${suggestedBindings[0]!.cliHint}", then call sign_in.`
+            : accounts.length > 1
+              ? hasLoginAccounts
+                ? "Multiple non-secret vault descriptors match. Clarify with the user which account/key to use, or call sign_in without account_handle to open HansOnHub's native picker."
+                : "Scoped vault_folder keys only (not sign-in bindings). Clarify with the user which secret_handle to pass to insert_secret; every folder key requires explicit operator confirmation."
+              : "Non-secret descriptors only. A vault_folder key is not a sign-in binding. Its use still requires explicit operator confirmation.";
 
         return jsonTextResult({
           profile: profile.id,
           origin,
           accounts,
+          ...(suggestedBindings.length > 0 ? { suggestedBindings } : {}),
           guidance,
         });
       } catch (err) {

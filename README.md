@@ -1,17 +1,61 @@
-# HansOnHub
+<p align="center">
+  <a href="https://hansonhub.dev">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./.github/readme/logo-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="./.github/readme/logo-light.svg" />
+      <img src="./.github/readme/logo-light.svg" width="80" height="80" alt="HansOnHub logo" />
+    </picture>
+  </a>
+</p>
 
-Sign in once in your normal Chromium browser and let local or remote MCP agents reuse that live session without handing over passwords or cookies. Because traffic runs through your real local browser profile instead of a headless datacenter scraper, sites see your normal session and trigger far fewer bot blocks. Everything stays yours on your machine: cookies and profiles never leave your computer, blocklist defaults let agents `Read` and `Write` right away while keeping `Files` and `Submit & delete` off by default (with Strict Mode site allowlisting one toggle away), local password vaults (1Password, Bitwarden, Infisical, KeePassXC) recover expired sessions quietly before escalating to Remote Interactive Takeover, and the optional managed relay passes traffic through with zero payload storage. 1Password holds your credentials, Executor connects your APIs, and Tailscale connects your machines; HansOnHub is the browser layer for logged-in sites that have no usable API.
+<h1 align="center">HansOnHub</h1>
 
-> [!NOTE]
-> **Self-hosted beta.** `@hansonhub/cli` `0.1.0-beta.15` is the current beta release on npm via GitHub Actions trusted publishing. HansOnHub is verified locally on Windows and macOS (source, compiled binary `dist/hansonhub.exe`, and live Relay + Infisical vault sign-in), with automated CI checks on Ubuntu, macOS, and Windows ([ci.yml](.github/workflows/ci.yml)) and a tag-triggered release workflow ([release.yml](.github/workflows/release.yml)). Physical Linux hardware checks and full Google Photos upload QA remain open. See [delivery status](docs/checklist.md).
+<p align="center">Give AI clients scoped access to your signed-in browser sessions. Cookies and vault secrets stay on your device.</p>
 
-CLI command: `hansonhub` (npm package `@hansonhub/cli`; live domain [hansonhub.dev](https://hansonhub.dev)).
+<p align="center">
+  <a href="https://hansonhub.dev"><strong>Website</strong></a> ·
+  <a href="https://hansonhub.dev/portal/">Control Portal</a> ·
+  <a href="./guides/README.md">User Guide</a> ·
+  <a href="./docs/README.md">Developer Docs</a> ·
+  <a href="https://github.com/kxnghans/HansOnHub/releases">Releases</a>
+</p>
+
+<p align="center">
+  <a href="https://hansonhub.dev">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./.github/readme/hero-dark.png" />
+      <source media="(prefers-color-scheme: light)" srcset="./.github/readme/hero-light.png" />
+      <img src="./.github/readme/hero-light.png" width="100%" alt="HansOnHub routes AI clients through a local policy gate at 127.0.0.1 to your signed-in browser sessions" />
+    </picture>
+  </a>
+</p>
+
+Half of daily work still lives behind browser logins that have no usable API: billing portals, vendor dashboards, medical portals, and internal admin panels. HansOnHub runs a local daemon on your device that lets any MCP client (Claude Code, T3 Code, Cursor, Codex, Executor, or your own agent) reuse your real Chromium sessions behind a policy gate.
+
+Traffic runs through your own browser profile and home IP, so sites see a normal signed-in session.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./.github/readme/how-it-works-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./.github/readme/how-it-works-light.svg" />
+    <img src="./.github/readme/how-it-works-light.svg" width="100%" alt="Flow diagram: Any MCP client connects locally or through HansOn Relay to the local HansOnHub daemon, policy gate, local vaults, and real Chromium browser profiles" />
+  </picture>
+</p>
+
+## What you get
+
+- **Real sessions, local cookies.** Browser profiles, cookies, and storage stay on your device. Even the optional hosted relay (`relay.hansonhub.dev`) passes small JSON commands in memory with zero payload storage.
+- **Useful by default, strict on demand.** Policies inherit cleanly from `Global > Device > Profile > Site / Client`. By default, `Read` and `Write` are on while `Files` and `Submit & delete` stay off. Flip Strict Mode on any time for per-origin allowlisting.
+- **Any MCP client, one endpoint.** Connect locally over Streamable HTTP (`127.0.0.1:4321/mcp`) or stdio, expose your daemon over your own tunnel (`tailscale`, `cloudflared`, `ngrok`), or pair once with `hansonhub login` to connect remote OAuth 2.1 clients through `https://relay.hansonhub.dev/mcp`.
+- **Local password vaults with blind injection.** Connect 1Password, Bitwarden, Infisical, KeePassXC, or a custom local CLI/MCP bridge. Clients see non-secret account labels only; the local daemon fills passwords directly into the page so secrets never enter model context.
+- **Remote Takeover when a human is needed.** When a site requires 2FA, a passkey, or a CAPTCHA, HansOnHub pauses and opens a live interactive browser view in the Control Portal so you can finish sign-in from your phone or laptop.
+- **Lean, tiered MCP surface.** Core browsing and session tools stay small to protect agent context, while file staging and advanced diagnostics stay opt-in per profile or client.
 
 ## Quick start
 
-Requires [Bun](https://bun.sh) (>=1.2.0) and a local copy of Chromium, Google Chrome, or Microsoft Edge.
+Requires [Bun](https://bun.sh) (`>=1.2.0`) and a local installation of Chromium, Google Chrome, or Microsoft Edge.
 
-Run immediately via npm:
+Run directly with `npx`:
 
 ```bash
 npx @hansonhub/cli@beta init --auto
@@ -24,7 +68,15 @@ npm install -g @hansonhub/cli@beta
 hansonhub up
 ```
 
-From a source checkout:
+`init --auto` starts the local daemon at `127.0.0.1:4321`, creates a `default` browser profile and an MCP client, detects local Claude Code, Cursor, and Codex configs, and prints your local Control Portal link along with Streamable HTTP and stdio config snippets. Guest mode runs 100% locally with no HansOnHub account, zero outbound network calls, and zero OS keychain prompts.
+
+To teach agents HansOnHub's tools, vault flow, and approval handoffs automatically, install the bundled skill:
+
+```bash
+npx skills add kxnghans/HansOnHub
+```
+
+### Build from source
 
 ```bash
 git clone https://github.com/kxnghans/HansOnHub.git
@@ -33,44 +85,84 @@ bun install
 bun run cli -- init --auto
 ```
 
-`hansonhub init --auto` starts the loopback daemon at `127.0.0.1:4321`, creates a `default` guest profile and an MCP client if none exist, detects local Claude Code, Cursor, and Codex configs, and prints the Guest Console link along with working Streamable HTTP and stdio MCP config (including a one-time `hsn_` bearer token on first client creation).
+On Windows, you can also compile a standalone executable with `bun run build:exe` and run `.\dist\hansonhub.exe up`.
 
-Check local setup, manage config, run 1-command Custom tunnels, rotate tokens, manage profiles, pause traffic, or pair a remote node:
+## Connect an MCP client
 
-The CLI talks to the daemon on port 4321 by default. Pass `hansonhub doctor --port <n>` (or set `HANSONHUB_PORT=<n>` for doctor and other commands) when the daemon runs on another port.
+### Local (same device, offline)
+
+Use the Streamable HTTP snippet printed on first run (with your one-time `hsn_` bearer token) or stdio (`hansonhub mcp --client <client-id>`). Create or rotate client tokens any time with `hansonhub token create <name>` and `hansonhub token rotate <client-id>`.
+
+### Remote (from another machine, phone, or cloud agent)
+
+Pair your device once through the Control Portal (`/portal/pair`):
 
 ```bash
-hansonhub doctor --fix
-hansonhub doctor --port 4322 --json
-hansonhub up --tunnel tailscale
-hansonhub token rotate <client-id>
-hansonhub profile attach <id> --cdp http://127.0.0.1:9222
-hansonhub profile clear-cookies <id> https://example.com
-hansonhub pause
-hansonhub config list --json
-hansonhub vault status --json
-hansonhub blocked --json
-hansonhub service install --dry-run --json
-hansonhub update --check
 hansonhub login
-hansonhub pair --json
-hansonhub cloud status --json
-hansonhub relay status --json
+hansonhub up
 ```
 
-For startup at sign-in, recovery, and the difference between daemon stop and uninstall, see [Background daemon setup](guides/background-daemon.md).
+Then add `https://relay.hansonhub.dev/mcp` in Claude Code, T3 Code, Cursor, Codex, Executor, or any OAuth 2.1 MCP client and approve the consent screen. See [Connect a remote AI client](guides/remote-client-setup.md) for client-specific commands.
 
-To build the standalone Windows executable instead of running with Bun, run `bun run build:exe`, then invoke `.\dist\hansonhub.exe up` or `.\dist\hansonhub.exe doctor --json`.
+If you prefer zero hosted relay, expose your local daemon over your own tunnel:
 
-Guest mode is the default. It makes no outbound network calls and triggers no OS keychain prompts. For remote MCP clients (Executor, Claude, Cursor, Codex, T3 Code), run `hansonhub login` once to pair your node through the Control Portal (`https://hansonhub.dev/portal/`). Hosted pairing stores a 30-day revocable node secret in your OS keychain (rotated automatically when fewer than 7 days remain while active) for relay and cloud sync rather than an operator session; operator tokens remain supported for manual setup. If the daemon is running, run `hansonhub stop` then `hansonhub up` to load the pairing. Point any OAuth 2.1 MCP client at `https://relay.hansonhub.dev/mcp` (a zero-retention relay bridge with rotating `refresh_token` grants while cookies stay on your machine), or expose your daemon over your own tunnel with `hansonhub up --tunnel tailscale | cloudflared | ngrok`. Optional Supabase, relay, and approval alert webhook settings live in `HANSONHUB_HOME/config.json` and your OS keychain (managed via `hansonhub config`, `hansonhub login`, or `hansonhub pair`) or via `HANSONHUB_*` environment variables in [.env.example](.env.example).
+```bash
+hansonhub up --tunnel tailscale   # or: cloudflared | ngrok
+```
 
-## Links
+## Ways to run
 
-- [Product principles](docs/PRINCIPLES.md) *(source of truth — do not modify during automated passes unless explicitly requested)*
-- [Agent skill (`SKILL.md`)](skills/hansonhub/SKILL.md) (`npx skills add kxnghans/HansOnHub`)
-- [User guide](guides/README.md)
-- [Developer docs](docs/README.md)
-- [Public site and Control Portal](https://hansonhub.dev)
-- [Universal OAuth 2.1 MCP Relay](https://relay.hansonhub.dev/health)
+| Mode | Where Chrome runs | Best for | Guide |
+| --- | --- | --- | --- |
+| **HansOnHub (Local / Guest)** | Your device | Zero-account local agents over `127.0.0.1:4321/mcp` or stdio | [User Guide](guides/README.md) |
+| **BYO Tunnel** | Your device | Remote agents over your own Tailscale, Cloudflare Tunnel, or ngrok URL | [Hybrid VPS + Tailscale](guides/hybrid-vps-tailscale.md) |
+| **HansOn Relay** | Your device + hosted bridge | One OAuth 2.1 URL (`relay.hansonhub.dev/mcp`) and mobile 1-tap approvals | [Remote client setup](guides/remote-client-setup.md) |
+| **HansOn Cloud** *(Waitlist)* | Hosted 24/7 Chromium | Always-on browser sessions with a dedicated static ISP IP | [hansonhub.dev/pricing](https://hansonhub.dev/pricing) |
 
-Built by HansOnHub. Open-source MIT core (`src/`, `portal/`, `relay/`, `docs/`): [LICENSE](LICENSE). The hosted website (`https://hansonhub.dev`), commercial billing Functions, and Supabase migrations live in private `kxnghans/hansonhub-cloud`.
+## Common CLI commands
+
+The CLI talks to the local daemon on port `4321` by default (override with `--port <n>` or `HANSONHUB_PORT=<n>`).
+
+```bash
+# Start, pair, and inspect
+hansonhub up
+hansonhub login
+hansonhub status
+hansonhub doctor --fix
+
+# Profiles, vaults, and tokens
+hansonhub profile attach <id> --name "Work" --cdp http://127.0.0.1:9222
+hansonhub profile clear-cookies <id> --origin https://example.com
+hansonhub vault status --json
+hansonhub token rotate <client-id>
+
+# Background service and controls
+hansonhub service install --dry-run
+hansonhub pause
+hansonhub update --check
+```
+
+## Documentation
+
+### User guides (`guides/`)
+
+- [User guide](guides/README.md): setup, permissions, profiles, vaults, and data boundaries
+- [Connect a remote AI client](guides/remote-client-setup.md): Claude Code, Cursor, T3 Code, Codex, Executor, and OAuth 2.1
+- [T3 Code setup](guides/t3-code-setup.md): local HTTP and remote Relay setup
+- [Background daemon setup](guides/background-daemon.md): startup at sign-in, recovery, and uninstall
+- [Hybrid VPS + Tailscale Exit Node](guides/hybrid-vps-tailscale.md): run 24/7 on a VPS using your home IP
+
+### Developer docs (`docs/`)
+
+- [Developer docs index](docs/README.md)
+- [Product principles](docs/PRINCIPLES.md)
+- [Architecture](docs/architecture.md)
+- [Extensible local vault bridge](docs/vault-bridge.md)
+- [Delivery checklist](docs/checklist.md) and [open gaps](docs/review.md)
+- [Agent skill (`SKILL.md`)](skills/hansonhub/SKILL.md)
+
+## Status and license
+
+`@hansonhub/cli` is currently in self-hosted beta (`0.1.0-beta.17`) on npm, tested in CI across Ubuntu, macOS, and Windows ([ci.yml](.github/workflows/ci.yml)) and verified live on macOS and Windows. See [delivery status](docs/checklist.md) for remaining platform checks.
+
+The open-source core (`src/`, `packages/`, `portal/`, `relay/`, `guides/`, `docs/`) is licensed under the [MIT License](LICENSE). The hosted website (`https://hansonhub.dev`), billing Functions, and Supabase migrations live in private `kxnghans/hansonhub-cloud`.

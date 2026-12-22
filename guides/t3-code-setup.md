@@ -1,16 +1,16 @@
 # T3 Code setup guide
 
-Connect HansOnHub to T3 Code so agents can read signed-in sites, capture screenshots, and request one-click write approvals without leaving your local security boundary.
+Connect HansOnHub to T3 Code so your coding agents can reuse signed-in browser sessions, capture screenshots, and request one-click approvals while cookies stay on your device.
 
 ## 1. Install the HansOnHub CLI and agent skill
 
-Run the one-command local initializer:
+Start the local daemon and provision a default browser profile and client:
 
 ```bash
 npx @hansonhub/cli@beta init --auto
 ```
 
-Install the canonical HansOnHub skill so agents know the exact 6 MCP tools, read-before-write rules, and `APPROVAL_REQUIRED` handoff flow:
+Install the HansOnHub skill so agents know the MCP tools, local vault flow, and approval handoffs:
 
 ```bash
 npx skills add kxnghans/HansOnHub
@@ -18,9 +18,9 @@ npx skills add kxnghans/HansOnHub
 
 ## 2. Connect HansOnHub in T3 Code
 
-Choose whichever transport fits your setup:
+Pick the transport that fits your setup:
 
-### Option A: Local Streamable HTTP (same machine, 100% offline)
+### Option A: Local Streamable HTTP (same device, offline)
 
 Use the URL and one-time `hsn_` bearer token printed by `hansonhub init --auto`:
 
@@ -38,22 +38,22 @@ Use the URL and one-time `hsn_` bearer token printed by `hansonhub init --auto`:
 }
 ```
 
-### Option B: Remote Universal OAuth 2.1 via HansOn Relay
+### Option B: Remote OAuth 2.1 via HansOn Relay
 
-Pair your workstation once:
+Pair your device once:
 
 ```bash
 hansonhub login
 hansonhub up
 ```
 
-Then follow the [T3 Code row in the remote client setup guide](remote-client-setup.md#choose-your-client) to add the public Relay URL. Review the consent screen on `https://hansonhub.dev/oauth` and select your node.
+Then follow the [T3 Code row in the remote client setup guide](remote-client-setup.md#choose-your-client) to add `https://relay.hansonhub.dev/mcp` and approve the consent screen on `https://hansonhub.dev/portal/oauth`.
 
-## 3. Grant your first site
+## 3. Verify policies and sign-in
 
-Newly connected clients start with zero site access. Open the Guest Console (`http://127.0.0.1:4321`) or Control Portal (`https://hansonhub.dev/console`), sign in to your target site in Chromium, and grant read access (with writes set to **Ask**) for that exact origin.
+Open the local Control Portal (`http://127.0.0.1:4321`) or hosted [Control Portal](https://hansonhub.dev/portal/), sign in to your target site in Chromium, and check your profile and site policies (or enable Strict Mode if you want per-origin allowlisting).
 
-Verify health any time with:
+Run diagnostics any time with:
 
 ```bash
 npx @hansonhub/cli@beta doctor --fix
