@@ -22,7 +22,7 @@ export class Recovery {
     db.exec(`CREATE TABLE IF NOT EXISTS recovery (
       profile TEXT PRIMARY KEY COLLATE NOCASE REFERENCES profiles(id) ON DELETE CASCADE,
       paused INTEGER NOT NULL DEFAULT 0, pending TEXT, owner TEXT, origin TEXT,
-      action TEXT, target TEXT, recorded_at TEXT)`);
+      action TEXT, target TEXT, recorded_at TEXT, paused_at TEXT)`);
     // Upgrade existing SQLite databases idempotently without losing recovery rows.
     const cols = new Set(
       db.query<{ name: string }, []>("PRAGMA table_info(recovery)").all().map((col) => col.name),
@@ -30,6 +30,7 @@ export class Recovery {
     if (!cols.has("action")) db.exec("ALTER TABLE recovery ADD COLUMN action TEXT");
     if (!cols.has("target")) db.exec("ALTER TABLE recovery ADD COLUMN target TEXT");
     if (!cols.has("recorded_at")) db.exec("ALTER TABLE recovery ADD COLUMN recorded_at TEXT");
+    if (!cols.has("paused_at")) db.exec("ALTER TABLE recovery ADD COLUMN paused_at TEXT");
   }
 
   state(id: string) {
@@ -43,9 +44,10 @@ export class Recovery {
           action: string | null;
           target: string | null;
           recorded_at: string | null;
+          paused_at: string | null;
         },
         [string]
-      >("SELECT paused,pending,owner,origin,action,target,recorded_at FROM recovery WHERE profile=?")
+      >("SELECT paused,pending,owner,origin,action,target,recorded_at,paused_at FROM recovery WHERE profile=?")
       .get(id);
     return {
       paused: !!row?.paused,
@@ -55,6 +57,7 @@ export class Recovery {
       action: row?.pending ? row.action : null,
       targetSummary: row?.pending ? row.target : null,
       recordedAt: row?.pending ? row.recorded_at : null,
+      pausedAt: row?.paused ? row.paused_at : null,
     };
   }
 
@@ -81,18 +84,20 @@ export class Recovery {
   pause(id: string, origin?: string) {
     // A takeover may select a different login site, but an interrupted write
     // must always be reconciled against its original site.
+    const pausedAt = new Date().toISOString();
     this.db.run(
-      `INSERT INTO recovery(profile,paused,origin) VALUES (?,1,?)
+      `INSERT INTO recovery(profile,paused,origin,paused_at) VALUES (?,1,?,?)
        ON CONFLICT(profile) DO UPDATE SET paused=1,
-         origin=CASE WHEN pending IS NULL THEN excluded.origin ELSE recovery.origin END`,
-      [id, origin ?? null],
+         origin=CASE WHEN pending IS NULL THEN excluded.origin ELSE recovery.origin END,
+         paused_at=CASE WHEN paused=0 OR paused_at IS NULL THEN excluded.paused_at ELSE recovery.paused_at END`,
+      [id, origin ?? null, pausedAt],
     );
   }
 
   resume(id: string, pending: string | null) {
     const result = this.db
       .query(
-        "UPDATE recovery SET paused=0,pending=NULL,origin=NULL,owner=NULL,action=NULL,target=NULL,recorded_at=NULL WHERE profile=? AND paused=1 AND pending IS ?",
+        "UPDATE recovery SET paused=0,pending=NULL,origin=NULL,owner=NULL,action=NULL,target=NULL,recorded_at=NULL,paused_at=NULL WHERE profile=? AND paused=1 AND pending IS ?",
       )
       .run(id, pending);
     if (!result.changes)
@@ -126,7 +131,10 @@ export class Recovery {
     if (!result.changes) {
       const st = this.state(id);
       if (st.paused) {
-        throw new HansonError("PROFILE_PAUSED", "Profile is paused for operator takeover.");
+        throw new HansonError(
+          "PROFILE_PAUSED",
+          `Profile "${id}" is paused for operator takeover. Resume from the Control Portal or run \`hansonhub profile resume ${id}\`.`,
+        );
       }
       throw new HansonError("UNKNOWN_OUTCOME", "Check the previous write before continuing.");
     }

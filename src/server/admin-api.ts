@@ -651,14 +651,18 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
               if (!origin || !browser.autofill) throw new HansonError("FORBIDDEN", "Local sign-in unavailable");
               await browser.autofill(profileId, origin);
             } else {
-              await browser.resumeProfile(profileId, input.pending ?? null, origin);
+              await browser.resumeProfile(profileId, input.pending ?? null, origin, {
+                force: input.force === true,
+              });
             }
             store.appendAudit({ profileId, action: "admin.profile." + actionName, decision: "allow", reasonCode: "OK" });
+            const recoveryState = store.recovery?.state(profileId);
             return jsonResponse({
               profileId,
-              paused: store.recovery?.state(profileId).paused ?? (actionName === "takeover"),
+              paused: recoveryState?.paused ?? (actionName === "takeover"),
+              ...(recoveryState?.pausedAt ? { pausedAt: recoveryState.pausedAt } : {}),
               ...(actionName === "takeover" && input.handoffId
-                ? { origin: store.recovery?.state(profileId).origin, pending: store.recovery?.state(profileId).pending }
+                ? { origin: recoveryState?.origin, pending: recoveryState?.pending }
                 : {}),
               ...(targetId ? { targetId } : {}),
               ...(initialFrame !== undefined ? { frame: initialFrame } : {}),

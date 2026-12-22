@@ -1,3 +1,4 @@
+import { Select } from "@hansonhub/ui";
 import { deviceStatus, locationOf } from "../utils/access";
 import { makeProfileKey } from "../utils/workspace";
 import type { PortalSnapshot } from "../types";
@@ -39,7 +40,7 @@ export function ScopePicker({ value, change, nodes, profiles }: Props) {
       <div className="scope-fields">
         <label>
           Devices
-          <select
+          <Select
             className="select-input"
             value={value.node}
             onChange={(e) => select(e.target.value ? "node" : "hub", e.target.value, "")}
@@ -61,11 +62,11 @@ export function ScopePicker({ value, change, nodes, profiles }: Props) {
                 )
               );
             })}
-          </select>
+          </Select>
         </label>
         <label>
           Profiles
-          <select
+          <Select
             className="select-input"
             value={value.profile ? makeProfileKey(value.node, value.profile) : ""}
             onChange={(e) => {
@@ -86,7 +87,7 @@ export function ScopePicker({ value, change, nodes, profiles }: Props) {
                   ))}
               </optgroup>
             ))}
-          </select>
+          </Select>
         </label>
       </div>
     </div>

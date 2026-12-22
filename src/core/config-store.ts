@@ -172,11 +172,82 @@ export const LocalConfigSchema = z
 
 export type LocalConfig = z.infer<typeof LocalConfigSchema>;
 
+export interface KeychainSecurityPosture {
+  readonly backend: KeychainBackendKind;
+  readonly encryptedAtRest: boolean;
+  readonly degradedPlaintextFallback: boolean;
+  readonly bunSecretsAvailable: boolean;
+  readonly summary: string;
+  readonly remediation: string | null;
+}
+
 export interface KeychainBackend {
   readonly kind: KeychainBackendKind;
+  readonly degradedPlaintextFallback?: boolean;
   getSecret(key: KeychainSecretKey): string | null;
   setSecret(key: KeychainSecretKey, value: string): void;
   deleteSecret(key: KeychainSecretKey): boolean;
+}
+
+/**
+ * Safely detect whether the runtime exposes Bun's native `Bun.secrets` API without throwing
+ * on older Bun versions or platforms without native keychain bindings.
+ *
+ * Compatibility note: Bun 1.5 exposes `Bun.secrets`, which delegates to native OS credential
+ * stores. HansOnHub intentionally retains its explicit CLI backends (`macos_keychain`,
+ * `windows_dpapi`, `linux_secret_tool`) so writes avoid exposing secrets in argv (`security -i`),
+ * Windows DPAPI works reliably in headless shells, unit tests can deterministically mock spawns,
+ * and headless Linux falls back safely to `file_0600_fallback` with explicit degraded posture
+ * instead of crashing on missing libsecret/D-Bus support.
+ */
+export function isBunSecretsAvailable(): boolean {
+  try {
+    const candidate = (
+      globalThis as {
+        Bun?: { secrets?: { get?: unknown; set?: unknown; delete?: unknown } };
+      }
+    ).Bun?.secrets;
+    return (
+      typeof candidate?.get === "function" &&
+      typeof candidate?.set === "function" &&
+      typeof candidate?.delete === "function"
+    );
+  } catch {
+    return false;
+  }
+}
+
+export const FILE_FALLBACK_REMEDIATION =
+  "Enable libsecret/secret-tool with an active D-Bus session (DBUS_SESSION_BUS_ADDRESS), or run on macOS Keychain / Windows DPAPI to encrypt secrets at rest.";
+
+/** Return explicit, non-secret security posture metadata for a resolved keychain backend. */
+export function getKeychainSecurityPosture(
+  backend: Pick<KeychainBackend, "kind" | "degradedPlaintextFallback">
+): KeychainSecurityPosture {
+  const degradedPlaintextFallback =
+    backend.degradedPlaintextFallback === true || backend.kind === "file_0600_fallback";
+  const bunSecretsAvailable = isBunSecretsAvailable();
+
+  if (degradedPlaintextFallback) {
+    return {
+      backend: backend.kind,
+      encryptedAtRest: false,
+      degradedPlaintextFallback: true,
+      bunSecretsAvailable,
+      summary:
+        "Degraded plaintext fallback active (file_0600_fallback): secrets are stored in a 0600 plaintext file without OS keychain encryption at rest.",
+      remediation: FILE_FALLBACK_REMEDIATION,
+    };
+  }
+
+  return {
+    backend: backend.kind,
+    encryptedAtRest: true,
+    degradedPlaintextFallback: false,
+    bunSecretsAvailable,
+    summary: `OS keychain backend active (${backend.kind}): secrets are encrypted at rest.`,
+    remediation: null,
+  };
 }
 
 const KEYCHAIN_SERVICE = "hansonhub";
@@ -290,6 +361,7 @@ export function writeLocalConfig(homeDir: string, config: LocalConfig): void {
 function createFileFallbackKeychain(homeDir: string): KeychainBackend {
   return {
     kind: "file_0600_fallback",
+    degradedPlaintextFallback: true,
     getSecret(key) {
       const target = getSecretFilePath(homeDir, key, "secret");
       if (!fs.existsSync(target)) {
@@ -322,6 +394,7 @@ function createFileFallbackKeychain(homeDir: string): KeychainBackend {
 function createWindowsDpapiKeychain(homeDir: string): KeychainBackend {
   return {
     kind: "windows_dpapi",
+    degradedPlaintextFallback: false,
     getSecret(key) {
       const target = getSecretFilePath(homeDir, key, "dpapi");
       if (!fs.existsSync(target)) {
@@ -397,6 +470,7 @@ export function buildMacOsKeychainSetCommand(key: KeychainSecretKey, value: stri
 function createMacOsKeychain(spawnImpl: typeof spawnSync = spawnSync): KeychainBackend {
   return {
     kind: "macos_keychain",
+    degradedPlaintextFallback: false,
     getSecret(key) {
       const res = spawnImpl(
         "security",
@@ -435,6 +509,7 @@ function createMacOsKeychain(spawnImpl: typeof spawnSync = spawnSync): KeychainB
 function createLinuxSecretToolKeychain(): KeychainBackend {
   return {
     kind: "linux_secret_tool",
+    degradedPlaintextFallback: false,
     getSecret(key) {
       const res = spawnSync(
         "secret-tool",
@@ -569,14 +644,19 @@ export function summarizeConfig(
 ): {
   configPath: string;
   keychainBackend: KeychainBackendKind;
+  degradedPlaintextFallback: boolean;
+  securityPosture: KeychainSecurityPosture;
   values: LocalConfig;
   secrets: Record<SecretConfigKey, boolean>;
 } {
   const backend = keychain ?? resolveKeychainBackend(homeDir, env);
+  const securityPosture = getKeychainSecurityPosture(backend);
   const values = readLocalConfig(homeDir);
   return {
     configPath: getConfigPath(homeDir),
     keychainBackend: backend.kind,
+    degradedPlaintextFallback: securityPosture.degradedPlaintextFallback,
+    securityPosture,
     values,
     secrets: {
       relaySecret: backend.getSecret("relaySecret") !== null,

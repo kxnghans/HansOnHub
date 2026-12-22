@@ -142,6 +142,83 @@ export function formatRelativeTime(iso: string | null): string {
   return `${days}d ago`;
 }
 
+/** True when a profile has an active, live paused or pending takeover that must not be dismissed or cleared. */
+export function isLiveTakeoverProfile(profile: PortalProfile): boolean {
+  return Boolean(
+    profile.recovery?.paused ||
+    profile.recovery?.pending ||
+    profile.healthStatus === "waiting_for_login" ||
+    profile.healthStatus === "needs_reauth",
+  );
+}
+
+/** Return the most relevant ISO timestamp for a takeover/recovery notification card. */
+export function getRecoveryTimestamp(profile: PortalProfile): string | null {
+  return profile.recovery?.recordedAt ?? profile.recovery?.pausedAt ?? profile.updatedAt ?? null;
+}
+
+function parseTimestampMs(iso: string | null | undefined): number {
+  if (!iso) return 0;
+  const ts = Date.parse(iso);
+  return Number.isFinite(ts) ? ts : 0;
+}
+
+/**
+ * Sort takeover/recovery notifications by urgency first (pending interrupted write -> active paused takeover -> informational),
+ * then newest-first within each urgency tier.
+ */
+export function sortNotificationRecoveries(profiles: readonly PortalProfile[]): PortalProfile[] {
+  const urgency = (p: PortalProfile): number => {
+    if (p.recovery?.pending) return 0;
+    if (p.recovery?.paused || p.healthStatus === "waiting_for_login" || p.healthStatus === "needs_reauth") return 1;
+    return 2;
+  };
+  return [...profiles].sort((a, b) => {
+    const uDiff = urgency(a) - urgency(b);
+    if (uDiff !== 0) return uDiff;
+    const tDiff = parseTimestampMs(getRecoveryTimestamp(b)) - parseTimestampMs(getRecoveryTimestamp(a));
+    if (tDiff !== 0) return tDiff;
+    return a.name.localeCompare(b.name);
+  });
+}
+
+/** Sort timestamped notification items newest-first using createdAt (falling back to expiresAt). */
+export function sortByRecencyDesc<T extends { createdAt?: string | null; expiresAt?: string | null }>(
+  items: readonly T[],
+): T[] {
+  return [...items].sort((a, b) => {
+    const tsA = parseTimestampMs(a.createdAt ?? a.expiresAt);
+    const tsB = parseTimestampMs(b.createdAt ?? b.expiresAt);
+    return tsB - tsA;
+  });
+}
+
+/**
+ * Partition recovery notifications into visible items and clearable items.
+ * Live paused/pending takeovers are protected: they stay visible regardless of dismissed signatures
+ * and are excluded from `clearable` so "Clear all" never hides an active takeover.
+ */
+export function partitionNotificationRecoveries(
+  profiles: readonly PortalProfile[],
+  dismissed: ReadonlySet<string>,
+  signatureOf: (profile: PortalProfile) => string,
+): { visible: PortalProfile[]; live: PortalProfile[]; clearable: PortalProfile[] } {
+  const sorted = sortNotificationRecoveries(profiles);
+  const visible: PortalProfile[] = [];
+  const live: PortalProfile[] = [];
+  const clearable: PortalProfile[] = [];
+  for (const profile of sorted) {
+    if (isLiveTakeoverProfile(profile)) {
+      live.push(profile);
+      visible.push(profile);
+    } else if (!dismissed.has(signatureOf(profile))) {
+      clearable.push(profile);
+      visible.push(profile);
+    }
+  }
+  return { visible, live, clearable };
+}
+
 export function formatExpiry(iso: string): string {
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return "";

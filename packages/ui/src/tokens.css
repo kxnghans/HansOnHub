@@ -1,0 +1,225 @@
+/*
+ * Canonical HansOnHub token system, mirrored 1:1 with hansonhub-cloud/site/css/tokens.css so the
+ * marketing site and Control Portal read as one product.
+ * Dark: obsidian + charcoal neutrals with sea-glass teal. Light: cool white + zinc with deep ocean teal.
+ * Teal is the sole brand accent; red / amber / emerald are reserved for functional state.
+ */
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0b0c0e;
+  --surface: #0f1013;
+  --table-bg: #0d0e11;
+  --table-line: #1a1c20;
+  --surface-alt: #121417;
+  --surface-elevated: #14161a;
+  --surface-hover: #1c1f24;
+  --line: #1f2226;
+  --line-strong: #2a2d33;
+  --ink: #fafafa;
+  --ink-muted: #a1a1aa;
+  --status-idle: #71717a;
+  --accent: #68ebd0;
+  --accent-ink: #042f2e;
+  --accent-wash: rgba(104, 235, 208, 0.12);
+  --good: #34d399;
+  --good-wash: rgba(52, 211, 153, 0.14);
+  --warm: #fbbf24;
+  --warm-wash: rgba(251, 191, 36, 0.14);
+  --danger: #f87171;
+  --danger-wash: rgba(248, 113, 113, 0.14);
+  --bar-prev: rgba(255, 255, 255, 0.08);
+  --bar-prev-border: rgba(255, 255, 255, 0.22);
+  --header-bg: rgba(11, 12, 14, 0.86);
+  --drawer-bg: rgba(15, 16, 19, 0.96);
+  --backdrop: rgba(5, 6, 7, 0.72);
+  --glass-bg: rgba(15, 16, 19, 0.84);
+  --glass-bg-dense: rgba(15, 16, 19, 0.96);
+  --glass-blur: 14px;
+  --specular-border: rgba(255, 255, 255, 0.08);
+  --specular-inset: inset 0 1px 0 rgba(255, 255, 255, 0.06), inset 1px 0 0 rgba(255, 255, 255, 0.025);
+  --well-bg: #08090b;
+  --well-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.62), inset 0 0 0 1px rgba(0, 0, 0, 0.32);
+  --btn-press-shadow: 0 1px 2px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --btn-primary-shadow: 0 2px 10px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.32);
+  --icon-bay-bg: #14161a;
+  --icon-bay-border: #2a2d33;
+  --strip-bg: #0e0f12;
+  --inner-row-bg: #0a0b0d;
+  --qr-canvas-bg: #ffffff;
+  --overlay-pill-bg: rgba(11, 12, 14, 0.8);
+  --overlay-pill-border: rgba(255, 255, 255, 0.16);
+  --overlay-pill-ink: #fafafa;
+  --client-claude: #e2906b;
+  --client-claude-light: #c46238;
+  --client-cursor: #e4e4e7;
+  --client-cursor-light: #18181b;
+  --client-t3: #a78bfa;
+  --client-t3-light: #7c3aed;
+  --client-muse: #f472b6;
+  --client-muse-light: #db2777;
+  --client-windsurf: #38bdf8;
+  --client-windsurf-light: #0284c7;
+  --client-vscode: #60a5fa;
+  --client-vscode-light: #2563eb;
+  --client-gemini: #93c5fd;
+  --client-gemini-light: #1d4ed8;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.48), 0 1px 0 rgba(255, 255, 255, 0.03) inset;
+  --shadow-md: 0 16px 40px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+  /* Radii: controls (sm) < cards (md) < panels (lg) < sheets/modals (xl). Shared with hansonhub.dev. */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-pill: 999px;
+  --header-h: 64px;
+  --frame-max: 1200px;
+  /* Focus: one accessible ring for every interactive surface on site + portal. */
+  --focus-ring-width: 2px;
+  --focus-ring-offset: 2px;
+  --focus-ring-color: var(--accent);
+  /*
+   * Motion system (shared verbatim with hansonhub.dev).
+   * ease-out   routine state change (hover, color, border)
+   * ease-silk  confident arrivals: overlays, reveals, page settle (expo-out)
+   * ease-glide indicators, thumbs and drawers that travel a distance (no overshoot)
+   * ease-exit  departures accelerate away and run shorter than entrances
+   */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-silk: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-glide: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --dur-instant: 90ms;
+  --dur-fast: 140ms;
+  --dur-med: 220ms;
+  --dur-glide: 280ms;
+  --dur-slow: 360ms;
+  --dur-exit: 160ms;
+  --dur-focal: 640ms;
+  --stagger: 40ms;
+  /* Typography: local system stacks only (strict 'self' CSP). Identical to hansonhub.dev. */
+  --font-display: "Segoe UI Variable Display", "Bahnschrift", "DIN Alternate", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "SFMono-Regular", "JetBrains Mono", "Cascadia Mono", Menlo, Consolas, "Liberation Mono", monospace;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #ffffff;
+  --surface: #fafafa;
+  --table-bg: #ffffff;
+  --table-line: #e4e4e7;
+  --surface-alt: #f4f4f5;
+  --surface-elevated: #ffffff;
+  --surface-hover: #ececef;
+  --line: #e4e4e7;
+  --line-strong: #d4d4d8;
+  --ink: #09090b;
+  --ink-muted: #52525b;
+  --accent: #0f766e;
+  --accent-ink: #ffffff;
+  --accent-wash: rgba(15, 118, 110, 0.1);
+  --good: #087451;
+  --good-wash: rgba(8, 116, 81, 0.1);
+  --warm: #b45309;
+  --warm-wash: rgba(217, 119, 6, 0.1);
+  --danger: #dc2626;
+  --danger-wash: rgba(220, 38, 38, 0.09);
+  --bar-prev: rgba(24, 24, 27, 0.08);
+  --bar-prev-border: rgba(24, 24, 27, 0.24);
+  --header-bg: rgba(255, 255, 255, 0.86);
+  --drawer-bg: rgba(250, 250, 250, 0.96);
+  --backdrop: rgba(9, 9, 11, 0.36);
+  --glass-bg: rgba(255, 255, 255, 0.82);
+  --glass-bg-dense: rgba(255, 255, 255, 0.96);
+  --glass-blur: 14px;
+  --specular-border: rgba(9, 9, 11, 0.08);
+  --specular-inset: inset 0 1px 0 rgba(255, 255, 255, 0.92), inset 1px 0 0 rgba(255, 255, 255, 0.65);
+  --well-bg: #f4f4f5;
+  --well-shadow: inset 0 1px 2px rgba(9, 9, 11, 0.07), inset 0 0 0 1px rgba(9, 9, 11, 0.04);
+  --btn-press-shadow: 0 1px 2px rgba(9, 9, 11, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.88);
+  --btn-primary-shadow: 0 2px 8px rgba(9, 9, 11, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.24);
+  --icon-bay-bg: #f4f4f5;
+  --icon-bay-border: #e4e4e7;
+  --strip-bg: #f4f4f5;
+  --inner-row-bg: #ffffff;
+  --qr-canvas-bg: #ffffff;
+  --overlay-pill-bg: rgba(9, 9, 11, 0.78);
+  --overlay-pill-border: rgba(255, 255, 255, 0.16);
+  --overlay-pill-ink: #fafafa;
+  --shadow-sm: 0 1px 2px rgba(9, 9, 11, 0.05), 0 1px 3px rgba(9, 9, 11, 0.03);
+  --shadow-md: 0 14px 34px rgba(9, 9, 11, 0.09), 0 2px 6px rgba(9, 9, 11, 0.04);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) {
+    color-scheme: light;
+    --bg: #ffffff;
+    --surface: #fafafa;
+    --table-bg: #ffffff;
+    --table-line: #e4e4e7;
+    --surface-alt: #f4f4f5;
+    --surface-elevated: #ffffff;
+    --surface-hover: #ececef;
+    --line: #e4e4e7;
+    --line-strong: #d4d4d8;
+    --ink: #09090b;
+    --ink-muted: #52525b;
+    --accent: #0f766e;
+    --accent-ink: #ffffff;
+    --accent-wash: rgba(15, 118, 110, 0.1);
+    --good: #087451;
+    --good-wash: rgba(8, 116, 81, 0.1);
+    --warm: #b45309;
+    --warm-wash: rgba(217, 119, 6, 0.1);
+    --danger: #dc2626;
+    --danger-wash: rgba(220, 38, 38, 0.09);
+    --bar-prev: rgba(24, 24, 27, 0.08);
+    --bar-prev-border: rgba(24, 24, 27, 0.24);
+    --header-bg: rgba(255, 255, 255, 0.86);
+    --drawer-bg: rgba(250, 250, 250, 0.96);
+    --backdrop: rgba(9, 9, 11, 0.36);
+    --glass-bg: rgba(255, 255, 255, 0.82);
+    --glass-bg-dense: rgba(255, 255, 255, 0.96);
+    --well-bg: #f4f4f5;
+    --well-shadow: inset 0 1px 2px rgba(9, 9, 11, 0.07), inset 0 0 0 1px rgba(9, 9, 11, 0.04);
+    --btn-press-shadow: 0 1px 2px rgba(9, 9, 11, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.88);
+    --btn-primary-shadow: 0 2px 8px rgba(9, 9, 11, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.24);
+    --specular-border: rgba(9, 9, 11, 0.08);
+    --specular-inset: inset 0 1px 0 rgba(255, 255, 255, 0.92), inset 1px 0 0 rgba(255, 255, 255, 0.65);
+    --shadow-sm: 0 1px 2px rgba(9, 9, 11, 0.05), 0 1px 3px rgba(9, 9, 11, 0.03);
+    --shadow-md: 0 14px 34px rgba(9, 9, 11, 0.09), 0 2px 6px rgba(9, 9, 11, 0.04);
+    --icon-bay-bg: #f4f4f5;
+    --icon-bay-border: #e4e4e7;
+    --strip-bg: #f4f4f5;
+    --inner-row-bg: #ffffff;
+    --qr-canvas-bg: #ffffff;
+    --overlay-pill-bg: rgba(9, 9, 11, 0.78);
+    --overlay-pill-border: rgba(255, 255, 255, 0.16);
+    --overlay-pill-ink: #fafafa;
+  }
+}
+
+/* Solid opaque fallbacks when users prefer reduced transparency or lack backdrop-filter. */
+@media (prefers-reduced-transparency: reduce) {
+  :root,
+  :root[data-theme="dark"],
+  :root[data-theme="light"] {
+    --glass-bg: var(--surface);
+    --glass-bg-dense: var(--surface-elevated);
+    --header-bg: var(--bg);
+    --glass-blur: 0px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}

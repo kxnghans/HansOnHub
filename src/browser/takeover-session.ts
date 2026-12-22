@@ -1,6 +1,8 @@
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { CDPSession, Page } from "playwright-core";
 import { z } from "zod";
 import { HansonError } from "../contracts";
+import type { ChallengeE2eeBox } from "../crypto/challenge-e2ee";
 
 export const TakeoverInputEventSchema = z.discriminatedUnion("type", [
   z
@@ -46,12 +48,89 @@ export const TakeoverInputEventSchema = z.discriminatedUnion("type", [
 
 export type TakeoverInputEvent = z.infer<typeof TakeoverInputEventSchema>;
 
+export type TakeoverBandwidthProfile = "high" | "balanced" | "low" | "cellular";
+
+export interface TakeoverBandwidthPreset {
+  quality: number;
+  maxWidth: number;
+  maxHeight: number;
+  everyNthFrame: number;
+  minFrameIntervalMs: number;
+}
+
+export const TAKEOVER_BANDWIDTH_PRESETS: Readonly<Record<TakeoverBandwidthProfile, TakeoverBandwidthPreset>> = {
+  high: { quality: 80, maxWidth: 1600, maxHeight: 1000, everyNthFrame: 1, minFrameIntervalMs: 0 },
+  balanced: { quality: 65, maxWidth: 1280, maxHeight: 800, everyNthFrame: 1, minFrameIntervalMs: 80 },
+  low: { quality: 45, maxWidth: 960, maxHeight: 600, everyNthFrame: 2, minFrameIntervalMs: 200 },
+  cellular: { quality: 35, maxWidth: 800, maxHeight: 540, everyNthFrame: 3, minFrameIntervalMs: 350 },
+};
+
+export type TakeoverBarrierKind =
+  | "hardware_key"
+  | "passkey"
+  | "os_biometric"
+  | "os_native_dialog";
+
+export interface TakeoverBarrierClassification {
+  barrierKind: TakeoverBarrierKind;
+  title: string;
+  message: string;
+  remoteCompletable: false;
+  guidance: string[];
+}
+
+export interface TakeoverLockInfo {
+  lockId: string;
+  profileId: string;
+  operatorId: string;
+  acquiredAt: string;
+  expiresAt: string;
+  idleTimeoutMs: number;
+  suspendedAgents: true;
+  reconnectCount: number;
+}
+
+export interface TakeoverSessionInfo extends TakeoverLockInfo {
+  bandwidthProfile: TakeoverBandwidthProfile;
+  quality: number;
+  maxWidth: number;
+  maxHeight: number;
+  url: string;
+  origin: string | null;
+  barrier: TakeoverBarrierClassification | null;
+}
+
+export interface TakeoverReconnectResult {
+  reconnected: true;
+  profileId: string;
+  lockId: string;
+  resumeToken: string;
+  lockExpiresAt: string;
+  reconnectCount: number;
+  bandwidthProfile: TakeoverBandwidthProfile;
+  frame: TakeoverFrameSnapshot | null;
+}
+
+export interface TakeoverResumeResult {
+  profileId: string;
+  released: true;
+  resumedAt: string;
+  hadActiveSession: boolean;
+  operatorId: string | null;
+}
+
 export interface TakeoverStreamOptions {
   quality?: number;
   maxWidth?: number;
   maxHeight?: number;
+  everyNthFrame?: number;
+  minFrameIntervalMs?: number;
+  bandwidthProfile?: TakeoverBandwidthProfile;
   hasVaultEntry?: boolean;
   idleTimeoutMs?: number;
+  operatorId?: string;
+  /** Override an existing lock held by another operator (admin recovery only). */
+  forceTakeover?: boolean;
 }
 
 export interface TakeoverFrameSnapshot {
@@ -65,6 +144,11 @@ export interface TakeoverFrameSnapshot {
   title: string;
   timestamp: string;
   hasVaultEntry: boolean;
+  lockId?: string;
+  lockExpiresAt?: string;
+  resumeToken?: string;
+  bandwidthProfile?: TakeoverBandwidthProfile;
+  barrier?: TakeoverBarrierClassification | null;
 }
 
 interface ScreencastFramePayload {
@@ -80,18 +164,29 @@ interface ActiveTakeoverSession {
   profileId: string;
   page: Page;
   cdp: CDPSession;
+  lockId: string;
+  operatorId: string;
+  resumeToken: string;
+  acquiredAt: string;
+  bandwidthProfile: TakeoverBandwidthProfile;
   quality: number;
+  maxWidth: number;
+  maxHeight: number;
+  everyNthFrame: number;
+  minFrameIntervalMs: number;
+  lastFanoutAt: number;
   hasVaultEntry: boolean;
   idleTimeoutMs: number;
   lastActivityAt: number;
+  reconnectCount: number;
   latestFrame: TakeoverFrameSnapshot | null;
+  lastBarrier: TakeoverBarrierClassification | null;
   onClose: () => void;
   listeners: Set<(frame: TakeoverFrameSnapshot) => void>;
 }
 
-const DEFAULT_SCREENCAST_QUALITY = 65;
-const DEFAULT_MAX_WIDTH = 1280;
-const DEFAULT_MAX_HEIGHT = 800;
+const DEFAULT_OPERATOR_ID = "operator";
+const DEFAULT_BANDWIDTH_PROFILE: TakeoverBandwidthProfile = "balanced";
 // Headless screencasts only emit on repaint, so a cached frame older than this is re-captured on demand.
 const MAX_FRAME_AGE_MS = 1500;
 // Brief post-input settle window so click/type effects paint before returning a fresh snapshot.
@@ -108,11 +203,145 @@ function safeOrigin(url: string): string | null {
   }
 }
 
+function tokensEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+function resolveStreamTuning(options?: TakeoverStreamOptions) {
+  const profile: TakeoverBandwidthProfile = options?.bandwidthProfile ?? DEFAULT_BANDWIDTH_PROFILE;
+  const preset = TAKEOVER_BANDWIDTH_PRESETS[profile] ?? TAKEOVER_BANDWIDTH_PRESETS.balanced;
+  return {
+    bandwidthProfile: profile,
+    quality: Math.min(90, Math.max(25, Math.round(options?.quality ?? preset.quality))),
+    maxWidth: Math.min(1920, Math.max(320, Math.round(options?.maxWidth ?? preset.maxWidth))),
+    maxHeight: Math.min(1200, Math.max(240, Math.round(options?.maxHeight ?? preset.maxHeight))),
+    everyNthFrame: Math.min(10, Math.max(1, Math.round(options?.everyNthFrame ?? preset.everyNthFrame))),
+    minFrameIntervalMs: Math.min(5_000, Math.max(0, Math.round(options?.minFrameIntervalMs ?? preset.minFrameIntervalMs))),
+  };
+}
+
+const HARDWARE_KEY_PATTERN =
+  /\b(?:security\s+key|yubikey|fido2?|u2f|insert\s+your\s+(?:security\s+)?key|tap\s+your\s+(?:security\s+)?key|touch\s+your\s+security\s+key)\b/i;
+const PASSKEY_PATTERN =
+  /\b(?:use\s+(?:a|your)\s+passkey|sign\s+in\s+with\s+(?:a\s+)?passkey|verify\s+(?:with|using)\s+(?:a\s+)?passkey|passkey\s+required)\b/i;
+const OS_BIOMETRIC_PATTERN =
+  /\b(?:touch\s*id|face\s*id|windows\s+hello|fingerprint\s+(?:sensor|reader)|platform\s+authenticator|biometric\s+verification)\b/i;
+const OS_NATIVE_DIALOG_PATTERN =
+  /\b(?:select\s+a\s+certificate|client\s+certificate|os\s+keychain|smart\s+card|allow\s+access\s+to\s+your\s+keychain)\b/i;
+
 /**
- * Manages live CDP `Page.startScreencast` frame streaming and remote input forwarding
- * (`click`, `move`, `scroll`, `type`, `key`) for paused operator takeover tabs so
- * remote operators on phones, laptops, or cloud workspaces can clear sign-in walls,
- * 2FA prompts, and CAPTCHAs without physical access to the host desktop.
+ * Pure classifier for authentication walls that invoke OS-native dialogs or hardware
+ * security keys (Passkeys / WebAuthn / Touch ID / YubiKey) which remote CDP screencast
+ * cannot complete solely through mouse/keyboard forwarding.
+ */
+export function classifyTakeoverBarrier(signals: {
+  text?: string;
+  url?: string;
+  hasWebAuthnInput?: boolean;
+}): TakeoverBarrierClassification | null {
+  const text = `${signals.text ?? ""} ${signals.url ?? ""}`;
+
+  if (HARDWARE_KEY_PATTERN.test(text)) {
+    return {
+      barrierKind: "hardware_key",
+      title: "Hardware security key required",
+      message:
+        "This site is requesting a physical security key (WebAuthn / FIDO2 / YubiKey) that cannot be tapped through a remote screencast.",
+      remoteCompletable: false,
+      guidance: [
+        "Try another sign-in option on the page (such as password + authenticator app / TOTP code or SMS).",
+        "If no fallback is available, complete the security key tap directly on the host machine.",
+        "Once signed in on the host, tap Done / Resume to hand control back to agents.",
+      ],
+    };
+  }
+
+  if (OS_BIOMETRIC_PATTERN.test(text)) {
+    return {
+      barrierKind: "os_biometric",
+      title: "OS biometric prompt required",
+      message:
+        "This site triggered a local device prompt (Touch ID, Face ID, or Windows Hello) outside the browser viewport that remote screencast cannot see or tap.",
+      remoteCompletable: false,
+      guidance: [
+        "Choose 'Use password' or 'Try another way' on the sign-in screen to authenticate remotely.",
+        "Alternatively, approve the biometric prompt physically on the host machine.",
+      ],
+    };
+  }
+
+  if (PASSKEY_PATTERN.test(text) || signals.hasWebAuthnInput) {
+    return {
+      barrierKind: "passkey",
+      title: "Passkey / WebAuthn prompt detected",
+      message:
+        "Browser passkey dialogs are rendered by the operating system and cannot be completed solely through remote mouse and keyboard events.",
+      remoteCompletable: false,
+      guidance: [
+        "Look for a 'Sign in with password' or 'Try another way' fallback link to complete sign-in remotely.",
+        "If the site supports cross-device QR passkey sign-in, scan the QR code from your phone.",
+        "Otherwise approve the passkey prompt directly on the host machine.",
+      ],
+    };
+  }
+
+  if (OS_NATIVE_DIALOG_PATTERN.test(text)) {
+    return {
+      barrierKind: "os_native_dialog",
+      title: "OS-native prompt required",
+      message:
+        "An operating-system dialog (certificate picker, smart card, or keychain prompt) is outside the browser tab and cannot be operated over remote screencast.",
+      remoteCompletable: false,
+      guidance: [
+        "Approve or dismiss the native prompt directly on the host machine.",
+        "Once cleared, reconnect or tap Resume to return control to agents.",
+      ],
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Convert a detected `TakeoverBarrierClassification` into a structured `HansonError`
+ * suitable for MCP/HTTP/Portal reporting.
+ */
+export function classifyTakeoverBarrierError(barrier: TakeoverBarrierClassification): HansonError {
+  return new HansonError(
+    "FORBIDDEN",
+    `${barrier.title}: ${barrier.message} ${barrier.guidance[0] ?? ""}`.trim(),
+    {
+      reasonCode: "REMOTE_BARRIER_UNSUPPORTED",
+      barrierKind: barrier.barrierKind,
+      remoteCompletable: false,
+    },
+  );
+}
+
+/**
+ * Best-effort DOM inspection of a takeover page for OS-native or hardware-key barriers.
+ */
+export async function detectTakeoverBarrier(page: Page): Promise<TakeoverBarrierClassification | null> {
+  if (page.isClosed()) return null;
+  try {
+    const signals = await page.evaluate(() => {
+      const text = (document.body?.innerText ?? "").slice(0, 2500);
+      const hasWebAuthnInput = Boolean(document.querySelector('input[autocomplete~="webauthn" i]'));
+      return { text, url: document.location.href, hasWebAuthnInput };
+    });
+    return classifyTakeoverBarrier(signals);
+  } catch {
+    return classifyTakeoverBarrier({ url: page.url() });
+  }
+}
+
+/**
+ * Manages live CDP `Page.startScreencast` frame streaming, exclusive expiring operator locks,
+ * resilient mobile network-switch reconnection, adaptive bandwidth throttling, E2EE input
+ * verification, and remote input forwarding (`click`, `move`, `scroll`, `type`, `key`).
  */
 export class TakeoverSessionManager {
   private readonly sessions = new Map<string, ActiveTakeoverSession>();
@@ -129,6 +358,19 @@ export class TakeoverSessionManager {
       return true;
     }
     return false;
+  }
+
+  private lockInfoFor(session: ActiveTakeoverSession): TakeoverLockInfo {
+    return {
+      lockId: session.lockId,
+      profileId: session.profileId,
+      operatorId: session.operatorId,
+      acquiredAt: session.acquiredAt,
+      expiresAt: new Date(session.lastActivityAt + session.idleTimeoutMs).toISOString(),
+      idleTimeoutMs: session.idleTimeoutMs,
+      suspendedAgents: true,
+      reconnectCount: session.reconnectCount,
+    };
   }
 
   public isActive(profileId: string): boolean {
@@ -152,6 +394,58 @@ export class TakeoverSessionManager {
     return this.expireIfIdle(profileId);
   }
 
+  /**
+   * Return non-secret exclusive lock metadata for an active takeover session, or `null`.
+   */
+  public getActiveLock(profileId: string): TakeoverLockInfo | null {
+    if (!this.isActive(profileId)) {
+      return null;
+    }
+    const session = this.sessions.get(profileId);
+    return session ? this.lockInfoFor(session) : null;
+  }
+
+  /**
+   * Return structured non-secret diagnostic state for an active takeover session.
+   */
+  public getSessionInfo(profileId: string): TakeoverSessionInfo | null {
+    if (!this.isActive(profileId)) {
+      return null;
+    }
+    const session = this.sessions.get(profileId);
+    if (!session) return null;
+    const url = session.page.url();
+    return {
+      ...this.lockInfoFor(session),
+      bandwidthProfile: session.bandwidthProfile,
+      quality: session.quality,
+      maxWidth: session.maxWidth,
+      maxHeight: session.maxHeight,
+      url,
+      origin: safeOrigin(url),
+      barrier: session.lastBarrier,
+    };
+  }
+
+  /**
+   * Guard invoked before agent operations: suspends automated work while an operator holds
+   * an exclusive takeover lock on `profileId`, raising `PROFILE_PAUSED` with `reasonCode: "TAKEOVER_ACTIVE"`.
+   */
+  public assertNotUnderTakeover(profileId: string, operation = "agent operation"): void {
+    const lock = this.getActiveLock(profileId);
+    if (!lock) return;
+    throw new HansonError(
+      "PROFILE_PAUSED",
+      `Profile "${profileId}" is under active operator takeover; ${operation} is suspended until explicit handback.`,
+      {
+        reasonCode: "TAKEOVER_ACTIVE",
+        profileId,
+        lockId: lock.lockId,
+        lockExpiresAt: lock.expiresAt,
+      },
+    );
+  }
+
   public subscribe(
     profileId: string,
     listener: (frame: TakeoverFrameSnapshot) => void,
@@ -166,58 +460,37 @@ export class TakeoverSessionManager {
     };
   }
 
-  public async start(
-    profileId: string,
-    page: Page,
-    options?: TakeoverStreamOptions,
-  ): Promise<TakeoverFrameSnapshot> {
-    await this.stop(profileId);
-    this.expiredProfiles.delete(profileId);
-
-    const quality = Math.min(90, Math.max(25, Math.round(options?.quality ?? DEFAULT_SCREENCAST_QUALITY)));
-    const maxWidth = Math.min(1920, Math.max(320, Math.round(options?.maxWidth ?? DEFAULT_MAX_WIDTH)));
-    const maxHeight = Math.min(1200, Math.max(240, Math.round(options?.maxHeight ?? DEFAULT_MAX_HEIGHT)));
-    const hasVaultEntry = Boolean(options?.hasVaultEntry);
-    const idleTimeoutMs = Math.max(1_000, Math.round(options?.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS));
-
-    const cdp = await page.context().newCDPSession(page);
-    const session: ActiveTakeoverSession = {
-      profileId,
-      page,
-      cdp,
-      quality,
-      hasVaultEntry,
-      idleTimeoutMs,
-      lastActivityAt: Date.now(),
-      latestFrame: null,
-      listeners: new Set(),
-      onClose: () => {
-        if (this.sessions.get(profileId) === session) void this.stop(profileId);
-      },
-    };
-    this.sessions.set(profileId, session);
-
-    page.once("close", session.onClose);
-
-    cdp.on("Page.screencastFrame", (payload: ScreencastFramePayload) => {
-      void cdp.send("Page.screencastFrameAck", { sessionId: payload.sessionId }).catch(() => {});
-      if (this.sessions.get(profileId) !== session || page.isClosed()) {
+  private attachScreencastListener(session: ActiveTakeoverSession): void {
+    session.cdp.on("Page.screencastFrame", (payload: ScreencastFramePayload) => {
+      void session.cdp.send("Page.screencastFrameAck", { sessionId: payload.sessionId }).catch(() => {});
+      if (this.sessions.get(session.profileId) !== session || session.page.isClosed()) {
         return;
       }
-      const url = page.url();
+      const now = Date.now();
+      const url = session.page.url();
       const snapshot: TakeoverFrameSnapshot = {
-        profileId,
+        profileId: session.profileId,
         mimeType: "image/jpeg",
         base64: payload.data,
-        width: payload.metadata?.deviceWidth ?? maxWidth,
-        height: payload.metadata?.deviceHeight ?? maxHeight,
+        width: payload.metadata?.deviceWidth ?? session.maxWidth,
+        height: payload.metadata?.deviceHeight ?? session.maxHeight,
         url,
         origin: safeOrigin(url),
         title: session.latestFrame?.title ?? "",
-        timestamp: new Date().toISOString(),
+        timestamp: new Date(now).toISOString(),
         hasVaultEntry: session.hasVaultEntry,
+        lockId: session.lockId,
+        lockExpiresAt: new Date(session.lastActivityAt + session.idleTimeoutMs).toISOString(),
+        bandwidthProfile: session.bandwidthProfile,
+        barrier: session.lastBarrier,
       };
       session.latestFrame = snapshot;
+
+      if (session.minFrameIntervalMs > 0 && now - session.lastFanoutAt < session.minFrameIntervalMs) {
+        return;
+      }
+      session.lastFanoutAt = now;
+
       for (const listener of session.listeners) {
         try {
           listener(snapshot);
@@ -226,16 +499,207 @@ export class TakeoverSessionManager {
         }
       }
     });
+  }
+
+  public async start(
+    profileId: string,
+    page: Page,
+    options?: TakeoverStreamOptions,
+  ): Promise<TakeoverFrameSnapshot> {
+    const requestedOperatorId = options?.operatorId?.trim() || DEFAULT_OPERATOR_ID;
+    const existingLock = this.getActiveLock(profileId);
+    if (
+      existingLock &&
+      existingLock.operatorId !== requestedOperatorId &&
+      options?.forceTakeover !== true
+    ) {
+      throw new HansonError(
+        "PROFILE_PAUSED",
+        `Profile "${profileId}" already has an active takeover lock held by another operator until ${existingLock.expiresAt}.`,
+        {
+          reasonCode: "TAKEOVER_ACTIVE",
+          profileId,
+          lockId: existingLock.lockId,
+          lockExpiresAt: existingLock.expiresAt,
+        },
+      );
+    }
+
+    await this.stop(profileId);
+    this.expiredProfiles.delete(profileId);
+
+    const tuning = resolveStreamTuning(options);
+    const hasVaultEntry = Boolean(options?.hasVaultEntry);
+    const idleTimeoutMs = Math.max(1_000, Math.round(options?.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS));
+    const now = Date.now();
+    const lockId = `tkl_${randomUUID()}`;
+    const resumeToken = randomBytes(24).toString("base64url");
+
+    const cdp = await page.context().newCDPSession(page);
+    const session: ActiveTakeoverSession = {
+      profileId,
+      page,
+      cdp,
+      lockId,
+      operatorId: requestedOperatorId,
+      resumeToken,
+      acquiredAt: new Date(now).toISOString(),
+      bandwidthProfile: tuning.bandwidthProfile,
+      quality: tuning.quality,
+      maxWidth: tuning.maxWidth,
+      maxHeight: tuning.maxHeight,
+      everyNthFrame: tuning.everyNthFrame,
+      minFrameIntervalMs: tuning.minFrameIntervalMs,
+      lastFanoutAt: 0,
+      hasVaultEntry,
+      idleTimeoutMs,
+      lastActivityAt: now,
+      reconnectCount: 0,
+      latestFrame: null,
+      lastBarrier: null,
+      listeners: new Set(),
+      onClose: () => {
+        if (this.sessions.get(profileId) === session) void this.stop(profileId);
+      },
+    };
+    this.sessions.set(profileId, session);
+
+    page.once("close", session.onClose);
+    this.attachScreencastListener(session);
 
     try {
       await cdp.send("Page.startScreencast", {
-        format: "jpeg", quality, maxWidth, maxHeight, everyNthFrame: 1,
+        format: "jpeg",
+        quality: session.quality,
+        maxWidth: session.maxWidth,
+        maxHeight: session.maxHeight,
+        everyNthFrame: session.everyNthFrame,
       });
-      return await this.captureSnapshot(session, maxWidth, maxHeight);
+      session.lastBarrier = await detectTakeoverBarrier(page);
+      const snapshot = await this.captureSnapshot(session, session.maxWidth, session.maxHeight);
+      return {
+        ...snapshot,
+        resumeToken: session.resumeToken,
+      };
     } catch (error) {
       if (this.sessions.get(profileId) === session) await this.stop(profileId);
       throw error;
     }
+  }
+
+  /**
+   * Re-attach a mobile operator after a Wi-Fi/cellular network switch using the issued
+   * `resumeToken` without losing the active takeover tab or dropping the exclusive lock.
+   */
+  public async reconnect(
+    profileId: string,
+    resumeToken: string,
+    options?: { bandwidthProfile?: TakeoverBandwidthProfile },
+  ): Promise<TakeoverReconnectResult> {
+    if (this.expireIfIdle(profileId)) {
+      throw new HansonError(
+        "SESSION_EXPIRED",
+        "Remote takeover session expired. Start takeover again.",
+      );
+    }
+    const session = this.sessions.get(profileId);
+    if (!session || session.page.isClosed()) {
+      this.sessions.delete(profileId);
+      throw new HansonError(
+        "BROWSER_UNAVAILABLE",
+        "No active remote takeover session to reconnect. Start takeover again.",
+      );
+    }
+    if (!resumeToken || !tokensEqual(session.resumeToken, resumeToken)) {
+      throw new HansonError(
+        "FORBIDDEN",
+        "Invalid takeover resume token.",
+        { reasonCode: "TAKEOVER_RESUME_TOKEN_INVALID", profileId },
+      );
+    }
+
+    session.lastActivityAt = Date.now();
+    session.reconnectCount += 1;
+
+    if (options?.bandwidthProfile && options.bandwidthProfile !== session.bandwidthProfile) {
+      await this.setBandwidthProfile(profileId, options.bandwidthProfile);
+    } else {
+      // Best-effort screencast restart ensures frames resume after transient transport drop.
+      try {
+        await session.cdp.send("Page.startScreencast", {
+          format: "jpeg",
+          quality: session.quality,
+          maxWidth: session.maxWidth,
+          maxHeight: session.maxHeight,
+          everyNthFrame: session.everyNthFrame,
+        });
+      } catch {
+        // Re-create CDP session if the old session detached during transport loss.
+        const freshCdp = await session.page.context().newCDPSession(session.page);
+        session.cdp = freshCdp;
+        this.attachScreencastListener(session);
+        await freshCdp.send("Page.startScreencast", {
+          format: "jpeg",
+          quality: session.quality,
+          maxWidth: session.maxWidth,
+          maxHeight: session.maxHeight,
+          everyNthFrame: session.everyNthFrame,
+        });
+      }
+    }
+
+    session.lastBarrier = await detectTakeoverBarrier(session.page);
+    const frame = await this.captureSnapshot(session, session.maxWidth, session.maxHeight).catch(() => null);
+    return {
+      reconnected: true,
+      profileId,
+      lockId: session.lockId,
+      resumeToken: session.resumeToken,
+      lockExpiresAt: new Date(session.lastActivityAt + session.idleTimeoutMs).toISOString(),
+      reconnectCount: session.reconnectCount,
+      bandwidthProfile: session.bandwidthProfile,
+      frame,
+    };
+  }
+
+  /**
+   * Dynamically adjust screencast quality/resolution/throttling mid-session for mobile networks
+   * without dropping the active tab or exclusive operator lock.
+   */
+  public async setBandwidthProfile(
+    profileId: string,
+    profile: TakeoverBandwidthProfile,
+  ): Promise<TakeoverBandwidthPreset> {
+    if (this.expireIfIdle(profileId)) {
+      throw new HansonError(
+        "SESSION_EXPIRED",
+        "Remote takeover session expired. Start takeover again.",
+      );
+    }
+    const session = this.sessions.get(profileId);
+    if (!session || session.page.isClosed()) {
+      throw new HansonError(
+        "BROWSER_UNAVAILABLE",
+        "No active remote takeover session for this profile.",
+      );
+    }
+    const preset = TAKEOVER_BANDWIDTH_PRESETS[profile];
+    session.bandwidthProfile = profile;
+    session.quality = preset.quality;
+    session.maxWidth = preset.maxWidth;
+    session.maxHeight = preset.maxHeight;
+    session.everyNthFrame = preset.everyNthFrame;
+    session.minFrameIntervalMs = preset.minFrameIntervalMs;
+
+    await session.cdp.send("Page.stopScreencast").catch(() => {});
+    await session.cdp.send("Page.startScreencast", {
+      format: "jpeg",
+      quality: session.quality,
+      maxWidth: session.maxWidth,
+      maxHeight: session.maxHeight,
+      everyNthFrame: session.everyNthFrame,
+    });
+    return { ...preset };
   }
 
   public async getLatestFrame(profileId: string): Promise<TakeoverFrameSnapshot | null> {
@@ -250,7 +714,7 @@ export class TakeoverSessionManager {
       this.sessions.delete(profileId);
       return null;
     }
-    // Passive frame polling never extends operator idle timeout; only start() and dispatchInput() do.
+    // Passive frame polling never extends operator idle timeout; only start(), reconnect(), and dispatchInput() do.
     const frameAgeMs = session.latestFrame ? Date.now() - Date.parse(session.latestFrame.timestamp) : Infinity;
     if (session.latestFrame && frameAgeMs <= MAX_FRAME_AGE_MS) {
       const url = session.page.url();
@@ -260,10 +724,61 @@ export class TakeoverSessionManager {
         url,
         origin: safeOrigin(url),
         title,
+        lockId: session.lockId,
+        lockExpiresAt: new Date(session.lastActivityAt + session.idleTimeoutMs).toISOString(),
+        bandwidthProfile: session.bandwidthProfile,
+        barrier: session.lastBarrier,
       };
       return session.latestFrame;
     }
-    return this.captureSnapshot(session, DEFAULT_MAX_WIDTH, DEFAULT_MAX_HEIGHT);
+    return this.captureSnapshot(session, session.maxWidth, session.maxHeight);
+  }
+
+  /**
+   * Decrypt and verify an E2EE-sealed text input locally inside the daemon and inject it
+   * via `Input.insertText` without ever logging or persisting plaintext.
+   * Supports both bound compact JWE (`hansonhub-takeover-input-v1`) and legacy RSA-OAEP envelopes.
+   */
+  public async dispatchEncryptedInput(
+    profileId: string,
+    sealedPayload: string,
+    e2eeBox: ChallengeE2eeBox,
+    options?: { settleMs?: number; requireBound?: boolean },
+  ): Promise<TakeoverFrameSnapshot | null> {
+    if (this.expireIfIdle(profileId)) {
+      throw new HansonError(
+        "SESSION_EXPIRED",
+        "Remote takeover session expired. Start takeover again.",
+      );
+    }
+    const session = this.sessions.get(profileId);
+    if (!session || session.page.isClosed()) {
+      throw new HansonError(
+        "BROWSER_UNAVAILABLE",
+        "No active remote takeover session for this profile. Start takeover first.",
+      );
+    }
+
+    const isCompactJwe = sealedPayload.trim().split(".").length === 5;
+    let plaintext: string | null = null;
+    if (isCompactJwe) {
+      plaintext = await e2eeBox.decryptBoundChallengePayload(sealedPayload, {
+        profileId,
+        sessionId: session.lockId,
+      });
+    } else if (!options?.requireBound) {
+      plaintext = await e2eeBox.decrypt(sealedPayload);
+    }
+
+    if (!plaintext) {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "Encrypted takeover input failed integrity or binding verification.",
+        { reasonCode: "E2EE_INPUT_INVALID", profileId },
+      );
+    }
+
+    return this.dispatchInput(profileId, { type: "type", text: plaintext }, options);
   }
 
   public async dispatchInput(
@@ -364,11 +879,60 @@ export class TakeoverSessionManager {
     if (this.sessions.get(profileId) !== session || session.page.isClosed()) {
       return null;
     }
+    session.lastBarrier = await detectTakeoverBarrier(session.page);
     try {
-      return await this.captureSnapshot(session, DEFAULT_MAX_WIDTH, DEFAULT_MAX_HEIGHT);
+      return await this.captureSnapshot(session, session.maxWidth, session.maxHeight);
     } catch {
       return null;
     }
+  }
+
+  /**
+   * Explicit operator handback: verifies lock ownership when supplied, cleanly tears down
+   * CDP screencast and listeners, releases the exclusive takeover lock, and signals workflow resume.
+   */
+  public async resumeAfterTakeover(
+    profileId: string,
+    options?: { operatorId?: string; resumeToken?: string; force?: boolean },
+  ): Promise<TakeoverResumeResult> {
+    const session = this.sessions.get(profileId);
+    if (!session) {
+      this.expiredProfiles.delete(profileId);
+      return {
+        profileId,
+        released: true,
+        resumedAt: new Date().toISOString(),
+        hadActiveSession: false,
+        operatorId: null,
+      };
+    }
+
+    if (!options?.force) {
+      if (options?.resumeToken && !tokensEqual(session.resumeToken, options.resumeToken)) {
+        throw new HansonError(
+          "FORBIDDEN",
+          "Invalid takeover resume token; refusing to release exclusive operator lock.",
+          { reasonCode: "TAKEOVER_RESUME_TOKEN_INVALID", profileId },
+        );
+      }
+      if (options?.operatorId && session.operatorId !== options.operatorId) {
+        throw new HansonError(
+          "FORBIDDEN",
+          "Only the active takeover operator may hand back control.",
+          { reasonCode: "TAKEOVER_ACTIVE", profileId },
+        );
+      }
+    }
+
+    const operatorId = session.operatorId;
+    await this.stop(profileId);
+    return {
+      profileId,
+      released: true,
+      resumedAt: new Date().toISOString(),
+      hadActiveSession: true,
+      operatorId,
+    };
   }
 
   public async stop(
@@ -455,6 +1019,10 @@ export class TakeoverSessionManager {
       title,
       timestamp: new Date().toISOString(),
       hasVaultEntry: session.hasVaultEntry,
+      lockId: session.lockId,
+      lockExpiresAt: new Date(session.lastActivityAt + session.idleTimeoutMs).toISOString(),
+      bandwidthProfile: session.bandwidthProfile,
+      barrier: session.lastBarrier,
     };
     session.latestFrame = snapshot;
     return snapshot;

@@ -8,12 +8,15 @@ import type {
   PortalAdapter,
   ControlState,
 } from "../types";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { KeepAwakeMode, RunInBackgroundMode } from "../../../src/contracts/controls";
 import { resolveControls } from "../../../src/contracts/resolve-controls";
 import { ControlImpact } from "./ControlImpact";
 import { agentActionsPreset, writeAgentActions, type AgentActionsPreset } from "../utils/agent-actions";
 import { sanitizeControlsForDaemon, supportsExtendedControls } from "../utils/controls-compat";
+import { jsonEqual } from "../utils/snapshot-diff";
+
+const SLIDE_BEFORE_MODAL_MS = 220;
 
 type PermissionBooleanKey =
   | "strictMode"
@@ -97,6 +100,8 @@ export function ScopedControls({
   const { node: nodeId, profile: profileId, level: scope } = selection;
   const [states, setStates] = useState<Record<string, ControlState>>({});
   const [draft, setDraft] = useState<typeof states>();
+  const [impactOpen, setImpactOpen] = useState(false);
+  const impactTimerRef = useRef<number | null>(null);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [generation, reload] = useState(0);
@@ -104,6 +109,14 @@ export function ScopedControls({
   const [agentDetailsOpen, setAgentDetailsOpen] = useState(false);
   const [agentCustomScope, setAgentCustomScope] = useState<string | null>(null);
   const [customActiveScope, setCustomActiveScope] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (impactTimerRef.current !== null) {
+        window.clearTimeout(impactTimerRef.current);
+      }
+    };
+  }, []);
 
   const node = nodes.find((n) => n.id === nodeId) ?? nodes[0];
   const local = adapter.mode === "local";
@@ -145,7 +158,9 @@ export function ScopedControls({
       })
     )
       .then((rows) => {
-        if (current) setStates(Object.fromEntries(rows));
+        if (!current) return;
+        const nextStates = Object.fromEntries(rows);
+        setStates((prev) => (jsonEqual(prev, nextStates) ? prev : nextStates));
       })
       .catch(() => {
         if (current) setMessage("Controls unavailable. Check device sync.");
@@ -157,18 +172,20 @@ export function ScopedControls({
     };
   }, [key, adapter, generation, pending]);
 
-  const controls = states[id]?.controls;
+  const committedControls = states[id]?.controls;
+  const controls = draft?.[id]?.controls ?? committedControls;
   const atScope = (c: ControlState["controls"]) =>
     scope === "profile" && profile
       ? resolveControls(c, { profileId: profile.id })
       : resolveControls(scope === "node" ? { ...c, profiles: {} } : { ...c, node: {}, profiles: {} });
   const effective = controls ? atScope(controls) : undefined;
+  const committedEffective = committedControls ? atScope(committedControls) : undefined;
 
   useEffect(() => {
-    if (effective !== undefined) {
-      onStrictModeChange?.(effective.strictMode);
+    if (committedEffective !== undefined) {
+      onStrictModeChange?.(committedEffective.strictMode);
     }
-  }, [effective?.strictMode, onStrictModeChange]);
+  }, [committedEffective?.strictMode, onStrictModeChange]);
 
   if ((nodeId && nodeId !== id) || (scope === "profile" && !profile))
     return <p>Select a device and browser profile.</p>;
@@ -193,6 +210,15 @@ export function ScopedControls({
   const activePreset = derivePreset(currentPermissions, customActiveScope === scopeExtKey);
   const activeAgentPreset = agentCustomScope === scopeExtKey ? "custom" : agentActionsPreset(effective);
 
+  const clearDraftModal = () => {
+    if (impactTimerRef.current !== null) {
+      window.clearTimeout(impactTimerRef.current);
+      impactTimerRef.current = null;
+    }
+    setImpactOpen(false);
+    setDraft(undefined);
+  };
+
   const change = (update: (c: ControlState["controls"]) => void, all = false) => {
     const next: typeof states = {};
     for (const target of all ? Object.keys(states) : [id]) {
@@ -202,7 +228,16 @@ export function ScopedControls({
         update(next[target]!.controls);
       }
     }
+    // Apply preview immediately so segmented controls slide smoothly BEFORE the confirmation modal opens.
     setDraft(next);
+    setImpactOpen(false);
+    if (impactTimerRef.current !== null) {
+      window.clearTimeout(impactTimerRef.current);
+    }
+    impactTimerRef.current = window.setTimeout(() => {
+      impactTimerRef.current = null;
+      setImpactOpen(true);
+    }, SLIDE_BEFORE_MODAL_MS);
   };
 
   const run = async (task: () => Promise<void>) => {
@@ -761,11 +796,11 @@ export function ScopedControls({
       )}
       {pending && <p className="amber">Pending sync</p>}
       {message && <p role="alert">{message}</p>}
-      {draft && (
+      {draft && impactOpen && (
         <ControlImpact
           {...{ nodes, profiles, clients, policies, cascadeRules, status, draft, states, scope, busy }}
           grantText="Updated agent access settings."
-          close={() => setDraft(undefined)}
+          close={clearDraftModal}
           save={(next) =>
             void run(async () => {
               if (!adapter.saveControls) return;
@@ -780,9 +815,10 @@ export function ScopedControls({
                       };
                   await adapter.saveControls(machine, compatibleState);
                 }
+                setStates(next);
                 setMessage(local ? "Applied" : "");
               } finally {
-                setDraft(undefined);
+                clearDraftModal();
                 reload((n) => n + 1);
               }
             })

@@ -42,6 +42,7 @@ import {
 import {
   SqliteStateStore,
   getConfigPath,
+  getKeychainSecurityPosture,
   isSecretConfigKey,
   mergeConfigIntoEnv,
   readLocalConfig,
@@ -90,7 +91,12 @@ import {
   writeDetectedAiClientConfigs,
   type InfisicalScopePromptResult,
 } from "./init.ts";
-import { formatLoginResult, runLogin, type LoginListeningInfo } from "./login.ts";
+import {
+  formatDeviceCodePrompt,
+  formatLoginResult,
+  runLogin,
+  type LoginDeviceAuthInfo,
+} from "./login.ts";
 import { formatPairResult, runPair } from "./pair.ts";
 import {
   inspectOsServiceStatus,
@@ -109,7 +115,12 @@ import {
   stageManagedNpmProgram,
 } from "./managed-npm.ts";
 import { prepareByoTunnelPlan, type TunnelPlan } from "./tunnel.ts";
-import { checkForUpdates, formatUpdateResult } from "./update.ts";
+import {
+  checkForUpdates,
+  formatPerformUpdateResult,
+  formatUpdateResult,
+  performUpdate,
+} from "./update.ts";
 
 const DEFAULT_GUEST_PROFILE_ID = "default";
 const DEFAULT_GUEST_PROFILE_NAME = "Default Guest Profile";
@@ -127,7 +138,9 @@ export interface CliExecutionContext {
   fetchImpl?: typeof fetch;
   cliInvocation?: CliInvocation;
   openBrowser?: (url: string) => void;
-  onLoginListening?: (info: LoginListeningInfo) => void;
+  onLoginDeviceCode?: (info: LoginDeviceAuthInfo) => void;
+  sleepImpl?: (ms: number) => Promise<void>;
+  nowImpl?: () => number;
   promptQuestion?: (question: string) => Promise<string>;
   detectTailscaleHostFn?: () => string | null;
   daemonOptions?: Pick<
@@ -900,6 +913,15 @@ export async function runCliCommand(
         );
       }
 
+      const keychainPosture = getKeychainSecurityPosture(
+        resolveKeychainBackend(homeDir, effectiveEnv, context.platform ?? process.platform)
+      );
+      if (keychainPosture.degradedPlaintextFallback) {
+        warnings.push(
+          `Keychain degraded fallback (${keychainPosture.backend}): secrets are stored in a 0600 plaintext file. ${keychainPosture.remediation ?? ""}`.trim()
+        );
+      }
+
       const configuredRelayUrl = (effectiveEnv.HANSONHUB_RELAY_URL ?? "").trim();
       if (configuredRelayUrl.length > 0) {
         relayOrigin = configuredRelayUrl.replace(/\/+$/, "");
@@ -1042,6 +1064,42 @@ export async function runCliCommand(
             parsed.json
               ? formatJson(result)
               : `Cleared cookies and site storage for ${result.origin} in profile "${parsed.profileId}".`
+          );
+          return 0;
+        }
+        case "resume": {
+          const profiles = await client.listProfiles();
+          const target = profiles.find((p) => p.id.toLowerCase() === parsed.profileId.toLowerCase()) as
+            | (typeof profiles[number] & { recovery?: { paused?: boolean; pending?: string | null; origin?: string | null } })
+            | undefined;
+          if (!target) {
+            throw new HansonError("PROFILE_NOT_FOUND", `Profile "${parsed.profileId}" not found.`);
+          }
+          if (target.recovery && !target.recovery.paused) {
+            writeOut(
+              parsed.json
+                ? formatJson({ profileId: target.id, paused: false, resumed: false })
+                : `Profile "${target.id}" is already active (not paused).`
+            );
+            return 0;
+          }
+          if (target.recovery?.pending) {
+            throw new HansonError(
+              "UNKNOWN_OUTCOME",
+              `Profile "${target.id}" has an interrupted write (${target.recovery.origin ?? "unknown origin"}). Inspect the site and resume from the Control Portal.`,
+            );
+          }
+          // When no interrupted write is pending, explicit local operator CLI resume may force-clear a latched pause.
+          const effectiveOrigin = parsed.origin ?? target.recovery?.origin ?? undefined;
+          const result = await client.resumeProfile(target.id, {
+            ...(effectiveOrigin ? { origin: effectiveOrigin } : {}),
+            pending: null,
+            force: parsed.force || target.recovery?.pending == null,
+          });
+          writeOut(
+            parsed.json
+              ? formatJson({ ...result, resumed: true })
+              : `Resumed profile "${target.id}". Agents can now access this profile again.`
           );
           return 0;
         }
@@ -1705,13 +1763,22 @@ export async function runCliCommand(
     }
 
     case "update": {
-      const result = await checkForUpdates({ fetchImpl: context.fetchImpl });
-      writeOut(formatUpdateResult(result, parsed.json));
-      return 0;
+      if (parsed.checkOnly) {
+        const result = await checkForUpdates({ fetchImpl: context.fetchImpl });
+        writeOut(formatUpdateResult(result, parsed.json));
+        return 0;
+      }
+      const result = await performUpdate({
+        fetchImpl: context.fetchImpl,
+        homeDir,
+      });
+      writeOut(formatPerformUpdateResult(result, parsed.json));
+      return result.status === "verification_failed" || result.status === "replace_failed" || result.status === "busy"
+        ? 1
+        : 0;
     }
 
     case "login": {
-      const writeErr = context.stderr ?? ((line: string) => console.error(line));
       const result = await runLogin({
         homeDir,
         nodeId: parsed.nodeId,
@@ -1720,12 +1787,14 @@ export async function runCliCommand(
         timeoutMs: parsed.timeoutMs,
         env,
         platform: context.platform,
+        fetchImpl: context.fetchImpl,
+        sleepImpl: context.sleepImpl,
+        nowImpl: context.nowImpl,
         openUrl: context.openBrowser ?? openDashboardInBrowser,
-        onListening: (info) => {
-          context.onLoginListening?.(info);
+        onDeviceCode: (info) => {
+          context.onLoginDeviceCode?.(info);
           if (!parsed.json) {
-            writeErr(`Open in your browser to pair node "${info.nodeId}": ${info.loginUrl}`);
-            writeErr("Waiting for browser authorization...");
+            writeOut(formatDeviceCodePrompt(info));
           }
         },
       });

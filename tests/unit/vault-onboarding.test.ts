@@ -278,6 +278,36 @@ describe("seamless local vault onboarding", () => {
       const lines: string[] = [];
       const asked: string[] = [];
       const answers = ["n", ""]; // skip daemon start, skip vault
+      const mockDeviceAuthFetch = (async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://hansonhub.dev/api/device-auth/start") {
+          return new Response(
+            JSON.stringify({
+              device_code: `hsn_dc_${"c".repeat(64)}`,
+              user_code: "ABCD-EFGH",
+              verification_uri: "https://hansonhub.dev/portal/pair",
+              verification_uri_complete: "https://hansonhub.dev/portal/pair?code=ABCD-EFGH",
+              expires_in: 600,
+              interval: 5,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (url === "https://hansonhub.dev/api/device-auth/poll") {
+          return new Response(
+            JSON.stringify({
+              node_id: "studio-mac",
+              pairing_token: pairingToken,
+              relay_url: "https://relay.hansonhub.dev",
+              supabase_url: "https://demo.supabase.co",
+              supabase_publishable_key: "sb_publishable_TEST_KEY_1234567890",
+              env: "production",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch;
 
       const code = await runCliCommand(
         parseCliArgs(["login", "--node-id", "studio-mac", "--no-open", "--console-url", "https://hansonhub.dev"]),
@@ -285,29 +315,13 @@ describe("seamless local vault onboarding", () => {
           homeDir: root,
           userHome,
           env: { HANSONHUB_KEYCHAIN_MODE: "file" },
+          fetchImpl: mockDeviceAuthFetch,
+          sleepImpl: async () => {},
           stdout: (line) => lines.push(line),
           stderr: () => {},
           promptQuestion: async (q) => {
             asked.push(q);
             return answers.shift() ?? "";
-          },
-          onLoginListening: (info) => {
-            void fetch(`http://127.0.0.1:${info.port}/callback`, {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                Origin: info.consoleOrigin,
-              },
-              body: JSON.stringify({
-                state: info.state,
-                nodeId: info.nodeId,
-                pairingToken,
-                relayUrl: "https://relay.hansonhub.dev",
-                supabaseUrl: "https://demo.supabase.co",
-                supabaseAnonKey: "sb_publishable_TEST_KEY_1234567890",
-                accessToken: null,
-              }),
-            });
           },
         }
       );
@@ -327,29 +341,13 @@ describe("seamless local vault onboarding", () => {
           homeDir: root,
           userHome,
           env: { HANSONHUB_KEYCHAIN_MODE: "file" },
+          fetchImpl: mockDeviceAuthFetch,
+          sleepImpl: async () => {},
           stdout: () => {},
           stderr: () => {},
           promptQuestion: async (q) => {
             askedNoOnboard.push(q);
             return "";
-          },
-          onLoginListening: (info) => {
-            void fetch(`http://127.0.0.1:${info.port}/callback`, {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                Origin: info.consoleOrigin,
-              },
-              body: JSON.stringify({
-                state: info.state,
-                nodeId: info.nodeId,
-                pairingToken,
-                relayUrl: "https://relay.hansonhub.dev",
-                supabaseUrl: "https://demo.supabase.co",
-                supabaseAnonKey: "sb_publishable_TEST_KEY_1234567890",
-                accessToken: null,
-              }),
-            });
           },
         }
       );

@@ -112,6 +112,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
       body: JSON.stringify({
         pending: input.pending ?? null,
         ...(input.origin ? { origin: input.origin } : {}),
+        ...(input.force ? { force: true } : {}),
       }),
     });
   }

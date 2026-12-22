@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 272" width="960" height="272" role="img" aria-label="How HansOnHub connects any MCP client to your signed-in local browser sessions">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#f4f4f5"/>
+    </linearGradient>
+    <linearGradient id="tealStroke" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0f766e" stop-opacity="0.45"/>
+      <stop offset="50%" stop-color="#0f766e" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#0f766e" stop-opacity="0.45"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0f766e"/>
+    </marker>
+    <style>
+      .t-kicker { font: 600 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; letter-spacing: 1.1px; fill: #0f766e; text-transform: uppercase; }
+      .t-title { font: 600 15px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #09090b; }
+      .t-sub { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #52525b; }
+      .t-mono { font: 500 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #0f766e; }
+      .t-foot { font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #52525b; }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="958" height="270" rx="16" fill="url(#bg)" stroke="#e4e4e7" stroke-width="1.5"/>
+
+  <!-- Local device boundary -->
+  <rect x="474" y="18" width="466" height="208" rx="14" fill="#fafafa" stroke="#a1a1aa" stroke-width="1.15" stroke-dasharray="5 4"/>
+  <text x="492" y="38" class="t-kicker">YOUR DEVICE · COOKIES &amp; VAULT SECRETS STAY LOCAL</text>
+
+  <!-- Step 1: Any MCP Client -->
+  <rect x="20" y="54" width="206" height="158" rx="12" fill="#ffffff" stroke="#e4e4e7" stroke-width="1.25"/>
+  <text x="36" y="78" class="t-kicker">1 · ANY MCP CLIENT</text>
+  <text x="36" y="100" class="t-title">AI Clients</text>
+  <text x="36" y="121" class="t-sub">Claude Code · T3 Code</text>
+  <text x="36" y="139" class="t-sub">Cursor · Codex · Executor</text>
+  <text x="36" y="157" class="t-sub">or any custom MCP client</text>
+  <rect x="36" y="174" width="174" height="24" rx="6" fill="#f4f4f5" stroke="#d4d4d8"/>
+  <text x="123" y="190" text-anchor="middle" class="t-mono">Scoped MCP calls</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="226" y1="133" x2="258" y2="133" stroke="#0f766e" stroke-width="1.75" marker-end="url(#arrow)"/>
+
+  <!-- Step 2: Transport -->
+  <rect x="262" y="54" width="188" height="158" rx="12" fill="#ffffff" stroke="#e4e4e7" stroke-width="1.25"/>
+  <text x="278" y="78" class="t-kicker">2 · TRANSPORT</text>
+  <text x="278" y="100" class="t-title">Local or Remote</text>
+  <rect x="278" y="114" width="156" height="26" rx="6" fill="#f4f4f5" stroke="#d4d4d8"/>
+  <text x="356" y="131" text-anchor="middle" class="t-mono">127.0.0.1:4321/mcp</text>
+  <rect x="278" y="147" width="156" height="26" rx="6" fill="#f4f4f5" stroke="#d4d4d8"/>
+  <text x="356" y="164" text-anchor="middle" class="t-mono">relay.hansonhub.dev</text>
+  <text x="278" y="196" class="t-sub">or Tailscale / cloudflared</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="450" y1="133" x2="488" y2="133" stroke="#0f766e" stroke-width="1.75" marker-end="url(#arrow)"/>
+
+  <!-- Step 3: Policy Gate + Local Vaults -->
+  <rect x="492" y="54" width="214" height="158" rx="12" fill="#ffffff" stroke="url(#tealStroke)" stroke-width="1.5"/>
+  <text x="508" y="78" class="t-kicker">3 · POLICY GATE</text>
+  <text x="508" y="100" class="t-title">HansOnHub Daemon</text>
+  <text x="508" y="121" class="t-sub">Read &amp; Write on by default</text>
+  <text x="508" y="139" class="t-sub">Files &amp; Submit/Delete off</text>
+  <text x="508" y="157" class="t-sub">Local vaults (blind injection)</text>
+  <rect x="508" y="174" width="182" height="24" rx="6" fill="#f0fdfa" stroke="#99f6e4"/>
+  <text x="599" y="190" text-anchor="middle" class="t-mono">1-tap Approve · Take Over</text>
+
+  <!-- Arrow 3 -> 4 -->
+  <line x1="706" y1="133" x2="736" y2="133" stroke="#0f766e" stroke-width="1.75" marker-end="url(#arrow)"/>
+
+  <!-- Step 4: Real Browser Sessions -->
+  <rect x="740" y="54" width="184" height="158" rx="12" fill="#ffffff" stroke="#e4e4e7" stroke-width="1.25"/>
+  <text x="756" y="78" class="t-kicker">4 · LIVE SESSIONS</text>
+  <text x="756" y="100" class="t-title">Browser Profiles</text>
+  <text x="756" y="121" class="t-sub">Real local Chromium tabs</text>
+  <text x="756" y="139" class="t-sub">Isolated per client</text>
+  <text x="756" y="157" class="t-sub">Your real residential IP</text>
+  <rect x="756" y="174" width="152" height="24" rx="6" fill="#f4f4f5" stroke="#d4d4d8"/>
+  <text x="832" y="190" text-anchor="middle" class="t-mono">Zero raw cookies</text>
+
+  <!-- Footer summary -->
+  <text x="480" y="250" text-anchor="middle" class="t-foot">Policy cascade: Global &gt; Device &gt; Profile &gt; Site / Client  ·  Vaults: 1Password, Bitwarden, Infisical, KeePassXC  ·  Portal: /portal/ or localhost:4321</text>
+</svg>

@@ -1,4 +1,17 @@
-import { NodeRelayDO, type RelayWorkerEnv } from "./node-relay-do";
+import {
+  MIN_COMPATIBLE_PROTOCOL_VERSION,
+  PROTOCOL_CAPABILITIES,
+  PROTOCOL_VERSION,
+  PROTOCOL_VERSION_HEADER,
+  negotiateProtocolVersion,
+} from "@hansonhub/contracts/protocol-version";
+import { Hono } from "hono";
+import {
+  NodeRelayDO,
+  RELAY_PROTOCOL_CAPABILITIES_HEADER,
+  type RelayEnv,
+  type RelayWorkerEnv,
+} from "./node-relay-do";
 import {
   buildOAuthChallengeHeader,
   callSupabaseRpc,
@@ -12,33 +25,30 @@ import {
   type RelayFetchFn,
 } from "./oauth";
 import {
+  RELAY_CATALOG_CAPABILITY_HEADER,
   RELAY_INTERNAL_TIER_HEADER,
   RELAY_MIN_SECRET_LENGTH,
   RELAY_OAUTH_CLIENT_ID_HEADER,
   RELAY_OAUTH_CLIENT_NAME_HEADER,
   RELAY_SECRET_HEADER,
+  applySecurityHeaders,
   constantTimeEqual,
-  readBoundedBodyBytes,
   isAllowedMcpMethod,
   isCatalogListen,
-  RELAY_CATALOG_CAPABILITY_HEADER,
   isValidNodeId,
   jsonSecurityResponse,
   normalizeRelayTier,
+  readBoundedBodyBytes,
   sha256Hex,
   type RelayTier,
 } from "./protocol";
 
 export { NodeRelayDO };
-export type { RelayFetchFn, RelayWorkerEnv };
+export type { RelayEnv, RelayFetchFn, RelayWorkerEnv };
 
-const NODE_VAULT_SETUP_PATTERN = /^\/nodes\/([^/]+)\/vault-setup$/;
-const NODE_ROUTE_PATTERN = /^\/nodes\/([^/]+)\/(connect|status|mcp|takeover)$/;
-const NODE_REVIEW_SHOT_PATTERN = /^\/nodes\/([^/]+)\/approvals\/([^/]+)\/review-screenshot$/;
-const NODE_CHALLENGES_LIST_PATTERN = /^\/nodes\/([^/]+)\/challenges$/;
-const NODE_CHALLENGE_ACTION_PATTERN = /^\/nodes\/([^/]+)\/challenges\/([^/]+)\/(respond|cancel)$/;
 const TAKEOVER_CORS_ALLOWED_ORIGINS = new Set([
   "https://hansonhub.dev",
+  "https://app.hansonhub.dev",
   "https://qa.hansonhub.dev",
 ]);
 
@@ -75,6 +85,7 @@ function withTakeoverCors(request: Request, response: Response): Response {
     headers,
   });
 }
+
 const BEARER_HEADER_PATTERN = /^Bearer\s+(\S+)$/i;
 const DEFAULT_AUTH_CACHE_TTL_MS = 60_000;
 const DEFAULT_AUTH_CACHE_MAX_ENTRIES = 500;
@@ -106,6 +117,57 @@ function stripInternalRelayHeaders(headers: Headers): void {
   headers.delete(RELAY_CATALOG_CAPABILITY_HEADER);
   headers.delete(RELAY_OAUTH_CLIENT_ID_HEADER);
   headers.delete(RELAY_OAUTH_CLIENT_NAME_HEADER);
+}
+
+/** Parse comma-separated peer capabilities from connect requests without failing legacy daemons. */
+function parsePeerCapabilities(request: Request): string[] {
+  const caps = new Set<string>(["relay_framing"]);
+  const raw = request.headers.get(RELAY_PROTOCOL_CAPABILITIES_HEADER);
+  if (raw) {
+    for (const part of raw.split(",")) {
+      const trimmed = part.trim();
+      if (trimmed.length > 0 && trimmed.length <= 64) {
+        caps.add(trimmed);
+      }
+    }
+  }
+  if (request.headers.get(RELAY_CATALOG_CAPABILITY_HEADER) === "1") {
+    caps.add("catalog_listen");
+  }
+  return [...caps];
+}
+
+/** Parse `x-hansonhub-protocol-version`, defaulting missing values to `MIN_COMPATIBLE_PROTOCOL_VERSION`. */
+function parsePeerProtocolVersion(request: Request): number {
+  const raw = request.headers.get(PROTOCOL_VERSION_HEADER)?.trim() ?? "";
+  if (raw.length === 0) {
+    return MIN_COMPATIBLE_PROTOCOL_VERSION;
+  }
+  if (!/^\d+$/.test(raw)) {
+    return 0;
+  }
+  return Number(raw);
+}
+
+/** Attach negotiated protocol headers to non-101 connect responses (Workers 101 sets them in DO). */
+function withProtocolHeaders(
+  response: Response,
+  protocolVersion: number,
+  sharedCapabilities: readonly string[]
+): Response {
+  if (response.status === 101) {
+    return response;
+  }
+  const headers = new Headers(response.headers);
+  headers.set(PROTOCOL_VERSION_HEADER, String(protocolVersion));
+  if (sharedCapabilities.length > 0) {
+    headers.set(RELAY_PROTOCOL_CAPABILITIES_HEADER, sharedCapabilities.join(","));
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
 }
 
 type RelayUsageCheckResult =
@@ -180,14 +242,14 @@ function parseVerifyNodeTokenPayload(
 }
 
 /**
- * Create a Cloudflare Worker handler with isolate-scoped bounded auth caches.
- * Supports multi-tenant per-node Supabase RPC verification (`verify_node_relay_token`),
- * OAuth 2.1 + PKCE discovery/registration/token exchange + universal `/mcp` routing,
- * and single-secret fallback (`RELAY_AUTH_SECRET`) for local/self-hosted tests.
+ * Create a Hono-based Cloudflare Worker handler with isolate-scoped bounded auth caches.
+ * Uses explicit versioned `@hansonhub/contracts/relay-protocol` wire contracts and native
+ * `NodeRelayDO` WebSocket Hibernation management (no Hono RPC inference).
  */
 export function createRelayWorker(deps?: RelayWorkerDeps): {
-  fetch(request: Request, env: RelayWorkerEnv): Promise<Response>;
+  fetch(request: Request, env: RelayEnv): Promise<Response>;
   clearAuthCache(): void;
+  app: Hono<{ Bindings: RelayEnv }>;
 } {
   const authCache = new Map<string, CachedNodeAuth>();
   const now = deps?.now ?? Date.now;
@@ -220,7 +282,6 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
   }
 
   function setCachedAuth(cacheKey: string, relayTier: RelayTier, nowMs: number): void {
-    // Prune expired entries first, then evict the oldest entry to enforce the bounded cap.
     for (const [key, entry] of authCache.entries()) {
       if (entry.expiresAtMs <= nowMs) {
         authCache.delete(key);
@@ -242,7 +303,8 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
 
   /**
    * Verify per-node pairing token against Supabase `verify_node_relay_token` RPC.
-   * Uses a bounded 60s TTL isolate cache for positive matches only and fails closed on errors.
+   * Uses a bounded 60s TTL isolate cache for positive matches only, immediately evicts
+   * on auth failure, and fails closed on errors.
    */
   async function authenticateWithSupabase(
     supabaseOrigin: string,
@@ -314,6 +376,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     }
 
     if (!parsed.authorized) {
+      authCache.delete(cacheKey);
       return {
         ok: false,
         response: jsonSecurityResponse(
@@ -333,13 +396,12 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
    */
   async function authenticateRelayAdminRequest(
     request: Request,
-    env: RelayWorkerEnv,
+    env: RelayEnv,
     nodeId: string
   ): Promise<RelayAdminAuthResult> {
     const providedSecret = request.headers.get(RELAY_SECRET_HEADER)?.trim() ?? "";
     const supabase = resolveSupabaseConfig(env);
 
-    // Multi-tenant production path when Supabase credentials are present (complete or partial).
     if (supabase.ok) {
       return authenticateWithSupabase(supabase.origin, supabase.serviceRoleKey, nodeId, providedSecret);
     }
@@ -353,7 +415,6 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       };
     }
 
-    // Fallback path for local tests / self-hosted single-secret deployments.
     const configuredSecret =
       typeof env.RELAY_AUTH_SECRET === "string" ? env.RELAY_AUTH_SECRET.trim() : "";
 
@@ -429,7 +490,6 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     nodeId: string,
     bearerToken: string
   ): Promise<RelayAdminAuthResult> {
-    // A live remote stream must lose access as soon as the session or node is revoked.
     const userResult = await fetchSupabaseJsonWithTimeout(`${supabaseOrigin}/auth/v1/user`, {
       Authorization: `Bearer ${bearerToken}`,
       apikey: serviceRoleKey,
@@ -492,7 +552,6 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       Accept: "application/json",
     };
 
-    // Verify active (non-revoked) node ownership against public.nodes.owner_id.
     const nodesResult = await fetchSupabaseJsonWithTimeout(
       `${supabaseOrigin}/rest/v1/nodes?select=id,relay_tier&id=eq.${encodeURIComponent(nodeId)}&owner_id=eq.${encodeURIComponent(userId)}&revoked_at=is.null&status=neq.revoked`,
       serviceHeaders
@@ -535,7 +594,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
    */
   async function authenticateTakeoverRequest(
     request: Request,
-    env: RelayWorkerEnv,
+    env: RelayEnv,
     nodeId: string
   ): Promise<RelayAdminAuthResult> {
     const providedSecret = request.headers.get(RELAY_SECRET_HEADER)?.trim() ?? "";
@@ -574,7 +633,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
    * call budget via `reserve_relay_usage` before waking the node Durable Object.
    */
   async function checkRelayUsageAndPause(
-    env: RelayWorkerEnv,
+    env: RelayEnv,
     nodeId: string
   ): Promise<RelayUsageCheckResult> {
     const supabase = resolveSupabaseConfig(env);
@@ -588,7 +647,6 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
           ),
         };
       }
-      // Single-secret / local dev mode without Supabase relies purely on in-memory DO quotas.
       return { ok: true };
     }
 
@@ -678,18 +736,24 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
 
   // Release only explicit rejections. A timeout after forwarding can mean the action ran.
   async function settleAdmission(
-    env: RelayWorkerEnv,
+    env: RelayEnv,
     receipt: string | undefined,
     response: Response,
     releaseReadOnly = false
   ): Promise<Response> {
-    if (!receipt || (!releaseReadOnly && ![400, 401, 408, 413, 429, 503].includes(response.status))) return response;
+    if (!receipt || (!releaseReadOnly && ![400, 401, 408, 413, 429, 503].includes(response.status))) {
+      return response;
+    }
     const config = resolveSupabaseConfig(env);
     if (!config.ok) return response;
     for (let attempt = 0; attempt < 2; attempt++) {
       const released = await callSupabaseRpc(
-        config.origin, config.serviceRoleKey, "release_rejected_relay_usage",
-        { p_receipt: receipt }, supabaseAuthTimeoutMs, deps?.fetchImpl
+        config.origin,
+        config.serviceRoleKey,
+        "release_rejected_relay_usage",
+        { p_receipt: receipt },
+        supabaseAuthTimeoutMs,
+        deps?.fetchImpl
       );
       if (released.ok && released.payload === true) return response;
     }
@@ -700,11 +764,14 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
   /** Authenticate and forward universal `/mcp` OAuth Bearer requests to the owner's node DO. */
   async function handleUniversalOAuthMcp(
     request: Request,
-    env: RelayWorkerEnv,
+    env: RelayEnv,
     method: string,
     origin: string
   ): Promise<Response> {
-    const isListen = method === "GET" && env.RELAY_CATALOG_NOTIFICATIONS === "1" && isCatalogListen(request.headers);
+    const isListen =
+      method === "GET" &&
+      env.RELAY_CATALOG_NOTIFICATIONS === "1" &&
+      isCatalogListen(request.headers);
     if (!isAllowedMcpMethod(method) || (method === "GET" && !isListen)) {
       return jsonSecurityResponse(
         { error: { code: "METHOD_NOT_ALLOWED", message: "Relay supports MCP POST and DELETE" } },
@@ -744,7 +811,6 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       return usageCheck.response;
     }
 
-    // Strip any external spoofed headers before attaching Supabase-verified OAuth identity + tier.
     const stub = env.NODE_RELAY.get(env.NODE_RELAY.idFromName(verified.token.nodeId));
     const forwardHeaders = new Headers(request.headers);
     stripInternalRelayHeaders(forwardHeaders);
@@ -764,16 +830,23 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     }
     const forwarded = await stub.fetch(new Request("https://node-relay.internal/mcp", forwardInit));
     if (!isListen) return settleAdmission(env, usageCheck.receipt, forwarded);
+
     // Settle quota before the final authorization check, so its network
     // round trips cannot delay releasing an event after a grant is revoked.
     const settled = await settleAdmission(env, usageCheck.receipt, forwarded, true);
     const mark = settled.headers.get(RELAY_CATALOG_CAPABILITY_HEADER);
     if (mark === "changed") {
       const rechecked = await oauthTokenVerifier.verify(bearerToken, env, true);
-      if (!rechecked.ok || rechecked.token.mcpClientId !== verified.token.mcpClientId ||
-        rechecked.token.nodeId !== verified.token.nodeId) {
-        return jsonSecurityResponse({ error: { code: "UNAUTHORIZED", message: "Catalog session authorization ended" } },
-          401, { "WWW-Authenticate": buildOAuthChallengeHeader(origin) });
+      if (
+        !rechecked.ok ||
+        rechecked.token.mcpClientId !== verified.token.mcpClientId ||
+        rechecked.token.nodeId !== verified.token.nodeId
+      ) {
+        return jsonSecurityResponse(
+          { error: { code: "UNAUTHORIZED", message: "Catalog session authorization ended" } },
+          401,
+          { "WWW-Authenticate": buildOAuthChallengeHeader(origin) }
+        );
       }
     }
     const sseHeaders = new Headers(settled.headers);
@@ -781,354 +854,541 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     return new Response(settled.body, { status: settled.status, headers: sseHeaders });
   }
 
+  /** Shared handler for operator approval review screenshot and live challenge routes. */
+  async function handleOperatorRoute(
+    request: Request,
+    env: RelayEnv,
+    nodeId: string,
+    kind: "review_screenshot" | "challenges_list" | "challenge_respond" | "challenge_cancel",
+    resourceId?: string
+  ): Promise<Response> {
+    if (!isValidNodeId(nodeId)) {
+      return withTakeoverCors(
+        request,
+        jsonSecurityResponse(
+          { error: { code: "VALIDATION_ERROR", message: "Invalid nodeId format" } },
+          400
+        )
+      );
+    }
+    const method = request.method.toUpperCase();
+    if (method === "OPTIONS") {
+      return withTakeoverCors(
+        request,
+        new Response(null, {
+          status: 204,
+          headers: {
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+          },
+        })
+      );
+    }
+
+    const expectedMethod =
+      kind === "challenge_respond" || kind === "challenge_cancel" ? "POST" : "GET";
+    if (method !== expectedMethod) {
+      return withTakeoverCors(
+        request,
+        jsonSecurityResponse(
+          { error: { code: "METHOD_NOT_ALLOWED", message: `${expectedMethod} required` } },
+          405,
+          { Allow: `${expectedMethod}, OPTIONS` }
+        )
+      );
+    }
+
+    const authResult = await authenticateTakeoverRequest(request, env, nodeId);
+    if (!authResult.ok) {
+      return withTakeoverCors(request, authResult.response);
+    }
+
+    let forwardedBody: Record<string, unknown>;
+    if (kind === "review_screenshot") {
+      forwardedBody = {
+        profileId: "approval",
+        action: "review_screenshot",
+        payload: { approvalId: (resourceId ?? "").trim() },
+      };
+    } else if (kind === "challenges_list") {
+      forwardedBody = {
+        profileId: "challenge",
+        action: "challenges_list",
+        payload: {},
+      };
+    } else {
+      let parsedBody: Record<string, unknown> = {};
+      try {
+        const rawText = await request.text();
+        if (rawText.length > 16 * 1024) {
+          return withTakeoverCors(
+            request,
+            jsonSecurityResponse(
+              { error: { code: "PAYLOAD_TOO_LARGE", message: "Challenge payload too large" } },
+              413
+            )
+          );
+        }
+        if (rawText.trim().length > 0) {
+          const parsed = JSON.parse(rawText) as unknown;
+          if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+            parsedBody = parsed as Record<string, unknown>;
+          }
+        }
+      } catch {
+        return withTakeoverCors(
+          request,
+          jsonSecurityResponse(
+            { error: { code: "BAD_REQUEST", message: "Invalid JSON payload" } },
+            400
+          )
+        );
+      }
+      forwardedBody = {
+        profileId: "challenge",
+        action: kind,
+        payload: { ...parsedBody, challengeId: (resourceId ?? "").trim() },
+      };
+    }
+
+    const stub = env.NODE_RELAY.get(env.NODE_RELAY.idFromName(nodeId));
+    const forwardHeaders = new Headers();
+    forwardHeaders.set("Content-Type", "application/json");
+    forwardHeaders.set(RELAY_INTERNAL_TIER_HEADER, authResult.relayTier);
+    const doResponse = await stub.fetch(
+      new Request("https://node-relay.internal/takeover", {
+        method: "POST",
+        headers: forwardHeaders,
+        body: JSON.stringify(forwardedBody),
+      })
+    );
+    return withTakeoverCors(request, doResponse);
+  }
+
+  const app = new Hono<{ Bindings: RelayEnv }>();
+
+  // Enforce baseline security headers on every non-101 edge response without disturbing bodies.
+  app.use("*", async (c, next) => {
+    await next();
+    if (c.res.status !== 101) {
+      try {
+        applySecurityHeaders(c.res.headers);
+      } catch {
+        // Ignore immutable response header objects returned by external adapters.
+      }
+    }
+  });
+
+  app.all("/", (c) => {
+    const method = c.req.method.toUpperCase();
+    if (method !== "GET" && method !== "HEAD") {
+      return jsonSecurityResponse(
+        { error: { code: "METHOD_NOT_ALLOWED", message: "GET required for /" } },
+        405,
+        { Allow: "GET, HEAD" }
+      );
+    }
+    return jsonSecurityResponse(
+      {
+        ok: true,
+        service: "hansonhub-relay",
+        product: "HansOnHub",
+        category: "Developer Tools",
+        homepage: "https://hansonhub.dev",
+        docs: "https://hansonhub.dev/docs",
+        health: "/health",
+      },
+      200,
+      { "Access-Control-Allow-Origin": "*" }
+    );
+  });
+
+  app.all("/health", (c) => {
+    const method = c.req.method.toUpperCase();
+    if (method !== "GET") {
+      return jsonSecurityResponse(
+        { error: { code: "METHOD_NOT_ALLOWED", message: "GET required for /health" } },
+        405,
+        { Allow: "GET" }
+      );
+    }
+    return jsonSecurityResponse({ ok: true, service: "hansonhub-relay" }, 200, {
+      "Access-Control-Allow-Origin": "*",
+    });
+  });
+
+  // RFC 9728 protected resource metadata (supports canonical and `/mcp`-suffixed discovery).
+  app.all("/.well-known/oauth-protected-resource", (c) => {
+    const origin = new URL(c.req.url).origin;
+    return handleProtectedResourceMetadata(c.req.method.toUpperCase(), origin);
+  });
+  app.all("/.well-known/oauth-protected-resource/mcp", (c) => {
+    const origin = new URL(c.req.url).origin;
+    return handleProtectedResourceMetadata(c.req.method.toUpperCase(), origin);
+  });
+
+  // RFC 8414 OAuth 2.1 authorization server metadata.
+  app.all("/.well-known/oauth-authorization-server", (c) => {
+    const origin = new URL(c.req.url).origin;
+    return handleAuthorizationServerMetadata(
+      c.req.method.toUpperCase(),
+      origin,
+      c.env.OAUTH_AUTHORIZATION_ENDPOINT
+    );
+  });
+
+  // RFC 7591 dynamic client registration and OAuth 2.1 + PKCE token exchange.
+  app.all("/oauth/register", (c) => handleOAuthRegister(c.req.raw, c.env, oauthConfig));
+  app.all("/oauth/token", (c) => handleOAuthTokenExchange(c.req.raw, c.env, oauthConfig));
+
+  // Universal per-user OAuth MCP endpoint routing directly to the token's bound node DO.
+  app.all("/mcp", (c) => {
+    const origin = new URL(c.req.url).origin;
+    return handleUniversalOAuthMcp(c.req.raw, c.env, c.req.method.toUpperCase(), origin);
+  });
+
+  // Authenticated operator routes: lazy approval review screenshots and live sign-in challenges.
+  app.all("/nodes/:nodeId/approvals/:approvalId/review-screenshot", (c) => {
+    const nodeId = c.req.param("nodeId");
+    let approvalId = "";
+    try {
+      approvalId = decodeURIComponent(c.req.param("approvalId"));
+    } catch {
+      approvalId = c.req.param("approvalId");
+    }
+    return handleOperatorRoute(c.req.raw, c.env, nodeId, "review_screenshot", approvalId);
+  });
+
+  app.all("/nodes/:nodeId/challenges", (c) => {
+    return handleOperatorRoute(c.req.raw, c.env, c.req.param("nodeId"), "challenges_list");
+  });
+
+  app.all("/nodes/:nodeId/challenges/:challengeId/:verb", (c) => {
+    const verb = c.req.param("verb");
+    if (verb !== "respond" && verb !== "cancel") {
+      return jsonSecurityResponse({ error: { code: "NOT_FOUND", message: "Route not found" } }, 404);
+    }
+    let challengeId = "";
+    try {
+      challengeId = decodeURIComponent(c.req.param("challengeId"));
+    } catch {
+      challengeId = c.req.param("challengeId");
+    }
+    return handleOperatorRoute(
+      c.req.raw,
+      c.env,
+      c.req.param("nodeId"),
+      verb === "cancel" ? "challenge_cancel" : "challenge_respond",
+      challengeId
+    );
+  });
+
+  // Dedicated sealed vault setup route (operator Supabase JWT required, relay secret rejected).
+  app.all("/nodes/:nodeId/vault-setup", async (c) => {
+    const request = c.req.raw;
+    const nodeId = c.req.param("nodeId");
+    const method = request.method.toUpperCase();
+    const respond = (response: Response) => withTakeoverCors(request, response);
+    const invalid = () =>
+      respond(
+        jsonSecurityResponse(
+          { error: { code: "VALIDATION_ERROR", message: "Invalid sealed setup request" } },
+          400
+        )
+      );
+    if (!isValidNodeId(nodeId)) return invalid();
+    if (method === "OPTIONS") {
+      return respond(new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } }));
+    }
+    if (method !== "POST") {
+      return respond(
+        jsonSecurityResponse({ error: { code: "METHOD_NOT_ALLOWED", message: "POST required" } }, 405)
+      );
+    }
+    const config = resolveSupabaseConfig(c.env);
+    const token = BEARER_HEADER_PATTERN.exec(request.headers.get("authorization") ?? "")?.[1];
+    if (!config.ok || !token || request.headers.has(RELAY_SECRET_HEADER)) {
+      return respond(
+        jsonSecurityResponse({ error: { code: "FORBIDDEN", message: "Operator session required" } }, 403)
+      );
+    }
+    const auth = await authenticateTakeoverWithSupabaseJwt(
+      config.origin,
+      config.serviceRoleKey,
+      nodeId,
+      token
+    );
+    if (!auth.ok) return respond(auth.response);
+    let sealed: unknown;
+    try {
+      const raw = await readBoundedBodyBytes(request, 25000, 3000);
+      const body = JSON.parse(new TextDecoder().decode(raw)) as Record<string, unknown>;
+      if (Object.keys(body).length !== 1) return invalid();
+      sealed = body.sealed;
+    } catch {
+      return invalid();
+    }
+    if (
+      typeof sealed !== "string" ||
+      sealed.length > 24000 ||
+      !/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){4}$/.test(sealed)
+    ) {
+      return invalid();
+    }
+    const stub = c.env.NODE_RELAY.get(c.env.NODE_RELAY.idFromName(nodeId));
+    return respond(
+      await stub.fetch(
+        new Request("https://node-relay.internal/takeover", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            [RELAY_INTERNAL_TIER_HEADER]: auth.relayTier,
+            "x-hansonhub-internal-vault-setup": "1",
+          },
+          body: JSON.stringify({
+            profileId: "vault-setup",
+            action: "vault_setup",
+            payload: { sealed },
+          }),
+        })
+      )
+    );
+  });
+
+  app.all("/nodes/:nodeId/takeover", async (c) => {
+    const request = c.req.raw;
+    const nodeId = c.req.param("nodeId");
+    const method = request.method.toUpperCase();
+    if (!isValidNodeId(nodeId)) {
+      return jsonSecurityResponse(
+        { error: { code: "VALIDATION_ERROR", message: "Invalid nodeId format" } },
+        400
+      );
+    }
+    if (method === "OPTIONS") {
+      return withTakeoverCors(
+        request,
+        new Response(null, {
+          status: 204,
+          headers: {
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+          },
+        })
+      );
+    }
+    if (method !== "POST") {
+      return withTakeoverCors(
+        request,
+        jsonSecurityResponse(
+          { error: { code: "METHOD_NOT_ALLOWED", message: "POST required for /nodes/:nodeId/takeover" } },
+          405,
+          { Allow: "POST, OPTIONS" }
+        )
+      );
+    }
+
+    const authResult = await authenticateTakeoverRequest(request, c.env, nodeId);
+    if (!authResult.ok) {
+      return withTakeoverCors(request, authResult.response);
+    }
+
+    const stub = c.env.NODE_RELAY.get(c.env.NODE_RELAY.idFromName(nodeId));
+    const forwardHeaders = new Headers(request.headers);
+    stripInternalRelayHeaders(forwardHeaders);
+    forwardHeaders.delete("authorization");
+    forwardHeaders.delete("x-hansonhub-internal-vault-setup");
+    forwardHeaders.set(RELAY_INTERNAL_TIER_HEADER, authResult.relayTier);
+    const doResponse = await stub.fetch(
+      new Request("https://node-relay.internal/takeover", {
+        method: "POST",
+        headers: forwardHeaders,
+        body: request.body,
+      })
+    );
+    return withTakeoverCors(request, doResponse);
+  });
+
+  app.all("/nodes/:nodeId/connect", async (c) => {
+    const request = c.req.raw;
+    const nodeId = c.req.param("nodeId");
+    const method = request.method.toUpperCase();
+    if (!isValidNodeId(nodeId)) {
+      return jsonSecurityResponse(
+        { error: { code: "VALIDATION_ERROR", message: "Invalid nodeId format" } },
+        400
+      );
+    }
+    if (method !== "GET") {
+      return jsonSecurityResponse(
+        { error: { code: "METHOD_NOT_ALLOWED", message: "GET required for /nodes/:nodeId/connect" } },
+        405,
+        { Allow: "GET" }
+      );
+    }
+
+    const authResult = await authenticateRelayAdminRequest(request, c.env, nodeId);
+    if (!authResult.ok) {
+      return authResult.response;
+    }
+
+    const peerVersion = parsePeerProtocolVersion(request);
+    const peerCapabilities = parsePeerCapabilities(request);
+    const negotiation = negotiateProtocolVersion({
+      localVersion: PROTOCOL_VERSION,
+      localMinCompatibleVersion: MIN_COMPATIBLE_PROTOCOL_VERSION,
+      localCapabilities: PROTOCOL_CAPABILITIES,
+      peerVersion,
+      peerCapabilities,
+    });
+
+    if (!negotiation.compatible || negotiation.negotiatedVersion === null) {
+      const status = negotiation.reasonCode === "INVALID_VERSION" ? 400 : 426;
+      return jsonSecurityResponse(
+        {
+          error: {
+            code: negotiation.reasonCode,
+            message: negotiation.explanation,
+            protocolVersion: PROTOCOL_VERSION,
+            minCompatibleProtocolVersion: MIN_COMPATIBLE_PROTOCOL_VERSION,
+          },
+        },
+        status
+      );
+    }
+
+    const stub = c.env.NODE_RELAY.get(c.env.NODE_RELAY.idFromName(nodeId));
+    const forwardHeaders = new Headers(request.headers);
+    stripInternalRelayHeaders(forwardHeaders);
+    forwardHeaders.set(RELAY_INTERNAL_TIER_HEADER, authResult.relayTier);
+    forwardHeaders.set(PROTOCOL_VERSION_HEADER, String(negotiation.negotiatedVersion));
+    forwardHeaders.set(
+      RELAY_PROTOCOL_CAPABILITIES_HEADER,
+      negotiation.sharedCapabilities.join(",")
+    );
+    if (request.headers.get(RELAY_CATALOG_CAPABILITY_HEADER) === "1") {
+      forwardHeaders.set(RELAY_CATALOG_CAPABILITY_HEADER, "1");
+    }
+
+    const doResponse = await stub.fetch(
+      new Request("https://node-relay.internal/connect", {
+        method: "GET",
+        headers: forwardHeaders,
+      })
+    );
+    return withProtocolHeaders(
+      doResponse,
+      negotiation.negotiatedVersion,
+      negotiation.sharedCapabilities
+    );
+  });
+
+  app.all("/nodes/:nodeId/status", async (c) => {
+    const request = c.req.raw;
+    const nodeId = c.req.param("nodeId");
+    const method = request.method.toUpperCase();
+    if (!isValidNodeId(nodeId)) {
+      return jsonSecurityResponse(
+        { error: { code: "VALIDATION_ERROR", message: "Invalid nodeId format" } },
+        400
+      );
+    }
+    if (method !== "GET") {
+      return jsonSecurityResponse(
+        { error: { code: "METHOD_NOT_ALLOWED", message: "GET required for /nodes/:nodeId/status" } },
+        405,
+        { Allow: "GET" }
+      );
+    }
+
+    const authResult = await authenticateRelayAdminRequest(request, c.env, nodeId);
+    if (!authResult.ok) {
+      return authResult.response;
+    }
+
+    const stub = c.env.NODE_RELAY.get(c.env.NODE_RELAY.idFromName(nodeId));
+    const forwardHeaders = new Headers(request.headers);
+    stripInternalRelayHeaders(forwardHeaders);
+    return stub.fetch(
+      new Request("https://node-relay.internal/status", {
+        method: "GET",
+        headers: forwardHeaders,
+      })
+    );
+  });
+
+  app.all("/nodes/:nodeId/mcp", async (c) => {
+    const request = c.req.raw;
+    const nodeId = c.req.param("nodeId");
+    const method = request.method.toUpperCase();
+    if (!isValidNodeId(nodeId)) {
+      return jsonSecurityResponse(
+        { error: { code: "VALIDATION_ERROR", message: "Invalid nodeId format" } },
+        400
+      );
+    }
+    if (!isAllowedMcpMethod(method) || method === "GET") {
+      return jsonSecurityResponse(
+        { error: { code: "METHOD_NOT_ALLOWED", message: "Relay supports MCP POST and DELETE" } },
+        405,
+        { Allow: "POST, DELETE" }
+      );
+    }
+
+    // Require a syntactically present Bearer header at the edge before acquiring a DO slot
+    // or buffering request bodies, while keeping token validation strictly on the local daemon.
+    const authHeader = request.headers.get("authorization")?.trim() ?? "";
+    if (!BEARER_HEADER_PATTERN.test(authHeader)) {
+      return jsonSecurityResponse(
+        { error: { code: "UNAUTHORIZED", message: "Missing or invalid Bearer token" } },
+        401
+      );
+    }
+
+    const usageCheck = await checkRelayUsageAndPause(c.env, nodeId);
+    if (!usageCheck.ok) {
+      return usageCheck.response;
+    }
+
+    const stub = c.env.NODE_RELAY.get(c.env.NODE_RELAY.idFromName(nodeId));
+    const forwardHeaders = new Headers(request.headers);
+    stripInternalRelayHeaders(forwardHeaders);
+    if (usageCheck.relayTier) {
+      forwardHeaders.set(RELAY_INTERNAL_TIER_HEADER, usageCheck.relayTier);
+    }
+    const forwardInit: RequestInit = {
+      method,
+      headers: forwardHeaders,
+    };
+    if (method === "POST") {
+      forwardInit.body = request.body;
+    }
+    return settleAdmission(
+      c.env,
+      usageCheck.receipt,
+      await stub.fetch(new Request("https://node-relay.internal/mcp", forwardInit))
+    );
+  });
+
+  app.notFound(() =>
+    jsonSecurityResponse({ error: { code: "NOT_FOUND", message: "Route not found" } }, 404)
+  );
+
+  app.onError(() =>
+    jsonSecurityResponse(
+      { error: { code: "INTERNAL_ERROR", message: "Relay internal error" } },
+      500
+    )
+  );
+
   return {
+    app,
     clearAuthCache(): void {
       authCache.clear();
       oauthTokenVerifier.clear();
     },
-
-    async fetch(request: Request, env: RelayWorkerEnv): Promise<Response> {
-      const url = new URL(request.url);
-      const method = request.method.toUpperCase();
-
-      if (url.pathname === "/") {
-        if (method !== "GET" && method !== "HEAD") {
-          return jsonSecurityResponse(
-            { error: { code: "METHOD_NOT_ALLOWED", message: "GET required for /" } },
-            405,
-            { Allow: "GET, HEAD" }
-          );
-        }
-        return jsonSecurityResponse(
-          {
-            ok: true,
-            service: "hansonhub-relay",
-            product: "HansOnHub",
-            category: "Developer Tools",
-            homepage: "https://hansonhub.dev",
-            docs: "https://hansonhub.dev/docs",
-            health: "/health",
-          },
-          200,
-          { "Access-Control-Allow-Origin": "*" }
-        );
-      }
-
-      if (url.pathname === "/health") {
-        if (method !== "GET") {
-          return jsonSecurityResponse(
-            { error: { code: "METHOD_NOT_ALLOWED", message: "GET required for /health" } },
-            405,
-            { Allow: "GET" }
-          );
-        }
-        return jsonSecurityResponse({ ok: true, service: "hansonhub-relay" }, 200, {
-          "Access-Control-Allow-Origin": "*",
-        });
-      }
-
-      // RFC 9728 protected resource metadata (supports both canonical and `/mcp`-suffixed discovery).
-      if (
-        url.pathname === "/.well-known/oauth-protected-resource" ||
-        url.pathname === "/.well-known/oauth-protected-resource/mcp"
-      ) {
-        return handleProtectedResourceMetadata(method, url.origin);
-      }
-
-      // RFC 8414 OAuth 2.1 authorization server metadata.
-      if (url.pathname === "/.well-known/oauth-authorization-server") {
-        return handleAuthorizationServerMetadata(method, url.origin, env.OAUTH_AUTHORIZATION_ENDPOINT);
-      }
-
-      // RFC 7591 dynamic client registration and OAuth 2.1 + PKCE token exchange.
-      if (url.pathname === "/oauth/register") {
-        return handleOAuthRegister(request, env, oauthConfig);
-      }
-      if (url.pathname === "/oauth/token") {
-        return handleOAuthTokenExchange(request, env, oauthConfig);
-      }
-
-      // Universal per-user OAuth MCP endpoint routing directly to the token's bound node DO.
-      if (url.pathname === "/mcp") {
-        return handleUniversalOAuthMcp(request, env, method, url.origin);
-      }
-
-      // Authenticated beta.13 operator routes: lazy approval review screenshots and live sign-in challenges.
-      const reviewShotMatch = NODE_REVIEW_SHOT_PATTERN.exec(url.pathname);
-      const challengesListMatch = NODE_CHALLENGES_LIST_PATTERN.exec(url.pathname);
-      const challengeActionMatch = NODE_CHALLENGE_ACTION_PATTERN.exec(url.pathname);
-      const operatorRouteNodeId =
-        reviewShotMatch?.[1] ?? challengesListMatch?.[1] ?? challengeActionMatch?.[1] ?? null;
-
-      if (operatorRouteNodeId !== null) {
-        if (!isValidNodeId(operatorRouteNodeId)) {
-          return withTakeoverCors(
-            request,
-            jsonSecurityResponse(
-              { error: { code: "VALIDATION_ERROR", message: "Invalid nodeId format" } },
-              400
-            )
-          );
-        }
-        if (method === "OPTIONS") {
-          return withTakeoverCors(
-            request,
-            new Response(null, {
-              status: 204,
-              headers: {
-                "Cache-Control": "no-store",
-                "X-Content-Type-Options": "nosniff",
-              },
-            })
-          );
-        }
-
-        const expectedMethod = challengeActionMatch ? "POST" : "GET";
-        if (method !== expectedMethod) {
-          return withTakeoverCors(
-            request,
-            jsonSecurityResponse(
-              { error: { code: "METHOD_NOT_ALLOWED", message: `${expectedMethod} required` } },
-              405,
-              { Allow: `${expectedMethod}, OPTIONS` }
-            )
-          );
-        }
-
-        const authResult = await authenticateTakeoverRequest(request, env, operatorRouteNodeId);
-        if (!authResult.ok) {
-          return withTakeoverCors(request, authResult.response);
-        }
-
-        let forwardedBody: Record<string, unknown>;
-        if (reviewShotMatch) {
-          const approvalId = decodeURIComponent(reviewShotMatch[2] ?? "").trim();
-          forwardedBody = {
-            profileId: "approval",
-            action: "review_screenshot",
-            payload: { approvalId },
-          };
-        } else if (challengesListMatch) {
-          forwardedBody = {
-            profileId: "challenge",
-            action: "challenges_list",
-            payload: {},
-          };
-        } else {
-          const challengeId = decodeURIComponent(challengeActionMatch![2] ?? "").trim();
-          const verb = challengeActionMatch![3] === "cancel" ? "challenge_cancel" : "challenge_respond";
-          let parsedBody: Record<string, unknown> = {};
-          try {
-            const rawText = await request.text();
-            if (rawText.length > 16 * 1024) {
-              return withTakeoverCors(
-                request,
-                jsonSecurityResponse(
-                  { error: { code: "PAYLOAD_TOO_LARGE", message: "Challenge payload too large" } },
-                  413
-                )
-              );
-            }
-            if (rawText.trim().length > 0) {
-              const parsed = JSON.parse(rawText) as unknown;
-              if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-                parsedBody = parsed as Record<string, unknown>;
-              }
-            }
-          } catch {
-            return withTakeoverCors(
-              request,
-              jsonSecurityResponse(
-                { error: { code: "BAD_REQUEST", message: "Invalid JSON payload" } },
-                400
-              )
-            );
-          }
-          forwardedBody = {
-            profileId: "challenge",
-            action: verb,
-            payload: { ...parsedBody, challengeId },
-          };
-        }
-
-        const stub = env.NODE_RELAY.get(env.NODE_RELAY.idFromName(operatorRouteNodeId));
-        const forwardHeaders = new Headers();
-        forwardHeaders.set("Content-Type", "application/json");
-        forwardHeaders.set(RELAY_INTERNAL_TIER_HEADER, authResult.relayTier);
-        const doResponse = await stub.fetch(
-          new Request("https://node-relay.internal/takeover", {
-            method: "POST",
-            headers: forwardHeaders,
-            body: JSON.stringify(forwardedBody),
-          })
-        );
-        return withTakeoverCors(request, doResponse);
-      }
-
-      const vaultSetupNode = NODE_VAULT_SETUP_PATTERN.exec(url.pathname)?.[1];
-      if (vaultSetupNode) {
-        const respond = (response: Response) => withTakeoverCors(request, response);
-        const invalid = () => respond(jsonSecurityResponse({ error: { code: "VALIDATION_ERROR", message: "Invalid sealed setup request" } }, 400));
-        if (!isValidNodeId(vaultSetupNode)) return invalid();
-        if (method === "OPTIONS") return respond(new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } }));
-        if (method !== "POST") return respond(jsonSecurityResponse({ error: { code: "METHOD_NOT_ALLOWED", message: "POST required" } }, 405));
-        const config = resolveSupabaseConfig(env);
-        const token = BEARER_HEADER_PATTERN.exec(request.headers.get("authorization") ?? "")?.[1];
-        if (!config.ok || !token || request.headers.has(RELAY_SECRET_HEADER)) {
-          return respond(jsonSecurityResponse({ error: { code: "FORBIDDEN", message: "Operator session required" } }, 403));
-        }
-        const auth = await authenticateTakeoverWithSupabaseJwt(config.origin, config.serviceRoleKey, vaultSetupNode, token);
-        if (!auth.ok) return respond(auth.response);
-        let sealed: unknown;
-        try {
-          const raw = await readBoundedBodyBytes(request, 25000, 3000);
-          const body = JSON.parse(new TextDecoder().decode(raw)) as Record<string, unknown>;
-          if (Object.keys(body).length !== 1) return invalid();
-          sealed = body.sealed;
-        } catch { return invalid(); }
-        if (typeof sealed !== "string" || sealed.length > 24000 ||
-            !/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){4}$/.test(sealed)) return invalid();
-        const stub = env.NODE_RELAY.get(env.NODE_RELAY.idFromName(vaultSetupNode));
-        return respond(await stub.fetch(new Request("https://node-relay.internal/takeover", {
-          method: "POST",
-          headers: { "content-type": "application/json", [RELAY_INTERNAL_TIER_HEADER]: auth.relayTier, "x-hansonhub-internal-vault-setup": "1" },
-          body: JSON.stringify({ profileId: "vault-setup", action: "vault_setup", payload: { sealed } }),
-        })));
-      }
-
-      const match = NODE_ROUTE_PATTERN.exec(url.pathname);
-      if (!match) {
-        return jsonSecurityResponse({ error: { code: "NOT_FOUND", message: "Route not found" } }, 404);
-      }
-
-      const nodeId = match[1] ?? "";
-      const action = match[2] ?? "";
-
-      if (!isValidNodeId(nodeId)) {
-        return jsonSecurityResponse(
-          { error: { code: "VALIDATION_ERROR", message: "Invalid nodeId format" } },
-          400
-        );
-      }
-
-      if (action === "takeover") {
-        if (method === "OPTIONS") {
-          return withTakeoverCors(
-            request,
-            new Response(null, {
-              status: 204,
-              headers: {
-                "Cache-Control": "no-store",
-                "X-Content-Type-Options": "nosniff",
-              },
-            })
-          );
-        }
-
-        if (method !== "POST") {
-          return withTakeoverCors(
-            request,
-            jsonSecurityResponse(
-              { error: { code: "METHOD_NOT_ALLOWED", message: "POST required for /nodes/:nodeId/takeover" } },
-              405,
-              { Allow: "POST, OPTIONS" }
-            )
-          );
-        }
-
-        const authResult = await authenticateTakeoverRequest(request, env, nodeId);
-        if (!authResult.ok) {
-          return withTakeoverCors(request, authResult.response);
-        }
-
-        const stub = env.NODE_RELAY.get(env.NODE_RELAY.idFromName(nodeId));
-        const forwardHeaders = new Headers(request.headers);
-        stripInternalRelayHeaders(forwardHeaders);
-        forwardHeaders.delete("authorization");
-        forwardHeaders.delete("x-hansonhub-internal-vault-setup");
-        forwardHeaders.set(RELAY_INTERNAL_TIER_HEADER, authResult.relayTier);
-        const doResponse = await stub.fetch(
-          new Request("https://node-relay.internal/takeover", {
-            method: "POST",
-            headers: forwardHeaders,
-            body: request.body,
-          })
-        );
-        return withTakeoverCors(request, doResponse);
-      }
-
-      if (action === "connect" || action === "status") {
-        if (method !== "GET") {
-          return jsonSecurityResponse(
-            { error: { code: "METHOD_NOT_ALLOWED", message: `GET required for /nodes/:nodeId/${action}` } },
-            405,
-            { Allow: "GET" }
-          );
-        }
-
-        const authResult = await authenticateRelayAdminRequest(request, env, nodeId);
-        if (!authResult.ok) {
-          return authResult.response;
-        }
-
-        const stub = env.NODE_RELAY.get(env.NODE_RELAY.idFromName(nodeId));
-        const forwardHeaders = new Headers(request.headers);
-        stripInternalRelayHeaders(forwardHeaders);
-        if (action === "connect") {
-          forwardHeaders.set(RELAY_INTERNAL_TIER_HEADER, authResult.relayTier);
-          if (request.headers.get(RELAY_CATALOG_CAPABILITY_HEADER) === "1") {
-            forwardHeaders.set(RELAY_CATALOG_CAPABILITY_HEADER, "1");
-          }
-        }
-        const forwardUrl = `https://node-relay.internal/${action}`;
-        return stub.fetch(new Request(forwardUrl, { method: "GET", headers: forwardHeaders }));
-      }
-
-      if (action === "mcp") {
-        if (!isAllowedMcpMethod(method) || method === "GET") {
-          return jsonSecurityResponse(
-            { error: { code: "METHOD_NOT_ALLOWED", message: "Relay supports MCP POST and DELETE" } },
-            405,
-            { Allow: "POST, DELETE" }
-          );
-        }
-
-        // Require a syntactically present Bearer header at the edge before acquiring a DO slot
-        // or buffering request bodies, while keeping token validation strictly on the local daemon.
-        const authHeader = request.headers.get("authorization")?.trim() ?? "";
-        if (!BEARER_HEADER_PATTERN.test(authHeader)) {
-          return jsonSecurityResponse(
-            { error: { code: "UNAUTHORIZED", message: "Missing or invalid Bearer token" } },
-            401
-          );
-        }
-
-        // Enforce account-level pause kill switch and monthly relay budget before waking DO.
-        const usageCheck = await checkRelayUsageAndPause(env, nodeId);
-        if (!usageCheck.ok) {
-          return usageCheck.response;
-        }
-
-        // Strip any untrusted internal/OAuth headers before forwarding client Bearer tokens to the daemon.
-        const stub = env.NODE_RELAY.get(env.NODE_RELAY.idFromName(nodeId));
-        const forwardHeaders = new Headers(request.headers);
-        stripInternalRelayHeaders(forwardHeaders);
-        if (usageCheck.relayTier) {
-          forwardHeaders.set(RELAY_INTERNAL_TIER_HEADER, usageCheck.relayTier);
-        }
-        const forwardUrl = "https://node-relay.internal/mcp";
-        const forwardInit: RequestInit = {
-          method,
-          headers: forwardHeaders,
-        };
-        if (method === "POST") {
-          forwardInit.body = request.body;
-        }
-        return settleAdmission(env, usageCheck.receipt,
-          await stub.fetch(new Request(forwardUrl, forwardInit)));
-      }
-
-      return jsonSecurityResponse({ error: { code: "NOT_FOUND", message: "Route not found" } }, 404);
+    fetch(request: Request, env: RelayEnv): Promise<Response> {
+      return Promise.resolve(app.fetch(request, env));
     },
   };
 }

@@ -1,0 +1,494 @@
+import jsQR from "jsqr";
+import type { Page } from "playwright-core";
+import type { AgentAuthBlockerPayload, QrChallengeMetadata } from "../../contracts";
+import {
+  GENERIC_2FA_TEXT_SOURCE,
+  OTP_INPUT_SELECTOR,
+  PASSWORD_FALLBACK_BUTTON_TEXT_SOURCE,
+  PUSH_CHALLENGE_SELECTOR,
+  PUSH_CHALLENGE_TEXT_SOURCE,
+  QR_CHALLENGE_SELECTOR,
+  SPLIT_OTP_INPUT_SELECTOR,
+  getTrustedAuthFrameRuleForChildOrigin,
+  resolveTrustedAuthFrameWithOrigin,
+  type AuthEvalTarget,
+} from "./trusted-frames";
+
+function isVettedQrUrl(parsedUrl: URL, pageOrigin: string): boolean {
+  if (parsedUrl.protocol !== "https:" || parsedUrl.port !== "") return false;
+  try {
+    const parsedOrigin = new URL(pageOrigin);
+    if (parsedOrigin.protocol !== "https:" || parsedOrigin.port !== "") return false;
+    // Exact HTTPS origin match on default port.
+    if (parsedUrl.origin === parsedOrigin.origin) return true;
+    // Direct single-label subdomain on default HTTPS port only (e.g. auth.app.example for app.example).
+    const targetHost = parsedUrl.hostname.toLowerCase();
+    const pageHost = parsedOrigin.hostname.toLowerCase();
+    const suffix = `.${pageHost}`;
+    if (pageHost.includes(".") && targetHost.endsWith(suffix)) {
+      const subLabel = targetHost.slice(0, targetHost.length - suffix.length);
+      if (subLabel.length > 0 && !subLabel.includes(".")) return true;
+    }
+  } catch {
+    // Ignore malformed pageOrigin.
+  }
+  return false;
+}
+
+/**
+ * Classify a QR sign-in payload without ever blocking unvetted links.
+ * Only exact HTTPS origins or single-label direct HTTPS subdomains on default port are Vetted;
+ * HTTP, non-default ports, deeper subdomains, and third-party hosts stay visibly `unvetted`.
+ */
+export function classifyQrPayload(
+  rawPayload: string | null | undefined,
+  pageOrigin: string,
+): QrChallengeMetadata {
+  const trimmed = rawPayload?.trim() ?? "";
+  if (trimmed) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        const destinationHost = parsed.hostname.toLowerCase();
+        const vetted = isVettedQrUrl(parsed, pageOrigin);
+        return {
+          qr_kind: "url",
+          qr_payload_url: trimmed,
+          qr_trust: vetted ? "vetted" : "unvetted",
+          destination_host: destinationHost,
+        };
+      }
+    } catch {
+      // Non-URL payloads are classified as opaque QR tokens.
+    }
+  }
+  return {
+    qr_kind: "opaque",
+    qr_payload_url: null,
+    qr_trust: "unvetted",
+    destination_host: null,
+  };
+}
+
+export interface DetectedAuthWall {
+  originMatches: boolean;
+  blocker:
+    | "captcha_required"
+    | "passkey_required"
+    | "qr_required"
+    | "push_approval_required"
+    | "otp_required"
+    | null;
+  qrRawPayload: string | null;
+  qrDataUrl?: string | null;
+  pushNumber?: string | null;
+  hasUsername: boolean;
+  hasPassword: boolean;
+  hasOtp: boolean;
+  hasNextOrSubmit: boolean;
+  /** True when the page is an IdP account chooser (e.g. Google /v3/signin/accountchooser). */
+  hasAccountChooser?: boolean;
+  /** Visible federated SSO triggers (e.g. "Continue with Google"). */
+  ssoOptions?: string[];
+  /** True when a Passkey prompt also offers a visible "Try another way" / password fallback. */
+  hasPasskeyFallback?: boolean;
+  availableAuthOptions?: AgentAuthBlockerPayload["available_auth_options"];
+  /** True when a detected QR appears to be a sensitive TOTP/2FA provisioning seed and was suppressed. */
+  qrSuppressed?: boolean;
+  /** True when the IdP explicitly rejected automated/headless sign-in (e.g. Google /v3/signin/rejected). */
+  hasHeadlessRejection?: boolean;
+}
+
+const SENSITIVE_QR_PAYLOAD_PATTERN =
+  /^(?:otpauth(?:-migration)?:|webauthn:|fido:)|[?&](?:secret|seed|private[_-]?key|recovery[_-]?key)=/i;
+const SENSITIVE_QR_CONTEXT_PATTERN =
+  /\b(?:authenticator(?:\s+app)?|two[\s-]?factor|2fa|totp|mfa|recovery\s+key|backup\s+code|enroll(?:ment)?|setup\s+key|secret\s+key)\b/i;
+
+/** Return true if a QR payload or page context indicates a sensitive TOTP/seed provisioning QR. */
+export function isSensitiveProvisioningQr(
+  payload: string | null | undefined,
+  pageContextText?: string | null,
+): boolean {
+  if (payload && SENSITIVE_QR_PAYLOAD_PATTERN.test(payload.trim())) {
+    return true;
+  }
+  if (pageContextText && SENSITIVE_QR_CONTEXT_PATTERN.test(pageContextText)) {
+    return true;
+  }
+  return false;
+}
+
+/** Decode a QR payload strictly on the local host from bounded RGBA pixel data. */
+export function decodeQrFromRgba(
+  rgba: Uint8ClampedArray | number[],
+  width: number,
+  height: number,
+): string | null {
+  if (width <= 0 || height <= 0 || width > 512 || height > 512) return null;
+  const expected = width * height * 4;
+  if (rgba.length !== expected) return null;
+  try {
+    const buffer = rgba instanceof Uint8ClampedArray ? rgba : Uint8ClampedArray.from(rgba);
+    const decoded = jsQR(buffer, width, height);
+    const value = decoded?.data?.trim();
+    return value ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Smart heuristic detector for login walls, two-step Next -> Password flows,
+ * account choosers, SSO triggers, Passkey fallbacks, OTP inputs, CAPTCHA,
+ * Push approval, and QR sign-in challenges (with local pixel-level QR decoding).
+ */
+async function detectAuthWallOnTarget(
+  target: AuthEvalTarget,
+  expectedOrigin: string,
+): Promise<DetectedAuthWall> {
+  const authFrameRule = getTrustedAuthFrameRuleForChildOrigin(expectedOrigin);
+  const raw = await target.evaluate(
+    ({
+      origin,
+      otpSel,
+      splitOtpSel,
+      twoFactorTextSource,
+      passwordFallbackSource,
+      qrSel,
+      pushSel,
+      pushTextSource,
+    }: {
+      origin: string;
+      otpSel: string;
+      splitOtpSel: string;
+      twoFactorTextSource: string;
+      passwordFallbackSource: string;
+      qrSel: string;
+      pushSel: string;
+      pushTextSource: string;
+    }): DetectedAuthWall & {
+      qrPixels?: { width: number; height: number; data: number[] } | null;
+      bodyTextSample?: string;
+    } => {
+      const isVisible = (el: Element | null): el is HTMLElement => {
+        if (!(el instanceof HTMLElement)) return false;
+        if (!el.getClientRects().length) return false;
+        const style = getComputedStyle(el);
+        return style.visibility !== "hidden" && style.display !== "none";
+      };
+
+      if (document.location.origin !== origin) {
+        return {
+          originMatches: false,
+          blocker: null,
+          qrRawPayload: null,
+          hasUsername: false,
+          hasPassword: false,
+          hasOtp: false,
+          hasNextOrSubmit: false,
+        };
+      }
+
+      const hasCaptcha = Array.from(
+        document.querySelectorAll(
+          'iframe[src*="captcha" i],iframe[src*="turnstile" i],[data-sitekey],#captchaimg',
+        ),
+      ).some(isVisible);
+
+      const hasPasskey = Array.from(
+        document.querySelectorAll('input[autocomplete~="webauthn" i],[data-webauthn]'),
+      ).some((el) => {
+        if (!isVisible(el)) return false;
+        if (el.hasAttribute("data-webauthn")) return true;
+        // Conditional WebAuthn mediation on an ordinary email/username/password input (e.g. Google's
+        // `autocomplete="username webauthn"` or `current-password webauthn`) is optional autofill,
+        // not a mandatory passkey wall.
+        if (el instanceof HTMLInputElement) {
+          const tokens = (el.getAttribute("autocomplete") ?? "").toLowerCase().split(/\s+/);
+          const isConditionalCredentialField =
+            el.type === "email" ||
+            el.type === "password" ||
+            tokens.includes("username") ||
+            tokens.includes("email") ||
+            tokens.includes("current-password");
+          if (isConditionalCredentialField && !el.disabled && !el.readOnly) {
+            return false;
+          }
+        }
+        return true;
+      });
+
+      const passwordFallbackRe = new RegExp(`^(?:${passwordFallbackSource})$`, "i");
+      const availableAuthOptions: NonNullable<AgentAuthBlockerPayload["available_auth_options"]> = [];
+      if (!hasCaptcha) {
+        const choices = new Set<NonNullable<AgentAuthBlockerPayload["available_auth_options"]>[number]>();
+        for (const el of Array.from(document.querySelectorAll('button,a,[role="button"],[role="link"]')).slice(0, 500)) {
+          if (!isVisible(el) || el.matches(':disabled,[aria-disabled="true"]')) continue;
+          const text = (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim();
+          if (/^try signing in another way$/i.test(text)) choices.add("try_signing_in_another_way");
+          else if (/^(try another way|other ways to sign in)$/i.test(text)) choices.add("try_another_way");
+          else if (
+            el.id === "continue-password" ||
+            /^(use (?:your )?password(?: instead)?)$/i.test(text) ||
+            passwordFallbackRe.test(text)
+          ) {
+            choices.add("use_password");
+          } else if (/^email (?:me )?a code$/i.test(text)) choices.add("email_code");
+          else if (/^send (?:an? )?sms(?: code)?$/i.test(text)) choices.add("send_sms");
+        }
+        availableAuthOptions.push(...choices);
+      }
+      const hasPasskeyFallback = hasPasskey && availableAuthOptions.some(option =>
+        option === "try_another_way" || option === "try_signing_in_another_way" || option === "use_password"
+      );
+
+      const qrEl = Array.from(document.querySelectorAll(qrSel)).find(isVisible);
+      const qrRawPayload = qrEl
+        ? qrEl.getAttribute("data-qr-url") ||
+          qrEl.getAttribute("data-qr-payload") ||
+          qrEl.closest("a")?.getAttribute("href") ||
+          null
+        : null;
+      let qrDataUrl: string | null = null;
+      let qrPixels: { width: number; height: number; data: number[] } | null = null;
+      if (qrEl) {
+        try {
+          if (qrEl instanceof HTMLCanvasElement) {
+            const url = qrEl.toDataURL("image/png");
+            if (url.length <= 65536) qrDataUrl = url;
+            if (!qrRawPayload && qrEl.width > 0 && qrEl.height > 0 && qrEl.width <= 512 && qrEl.height <= 512) {
+              const ctx = qrEl.getContext("2d");
+              if (ctx) {
+                const imgData = ctx.getImageData(0, 0, qrEl.width, qrEl.height);
+                qrPixels = { width: qrEl.width, height: qrEl.height, data: Array.from(imgData.data) };
+              }
+            }
+          } else if (qrEl instanceof HTMLImageElement) {
+            if (qrEl.src.startsWith("data:image/") && qrEl.src.length <= 65536) {
+              qrDataUrl = qrEl.src;
+            }
+            if (!qrRawPayload && qrEl.complete && qrEl.naturalWidth > 0 && qrEl.naturalHeight > 0) {
+              const w = Math.min(qrEl.naturalWidth, 512);
+              const h = Math.min(qrEl.naturalHeight, 512);
+              const offscreen = document.createElement("canvas");
+              offscreen.width = w;
+              offscreen.height = h;
+              const ctx = offscreen.getContext("2d");
+              if (ctx) {
+                ctx.drawImage(qrEl, 0, 0, w, h);
+                const imgData = ctx.getImageData(0, 0, w, h);
+                qrPixels = { width: w, height: h, data: Array.from(imgData.data) };
+              }
+            }
+          }
+        } catch {
+          // Ignore tainted canvas errors cleanly.
+        }
+      }
+
+      const bodyText = (document.body?.innerText ?? "").slice(0, 4000);
+      const pushEl = Array.from(document.querySelectorAll(pushSel)).find(isVisible);
+      const hasPush =
+        Boolean(pushEl) ||
+        /\/challenge\/dp\b/i.test(document.location.pathname) ||
+        new RegExp(pushTextSource, "i").test(bodyText);
+      let pushNumber: string | null = null;
+      if (hasPush) {
+        const attrNum =
+          pushEl?.getAttribute("data-push-number") ?? pushEl?.getAttribute("data-challenge-number") ?? null;
+        if (attrNum && /^\d{1,4}$/.test(attrNum.trim())) {
+          pushNumber = attrNum.trim();
+        } else {
+          const sampEl = Array.from(document.querySelectorAll("samp,[data-challengetype] span,strong")).find(
+            (el) => isVisible(el) && /^\d{1,3}$/.test((el.textContent ?? "").trim()),
+          );
+          if (sampEl) {
+            pushNumber = (sampEl.textContent ?? "").trim();
+          } else {
+            const matchNum =
+              /(?:tap|enter|match|number)\s+(?:the\s+number\s+)?(\d{1,3})\b/i.exec(bodyText) ??
+              /\n(\d{1,3})\n\s*check\s+your\s+(?:device|phone)/i.exec(bodyText);
+            if (matchNum?.[1]) pushNumber = matchNum[1];
+          }
+        }
+      }
+
+      const hasSplitOtpInputs = Array.from(document.querySelectorAll(splitOtpSel)).some(
+        (el) => isVisible(el) && el instanceof HTMLInputElement && !el.disabled && !el.readOnly,
+      );
+      const hasTwoFactorText = new RegExp(twoFactorTextSource, "i").test(bodyText);
+
+      const hasOtp =
+        hasSplitOtpInputs ||
+        Array.from(document.querySelectorAll(otpSel)).some(
+          (el) => isVisible(el) && el instanceof HTMLInputElement && !el.disabled && !el.readOnly,
+        );
+
+      const hasUsername = Array.from(
+        document.querySelectorAll(
+          '#account_name_text_field,input[name="accountName" i],input[autocomplete~="username" i],input[type="email"],input[name*="email" i],input[name*="user" i]',
+        ),
+      ).some((el) => isVisible(el) && el instanceof HTMLInputElement && !el.disabled && !el.readOnly);
+
+      const hasPassword = Array.from(
+        document.querySelectorAll('#password_text_field,input[type="password"],input[autocomplete="current-password" i]'),
+      ).some((el) => isVisible(el) && el instanceof HTMLInputElement && !el.disabled && !el.readOnly);
+
+      const hasAccountChooser =
+        /accountchooser/i.test(document.location.pathname) ||
+        Array.from(document.querySelectorAll("[data-identifier],[data-email],[data-authuser]")).some(isVisible);
+
+      const ssoOptions: string[] = [];
+      const seenSso = new Set<string>();
+      for (const el of Array.from(document.querySelectorAll('button,a,[role="button"],[role="link"]'))) {
+        if (!isVisible(el)) continue;
+        const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+        if (
+          text.length > 0 &&
+          text.length <= 48 &&
+          /^(continue|sign in|log in)\s+with\s+(google|microsoft|github|apple|sso|okta|entra)/i.test(text) &&
+          !seenSso.has(text.toLowerCase())
+        ) {
+          seenSso.add(text.toLowerCase());
+          ssoOptions.push(text);
+          if (ssoOptions.length >= 6) break;
+        }
+      }
+
+      const hasNextOrSubmit = Array.from(
+        document.querySelectorAll('#sign-in,button[type="submit"],input[type="submit"],button'),
+      ).some((el) => {
+        if (!isVisible(el)) return false;
+        if (el.matches(":disabled")) return false;
+        if (el.id === "sign-in") return true;
+        if (el instanceof HTMLInputElement && el.type === "submit") return true;
+        if (el instanceof HTMLButtonElement && el.type === "submit") return true;
+        const text = (el.textContent ?? "").trim();
+        return /^(next|continue|sign in|log in|verify|submit)$/i.test(text);
+      });
+
+      const hasHeadlessRejection =
+        /\/signin\/rejected\b/i.test(document.location.pathname) ||
+        /this browser or app may not be secure/i.test(bodyText);
+
+      const isOtpWall = (hasOtp && !hasPassword) || (!hasPassword && !hasUsername && hasTwoFactorText);
+
+      const blocker = hasCaptcha
+        ? "captcha_required"
+        : hasPasskey && !hasPassword
+          ? "passkey_required"
+          : qrEl
+            ? "qr_required"
+            : hasPush
+              ? "push_approval_required"
+              : isOtpWall
+                ? "otp_required"
+                : null;
+
+      const qrContextSample = [
+        document.title,
+        qrEl?.getAttribute("aria-label") ?? "",
+        qrEl?.getAttribute("alt") ?? "",
+        bodyText,
+      ]
+        .filter(Boolean)
+        .join(" ");
+
+      return {
+        originMatches: true,
+        blocker,
+        qrRawPayload,
+        qrDataUrl,
+        qrPixels,
+        bodyTextSample: qrContextSample,
+        pushNumber,
+        hasUsername,
+        hasPassword,
+        hasOtp: hasOtp || isOtpWall,
+        hasNextOrSubmit,
+        hasAccountChooser,
+        ssoOptions,
+        hasPasskeyFallback,
+        availableAuthOptions,
+        hasHeadlessRejection,
+      };
+    },
+    {
+      origin: expectedOrigin,
+      otpSel: OTP_INPUT_SELECTOR,
+      splitOtpSel: SPLIT_OTP_INPUT_SELECTOR,
+      twoFactorTextSource: authFrameRule?.authContext2faTextSource ?? GENERIC_2FA_TEXT_SOURCE,
+      passwordFallbackSource: PASSWORD_FALLBACK_BUTTON_TEXT_SOURCE,
+      qrSel: QR_CHALLENGE_SELECTOR,
+      pushSel: PUSH_CHALLENGE_SELECTOR,
+      pushTextSource: PUSH_CHALLENGE_TEXT_SOURCE,
+    },
+  );
+
+  // Pixel-level local QR decode fallback when DOM attributes lacked a URL/payload.
+  let decodedQrPayload = raw.qrRawPayload;
+  if (!decodedQrPayload && raw.qrPixels) {
+    decodedQrPayload = decodeQrFromRgba(raw.qrPixels.data, raw.qrPixels.width, raw.qrPixels.height);
+  }
+
+  // Suppress TOTP/2FA provisioning QR images and sensitive payloads so seeds never transit Relay.
+  const qrSuppressed =
+    raw.blocker === "qr_required" && isSensitiveProvisioningQr(decodedQrPayload, raw.bodyTextSample);
+
+  return {
+    originMatches: raw.originMatches,
+    blocker: raw.blocker,
+    qrRawPayload: qrSuppressed ? null : decodedQrPayload,
+    qrDataUrl: qrSuppressed ? null : raw.qrDataUrl,
+    qrSuppressed,
+    pushNumber: raw.pushNumber,
+    hasUsername: raw.hasUsername,
+    hasPassword: raw.hasPassword,
+    hasOtp: raw.hasOtp,
+    hasNextOrSubmit: raw.hasNextOrSubmit,
+    hasAccountChooser: raw.hasAccountChooser,
+    ssoOptions: raw.ssoOptions,
+    hasPasskeyFallback: raw.hasPasskeyFallback,
+    availableAuthOptions: raw.availableAuthOptions,
+    hasHeadlessRejection: raw.hasHeadlessRejection,
+  };
+}
+
+/**
+ * Smart heuristic detector for login walls, two-step Next -> Password flows,
+ * trusted first-party auth iframes (e.g. Apple `idmsa.apple.com`), account choosers,
+ * SSO triggers, Passkey fallbacks, OTP/2FA inputs, CAPTCHA, Push approval, and QR challenges.
+ */
+export async function detectAuthWallHeuristics(
+  page: Page,
+  expectedOrigin: string,
+): Promise<DetectedAuthWall> {
+  const top = await detectAuthWallOnTarget(page, expectedOrigin);
+  if (
+    !top.originMatches ||
+    top.blocker ||
+    top.hasUsername ||
+    top.hasPassword ||
+    top.hasOtp ||
+    top.hasAccountChooser
+  ) {
+    return top;
+  }
+  const authFrame = resolveTrustedAuthFrameWithOrigin(page, expectedOrigin);
+  if (!authFrame) return top;
+  const frameWall = await detectAuthWallOnTarget(authFrame.frame, authFrame.origin).catch(() => null);
+  if (!frameWall || !frameWall.originMatches) return top;
+  if (
+    frameWall.blocker ||
+    frameWall.hasUsername ||
+    frameWall.hasPassword ||
+    frameWall.hasOtp ||
+    frameWall.hasAccountChooser ||
+    frameWall.ssoOptions?.length ||
+    frameWall.availableAuthOptions?.length
+  ) {
+    return frameWall;
+  }
+  return top;
+}
+

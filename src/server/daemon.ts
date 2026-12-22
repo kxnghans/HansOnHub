@@ -191,12 +191,9 @@ export class DaemonServer implements IDaemonServer {
   private readonly rssWatchdogIntervalMs?: number;
   private readonly getRssBytes?: () => number;
   private readonly enableAutoUpdater: boolean;
-  private readonly autoUpdateInstall: boolean;
-  private readonly managedRuntime: boolean;
   private readonly autoUpdateIntervalMs?: number;
   private readonly autoUpdateInitialDelayMs?: number;
   private readonly checkForUpdatesImpl?: () => Promise<UpdateCheckResult>;
-  private readonly installUpdateImpl?: (latestVersion: string) => Promise<boolean>;
   private readonly pruneIntervalMs: number;
   private stoppingPromise: Promise<void> | null = null;
   private vaultHealth: VaultHealthMonitor | undefined;
@@ -248,16 +245,17 @@ export class DaemonServer implements IDaemonServer {
     this.rssWatchdogIntervalMs = options.rssWatchdogIntervalMs;
     this.getRssBytes = options.getRssBytes;
     // Skip outbound update checks on ephemeral port 0 (test daemons) unless explicitly enabled.
+    // Background auto-install is permanently disabled (notify-only per Principle #4).
     this.enableAutoUpdater = options.enableAutoUpdater ?? this.configuredPort !== 0;
     const rawAutoInstall = (effectiveEnv.HANSONHUB_AUTO_UPDATE ?? "").trim().toLowerCase();
-    this.managedRuntime = effectiveEnv.HANSONHUB_MANAGED_RUNTIME === "1";
-    this.autoUpdateInstall =
-      options.autoUpdateInstall ?? (!this.managedRuntime &&
-        (rawAutoInstall === "1" || rawAutoInstall === "true"));
+    if (options.autoUpdateInstall === true || rawAutoInstall === "1" || rawAutoInstall === "true") {
+      console.warn(
+        "[hansonhub] HANSONHUB_AUTO_UPDATE / autoUpdateInstall is disabled (notify-only mode). Run `hansonhub update` explicitly."
+      );
+    }
     this.autoUpdateIntervalMs = options.autoUpdateIntervalMs;
     this.autoUpdateInitialDelayMs = options.autoUpdateInitialDelayMs;
     this.checkForUpdatesImpl = options.checkForUpdatesImpl;
-    this.installUpdateImpl = options.installUpdateImpl;
     this.pruneIntervalMs = Math.max(10, Math.floor(options.pruneIntervalMs ?? DEFAULT_PRUNE_INTERVAL_MS));
     this.adminToken = ensureAdminToken(this.homeDir, options.adminToken);
   }
@@ -591,7 +589,9 @@ export class DaemonServer implements IDaemonServer {
                 return await this.lifecycleGate.runForProfile(profileId, async () => {
                   const pending = input.data.pending ?? null;
                   const origin = validateTakeoverOrigin(this.store, profileId, input.data.origin, "resume");
-                  await this.browser.resumeProfile!(profileId, pending, origin);
+                  await this.browser.resumeProfile!(profileId, pending, origin, {
+                    force: input.data.force === true,
+                  });
                   this.store.appendAudit({ profileId, origin, action: "relay.profile.resume", decision: "allow", reasonCode: "OK" });
                   return { status: 200, ok: true, data: { ok: true, profileId, paused: false } };
                 });
@@ -723,27 +723,13 @@ export class DaemonServer implements IDaemonServer {
     if (this.enableAutoUpdater) {
       this.idleUpdater = new IdleAutoUpdater({
         currentVersion: this.version,
-        autoInstall: this.autoUpdateInstall,
-        isAutoInstallEnabled: () => {
-          if (this.managedRuntime) return false;
-          const controls = this.store.controls?.read()?.controls;
-          return controls ? resolveControls(controls).autoUpdate === true : false;
-        },
+        autoInstall: false,
+        isAutoInstallEnabled: () => false,
+        isGuestMode: () => !this.relayConfig && !this.cloudSyncCredentials,
         checkIntervalMs: this.autoUpdateIntervalMs,
         initialDelayMs: this.autoUpdateInitialDelayMs,
         checkImpl: this.checkForUpdatesImpl,
-        installImpl: this.installUpdateImpl,
         isIdle: () => this.inFlightRequests === 0 && !(this.browser.hasActiveTakeover?.() ?? false),
-        onUpdateInstalled: async () => {
-          this.store.appendAudit({
-            action: "daemon.autoupdate.restart",
-            decision: "allow",
-            reasonCode: "IDLE_AUTO_UPDATE",
-          });
-          if (this.onRequestStopHook) {
-            await this.onRequestStopHook({ stopBrowsers: false, reason: "watchdog" });
-          }
-        },
       });
       this.idleUpdater.start();
     }

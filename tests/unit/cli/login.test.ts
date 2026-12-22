@@ -7,9 +7,10 @@ import { runCliCommand } from "../../../src/cli/commands";
 import {
   DEFAULT_CONSOLE_ORIGIN,
   buildConsoleLoginUrl,
+  formatDeviceCodePrompt,
   parseConsoleOrigin,
   runLogin,
-  type LoginListeningInfo,
+  type LoginDeviceAuthInfo,
 } from "../../../src/cli/login";
 import {
   mergeConfigIntoEnv,
@@ -24,6 +25,58 @@ function createTempHome(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hanson-login-test-"));
   tempDirs.push(dir);
   return dir;
+}
+
+function makeDeviceCodeFetch(params: {
+  consoleOrigin: string;
+  deviceCode?: string;
+  userCode?: string;
+  expiresIn?: number;
+  interval?: number;
+  polls: Array<{ status: number; body: Record<string, unknown> }>;
+  onStartBody?: (body: Record<string, unknown>) => void;
+  onPollBody?: (body: Record<string, unknown>) => void;
+}): typeof fetch {
+  const deviceCode = params.deviceCode ?? `hsn_dc_${"a".repeat(64)}`;
+  const userCode = params.userCode ?? "ABCD-2345";
+  const expiresIn = params.expiresIn ?? 600;
+  const interval = params.interval ?? 5;
+  let pollIdx = 0;
+
+  return (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const rawBody = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+
+    if (url === `${params.consoleOrigin}/api/device-auth/start`) {
+      params.onStartBody?.(rawBody as Record<string, unknown>);
+      return new Response(
+        JSON.stringify({
+          device_code: deviceCode,
+          user_code: userCode,
+          verification_uri: `${params.consoleOrigin}/portal/pair`,
+          verification_uri_complete: `${params.consoleOrigin}/portal/pair?code=${encodeURIComponent(userCode)}`,
+          expires_in: expiresIn,
+          interval,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+
+    if (url === `${params.consoleOrigin}/api/device-auth/poll`) {
+      params.onPollBody?.(rawBody as Record<string, unknown>);
+      const next = params.polls[Math.min(pollIdx, params.polls.length - 1)];
+      pollIdx += 1;
+      return new Response(JSON.stringify(next?.body ?? { error: "invalid_grant" }), {
+        status: next?.status ?? 400,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    return new Response(JSON.stringify({ error: "not_found" }), {
+      status: 404,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
 }
 
 afterEach(() => {
@@ -84,161 +137,104 @@ describe("hansonhub login CLI args and URL validation", () => {
   });
 });
 
-describe("hansonhub login loopback callback flow", () => {
-  test("rejects wrong Origin and invalid state with 403, then accepts valid callback and saves secrets to keychain without printing them", async () => {
+describe("hansonhub login RFC 8628 device-code flow", () => {
+  test("completes happy path pairing, prints code/URL/expiry to stdout, opens browser, and stores only the node pairing token", async () => {
     const homeDir = createTempHome();
-    const consoleOrigin = "http://127.0.0.1:4173";
+    const consoleOrigin = "https://hansonhub.dev";
     const pairingTokenSentinel = "hsn_node_LOGIN_PAIRING_SECRET_0123456789abcdef";
-    const accessTokenSentinel = "eyJhbGciOiJIUzI1NiJ9.LOGIN_ACCESS_TOKEN_SECRET.sig12345";
+    const staleAccessToken = "eyJhbGciOiJIUzI1NiJ9.STALE_SUPABASE_TOKEN.sig12345";
     const anonKey = "sb_publishable_login_test_key_123456";
+    const deviceCode = `hsn_dc_${"b".repeat(64)}`;
+
+    // Seed a stale cloudAccessToken to verify login actively clears it.
+    const backend = resolveKeychainBackend(homeDir, { HANSONHUB_KEYCHAIN_MODE: "file" });
+    backend.setSecret("cloudAccessToken", staleAccessToken);
 
     const openedUrls: string[] = [];
-    let listeningInfo: LoginListeningInfo | null = null;
-    let resolveListening: ((info: LoginListeningInfo) => void) | null = null;
-    const listeningPromise = new Promise<LoginListeningInfo>((resolve) => {
-      resolveListening = resolve;
+    const stdoutLines: string[] = [];
+    const startBodies: Array<Record<string, unknown>> = [];
+    const pollBodies: Array<Record<string, unknown>> = [];
+    const sleptMs: number[] = [];
+    let capturedInfo: LoginDeviceAuthInfo | null = null;
+    let fakeNow = 1_000_000;
+
+    const fetchImpl = makeDeviceCodeFetch({
+      consoleOrigin,
+      deviceCode,
+      userCode: "WXYZ-6789",
+      expiresIn: 600,
+      interval: 5,
+      onStartBody: (body) => startBodies.push(body),
+      onPollBody: (body) => pollBodies.push(body),
+      polls: [
+        {
+          status: 200,
+          body: {
+            node_id: "workstation-01",
+            pairing_token: pairingTokenSentinel,
+            expires_at: "2027-01-20T00:00:00.000Z",
+            relay_tier: "pro",
+            relay_url: "https://relay.hansonhub.dev",
+            supabase_url: "https://demo.supabase.co",
+            supabase_publishable_key: anonKey,
+            env: "qa",
+          },
+        },
+      ],
     });
 
-    const stdoutLines: string[] = [];
-    const cliPromise = runCliCommand(
+    const exitCode = await runCliCommand(
       parseCliArgs([
         "login",
         "--node-id",
         "workstation-01",
         "--console-url",
         consoleOrigin,
-        "--timeout-ms",
-        "5000",
-        "--json",
+        "--no-onboard",
       ]),
       {
         homeDir,
         env: { HANSONHUB_KEYCHAIN_MODE: "file" },
-        stdout: (line) => stdoutLines.push(line),
-        openBrowser: (url) => {
-          openedUrls.push(url);
+        platform: "darwin",
+        fetchImpl,
+        sleepImpl: async (ms) => {
+          sleptMs.push(ms);
+          fakeNow += ms;
         },
-        onLoginListening: (info) => {
-          listeningInfo = info;
-          resolveListening?.(info);
+        nowImpl: () => fakeNow,
+        stdout: (line) => stdoutLines.push(line),
+        openBrowser: (url) => openedUrls.push(url),
+        onLoginDeviceCode: (info) => {
+          capturedInfo = info;
         },
       }
     );
 
-    const info = await listeningPromise;
-    expect(listeningInfo).not.toBeNull();
-    expect(info.state).toMatch(/^[0-9a-f]{64}$/);
-    expect(info.loginUrl).toBe(
-      `${consoleOrigin}/#console?cli_port=${info.port}&cli_state=${info.state}&node_id=workstation-01`
-    );
-    expect(openedUrls).toEqual([info.loginUrl]);
-
-    const callbackUrl = `http://127.0.0.1:${info.port}/callback`;
-
-    // 1. OPTIONS preflight with wrong Origin -> 403 without CORS allow header.
-    const badPreflight = await fetch(callbackUrl, {
-      method: "OPTIONS",
-      headers: { Origin: "https://attacker.example.com" },
-    });
-    expect(badPreflight.status).toBe(403);
-    expect(badPreflight.headers.get("access-control-allow-origin")).toBeNull();
-
-    // 2. OPTIONS preflight with exact consoleOrigin -> 204 with strict CORS header.
-    const okPreflight = await fetch(callbackUrl, {
-      method: "OPTIONS",
-      headers: { Origin: consoleOrigin },
-    });
-    expect(okPreflight.status).toBe(204);
-    expect(okPreflight.headers.get("access-control-allow-origin")).toBe(consoleOrigin);
-
-    // 3. POST with wrong Origin -> 403 (and server remains alive for the real user).
-    const wrongOriginRes = await fetch(callbackUrl, {
-      method: "POST",
-      headers: {
-        Origin: "https://evil.example.com",
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        state: info.state,
-        nodeId: "workstation-01",
-        pairingToken: pairingTokenSentinel,
-        relayUrl: "https://hansonhub-relay.hansoncreation.workers.dev",
-        supabaseUrl: "https://demo.supabase.co",
-        supabaseAnonKey: anonKey,
-      }),
-    });
-    expect(wrongOriginRes.status).toBe(403);
-
-    // 4. POST with wrong state nonce -> 403 (constant-time check; server stays alive).
-    const wrongStateRes = await fetch(callbackUrl, {
-      method: "POST",
-      headers: {
-        Origin: consoleOrigin,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        state: "0".repeat(64),
-        nodeId: "workstation-01",
-        pairingToken: pairingTokenSentinel,
-        relayUrl: "https://hansonhub-relay.hansoncreation.workers.dev",
-        supabaseUrl: "https://demo.supabase.co",
-        supabaseAnonKey: anonKey,
-      }),
-    });
-    expect(wrongStateRes.status).toBe(403);
-
-    // 5. Valid POST -> 200 OK, persists config + keychain, and resolves CLI cleanly.
-    const okRes = await fetch(callbackUrl, {
-      method: "POST",
-      headers: {
-        Origin: consoleOrigin,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        state: info.state,
-        nodeId: "workstation-01",
-        pairingToken: pairingTokenSentinel,
-        relayUrl: "https://hansonhub-relay.hansoncreation.workers.dev",
-        supabaseUrl: "https://demo.supabase.co",
-        supabaseAnonKey: anonKey,
-        accessToken: accessTokenSentinel,
-        cloudEnv: "qa",
-      }),
-    });
-    expect(okRes.status).toBe(200);
-    expect(okRes.headers.get("access-control-allow-origin")).toBe(consoleOrigin);
-    expect(await okRes.json()).toEqual({
-      ok: true,
-      nodeId: "workstation-01",
-      remoteMcpUrl:
-        "https://hansonhub-relay.hansoncreation.workers.dev/nodes/workstation-01/mcp",
-    });
-
-    const exitCode = await cliPromise;
     expect(exitCode).toBe(0);
+    expect(capturedInfo).not.toBeNull();
+    expect(startBodies).toHaveLength(1);
+    expect(startBodies[0]?.node_id).toBe("workstation-01");
+    expect(typeof startBodies[0]?.node_name).toBe("string");
+    expect(startBodies[0]?.platform).toBe("darwin");
+    expect(typeof startBodies[0]?.daemon_version).toBe("string");
 
-    const rawOutput = stdoutLines.join("\n");
-    expect(rawOutput).not.toContain(pairingTokenSentinel);
-    expect(rawOutput).not.toContain(accessTokenSentinel);
+    expect(pollBodies).toEqual([{ device_code: deviceCode }]);
+    expect(sleptMs).toEqual([5000]);
 
-    const parsedOut = JSON.parse(rawOutput) as {
-      paired: boolean;
-      nodeId: string;
-      cloudEnv: string;
-      cloudAccessTokenStored: boolean;
-      tokenPrefix: string;
-      remoteMcpUrl: string;
-    };
-    expect(parsedOut.paired).toBe(true);
-    expect(parsedOut.nodeId).toBe("workstation-01");
-    expect(parsedOut.cloudEnv).toBe("qa");
-    expect(parsedOut.cloudAccessTokenStored).toBe(true);
-    expect(parsedOut.tokenPrefix).toBe("hsn_node_LOG...");
+    const expectedVerifyUrl = `${consoleOrigin}/portal/pair?code=WXYZ-6789`;
+    expect(openedUrls).toEqual([expectedVerifyUrl]);
 
-    // Verify config.json has non-secret metadata only and Keychain holds both secrets.
+    const output = stdoutLines.join("\n");
+    expect(output).toContain("WXYZ-6789");
+    expect(output).toContain(expectedVerifyUrl);
+    expect(output).toContain("10 min");
+    expect(output).not.toContain(pairingTokenSentinel);
+    expect(output).not.toContain(deviceCode);
+    expect(output).not.toContain(staleAccessToken);
+
     const savedConfig = readLocalConfig(homeDir);
     expect(savedConfig).toEqual({
-      relayUrl: "https://hansonhub-relay.hansoncreation.workers.dev",
+      relayUrl: "https://relay.hansonhub.dev",
       relayNodeId: "workstation-01",
       supabaseUrl: "https://demo.supabase.co",
       supabaseAnonKey: anonKey,
@@ -247,34 +243,185 @@ describe("hansonhub login loopback callback flow", () => {
     });
     const configRaw = fs.readFileSync(path.join(homeDir, "config.json"), "utf8");
     expect(configRaw).not.toContain(pairingTokenSentinel);
-    expect(configRaw).not.toContain(accessTokenSentinel);
+    expect(configRaw).not.toContain(staleAccessToken);
 
-    const backend = resolveKeychainBackend(homeDir, { HANSONHUB_KEYCHAIN_MODE: "file" });
+    // Strictly node pairing token stored; Supabase access token MUST be absent/cleared.
     expect(backend.getSecret("relaySecret")).toBe(pairingTokenSentinel);
-    expect(backend.getSecret("cloudAccessToken")).toBe(accessTokenSentinel);
-
-    // Callback server must be closed after completion.
-    await expect(fetch(callbackUrl, { method: "OPTIONS" })).rejects.toThrow();
+    expect(backend.getSecret("cloudAccessToken")).toBeNull();
   });
 
-  test("times out cleanly and closes callback server if browser authorization never arrives", async () => {
+  test("handles authorization_pending -> slow_down (default +5s and retry_after) -> approved and emits clean --json stdout", async () => {
     const homeDir = createTempHome();
-    let boundPort = 0;
+    const consoleOrigin = "https://hansonhub.dev";
+    const pairingToken = "hsn_node_SLOW_DOWN_OK_0123456789abcdef";
+    const anonKey = "sb_publishable_slow_down_key_123456";
+    const sleptMs: number[] = [];
+    const stdoutLines: string[] = [];
+    let fakeNow = 0;
 
-    await expect(
-      runLogin({
-        homeDir,
-        openBrowser: false,
-        timeoutMs: 120,
-        env: { HANSONHUB_KEYCHAIN_MODE: "file" },
-        onListening: (info) => {
-          boundPort = info.port;
+    const fetchImpl = makeDeviceCodeFetch({
+      consoleOrigin,
+      userCode: "KLMN-4567",
+      expiresIn: 600,
+      interval: 5,
+      polls: [
+        { status: 400, body: { error: "authorization_pending" } },
+        { status: 400, body: { error: "slow_down" } },
+        { status: 400, body: { error: "slow_down", retry_after: 18 } },
+        { status: 400, body: { error: "authorization_pending" } },
+        {
+          status: 200,
+          body: {
+            node_id: "vps-runner-1",
+            pairing_token: pairingToken,
+            expires_at: null,
+            relay_tier: "free",
+            relay_url: "https://relay.hansonhub.dev",
+            supabase_url: "https://demo.supabase.co",
+            supabase_publishable_key: anonKey,
+            env: "prod",
+          },
         },
-      })
-    ).rejects.toThrow(/timed out/i);
+      ],
+    });
 
-    expect(boundPort).toBeGreaterThan(0);
-    await expect(fetch(`http://127.0.0.1:${boundPort}/callback`)).rejects.toThrow();
+    const exitCode = await runCliCommand(
+      parseCliArgs(["login", "--node-id", "vps-runner-1", "--no-open", "--json"]),
+      {
+        homeDir,
+        env: { HANSONHUB_KEYCHAIN_MODE: "file" },
+        fetchImpl,
+        sleepImpl: async (ms) => {
+          sleptMs.push(ms);
+          fakeNow += ms;
+        },
+        nowImpl: () => fakeNow,
+        stdout: (line) => stdoutLines.push(line),
+        openBrowser: () => {
+          throw new Error("openBrowser must not be called with --no-open");
+        },
+      }
+    );
+
+    expect(exitCode).toBe(0);
+    // 5s initial -> pending (5s) -> slow_down (+5s = 10s) -> slow_down (retry_after 18s) -> pending (18s)
+    expect(sleptMs).toEqual([5_000, 5_000, 10_000, 18_000, 18_000]);
+
+    const rawJson = stdoutLines.join("\n");
+    expect(rawJson).not.toContain(pairingToken);
+    const parsed = JSON.parse(rawJson) as {
+      paired: boolean;
+      nodeId: string;
+      cloudEnv: string;
+      cloudAccessTokenStored: boolean;
+      tokenPrefix: string;
+      remoteMcpUrl: string;
+    };
+    expect(parsed.paired).toBe(true);
+    expect(parsed.nodeId).toBe("vps-runner-1");
+    expect(parsed.cloudEnv).toBe("production");
+    expect(parsed.cloudAccessTokenStored).toBe(false);
+    expect(parsed.tokenPrefix).toBe("hsn_node_SLO...");
+    expect(parsed.remoteMcpUrl).toBe("https://relay.hansonhub.dev/nodes/vps-runner-1/mcp");
+  });
+
+  test("works cleanly in headless SSH mode (openBrowser: false) without launching a browser or local callback server", async () => {
+    const homeDir = createTempHome();
+    const consoleOrigin = "https://hansonhub.dev";
+    const pairingToken = "hsn_node_HEADLESS_SSH_0123456789abcdef";
+    const anonKey = "sb_publishable_headless_key_123456";
+    let opened = false;
+    let promptShown: LoginDeviceAuthInfo | null = null;
+    let fakeNow = 0;
+
+    const fetchImpl = makeDeviceCodeFetch({
+      consoleOrigin,
+      userCode: "QRST-8923",
+      expiresIn: 600,
+      interval: 5,
+      polls: [
+        {
+          status: 200,
+          body: {
+            node_id: "ssh-box",
+            pairing_token: pairingToken,
+            relay_url: "https://relay.hansonhub.dev",
+            supabase_url: "https://demo.supabase.co",
+            supabase_publishable_key: anonKey,
+            env: "production",
+          },
+        },
+      ],
+    });
+
+    const result = await runLogin({
+      homeDir,
+      nodeId: "ssh-box",
+      openBrowser: false,
+      env: { HANSONHUB_KEYCHAIN_MODE: "file" },
+      fetchImpl,
+      sleepImpl: async (ms) => {
+        fakeNow += ms;
+      },
+      nowImpl: () => fakeNow,
+      openUrl: () => {
+        opened = true;
+      },
+      onDeviceCode: (info) => {
+        promptShown = info;
+      },
+    });
+
+    expect(opened).toBe(false);
+    expect(promptShown).not.toBeNull();
+    const promptText = formatDeviceCodePrompt(promptShown!);
+    expect(promptText).toContain("QRST-8923");
+    expect(promptText).toContain(`${consoleOrigin}/portal/pair?code=QRST-8923`);
+    expect(promptText).toContain("10 min");
+
+    expect(result.paired).toBe(true);
+    expect(result.cloudAccessTokenStored).toBe(false);
+    const backend = resolveKeychainBackend(homeDir, { HANSONHUB_KEYCHAIN_MODE: "file" });
+    expect(backend.getSecret("relaySecret")).toBe(pairingToken);
+    expect(backend.getSecret("cloudAccessToken")).toBeNull();
+  });
+
+  test("fails clearly on access_denied, expired_token, invalid_grant, and timeout", async () => {
+    const homeDir = createTempHome();
+    const consoleOrigin = "https://hansonhub.dev";
+
+    const runErrorCase = async (
+      polls: Array<{ status: number; body: Record<string, unknown> }>,
+      timeoutMs = 60_000
+    ) => {
+      let fakeNow = 0;
+      const fetchImpl = makeDeviceCodeFetch({ consoleOrigin, polls, expiresIn: 600, interval: 5 });
+      return runLogin({
+        homeDir,
+        nodeId: "err-node",
+        openBrowser: false,
+        timeoutMs,
+        env: { HANSONHUB_KEYCHAIN_MODE: "file" },
+        fetchImpl,
+        sleepImpl: async (ms) => {
+          fakeNow += ms;
+        },
+        nowImpl: () => fakeNow,
+      });
+    };
+
+    await expect(runErrorCase([{ status: 400, body: { error: "access_denied" } }])).rejects.toThrow(
+      /denied/i
+    );
+    await expect(runErrorCase([{ status: 400, body: { error: "expired_token" } }])).rejects.toThrow(
+      /expired/i
+    );
+    await expect(runErrorCase([{ status: 400, body: { error: "invalid_grant" } }])).rejects.toThrow(
+      /invalid|consumed/i
+    );
+    await expect(
+      runErrorCase([{ status: 400, body: { error: "authorization_pending" } }], 8_000)
+    ).rejects.toThrow(/timed out/i);
   });
 
   test("supports config set approvalWebhookUrl for https and loopback, and rejects insecure remote http", async () => {

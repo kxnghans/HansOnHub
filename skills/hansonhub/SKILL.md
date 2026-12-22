@@ -1,6 +1,6 @@
 ---
 name: hansonhub
-description: Install, pair, troubleshoot, and operate authenticated browser sessions through HansOnHub's CLI and policy-enforced MCP tools (list_profiles, session_status, navigate, read_page, screenshot, set_viewport, interact, list_vault_accounts, sign_in, insert_secret, submit_otp). Use when an agent needs to set up HansOnHub or safely read/act on logged-in websites without handling passwords or raw cookies.
+description: Install, pair, troubleshoot, and operate authenticated browser sessions through HansOnHub's CLI and policy-enforced MCP tools (list_profiles, session_status, navigate, read_page, screenshot, set_viewport, interact, manage_tabs, restart_profile, read_daemon_logs, list_vault_accounts, sign_in, insert_secret, submit_otp, read_staged_file, request_policy_change, node_diagnostics, propose_vault_plugin). Use when an agent needs to set up HansOnHub or safely read and act on logged-in websites without handling passwords or raw cookies.
 ---
 
 # HansOnHub Browser Session Operator
@@ -18,15 +18,15 @@ Operate authenticated websites through the operator's running Chromium profiles 
 
 Identify which operating context applies before acting:
 
-- **Connected MCP client:** HansOnHub MCP tools (`list_profiles`, `session_status`, `restart_profile`, `navigate`, `read_page`, `screenshot`, `set_viewport`, `interact`, `list_vault_accounts`, `sign_in`, `insert_secret`, `submit_otp`) are available locally (`http://127.0.0.1:4321/mcp` or stdio), via BYO tunnel, or via universal OAuth (`https://relay.hansonhub.dev/mcp`). Use `restart_profile(profile, mode: "headed" | "headless" | "restart" | "stop")` when you are the sole holder of a profile and need a visible browser for sign-in or a clean restart/stop (the daemon enforces sole ownership and Hub visibility policy automatically).
+- **Connected MCP client:** HansOnHub MCP tools (`list_profiles`, `session_status`, `restart_profile`, `navigate`, `read_page`, `screenshot`, `set_viewport`, `interact`, `manage_tabs`, `read_daemon_logs`, `list_vault_accounts`, `sign_in`, `insert_secret`, `submit_otp`, plus opt-in Files/Advanced tools) are available locally (`http://127.0.0.1:4321/mcp` or stdio), via BYO tunnel, or via universal OAuth (`https://relay.hansonhub.dev/mcp`). Use `restart_profile(profile, mode: "headed" | "headless" | "restart" | "stop")` when you are the sole holder of a profile and need a visible browser for sign-in or a clean restart/stop (the daemon enforces sole ownership and visibility policy automatically).
 - **Fresh host or broken setup:** No HansOnHub MCP tools are reachable yet, or CLI/daemon health checks fail. Use the `hansonhub` CLI (requires Bun >=1.2.0 and Chromium, Chrome, or Edge).
-- **Operator handoffs:** Whenever an action hits `APPROVAL_REQUIRED`, `ORIGIN_NOT_ALLOWED`, `needs_reauth`, `SSO_REDIRECT_NEEDS_REAUTH`, or `NODES_PAUSED`, pause and report the exact profile, origin, and action needed to the operator (or parent agent in headless runs) instead of retrying in a loop.
+- **Operator handoffs:** Whenever an action hits `APPROVAL_REQUIRED`, `ORIGIN_NOT_ALLOWED`, `needs_reauth`, `SSO_REDIRECT_NEEDS_REAUTH`, or `NODES_PAUSED`, pause and report the exact profile, origin, and action needed to the operator (or parent agent in headless runs); do not retry in a loop.
 
 ## Approach
 
 ### 1. Setup or repair (only if HansOnHub is missing or unhealthy)
 
-- **Local zero-account setup (Guest Mode):** Run `npx @hansonhub/cli@beta init --auto` (or `hansonhub init --auto` if installed globally). This starts `127.0.0.1:4321`, provisions a `default` profile and MCP client, detects and wires local Claude Code, Cursor, and Codex MCP configs, and prints the Guest Console link without outbound calls or keychain prompts. Use `hansonhub up` instead when you want print-only startup without editing local client config files.
+- **Local zero-account setup (Guest Mode):** Run `npx @hansonhub/cli@beta init --auto` (or `hansonhub init --auto` if installed globally). This starts `127.0.0.1:4321`, provisions a `default` profile and MCP client, detects and wires local Claude Code, Cursor, and Codex MCP configs, and prints the local Control Portal link without outbound calls or keychain prompts. Use `hansonhub up` instead when you want print-only startup without editing local client config files.
 - **Remote access (pick one):**
   - *Managed zero-retention relay:* Run `hansonhub login` to pair the node (stores a 30-day revocable node secret for relay and cloud sync), then connect any OAuth 2.1 MCP client to `https://relay.hansonhub.dev/mcp`.
   - *BYO private tunnel:* Run `hansonhub up --tunnel tailscale` (or `cloudflared`, `ngrok`, or `--public-url https://<host>`).
@@ -35,7 +35,7 @@ Identify which operating context applies before acting:
 ### 2. Discover profiles and verify auth
 
 1. Call `list_profiles` first to discover authorized `profileId` values and currently granted origins.
-2. If `list_profiles` returns empty (common for newly paired OAuth clients, which start default-deny), stop and give the operator the returned grant path: local Guest Console, `hansonhub allow <client> <profile> <origin>`, or `https://hansonhub.dev/console`.
+2. If `list_profiles` returns empty (common under Strict Mode or before a profile is granted), stop and give the operator the returned grant path: local Control Portal (`http://127.0.0.1:4321`), `hansonhub allow <client> <profile> <origin>`, or `https://hansonhub.dev/portal/`.
 3. Call `session_status` on the target profile and origin before multi-step work when auth freshness is uncertain.
 
 ### 3. Read before writing
@@ -46,12 +46,12 @@ Identify which operating context applies before acting:
 ### 4. Scoped writes, dialogs, popups, and files
 
 1. Use `interact` with a fresh `@e1` `ref` (from `read_page`) or narrow `selector` for `click`, `fill` (or `type`), `select`, `press`, `submit`, `wait`, `dialog`, `upload_file`, `capture_download`, or scoped `popupIndex` actions.
-2. If `interact` returns `status: "approval_required"` with an `approvalId` and `dashboardUrl`, do not guess or retry blindly. Ask the operator to approve that workflow (once or remembered) in the Guest Console or Control Portal, then re-run the exact `interact` call once with that `approvalId`.
+2. If `interact` returns `status: "approval_required"` with an `approvalId` and `dashboardUrl`, do not guess or retry blindly. Ask the operator to approve that workflow (once or remembered) in the local or hosted Control Portal, then re-run the exact `interact` call once with that `approvalId`.
 
 ### 5. Origin-bound vault sign-in & secrets
 
 1. **Agent drives; daemon brokers locally:** Call `list_vault_accounts(profile, origin)` to read non-secret account and scoped vault-folder descriptors (`account_handle`, `vault`, `label`, `scope`, `requires_confirmation`). Descriptors never contain passwords, TOTP seeds, or secret values.
-2. **Pick or clarify cleanly:** If one descriptor clearly matches the user's intent, pass its `account_handle` to `sign_in` (or `secret_handle` to `insert_secret`). If multiple or ambiguous descriptors appear—or if you are unsure which account/key applies—clarify with the user by label, or call `sign_in(profile, origin)` without `account_handle` to open HansOnHub's native account picker. Any `vault_folder` flat key always triggers 1-tap destination confirmation in HansOnHub.
+2. **Pick or clarify cleanly:** If one descriptor clearly matches the user's intent, pass its `account_handle` to `sign_in` (or `secret_handle` to `insert_secret`). If multiple or ambiguous descriptors appear, or if you are unsure which account or key applies, clarify with the user by label, or call `sign_in(profile, origin)` without `account_handle` to open HansOnHub's native account picker. Any `vault_folder` flat key always triggers 1-tap destination confirmation in HansOnHub.
 3. **Structured blockers & 1-try breaker:** Never loop failed vault fills (the daemon trips a 1-try circuit breaker per wall). Handle returned statuses directly:
    - `consent_required`: wait for operator 1-tap approval on `challenge_id`, then retry once with `challenge_id`.
    - `otp_required`: ask the operator for the code (or fetch via authorized email when policy is `Allow`), then call `submit_otp(challenge_id, code)`.
@@ -59,14 +59,14 @@ Identify which operating context applies before acting:
    - `qr_required`: for URL QRs, show a tap-friendly link clearly labeled `Vetted` or `Unvetted` with the destination host; for `qr_kind: "opaque"`, display the cropped QR and app-scanner prompt.
    - `vault_locked`, `captcha_required`, or `passkey_required` (unless `passkey_fallback_available: true` lets you click `"Try another way"`): escalate directly with `takeover_url`.
 4. **Post-login verification:** After sign-in clears, inspect the landed account with `read_page` before continuing.
-5. **Vault onboarding & custom vaults:** Operators can check vaults, connect local Infisical CLI scope, or bind exact-origin logins/secrets in one command via `hansonhub vault status`, `hansonhub vault connect infisical --project-id <uuid> --env dev --folder /browser`, and `hansonhub vault bind --profile <id> --origin <https://...> --key <KEY> [--kind login|secret] [--username <user>]` (or in the local Guest Console). To bridge an unsupported password manager, OAuth token broker, internal API, or local stdio MCP vault without exposing secrets to agents, follow the local provider contract (`cli` with `listArgs`/`healthArgs`/`envAllowlist`, `infisical-api`, or `mcp`) in [docs/vault-bridge.md](../../docs/vault-bridge.md).
+5. **Vault onboarding & custom vaults:** Operators can check vaults, connect local Infisical CLI scope, or bind exact-origin logins/secrets in one command via `hansonhub vault status`, `hansonhub vault connect infisical --project-id <uuid> --env dev --folder /browser`, and `hansonhub vault bind --profile <id> --origin <https://...> --key <KEY> [--kind login|secret] [--username <user>]` (or in the local Control Portal). To bridge an unsupported password manager, OAuth token broker, internal API, or local stdio MCP vault without exposing secrets to agents, follow the local provider contract (`cli` with `listArgs`/`healthArgs`/`envAllowlist`, `infisical-api`, or `mcp`) in [docs/vault-bridge.md](../../docs/vault-bridge.md).
 
 ## Recovery and completion
 
 - **`needs_reauth`, `sign_in_wall`, or `SSO_REDIRECT_NEEDS_REAUTH`:** Do not attempt headless password replay on CAPTCHA/passkey/SSO portals. Share the returned `takeoverUrl` so the operator can pause agents, sign in visibly on the browser machine, and click Done.
 - **`UNKNOWN_OUTCOME`:** Never replay an interrupted write automatically. Share the returned `resumeUrl` and check current page state after the operator reconciles the operation.
 - **`STALE_REF`, `ELEMENT_NOT_INTERACTABLE`, or `SELECTOR_AMBIGUOUS`:** Call `read_page` again to obtain fresh `@e1` refs or narrow the selector before retrying; single-use approvals are not consumed by upfront validation errors.
-- **`FEATURE_DISABLED`:** File staging or Advanced tools are off for this profile/client. Share the returned Hub controls link rather than retrying.
+- **`FEATURE_DISABLED`:** File staging or Advanced tools are off for this profile/client. Share the returned Control Portal link and do not retry.
 - **`NODES_PAUSED`:** Inform the operator that MCP traffic is globally paused (`hansonhub pause --resume` or Control Portal toggle).
 - **`429 RELAY_BUSY` / `429 RELAY_MONTHLY_CAP_EXCEEDED`:** Apply bounded backoff on `RELAY_BUSY` (respect `Retry-After`). On monthly Free cap exhaustion, note local loopback or BYO tunnels as next options.
 - **Honest closeout:** Distinguish verified page/tool observations from blocked or unapproved steps, and never invent tool results.

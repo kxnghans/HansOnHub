@@ -1,48 +1,20 @@
 import { describe, expect, it } from "bun:test";
-import {
-  isValidNodeId,
-  parseCliPairingFromLocation,
-  sanitizeSuggestedNodeId,
-} from "../../portal/src/utils/cli-pairing";
+import { hasLegacyCliPairingQuery } from "../../portal/src/utils/cli-pairing";
 
-describe("Portal CLI login pairing parser", () => {
-  const validState = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-
-  it("parses cli_port, cli_state, and node_id from hash console routes", () => {
-    const parsed = parseCliPairingFromLocation(
-      "",
-      `#console?cli_port=54321&cli_state=${validState}&node_id=Mac-Studio`
-    );
-    expect(parsed).toEqual({
-      port: 54321,
-      state: validState,
-      suggestedNodeId: "mac-studio",
-    });
+describe("Legacy loopback CLI pairing detection", () => {
+  it("detects legacy cli_pair=1 query parameters", () => {
+    expect(hasLegacyCliPairingQuery("?cli_pair=1", "")).toBe(true);
+    expect(hasLegacyCliPairingQuery("", "#workspace?cli_pair=1")).toBe(true);
   });
 
-  it("parses cli_port and cli_state from search query parameters", () => {
-    const parsed = parseCliPairingFromLocation(
-      `?cli_port=12345&cli_state=${validState}&node_id=office_01`,
-      "#workspace"
-    );
-    expect(parsed).toEqual({
-      port: 12345,
-      state: validState,
-      suggestedNodeId: "office_01",
-    });
+  it("detects legacy cli_port and cli_state parameters from query or hash", () => {
+    expect(hasLegacyCliPairingQuery("?cli_port=54321&cli_state=abc123", "")).toBe(true);
+    expect(hasLegacyCliPairingQuery("", "#console?cli_port=54321&cli_state=abc123")).toBe(true);
   });
 
-  it("rejects out-of-range ports and malformed states", () => {
-    expect(parseCliPairingFromLocation("", `#console?cli_port=80&cli_state=${validState}`)).toBeNull();
-    expect(parseCliPairingFromLocation("", `#console?cli_port=70000&cli_state=${validState}`)).toBeNull();
-    expect(parseCliPairingFromLocation("", "#console?cli_port=54321&cli_state=short")).toBeNull();
-    expect(parseCliPairingFromLocation("", "#workspace")).toBeNull();
-  });
-
-  it("sanitizes suggested node IDs and validates node ID syntax", () => {
-    expect(sanitizeSuggestedNodeId("  My Mac Studio! ")).toBe("my-mac-studio-");
-    expect(sanitizeSuggestedNodeId("!!!")).toBe("workstation-main");
-    expect(isValidNodeId("mac-studio")).toBe(true);
-    expect(isValidNodeId("-bad")).toBe(false);
+  it("ignores normal workspace and device pairing URLs", () => {
+    expect(hasLegacyCliPairingQuery("", "")).toBe(false);
+    expect(hasLegacyCliPairingQuery("?code=ABCD-2345", "")).toBe(false);
+    expect(hasLegacyCliPairingQuery("", "#workspace")).toBe(false);
   });
 });

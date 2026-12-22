@@ -445,14 +445,13 @@ function isBlankUrl(url: string): boolean {
  */
 async function installWorkerBlockInitScript(targetPage: Page): Promise<void> {
   await targetPage.addInitScript(() => {
-    const deny = (name: string) =>
-      function blockedWorker() {
-        throw new DOMException(`${name} is blocked by HansOnHub policy`, "SecurityError");
-      };
+    // Expose Worker/SharedWorker as non-writable, non-configurable `undefined` so feature-detection
+    // (`if (window.Worker)`) falls back cleanly to main-thread JS (e.g. Apple idmsa SRP login) while
+    // `new Worker(...)` still throws and page JS cannot restore either constructor.
     for (const ctor of ["Worker", "SharedWorker"] as const) {
       if (ctor in globalThis) {
         Object.defineProperty(globalThis, ctor, {
-          value: deny(ctor),
+          value: undefined,
           writable: false,
           configurable: false,
         });

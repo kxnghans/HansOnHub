@@ -1,0 +1,21 @@
+{
+  "name": "@hansonhub/policy",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pure, deterministic policy evaluator for HansOnHub Global -> Device -> Profile -> Site / Client inheritance with restrictive conflict resolution and plain-language explanations",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./*": "./src/*.ts"
+  },
+  "dependencies": {
+    "@hansonhub/contracts": "workspace:*"
+  },
+  "devDependencies": {
+    "typescript": "catalog:"
+  }
+}

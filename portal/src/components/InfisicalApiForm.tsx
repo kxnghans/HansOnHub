@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import { Select } from "@hansonhub/ui";
 import type { PortalAdapter } from "../types";
 
 /**
@@ -100,7 +101,7 @@ export function InfisicalApiForm({
       {configureCli && !sealedRemote && (
         <label className="vault-copy">
           Connection method
-          <select
+          <Select
             className="select-input"
             value={setupMode}
             onChange={(e) => {
@@ -113,14 +114,14 @@ export function InfisicalApiForm({
           >
             <option value="cli">Local CLI (infisical login)</option>
             <option value="api">Direct API (OS Keychain, no CLI)</option>
-          </select>
+          </Select>
         </label>
       )}
       {(setupMode === "api" || sealedRemote) && (
         <>
           <label className="vault-copy">
             Auth mode
-            <select
+            <Select
               className="select-input"
               value={authMode}
               onChange={(e) => {
@@ -131,7 +132,7 @@ export function InfisicalApiForm({
             >
               <option value="token">Read-only token</option>
               <option value="universal_auth">Machine Identity (Universal Auth)</option>
-            </select>
+            </Select>
           </label>
           {!sealedRemote && (
             <label className="vault-copy">

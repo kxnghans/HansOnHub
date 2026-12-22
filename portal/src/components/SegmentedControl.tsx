@@ -49,7 +49,13 @@ export function SegmentedControl<T extends string>({
   const trackRef = useRef<HTMLDivElement | null>(null);
   const btnRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
   const mountedRef = useRef(false);
+  const valueRef = useRef<T | null>(value);
   const prevValueRef = useRef<T | null>(value);
+  const instantRafRef = useRef<number | null>(null);
+  const appearTimerRef = useRef<number | null>(null);
+  const lastGeomRef = useRef<{ x: number; y: number; w: number; h: number } | null>(null);
+  const animatingUntilRef = useRef(0);
+  valueRef.current = value;
 
   const hasSelection = value !== null;
   const activeOption = hasSelection ? options.find((opt) => opt.value === value) : undefined;
@@ -57,123 +63,176 @@ export function SegmentedControl<T extends string>({
 
   /* Position the elevated thumb over the selected option, or hide it cleanly when value is null. */
   const syncThumb = useCallback(
-    (instantPosition: boolean, revealFromNull: boolean) => {
+    (targetValue: T | null, instantPosition: boolean, revealFromNull: boolean) => {
       const track = trackRef.current;
       if (!track) return;
 
-      if (value === null) {
+      if (instantRafRef.current !== null) {
+        window.cancelAnimationFrame(instantRafRef.current);
+        instantRafRef.current = null;
+      }
+
+      if (targetValue === null) {
+        lastGeomRef.current = null;
         track.dataset.thumbReady = "false";
         delete track.dataset.thumbAppear;
         delete track.dataset.thumbInstant;
         return;
       }
 
-      const activeBtn = btnRefs.current.get(value);
+      const activeBtn = btnRefs.current.get(targetValue);
       if (!activeBtn || activeBtn.offsetWidth <= 0) {
+        lastGeomRef.current = null;
         track.dataset.thumbReady = "false";
         return;
       }
 
-      if (instantPosition) {
-        track.dataset.thumbInstant = "true";
-      }
-
       // Measure once before writing styles so flex rounding does not drift between taps.
       const { offsetLeft, offsetTop, offsetWidth, offsetHeight } = activeBtn;
+      const prevGeom = lastGeomRef.current;
+      const geomUnchanged =
+        prevGeom !== null &&
+        prevGeom.x === offsetLeft &&
+        prevGeom.y === offsetTop &&
+        prevGeom.w === offsetWidth &&
+        prevGeom.h === offsetHeight;
+
+      // Skip redundant writes (e.g. background polling) so an active glide is never interrupted.
+      if (geomUnchanged && track.dataset.thumbReady === "true" && !revealFromNull) {
+        return;
+      }
+
+      const isCurrentlyAnimating =
+        typeof performance !== "undefined" && performance.now() < animatingUntilRef.current;
+      const shouldSnap = instantPosition && !isCurrentlyAnimating;
+
+      if (shouldSnap) {
+        track.dataset.thumbInstant = "true";
+      } else {
+        delete track.dataset.thumbInstant;
+        if (typeof performance !== "undefined") {
+          animatingUntilRef.current = performance.now() + 280;
+        }
+      }
+
+      lastGeomRef.current = { x: offsetLeft, y: offsetTop, w: offsetWidth, h: offsetHeight };
       track.style.setProperty("--seg-x", offsetLeft + "px");
       track.style.setProperty("--seg-y", offsetTop + "px");
       track.style.setProperty("--seg-w", offsetWidth + "px");
       track.style.setProperty("--seg-h", offsetHeight + "px");
       if (revealFromNull) {
+        if (appearTimerRef.current !== null) window.clearTimeout(appearTimerRef.current);
         track.dataset.thumbAppear = "true";
         // Force style commit at opacity 0 before toggling thumbReady on the next frame.
         void track.offsetWidth;
         track.dataset.thumbReady = "true";
-        window.setTimeout(() => {
+        appearTimerRef.current = window.setTimeout(() => {
+          appearTimerRef.current = null;
           if (track.isConnected) {
             delete track.dataset.thumbAppear;
           }
-        }, 200);
+        }, 260);
         return;
       }
 
       track.dataset.thumbReady = "true";
 
-      if (instantPosition) {
-        window.requestAnimationFrame(() => {
+      if (shouldSnap) {
+        instantRafRef.current = window.requestAnimationFrame(() => {
+          instantRafRef.current = null;
           if (track.isConnected) {
             delete track.dataset.thumbInstant;
           }
         });
       }
     },
-    [value]
+    []
   );
 
+  const optionsSignature = options.map((opt) => `${opt.value}:${opt.label}:${opt.count ?? ""}`).join("|");
+
+  // Smoothly animate thumb whenever the selected value or badge geometry changes (instant only on first mount).
   useLayoutEffect(() => {
     const isInitial = !mountedRef.current;
     const wasNull = prevValueRef.current === null;
+    const valueChanged = prevValueRef.current !== value;
     mountedRef.current = true;
     prevValueRef.current = value;
 
     const revealFromNull = !isInitial && wasNull && value !== null;
-    syncThumb(isInitial, revealFromNull);
-
-    // Re-measure one frame later when mobile collapse or flex-grow settles.
-    const raf = window.requestAnimationFrame(() => {
-      if (!revealFromNull) {
-        syncThumb(isInitial, false);
-      }
-    });
-
-    const track = trackRef.current;
-    if (!track || typeof ResizeObserver === "undefined") {
-      return () => window.cancelAnimationFrame(raf);
+    if (isInitial) {
+      syncThumb(value, true, false);
+    } else if (valueChanged) {
+      syncThumb(value, false, revealFromNull);
+    } else {
+      // On poll/options updates without a value change, smoothly follow real geometry deltas instead of snapping.
+      syncThumb(value, false, false);
     }
 
-    // Observe both the outer track and active button so resizes, font loads, and <details> toggles never leave the thumb hidden.
+    // On initial mount only, re-measure one frame later if flex layout settled after paint.
+    if (!isInitial) return;
+    const raf = window.requestAnimationFrame(() => {
+      syncThumb(valueRef.current, true, false);
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [syncThumb, value, optionsSignature]);
+
+  // Persistent geometry observers mounted once per structural layout (never torn down on value taps).
+  useLayoutEffect(() => {
+    const track = trackRef.current;
+    if (!track) return;
+
     let lastTrackW = track.offsetWidth;
     let lastTrackH = track.offsetHeight;
-    let lastBtnW = btnRefs.current.get(value ?? "")?.offsetWidth ?? 0;
-    const ro = new ResizeObserver(() => {
-      const activeBtn = value !== null ? btnRefs.current.get(value) : null;
-      const btnW = activeBtn?.offsetWidth ?? 0;
-      const needsReady = value !== null && track.dataset.thumbReady !== "true" && btnW > 0;
-      if (needsReady || track.offsetWidth !== lastTrackW || track.offsetHeight !== lastTrackH || btnW !== lastBtnW) {
-        lastTrackW = track.offsetWidth;
-        lastTrackH = track.offsetHeight;
-        lastBtnW = btnW;
-        syncThumb(true, false);
-      }
-    });
-    ro.observe(track);
-    const activeBtnForRo = value !== null ? btnRefs.current.get(value) : null;
-    if (activeBtnForRo) ro.observe(activeBtnForRo);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => {
+        const curVal = valueRef.current;
+        const activeBtn = curVal !== null ? btnRefs.current.get(curVal) : null;
+        const btnW = activeBtn?.offsetWidth ?? 0;
+        const needsReady = curVal !== null && track.dataset.thumbReady !== "true" && btnW > 0;
+        if (needsReady || track.offsetWidth !== lastTrackW || track.offsetHeight !== lastTrackH) {
+          lastTrackW = track.offsetWidth;
+          lastTrackH = track.offsetHeight;
+          const isAnimating =
+            typeof performance !== "undefined" && performance.now() < animatingUntilRef.current;
+          syncThumb(curVal, !isAnimating && needsReady, false);
+        }
+      });
+      ro.observe(track);
+    }
 
     const parentDetails = track.closest("details");
     const onDetailsToggle = () => {
       if (parentDetails?.open) {
-        window.requestAnimationFrame(() => syncThumb(true, false));
+        window.requestAnimationFrame(() => syncThumb(valueRef.current, true, false));
       }
     };
     parentDetails?.addEventListener("toggle", onDetailsToggle);
 
     let fontsAlive = true;
-    if (typeof document !== "undefined" && document.fonts?.ready) {
+    if (typeof document !== "undefined" && document.fonts?.status !== "loaded" && document.fonts?.ready) {
       void document.fonts.ready.then(() => {
         if (fontsAlive && track.isConnected) {
-          syncThumb(true, false);
+          syncThumb(valueRef.current, true, false);
         }
       });
     }
 
     return () => {
       fontsAlive = false;
-      window.cancelAnimationFrame(raf);
       parentDetails?.removeEventListener("toggle", onDetailsToggle);
-      ro.disconnect();
+      ro?.disconnect();
+      if (instantRafRef.current !== null) {
+        window.cancelAnimationFrame(instantRafRef.current);
+        instantRafRef.current = null;
+      }
+      if (appearTimerRef.current !== null) {
+        window.clearTimeout(appearTimerRef.current);
+        appearTimerRef.current = null;
+      }
     };
-  }, [syncThumb, options.length, display, mobileCollapse, size, value]);
+  }, [syncThumb, options.length, display, mobileCollapse, size]);
 
   const itemRole = role === "radiogroup" ? "radio" : "tab";
   const iconSize = size === "sm" ? 13 : 14;
