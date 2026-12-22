@@ -81,19 +81,26 @@ export async function observePageAuth(
   }
 
   const wasSignInRoute = isSignInRoute(currentUrl);
-  // Check child frames for known anti-bot/CAPTCHA challenge providers (hCaptcha, Cloudflare Turnstile,
-  // reCAPTCHA, Arkose) even when embedded inside Shadow DOM or cross-origin frames.
-  const hasAntiBotFrame =
-    typeof page.frames === "function" &&
-    page.frames().some((frame) => {
-      try {
-        return /(?:^https?:\/\/[^/]*(?:hcaptcha\.com|challenges\.cloudflare\.com|recaptcha\.net|arkoselabs\.com)|google\.com\/recaptcha\/)/i.test(
-          frame.url(),
-        );
-      } catch {
-        return false;
-      }
-    });
+  // Check child frames for known anti-bot/CAPTCHA challenge providers (hCaptcha, reCAPTCHA,
+  // Arkose, Cloudflare Turnstile) even when embedded inside Shadow DOM or cross-origin frames.
+  // Distinguish explicit CAPTCHA frames (always blocking) from Cloudflare Turnstile frames
+  // (which may also load passively in the background on a fully usable login page like dash.cloudflare.com/login).
+  const frameUrls =
+    typeof page.frames === "function"
+      ? page.frames().map((frame) => {
+          try {
+            return frame.url();
+          } catch {
+            return "";
+          }
+        })
+      : [];
+  const hasExplicitCaptchaFrame = frameUrls.some((u) =>
+    /(?:^https?:\/\/[^/]*(?:hcaptcha\.com|recaptcha\.net|arkoselabs\.com)|google\.com\/recaptcha\/)/i.test(u),
+  );
+  const hasTurnstileFrame = frameUrls.some((u) =>
+    /^https?:\/\/[^/]*challenges\.cloudflare\.com\b/i.test(u),
+  );
   // Inspect DOM for visible password fields, sign-in forms, or empty blocked-auth SPA shells.
   try {
     const readSignals = () =>
@@ -257,7 +264,11 @@ export async function observePageAuth(
           ),
           hasDedicatedSignInForm,
           hasVisibleChallenge:
-            hasVisibleOtp || hasVisibleQr || hasVisiblePush || hasVisibleAntiBotWidget || hasAntiBotInterstitialText,
+            hasVisibleOtp ||
+            hasVisibleQr ||
+            hasVisiblePush ||
+            hasAntiBotInterstitialText ||
+            (hasVisibleAntiBotWidget && !(hasVisiblePassword || hasFederatedLogin)),
           hasFederatedLogin,
           hasHeaderLoginCta,
           trimmedText: trimmedText.slice(0, 120),
@@ -277,8 +288,11 @@ export async function observePageAuth(
       // recovery. Require a visible password input and independent login context.
       const signInRoute = isSignInRoute(page.url());
       // Detect anti-bot / OTP / QR / push challenges even when the response returned HTTP 403
-      // (e.g. Cloudflare Turnstile / "Just a moment..." / "Browser not supported" / hCaptcha).
-      if (signals.hasVisibleChallenge || hasAntiBotFrame) {
+      // (e.g. Cloudflare Turnstile interstitial / "Just a moment..." / "Browser not supported" / hCaptcha).
+      // Ignore passive background Turnstile frames when a real login form is already rendered and usable.
+      const hasBlockingTurnstile =
+        hasTurnstileFrame && !signals.hasVisiblePassword && !signals.hasFederatedLogin;
+      if (signals.hasVisibleChallenge || hasExplicitCaptchaFrame || hasBlockingTurnstile) {
         return authAdvisory("auth_challenge_detected", "needs_reauth");
       }
       if (lastHttpStatus === 403) return authAdvisory("http_forbidden");

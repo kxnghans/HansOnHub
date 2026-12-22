@@ -705,13 +705,32 @@ export async function executeHeuristicSignIn(params: {
       .catch(() => false);
     step1Status = stillNeedsStep2 ? "clicked_next" : "submitted_combined";
   } else if (step1Status === "missing_next") {
-    const pressed = await activeTarget
-      .locator(userSelector)
+    // Modern SPA 2-step walls (e.g. Apple idmsa Ember, Microsoft, Okta) keep the Next/Continue button
+    // `:disabled` until real keyboard/input events run asynchronously. Use Playwright `.fill()` on the
+    // identifier input, wait briefly for an enabled Continue/Next button, and click it (or press Enter).
+    const userLoc = activeTarget.locator(userSelector).first();
+    if (username) {
+      await userLoc.fill(username, { timeout: 2500 }).catch(() => undefined);
+    }
+    const nextBtnSelector =
+      binding.nextSelector ??
+      binding.submitSelector ??
+      '#sign-in:not(:disabled), button[type="submit"]:not(#swp):not(:disabled):not(:has-text("Passkey")), input[type="submit"]:not(:disabled), button:has-text("Continue"):not(#swp):not(:disabled):not(:has-text("Passkey")), button:has-text("Next"):not(:disabled)';
+    const clickedNext = await activeTarget
+      .locator(nextBtnSelector)
       .first()
-      .press("Enter", { timeout: 2000 })
+      .click({ timeout: 2500 })
       .then(() => true)
       .catch(() => false);
-    if (pressed) step1Status = "clicked_next";
+    if (clickedNext) {
+      step1Status = "clicked_next";
+    } else {
+      const pressed = await userLoc
+        .press("Enter", { timeout: 2000 })
+        .then(() => true)
+        .catch(() => false);
+      if (pressed) step1Status = "clicked_next";
+    }
   } else if (step1Status === "submitted_combined_no_btn" || step1Status === "submitted_password_only_no_btn") {
     // Modern SPA login widgets (e.g. Apple idmsa) may reset or enable submit asynchronously after
     // native input events; ensure the password field actually holds the secret via Playwright fill,
@@ -744,6 +763,52 @@ export async function executeHeuristicSignIn(params: {
       const fresh = resolveTrustedAuthFrameWithOrigin(page, expectedOrigin);
       return fresh ? { target: fresh.frame, origin: fresh.origin } : { target: activeTarget, origin: targetOrigin };
     };
+
+    // Ensure Step 1 actually triggered a transition if the SPA ignored synthetic `setNative` input events
+    // (e.g. Apple idmsa.apple.com where #sign-in was clicked before Ember committed the username value).
+    if (fillAndSubmitCombined === "clicked_next" && username) {
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      const stillOnUnchangedStep1 = await activeTarget
+        .evaluate(
+          ({ uSel, pSel }: { uSel: string; pSel: string }) => {
+            const isVis = (el: Element | null): el is HTMLInputElement => {
+              if (!(el instanceof HTMLInputElement) || el.disabled || el.readOnly) return false;
+              const r = el.getBoundingClientRect();
+              if (r.width <= 1 || r.height <= 1) return false;
+              let cur: Element | null = el;
+              while (cur && cur instanceof HTMLElement) {
+                if (cur.hidden || cur.getAttribute("aria-hidden") === "true") return false;
+                const st = getComputedStyle(cur);
+                if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity || "1") <= 0.01) return false;
+                cur = cur.parentElement;
+              }
+              return true;
+            };
+            const uEl = Array.from(document.querySelectorAll(uSel)).find(isVis);
+            const pEl = Array.from(document.querySelectorAll(pSel)).find(isVis);
+            return Boolean(uEl && !pEl && uEl.value.length === 0);
+          },
+          { uSel: userSelector, pSel: passSelector },
+        )
+        .catch(() => false);
+      if (stillOnUnchangedStep1) {
+        const userLoc = activeTarget.locator(userSelector).first();
+        await userLoc.fill(username, { timeout: 2500 }).catch(() => undefined);
+        const nextBtnSelector =
+          binding.nextSelector ??
+          binding.submitSelector ??
+          '#sign-in:not(:disabled), button[type="submit"]:not(#swp):not(:disabled):not(:has-text("Passkey")), button:has-text("Continue"):not(#swp):not(:disabled):not(:has-text("Passkey")), button:has-text("Next"):not(:disabled)';
+        const clicked = await activeTarget
+          .locator(nextBtnSelector)
+          .first()
+          .click({ timeout: 2000 })
+          .then(() => true)
+          .catch(() => false);
+        if (!clicked) {
+          await userLoc.press("Enter", { timeout: 2000 }).catch(() => undefined);
+        }
+      }
+    }
 
     const waitForPasswordOrPasskeyFallback = async (): Promise<boolean> => {
       const deadline = Date.now() + 5500;
