@@ -104,7 +104,7 @@ export function inspectVaultHealth(home: string): DetectedVaultSummary[] {
     });
   }
 
-  // Surface configured custom CLI/MCP vaults (e.g. local-vault via Executor) honestly.
+  // Surface configured custom CLI/MCP vaults honestly.
   if (parsedConfig) {
     for (const [providerName, src] of Object.entries(parsedConfig.providers)) {
       if (matchedConfigProviders.has(providerName)) continue;

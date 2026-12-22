@@ -15,7 +15,7 @@ Built-in presets execute locally with `shell: false`, isolated environment varia
 - **Bitwarden (`bw`):** Local CLI with password (`bw get password`), TOTP (`bw get totp`), and categorical `bw status` health verification.
 - **KeePassXC (`keepassxc-cli`):** Local `.kdbx` database with optional key file and TOTP support.
 
-During interactive `npx @hansonhub/cli init`, discovery checks for the four supported provider executables without running them. Select a detected vault or choose Infisical Direct API even if no CLI is installed. The wizard opens the selected provider in the local Guest Console; it scaffolds only the selected CLI, never changes bindings or marks it authenticated. KeePassXC additionally needs an operator-configured local database (and key file, if used). Finish provider sign-in or setup locally, then explicitly verify and bind the site. Press Enter to skip. `--auto`, `--json`, CI, and non-interactive terminals do not prompt; init alone does not actively verify credentials. If the console did not open, sign into it locally and use the vault setup link.
+During interactive `npx @hansonhub/cli init`, discovery checks for the four supported provider executables without running them. Select a detected vault or choose Infisical Direct API even if no CLI is installed. The wizard opens the selected provider in the local Control Portal; it scaffolds only the selected CLI, never changes bindings or marks it authenticated. KeePassXC additionally needs an operator-configured local database (and key file, if used). Finish provider sign-in or setup locally, then explicitly verify and bind the site. Press Enter to skip. `--auto`, `--json`, CI, and non-interactive terminals do not prompt; init alone does not actively verify credentials. If the portal did not open, sign into it locally and use the vault setup link.
 
 Outside the wizard, run `hansonhub doctor --fix` to scaffold detected compatible local CLIs non-destructively into `credential-providers.json`, or use the built-in CLI helpers (zero raw secrets handled):
 
@@ -25,11 +25,11 @@ hansonhub vault connect infisical --project-id <uuid> --env dev --folder /browse
 hansonhub vault bind --profile default --origin https://example.com --key SITE_PASSWORD --kind login --username you@example.com
 ```
 
-You can also configure Infisical CLI scope, Direct API credentials, and site login/secret bindings directly in the local Guest Console under **Account & Devices -> Password Vaults -> Infisical**.
+You can also configure Infisical CLI scope, Direct API credentials, and site login/secret bindings directly in the local Control Portal under **Account & Devices -> Password Vaults -> Infisical**.
 
 ### 2. Direct Local-Daemon HTTPS API (`kind: "infisical-api"`)
 
-Configure in the local Guest Console under **Account & Devices -> Password Vaults -> Infisical -> Configure Direct API** (`POST /api/vaults/infisical-api`). Credentials (`infisicalApiToken` or `infisicalClientId` + `infisicalClientSecret`) are stored exclusively in the native OS credential store (Windows DPAPI, macOS Keychain, Linux `secret-tool`) and never written to `credential-providers.json`, Relay metadata, or cloud sync.
+Configure in the local Control Portal under **Account & Devices -> Password Vaults -> Infisical -> Configure Direct API** (`POST /api/vaults/infisical-api`). Credentials (`infisicalApiToken` or `infisicalClientId` + `infisicalClientSecret`) are stored exclusively in the native OS credential store (Windows DPAPI, macOS Keychain, Linux `secret-tool`) and never written to `credential-providers.json`, Relay metadata, or cloud sync.
 
 ### 3. Custom Local CLI Bridge (`kind: "cli"` with `listArgs` and `healthArgs`)
 
@@ -61,7 +61,7 @@ Contract rules enforced by the daemon:
 
 ### 4. Local Stdio MCP Bridge (`kind: "mcp"`)
 
-Bridge any local stdio MCP server (including Executor MCP or a custom OAuth-backed MCP adapter) without exposing the vault MCP server directly to remote browser agents:
+Bridge any local stdio MCP server (such as a custom OAuth-backed MCP adapter or local MCP gateway) without exposing the vault MCP server directly to remote browser agents:
 
 ```json
 {
@@ -90,7 +90,8 @@ Use `providerOrder` or per-binding `providers: ["infisical", "local-mcp-vault"]`
 
 ## Chrome Password Manager boundary
 
-Native Chrome Password Manager is not a HansOnHub vault provider. Chrome's [public extension API reference](https://developer.chrome.com/docs/extensions/reference/api) does not provide an API for listing or selecting saved password entries for blind injection. Chromium's [private password API](https://chromium.googlesource.com/chromium/src/+/refs/heads/main/chrome/common/extensions/api/_api_features.json) is scoped to internal WebUI and privileged extension contexts, with its [extension permission restricted to Chromium components](https://chromium.googlesource.com/chromium/src/+/refs/heads/main/chrome/common/extensions/api/_permission_features.json). The OS credential store used for HansOnHub's own entries is not a supported interface to Chrome's saved accounts. HansOnHub does not read Chrome's password database or keys, export passwords, or expose `chrome://password-manager` through MCP. If Chrome offers native autofill in the visible session, the operator can use it during Take Over; availability and OS authentication remain controlled by Chrome.
+Native Chrome Password Manager is not a HansOnHub vault provider. Chrome's [public extension API reference](https://developer.chrome.com/docs/extensions/reference/api) does not provide an API for listing or selecting saved password entries for blind injection. Chromium's [private password API](https://chromium.googlesource.com/chromium/src/+/refs/heads/main/chrome/common/extensions/api/_api_features.json) is scoped to internal WebUI and privileged extension contexts, with its [extension permission restricted to Chromium components](https://chromium.googlesource.com/chromium/src/+/refs/heads/main/chrome/common/extensions/api/_permission_features.json). The OS credential store used for HansOnHub's own entries is not a supported interface to Chrome's saved accounts. HansOnHub does not read Chrome's password database or keys, export passwords, or expose `chrome://password-manager` through MCP. If Chrome offers native autofill in the visible session, the operator can use it during Remote Takeover; availability and OS authentication remain controlled by Chrome.
+
 ## Agent-requested local adapter review
 
 A device operator can pre-review a small local adapter and list it in
@@ -124,7 +125,7 @@ reference (not the actual credential), and visible field selector.
 With Advanced tools enabled, an agent can call `propose_vault_plugin` with the
 exact profile and origin to list opaque adapter IDs, then specify an ID to
 draft an approval. Review it in **Notifications** on the host device's
-authenticated local Guest Console. Approval makes one **secret descriptor**
+authenticated local Control Portal. Approval makes one **secret descriptor**
 available to that client at that origin until the proposal's ten-minute
 expiry; it does not authorize use, unlock a provider, or create a login
 binding. Use the existing `insert_secret` flow, which still requires a
