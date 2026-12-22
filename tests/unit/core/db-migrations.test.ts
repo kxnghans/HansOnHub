@@ -1,0 +1,406 @@
+import { Database } from "bun:sqlite";
+import { afterEach, describe, expect, it } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  applyMigrations,
+  getSchemaVersion,
+  openDatabase,
+  SCHEMA_MIGRATIONS,
+  SCHEMA_VERSION,
+  type SqlMigration,
+} from "../../../src/core/db";
+import {
+  getKeychainSecurityPosture,
+  isBunSecretsAvailable,
+  resolveKeychainBackend,
+  summarizeConfig,
+} from "../../../src/core/config-store";
+import { SqliteStateStore } from "../../../src/core/store";
+
+const tempDirs: string[] = [];
+
+function createTempDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hanson-migrations-test-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function createTempDbPath(): string {
+  return path.join(createTempDir(), "nested", "hansonhub.db");
+}
+
+function createLegacyDbPath(): string {
+  return path.join(createTempDir(), "hansonhub.db");
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir && fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("embedded numbered SQLite migrations", () => {
+  it("initializes fresh databases to SCHEMA_VERSION with all expected tables and indexes", () => {
+    const dbPath = createTempDbPath();
+    const db = openDatabase(dbPath);
+    try {
+      expect(SCHEMA_VERSION).toBe(4);
+      expect(SCHEMA_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4]);
+      expect(getSchemaVersion(db)).toBe(SCHEMA_VERSION);
+
+      const journalMode = db.query<{ journal_mode: string }, []>("PRAGMA journal_mode;").get();
+      const foreignKeys = db.query<{ foreign_keys: number }, []>("PRAGMA foreign_keys;").get();
+      const busyTimeout = db.query<{ timeout: number }, []>("PRAGMA busy_timeout;").get();
+      expect(journalMode?.journal_mode.toLowerCase()).toBe("wal");
+      expect(foreignKeys?.foreign_keys).toBe(1);
+      expect(busyTimeout?.timeout).toBe(5000);
+
+      const objects = db
+        .query<{ type: string; name: string }, []>(
+          "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index')"
+        )
+        .all();
+      const tables = new Set(objects.filter((o) => o.type === "table").map((o) => o.name));
+      const indexes = new Set(objects.filter((o) => o.type === "index").map((o) => o.name));
+
+      for (const table of [
+        "profiles",
+        "clients",
+        "origin_policies",
+        "write_approvals",
+        "audit_logs",
+        "node_settings",
+        "controls",
+        "policy_cascade_rules",
+        "policy_change_requests",
+        "setting_change_requests",
+        "recovery",
+        "companion_presets",
+        "blocked_origins",
+        "workflows",
+      ]) {
+        expect(tables.has(table)).toBe(true);
+      }
+
+      for (const index of [
+        "idx_clients_token_prefix",
+        "idx_origin_policies_lookup",
+        "idx_write_approvals_origin_lookup",
+        "idx_policy_cascade_profile_origin",
+        "idx_blocked_origins_seen",
+        "idx_policy_change_pending_client",
+        "idx_setting_change_pending_client",
+      ]) {
+        expect(indexes.has(index)).toBe(true);
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it("re-opens migrated databases idempotently without losing data", () => {
+    const dbPath = createTempDbPath();
+    const store1 = new SqliteStateStore(dbPath);
+    const created = store1.createProfile({
+      id: "work",
+      name: "Work",
+      userDataDir: "/tmp/work",
+    });
+    const client = store1.createClient("Claude");
+    store1.upsertPolicy({
+      clientId: client.client.id,
+      profileId: created.id,
+      origin: "https://example.com",
+      readAllowed: true,
+      interactMode: "approve",
+    });
+    store1.close();
+
+    const store2 = new SqliteStateStore(dbPath);
+    try {
+      expect(store2.getProfile("work")?.name).toBe("Work");
+      expect(store2.getClient(client.client.id)?.name).toBe("Claude");
+      expect(
+        store2.getActivePolicy(client.client.id, "work", "https://example.com")?.interactMode
+      ).toBe("approve");
+    } finally {
+      store2.close();
+    }
+
+    const raw = openDatabase(dbPath);
+    try {
+      expect(getSchemaVersion(raw)).toBe(SCHEMA_VERSION);
+    } finally {
+      raw.close();
+    }
+  });
+
+  it("upgrades legacy v0/v1 databases safely and rebuilds CHECK constraints without data loss", () => {
+    for (const legacyVersion of [0, 1]) {
+      const dbPath = createLegacyDbPath();
+      const legacy = new Database(dbPath, { create: true });
+      try {
+        legacy.exec(`
+          CREATE TABLE profiles (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            user_data_dir TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+          );
+          CREATE TABLE clients (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            token_prefix TEXT NOT NULL,
+            token_hash TEXT NOT NULL UNIQUE,
+            created_at TEXT NOT NULL,
+            revoked_at TEXT
+          );
+          CREATE TABLE origin_policies (
+            id TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+            profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+            origin TEXT NOT NULL,
+            read_allowed INTEGER NOT NULL CHECK (read_allowed IN (0, 1)),
+            interact_mode TEXT NOT NULL CHECK (interact_mode IN ('deny', 'approve', 'allow')),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            expires_at TEXT,
+            revoked_at TEXT,
+            UNIQUE (client_id, profile_id, origin)
+          );
+          CREATE TABLE write_approvals (
+            id TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+            profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+            origin TEXT NOT NULL,
+            action_type TEXT NOT NULL CHECK (action_type IN ('click', 'fill', 'select', 'press', 'submit')),
+            target_summary TEXT NOT NULL,
+            target_hash TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied', 'consumed', 'expired')),
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            decided_at TEXT,
+            consumed_at TEXT
+          );
+          CREATE TABLE audit_logs (
+            id TEXT PRIMARY KEY,
+            ts TEXT NOT NULL,
+            client_id TEXT,
+            profile_id TEXT,
+            action TEXT NOT NULL,
+            origin TEXT,
+            decision TEXT NOT NULL CHECK (decision IN ('allow', 'deny', 'pending_approval', 'error')),
+            reason_code TEXT NOT NULL
+          );
+          CREATE TABLE node_settings (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            telemetry_enabled INTEGER NOT NULL DEFAULT 0 CHECK (telemetry_enabled IN (0, 1)),
+            updated_at TEXT NOT NULL
+          );
+          INSERT INTO profiles (id, name, user_data_dir, created_at, updated_at)
+            VALUES ('legacy', 'Legacy', '/tmp/legacy', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+          INSERT INTO clients (id, name, token_prefix, token_hash, created_at, revoked_at)
+            VALUES ('cli_old', 'Old Agent', 'hsn_old00000', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', '2026-01-01T00:00:00.000Z', NULL);
+          INSERT INTO write_approvals
+            (id, client_id, profile_id, origin, action_type, target_summary, target_hash, status, created_at, expires_at)
+            VALUES ('apr_old', 'cli_old', 'legacy', 'https://example.com', 'click', 'click(#ok)', 'h1', 'pending', '2026-01-01T00:00:00.000Z', '2099-01-01T00:00:00.000Z');
+          INSERT INTO node_settings (id, telemetry_enabled, updated_at)
+            VALUES (1, 1, '2026-01-01T00:00:00.000Z');
+          PRAGMA user_version = ${legacyVersion};
+        `);
+      } finally {
+        legacy.close();
+      }
+
+      const store = new SqliteStateStore(dbPath);
+      try {
+        expect(store.getProfile("legacy")?.name).toBe("Legacy");
+        expect(store.getClient("cli_old")?.scopeMode).toBe("none");
+        expect(store.getSettings().telemetryEnabled).toBe(true);
+        expect(store.getApproval("apr_old")?.actionType).toBe("click");
+
+        // Rebuilt write_approvals CHECK accepts newer action types.
+        const upload = store.createApproval({
+          clientId: "cli_old",
+          profileId: "legacy",
+          origin: "https://example.com",
+          actionType: "upload_file",
+          targetSummary: "upload(#file)",
+          targetHash: "h2",
+        });
+        expect(upload.actionType).toBe("upload_file");
+
+        // setting_change_requests accepts keepAwake / stagingEnabled.
+        const req = store.createSettingChangeRequest({
+          clientId: "cli_old",
+          setting: "keepAwake",
+          requestedValue: true,
+          reason: "Stay awake for export",
+        });
+        expect(req.setting).toBe("keepAwake");
+      } finally {
+        store.close();
+      }
+
+      const verifyDb = openDatabase(dbPath);
+      try {
+        expect(getSchemaVersion(verifyDb)).toBe(SCHEMA_VERSION);
+      } finally {
+        verifyDb.close();
+      }
+    }
+  });
+
+  it("upgrades legacy v3 databases missing controls/recovery/paused_at and old setting CHECK", () => {
+    const dbPath = createLegacyDbPath();
+    const legacy = new Database(dbPath, { create: true });
+    try {
+      legacy.exec(`
+        CREATE TABLE profiles (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          user_data_dir TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE clients (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          token_prefix TEXT NOT NULL,
+          token_hash TEXT NOT NULL UNIQUE,
+          created_at TEXT NOT NULL,
+          revoked_at TEXT
+        );
+        CREATE TABLE setting_change_requests (
+          id TEXT PRIMARY KEY,
+          client_id TEXT NOT NULL,
+          setting TEXT NOT NULL CHECK (setting IN ('autoLaunch', 'telemetry_enabled')),
+          profile_id TEXT,
+          requested_value INTEGER NOT NULL CHECK (requested_value IN (0, 1)),
+          reason TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied', 'expired')),
+          created_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          decided_at TEXT
+        );
+        CREATE TABLE recovery (
+          profile TEXT PRIMARY KEY COLLATE NOCASE REFERENCES profiles(id) ON DELETE CASCADE,
+          paused INTEGER NOT NULL DEFAULT 0,
+          pending TEXT,
+          owner TEXT,
+          origin TEXT
+        );
+        INSERT INTO profiles (id, name, user_data_dir, created_at, updated_at)
+          VALUES ('p1', 'Profile 1', '/tmp/p1', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+        INSERT INTO clients (id, name, token_prefix, token_hash, created_at, revoked_at)
+          VALUES ('cli_1', 'Agent', 'hsn_11111111', 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', '2026-01-01T00:00:00.000Z', NULL);
+        INSERT INTO setting_change_requests
+          (id, client_id, setting, profile_id, requested_value, reason, status, created_at, expires_at)
+          VALUES ('scr_old', 'cli_1', 'telemetry_enabled', NULL, 0, 'Keep off', 'pending', '2026-01-01T00:00:00.000Z', '2099-01-01T00:00:00.000Z');
+        INSERT INTO recovery (profile, paused, origin) VALUES ('p1', 1, 'https://example.com');
+        PRAGMA user_version = 3;
+      `);
+    } finally {
+      legacy.close();
+    }
+
+    const store = new SqliteStateStore(dbPath);
+    try {
+      expect(store.listSettingChangeRequests().map((r) => r.id)).toContain("scr_old");
+      expect(store.recovery.state("p1").paused).toBe(true);
+      expect(store.recovery.state("p1").pausedAt).toBeNull();
+      store.recovery.pause("p1", "https://example.com");
+      expect(typeof store.recovery.state("p1").pausedAt).toBe("string");
+
+      const keepAwakeReq = store.createSettingChangeRequest({
+        clientId: "cli_1",
+        setting: "keepAwake",
+        requestedValue: true,
+        reason: "New CHECK value",
+      });
+      expect(keepAwakeReq.setting).toBe("keepAwake");
+    } finally {
+      store.close();
+    }
+  });
+
+  it("rolls back the migration transaction and leaves user_version unchanged on failure", () => {
+    const db = new Database(":memory:", { create: true });
+    try {
+      const migrations: readonly SqlMigration[] = [
+        {
+          version: 1,
+          name: "0001_ok",
+          sql: "CREATE TABLE ok_table (id INTEGER PRIMARY KEY);",
+        },
+        {
+          version: 2,
+          name: "0002_broken",
+          sql: "CREATE TABLE should_rollback (id INTEGER PRIMARY KEY); INSERT INTO ok_table (id) VALUES (1); THIS IS INVALID SQL;",
+        },
+      ];
+
+      expect(() => applyMigrations(db, migrations)).toThrow();
+      expect(getSchemaVersion(db)).toBe(1);
+
+      const tables = db
+        .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all()
+        .map((row) => row.name);
+      expect(tables).toContain("ok_table");
+      expect(tables).not.toContain("should_rollback");
+
+      const count = db.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM ok_table").get();
+      expect(count?.c).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("keychain backend posture and file_0600_fallback round-trips", () => {
+  it("marks file_0600_fallback as degradedPlaintextFallback and round-trips secrets safely", () => {
+    const homeDir = createTempDir();
+    const backend = resolveKeychainBackend(homeDir, { HANSONHUB_KEYCHAIN_MODE: "file" }, "linux");
+    expect(backend.kind).toBe("file_0600_fallback");
+    expect(backend.degradedPlaintextFallback).toBe(true);
+
+    const posture = getKeychainSecurityPosture(backend);
+    expect(posture.degradedPlaintextFallback).toBe(true);
+    expect(posture.encryptedAtRest).toBe(false);
+    expect(posture.remediation).toContain("secret-tool");
+    expect(typeof isBunSecretsAvailable()).toBe("boolean");
+
+    const secretValue = "relay_roundtrip_test_token_123456";
+    expect(backend.getSecret("relaySecret")).toBeNull();
+    backend.setSecret("relaySecret", secretValue);
+    expect(backend.getSecret("relaySecret")).toBe(secretValue);
+
+    const summary = summarizeConfig(homeDir, { HANSONHUB_KEYCHAIN_MODE: "file" }, backend);
+    expect(summary.keychainBackend).toBe("file_0600_fallback");
+    expect(summary.degradedPlaintextFallback).toBe(true);
+    expect(summary.secrets.relaySecret).toBe(true);
+    expect(JSON.stringify(summary)).not.toContain(secretValue);
+
+    expect(backend.deleteSecret("relaySecret")).toBe(true);
+    expect(backend.deleteSecret("relaySecret")).toBe(false);
+    expect(backend.getSecret("relaySecret")).toBeNull();
+  });
+
+  it("classifies OS keychain backends as encryptedAtRest without degraded fallback", () => {
+    const homeDir = createTempDir();
+    const mac = resolveKeychainBackend(homeDir, {}, "darwin");
+    const win = resolveKeychainBackend(homeDir, {}, "win32");
+
+    expect(getKeychainSecurityPosture(mac).degradedPlaintextFallback).toBe(false);
+    expect(getKeychainSecurityPosture(mac).encryptedAtRest).toBe(true);
+    expect(getKeychainSecurityPosture(win).degradedPlaintextFallback).toBe(false);
+    expect(getKeychainSecurityPosture(win).encryptedAtRest).toBe(true);
+  });
+});

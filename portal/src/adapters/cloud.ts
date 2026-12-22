@@ -1,9 +1,21 @@
+import { createClient, type Session, type SupabaseClient, type SupportedStorage } from "@supabase/supabase-js";
 import { RELAY_MAX } from "../data/catalog";
+import { isDevicePairLocation, savePendingAuthReturn } from "../utils/auth-handoff";
 import { sanitizeControlsForDaemon } from "../utils/controls-compat";
+import {
+  getFallbackRuntimeConfig,
+  isProductionHostname,
+  loadRuntimeConfig,
+  resolveInitialEnvKey,
+  type RuntimeCloudConfig,
+} from "../utils/runtime-config";
 import type {
   CascadeLevel,
   CloudEnvKey,
+  DevicePairingDecisionResult,
+  DevicePairingDetails,
   DomainAuthState,
+  OAuthAuthorizeInput,
   PermissionTier,
   PortalAdapter,
   ApprovalReviewScreenshot,
@@ -19,19 +31,6 @@ import type {
 } from "../types";
 
 declare const __HANSONHUB_VERSION__: string | undefined;
-
-const CLOUD_ENVIRONMENTS: Record<CloudEnvKey, { url: string; publishableKey: string; relayUrl: string }> = {
-  prod: {
-    url: "https://apunsfabsndizoedcbuv.supabase.co",
-    publishableKey: "sb_publishable_rbvVPVOsVbUpLjIfhznhhQ_uQ0EalDq",
-    relayUrl: "https://relay.hansonhub.dev",
-  },
-  qa: {
-    url: "https://mlsvewqfkhqfktwiaebn.supabase.co",
-    publishableKey: "sb_publishable_fKBS3o9pxugot8RflQRfZw_LeLlo4kq",
-    relayUrl: "https://qa-relay.hansonhub.dev",
-  },
-};
 
 // A fresh sync alone does not mean the relay is connected.
 export function nodePresence(status: unknown, seen: unknown, paused: boolean, now: number) {
@@ -97,29 +96,75 @@ interface StoredSession {
 }
 
 function getEnvKey(): CloudEnvKey {
+  let stored: string | null = null;
   try {
-    const queryEnv = new URLSearchParams(window.location.search).get("env")?.trim().toLowerCase();
-    if (queryEnv === "qa" || queryEnv === "prod") {
-      window.sessionStorage.setItem(ENV_KEY, queryEnv);
-      return queryEnv;
-    }
-    const stored = window.sessionStorage.getItem(ENV_KEY);
-    if (stored === "qa" || stored === "prod") {
-      return stored;
-    }
+    stored = window.sessionStorage.getItem(ENV_KEY);
   } catch {
     // Ignore storage restriction.
   }
-  const host = window.location.hostname.toLowerCase();
-  if (
-    host.startsWith("qa.") ||
-    host.includes("pages.dev") ||
-    host === "localhost" ||
-    host === "127.0.0.1"
-  ) {
-    return "qa";
+  const hostname = typeof window !== "undefined" ? window.location.hostname : "hansonhub.dev";
+  const search = typeof window !== "undefined" ? window.location.search : "";
+  const resolved = resolveInitialEnvKey({ hostname, search, storedEnv: stored });
+  if (!isProductionHostname(hostname)) {
+    try {
+      window.sessionStorage.setItem(ENV_KEY, resolved);
+    } catch {
+      // Ignore storage restriction.
+    }
   }
-  return "prod";
+  return resolved;
+}
+
+function createSessionStorageAdapter(): SupportedStorage {
+  return {
+    getItem: (key: string) => {
+      try {
+        return typeof window !== "undefined" ? window.sessionStorage.getItem(key) : null;
+      } catch {
+        return null;
+      }
+    },
+    setItem: (key: string, value: string) => {
+      try {
+        window?.sessionStorage?.setItem(key, value);
+      } catch {
+        // Ignore storage restriction.
+      }
+    },
+    removeItem: (key: string) => {
+      try {
+        window?.sessionStorage?.removeItem(key);
+      } catch {
+        // Ignore storage restriction.
+      }
+    },
+  };
+}
+
+function toStoredSession(session: Session | null): StoredSession | null {
+  if (!session?.access_token) return null;
+  return {
+    access_token: session.access_token,
+    refresh_token: session.refresh_token || undefined,
+    user: session.user
+      ? {
+          id: session.user.id,
+          email: session.user.email,
+          created_at: session.user.created_at,
+          app_metadata: session.user.app_metadata as StoredSession["user"] extends infer U
+            ? U extends { app_metadata?: infer M }
+              ? M
+              : never
+            : never,
+          user_metadata: session.user.user_metadata as StoredSession["user"] extends infer U
+            ? U extends { user_metadata?: infer M }
+              ? M
+              : never
+            : never,
+          identities: session.user.identities?.map((i) => ({ provider: i.provider })),
+        }
+      : undefined,
+  };
 }
 
 function loadStoredSession(env: CloudEnvKey): StoredSession | null {
@@ -577,6 +622,9 @@ export class CloudSupabaseAdapter implements PortalAdapter {
 
   public readonly mode = "cloud" as const;
   private env: CloudEnvKey = getEnvKey();
+  private runtimeConfig: RuntimeCloudConfig = getFallbackRuntimeConfig(this.env);
+  private runtimeConfigLoaded = false;
+  private supabaseClients = new Map<string, SupabaseClient>();
   private session: StoredSession | null = loadStoredSession(this.env);
   private sessionGeneration = 0;
   private refreshPromises = new Map<number, Promise<StoredSession | null>>();
@@ -610,12 +658,175 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     this.consumeAccountSwitchParams();
   }
 
+  public getAccessToken(): string | null {
+    return this.session?.access_token ?? null;
+  }
+
+  public getRuntimeConfig(): RuntimeCloudConfig {
+    return this.runtimeConfig;
+  }
+
   public getPrefillEmail(): string | null {
     return this.prefillEmail;
   }
 
+  private getSupabaseClient(env: CloudEnvKey = this.env): SupabaseClient {
+    const cfg = this.cfg(env);
+    const cacheKey = `${env}:${cfg.url}`;
+    const existing = this.supabaseClients.get(cacheKey);
+    if (existing) return existing;
+
+    const pathname = typeof window !== "undefined" ? window.location.pathname : "";
+    const search = typeof window !== "undefined" ? window.location.search : "";
+    const shouldDetectUrl = !isDevicePairLocation(pathname, search);
+
+    const client = createClient(cfg.url, cfg.publishableKey, {
+      auth: {
+        flowType: "pkce",
+        persistSession: true,
+        autoRefreshToken: true,
+        detectSessionInUrl: shouldDetectUrl,
+        storageKey: `${SESSION_PREFIX}${env}`,
+        storage: createSessionStorageAdapter(),
+      },
+      global: {
+        fetch: ((input: RequestInfo | URL, init?: RequestInit) =>
+          globalThis.fetch(input, init)) as typeof fetch,
+      },
+    });
+    this.supabaseClients.set(cacheKey, client);
+    return client;
+  }
+
+  private async ensureRuntimeConfig(): Promise<void> {
+    if (this.runtimeConfigLoaded) return;
+    const hostname = typeof window !== "undefined" ? window.location.hostname : "hansonhub.dev";
+    const loaded = await loadRuntimeConfig({ hostname });
+    this.runtimeConfigLoaded = true;
+    if (loaded.source === "runtime") {
+      // Runtime /config.json is authoritative and prevents any cross-env drift.
+      if (loaded.env !== this.env && isProductionHostname(hostname)) {
+        this.env = loaded.env;
+        this.session = loadStoredSession(this.env);
+      } else if (loaded.env === this.env || !isProductionHostname(hostname)) {
+        this.env = loaded.env;
+        this.session = loadStoredSession(this.env);
+      }
+      this.runtimeConfig = loaded;
+    } else {
+      this.runtimeConfig = getFallbackRuntimeConfig(this.env);
+    }
+  }
+
   private cfg(env: CloudEnvKey = this.env) {
-    return CLOUD_ENVIRONMENTS[env];
+    if (env === this.runtimeConfig.env) {
+      return {
+        url: this.runtimeConfig.supabaseUrl,
+        publishableKey: this.runtimeConfig.supabasePublishableKey,
+        relayUrl: this.runtimeConfig.relayUrl,
+      };
+    }
+    const fallback = getFallbackRuntimeConfig(env);
+    return {
+      url: fallback.supabaseUrl,
+      publishableKey: fallback.supabasePublishableKey,
+      relayUrl: fallback.relayUrl,
+    };
+  }
+
+  public async createOAuthAuthorizationCode(
+    input: OAuthAuthorizeInput
+  ): Promise<{ code: string; mcpClientId?: string; expiresAt?: string }> {
+    const operation = input.previousToken
+      ? "reconnect_oauth_client"
+      : "create_oauth_authorization_code";
+    const data = await this.supa<{
+      code?: string;
+      mcp_client_id?: string;
+      expires_at?: string;
+    }>(`/rest/v1/rpc/${operation}`, {
+      method: "POST",
+      body: JSON.stringify({
+        p_node_id: input.nodeId,
+        ...(input.previousToken ? { p_previous_token: input.previousToken } : {}),
+        p_oauth_client_id: input.oauthClientId,
+        p_client_name: input.clientName,
+        p_redirect_uri: input.redirectUri,
+        p_code_challenge: input.codeChallenge,
+        p_scope: input.scope,
+      }),
+    });
+    if (!data?.code || typeof data.code !== "string") {
+      throw new Error("Authorization server did not return an authorization code.");
+    }
+    return {
+      code: data.code,
+      mcpClientId: typeof data.mcp_client_id === "string" ? data.mcp_client_id : undefined,
+      expiresAt: typeof data.expires_at === "string" ? data.expires_at : undefined,
+    };
+  }
+
+  public async lookupDevicePair(userCode: string): Promise<DevicePairingDetails> {
+    const token = this.session?.access_token;
+    if (!token) throw new Error("Sign in to verify this device pairing code.");
+    const res = await fetch(
+      `/api/device-auth/lookup?user_code=${encodeURIComponent(userCode.trim().toUpperCase())}`,
+      {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "application/json",
+        },
+        cache: "no-store",
+      }
+    );
+    const data = (await res.json().catch(() => null)) as
+      | (DevicePairingDetails & { error?: string })
+      | null;
+    if (!res.ok || !data || !data.user_code) {
+      throw new Error(data?.error || "Device pairing code not found or expired.");
+    }
+    return data;
+  }
+
+  public async approveDevicePair(userCode: string): Promise<DevicePairingDecisionResult> {
+    const token = this.session?.access_token;
+    if (!token) throw new Error("Sign in to approve this device.");
+    const res = await fetch("/api/device-auth/approve", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ user_code: userCode.trim().toUpperCase() }),
+    });
+    const data = (await res.json().catch(() => null)) as
+      | (DevicePairingDecisionResult & { error?: string })
+      | null;
+    if (!res.ok || !data) {
+      throw new Error(data?.error || "Unable to approve device pairing code.");
+    }
+    return data;
+  }
+
+  public async denyDevicePair(userCode: string): Promise<DevicePairingDecisionResult> {
+    const token = this.session?.access_token;
+    if (!token) throw new Error("Sign in to deny this device.");
+    const res = await fetch("/api/device-auth/deny", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ user_code: userCode.trim().toUpperCase() }),
+    });
+    const data = (await res.json().catch(() => null)) as
+      | (DevicePairingDecisionResult & { error?: string })
+      | null;
+    if (!res.ok || !data) {
+      throw new Error(data?.error || "Unable to deny device pairing code.");
+    }
+    return data;
   }
 
   private emitEvent(
@@ -666,45 +877,40 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     }
   }
 
-  private async hydrateOAuthHashIfPresent(): Promise<void> {
-    const hash = window.location.hash.replace(/^#/, "");
-    if (!hash.includes("access_token=")) {
+  private async hydratePkceSessionIfPresent(): Promise<void> {
+    if (typeof window === "undefined") return;
+    const pathname = window.location.pathname;
+    const search = window.location.search;
+    if (isDevicePairLocation(pathname, search)) {
       return;
     }
-    const params = new URLSearchParams(hash);
-    const accessToken = params.get("access_token");
-    if (!accessToken) {
+    const params = new URLSearchParams(search);
+    if (!params.has("code") && !params.has("error_description")) {
       return;
     }
-    const refreshToken = params.get("refresh_token") || undefined;
     const env = this.env;
     const gen = this.sessionGeneration;
-    const cfg = this.cfg(env);
-    const userRes = await fetch(`${cfg.url}/auth/v1/user`, {
-      headers: {
-        apikey: cfg.publishableKey,
-        Authorization: `Bearer ${accessToken}`,
-      },
-    });
-    if (this.sessionGeneration !== gen) {
-      return;
-    }
-    if (userRes.ok) {
-      const user = (await userRes.json()) as StoredSession["user"];
-      if (this.sessionGeneration !== gen) {
-        return;
-      }
+    const client = this.getSupabaseClient(env);
+    const { data, error } = await client.auth.getSession();
+    if (this.sessionGeneration !== gen) return;
+    if (!error && data.session?.access_token) {
       this.sessionGeneration += 1;
       this.refreshPromises.clear();
       this.accountTelemetryEnabled = null;
       this.prefillEmail = null;
-      this.session = { access_token: accessToken, refresh_token: refreshToken, user };
-      saveStoredSession(env, this.session);
-      window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}#workspace`);
+      const stored = toStoredSession(data.session);
+      this.session = stored;
+      saveStoredSession(env, stored);
+      const nextUrl = `${window.location.pathname}${window.location.hash || ""}`;
+      try {
+        window.history.replaceState(null, "", nextUrl);
+      } catch {
+        // Ignore history restrictions.
+      }
     }
   }
 
-  /* Single-flight refresh per session generation so concurrent 401s rotate once and retired envs never clobber active state. */
+  /* Single-flight refresh via @supabase/supabase-js per session generation so concurrent 401s rotate once and retired envs never clobber active state. */
   private refreshSessionOnce(
     env: CloudEnvKey,
     gen: number,
@@ -715,27 +921,13 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       return existing;
     }
 
-    const cfg = this.cfg(env);
+    const client = this.getSupabaseClient(env);
     const runRefresh = async (): Promise<StoredSession | null> => {
       try {
-        const res = await fetch(`${cfg.url}/auth/v1/token?grant_type=refresh_token`, {
-          method: "POST",
-          headers: {
-            apikey: cfg.publishableKey,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({ refresh_token: refreshToken }),
+        const { data, error } = await client.auth.refreshSession({
+          refresh_token: refreshToken,
         });
-        if (!res.ok) {
-          if (this.sessionGeneration === gen && this.session?.refresh_token === refreshToken) {
-            this.session = null;
-            this.accountTelemetryEnabled = null;
-            saveStoredSession(env, null);
-          }
-          return null;
-        }
-        const refreshed = (await res.json()) as StoredSession;
-        if (!refreshed?.access_token) {
+        if (error || !data.session?.access_token) {
           if (this.sessionGeneration === gen && this.session?.refresh_token === refreshToken) {
             this.session = null;
             this.accountTelemetryEnabled = null;
@@ -746,6 +938,8 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         if (this.sessionGeneration !== gen) {
           return null;
         }
+        const refreshed = toStoredSession(data.session);
+        if (!refreshed?.access_token) return null;
         const merged: StoredSession = {
           access_token: refreshed.access_token,
           refresh_token: refreshed.refresh_token ?? refreshToken,
@@ -868,6 +1062,8 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     this.refreshPromises.clear();
     this.accountTelemetryEnabled = null;
     this.env = env;
+    this.runtimeConfig = getFallbackRuntimeConfig(env);
+    this.runtimeConfigLoaded = false;
     try {
       window.sessionStorage.setItem(ENV_KEY, env);
     } catch {
@@ -877,52 +1073,71 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   }
 
   public async signInWithPassword(email: string, password: string): Promise<void> {
+    await this.ensureRuntimeConfig();
     const env = this.env;
     const gen = this.sessionGeneration;
-    const cfg = this.cfg(env);
-    const res = await fetch(`${cfg.url}/auth/v1/token?grant_type=password`, {
-      method: "POST",
-      headers: {
-        apikey: cfg.publishableKey,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ email, password }),
-    });
-    const data = (await res.json()) as StoredSession & { error_description?: string; msg?: string };
+    const client = this.getSupabaseClient(env);
+    const { data, error } = await client.auth.signInWithPassword({ email, password });
     if (this.sessionGeneration !== gen) {
       throw new StaleSessionError();
     }
-    if (!res.ok || !data.access_token) {
-      throw new Error(data.error_description || data.msg || "Sign-in failed.");
+    const stored = toStoredSession(data.session);
+    if (error || !stored?.access_token) {
+      throw new Error(error?.message || "Sign-in failed.");
     }
     this.sessionGeneration += 1;
     this.refreshPromises.clear();
     this.accountTelemetryEnabled = null;
     this.prefillEmail = null;
-    this.session = data;
-    saveStoredSession(env, data);
+    this.session = stored;
+    saveStoredSession(env, stored);
   }
 
   public startOAuth(provider: "google" | "github"): void {
-    const host = window.location.hostname.toLowerCase();
-    const envSuffix = host === "hansonhub.dev" ? "" : `?env=${encodeURIComponent(this.env)}`;
-    const redirectTo = `${window.location.origin}/portal/${envSuffix}`;
-    const url = new URL(`${this.cfg().url}/auth/v1/authorize`);
-    url.searchParams.set("provider", provider);
-    const destination = new URL(redirectTo);
+    const hostname = window.location.hostname.toLowerCase();
+    const returnPath = `${window.location.pathname}${window.location.search}`;
+    if (returnPath.includes("/oauth") || returnPath.includes("/pair")) {
+      savePendingAuthReturn(returnPath);
+    }
+    const isProd = isProductionHostname(hostname);
+    const basePath = window.location.pathname.startsWith("/portal") ? "/portal/" : "/";
+    const redirectUrl = new URL(`${window.location.origin}${basePath}`);
+    if (!isProd && this.env !== "prod") {
+      redirectUrl.searchParams.set("env", this.env);
+    }
     const focus = new URLSearchParams(window.location.search).get("focus");
-    if (focus) destination.searchParams.set("focus", focus);
-    url.searchParams.set("redirect_to", destination.href);
-    window.location.assign(url.toString());
+    if (focus) redirectUrl.searchParams.set("focus", focus);
+
+    const client = this.getSupabaseClient(this.env);
+    void client.auth
+      .signInWithOAuth({
+        provider,
+        options: {
+          redirectTo: redirectUrl.toString(),
+          skipBrowserRedirect: true,
+        },
+      })
+      .then(({ data, error }) => {
+        if (!error && data?.url) {
+          window.location.assign(data.url);
+        }
+      });
   }
 
   public async signOut(): Promise<void> {
+    const env = this.env;
     this.sessionGeneration += 1;
     this.refreshPromises.clear();
     this.accountTelemetryEnabled = null;
     this.prefillEmail = null;
     this.session = null;
-    saveStoredSession(this.env, null);
+    saveStoredSession(env, null);
+    try {
+      const client = this.getSupabaseClient(env);
+      await client.auth.signOut({ scope: "local" });
+    } catch {
+      // Local sign-out already cleared stored state.
+    }
   }
 
   private signedOutSnapshot(
@@ -934,7 +1149,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         connected: false,
         mode: "cloud",
         version: typeof __HANSONHUB_VERSION__ === "string" ? __HANSONHUB_VERSION__ : "0.1.0",
-        endpoint: `${CLOUD_ENVIRONMENTS[env].relayUrl}/mcp`,
+        endpoint: `${this.cfg(env).relayUrl}/mcp`,
         paused: false,
         telemetryEnabled: true,
       },
@@ -981,7 +1196,8 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   }
 
   public async loadSnapshot(options?: { force?: boolean }): Promise<PortalSnapshot> {
-    await this.hydrateOAuthHashIfPresent();
+    await this.ensureRuntimeConfig();
+    await this.hydratePkceSessionIfPresent();
     const env = this.env;
     const gen = this.sessionGeneration;
     const nowMs = Date.now();
@@ -1590,10 +1806,11 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     if (newPassword.length < 8) {
       throw new Error("Password must be at least 8 characters.");
     }
-    await this.supa("/auth/v1/user", {
-      method: "PUT",
-      body: JSON.stringify({ password: newPassword }),
-    });
+    const client = this.getSupabaseClient(this.env);
+    const { error } = await client.auth.updateUser({ password: newPassword });
+    if (error) {
+      throw new Error(error.message || "Could not update password.");
+    }
   }
 
   public async joinWaitlist(planTier: "cloud" | "team", note?: string): Promise<void> {

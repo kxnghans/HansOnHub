@@ -1,4 +1,9 @@
 import {
+  MIN_COMPATIBLE_PROTOCOL_VERSION,
+  PROTOCOL_VERSION_HEADER,
+} from "@hansonhub/contracts/protocol-version";
+import { callSupabaseRpc, resolveSupabaseConfig, type RelayFetchFn } from "./oauth";
+import {
   RELAY_INTERNAL_TIER_HEADER,
   RELAY_CATALOG_CAPABILITY_HEADER,
   RELAY_CATALOG_NOTIFY_SSE,
@@ -21,14 +26,22 @@ import {
   normalizeRelayTier,
   parseRelayFrame,
   readBoundedBodyBytes,
+  sha256Hex,
   type RelayMcpMethod,
   type RelayMcpRequestFrame,
   type RelayMcpResponseFrame,
+  type RelayTakeoverAction,
   type RelayTakeoverRequestFrame,
   type RelayTakeoverResponseFrame,
   type RelayTier,
   type RelayTierLimits,
 } from "./protocol";
+
+/** Header carrying negotiated comma-separated protocol capabilities across Worker <-> DO. */
+export const RELAY_PROTOCOL_CAPABILITIES_HEADER = "x-hansonhub-protocol-capabilities";
+
+/** Header exposing the correlation requestId on relay error responses. */
+export const RELAY_REQUEST_ID_HEADER = "x-hansonhub-request-id";
 
 /**
  * Minimal typed interfaces for the Cloudflare Workers Durable Object runtime and
@@ -60,6 +73,9 @@ export interface RelayDurableObjectNamespace {
 export interface RelayWorkerEnv {
   NODE_RELAY: RelayDurableObjectNamespace;
   SUPABASE_URL?: string;
+  /** Preferred Supabase server secret key (`sb_secret_*`). */
+  SUPABASE_SECRET_KEY?: string;
+  /** Backwards-compatible legacy Supabase service role key. */
   SUPABASE_SERVICE_ROLE_KEY?: string;
   RELAY_AUTH_SECRET?: string;
   RELAY_ALLOWED_NODE_ID?: string;
@@ -67,19 +83,48 @@ export interface RelayWorkerEnv {
   RELAY_CATALOG_NOTIFICATIONS?: string;
 }
 
+/** Alias used by Hono bindings (`new Hono<{ Bindings: RelayEnv }>()`). */
+export type RelayEnv = RelayWorkerEnv;
+
 export interface RelayWebSocketPair {
   readonly 0: RelayDurableSocket;
   readonly 1: RelayDurableSocket;
 }
 
+/** Ephemeral per-socket metadata persisted solely via WebSocket Hibernation attachment. */
+export interface RelaySocketAttachment {
+  readonly tier: RelayTier;
+  readonly connectionGeneration: number;
+  readonly catalogListen?: boolean;
+  readonly protocolVersion?: number;
+  readonly capabilities?: readonly string[];
+}
+
+export type DoTokenVerifyResult =
+  | { readonly ok: true; readonly relayTier: RelayTier; readonly cached: boolean }
+  | { readonly ok: false; readonly status: 401; readonly code: "UNAUTHORIZED"; readonly message: string }
+  | {
+      readonly ok: false;
+      readonly status: 503;
+      readonly code: "RELAY_AUTH_UNAVAILABLE" | "RELAY_MISCONFIGURED";
+      readonly message: string;
+    };
+
 export interface NodeRelayDODeps {
   createWebSocketPair?: () => RelayWebSocketPair;
-  createUpgradeResponse?: (clientSocket: RelayDurableSocket) => Response;
+  createUpgradeResponse?: (
+    clientSocket: RelayDurableSocket,
+    extraHeaders?: Record<string, string>
+  ) => Response;
   requestTimeoutMs?: number;
   maxInFlightForwards?: number;
   maxRequestsPerMinute?: number;
   maxBodyBytes?: number;
   rateLimitWindowMs?: number;
+  authCacheTtlMs?: number;
+  authCacheMaxEntries?: number;
+  supabaseAuthTimeoutMs?: number;
+  fetchImpl?: RelayFetchFn;
   now?: () => number;
 }
 
@@ -89,6 +134,10 @@ interface CloudflareUpgradeResponseInit extends ResponseInit {
 
 interface PendingRelayRequest {
   socket: RelayDurableSocket;
+  requestId: string;
+  deadlineMs: number;
+  isMutating: boolean;
+  connectionGeneration: number;
   resolve: (frame: RelayMcpResponseFrame) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -96,20 +145,90 @@ interface PendingRelayRequest {
 
 interface PendingTakeoverRequest {
   socket: RelayDurableSocket;
+  requestId: string;
+  deadlineMs: number;
+  isMutating: boolean;
+  connectionGeneration: number;
   resolve: (frame: RelayTakeoverResponseFrame) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
 }
 
+interface CachedDoNodeToken {
+  readonly relayTier: RelayTier;
+  readonly expiresAtMs: number;
+}
+
+/** Outbound MCP request wire frame augmented with non-breaking delivery metadata. */
+interface TaggedRelayMcpRequestFrame extends RelayMcpRequestFrame {
+  requestId: string;
+  deadlineMs: number;
+  connectionGeneration: number;
+}
+
+/** Outbound takeover request wire frame augmented with non-breaking delivery metadata. */
+interface TaggedRelayTakeoverRequestFrame extends RelayTakeoverRequestFrame {
+  requestId: string;
+  deadlineMs: number;
+  connectionGeneration: number;
+}
+
 const MAX_INBOUND_WS_FRAME_CHARS = RELAY_MAX_BASE64_CHARS + 64 * 1024;
 const WEBSOCKET_OPEN_READY_STATE = 1;
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 60_000;
+const DEFAULT_DO_AUTH_CACHE_TTL_MS = 60_000;
+const DEFAULT_DO_AUTH_CACHE_MAX_ENTRIES = 500;
+const DEFAULT_SUPABASE_AUTH_TIMEOUT_MS = 4_000;
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 
+const NON_MUTATING_JSONRPC_METHODS = new Set([
+  "initialize",
+  "notifications/initialized",
+  "ping",
+  "tools/list",
+  "resources/list",
+  "resources/templates/list",
+  "prompts/list",
+]);
+
+const NON_MUTATING_TAKEOVER_ACTIONS = new Set<RelayTakeoverAction>([
+  "frame",
+  "review_screenshot",
+  "challenges_list",
+]);
+
+const READ_ONLY_TOOL_NAME_PATTERN =
+  /^(?:health|status|list|get|read|inspect|observe|snapshot|screenshot|find|query)(?:[_-]|$)/i;
+const MUTATING_TOOL_NAME_PATTERN =
+  /(?:^|[_-])(?:interact|click|type|fill|submit|write|delete|remove|update|create|navigate|exec|eval|evaluate|run|approve|reject|respond|cancel|autofill|login|upload|press|select|toggle|scroll|drag|send|post|patch|put|set|vault|setup)(?:[_-]|$)/i;
+
 class GatewayTimeoutError extends Error {
-  constructor() {
+  public readonly requestId: string;
+
+  constructor(requestId: string) {
     super("Local HansOnHub node did not respond within the relay timeout");
     this.name = "GatewayTimeoutError";
+    this.requestId = requestId;
+  }
+}
+
+class UnknownOutcomeError extends Error {
+  public readonly requestId: string;
+
+  constructor(requestId: string, message: string) {
+    super(message);
+    this.name = "UnknownOutcomeError";
+    this.requestId = requestId;
+  }
+}
+
+class NodeOfflineError extends Error {
+  public readonly requestId: string;
+
+  constructor(requestId: string, message: string) {
+    super(message);
+    this.name = "NodeOfflineError";
+    this.requestId = requestId;
   }
 }
 
@@ -130,41 +249,150 @@ function defaultCreateWebSocketPair(): RelayWebSocketPair {
   return new ctor();
 }
 
-function defaultCreateUpgradeResponse(clientSocket: RelayDurableSocket): Response {
+function defaultCreateUpgradeResponse(
+  clientSocket: RelayDurableSocket,
+  extraHeaders?: Record<string, string>
+): Response {
   const init: CloudflareUpgradeResponseInit = {
     status: 101,
     webSocket: clientSocket,
+    ...(extraHeaders ? { headers: extraHeaders } : {}),
   };
   return new Response(null, init as ResponseInit);
+}
+
+function parseCapabilitiesHeader(rawHeader: string | null): string[] {
+  if (!rawHeader) return [];
+  const caps = new Set<string>();
+  for (const part of rawHeader.split(",")) {
+    const trimmed = part.trim();
+    if (trimmed.length > 0 && trimmed.length <= 64) {
+      caps.add(trimmed);
+    }
+  }
+  return [...caps].sort();
+}
+
+function isMutatingJsonRpcMessage(message: unknown): boolean {
+  if (typeof message !== "object" || message === null || Array.isArray(message)) {
+    return true;
+  }
+  const record = message as Record<string, unknown>;
+  const method = typeof record.method === "string" ? record.method.trim() : "";
+  if (method.length === 0) {
+    return true;
+  }
+  if (NON_MUTATING_JSONRPC_METHODS.has(method)) {
+    return false;
+  }
+  if (method === "tools/call") {
+    const params =
+      typeof record.params === "object" && record.params !== null && !Array.isArray(record.params)
+        ? (record.params as Record<string, unknown>)
+        : null;
+    const toolName = typeof params?.name === "string" ? params.name.trim() : "";
+    if (
+      toolName.length > 0 &&
+      READ_ONLY_TOOL_NAME_PATTERN.test(toolName) &&
+      !MUTATING_TOOL_NAME_PATTERN.test(toolName)
+    ) {
+      return false;
+    }
+    return true;
+  }
+  // Fail safe: unknown methods are treated as potentially mutating so callers do not blindly replay.
+  return true;
+}
+
+/**
+ * Classify whether an MCP HTTP request may mutate remote browser/session state.
+ * Unknown or unparseable POST payloads conservatively classify as mutating.
+ */
+export function classifyMcpRequestMutability(
+  method: RelayMcpMethod,
+  bodyBytes: Uint8Array | null
+): boolean {
+  if (method === "GET") {
+    return false;
+  }
+  if (method === "DELETE") {
+    return true;
+  }
+  if (!bodyBytes || bodyBytes.byteLength === 0) {
+    return true;
+  }
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(bodyBytes));
+    if (Array.isArray(parsed)) {
+      return parsed.length === 0 || parsed.some((entry) => isMutatingJsonRpcMessage(entry));
+    }
+    return isMutatingJsonRpcMessage(parsed);
+  } catch {
+    return true;
+  }
+}
+
+function parseVerifyNodeTokenPayload(
+  payload: unknown
+): { authorized: boolean; relayTier: RelayTier } | null {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    return null;
+  }
+  const record = payload as Record<string, unknown>;
+  if (typeof record.authorized !== "boolean") {
+    return null;
+  }
+  return {
+    authorized: record.authorized,
+    relayTier: normalizeRelayTier(record.relay_tier),
+  };
 }
 
 /**
  * Per-node zero-retention Durable Object using Cloudflare WebSocket Hibernation.
  * Enforces pure in-memory tier-aware fair-use quotas (sliding 60s request window,
- * concurrency cap, and payload size cap) without ever writing to `ctx.storage` or
- * logging tokens, cookies, request bodies, or page payloads.
+ * concurrency cap, and payload size cap), monotonic connection generations with
+ * stale-socket rejection, non-replayable `UNKNOWN_OUTCOME` semantics for mid-flight
+ * mutating disconnects, and bounded positive-only DO token verification caching
+ * without ever writing to `ctx.storage` or logging tokens, cookies, or payloads.
  */
 export class NodeRelayDO {
   private readonly ctx: RelayDurableObjectState;
+  private readonly env: RelayWorkerEnv;
   private readonly createWebSocketPair: () => RelayWebSocketPair;
-  private readonly createUpgradeResponse: (clientSocket: RelayDurableSocket) => Response;
+  private readonly createUpgradeResponse: (
+    clientSocket: RelayDurableSocket,
+    extraHeaders?: Record<string, string>
+  ) => Response;
   private readonly requestTimeoutMs: number;
   private readonly overrideMaxInFlight: number | undefined;
   private readonly overrideMaxRequestsPerMinute: number | undefined;
   private readonly overrideMaxBodyBytes: number | undefined;
   private readonly rateLimitWindowMs: number;
+  private readonly authCacheTtlMs: number;
+  private readonly authCacheMaxEntries: number;
+  private readonly supabaseAuthTimeoutMs: number;
+  private readonly fetchImpl: RelayFetchFn | undefined;
   private readonly now: () => number;
   private readonly pending = new Map<string, PendingRelayRequest>();
   private readonly pendingTakeover = new Map<string, PendingTakeoverRequest>();
   private readonly closingSockets = new WeakSet<RelayDurableSocket>();
   private readonly socketTiers = new WeakMap<RelayDurableSocket, RelayTier>();
+  private readonly socketGenerations = new WeakMap<RelayDurableSocket, number>();
+  private readonly socketProtocols = new WeakMap<
+    RelayDurableSocket,
+    { protocolVersion: number; capabilities: readonly string[] }
+  >();
   private readonly catalogSockets = new WeakSet<RelayDurableSocket>();
+  private readonly tokenCache = new Map<string, CachedDoNodeToken>();
+  private currentGeneration = 0;
   private catalogWaiters = 0;
   private readonly requestTimestamps: number[] = [];
   private inFlightForwards = 0;
 
-  constructor(ctx: RelayDurableObjectState, _env: RelayWorkerEnv, deps?: NodeRelayDODeps) {
+  constructor(ctx: RelayDurableObjectState, env: RelayWorkerEnv, deps?: NodeRelayDODeps) {
     this.ctx = ctx;
+    this.env = env;
     this.createWebSocketPair = deps?.createWebSocketPair ?? defaultCreateWebSocketPair;
     this.createUpgradeResponse = deps?.createUpgradeResponse ?? defaultCreateUpgradeResponse;
     this.requestTimeoutMs = deps?.requestTimeoutMs ?? RELAY_REQUEST_TIMEOUT_MS;
@@ -175,7 +403,119 @@ export class NodeRelayDO {
     this.overrideMaxBodyBytes =
       deps?.maxBodyBytes !== undefined ? Math.max(1, deps.maxBodyBytes) : undefined;
     this.rateLimitWindowMs = Math.max(1, deps?.rateLimitWindowMs ?? DEFAULT_RATE_LIMIT_WINDOW_MS);
+    this.authCacheTtlMs = Math.max(1, deps?.authCacheTtlMs ?? DEFAULT_DO_AUTH_CACHE_TTL_MS);
+    this.authCacheMaxEntries = Math.max(
+      1,
+      deps?.authCacheMaxEntries ?? DEFAULT_DO_AUTH_CACHE_MAX_ENTRIES
+    );
+    this.supabaseAuthTimeoutMs = Math.max(
+      1,
+      deps?.supabaseAuthTimeoutMs ?? DEFAULT_SUPABASE_AUTH_TIMEOUT_MS
+    );
+    this.fetchImpl = deps?.fetchImpl;
     this.now = deps?.now ?? Date.now;
+  }
+
+  /**
+   * Verify a per-node daemon token using a bounded 60s positive-only in-memory cache.
+   * Negative matches and revocations immediately evict any cached entry; Supabase errors
+   * always fail closed with `503 RELAY_AUTH_UNAVAILABLE`.
+   * Zero-retention: only SHA-256 hex digests are held in memory, never raw tokens.
+   */
+  public async verifyNodeToken(
+    nodeId: string,
+    providedToken: string,
+    options?: { forceRefresh?: boolean }
+  ): Promise<DoTokenVerifyResult> {
+    const trimmed = providedToken.trim();
+    if (trimmed.length === 0) {
+      return {
+        ok: false,
+        status: 401,
+        code: "UNAUTHORIZED",
+        message: "Valid relay authentication secret required",
+      };
+    }
+
+    const supabase = resolveSupabaseConfig(this.env);
+    if (!supabase.ok) {
+      return {
+        ok: false,
+        status: 503,
+        code: "RELAY_MISCONFIGURED",
+        message: supabase.message,
+      };
+    }
+
+    const tokenHash = await sha256Hex(trimmed);
+    const cacheKey = `${nodeId}:${tokenHash}`;
+    const nowMs = this.now();
+
+    if (!options?.forceRefresh) {
+      const cached = this.getCachedToken(cacheKey, nowMs);
+      if (cached) {
+        return { ok: true, relayTier: cached.relayTier, cached: true };
+      }
+    }
+
+    const rpcResult = await callSupabaseRpc(
+      supabase.origin,
+      supabase.serviceRoleKey,
+      "verify_node_relay_token",
+      {
+        p_node_id: nodeId,
+        p_token_hash: tokenHash,
+      },
+      this.supabaseAuthTimeoutMs,
+      this.fetchImpl
+    );
+
+    if (!rpcResult.ok) {
+      // Fail closed on Supabase outage/timeout without serving stale cached authorization.
+      return {
+        ok: false,
+        status: 503,
+        code: "RELAY_AUTH_UNAVAILABLE",
+        message:
+          rpcResult.reason === "network_error"
+            ? "Relay credential verification timed out or failed"
+            : "Unable to verify node relay credentials",
+      };
+    }
+
+    const parsed = parseVerifyNodeTokenPayload(rpcResult.payload);
+    if (!parsed) {
+      return {
+        ok: false,
+        status: 503,
+        code: "RELAY_AUTH_UNAVAILABLE",
+        message: "Invalid response from relay credential verifier",
+      };
+    }
+
+    if (!parsed.authorized) {
+      // Immediately evict any previously cached positive entry upon revocation/failure.
+      this.tokenCache.delete(cacheKey);
+      return {
+        ok: false,
+        status: 401,
+        code: "UNAUTHORIZED",
+        message: "Valid relay authentication secret required",
+      };
+    }
+
+    this.setCachedToken(cacheKey, parsed.relayTier, this.now());
+    return { ok: true, relayTier: parsed.relayTier, cached: false };
+  }
+
+  /** Evict a cached positive token verification entry by SHA-256 hash. */
+  public evictCachedToken(nodeId: string, tokenHash: string): void {
+    this.tokenCache.delete(`${nodeId}:${tokenHash}`);
+  }
+
+  /** Clear the in-memory DO token verification cache. */
+  public clearTokenCache(): void {
+    this.tokenCache.clear();
   }
 
   public async fetch(request: Request): Promise<Response> {
@@ -202,7 +542,20 @@ export class NodeRelayDO {
         );
       }
       const liveSockets = this.getLiveDaemonSockets();
-      return jsonSecurityResponse({ online: liveSockets.length > 0, sockets: liveSockets.length }, 200);
+      const activeSocket = liveSockets[liveSockets.length - 1];
+      const extraHeaders: Record<string, string> = {};
+      if (activeSocket) {
+        const protocol = this.getSocketProtocolInfo(activeSocket);
+        extraHeaders[PROTOCOL_VERSION_HEADER] = String(protocol.protocolVersion);
+        if (protocol.capabilities.length > 0) {
+          extraHeaders[RELAY_PROTOCOL_CAPABILITIES_HEADER] = protocol.capabilities.join(",");
+        }
+      }
+      return jsonSecurityResponse(
+        { online: liveSockets.length > 0, sockets: liveSockets.length },
+        200,
+        extraHeaders
+      );
     }
 
     if (url.pathname === "/mcp") {
@@ -232,12 +585,26 @@ export class NodeRelayDO {
 
   /**
    * Handle inbound WebSocket messages from the hibernatable local daemon socket.
-   * Replies to keepalive pings and resolves matching in-flight MCP request promises.
+   * Rejects frames from superseded/stale connection generations (`STALE_CONNECTION`),
+   * replies to keepalive pings, and resolves matching in-flight MCP/takeover requests.
    */
   public webSocketMessage(ws: RelayDurableSocket, message: string | ArrayBuffer): void {
     const raw =
       typeof message === "string" ? message : new TextDecoder().decode(new Uint8Array(message));
     if (raw.length > MAX_INBOUND_WS_FRAME_CHARS) {
+      return;
+    }
+
+    const activeGeneration = this.getActiveGeneration();
+    const socketGeneration = this.getSocketGeneration(ws);
+    const liveSockets = this.getLiveDaemonSockets();
+    const isStale =
+      this.closingSockets.has(ws) ||
+      (activeGeneration > 0 && socketGeneration < activeGeneration) ||
+      (liveSockets.length > 0 && !liveSockets.includes(ws));
+
+    if (isStale) {
+      this.rejectStaleSocketFrame(ws, activeGeneration);
       return;
     }
 
@@ -261,7 +628,14 @@ export class NodeRelayDO {
 
     if (frame.type === "mcp_response") {
       const pendingEntry = this.pending.get(frame.id);
-      if (!pendingEntry || pendingEntry.socket !== ws) {
+      if (
+        !pendingEntry ||
+        pendingEntry.socket !== ws ||
+        pendingEntry.connectionGeneration !== socketGeneration
+      ) {
+        return;
+      }
+      if (this.now() > pendingEntry.deadlineMs) {
         return;
       }
       clearTimeout(pendingEntry.timer);
@@ -272,7 +646,14 @@ export class NodeRelayDO {
 
     if (frame.type === "takeover_response") {
       const pendingEntry = this.pendingTakeover.get(frame.id);
-      if (!pendingEntry || pendingEntry.socket !== ws) {
+      if (
+        !pendingEntry ||
+        pendingEntry.socket !== ws ||
+        pendingEntry.connectionGeneration !== socketGeneration
+      ) {
+        return;
+      }
+      if (this.now() > pendingEntry.deadlineMs) {
         return;
       }
       clearTimeout(pendingEntry.timer);
@@ -306,6 +687,54 @@ export class NodeRelayDO {
     this.failPendingForSocket(ws, "Local HansOnHub node socket error mid-request");
   }
 
+  private getCachedToken(cacheKey: string, nowMs: number): CachedDoNodeToken | null {
+    const entry = this.tokenCache.get(cacheKey);
+    if (!entry) {
+      return null;
+    }
+    if (entry.expiresAtMs <= nowMs) {
+      this.tokenCache.delete(cacheKey);
+      return null;
+    }
+    return entry;
+  }
+
+  private setCachedToken(cacheKey: string, relayTier: RelayTier, nowMs: number): void {
+    for (const [key, entry] of this.tokenCache.entries()) {
+      if (entry.expiresAtMs <= nowMs) {
+        this.tokenCache.delete(key);
+      }
+    }
+    while (this.tokenCache.size >= this.authCacheMaxEntries) {
+      const oldestKey = this.tokenCache.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      this.tokenCache.delete(oldestKey);
+    }
+    this.tokenCache.set(cacheKey, {
+      relayTier,
+      expiresAtMs: nowMs + this.authCacheTtlMs,
+    });
+  }
+
+  private rejectStaleSocketFrame(ws: RelayDurableSocket, activeGeneration: number): void {
+    if (!this.closingSockets.has(ws) && (ws.readyState === undefined || ws.readyState === WEBSOCKET_OPEN_READY_STATE)) {
+      try {
+        ws.send(
+          JSON.stringify({
+            type: "error",
+            code: "STALE_CONNECTION",
+            message: "Connection superseded by a newer daemon generation",
+            connectionGeneration: activeGeneration,
+          })
+        );
+      } catch {
+        // Ignore send errors on terminated stale sockets.
+      }
+    }
+  }
+
   private getLiveDaemonSockets(): RelayDurableSocket[] {
     return this.ctx.getWebSockets().filter((ws) => {
       if (this.closingSockets.has(ws)) {
@@ -313,6 +742,76 @@ export class NodeRelayDO {
       }
       return ws.readyState === undefined || ws.readyState === WEBSOCKET_OPEN_READY_STATE;
     });
+  }
+
+  private readAttachment(ws: RelayDurableSocket): Record<string, unknown> | null {
+    let attachment: unknown;
+    try {
+      attachment = ws.deserializeAttachment?.();
+    } catch {
+      return null;
+    }
+    if (typeof attachment !== "object" || attachment === null || Array.isArray(attachment)) {
+      return null;
+    }
+    return attachment as Record<string, unknown>;
+  }
+
+  /**
+   * Rehydrate the socket's monotonic connection generation from the WeakMap or
+   * WebSocket Hibernation attachment so generations survive DO wakeups.
+   */
+  private getSocketGeneration(daemonSocket: RelayDurableSocket): number {
+    const cached = this.socketGenerations.get(daemonSocket);
+    if (cached !== undefined) {
+      return cached;
+    }
+
+    const attachment = this.readAttachment(daemonSocket);
+    const rawGen = attachment?.connectionGeneration;
+    if (typeof rawGen === "number" && Number.isInteger(rawGen) && rawGen > 0) {
+      this.socketGenerations.set(daemonSocket, rawGen);
+      if (rawGen > this.currentGeneration) {
+        this.currentGeneration = rawGen;
+      }
+      return rawGen;
+    }
+
+    return 0;
+  }
+
+  private getActiveGeneration(): number {
+    let highest = this.currentGeneration;
+    for (const ws of this.getLiveDaemonSockets()) {
+      const gen = this.getSocketGeneration(ws);
+      if (gen > highest) {
+        highest = gen;
+      }
+    }
+    this.currentGeneration = highest;
+    return highest;
+  }
+
+  private getSocketProtocolInfo(daemonSocket: RelayDurableSocket): {
+    protocolVersion: number;
+    capabilities: readonly string[];
+  } {
+    const cached = this.socketProtocols.get(daemonSocket);
+    if (cached) {
+      return cached;
+    }
+    const attachment = this.readAttachment(daemonSocket);
+    const rawVersion = attachment?.protocolVersion;
+    const protocolVersion =
+      typeof rawVersion === "number" && Number.isInteger(rawVersion) && rawVersion > 0
+        ? rawVersion
+        : MIN_COMPATIBLE_PROTOCOL_VERSION;
+    const capabilities = Array.isArray(attachment?.capabilities)
+      ? attachment.capabilities.filter((cap): cap is string => typeof cap === "string")
+      : [];
+    const info = { protocolVersion, capabilities };
+    this.socketProtocols.set(daemonSocket, info);
+    return info;
   }
 
   /**
@@ -326,15 +825,9 @@ export class NodeRelayDO {
       return cached;
     }
 
-    let attachment: unknown;
-    try {
-      attachment = daemonSocket.deserializeAttachment?.();
-    } catch {
-      return "free";
-    }
-
-    if (typeof attachment === "object" && attachment !== null && "tier" in attachment) {
-      const restored = normalizeRelayTier((attachment as { tier?: unknown }).tier);
+    const attachment = this.readAttachment(daemonSocket);
+    if (attachment && "tier" in attachment) {
+      const restored = normalizeRelayTier(attachment.tier);
       this.socketTiers.set(daemonSocket, restored);
       return restored;
     }
@@ -385,9 +878,32 @@ export class NodeRelayDO {
     }
 
     const tier = normalizeRelayTier(request.headers.get(RELAY_INTERNAL_TIER_HEADER));
+    const rawProtocolVersion = request.headers.get(PROTOCOL_VERSION_HEADER)?.trim() ?? "";
+    const protocolVersion =
+      /^\d+$/.test(rawProtocolVersion) && Number(rawProtocolVersion) > 0
+        ? Number(rawProtocolVersion)
+        : MIN_COMPATIBLE_PROTOCOL_VERSION;
+    const capabilities = parseCapabilitiesHeader(
+      request.headers.get(RELAY_PROTOCOL_CAPABILITIES_HEADER)
+    );
+    const catalogListen =
+      request.headers.get(RELAY_CATALOG_CAPABILITY_HEADER) === "1" ||
+      capabilities.includes("catalog_listen");
+
+    // Advance generation strictly past any active/hibernated socket generation.
+    const existingSockets = this.ctx.getWebSockets();
+    let highestGeneration = this.getActiveGeneration();
+    for (const existing of existingSockets) {
+      const gen = this.getSocketGeneration(existing);
+      if (gen > highestGeneration) {
+        highestGeneration = gen;
+      }
+    }
+    const nextGeneration = highestGeneration + 1;
+    this.currentGeneration = nextGeneration;
 
     // Close any superseded daemon connection cleanly before registering the new tunnel.
-    for (const existing of this.ctx.getWebSockets()) {
+    for (const existing of existingSockets) {
       this.closingSockets.add(existing);
       this.failPendingForSocket(existing, "Local HansOnHub node connection replaced");
       try {
@@ -401,18 +917,33 @@ export class NodeRelayDO {
     const clientSocket = pair[0];
     const serverSocket = pair[1];
     this.socketTiers.set(serverSocket, tier);
-    const catalogListen = request.headers.get(RELAY_CATALOG_CAPABILITY_HEADER) === "1";
+    this.socketGenerations.set(serverSocket, nextGeneration);
+    this.socketProtocols.set(serverSocket, { protocolVersion, capabilities });
     if (catalogListen) this.catalogSockets.add(serverSocket);
     this.ctx.acceptWebSocket(serverSocket);
-    // Persist the verified tier in Cloudflare's ephemeral per-socket hibernation attachment
-    // so Pro/Cloud/Team limits survive Durable Object wakeups without writing to ctx.storage.
+
+    // Persist verified tier, generation, and negotiated protocol metadata in Cloudflare's
+    // ephemeral per-socket hibernation attachment without writing to ctx.storage.
+    const attachment: RelaySocketAttachment = {
+      tier,
+      connectionGeneration: nextGeneration,
+      ...(catalogListen ? { catalogListen: true } : {}),
+      ...(rawProtocolVersion.length > 0 ? { protocolVersion } : {}),
+      ...(capabilities.length > 0 ? { capabilities } : {}),
+    };
     try {
-      serverSocket.serializeAttachment?.(catalogListen ? { tier, catalogListen } : { tier });
+      serverSocket.serializeAttachment?.(attachment);
     } catch {
-      // Fall back to in-memory socketTiers when running on a mock socket without attachment support.
+      // Fall back to in-memory maps when running on a mock socket without attachment support.
     }
 
-    return this.createUpgradeResponse(clientSocket);
+    const upgradeHeaders: Record<string, string> = {
+      [PROTOCOL_VERSION_HEADER]: String(protocolVersion),
+    };
+    if (capabilities.length > 0) {
+      upgradeHeaders[RELAY_PROTOCOL_CAPABILITIES_HEADER] = capabilities.join(",");
+    }
+    return this.createUpgradeResponse(clientSocket, upgradeHeaders);
   }
 
   private async handleMcpForward(request: Request, method: RelayMcpMethod): Promise<Response> {
@@ -443,17 +974,21 @@ export class NodeRelayDO {
 
     if (method === "GET") {
       let supportsCatalog = this.catalogSockets.has(daemonSocket);
-      try {
-        const attachment = daemonSocket.deserializeAttachment?.() as { catalogListen?: boolean } | undefined;
-        supportsCatalog ||= attachment?.catalogListen === true;
-      } catch {
-        // The current instance still knows its accepted sockets.
-      }
+      const attachment = this.readAttachment(daemonSocket);
+      supportsCatalog ||= attachment?.catalogListen === true;
       if (!supportsCatalog) {
-        return jsonSecurityResponse({ error: { code: "METHOD_NOT_ALLOWED", message: "Node does not support catalog notifications" } }, 405, { Allow: "POST, DELETE" });
+        return jsonSecurityResponse(
+          { error: { code: "METHOD_NOT_ALLOWED", message: "Node does not support catalog notifications" } },
+          405,
+          { Allow: "POST, DELETE" }
+        );
       }
       if (this.catalogWaiters >= Math.min(2, limits.maxInFlight)) {
-        return jsonSecurityResponse({ error: { code: "RELAY_BUSY", message: "Catalog listener capacity reached" } }, 429, { "Retry-After": "2" });
+        return jsonSecurityResponse(
+          { error: { code: "RELAY_BUSY", message: "Catalog listener capacity reached" } },
+          429,
+          { "Retry-After": "2" }
+        );
       }
       this.requestTimestamps.push(nowMs);
       this.catalogWaiters += 1;
@@ -489,10 +1024,11 @@ export class NodeRelayDO {
     maxBodyBytes: number
   ): Promise<Response> {
     const startedAt = this.now();
+    let bodyBytes: Uint8Array<ArrayBuffer> | null = null;
     let bodyBase64: string | null = null;
     if (method === "POST") {
       try {
-        const bodyBytes = await readBoundedBodyBytes(request, maxBodyBytes, this.requestTimeoutMs);
+        bodyBytes = await readBoundedBodyBytes(request, maxBodyBytes, this.requestTimeoutMs);
         bodyBase64 = bodyBytes.byteLength > 0 ? encodeBytesToBase64(bodyBytes, maxBodyBytes) : null;
       } catch (err) {
         if (err instanceof RelayPayloadTooLargeError) {
@@ -525,26 +1061,37 @@ export class NodeRelayDO {
       }
     }
 
-    const correlationId = crypto.randomUUID();
-    const requestFrame: RelayMcpRequestFrame = {
+    const requestId = crypto.randomUUID();
+    const isMutating = classifyMcpRequestMutability(method, bodyBytes);
+    const connectionGeneration = this.getSocketGeneration(daemonSocket);
+    const remainingTimeoutMs = Math.max(1, this.requestTimeoutMs - (this.now() - startedAt));
+    const deadlineMs = this.now() + remainingTimeoutMs;
+
+    const requestFrame: TaggedRelayMcpRequestFrame = {
       type: "mcp_request",
-      id: correlationId,
+      id: requestId,
+      requestId,
+      deadlineMs,
+      connectionGeneration,
       method,
       headers: filterRequestHeaders(request.headers),
       bodyBase64,
     };
 
-    const remainingTimeoutMs = Math.max(1, this.requestTimeoutMs - (this.now() - startedAt));
     try {
       const responseFrame = await this.sendAndAwaitResponse(
         daemonSocket,
         requestFrame,
-        remainingTimeoutMs
+        remainingTimeoutMs,
+        { requestId, deadlineMs, isMutating, connectionGeneration }
       );
       if (method === "GET" && responseFrame.status === 200) {
         const sse = new TextDecoder().decode(decodeBase64ToBytes(responseFrame.bodyBase64, 256));
         if (sse !== RELAY_CATALOG_NOTIFY_SSE && sse !== RELAY_CATALOG_IDLE_SSE) {
-          return jsonSecurityResponse({ error: { code: "BAD_GATEWAY", message: "Invalid catalog notification" } }, 502);
+          return jsonSecurityResponse(
+            { error: { code: "BAD_GATEWAY", message: "Invalid catalog notification" } },
+            502
+          );
         }
         const headers = new Headers({ "Content-Type": "text/event-stream" });
         applySecurityHeaders(headers);
@@ -554,9 +1101,13 @@ export class NodeRelayDO {
       }
       if (method === "GET") {
         const status = [400, 401, 403, 404, 405, 429, 503].includes(responseFrame.status)
-          ? responseFrame.status : 502;
-        return jsonSecurityResponse({ error: { code: "CATALOG_LISTENER_REJECTED", message: "Catalog listener unavailable for this request" } }, status,
-          status === 405 ? { Allow: "POST, DELETE" } : undefined);
+          ? responseFrame.status
+          : 502;
+        return jsonSecurityResponse(
+          { error: { code: "CATALOG_LISTENER_REJECTED", message: "Catalog listener unavailable for this request" } },
+          status,
+          status === 405 ? { Allow: "POST, DELETE" } : undefined
+        );
       }
       const decodedBody = decodeBase64ToBytes(responseFrame.bodyBase64, maxBodyBytes);
       const responseHeaders = new Headers(filterResponseHeaders(responseFrame.headers));
@@ -573,8 +1124,37 @@ export class NodeRelayDO {
     } catch (err) {
       if (err instanceof GatewayTimeoutError) {
         return jsonSecurityResponse(
-          { error: { code: "GATEWAY_TIMEOUT", message: err.message } },
-          504
+          { error: { code: "GATEWAY_TIMEOUT", message: err.message, requestId: err.requestId } },
+          504,
+          { [RELAY_REQUEST_ID_HEADER]: err.requestId }
+        );
+      }
+      if (err instanceof UnknownOutcomeError) {
+        return jsonSecurityResponse(
+          {
+            error: {
+              code: "UNKNOWN_OUTCOME",
+              message: err.message,
+              requestId: err.requestId,
+              retryable: false,
+            },
+          },
+          502,
+          { [RELAY_REQUEST_ID_HEADER]: err.requestId }
+        );
+      }
+      if (err instanceof NodeOfflineError) {
+        return jsonSecurityResponse(
+          {
+            error: {
+              code: "NODE_OFFLINE",
+              message: err.message,
+              requestId: err.requestId,
+              retryable: true,
+            },
+          },
+          503,
+          { [RELAY_REQUEST_ID_HEADER]: err.requestId }
         );
       }
       if (err instanceof RelayPayloadTooLargeError || err instanceof RelayProtocolError) {
@@ -598,23 +1178,38 @@ export class NodeRelayDO {
 
   private sendAndAwaitResponse(
     socket: RelayDurableSocket,
-    frame: RelayMcpRequestFrame,
-    timeoutMs: number
+    frame: TaggedRelayMcpRequestFrame,
+    timeoutMs: number,
+    meta: { requestId: string; deadlineMs: number; isMutating: boolean; connectionGeneration: number }
   ): Promise<RelayMcpResponseFrame> {
     return new Promise<RelayMcpResponseFrame>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(frame.id);
-        reject(new GatewayTimeoutError());
+        reject(new GatewayTimeoutError(meta.requestId));
       }, timeoutMs);
 
-      this.pending.set(frame.id, { socket, resolve, reject, timer });
+      this.pending.set(frame.id, {
+        socket,
+        requestId: meta.requestId,
+        deadlineMs: meta.deadlineMs,
+        isMutating: meta.isMutating,
+        connectionGeneration: meta.connectionGeneration,
+        resolve,
+        reject,
+        timer,
+      });
 
       try {
         socket.send(JSON.stringify(frame));
       } catch {
         clearTimeout(timer);
         this.pending.delete(frame.id);
-        reject(new BadGatewayError("Failed to deliver MCP request to local HansOnHub node"));
+        reject(
+          new NodeOfflineError(
+            meta.requestId,
+            "Failed to deliver MCP request to local HansOnHub node"
+          )
+        );
       }
     });
   }
@@ -661,7 +1256,10 @@ export class NodeRelayDO {
     }
 
     if (rec.action === "vault_setup" && request.headers.get("x-hansonhub-internal-vault-setup") !== "1") {
-      return jsonSecurityResponse({ error: { code: "FORBIDDEN", message: "Dedicated vault setup route required" } }, 403);
+      return jsonSecurityResponse(
+        { error: { code: "FORBIDDEN", message: "Dedicated vault setup route required" } },
+        403
+      );
     }
 
     let payload: Record<string, unknown> | undefined;
@@ -684,9 +1282,17 @@ export class NodeRelayDO {
       }
     }
 
-    const frame: RelayTakeoverRequestFrame = {
+    const requestId = crypto.randomUUID();
+    const isMutating = !NON_MUTATING_TAKEOVER_ACTIONS.has(rec.action);
+    const connectionGeneration = this.getSocketGeneration(daemonSocket);
+    const deadlineMs = this.now() + this.requestTimeoutMs;
+
+    const frame: TaggedRelayTakeoverRequestFrame = {
       type: "takeover_request",
-      id: crypto.randomUUID(),
+      id: requestId,
+      requestId,
+      deadlineMs,
+      connectionGeneration,
       profileId: rec.profileId.trim(),
       action: rec.action,
       ...(payload ? { payload } : {}),
@@ -696,16 +1302,30 @@ export class NodeRelayDO {
       const response = await new Promise<RelayTakeoverResponseFrame>((resolve, reject) => {
         const timer = setTimeout(() => {
           this.pendingTakeover.delete(frame.id);
-          reject(new GatewayTimeoutError());
+          reject(new GatewayTimeoutError(requestId));
         }, this.requestTimeoutMs);
 
-        this.pendingTakeover.set(frame.id, { socket: daemonSocket, resolve, reject, timer });
+        this.pendingTakeover.set(frame.id, {
+          socket: daemonSocket,
+          requestId,
+          deadlineMs,
+          isMutating,
+          connectionGeneration,
+          resolve,
+          reject,
+          timer,
+        });
         try {
           daemonSocket.send(JSON.stringify(frame));
         } catch {
           clearTimeout(timer);
           this.pendingTakeover.delete(frame.id);
-          reject(new BadGatewayError("Failed to deliver takeover command to local HansOnHub node"));
+          reject(
+            new NodeOfflineError(
+              requestId,
+              "Failed to deliver takeover command to local HansOnHub node"
+            )
+          );
         }
       });
 
@@ -718,8 +1338,37 @@ export class NodeRelayDO {
     } catch (err) {
       if (err instanceof GatewayTimeoutError) {
         return jsonSecurityResponse(
-          { error: { code: "GATEWAY_TIMEOUT", message: err.message } },
-          504
+          { error: { code: "GATEWAY_TIMEOUT", message: err.message, requestId: err.requestId } },
+          504,
+          { [RELAY_REQUEST_ID_HEADER]: err.requestId }
+        );
+      }
+      if (err instanceof UnknownOutcomeError) {
+        return jsonSecurityResponse(
+          {
+            error: {
+              code: "UNKNOWN_OUTCOME",
+              message: err.message,
+              requestId: err.requestId,
+              retryable: false,
+            },
+          },
+          502,
+          { [RELAY_REQUEST_ID_HEADER]: err.requestId }
+        );
+      }
+      if (err instanceof NodeOfflineError) {
+        return jsonSecurityResponse(
+          {
+            error: {
+              code: "NODE_OFFLINE",
+              message: err.message,
+              requestId: err.requestId,
+              retryable: true,
+            },
+          },
+          503,
+          { [RELAY_REQUEST_ID_HEADER]: err.requestId }
         );
       }
       return jsonSecurityResponse(
@@ -736,7 +1385,16 @@ export class NodeRelayDO {
       }
       clearTimeout(entry.timer);
       this.pending.delete(id);
-      entry.reject(new BadGatewayError(message));
+      if (entry.isMutating) {
+        entry.reject(
+          new UnknownOutcomeError(
+            entry.requestId,
+            `${message}; request outcome is unknown and must not be automatically replayed`
+          )
+        );
+      } else {
+        entry.reject(new NodeOfflineError(entry.requestId, message));
+      }
     }
     for (const [id, entry] of this.pendingTakeover.entries()) {
       if (entry.socket !== socket) {
@@ -744,7 +1402,16 @@ export class NodeRelayDO {
       }
       clearTimeout(entry.timer);
       this.pendingTakeover.delete(id);
-      entry.reject(new BadGatewayError(message));
+      if (entry.isMutating) {
+        entry.reject(
+          new UnknownOutcomeError(
+            entry.requestId,
+            `${message}; takeover outcome is unknown and must not be automatically replayed`
+          )
+        );
+      } else {
+        entry.reject(new NodeOfflineError(entry.requestId, message));
+      }
     }
   }
 }

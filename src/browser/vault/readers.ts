@@ -1,0 +1,324 @@
+import { execFile } from "node:child_process";
+import path from "node:path";
+import { promisify } from "node:util";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import type { z } from "zod";
+import { resolveKeychainBackend } from "../../core/config-store";
+import {
+  buildVaultSubprocessEnv,
+  buildVaultTotpProvider,
+  decodeCredential,
+  SAFE_VAULT_KEY_NAME,
+  VAULT_LOCKED_PATTERN,
+  type CredentialProvider,
+  type infisicalScopeSchema,
+  type RuntimeCredentialProvider,
+} from "./schemas-and-presets";
+
+async function callProviderWithStatus(
+  source: Extract<CredentialProvider, { kind: "mcp" }>,
+  key: string,
+): Promise<CredentialReadOutcome> {
+  const client = new Client({ name: "hansonhub-local-login", version: "1.0.0" });
+  try {
+    await client.connect(
+      new StdioClientTransport({
+        command: source.executable,
+        args: source.args,
+        env: buildVaultSubprocessEnv(source),
+        stderr: "ignore",
+      }),
+      { timeout: 10000 },
+    );
+    // Replace complete scalar values only. No code evaluation, shell or string interpolation.
+    const args = JSON.parse(JSON.stringify(source.input), (_, v: unknown) => (v === "$key" ? key : v));
+    const result = await client.callTool({ name: source.tool, arguments: args }, undefined, { timeout: 15000 });
+    if (result.isError) {
+      const errText = JSON.stringify(result.content ?? "");
+      return { locked: VAULT_LOCKED_PATTERN.test(errText) };
+    }
+    return { value: decodeCredential(source, result, key), locked: false };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "";
+    return { locked: VAULT_LOCKED_PATTERN.test(msg) };
+  } finally {
+    await client.close().catch(() => {});
+  }
+}
+
+async function callProvider(source: Extract<CredentialProvider, { kind: "mcp" }>, key: string) {
+  const outcome = await callProviderWithStatus(source, key);
+  return outcome.value;
+}
+
+export async function resolveInfisicalApiToken(
+  homeDir: string | undefined,
+  source: Extract<CredentialProvider, { kind: "infisical-api" }>,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<{ token?: string; locked: boolean }> {
+  if (!homeDir) return { locked: true };
+  const keychain = resolveKeychainBackend(homeDir);
+  if (source.authMode === "token") {
+    const token = keychain.getSecret("infisicalApiToken");
+    return token ? { token, locked: false } : { locked: true };
+  }
+  const clientId = keychain.getSecret("infisicalClientId");
+  const clientSecret = keychain.getSecret("infisicalClientSecret");
+  if (!clientId || !clientSecret) return { locked: true };
+  try {
+    const res = await fetchImpl(new URL("/api/v1/auth/universal-auth/login", source.apiUrl), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clientId, clientSecret }),
+      redirect: "error",
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (res.status === 401 || res.status === 403) return { locked: true };
+    if (!res.ok) return { locked: false };
+    const body = (await res.json()) as { accessToken?: unknown };
+    return typeof body.accessToken === "string" && body.accessToken.length > 0
+      ? { token: body.accessToken, locked: false }
+      : { locked: true };
+  } catch {
+    return { locked: false };
+  }
+}
+
+export async function readInfisicalApiSecret(
+  source: Extract<RuntimeCredentialProvider, { kind: "infisical-api" }>,
+  key: string,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<CredentialReadOutcome> {
+  const auth = await resolveInfisicalApiToken(source._homeDir, source, fetchImpl);
+  if (!auth.token) return { locked: auth.locked };
+  try {
+    const url = new URL(`/api/v3/secrets/raw/${encodeURIComponent(key)}`, source.apiUrl);
+    url.searchParams.set("workspaceId", source.projectId);
+    url.searchParams.set("environment", source.environment);
+    url.searchParams.set("secretPath", source.folder);
+    const res = await fetchImpl(url, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${auth.token}` },
+      redirect: "error",
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (res.status === 401 || res.status === 403) return { locked: true };
+    if (!res.ok) return { locked: false };
+    const payload = (await res.json()) as { secret?: { secretValue?: unknown } };
+    const value = payload?.secret?.secretValue;
+    return typeof value === "string" && value.length > 0 ? { value, locked: false } : { locked: false };
+  } catch {
+    return { locked: false };
+  }
+}
+
+export async function listScopedInfisicalApiKeys(
+  homeDir: string,
+  source: Extract<CredentialProvider, { kind: "infisical-api" }>,
+  scope?: z.infer<typeof infisicalScopeSchema>,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<string[]> {
+  const auth = await resolveInfisicalApiToken(homeDir, source, fetchImpl);
+  if (!auth.token) return [];
+  try {
+    const url = new URL("/api/v3/secrets/raw", source.apiUrl);
+    url.searchParams.set("workspaceId", scope?.projectId ?? source.projectId);
+    url.searchParams.set("environment", scope?.environment ?? source.environment);
+    url.searchParams.set("secretPath", scope?.folder ?? source.folder);
+    const res = await fetchImpl(url, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${auth.token}` },
+      redirect: "error",
+      signal: AbortSignal.timeout(6_000),
+    });
+    if (!res.ok) return [];
+    const parsed = (await res.json()) as { secrets?: unknown[] };
+    const rows = Array.isArray(parsed?.secrets) ? parsed.secrets : [];
+    const keys: string[] = [];
+    const seen = new Set<string>();
+    for (const row of rows) {
+      if (!row || typeof row !== "object") continue;
+      const key = (row as Record<string, unknown>).secretKey ?? (row as Record<string, unknown>).key;
+      if (typeof key === "string" && SAFE_VAULT_KEY_NAME.test(key) && !seen.has(key)) {
+        seen.add(key);
+        keys.push(key);
+      }
+    }
+    return keys;
+  } catch {
+    return [];
+  }
+}
+
+export async function readCredential(source: RuntimeCredentialProvider, key: string): Promise<string | undefined> {
+  if (process.env.DEBUG || process.env.PWDEBUG) return;
+  try {
+    if (source.kind === "infisical-api") {
+      return (await readInfisicalApiSecret(source, key)).value;
+    }
+    if (source.kind === "mcp") return await callProvider(source, key);
+    const args = source.args.map(arg => arg === "$key" ? key : arg);
+    const { stdout } = await promisify(execFile)(source.executable, args, {
+      env: buildVaultSubprocessEnv(source), timeout: 10000, windowsHide: true, maxBuffer: 65536, shell: false,
+    });
+    return decodeCredential(source, stdout.replace(/\r?\n$/, ""), key);
+  } catch {
+    // Subprocess errors can contain stdout, stderr and tool results.
+    return undefined;
+  }
+}
+
+/**
+ * Query multiple bundled local credential providers in priority order, returning the first
+ * valid secret without leaking errors or credentials outside the local host.
+ */
+export async function readCredentialFromProviders(
+  sources: readonly CredentialProvider[],
+  key: string,
+): Promise<string | undefined> {
+  for (const source of sources) {
+    const value = await readCredential(source, key);
+    if (value !== undefined) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+const TOTP_CODE_PATTERN = /^\d{6,8}$/;
+
+function deriveTotpProvider(source: CredentialProvider): CredentialProvider | null {
+  if (source.kind !== "cli") return null;
+  // Respect an explicitly configured TOTP command (`--otp` / `get totp` / `show -t`) as-is.
+  if (
+    source.args.includes("--otp") ||
+    (source.args.includes("get") && source.args.includes("totp")) ||
+    (source.args.includes("show") && source.args.includes("-t"))
+  ) {
+    return source;
+  }
+  const base = path.basename(source.executable).toLowerCase();
+  if (base === "op" || base === "op.exe") {
+    return buildVaultTotpProvider("1password", source.executable);
+  }
+  if (base === "bw" || base === "bw.exe") {
+    return buildVaultTotpProvider("bitwarden", source.executable);
+  }
+  if (base === "keepassxc-cli" || base === "keepassxc-cli.exe") {
+    const keyFileIdx = source.args.indexOf("-k");
+    const keyFilePath = keyFileIdx >= 0 ? source.args[keyFileIdx + 1] : undefined;
+    const dbArg = source.args.find((a) => /\.kdbx$/i.test(a));
+    return buildVaultTotpProvider("keepassxc", source.executable, {
+      databasePath: dbArg,
+      keyFilePath,
+    });
+  }
+  return null;
+}
+
+/**
+ * Fetch a 6-8 digit TOTP one-time code from a local CLI vault (`op item get <key> --otp`
+ * or `bw get totp <key>`). Rejects any non-numeric output so prompts or errors are never filled.
+ */
+export async function readTotpCode(source: CredentialProvider, key: string): Promise<string | undefined> {
+  const totpSource = deriveTotpProvider(source);
+  if (!totpSource) return undefined;
+  const raw = await readCredential(totpSource, key);
+  const cleaned = raw?.trim();
+  return cleaned && TOTP_CODE_PATTERN.test(cleaned) ? cleaned : undefined;
+}
+
+/** Query bundled local vault providers in order for a valid 6-8 digit TOTP code. */
+export async function readTotpFromProviders(
+  sources: readonly CredentialProvider[],
+  key: string,
+): Promise<string | undefined> {
+  for (const source of sources) {
+    const code = await readTotpCode(source, key);
+    if (code !== undefined) {
+      return code;
+    }
+  }
+  return undefined;
+}
+
+
+export interface CredentialReadOutcome {
+  value?: string;
+  locked: boolean;
+}
+
+const INTERACTIVE_PROMPT_VAULT_BINARIES = new Set([
+  "keepassxc-cli",
+  "keepassxc-cli.exe",
+  "bw",
+  "bw.exe",
+  "op",
+  "op.exe",
+]);
+
+/**
+ * Read a credential from a local provider while classifying vault-locked / unauthenticated
+ * subprocess failures without ever leaking stderr, stdout, or secret values.
+ */
+export async function readCredentialWithStatus(
+  source: RuntimeCredentialProvider,
+  key: string,
+): Promise<CredentialReadOutcome> {
+  if (process.env.DEBUG || process.env.PWDEBUG) return { locked: false };
+  try {
+    if (source.kind === "infisical-api") {
+      return await readInfisicalApiSecret(source, key);
+    }
+    if (source.kind === "mcp") {
+      return await callProviderWithStatus(source, key);
+    }
+    const args = source.args.map((arg) => (arg === "$key" ? key : arg));
+    const { stdout } = await promisify(execFile)(source.executable, args, {
+      env: buildVaultSubprocessEnv(source),
+      timeout: 10000,
+      windowsHide: true,
+      maxBuffer: 65536,
+      shell: false,
+    });
+    const decoded = decodeCredential(source, stdout.replace(/\r?\n$/, ""), key);
+    return { value: decoded, locked: false };
+  } catch (err) {
+    const errObj = err as { stderr?: unknown; stdout?: unknown; message?: unknown; killed?: boolean } | null;
+    const diagnostic = `${typeof errObj?.stderr === "string" ? errObj.stderr : ""} ${
+      typeof errObj?.message === "string" ? errObj.message : ""
+    }`;
+    if (VAULT_LOCKED_PATTERN.test(diagnostic)) {
+      return { locked: true };
+    }
+    // Interactive CLIs (keepassxc-cli, bw, op) that hang waiting on a master-password prompt time out with killed=true.
+    if (
+      source.kind === "cli" &&
+      errObj?.killed === true &&
+      INTERACTIVE_PROMPT_VAULT_BINARIES.has(path.basename(source.executable).toLowerCase())
+    ) {
+      return { locked: true };
+    }
+    return { locked: false };
+  }
+}
+
+/** Query bundled local credential providers in priority order, preserving `vault_locked` detection. */
+export async function readCredentialFromProvidersWithStatus(
+  sources: readonly CredentialProvider[],
+  key: string,
+): Promise<CredentialReadOutcome> {
+  let sawLocked = false;
+  for (const source of sources) {
+    const res = await readCredentialWithStatus(source, key);
+    if (res.value !== undefined) {
+      return { value: res.value, locked: false };
+    }
+    if (res.locked) {
+      sawLocked = true;
+    }
+  }
+  return { locked: sawLocked };
+}
+

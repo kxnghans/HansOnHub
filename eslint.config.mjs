@@ -60,12 +60,69 @@ const TELEMETRY_RESTRICTED_SYNTAX = [
   },
 ];
 
+/* Runtime-purity guardrails for shared pure packages (`packages/contracts`, `packages/policy`). */
+const PURE_PACKAGE_RESTRICTED_IMPORTS = [
+  "error",
+  {
+    paths: [
+      {
+        name: "bun",
+        message: "Shared pure packages must not import Bun runtime modules.",
+      },
+      {
+        name: "posthog-js",
+        message: "Direct posthog-js imports are forbidden in shared pure packages.",
+      },
+      {
+        name: "posthog-node",
+        message: "Direct posthog-node imports are forbidden in shared pure packages.",
+      },
+      {
+        name: "playwright",
+        message: "Shared pure packages must not import Playwright.",
+      },
+      {
+        name: "playwright-core",
+        message: "Shared pure packages must not import Playwright.",
+      },
+      {
+        name: "react",
+        message: "Shared pure packages must not import React.",
+      },
+      {
+        name: "react-dom",
+        message: "Shared pure packages must not import React.",
+      },
+    ],
+    patterns: [
+      {
+        group: ["bun:*", "node:*", "playwright*", "react*"],
+        message: "Shared pure packages must stay runtime-free (no bun:*, node:*, playwright*, or react* imports).",
+      },
+    ],
+  },
+];
+
+const PURE_PACKAGE_RESTRICTED_GLOBALS = [
+  "error",
+  { name: "window", message: "DOM global 'window' is forbidden in runtime-free shared packages." },
+  { name: "document", message: "DOM global 'document' is forbidden in runtime-free shared packages." },
+  { name: "navigator", message: "DOM global 'navigator' is forbidden in runtime-free shared packages." },
+  { name: "HTMLElement", message: "DOM global 'HTMLElement' is forbidden in runtime-free shared packages." },
+  { name: "localStorage", message: "DOM global 'localStorage' is forbidden in runtime-free shared packages." },
+  { name: "sessionStorage", message: "DOM global 'sessionStorage' is forbidden in runtime-free shared packages." },
+  { name: "process", message: "Node/Bun global 'process' is forbidden in runtime-free shared packages." },
+  { name: "Buffer", message: "Node/Bun global 'Buffer' is forbidden in runtime-free shared packages." },
+  { name: "Bun", message: "Bun global 'Bun' is forbidden in runtime-free shared packages." },
+];
+
 export default tseslint.config(
   {
     ignores: [
       "dist/**",
       "node_modules/**",
       "portal/node_modules/**",
+      "packages/*/node_modules/**",
       "src/dashboard/app.js",
       "coverage/**",
       ".hanson-test-*/**",
@@ -74,6 +131,29 @@ export default tseslint.config(
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,
+  {
+    files: ["packages/contracts/**/*.ts", "packages/policy/**/*.ts"],
+    languageOptions: {
+      globals: {
+        ...globals.es2022,
+      },
+    },
+    rules: {
+      "@typescript-eslint/no-explicit-any": "error",
+      "@typescript-eslint/consistent-type-imports": [
+        "error",
+        { prefer: "type-imports", fixStyle: "inline-type-imports" },
+      ],
+      "@typescript-eslint/no-unused-vars": [
+        "error",
+        { argsIgnorePattern: "^_", varsIgnorePattern: "^_", caughtErrorsIgnorePattern: "^_" },
+      ],
+      "no-restricted-imports": PURE_PACKAGE_RESTRICTED_IMPORTS,
+      "no-restricted-globals": PURE_PACKAGE_RESTRICTED_GLOBALS,
+      "no-restricted-syntax": ["error", ...TELEMETRY_RESTRICTED_SYNTAX],
+      "prefer-const": "error",
+    },
+  },
   {
     files: ["src/**/*.ts", "tests/**/*.ts"],
     languageOptions: {
@@ -112,7 +192,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ["portal/src/**/*.{ts,tsx}"],
+    files: ["portal/src/**/*.{ts,tsx}", "packages/ui/src/**/*.{ts,tsx}"],
     languageOptions: {
       globals: {
         ...globals.browser,
@@ -150,7 +230,11 @@ export default tseslint.config(
     },
   },
   {
-    files: ["portal/src/components/**/*.{ts,tsx}", "portal/src/views/**/*.{ts,tsx}"],
+    files: [
+      "portal/src/components/**/*.{ts,tsx}",
+      "portal/src/views/**/*.{ts,tsx}",
+      "packages/ui/src/components/**/*.{ts,tsx}",
+    ],
     rules: {
       "no-restricted-syntax": [
         ...UI_TOKEN_RESTRICTED_SYNTAX,

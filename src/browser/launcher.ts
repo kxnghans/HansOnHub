@@ -17,6 +17,21 @@ import {
   type LaunchProfileOptions,
 } from "../contracts";
 import { selectBrowser } from "./discovery";
+import {
+  assessBrowserAvailability,
+  assertDedicatedProfileDir,
+  gracefulShutdownBrowser,
+  reconcileProfileState,
+  reconnectAfterSleepOrDrop,
+  transitionProfileMode,
+  withProfileLock,
+  type GracefulShutdownResult,
+  type ModeTransitionResult,
+  type PendingTaskState,
+  type ProfileReconciliationResult,
+  type ReconnectOptions,
+  type ReconnectResult,
+} from "./profile-supervisor";
 
 const CDP_HOST = "127.0.0.1";
 const CDP_PROBE_TIMEOUT_MS = 1_500;
@@ -472,7 +487,8 @@ export class ProfileBrowserLauncher {
   /**
    * Launch a detached Chromium process dedicated to `profileId`, or seamlessly
    * reattach if a live browser is already serving that profile.
-   * Deduplicates concurrent launches per profileId to avoid duplicate processes on one userDataDir.
+   * Deduplicates concurrent launches per profileId and holds an exclusive supervisor lock
+   * across processes to avoid duplicate processes on one userDataDir.
    */
   public async launchProfile(
     profileId: string,
@@ -485,13 +501,16 @@ export class ProfileBrowserLauncher {
       return pendingLaunch;
     }
 
-    const launchPromise = this.launchProfileInternal(safeId, options, profileDirOverride).finally(
-      () => {
-        if (this.inFlightLaunches.get(safeId) === launchPromise) {
-          this.inFlightLaunches.delete(safeId);
-        }
+    const launchPromise = withProfileLock(
+      safeId,
+      this.homeDir,
+      "launch",
+      () => this.launchProfileInternal(safeId, options, profileDirOverride)
+    ).finally(() => {
+      if (this.inFlightLaunches.get(safeId) === launchPromise) {
+        this.inFlightLaunches.delete(safeId);
       }
-    );
+    });
     this.inFlightLaunches.set(safeId, launchPromise);
     return launchPromise;
   }
@@ -509,9 +528,22 @@ export class ProfileBrowserLauncher {
 
     const browserInfo = selectBrowser(options?.pinnedKind, options?.browserPath);
     if (!browserInfo) {
+      const report = assessBrowserAvailability({
+        pinnedKind: options?.pinnedKind,
+        customPath: options?.browserPath,
+      });
+      const guidanceSuffix = report.installGuidance
+        ? ` ${report.installGuidance.summary} Run: ${report.installGuidance.commands.join(" && ")}`
+        : " Check --browser-path or install Playwright Chromium.";
       throw new HansonError(
         "BROWSER_UNAVAILABLE",
-        "The selected Chromium browser is unavailable. Check --browser-path or install Playwright Chromium."
+        `The selected Chromium browser is unavailable.${guidanceSuffix}`,
+        report.installGuidance
+          ? {
+              reasonCode: "BROWSER_UNAVAILABLE",
+              recommendedPackage: report.installGuidance.recommendedPackage,
+            }
+          : undefined
       );
     }
 
@@ -522,6 +554,8 @@ export class ProfileBrowserLauncher {
     const profileDir = profileDirOverride
       ? path.resolve(profileDirOverride)
       : getProfileDir(safeId, this.homeDir);
+    // Chrome 136+ blocks --remote-debugging-port on the default Chrome user-data directory.
+    assertDedicatedProfileDir(profileDir, { managedHomeDir: this.homeDir });
     fs.mkdirSync(profileDir, { recursive: true });
 
     // Headed Chromium exits immediately on Linux without a display server, so default to
@@ -886,50 +920,39 @@ export class ProfileBrowserLauncher {
 
     let stopped = false;
     // Only a PID whose CDP endpoint answered with our exact browser GUID is known to be ours.
-    let verifiedLive = false;
     let cdpStatus: OwnedCdpProbeResult["status"] = "unreachable";
 
     // Attempt graceful shutdown over CDP first so Chromium flushes cookies/storage cleanly.
     // Do not mark `stopped = true` until process exit is actually observed below.
-    if (cached && cached.browser.isConnected()) {
-      verifiedLive = true;
+    if (cached && cached.browser.isConnected() && persisted) {
       cdpStatus = "owned";
-      try {
-        const browserCdp = await cached.browser.newBrowserCDPSession();
-        await browserCdp.send("Browser.close");
-      } catch {
-        // Fall through to PID verification/termination below.
-      }
-      await cached.browser.close().catch(() => {});
+      const result: GracefulShutdownResult = await gracefulShutdownBrowser({
+        profileId: safeId,
+        pid: persisted.pid,
+        cdpPort: persisted.cdpPort,
+        wsEndpoint: persisted.wsEndpoint,
+        browser: cached.browser,
+        flushWaitMs: SHUTDOWN_WAIT_MS,
+        termWaitMs: 2_000,
+        probeOwnedCdp: async (state, timeoutMs) =>
+          (await probeOwnedCdpEndpoint({ ...persisted, ...state }, timeoutMs)) !== null,
+      });
+      stopped = result.exited;
     } else if (persisted) {
       const probe = await probeOwnedCdpStatus(persisted, 800);
       cdpStatus = probe.status;
       if (probe.status === "owned") {
-        verifiedLive = true;
-        try {
-          const tempBrowser = await chromium.connectOverCDP(probe.wsEndpoint, { timeout: 3_000 });
-          const browserCdp = await tempBrowser.newBrowserCDPSession();
-          await browserCdp.send("Browser.close");
-          await tempBrowser.close().catch(() => {});
-        } catch {
-          // Fall through to PID verification/termination below.
-        }
-      }
-    }
-
-    if (verifiedLive && persisted?.pid) {
-      const exited = await waitForProcessExit(persisted.pid, SHUTDOWN_WAIT_MS);
-      if (exited) {
-        stopped = true;
-      } else {
-        // Re-verify CDP ownership right before force-killing so a quickly recycled PID is never signaled.
-        const stillOwned = (await probeOwnedCdpEndpoint(persisted, 400)) !== null;
-        if (stillOwned) {
-          await forceKillProcessTree(persisted.pid);
-          stopped = await waitForProcessExit(persisted.pid, 2_000);
-        } else {
-          stopped = !isProcessAlive(persisted.pid);
-        }
+        const result: GracefulShutdownResult = await gracefulShutdownBrowser({
+          profileId: safeId,
+          pid: persisted.pid,
+          cdpPort: persisted.cdpPort,
+          wsEndpoint: probe.wsEndpoint,
+          flushWaitMs: SHUTDOWN_WAIT_MS,
+          termWaitMs: 2_000,
+          probeOwnedCdp: async (state, timeoutMs) =>
+            (await probeOwnedCdpEndpoint({ ...persisted, ...state }, timeoutMs)) !== null,
+        });
+        stopped = result.exited;
       }
     }
 
@@ -963,6 +986,68 @@ export class ProfileBrowserLauncher {
     staleLockPaths: string[];
   }> {
     return cleanupStaleLocks(this.homeDir);
+  }
+
+  /**
+   * Reconcile a profile's persisted runtime state against live PID/CDP ownership,
+   * optionally cleaning confirmed stale runtime files and orphaned Chromium locks.
+   */
+  public async reconcileProfile(
+    profileId: string,
+    options?: { removeStale?: boolean }
+  ): Promise<ProfileReconciliationResult> {
+    const safeId = assertSafeProfileId(profileId);
+    return reconcileProfileState(safeId, this.homeDir, {
+      runtime: readRuntimeState(safeId, this.homeDir),
+      probeCdp: probeCdpEndpoint,
+      profileDir: getProfileDir(safeId, this.homeDir),
+      removeStale: options?.removeStale,
+    });
+  }
+
+  /**
+   * Retry attaching to a profile after host sleep or transient network interruption.
+   */
+  public async reconnectProfile(
+    profileId: string,
+    options?: ReconnectOptions
+  ): Promise<ReconnectResult> {
+    const safeId = assertSafeProfileId(profileId);
+    return reconnectAfterSleepOrDrop(() => this.attachProfile(safeId), options);
+  }
+
+  /**
+   * Transition a profile between headless and headed modes while preserving its active tab URL
+   * and caller-supplied pending task state under an exclusive supervisor lock.
+   */
+  public async transitionProfileMode(
+    profileId: string,
+    targetHeadless: boolean,
+    options?: { activePage?: Page | null; pendingTask?: PendingTaskState | null; launchOptions?: LaunchProfileOptions }
+  ): Promise<ModeTransitionResult> {
+    const safeId = assertSafeProfileId(profileId);
+    const current = this.getAttachedHandle(safeId)?.state ?? readRuntimeState(safeId, this.homeDir);
+    const fromHeadless = current?.headless ?? !targetHeadless;
+
+    return transitionProfileMode({
+      profileId: safeId,
+      homeDir: this.homeDir,
+      fromHeadless,
+      toHeadless: targetHeadless,
+      getContext: () => this.getAttachedHandle(safeId)?.context ?? null,
+      activePage: options?.activePage,
+      pendingTask: options?.pendingTask,
+      shutdown: async () => {
+        const exited = await this.stopProfileBrowser(safeId);
+        return {
+          exited,
+          method: exited ? "cdp" : "already_dead",
+          flushCompleted: exited,
+        };
+      },
+      launch: (headless) =>
+        this.launchProfileInternal(safeId, { ...options?.launchOptions, headless }),
+    });
   }
 
   private async waitForCdpReady(

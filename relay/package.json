@@ -5,13 +5,17 @@
   "description": "Zero-retention Cloudflare Workers and Durable Objects WebSocket relay for HansOnHub",
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "dev": "./node_modules/.bin/wrangler dev",
+    "deploy": "./node_modules/.bin/wrangler deploy",
     "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@hansonhub/contracts": "workspace:*",
+    "hono": "^4.13.24"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20260101.0",
-    "typescript": "^5.9.3",
-    "wrangler": "^4.0.0"
+    "typescript": "catalog:",
+    "wrangler": "4.176.2"
   }
 }

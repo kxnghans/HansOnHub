@@ -4,6 +4,18 @@
   "description": "Local browser MCP gateway for policy-scoped access to authenticated browser sessions",
   "type": "module",
   "license": "MIT",
+  "workspaces": {
+    "packages": [
+      "packages/*",
+      "portal",
+      "relay"
+    ],
+    "catalog": {
+      "jose": "6.2.3",
+      "typescript": "^5.9.3",
+      "zod": "^4.6.7"
+    }
+  },
   "publishConfig": {
     "access": "public"
   },
@@ -36,23 +48,28 @@
     "test:e2e": "bun test tests/e2e",
     "build:portal": "bun run --cwd portal build:local",
     "build:portal-cloud": "bun run --cwd portal build:cloud",
+    "build:portal-artifact": "bun scripts/build-portal-artifact.ts",
+    "package:platform-bins": "bun scripts/package-platform-bins.ts",
+    "smoke:binary": "bun scripts/smoke-test-binary.ts",
     "build": "bun run build:portal && bun build src/cli/index.ts --outfile dist/cli.js --target bun --packages external",
     "prepack": "bun run build",
     "build:exe": "bun build src/cli/index.ts --compile --outfile dist/hansonhub.exe"
   },
   "dependencies": {
+    "@hansonhub/contracts": "workspace:*",
+    "@hansonhub/policy": "workspace:*",
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "jose": "6.2.3",
+    "jose": "catalog:",
     "jsqr": "^1.4.0",
     "playwright-core": "^1.65.2",
-    "zod": "^4.6.7"
+    "zod": "catalog:"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.2",
     "@types/bun": "^1.3.10",
     "eslint": "^9.39.2",
     "globals": "^16.5.0",
-    "typescript": "^5.9.3",
+    "typescript": "catalog:",
     "typescript-eslint": "^8.53.1"
   }
 }

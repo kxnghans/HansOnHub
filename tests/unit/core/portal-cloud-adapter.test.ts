@@ -269,6 +269,8 @@ describe("CloudSupabaseAdapter", () => {
       jsonRes({
         access_token: "fresh_tok",
         refresh_token: "rt_2",
+        token_type: "bearer",
+        expires_in: 3600,
         user: { id: "usr_1", email: "alice@example.com" },
       })
     );
@@ -306,6 +308,8 @@ describe("CloudSupabaseAdapter", () => {
         return jsonRes({
           access_token: "fresh_tok",
           refresh_token: "rt_2",
+          token_type: "bearer",
+          expires_in: 3600,
           user: { id: "usr_1", email: "alice@example.com" },
         });
       }

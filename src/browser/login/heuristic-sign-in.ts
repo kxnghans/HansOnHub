@@ -1,0 +1,1192 @@
+import type { Page } from "playwright-core";
+import {
+  parseCanonicalOrigin,
+  type AgentAuthBlockerPayload,
+} from "../../contracts";
+import {
+  parseLoginSecretValue,
+  readCredentialFromProvidersWithStatus,
+  readTotpFromProviders,
+  type ResolvedVaultBinding,
+} from "../credential-provider";
+import {
+  classifyQrPayload,
+  detectAuthWallHeuristics,
+  type DetectedAuthWall,
+} from "./auth-wall-detection";
+import { executeHeuristicSubmitOtp } from "./heuristic-otp";
+import type {
+  SignInChallengeRegistry,
+  SignInCircuitBreaker,
+} from "./challenge-registry";
+import {
+  OTP_INPUT_SELECTOR,
+  PASSWORD_FALLBACK_BUTTON_TEXT_SOURCE,
+  SPLIT_OTP_INPUT_SELECTOR,
+  getPageId,
+  hasTrustedAuthFrameRule,
+  resolveTrustedAuthFrameWithOrigin,
+  waitForTrustedAuthFrame,
+  type AuthEvalTarget,
+} from "./trusted-frames";
+
+export interface HeuristicVaultReader {
+  readSecret(binding: ResolvedVaultBinding): Promise<{ value?: string; locked: boolean }>;
+  readTotp?(binding: ResolvedVaultBinding): Promise<string | undefined>;
+}
+
+export const defaultHeuristicVaultReader: HeuristicVaultReader = {
+  readSecret: (binding) => readCredentialFromProvidersWithStatus(binding.sources, binding.secretKey),
+  readTotp: (binding) =>
+    binding.totpKey ? readTotpFromProviders(binding.sources, binding.totpKey) : Promise.resolve(undefined),
+};
+
+/**
+ * Execute an origin-bound smart heuristic sign-in on the active page.
+ * Verifies exact canonical origin before reading or filling any credential,
+ * supports combined and 2-step Next -> Password walls, detects blockers (CAPTCHA, Passkey,
+ * QR with vetted/unvetted trust label, Push approval, OTP, vault_locked),
+ * and enforces the 1-try circuit breaker per sign-in wall.
+ */
+export async function executeHeuristicSignIn(params: {
+  page: Page;
+  binding: ResolvedVaultBinding;
+  expectedOrigin: string;
+  takeoverUrl: string;
+  clientId: string;
+  profileId: string;
+  challenges: SignInChallengeRegistry;
+  circuitBreaker: SignInCircuitBreaker;
+  vaultReader?: HeuristicVaultReader;
+  onVerifiedCredentialSubmit?: () => void;
+  canSurfaceOrigin?: (origin: string) => boolean;
+}): Promise<AgentAuthBlockerPayload> {
+  const {
+    page,
+    binding,
+    expectedOrigin,
+    takeoverUrl,
+    clientId,
+    profileId,
+    challenges,
+    circuitBreaker,
+    vaultReader = defaultHeuristicVaultReader,
+    canSurfaceOrigin,
+  } = params;
+  const pageId = getPageId(page);
+
+  const pageOrigin = (() => {
+    try {
+      return parseCanonicalOrigin(page.url());
+    } catch {
+      return null;
+    }
+  })();
+  if (!pageOrigin || pageOrigin !== expectedOrigin || binding.origin !== expectedOrigin) {
+    return {
+      status: "blocked",
+      challenge_id: null,
+      origin: expectedOrigin,
+      summary: "Active tab origin does not match the vault account origin.",
+      next_action: "Navigate to the exact bound origin before calling sign_in.",
+      takeover_url: takeoverUrl,
+    };
+  }
+
+  if (circuitBreaker.isTripped(profileId, expectedOrigin)) {
+    return {
+      status: "blocked",
+      challenge_id: null,
+      origin: expectedOrigin,
+      summary: "Sign-in circuit breaker tripped after 1 failed attempt on this sign-in wall.",
+      next_action: "Complete sign-in manually via Take Over to reset the circuit breaker.",
+      takeover_url: takeoverUrl,
+    };
+  }
+
+  let wall = await detectAuthWallHeuristics(page, expectedOrigin);
+  if (!wall.originMatches) {
+    return {
+      status: "blocked",
+      challenge_id: null,
+      origin: expectedOrigin,
+      summary: "Document origin changed during sign-in inspection.",
+      next_action: "Open Take Over to verify the page.",
+      takeover_url: takeoverUrl,
+    };
+  }
+
+  // If the parent host embeds an allowlisted first-party auth iframe (e.g. appstoreconnect.apple.com
+  // -> idmsa.apple.com) that loads asynchronously, wait briefly before inspecting again.
+  if (
+    !wall.blocker &&
+    !wall.hasUsername &&
+    !wall.hasPassword &&
+    !wall.hasAccountChooser &&
+    hasTrustedAuthFrameRule(expectedOrigin) &&
+    !resolveTrustedAuthFrameWithOrigin(page, expectedOrigin)
+  ) {
+    const waitedFrame = await waitForTrustedAuthFrame(page, expectedOrigin, 4000);
+    if (waitedFrame) {
+      wall = await detectAuthWallHeuristics(page, expectedOrigin);
+      if (!wall.originMatches) {
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin: expectedOrigin,
+          summary: "Document origin changed during sign-in inspection.",
+          next_action: "Open Take Over to verify the page.",
+          takeover_url: takeoverUrl,
+        };
+      }
+    }
+  }
+
+  // Resolve the active evaluation target (either the allowlisted first-party auth iframe or top-level page).
+  const initialAuthFrame = resolveTrustedAuthFrameWithOrigin(page, expectedOrigin);
+  let activeTarget: AuthEvalTarget = initialAuthFrame?.frame ?? page;
+  let targetOrigin = initialAuthFrame?.origin ?? expectedOrigin;
+
+  // Handle IdP account-chooser screens (e.g. Google /v3/signin/accountchooser) before touching the 1-try breaker.
+  if (!wall.hasUsername && !wall.hasPassword && !wall.blocker && wall.hasAccountChooser) {
+    const chooserClick = await page
+      .evaluate(
+        ({ origin, targetEmail }: { origin: string; targetEmail: string }) => {
+          if (document.location.origin !== origin) return "origin_mismatch";
+          const isVisible = (el: Element | null): el is HTMLElement => {
+            if (!(el instanceof HTMLElement)) return false;
+            if (!el.getClientRects().length) return false;
+            const style = getComputedStyle(el);
+            return style.visibility !== "hidden" && style.display !== "none";
+          };
+          const normalized = targetEmail.trim().toLowerCase();
+          if (normalized) {
+            const directCards = Array.from(
+              document.querySelectorAll("[data-identifier],[data-email]"),
+            ).filter((el): el is HTMLElement => {
+              if (!isVisible(el)) return false;
+              const attr = (
+                el.getAttribute("data-identifier") ||
+                el.getAttribute("data-email") ||
+                ""
+              )
+                .trim()
+                .toLowerCase();
+              return attr === normalized;
+            });
+            if (directCards.length === 1) {
+              directCards[0]!.click();
+              return "clicked_account";
+            }
+            if (directCards.length > 1) {
+              return "ambiguous";
+            }
+            // Fallback: require an exact whitespace-delimited email token match (never partial substrings like o'alice@example.com).
+            const textCards = Array.from(
+              document.querySelectorAll('li [role="link"],li button,[role="listitem"],[data-authuser]'),
+            ).filter((el): el is HTMLElement => {
+              if (!isVisible(el)) return false;
+              const emailTokens = (el.textContent ?? "")
+                .split(/\s+/)
+                .map((tok) => tok.replace(/^[(<[]+|[\])>.,;:]+$/g, "").toLowerCase())
+                .filter((tok) => tok.includes("@"));
+              return emailTokens.length === 1 && emailTokens[0] === normalized;
+            });
+            if (textCards.length === 1) {
+              textCards[0]!.click();
+              return "clicked_account";
+            }
+            if (textCards.length > 1) {
+              return "ambiguous";
+            }
+          }
+          const useAnother = Array.from(
+            document.querySelectorAll('li,[role="link"],button,a,[role="button"]'),
+          ).find((el) => {
+            if (!isVisible(el)) return false;
+            const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+            return /^use another account$/i.test(text);
+          });
+          if (useAnother && useAnother instanceof HTMLElement) {
+            useAnother.click();
+            return "clicked_use_another";
+          }
+          return "none";
+        },
+        { origin: expectedOrigin, targetEmail: binding.username ?? "" },
+      )
+      .catch(() => "none");
+
+    if (chooserClick === "clicked_account" || chooserClick === "clicked_use_another") {
+      await Promise.race([
+        page
+          .locator('input[type="password"],input[type="email"],input[autocomplete~="username" i],input[autocomplete~="one-time-code" i]')
+          .first()
+          .waitFor({ state: "visible", timeout: 4000 })
+          .catch(() => undefined),
+        page.waitForURL((u) => u.origin !== expectedOrigin, { timeout: 4000 }).catch(() => undefined),
+      ]);
+      const nextOrigin = (() => {
+        try {
+          return parseCanonicalOrigin(page.url());
+        } catch {
+          return null;
+        }
+      })();
+      if (nextOrigin && nextOrigin !== expectedOrigin) {
+        const settled = await detectAuthWallHeuristics(page, nextOrigin).catch(() => null);
+        if (
+          settled &&
+          settled.originMatches &&
+          !settled.hasPassword &&
+          !settled.hasUsername &&
+          !settled.hasOtp &&
+          settled.blocker === null
+        ) {
+          circuitBreaker.reset(profileId, expectedOrigin);
+          return {
+            status: "signed_in",
+            challenge_id: null,
+            origin: nextOrigin,
+            summary: `Selected saved account ${binding.descriptor.label} on account chooser.`,
+            next_action: "Continue using read_page or interact on the signed-in session.",
+            takeover_url: takeoverUrl,
+          };
+        }
+      }
+      wall = await detectAuthWallHeuristics(page, expectedOrigin);
+      if (!wall.originMatches) {
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin: expectedOrigin,
+          summary: "Account chooser redirected to a different sign-in wall.",
+          next_action: "Inspect the current page with read_page or complete sign-in via Take Over.",
+          takeover_url: takeoverUrl,
+        };
+      }
+    }
+  }
+
+  // Avoid tripping the 1-try circuit breaker when no login input fields or blockers exist on the page.
+  if (!wall.blocker && !wall.hasUsername && !wall.hasPassword) {
+    if (wall.hasHeadlessRejection) {
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary: "Identity provider rejected automated sign-in (headless/browser security check).",
+        next_action: "Relaunch this profile in headed mode or complete sign-in via Take Over.",
+        takeover_url: takeoverUrl,
+        headless_rejected: true,
+      };
+    }
+    return {
+      status: "blocked",
+      challenge_id: null,
+      origin: expectedOrigin,
+      summary: wall.ssoOptions?.length
+        ? `No password form detected; SSO options available (${wall.ssoOptions.join(", ")}).`
+        : "No compatible sign-in form fields detected on this page.",
+      next_action: wall.ssoOptions?.length
+        ? "Click an approved SSO option via interact or sign in via Take Over."
+        : "Navigate to the sign-in form or sign in manually via Take Over.",
+      takeover_url: takeoverUrl,
+      ...(wall.ssoOptions?.length ? { sso_options: wall.ssoOptions } : {}),
+      ...(wall.availableAuthOptions?.length ? { available_auth_options: wall.availableAuthOptions } : {}),
+    };
+  }
+
+  const buildBlockerOutcome = (activeWall: DetectedAuthWall): AgentAuthBlockerPayload | null => {
+    if (activeWall.blocker === "captcha_required") {
+      return {
+        status: "captcha_required",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary: "CAPTCHA challenge detected on sign-in wall.",
+        next_action: "Complete the CAPTCHA via Take Over.",
+        takeover_url: takeoverUrl,
+      };
+    }
+    if (activeWall.blocker === "passkey_required") {
+      return {
+        status: "passkey_required",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary: activeWall.hasPasskeyFallback
+          ? "Passkey / WebAuthn prompt detected; an alternative sign-in control is available."
+          : "Passkey / WebAuthn prompt detected on sign-in wall.",
+        next_action: activeWall.hasPasskeyFallback
+          ? "Inspect the available sign-in options before using Take Over."
+          : "Complete the passkey verification on device via Take Over.",
+        takeover_url: takeoverUrl,
+        ...(activeWall.availableAuthOptions?.length ? { available_auth_options: activeWall.availableAuthOptions } : {}),
+        ...(activeWall.hasPasskeyFallback ? { passkey_fallback_available: true } : {}),
+        ...(activeWall.ssoOptions?.length ? { sso_options: activeWall.ssoOptions } : {}),
+      };
+    }
+    if (activeWall.blocker === "qr_required") {
+      if (activeWall.qrSuppressed) {
+        return {
+          status: "qr_required",
+          challenge_id: null,
+          origin: expectedOrigin,
+          summary: "Sensitive authenticator provisioning QR detected and withheld from remote relay.",
+          next_action: "Complete authenticator setup directly on the host via Take Over.",
+          takeover_url: takeoverUrl,
+          qr_kind: "opaque",
+          qr_payload_url: null,
+          qr_trust: "unvetted",
+          destination_host: null,
+        };
+      }
+      const qrMeta = classifyQrPayload(activeWall.qrRawPayload, expectedOrigin);
+      const isUrlQr = qrMeta.qr_kind === "url" && Boolean(qrMeta.qr_payload_url);
+      const qrChallenge = challenges.create({
+        clientId,
+        profileId,
+        origin: expectedOrigin,
+        pageId,
+        pageUrl: page.url(),
+        kind: isUrlQr ? "qr_link" : "qr_opaque",
+        portalKind: isUrlQr ? "qr_link" : "qr_opaque",
+        qrUrl: qrMeta.qr_payload_url,
+        qrHost: qrMeta.destination_host ?? new URL(expectedOrigin).host,
+        qrVetted: qrMeta.qr_trust === "vetted",
+        qrDataUrl: activeWall.qrDataUrl ?? null,
+      });
+      return {
+        status: "qr_required",
+        challenge_id: qrChallenge.challengeId,
+        origin: expectedOrigin,
+        summary:
+          qrMeta.qr_kind === "url" && qrMeta.destination_host
+            ? `QR sign-in detected (${qrMeta.qr_trust} host: ${qrMeta.destination_host}).`
+            : "Opaque QR sign-in challenge detected.",
+        next_action: "Ask the operator to review the QR challenge in the Portal.",
+        takeover_url: takeoverUrl,
+        ...qrMeta,
+      };
+    }
+    if (activeWall.blocker === "push_approval_required") {
+      const pushChallenge = challenges.create({
+        clientId,
+        profileId,
+        origin: expectedOrigin,
+        pageId,
+        pageUrl: page.url(),
+        kind: "phone_push",
+        portalKind: "phone_push",
+        promptText: "Approve sign-in on your trusted device",
+        challengeNumber: activeWall.pushNumber ?? null,
+      });
+      return {
+        status: "push_approval_required",
+        challenge_id: pushChallenge.challengeId,
+        origin: expectedOrigin,
+        summary: "Push approval required on your trusted device.",
+        next_action: "Ask the operator to review the Portal challenge card and approve sign-in on their trusted device, then resume.",
+        takeover_url: takeoverUrl,
+        ...(activeWall.pushNumber ? { challenge_number: activeWall.pushNumber } : {}),
+      };
+    }
+    return null;
+  };
+
+  const preBlocker = buildBlockerOutcome(wall);
+  if (preBlocker) return preBlocker;
+
+  if (wall.blocker === "otp_required") {
+    // Auto-fill local vault TOTP (`op --otp`, `bw get totp`, `keepassxc-cli -t`) after reserving the 1-try breaker.
+    if (binding.totpKey && vaultReader.readTotp) {
+      if (!circuitBreaker.tryReserve(profileId, expectedOrigin)) {
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin: expectedOrigin,
+          summary: "Sign-in circuit breaker tripped after 1 failed attempt on this sign-in wall.",
+          next_action: "Complete sign-in manually via Take Over to reset the circuit breaker.",
+          takeover_url: takeoverUrl,
+        };
+      }
+      const vaultCode = await vaultReader.readTotp(binding).catch(() => undefined);
+      if (vaultCode && /^\d{6,8}$/.test(vaultCode.trim())) {
+        const otpOutcome = await executeHeuristicSubmitOtp({
+          page,
+          expectedOrigin,
+          code: vaultCode.trim(),
+          takeoverUrl,
+          challenges,
+          clientId,
+          profileId,
+        });
+        if (otpOutcome.status === "signed_in") {
+          circuitBreaker.reset(profileId, expectedOrigin);
+          return otpOutcome;
+        }
+        return otpOutcome;
+      }
+    }
+    const otpChallenge = challenges.create({
+      clientId,
+      profileId,
+      origin: expectedOrigin,
+      pageId,
+      pageUrl: page.url(),
+      kind: "otp",
+      portalKind: "otp",
+      accountHandle: binding.descriptor.account_handle,
+      hint: binding.descriptor.label,
+    });
+    return {
+      status: "otp_required",
+      challenge_id: otpChallenge.challengeId,
+      origin: expectedOrigin,
+      summary: "One-time verification code required to complete sign-in.",
+      next_action: "Have the operator respond in the Portal challenge card; never request codes in chat.",
+      ...(wall.availableAuthOptions?.length ? { available_auth_options: wall.availableAuthOptions } : {}),
+      takeover_url: takeoverUrl,
+    };
+  }
+
+  // Atomically reserve the 1-try circuit breaker attempt BEFORE reading or filling so concurrent calls cannot double-fill.
+  if (!circuitBreaker.tryReserve(profileId, expectedOrigin)) {
+    return {
+      status: "blocked",
+      challenge_id: null,
+      origin: expectedOrigin,
+      summary: "Sign-in circuit breaker tripped after 1 failed attempt on this sign-in wall.",
+      next_action: "Complete sign-in manually via Take Over to reset the circuit breaker.",
+      takeover_url: takeoverUrl,
+    };
+  }
+
+  // Read secret from local vault before typing; classify vault_locked without leaking stderr or burning attempt.
+  const secretOutcome = await vaultReader.readSecret(binding);
+  if (secretOutcome.locked) {
+    circuitBreaker.reset(profileId, expectedOrigin);
+    return {
+      status: "vault_locked",
+      challenge_id: null,
+      origin: expectedOrigin,
+      summary: `Local vault "${binding.descriptor.vault}" is locked or unauthenticated.`,
+      next_action: "Unlock your local vault on the host machine and retry, or use Take Over.",
+      takeover_url: takeoverUrl,
+    };
+  }
+  if (!secretOutcome.value) {
+    return {
+      status: "blocked",
+      challenge_id: null,
+      origin: expectedOrigin,
+      summary: "Could not retrieve credential from local vault.",
+      next_action: "Verify vault configuration or sign in via Take Over.",
+      takeover_url: takeoverUrl,
+    };
+  }
+
+  const parsedLoginSecret = parseLoginSecretValue(secretOutcome.value, binding.username);
+  const username = parsedLoginSecret.username ?? "";
+  const password = parsedLoginSecret.password;
+  const userSelector =
+    binding.usernameSelector ??
+    '#account_name_text_field,input[name="accountName" i],input[autocomplete~="username" i],input[type="email"],input[name*="email" i],input[name*="user" i]';
+  const passSelector =
+    binding.passwordSelector ??
+    '#password_text_field,input[type="password"],input[autocomplete="current-password" i]';
+
+  // Ensure we target the trusted auth frame if the login fields live inside it (and not top-level).
+  const topHasLoginInput = await page
+    .evaluate(
+      ({ uSel, pSel }: { uSel: string; pSel: string }) => {
+        const isVis = (el: Element) =>
+          el instanceof HTMLInputElement && !el.disabled && !el.readOnly && el.getClientRects().length > 0;
+        return (
+          Array.from(document.querySelectorAll(uSel)).some(isVis) ||
+          Array.from(document.querySelectorAll(pSel)).some(isVis)
+        );
+      },
+      { uSel: userSelector, pSel: passSelector },
+    )
+    .catch(() => false);
+  if (topHasLoginInput) {
+    activeTarget = page;
+    targetOrigin = expectedOrigin;
+  } else {
+    const liveFrame = resolveTrustedAuthFrameWithOrigin(page, expectedOrigin);
+    if (liveFrame) {
+      activeTarget = liveFrame.frame;
+      targetOrigin = liveFrame.origin;
+    }
+  }
+
+  const fillAndSubmitCombined = await activeTarget.evaluate(
+    ({
+      origin,
+      uSel,
+      pSel,
+      uVal,
+      pVal,
+      submitSel,
+    }: {
+      origin: string;
+      uSel: string;
+      pSel: string;
+      uVal: string;
+      pVal: string;
+      submitSel?: string;
+    }) => {
+      if (document.location.origin !== origin) return "origin_mismatch";
+      const isVisible = (el: Element): el is HTMLInputElement =>
+        el instanceof HTMLInputElement &&
+        !el.disabled &&
+        !el.readOnly &&
+        el.getClientRects().length > 0;
+      const sameOriginForm = (el: HTMLInputElement, btn?: HTMLElement | null): boolean => {
+        try {
+          if (el.form?.action && new URL(el.form.action, document.baseURI).origin !== origin) {
+            return false;
+          }
+          if (
+            btn &&
+            (btn instanceof HTMLButtonElement || btn instanceof HTMLInputElement) &&
+            btn.hasAttribute("formaction") &&
+            new URL(btn.formAction, document.baseURI).origin !== origin
+          ) {
+            return false;
+          }
+        } catch {
+          return false;
+        }
+        return true;
+      };
+      const setNative = (el: HTMLInputElement, val: string) => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+        if (setter) setter.call(el, val);
+        else el.value = val;
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+      };
+      const uEl = Array.from(document.querySelectorAll(uSel)).find(isVisible) ?? null;
+      const pEl = Array.from(document.querySelectorAll(pSel)).find(isVisible) ?? null;
+
+      const findSubmitButton = (inputEl: HTMLInputElement): HTMLElement | null => {
+        const isAlternativeAuthBtn = (el: HTMLElement): boolean => {
+          const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+          return /\b(passkey|security key|webauthn)\b/i.test(text) || el.id === "swp";
+        };
+        const isClickable = (el: Element | null): el is HTMLElement => {
+          if (!(el instanceof HTMLElement)) return false;
+          if (isAlternativeAuthBtn(el)) return false;
+          if ((el as HTMLButtonElement).disabled || el.matches(':disabled,[aria-disabled="true"]')) return false;
+          if (!el.getClientRects().length) return false;
+          const st = getComputedStyle(el);
+          return st.visibility !== "hidden" && st.display !== "none";
+        };
+        if (submitSel) {
+          const explicit = Array.from(document.querySelectorAll(submitSel)).find(isClickable);
+          return explicit ?? null;
+        }
+        const appleSignIn = document.querySelector("#sign-in");
+        if (isClickable(appleSignIn)) return appleSignIn;
+        const formSubmit = Array.from(
+          inputEl.form?.querySelectorAll('button[type="submit"],input[type="submit"]') ?? [],
+        ).find(isClickable);
+        if (formSubmit) return formSubmit;
+        return (
+          Array.from(document.querySelectorAll("button")).find(
+            (b) => isClickable(b) && /^(next|continue|sign in|log in|submit)$/i.test((b.textContent ?? "").trim()),
+          ) ?? null
+        );
+      };
+
+      if (uEl && pEl) {
+        if (!sameOriginForm(pEl, findSubmitButton(pEl))) return "origin_mismatch";
+        if (uVal) setNative(uEl, uVal);
+        pEl.setAttribute("data-hansonhub-secret-field", "1");
+        setNative(pEl, pVal);
+        const btn = findSubmitButton(pEl);
+        if (btn && !sameOriginForm(pEl, btn)) return "origin_mismatch";
+        if (btn) btn.click();
+        return btn ? "submitted_combined" : "submitted_combined_no_btn";
+      }
+      if (uEl && !pEl) {
+        if (!sameOriginForm(uEl, findSubmitButton(uEl))) return "origin_mismatch";
+        if (uVal) setNative(uEl, uVal);
+        const nextBtn = findSubmitButton(uEl);
+        if (nextBtn && !sameOriginForm(uEl, nextBtn)) return "origin_mismatch";
+        if (nextBtn) {
+          nextBtn.click();
+          return "clicked_next";
+        }
+        return "missing_next";
+      }
+      if (!uEl && pEl) {
+        if (!sameOriginForm(pEl, findSubmitButton(pEl))) return "origin_mismatch";
+        pEl.setAttribute("data-hansonhub-secret-field", "1");
+        setNative(pEl, pVal);
+        const btn = findSubmitButton(pEl);
+        if (btn && !sameOriginForm(pEl, btn)) return "origin_mismatch";
+        if (btn) btn.click();
+        return btn ? "submitted_password_only" : "submitted_password_only_no_btn";
+      }
+      return "no_fields";
+    },
+    {
+      origin: targetOrigin,
+      uSel: userSelector,
+      pSel: passSelector,
+      uVal: username,
+      pVal: password,
+      submitSel: binding.nextSelector ?? binding.submitSelector,
+    },
+  );
+
+  // Fall back to pressing Enter on the active input when a login wall uses a key handler instead of a submit button.
+  let step1Status = fillAndSubmitCombined;
+  if (step1Status === "missing_next") {
+    const pressed = await activeTarget
+      .locator(userSelector)
+      .first()
+      .press("Enter", { timeout: 2000 })
+      .then(() => true)
+      .catch(() => false);
+    if (pressed) step1Status = "clicked_next";
+  } else if (step1Status === "submitted_combined_no_btn" || step1Status === "submitted_password_only_no_btn") {
+    // Modern SPA login widgets (e.g. Apple idmsa) may reset or enable submit asynchronously after
+    // native input events; ensure the password field actually holds the secret via Playwright fill,
+    // wait briefly for an enabled submit button, and click it (falling back to Enter).
+    const passLoc = activeTarget.locator(passSelector).first();
+    const currentPassLen = await passLoc.inputValue({ timeout: 1000 }).then((v) => v.length).catch(() => 0);
+    if (currentPassLen === 0 && password) {
+      await passLoc.fill(password, { timeout: 2000 }).catch(() => undefined);
+    }
+    const submitBtnSelector =
+      binding.submitSelector ??
+      '#sign-in:not(:disabled), button[type="submit"]:not(#swp):not(:disabled):not(:has-text("Passkey")), input[type="submit"]:not(:disabled), button:has-text("Sign In"):not(#swp):not(:disabled):not(:has-text("Passkey")), button:has-text("Log In"):not(:disabled), button:has-text("Continue"):not(:disabled)';
+    const clickedAfterFill = await activeTarget
+      .locator(submitBtnSelector)
+      .first()
+      .click({ timeout: 1500 })
+      .then(() => true)
+      .catch(() => false);
+    if (!clickedAfterFill) {
+      await passLoc.press("Enter", { timeout: 2000 }).catch(() => undefined);
+    }
+    step1Status =
+      step1Status === "submitted_combined_no_btn" ? "submitted_combined" : "submitted_password_only";
+  }
+
+  if (step1Status === "clicked_next") {
+    // Re-check live trusted auth frame handle in case step 1 reloaded the iframe.
+    const refreshTarget = (): { target: AuthEvalTarget; origin: string } => {
+      if (topHasLoginInput) return { target: page, origin: expectedOrigin };
+      const fresh = resolveTrustedAuthFrameWithOrigin(page, expectedOrigin);
+      return fresh ? { target: fresh.frame, origin: fresh.origin } : { target: activeTarget, origin: targetOrigin };
+    };
+
+    const waitForPasswordOrPasskeyFallback = async (): Promise<boolean> => {
+      const deadline = Date.now() + 5500;
+      let clickedPasswordFallback = false;
+      while (Date.now() < deadline) {
+        if (parseCanonicalOrigin(page.url()) !== expectedOrigin) return false;
+        const current = refreshTarget();
+        activeTarget = current.target;
+        targetOrigin = current.origin;
+
+        const state = await activeTarget
+          .evaluate(
+            ({
+              expected,
+              pSel,
+              fallbackSource,
+              otpSel,
+              apple2faSel,
+            }: {
+              expected: string;
+              pSel: string;
+              fallbackSource: string;
+              otpSel: string;
+              apple2faSel: string;
+            }) => {
+              if (document.location.origin !== expected) return "origin_mismatch";
+              const isVis = (el: Element | null): el is HTMLElement => {
+                if (!(el instanceof HTMLElement) || !el.getClientRects().length) return false;
+                const st = getComputedStyle(el);
+                return st.visibility !== "hidden" && st.display !== "none";
+              };
+              const hasPass = Array.from(document.querySelectorAll(pSel)).some(
+                (el) => el instanceof HTMLInputElement && !el.disabled && !el.readOnly && isVis(el),
+              );
+              if (hasPass) return "password_visible";
+
+              const hasOtpNow = Array.from(document.querySelectorAll(`${otpSel},${apple2faSel}`)).some(
+                (el) => el instanceof HTMLInputElement && !el.disabled && !el.readOnly && isVis(el),
+              );
+              if (hasOtpNow) return "otp_visible";
+
+              const re = new RegExp(fallbackSource, "i");
+              const directBtn = document.querySelector("#continue-password");
+              const candidates = [
+                ...(directBtn ? [directBtn] : []),
+                ...Array.from(document.querySelectorAll('button,a,[role="button"]')),
+              ];
+              const fallbackBtn = candidates.find((el): el is HTMLElement => {
+                if (!isVis(el) || el.matches(':disabled,[aria-disabled="true"]')) return false;
+                if (el.id === "continue-password") return true;
+                const txt = (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim();
+                return re.test(txt);
+              });
+              if (fallbackBtn) {
+                fallbackBtn.click();
+                return "clicked_password_fallback";
+              }
+              return "waiting";
+            },
+            {
+              expected: targetOrigin,
+              pSel: passSelector,
+              fallbackSource: PASSWORD_FALLBACK_BUTTON_TEXT_SOURCE,
+              otpSel: OTP_INPUT_SELECTOR,
+              apple2faSel: SPLIT_OTP_INPUT_SELECTOR,
+            },
+          )
+          .catch(() => "waiting");
+
+        if (state === "password_visible") return true;
+        if (state === "otp_visible" || state === "origin_mismatch") return false;
+        if (state === "clicked_password_fallback") {
+          clickedPasswordFallback = true;
+          // Give the page/frame a moment to reveal the password input after clicking Continue with Password.
+          const afterClickVisible = await activeTarget
+            .locator(passSelector)
+            .first()
+            .waitFor({ state: "visible", timeout: 4500 })
+            .then(() => true)
+            .catch(() => false);
+          if (afterClickVisible) return true;
+        }
+        await new Promise((resolve) => setTimeout(resolve, clickedPasswordFallback ? 200 : 150));
+      }
+      return false;
+    };
+
+    // Two-step Next -> Password wall (including Apple passkey interstitial): wait for password input
+    // and re-verify both parent and target origin before typing password.
+    const passVisible = await waitForPasswordOrPasskeyFallback();
+    if (!passVisible) {
+      const step1Post = await detectAuthWallHeuristics(page, expectedOrigin).catch(() => null);
+      if (step1Post?.originMatches) {
+        const hasAlternatives = Boolean(step1Post.availableAuthOptions?.length);
+        const step1Blocker = buildBlockerOutcome(step1Post);
+        if (step1Blocker) {
+          if (step1Blocker.status === "passkey_required" && hasAlternatives) {
+            // No password was submitted yet; allow one follow-up sign_in after switching to a password fallback.
+            circuitBreaker.reset(profileId, expectedOrigin);
+          }
+          return step1Blocker;
+        }
+        if (step1Post.hasHeadlessRejection) {
+          // No password was submitted; clear the 1-try reservation so an automatic headed step-up can run once.
+          circuitBreaker.reset(profileId, expectedOrigin);
+          return {
+            status: "blocked",
+            challenge_id: null,
+            origin: expectedOrigin,
+            summary: "Identity provider rejected automated sign-in (headless/browser security check).",
+            next_action: "Relaunch this profile in headed mode or complete sign-in via Take Over.",
+            takeover_url: takeoverUrl,
+            headless_rejected: true,
+          };
+        }
+        if (hasAlternatives) {
+          // No password was submitted yet; allow one follow-up sign_in after switching to a password fallback.
+          circuitBreaker.reset(profileId, expectedOrigin);
+        }
+      }
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary: "Two-step sign-in did not reveal a password input on the bound origin.",
+        next_action: "Inspect available sign-in options or ask the operator to take over.",
+        takeover_url: takeoverUrl,
+        ...(step1Post?.originMatches && step1Post.availableAuthOptions?.length
+          ? { available_auth_options: step1Post.availableAuthOptions } : {}),
+      };
+    }
+
+    // Re-verify parent page origin before typing secret into step 2 target.
+    if (parseCanonicalOrigin(page.url()) !== expectedOrigin) {
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary: "Failed to fill password on step 2 (origin changed or field unavailable).",
+        next_action: "Complete sign-in via Take Over.",
+        takeover_url: takeoverUrl,
+      };
+    }
+    const refreshed = refreshTarget();
+    activeTarget = refreshed.target;
+    targetOrigin = refreshed.origin;
+
+    const step2Result = await activeTarget.evaluate(
+      ({
+        origin,
+        pSel,
+        pVal,
+        submitSel,
+      }: {
+        origin: string;
+        pSel: string;
+        pVal: string;
+        submitSel?: string;
+      }) => {
+        if (document.location.origin !== origin) return "failed";
+        const pEl = Array.from(document.querySelectorAll(pSel)).find(
+          (el): el is HTMLInputElement =>
+            el instanceof HTMLInputElement &&
+            !el.disabled &&
+            !el.readOnly &&
+            el.getClientRects().length > 0,
+        );
+        if (!pEl) return "failed";
+        const isAlternativeAuthBtn = (el: HTMLElement): boolean => {
+          const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+          return /\b(passkey|security key|webauthn)\b/i.test(text) || el.id === "swp";
+        };
+        const isClickable = (el: Element | null): el is HTMLElement => {
+          if (!(el instanceof HTMLElement)) return false;
+          if (isAlternativeAuthBtn(el)) return false;
+          if ((el as HTMLButtonElement).disabled || el.matches(':disabled,[aria-disabled="true"]')) return false;
+          if (!el.getClientRects().length) return false;
+          const st = getComputedStyle(el);
+          return st.visibility !== "hidden" && st.display !== "none";
+        };
+        const btn = (submitSel
+          ? Array.from(document.querySelectorAll(submitSel)).find(isClickable)
+          : (() => {
+              const appleSignIn = document.querySelector("#sign-in");
+              if (isClickable(appleSignIn)) return appleSignIn;
+              const formSubmit = Array.from(
+                pEl.form?.querySelectorAll('button[type="submit"],input[type="submit"]') ?? [],
+              ).find(isClickable);
+              if (formSubmit) return formSubmit;
+              return Array.from(document.querySelectorAll("button")).find(
+                (b) =>
+                  isClickable(b) &&
+                  /^(next|continue|sign in|log in|submit)$/i.test((b.textContent ?? "").trim()),
+              );
+            })()) ?? null;
+        try {
+          if (pEl.form?.action && new URL(pEl.form.action, document.baseURI).origin !== origin) {
+            return "failed";
+          }
+          if (
+            btn &&
+            (btn instanceof HTMLButtonElement || btn instanceof HTMLInputElement) &&
+            btn.hasAttribute("formaction") &&
+            new URL(btn.formAction, document.baseURI).origin !== origin
+          ) {
+            return "failed";
+          }
+        } catch {
+          return "failed";
+        }
+        pEl.setAttribute("data-hansonhub-secret-field", "1");
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+        if (setter) setter.call(pEl, pVal);
+        else pEl.value = pVal;
+        pEl.dispatchEvent(new Event("input", { bubbles: true }));
+        pEl.dispatchEvent(new Event("change", { bubbles: true }));
+        if (btn) btn.click();
+        return btn ? "submitted" : "submitted_no_btn";
+      },
+      {
+        origin: targetOrigin,
+        pSel: passSelector,
+        pVal: password,
+        submitSel: binding.submitSelector,
+      },
+    );
+    if (step2Result === "submitted_no_btn") {
+      await activeTarget
+        .locator(passSelector)
+        .first()
+        .press("Enter", { timeout: 2000 })
+        .catch(() => undefined);
+    } else if (step2Result !== "submitted") {
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary: "Failed to fill password on step 2 (origin changed or field unavailable).",
+        next_action: "Complete sign-in via Take Over.",
+        takeover_url: takeoverUrl,
+      };
+    }
+  } else if (
+    step1Status !== "submitted_combined" &&
+    step1Status !== "submitted_password_only"
+  ) {
+    return {
+      status: "blocked",
+      challenge_id: null,
+      origin: expectedOrigin,
+      summary:
+        step1Status === "origin_mismatch"
+          ? "Sign-in form action target does not match the bound origin."
+          : "No compatible sign-in form fields detected on this page.",
+      next_action: "Sign in manually via Take Over.",
+      takeover_url: takeoverUrl,
+    };
+  }
+
+  // Allow brief navigation/SPA transition after submitting credentials before inspecting postWall.
+  const preSubmitUrl = page.url();
+  const postChallengeSelector = `${OTP_INPUT_SELECTOR},${SPLIT_OTP_INPUT_SELECTOR},[data-push-approval],[data-challenge-number],iframe[src*="captcha" i]`;
+  await Promise.race([
+    page.waitForURL((u) => u.href !== preSubmitUrl, { timeout: 4500 }).catch(() => undefined),
+    activeTarget
+      .locator(postChallengeSelector)
+      .first()
+      .waitFor({ state: "visible", timeout: 4500 })
+      .catch(() => undefined),
+    new Promise((resolve) => setTimeout(resolve, 1500)),
+  ]);
+
+  // Post-submit verification: route QR/push/CAPTCHA/passkey/OTP blockers and only reset breaker on verified auth.
+  const postWall = await detectAuthWallHeuristics(page, expectedOrigin).catch(() => null);
+  if (!postWall) {
+    return {
+      status: "blocked",
+      challenge_id: null,
+      origin: expectedOrigin,
+      summary: "Could not verify post-submit sign-in state; 1-try circuit breaker tripped.",
+      next_action: "Verify sign-in manually via Take Over.",
+      takeover_url: takeoverUrl,
+    };
+  }
+  if (postWall.originMatches) {
+    const postBlocker = buildBlockerOutcome(postWall);
+    if (postBlocker) return postBlocker;
+    if (postWall.blocker === "otp_required") {
+      // Auto-fill local vault TOTP (`op --otp`, `bw get totp`, `keepassxc-cli -t`) when configured before escalating.
+      if (binding.totpKey && vaultReader.readTotp) {
+        const vaultCode = await vaultReader.readTotp(binding).catch(() => undefined);
+        if (vaultCode && /^\d{6,8}$/.test(vaultCode.trim())) {
+          const otpOutcome = await executeHeuristicSubmitOtp({
+            page,
+            expectedOrigin,
+            code: vaultCode.trim(),
+            takeoverUrl,
+            challenges,
+            clientId,
+            profileId,
+          });
+          if (otpOutcome.status === "signed_in") {
+            circuitBreaker.reset(profileId, expectedOrigin);
+            return otpOutcome;
+          }
+          return otpOutcome;
+        }
+      }
+      const otpChallenge = challenges.create({
+        clientId,
+        profileId,
+        origin: expectedOrigin,
+        pageId,
+        pageUrl: page.url(),
+        kind: "otp",
+        portalKind: "otp",
+        accountHandle: binding.descriptor.account_handle,
+        hint: binding.descriptor.label,
+      });
+      return {
+        status: "otp_required",
+        challenge_id: otpChallenge.challengeId,
+        origin: expectedOrigin,
+        summary: "Credentials submitted; one-time code required to finish sign-in.",
+        next_action: "Have the operator respond in the Portal challenge card; never request codes in chat.",
+        ...(postWall.availableAuthOptions?.length ? { available_auth_options: postWall.availableAuthOptions } : {}),
+        takeover_url: takeoverUrl,
+      };
+    }
+    if (postWall.hasPassword || postWall.hasUsername) {
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary: "Sign-in did not clear the login wall; 1-try circuit breaker tripped.",
+        next_action: "Complete sign-in manually via Take Over.",
+        takeover_url: takeoverUrl,
+      };
+    }
+  } else {
+    // Origin changed after submit (e.g. SSO/MFA redirect): verify settled destination has no login/OTP/blocker wall.
+    const settledOrigin = (() => {
+      try {
+        return parseCanonicalOrigin(page.url());
+      } catch {
+        return null;
+      }
+    })();
+    const settledWall = settledOrigin
+      ? await detectAuthWallHeuristics(page, settledOrigin).catch(() => null)
+      : null;
+    if (
+      !settledWall ||
+      !settledWall.originMatches ||
+      settledWall.hasPassword ||
+      settledWall.hasUsername ||
+      settledWall.hasOtp ||
+      settledWall.blocker !== null
+    ) {
+      if (
+        settledWall &&
+        settledOrigin &&
+        settledWall.originMatches &&
+        settledOrigin.startsWith("https://") &&
+        (!canSurfaceOrigin || canSurfaceOrigin(settledOrigin))
+      ) {
+        if (settledWall.blocker === "qr_required") {
+          if (settledWall.qrSuppressed) {
+            return {
+              status: "qr_required",
+              challenge_id: null,
+              origin: settledOrigin,
+              summary: "Sensitive authenticator provisioning QR detected and withheld from remote relay.",
+              next_action: "Complete authenticator setup directly on the host via Take Over.",
+              takeover_url: takeoverUrl,
+              qr_kind: "opaque",
+              qr_payload_url: null,
+              qr_trust: "unvetted",
+              destination_host: null,
+            };
+          }
+          const qrMeta = classifyQrPayload(settledWall.qrRawPayload, settledOrigin);
+          const isUrlQr = qrMeta.qr_kind === "url" && Boolean(qrMeta.qr_payload_url);
+          const qrChallenge = challenges.create({
+            clientId,
+            profileId,
+            origin: settledOrigin,
+            requestedOrigin: expectedOrigin,
+            pageId,
+            pageUrl: page.url(),
+            kind: isUrlQr ? "qr_link" : "qr_opaque",
+            portalKind: isUrlQr ? "qr_link" : "qr_opaque",
+            qrUrl: qrMeta.qr_payload_url,
+            qrHost: qrMeta.destination_host ?? new URL(settledOrigin).host,
+            qrVetted: qrMeta.qr_trust === "vetted",
+            qrDataUrl: settledWall.qrDataUrl ?? null,
+          });
+          return {
+            status: "qr_required",
+            challenge_id: qrChallenge.challengeId,
+            origin: settledOrigin,
+            summary:
+              qrMeta.qr_kind === "url" && qrMeta.destination_host
+                ? `QR sign-in detected (${qrMeta.qr_trust} host: ${qrMeta.destination_host}).`
+                : "Opaque QR sign-in challenge detected.",
+            next_action: "Ask the operator to review the QR challenge in the Portal.",
+            takeover_url: takeoverUrl,
+            ...qrMeta,
+          };
+        }
+        if (settledWall.blocker === "push_approval_required") {
+          const pushChallenge = challenges.create({
+            clientId,
+            profileId,
+            origin: settledOrigin,
+            requestedOrigin: expectedOrigin,
+            pageId,
+            pageUrl: page.url(),
+            kind: "phone_push",
+            portalKind: "phone_push",
+            promptText: "Approve sign-in on your trusted device",
+            challengeNumber: settledWall.pushNumber ?? null,
+          });
+          return {
+            status: "push_approval_required",
+            challenge_id: pushChallenge.challengeId,
+            origin: settledOrigin,
+            summary: "Push approval required on your trusted device.",
+            next_action: "Ask the operator to approve on their device via the Portal challenge card.",
+            takeover_url: takeoverUrl,
+            ...(settledWall.pushNumber ? { challenge_number: settledWall.pushNumber } : {}),
+          };
+        }
+        if (settledWall.blocker === "otp_required" || settledWall.hasOtp) {
+          const otpChallenge = challenges.create({
+            clientId,
+            profileId,
+            origin: settledOrigin,
+            requestedOrigin: expectedOrigin,
+            pageId,
+            pageUrl: page.url(),
+            kind: "otp",
+            portalKind: "otp",
+            accountHandle: binding.descriptor.account_handle,
+            hint: binding.descriptor.label,
+          });
+          return {
+            status: "otp_required",
+            challenge_id: otpChallenge.challengeId,
+            origin: settledOrigin,
+            summary: "Credentials submitted; one-time code required to finish sign-in.",
+            next_action: "Have the operator respond in the Portal challenge card; never request codes in chat.",
+            ...(settledWall.availableAuthOptions?.length ? { available_auth_options: settledWall.availableAuthOptions } : {}),
+            takeover_url: takeoverUrl,
+          };
+        }
+      }
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary: "Sign-in redirected to an unverified or still-gated page; 1-try circuit breaker tripped.",
+        next_action: "Complete sign-in manually via Take Over.",
+        takeover_url: takeoverUrl,
+      };
+    }
+  }
+
+  // Only learn after a direct credential submit and positive same-site identity evidence.
+  if (params.onVerifiedCredentialSubmit && postWall.originMatches && binding.username) {
+    const verified = await page.evaluate(({ origin, username }) => {
+      if (location.origin !== origin) return false;
+      const normalize = (value: string) => value.trim().toLowerCase();
+      const visible = (element: Element) => {
+        const rect = element.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0 && getComputedStyle(element).visibility === "visible";
+      };
+      const target = normalize(username);
+      let hasIdentity = false;
+      let hasSignOut = false;
+      for (const element of Array.from(document.querySelectorAll("a,button,[role=button],[aria-label],span")).slice(0, 2000)) {
+        if (!visible(element)) continue;
+        const label = normalize(element.getAttribute("aria-label") ?? element.textContent ?? "");
+        if (label === target) hasIdentity = true;
+        if (
+          element.matches("a,button,[role=button]") && /^(sign out|log out|logout)$/.test(label) &&
+          (!(element instanceof HTMLAnchorElement) || new URL(element.href).origin === origin)
+        ) hasSignOut = true;
+        if (hasIdentity && hasSignOut) return true;
+      }
+      return false;
+    }, { origin: expectedOrigin, username: binding.username }).catch(() => false);
+    if (verified) params.onVerifiedCredentialSubmit();
+  }
+
+  circuitBreaker.reset(profileId, expectedOrigin);
+  return {
+    status: "signed_in",
+    challenge_id: null,
+    origin: expectedOrigin,
+    summary: `Signed in on ${expectedOrigin} using ${binding.descriptor.label}.`,
+    next_action: "Continue browsing on this profile.",
+    takeover_url: takeoverUrl,
+  };
+}
+

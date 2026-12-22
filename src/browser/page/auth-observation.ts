@@ -1,0 +1,460 @@
+import type { Page } from "playwright-core";
+import type {
+  ReadPageAuthAdvisory,
+  SessionHealthStatus,
+} from "../../contracts";
+import {
+  GENERIC_2FA_TEXT_SOURCE,
+  OTP_INPUT_SELECTOR,
+  PUSH_CHALLENGE_SELECTOR,
+  PUSH_CHALLENGE_TEXT_SOURCE,
+  QR_CHALLENGE_SELECTOR,
+  SPLIT_OTP_INPUT_SELECTOR,
+  getTrustedAuthFrameRuleForChildOrigin,
+} from "../local-login";
+import type { BlockedRequestRecord } from "../interceptor";
+import {
+  EMPTY_SPA_SHELL_LOADING_PATTERN,
+  LOGIN_PATH_PATTERN,
+  SPA_SHELL_SETTLE_MS,
+  isBlockedDependency,
+  isLikelySsoTarget,
+  retryOnContextDestroyed,
+  safeCanonicalOrigin,
+} from "./common";
+import { listTrustedAuthChildFrames } from "./redaction";
+
+export type AuthObservation = { status: SessionHealthStatus; advisory?: ReadPageAuthAdvisory };
+
+export function authAdvisory(reason: ReadPageAuthAdvisory["signal_reason"], status: SessionHealthStatus = "unknown"): AuthObservation {
+  return {
+    status,
+    advisory: { auth_signal: reason === "header_sign_in_link" ? "sign_in_link" : "possible_sign_in_wall", signal_reason: reason },
+  };
+}
+
+export function isSignInRoute(url: string): boolean {
+  const parsed = new URL(url);
+  return LOGIN_PATH_PATTERN.test(parsed.pathname) || parsed.hostname === "login.yahoo.com" ||
+    (parsed.hostname === "www.google.com" && /^\/photos\/about(?:\/|$)/.test(parsed.pathname));
+}
+
+/** Advisory only: a real same-origin redirect from an account-only path to a logged-out landing page. */
+export function isSoftAuthRedirect(requestedUrl: string, landedUrl: string, initialRedirectObserved: boolean): boolean {
+  if (!initialRedirectObserved) return false;
+  try {
+    const requested = new URL(requestedUrl);
+    const landed = new URL(landedUrl);
+    if (!safeCanonicalOrigin(requestedUrl) || requested.origin !== landed.origin ||
+        requested.username || requested.password || landed.username || landed.password ||
+        !/^\/(?:account|app|dashboard|inbox|settings|workspace|admin)(?:\/|$)/i.test(requested.pathname) ||
+        !/^\/(?:home\/?)?$/i.test(landed.pathname)) return false;
+    if (landed.searchParams.has("signin_done")) return true;
+    const returnTargets = landed.searchParams.getAll("returnUrl");
+    if (returnTargets.length !== 1 || !returnTargets[0]) return false;
+    const returnTarget = new URL(returnTargets[0], landed.origin);
+    return returnTarget.origin === requested.origin && !returnTarget.username && !returnTarget.password &&
+      returnTarget.pathname === requested.pathname;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Inspect the current page and HTTP status using non-invasive heuristics without
+ * returning sensitive page payloads. Retries across fast client-side redirects.
+ */
+export async function observePageAuth(
+  page: Page,
+  lastHttpStatus: number | null,
+  blockedRecords?: readonly BlockedRequestRecord[],
+  softRedirectLanding?: string,
+): Promise<AuthObservation> {
+  if (page.isClosed()) {
+    return { status: "browser_stopped" };
+  }
+
+  const currentUrl = page.url();
+  const origin = safeCanonicalOrigin(currentUrl);
+  if (!origin) {
+    return { status: "unknown" };
+  }
+
+  const wasSignInRoute = isSignInRoute(currentUrl);
+  // Inspect DOM for visible password fields, sign-in forms, or empty blocked-auth SPA shells.
+  try {
+    const readSignals = () =>
+      retryOnContextDestroyed(page, () =>
+      page.evaluate(({ otpSel, qrSel, pushSel, pushTextSource }: { otpSel: string; qrSel: string; pushSel: string; pushTextSource: string }) => {
+        const passwordInputs = Array.from(document.querySelectorAll('input[type="password"]'));
+        const hasVisiblePassword = passwordInputs.some((el) => {
+          const htmlEl = el as HTMLElement;
+          const style = window.getComputedStyle(htmlEl);
+          return (
+            style.display !== "none" &&
+            style.visibility !== "hidden" &&
+            (htmlEl.offsetWidth > 0 || htmlEl.offsetHeight > 0 || htmlEl.getClientRects().length > 0)
+          );
+        });
+
+        const forms = Array.from(document.querySelectorAll("form"));
+        const loginForms = forms.filter((form) => {
+          const actionAttr = (form.getAttribute("action") ?? "").toLowerCase();
+          return actionAttr.includes("login") || actionAttr.includes("signin");
+        });
+
+        const trimmedText = (document.body?.innerText ?? "").replace(/\s+/g, " ").trim();
+        const hasInteractiveContent =
+          document.querySelectorAll("a[href], button, input, select, textarea, table, article, main").length >
+          0;
+
+        const isVisibleEl = (el: Element): boolean => {
+          const htmlEl = el as HTMLElement;
+          const style = window.getComputedStyle(htmlEl);
+          return (
+            style.display !== "none" &&
+            style.visibility !== "hidden" &&
+            (htmlEl.offsetWidth > 0 || htmlEl.offsetHeight > 0 || htmlEl.getClientRects().length > 0)
+          );
+        };
+
+        // Detect authenticated session markers before checking header sign-in links.
+        const hasExplicitAuthSignal =
+          Boolean(
+            document.querySelector(
+              'meta[name="user-login"][content]:not([content=""]), a[href*="/logout"], a[href*="/signout"], a[href*="/sign-out"], form[action*="logout"], form[action*="signout"]'
+            )
+          ) ||
+          Array.from(document.querySelectorAll("a, button")).some(
+            (el) =>
+              isVisibleEl(el) &&
+              /^(?:sign out|log out)$/i.test((el.textContent ?? "").replace(/\s+/g, " ").trim())
+          );
+
+        // Federated sign-in can appear in a dialog on the original document URL,
+        // before any password field or redirect. Ignore article text and hidden templates.
+        const hasFederatedLogin = !hasExplicitAuthSignal &&
+          Array.from(document.querySelectorAll('button, [role="button"], a[href]')).some((el) => {
+            const label = (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim();
+            return (/^(?:sign in|log in|continue) with (?:google|apple|microsoft|github|sso)$/i.test(label)
+              || (location.hostname === "gemini.google.com" && /^sign in$/i.test(label)))
+              && isVisibleEl(el);
+          });
+
+        // Detect logged-out landing pages (e.g. GitHub home) showing prominent header Sign in / Log in CTAs.
+        const headerScope = document.querySelectorAll('header, nav, [role="banner"]');
+        let hasHeaderLoginCta = false;
+        if (!hasExplicitAuthSignal && headerScope.length > 0) {
+          for (const container of Array.from(headerScope)) {
+            const links = Array.from(container.querySelectorAll('a[href], button, [role="button"]'));
+            for (const el of links) {
+              if (!isVisibleEl(el)) continue;
+              const text = (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim();
+              if (/^(?:sign in|log in|login)$/i.test(text)) {
+                hasHeaderLoginCta = true;
+                break;
+              }
+              if (el.tagName === "A") {
+                const href = (el.getAttribute("href") ?? "").toLowerCase();
+                if (
+                  /(?:^|\/)(?:login|signin|sign-in|log-in)(?:[/?#]|$)/.test(href) &&
+                  text.length > 0 &&
+                  text.length <= 24 &&
+                  /(?:sign|log)/i.test(text)
+                ) {
+                  hasHeaderLoginCta = true;
+                  break;
+                }
+              }
+            }
+            if (hasHeaderLoginCta) break;
+          }
+        }
+
+        // Hosted documents can return an HTTP 200 error panel at the expected URL.
+        // Require a short error message plus a visible recovery control, so normal
+        // documents discussing an error still count as readable.
+        const hasErrorPanel = trimmedText.length < 500 &&
+          /\b(?:not found|error|something went wrong|went offline|access denied|unable to load|failed to load|couldn['’]t load|don['’]t have access)\b/i.test(trimmedText) &&
+          Array.from(document.querySelectorAll('button, [role="button"], a[href]')).some((el) =>
+            /^(?:try again|retry|reload(?: page)?|refresh(?: page)?|request access)$/i.test(
+              (el.getAttribute("aria-label") || el.textContent || "").trim()
+            ) && isVisibleEl(el)
+          );
+
+        const hasVisibleOtp = Array.from(document.querySelectorAll(otpSel)).some(
+          (el) => el instanceof HTMLInputElement && !el.disabled && !el.readOnly && isVisibleEl(el)
+        );
+        const hasVisibleQr = Array.from(document.querySelectorAll(qrSel)).some(isVisibleEl);
+        const hasVisiblePush =
+          Array.from(document.querySelectorAll(pushSel)).some(isVisibleEl) ||
+          /\/challenge\/dp\b/i.test(location.pathname) ||
+          new RegExp(pushTextSource, "i").test(trimmedText);
+
+        return {
+          hasErrorPanel,
+          hasVisiblePassword,
+          hasVisibleLoginForm: loginForms.some(isVisibleEl),
+          hasLoginPassword: loginForms.some((form) =>
+            passwordInputs.some((input) => form.contains(input) && isVisibleEl(input))
+          ),
+          hasVisibleChallenge: hasVisibleOtp || hasVisibleQr || hasVisiblePush,
+          hasFederatedLogin,
+          hasHeaderLoginCta,
+          trimmedText: trimmedText.slice(0, 120),
+          bodyTextLength: trimmedText.length,
+          hasInteractiveContent,
+        };
+      }, {
+        otpSel: OTP_INPUT_SELECTOR,
+        qrSel: QR_CHALLENGE_SELECTOR,
+        pushSel: PUSH_CHALLENGE_SELECTOR,
+        pushTextSource: PUSH_CHALLENGE_TEXT_SOURCE,
+      })
+    );
+    let signals = await readSignals();
+    const observedLogin = (): AuthObservation | undefined => {
+      // A login route or a status code alone is not enough to trigger local
+      // recovery. Require a visible password input and independent login context.
+      const signInRoute = isSignInRoute(page.url());
+      if (lastHttpStatus === 403) return authAdvisory("http_forbidden");
+      if (signals.hasVisiblePassword && (signals.hasLoginPassword || signInRoute || lastHttpStatus === 401)) {
+        return authAdvisory("visible_login_form", "needs_reauth");
+      }
+      if (signals.hasVisibleChallenge) {
+        return authAdvisory("auth_challenge_detected", "needs_reauth");
+      }
+      if (lastHttpStatus === 401) return authAdvisory("http_auth_status", "needs_reauth");
+      if (signals.hasErrorPanel) return { status: "unknown" };
+      if (signInRoute) return authAdvisory("sign_in_route", "needs_reauth");
+      if (signals.hasVisiblePassword || signals.hasVisibleLoginForm || signals.hasFederatedLogin) {
+        return authAdvisory("login_controls");
+      }
+      return undefined;
+    };
+    const initialLogin = observedLogin();
+    const initialReason = initialLogin?.advisory?.signal_reason;
+    if (
+      initialLogin?.status === "needs_reauth" &&
+      (initialReason === "visible_login_form" ||
+        initialReason === "auth_challenge_detected" ||
+        initialReason === "http_auth_status")
+    ) {
+      return initialLogin;
+    }
+
+    // Inspect explicitly allowlisted first-party auth iframes (driven by TRUSTED_AUTH_FRAME_RULES)
+    // when top-level DOM has no definitive password or challenge signal yet (including on /login shells).
+    const trustedFrames = listTrustedAuthChildFrames(page, origin);
+    for (const { frame, origin: frameOrigin } of trustedFrames) {
+      const rule = getTrustedAuthFrameRuleForChildOrigin(frameOrigin);
+      const frameSignals = await frame
+        .evaluate(
+          ({
+            otpSel,
+            splitOtpSel,
+            twoFactorTextSource,
+            qrSel,
+            pushSel,
+            pushTextSource,
+          }: {
+            otpSel: string;
+            splitOtpSel: string;
+            twoFactorTextSource: string;
+            qrSel: string;
+            pushSel: string;
+            pushTextSource: string;
+          }) => {
+            const isVisibleEl = (el: Element): boolean => {
+              const htmlEl = el as HTMLElement;
+              const style = window.getComputedStyle(htmlEl);
+              return (
+                style.display !== "none" &&
+                style.visibility !== "hidden" &&
+                (htmlEl.offsetWidth > 0 || htmlEl.offsetHeight > 0 || htmlEl.getClientRects().length > 0)
+              );
+            };
+            const hasVisiblePassword = Array.from(
+              document.querySelectorAll('#password_text_field,input[type="password"]'),
+            ).some(isVisibleEl);
+            const hasVisibleUsername = Array.from(
+              document.querySelectorAll(
+                '#account_name_text_field,input[name="accountName" i],input[autocomplete~="username" i],input[type="email"]',
+              ),
+            ).some(isVisibleEl);
+            const trimmedText = (document.body?.innerText ?? "").slice(0, 4000);
+            const hasVisibleOtp = Array.from(document.querySelectorAll(`${otpSel},${splitOtpSel}`)).some(
+              (el) => el instanceof HTMLInputElement && !el.disabled && !el.readOnly && isVisibleEl(el),
+            );
+            const hasTwoFactorText = new RegExp(twoFactorTextSource, "i").test(trimmedText);
+            const hasVisibleQr = Array.from(document.querySelectorAll(qrSel)).some(isVisibleEl);
+            const hasVisiblePush =
+              Array.from(document.querySelectorAll(pushSel)).some(isVisibleEl) ||
+              new RegExp(pushTextSource, "i").test(trimmedText);
+            return {
+              hasVisiblePassword,
+              hasVisibleUsername,
+              hasVisibleChallenge:
+                hasVisibleOtp || hasVisibleQr || hasVisiblePush || (!hasVisiblePassword && !hasVisibleUsername && hasTwoFactorText),
+            };
+          },
+          {
+            otpSel: OTP_INPUT_SELECTOR,
+            splitOtpSel: SPLIT_OTP_INPUT_SELECTOR,
+            twoFactorTextSource: rule?.authContext2faTextSource ?? GENERIC_2FA_TEXT_SOURCE,
+            qrSel: QR_CHALLENGE_SELECTOR,
+            pushSel: PUSH_CHALLENGE_SELECTOR,
+            pushTextSource: PUSH_CHALLENGE_TEXT_SOURCE,
+          },
+        )
+        .catch(() => null);
+      if (!frameSignals) continue;
+      if (frameSignals.hasVisibleChallenge) {
+        return authAdvisory("auth_challenge_detected", "needs_reauth");
+      }
+      if (frameSignals.hasVisiblePassword || frameSignals.hasVisibleUsername) {
+        return authAdvisory("visible_login_form", "needs_reauth");
+      }
+    }
+
+    if (initialLogin) return initialLogin;
+
+    // Detect HTTP 200 SPA shells left blank/loading because their auth/SSO companion fetch was blocked.
+    if (blockedRecords && blockedRecords.length > 0) {
+      const hasBlockedSsoCompanion = blockedRecords.some(
+        (rec) => rec.origin !== null && isLikelySsoTarget(rec.origin)
+      );
+      const hasBlockedRuntimeSubresource = blockedRecords.some(isBlockedDependency);
+      const looksLikeEmptyShell = () =>
+        signals.bodyTextLength === 0 ||
+        (signals.bodyTextLength < 40 &&
+          !signals.hasInteractiveContent &&
+          EMPTY_SPA_SHELL_LOADING_PATTERN.test(signals.trimmedText));
+
+      // A blocked SSO/auth companion on an empty shell is a definitive re-auth signal.
+      if (looksLikeEmptyShell() && hasBlockedSsoCompanion) {
+        return authAdvisory("blocked_auth_companion", "needs_reauth");
+      }
+
+      // A blocked non-SSO data fetch only means the SPA may still be running its error path;
+      // give slow hosts a bounded window to render before concluding the shell is stuck.
+      if (looksLikeEmptyShell() && hasBlockedRuntimeSubresource) {
+        const settleDeadline = Date.now() + SPA_SHELL_SETTLE_MS;
+        while (looksLikeEmptyShell() && Date.now() < settleDeadline) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          signals = await readSignals();
+        }
+        const settledLogin = observedLogin();
+        if (settledLogin) return settledLogin;
+        if (looksLikeEmptyShell()) {
+          return authAdvisory("unsettled_page");
+        }
+      }
+    }
+
+    // A public page often advertises account sign-in without requiring it.
+    if (signals.hasHeaderLoginCta && (lastHttpStatus === null || lastHttpStatus < 400)) {
+      if (softRedirectLanding === currentUrl && page.url() === currentUrl) {
+        return authAdvisory("soft_auth_redirect", "needs_reauth");
+      }
+      return authAdvisory("header_sign_in_link");
+    }
+  } catch {
+    if (lastHttpStatus === 401) return authAdvisory("http_auth_status", "needs_reauth");
+    if (lastHttpStatus === 403) return authAdvisory("http_forbidden");
+    if (wasSignInRoute) return authAdvisory("sign_in_route", "needs_reauth");
+    return { status: "unknown" };
+  }
+
+  if (lastHttpStatus !== null && lastHttpStatus >= 400) {
+    return { status: "unknown" };
+  }
+
+  return { status: "authenticated" };
+}
+
+export async function detectPageAuthStatus(
+  page: Page,
+  lastHttpStatus: number | null,
+  blockedRecords?: readonly BlockedRequestRecord[]
+): Promise<SessionHealthStatus> {
+  return (await observePageAuth(page, lastHttpStatus, blockedRecords)).status;
+}
+
+/**
+ * Extract a compact fallback landmark summary if Playwright's `ariaSnapshot()`
+ * is unavailable or times out on a page.
+ */
+export async function extractFallbackLandmarks(page: Page): Promise<string> {
+  try {
+    return await page.evaluate(() => {
+      const selectors = [
+        "h1",
+        "h2",
+        "h3",
+        "nav",
+        "main",
+        "form",
+        "button",
+        "a[href]",
+        "input:not([type='password']):not([type='hidden'])",
+        "select",
+      ].join(",");
+
+      const secrets = Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))
+        .map((el) =>
+          el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : ""
+        )
+        .filter((v) => v.length >= 3);
+      const redact = (raw: string): string => {
+        let out = raw;
+        for (const s of secrets) {
+          if (s && out.includes(s)) out = out.split(s).join("[REDACTED]");
+        }
+        return out;
+      };
+
+      const lines: string[] = [];
+      const nodes = Array.from(document.querySelectorAll(selectors)).slice(0, 80);
+      for (const node of nodes) {
+        if (node.getAttribute("data-hansonhub-secret-field") === "1") {
+          lines.push(`- ${node.tagName.toLowerCase()}: [REDACTED]`);
+          continue;
+        }
+        const tag = node.tagName.toLowerCase();
+        const role = node.getAttribute("role");
+        const rawLabel =
+          node.getAttribute("aria-label") ??
+          (node.textContent ?? "").replace(/\s+/g, " ").trim();
+        const label = redact(rawLabel).slice(0, 80);
+        const descriptor = role ? `${tag}[role=${role}]` : tag;
+        lines.push(label ? `- ${descriptor}: ${label}` : `- ${descriptor}`);
+      }
+      return lines.join("\n");
+    });
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Deterministically reset a tab to `about:blank` after a blocked navigation or JS redirect.
+ * Retries briefly if Chromium is still tearing down an in-flight aborted redirect under CPU load.
+ */
+export async function resetPageToBlank(page: Page): Promise<void> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await page.goto("about:blank", { waitUntil: "load", timeout: 5_000 });
+      if (page.url() === "about:blank") {
+        return;
+      }
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    }
+  }
+}
+
+/**
+ * Navigate a client's isolated tab to `url` with pre-flight policy verification,
+ * live CDP redirect/frame interception, and post-load final-origin verification.
+ */

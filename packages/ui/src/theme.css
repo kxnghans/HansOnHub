@@ -1,0 +1,49 @@
+@import "tailwindcss";
+
+/*
+ * Tailwind v4 semantic bridge mapped directly onto canonical CSS custom properties
+ * in tokens.css. Zero duplicate palette values: dark/light/reduced-motion switching
+ * stays 100% single-source.
+ */
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-alt: var(--surface-alt);
+  --color-surface-elevated: var(--surface-elevated);
+  --color-surface-hover: var(--surface-hover);
+  --color-table-bg: var(--table-bg);
+  --color-table-line: var(--table-line);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-ink: var(--ink);
+  --color-ink-muted: var(--ink-muted);
+  --color-status-idle: var(--status-idle);
+  --color-accent: var(--accent);
+  --color-accent-ink: var(--accent-ink);
+  --color-accent-wash: var(--accent-wash);
+  --color-good: var(--good);
+  --color-good-wash: var(--good-wash);
+  --color-warm: var(--warm);
+  --color-warm-wash: var(--warm-wash);
+  --color-danger: var(--danger);
+  --color-danger-wash: var(--danger-wash);
+  --color-well: var(--well-bg);
+  --color-strip: var(--strip-bg);
+  --color-icon-bay: var(--icon-bay-bg);
+  --color-icon-bay-border: var(--icon-bay-border);
+  --color-header: var(--header-bg);
+  --color-drawer: var(--drawer-bg);
+  --color-backdrop: var(--backdrop);
+  --color-glass: var(--glass-bg);
+  --color-glass-dense: var(--glass-bg-dense);
+
+  --font-display: var(--font-display);
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-mono);
+
+  --radius-sm: var(--radius-sm);
+  --radius-md: var(--radius-md);
+
+  --shadow-sm: var(--shadow-sm);
+  --shadow-md: var(--shadow-md);
+}

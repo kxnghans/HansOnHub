@@ -9,7 +9,8 @@ routes = [
 
 # Provision production Worker secrets with `wrangler secret put` (never commit values):
 # - SUPABASE_URL: Supabase project origin for per-node `verify_node_relay_token` RPC auth
-# - SUPABASE_SERVICE_ROLE_KEY: Service role key scoped exclusively to server-side relay verification
+# - SUPABASE_SECRET_KEY: Preferred Supabase secret key (`sb_secret_*`) scoped exclusively to server-side relay verification
+# - SUPABASE_SERVICE_ROLE_KEY (legacy fallback): Backwards-compatible service role key when SUPABASE_SECRET_KEY is unset
 # - RELAY_AUTH_SECRET (optional fallback): Shared secret for single-tenant/local deployments when Supabase is unset
 # - RELAY_ALLOWED_NODE_ID (optional): Pin single-secret fallback mode to a specific node ID
 

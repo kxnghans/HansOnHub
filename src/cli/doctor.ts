@@ -27,6 +27,7 @@ import type {
   DoctorReport,
 } from "../contracts/types";
 import {
+  getKeychainSecurityPosture,
   mergeConfigIntoEnv,
   readLocalConfig,
   resolveKeychainBackend,
@@ -805,6 +806,7 @@ function checkKeychain(
   commandExists: (cmd: string) => boolean
 ): DoctorCheck {
   const backend = resolveKeychainBackend(homeDir, env, platform);
+  const posture = getKeychainSecurityPosture(backend);
   const infisicalCliAvailable = commandExists("infisical");
   const opCliAvailable = commandExists("op");
   const bwCliAvailable = commandExists("bw");
@@ -826,17 +828,32 @@ function checkKeychain(
   const extrasNote =
     extras.length > 0 ? ` | Vault CLIs: ${extras.join(", ")}` : "";
 
+  const details = {
+    backend: backend.kind,
+    encryptedAtRest: posture.encryptedAtRest,
+    degradedPlaintextFallback: posture.degradedPlaintextFallback,
+    bunSecretsAvailable: posture.bunSecretsAvailable,
+    remediation: posture.remediation,
+    infisicalCliAvailable,
+    opCliAvailable,
+    bwCliAvailable,
+    keepassxcCliAvailable,
+  };
+
+  if (posture.degradedPlaintextFallback) {
+    return {
+      name: "keychain",
+      status: "warn",
+      summary: `Keychain backend: ${backend.kind} (DEGRADED: secrets stored in a 0600 plaintext file without OS keychain encryption). Remediation: ${posture.remediation}${extrasNote}`,
+      details,
+    };
+  }
+
   return {
     name: "keychain",
     status: "ok",
     summary: `Keychain backend: ${backend.kind}${extrasNote}`,
-    details: {
-      backend: backend.kind,
-      infisicalCliAvailable,
-      opCliAvailable,
-      bwCliAvailable,
-      keepassxcCliAvailable,
-    },
+    details,
   };
 }
 

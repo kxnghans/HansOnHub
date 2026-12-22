@@ -1,0 +1,159 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { portalKeys } from "../query-client";
+import type { PortalAdapter, PortalSnapshot } from "../types";
+import { formatPortalError } from "../utils/errors";
+import { snapshotsEqual } from "../utils/snapshot-diff";
+
+export function createInitialSnapshot(mode: PortalAdapter["mode"]): PortalSnapshot {
+  return {
+    status: {
+      connected: false,
+      mode,
+      version: "0.0.0",
+      endpoint:
+        mode === "local"
+          ? "http://localhost:4321/mcp"
+          : "https://relay.hansonhub.dev/mcp",
+      paused: false,
+      telemetryEnabled: true,
+      planTier: "free",
+      maxActiveNodes: 1,
+      maxProfilesPerNode: 2,
+      monthlyCallsUsed: 0,
+      monthlyCallCap: 1000,
+    },
+    hubControls: {
+      autoLaunch: false,
+      headlessMode: true,
+      fileStaging: false,
+      keepAwake: false,
+      agentAutoApprove: false,
+      agentAutoApproveExpiresAt: null,
+    },
+    auth: {
+      requiresSignIn: mode === "cloud",
+      email: null,
+      env: "prod",
+      googleEnabled: true,
+      githubEnabled: true,
+    },
+    account: {
+      id: null,
+      email: null,
+      displayName: "",
+      username: "",
+      providers: [],
+      hasPassword: false,
+      createdAt: null,
+    },
+    subscription: {
+      active: false,
+      stateKnown: false,
+      status: null,
+      currentPeriodEnd: null,
+      cancelAtPeriodEnd: false,
+      pauseResumesAt: null,
+    },
+    waitlist: [],
+    usageAnalytics: {
+      days: 14,
+      daily: [],
+      decisions: { autoReads: 0, approvedWrites: 0, blocked: 0 },
+      topClients: [],
+      topOrigins: [],
+    },
+    nodes: [],
+    profiles: [],
+    profileDomains: [],
+    clients: [],
+    policies: [],
+    cascadeRules: [],
+    approvals: [],
+    proposals: [],
+    settingProposals: [],
+    blockedOrigins: [],
+    audit: [],
+  };
+}
+
+export function usePortalSnapshot(
+  adapter: PortalAdapter,
+  onError: (message: string) => void
+) {
+  const queryClient = useQueryClient();
+  const [refreshing, setRefreshing] = useState(false);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const forceNextRef = useRef(true);
+  const snapshotRef = useRef<PortalSnapshot>(createInitialSnapshot(adapter.mode));
+  const queryKey = portalKeys.snapshot(adapter.mode);
+
+  const query = useQuery<PortalSnapshot>({
+    queryKey,
+    initialData: () => createInitialSnapshot(adapter.mode),
+    initialDataUpdatedAt: 0,
+    queryFn: async () => {
+      const force = forceNextRef.current;
+      forceNextRef.current = false;
+      const next = await adapter.loadSnapshot({ force });
+      if (!force && snapshotsEqual(snapshotRef.current, next)) {
+        return snapshotRef.current;
+      }
+      snapshotRef.current = next;
+      setNowTick(Date.now());
+      return next;
+    },
+    refetchInterval: (q) => (q.state.data?.auth.requiresSignIn ? false : 4_000),
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
+  });
+
+  useEffect(() => {
+    if (!query.error) return;
+    const err = query.error;
+    if (err instanceof Error && err.name === "StaleSessionError") return;
+    onError(formatPortalError(err));
+  }, [query.error, onError]);
+
+  // Refresh relative timestamps quietly on a 30s cadence instead of re-rendering every 4s poll.
+  useEffect(() => {
+    if (query.data.auth.requiresSignIn) return;
+    const clockTimer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        setNowTick(Date.now());
+      }
+    }, 30_000);
+    return () => window.clearInterval(clockTimer);
+  }, [query.data.auth.requiresSignIn]);
+
+  const refresh = useCallback(
+    async (force = false) => {
+      if (force) {
+        forceNextRef.current = true;
+        setRefreshing(true);
+      }
+      try {
+        await queryClient.refetchQueries({ queryKey, exact: true });
+      } finally {
+        if (force) {
+          setRefreshing(false);
+        }
+      }
+    },
+    [queryClient, queryKey]
+  );
+
+  const invalidate = useCallback(async () => {
+    await queryClient.invalidateQueries({ queryKey, exact: true });
+  }, [queryClient, queryKey]);
+
+  return {
+    snapshot: query.data,
+    loading: query.dataUpdatedAt === 0 && !query.isError,
+    refreshing: refreshing || (query.isFetching && query.dataUpdatedAt > 0 && forceNextRef.current),
+    nowTick,
+    refresh,
+    invalidate,
+  };
+}

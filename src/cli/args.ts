@@ -213,6 +213,580 @@ export type ParsedCliCommand =
   | { command: "help" }
   | { command: "version" };
 
+export const CLI_HELP_SECTIONS = [
+  "Setup & Daemon",
+  "Configuration & Keychain",
+  "Password Vaults",
+  "Profiles",
+  "Clients and grants",
+  "Approvals and MCP",
+  "Cloud and relay",
+  "General",
+] as const;
+
+export type CliHelpSection = (typeof CLI_HELP_SECTIONS)[number];
+
+export interface CliCommandSpec {
+  readonly id: string;
+  readonly command: string;
+  readonly subcommand?: string;
+  readonly section: CliHelpSection;
+  readonly usage: string;
+  readonly summary?: string;
+  readonly valueFlags: readonly string[];
+  readonly booleanFlags: readonly string[];
+  readonly exactPositionals: number;
+  /** Optional custom line for `formatHelp()` (used for grouped subcommand displays like `service install|uninstall|status`). */
+  readonly helpUsage?: string;
+  /** Set false when a grouped entry renders this spec's help line. */
+  readonly includeInHelp?: boolean;
+}
+
+/**
+ * Single declarative source of truth for CLI command flags, positional arity, usage strings,
+ * and `hansonhub help` output so parser validation and help text cannot drift.
+ */
+export const CLI_COMMAND_SPECS = [
+  // Setup & Daemon
+  {
+    id: "init",
+    command: "init",
+    section: "Setup & Daemon",
+    usage: "hansonhub init [--auto] [--origin <url>] [--port <n>] [--no-open] [--no-service] [--json]",
+    valueFlags: ["--origin", "--port"],
+    booleanFlags: ["--auto", "--no-open", "--no-service", "--json"],
+    exactPositionals: 0,
+  },
+  {
+    id: "up",
+    command: "up",
+    section: "Setup & Daemon",
+    usage:
+      "hansonhub up [--port <n>] [--no-open] [--no-service] [--relay-url <url>] [--node-id <id>] [--tunnel tailscale|cloudflared|ngrok] [--public-url <https-url>]",
+    valueFlags: ["--port", "--relay-url", "--node-id", "--tunnel", "--public-url"],
+    booleanFlags: ["--no-open", "--no-service"],
+    exactPositionals: 0,
+  },
+  {
+    id: "start",
+    command: "start",
+    section: "Setup & Daemon",
+    usage: "hansonhub start [--port <n>] [--foreground] [--relay-url <url>] [--node-id <id>]",
+    valueFlags: ["--port", "--relay-url", "--node-id"],
+    booleanFlags: ["--foreground"],
+    exactPositionals: 0,
+  },
+  {
+    id: "status",
+    command: "status",
+    section: "Setup & Daemon",
+    usage: "hansonhub status [--json]",
+    summary: "Show daemon status, RSS memory, and counts",
+    valueFlags: ["--port"],
+    booleanFlags: ["--json"],
+    exactPositionals: 0,
+  },
+  {
+    id: "pause",
+    command: "pause",
+    section: "Setup & Daemon",
+    usage: "hansonhub pause [--resume] [--port <n>] [--json]",
+    helpUsage: "hansonhub pause [--resume] [--json]",
+    summary: "Pause or resume all agent access on this node",
+    valueFlags: ["--port"],
+    booleanFlags: ["--resume", "--json"],
+    exactPositionals: 0,
+  },
+  {
+    id: "stop",
+    command: "stop",
+    section: "Setup & Daemon",
+    usage: "hansonhub stop [--port <n>] [--with-browsers]",
+    helpUsage: "hansonhub stop [--with-browsers]",
+    summary: "Stop daemon (browsers stay open by default)",
+    valueFlags: ["--port"],
+    booleanFlags: ["--with-browsers"],
+    exactPositionals: 0,
+  },
+  {
+    id: "doctor",
+    command: "doctor",
+    section: "Setup & Daemon",
+    usage: "hansonhub doctor [--port <n>] [--json] [--fix]",
+    summary: "Check local setup and safely repair issues",
+    valueFlags: ["--port"],
+    booleanFlags: ["--json", "--fix"],
+    exactPositionals: 0,
+  },
+  {
+    id: "service.install",
+    command: "service",
+    subcommand: "install",
+    section: "Setup & Daemon",
+    usage: "hansonhub service install [--dry-run] [--port <n>] [--json]",
+    helpUsage: "hansonhub service install|uninstall|status [--dry-run] [--port <n>] [--json]",
+    valueFlags: ["--port"],
+    booleanFlags: ["--dry-run", "--json"],
+    exactPositionals: 0,
+  },
+  {
+    id: "service.uninstall",
+    command: "service",
+    subcommand: "uninstall",
+    section: "Setup & Daemon",
+    usage: "hansonhub service uninstall [--dry-run] [--port <n>] [--json]",
+    valueFlags: ["--port"],
+    booleanFlags: ["--dry-run", "--json", "--with-browsers"],
+    exactPositionals: 0,
+    includeInHelp: false,
+  },
+  {
+    id: "service.status",
+    command: "service",
+    subcommand: "status",
+    section: "Setup & Daemon",
+    usage: "hansonhub service status [--dry-run] [--port <n>] [--json]",
+    valueFlags: ["--port"],
+    booleanFlags: ["--dry-run", "--json"],
+    exactPositionals: 0,
+    includeInHelp: false,
+  },
+  {
+    id: "update",
+    command: "update",
+    section: "Setup & Daemon",
+    usage: "hansonhub update [--check] [--json]",
+    summary: "Check for latest release and print upgrade steps",
+    valueFlags: [],
+    booleanFlags: ["--check", "--json"],
+    exactPositionals: 0,
+  },
+
+  // Configuration & Keychain
+  {
+    id: "config.list",
+    command: "config",
+    subcommand: "list",
+    section: "Configuration & Keychain",
+    usage: "hansonhub config list [--json]",
+    summary: "List config.json values and keychain secret states",
+    valueFlags: [],
+    booleanFlags: ["--json"],
+    exactPositionals: 0,
+  },
+  {
+    id: "config.get",
+    command: "config",
+    subcommand: "get",
+    section: "Configuration & Keychain",
+    usage: "hansonhub config get <key> [--json]",
+    summary: "Show a config value (secrets print status only)",
+    valueFlags: [],
+    booleanFlags: ["--json"],
+    exactPositionals: 1,
+  },
+  {
+    id: "config.set",
+    command: "config",
+    subcommand: "set",
+    section: "Configuration & Keychain",
+    usage: "hansonhub config set <key> <value> [--json]",
+    summary: "Save a config value or OS Keychain secret",
+    valueFlags: [],
+    booleanFlags: ["--json"],
+    exactPositionals: 2,
+  },
+  {
+    id: "config.unset",
+    command: "config",
+    subcommand: "unset",
+    section: "Configuration & Keychain",
+    usage: "hansonhub config unset <key> [--json]",
+    summary: "Remove a config value or OS Keychain secret",
+    valueFlags: [],
+    booleanFlags: ["--json"],
+    exactPositionals: 1,
+  },
+
+  // Password Vaults
+  {
+    id: "vault.status",
+    command: "vault",
+    subcommand: "status",
+    section: "Password Vaults",
+    usage: "hansonhub vault status [--json]",
+    summary: "Check detected and verified local vault providers",
+    valueFlags: [],
+    booleanFlags: ["--json"],
+    exactPositionals: 0,
+  },
+  {
+    id: "vault.connect",
+    command: "vault",
+    subcommand: "connect",
+    section: "Password Vaults",
+    usage:
+      "hansonhub vault connect infisical --project-id <uuid> [--env <slug>] [--folder </path>] [--json]",
+    helpUsage:
+      "hansonhub vault connect infisical --project-id <uuid> [--env dev] [--folder /browser] [--json]",
+    valueFlags: ["--project-id", "--env", "--folder"],
+    booleanFlags: ["--json"],
+    exactPositionals: 1,
+  },
+  {
+    id: "vault.bind",
+    command: "vault",
+    subcommand: "bind",
+    section: "Password Vaults",
+    usage:
+      "hansonhub vault bind --profile <id> --origin <https://...> --key <KEY> [--kind login|secret] [--username <user>] [--label <label>] [--vault <name>] [--json]",
+    helpUsage:
+      "hansonhub vault bind --profile <id> --origin <https://...> --key <KEY> [--kind login|secret] [--username <user>] [--label <label>] [--vault <name>]",
+    valueFlags: ["--profile", "--origin", "--key", "--kind", "--username", "--label", "--vault"],
+    booleanFlags: ["--json"],
+    exactPositionals: 0,
+  },
+
+  // Profiles
+  {
+    id: "profile.list",
+    command: "profile",
+    subcommand: "list",
+    section: "Profiles",
+    usage: "hansonhub profile list [--json]",
+    summary: "List profiles",
+    valueFlags: ["--port"],
+    booleanFlags: ["--json"],
+    exactPositionals: 0,
+  },
+  {
+    id: "profile.rename",
+    command: "profile",
+    subcommand: "rename",
+    section: "Profiles",
+    usage: "hansonhub profile rename <id> <name>",
+    summary: "Change the display name",
+    valueFlags: ["--port"],
+    booleanFlags: ["--json"],
+    exactPositionals: 2,
+  },
+  {
+    id: "profile.sign-in",
+    command: "profile",
+    subcommand: "sign-in",
+    section: "Profiles",
+    usage: "hansonhub profile sign-in <id> [--finish]",
+    summary: "Sign in to the mapped Google account on this device",
+    valueFlags: ["--port"],
+    booleanFlags: ["--finish"],
+    exactPositionals: 1,
+  },
+  {
+    id: "profile.create",
+    command: "profile",
+    subcommand: "create",
+    section: "Profiles",
+    usage: "hansonhub profile create <id> [--name <name>]",
+    summary: "Create a browser profile",
+    valueFlags: ["--name", "--port"],
+    booleanFlags: ["--json"],
+    exactPositionals: 1,
+  },
+  {
+    id: "profile.attach",
+    command: "profile",
+    subcommand: "attach",
+    section: "Profiles",
+    usage:
+      "hansonhub profile attach <id> --name <name> [--cdp <url> | --user-data-dir <path> [--profile-directory <name>]]",
+    valueFlags: ["--name", "--cdp", "--user-data-dir", "--profile-directory", "--port"],
+    booleanFlags: ["--json"],
+    exactPositionals: 1,
+  },
+  {
+    id: "profile.launch",
+    command: "profile",
+    subcommand: "launch",
+    section: "Profiles",
+    usage: "hansonhub profile launch <id> [--browser-path <absolute-path>] [--headless]",
+    helpUsage:
+      "hansonhub profile launch <id> [--browser-path <absolute-path>] [--headless] [--url <url>]",
+    summary: "Launch or reattach a browser",
+    valueFlags: ["--port", "--url", "--browser-path"],
+    booleanFlags: ["--headless", "--json"],
+    exactPositionals: 1,
+  },
+  {
+    id: "profile.stop",
+    command: "profile",
+    subcommand: "stop",
+    section: "Profiles",
+    usage: "hansonhub profile stop <id>",
+    summary: "Stop the profile's browser",
+    valueFlags: ["--port"],
+    booleanFlags: ["--json"],
+    exactPositionals: 1,
+  },
+  {
+    id: "profile.status",
+    command: "profile",
+    subcommand: "status",
+    section: "Profiles",
+    usage: "hansonhub profile status <id> [--json]",
+    summary: "Show profile status",
+    valueFlags: ["--port"],
+    booleanFlags: ["--json"],
+    exactPositionals: 1,
+  },
+  {
+    id: "profile.resume",
+    command: "profile",
+    subcommand: "resume",
+    section: "Profiles",
+    usage: "hansonhub profile resume <id> [--force] [--origin <origin>] [--json]",
+    summary: "Resume a paused profile",
+    valueFlags: ["--origin", "--port"],
+    booleanFlags: ["--force", "--json"],
+    exactPositionals: 1,
+  },
+  {
+    id: "profile.clear-cookies",
+    command: "profile",
+    subcommand: "clear-cookies",
+    section: "Profiles",
+    usage: "hansonhub profile clear-cookies <id> --origin <origin>",
+    helpUsage: "hansonhub profile clear-cookies <id> --origin <origin> [--json]",
+    valueFlags: ["--origin", "--port"],
+    booleanFlags: ["--json"],
+    exactPositionals: 1,
+  },
+  {
+    id: "profile.delete",
+    command: "profile",
+    subcommand: "delete",
+    section: "Profiles",
+    usage: "hansonhub profile delete <id> [--json]",
+    summary: "Delete profile and browser data",
+    valueFlags: ["--port"],
+    booleanFlags: ["--json"],
+    exactPositionals: 1,
+  },
+
+  // Clients and grants
+  {
+    id: "token.create",
+    command: "token",
+    subcommand: "create",
+    section: "Clients and grants",
+    usage: "hansonhub token create <name>",
+    summary: "Create a client and print its token once",
+    valueFlags: ["--port"],
+    booleanFlags: ["--json"],
+    exactPositionals: 1,
+  },
+  {
+    id: "token.list",
+    command: "token",
+    subcommand: "list",
+    section: "Clients and grants",
+    usage: "hansonhub token list [--json]",
+    summary: "List clients",
+    valueFlags: ["--port"],
+    booleanFlags: ["--json"],
+    exactPositionals: 0,
+  },
+  {
+    id: "token.rotate",
+    command: "token",
+    subcommand: "rotate",
+    section: "Clients and grants",
+    usage: "hansonhub token rotate <clientId> [--json]",
+    helpUsage: "hansonhub token rotate <id> [--json]",
+    summary: "Rotate a client's bearer token in place",
+    valueFlags: ["--port"],
+    booleanFlags: ["--json"],
+    exactPositionals: 1,
+  },
+  {
+    id: "token.revoke",
+    command: "token",
+    subcommand: "revoke",
+    section: "Clients and grants",
+    usage: "hansonhub token revoke <clientId>",
+    helpUsage: "hansonhub token revoke <id>",
+    summary: "Revoke a client",
+    valueFlags: ["--port"],
+    booleanFlags: ["--json"],
+    exactPositionals: 1,
+  },
+  {
+    id: "allow",
+    command: "allow",
+    section: "Clients and grants",
+    usage: "hansonhub allow <clientId> <profileId> <origin> [--interact deny|approve|allow]",
+    helpUsage: "hansonhub allow <client> <profile> <origin> [--interact deny|approve|allow]",
+    valueFlags: ["--interact", "--port"],
+    booleanFlags: ["--json"],
+    exactPositionals: 3,
+  },
+  {
+    id: "deny",
+    command: "deny",
+    section: "Clients and grants",
+    usage: "hansonhub deny <clientId> <profileId> <origin>",
+    helpUsage: "hansonhub deny <client> <profile> <origin>",
+    summary: "Revoke site access",
+    valueFlags: ["--port"],
+    booleanFlags: ["--json"],
+    exactPositionals: 3,
+  },
+  {
+    id: "policies",
+    command: "policies",
+    section: "Clients and grants",
+    usage: "hansonhub policies [--client <id>] [--profile <id>] [--json]",
+    valueFlags: ["--client", "--profile", "--port"],
+    booleanFlags: ["--json"],
+    exactPositionals: 0,
+  },
+  {
+    id: "blocked",
+    command: "blocked",
+    section: "Clients and grants",
+    usage: "hansonhub blocked [--profile <id>] [--client <id>] [--clear] [--json]",
+    valueFlags: ["--client", "--profile", "--port"],
+    booleanFlags: ["--clear", "--json"],
+    exactPositionals: 0,
+  },
+
+  // Approvals and MCP
+  {
+    id: "approvals.list",
+    command: "approvals",
+    subcommand: "list",
+    section: "Approvals and MCP",
+    usage: "hansonhub approvals list [--json]",
+    summary: "List approval records",
+    valueFlags: ["--port"],
+    booleanFlags: ["--json"],
+    exactPositionals: 0,
+  },
+  {
+    id: "approvals.approve",
+    command: "approvals",
+    subcommand: "approve",
+    section: "Approvals and MCP",
+    usage: "hansonhub approvals approve <id>",
+    summary: "Approve one matching write",
+    valueFlags: ["--port"],
+    booleanFlags: ["--json"],
+    exactPositionals: 1,
+  },
+  {
+    id: "approvals.deny",
+    command: "approvals",
+    subcommand: "deny",
+    section: "Approvals and MCP",
+    usage: "hansonhub approvals deny <id>",
+    summary: "Deny a pending write",
+    valueFlags: ["--port"],
+    booleanFlags: ["--json"],
+    exactPositionals: 1,
+  },
+  {
+    id: "mcp",
+    command: "mcp",
+    section: "Approvals and MCP",
+    usage: "hansonhub mcp --client <id> [--port <n>]",
+    helpUsage: "hansonhub mcp --client <id>",
+    summary: "Start MCP over stdio",
+    valueFlags: ["--client", "--port"],
+    booleanFlags: ["--stdio"],
+    exactPositionals: 0,
+  },
+
+  // Cloud and relay
+  {
+    id: "login",
+    command: "login",
+    section: "Cloud and relay",
+    usage:
+      "hansonhub login [--node-id <id>] [--console-url <url>] [--port <n>] [--no-open] [--no-onboard] [--timeout-ms <n>] [--json]",
+    valueFlags: ["--node-id", "--console-url", "--timeout-ms", "--port"],
+    booleanFlags: ["--no-open", "--no-onboard", "--json"],
+    exactPositionals: 0,
+  },
+  {
+    id: "pair",
+    command: "pair",
+    section: "Cloud and relay",
+    usage:
+      "hansonhub pair [--node-id <id>] [--name <name>] [--relay-url <url>] [--supabase-url <url>] [--anon-key <key>] [--ttl-hours <n>] [--json]",
+    valueFlags: ["--node-id", "--name", "--relay-url", "--supabase-url", "--anon-key", "--ttl-hours"],
+    booleanFlags: ["--json"],
+    exactPositionals: 0,
+  },
+  {
+    id: "cloud.status",
+    command: "cloud",
+    subcommand: "status",
+    section: "Cloud and relay",
+    usage: "hansonhub cloud status [--json] [--check]",
+    summary: "Show Supabase setup (add --check to probe endpoint)",
+    valueFlags: [],
+    booleanFlags: ["--json", "--check"],
+    exactPositionals: 0,
+  },
+  {
+    id: "relay.status",
+    command: "relay",
+    subcommand: "status",
+    section: "Cloud and relay",
+    usage: "hansonhub relay status [--json]",
+    summary: "Show local relay tunnel status and remote MCP URL",
+    valueFlags: ["--port"],
+    booleanFlags: ["--json"],
+    exactPositionals: 0,
+  },
+
+  // General
+  {
+    id: "help",
+    command: "help",
+    section: "General",
+    usage: "hansonhub help | --help | -h",
+    summary: "Show help",
+    valueFlags: [],
+    booleanFlags: [],
+    exactPositionals: 0,
+  },
+  {
+    id: "version",
+    command: "version",
+    section: "General",
+    usage: "hansonhub --version | -v",
+    summary: "Print version",
+    valueFlags: [],
+    booleanFlags: [],
+    exactPositionals: 0,
+  },
+] as const satisfies readonly CliCommandSpec[];
+
+export type CliCommandSpecId = (typeof CLI_COMMAND_SPECS)[number]["id"];
+
+const COMMAND_SPEC_MAP = new Map<CliCommandSpecId, CliCommandSpec>(
+  CLI_COMMAND_SPECS.map((spec) => [spec.id, spec])
+);
+
+/** Look up a strongly-typed CLI command specification by its registry ID. */
+export function getCommandSpec(id: CliCommandSpecId): CliCommandSpec {
+  const spec = COMMAND_SPEC_MAP.get(id);
+  if (!spec) {
+    throw new HansonError("INTERNAL_ERROR", `Missing CLI command spec: ${id}`);
+  }
+  return spec;
+}
+
 interface FlagSpec {
   readonly valueFlags: ReadonlySet<string>;
   readonly booleanFlags: ReadonlySet<string>;
@@ -221,6 +795,17 @@ interface FlagSpec {
 interface ExtractedArgs {
   readonly positionals: string[];
   readonly flags: Map<string, string | boolean>;
+}
+
+/** Parse and validate argv against a single `CliCommandSpec` entry (flags + positional count). */
+function parseAgainstSpec(rawArgs: readonly string[], id: CliCommandSpecId): ExtractedArgs {
+  const spec = getCommandSpec(id);
+  const extracted = extractArgs(rawArgs, {
+    valueFlags: new Set(spec.valueFlags),
+    booleanFlags: new Set(spec.booleanFlags),
+  });
+  requireExactPositionals(extracted.positionals, spec.exactPositionals, spec.usage);
+  return extracted;
 }
 
 /**
@@ -461,11 +1046,7 @@ function parseConfigCommand(rest: readonly string[]): ParsedCliCommand {
 
   switch (subcommand) {
     case "list": {
-      const { positionals, flags } = extractArgs(subRest, {
-        valueFlags: new Set(),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(positionals, 0, "hansonhub config list [--json]");
+      const { flags } = parseAgainstSpec(subRest, "config.list");
       return {
         command: "config",
         subcommand: "list",
@@ -474,11 +1055,7 @@ function parseConfigCommand(rest: readonly string[]): ParsedCliCommand {
     }
 
     case "get": {
-      const { positionals, flags } = extractArgs(subRest, {
-        valueFlags: new Set(),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(positionals, 1, "hansonhub config get <key> [--json]");
+      const { positionals, flags } = parseAgainstSpec(subRest, "config.get");
       return {
         command: "config",
         subcommand: "get",
@@ -488,11 +1065,7 @@ function parseConfigCommand(rest: readonly string[]): ParsedCliCommand {
     }
 
     case "set": {
-      const { positionals, flags } = extractArgs(subRest, {
-        valueFlags: new Set(),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(positionals, 2, "hansonhub config set <key> <value> [--json]");
+      const { positionals, flags } = parseAgainstSpec(subRest, "config.set");
       return {
         command: "config",
         subcommand: "set",
@@ -503,11 +1076,7 @@ function parseConfigCommand(rest: readonly string[]): ParsedCliCommand {
     }
 
     case "unset": {
-      const { positionals, flags } = extractArgs(subRest, {
-        valueFlags: new Set(),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(positionals, 1, "hansonhub config unset <key> [--json]");
+      const { positionals, flags } = parseAgainstSpec(subRest, "config.unset");
       return {
         command: "config",
         subcommand: "unset",
@@ -535,23 +1104,11 @@ function parseVaultCommand(rest: readonly string[]): ParsedCliCommand {
   }
   switch (sub) {
     case "status": {
-      const { positionals, flags } = extractArgs(tail, {
-        valueFlags: new Set(),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(positionals, 0, "hansonhub vault status [--json]");
+      const { flags } = parseAgainstSpec(tail, "vault.status");
       return { command: "vault", subcommand: "status", json: getBooleanFlag(flags, "--json") };
     }
     case "connect": {
-      const { positionals, flags } = extractArgs(tail, {
-        valueFlags: new Set(["--project-id", "--env", "--folder"]),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(
-        positionals,
-        1,
-        "hansonhub vault connect infisical --project-id <uuid> [--env <slug>] [--folder </path>] [--json]",
-      );
+      const { positionals, flags } = parseAgainstSpec(tail, "vault.connect");
       const providerName = (positionals[0] ?? "").trim().toLowerCase();
       if (providerName !== "infisical") {
         throw new HansonError(
@@ -582,15 +1139,7 @@ function parseVaultCommand(rest: readonly string[]): ParsedCliCommand {
       };
     }
     case "bind": {
-      const { positionals, flags } = extractArgs(tail, {
-        valueFlags: new Set(["--profile", "--origin", "--key", "--kind", "--username", "--label", "--vault"]),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(
-        positionals,
-        0,
-        "hansonhub vault bind --profile <id> --origin <https://...> --key <KEY> [--kind login|secret] [--username <user>] [--label <label>] [--vault <name>] [--json]",
-      );
+      const { flags } = parseAgainstSpec(tail, "vault.bind");
       const rawProfile = getStringFlag(flags, "--profile");
       const rawOrigin = getStringFlag(flags, "--origin");
       const rawKey = getStringFlag(flags, "--key")?.trim();
@@ -649,15 +1198,7 @@ function parseServiceCommand(rest: readonly string[]): ParsedCliCommand {
     );
   }
 
-  const { positionals, flags } = extractArgs(rest.slice(1), {
-    valueFlags: new Set(["--port"]),
-    booleanFlags: new Set(["--dry-run", "--json", ...(subcommand === "uninstall" ? ["--with-browsers"] : [])]),
-  });
-  requireExactPositionals(
-    positionals,
-    0,
-    `hansonhub service ${subcommand} [--dry-run] [--port <n>] [--json]`
-  );
+  const { flags } = parseAgainstSpec(rest.slice(1), `service.${subcommand}`);
   return {
     command: "service",
     subcommand,
@@ -678,30 +1219,19 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
 
   switch (subcommand) {
     case "rename": {
-      const {positionals, flags} = extractArgs(subRest, {
-        valueFlags:new Set(["--port"]), booleanFlags:new Set(["--json"]),
-      });
-      requireExactPositionals(positionals, 2, "hansonhub profile rename <id> <name>");
+      const { positionals, flags } = parseAgainstSpec(subRest, "profile.rename");
       return {command:"profile", subcommand:"rename", profileId:parseProfileId(positionals[0] ?? ""),
         name:parseDisplayName(positionals[1] ?? "", "profile name"), port:parseOptionalPort(flags), json:getBooleanFlag(flags,"--json")};
     }
     case "sign-in": {
-      const { positionals, flags } = extractArgs(subRest, {
-        valueFlags: new Set(["--port"]),
-        booleanFlags: new Set(["--finish"]),
-      });
-      requireExactPositionals(positionals, 1, "hansonhub profile sign-in <id> [--finish]");
+      const { positionals, flags } = parseAgainstSpec(subRest, "profile.sign-in");
       return {
         command: "profile", subcommand: "sign-in", profileId: parseProfileId(positionals[0] ?? ""),
         port: parseOptionalPort(flags), finish: getBooleanFlag(flags, "--finish"),
       };
     }
     case "list": {
-      const { positionals, flags } = extractArgs(subRest, {
-        valueFlags: new Set(["--port"]),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(positionals, 0, "hansonhub profile list [--json]");
+      const { flags } = parseAgainstSpec(subRest, "profile.list");
       return {
         command: "profile",
         subcommand: "list",
@@ -711,11 +1241,7 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
     }
 
     case "create": {
-      const { positionals, flags } = extractArgs(subRest, {
-        valueFlags: new Set(["--name", "--port"]),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(positionals, 1, "hansonhub profile create <id> [--name <name>]");
+      const { positionals, flags } = parseAgainstSpec(subRest, "profile.create");
       const profileId = parseProfileId(positionals[0] ?? "");
       const rawName = getStringFlag(flags, "--name") ?? profileId;
       return {
@@ -729,11 +1255,7 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
     }
 
     case "launch": {
-      const { positionals, flags } = extractArgs(subRest, {
-        valueFlags: new Set(["--port", "--url", "--browser-path"]),
-        booleanFlags: new Set(["--headless", "--json"]),
-      });
-      requireExactPositionals(positionals, 1, "hansonhub profile launch <id> [--browser-path <absolute-path>] [--headless]");
+      const { positionals, flags } = parseAgainstSpec(subRest, "profile.launch");
       const profileId = parseProfileId(positionals[0] ?? "");
       const rawUrl = getStringFlag(flags, "--url");
       let initialUrl: string | undefined;
@@ -757,11 +1279,7 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
     }
 
     case "stop": {
-      const { positionals, flags } = extractArgs(subRest, {
-        valueFlags: new Set(["--port"]),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(positionals, 1, "hansonhub profile stop <id>");
+      const { positionals, flags } = parseAgainstSpec(subRest, "profile.stop");
       return {
         command: "profile",
         subcommand: "stop",
@@ -772,11 +1290,7 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
     }
 
     case "status": {
-      const { positionals, flags } = extractArgs(subRest, {
-        valueFlags: new Set(["--port"]),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(positionals, 1, "hansonhub profile status <id> [--json]");
+      const { positionals, flags } = parseAgainstSpec(subRest, "profile.status");
       return {
         command: "profile",
         subcommand: "status",
@@ -787,11 +1301,7 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
     }
 
     case "delete": {
-      const { positionals, flags } = extractArgs(subRest, {
-        valueFlags: new Set(["--port"]),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(positionals, 1, "hansonhub profile delete <id> [--json]");
+      const { positionals, flags } = parseAgainstSpec(subRest, "profile.delete");
       return {
         command: "profile",
         subcommand: "delete",
@@ -802,15 +1312,7 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
     }
 
     case "attach": {
-      const { positionals, flags } = extractArgs(subRest, {
-        valueFlags: new Set(["--name", "--cdp", "--user-data-dir", "--profile-directory", "--port"]),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(
-        positionals,
-        1,
-        "hansonhub profile attach <id> --name <name> [--cdp <url> | --user-data-dir <path> [--profile-directory <name>]]"
-      );
+      const { positionals, flags } = parseAgainstSpec(subRest, "profile.attach");
       const profileId = parseProfileId(positionals[0] ?? "");
       const rawName = getStringFlag(flags, "--name");
       if (rawName === undefined) {
@@ -863,15 +1365,7 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
     }
 
     case "clear-cookies": {
-      const { positionals, flags } = extractArgs(subRest, {
-        valueFlags: new Set(["--origin", "--port"]),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(
-        positionals,
-        1,
-        "hansonhub profile clear-cookies <id> --origin <origin>"
-      );
+      const { positionals, flags } = parseAgainstSpec(subRest, "profile.clear-cookies");
       const rawOrigin = getStringFlag(flags, "--origin");
       if (rawOrigin === undefined) {
         throw new HansonError("VALIDATION_ERROR", "Missing required flag --origin <origin>");
@@ -887,15 +1381,7 @@ function parseProfileCommand(rest: readonly string[]): ParsedCliCommand {
     }
 
     case "resume": {
-      const { positionals, flags } = extractArgs(subRest, {
-        valueFlags: new Set(["--origin", "--port"]),
-        booleanFlags: new Set(["--force", "--json"]),
-      });
-      requireExactPositionals(
-        positionals,
-        1,
-        "hansonhub profile resume <id> [--force] [--origin <origin>] [--json]"
-      );
+      const { positionals, flags } = parseAgainstSpec(subRest, "profile.resume");
       const rawOrigin = getStringFlag(flags, "--origin");
       return {
         command: "profile",
@@ -926,11 +1412,7 @@ function parseTokenCommand(rest: readonly string[]): ParsedCliCommand {
 
   switch (subcommand) {
     case "create": {
-      const { positionals, flags } = extractArgs(subRest, {
-        valueFlags: new Set(["--port"]),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(positionals, 1, "hansonhub token create <name>");
+      const { positionals, flags } = parseAgainstSpec(subRest, "token.create");
       return {
         command: "token",
         subcommand: "create",
@@ -941,11 +1423,7 @@ function parseTokenCommand(rest: readonly string[]): ParsedCliCommand {
     }
 
     case "list": {
-      const { positionals, flags } = extractArgs(subRest, {
-        valueFlags: new Set(["--port"]),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(positionals, 0, "hansonhub token list [--json]");
+      const { flags } = parseAgainstSpec(subRest, "token.list");
       return {
         command: "token",
         subcommand: "list",
@@ -955,11 +1433,7 @@ function parseTokenCommand(rest: readonly string[]): ParsedCliCommand {
     }
 
     case "rotate": {
-      const { positionals, flags } = extractArgs(subRest, {
-        valueFlags: new Set(["--port"]),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(positionals, 1, "hansonhub token rotate <clientId> [--json]");
+      const { positionals, flags } = parseAgainstSpec(subRest, "token.rotate");
       return {
         command: "token",
         subcommand: "rotate",
@@ -970,11 +1444,7 @@ function parseTokenCommand(rest: readonly string[]): ParsedCliCommand {
     }
 
     case "revoke": {
-      const { positionals, flags } = extractArgs(subRest, {
-        valueFlags: new Set(["--port"]),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(positionals, 1, "hansonhub token revoke <clientId>");
+      const { positionals, flags } = parseAgainstSpec(subRest, "token.revoke");
       return {
         command: "token",
         subcommand: "revoke",
@@ -1002,11 +1472,7 @@ function parseApprovalsCommand(rest: readonly string[]): ParsedCliCommand {
 
   switch (subcommand) {
     case "list": {
-      const { positionals, flags } = extractArgs(subRest, {
-        valueFlags: new Set(["--port"]),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(positionals, 0, "hansonhub approvals list [--json]");
+      const { flags } = parseAgainstSpec(subRest, "approvals.list");
       return {
         command: "approvals",
         subcommand: "list",
@@ -1016,11 +1482,7 @@ function parseApprovalsCommand(rest: readonly string[]): ParsedCliCommand {
     }
 
     case "approve": {
-      const { positionals, flags } = extractArgs(subRest, {
-        valueFlags: new Set(["--port"]),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(positionals, 1, "hansonhub approvals approve <id>");
+      const { positionals, flags } = parseAgainstSpec(subRest, "approvals.approve");
       return {
         command: "approvals",
         subcommand: "approve",
@@ -1031,11 +1493,7 @@ function parseApprovalsCommand(rest: readonly string[]): ParsedCliCommand {
     }
 
     case "deny": {
-      const { positionals, flags } = extractArgs(subRest, {
-        valueFlags: new Set(["--port"]),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(positionals, 1, "hansonhub approvals deny <id>");
+      const { positionals, flags } = parseAgainstSpec(subRest, "approvals.deny");
       return {
         command: "approvals",
         subcommand: "deny",
@@ -1063,11 +1521,7 @@ function parseCloudCommand(rest: readonly string[]): ParsedCliCommand {
 
   switch (subcommand) {
     case "status": {
-      const { positionals, flags } = extractArgs(subRest, {
-        valueFlags: new Set(),
-        booleanFlags: new Set(["--json", "--check"]),
-      });
-      requireExactPositionals(positionals, 0, "hansonhub cloud status [--json] [--check]");
+      const { flags } = parseAgainstSpec(subRest, "cloud.status");
       return {
         command: "cloud",
         subcommand: "status",
@@ -1094,11 +1548,7 @@ function parseRelayCommand(rest: readonly string[]): ParsedCliCommand {
 
   switch (subcommand) {
     case "status": {
-      const { positionals, flags } = extractArgs(subRest, {
-        valueFlags: new Set(["--port"]),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(positionals, 0, "hansonhub relay status [--json]");
+      const { flags } = parseAgainstSpec(subRest, "relay.status");
       return {
         command: "relay",
         subcommand: "status",
@@ -1136,15 +1586,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
 
   switch (first) {
     case "up": {
-      const { positionals, flags } = extractArgs(rest, {
-        valueFlags: new Set(["--port", "--relay-url", "--node-id", "--tunnel", "--public-url"]),
-        booleanFlags: new Set(["--no-open", "--no-service"]),
-      });
-      requireExactPositionals(
-        positionals,
-        0,
-        "hansonhub up [--port <n>] [--no-open] [--no-service] [--relay-url <url>] [--node-id <id>] [--tunnel tailscale|cloudflared|ngrok] [--public-url <https-url>]"
-      );
+      const { flags } = parseAgainstSpec(rest, "up");
       const relayUrl = parseOptionalRelayUrl(flags);
       const nodeId = parseOptionalRelayNodeId(flags);
       const rawTunnel = getStringFlag(flags, "--tunnel");
@@ -1164,15 +1606,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
     }
 
     case "start": {
-      const { positionals, flags } = extractArgs(rest, {
-        valueFlags: new Set(["--port", "--relay-url", "--node-id"]),
-        booleanFlags: new Set(["--foreground"]),
-      });
-      requireExactPositionals(
-        positionals,
-        0,
-        "hansonhub start [--port <n>] [--foreground] [--relay-url <url>] [--node-id <id>]"
-      );
+      const { flags } = parseAgainstSpec(rest, "start");
       const relayUrl = parseOptionalRelayUrl(flags);
       const nodeId = parseOptionalRelayNodeId(flags);
       return {
@@ -1185,11 +1619,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
     }
 
     case "status": {
-      const { positionals, flags } = extractArgs(rest, {
-        valueFlags: new Set(["--port"]),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(positionals, 0, "hansonhub status [--json]");
+      const { flags } = parseAgainstSpec(rest, "status");
       return {
         command: "status",
         port: parseOptionalPort(flags),
@@ -1198,11 +1628,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
     }
 
     case "stop": {
-      const { positionals, flags } = extractArgs(rest, {
-        valueFlags: new Set(["--port"]),
-        booleanFlags: new Set(["--with-browsers"]),
-      });
-      requireExactPositionals(positionals, 0, "hansonhub stop [--port <n>] [--with-browsers]");
+      const { flags } = parseAgainstSpec(rest, "stop");
       return {
         command: "stop",
         port: parseOptionalPort(flags),
@@ -1211,11 +1637,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
     }
 
     case "pause": {
-      const { positionals, flags } = extractArgs(rest, {
-        valueFlags: new Set(["--port"]),
-        booleanFlags: new Set(["--resume", "--json"]),
-      });
-      requireExactPositionals(positionals, 0, "hansonhub pause [--resume] [--port <n>] [--json]");
+      const { flags } = parseAgainstSpec(rest, "pause");
       return {
         command: "pause",
         paused: !getBooleanFlag(flags, "--resume"),
@@ -1231,15 +1653,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
       return parseTokenCommand(rest);
 
     case "allow": {
-      const { positionals, flags } = extractArgs(rest, {
-        valueFlags: new Set(["--interact", "--port"]),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(
-        positionals,
-        3,
-        "hansonhub allow <clientId> <profileId> <origin> [--interact deny|approve|allow]"
-      );
+      const { positionals, flags } = parseAgainstSpec(rest, "allow");
       const rawInteract = getStringFlag(flags, "--interact") ?? "deny";
       const parsedInteract = InteractModeSchema.safeParse(rawInteract);
       if (!parsedInteract.success) {
@@ -1260,11 +1674,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
     }
 
     case "deny": {
-      const { positionals, flags } = extractArgs(rest, {
-        valueFlags: new Set(["--port"]),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(positionals, 3, "hansonhub deny <clientId> <profileId> <origin>");
+      const { positionals, flags } = parseAgainstSpec(rest, "deny");
       return {
         command: "deny",
         clientId: parseNonEmptyId(positionals[0] ?? "", "clientId"),
@@ -1276,15 +1686,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
     }
 
     case "policies": {
-      const { positionals, flags } = extractArgs(rest, {
-        valueFlags: new Set(["--client", "--profile", "--port"]),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(
-        positionals,
-        0,
-        "hansonhub policies [--client <id>] [--profile <id>] [--json]"
-      );
+      const { flags } = parseAgainstSpec(rest, "policies");
       const rawProfile = getStringFlag(flags, "--profile");
       const rawClient = getStringFlag(flags, "--client");
       return {
@@ -1297,15 +1699,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
     }
 
     case "blocked": {
-      const { positionals, flags } = extractArgs(rest, {
-        valueFlags: new Set(["--client", "--profile", "--port"]),
-        booleanFlags: new Set(["--clear", "--json"]),
-      });
-      requireExactPositionals(
-        positionals,
-        0,
-        "hansonhub blocked [--profile <id>] [--client <id>] [--clear] [--json]"
-      );
+      const { flags } = parseAgainstSpec(rest, "blocked");
       const rawProfile = getStringFlag(flags, "--profile");
       const rawClient = getStringFlag(flags, "--client");
       return {
@@ -1322,11 +1716,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
       return parseApprovalsCommand(rest);
 
     case "mcp": {
-      const { positionals, flags } = extractArgs(rest, {
-        valueFlags: new Set(["--client", "--port"]),
-        booleanFlags: new Set(["--stdio"]),
-      });
-      requireExactPositionals(positionals, 0, "hansonhub mcp --client <id> [--port <n>]");
+      const { flags } = parseAgainstSpec(rest, "mcp");
       const rawClient = getStringFlag(flags, "--client");
       if (rawClient === undefined) {
         throw new HansonError("VALIDATION_ERROR", "Missing required flag --client <id>");
@@ -1346,11 +1736,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
       return parseRelayCommand(rest);
 
     case "doctor": {
-      const { positionals, flags } = extractArgs(rest, {
-        valueFlags: new Set(["--port"]),
-        booleanFlags: new Set(["--json", "--fix"]),
-      });
-      requireExactPositionals(positionals, 0, "hansonhub doctor [--port <n>] [--json] [--fix]");
+      const { flags } = parseAgainstSpec(rest, "doctor");
       return {
         command: "doctor",
         port: parseOptionalPort(flags),
@@ -1366,15 +1752,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
       return parseVaultCommand(rest);
 
     case "init": {
-      const { positionals, flags } = extractArgs(rest, {
-        valueFlags: new Set(["--origin", "--port"]),
-        booleanFlags: new Set(["--auto", "--no-open", "--no-service", "--json"]),
-      });
-      requireExactPositionals(
-        positionals,
-        0,
-        "hansonhub init [--auto] [--origin <url>] [--port <n>] [--no-open] [--no-service] [--json]"
-      );
+      const { flags } = parseAgainstSpec(rest, "init");
       const rawOrigin = getStringFlag(flags, "--origin");
       const origin = rawOrigin !== undefined ? parseCanonicalOrigin(rawOrigin) : undefined;
       return {
@@ -1392,11 +1770,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
       return parseServiceCommand(rest);
 
     case "update": {
-      const { positionals, flags } = extractArgs(rest, {
-        valueFlags: new Set(),
-        booleanFlags: new Set(["--check", "--json"]),
-      });
-      requireExactPositionals(positionals, 0, "hansonhub update [--check] [--json]");
+      const { flags } = parseAgainstSpec(rest, "update");
       return {
         command: "update",
         checkOnly: getBooleanFlag(flags, "--check"),
@@ -1405,15 +1779,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
     }
 
     case "login": {
-      const { positionals, flags } = extractArgs(rest, {
-        valueFlags: new Set(["--node-id", "--console-url", "--timeout-ms", "--port"]),
-        booleanFlags: new Set(["--no-open", "--no-onboard", "--json"]),
-      });
-      requireExactPositionals(
-        positionals,
-        0,
-        "hansonhub login [--node-id <id>] [--console-url <url>] [--port <n>] [--no-open] [--no-onboard] [--timeout-ms <n>] [--json]"
-      );
+      const { flags } = parseAgainstSpec(rest, "login");
       const nodeId = parseOptionalRelayNodeId(flags);
       const consoleUrl = parseOptionalConsoleUrl(flags);
       const timeoutMs = parseOptionalTimeoutMs(flags);
@@ -1431,22 +1797,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
     }
 
     case "pair": {
-      const { positionals, flags } = extractArgs(rest, {
-        valueFlags: new Set([
-          "--node-id",
-          "--name",
-          "--relay-url",
-          "--supabase-url",
-          "--anon-key",
-          "--ttl-hours",
-        ]),
-        booleanFlags: new Set(["--json"]),
-      });
-      requireExactPositionals(
-        positionals,
-        0,
-        "hansonhub pair [--node-id <id>] [--name <name>] [--relay-url <url>] [--supabase-url <url>] [--anon-key <key>] [--ttl-hours <n>] [--json]"
-      );
+      const { flags } = parseAgainstSpec(rest, "pair");
       const nodeId = parseOptionalRelayNodeId(flags);
       const rawName = getStringFlag(flags, "--name");
       const name = rawName !== undefined ? parseDisplayName(rawName, "node name") : undefined;
@@ -1483,72 +1834,38 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
   }
 }
 
+const HELP_COLUMN_WIDTH = 50;
+
+/** Render CLI help directly from `CLI_COMMAND_SPECS` so displayed usage never drifts from parsing. */
 export function formatHelp(): string {
-  return [
+  const lines: string[] = [
     `HansOnHub v${CLI_VERSION}`,
     "",
     "Usage:",
     "  hansonhub <command> [options]",
-    "",
-    "Setup & Daemon:",
-    "  hansonhub init [--auto] [--origin <url>] [--port <n>] [--no-open] [--no-service] [--json]",
-    "  hansonhub up [--port <n>] [--no-open] [--no-service] [--relay-url <url>] [--node-id <id>] [--tunnel tailscale|cloudflared|ngrok] [--public-url <https-url>]",
-    "  hansonhub start [--port <n>] [--foreground] [--relay-url <url>] [--node-id <id>]",
-    "  hansonhub status [--json]                        Show daemon status, RSS memory, and counts",
-    "  hansonhub pause [--resume] [--json]              Pause or resume all agent access on this node",
-    "  hansonhub stop [--with-browsers]                 Stop daemon (browsers stay open by default)",
-    "  hansonhub doctor [--port <n>] [--json] [--fix]   Check local setup and safely repair issues",
-    "  hansonhub service install|uninstall|status [--dry-run] [--port <n>] [--json]",
-    "  hansonhub update [--check] [--json]              Check for latest release and print upgrade steps",
-    "",
-    "Configuration & Keychain:",
-    "  hansonhub config list [--json]                   List config.json values and keychain secret states",
-    "  hansonhub config get <key> [--json]              Show a config value (secrets print status only)",
-    "  hansonhub config set <key> <value> [--json]      Save a config value or OS Keychain secret",
-    "  hansonhub config unset <key> [--json]            Remove a config value or OS Keychain secret",
-    "",
-    "Password Vaults:",
-    "  hansonhub vault status [--json]                  Check detected and verified local vault providers",
-    "  hansonhub vault connect infisical --project-id <uuid> [--env dev] [--folder /browser] [--json]",
-    "  hansonhub vault bind --profile <id> --origin <https://...> --key <KEY> [--kind login|secret] [--username <user>] [--label <label>] [--vault <name>]",
-    "",
-    "Profiles:",
-    "  hansonhub profile list [--json]                  List profiles",
-    "  hansonhub profile rename <id> <name>             Change the display name",
-    "  hansonhub profile sign-in <id> [--finish]        Sign in to the mapped Google account on this device",
-    "  hansonhub profile create <id> [--name <name>]    Create a browser profile",
-    "  hansonhub profile attach <id> --name <name> [--cdp <url> | --user-data-dir <path> [--profile-directory <name>]]",
-    "  hansonhub profile launch <id> [--browser-path <absolute-path>] [--headless] [--url <url>]  Launch or reattach a browser",
-    "  hansonhub profile stop <id>                      Stop the profile's browser",
-    "  hansonhub profile status <id> [--json]           Show profile status",
-    "  hansonhub profile resume <id> [--force] [--origin <origin>] [--json]  Resume a paused profile",
-    "  hansonhub profile clear-cookies <id> --origin <origin> [--json]",
-    "  hansonhub profile delete <id> [--json]           Delete profile and browser data",
-    "",
-    "Clients and grants:",
-    "  hansonhub token create <name>                    Create a client and print its token once",
-    "  hansonhub token list [--json]                    List clients",
-    "  hansonhub token rotate <id> [--json]             Rotate a client's bearer token in place",
-    "  hansonhub token revoke <id>                      Revoke a client",
-    "  hansonhub allow <client> <profile> <origin> [--interact deny|approve|allow]",
-    "  hansonhub deny <client> <profile> <origin>       Revoke site access",
-    "  hansonhub policies [--client <id>] [--profile <id>] [--json]",
-    "  hansonhub blocked [--profile <id>] [--client <id>] [--clear] [--json]",
-    "",
-    "Approvals and MCP:",
-    "  hansonhub approvals list [--json]                List approval records",
-    "  hansonhub approvals approve <id>                 Approve one matching write",
-    "  hansonhub approvals deny <id>                    Deny a pending write",
-    "  hansonhub mcp --client <id>                      Start MCP over stdio",
-    "",
-    "Cloud and relay:",
-    "  hansonhub login [--node-id <id>] [--console-url <url>] [--port <n>] [--no-open] [--no-onboard] [--timeout-ms <n>] [--json]",
-    "  hansonhub pair [--node-id <id>] [--name <name>] [--relay-url <url>] [--supabase-url <url>] [--anon-key <key>] [--ttl-hours <n>] [--json]",
-    "  hansonhub cloud status [--json] [--check]        Show Supabase setup (add --check to probe endpoint)",
-    "  hansonhub relay status [--json]                  Show local relay tunnel status and remote MCP URL",
-    "",
-    "General:",
-    "  hansonhub help | --help | -h                     Show help",
-    "  hansonhub --version | -v                         Print version",
-  ].join("\n");
+  ];
+
+  for (const section of CLI_HELP_SECTIONS) {
+    const entries = CLI_COMMAND_SPECS.filter(
+      (spec) => spec.section === section && (spec as CliCommandSpec).includeInHelp !== false
+    );
+    if (entries.length === 0) {
+      continue;
+    }
+    lines.push("", `${section}:`);
+    for (const spec of entries as readonly CliCommandSpec[]) {
+      const usageText = spec.helpUsage ?? spec.usage;
+      if (spec.summary) {
+        const padding =
+          usageText.length < HELP_COLUMN_WIDTH - 1
+            ? " ".repeat(HELP_COLUMN_WIDTH - usageText.length - 1)
+            : "  ";
+        lines.push(`  ${usageText}${padding}${spec.summary}`);
+      } else {
+        lines.push(`  ${usageText}`);
+      }
+    }
+  }
+
+  return lines.join("\n");
 }

@@ -1,0 +1,607 @@
+import type { Page } from "playwright-core";
+import {
+  assertSafeProfileId,
+  parseCanonicalOrigin,
+  type AgentAuthBlockerPayload,
+  type IPolicyEvaluator,
+  type IStateStore,
+} from "../../contracts";
+import {
+  listResolvedVaultBindings,
+  resolveVaultBindingByHandle,
+} from "../credential-provider";
+import {
+  detectAuthWallHeuristics,
+  executeHeuristicSignIn,
+  type SignInChallengeRegistry,
+  type SignInCircuitBreaker,
+} from "../local-login";
+import { navigatePage } from "../page-ops";
+import {
+  findRememberedVaultAccount,
+  rememberVaultAccount,
+  selectRememberedVaultAccount,
+} from "../remembered-vault-account";
+import type { SessionKeepAlive } from "../session-keepalive";
+import type { ClientTabManager, OwnedClientTab } from "../tab-manager";
+
+export interface RuntimeVaultSignInHost {
+  homeDir: string;
+  policy: IPolicyEvaluator;
+  store?: IStateStore;
+  authChallenges: SignInChallengeRegistry;
+  signInBreaker: SignInCircuitBreaker;
+  keepAlive: SessionKeepAlive;
+  tabs: ClientTabManager;
+  buildTakeoverUrl(profileId: string, dashboardBaseUrl?: string): string;
+  clearPassiveAndResetBreakers(profileId: string, origin: string, page: Page): void;
+  enqueueClientOp<T>(profileId: string, clientId: string, operation: () => Promise<T>, options?: { allowPausedHeadedRecovery?: boolean }): Promise<T>;
+  rememberTakeoverTarget(tab: OwnedClientTab, page?: Page): string | undefined;
+  requireExistingClientTab(clientId: string, profileId: string): Promise<OwnedClientTab>;
+  surfacePageAuthChallenge(clientId: string, profileId: string, page: Page, origin: string): Promise<{
+    id: string;
+    kind: "otp" | "phone_push" | "qr_link" | "qr_opaque";
+    status: "otp_required" | "push_approval_required" | "qr_required";
+  } | null>;
+  tryAutoHeadedFallback(clientId: string, profileId: string, context: { origin: string; blocked: boolean }): Promise<OwnedClientTab | null>;
+  watchPageChallenges(page: Page): void;
+}
+
+export async function runtimeSignInWithVault(
+  host: RuntimeVaultSignInHost,
+  
+    clientId: string,
+    profileId: string,
+    originInput: string,
+    options?: { accountHandle?: string; challengeId?: string; dashboardBaseUrl?: string }
+  ): Promise<AgentAuthBlockerPayload> {
+    const safeId = assertSafeProfileId(profileId);
+    const origin = parseCanonicalOrigin(originInput);
+    const takeoverUrl = host.buildTakeoverUrl(safeId, options?.dashboardBaseUrl);
+
+    return host.enqueueClientOp(safeId, clientId, async () => {
+      const navDecision = host.policy.evaluateNavigation(clientId, safeId, origin);
+      if (!navDecision.allowed) {
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin,
+          summary: `Destination origin is not authorized for sign-in (${navDecision.reasonCode}).`,
+          next_action: "Grant access to this origin first or sign in via Take Over.",
+          takeover_url: takeoverUrl,
+        };
+      }
+
+      const decision = host.policy.evaluateAgentSecretsSignIn
+        ? host.policy.evaluateAgentSecretsSignIn(clientId, safeId, origin)
+        : { mode: "ask" as const, allowed: false, requiresApproval: true, reasonCode: "AGENT_SECRETS_CONSENT_REQUIRED", origin };
+
+      if (decision.mode === "block") {
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin,
+          summary: `Agent sign-in is blocked by policy (${decision.reasonCode}).`,
+          next_action: "Complete sign-in manually via Take Over.",
+          takeover_url: takeoverUrl,
+        };
+      }
+
+      // Early exits still refer to the caller's existing sign-in tab. Never
+      // create a new tab or attach a handoff for an unrelated origin.
+      const earlyTab = host.tabs.getExistingTab(safeId, clientId);
+      const currentUrl = earlyTab?.page.url();
+      const activeAtRequest = earlyTab && currentUrl && host.policy.normalizeOrigin(currentUrl) === origin
+        ? earlyTab : undefined;
+      const attachCurrent = (destination = origin) => {
+        if (!activeAtRequest || destination !== origin || activeAtRequest.page.url() !== currentUrl) return {};
+        const handoff = host.rememberTakeoverTarget(activeAtRequest);
+        return handoff ? { takeoverHandoffId: handoff } : {};
+      };
+      const observeChoices = async () => {
+        if (!activeAtRequest || activeAtRequest.page.url() !== currentUrl) return {};
+        const wall = await detectAuthWallHeuristics(activeAtRequest.page, origin).catch(() => null);
+        if (!wall || activeAtRequest.page.url() !== currentUrl) return {};
+        return wall.availableAuthOptions?.length ? { available_auth_options: wall.availableAuthOptions } : {};
+      };
+      const vaultControls = host.store?.controls?.read().controls.vaults;
+      const bindings = listResolvedVaultBindings(host.homeDir, safeId, origin, "login", vaultControls);
+      if (bindings.length === 0) {
+        if (activeAtRequest && activeAtRequest.page.url() === currentUrl) {
+          const surfaced = await host.surfacePageAuthChallenge(clientId, safeId, activeAtRequest.page, origin);
+          if (surfaced) {
+            return {
+              status: surfaced.status,
+              challenge_id: surfaced.id,
+              origin,
+              ...attachCurrent(),
+              summary:
+                surfaced.status === "qr_required"
+                  ? "QR sign-in challenge surfaced to the operator's Portal."
+                  : surfaced.status === "push_approval_required"
+                    ? "Push approval is required on the operator's trusted device."
+                    : "One-time verification code required to complete sign-in.",
+              next_action: "Ask the operator to review the active challenge in the Portal.",
+              takeover_url: takeoverUrl,
+            };
+          }
+        }
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin,
+          ...await observeChoices(),
+          ...attachCurrent(),
+          summary: `No origin-bound vault login account configured for ${origin}.`,
+          next_action: "Sign in manually via Take Over or bind a local vault account.",
+          takeover_url: takeoverUrl,
+        };
+      }
+
+      const suppliedChallengeId = options?.challengeId?.trim();
+      const challengeRecord = suppliedChallengeId ? host.authChallenges.get(suppliedChallengeId) : null;
+      if (suppliedChallengeId && !challengeRecord) {
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin,
+          summary: "Sign-in challenge could not be used (CHALLENGE_NOT_FOUND).",
+          next_action: "Request a fresh sign-in approval or complete sign-in via Take Over.",
+          takeover_url: takeoverUrl,
+        };
+      }
+      const approvedHandles = challengeRecord?.selectedHandles?.length
+        ? challengeRecord.selectedHandles
+        : challengeRecord?.selectedHandle?.trim()
+          ? [challengeRecord.selectedHandle.trim()]
+          : challengeRecord?.accountHandle?.trim()
+            ? [challengeRecord.accountHandle.trim()]
+            : [];
+      const approvedHandle = approvedHandles[0];
+      const agentHandle = options?.accountHandle?.trim() || undefined;
+
+      // Helper: combine secret policies across app + IdP destinations, always taking the stricter mode.
+      const stricterMode = (a: "block" | "ask" | "allow", b: "block" | "ask" | "allow") =>
+        a === "block" || b === "block" ? "block" : a === "ask" || b === "ask" ? "ask" : "allow";
+      const evaluateDestinationPolicy = (destOrigin: string) => {
+        if (destOrigin !== origin) {
+          const idpNav = host.policy.evaluateNavigation(clientId, safeId, destOrigin);
+          if (!idpNav.allowed) {
+            return { allowed: false as const, mode: "block" as const, reasonCode: idpNav.reasonCode };
+          }
+        }
+        const destSecret = host.policy.evaluateAgentSecretsSignIn
+          ? host.policy.evaluateAgentSecretsSignIn(clientId, safeId, destOrigin)
+          : { mode: "ask" as const, allowed: false, requiresApproval: true, reasonCode: "AGENT_SECRETS_CONSENT_REQUIRED", origin: destOrigin };
+        const effectiveMode = stricterMode(decision.mode, destSecret.mode);
+        if (effectiveMode === "block") {
+          return { allowed: false as const, mode: "block" as const, reasonCode: destSecret.mode === "block" ? destSecret.reasonCode : decision.reasonCode };
+        }
+        return { allowed: true as const, mode: effectiveMode, reasonCode: destSecret.reasonCode };
+      };
+
+      // Reject conflicting handle selection whenever a challenge was approved (single OR multi-account).
+      if (suppliedChallengeId) {
+        if (approvedHandles.length >= 2 && agentHandle) {
+          return {
+            status: "blocked",
+            challenge_id: null,
+            origin,
+            summary: "Cannot override a multi-account approval with a single account_handle.",
+            next_action: "Retry with only the approved challenge_id or request fresh consent.",
+            takeover_url: takeoverUrl,
+          };
+        }
+        if (approvedHandle && agentHandle && agentHandle !== approvedHandle) {
+          return {
+            status: "blocked",
+            challenge_id: null,
+            origin,
+            summary: "Requested account_handle does not match the operator-approved account.",
+            next_action: "Retry with the approved account or request fresh consent.",
+            takeover_url: takeoverUrl,
+          };
+        }
+      }
+
+      // Daemon-side multi-account fan-out when operator explicitly approved >= 2 accounts on a multi_account challenge.
+      if (suppliedChallengeId && approvedHandles.length >= 2) {
+        // Bind fan-out strictly to the original requesting app origin so a Photos approval cannot replay for Gmail.
+        const expectedReqOrigin = challengeRecord!.requestedOrigin ?? challengeRecord!.origin;
+        if (expectedReqOrigin !== origin) {
+          return {
+            status: "blocked",
+            challenge_id: null,
+            origin,
+            summary: "Multi-account approval origin does not match this request.",
+            next_action: "Request a fresh sign-in approval for this origin.",
+            takeover_url: takeoverUrl,
+          };
+        }
+        const resolvedFanOut = approvedHandles
+          .map((handle) => resolveVaultBindingByHandle(host.homeDir, safeId, origin, handle, "login", vaultControls))
+          .filter((b): b is NonNullable<typeof b> => b !== null);
+        if (resolvedFanOut.length !== approvedHandles.length) {
+          return {
+            status: "blocked",
+            challenge_id: null,
+            origin,
+            summary: "One or more approved account handles could not be resolved.",
+            next_action: "Call list_vault_accounts and request fresh consent.",
+            takeover_url: takeoverUrl,
+          };
+        }
+        // Validate every approved binding's fingerprint, navigation policy, AND secret policy before execution.
+        for (const item of resolvedFanOut) {
+          const expectedFp = challengeRecord?.bindingFingerprints?.[item.descriptor.account_handle];
+          if (!expectedFp || expectedFp !== (item.fingerprint ?? "")) {
+            return {
+              status: "blocked",
+              challenge_id: null,
+              origin,
+              summary: "Approved multi-account vault binding changed before execution.",
+              next_action: "Request fresh sign-in consent.",
+              takeover_url: takeoverUrl,
+            };
+          }
+          const destCheck = evaluateDestinationPolicy(item.origin);
+          if (!destCheck.allowed) {
+            return {
+              status: "blocked",
+              challenge_id: null,
+              origin: item.origin,
+              summary: `Destination origin ${item.origin} is blocked by policy (${destCheck.reasonCode}).`,
+              next_action: "Grant access to the sign-in origin or use Take Over.",
+              takeover_url: takeoverUrl,
+            };
+          }
+        }
+        const consumedFanOut = host.authChallenges.consume(suppliedChallengeId, {
+          clientId,
+          profileId: safeId,
+          origin: challengeRecord!.origin,
+          kind: "sign_in",
+          expectedHandle: resolvedFanOut[0]!.descriptor.account_handle,
+          expectedFingerprint: resolvedFanOut[0]!.fingerprint ?? null,
+        });
+        if (!consumedFanOut.ok) {
+          return {
+            status: "blocked",
+            challenge_id: null,
+            origin,
+            summary: `Multi-account challenge could not be used (${consumedFanOut.reason}).`,
+            next_action: "Request a fresh sign-in approval or use Take Over.",
+            takeover_url: takeoverUrl,
+          };
+        }
+        const tab = await host.requireExistingClientTab(clientId, safeId);
+        // Execute parallel isolated-tab sign-in when approved accounts target distinct origins
+        // (or distinct multi-account paths); fall back to safe sequential execution on shared URLs.
+        const distinctOrigins = new Set(resolvedFanOut.map((b) => b.origin));
+        const runParallel = distinctOrigins.size === resolvedFanOut.length && resolvedFanOut.length > 1;
+        const results: Array<{ account_handle: string; status: AgentAuthBlockerPayload["status"]; summary: string }> = [];
+
+        const canSurfaceOrigin = (candidateOrigin: string): boolean =>
+          candidateOrigin.startsWith("https://") &&
+          host.policy.evaluateNavigation(clientId, safeId, candidateOrigin).allowed &&
+          (host.policy.evaluateAgentSecretsSignIn?.(clientId, safeId, candidateOrigin).mode ?? "ask") !== "block";
+        const sanitizeFanOutSummary = (single: AgentAuthBlockerPayload): string => {
+          if (single.status === "push_approval_required") {
+            return "Push approval is required on the operator's trusted device.";
+          }
+          if (single.status === "qr_required") {
+            return "QR sign-in challenge is active on the operator's Portal.";
+          }
+          return single.summary;
+        };
+
+        if (runParallel) {
+          const context = tab.page.context();
+          const settled = await Promise.allSettled(
+            resolvedFanOut.map(async (binding, index) => {
+              const targetPage = index === 0 ? tab.page : await context.newPage();
+              try {
+                const single = await executeHeuristicSignIn({
+                  page: targetPage,
+                  binding,
+                  expectedOrigin: binding.origin,
+                  takeoverUrl,
+                  clientId,
+                  profileId: safeId,
+                  challenges: host.authChallenges,
+                  circuitBreaker: host.signInBreaker,
+                  canSurfaceOrigin,
+                });
+                if (single.status === "signed_in") {
+                  host.keepAlive.markSignedIn(safeId, binding.origin);
+                  host.clearPassiveAndResetBreakers(safeId, binding.origin, targetPage);
+                } else if (single.challenge_id) {
+                  host.watchPageChallenges(targetPage);
+                }
+                return {
+                  account_handle: binding.descriptor.account_handle,
+                  status: single.status,
+                  summary: sanitizeFanOutSummary(single),
+                };
+              } finally {
+                if (index > 0 && !targetPage.isClosed()) {
+                  await targetPage.close().catch(() => {});
+                }
+              }
+            }),
+          );
+          for (let i = 0; i < settled.length; i += 1) {
+            const outcome = settled[i]!;
+            const handle = resolvedFanOut[i]!.descriptor.account_handle;
+            if (outcome.status === "fulfilled") {
+              results.push(outcome.value);
+            } else {
+              results.push({
+                account_handle: handle,
+                status: "blocked",
+                summary: "Sign-in could not complete in isolated account tab.",
+              });
+            }
+          }
+        } else {
+          for (const binding of resolvedFanOut) {
+            const single = await executeHeuristicSignIn({
+              page: tab.page,
+              binding,
+              expectedOrigin: binding.origin,
+              takeoverUrl,
+              clientId,
+              profileId: safeId,
+              challenges: host.authChallenges,
+              circuitBreaker: host.signInBreaker,
+              canSurfaceOrigin,
+            });
+            if (single.status === "signed_in") {
+              host.keepAlive.markSignedIn(safeId, binding.origin);
+              host.clearPassiveAndResetBreakers(safeId, binding.origin, tab.page);
+            } else if (single.challenge_id) {
+              host.watchPageChallenges(tab.page);
+            }
+            results.push({
+              account_handle: binding.descriptor.account_handle,
+              status: single.status,
+              summary: sanitizeFanOutSummary(single),
+            });
+          }
+        }
+        const allOk = results.every((r) => r.status === "signed_in");
+        return {
+          status: allOk ? "signed_in" : "blocked",
+          challenge_id: null,
+          origin,
+          summary: allOk
+            ? `Completed multi-account sign-in fan-out (${results.length} accounts).`
+            : `Multi-account sign-in completed partially (${results.filter((r) => r.status === "signed_in").length}/${results.length} signed in).`,
+          next_action: allOk
+            ? "Continue using read_page or interact on the signed-in session."
+            : "Inspect per-account results or complete remaining sign-ins via Take Over.",
+          takeover_url: takeoverUrl,
+          results,
+        };
+      }
+
+      const requestedHandle = approvedHandle ?? agentHandle;
+      const bindingScope = { clientId, profileId: safeId, origin };
+      const remembered = requestedHandle || suppliedChallengeId || decision.mode !== "allow"
+        ? undefined
+        : selectRememberedVaultAccount(
+          bindings.filter((item) => item.origin === origin && !item.requiresConfirmation),
+          findRememberedVaultAccount(host.homeDir, bindingScope),
+        );
+      const matchedBinding = requestedHandle
+        ? resolveVaultBindingByHandle(host.homeDir, safeId, origin, requestedHandle, "login", vaultControls)
+        : remembered ?? (bindings.length === 1 ? bindings[0]! : null);
+
+      if (!matchedBinding) {
+        if (bindings.length >= 2 && !requestedHandle) {
+          const uniqueDestinations = [...new Set(bindings.map((b) => b.origin))];
+          const displayOrigin = uniqueDestinations.length === 1 ? uniqueDestinations[0]! : origin;
+          const multiChallenge = host.authChallenges.create({
+            clientId,
+            profileId: safeId,
+            origin: displayOrigin,
+            requestedOrigin: origin,
+            kind: "sign_in",
+            portalKind: "account_select",
+            accounts: bindings.map((b) => b.descriptor),
+            bindingFingerprints: Object.fromEntries(
+              bindings.map((b) => [b.descriptor.account_handle, b.fingerprint ?? ""]),
+            ),
+          });
+          return {
+            status: "multi_account",
+            challenge_id: multiChallenge.challengeId,
+            origin: displayOrigin,
+            summary: `Multiple vault accounts (${bindings.length}) match ${displayOrigin}. Select one account_handle.`,
+            next_action: "Ask the user which account to use and call sign_in with account_handle.",
+            takeover_url: takeoverUrl,
+            accounts: bindings.map((b) => b.descriptor),
+            ...attachCurrent(displayOrigin),
+          };
+        }
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin,
+          ...await observeChoices(),
+          ...attachCurrent(),
+          summary: `Account handle "${requestedHandle ?? ""}" is not bound to ${origin}.`,
+          next_action: "Call list_vault_accounts to inspect valid origin-bound handles.",
+          takeover_url: takeoverUrl,
+        };
+      }
+
+      // Enforce BOTH navigation and secret policies on the actual destination origin (stricter wins).
+      const destCheck = evaluateDestinationPolicy(matchedBinding.origin);
+      if (!destCheck.allowed) {
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin: matchedBinding.origin,
+          summary: `Sign-in origin ${matchedBinding.origin} is blocked by policy (${destCheck.reasonCode}).`,
+          next_action: "Grant access to the sign-in origin or sign in via Take Over.",
+          takeover_url: takeoverUrl,
+        };
+      }
+
+      const mustAsk = destCheck.mode === "ask" || matchedBinding.requiresConfirmation === true;
+      if (suppliedChallengeId) {
+        // Always validate and atomically consume any supplied challenge once (even under Allow),
+        // binding strictly to the original requesting origin so shared-IdP approvals cannot cross apps.
+        const expectedReqOrigin = challengeRecord!.requestedOrigin ?? challengeRecord!.origin;
+        const challengeOriginAllowed =
+          expectedReqOrigin === origin &&
+          (challengeRecord!.origin === matchedBinding.origin || challengeRecord!.origin === origin);
+        if (!challengeOriginAllowed) {
+          return {
+            status: "blocked",
+            challenge_id: null,
+            origin: matchedBinding.origin,
+            summary: "Sign-in challenge origin does not match destination origin.",
+            next_action: "Request a fresh sign-in approval or complete sign-in via Take Over.",
+            takeover_url: takeoverUrl,
+          };
+        }
+        const consumed = host.authChallenges.consume(suppliedChallengeId, {
+          clientId,
+          profileId: safeId,
+          origin: challengeRecord!.origin,
+          kind: "sign_in",
+          expectedHandle: matchedBinding.descriptor.account_handle,
+          expectedFingerprint: matchedBinding.fingerprint ?? null,
+        });
+        if (!consumed.ok) {
+          return {
+            status: "blocked",
+            challenge_id: null,
+            origin: matchedBinding.origin,
+            summary: `Sign-in challenge could not be used (${consumed.reason}).`,
+            next_action: "Request a fresh sign-in approval or complete sign-in via Take Over.",
+            takeover_url: takeoverUrl,
+          };
+        }
+      } else if (mustAsk) {
+        // Present the actual IdP destination origin in consent so operators approve the exact fill target.
+        const consent = host.authChallenges.create({
+          clientId,
+          profileId: safeId,
+          origin: matchedBinding.origin,
+          requestedOrigin: origin,
+          kind: "sign_in",
+          portalKind: "account_select",
+          accountHandle: matchedBinding.descriptor.account_handle,
+          bindingFingerprint: matchedBinding.fingerprint ?? null,
+          accounts: [matchedBinding.descriptor],
+          vaultName: matchedBinding.descriptor.vault,
+        });
+        return {
+          status: "consent_required",
+          challenge_id: consent.challengeId,
+          origin: matchedBinding.origin,
+          summary: `User approval required before signing in as ${matchedBinding.descriptor.label} on ${matchedBinding.origin}.`,
+          next_action: "Wait for one-shot user approval on this challenge_id, or use Take Over.",
+          takeover_url: takeoverUrl,
+          accounts: [matchedBinding.descriptor],
+          ...attachCurrent(matchedBinding.origin),
+        };
+      }
+
+      const fingerprint = matchedBinding.fingerprint;
+      const saveVerifiedPreference = challengeRecord?.rememberAccount === true && fingerprint &&
+        matchedBinding.origin === origin
+        ? () => {
+          const store = host.store;
+          if (
+            !store || store.getClient(clientId)?.revokedAt !== null ||
+            store.getPaused() === true ||
+            store.controls?.read().controls.clients?.[clientId]?.disabled === true ||
+            !host.policy.evaluateNavigation(clientId, safeId, origin).allowed ||
+            host.policy.evaluateAgentSecretsSignIn?.(clientId, safeId, origin)?.mode === "block"
+          ) return;
+          const liveControls = store.controls?.read().controls.vaults;
+          const liveBinding = resolveVaultBindingByHandle(host.homeDir, safeId, origin,
+            matchedBinding.descriptor.account_handle, "login", liveControls);
+          if (!liveBinding || liveBinding.fingerprint !== fingerprint || liveBinding.origin !== origin) return;
+          rememberVaultAccount(host.homeDir, {
+            ...bindingScope, handle: matchedBinding.descriptor.account_handle, fingerprint,
+          });
+        }
+        : undefined;
+
+      const canSurfaceMfaOrigin = (candidateOrigin: string): boolean =>
+        candidateOrigin.startsWith("https://") &&
+        host.policy.evaluateNavigation(clientId, safeId, candidateOrigin).allowed &&
+        (host.policy.evaluateAgentSecretsSignIn?.(clientId, safeId, candidateOrigin).mode ?? "ask") !== "block";
+
+      let tab = await host.requireExistingClientTab(clientId, safeId);
+      const initialSignInUrl = tab.page.url();
+      let result = await executeHeuristicSignIn({
+        page: tab.page,
+        binding: matchedBinding,
+        expectedOrigin: matchedBinding.origin,
+        takeoverUrl,
+        clientId,
+        profileId: safeId,
+        challenges: host.authChallenges,
+        circuitBreaker: host.signInBreaker,
+        onVerifiedCredentialSubmit: saveVerifiedPreference,
+        canSurfaceOrigin: canSurfaceMfaOrigin,
+      });
+
+      // Under `Auto` visibility, automatically step up from headless to a visible window once
+      // when an IdP rejects headless sign-in (e.g. Google /v3/signin/rejected) and no other client/operator shares the profile.
+      if (result.headless_rejected) {
+        const headedTab = await host.tryAutoHeadedFallback(clientId, safeId, {
+          origin: matchedBinding.origin,
+          blocked: true,
+        });
+        if (headedTab) {
+          tab = headedTab;
+          const retryUrl = matchedBinding.loginUrl ?? initialSignInUrl;
+          try {
+            if (retryUrl && retryUrl.startsWith("https://")) {
+              await navigatePage({ tab, policy: host.policy, url: retryUrl });
+            }
+          } catch {
+            // Fall through to executeHeuristicSignIn which verifies exact bound origin.
+          }
+          result = await executeHeuristicSignIn({
+            page: tab.page,
+            binding: matchedBinding,
+            expectedOrigin: matchedBinding.origin,
+            takeoverUrl,
+            clientId,
+            profileId: safeId,
+            challenges: host.authChallenges,
+            circuitBreaker: host.signInBreaker,
+            canSurfaceOrigin: canSurfaceMfaOrigin,
+          });
+        }
+      }
+
+      if (result.status === "signed_in") {
+        host.keepAlive.markSignedIn(safeId, matchedBinding.origin);
+        host.clearPassiveAndResetBreakers(safeId, matchedBinding.origin, tab.page);
+      } else if (result.challenge_id) {
+        host.watchPageChallenges(tab.page);
+      }
+      const currentPostSignInOrigin = host.policy.normalizeOrigin(tab.page.url());
+      if (
+        result.status !== "signed_in" &&
+        currentPostSignInOrigin &&
+        (currentPostSignInOrigin === matchedBinding.origin ||
+          (currentPostSignInOrigin.startsWith("https://") &&
+            host.policy.evaluateNavigation(clientId, safeId, currentPostSignInOrigin).allowed))
+      ) {
+        const id = host.rememberTakeoverTarget(tab);
+        if (id) return { ...result, takeoverHandoffId: id };
+      }
+      return result;
+    });
+  }
+

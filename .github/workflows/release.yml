@@ -22,6 +22,8 @@ jobs:
         with:
           node-version: "24"
       - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
       - name: Verify release tag and clean npm install
         run: |
           version="$(node -p "require('./package.json').version")"
@@ -41,12 +43,42 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            asset_name: hansonhub-windows-x64.exe
           - os: macos-latest
             asset_name: hansonhub-macos-arm64
+            target: bun-darwin-arm64
+            run_smoke: true
+          - os: macos-latest
+            asset_name: hansonhub-macos-x64
+            target: bun-darwin-x64
+            run_smoke: false
           - os: ubuntu-latest
             asset_name: hansonhub-linux-x64
+            target: bun-linux-x64
+            run_smoke: true
+          - os: ubuntu-latest
+            asset_name: hansonhub-linux-x64-baseline
+            target: bun-linux-x64-baseline
+            run_smoke: true
+          - os: ubuntu-latest
+            asset_name: hansonhub-linux-x64-musl
+            target: bun-linux-x64-musl
+            run_smoke: false
+          - os: ubuntu-latest
+            asset_name: hansonhub-linux-arm64
+            target: bun-linux-arm64
+            run_smoke: false
+          - os: ubuntu-latest
+            asset_name: hansonhub-linux-arm64-musl
+            target: bun-linux-arm64-musl
+            run_smoke: false
+          - os: windows-latest
+            asset_name: hansonhub-windows-x64.exe
+            target: bun-windows-x64
+            run_smoke: true
+          - os: windows-latest
+            asset_name: hansonhub-windows-x64-baseline.exe
+            target: bun-windows-x64-baseline
+            run_smoke: true
 
     steps:
       - name: Checkout repository
@@ -55,7 +87,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: "1.5.0"
 
       - name: Install dependencies
         shell: bash
@@ -68,24 +100,99 @@ jobs:
         run: |
           bun run build:portal
           mkdir -p release-artifacts
-          bun build src/cli/index.ts --compile --outfile "release-artifacts/${{ matrix.asset_name }}"
+          bun build src/cli/index.ts --compile --target="${{ matrix.target }}" --outfile "release-artifacts/${{ matrix.asset_name }}"
+          if [ "${{ runner.os }}" != "Windows" ]; then
+            chmod +x "release-artifacts/${{ matrix.asset_name }}"
+          fi
 
-      - name: Smoke check binary (Windows)
+      - name: Sign & notarize macOS binary (conditional)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          REQUIRE_SIGNED_STABLE_RELEASE: ${{ vars.REQUIRE_SIGNED_STABLE_RELEASE }}
+          IS_STABLE: ${{ !contains(github.ref_name, '-') }}
+        run: |
+          BIN="release-artifacts/${{ matrix.asset_name }}"
+          if [ -z "$APPLE_CERTIFICATE_P12" ] || [ -z "$APPLE_SIGNING_IDENTITY" ]; then
+            if [ "$IS_STABLE" = "true" ] && [ "${REQUIRE_SIGNED_STABLE_RELEASE:-false}" = "true" ]; then
+              echo "ERROR: Apple signing secrets required for stable release tag ${GITHUB_REF_NAME}" >&2
+              exit 1
+            fi
+            echo "Skipping macOS codesign/notary (APPLE_CERTIFICATE_P12 / APPLE_SIGNING_IDENTITY not set)."
+            exit 0
+          fi
+          KEYCHAIN_PATH="$RUNNER_TEMP/hansonhub-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          CERT_PATH="$RUNNER_TEMP/apple-cert.p12"
+          echo "$APPLE_CERTIFICATE_P12" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          codesign --force --options runtime --timestamp \
+            --entitlements scripts/macos-entitlements.plist \
+            --sign "$APPLE_SIGNING_IDENTITY" \
+            "$BIN"
+          codesign --verify --strict --verbose=2 "$BIN"
+          if [ -n "$APPLE_ID" ] && [ -n "$APPLE_TEAM_ID" ] && [ -n "$APPLE_APP_PASSWORD" ]; then
+            ZIP_PATH="$RUNNER_TEMP/${{ matrix.asset_name }}.zip"
+            ditto -c -k --keepParent "$BIN" "$ZIP_PATH"
+            xcrun notarytool submit "$ZIP_PATH" \
+              --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_APP_PASSWORD" \
+              --wait
+            rm -f "$ZIP_PATH"
+          else
+            echo "Skipping notarization (APPLE_ID / APPLE_TEAM_ID / APPLE_APP_PASSWORD not set)."
+          fi
+          security delete-keychain "$KEYCHAIN_PATH" || true
+          rm -f "$CERT_PATH"
+
+      - name: Sign Windows binary with Authenticode (conditional)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_PFX: ${{ secrets.WINDOWS_CERTIFICATE_PFX }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          REQUIRE_SIGNED_STABLE_RELEASE: ${{ vars.REQUIRE_SIGNED_STABLE_RELEASE }}
+          IS_STABLE: ${{ !contains(github.ref_name, '-') }}
         run: |
           $bin = "release-artifacts/${{ matrix.asset_name }}"
-          if (-not (Test-Path $bin)) {
-            throw "Expected $bin to exist after compilation"
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_PFX)) {
+            if ($env:IS_STABLE -eq "true" -and $env:REQUIRE_SIGNED_STABLE_RELEASE -eq "true") {
+              throw "Windows Authenticode certificate secret required for stable release tag $env:GITHUB_REF_NAME"
+            }
+            Write-Host "Skipping Windows Authenticode signing (WINDOWS_CERTIFICATE_PFX not set)."
+            exit 0
           }
-          & "./$bin" --help | Out-Null
+          $pfxPath = Join-Path $env:RUNNER_TEMP "hansonhub-win-cert.pfx"
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_PFX))
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
+            Where-Object { $_.FullName -match "x64" } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) {
+            throw "signtool.exe not found on runner"
+          }
+          & $signtool sign /f $pfxPath /p $env:WINDOWS_CERTIFICATE_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $bin
+          if ($LASTEXITCODE -ne 0) {
+            throw "signtool failed with exit code $LASTEXITCODE"
+          }
+          Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
 
-      - name: Smoke check binary (Unix)
-        if: runner.os != 'Windows'
+      - name: Hermetic binary smoke test
+        if: matrix.run_smoke
         shell: bash
-        run: |
-          chmod +x "release-artifacts/${{ matrix.asset_name }}"
-          "./release-artifacts/${{ matrix.asset_name }}" --help > /dev/null
+        run: bun scripts/smoke-test-binary.ts "release-artifacts/${{ matrix.asset_name }}"
 
       - name: Upload compiled binary artifact
         uses: actions/upload-artifact@v4
@@ -102,6 +209,14 @@ jobs:
       contents: write
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
       - name: Download release binaries
         uses: actions/download-artifact@v4
         with:
@@ -112,23 +227,90 @@ jobs:
         shell: bash
         run: |
           cd release-assets
-          chmod +x hansonhub-linux-x64 hansonhub-macos-arm64
-          sha256sum hansonhub-windows-x64.exe hansonhub-macos-arm64 hansonhub-linux-x64 > SHA256SUMS.txt
+          chmod +x \
+            hansonhub-macos-arm64 \
+            hansonhub-macos-x64 \
+            hansonhub-linux-x64 \
+            hansonhub-linux-x64-baseline \
+            hansonhub-linux-x64-musl \
+            hansonhub-linux-arm64 \
+            hansonhub-linux-arm64-musl
+          sha256sum \
+            hansonhub-macos-arm64 \
+            hansonhub-macos-x64 \
+            hansonhub-linux-x64 \
+            hansonhub-linux-x64-baseline \
+            hansonhub-linux-x64-musl \
+            hansonhub-linux-arm64 \
+            hansonhub-linux-arm64-musl \
+            hansonhub-windows-x64.exe \
+            hansonhub-windows-x64-baseline.exe \
+            > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Sign SHA256SUMS.txt with Ed25519 (fail closed on stable tags)
+        shell: bash
+        env:
+          RELEASE_SIGNING_PRIVATE_KEY_PEM: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY_PEM }}
+          IS_STABLE: ${{ !contains(github.ref_name, '-') }}
+        run: |
+          if [ -z "$RELEASE_SIGNING_PRIVATE_KEY_PEM" ]; then
+            if [ "$IS_STABLE" = "true" ]; then
+              echo "ERROR: RELEASE_SIGNING_PRIVATE_KEY_PEM is required for stable release ${GITHUB_REF_NAME} (fail closed)." >&2
+              exit 1
+            fi
+            echo "WARNING: RELEASE_SIGNING_PRIVATE_KEY_PEM not configured; skipping SHA256SUMS.txt.sig for prerelease ${GITHUB_REF_NAME}."
+            exit 0
+          fi
+          node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const key = crypto.createPrivateKey(process.env.RELEASE_SIGNING_PRIVATE_KEY_PEM);
+            if (key.asymmetricKeyType !== "ed25519") {
+              throw new Error("Expected Ed25519 private key for RELEASE_SIGNING_PRIVATE_KEY_PEM");
+            }
+            const sums = fs.readFileSync("release-assets/SHA256SUMS.txt");
+            const sig = crypto.sign(null, sums, key);
+            fs.writeFileSync("release-assets/SHA256SUMS.txt.sig", sig.toString("base64") + "\n", "utf8");
+          '
+          echo "Generated release-assets/SHA256SUMS.txt.sig"
+
+      - name: Render Homebrew formula with release checksums
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          sha_for() { awk -v f="$1" '$2 == f { print $1 }' release-assets/SHA256SUMS.txt; }
+          cp homebrew/hansonhub.rb release-assets/hansonhub.rb
+          sed -i \
+            -e "s/VERSION_PLACEHOLDER/${VERSION}/g" \
+            -e "s/SHA256_DARWIN_ARM64/$(sha_for hansonhub-macos-arm64)/g" \
+            -e "s/SHA256_DARWIN_X64/$(sha_for hansonhub-macos-x64)/g" \
+            -e "s/SHA256_LINUX_ARM64/$(sha_for hansonhub-linux-arm64)/g" \
+            -e "s/SHA256_LINUX_X64/$(sha_for hansonhub-linux-x64)/g" \
+            release-assets/hansonhub.rb
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
+          fail_on_unmatched_files: false
           files: |
-            release-assets/hansonhub-windows-x64.exe
             release-assets/hansonhub-macos-arm64
+            release-assets/hansonhub-macos-x64
             release-assets/hansonhub-linux-x64
+            release-assets/hansonhub-linux-x64-baseline
+            release-assets/hansonhub-linux-x64-musl
+            release-assets/hansonhub-linux-arm64
+            release-assets/hansonhub-linux-arm64-musl
+            release-assets/hansonhub-windows-x64.exe
+            release-assets/hansonhub-windows-x64-baseline.exe
             release-assets/SHA256SUMS.txt
+            release-assets/SHA256SUMS.txt.sig
+            release-assets/hansonhub.rb
 
   npm-publish:
-    name: Publish @hansonhub/cli to npm (OIDC Trusted Publishing)
+    name: Publish @hansonhub/cli and platform binaries to npm (OIDC Trusted Publishing)
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -148,7 +330,13 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: "1.5.0"
+
+      - name: Download release binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
 
       - name: Install build dependencies
         shell: bash
@@ -156,12 +344,25 @@ jobs:
           bun install --frozen-lockfile
           bun install --frozen-lockfile --cwd portal
 
-      - name: Publish @hansonhub/cli with provenance
+      - name: Stage platform npm packages & inject optionalDependencies
+        shell: bash
+        run: |
+          bun scripts/package-platform-bins.ts \
+            --input-dir release-assets \
+            --output-dir dist/npm-platform-pkgs \
+            --inject-optional-deps package.json
+
+      - name: Publish platform packages and @hansonhub/cli with provenance
         shell: bash
         run: |
           TAG_NAME="${GITHUB_REF_NAME}"
+          TAG_ARGS=""
           if [[ "$TAG_NAME" == *-* ]]; then
-            npm publish --provenance --access public --tag beta
-          else
-            npm publish --provenance --access public
+            TAG_ARGS="--tag beta"
           fi
+          for pkg_dir in dist/npm-platform-pkgs/*/; do
+            echo "Publishing $(node -p "require('./${pkg_dir}package.json').name")..."
+            (cd "$pkg_dir" && npm publish --provenance --access public $TAG_ARGS)
+          done
+          echo "Publishing @hansonhub/cli..."
+          npm publish --provenance --access public $TAG_ARGS

@@ -1,13 +1,34 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { getDaemonStatePath, resolveHansonHome } from "../contracts/index.ts";
 import { CLI_VERSION } from "./args.ts";
 
 const DEFAULT_UPDATE_TIMEOUT_MS = 4_000;
+const DEFAULT_DOWNLOAD_TIMEOUT_MS = 60_000;
 const DEFAULT_NPM_LATEST_URL = "https://registry.npmjs.org/@hansonhub/cli/latest";
 const DEFAULT_GITHUB_LATEST_URL = "https://api.github.com/repos/kxnghans/HansOnHub/releases/latest";
+const DEFAULT_GITHUB_RELEASES_DOWNLOAD_BASE =
+  "https://github.com/kxnghans/HansOnHub/releases/download";
+
+/**
+ * Pinned Ed25519 release signing public key (SPKI PEM).
+ * Set this to the production offline release key corresponding to `RELEASE_SIGNING_PRIVATE_KEY_PEM`
+ * before cutting signed stable releases. Verification fails closed when empty or invalid.
+ */
+export const RELEASE_VERIFY_PUBLIC_KEY_PEM = "";
 
 export const UPGRADE_COMMANDS = [
   "npm i -g @hansonhub/cli@latest",
   "npx @hansonhub/cli@latest up",
 ] as const;
+
+export type InstallSource = "npm" | "homebrew" | "standalone" | "source";
+
+export interface DetectInstallSourceOptions {
+  execPath?: string;
+  argv1?: string;
+}
 
 export interface UpdateCheckOptions {
   currentVersion?: string;
@@ -15,6 +36,7 @@ export interface UpdateCheckOptions {
   timeoutMs?: number;
   npmRegistryUrl?: string;
   githubReleasesUrl?: string;
+  installSource?: InstallSource;
 }
 
 export interface UpdateCheckResult {
@@ -25,7 +47,195 @@ export interface UpdateCheckResult {
   status: "up_to_date" | "update_available" | "offline";
   releaseUrl: string | null;
   upgradeCommands: readonly string[];
+  installSource?: InstallSource;
+  updateCommand?: string;
   error: string | null;
+}
+
+export interface VerifyReleaseSignatureOptions {
+  sumsBytes: Buffer | Uint8Array;
+  signature: Buffer | Uint8Array | string | null | undefined;
+  publicKeyPem?: string;
+}
+
+export interface SignatureVerificationResult {
+  valid: boolean;
+  reason: string;
+}
+
+export interface VerifySignedArtifactOptions {
+  artifactBytes: Buffer | Uint8Array;
+  assetName: string;
+  sumsBytes: Buffer | Uint8Array;
+  signature: Buffer | Uint8Array | string | null | undefined;
+  publicKeyPem?: string;
+}
+
+export interface SignedArtifactVerificationResult {
+  valid: boolean;
+  expectedSha256: string | null;
+  actualSha256: string | null;
+  reason: string;
+}
+
+export interface AtomicReplaceBinaryOptions {
+  targetPath: string;
+  newBinaryBytes: Buffer | Uint8Array;
+  platform?: NodeJS.Platform;
+  writeFileSyncImpl?: typeof fs.writeFileSync;
+  renameSyncImpl?: typeof fs.renameSync;
+  chmodSyncImpl?: typeof fs.chmodSync;
+  unlinkSyncImpl?: typeof fs.unlinkSync;
+  existsSyncImpl?: typeof fs.existsSync;
+}
+
+export interface AtomicReplaceBinaryResult {
+  replaced: boolean;
+  backupPath: string | null;
+  rolledBack: boolean;
+  error: string | null;
+}
+
+export interface DaemonIdleCheckOptions {
+  homeDir?: string;
+  isDaemonRunning?: () => boolean;
+  activeBrowsersCount?: () => Promise<number> | number;
+}
+
+export interface DaemonIdleCheckResult {
+  safeToRestart: boolean;
+  daemonRunning: boolean;
+  activeBrowsers: number;
+  reason: string;
+}
+
+export interface StandaloneUpdateOptions {
+  currentVersion?: string;
+  targetPath?: string;
+  assetName?: string;
+  platform?: NodeJS.Platform;
+  fetchImpl?: typeof fetch;
+  githubReleasesUrl?: string;
+  downloadBaseUrl?: string;
+  publicKeyPem?: string;
+  homeDir?: string;
+  isDaemonRunning?: () => boolean;
+  activeBrowsersCount?: () => Promise<number> | number;
+  installSource?: InstallSource;
+  checkTimeoutMs?: number;
+  downloadTimeoutMs?: number;
+}
+
+export interface PerformUpdateResult {
+  status:
+    | "up_to_date"
+    | "updated"
+    | "managed_externally"
+    | "offline"
+    | "verification_failed"
+    | "busy"
+    | "replace_failed";
+  installSource: InstallSource;
+  currentVersion: string;
+  latestVersion: string | null;
+  updateCommand: string;
+  assetName: string | null;
+  releaseUrl: string | null;
+  verified: boolean;
+  replaced: boolean;
+  backupPath: string | null;
+  rolledBack: boolean;
+  message: string;
+  error: string | null;
+}
+
+function normalizePosix(value: string): string {
+  return value.replaceAll("\\", "/").toLowerCase();
+}
+
+function isRuntimeBinary(execPath: string): boolean {
+  const base = path.basename(execPath).toLowerCase();
+  return base === "bun" || base === "bun.exe" || base === "node" || base === "node.exe";
+}
+
+/**
+ * Detect how the current HansOnHub CLI was installed so `hansonhub update` never
+ * overwrites package-manager-owned files.
+ */
+export function detectInstallSource(options: DetectInstallSourceOptions = {}): InstallSource {
+  const execPath = options.execPath ?? process.execPath;
+  const argv1 = options.argv1 ?? process.argv[1] ?? "";
+  const normExec = normalizePosix(execPath);
+  const normArgv = normalizePosix(argv1);
+  const combined = [normExec, normArgv].filter(Boolean);
+
+  // 1. Homebrew managed installs (Apple Silicon, Intel macOS, Linuxbrew).
+  for (const p of combined) {
+    if (
+      p.includes("/cellar/hansonhub/") ||
+      p.includes("/opt/homebrew/bin/hansonhub") ||
+      p.includes("/homebrew/bin/hansonhub") ||
+      p.includes("/linuxbrew/") && p.includes("hansonhub")
+    ) {
+      return "homebrew";
+    }
+  }
+
+  // 2. npm / pnpm / npx managed installs (including platform optional dependency packages).
+  for (const p of combined) {
+    if (
+      p.includes("/node_modules/@hansonhub/cli") ||
+      p.includes("/node_modules/.pnpm/@hansonhub+cli") ||
+      p.includes("/_npx/")
+    ) {
+      return "npm";
+    }
+  }
+
+  // 3. Standalone compiled binary (non-Bun / non-Node executable).
+  if (!isRuntimeBinary(execPath)) {
+    return "standalone";
+  }
+
+  // 4. Local source checkout / dev run via Bun or Node.
+  return "source";
+}
+
+/** Return the exact operator upgrade command for a given install source. */
+export function getUpgradeCommandForSource(source: InstallSource): string {
+  switch (source) {
+    case "homebrew":
+      return "brew upgrade hansonhub";
+    case "npm":
+      return "npm i -g @hansonhub/cli@latest";
+    case "standalone":
+      return "hansonhub update";
+    case "source":
+      return "git pull && bun install && bun run build";
+  }
+}
+
+/** Map platform, architecture, and libc flavor to the signed release asset name. */
+export function resolvePlatformReleaseAsset(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+  isMusl = false
+): string | null {
+  if (platform === "darwin") {
+    if (arch === "arm64") return "hansonhub-macos-arm64";
+    if (arch === "x64") return "hansonhub-macos-x64";
+    return null;
+  }
+  if (platform === "linux") {
+    if (arch === "x64") return isMusl ? "hansonhub-linux-x64-musl" : "hansonhub-linux-x64";
+    if (arch === "arm64") return isMusl ? "hansonhub-linux-arm64-musl" : "hansonhub-linux-arm64";
+    return null;
+  }
+  if (platform === "win32") {
+    if (arch === "x64") return "hansonhub-windows-x64.exe";
+    return null;
+  }
+  return null;
 }
 
 function parseSemver(raw: string): { core: [number, number, number]; prerelease: string | null } | null {
@@ -75,6 +285,308 @@ export function compareSemver(a: string, b: string): -1 | 0 | 1 {
   return pa.prerelease.localeCompare(pb.prerelease, undefined, { numeric: true }) > 0 ? 1 : -1;
 }
 
+/**
+ * Parse a `SHA256SUMS.txt` file into a map of safe filename -> lowercase 64-hex digest.
+ */
+export function parseSha256Sums(content: string): Map<string, string> {
+  const sums = new Map<string, string>();
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) {
+      continue;
+    }
+    const match = /^([a-fA-F0-9]{64})\s+\*?(.+)$/.exec(line);
+    if (!match) {
+      continue;
+    }
+    const digest = (match[1] ?? "").toLowerCase();
+    let fileName = (match[2] ?? "").trim();
+    if (fileName.startsWith("./")) {
+      fileName = fileName.slice(2);
+    }
+    if (!fileName || fileName.includes("..") || fileName.includes("/") || fileName.includes("\\")) {
+      continue;
+    }
+    sums.set(fileName, digest);
+  }
+  return sums;
+}
+
+function decodeSignatureBytes(input: Buffer | Uint8Array | string | null | undefined): Buffer | null {
+  if (input === null || input === undefined) {
+    return null;
+  }
+  if (typeof input === "string") {
+    const trimmed = input.trim();
+    if (!trimmed) {
+      return null;
+    }
+    // Accept raw base64 signatures (standard Ed25519 signature is 64 bytes -> 88 chars base64).
+    const compact = trimmed.replace(/\s+/g, "");
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) {
+      return null;
+    }
+    const decoded = Buffer.from(compact, "base64");
+    return decoded.length === 64 ? decoded : null;
+  }
+  const buf = Buffer.from(input);
+  if (buf.length === 0) {
+    return null;
+  }
+  // If a UTF-8 base64 `.sig` file was read as raw bytes, decode it when not already 64 bytes.
+  if (buf.length === 64) {
+    return buf;
+  }
+  return decodeSignatureBytes(buf.toString("utf8"));
+}
+
+/**
+ * Verify a detached Ed25519 signature over `SHA256SUMS.txt` bytes.
+ * Fails closed if the public key is unset/invalid, not Ed25519, or if the signature is missing/invalid.
+ */
+export function verifyReleaseSignature(
+  options: VerifyReleaseSignatureOptions
+): SignatureVerificationResult {
+  const publicKeyPem = (options.publicKeyPem ?? RELEASE_VERIFY_PUBLIC_KEY_PEM).trim();
+  if (!publicKeyPem) {
+    return {
+      valid: false,
+      reason: "Release signing public key is not configured (fail closed).",
+    };
+  }
+
+  const sigBytes = decodeSignatureBytes(options.signature);
+  if (!sigBytes) {
+    return {
+      valid: false,
+      reason: "Release signature (SHA256SUMS.txt.sig) is missing or malformed.",
+    };
+  }
+
+  try {
+    const keyObject = crypto.createPublicKey(publicKeyPem);
+    if (keyObject.asymmetricKeyType !== "ed25519") {
+      return {
+        valid: false,
+        reason: `Unsupported release signing key type: ${keyObject.asymmetricKeyType ?? "unknown"} (expected ed25519).`,
+      };
+    }
+
+    const ok = crypto.verify(null, Buffer.from(options.sumsBytes), keyObject, sigBytes);
+    if (!ok) {
+      return { valid: false, reason: "Ed25519 signature verification failed for SHA256SUMS.txt." };
+    }
+    return { valid: true, reason: "Ed25519 signature verified." };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "unknown crypto error";
+    return { valid: false, reason: `Signature verification error: ${msg}` };
+  }
+}
+
+/**
+ * Verify both the detached Ed25519 signature over `SHA256SUMS.txt` AND the artifact SHA-256 digest.
+ * Checksums alone without a valid signature are ALWAYS rejected.
+ */
+export function verifySignedArtifact(
+  options: VerifySignedArtifactOptions
+): SignedArtifactVerificationResult {
+  const sigCheck = verifyReleaseSignature({
+    sumsBytes: options.sumsBytes,
+    signature: options.signature,
+    publicKeyPem: options.publicKeyPem,
+  });
+  if (!sigCheck.valid) {
+    return {
+      valid: false,
+      expectedSha256: null,
+      actualSha256: null,
+      reason: sigCheck.reason,
+    };
+  }
+
+  const sumsText = Buffer.from(options.sumsBytes).toString("utf8");
+  const sums = parseSha256Sums(sumsText);
+  const expectedSha256 = sums.get(options.assetName) ?? null;
+  if (!expectedSha256) {
+    return {
+      valid: false,
+      expectedSha256: null,
+      actualSha256: null,
+      reason: `Asset "${options.assetName}" is not listed in signed SHA256SUMS.txt.`,
+    };
+  }
+
+  const actualSha256 = crypto
+    .createHash("sha256")
+    .update(Buffer.from(options.artifactBytes))
+    .digest("hex")
+    .toLowerCase();
+
+  const matches = crypto.timingSafeEqual(
+    Buffer.from(actualSha256, "utf8"),
+    Buffer.from(expectedSha256, "utf8")
+  );
+  if (!matches) {
+    return {
+      valid: false,
+      expectedSha256,
+      actualSha256,
+      reason: `SHA-256 mismatch for "${options.assetName}" (expected ${expectedSha256}, got ${actualSha256}).`,
+    };
+  }
+
+  return {
+    valid: true,
+    expectedSha256,
+    actualSha256,
+    reason: "Signature and SHA-256 checksum verified.",
+  };
+}
+
+/**
+ * Atomically replace a standalone binary on disk.
+ * On Windows, renames the active executable aside to `.old` before moving the new binary into place
+ * and automatically rolls back if the swap fails.
+ */
+export function atomicReplaceBinary(
+  options: AtomicReplaceBinaryOptions
+): AtomicReplaceBinaryResult {
+  const platform = options.platform ?? process.platform;
+  const writeFileSyncImpl = options.writeFileSyncImpl ?? fs.writeFileSync;
+  const renameSyncImpl = options.renameSyncImpl ?? fs.renameSync;
+  const chmodSyncImpl = options.chmodSyncImpl ?? fs.chmodSync;
+  const unlinkSyncImpl = options.unlinkSyncImpl ?? fs.unlinkSync;
+  const existsSyncImpl = options.existsSyncImpl ?? fs.existsSync;
+
+  const targetPath = path.resolve(options.targetPath);
+  const tempPath = `${targetPath}.new.${process.pid}.${Date.now()}`;
+  const backupPath = `${targetPath}.old`;
+
+  const tryUnlink = (filePath: string): void => {
+    try {
+      if (existsSyncImpl(filePath)) {
+        unlinkSyncImpl(filePath);
+      }
+    } catch {
+      // Best-effort cleanup only (Windows may keep mapped `.old` locked until process exit).
+    }
+  };
+
+  try {
+    writeFileSyncImpl(tempPath, Buffer.from(options.newBinaryBytes));
+    if (platform !== "win32") {
+      chmodSyncImpl(tempPath, 0o755);
+      renameSyncImpl(tempPath, targetPath);
+      return { replaced: true, backupPath: null, rolledBack: false, error: null };
+    }
+
+    // Windows rename-aside `.old` swap.
+    tryUnlink(backupPath);
+    const hadExisting = existsSyncImpl(targetPath);
+    let movedToBackup = false;
+
+    try {
+      if (hadExisting) {
+        renameSyncImpl(targetPath, backupPath);
+        movedToBackup = true;
+      }
+      renameSyncImpl(tempPath, targetPath);
+    } catch (swapErr) {
+      let rolledBack = false;
+      if (movedToBackup) {
+        try {
+          renameSyncImpl(backupPath, targetPath);
+          rolledBack = true;
+        } catch {
+          rolledBack = false;
+        }
+      }
+      tryUnlink(tempPath);
+      const msg = swapErr instanceof Error ? swapErr.message : String(swapErr);
+      return {
+        replaced: false,
+        backupPath: movedToBackup ? backupPath : null,
+        rolledBack,
+        error: msg,
+      };
+    }
+
+    tryUnlink(backupPath);
+    return {
+      replaced: true,
+      backupPath: hadExisting ? backupPath : null,
+      rolledBack: false,
+      error: null,
+    };
+  } catch (err) {
+    tryUnlink(tempPath);
+    const msg = err instanceof Error ? err.message : String(err);
+    return { replaced: false, backupPath: null, rolledBack: false, error: msg };
+  }
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+function isDaemonRunningFromState(homeDir: string): boolean {
+  const statePath = getDaemonStatePath(homeDir);
+  if (!fs.existsSync(statePath)) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(statePath, "utf8")) as { pid?: unknown };
+    return typeof parsed.pid === "number" && isPidAlive(parsed.pid);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Verify that the daemon and managed Chromium sessions are idle/stopped before replacing and
+ * restarting a standalone binary.
+ */
+export async function checkDaemonIdleForUpdate(
+  options: DaemonIdleCheckOptions = {}
+): Promise<DaemonIdleCheckResult> {
+  const homeDir = path.resolve(options.homeDir ?? resolveHansonHome(process.env));
+  const daemonRunning = options.isDaemonRunning
+    ? options.isDaemonRunning()
+    : isDaemonRunningFromState(homeDir);
+  const activeBrowsers = options.activeBrowsersCount
+    ? await options.activeBrowsersCount()
+    : 0;
+
+  if (activeBrowsers > 0) {
+    return {
+      safeToRestart: false,
+      daemonRunning,
+      activeBrowsers,
+      reason: `Cannot restart while ${activeBrowsers} Chromium session(s) are active. Close them or run \`hansonhub stop\` first.`,
+    };
+  }
+  if (daemonRunning) {
+    return {
+      safeToRestart: false,
+      daemonRunning: true,
+      activeBrowsers: 0,
+      reason: "HansOnHub daemon is currently running. Stop it gracefully with `hansonhub stop` before updating.",
+    };
+  }
+  return {
+    safeToRestart: true,
+    daemonRunning: false,
+    activeBrowsers: 0,
+    reason: "Daemon and browser sessions are stopped; safe to replace binary.",
+  };
+}
+
 async function fetchJsonWithTimeout(
   url: string,
   fetchImpl: typeof fetch,
@@ -102,6 +614,32 @@ async function fetchJsonWithTimeout(
   }
 }
 
+async function fetchBytesWithTimeout(
+  url: string,
+  fetchImpl: typeof fetch,
+  timeoutMs: number
+): Promise<{ ok: boolean; status: number; bytes: Buffer | null }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetchImpl(url, {
+      method: "GET",
+      headers: {
+        "User-Agent": `hansonhub-cli/${CLI_VERSION}`,
+      },
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      return { ok: false, status: response.status, bytes: null };
+    }
+    const bytes = Buffer.from(await response.arrayBuffer());
+    return { ok: true, status: response.status, bytes };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Check for the latest HansOnHub release via npm registry (with GitHub Releases fallback).
  * Enforces a bounded 4s timeout and degrades gracefully when offline.
@@ -114,6 +652,8 @@ export async function checkForUpdates(
   const timeoutMs = Math.min(Math.max(100, options.timeoutMs ?? DEFAULT_UPDATE_TIMEOUT_MS), 4_000);
   const npmUrl = options.npmRegistryUrl ?? DEFAULT_NPM_LATEST_URL;
   const githubUrl = options.githubReleasesUrl ?? DEFAULT_GITHUB_LATEST_URL;
+  const installSource = options.installSource ?? detectInstallSource();
+  const updateCommand = getUpgradeCommandForSource(installSource);
 
   const errors: string[] = [];
 
@@ -133,6 +673,8 @@ export async function checkForUpdates(
           status: updateAvailable ? "update_available" : "up_to_date",
           releaseUrl: `https://www.npmjs.com/package/@hansonhub/cli/v/${latestVersion}`,
           upgradeCommands: UPGRADE_COMMANDS,
+          installSource,
+          updateCommand,
           error: null,
         };
       }
@@ -161,6 +703,8 @@ export async function checkForUpdates(
           status: updateAvailable ? "update_available" : "up_to_date",
           releaseUrl: typeof htmlUrl === "string" ? htmlUrl : null,
           upgradeCommands: UPGRADE_COMMANDS,
+          installSource,
+          updateCommand,
           error: null,
         };
       }
@@ -181,7 +725,268 @@ export async function checkForUpdates(
     status: "offline",
     releaseUrl: null,
     upgradeCommands: UPGRADE_COMMANDS,
+    installSource,
+    updateCommand,
     error: errors.length > 0 ? errors.join("; ") : "Unable to reach release endpoints",
+  };
+}
+
+/**
+ * Explicitly update HansOnHub CLI:
+ * - For `npm`, `homebrew`, or `source` installs, prints the exact managed command without touching files.
+ * - For `standalone` binaries, downloads `SHA256SUMS.txt` + `SHA256SUMS.txt.sig` + platform binary,
+ *   verifies the Ed25519 signature and SHA-256 checksum (failing closed), verifies daemon/Chromium
+ *   shutdown safety, and performs an atomic binary swap (with Windows `.old` rename-aside rollback).
+ */
+export async function performUpdate(
+  options: StandaloneUpdateOptions = {}
+): Promise<PerformUpdateResult> {
+  const currentVersion = options.currentVersion ?? CLI_VERSION;
+  const installSource = options.installSource ?? detectInstallSource();
+  const updateCommand = getUpgradeCommandForSource(installSource);
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const platform = options.platform ?? process.platform;
+
+  const check = await checkForUpdates({
+    currentVersion,
+    fetchImpl,
+    timeoutMs: options.checkTimeoutMs,
+    githubReleasesUrl: options.githubReleasesUrl,
+    installSource,
+  });
+
+  if (installSource !== "standalone") {
+    return {
+      status: "managed_externally",
+      installSource,
+      currentVersion,
+      latestVersion: check.latestVersion,
+      updateCommand,
+      assetName: null,
+      releaseUrl: check.releaseUrl,
+      verified: false,
+      replaced: false,
+      backupPath: null,
+      rolledBack: false,
+      message:
+        installSource === "homebrew"
+          ? `HansOnHub is managed by Homebrew. Upgrade with: ${updateCommand}`
+          : installSource === "npm"
+            ? `HansOnHub is managed by npm. Upgrade with: ${updateCommand}`
+            : `Running from source checkout. Update with: ${updateCommand}`,
+      error: null,
+    };
+  }
+
+  if (check.status === "offline" || !check.latestVersion) {
+    return {
+      status: "offline",
+      installSource,
+      currentVersion,
+      latestVersion: null,
+      updateCommand,
+      assetName: null,
+      releaseUrl: null,
+      verified: false,
+      replaced: false,
+      backupPath: null,
+      rolledBack: false,
+      message: `Unable to check for updates (${check.error ?? "offline"}).`,
+      error: check.error,
+    };
+  }
+
+  if (!check.updateAvailable) {
+    return {
+      status: "up_to_date",
+      installSource,
+      currentVersion,
+      latestVersion: check.latestVersion,
+      updateCommand,
+      assetName: null,
+      releaseUrl: check.releaseUrl,
+      verified: false,
+      replaced: false,
+      backupPath: null,
+      rolledBack: false,
+      message: `HansOnHub v${currentVersion} is already up to date.`,
+      error: null,
+    };
+  }
+
+  const assetName = options.assetName ?? resolvePlatformReleaseAsset(platform, process.arch);
+  if (!assetName) {
+    return {
+      status: "verification_failed",
+      installSource,
+      currentVersion,
+      latestVersion: check.latestVersion,
+      updateCommand,
+      assetName: null,
+      releaseUrl: check.releaseUrl,
+      verified: false,
+      replaced: false,
+      backupPath: null,
+      rolledBack: false,
+      message: `No standalone release binary mapped for ${platform}-${process.arch}.`,
+      error: "unsupported_platform",
+    };
+  }
+
+  const idleCheck = await checkDaemonIdleForUpdate({
+    homeDir: options.homeDir,
+    isDaemonRunning: options.isDaemonRunning,
+    activeBrowsersCount: options.activeBrowsersCount,
+  });
+  if (!idleCheck.safeToRestart) {
+    return {
+      status: "busy",
+      installSource,
+      currentVersion,
+      latestVersion: check.latestVersion,
+      updateCommand,
+      assetName,
+      releaseUrl: check.releaseUrl,
+      verified: false,
+      replaced: false,
+      backupPath: null,
+      rolledBack: false,
+      message: idleCheck.reason,
+      error: "daemon_busy",
+    };
+  }
+
+  const downloadBase = (
+    options.downloadBaseUrl ?? DEFAULT_GITHUB_RELEASES_DOWNLOAD_BASE
+  ).replace(/\/+$/, "");
+  const tag = `v${check.latestVersion}`;
+  const downloadTimeoutMs = options.downloadTimeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS;
+
+  const [sumsRes, sigRes, binRes] = await Promise.all([
+    fetchBytesWithTimeout(`${downloadBase}/${tag}/SHA256SUMS.txt`, fetchImpl, downloadTimeoutMs),
+    fetchBytesWithTimeout(
+      `${downloadBase}/${tag}/SHA256SUMS.txt.sig`,
+      fetchImpl,
+      downloadTimeoutMs
+    ),
+    fetchBytesWithTimeout(`${downloadBase}/${tag}/${assetName}`, fetchImpl, downloadTimeoutMs),
+  ]);
+
+  if (!sumsRes.ok || !sumsRes.bytes) {
+    return {
+      status: "verification_failed",
+      installSource,
+      currentVersion,
+      latestVersion: check.latestVersion,
+      updateCommand,
+      assetName,
+      releaseUrl: check.releaseUrl,
+      verified: false,
+      replaced: false,
+      backupPath: null,
+      rolledBack: false,
+      message: `Failed to download SHA256SUMS.txt (HTTP ${sumsRes.status}). Update aborted.`,
+      error: "missing_checksums",
+    };
+  }
+  if (!sigRes.ok || !sigRes.bytes) {
+    return {
+      status: "verification_failed",
+      installSource,
+      currentVersion,
+      latestVersion: check.latestVersion,
+      updateCommand,
+      assetName,
+      releaseUrl: check.releaseUrl,
+      verified: false,
+      replaced: false,
+      backupPath: null,
+      rolledBack: false,
+      message: `Failed to download SHA256SUMS.txt.sig (HTTP ${sigRes.status}). Unsigned updates are rejected.`,
+      error: "missing_signature",
+    };
+  }
+  if (!binRes.ok || !binRes.bytes) {
+    return {
+      status: "verification_failed",
+      installSource,
+      currentVersion,
+      latestVersion: check.latestVersion,
+      updateCommand,
+      assetName,
+      releaseUrl: check.releaseUrl,
+      verified: false,
+      replaced: false,
+      backupPath: null,
+      rolledBack: false,
+      message: `Failed to download ${assetName} (HTTP ${binRes.status}). Update aborted.`,
+      error: "missing_binary",
+    };
+  }
+
+  const verification = verifySignedArtifact({
+    artifactBytes: binRes.bytes,
+    assetName,
+    sumsBytes: sumsRes.bytes,
+    signature: sigRes.bytes,
+    publicKeyPem: options.publicKeyPem,
+  });
+  if (!verification.valid) {
+    return {
+      status: "verification_failed",
+      installSource,
+      currentVersion,
+      latestVersion: check.latestVersion,
+      updateCommand,
+      assetName,
+      releaseUrl: check.releaseUrl,
+      verified: false,
+      replaced: false,
+      backupPath: null,
+      rolledBack: false,
+      message: `Update rejected: ${verification.reason}`,
+      error: verification.reason,
+    };
+  }
+
+  const targetPath = options.targetPath ?? process.execPath;
+  const swap = atomicReplaceBinary({
+    targetPath,
+    newBinaryBytes: binRes.bytes,
+    platform,
+  });
+  if (!swap.replaced) {
+    return {
+      status: "replace_failed",
+      installSource,
+      currentVersion,
+      latestVersion: check.latestVersion,
+      updateCommand,
+      assetName,
+      releaseUrl: check.releaseUrl,
+      verified: true,
+      replaced: false,
+      backupPath: swap.backupPath,
+      rolledBack: swap.rolledBack,
+      message: `Failed to replace binary${swap.rolledBack ? " (rolled back cleanly)" : ""}: ${swap.error ?? "unknown error"}`,
+      error: swap.error,
+    };
+  }
+
+  return {
+    status: "updated",
+    installSource,
+    currentVersion,
+    latestVersion: check.latestVersion,
+    updateCommand,
+    assetName,
+    releaseUrl: check.releaseUrl,
+    verified: true,
+    replaced: true,
+    backupPath: swap.backupPath,
+    rolledBack: false,
+    message: `Updated HansOnHub v${currentVersion} -> v${check.latestVersion} (Ed25519 signature + SHA-256 verified).`,
+    error: null,
   };
 }
 
@@ -204,8 +1009,10 @@ export function formatUpdateResult(result: UpdateCheckResult, json = false): str
     const lines = [
       `Update available: v${result.currentVersion} -> v${result.latestVersion} (via ${result.source})`,
       "Upgrade with:",
-      `  ${result.upgradeCommands[0]}`,
-      `  ${result.upgradeCommands[1]}`,
+      ...(result.updateCommand ? [`  ${result.updateCommand}`] : []),
+      ...result.upgradeCommands
+        .filter((cmd) => cmd !== result.updateCommand)
+        .map((cmd) => `  ${cmd}`),
     ];
     if (result.releaseUrl) {
       lines.push(`Release: ${result.releaseUrl}`);
@@ -217,4 +1024,19 @@ export function formatUpdateResult(result: UpdateCheckResult, json = false): str
     `HansOnHub v${result.currentVersion} is up to date (latest v${result.latestVersion} via ${result.source}).`,
     `Install/run latest anytime: ${result.upgradeCommands[0]} or ${result.upgradeCommands[1]}`,
   ].join("\n");
+}
+
+/** Format an explicit `hansonhub update` execution result. */
+export function formatPerformUpdateResult(result: PerformUpdateResult, json = false): string {
+  if (json) {
+    return JSON.stringify(result, null, 2);
+  }
+  const lines = [result.message];
+  if (result.status === "managed_externally" && result.latestVersion) {
+    lines.push(`Latest available: v${result.latestVersion} (current: v${result.currentVersion})`);
+  }
+  if (result.releaseUrl) {
+    lines.push(`Release: ${result.releaseUrl}`);
+  }
+  return lines.join("\n");
 }

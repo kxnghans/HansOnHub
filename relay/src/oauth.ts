@@ -88,11 +88,14 @@ export function normalizeSupabaseOrigin(rawUrl: string): string | null {
   return parsed.origin;
 }
 
-/** Resolve and validate Supabase service-role credentials from Worker env bindings. */
+/** Resolve and validate Supabase server credentials (`SUPABASE_SECRET_KEY` preferred, legacy `SUPABASE_SERVICE_ROLE_KEY` fallback). */
 export function resolveSupabaseConfig(env: RelayWorkerEnv): SupabaseConfigResult {
   const rawSupabaseUrl = typeof env.SUPABASE_URL === "string" ? env.SUPABASE_URL.trim() : "";
-  const serviceRoleKey =
+  const secretKey =
+    typeof env.SUPABASE_SECRET_KEY === "string" ? env.SUPABASE_SECRET_KEY.trim() : "";
+  const legacyServiceRoleKey =
     typeof env.SUPABASE_SERVICE_ROLE_KEY === "string" ? env.SUPABASE_SERVICE_ROLE_KEY.trim() : "";
+  const serviceRoleKey = secretKey.length > 0 ? secretKey : legacyServiceRoleKey;
 
   if (rawSupabaseUrl.length === 0 && serviceRoleKey.length === 0) {
     return {

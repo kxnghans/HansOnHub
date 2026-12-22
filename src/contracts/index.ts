@@ -1,3 +1,4 @@
+export * from "./protocol-version";
 export * from "./paths";
 export * from "./types";
 export * from "./presets";

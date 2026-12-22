@@ -1,0 +1,524 @@
+import crypto from "node:crypto";
+import type { VaultAccountDescriptor } from "../../contracts";
+
+/**
+ * 1-try circuit breaker per sign-in wall (`profileId::origin`).
+ * Prevents automated retry loops or account lockouts after a failed sign-in attempt.
+ */
+export class SignInCircuitBreaker {
+  private readonly tripped = new Set<string>();
+
+  private key(profileId: string, origin: string): string {
+    return `${profileId}::${origin}`;
+  }
+
+  public isTripped(profileId: string, origin: string): boolean {
+    return this.tripped.has(this.key(profileId, origin));
+  }
+
+  /** Atomically reserve the single automated attempt for `(profileId, origin)`. */
+  public tryReserve(profileId: string, origin: string): boolean {
+    const k = this.key(profileId, origin);
+    if (this.tripped.has(k)) return false;
+    this.tripped.add(k);
+    return true;
+  }
+
+  public recordFailure(profileId: string, origin: string): void {
+    this.tripped.add(this.key(profileId, origin));
+  }
+
+  public reset(profileId: string, origin?: string): void {
+    if (origin) {
+      this.tripped.delete(this.key(profileId, origin));
+      return;
+    }
+    const prefix = `${profileId}::`;
+    for (const k of [...this.tripped]) {
+      if (k.startsWith(prefix)) {
+        this.tripped.delete(k);
+      }
+    }
+  }
+}
+
+export type AuthChallengeKind =
+  | "sign_in"
+  | "insert_secret"
+  | "otp"
+  | "qr_link"
+  | "qr_opaque"
+  | "phone_push"
+  | "auto_launch";
+
+export type PortalChallengeKind =
+  | "otp"
+  | "account_select"
+  | "secret_insert"
+  | "secret_select"
+  | "qr_link"
+  | "qr_opaque"
+  | "phone_push"
+  | "auto_launch";
+
+export type AuthChallengeState =
+  | "pending"
+  | "approved"
+  | "consumed"
+  | "canceled"
+  | "revoked"
+  | "expired";
+
+export interface AuthChallengeRecord {
+  challengeId: string;
+  clientId: string;
+  profileId: string;
+  origin: string;
+  /** Original requesting app origin when challenge targets an IdP or multi-origin binding set. */
+  requestedOrigin?: string;
+  /** Process-local Page identifier binding live challenges strictly to their originating tab/popup. */
+  pageId?: string;
+  /** Exact URL where the challenge was observed so even same-origin navigation retires stale prompts. */
+  pageUrl?: string;
+  kind: AuthChallengeKind;
+  portalKind: PortalChallengeKind;
+  accountHandle: string | null;
+  bindingFingerprint?: string | null;
+  bindingFingerprints?: Record<string, string>;
+  selectedHandle: string | null;
+  selectedHandles?: string[];
+  rememberAccount?: true;
+  accounts?: VaultAccountDescriptor[];
+  secretLabel?: string | null;
+  vaultName?: string | null;
+  qrUrl?: string | null;
+  qrHost?: string | null;
+  qrVetted?: boolean;
+  qrDataUrl?: string | null;
+  promptText?: string | null;
+  challengeNumber?: string | null;
+  hint?: string | null;
+  status: AuthChallengeState;
+  createdAt: number;
+  expiresAt: number;
+}
+
+const DEFAULT_CHALLENGE_TTL_MS = 5 * 60 * 1000;
+const MAX_TOMBSTONE_IDS = 2048;
+
+function defaultPortalKindFor(kind: AuthChallengeKind): PortalChallengeKind {
+  switch (kind) {
+    case "sign_in":
+      return "account_select";
+    case "insert_secret":
+      return "secret_insert";
+    default:
+      return kind;
+  }
+}
+
+/**
+ * In-memory registry of live auth/secret challenges with hard-termination on cancel/revoke
+ * and bounded tombstoning so terminal records never accumulate metadata in memory.
+ */
+export class SignInChallengeRegistry {
+  private readonly challenges = new Map<string, AuthChallengeRecord>();
+  private readonly tombstones = new Map<string, "canceled" | "revoked" | "consumed" | "expired">();
+
+  private retire(challengeId: string, state: "canceled" | "revoked" | "consumed" | "expired"): void {
+    this.challenges.delete(challengeId);
+    this.tombstones.set(challengeId, state);
+    if (this.tombstones.size > MAX_TOMBSTONE_IDS) {
+      const oldest = this.tombstones.keys().next().value;
+      if (oldest) this.tombstones.delete(oldest);
+    }
+  }
+
+  private pruneExpired(now = Date.now()): void {
+    for (const [id, rec] of this.challenges.entries()) {
+      if (rec.expiresAt <= now) {
+        this.retire(id, "expired");
+      }
+    }
+  }
+
+  public create(params: {
+    clientId: string;
+    profileId: string;
+    origin: string;
+    requestedOrigin?: string;
+    pageId?: string;
+    pageUrl?: string;
+    kind: AuthChallengeKind;
+    portalKind?: PortalChallengeKind;
+    accountHandle?: string | null;
+    bindingFingerprint?: string | null;
+    bindingFingerprints?: Record<string, string>;
+    accounts?: VaultAccountDescriptor[];
+    secretLabel?: string | null;
+    vaultName?: string | null;
+    qrUrl?: string | null;
+    qrHost?: string | null;
+    qrVetted?: boolean;
+    qrDataUrl?: string | null;
+    promptText?: string | null;
+    challengeNumber?: string | null;
+    hint?: string | null;
+    ttlMs?: number;
+  }): AuthChallengeRecord {
+    const now = Date.now();
+    this.pruneExpired(now);
+    const dedupable =
+      params.kind === "otp" ||
+      params.kind === "phone_push" ||
+      params.kind === "qr_link" ||
+      params.kind === "qr_opaque";
+    if (dedupable) {
+      for (const existing of this.challenges.values()) {
+        if (
+          existing.status === "pending" &&
+          existing.expiresAt > now &&
+          existing.clientId === params.clientId &&
+          existing.profileId === params.profileId &&
+          existing.origin === params.origin &&
+          existing.kind === params.kind &&
+          existing.pageId === params.pageId
+        ) {
+          existing.expiresAt = now + (params.ttlMs ?? DEFAULT_CHALLENGE_TTL_MS);
+          if (params.requestedOrigin !== undefined) existing.requestedOrigin = params.requestedOrigin;
+          if (params.pageUrl !== undefined) existing.pageUrl = params.pageUrl;
+          if (params.qrUrl !== undefined) existing.qrUrl = params.qrUrl;
+          if (params.qrHost !== undefined) existing.qrHost = params.qrHost;
+          if (params.qrVetted !== undefined) existing.qrVetted = params.qrVetted;
+          if (params.qrDataUrl !== undefined) existing.qrDataUrl = params.qrDataUrl;
+          if (params.promptText !== undefined) existing.promptText = params.promptText;
+          if (params.challengeNumber !== undefined) existing.challengeNumber = params.challengeNumber;
+          if (params.hint !== undefined) existing.hint = params.hint;
+          return { ...existing };
+        }
+      }
+    }
+    const record: AuthChallengeRecord = {
+      challengeId: `chg_${crypto.randomBytes(12).toString("hex")}`,
+      clientId: params.clientId,
+      profileId: params.profileId,
+      origin: params.origin,
+      ...(params.requestedOrigin ? { requestedOrigin: params.requestedOrigin } : {}),
+      ...(params.pageId ? { pageId: params.pageId } : {}),
+      ...(params.pageUrl ? { pageUrl: params.pageUrl } : {}),
+      kind: params.kind,
+      portalKind: params.portalKind ?? defaultPortalKindFor(params.kind),
+      accountHandle: params.accountHandle ?? null,
+      ...(params.bindingFingerprint !== undefined ? { bindingFingerprint: params.bindingFingerprint } : {}),
+      ...(params.bindingFingerprints ? { bindingFingerprints: params.bindingFingerprints } : {}),
+      selectedHandle: null,
+      ...(params.accounts ? { accounts: params.accounts } : {}),
+      ...(params.secretLabel !== undefined ? { secretLabel: params.secretLabel } : {}),
+      ...(params.vaultName !== undefined ? { vaultName: params.vaultName } : {}),
+      ...(params.qrUrl !== undefined ? { qrUrl: params.qrUrl } : {}),
+      ...(params.qrHost !== undefined ? { qrHost: params.qrHost } : {}),
+      ...(params.qrVetted !== undefined ? { qrVetted: params.qrVetted } : {}),
+      ...(params.qrDataUrl !== undefined ? { qrDataUrl: params.qrDataUrl } : {}),
+      ...(params.promptText !== undefined ? { promptText: params.promptText } : {}),
+      ...(params.challengeNumber !== undefined ? { challengeNumber: params.challengeNumber } : {}),
+      ...(params.hint !== undefined ? { hint: params.hint } : {}),
+      status: "pending",
+      createdAt: now,
+      expiresAt: now + (params.ttlMs ?? DEFAULT_CHALLENGE_TTL_MS),
+    };
+    this.challenges.set(record.challengeId, record);
+    return { ...record };
+  }
+
+  public get(challengeId: string): AuthChallengeRecord | null {
+    const rec = this.challenges.get(challengeId);
+    if (!rec) return null;
+    if (Date.now() > rec.expiresAt) {
+      this.retire(challengeId, "expired");
+      return null;
+    }
+    return { ...rec };
+  }
+
+  public approve(
+    challengeId: string,
+    selection?: { selectedHandle?: string | null; selectedHandles?: string[]; rememberAccount?: boolean },
+  ): AuthChallengeRecord | null {
+    const rec = this.challenges.get(challengeId);
+    if (!rec) return null;
+    if (Date.now() > rec.expiresAt) {
+      this.retire(challengeId, "expired");
+      return null;
+    }
+    // Hard-terminated (canceled/revoked/consumed/expired) challenges cannot be approved.
+    if (rec.status !== "pending") return null;
+
+    const singular = selection?.selectedHandle?.trim() || "";
+    const plural = Array.isArray(selection?.selectedHandles)
+      ? selection.selectedHandles.map((h) => h.trim()).filter(Boolean)
+      : null;
+
+    // Reject conflicting singular and plural selections immediately (e.g. A + [B, A]).
+    if (singular && plural && (plural.length !== 1 || plural[0] !== singular)) {
+      return null;
+    }
+    const requestedHandles = plural ? [...new Set(plural)] : singular ? [singular] : [];
+
+    // Bind approval strictly to original choices; reject any unknown or conflicting handle.
+    if (rec.accounts && rec.accounts.length > 0) {
+      const allowed = new Set(rec.accounts.map((a) => a.account_handle));
+      if (requestedHandles.length > 0) {
+        if (requestedHandles.some((h) => !allowed.has(h))) return null;
+        if (rec.accountHandle && (requestedHandles.length !== 1 || requestedHandles[0] !== rec.accountHandle)) {
+          return null;
+        }
+        rec.selectedHandles = requestedHandles;
+        rec.selectedHandle = requestedHandles[0] ?? null;
+      } else if (rec.accountHandle) {
+        rec.selectedHandle = rec.accountHandle;
+        rec.selectedHandles = [rec.accountHandle];
+      } else if (rec.accounts.length > 1) {
+        // Multi-choice picker requires an explicit operator selection.
+        return null;
+      } else {
+        rec.selectedHandle = rec.accounts[0]!.account_handle;
+        rec.selectedHandles = [rec.accounts[0]!.account_handle];
+      }
+    } else if (requestedHandles.length > 0) {
+      if (rec.accountHandle && (requestedHandles.length !== 1 || requestedHandles[0] !== rec.accountHandle)) {
+        return null;
+      }
+      if (!rec.accountHandle && requestedHandles.length !== 1) return null;
+      rec.selectedHandles = requestedHandles;
+      rec.selectedHandle = requestedHandles[0] ?? null;
+    } else if (rec.accountHandle) {
+      rec.selectedHandle = rec.accountHandle;
+      rec.selectedHandles = [rec.accountHandle];
+    }
+
+    if (rec.selectedHandle && rec.bindingFingerprints?.[rec.selectedHandle]) {
+      rec.bindingFingerprint = rec.bindingFingerprints[rec.selectedHandle];
+    }
+
+    if (
+      selection?.rememberAccount === true && rec.kind === "sign_in" &&
+      rec.portalKind === "account_select" && requestedHandles.length === 1 &&
+      rec.selectedHandles?.length === 1 && rec.bindingFingerprint &&
+      rec.accounts?.some((account) =>
+        account.kind === "login" && account.account_handle === rec.selectedHandle && Boolean(account.username) &&
+        account.origin === (rec.requestedOrigin ?? rec.origin))
+    ) rec.rememberAccount = true;
+
+    rec.status = "approved";
+    return { ...rec };
+  }
+
+  /**
+   * Hard-terminate a challenge permanently so it can never be approved, resumed, or submitted.
+   */
+  public listPending(): AuthChallengeRecord[] {
+    const now = Date.now();
+    this.pruneExpired(now);
+    const active: AuthChallengeRecord[] = [];
+    for (const rec of this.challenges.values()) {
+      if (rec.status === "pending" && rec.expiresAt > now) {
+        active.push({ ...rec });
+      }
+    }
+    return active;
+  }
+
+  /**
+   * Clear active QR / push challenges for a profile+origin once authentication succeeds.
+   * When `pageId` is supplied, only retires challenges bound to that exact page (or legacy unbound ones)
+   * so other tabs on the same origin keep their active prompts. Returns any distinct `requestedOrigin`
+   * values retired so callers can also reset redirected sign-in circuit breakers.
+   */
+  public clearPassiveByOrigin(profileId: string, origin: string, pageId?: string): string[] {
+    const requestedOrigins = new Set<string>();
+    for (const [id, rec] of [...this.challenges.entries()]) {
+      if (
+        rec.profileId === profileId &&
+        rec.origin === origin &&
+        (rec.kind === "qr_link" || rec.kind === "qr_opaque" || rec.kind === "phone_push") &&
+        (!pageId || !rec.pageId || rec.pageId === pageId)
+      ) {
+        if (rec.requestedOrigin) requestedOrigins.add(rec.requestedOrigin);
+        this.retire(id, "consumed");
+      }
+    }
+    return [...requestedOrigins];
+  }
+
+  public findApproved(expected: {
+    clientId: string;
+    profileId: string;
+    kind: AuthChallengeKind;
+    origin?: string;
+    expectedHandle?: string | null;
+  }): AuthChallengeRecord | null {
+    this.pruneExpired();
+    for (const rec of this.challenges.values()) {
+      const boundHandle = rec.selectedHandle ?? rec.accountHandle;
+      if (
+        rec.status === "approved" &&
+        rec.clientId === expected.clientId &&
+        rec.profileId === expected.profileId &&
+        rec.kind === expected.kind &&
+        (!expected.origin || rec.origin === expected.origin) &&
+        (expected.expectedHandle === undefined || boundHandle === expected.expectedHandle)
+      ) {
+        return { ...rec };
+      }
+    }
+    return null;
+  }
+
+  public cancel(challengeId: string): boolean {
+    const tomb = this.tombstones.get(challengeId);
+    if (tomb === "canceled" || tomb === "revoked") return true;
+    const rec = this.challenges.get(challengeId);
+    if (!rec) return false;
+    this.retire(challengeId, "canceled");
+    return true;
+  }
+
+  public revokeByClient(clientId: string): number {
+    let count = 0;
+    for (const [id, rec] of [...this.challenges.entries()]) {
+      if (rec.clientId === clientId) {
+        this.retire(id, "revoked");
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  public revokeByProfile(profileId: string): number {
+    let count = 0;
+    for (const [id, rec] of [...this.challenges.entries()]) {
+      if (rec.profileId === profileId) {
+        this.retire(id, "revoked");
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  /**
+   * Invalidate live page-bound challenges when their owning tab closes or navigates
+   * to a different URL (including same-origin post-auth redirects).
+   */
+  public invalidateByPage(
+    pageId: string,
+    currentUrl?: string | null,
+    onRetired?: (rec: AuthChallengeRecord) => void,
+  ): number {
+    let count = 0;
+    for (const [id, rec] of [...this.challenges.entries()]) {
+      if (rec.pageId !== pageId) continue;
+      if (
+        rec.kind !== "otp" &&
+        rec.kind !== "phone_push" &&
+        rec.kind !== "qr_link" &&
+        rec.kind !== "qr_opaque"
+      ) {
+        continue;
+      }
+      if (currentUrl && rec.pageUrl && rec.pageUrl === currentUrl) continue;
+      onRetired?.({ ...rec });
+      this.retire(id, "canceled");
+      count += 1;
+    }
+    return count;
+  }
+
+  /**
+   * Consume a live challenge atomically.
+   * - `sign_in` / `insert_secret` / `auto_launch` require `status === "approved"`.
+   * - `otp` accepts `status === "pending"` or `"approved"`.
+   * Rejects any canceled, revoked, consumed, expired, or mismatched client/origin/handle challenge.
+   */
+  public consume(
+    challengeId: string,
+    expected: {
+      clientId: string;
+      profileId?: string;
+      origin?: string;
+      pageId?: string;
+      kind: AuthChallengeKind;
+      expectedHandle?: string | null;
+      expectedFingerprint?: string | null;
+    },
+  ): { ok: true; record: AuthChallengeRecord } | { ok: false; reason: string } {
+    const tomb = this.tombstones.get(challengeId);
+    if (tomb === "canceled" || tomb === "revoked") {
+      return { ok: false, reason: "CHALLENGE_TERMINATED" };
+    }
+    if (tomb === "consumed") {
+      return { ok: false, reason: "CHALLENGE_ALREADY_USED" };
+    }
+    if (tomb === "expired") {
+      return { ok: false, reason: "CHALLENGE_EXPIRED" };
+    }
+    const rec = this.challenges.get(challengeId);
+    if (!rec) return { ok: false, reason: "CHALLENGE_NOT_FOUND" };
+    if (Date.now() > rec.expiresAt) {
+      this.retire(challengeId, "expired");
+      return { ok: false, reason: "CHALLENGE_EXPIRED" };
+    }
+    if (rec.clientId !== expected.clientId) {
+      return { ok: false, reason: "CHALLENGE_CLIENT_MISMATCH" };
+    }
+    if (expected.profileId && rec.profileId !== expected.profileId) {
+      return { ok: false, reason: "CHALLENGE_PROFILE_MISMATCH" };
+    }
+    if (expected.origin && rec.origin !== expected.origin) {
+      return { ok: false, reason: "CHALLENGE_ORIGIN_MISMATCH" };
+    }
+    if (expected.kind === "otp") {
+      if (!rec.pageId || !expected.pageId || rec.pageId !== expected.pageId) {
+        return { ok: false, reason: "CHALLENGE_TAB_MISMATCH" };
+      }
+    } else if (expected.pageId !== undefined && (!rec.pageId || rec.pageId !== expected.pageId)) {
+      return { ok: false, reason: "CHALLENGE_TAB_MISMATCH" };
+    }
+    if (rec.kind !== expected.kind) {
+      return { ok: false, reason: "CHALLENGE_KIND_MISMATCH" };
+    }
+    if (expected.kind !== "otp" && rec.status !== "approved") {
+      return { ok: false, reason: "CHALLENGE_NOT_APPROVED" };
+    }
+    const boundHandle = rec.selectedHandle ?? rec.accountHandle;
+    if (expected.expectedHandle) {
+      if (expected.kind === "auto_launch") {
+        if (!boundHandle || boundHandle !== expected.expectedHandle) {
+          return { ok: false, reason: "CHALLENGE_HANDLE_MISMATCH" };
+        }
+      } else {
+        const allowedHandles = rec.selectedHandles?.length
+          ? rec.selectedHandles
+          : boundHandle
+            ? [boundHandle]
+            : [];
+        if (allowedHandles.length > 0 && !allowedHandles.includes(expected.expectedHandle)) {
+          return { ok: false, reason: "CHALLENGE_HANDLE_MISMATCH" };
+        }
+      }
+    }
+    if (rec.bindingFingerprint && expected.expectedFingerprint !== rec.bindingFingerprint) {
+      return { ok: false, reason: "CHALLENGE_BINDING_CHANGED" };
+    }
+    if (
+      expected.expectedHandle &&
+      rec.bindingFingerprints?.[expected.expectedHandle] &&
+      expected.expectedFingerprint !== rec.bindingFingerprints[expected.expectedHandle]
+    ) {
+      return { ok: false, reason: "CHALLENGE_BINDING_CHANGED" };
+    }
+    const snapshot = { ...rec, status: "consumed" as const };
+    this.retire(challengeId, "consumed");
+    return { ok: true, record: snapshot };
+  }
+}
+

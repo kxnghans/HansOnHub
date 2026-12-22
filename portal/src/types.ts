@@ -4,7 +4,7 @@ import type { CompanionPreset } from "../../src/contracts/presets";
 export type PortalMode = "local" | "cloud";
 export type CloudEnvKey = "prod" | "qa";
 export type Navigate=(page:PortalPage,section?:string,device?:string,client?:string)=>void;
-export type PortalPage = "workspace" | "billing" | "privacy" | "account";
+export type PortalPage = "workspace" | "billing" | "privacy" | "account" | "oauth" | "pair";
 export type ThemeMode = "system" | "light" | "dark";
 export type PermissionTier = "auto" | "ask" | "block";
 export type PermissionsPreset = "block" | "custom" | "ask" | "allow";
@@ -452,7 +452,44 @@ export interface PortalVaultPluginProposal {
   expiresAt: string;
 }
 
+export interface OAuthAuthorizeInput {
+  nodeId: string;
+  oauthClientId: string;
+  clientName: string;
+  redirectUri: string;
+  codeChallenge: string;
+  scope: string;
+  previousToken?: string;
+}
+
+export interface DevicePairingDetails {
+  user_code: string;
+  node_id: string;
+  node_name: string;
+  platform: string;
+  daemon_version: string;
+  client_ip: string | null;
+  client_geo: string | null;
+  expires_at: string;
+  status: string;
+}
+
+export interface DevicePairingDecisionResult {
+  user_code: string;
+  node_id?: string;
+  node_name?: string;
+  status: string;
+  expires_at?: string;
+}
+
 export interface PortalAdapter {
+  getAccessToken?(): string | null;
+  createOAuthAuthorizationCode?(
+    input: OAuthAuthorizeInput
+  ): Promise<{ code: string; mcpClientId?: string; expiresAt?: string }>;
+  lookupDevicePair?(userCode: string): Promise<DevicePairingDetails>;
+  approveDevicePair?(userCode: string): Promise<DevicePairingDecisionResult>;
+  denyDevicePair?(userCode: string): Promise<DevicePairingDecisionResult>;
   listVaultPluginProposals?(): Promise<PortalVaultPluginProposal[]>;
   decideVaultPluginProposal?(id: string, decision: "approve" | "deny"): Promise<void>;
   readControls?(node:string):Promise<ControlState | null>;

@@ -14,4 +14,4 @@
 - [Agent skill (`skills/hansonhub/SKILL.md`)](../skills/hansonhub/SKILL.md)
 - [User guide](../guides/README.md)
 
-The hosted website (`https://hansonhub.dev`), hosted Control Portal (`/portal/`, `/signin`, `/console`, `/oauth`), billing/telemetry Pages Functions, and Supabase control-plane migrations (`0001` through `0012`) live in private `kxnghans/hansonhub-cloud`.
+The hosted website (`https://hansonhub.dev`), hosted Control Portal (`/portal/`, `/signin`, `/console`, `/oauth`), billing/telemetry Pages Functions, and Supabase control-plane migrations (`0001` through `0024`) live in private `kxnghans/hansonhub-cloud`.
