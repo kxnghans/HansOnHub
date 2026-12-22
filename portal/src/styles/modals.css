@@ -23,7 +23,8 @@
   padding: clamp(32px, 10vh, 96px) 18px 24px;
   overflow-y: auto;
   will-change: opacity;
-  animation: backdropIn 220ms var(--ease-silk) both;
+  animation: backdropIn var(--dur-med) var(--ease-out) both;
+  overscroll-behavior: contain;
 }
 
 .modal-card {
@@ -331,7 +332,7 @@
   box-shadow: var(--specular-inset), var(--shadow-md);
   transform-origin: top right;
   will-change: transform, opacity;
-  animation: portalRevealDown 200ms var(--ease-silk) both;
+  animation: portalRevealDown var(--dur-med) var(--ease-silk) both;
 }
 
 .hh-search-dropdown[hidden] {

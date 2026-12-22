@@ -35,7 +35,7 @@ export const CardTitle = forwardRef<HTMLHeadingElement, HTMLAttributes<HTMLHeadi
     <h2
       ref={ref}
       className={cn(
-        "m-0 font-display text-base font-semibold leading-snug tracking-[-0.015em] text-ink",
+        "m-0 font-display text-base font-semibold leading-snug tracking-[-0.015em] text-ink [text-wrap:balance]",
         className
       )}
       {...props}
@@ -46,7 +46,7 @@ CardTitle.displayName = "CardTitle";
 
 export const CardDescription = forwardRef<HTMLParagraphElement, HTMLAttributes<HTMLParagraphElement>>(
   ({ className, ...props }, ref) => (
-    <p ref={ref} className={cn("m-0 text-[13.5px] leading-relaxed text-ink-muted", className)} {...props} />
+    <p ref={ref} className={cn("m-0 text-[13.5px] leading-relaxed text-ink-muted [text-wrap:pretty]", className)} {...props} />
   )
 );
 CardDescription.displayName = "CardDescription";

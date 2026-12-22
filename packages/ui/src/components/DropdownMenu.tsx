@@ -27,7 +27,7 @@ export const DropdownMenuContent = forwardRef<
       ref={ref}
       sideOffset={sideOffset}
       className={cn(
-        "z-50 min-w-[11rem] overflow-hidden rounded-[var(--radius-md)] border border-line-strong bg-glass-dense p-1 text-ink shadow-md backdrop-blur-md [animation:hoh-reveal-down_200ms_var(--ease-silk)_both]",
+        "z-50 min-w-[11rem] overflow-hidden rounded-[var(--radius-md)] border border-line-strong bg-glass-dense p-1 text-ink shadow-md backdrop-blur-md origin-[var(--radix-popper-transform-origin)] [animation:hoh-popover-in_var(--dur-med)_var(--ease-silk)_both]",
         className
       )}
       {...props}
@@ -43,7 +43,7 @@ export const DropdownMenuItem = forwardRef<
   <DropdownMenuPrimitive.Item
     ref={ref}
     className={cn(
-      "relative flex cursor-pointer select-none items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-sm text-ink outline-none transition-[background-color,color] duration-[var(--dur-fast)] ease-[var(--ease-silk)] focus:bg-surface-hover data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
+      "relative flex cursor-pointer select-none items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-sm text-ink outline-none transition-[background-color,color] duration-[var(--dur-instant)] ease-[var(--ease-out)] focus:bg-surface-hover data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
       className
     )}
     {...props}

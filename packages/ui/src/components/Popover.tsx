@@ -16,7 +16,7 @@ export const PopoverContent = forwardRef<
       align={align}
       sideOffset={sideOffset}
       className={cn(
-        "z-50 w-72 rounded-[var(--radius-md)] border border-line-strong bg-glass-dense p-3.5 text-ink shadow-md outline-none backdrop-blur-md [animation:hoh-reveal-down_200ms_var(--ease-silk)_both]",
+        "z-50 w-72 rounded-[var(--radius-md)] border border-line-strong bg-glass-dense p-3.5 text-ink shadow-md outline-none backdrop-blur-md origin-[var(--radix-popper-transform-origin)] [animation:hoh-popover-in_var(--dur-med)_var(--ease-silk)_both]",
         className
       )}
       {...props}

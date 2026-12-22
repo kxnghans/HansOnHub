@@ -20,7 +20,7 @@ export function Badge({ className, tone = "neutral", mono = false, ...props }: B
   return (
     <span
       className={cn(
-        "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[11.5px] font-semibold leading-tight tracking-[0.01em]",
+        "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[11.5px] font-semibold leading-[1.35] tracking-[0.005em] [font-variant-numeric:tabular-nums]",
         mono && "font-mono font-medium",
         TONE_CLASSES[tone],
         className

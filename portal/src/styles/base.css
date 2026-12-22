@@ -116,7 +116,8 @@ summary:focus-visible {
 }
 
 .portal-header-inner {
-  max-width: 1120px;
+  /* Shares hansonhub.dev's 1200px content frame so the brand lockup never jumps between surfaces. */
+  max-width: calc(var(--frame-max) + 48px);
   height: 100%;
   margin: 0 auto;
   padding: 0 24px;
@@ -155,7 +156,7 @@ summary:focus-visible {
 
 .portal-brand-name {
   font-family: var(--font-display);
-  font-size: 16px;
+  font-size: 17px;
   font-weight: 700;
   letter-spacing: -0.02em;
   color: var(--ink);
@@ -191,8 +192,8 @@ summary:focus-visible {
     inset 0 -1px 0 color-mix(in srgb, var(--specular-border) 55%, transparent);
   flex-shrink: 0;
   transition:
-    border-color 240ms var(--ease-silk),
-    background-color 240ms var(--ease-silk);
+    border-color var(--dur-med) var(--ease-out),
+    background-color var(--dur-med) var(--ease-out);
 }
 
 .surface-switch-item {
@@ -212,11 +213,11 @@ summary:focus-visible {
   white-space: nowrap;
   cursor: pointer;
   transition:
-    color 240ms var(--ease-silk),
-    background-color 240ms var(--ease-silk),
-    border-color 240ms var(--ease-silk),
-    box-shadow 240ms var(--ease-silk),
-    transform 240ms var(--ease-silk);
+    color var(--dur-med) var(--ease-out),
+    background-color var(--dur-med) var(--ease-out),
+    border-color var(--dur-med) var(--ease-out),
+    box-shadow var(--dur-med) var(--ease-out),
+    transform var(--dur-med) var(--ease-out);
 }
 
 .surface-switch-item.is-home-btn {
@@ -344,7 +345,7 @@ summary:focus-visible {
 
 .portal-main {
   width: 100%;
-  max-width: 1120px;
+  max-width: calc(var(--frame-max) + 48px);
   margin: 0 auto;
   padding: 28px 24px 64px;
   flex: 1;
@@ -378,16 +379,20 @@ summary:focus-visible {
 .page-title {
   margin: 0;
   font-family: var(--font-display);
-  font-size: 26px;
+  font-size: clamp(24px, 2.2vw + 14px, 30px);
   font-weight: 700;
-  letter-spacing: -0.025em;
-  line-height: 1.2;
+  letter-spacing: -0.028em;
+  line-height: 1.12;
+  text-wrap: balance;
 }
 
 .page-sub {
   margin: 6px 0 0;
+  max-width: 68ch;
   color: var(--ink-muted);
   font-size: 14px;
+  line-height: 1.5;
+  text-wrap: pretty;
 }
 
 /* Cards & Surfaces (Monochrome Hardware Finish) */
@@ -419,7 +424,8 @@ summary:focus-visible {
   margin: 2px 0 0;
   color: var(--ink-muted);
   font-size: 13.5px;
-  line-height: 1.45;
+  line-height: 1.5;
+  text-wrap: pretty;
 }
 
 .card-head-inline {
@@ -445,23 +451,28 @@ summary:focus-visible {
   border-radius: var(--radius-sm);
   font-size: 13.5px;
   font-weight: 600;
+  line-height: 1.25;
   cursor: pointer;
   white-space: nowrap;
+  touch-action: manipulation;
+  user-select: none;
   transition:
-    background-color var(--dur-fast) var(--ease-silk),
-    border-color var(--dur-fast) var(--ease-silk),
-    color var(--dur-fast) var(--ease-silk),
-    filter var(--dur-fast) var(--ease-silk),
-    transform var(--dur-fast) var(--ease-silk),
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out),
     opacity var(--dur-fast) var(--ease-out);
 }
 
-.btn-primary:active,
-.btn-secondary:active,
-.btn-ghost:active,
-.btn-danger:active,
-.btn-danger-outline:active {
-  transform: scale(0.985);
+/* Shared press physics with hansonhub.dev .btn: settle 1px and drop the lift shadow. */
+.btn-primary:active:not(:disabled),
+.btn-secondary:active:not(:disabled),
+.btn-ghost:active:not(:disabled),
+.btn-danger:active:not(:disabled),
+.btn-danger-outline:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow: none;
 }
 
 .btn-primary:disabled,
@@ -469,25 +480,30 @@ summary:focus-visible {
 .btn-ghost:disabled,
 .btn-danger:disabled,
 .btn-danger-outline:disabled {
-  opacity: 0.55;
+  opacity: 0.5;
   cursor: not-allowed;
   transform: none;
+  box-shadow: none;
 }
 
 .btn-primary {
   background: var(--accent);
   color: var(--accent-ink);
   border: 1px solid var(--accent);
+  box-shadow: var(--btn-primary-shadow);
 }
 
+/* Hover steps toward contrast: lighter teal in dark, deeper teal in light. */
 .btn-primary:hover:not(:disabled) {
-  filter: brightness(1.06);
+  background: color-mix(in srgb, var(--accent) 88%, var(--ink));
+  border-color: color-mix(in srgb, var(--accent) 88%, var(--ink));
 }
 
 .btn-secondary {
-  background: var(--surface-alt);
+  background: var(--surface);
   color: var(--ink);
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--btn-press-shadow);
 }
 
 .btn-secondary:hover:not(:disabled) {
@@ -503,7 +519,8 @@ summary:focus-visible {
 
 .btn-ghost:hover:not(:disabled) {
   color: var(--ink);
-  background: var(--accent-wash);
+  background: var(--surface-alt);
+  border-color: var(--line);
 }
 
 .btn-danger {
@@ -535,7 +552,7 @@ summary:focus-visible {
 }
 
 .btn-sm {
-  height: 31px;
+  height: 32px;
   padding: 0 11px;
   font-size: 12.5px;
 }
@@ -741,11 +758,11 @@ summary:focus-visible {
   z-index: 0;
   will-change: transform, width;
   transition:
-    transform 260ms var(--ease-silk),
-    width 260ms var(--ease-silk),
-    height 260ms var(--ease-silk),
-    background-color 200ms var(--ease-silk),
-    border-color 200ms var(--ease-silk),
+    transform var(--dur-glide) var(--ease-glide),
+    width var(--dur-glide) var(--ease-glide),
+    height var(--dur-glide) var(--ease-glide),
+    background-color var(--dur-med) var(--ease-out),
+    border-color var(--dur-med) var(--ease-out),
     opacity var(--dur-fast) var(--ease-out);
 }
 
@@ -759,9 +776,9 @@ summary:focus-visible {
 
 .seg-pill-track[data-thumb-appear="true"] .seg-pill-thumb {
   transition:
-    opacity 180ms var(--ease-out),
-    background-color 180ms var(--ease-out),
-    border-color 180ms var(--ease-out);
+    opacity var(--dur-med) var(--ease-out),
+    background-color var(--dur-med) var(--ease-out),
+    border-color var(--dur-med) var(--ease-out);
 }
 
 .seg-pill-track[data-thumb-instant="true"] .seg-pill-thumb {
@@ -826,8 +843,8 @@ summary:focus-visible {
   white-space: nowrap;
   cursor: pointer;
   transition:
-    color 220ms var(--ease-silk),
-    transform 260ms var(--ease-silk);
+    color var(--dur-med) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
 }
 
 .seg-pill-track.is-equal .seg-pill-btn {
@@ -878,7 +895,7 @@ summary:focus-visible {
 
 .seg-pill-icon {
   flex-shrink: 0;
-  transition: color 200ms var(--ease-out);
+  transition: color var(--dur-med) var(--ease-out);
 }
 
 .seg-pill-btn.is-active.is-tone-accent .seg-pill-icon {
@@ -935,7 +952,7 @@ summary:focus-visible {
   background: color-mix(in srgb, var(--line-strong) 82%, transparent);
   pointer-events: none;
   opacity: 1;
-  transition: opacity 220ms var(--ease-silk);
+  transition: opacity var(--dur-med) var(--ease-out);
 }
 
 .seg-pill-track.is-size-sm[data-dividers="true"] > .seg-pill-btn + .seg-pill-btn::before {

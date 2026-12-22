@@ -42,11 +42,50 @@
   --font-sans: var(--font-sans);
   --font-mono: var(--font-mono);
 
+  --radius-xs: var(--radius-xs);
   --radius-sm: var(--radius-sm);
   --radius-md: var(--radius-md);
+  --radius-lg: var(--radius-lg);
+  --radius-xl: var(--radius-xl);
+
+  --ease-out: var(--ease-out);
+  --ease-silk: var(--ease-silk);
+  --ease-glide: var(--ease-glide);
+  --ease-in-out: var(--ease-in-out);
 
   --shadow-sm: var(--shadow-sm);
   --shadow-md: var(--shadow-md);
+}
+
+/* Browser surfaces themed from the palette instead of shipping UA defaults (shared with hansonhub.dev). */
+@layer base {
+  ::selection {
+    background: color-mix(in srgb, var(--accent) 26%, transparent);
+    color: var(--ink);
+  }
+
+  :where(input, textarea) {
+    caret-color: var(--accent);
+  }
+
+  :root {
+    scrollbar-color: var(--line-strong) transparent;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  :where(h1, h2, h3, h4) {
+    text-wrap: balance;
+  }
+
+  :where(p, li, dd, figcaption) {
+    text-wrap: pretty;
+  }
+
+  :where(code, kbd, samp, pre, .mono, .tabular, time, td, [data-numeric]) {
+    font-variant-numeric: tabular-nums;
+  }
 }
 
 @layer components {
@@ -82,6 +121,30 @@
   to {
     opacity: 1;
     transform: translate3d(0, 0, 0);
+  }
+}
+
+/* Dialog arrival: short rise + near-imperceptible scale, settling with expo-out (no overshoot). */
+@keyframes hoh-dialog-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+/* Popovers/menus grow from their Radix trigger origin rather than sliding from a fixed edge. */
+@keyframes hoh-popover-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
   }
 }
 

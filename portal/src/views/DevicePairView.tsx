@@ -186,7 +186,7 @@ export function DevicePairView({
             <CardContent className="gap-4">
               {pendingValidCode ? (
                 <div className="flex flex-col gap-2 rounded-[var(--radius-sm)] border border-line-strong bg-well p-4 [box-shadow:var(--well-shadow)]">
-                  <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-ink-muted">
+                  <span className="text-[12.5px] font-semibold text-ink-muted">
                     Pending pairing code
                   </span>
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -201,7 +201,7 @@ export function DevicePairView({
                 </div>
               ) : (
                 <div className="flex flex-col gap-2.5 rounded-[var(--radius-sm)] border border-line-strong bg-well p-4 [box-shadow:var(--well-shadow)]">
-                  <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-ink-muted">
+                  <span className="text-[12.5px] font-semibold text-ink-muted">
                     Start from your terminal
                   </span>
                   <p className="m-0 text-[13.5px] leading-relaxed text-ink-muted">

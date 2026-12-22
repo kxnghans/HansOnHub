@@ -10,23 +10,25 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 }
 
 const VARIANT_CLASSES: Record<ButtonVariant, string> = {
+  // Hover steps toward contrast (lighter in dark, deeper in light); press settles 1px with no shadow.
   primary:
-    "bg-accent text-accent-ink border border-accent font-semibold hover:brightness-105 active:scale-[0.985]",
+    "bg-accent text-accent-ink border border-accent font-semibold [box-shadow:var(--btn-primary-shadow)] hover:bg-[color-mix(in_srgb,var(--accent)_88%,var(--ink))] hover:border-[color-mix(in_srgb,var(--accent)_88%,var(--ink))] active:shadow-none",
   secondary:
-    "bg-surface-alt text-ink border border-line-strong font-semibold hover:bg-surface-hover active:scale-[0.985]",
+    "bg-surface text-ink border border-line-strong font-semibold [box-shadow:var(--btn-press-shadow)] hover:bg-surface-hover active:shadow-none",
   ghost:
-    "bg-transparent text-ink-muted border border-transparent font-medium hover:bg-accent-wash hover:text-ink active:scale-[0.985]",
+    "bg-transparent text-ink-muted border border-transparent font-medium hover:bg-surface-alt hover:border-line hover:text-ink",
   danger:
-    "bg-danger-wash text-danger border border-danger/45 font-semibold hover:border-danger active:scale-[0.985]",
+    "bg-danger-wash text-danger border border-danger/45 font-semibold hover:border-danger",
   dangerGhost:
-    "bg-transparent text-danger border border-danger/30 font-semibold hover:bg-danger-wash hover:border-danger/60 active:scale-[0.985]",
+    "bg-transparent text-danger border border-danger/30 font-semibold hover:bg-danger-wash hover:border-danger/60",
 };
 
 const SIZE_CLASSES: Record<ButtonSize, string> = {
+  // Shared control heights with hansonhub.dev: 32 (sm) / 36 (md) / 40 (lg, matches site .btn).
   sm: "h-8 min-h-[32px] px-3 text-[12.5px] rounded-[var(--radius-sm)] gap-1.5",
-  md: "h-[38px] min-h-[38px] px-3.5 text-[13.5px] rounded-[var(--radius-sm)] gap-2",
-  lg: "h-10 min-h-[40px] px-5 text-sm rounded-[var(--radius-md)] gap-2",
-  icon: "h-[34px] w-[34px] p-0 rounded-[var(--radius-sm)]",
+  md: "h-9 min-h-[36px] px-3.5 text-[13.5px] rounded-[var(--radius-sm)] gap-2",
+  lg: "h-10 min-h-[40px] px-[15px] text-sm rounded-[var(--radius-sm)] gap-[7px]",
+  icon: "h-9 w-9 p-0 rounded-[var(--radius-sm)]",
 };
 
 export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
@@ -35,7 +37,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
       ref={ref}
       type={type}
       className={cn(
-        "inline-flex shrink-0 cursor-pointer items-center justify-center whitespace-nowrap transition-[background-color,border-color,color,box-shadow,transform,filter,opacity] duration-[var(--dur-fast)] ease-[var(--ease-silk)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-55 disabled:transform-none",
+        "inline-flex shrink-0 cursor-pointer touch-manipulation select-none items-center justify-center whitespace-nowrap leading-[1.25] transition-[background-color,border-color,color,box-shadow,transform] duration-[var(--dur-fast)] ease-[var(--ease-out)] active:translate-y-px focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--focus-ring-color)] disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50 disabled:shadow-none disabled:transform-none",
         VARIANT_CLASSES[variant],
         SIZE_CLASSES[size],
         className

@@ -14,7 +14,7 @@ export const DialogOverlay = forwardRef<
   <DialogPrimitive.Overlay
     ref={ref}
     className={cn(
-      "fixed inset-0 z-50 bg-backdrop backdrop-blur-sm [animation:hoh-fade-in_220ms_var(--ease-silk)_both]",
+      "fixed inset-0 z-50 bg-backdrop backdrop-blur-sm [animation:hoh-fade-in_var(--dur-med)_var(--ease-out)_both] [overscroll-behavior:contain]",
       className
     )}
     {...props}
@@ -31,7 +31,7 @@ export const DialogContent = forwardRef<
     <DialogPrimitive.Content
       ref={ref}
       className={cn(
-        "fixed left-1/2 top-1/2 z-50 w-[min(92vw,34rem)] -translate-x-1/2 -translate-y-1/2 rounded-xl border border-line-strong bg-drawer p-5 text-ink shadow-md [animation:hoh-pop-in_260ms_var(--ease-silk)_both] focus:outline-none",
+        "fixed left-1/2 top-1/2 z-50 w-[min(92vw,34rem)] -translate-x-1/2 -translate-y-1/2 rounded-[var(--radius-xl)] border border-line-strong bg-drawer p-5 text-ink [box-shadow:var(--shadow-md),var(--specular-inset)] [animation:hoh-dialog-in_var(--dur-slow)_var(--ease-silk)_both] [overscroll-behavior:contain] focus:outline-none",
         className
       )}
       {...props}
@@ -48,7 +48,7 @@ export const DialogTitle = forwardRef<
 >(({ className, ...props }, ref) => (
   <DialogPrimitive.Title
     ref={ref}
-    className={cn("font-display text-base font-semibold tracking-[-0.01em] text-ink", className)}
+    className={cn("font-display text-base font-semibold tracking-[-0.012em] text-ink [text-wrap:balance]", className)}
     {...props}
   />
 ));
@@ -60,7 +60,7 @@ export const DialogDescription = forwardRef<
 >(({ className, ...props }, ref) => (
   <DialogPrimitive.Description
     ref={ref}
-    className={cn("text-sm text-ink-muted", className)}
+    className={cn("text-sm leading-relaxed text-ink-muted [text-wrap:pretty]", className)}
     {...props}
   />
 ));

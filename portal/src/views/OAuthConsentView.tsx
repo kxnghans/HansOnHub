@@ -172,7 +172,7 @@ export function OAuthConsentView({
             </div>
 
             <div className="border-t border-line pt-4">
-              <p className="m-0 mb-2.5 font-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-ink-muted">
+              <p className="m-0 mb-2.5 text-[12.5px] font-semibold text-ink-muted">
                 Validation Detail
               </p>
               <div
