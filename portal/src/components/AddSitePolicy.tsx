@@ -97,7 +97,10 @@ export function AddSitePolicy({
         />
         <Binary label="Write & submit" disabled={!read} on={write} change={setWrite} />
         <Binary label="Files" disabled={!read} on={files} change={setFiles} />
-        <section className="site-review">
+        <section
+          key={`${wild ? "wild" : "exact"}:${scope.level}:${scope.node}:${scope.profile}`}
+          className="site-review portal-swap-in"
+        >
           <h3>Review effective access</h3>
           <strong>{origin || "Enter an exact site"}</strong>
           <div className="line-row">

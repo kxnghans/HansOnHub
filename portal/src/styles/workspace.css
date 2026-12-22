@@ -1096,8 +1096,13 @@
   font-size: 12px;
 }
 
+.mcp-connect-well {
+  min-height: 196px;
+  justify-content: space-between;
+}
+
 .mcp-syntax-well pre {
-  padding-right: 112px;
+  padding-right: 0;
 }
 
 .tok-key {
@@ -1234,8 +1239,8 @@
   }
 
   .mcp-syntax-well pre {
-    padding-right: 14px;
-    padding-top: 38px;
+    padding-right: 0;
+    padding-top: 0;
   }
 
   .mcp-prompt-well {
@@ -2057,7 +2062,8 @@ body:has(.modal-backdrop) {
 .connection-caption .override-count {
   flex: none;
 }
-.modal-card:focus {
+.modal-card:focus,
+.modal-card:focus-visible {
   outline: none;
 }
 .modal-card .line-row > small {
@@ -2264,6 +2270,17 @@ body:has(.modal-backdrop) {
   align-items: center;
   gap: 10px;
   flex-wrap: nowrap;
+  flex-shrink: 0;
+  max-width: 100%;
+}
+
+.hub-permissions-controls .permissions-preset-seg {
+  width: auto;
+  flex-shrink: 0;
+}
+
+.audit-swap-panel {
+  min-height: 196px;
 }
 
 /* Bare text-and-chevron Details button — NO pill/container box */
@@ -2294,6 +2311,12 @@ body:has(.modal-backdrop) {
 .details-disclosure-btn:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+
+@media (hover: none) {
+  .details-disclosure-btn:focus-visible {
+    outline: none;
+  }
 }
 
 .details-disclosure-chevron {

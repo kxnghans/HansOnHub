@@ -224,7 +224,7 @@ export function ByoTunnelPanel({ onCopy }: { onCopy: (text: string, label: strin
             tone: "accent",
           }))}
         />
-          <div className="cmd-well">
+          <div key={selectedId} className="cmd-well portal-swap-in">
             <code>{active.cmd}</code>
             <CommandSetupActions command={active.cmd} label={active.name}
               action={"Help me set up direct HansOnHub access through " + active.name + "."} onCopy={onCopy} />

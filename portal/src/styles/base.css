@@ -36,14 +36,33 @@ a {
   text-decoration: none;
 }
 
+button,
+a,
+input,
+select,
+summary,
+[role="tab"],
+[role="radio"] {
+  -webkit-tap-highlight-color: transparent;
+}
+
 button:focus-visible,
 a:focus-visible,
 input:focus-visible,
 select:focus-visible,
-summary:focus-visible,
-[tabindex="0"]:focus-visible {
+summary:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+
+@media (hover: none) {
+  button:focus-visible,
+  a:focus-visible,
+  summary:focus-visible,
+  [role="tab"]:focus-visible,
+  [role="radio"]:focus-visible {
+    outline: none;
+  }
 }
 
 .mono {
@@ -171,6 +190,9 @@ summary:focus-visible,
     var(--well-shadow),
     inset 0 -1px 0 color-mix(in srgb, var(--specular-border) 55%, transparent);
   flex-shrink: 0;
+  transition:
+    border-color 240ms var(--ease-silk),
+    background-color 240ms var(--ease-silk);
 }
 
 .surface-switch-item {
@@ -190,9 +212,11 @@ summary:focus-visible,
   white-space: nowrap;
   cursor: pointer;
   transition:
-    color var(--dur-fast) var(--ease-out),
-    background-color var(--dur-fast) var(--ease-out),
-    border-color var(--dur-fast) var(--ease-out);
+    color 240ms var(--ease-silk),
+    background-color 240ms var(--ease-silk),
+    border-color 240ms var(--ease-silk),
+    box-shadow 240ms var(--ease-silk),
+    transform 240ms var(--ease-silk);
 }
 
 .surface-switch-item.is-home-btn {
@@ -202,6 +226,11 @@ summary:focus-visible,
 
 .surface-switch-item:hover:not(.is-active) {
   color: var(--ink);
+  background: color-mix(in srgb, var(--surface-elevated) 55%, transparent);
+}
+
+.surface-switch-item:active:not(:disabled) {
+  transform: scale(0.96);
 }
 
 .surface-switch-item.is-active {
@@ -323,10 +352,6 @@ summary:focus-visible,
   margin: 0 auto;
   padding: 28px 24px 64px;
   flex: 1;
-}
-
-.page-transition {
-  animation: portalFadeSlide var(--dur-med) var(--ease-silk) both;
 }
 
 @keyframes portalFadeSlide {
@@ -661,6 +686,10 @@ summary:focus-visible,
   isolation: isolate;
 }
 
+.seg-pill-track:not(.is-equal) {
+  flex-shrink: 0;
+}
+
 .seg-pill-track.is-size-sm {
   padding: 3px;
 }
@@ -716,11 +745,11 @@ summary:focus-visible,
   z-index: 0;
   will-change: transform, width;
   transition:
-    transform var(--dur-med) var(--ease-silk),
-    width var(--dur-med) var(--ease-silk),
-    height var(--dur-med) var(--ease-silk),
-    background-color var(--dur-fast) var(--ease-out),
-    border-color var(--dur-fast) var(--ease-out),
+    transform 260ms var(--ease-silk),
+    width 260ms var(--ease-silk),
+    height 260ms var(--ease-silk),
+    background-color 200ms var(--ease-silk),
+    border-color 200ms var(--ease-silk),
     opacity var(--dur-fast) var(--ease-out);
 }
 
@@ -801,8 +830,8 @@ summary:focus-visible,
   white-space: nowrap;
   cursor: pointer;
   transition:
-    color var(--dur-fast) var(--ease-out),
-    transform var(--dur-med) var(--ease-silk);
+    color 220ms var(--ease-silk),
+    transform 260ms var(--ease-silk);
 }
 
 .seg-pill-track.is-equal .seg-pill-btn {

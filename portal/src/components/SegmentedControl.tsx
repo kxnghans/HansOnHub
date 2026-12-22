@@ -53,6 +53,8 @@ export function SegmentedControl<T extends string>({
   const prevValueRef = useRef<T | null>(value);
   const instantRafRef = useRef<number | null>(null);
   const appearTimerRef = useRef<number | null>(null);
+  const lastGeomRef = useRef<{ x: number; y: number; w: number; h: number } | null>(null);
+  const animatingUntilRef = useRef(0);
   valueRef.current = value;
 
   const hasSelection = value !== null;
@@ -71,6 +73,7 @@ export function SegmentedControl<T extends string>({
       }
 
       if (targetValue === null) {
+        lastGeomRef.current = null;
         track.dataset.thumbReady = "false";
         delete track.dataset.thumbAppear;
         delete track.dataset.thumbInstant;
@@ -79,18 +82,40 @@ export function SegmentedControl<T extends string>({
 
       const activeBtn = btnRefs.current.get(targetValue);
       if (!activeBtn || activeBtn.offsetWidth <= 0) {
+        lastGeomRef.current = null;
         track.dataset.thumbReady = "false";
         return;
       }
 
-      if (instantPosition) {
+      // Measure once before writing styles so flex rounding does not drift between taps.
+      const { offsetLeft, offsetTop, offsetWidth, offsetHeight } = activeBtn;
+      const prevGeom = lastGeomRef.current;
+      const geomUnchanged =
+        prevGeom !== null &&
+        prevGeom.x === offsetLeft &&
+        prevGeom.y === offsetTop &&
+        prevGeom.w === offsetWidth &&
+        prevGeom.h === offsetHeight;
+
+      // Skip redundant writes (e.g. background polling) so an active glide is never interrupted.
+      if (geomUnchanged && track.dataset.thumbReady === "true" && !revealFromNull) {
+        return;
+      }
+
+      const isCurrentlyAnimating =
+        typeof performance !== "undefined" && performance.now() < animatingUntilRef.current;
+      const shouldSnap = instantPosition && !isCurrentlyAnimating;
+
+      if (shouldSnap) {
         track.dataset.thumbInstant = "true";
       } else {
         delete track.dataset.thumbInstant;
+        if (typeof performance !== "undefined") {
+          animatingUntilRef.current = performance.now() + 280;
+        }
       }
 
-      // Measure once before writing styles so flex rounding does not drift between taps.
-      const { offsetLeft, offsetTop, offsetWidth, offsetHeight } = activeBtn;
+      lastGeomRef.current = { x: offsetLeft, y: offsetTop, w: offsetWidth, h: offsetHeight };
       track.style.setProperty("--seg-x", offsetLeft + "px");
       track.style.setProperty("--seg-y", offsetTop + "px");
       track.style.setProperty("--seg-w", offsetWidth + "px");
@@ -106,13 +131,13 @@ export function SegmentedControl<T extends string>({
           if (track.isConnected) {
             delete track.dataset.thumbAppear;
           }
-        }, 240);
+        }, 260);
         return;
       }
 
       track.dataset.thumbReady = "true";
 
-      if (instantPosition) {
+      if (shouldSnap) {
         instantRafRef.current = window.requestAnimationFrame(() => {
           instantRafRef.current = null;
           if (track.isConnected) {
@@ -126,7 +151,7 @@ export function SegmentedControl<T extends string>({
 
   const optionsSignature = options.map((opt) => `${opt.value}:${opt.label}:${opt.count ?? ""}`).join("|");
 
-  // Smoothly animate thumb whenever the selected value changes (instant only on first mount).
+  // Smoothly animate thumb whenever the selected value or badge geometry changes (instant only on first mount).
   useLayoutEffect(() => {
     const isInitial = !mountedRef.current;
     const wasNull = prevValueRef.current === null;
@@ -135,10 +160,13 @@ export function SegmentedControl<T extends string>({
     prevValueRef.current = value;
 
     const revealFromNull = !isInitial && wasNull && value !== null;
-    if (isInitial || valueChanged) {
-      syncThumb(value, isInitial, revealFromNull);
-    } else {
+    if (isInitial) {
       syncThumb(value, true, false);
+    } else if (valueChanged) {
+      syncThumb(value, false, revealFromNull);
+    } else {
+      // On poll/options updates without a value change, smoothly follow real geometry deltas instead of snapping.
+      syncThumb(value, false, false);
     }
 
     // On initial mount only, re-measure one frame later if flex layout settled after paint.
@@ -166,7 +194,9 @@ export function SegmentedControl<T extends string>({
         if (needsReady || track.offsetWidth !== lastTrackW || track.offsetHeight !== lastTrackH) {
           lastTrackW = track.offsetWidth;
           lastTrackH = track.offsetHeight;
-          syncThumb(curVal, true, false);
+          const isAnimating =
+            typeof performance !== "undefined" && performance.now() < animatingUntilRef.current;
+          syncThumb(curVal, !isAnimating && needsReady, false);
         }
       });
       ro.observe(track);

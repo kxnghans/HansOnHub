@@ -44,12 +44,66 @@
   }
 }
 
+@keyframes portalPageSettle {
+  from {
+    opacity: 0;
+    transform: perspective(900px) translate3d(0, 16px, 0) scale(0.988) rotateX(1.8deg);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1) rotateX(0deg);
+  }
+}
+
+@keyframes portalSwapIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.page-transition {
+  transform-origin: center top;
+  animation: portalPageSettle 420ms var(--ease-silk) both;
+}
+
+.portal-swap-in {
+  animation: portalSwapIn 300ms var(--ease-silk) both;
+}
+
+.page-stack > * {
+  animation: portalSwapIn 360ms var(--ease-silk) both;
+}
+
+.page-stack > *:nth-child(1) {
+  animation-delay: 0ms;
+}
+
+.page-stack > *:nth-child(2) {
+  animation-delay: 50ms;
+}
+
+.page-stack > *:nth-child(3) {
+  animation-delay: 100ms;
+}
+
+.page-stack > *:nth-child(n + 4) {
+  animation-delay: 150ms;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .drawer-backdrop,
   .burger-drawer,
   .toast-bar,
-  .page-transition {
+  .page-transition,
+  .portal-swap-in,
+  .page-stack > * {
     animation: none;
+    transform: none;
   }
 }
 

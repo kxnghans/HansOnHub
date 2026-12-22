@@ -656,11 +656,15 @@ function ChallengeCard({
         <span className="badge is-warn">Ask</span>
       </div>
 
-      <div className="needs-you-meta-line">
-        <span className="mono">{challenge.nodeName}</span>
-        <span className="needs-you-vdivider" aria-hidden="true" />
-        <span>{challenge.browserName}</span>
-      </div>
+      {(challenge.nodeName || challenge.browserName) && (
+        <div className="needs-you-meta-line">
+          {challenge.nodeName && <span className="mono">{challenge.nodeName}</span>}
+          {challenge.nodeName && challenge.browserName && (
+            <span className="needs-you-vdivider" aria-hidden="true" />
+          )}
+          {challenge.browserName && <span>{challenge.browserName}</span>}
+        </div>
+      )}
       {challenge.promptText && (
         <p className="needs-you-detail">{challenge.promptText}</p>
       )}

@@ -1200,6 +1200,7 @@ export function WorkspaceView({
             </form>
           </details>
         )}
+        <div key={`${selection.level}:${selection.node}:${selection.profile}`} className="portal-swap-in">
         {scopedProfiles.map((profile) => {
           const pKey = makeProfileKey(profile.nodeId, profile.id);
           const profileSites = siteRowsByProfileKey.get(pKey) ?? [];
@@ -1237,6 +1238,7 @@ export function WorkspaceView({
             </div>
           );
         })}
+        </div>
         {blockedSuggestions}
       </section>
       {/* Workspace-wide disclosures outside individual devices */}
@@ -1275,6 +1277,7 @@ export function WorkspaceView({
                 close={() => setReceipt(undefined)}
               />
             )}
+            <div key={auditFilter} className={audit.length > 0 ? "audit-swap-panel portal-swap-in" : "portal-swap-in"}>
             {filteredAudit.length === 0 ? (
               <p className="empty-inline">No matching events yet.</p>
             ) : (
@@ -1346,6 +1349,7 @@ export function WorkspaceView({
                 )}
               </>
             )}
+            </div>
           </div>
         </details>
       </div>
