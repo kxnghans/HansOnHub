@@ -258,10 +258,6 @@ summary:focus-visible {
   font-size: 13.5px;
 }
 
-.seg-pill-track.portal-nav-pill[data-dividers="true"] > .seg-pill-btn:not(.is-active) + .seg-pill-btn:not(.is-active)::before {
-  display: none;
-}
-
 .portal-header-right {
   display: inline-flex;
   align-items: center;
@@ -927,7 +923,7 @@ summary:focus-visible {
 }
 
 /* Crisp hairline dividers between inactive adjacent segments on 3+ option controls. */
-.seg-pill-track[data-dividers="true"] > .seg-pill-btn:not(.is-active) + .seg-pill-btn:not(.is-active)::before {
+.seg-pill-track[data-dividers="true"] > .seg-pill-btn + .seg-pill-btn::before {
   content: "";
   position: absolute;
   left: -1px;
@@ -938,15 +934,23 @@ summary:focus-visible {
   border-radius: 1px;
   background: color-mix(in srgb, var(--line-strong) 82%, transparent);
   pointer-events: none;
+  opacity: 1;
+  transition: opacity 220ms var(--ease-silk);
 }
 
-.seg-pill-track.is-size-sm[data-dividers="true"] > .seg-pill-btn:not(.is-active) + .seg-pill-btn:not(.is-active)::before {
+.seg-pill-track.is-size-sm[data-dividers="true"] > .seg-pill-btn + .seg-pill-btn::before {
   height: 14px;
+}
+
+.seg-pill-track[data-dividers="true"] > .seg-pill-btn.is-active::before,
+.seg-pill-track[data-dividers="true"] > .seg-pill-btn.is-active + .seg-pill-btn::before {
+  opacity: 0;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .seg-pill-thumb,
-  .seg-pill-btn {
+  .seg-pill-btn,
+  .seg-pill-track[data-dividers="true"] > .seg-pill-btn + .seg-pill-btn::before {
     transition: none;
   }
 }

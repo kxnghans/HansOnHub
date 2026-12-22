@@ -656,7 +656,7 @@
     min-height: 32px;
   }
 
-  .seg-pill-track.is-size-sm[data-dividers="true"] > .seg-pill-btn:not(.is-active) + .seg-pill-btn:not(.is-active)::before {
+  .seg-pill-track.is-size-sm[data-dividers="true"] > .seg-pill-btn + .seg-pill-btn::before {
     height: 15px;
   }
 

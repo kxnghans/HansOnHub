@@ -39,7 +39,7 @@ const CDP_LAUNCH_TIMEOUT_MS = 25_000;
 const WIN_HEADED_FALLBACK_TIMEOUT_MS = 10_000;
 const WIN_HEADLESS_RETRY_TIMEOUT_MS = 14_000;
 const CDP_POLL_INTERVAL_MS = 120;
-const SHUTDOWN_WAIT_MS = 3_000;
+const SHUTDOWN_WAIT_MS = process.platform === "win32" ? 6_000 : 3_000;
 
 const STALE_LOCK_NAMES = [
   "SingletonLock",
