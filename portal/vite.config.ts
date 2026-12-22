@@ -56,6 +56,18 @@ export default defineConfig(({ mode }) => {
           ? {
               entryFileNames: "assets/app-[hash].js",
               chunkFileNames: "assets/app-[name]-[hash].js",
+              manualChunks(id) {
+                if (id.includes("node_modules/react/") || id.includes("node_modules/react-dom/") || id.includes("node_modules/scheduler/")) {
+                  return "vendor-react";
+                }
+                if (id.includes("node_modules/@supabase/")) {
+                  return "vendor-supabase";
+                }
+                if (id.includes("node_modules/@tanstack/")) {
+                  return "vendor-tanstack";
+                }
+                return undefined;
+              },
               assetFileNames: (assetInfo) => {
                 if (assetInfo.name?.endsWith(".css")) {
                   return "assets/styles-[hash][extname]";
@@ -64,6 +76,7 @@ export default defineConfig(({ mode }) => {
               },
             }
           : {
+              inlineDynamicImports: true,
               entryFileNames: "app.js",
               chunkFileNames: "app-[name].js",
               assetFileNames: (assetInfo) => {

@@ -1,3 +1,4 @@
+import { lazy } from "react";
 import {
   createBrowserHistory,
   createHashHistory,
@@ -7,6 +8,23 @@ import {
   Outlet,
 } from "@tanstack/react-router";
 import type { PortalMode, PortalPage } from "./types";
+
+// Lazy-loaded secondary route views: code-split in cloud builds, inlined in guest CLI single-file builds.
+export const LazyUsageBillingView = lazy(() =>
+  import("./views/UsageBillingView").then((m) => ({ default: m.UsageBillingView }))
+);
+export const LazyDataPrivacyView = lazy(() =>
+  import("./views/DataPrivacyView").then((m) => ({ default: m.DataPrivacyView }))
+);
+export const LazyAccountView = lazy(() =>
+  import("./views/AccountView").then((m) => ({ default: m.AccountView }))
+);
+export const LazyOAuthConsentView = lazy(() =>
+  import("./views/OAuthConsentView").then((m) => ({ default: m.OAuthConsentView }))
+);
+export const LazyDevicePairView = lazy(() =>
+  import("./views/DevicePairView").then((m) => ({ default: m.DevicePairView }))
+);
 
 export interface PortalSearchParams {
   focus?: string;

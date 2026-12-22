@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { portalKeys } from "../query-client";
 import type { PortalAdapter, PortalSnapshot } from "../types";
 import { formatPortalError } from "../utils/errors";
+import { resolveInitialEnvKey } from "../utils/runtime-config";
 import { snapshotsEqual } from "../utils/snapshot-diff";
 
 export function createInitialSnapshot(mode: PortalAdapter["mode"]): PortalSnapshot {
@@ -34,7 +35,7 @@ export function createInitialSnapshot(mode: PortalAdapter["mode"]): PortalSnapsh
     auth: {
       requiresSignIn: mode === "cloud",
       email: null,
-      env: "prod",
+      env: mode === "cloud" ? resolveInitialEnvKey() : "prod",
       googleEnabled: true,
       githubEnabled: true,
     },

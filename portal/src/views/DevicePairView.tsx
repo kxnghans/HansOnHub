@@ -1,15 +1,9 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import {
-  Badge,
-  Button,
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-  Input,
-  PortalIcon,
-} from "@hansonhub/ui";
+import { Badge } from "@hansonhub/ui/components/Badge";
+import { Button } from "@hansonhub/ui/components/Button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@hansonhub/ui/components/Card";
+import { Input } from "@hansonhub/ui/components/Input";
+import { PortalIcon } from "@hansonhub/ui/icons";
 import type { DevicePairingDetails, PortalAdapter } from "../types";
 import {
   clearPendingDevicePairCode,

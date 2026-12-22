@@ -2,6 +2,7 @@ import { deviceStatus, locationOf } from "../utils/access";
 import { makeProfileKey } from "../utils/workspace";
 import type { PortalSnapshot } from "../types";
 import { globalScope, type Scope } from "../utils/access";
+import { PortalIcon } from "./Icons";
 import { SegmentedControl } from "./SegmentedControl";
 export { globalScope, type Scope };
 
@@ -39,54 +40,60 @@ export function ScopePicker({ value, change, nodes, profiles }: Props) {
       <div className="scope-fields">
         <label>
           Devices
-          <select
-            className="select-input"
-            value={value.node}
-            onChange={(e) => select(e.target.value ? "node" : "hub", e.target.value, "")}
-          >
-            <option value="">All</option>
-            {["Local", "Cloud", "Unknown"].map((group) => {
-              const list = sorted.filter(
-                (n) => (locationOf(n.transport) === "Relay" ? "Local" : locationOf(n.transport)) === group
-              );
-              return (
-                list.length > 0 && (
-                  <optgroup label={group} key={group}>
-                    {list.map((n) => (
-                      <option value={n.id} key={n.id}>
-                        {deviceStatus(n) === "Online" ? "●" : "○"} {n.name}
-                      </option>
-                    ))}
-                  </optgroup>
-                )
-              );
-            })}
-          </select>
+          <span className="styled-select-shell">
+            <select
+              className="select-input"
+              value={value.node}
+              onChange={(e) => select(e.target.value ? "node" : "hub", e.target.value, "")}
+            >
+              <option value="">All</option>
+              {["Local", "Cloud", "Unknown"].map((group) => {
+                const list = sorted.filter(
+                  (n) => (locationOf(n.transport) === "Relay" ? "Local" : locationOf(n.transport)) === group
+                );
+                return (
+                  list.length > 0 && (
+                    <optgroup label={group} key={group}>
+                      {list.map((n) => (
+                        <option value={n.id} key={n.id}>
+                          {deviceStatus(n) === "Online" ? "●" : "○"} {n.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )
+                );
+              })}
+            </select>
+            <PortalIcon name="chevronDown" size={14} className="select-chevron" />
+          </span>
         </label>
         <label>
           Profiles
-          <select
-            className="select-input"
-            value={value.profile ? makeProfileKey(value.node, value.profile) : ""}
-            onChange={(e) => {
-              const p = profiles.find((p) => makeProfileKey(p.nodeId, p.id) === e.target.value);
-              select(p ? "profile" : value.node ? "node" : "hub", p?.nodeId ?? value.node, p?.id ?? "");
-            }}
-          >
-            <option value="">All</option>
-            {sorted.map((n) => (
-              <optgroup label={n.name} key={n.id}>
-                {options
-                  .filter((p) => p.nodeId === n.id)
-                  .map((p) => (
-                    <option value={makeProfileKey(n.id, p.id)} key={p.id}>
-                      {p.name}
-                      {p.isProtected ? " · Protected" : ""}
-                    </option>
-                  ))}
-              </optgroup>
-            ))}
-          </select>
+          <span className="styled-select-shell">
+            <select
+              className="select-input"
+              value={value.profile ? makeProfileKey(value.node, value.profile) : ""}
+              onChange={(e) => {
+                const p = profiles.find((p) => makeProfileKey(p.nodeId, p.id) === e.target.value);
+                select(p ? "profile" : value.node ? "node" : "hub", p?.nodeId ?? value.node, p?.id ?? "");
+              }}
+            >
+              <option value="">All</option>
+              {sorted.map((n) => (
+                <optgroup label={n.name} key={n.id}>
+                  {options
+                    .filter((p) => p.nodeId === n.id)
+                    .map((p) => (
+                      <option value={makeProfileKey(n.id, p.id)} key={p.id}>
+                        {p.name}
+                        {p.isProtected ? " · Protected" : ""}
+                      </option>
+                    ))}
+                </optgroup>
+              ))}
+            </select>
+            <PortalIcon name="chevronDown" size={14} className="select-chevron" />
+          </span>
         </label>
       </div>
     </div>

@@ -34,9 +34,27 @@ const FALLBACK_CONFIGS: Record<
   },
 };
 
+function isPrivateLanIpv4(host: string): boolean {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!match) return false;
+  const a = Number(match[1]);
+  const b = Number(match[2]);
+  const c = Number(match[3]);
+  const d = Number(match[4]);
+  const octets = [a, b, c, d];
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  return a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+}
+
 export function isLocalDevHostname(hostname: string): boolean {
   const host = hostname.trim().toLowerCase();
-  return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+  return (
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "::1" ||
+    host === "[::1]" ||
+    isPrivateLanIpv4(host)
+  );
 }
 
 export function isProductionHostname(hostname: string): boolean {

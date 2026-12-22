@@ -1,5 +1,5 @@
 import { QueryClientProvider } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AddSitePolicy } from "./components/AddSitePolicy";
 import { CliPairingModal } from "./components/CliPairingModal";
 import { ConnectClientModal } from "./components/Modals";
@@ -12,6 +12,11 @@ import { usePortalSnapshot } from "./hooks/usePortalSnapshot";
 import { createPortalQueryClient } from "./query-client";
 import {
   createPortalRouter,
+  LazyAccountView,
+  LazyDataPrivacyView,
+  LazyDevicePairView,
+  LazyOAuthConsentView,
+  LazyUsageBillingView,
   pageToRoutePath,
   routePathToPage,
   type PortalRouter,
@@ -43,11 +48,6 @@ import {
   resolvePortalFocus,
   type WorkspaceJumpTarget,
 } from "./utils/workspace";
-import { AccountView } from "./views/AccountView";
-import { DataPrivacyView } from "./views/DataPrivacyView";
-import { DevicePairView } from "./views/DevicePairView";
-import { OAuthConsentView } from "./views/OAuthConsentView";
-import { UsageBillingView } from "./views/UsageBillingView";
 import { WorkspaceView } from "./views/WorkspaceView";
 
 const VALID_PAGES: ReadonlyArray<PortalPage> = [
@@ -656,8 +656,17 @@ function PortalAppContent({
           />
         ) : (
           <div key={activePage} className="page-transition">
+            <Suspense
+              fallback={
+                <section className="loading-stage" aria-label="Loading view">
+                  <div className="skeleton-bar is-title" />
+                  <div className="skeleton-card" />
+                  <div className="skeleton-card is-short" />
+                </section>
+              }
+            >
             {activePage === "oauth" && (
-              <OAuthConsentView
+              <LazyOAuthConsentView
                 adapter={adapter}
                 nodes={snapshot.nodes}
                 requiresSignIn={snapshot.auth.requiresSignIn}
@@ -666,7 +675,7 @@ function PortalAppContent({
             )}
 
             {activePage === "pair" && (
-              <DevicePairView
+              <LazyDevicePairView
                 adapter={adapter}
                 initialCode={
                   typeof window !== "undefined"
@@ -738,7 +747,7 @@ function PortalAppContent({
             )}
 
             {activePage === "billing" && (
-              <UsageBillingView
+              <LazyUsageBillingView
                 initialTier={target.section}
                 mode={adapter.mode}
                 status={snapshot.status}
@@ -810,7 +819,7 @@ function PortalAppContent({
             )}
 
             {activePage === "privacy" && (
-              <DataPrivacyView
+              <LazyDataPrivacyView
                 mode={adapter.mode}
                 snapshot={snapshot}
                 busy={actions.busy}
@@ -831,7 +840,7 @@ function PortalAppContent({
             )}
 
             {activePage === "account" && (
-              <AccountView
+              <LazyAccountView
                 refresh={async () => {
                   await refresh(true);
                 }}
@@ -869,6 +878,7 @@ function PortalAppContent({
                 onSignOut={handleSignOut}
               />
             )}
+            </Suspense>
           </div>
         )}
       </PortalShell>

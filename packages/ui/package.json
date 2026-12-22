@@ -4,6 +4,7 @@
   "private": true,
   "description": "Shared HansOnHub design tokens, Tailwind v4 theme bridge, centralized icons, and accessible Radix primitives",
   "type": "module",
+  "sideEffects": ["*.css"],
   "license": "MIT",
   "scripts": {
     "typecheck": "tsc --noEmit"
