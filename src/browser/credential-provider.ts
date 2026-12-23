@@ -47,6 +47,9 @@ export {
   bindVaultEntryForCli,
   configureInfisicalApiProvider,
   configureInfisicalCliScope,
+  readLocalVaultBindingsForCloudSync,
+  writeSyncedAccountVaultBindings,
+  type SyncedAccountVaultBindingRecord,
 } from "./vault/setup";
 export {
   ensureVaultProviderConfig,

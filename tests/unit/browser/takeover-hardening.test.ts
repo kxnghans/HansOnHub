@@ -1,3 +1,5 @@
+import { constants as cryptoConstants, publicEncrypt } from "node:crypto";
+import { CompactEncrypt, importSPKI } from "jose";
 import { describe, expect, test } from "bun:test";
 import {
   classifyTakeoverBarrier,
@@ -256,6 +258,236 @@ describe("PA-06 E2EE bound envelope & takeover input verification", () => {
     await expect(
       manager.dispatchEncryptedInput("work", wrongProfile, box, { settleMs: 0 }),
     ).rejects.toThrow(/integrity or binding verification/);
+
+    await manager.stopAll();
+  });
+
+  test("exposes session publicKeyPem, decrypts RSA-OAEP sealed_input, and skips unchanged frames (HH-54, Opt #1)", async () => {
+    const mock = createMockTakeoverPage();
+    const manager = new TakeoverSessionManager();
+
+    const started = await manager.start("work", mock.page as never, { operatorId: "portal-1" });
+    expect(started.publicKeyPem).toContain("BEGIN PUBLIC KEY");
+    expect(manager.getPublicKeyPem("work")).toBe(started.publicKeyPem ?? null);
+    expect(started.frameHash).toBeTruthy();
+    expect(started.frameRevision).toBe(1);
+
+    // Unchanged frame request returns unchanged:true with zero base64 payload.
+    const unchanged = await manager.getLatestFrame("work", { ifNoneMatch: started.frameHash });
+    expect(unchanged).toMatchObject({
+      unchanged: true,
+      frameHash: started.frameHash,
+      frameRevision: 1,
+      viewportWidth: started.width,
+      viewportHeight: started.height,
+    });
+    expect("base64" in (unchanged as object)).toBe(false);
+
+    // Full frame request (no ifNoneMatch) still includes base64 and publicKeyPem.
+    const full = await manager.getLatestFrame("work");
+    expect(full?.base64).toBe(started.base64);
+    expect(full?.publicKeyPem).toBe(started.publicKeyPem);
+
+    // Seal keyboard text with session RSA-OAEP public key and dispatch via sealed_input.
+    const ciphertext = publicEncrypt(
+      {
+        key: started.publicKeyPem!,
+        padding: cryptoConstants.RSA_PKCS1_OAEP_PADDING,
+        oaepHash: "sha256",
+      },
+      Buffer.from("sealed-passphrase-42", "utf8"),
+    ).toString("base64");
+
+    await manager.dispatchInput("work", { type: "sealed_input", ciphertext }, { settleMs: 0 });
+    const insertCall = mock.cdpCalls.find((c) => c.method === "Input.insertText");
+    expect(insertCall?.params?.text).toBe("sealed-passphrase-42");
+
+    // Structured sealed key event also works.
+    const sealedKey = publicEncrypt(
+      {
+        key: started.publicKeyPem!,
+        padding: cryptoConstants.RSA_PKCS1_OAEP_PADDING,
+        oaepHash: "sha256",
+      },
+      Buffer.from(JSON.stringify({ type: "key", key: "Enter" }), "utf8"),
+    ).toString("base64");
+    await manager.dispatchInput("work", { type: "sealed_input", ciphertext: sealedKey }, { settleMs: 0 });
+    const keyCall = mock.cdpCalls.find((c) => c.method === "Input.dispatchKeyEvent");
+    expect(keyCall?.params?.key).toBe("Enter");
+
+    await manager.stopAll();
+    expect(manager.getPublicKeyPem("work")).toBeNull();
+  });
+
+  test("pauses CDP screencast and releases latestFrame when idle, then resumes on next frame or input call", async () => {
+    const mock = createMockTakeoverPage();
+    const manager = new TakeoverSessionManager({ screencastIdlePauseMs: 120 });
+    const received: string[] = [];
+
+    const started = await manager.start("work", mock.page as never, {
+      operatorId: "mobile-1",
+      screencastIdlePauseMs: 120,
+    });
+    expect(started.base64).toBeTruthy();
+    manager.subscribe("work", (frame) => received.push(frame.base64));
+
+    const countMethod = (method: string) => mock.cdpCalls.filter((c) => c.method === method).length;
+    expect(countMethod("Page.startScreencast")).toBe(1);
+    expect(countMethod("Page.stopScreencast")).toBe(0);
+
+    // Wait past idle pause threshold; emitting a frame should pause screencast and drop frame fanout.
+    await Bun.sleep(150);
+    mock.emitFrame("stale-idle-frame", 10);
+    expect(countMethod("Page.stopScreencast")).toBe(1);
+    expect(received).toEqual([]);
+
+    // Next getLatestFrame transparently restarts screencast and captures a fresh frame.
+    const resumedFrame = await manager.getLatestFrame("work");
+    expect(countMethod("Page.startScreencast")).toBe(2);
+    expect(resumedFrame?.base64).toBeTruthy();
+
+    // Pause again, then confirm dispatchInput also transparently resumes screencast.
+    await Bun.sleep(150);
+    mock.emitFrame("stale-idle-frame-2", 11);
+    expect(countMethod("Page.stopScreencast")).toBe(2);
+    expect(received).toEqual([]);
+
+    await manager.dispatchInput("work", { type: "click", x: 10, y: 20, button: "left", clickCount: 1 }, { settleMs: 0 });
+    expect(countMethod("Page.startScreencast")).toBe(3);
+
+    await manager.stopAll();
+  });
+
+  test("round-trips 190B PEM RSA-OAEP, 250B PEM JWE, and bound JWK JWE through dispatchSealedInput with e2eeBox present", async () => {
+    const mock = createMockTakeoverPage();
+    const manager = new TakeoverSessionManager();
+    const e2eeBox = new ChallengeE2eeBox();
+    const pubJwk = await e2eeBox.getPublicKeyJwk();
+
+    const started = await manager.start("work", mock.page as never, { operatorId: "portal-1" });
+    const insertedTexts = () =>
+      mock.cdpCalls.filter((c) => c.method === "Input.insertText").map((c) => c.params?.text);
+
+    // 1. 190-byte PEM RSA-OAEP
+    const payload190 = "A".repeat(190);
+    const cipher190 = publicEncrypt(
+      {
+        key: started.publicKeyPem!,
+        padding: cryptoConstants.RSA_PKCS1_OAEP_PADDING,
+        oaepHash: "sha256",
+      },
+      Buffer.from(payload190, "utf8"),
+    ).toString("base64");
+    await manager.dispatchSealedInput("work", cipher190, { settleMs: 0, e2eeBox });
+    expect(insertedTexts()[0]).toBe(payload190);
+
+    // 2. 250-byte PEM JWE (with e2eeBox ALSO present — must decrypt via session.privateKey!)
+    const payload250 = "B".repeat(250);
+    const spkiKey = await importSPKI(started.publicKeyPem!, "RSA-OAEP-256");
+    const pemJwe = await new CompactEncrypt(
+      new TextEncoder().encode(
+        JSON.stringify({
+          payload: payload250,
+          profileId: "work",
+          sessionId: started.lockId!,
+          exp: Date.now() + 60_000,
+        }),
+      ),
+    )
+      .setProtectedHeader({ alg: "RSA-OAEP-256", enc: "A256GCM", typ: "hansonhub-takeover-input-v1" })
+      .encrypt(spkiKey);
+    await manager.dispatchSealedInput("work", pemJwe, { settleMs: 0, e2eeBox });
+    expect(insertedTexts()[1]).toBe(payload250);
+
+    // 3. Bound JWK JWE encrypted to e2eeBox (falls back cleanly when session.privateKey fails)
+    const payloadJwk = "C".repeat(220);
+    const jwkJwe = await encryptBoundChallengePayload(pubJwk, payloadJwk, {
+      profileId: "work",
+      sessionId: started.lockId!,
+    });
+    await manager.dispatchSealedInput("work", jwkJwe, { settleMs: 0, e2eeBox });
+    expect(insertedTexts()[2]).toBe(payloadJwk);
+
+    // 4. Invalid / wrong-profile PEM JWE fails cleanly with E2EE_INPUT_INVALID
+    const badPemJwe = await new CompactEncrypt(
+      new TextEncoder().encode(
+        JSON.stringify({
+          payload: "wrong-profile",
+          profileId: "other-profile",
+          sessionId: started.lockId!,
+          exp: Date.now() + 60_000,
+        }),
+      ),
+    )
+      .setProtectedHeader({ alg: "RSA-OAEP-256", enc: "A256GCM", typ: "hansonhub-takeover-input-v1" })
+      .encrypt(spkiKey);
+    await expect(
+      manager.dispatchSealedInput("work", badPemJwe, { settleMs: 0, e2eeBox }),
+    ).rejects.toMatchObject({ details: { reasonCode: "E2EE_INPUT_INVALID" } });
+
+    await manager.stopAll();
+  });
+
+  test("timer-driven idle pause stops screencast on a static page with zero frames, and failed resize restart retries on next poll", async () => {
+    let failNextStartScreencast = false;
+    const cdpCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const page = {
+      isClosed: () => false,
+      once: () => {},
+      off: () => {},
+      url: () => "https://example.com/static",
+      title: async () => "Static Page",
+      viewportSize: () => ({ width: 1280, height: 800 }),
+      evaluate: async () => ({ text: "", url: "https://example.com/static", hasWebAuthnInput: false }),
+      context: () => ({
+        newCDPSession: async () => ({
+          on: () => {},
+          detach: async () => {},
+          send: async (method: string, params?: Record<string, unknown>) => {
+            cdpCalls.push({ method, params });
+            if (method === "Page.startScreencast" && failNextStartScreencast) {
+              failNextStartScreencast = false;
+              throw new Error("transient CDP error");
+            }
+            if (method === "Page.captureScreenshot") {
+              return { data: "static-jpeg" };
+            }
+            return {};
+          },
+        }),
+      }),
+    };
+
+    const countMethod = (method: string) => cdpCalls.filter((c) => c.method === method).length;
+    const manager = new TakeoverSessionManager({ screencastIdlePauseMs: 120 });
+
+    await manager.start("work", page as never, {
+      operatorId: "mobile-1",
+      screencastIdlePauseMs: 120,
+    });
+    expect(countMethod("Page.startScreencast")).toBe(1);
+    expect(countMethod("Page.stopScreencast")).toBe(0);
+
+    // (a) Wait past idle timer with ZERO screencast frames emitted: timer fires Page.stopScreencast!
+    await Bun.sleep(180);
+    expect(countMethod("Page.stopScreencast")).toBe(1);
+
+    // Poll wakes screencast back up.
+    await manager.getLatestFrame("work");
+    expect(countMethod("Page.startScreencast")).toBe(2);
+
+    // (b) Fail Page.startScreencast during resize -> leaves screencastPaused=true and retries on next poll.
+    failNextStartScreencast = true;
+    await manager.dispatchInput(
+      "work",
+      { type: "resize", width: 800, height: 600, deviceScaleFactor: 2, isMobile: true },
+      { settleMs: 0 },
+    );
+    expect(countMethod("Page.startScreencast")).toBe(3);
+
+    // Next getLatestFrame must retry Page.startScreencast cleanly.
+    await manager.getLatestFrame("work");
+    expect(countMethod("Page.startScreencast")).toBe(4);
 
     await manager.stopAll();
   });

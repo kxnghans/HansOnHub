@@ -2,7 +2,7 @@
 
 HansOnHub keeps secret resolution strictly on the local host daemon. Remote agents and Relay clients never receive passwords, API tokens, or TOTP seeds; they see only non-secret descriptors (`list_vault_accounts`) and invoke origin-bound blind injection (`sign_in`, `insert_secret`, `submit_otp`).
 
-This guide documents all four local vault pathways supported in `HANSONHUB_HOME/credential-providers.json` so operators and agents can connect built-in vaults or build custom local bridges for unsupported password managers, OAuth token brokers, and internal secret stores. For setup custody boundaries, see [Vault setup custody](vault-setup-custody.md).
+This guide documents all four local vault pathways supported in `HANSONHUB_HOME/credential-providers.json` so operators and agents can connect built-in vaults or build custom local bridges for unsupported password managers, OAuth token brokers, and internal secret stores, along with setup custody and remembered-account boundaries.
 
 ## Pathways
 
@@ -58,6 +58,28 @@ Contract rules enforced by the daemon:
 - **Non-secret discovery (`listArgs`):** Optional. Replaces exact `"$origin"` with the canonical HTTPS origin. Must print a JSON array (up to 64 entries) matching the strict allowlist `{ account_handle, label, username?, origin, kind: "login" | "secret" }`. Extra fields are rejected fail-closed, and entries whose canonical origin does not match `$origin` are discarded.
 - **Categorical health (`healthArgs`):** Optional. Must print strict JSON `{"status": "verified" | "locked" | "disconnected"}` within 2 seconds. Any extra fields or non-conforming output maps safely to `unverified` or `disconnected`.
 - **Environment isolation (`envAllowlist`):** Custom CLI bridges receive minimal OS defaults plus only the exact variable names listed in `envAllowlist`. Tokens for other built-in vaults (`OP_*`, `BW_SESSION`, `INFISICAL_*`) are never forwarded.
+- **Host configuration & health polling bounds:** `credential-providers.json` is trusted host configuration that no connected agent can modify over MCP. Keep filesystem permissions restricted and never store raw secrets in it. The local daemon polls at most four configured CLI health hooks per minute (skipping external probes when zero providers are configured), with subprocess timeouts and output bounds; hosted Portal cannot execute these hooks or read raw broker output.
+
+## Vault Setup Custody
+
+Infisical Direct API credentials are saved only in the target daemon's native OS credential store and never fall back to a plaintext file (use the local CLI on systems without a native keychain).
+
+For remote enrollment from another device:
+1. Open the local Guest Console on the paired device under **Account & Devices -> Password Vaults -> Set up from another device**, choose **Connect Infisical** or **Bind a site**, and generate a five-minute single-use code.
+2. Transfer that code directly to your signed-in HansOnHub Portal (never paste it into agent chat). The browser encrypts the payload with JWE (`RSA-OAEP-256` + `A256GCM`) to the device key from that code so Relay and Supabase never receive plaintext.
+3. Enrollment is purpose-bound, consumed before any write, limited to the default Infisical HTTPS origin (configure custom endpoints locally), and discarded on daemon restart. This does not protect against a compromised browser, extension, or leaked one-time code; use the local Guest Console when full device-local custody is required.
+
+## Remembered Vault Account Choice
+
+Guest Console can optionally remember one explicitly approved login account for an exact `(client, profile, HTTPS origin)` tuple. The preference stores only the scoped handle and fingerprint (never a credential), applies only while the binding is unchanged and live policy permits sign-in, and never widens origins or suppresses `Ask`.
+
+The daemon records the choice only after a direct same-origin password submit when the settled page shows visible positive evidence of the configured username and a sign-out control. Redirect-only flows, OTP continuations, agent requests, hosted Portal responses, and multi-account approvals do not learn. Removing the binding, restricting policy, or revoking the client invalidates the preference.
+
+## Non-Goals for Custom Vault Bridges
+
+- No Chrome Password Manager or blind browser-autofill extraction; use native browser autofill during Remote Takeover if desired.
+- No hosted provider installation or arbitrary remote HTTP/MCP vault URLs; wrap HTTP-backed vaults behind an operator-owned local stdio adapter.
+- Independent concurrent sessions for multiple accounts on the same site require distinct browser profiles (tabs inside one profile share browser storage).
 
 ### 4. Local Stdio MCP Bridge (`kind: "mcp"`)
 

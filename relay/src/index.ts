@@ -31,6 +31,8 @@ import {
   RELAY_OAUTH_CLIENT_ID_HEADER,
   RELAY_OAUTH_CLIENT_NAME_HEADER,
   RELAY_SECRET_HEADER,
+  RelayPayloadTooLargeError,
+  RelayRequestTimeoutError,
   applySecurityHeaders,
   constantTimeEqual,
   isAllowedMcpMethod,
@@ -89,10 +91,17 @@ function withTakeoverCors(request: Request, response: Response): Response {
 const BEARER_HEADER_PATTERN = /^Bearer\s+(\S+)$/i;
 const DEFAULT_AUTH_CACHE_TTL_MS = 60_000;
 const DEFAULT_AUTH_CACHE_MAX_ENTRIES = 500;
+const TAKEOVER_JWT_CACHE_TTL_MS = 15_000;
+const TAKEOVER_JWT_CACHE_MAX_ENTRIES = 500;
 const DEFAULT_SUPABASE_AUTH_TIMEOUT_MS = 4_000;
 
 interface CachedNodeAuth {
   readonly authorized: true;
+  readonly relayTier: RelayTier;
+  readonly expiresAtMs: number;
+}
+
+interface CachedTakeoverJwtAuth {
   readonly relayTier: RelayTier;
   readonly expiresAtMs: number;
 }
@@ -252,6 +261,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
   app: Hono<{ Bindings: RelayEnv }>;
 } {
   const authCache = new Map<string, CachedNodeAuth>();
+  const takeoverJwtCache = new Map<string, CachedTakeoverJwtAuth>();
   const now = deps?.now ?? Date.now;
   const authCacheTtlMs = Math.max(1, deps?.authCacheTtlMs ?? DEFAULT_AUTH_CACHE_TTL_MS);
   const authCacheMaxEntries = Math.max(1, deps?.authCacheMaxEntries ?? DEFAULT_AUTH_CACHE_MAX_ENTRIES);
@@ -480,16 +490,53 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     }
   }
 
+  function getCachedTakeoverJwt(cacheKey: string, nowMs: number): CachedTakeoverJwtAuth | null {
+    const entry = takeoverJwtCache.get(cacheKey);
+    if (!entry) {
+      return null;
+    }
+    if (entry.expiresAtMs <= nowMs) {
+      takeoverJwtCache.delete(cacheKey);
+      return null;
+    }
+    return entry;
+  }
+
+  function setCachedTakeoverJwt(cacheKey: string, relayTier: RelayTier, nowMs: number): void {
+    for (const [key, entry] of takeoverJwtCache.entries()) {
+      if (entry.expiresAtMs <= nowMs) {
+        takeoverJwtCache.delete(key);
+      }
+    }
+    while (takeoverJwtCache.size >= TAKEOVER_JWT_CACHE_MAX_ENTRIES) {
+      const oldestKey = takeoverJwtCache.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      takeoverJwtCache.delete(oldestKey);
+    }
+    takeoverJwtCache.set(cacheKey, {
+      relayTier,
+      expiresAtMs: nowMs + TAKEOVER_JWT_CACHE_TTL_MS,
+    });
+  }
+
   /**
    * Verify a Supabase user session JWT (`Authorization: Bearer <jwt>`) and confirm
    * the authenticated user owns `nodeId` in the Supabase `nodes` table.
+   * Invalidates `cacheKey` (when provided) on any failed or non-200 verification.
    */
   async function authenticateTakeoverWithSupabaseJwt(
     supabaseOrigin: string,
     serviceRoleKey: string,
     nodeId: string,
-    bearerToken: string
+    bearerToken: string,
+    cacheKey?: string
   ): Promise<RelayAdminAuthResult> {
+    const clearCache = (): void => {
+      if (cacheKey) takeoverJwtCache.delete(cacheKey);
+    };
+
     const userResult = await fetchSupabaseJsonWithTimeout(`${supabaseOrigin}/auth/v1/user`, {
       Authorization: `Bearer ${bearerToken}`,
       apikey: serviceRoleKey,
@@ -497,6 +544,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     });
 
     if (!userResult.ok) {
+      clearCache();
       return {
         ok: false,
         response: jsonSecurityResponse(
@@ -512,6 +560,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     }
 
     if (userResult.status === 401 || userResult.status === 403) {
+      clearCache();
       return {
         ok: false,
         response: jsonSecurityResponse(
@@ -522,6 +571,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     }
 
     if (userResult.status < 200 || userResult.status >= 300) {
+      clearCache();
       return {
         ok: false,
         response: jsonSecurityResponse(
@@ -537,6 +587,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
         : null;
     const userId = typeof userRecord?.id === "string" ? userRecord.id.trim() : "";
     if (userId.length === 0) {
+      clearCache();
       return {
         ok: false,
         response: jsonSecurityResponse(
@@ -558,6 +609,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     );
 
     if (!nodesResult.ok || nodesResult.status < 200 || nodesResult.status >= 300) {
+      clearCache();
       return {
         ok: false,
         response: jsonSecurityResponse(
@@ -574,6 +626,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     );
 
     if (!matched) {
+      clearCache();
       return {
         ok: false,
         response: jsonSecurityResponse(
@@ -1188,9 +1241,151 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       );
     }
 
-    const authResult = await authenticateTakeoverRequest(request, c.env, nodeId);
-    if (!authResult.ok) {
-      return withTakeoverCors(request, authResult.response);
+    const TAKEOVER_MAX_BODY_BYTES = 64 * 1024;
+    const providedSecret = request.headers.get(RELAY_SECRET_HEADER)?.trim() ?? "";
+    const authHeader = request.headers.get("authorization")?.trim() ?? "";
+    const bearerToken = BEARER_HEADER_PATTERN.exec(authHeader)?.[1]?.trim() ?? "";
+
+    // Reject unauthenticated requests immediately without touching or buffering the body.
+    if (providedSecret.length === 0 && bearerToken.length === 0) {
+      const authResult = await authenticateRelayAdminRequest(request, c.env, nodeId);
+      return withTakeoverCors(
+        request,
+        authResult.ok
+          ? jsonSecurityResponse(
+              { error: { code: "UNAUTHORIZED", message: "Valid relay authentication secret required" } },
+              401
+            )
+          : authResult.response
+      );
+    }
+
+    // Fast-fail oversized Content-Length before reading any request bytes.
+    const rawContentLength = request.headers.get("content-length");
+    if (rawContentLength !== null) {
+      const parsedLength = Number(rawContentLength);
+      if (Number.isFinite(parsedLength) && parsedLength > TAKEOVER_MAX_BODY_BYTES) {
+        return withTakeoverCors(
+          request,
+          jsonSecurityResponse(
+            { error: { code: "PAYLOAD_TOO_LARGE", message: "Takeover request body exceeds 64 KiB limit" } },
+            413
+          )
+        );
+      }
+    }
+
+    const readTakeoverBody = async (): Promise<
+      { ok: true; bytes: Uint8Array<ArrayBuffer>; action: unknown } | { ok: false; response: Response }
+    > => {
+      try {
+        const bytes = await readBoundedBodyBytes(request, TAKEOVER_MAX_BODY_BYTES, 3000);
+        let action: unknown;
+        if (bytes.byteLength > 0) {
+          try {
+            const parsed = JSON.parse(new TextDecoder().decode(bytes)) as { action?: unknown };
+            action = parsed?.action;
+          } catch {
+            action = undefined;
+          }
+        }
+        return { ok: true, bytes, action };
+      } catch (err) {
+        if (err instanceof RelayPayloadTooLargeError) {
+          return {
+            ok: false,
+            response: jsonSecurityResponse(
+              { error: { code: "PAYLOAD_TOO_LARGE", message: "Takeover request body exceeds 64 KiB limit" } },
+              413
+            ),
+          };
+        }
+        if (err instanceof RelayRequestTimeoutError) {
+          return {
+            ok: false,
+            response: jsonSecurityResponse(
+              { error: { code: "REQUEST_TIMEOUT", message: err.message } },
+              408
+            ),
+          };
+        }
+        return {
+          ok: false,
+          response: jsonSecurityResponse(
+            { error: { code: "BAD_REQUEST", message: "Unable to read takeover request body" } },
+            400
+          ),
+        };
+      }
+    };
+
+    const supabase = resolveSupabaseConfig(c.env);
+    let authResult: RelayAdminAuthResult;
+    let bodyBytes: Uint8Array<ArrayBuffer>;
+    let usedJwtCache = false;
+    let jwtCacheKey: string | null = null;
+
+    if (providedSecret.length > 0 || !supabase.ok) {
+      // Admin secret path or misconfigured Supabase: authenticate BEFORE reading the body.
+      authResult = await authenticateTakeoverRequest(request, c.env, nodeId);
+      if (!authResult.ok) {
+        return withTakeoverCors(request, authResult.response);
+      }
+      const bodyResult = await readTakeoverBody();
+      if (!bodyResult.ok) {
+        return withTakeoverCors(request, bodyResult.response);
+      }
+      bodyBytes = bodyResult.bytes;
+    } else {
+      // Supabase JWT path: check positive 15s cache before buffering; only idle `frame` polls may use cache.
+      const tokenHash = await sha256Hex(bearerToken);
+      jwtCacheKey = `${nodeId}:${tokenHash}`;
+      const cached = getCachedTakeoverJwt(jwtCacheKey, now());
+
+      if (cached) {
+        const bodyResult = await readTakeoverBody();
+        if (!bodyResult.ok) {
+          return withTakeoverCors(request, bodyResult.response);
+        }
+        bodyBytes = bodyResult.bytes;
+        if (bodyResult.action === "frame") {
+          authResult = { ok: true, relayTier: cached.relayTier };
+          usedJwtCache = true;
+        } else {
+          // Mutating/non-frame action: perform live verification before forwarding to the Durable Object.
+          authResult = await authenticateTakeoverWithSupabaseJwt(
+            supabase.origin,
+            supabase.serviceRoleKey,
+            nodeId,
+            bearerToken,
+            jwtCacheKey
+          );
+          if (!authResult.ok) {
+            return withTakeoverCors(request, authResult.response);
+          }
+        }
+      } else {
+        // Cache miss: verify live against Supabase BEFORE reading the body.
+        authResult = await authenticateTakeoverWithSupabaseJwt(
+          supabase.origin,
+          supabase.serviceRoleKey,
+          nodeId,
+          bearerToken,
+          jwtCacheKey
+        );
+        if (!authResult.ok) {
+          return withTakeoverCors(request, authResult.response);
+        }
+        const bodyResult = await readTakeoverBody();
+        if (!bodyResult.ok) {
+          return withTakeoverCors(request, bodyResult.response);
+        }
+        bodyBytes = bodyResult.bytes;
+        if (bodyResult.action === "frame") {
+          setCachedTakeoverJwt(jwtCacheKey, authResult.relayTier, now());
+          usedJwtCache = true;
+        }
+      }
     }
 
     const stub = c.env.NODE_RELAY.get(c.env.NODE_RELAY.idFromName(nodeId));
@@ -1203,9 +1398,13 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       new Request("https://node-relay.internal/takeover", {
         method: "POST",
         headers: forwardHeaders,
-        body: request.body,
+        body: bodyBytes,
       })
     );
+    // Invalidate positive JWT cache if the DO rejects the request (e.g. non-200 auth/revocation).
+    if (usedJwtCache && jwtCacheKey && (doResponse.status === 401 || doResponse.status === 403)) {
+      takeoverJwtCache.delete(jwtCacheKey);
+    }
     return withTakeoverCors(request, doResponse);
   });
 
@@ -1385,6 +1584,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     app,
     clearAuthCache(): void {
       authCache.clear();
+      takeoverJwtCache.clear();
       oauthTokenVerifier.clear();
     },
     fetch(request: Request, env: RelayEnv): Promise<Response> {

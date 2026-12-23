@@ -5,6 +5,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import type { z } from "zod";
 import { resolveKeychainBackend } from "../../core/config-store";
+import type { VaultReadErrorCode } from "../../contracts";
 import {
   buildVaultSubprocessEnv,
   buildVaultTotpProvider,
@@ -36,12 +37,30 @@ async function callProviderWithStatus(
     const result = await client.callTool({ name: source.tool, arguments: args }, undefined, { timeout: 15000 });
     if (result.isError) {
       const errText = JSON.stringify(result.content ?? "");
-      return { locked: VAULT_LOCKED_PATTERN.test(errText) };
+      if (VAULT_LOCKED_PATTERN.test(errText)) return { locked: true };
+      return {
+        locked: false,
+        errorCode: /not\s+found|no\s+secret|doesn['’]?t\s+exist|404/i.test(errText)
+          ? "VAULT_SECRET_NOT_FOUND"
+          : "VAULT_PROVIDER_ERROR",
+      };
     }
-    return { value: decodeCredential(source, result, key), locked: false };
+    const decoded = decodeCredential(source, result, key);
+    return decoded !== undefined
+      ? { value: decoded, locked: false }
+      : { locked: false, errorCode: "VAULT_SECRET_NOT_FOUND" };
   } catch (err) {
     const msg = err instanceof Error ? err.message : "";
-    return { locked: VAULT_LOCKED_PATTERN.test(msg) };
+    if (VAULT_LOCKED_PATTERN.test(msg)) return { locked: true };
+    const code = (err as { code?: unknown } | null)?.code;
+    return {
+      locked: false,
+      errorCode: code === "ENOENT"
+        ? "VAULT_EXECUTABLE_MISSING"
+        : /timed?\s*out/i.test(msg)
+          ? "VAULT_TIMEOUT"
+          : "VAULT_PROVIDER_ERROR",
+    };
   } finally {
     await client.close().catch(() => {});
   }
@@ -104,12 +123,16 @@ export async function readInfisicalApiSecret(
       signal: AbortSignal.timeout(8_000),
     });
     if (res.status === 401 || res.status === 403) return { locked: true };
-    if (!res.ok) return { locked: false };
+    if (res.status === 404) return { locked: false, errorCode: "VAULT_SECRET_NOT_FOUND" };
+    if (!res.ok) return { locked: false, errorCode: "VAULT_PROVIDER_ERROR" };
     const payload = (await res.json()) as { secret?: { secretValue?: unknown } };
     const value = payload?.secret?.secretValue;
-    return typeof value === "string" && value.length > 0 ? { value, locked: false } : { locked: false };
-  } catch {
-    return { locked: false };
+    return typeof value === "string" && value.length > 0
+      ? { value, locked: false }
+      : { locked: false, errorCode: "VAULT_SECRET_NOT_FOUND" };
+  } catch (err) {
+    const isTimeout = err instanceof Error && (err.name === "TimeoutError" || /timed?\s*out/i.test(err.message));
+    return { locked: false, errorCode: isTimeout ? "VAULT_TIMEOUT" : "VAULT_PROVIDER_ERROR" };
   }
 }
 
@@ -247,7 +270,11 @@ export async function readTotpFromProviders(
 export interface CredentialReadOutcome {
   value?: string;
   locked: boolean;
+  errorCode?: VaultReadErrorCode;
 }
+
+const VAULT_NOT_FOUND_PATTERN =
+  /\b(?:secret\s+not\s+found|not\s+found|no\s+secret|doesn['’]?t\s+exist|could\s+not\s+find|404)\b/i;
 
 const INTERACTIVE_PROMPT_VAULT_BINARIES = new Set([
   "keepassxc-cli",
@@ -283,9 +310,17 @@ export async function readCredentialWithStatus(
       shell: false,
     });
     const decoded = decodeCredential(source, stdout.replace(/\r?\n$/, ""), key);
-    return { value: decoded, locked: false };
+    return decoded !== undefined
+      ? { value: decoded, locked: false }
+      : { locked: false, errorCode: "VAULT_SECRET_NOT_FOUND" };
   } catch (err) {
-    const errObj = err as { stderr?: unknown; stdout?: unknown; message?: unknown; killed?: boolean } | null;
+    const errObj = err as {
+      stderr?: unknown;
+      stdout?: unknown;
+      message?: unknown;
+      code?: unknown;
+      killed?: boolean;
+    } | null;
     const diagnostic = `${typeof errObj?.stderr === "string" ? errObj.stderr : ""} ${
       typeof errObj?.message === "string" ? errObj.message : ""
     }`;
@@ -300,7 +335,16 @@ export async function readCredentialWithStatus(
     ) {
       return { locked: true };
     }
-    return { locked: false };
+    if (errObj?.code === "ENOENT") {
+      return { locked: false, errorCode: "VAULT_EXECUTABLE_MISSING" };
+    }
+    if (errObj?.killed === true || /timed?\s*out/i.test(diagnostic)) {
+      return { locked: false, errorCode: "VAULT_TIMEOUT" };
+    }
+    if (VAULT_NOT_FOUND_PATTERN.test(diagnostic)) {
+      return { locked: false, errorCode: "VAULT_SECRET_NOT_FOUND" };
+    }
+    return { locked: false, errorCode: "VAULT_PROVIDER_ERROR" };
   }
 }
 
@@ -310,6 +354,7 @@ export async function readCredentialFromProvidersWithStatus(
   key: string,
 ): Promise<CredentialReadOutcome> {
   let sawLocked = false;
+  let lastErrorCode: VaultReadErrorCode | undefined;
   for (const source of sources) {
     const res = await readCredentialWithStatus(source, key);
     if (res.value !== undefined) {
@@ -317,8 +362,10 @@ export async function readCredentialFromProvidersWithStatus(
     }
     if (res.locked) {
       sawLocked = true;
+    } else if (res.errorCode) {
+      lastErrorCode = res.errorCode;
     }
   }
-  return { locked: sawLocked };
+  return { locked: sawLocked, ...(!sawLocked && lastErrorCode ? { errorCode: lastErrorCode } : {}) };
 }
 

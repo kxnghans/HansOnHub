@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type {
+  AgentTabRecord,
   AppendAuditParams,
   CreateApprovalParams,
   CreateProfileParams,
@@ -435,5 +436,93 @@ export class SqliteStateStore implements IStateStore {
 
   public checkpointWal(): void {
     this.auditRepo.checkpointWal();
+  }
+
+  // --- Durable Agent Tab Ownership (Principle #7) ---
+
+  public listAgentTabs(filter?: { profileId?: string; clientId?: string }): AgentTabRecord[] {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (filter?.profileId) {
+      clauses.push("profile_id = ?");
+      params.push(filter.profileId);
+    }
+    if (filter?.clientId) {
+      clauses.push("client_id = ?");
+      params.push(filter.clientId);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db
+      .query<
+        {
+          tab_id: string;
+          profile_id: string;
+          client_id: string;
+          target_id: string;
+          is_active: number;
+          created_at: string;
+          updated_at: string;
+        },
+        string[]
+      >(
+        `SELECT tab_id, profile_id, client_id, target_id, is_active, created_at, updated_at
+         FROM agent_tabs ${where} ORDER BY created_at ASC`
+      )
+      .all(...params);
+    return rows.map((row) => ({
+      tabId: row.tab_id,
+      profileId: row.profile_id,
+      clientId: row.client_id,
+      targetId: row.target_id,
+      isActive: row.is_active === 1,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }));
+  }
+
+  public upsertAgentTab(params: {
+    tabId: string;
+    profileId: string;
+    clientId: string;
+    targetId: string;
+    isActive?: boolean;
+  }): void {
+    const now = new Date().toISOString();
+    const isActive = params.isActive ? 1 : 0;
+    this.db
+      .query(
+        `INSERT INTO agent_tabs (tab_id, profile_id, client_id, target_id, is_active, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(tab_id) DO UPDATE SET
+           target_id = excluded.target_id,
+           is_active = excluded.is_active,
+           updated_at = excluded.updated_at`
+      )
+      .run(params.tabId, params.profileId, params.clientId, params.targetId, isActive, now, now);
+  }
+
+  public setActiveAgentTab(profileId: string, clientId: string, tabId: string): void {
+    const now = new Date().toISOString();
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      this.db
+        .query("UPDATE agent_tabs SET is_active = 0, updated_at = ? WHERE profile_id = ? AND client_id = ?")
+        .run(now, profileId, clientId);
+      this.db
+        .query("UPDATE agent_tabs SET is_active = 1, updated_at = ? WHERE tab_id = ? AND profile_id = ? AND client_id = ?")
+        .run(now, tabId, profileId, clientId);
+      this.db.exec("COMMIT;");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;");
+      } catch {
+        // Ignore rollback error.
+      }
+      throw err;
+    }
+  }
+
+  public deleteAgentTab(tabId: string): void {
+    this.db.query("DELETE FROM agent_tabs WHERE tab_id = ?").run(tabId);
   }
 }

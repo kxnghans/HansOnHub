@@ -66,6 +66,48 @@ describe("privacy-safe MCP recovery guidance", () => {
     expect(frictionSteps("TAB_OWNERSHIP_VIOLATION")?.[0]).toContain("manage_tabs");
     expect(frictionSteps("UNKNOWN_OUTCOME")?.[0]).toContain("read_daemon_logs");
     expect(frictionSteps("FORBIDDEN")).toBeUndefined();
+    expect(frictionSteps("APPROVAL_REQUIRED")?.[0]).toContain("Portal Notifications");
+    expect(frictionSteps("APPROVAL_INVALID")?.[0]).toContain("without approvalId");
+    expect(frictionSteps("VALIDATION_ERROR", "UNOWNED_TAB_CONFIRMATION_REQUIRED")?.[0]).toContain("confirmUnowned: true");
+    expect(frictionSteps("PROFILE_PAUSED")?.[0]).toContain("Resume");
+    expect(frictionSteps("NODES_PAUSED")?.[0]).toContain("pause --resume");
+    expect(frictionSteps("ORIGIN_NOT_ALLOWED")?.[0]).toContain("portalUrl");
+    expect(frictionSteps("FEATURE_DISABLED")?.[0]).toContain("do not retry");
+    expect(frictionSteps("STALE_REF")?.[0]).toContain("read_page");
+  });
+
+  it("guides headed Google IdP sign-in, federated SSO, and all structured vault outcomes without bloat", () => {
+    const hint = { connected: true, providers: ["infisical"], hasBoundLogin: false, folderKeyCount: 1 };
+    const googleHeadless = authReadSteps(hint, true, true, true, {
+      origin: "https://accounts.google.com",
+      headless: true,
+    });
+    expect(googleHeadless.length).toBeLessThanOrEqual(3);
+    expect(googleHeadless[0]).toContain("restart_profile(mode: 'headed')");
+    expect(googleHeadless[0]).toContain("list_vault_accounts");
+
+    const googleHeaded = authReadSteps(hint, true, true, true, {
+      origin: "https://accounts.google.com",
+      headless: false,
+    });
+    expect(googleHeaded[0]).toContain("list_vault_accounts");
+    expect(googleHeaded[0]).not.toContain("Continue with Google");
+
+    const ssoSteps = authReadSteps(hint, true, true, true, {
+      origin: "https://app.example.com",
+      headless: false,
+    });
+    expect(ssoSteps.length).toBeLessThanOrEqual(3);
+    expect(ssoSteps[0]).toContain("Continue with Google");
+
+    expect(authOutcomeGuidance(outcome("consent_required"), true).recommended_next_steps?.[0]).toContain("Portal Notifications");
+    expect(authOutcomeGuidance(outcome("vault_locked"), true).recommended_next_steps?.[0]).toContain("unlock");
+    expect(authOutcomeGuidance(outcome("multi_account"), true).recommended_next_steps?.[0]).toContain("account_handle");
+    expect(authOutcomeGuidance(outcome("secret_selection_required"), true).recommended_next_steps?.[0]).toContain("secret_handle");
+    expect(
+      authOutcomeGuidance({ ...outcome("blocked"), error_code: "VAULT_SECRET_NOT_FOUND" }, true)
+        .recommended_next_steps?.[0],
+    ).toContain("Do not retry in a loop");
   });
 
   it("guides headless_rejected sign_in blocks toward visible restart_profile or takeover", () => {

@@ -19,7 +19,6 @@ import type {
   PortalVaultPluginProposal,
   PortalAuditEvent,
   PortalBlockedOrigin,
-  PortalCascadeRule,
   PortalClient,
   PortalMode,
   PortalNode,
@@ -31,19 +30,20 @@ import type {
   PortalStatusSummary,
 } from "../types";
 import {
+  buildProfileLookupIndex,
   buildProfileSiteRows,
   formatExpiry,
   formatHost,
-  formatRelativeTime,
+  formatNotificationTimestamp,
   formatSettingLabel,
   formatTierLabel,
+  getRecoveryNotificationState,
   isBlockedAlreadyCovered,
-  isLiveTakeoverProfile,
   isNotExpired,
   makeBlockedKey,
   makeProfileKey,
   partitionNotificationRecoveries,
-  resolveOwningProfileKey,
+  resolveProfileFromIndex,
   sortByRecencyDesc,
   type ResolvedBlockedEntry,
   type ResolvedProposalEntry,
@@ -73,7 +73,6 @@ interface WorkspaceViewProps {
   profileDomains: PortalProfileDomain[];
   clients: PortalClient[];
   policies: PortalOriginPolicy[];
-  cascadeRules: PortalCascadeRule[];
   approvals: PortalApproval[];
   challenges?: PortalLiveChallenge[];
   proposals: PortalPolicyProposal[];
@@ -125,6 +124,7 @@ interface WorkspaceViewProps {
   onOpenAccount: () => void;
   onCopyCommand: (cmd: string, label: string) => void;
   onRefresh: () => void;
+  initialVaultPluginProposals?: PortalVaultPluginProposal[];
 }
 
 const AUDIT_FILTERS: ReadonlyArray<{
@@ -241,7 +241,6 @@ export function WorkspaceView({
   profileDomains,
   clients,
   policies,
-  cascadeRules,
   approvals,
   challenges = [],
   proposals,
@@ -272,6 +271,7 @@ export function WorkspaceView({
   onOpenAccount,
   onCopyCommand,
   onRefresh,
+  initialVaultPluginProposals,
 }: WorkspaceViewProps) {
   const [newProfileName, setNewProfileName] = useState("");
   const [cmdVariant, setCmdVariant] = useState<"pair" | "npx">("pair");
@@ -305,6 +305,8 @@ export function WorkspaceView({
   }, [highlightId, selectedProfileKey]);
 
   const clientNameById = useMemo(() => new Map(clients.map((c) => [c.id, c.name])), [clients]);
+  const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  const profileIndex = useMemo(() => buildProfileLookupIndex(profiles), [profiles]);
 
   const formatClientName = (clientId: string) => clientNameById.get(clientId) ?? clientId;
 
@@ -361,8 +363,8 @@ export function WorkspaceView({
     // 1. Live write approvals
     for (const ap of approvals) {
       if (ap.status !== "pending" || !isNotExpired(ap.expiresAt)) continue;
-      const ownerKey = resolveOwningProfileKey(profiles, ap.nodeId, ap.profileId);
-      if (ownerKey) pushMap(approvalsByProfile, ownerKey, ap);
+      const ownerProfile = resolveProfileFromIndex(profileIndex, ap.nodeId, ap.profileId);
+      if (ownerProfile) pushMap(approvalsByProfile, makeProfileKey(ownerProfile.nodeId, ownerProfile.id), ap);
       else otherApprovals.push(ap);
     }
 
@@ -377,8 +379,8 @@ export function WorkspaceView({
       if (!proposalMap.has(id)) proposalMap.set(id, entry.item);
     }
     for (const pr of proposalMap.values()) {
-      const ownerKey = resolveOwningProfileKey(profiles, pr.nodeId, pr.profileId);
-      if (ownerKey) pushMap(proposalsByProfile, ownerKey, pr);
+      const ownerProfile = resolveProfileFromIndex(profileIndex, pr.nodeId, pr.profileId);
+      if (ownerProfile) pushMap(proposalsByProfile, makeProfileKey(ownerProfile.nodeId, ownerProfile.id), pr);
       else otherProposals.push(pr);
     }
 
@@ -408,8 +410,8 @@ export function WorkspaceView({
       if (!blockedMap.has(key)) blockedMap.set(key, entry.item);
     }
     for (const item of blockedMap.values()) {
-      const ownerKey = resolveOwningProfileKey(profiles, item.nodeId, item.profileId);
-      if (ownerKey) pushMap(blockedByProfile, ownerKey, item);
+      const ownerProfile = resolveProfileFromIndex(profileIndex, item.nodeId, item.profileId);
+      if (ownerProfile) pushMap(blockedByProfile, makeProfileKey(ownerProfile.nodeId, ownerProfile.id), item);
       else otherBlocked.push(item);
     }
 
@@ -427,7 +429,7 @@ export function WorkspaceView({
       otherBlocked,
     };
   }, [
-    profiles,
+    profileIndex,
     approvals,
     proposals,
     settingProposals,
@@ -457,7 +459,7 @@ export function WorkspaceView({
     : adapter.mode === "local" && selection.level === "profile" && scopedProfiles.length === 1 &&
       !scopedProfiles[0]?.isProtected ? scopedProfiles[0] : undefined;
 
-  // Unify every active or requested takeover card inside the Notifications pane (never floating outside).
+  // Unify every active, expired, offline, or requested takeover card inside the Notifications pane.
   const unifiedRecoveryPool = manualTakeover && !recoveries.includes(manualTakeover)
     ? [...recoveries, manualTakeover]
     : recoveries;
@@ -465,11 +467,16 @@ export function WorkspaceView({
     visible: visibleRecoveries,
     live: liveRecoveries,
     clearable: clearableRecoveries,
-  } = partitionNotificationRecoveries(unifiedRecoveryPool, dismissedSignatures, recoverySignature);
+  } = partitionNotificationRecoveries(unifiedRecoveryPool, dismissedSignatures, recoverySignature, nodes, nowTick);
 
   const dismissRecovery = (profile: PortalProfile) => {
-    // Live paused/pending takeovers cannot be dismissed; operator must act or resume.
-    if (isLiveTakeoverProfile(profile)) return;
+    // Only actively paused agents or pending interrupted writes are protected from dismissal.
+    if (
+      getRecoveryNotificationState(profile, nodes, nowTick) === "live" &&
+      (profile.recovery?.paused || profile.recovery?.pending)
+    ) {
+      return;
+    }
     const sig = recoverySignature(profile);
     setDismissedSignatures((prev) => {
       const next = new Set(prev);
@@ -500,11 +507,11 @@ export function WorkspaceView({
       onClearResolved();
     }
   };
-  const isProtectedRequest = (item: { profileId?: string | null; nodeId?: string | null }) => {
-    const ownerKey = resolveOwningProfileKey(profiles, item.nodeId, item.profileId);
-    return ownerKey && profiles.some((p) => p.isProtected && makeProfileKey(p.nodeId, p.id) === ownerKey);
-  };
-  const [vaultPluginProposals, setVaultPluginProposals] = useState<PortalVaultPluginProposal[]>([]);
+  const isProtectedRequest = (item: { profileId?: string | null; nodeId?: string | null }) =>
+    Boolean(resolveProfileFromIndex(profileIndex, item.nodeId, item.profileId)?.isProtected);
+  const [vaultPluginProposals, setVaultPluginProposals] = useState<PortalVaultPluginProposal[]>(
+    () => initialVaultPluginProposals ?? [],
+  );
   const [vaultPluginError, setVaultPluginError] = useState(false);
   const [vaultPluginDecision, setVaultPluginDecision] = useState<string | null>(null);
   useEffect(() => {
@@ -617,7 +624,7 @@ export function WorkspaceView({
             <span className="badge is-muted">Turn {item.requestedValue ? "On" : "Off"}</span>
             {item.createdAt && (
               <span className="notif-age" title={item.createdAt}>
-                {formatRelativeTime(item.createdAt)}
+                {formatNotificationTimestamp(item.createdAt, nowTick)}
               </span>
             )}
             {expiry && <span className="muted-tag">{expiry}</span>}
@@ -700,9 +707,10 @@ export function WorkspaceView({
         </summary>
         <div className="disclosure-body">
           {vaultPluginError && <p role="alert">The local adapter could not be authorized. Request fresh review.</p>}
-          {/* Urgency 1: Live paused/pending takeovers (sorted pending -> paused -> newest first) */}
-          {visibleRecoveries.filter(isLiveTakeoverProfile).map((profile) => {
+          {/* Urgency 1: Live paused/pending takeovers (online + unexpired or pending write) */}
+          {liveRecoveries.map((profile) => {
             const isTarget = Boolean(target.takeover && manualTakeover === profile);
+            const isLockedLive = Boolean(profile.recovery?.paused || profile.recovery?.pending);
             return (
               <Recovery
                 key={makeProfileKey(profile.nodeId, profile.id)}
@@ -713,6 +721,7 @@ export function WorkspaceView({
                 autoStart={isTarget && Boolean(target.takeover)}
                 handoffId={isTarget ? target.takeoverHandoffId : undefined}
                 refresh={onRefresh}
+                onDismiss={isLockedLive ? undefined : () => dismissRecovery(profile)}
               />
             );
           })}
@@ -731,11 +740,11 @@ export function WorkspaceView({
                   <strong>Use local vault adapter {item.adapterId.slice(0, 8)}</strong>
                   {item.createdAt && (
                     <span className="notif-age" title={item.createdAt}>
-                      {formatRelativeTime(item.createdAt)}
+                      {formatNotificationTimestamp(item.createdAt, nowTick)}
                     </span>
                   )}
                 </div>
-                <div>{formatClientName(item.clientId)} · {profiles.find((profile) => profile.id === item.profileId)?.name ?? item.profileId} · {item.origin}</div>
+                <div>{formatClientName(item.clientId)} · {resolveProfileFromIndex(profileIndex, undefined, item.profileId)?.name ?? item.profileId} · {item.origin}</div>
                 <div className="muted-tag">This device only. Expires shortly. Each secret fill still requires approval.</div>
               </div>
               <div className="row-actions">
@@ -788,7 +797,7 @@ export function WorkspaceView({
                       {renderInlineStatus(resolved?.state)}
                       {item.createdAt && (
                         <span className="notif-age" title={item.createdAt}>
-                          {formatRelativeTime(item.createdAt)}
+                          {formatNotificationTimestamp(item.createdAt, nowTick)}
                         </span>
                       )}
                       <span className="badge is-muted">Requested: {formatTierLabel(item.requestedTier)}</span>
@@ -847,7 +856,7 @@ export function WorkspaceView({
                     <div className="notif-card-top-meta">
                       {item.createdAt && (
                         <span className="notif-age" title={item.createdAt}>
-                          {formatRelativeTime(item.createdAt)}
+                          {formatNotificationTimestamp(item.createdAt, nowTick)}
                         </span>
                       )}
                       <span className="badge is-warn">{item.actionType.replaceAll("_", " ")}</span>
@@ -875,14 +884,15 @@ export function WorkspaceView({
               );
             })}
           </div>
-          {/* Urgency 3: Informational / manual non-paused takeover shortcuts */}
-          {visibleRecoveries.filter((profile) => !isLiveTakeoverProfile(profile)).map((profile) => {
+          {/* Urgency 3: Expired, offline, or informational takeover notifications (clearable individually or via Clear all) */}
+          {clearableRecoveries.map((profile) => {
             const isTarget = Boolean(target.takeover && manualTakeover === profile);
             return (
               <Recovery
                 key={makeProfileKey(profile.nodeId, profile.id)}
                 {...{ adapter, clients, nodes, policies }}
                 profiles={[profile]}
+                focus={profile.id}
                 manual={profile.id}
                 autoStart={isTarget && Boolean(target.takeover)}
                 handoffId={isTarget ? target.takeoverHandoffId : undefined}
@@ -1161,7 +1171,7 @@ export function WorkspaceView({
         />
         <div className="hub-controls-body">
           <ScopedControls
-            {...{ adapter, nodes, profiles, clients, policies, cascadeRules, status, selection }}
+            {...{ adapter, nodes, profiles, clients, policies, status, selection }}
             onStrictModeChange={setStrictMode}
             refresh={onRefresh}
           />
@@ -1207,7 +1217,7 @@ export function WorkspaceView({
           return (
             <div className="policy-group" key={pKey} data-focus-id={"profile:" + pKey}>
               <strong>
-                {profile.name} · {nodes.find((n) => n.id === profile.nodeId)?.name}
+                {profile.name} · {profile.nodeId ? nodeById.get(profile.nodeId)?.name : undefined}
               </strong>
               {profile.isProtected ? (
                 <small> Protected</small>
@@ -1216,7 +1226,7 @@ export function WorkspaceView({
                   adapter={adapter}
                   mode={mode}
                   profile={profile}
-                  deviceName={nodes.find((n) => n.id === profile.nodeId)?.name}
+                  deviceName={profile.nodeId ? nodeById.get(profile.nodeId)?.name : undefined}
                   clients={clients}
                   activeTab="reviewed"
                   siteRows={profileSites}

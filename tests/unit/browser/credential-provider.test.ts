@@ -1,8 +1,8 @@
-import { expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { chromium } from "playwright-core";
+import { chromium, type Browser } from "playwright-core";
 import { PlaywrightBrowserRuntime } from "../../../src/browser/runtime";
 import { getPageTargetId } from "../../../src/browser/launcher";
 import { SqliteStateStore, PolicyEvaluator } from "../../../src/core";
@@ -28,6 +28,22 @@ async function launchFixtureBrowser() {
     return launch();
   }
 }
+
+let sharedBrowser: Browser | null = null;
+
+async function getSharedBrowser(): Promise<Browser> {
+  if (!sharedBrowser || !sharedBrowser.isConnected()) {
+    sharedBrowser = await launchFixtureBrowser();
+  }
+  return sharedBrowser;
+}
+
+afterAll(async () => {
+  if (sharedBrowser) {
+    await sharedBrowser.close().catch(() => {});
+    sharedBrowser = null;
+  }
+});
 
 const cli: CredentialProvider = {
   kind: "cli", executable: process.execPath, args: ["-e", "console.log(process.argv.at(-1))", "$key"],
@@ -85,27 +101,28 @@ test("operator form uses only an exact profile and origin with no unattended sub
     expect(site?.unattended).toBe(false);
     set([entry, entry]);
     expect(mappedAccount(home, "work", "https://example.test")).toBeUndefined();
-    const browser = await launchFixtureBrowser();
+    const browser = await getSharedBrowser();
+    const context = await browser.newContext();
     try {
-      const page = await browser.newPage();
+      const page = await context.newPage();
       await page.route("**/*", route => route.fulfill({ contentType: "text/html",
         body: '<form><input id="email"><input id="password" type="password"></form>' }));
       expect(await localLogin(page, site!, true)).toBe(false);
       expect(await localLogin(page, site!, false)).toBe(true);
       expect(await page.locator("#email").inputValue()).toBe("tester");
       expect(await page.locator("#password").inputValue()).toBe("example");
-    } finally { await browser.close(); }
+    } finally { await context.close(); }
   } finally { rmSync(home, { recursive: true, force: true }); }
 }, 60000);
 
 test("takeover reconnects to its own tab, ignores unrelated tabs and cleans up on stop and resume", async () => {
-  const browser = await launchFixtureBrowser();
+  const browser = await getSharedBrowser();
+  const context = await browser.newContext();
   const store = new SqliteStateStore(":memory:");
   const homeDir = mkdtempSync(path.join(tmpdir(), "hh-takeover-"));
   const runtime = new PlaywrightBrowserRuntime({ homeDir, store, policy: new PolicyEvaluator(store) });
   try {
     store.createProfile({ id: "work", name: "Work", userDataDir: homeDir });
-    const context = await browser.newContext();
     const origin = "https://example.test";
     await context.route("**/*", route => route.fulfill({
       contentType: "text/html", body: '<main>Account details</main><a href="/logout">Sign out</a>',
@@ -137,16 +154,17 @@ test("takeover reconnects to its own tab, ignores unrelated tabs and cleans up o
     expect(runtime.hasActiveTakeover()).toBe(false);
   } finally {
     await runtime.detachAll();
-    await browser.close();
+    await context.close();
     store.close();
     rmSync(homeDir, { recursive: true, force: true });
   }
 }, 60000);
 
 test("Google checks account and challenge before reading, then rechecks the same document", async () => {
-  const browser = await launchFixtureBrowser();
+  const browser = await getSharedBrowser();
+  const context = await browser.newContext();
   try {
-    const page = await browser.newPage();
+    const page = await context.newPage();
     let mode = "ok";
     let reads = 0;
     await page.route("**/*", route => {
@@ -174,13 +192,14 @@ test("Google checks account and challenge before reading, then rechecks the same
     expect(await page.locator("input[type=password]").inputValue()).toBe("");
     mode = "ok"; expect(await signIn()).toBe("verified");
     expect(reads).toBe(2);
-  } finally { await browser.close(); }
+  } finally { await context.close(); }
 }, 60000);
 
 test("localLogin completes 2-step login walls and fills configured local TOTP codes without leaking on CAPTCHA", async () => {
-  const browser = await launchFixtureBrowser();
+  const browser = await getSharedBrowser();
+  const context = await browser.newContext();
   try {
-    const page = await browser.newPage();
+    const page = await context.newPage();
     let step: "user" | "pass" | "otp" | "done" | "captcha" = "user";
     let capturedUser = "";
     let capturedPass = "";
@@ -263,6 +282,6 @@ test("localLogin completes 2-step login walls and fills configured local TOTP co
     expect(await localLogin(page, site, true, vault)).toBe(false);
     expect(capturedPass).toBe("");
   } finally {
-    await browser.close();
+    await context.close();
   }
 }, 60000);

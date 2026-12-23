@@ -27,7 +27,7 @@ type PermissionBooleanKey =
 
 type Props = Pick<
   PortalSnapshot,
-  "nodes" | "profiles" | "policies" | "clients" | "cascadeRules" | "status"
+  "nodes" | "profiles" | "policies" | "clients" | "status"
 > & {
   selection: Scope;
   adapter: PortalAdapter;
@@ -92,7 +92,6 @@ export function ScopedControls({
   profiles,
   policies,
   clients,
-  cascadeRules,
   status,
   onStrictModeChange,
   refresh,
@@ -798,7 +797,7 @@ export function ScopedControls({
       {message && <p role="alert">{message}</p>}
       {draft && impactOpen && (
         <ControlImpact
-          {...{ nodes, profiles, clients, policies, cascadeRules, status, draft, states, scope, busy }}
+          {...{ nodes, profiles, clients, policies, status, draft, states, scope, busy }}
           grantText="Updated agent access settings."
           close={clearDraftModal}
           save={(next) =>

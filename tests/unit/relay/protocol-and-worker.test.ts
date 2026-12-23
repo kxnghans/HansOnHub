@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import relayWorker from "../../../relay/src/index";
+import relayWorker, { createRelayWorker } from "../../../relay/src/index";
 import {
   NodeRelayDO,
   type RelayDurableObjectNamespace,
@@ -645,5 +645,313 @@ describe("Cloudflare relay Worker and NodeRelayDO", () => {
       })
     );
     expect((await finalPromise).status).toBe(200);
+  });
+
+  test("caps concurrent takeover requests separately from MCP while always admitting stop/resume (HH-55)", async () => {
+    const serverSockets: FakeDurableSocket[] = [];
+    const dummyNamespace: RelayDurableObjectNamespace = {
+      idFromName: (name) => name,
+      get: () => ({ fetch: async () => new Response("unused") }),
+    };
+    const doInstance = new NodeRelayDO(
+      {
+        acceptWebSocket(ws) {
+          serverSockets.push(ws as FakeDurableSocket);
+        },
+        getWebSockets() {
+          return serverSockets;
+        },
+      },
+      { NODE_RELAY: dummyNamespace },
+      {
+        createWebSocketPair() {
+          const client = new FakeDurableSocket();
+          const server = new FakeDurableSocket();
+          return [client, server];
+        },
+        createUpgradeResponse() {
+          return new Response(null, { status: 200 });
+        },
+        requestTimeoutMs: 250,
+        maxInFlightTakeover: 2,
+        maxInFlightForwards: 1,
+      },
+    );
+
+    await doInstance.fetch(
+      new Request("https://node-relay.internal/connect", {
+        headers: { Upgrade: "websocket" },
+      }),
+    );
+    const sock = serverSockets[0]!;
+
+    const makeTakeoverReq = (action: string) =>
+      doInstance.fetch(
+        new Request("https://node-relay.internal/takeover", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ profileId: "work", action }),
+        }),
+      );
+
+    // Fill both takeover slots with non-control requests.
+    const t1 = makeTakeoverReq("input");
+    const t2 = makeTakeoverReq("frame");
+    await Bun.sleep(10);
+
+    // 3rd non-control request gets 429 RELAY_BUSY.
+    const busyRes = await makeTakeoverReq("input");
+    expect(busyRes.status).toBe(429);
+    expect(await busyRes.json()).toMatchObject({ error: { code: "RELAY_BUSY" } });
+
+    // Control actions stop and resume MUST still be admitted even when saturated!
+    const stopPromise = makeTakeoverReq("stop");
+    await Bun.sleep(10);
+    expect(sock.sent).toHaveLength(3);
+    const stopFrame = JSON.parse(sock.sent[2]!) as {
+      id: string;
+      connectionGeneration?: number;
+      deadlineMs?: number;
+      ttlMs?: number;
+    };
+    expect(typeof stopFrame.connectionGeneration).toBe("number");
+    expect(typeof stopFrame.deadlineMs).toBe("number");
+    expect(stopFrame.ttlMs).toBeGreaterThan(0);
+    doInstance.webSocketMessage(
+      sock,
+      JSON.stringify({ type: "takeover_response", id: stopFrame.id, status: 200, ok: true, data: { stopped: true } }),
+    );
+    expect((await stopPromise).status).toBe(200);
+
+    const resumePromise = makeTakeoverReq("resume");
+    await Bun.sleep(10);
+    expect(sock.sent).toHaveLength(4);
+    const resumeFrame = JSON.parse(sock.sent[3]!) as { id: string };
+    doInstance.webSocketMessage(
+      sock,
+      JSON.stringify({ type: "takeover_response", id: resumeFrame.id, status: 200, ok: true, data: { resumed: true } }),
+    );
+    expect((await resumePromise).status).toBe(200);
+
+    // Resolve t1 and t2 cleanly.
+    for (const raw of sock.sent.slice(0, 2)) {
+      const f = JSON.parse(raw) as { id: string };
+      doInstance.webSocketMessage(
+        sock,
+        JSON.stringify({ type: "takeover_response", id: f.id, status: 200, ok: true, data: { ok: true } }),
+      );
+    }
+    expect((await t1).status).toBe(200);
+    expect((await t2).status).toBe(200);
+  });
+
+  test("caches verified Takeover JWT ownership checks for 15s and invalidates on non-200 (Opt #1)", async () => {
+    let userCalls = 0;
+    let nodeCalls = 0;
+    let nowMs = 1_000_000;
+    let shouldAuthorize = true;
+
+    const serverSockets: FakeDurableSocket[] = [];
+    const dummyNamespace: RelayDurableObjectNamespace = {
+      idFromName: (name) => name,
+      get: () => ({ fetch: async () => new Response("unused") }),
+    };
+    const doInstance = new NodeRelayDO(
+      {
+        acceptWebSocket(ws) {
+          serverSockets.push(ws as FakeDurableSocket);
+        },
+        getWebSockets() {
+          return serverSockets;
+        },
+      },
+      { NODE_RELAY: dummyNamespace },
+      {
+        createWebSocketPair() {
+          return [new FakeDurableSocket(), new FakeDurableSocket()];
+        },
+        createUpgradeResponse() {
+          return new Response(null, { status: 200 });
+        },
+      },
+    );
+    await doInstance.fetch(
+      new Request("https://node-relay.internal/connect", { headers: { Upgrade: "websocket" } }),
+    );
+
+    const worker = createRelayWorker({
+      now: () => nowMs,
+      fetchImpl: async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/auth/v1/user")) {
+          userCalls += 1;
+          if (!shouldAuthorize) return new Response(JSON.stringify({ error: "revoked" }), { status: 401 });
+          return new Response(JSON.stringify({ id: "user-1" }), { status: 200 });
+        }
+        if (url.includes("/rest/v1/nodes")) {
+          nodeCalls += 1;
+          if (!shouldAuthorize) return new Response(JSON.stringify([]), { status: 200 });
+          return new Response(JSON.stringify([{ id: "node-jwt", relay_tier: "free" }]), { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const env = {
+      SUPABASE_URL: "https://proj.supabase.co",
+      SUPABASE_SECRET_KEY: "sb_secret_test_key",
+      NODE_RELAY: {
+        idFromName: () => "id",
+        get: () => ({
+          fetch: async (req: Request | string) => {
+            const r = typeof req === "string" ? new Request(req) : req;
+            if (new URL(r.url).pathname === "/takeover") {
+              return new Response(JSON.stringify({ ok: true }), { status: 200 });
+            }
+            return doInstance.fetch(r);
+          },
+        }),
+      },
+    };
+
+    const callTakeover = () =>
+      worker.fetch(
+        new Request("https://relay.example/nodes/node-jwt/takeover", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer jwt-session-token-abc",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ profileId: "work", action: "frame" }),
+        }),
+        env,
+      );
+
+    expect((await callTakeover()).status).toBe(200);
+    expect(userCalls).toBe(1);
+    expect(nodeCalls).toBe(1);
+
+    // Second call within 15s hits the positive cache with ZERO Supabase calls!
+    nowMs += 5_000;
+    expect((await callTakeover()).status).toBe(200);
+    expect(userCalls).toBe(1);
+    expect(nodeCalls).toBe(1);
+
+    // After 15s TTL expires, Supabase is re-queried and revocation returns 401.
+    nowMs += 11_000;
+    shouldAuthorize = false;
+    expect((await callTakeover()).status).toBe(401);
+    expect(userCalls).toBe(2);
+  });
+
+  test("rejects unauthenticated takeover requests with 401 without reading the request body", async () => {
+    const worker = createRelayWorker();
+    let bodyRead = false;
+    const bodyStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(JSON.stringify({ profileId: "work", action: "frame" })));
+        controller.close();
+      },
+      pull() {
+        bodyRead = true;
+      },
+    });
+    const req = new Request("https://relay.example/nodes/node-auth/takeover", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: bodyStream,
+    });
+    // Mark spy strictly on getReader as well to prove zero consumption.
+    const origGetReader = req.body!.getReader.bind(req.body);
+    let readerCreated = false;
+    req.body!.getReader = () => {
+      readerCreated = true;
+      return origGetReader();
+    };
+
+    const env = {
+      SUPABASE_URL: "https://proj.supabase.co",
+      SUPABASE_SECRET_KEY: "sb_secret_test_key",
+      NODE_RELAY: {
+        idFromName: () => "id",
+        get: () => ({ fetch: async () => new Response("should not be called") }),
+      },
+    };
+    const res = await worker.fetch(req, env);
+    expect(res.status).toBe(401);
+    expect(readerCreated).toBe(false);
+    expect(bodyRead).toBe(false);
+  });
+
+  test("caps takeover control lane separately and tags mutating takeover timeouts as indeterminate", async () => {
+    const serverSockets: FakeDurableSocket[] = [];
+    const sentFrames: Array<{ id: string; action: string }> = [];
+    const dummyNamespace: RelayDurableObjectNamespace = {
+      idFromName: (name) => name,
+      get: () => ({ fetch: async () => new Response("unused") }),
+    };
+    const doInstance = new NodeRelayDO(
+      {
+        acceptWebSocket(ws) {
+          serverSockets.push(ws as FakeDurableSocket);
+        },
+        getWebSockets() {
+          return serverSockets;
+        },
+      },
+      { NODE_RELAY: dummyNamespace },
+      {
+        createWebSocketPair() {
+          const client = new FakeDurableSocket();
+          const server = new FakeDurableSocket();
+          server.send = (msg: string | ArrayBuffer) => {
+            if (typeof msg === "string") {
+              const parsed = JSON.parse(msg) as { id: string; action: string };
+              sentFrames.push(parsed);
+            }
+          };
+          return [client, server];
+        },
+        createUpgradeResponse() {
+          return new Response(null, { status: 200 });
+        },
+        requestTimeoutMs: 60,
+        maxInFlightTakeover: 1,
+        maxInFlightTakeoverControl: 2,
+      },
+    );
+    await doInstance.fetch(
+      new Request("https://node-relay.internal/connect", { headers: { Upgrade: "websocket" } }),
+    );
+
+    const makeTakeoverReq = (action: string) =>
+      doInstance.fetch(
+        new Request("https://node-relay.internal/takeover", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ profileId: "work", action }),
+        }),
+      );
+
+    // Saturate interactive lane (cap = 1)
+    const pInput = makeTakeoverReq("input");
+    const pSecondInput = await makeTakeoverReq("input");
+    expect(pSecondInput.status).toBe(429);
+
+    // Control lane (cap = 2) still admits stop & resume while interactive lane is full,
+    // and rejects a 3rd concurrent control action with 429 RELAY_BUSY.
+    const pStop = makeTakeoverReq("stop");
+    const pResume = makeTakeoverReq("resume");
+    const pThirdControl = await makeTakeoverReq("stop");
+    expect(pThirdControl.status).toBe(429);
+
+    // Wait for mutating timeout -> 504 with outcome: "indeterminate"
+    const [inputRes, stopRes, resumeRes] = await Promise.all([pInput, pStop, pResume]);
+    expect(inputRes.status).toBe(504);
+    expect((await inputRes.json()) as { outcome?: string }).toMatchObject({
+      outcome: "indeterminate",
+    });
+    expect(stopRes.status).toBe(504);
+    expect(resumeRes.status).toBe(504);
   });
 });

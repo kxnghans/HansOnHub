@@ -50,6 +50,12 @@ export const flags = z.object({
   read: z.boolean(),
   write: z.boolean(),
   files: z.boolean(),
+  /** Advanced operator auto-allow size threshold per staged file (1 MiB .. unlimited via null; defaults to 5 GiB). Larger transfers trigger Portal approval instead of hard-blocking. */
+  maxStagingFileBytes: z.number().int().min(1024 * 1024).max(Number.MAX_SAFE_INTEGER).nullable(),
+  /** Advanced minimum free disk reserve required before staging large files (128 MiB .. 64 GiB). */
+  stagingDiskReserveBytes: z.number().int().min(128 * 1024 * 1024).max(64 * 1024 * 1024 * 1024),
+  /** Advanced staging file retention TTL in milliseconds (1 min .. 30 days, defaults to 24h). */
+  stagingRetentionMs: z.number().int().min(60_000).max(30 * 24 * 60 * 60 * 1000),
   submitAndDelete: z.boolean(),
   allowAgentsToAddSites: z.boolean(),
   agentSecretsSignIn: agentSecretsSignInSchema,

@@ -32,6 +32,7 @@ export {
   CreateProfileInputSchema,
   UpdateProfileInputSchema,
   ProfileDirectorySchema,
+  DefaultBrowserSelectorSchema,
   AttachProfileInputSchema,
   LaunchProfileInputSchema,
   CreateClientInputSchema,

@@ -1,4 +1,4 @@
-import type { Page } from "playwright-core";
+import type { BrowserContext, Page } from "playwright-core";
 import {
   HansonError,
   type BrowserRuntimeState,
@@ -13,7 +13,7 @@ import {
   describeBrowserInternalPage,
   restartBlockerHint,
 } from "../internal-page-hints";
-import type { ProfileBrowserLauncher } from "../launcher";
+import type { AttachedBrowserHandle, ProfileBrowserLauncher } from "../launcher";
 import type { SignInChallengeRegistry } from "../local-login";
 import type { ClientTabManager, OwnedClientTab } from "../tab-manager";
 import type { TakeoverSessionManager } from "../takeover-session";
@@ -27,6 +27,8 @@ export interface RuntimeHeadlessFallbackHost {
   profileRestarts: Map<string, Promise<void>>;
   opQueues: Map<string, Promise<unknown>>;
   canonicalTabProfileId(profileId: string): string;
+  isContextReconciled(context: BrowserContext): boolean;
+  ensureContextReconciled(profileId: string, handle: AttachedBrowserHandle): Promise<boolean>;
   enqueueClientOp<T>(profileId: string, clientId: string, operation: () => Promise<T>, options?: { allowPausedHeadedRecovery?: boolean }): Promise<T>;
   getDedicatedTakeoverPage(profileId: string): Page | undefined;
   launchProfile(profileId: string, options?: LaunchProfileOptions): Promise<BrowserRuntimeState>;
@@ -113,10 +115,30 @@ export async function runtimeRestartProfileForClient(
         }
       }
       if (handle) {
-        const ownTab = host.tabs.getExistingTab(safeId, clientId);
-        const blockerType = restartBlockerHint(handle.context.pages(), ownTab?.page, handle.startupPage);
-        if (blockerType) {
+        const reconciled = await host.ensureContextReconciled(safeId, handle);
+        if (!reconciled) {
+          throw new HansonError(
+            "TAB_OWNERSHIP_VIOLATION",
+            "Persisted tab ownership reconciliation is incomplete; refusing to restart this browser profile.",
+          );
+        }
+        if (host.tabs.hasOtherActiveClients(safeId, clientId)) {
           const blockingTabs = await host.tabs.describeBlockingTabs(safeId, clientId, handle.context.pages(), handle.startupPage);
+          throw new HansonError(
+            "TAB_OWNERSHIP_VIOLATION",
+            "Another MCP client has an active tab open on this profile. Wait until it finishes before restarting.",
+            { blockingTabCount: blockingTabs.length, blockingTabs: JSON.stringify(blockingTabs) },
+          );
+        }
+        const ownTab = host.tabs.getExistingTab(safeId, clientId);
+        const livePages = handle.reattachedOrphanPages
+          ? handle.context.pages().filter(
+              (p) => !handle.reattachedOrphanPages!.has(p) || host.tabs.getPageOwner(p) !== null,
+            )
+          : handle.context.pages();
+        const blockerType = restartBlockerHint(livePages, ownTab?.page, handle.startupPage);
+        if (blockerType) {
+          const blockingTabs = await host.tabs.describeBlockingTabs(safeId, clientId, livePages, handle.startupPage);
           const blockerLabel = blockerType === "operator_tab_or_popup"
             ? "An operator tab or extra popup"
             : describeBrowserInternalPage(blockerType);
@@ -256,7 +278,7 @@ export async function runtimeRestartProfileForClient(
       if (!targetHeadless && bgMode === "on") {
         throw new HansonError(
           "FORBIDDEN",
-          `Run in background is locked to "on" (headless-only) for profile "${safeId}".`,
+          `Run in background is locked to "on" (headless-only) for profile "${safeId}". Switch Run in background to "auto" or "off" in the Control Portal to allow visible browser fallback.`,
         );
       }
       if (targetHeadless && bgMode === "off") {
@@ -338,12 +360,14 @@ export async function runtimeIsHeadlessBlock(
         const bodyText = (document.body?.innerText ?? "").slice(0, 2000);
         const idpRejected =
           /\/signin\/rejected\b/i.test(document.location.pathname) ||
-          /this browser or app may not be secure/i.test(bodyText);
+          /this browser or app may not be secure/i.test(bodyText) ||
+          /your browser does not support the security verification/i.test(bodyText) ||
+          /performing security verification/i.test(bodyText);
         return (
           otherSignal ||
           idpRejected ||
           !!document.querySelector(
-            'iframe[src*="captcha" i],[data-sitekey],#challenge-running,#cf-challenge-running,.cf-turnstile'
+            'iframe[src*="captcha" i],iframe[src*="turnstile" i],iframe[src*="challenges.cloudflare.com" i],iframe[src*="hcaptcha" i],iframe[title*="hcaptcha" i],[data-sitekey],#challenge-running,#cf-challenge-running,.cf-turnstile,.h-captcha'
           )
         );
       }, blocked);
@@ -405,14 +429,21 @@ export async function runtimeTryAutoHeadedFallback(
     if (host.resolveRunInBackgroundMode(profileId, storedProfile) !== "auto") {
       return null;
     }
+    if (!host.isContextReconciled(handle.context)) {
+      if (!(await host.ensureContextReconciled(profileId, handle))) {
+        return null;
+      }
+    }
     if (host.tabs.hasOtherActiveClients(profileId, clientId)) {
       return null;
     }
-    // Preserve manually opened operator tabs and any popups owned outside this client's single main tab.
+    // Preserve manually opened operator tabs and any live popups/extra tabs owned outside this client's single main tab,
+    // while ignoring unowned orphaned pre-restart tabs left inside a reattached headless browser.
     const ownTab = host.tabs.getExistingTab(profileId, clientId);
     if (!ownTab || handle.context.pages().some(page =>
       !page.isClosed() &&
       page !== ownTab.page &&
+      (host.tabs.getPageOwner(page) !== null || !handle.reattachedOrphanPages?.has(page)) &&
       !(page === handle.startupPage && (page.url() === "about:blank" || page.url().startsWith("chrome://newtab")))
     )) return null;
     const ownQueueKey = `${profileId}:${clientId}`;

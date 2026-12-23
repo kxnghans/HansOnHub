@@ -36,6 +36,7 @@ export function mapInteractActionToCategory(actionType: InteractActionType): Act
     case "upload_file":
       return "upload";
     case "capture_download":
+    case "cleanup_staged_file":
       return "download";
     default:
       return actionType;
@@ -538,8 +539,8 @@ export class PolicyEvaluator implements IPolicyEvaluator {
           origin,
           clientId: params.clientId,
         });
-        // Write=Off (e.g. a read-only client) always blocks mutating actions before category checks.
-        if (!resolved.write && category !== "download") {
+        // Write=Off (e.g. a read-only client) always blocks mutating actions (including staged cleanup) before category checks.
+        if (!resolved.write && (category !== "download" || params.actionType === "cleanup_staged_file")) {
           return { allowed: false, requiresApproval: false, reasonCode: "WRITE_DISABLED", policyId: null, origin };
         }
         if (category === "upload" || category === "download") {

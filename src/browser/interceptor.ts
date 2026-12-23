@@ -1,3 +1,4 @@
+import path from "node:path";
 import { Readable } from "node:stream";
 import type { BrowserContext, CDPSession, Download, Page, Route } from "playwright-core";
 import {
@@ -8,7 +9,11 @@ import {
   type IStateStore,
   type NetworkResourceType,
 } from "../contracts";
-import { DEFAULT_MAX_STAGING_FILE_BYTES, type CapturedDownload } from "./staging";
+import {
+  DEFAULT_MAX_STAGING_FILE_BYTES,
+  MAX_CONFIGURABLE_STAGING_FILE_BYTES,
+  type CapturedDownload,
+} from "./staging";
 
 const DEFAULT_MAX_BLOCKED_ORIGINS = 200;
 const DEFAULT_MAX_HIDDEN_TRACKERS = 100;
@@ -567,6 +572,93 @@ function isDownloadDocumentResponse(headers: Array<{ name: string; value: string
  * Intercepting at the CDP Fetch layer catches HTTP 302/307 redirects, JS redirects,
  * subframes, and subresources BEFORE a single byte reaches an unapproved origin.
  */
+type CdpFrameTreeNode = {
+  frame: { id: string; url?: string; securityOrigin?: string };
+  childFrames?: CdpFrameTreeNode[];
+};
+
+function findCanonicalFrameUrlInTree(
+  node: CdpFrameTreeNode | undefined,
+  frameId: string,
+): string | undefined {
+  if (!node) return undefined;
+  if (node.frame.id === frameId) {
+    const secOrigin = node.frame.securityOrigin?.trim();
+    if (secOrigin === "null" || secOrigin === "://") {
+      return undefined;
+    }
+    const rawUrl = node.frame.url?.trim();
+    if (rawUrl && /^https?:\/\//i.test(rawUrl)) {
+      return rawUrl;
+    }
+    if (secOrigin && /^https?:\/\//i.test(secOrigin)) {
+      return secOrigin;
+    }
+    return undefined;
+  }
+  for (const child of node.childFrames ?? []) {
+    const found = findCanonicalFrameUrlInTree(child, frameId);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+interface TrackedNativeDownload {
+  guid: string;
+  frameId: string;
+  url: string;
+  suggestedFilename: string;
+  sourcePage: Page;
+  captureEpoch: number;
+  frameUrlPromise: Promise<string | undefined>;
+  receivedBytes: number;
+  totalBytes: number | null;
+  state: "inProgress" | "completed" | "canceled";
+  claimed: boolean;
+  createdAt: number;
+  maxBytes?: number;
+  cancelFn?: () => void;
+  listeners: Set<(progress: { receivedBytes: number; totalBytes: number | null }) => void>;
+}
+
+interface PendingDownloadCapture {
+  resolve: (download: CapturedDownload) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+  maxBytes: number;
+  resolveMaxBytesForUrl?: (responseUrl: string) => number | null;
+  captureEpoch: number;
+  deadlineAt: number;
+  aborted: boolean;
+  onAbort?: (err: Error) => void;
+}
+
+const NATIVE_BEGIN_CORRELATION_WAIT_MS = 150;
+const NATIVE_FRAME_LOOKUP_TIMEOUT_MS = 1000;
+const DOWNLOAD_GUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Extract the authoritative Chromium download GUID from Playwright's Download artifact initializer
+ * (`<downloadsPath>/<guid>`). Returns `null` when unavailable or not a valid UUID so correlation
+ * strictly fails closed instead of falling back to ambiguous (url, filename) heuristics.
+ */
+function extractAuthoritativeDownloadGuid(download: Download): string | null {
+  const internal = download as unknown as {
+    guid?: unknown;
+    _artifact?: { _initializer?: { absolutePath?: unknown } };
+  };
+  if (typeof internal.guid === "string" && DOWNLOAD_GUID_RE.test(internal.guid.trim())) {
+    return internal.guid.trim().toLowerCase();
+  }
+  const absPath = internal._artifact?._initializer?.absolutePath;
+  if (typeof absPath !== "string" || absPath.trim().length === 0) {
+    return null;
+  }
+  const base = path.basename(absPath.trim());
+  return DOWNLOAD_GUID_RE.test(base) ? base.toLowerCase() : null;
+}
+
 export class PagePolicyInterceptor {
   public readonly profileId: string;
   public readonly clientId: string;
@@ -575,6 +667,8 @@ export class PagePolicyInterceptor {
   private readonly policy: IPolicyEvaluator;
   private readonly coordinator: ContextPolicyCoordinator;
   private readonly blockedOrigins?: BlockedOriginTracker;
+  private readonly onPopupRegistered?: (targetId: string, popup: Page) => void;
+  private readonly onPopupClosed?: (targetId: string, popup: Page) => void;
   private cdpSession: CDPSession | null = null;
   private mainFrameId: string | null = null;
   private attached = false;
@@ -582,26 +676,348 @@ export class PagePolicyInterceptor {
   private lastBlockedDocument: BlockedRequestRecord | null = null;
   private readonly recentBlocked: BlockedRequestRecord[] = [];
   private downloadCaptureArmed = false;
+  private downloadCaptureEpoch = 0;
+  private readonly correlatingCaptureEpochs = new Set<number>();
   private readonly bootstrapId = crypto.randomUUID();
-  private activeDownloadCapture: {
-    resolve: (download: CapturedDownload) => void;
-    reject: (err: Error) => void;
-    timer: ReturnType<typeof setTimeout>;
-    maxBytes: number;
-  } | null = null;
+  private activeDownloadCapture: PendingDownloadCapture | null = null;
   private readonly popupSessions = new Set<CDPSession>();
   private readonly popupPages = new Set<Page>();
   private readonly guardedPopups = new WeakSet<Page>();
   private readonly inFlightPopups = new Map<Page, Promise<void>>();
   private popupListener: ((popup: Page) => void) | null = null;
   private closeListener: (() => void) | null = null;
+  private readonly trackedNativeDownloads = new Map<string, TrackedNativeDownload>();
+  private readonly nativeBeginWaiters = new Set<() => void>();
+
+  private purgeUnclaimedNativeDownloads(targetEpoch?: number): void {
+    for (const [k, existing] of this.trackedNativeDownloads.entries()) {
+      if (existing.claimed) continue;
+      if (targetEpoch !== undefined && existing.captureEpoch !== targetEpoch) continue;
+      this.trackedNativeDownloads.delete(k);
+    }
+  }
+
+  private purgeUnclaimedNativeDownloadsBefore(epoch: number): void {
+    for (const [k, existing] of this.trackedNativeDownloads.entries()) {
+      if (
+        !existing.claimed &&
+        existing.captureEpoch < epoch &&
+        !this.correlatingCaptureEpochs.has(existing.captureEpoch)
+      ) {
+        this.trackedNativeDownloads.delete(k);
+      }
+    }
+  }
+
+  private recordCdpDownloadWillBegin(
+    session: CDPSession,
+    sourcePage: Page,
+    event: { frameId?: string; guid?: string; url?: string; suggestedFilename?: string },
+  ): void {
+    const guid = typeof event.guid === "string" ? event.guid.trim().toLowerCase() : "";
+    const frameId = typeof event.frameId === "string" ? event.frameId : "";
+    if (!guid || !DOWNLOAD_GUID_RE.test(guid)) return;
+
+    // Only track downloads initiated within an active or correlating capture window.
+    // Unarmed/stale downloads are never retained so they can never contaminate a future capture.
+    const latestCorrelating =
+      this.correlatingCaptureEpochs.size > 0
+        ? Math.max(...this.correlatingCaptureEpochs)
+        : null;
+    const activeEpoch = this.activeDownloadCapture?.captureEpoch ?? latestCorrelating;
+    if (activeEpoch === null) return;
+
+    const now = Date.now();
+    for (const [k, existing] of this.trackedNativeDownloads.entries()) {
+      if (
+        !existing.claimed &&
+        existing.captureEpoch !== activeEpoch &&
+        !this.correlatingCaptureEpochs.has(existing.captureEpoch)
+      ) {
+        this.trackedNativeDownloads.delete(k);
+      } else if (existing.state !== "inProgress" && now - existing.createdAt > 300_000) {
+        this.trackedNativeDownloads.delete(k);
+      }
+    }
+
+    const frameUrlPromise = frameId
+      ? session
+          .send("Page.getFrameTree")
+          .then((res) =>
+            findCanonicalFrameUrlInTree(
+              (res as { frameTree?: CdpFrameTreeNode })?.frameTree,
+              frameId,
+            ),
+          )
+          .catch(() => undefined)
+      : Promise.resolve(undefined);
+
+    const tracked: TrackedNativeDownload = {
+      guid,
+      frameId,
+      url: typeof event.url === "string" ? event.url : "",
+      suggestedFilename: typeof event.suggestedFilename === "string" ? event.suggestedFilename : "",
+      sourcePage,
+      captureEpoch: activeEpoch,
+      frameUrlPromise,
+      receivedBytes: 0,
+      totalBytes: null,
+      state: "inProgress",
+      claimed: false,
+      createdAt: now,
+      listeners: new Set(),
+    };
+    this.trackedNativeDownloads.set(guid, tracked);
+    for (const wake of this.nativeBeginWaiters) {
+      wake();
+    }
+  }
+
+  private handleCdpDownloadProgress(event: {
+    guid?: string;
+    receivedBytes?: number;
+    totalBytes?: number;
+    state?: string;
+  }): void {
+    const guid = typeof event.guid === "string" ? event.guid.trim().toLowerCase() : "";
+    if (!guid) return;
+    const tracked = this.trackedNativeDownloads.get(guid);
+    if (!tracked) return;
+
+    const receivedBytes =
+      typeof event.receivedBytes === "number" && Number.isFinite(event.receivedBytes)
+        ? Math.max(0, Math.floor(event.receivedBytes))
+        : tracked.receivedBytes;
+    const totalBytes =
+      typeof event.totalBytes === "number" && Number.isSafeInteger(event.totalBytes) && event.totalBytes > 0
+        ? event.totalBytes
+        : tracked.totalBytes;
+    tracked.receivedBytes = Math.max(tracked.receivedBytes, receivedBytes);
+    tracked.totalBytes = totalBytes;
+    if (event.state === "completed" || event.state === "canceled" || event.state === "inProgress") {
+      tracked.state = event.state;
+    }
+    if (tracked.state === "canceled" && !tracked.claimed) {
+      this.trackedNativeDownloads.delete(guid);
+      return;
+    }
+
+    // Immediately cancel over-limit native downloads at CDP event arrival, even before stageDownload opens.
+    if (
+      tracked.maxBytes !== undefined &&
+      (tracked.receivedBytes > tracked.maxBytes ||
+        (tracked.totalBytes !== null && tracked.totalBytes > tracked.maxBytes))
+    ) {
+      tracked.cancelFn?.();
+    }
+
+    for (const listener of tracked.listeners) {
+      try {
+        listener({ receivedBytes: tracked.receivedBytes, totalBytes: tracked.totalBytes });
+      } catch {
+        // Listener errors must never disrupt CDP event handling.
+      }
+    }
+  }
+
+  private lookupTrackedByGuid(
+    guid: string,
+    dlUrl: string,
+    dlName: string,
+  ): TrackedNativeDownload | null {
+    const entry = this.trackedNativeDownloads.get(guid);
+    if (!entry || entry.claimed || entry.state === "canceled") {
+      return null;
+    }
+    if (entry.url !== dlUrl || entry.suggestedFilename !== dlName) {
+      return null;
+    }
+    return entry;
+  }
+
+  private async correlateNativeDownload(
+    download: Download,
+    isAborted: () => boolean,
+    signalAbortWaiters: Set<() => void>,
+  ): Promise<{ tracked: TrackedNativeDownload | null; ambiguous: boolean }> {
+    const guid = extractAuthoritativeDownloadGuid(download);
+    if (!guid) {
+      // Fail closed unconditionally when authoritative download GUID cannot be established.
+      return { tracked: null, ambiguous: true };
+    }
+    const dlUrl = typeof download.url === "function" ? download.url() : "";
+    const dlName = typeof download.suggestedFilename === "function" ? download.suggestedFilename() : "";
+
+    let matched = this.lookupTrackedByGuid(guid, dlUrl, dlName);
+    if (!matched) {
+      // CDP `Page.downloadWillBegin` on our session can trail Playwright's `download` event by a few ms.
+      await new Promise<void>((resolve) => {
+        if (isAborted() || this.lookupTrackedByGuid(guid, dlUrl, dlName)) {
+          resolve();
+          return;
+        }
+        const done = () => {
+          clearTimeout(timer);
+          this.nativeBeginWaiters.delete(onWake);
+          signalAbortWaiters.delete(done);
+          resolve();
+        };
+        const onWake = () => {
+          if (isAborted() || this.lookupTrackedByGuid(guid, dlUrl, dlName)) {
+            done();
+          }
+        };
+        const timer = setTimeout(done, NATIVE_BEGIN_CORRELATION_WAIT_MS);
+        this.nativeBeginWaiters.add(onWake);
+        signalAbortWaiters.add(done);
+      });
+      if (isAborted()) return { tracked: null, ambiguous: false };
+      matched = this.lookupTrackedByGuid(guid, dlUrl, dlName);
+    }
+
+    if (matched) {
+      matched.claimed = true;
+    }
+    return { tracked: matched, ambiguous: false };
+  }
+
   private readonly handleDownload = (download: Download): void => {
     if (this.downloadCaptureArmed && this.activeDownloadCapture) {
       const pending = this.activeDownloadCapture;
       this.activeDownloadCapture = null;
+      this.correlatingCaptureEpochs.add(pending.captureEpoch);
       this.setDownloadCaptureArmed(false);
-      clearTimeout(pending.timer);
-      pending.resolve(download);
+      const dlPage = typeof download.page === "function" ? download.page() : undefined;
+
+      const abortWaiters = new Set<() => void>();
+      let boundTracked: TrackedNativeDownload | null = null;
+      let settled = false;
+
+      const cleanupTracked = (entry: TrackedNativeDownload | null) => {
+        if (entry) {
+          entry.listeners.clear();
+          this.trackedNativeDownloads.delete(entry.guid);
+        }
+      };
+
+      const abortInFlight = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        pending.aborted = true;
+        clearTimeout(pending.timer);
+        for (const wake of abortWaiters) {
+          wake();
+        }
+        abortWaiters.clear();
+        cleanupTracked(boundTracked);
+        void download.cancel().catch(() => {});
+        pending.reject(err);
+      };
+      // Keep disarm() and timeout effective throughout correlation AND frame-tree lookup.
+      pending.onAbort = abortInFlight;
+
+      void this.correlateNativeDownload(
+        download,
+        () => pending.aborted,
+        abortWaiters,
+      )
+        .then(async ({ tracked, ambiguous }) => {
+          if (settled || pending.aborted) {
+            cleanupTracked(tracked);
+            return;
+          }
+          boundTracked = tracked;
+
+          let sourceFrameUrl: string | undefined;
+          let subscribeProgress: CapturedDownload["subscribeProgress"];
+          let effectiveSourcePage = dlPage;
+          if (tracked && !ambiguous) {
+            // Bind limit & cancelFn IMMEDIATELY (before awaiting frameUrlPromise) so buffered or
+            // arriving over-limit progress cancels Chromium right away even if frame lookup is slow.
+            tracked.maxBytes = pending.maxBytes;
+            tracked.cancelFn = () => {
+              void download.cancel().catch(() => {});
+            };
+            if (
+              tracked.receivedBytes > pending.maxBytes ||
+              (tracked.totalBytes !== null && tracked.totalBytes > pending.maxBytes)
+            ) {
+              tracked.cancelFn();
+            }
+            effectiveSourcePage = tracked.sourcePage;
+
+            // Bound frame-tree lookup strictly to remaining capture budget (max 1000ms) & abort signal.
+            const remainingMs = Math.max(25, Math.min(NATIVE_FRAME_LOOKUP_TIMEOUT_MS, pending.deadlineAt - Date.now()));
+            sourceFrameUrl = await new Promise<string | undefined>((resolve) => {
+              let doneFlag = false;
+              const finish = (val: string | undefined) => {
+                if (doneFlag) return;
+                doneFlag = true;
+                clearTimeout(lookupTimer);
+                abortWaiters.delete(onAbortLookup);
+                resolve(val);
+              };
+              const onAbortLookup = () => finish(undefined);
+              const lookupTimer = setTimeout(() => finish(undefined), remainingMs);
+              abortWaiters.add(onAbortLookup);
+              void tracked.frameUrlPromise.then((val) => finish(val), () => finish(undefined));
+            });
+
+            if (settled || pending.aborted) {
+              cleanupTracked(tracked);
+              return;
+            }
+
+            subscribeProgress = (listener) => {
+              tracked.listeners.add(listener);
+              // Replay early buffered progress synchronously so bytes received before subscription are never lost.
+              if (tracked.receivedBytes > 0 || tracked.totalBytes !== null) {
+                try {
+                  listener({ receivedBytes: tracked.receivedBytes, totalBytes: tracked.totalBytes });
+                } catch {
+                  // Ignore listener errors during initial replay.
+                }
+              }
+              return () => {
+                tracked.listeners.delete(listener);
+              };
+            };
+          }
+
+          if (settled || pending.aborted) {
+            cleanupTracked(boundTracked);
+            return;
+          }
+          settled = true;
+          clearTimeout(pending.timer);
+
+          const wrapped: CapturedDownload = {
+            suggestedFilename: () => download.suggestedFilename(),
+            createReadStream: () => download.createReadStream(),
+            cancel: async () => {
+              cleanupTracked(boundTracked);
+              await download.cancel();
+            },
+            delete: async () => {
+              cleanupTracked(boundTracked);
+              await download.delete();
+            },
+            url: () => download.url(),
+            isStreamingCdp: false,
+            isNativeBrowserDownload: true,
+            ...(effectiveSourcePage
+              ? { sourcePage: effectiveSourcePage, sourcePageUrl: effectiveSourcePage.url() }
+              : {}),
+            ...(sourceFrameUrl ? { sourceFrameUrl } : {}),
+            ...(subscribeProgress ? { subscribeProgress } : {}),
+          };
+          pending.resolve(wrapped);
+        })
+        .finally(() => {
+          this.correlatingCaptureEpochs.delete(pending.captureEpoch);
+          // Scope cleanup strictly to this capture's epoch so a delayed frame lookup never wipes a newer capture's GUID.
+          this.purgeUnclaimedNativeDownloads(pending.captureEpoch);
+        });
       return;
     }
     cancelDownload(download);
@@ -615,6 +1031,8 @@ export class PagePolicyInterceptor {
     policy: IPolicyEvaluator;
     coordinator: ContextPolicyCoordinator;
     blockedOrigins?: BlockedOriginTracker;
+    onPopupRegistered?: (targetId: string, popup: Page) => void;
+    onPopupClosed?: (targetId: string, popup: Page) => void;
   }) {
     this.profileId = params.profileId;
     this.clientId = params.clientId;
@@ -623,6 +1041,8 @@ export class PagePolicyInterceptor {
     this.policy = params.policy;
     this.coordinator = params.coordinator;
     this.blockedOrigins = params.blockedOrigins;
+    this.onPopupRegistered = params.onPopupRegistered;
+    this.onPopupClosed = params.onPopupClosed;
   }
 
   public recordBlocked(record: BlockedRequestRecord): void {
@@ -667,7 +1087,8 @@ export class PagePolicyInterceptor {
    */
   public armDownloadCapture(
     timeoutMs: number,
-    maxBytes?: number
+    maxBytes?: number,
+    resolveMaxBytesForUrl?: (responseUrl: string) => number | null,
   ): {
     ready: Promise<void>;
     promise: Promise<CapturedDownload>;
@@ -676,6 +1097,8 @@ export class PagePolicyInterceptor {
     if (this.activeDownloadCapture) {
       throw new HansonError("FORBIDDEN", "Another download capture is pending on this tab");
     }
+    const captureEpoch = ++this.downloadCaptureEpoch;
+    this.purgeUnclaimedNativeDownloadsBefore(captureEpoch);
     const ready=this.setDownloadCaptureArmed(true);
 
     let resolveFn!: (download: CapturedDownload) => void;
@@ -685,32 +1108,54 @@ export class PagePolicyInterceptor {
       rejectFn = reject;
     });
 
-    const timer = setTimeout(() => {
-      if (this.activeDownloadCapture?.reject === rejectFn) {
-        this.activeDownloadCapture = null;
-        this.setDownloadCaptureArmed(false);
-        rejectFn(
-          new HansonError(
-            "ELEMENT_NOT_INTERACTABLE",
-            "Timed out waiting for the click to start a browser download",
-            { reasonCode: "DOWNLOAD_TIMEOUT" }
-          )
-        );
-      }
-    }, Math.max(250, timeoutMs));
-
-    this.activeDownloadCapture = {
+    const effectiveTimeoutMs = Math.max(250, timeoutMs);
+    const deadlineAt = Date.now() + effectiveTimeoutMs;
+    const captureObj: PendingDownloadCapture = {
       resolve: resolveFn,
       reject: rejectFn,
-      timer,
-      maxBytes: Math.min(DEFAULT_MAX_STAGING_FILE_BYTES, Math.max(1, Math.floor(maxBytes ?? Infinity))),
+      timer: undefined as unknown as ReturnType<typeof setTimeout>,
+      captureEpoch,
+      deadlineAt,
+      aborted: false,
+      maxBytes: Math.min(
+        MAX_CONFIGURABLE_STAGING_FILE_BYTES,
+        Math.max(1, Math.floor(maxBytes ?? DEFAULT_MAX_STAGING_FILE_BYTES)),
+      ),
+      ...(resolveMaxBytesForUrl ? { resolveMaxBytesForUrl } : {}),
     };
+
+    captureObj.timer = setTimeout(() => {
+      const timeoutErr = new HansonError(
+        "ELEMENT_NOT_INTERACTABLE",
+        "Timed out waiting for the click to start a browser download",
+        { reasonCode: "DOWNLOAD_TIMEOUT" },
+      );
+      if (this.activeDownloadCapture === captureObj) {
+        this.activeDownloadCapture = null;
+        this.setDownloadCaptureArmed(false);
+        this.purgeUnclaimedNativeDownloads(captureEpoch);
+        captureObj.aborted = true;
+        rejectFn(timeoutErr);
+      } else if (captureObj.onAbort) {
+        captureObj.onAbort(timeoutErr);
+      }
+    }, effectiveTimeoutMs);
+
+    this.activeDownloadCapture = captureObj;
 
     return {
       ready,
       promise,
       disarm: () => {
-        if (this.activeDownloadCapture?.reject === rejectFn) this.disarmDownloadCapture();
+        if (this.activeDownloadCapture === captureObj) {
+          this.disarmDownloadCapture();
+        } else if (captureObj.onAbort) {
+          captureObj.onAbort(
+            new HansonError("FORBIDDEN", "Download capture cancelled", {
+              reasonCode: "DOWNLOAD_CANCELLED",
+            }),
+          );
+        }
       },
     };
   }
@@ -746,9 +1191,29 @@ export class PagePolicyInterceptor {
     if (this.activeDownloadCapture) {
       const pending = this.activeDownloadCapture;
       this.activeDownloadCapture = null;
+      this.purgeUnclaimedNativeDownloads(pending.captureEpoch);
       clearTimeout(pending.timer);
       pending.reject(error);
     }
+  }
+
+  /** Return true if `page` is a live policy-guarded popup page owned by this client tab. */
+  public ownsPopupPage(page: Page): boolean {
+    return this.popupPages.has(page);
+  }
+
+  /**
+   * Re-link a surviving persisted popup page onto its owner tab's interceptor after restart
+   * reconciliation so `getAllowedPopups()` and `popupIndex` flows immediately rediscover it.
+   */
+  public adoptRestoredPopup(popup: Page): void {
+    if (popup.isClosed() || this.popupPages.has(popup)) {
+      return;
+    }
+    this.popupPages.add(popup);
+    popup.once("close", () => {
+      this.popupPages.delete(popup);
+    });
   }
 
   /**
@@ -802,7 +1267,20 @@ export class PagePolicyInterceptor {
     session.on("Fetch.requestPaused", (event) => {
       void this.handleCdpRequestPaused(session, event, this.mainFrameId);
     });
+    session.on("Page.downloadWillBegin", (event) => {
+      this.recordCdpDownloadWillBegin(
+        session,
+        this.page,
+        event as { frameId?: string; guid?: string; url?: string; suggestedFilename?: string },
+      );
+    });
+    session.on("Page.downloadProgress", (event) => {
+      this.handleCdpDownloadProgress(
+        event as { guid?: string; receivedBytes?: number; totalBytes?: number; state?: string },
+      );
+    });
 
+    await session.send("Page.enable").catch(() => {});
     await session.send("Fetch.enable", { patterns: AGENT_FETCH_PATTERNS });
 
     // Bypass Service Workers already registered by operator browsing so they cannot answer
@@ -949,12 +1427,29 @@ export class PagePolicyInterceptor {
       const popupTargetId = popupTargetRes?.targetInfo?.targetId;
       if (popupTargetId) {
         this.coordinator.registerPopupTarget(popup, this, popupTargetId, popupMainFrameId);
+        this.onPopupRegistered?.(popupTargetId, popup);
+      } else if (this.onPopupRegistered) {
+        // Fail closed when ownership persistence is active so no surviving popup lacks a targetId.
+        throw new Error("Popup CDP targetId could not be resolved");
       }
 
       popupSession.on("Fetch.requestPaused", (event) => {
         void this.handleCdpRequestPaused(popupSession, event, popupMainFrameId, popup);
       });
+      popupSession.on("Page.downloadWillBegin", (event) => {
+        this.recordCdpDownloadWillBegin(
+          popupSession,
+          popup,
+          event as { frameId?: string; guid?: string; url?: string; suggestedFilename?: string },
+        );
+      });
+      popupSession.on("Page.downloadProgress", (event) => {
+        this.handleCdpDownloadProgress(
+          event as { guid?: string; receivedBytes?: number; totalBytes?: number; state?: string },
+        );
+      });
 
+      await popupSession.send("Page.enable").catch(() => {});
       await popupSession.send("Fetch.enable", { patterns: AGENT_FETCH_PATTERNS });
       await popupSession.send("Network.setBypassServiceWorker", { bypass: true });
       await installWorkerBlockInitScript(popup);
@@ -976,6 +1471,9 @@ export class PagePolicyInterceptor {
       popup.once("close", () => {
         this.popupPages.delete(popup);
         this.popupSessions.delete(popupSession);
+        if (popupTargetId) {
+          this.onPopupClosed?.(popupTargetId, popup);
+        }
         void popupSession.detach().catch(() => {});
       });
 
@@ -1004,8 +1502,12 @@ export class PagePolicyInterceptor {
    */
   public async closeAgentPages(): Promise<void> {
     const pagesToClose = [this.page, ...this.popupPages];
-    this.popupPages.clear();
     await closePagesPreservingBrowser(this.context, pagesToClose);
+    for (const page of pagesToClose) {
+      if (page.isClosed()) {
+        this.popupPages.delete(page);
+      }
+    }
   }
 
   /**
@@ -1045,7 +1547,8 @@ export class PagePolicyInterceptor {
 
   private async captureDownloadResponse(
     session: CDPSession,
-    event: PausedCdpFetchEvent
+    event: PausedCdpFetchEvent,
+    sourcePage: Page = this.page,
   ): Promise<boolean> {
     const pending = this.activeDownloadCapture;
     const status = event.responseStatusCode ?? 0;
@@ -1066,14 +1569,17 @@ export class PagePolicyInterceptor {
         await this.cdpSession?.send("Network.setCacheDisabled", { cacheDisabled: false }).catch(() => {});
       }
     };
-    if (Number.isSafeInteger(declared) && declared > pending.maxBytes) {
+    const effectiveHeaderCap = pending.resolveMaxBytesForUrl
+      ? pending.resolveMaxBytesForUrl(event.request.url)
+      : pending.maxBytes;
+    if (effectiveHeaderCap !== null && Number.isSafeInteger(declared) && declared > effectiveHeaderCap) {
       this.downloadCaptureArmed = false;
       clearTimeout(pending.timer);
       if (this.activeDownloadCapture === pending) {
         this.activeDownloadCapture = null;
       }
       await retireNavigation();
-      pending.reject(this.downloadTooLarge(declared, pending.maxBytes));
+      pending.reject(this.downloadTooLarge(declared, effectiveHeaderCap, event.request.url));
       return true;
     }
     // Keep HTTP attachments out of Chromium's download manager. Its native handling
@@ -1097,7 +1603,8 @@ export class PagePolicyInterceptor {
       }
       async function* chunks(handle: string) {
         while (true) {
-          const part = await session.send("IO.read", { handle, size: 256 * 1024 });
+          // 1 MiB streaming chunks keep CDP round-trips 4x lower on 637 MB–1 GiB captures while holding RAM flat.
+          const part = await session.send("IO.read", { handle, size: 1024 * 1024 });
           yield Buffer.from(part.data, part.base64Encoded ? "base64" : "utf8");
           if (part.eof) break;
         }
@@ -1107,6 +1614,11 @@ export class PagePolicyInterceptor {
         createReadStream: async () => Readable.from(chunks(result.stream)),
         cancel: release,
         delete: release,
+        isStreamingCdp: true,
+        sourceUrl: event.request.url,
+        sourcePage,
+        sourcePageUrl: sourcePage.url(),
+        ...(Number.isSafeInteger(declared) && declared > 0 ? { expectedBytes: declared } : {}),
       });
     } catch (err) {
       await release();
@@ -1118,11 +1630,23 @@ export class PagePolicyInterceptor {
     return true;
   }
 
-  private downloadTooLarge(bytes: number, maxBytes: number): HansonError {
+  private downloadTooLarge(bytes: number, maxBytes: number, responseUrl?: string): HansonError {
+    let responseOrigin: string | undefined;
+    if (responseUrl) {
+      try {
+        const parsed = new URL(responseUrl);
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+          responseOrigin = parsed.origin;
+        }
+      } catch {
+        // Ignore unparseable response URLs.
+      }
+    }
     return new HansonError("VALIDATION_ERROR", "Captured download exceeds maximum allowed size", {
       reasonCode: "DOWNLOAD_TOO_LARGE",
       bytes,
       maxBytes,
+      ...(responseOrigin ? { origin: responseOrigin } : {}),
     });
   }
 
@@ -1144,7 +1668,10 @@ export class PagePolicyInterceptor {
             requestId: event.requestId,
             errorReason: "BlockedByClient",
           });
-        } else if (isDownload && (await this.captureDownloadResponse(session, event))) {
+        } else if (
+          isDownload &&
+          (await this.captureDownloadResponse(session, event, closeOnBlockPage ?? this.page))
+        ) {
           // Body captured over CDP; the browser never starts its own download.
         } else {
           await session.send("Fetch.continueResponse", { requestId: event.requestId });
@@ -1191,6 +1718,7 @@ export class PagePolicyInterceptor {
 export class ContextPolicyCoordinator {
   private readonly context: BrowserContext;
   private readonly policy: IPolicyEvaluator;
+  private readonly externalBrowser: boolean;
   private readonly operatorPages = new WeakSet<Page>();
   private readonly ownedPages = new Map<Page, PagePolicyInterceptor>();
   private readonly popupOwners = new WeakMap<Page, PagePolicyInterceptor>();
@@ -1215,9 +1743,14 @@ export class ContextPolicyCoordinator {
   private pendingAgentCreations = 0;
   private readonly deferredNewPages: Page[] = [];
 
-  constructor(context: BrowserContext, policy: IPolicyEvaluator) {
+  constructor(
+    context: BrowserContext,
+    policy: IPolicyEvaluator,
+    options?: { externalBrowser?: boolean },
+  ) {
     this.context = context;
     this.policy = policy;
+    this.externalBrowser = options?.externalBrowser === true;
 
     // Preserve pre-existing operator tabs so human sign-in flows remain unobstructed.
     for (const existingPage of context.pages()) {
@@ -1400,6 +1933,16 @@ export class ContextPolicyCoordinator {
 
   private async installInternal(): Promise<void> {
     await this.installBrowserCdpDiscovery();
+
+    // On an unmanaged everyday browser, browser-level CDP target discovery is mandatory so we
+    // can distinguish agent-owned pages/popups from the operator's personal tabs reliably.
+    if (this.externalBrowser && !this.cdpDiscoveryAvailable) {
+      await this.uninstallBrowserCdpDiscovery();
+      throw new HansonError(
+        "BROWSER_UNAVAILABLE",
+        "Unable to establish safe personal-tab isolation on this external browser (CDP target discovery unavailable).",
+      );
+    }
 
     this.routeHandler = async (route: Route) => {
       await this.handleContextRoute(route);
@@ -1749,6 +2292,12 @@ export class ContextPolicyCoordinator {
       return;
     }
 
+    // On an unmanaged everyday browser, NEVER close an unattributed page — only pages with
+    // positive agent ownership (direct or DOM/CDP opener chain) are governed by agent policy.
+    if (this.externalBrowser) {
+      return;
+    }
+
     // If client tabs are active and an unattributed non-operator popup opens to an external URL,
     // fail closed by closing it so `noopener` popups cannot escape policy.
     if (this.ownedPages.size > 0 && !isBlankUrl(newPage.url())) {
@@ -1788,10 +2337,11 @@ export class ContextPolicyCoordinator {
     let classification: PageClassification;
     if (reqPage) {
       classification = await this.classifyPage(reqPage, refererHeader);
-    } else if (refererHeader) {
-      // On a popup's very first document navigation, Playwright may not have attached a Page yet.
-      // Attribute uniquely via Referer so policy-allowed same-origin/companion popups can proceed
-      // while unapproved or ambiguous popups still abort fail-closed before a byte leaves Chromium.
+    } else if (refererHeader && !this.externalBrowser) {
+      // On a popup's very first document navigation in a managed profile, Playwright may not have
+      // attached a Page yet. Attribute uniquely via Referer so policy-allowed same-origin/companion
+      // popups can proceed while unapproved or ambiguous popups still abort fail-closed.
+      // Never use Referer attribution on an external everyday browser where a personal tab may share an origin.
       const refererMatch = this.matchRefererOwner(refererHeader);
       classification =
         refererMatch.kind === "matched"
@@ -1809,8 +2359,8 @@ export class ContextPolicyCoordinator {
     const owner = classification.kind === "agent" ? classification.owner : null;
 
     if (!owner) {
-      // No active client tabs at all -> allow operator-initiated browsing.
-      if (this.ownedPages.size === 0) {
+      // On an unmanaged everyday browser, never block or close pages lacking positive agent ownership.
+      if (this.externalBrowser || this.ownedPages.size === 0) {
         await route.continue().catch(() => {});
         return;
       }
@@ -2038,8 +2588,10 @@ export class ContextPolicyCoordinator {
       }
     }
 
-    // 3. Fallback `Referer` matching for `rel="noopener"` popups when CDP did not match an owner.
-    if (referer) {
+    // 3. Fallback `Referer` matching for `rel="noopener"` popups in managed profiles when CDP did
+    //    not match an owner. Disabled on external everyday browsers so a personal tab visiting the
+    //    same origin as an active agent can never be misattributed and closed.
+    if (referer && !this.externalBrowser) {
       const refererMatch = this.matchRefererOwner(referer);
       if (refererMatch.kind === "ambiguous") {
         // Fail closed when multiple distinct clients share the same Referer origin/URL.

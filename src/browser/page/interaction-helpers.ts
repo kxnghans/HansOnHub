@@ -16,6 +16,16 @@ import {
   summarizeActionTarget,
 } from "./common";
 
+export function formatReadableBytes(bytes: number): string {
+  const tib = 1024 * 1024 * 1024 * 1024;
+  const gib = 1024 * 1024 * 1024;
+  const mib = 1024 * 1024;
+  if (bytes >= tib) return `${(bytes / tib).toFixed(2)} TiB`;
+  if (bytes >= gib) return `${(bytes / gib).toFixed(2)} GiB`;
+  if (bytes >= mib) return `${(bytes / mib).toFixed(1)} MiB`;
+  return `${bytes} B`;
+}
+
 export function ensurePendingApprovalId(params: {
   store: IStateStore | undefined;
   clientId: string;
@@ -23,8 +33,9 @@ export function ensurePendingApprovalId(params: {
   origin: string;
   action: InteractAction;
   targetHash: string;
+  targetSummaryOverride?: string;
 }): string | undefined {
-  const { store, clientId, profileId, origin, action, targetHash } = params;
+  const { store, clientId, profileId, origin, action, targetHash, targetSummaryOverride } = params;
   if (!store) {
     return undefined;
   }
@@ -50,7 +61,7 @@ export function ensurePendingApprovalId(params: {
     profileId,
     origin,
     actionType: action.type,
-    targetSummary: summarizeActionTarget(action),
+    targetSummary: (targetSummaryOverride ?? summarizeActionTarget(action)).slice(0, 240),
     targetHash,
   });
   return created.id;
@@ -244,6 +255,8 @@ export function enforceInteractionPolicy(params: {
   action: InteractAction;
   dashboardBaseUrl?: string;
   actionCategory?: ActionCategory;
+  /** True when a single-use large-file approval was already consumed for this exact transfer. */
+  skipApprovalGate?: boolean;
 }): { reasonCode: string } {
   const {
     policy,
@@ -255,12 +268,15 @@ export function enforceInteractionPolicy(params: {
     action,
     dashboardBaseUrl,
     actionCategory,
+    skipApprovalGate,
   } = params;
 
   const targetValue =
     action.type === "upload_file"
       ? normalizeUploadStagingPaths(action).join("|")
-      : action.value;
+      : action.type === "cleanup_staged_file"
+        ? (action.stagingPath?.trim() || action.stagingPaths?.[0]?.trim() || "")
+        : action.value;
   const targetHash = policy.hashActionTarget(
     action.type,
     action.selector,
@@ -274,9 +290,13 @@ export function enforceInteractionPolicy(params: {
     currentUrl,
     actionType: action.type,
     targetHash,
-    approvalId: action.approvalId,
+    approvalId: skipApprovalGate ? undefined : action.approvalId,
     actionCategory,
   });
+
+  if (decision.requiresApproval && skipApprovalGate) {
+    return { reasonCode: "LARGE_FILE_APPROVED" };
+  }
 
   if (decision.requiresApproval) {
     const approvalId = ensurePendingApprovalId({

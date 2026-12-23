@@ -32,7 +32,7 @@ function upgradeLegacyWriteApprovalsCheck(db: Database): void {
     )
     .get();
 
-  if (!meta?.sql || meta.sql.includes("'upload_file'")) {
+  if (!meta?.sql || (meta.sql.includes("'upload_file'") && meta.sql.includes("'cleanup_staged_file'"))) {
     return;
   }
 
@@ -41,7 +41,7 @@ function upgradeLegacyWriteApprovalsCheck(db: Database): void {
     client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
     profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
     origin TEXT NOT NULL,
-    action_type TEXT NOT NULL CHECK (action_type IN ('click', 'fill', 'select', 'press', 'submit', 'wait', 'dialog', 'upload_file', 'capture_download')),
+    action_type TEXT NOT NULL CHECK (action_type IN ('click', 'fill', 'select', 'press', 'submit', 'wait', 'dialog', 'upload_file', 'capture_download', 'cleanup_staged_file')),
     target_summary TEXT NOT NULL,
     target_hash TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied', 'consumed', 'expired')),
@@ -66,6 +66,14 @@ function upgradeLegacyWriteApprovalsCheck(db: Database): void {
   db.exec(
     "CREATE INDEX IF NOT EXISTS idx_write_approvals_client_status ON write_approvals (client_id, status);"
   );
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_write_approvals_origin_lookup ON write_approvals (client_id, profile_id, origin, status);"
+  );
+}
+
+/** Ensure `write_approvals.action_type` CHECK constraint includes `cleanup_staged_file`. */
+export function ensureWriteApprovalsCleanupCheck(db: Database): void {
+  upgradeLegacyWriteApprovalsCheck(db);
 }
 
 /**

@@ -13,10 +13,7 @@ Internal design, architecture, security, and release docs for contributors. End-
 
 ## Vaults, recovery, and releases
 
-- [Extensible local vault bridge](vault-bridge.md)
-- [Custom vault provider contract](custom-vault-provider.md)
-- [Vault setup custody](vault-setup-custody.md)
-- [Remembered vault accounts](remembered-vault-accounts.md)
+- [Extensible local vault bridge](vault-bridge.md) *(built-in CLIs, Direct API custody, custom local providers, and remembered account choice)*
 - [MCP recovery guidance](mcp-recovery-guidance.md)
 - [Launch and release handoff](launch-release-handoff.md)
 
@@ -29,4 +26,4 @@ Internal design, architecture, security, and release docs for contributors. End-
 - [Tag-triggered release workflow](../.github/workflows/release.yml)
 - [Relay deploy workflow](../.github/workflows/deploy-relay.yml)
 
-The hosted website (`https://hansonhub.dev`, Astro 5 SSG on Cloudflare Workers Static Assets), hosted Control Portal (`/portal/`, `/portal/oauth`, `/portal/pair`), billing and telemetry handlers, and Supabase control-plane migrations (`0001` through `0024`) live in private `kxnghans/hansonhub-cloud`.
+The hosted website (`https://hansonhub.dev`, Astro 5 SSG on Cloudflare Workers Static Assets), hosted Control Portal (`/portal/`, `/portal/oauth`, `/portal/pair`), billing and telemetry handlers, and Supabase control-plane migrations (`0001` through `0027`) live in private `kxnghans/hansonhub-cloud`.

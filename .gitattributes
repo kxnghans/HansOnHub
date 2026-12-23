@@ -1,0 +1,3 @@
+# Preserve LF line endings for packed Guest Portal dashboard assets so cross-OS
+# checkouts (including Windows with core.autocrlf=true) match embedded hashes.
+src/dashboard/* text eol=lf

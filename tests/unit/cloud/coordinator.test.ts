@@ -14,6 +14,17 @@ const tempDirs: string[] = [];
 const activeDaemons: DaemonServer[] = [];
 const activeStores: SqliteStateStore[] = [];
 
+async function waitUntil(predicate: () => boolean, timeoutMs = 3_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) {
+      return;
+    }
+    await Bun.sleep(10);
+  }
+  throw new Error("Timed out waiting for condition");
+}
+
 function createTempHome(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hanson-cloud-coord-"));
   tempDirs.push(dir);
@@ -283,7 +294,7 @@ describe("CloudSyncCoordinator", () => {
       policy,
       browser,
       env,
-      cloudSyncIntervalMs: 40,
+      cloudSyncIntervalMs: 15,
       cloudFetchImpl: mockFetch,
     });
     activeDaemons.push(daemon);
@@ -292,14 +303,14 @@ describe("CloudSyncCoordinator", () => {
     expect(daemon.getCloudSyncStatus()?.enabled).toBe(true);
     expect(daemon.getCloudSyncStatus()?.running).toBe(true);
 
-    await Bun.sleep(90);
+    await waitUntil(() => hits >= 2);
     expect(hits).toBeGreaterThanOrEqual(2);
 
     await daemon.stop();
     const hitsAfterStop = hits;
     expect(daemon.getCloudSyncStatus()).toBeNull();
 
-    await Bun.sleep(90);
+    await Bun.sleep(45);
     expect(hits).toBe(hitsAfterStop);
   });
 
@@ -933,6 +944,10 @@ describe("CloudSyncCoordinator", () => {
           ]);
         }
         if (payload.p_operation === "POST/rotate_pairing_secret") {
+          // Ensure the initial old-secret WebSocket handshake completes before rotating the server secret.
+          if (!failKeychain) {
+            await waitUntil(() => openCount >= 1);
+          }
           rotatedServerSide = true;
           expectedRelaySecret = newSecret;
           return Response.json({
@@ -975,10 +990,7 @@ describe("CloudSyncCoordinator", () => {
       activeDaemons.push(daemon);
       await daemon.start();
 
-      const deadline = Date.now() + 3_000;
-      while (Date.now() < deadline && !(openCount >= 2 && upgradeSecrets.includes(newSecret))) {
-        await Bun.sleep(20);
-      }
+      await waitUntil(() => openCount >= 2 && upgradeSecrets.includes(newSecret));
       expect(storedSecrets.get("relaySecret")).toBe(newSecret);
       expect(upgradeSecrets).toContain(newSecret);
       expect(callOrder[0]).toBe("keychain:relaySecret");
@@ -1017,7 +1029,11 @@ describe("CloudSyncCoordinator", () => {
         });
         activeDaemons.push(daemonFail);
         await daemonFail.start();
-        await Bun.sleep(120);
+        await waitUntil(() =>
+          (daemonFail.getCloudSyncStatus()?.lastError ?? "").includes(
+            "Rotated pairing secret persistence failed"
+          )
+        );
         // Only the initial old-secret handshake occurred; failed persistence did not push newSecret to relayClient.
         const newHandshakes = upgradeSecrets.slice(upgradeCountBeforeFail);
         expect(newHandshakes).not.toContain(newSecret);
@@ -1052,19 +1068,19 @@ describe("CloudSyncCoordinator", () => {
       store,
       policy,
       browser,
-      pruneIntervalMs: 25,
+      pruneIntervalMs: 10,
     });
     activeDaemons.push(daemon);
 
     await daemon.start();
     // Immediate startup prune + periodic ticks.
-    await Bun.sleep(90);
+    await waitUntil(() => pruneCalls.length >= 3);
     expect(pruneCalls.length).toBeGreaterThanOrEqual(3);
     expect(pruneCalls.every((days) => days === 14)).toBe(true);
 
     await daemon.stop();
     const countAfterStop = pruneCalls.length;
-    await Bun.sleep(70);
+    await Bun.sleep(35);
     expect(pruneCalls.length).toBe(countAfterStop);
   });
 
@@ -1378,4 +1394,579 @@ test("manual bearer isolates HTTP 400 rows, preserves other settings and never q
   expect((await coord.syncOnce()).error).toBeNull();
   expect(sent).toEqual([2, 2, 1, 1, 1]);
   expect(store.listSettingChangeRequests({ forUpload: true }).map((row) => row.id)).toEqual([requests[1]!.id]);
+});
+
+test("reconciles authoritative empty vault cache clear, monotonic revocation, change-only upload, and account switch invalidation (HH-53/HH-59)", async () => {
+  const homeDir = createTempHome();
+  const { readLocalVaultBindingsForCloudSync, readSyncedAccountVaultCache } = await import(
+    "../../../src/browser/vault/setup"
+  );
+  fs.writeFileSync(
+    path.join(homeDir, "credential-providers.json"),
+    JSON.stringify({
+      providers: {
+        infisical: {
+          kind: "cli",
+          executable: process.execPath,
+          args: ["-e", "console.log('ok')"],
+          checks: [],
+          valuePath: [],
+        },
+      },
+      providerOrder: ["infisical"],
+      logins: [
+        {
+          profile: "work",
+          flow: "heuristic",
+          origin: "https://portal.example.com",
+          username: "alice@example.com",
+          passwordKey: "PORTAL_PASS",
+        },
+      ],
+    })
+  );
+  const localExport = readLocalVaultBindingsForCloudSync(homeDir);
+  expect(localExport).toHaveLength(1);
+  const binding = localExport[0]!;
+  expect(binding.profile_scope).toBe("work");
+
+  const store = new FakeStateStore();
+  const browser = new FakeBrowserRuntime(store, new FakePolicyEvaluator(store));
+  let remoteBindings: Array<Record<string, unknown>> = [];
+  let remoteRevokedAt: string | null = null;
+  let pullFail = false;
+  let vaultPushCount = 0;
+  let vaultPullCount = 0;
+
+  const mockFetch = (async (_url: string, init: RequestInit) => {
+    const { p_operation: op, p_data: data } = JSON.parse(String(init.body)) as {
+      p_operation?: string;
+      p_data?: unknown;
+    };
+    if (op === "GET/operator_accounts") {
+      return Response.json([{ nodes_paused: false, account_vault_bindings: true, profile_sync_prune: true }]);
+    }
+    if (op === "PATCH/nodes") {
+      return Response.json([{ id: "node-v1", status: "online" }]);
+    }
+    if (op === "GET/account_vault_bindings") {
+      vaultPullCount += 1;
+      if (pullFail) return new Response("down", { status: 503 });
+      if (remoteRevokedAt) {
+        return Response.json([{ ...binding, revoked_at: remoteRevokedAt }]);
+      }
+      return Response.json(remoteBindings);
+    }
+    if (op === "POST/account_vault_bindings") {
+      vaultPushCount += 1;
+      const rows = data as Array<Record<string, unknown>>;
+      remoteBindings = rows;
+      return Response.json({ received: rows.length, upserted: rows.length });
+    }
+    if (op === "POST/node_profiles_prune") {
+      return Response.json({ pruned: 0 });
+    }
+    return Response.json([]);
+  }) as unknown as typeof fetch;
+
+  const tokenA = `hsn_node_${"a".repeat(64)}`;
+  const coordA = new CloudSyncCoordinator({
+    config: {
+      supabaseUrl: "https://mlsvewqfkhqfktwiaebn.supabase.co",
+      supabaseAnonKey: "sb_publishable_demo_key_12345",
+      nodeId: "node-v1",
+      environment: "qa",
+    },
+    accessToken: tokenA,
+    store,
+    browser,
+    homeDir,
+    daemonVersion: "0.1.0",
+    fetchImpl: mockFetch,
+  });
+
+  // Cycle 1: authoritative empty pull -> pushes local binding once.
+  const c1 = await coordA.syncOnce();
+  expect(c1.synced).toBe(true);
+  expect(vaultPushCount).toBe(1);
+
+  // Cycle 2: remote returns active binding -> unchanged local export SKIPS POST (change-only).
+  const c2 = await coordA.syncOnce();
+  expect(c2.synced).toBe(true);
+  expect(vaultPushCount).toBe(1);
+  expect(readSyncedAccountVaultCache(homeDir).bindings).toHaveLength(1);
+
+  // Cycle 3: transient pull failure preserves existing cache and does NOT push.
+  pullFail = true;
+  const c3 = await coordA.syncOnce();
+  expect(c3.synced).toBe(true);
+  expect(c3.error).toContain("503");
+  expect(readSyncedAccountVaultCache(homeDir).bindings).toHaveLength(1);
+  expect(vaultPushCount).toBe(1);
+
+  // Cycle 4: cloud revokes binding via tombstone -> cache cleared & binding recorded in revokedIds; NEVER republished!
+  pullFail = false;
+  remoteRevokedAt = "2026-12-23T12:00:00.000Z";
+  const c4 = await coordA.syncOnce();
+  expect(c4.synced).toBe(true);
+  const cacheAfterRevoke = readSyncedAccountVaultCache(homeDir);
+  expect(cacheAfterRevoke.bindings).toEqual([]);
+  expect(cacheAfterRevoke.revokedIds).toContain(binding.id);
+  expect(vaultPushCount).toBe(1);
+
+  // Cycle 5: even when cloud returns authoritative empty (no tombstone), revoked binding is NOT republished.
+  remoteRevokedAt = null;
+  remoteBindings = [];
+  await coordA.syncOnce();
+  expect(vaultPushCount).toBe(1);
+  expect(readSyncedAccountVaultCache(homeDir).bindings).toEqual([]);
+  expect(readSyncedAccountVaultCache(homeDir).revokedIds).toContain(binding.id);
+  expect(vaultPullCount).toBeGreaterThanOrEqual(5);
+
+  // Account switch (different token) invalidates stale cache identity hash immediately.
+  const tokenB = `hsn_node_${"c".repeat(64)}`;
+  const coordB = new CloudSyncCoordinator({
+    config: {
+      supabaseUrl: "https://mlsvewqfkhqfktwiaebn.supabase.co",
+      supabaseAnonKey: "sb_publishable_demo_key_12345",
+      nodeId: "node-v1",
+      environment: "qa",
+    },
+    accessToken: tokenB,
+    store,
+    browser,
+    homeDir,
+    daemonVersion: "0.1.0",
+    fetchImpl: mockFetch,
+  });
+  await coordB.syncOnce();
+  const cacheB = readSyncedAccountVaultCache(homeDir);
+  expect(cacheB.pairingIdentityHash).not.toBe(cacheAfterRevoke.pairingIdentityHash);
+  expect(cacheB.revokedIds).toEqual([]);
+});
+
+test("surfaces failed profile prune, retries with incremented snapshot_seq, and parallelizes control-plane pulls (HH-68 / Opt #3)", async () => {
+  const store = new FakeStateStore();
+  const browser = new FakeBrowserRuntime(store, new FakePolicyEvaluator(store));
+  let failPrune = true;
+  const pruneSeqs: number[] = [];
+  let inFlightPulls = 0;
+  let maxConcurrentPulls = 0;
+
+  const mockFetch = (async (_url: string, init: RequestInit) => {
+    const { p_operation: op, p_data: data } = JSON.parse(String(init.body)) as {
+      p_operation?: string;
+      p_data?: Record<string, unknown>;
+    };
+    if (op === "GET/operator_accounts") {
+      return Response.json([{ nodes_paused: false, profile_sync_prune: true }]);
+    }
+    if (
+      op === "GET/approval_requests" ||
+      op === "GET/node_policies" ||
+      op === "GET/policy_change_requests" ||
+      op === "GET/setting_change_requests" ||
+      op === "GET/node_profiles" ||
+      op === "GET/node_clients" ||
+      op === "GET/policy_cascade_rules"
+    ) {
+      inFlightPulls += 1;
+      maxConcurrentPulls = Math.max(maxConcurrentPulls, inFlightPulls);
+      await Bun.sleep(20);
+      inFlightPulls -= 1;
+      return Response.json([]);
+    }
+    if (op === "PATCH/nodes") {
+      return Response.json([{ id: "node-prune-1", status: "online" }]);
+    }
+    if (op === "POST/node_profiles_prune") {
+      pruneSeqs.push(Number(data?.snapshot_seq));
+      if (failPrune) return new Response("prune error", { status: 500 });
+      return Response.json({ pruned: 1 });
+    }
+    return Response.json([]);
+  }) as unknown as typeof fetch;
+
+  const coord = new CloudSyncCoordinator({
+    config: {
+      supabaseUrl: "https://mlsvewqfkhqfktwiaebn.supabase.co",
+      supabaseAnonKey: "sb_publishable_demo_key_12345",
+      nodeId: "node-prune-1",
+      environment: "qa",
+    },
+    accessToken: `hsn_node_${"f".repeat(64)}`,
+    store,
+    browser,
+    daemonVersion: "0.1.0",
+    fetchImpl: mockFetch,
+  });
+
+  const cycle1 = await coord.syncOnce();
+  expect(cycle1.synced).toBe(true);
+  expect(cycle1.error).toContain("500");
+  expect(coord.getStatus().pendingProfilePrune).toBe(true);
+  expect(coord.getStatus().lastPruneError).toContain("500");
+  expect(maxConcurrentPulls).toBeGreaterThanOrEqual(2);
+
+  failPrune = false;
+  const cycle2 = await coord.syncOnce();
+  expect(cycle2.synced).toBe(true);
+  expect(cycle2.error).toBeNull();
+  expect(coord.getStatus().pendingProfilePrune).toBe(false);
+  expect(coord.getStatus().lastPruneError).toBeNull();
+  expect(pruneSeqs).toEqual([1, 2]);
+});
+
+test("background heartbeats skip re-uploading identical metadata within 60s and refresh on change, expiry, or explicit syncOnce", async () => {
+  const store = new FakeStateStore();
+  const browser = new FakeBrowserRuntime(store, new FakePolicyEvaluator(store));
+  store.createProfile({ id: "work-main", name: "Work Main", userDataDir: "/tmp/work-main" });
+
+  let nowMs = 1_700_000_000_000;
+  let snapshotUploads = 0;
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/rest/v1/nodes" && init?.method === "PATCH") {
+      snapshotUploads += 1;
+      return Response.json([{ id: "node-dedup", status: "online" }]);
+    }
+    return Response.json([]);
+  }) as unknown as typeof fetch;
+
+  const coord = new CloudSyncCoordinator({
+    config: {
+      supabaseUrl: "https://demo.supabase.co",
+      supabaseAnonKey: "sb_publishable_demo_key_12345",
+      nodeId: "node-dedup",
+      environment: "development",
+    },
+    accessToken: "operator-jwt-token-1234567890",
+    store,
+    browser,
+    daemonVersion: "0.1.0",
+    fetchImpl: mockFetch,
+    now: () => nowMs,
+  });
+
+  // First explicit push always uploads.
+  const first = await coord.syncOnce();
+  expect(first.synced).toBe(true);
+  expect(first.skipped).toBe(false);
+  expect(snapshotUploads).toBe(1);
+
+  // Unchanged background heartbeat 10s later skips metadata upload.
+  nowMs += 10_000;
+  const skipped = await coord.syncOnce({ background: true });
+  expect(skipped.skipped).toBe(true);
+  expect(snapshotUploads).toBe(1);
+
+  // Explicit syncOnce() always pushes immediately even when nothing changed.
+  nowMs += 1_000;
+  const forced = await coord.syncOnce();
+  expect(forced.skipped).toBe(false);
+  expect(snapshotUploads).toBe(2);
+
+  // Background heartbeat after a local change pushes immediately.
+  store.createProfile({ id: "personal", name: "Personal", userDataDir: "/tmp/personal" });
+  nowMs += 5_000;
+  const changed = await coord.syncOnce({ background: true });
+  expect(changed.skipped).toBe(false);
+  expect(snapshotUploads).toBe(3);
+
+  // Background heartbeat after 60s refreshes even with no local change.
+  nowMs += 60_001;
+  const refreshed = await coord.syncOnce({ background: true });
+  expect(refreshed.skipped).toBe(false);
+  expect(snapshotUploads).toBe(4);
+});
+
+test("keeps node presence fresh past 45s with lightweight heartbeats while skipping heavy metadata uploads", async () => {
+  const store = new FakeStateStore();
+  const browser = new FakeBrowserRuntime(store, new FakePolicyEvaluator(store));
+  store.createProfile({ id: "work", name: "Work", userDataDir: "/tmp/work" });
+
+  let nowMs = 1_700_000_000_000;
+  let lastSeenAt = "";
+  let heartbeatCount = 0;
+  let profileUploads = 0;
+  let policyUploads = 0;
+
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const method = (init?.method ?? "GET").toUpperCase();
+    if (url.pathname === "/rest/v1/nodes" && method === "PATCH") {
+      heartbeatCount += 1;
+      const body = JSON.parse(String(init?.body ?? "{}")) as { last_seen_at?: string };
+      lastSeenAt = body.last_seen_at ?? "";
+      return Response.json([{ id: "node-hb", status: "online" }]);
+    }
+    if (url.pathname === "/rest/v1/node_profiles" && method === "POST") {
+      profileUploads += 1;
+      return new Response(null, { status: 201 });
+    }
+    if (url.pathname === "/rest/v1/node_policies" && method === "POST") {
+      policyUploads += 1;
+      return new Response(null, { status: 201 });
+    }
+    return Response.json([]);
+  }) as unknown as typeof fetch;
+
+  const coord = new CloudSyncCoordinator({
+    config: {
+      supabaseUrl: "https://demo.supabase.co",
+      supabaseAnonKey: "sb_publishable_demo_key_12345",
+      nodeId: "node-hb",
+      environment: "development",
+    },
+    accessToken: "operator-jwt-token-1234567890",
+    store,
+    browser,
+    daemonVersion: "0.1.0",
+    fetchImpl: mockFetch,
+    now: () => nowMs,
+  });
+
+  // Initial sync uploads full metadata and records last_seen_at.
+  await coord.syncOnce();
+  expect(heartbeatCount).toBe(1);
+  expect(profileUploads).toBe(1);
+
+  // +15s: skipped completely (under 20s heartbeat refresh interval).
+  nowMs += 15_000;
+  const s1 = await coord.syncOnce({ background: true });
+  expect(s1.skipped).toBe(true);
+  expect(heartbeatCount).toBe(1);
+  expect(profileUploads).toBe(1);
+
+  // +25s total: lightweight heartbeat sent, NO profile/policy re-upload.
+  nowMs += 10_000;
+  const s2 = await coord.syncOnce({ background: true });
+  expect(s2.skipped).toBe(true);
+  expect(heartbeatCount).toBe(2);
+  expect(profileUploads).toBe(1);
+  expect(policyUploads).toBe(0);
+  expect(nowMs - Date.parse(lastSeenAt)).toBe(0);
+
+  // +50s total (past Portal's 45s presence window): heartbeat refreshed again, still no profile upload.
+  nowMs += 25_000;
+  const s3 = await coord.syncOnce({ background: true });
+  expect(s3.skipped).toBe(true);
+  expect(heartbeatCount).toBe(3);
+  expect(profileUploads).toBe(1);
+  expect(policyUploads).toBe(0);
+  expect(nowMs - Date.parse(lastSeenAt)).toBeLessThan(45_000);
+});
+
+test("seeds profileSnapshotSeq from operator_accounts and converges after stale prune response", async () => {
+  const store = new FakeStateStore();
+  const browser = new FakeBrowserRuntime(store, new FakePolicyEvaluator(store));
+  store.createProfile({ id: "active", name: "Active", userDataDir: "/tmp/active" });
+
+  let serverSeq = 50;
+  let forceStaleOnce = true;
+  const receivedPruneSeqs: number[] = [];
+
+  const mockFetch = (async (_url: string, init: RequestInit) => {
+    const { p_operation: op, p_data: data } = JSON.parse(String(init.body)) as {
+      p_operation?: string;
+      p_data?: Record<string, unknown>;
+    };
+    if (op === "GET/operator_accounts") {
+      return Response.json([
+        {
+          nodes_paused: false,
+          profile_sync_prune: true,
+          profile_sync_seq: serverSeq,
+        },
+      ]);
+    }
+    if (op === "PATCH/nodes") {
+      return Response.json([{ id: "node-stale-seq", status: "online" }]);
+    }
+    if (op === "POST/node_profiles_prune") {
+      const seq = Number(data?.snapshot_seq);
+      receivedPruneSeqs.push(seq);
+      if (forceStaleOnce) {
+        forceStaleOnce = false;
+        serverSeq = 80;
+        return Response.json({ pruned: 0, stale: true, profile_sync_seq: 80 });
+      }
+      if (seq < serverSeq) {
+        return Response.json({ pruned: 0, stale: true, profile_sync_seq: serverSeq });
+      }
+      serverSeq = seq;
+      return Response.json({ pruned: 1, profile_sync_seq: serverSeq });
+    }
+    return Response.json([]);
+  }) as unknown as typeof fetch;
+
+  const coord = new CloudSyncCoordinator({
+    config: {
+      supabaseUrl: "https://mlsvewqfkhqfktwiaebn.supabase.co",
+      supabaseAnonKey: "sb_publishable_demo_key_12345",
+      nodeId: "node-stale-seq",
+      environment: "qa",
+    },
+    accessToken: `hsn_node_${"4".repeat(64)}`,
+    store,
+    browser,
+    daemonVersion: "0.1.0",
+    fetchImpl: mockFetch,
+  });
+
+  // Cycle 1 seeds seq=50, sends 51, gets stale with profile_sync_seq=80 -> advances and keeps pendingProfilePrune.
+  const c1 = await coord.syncOnce();
+  expect(c1.synced).toBe(true);
+  expect(c1.error).toContain("stale");
+  expect(coord.getStatus().pendingProfilePrune).toBe(true);
+  expect(receivedPruneSeqs).toEqual([51]);
+
+  // Cycle 2 retries with seq > 80 and converges cleanly.
+  const c2 = await coord.syncOnce({ background: true });
+  expect(c2.synced).toBe(true);
+  expect(c2.error).toBeNull();
+  expect(coord.getStatus().pendingProfilePrune).toBe(false);
+  expect(receivedPruneSeqs[1]).toBeGreaterThan(80);
+});
+
+test("vault v2 upgrade fences prior legacy revocations and revokes superseded wildcard bindings; v1 skips v2 tombstone assumptions", async () => {
+  const homeDir = createTempHome();
+  const {
+    computeLegacyVaultBindingId,
+    readLocalVaultBindingsForCloudSync,
+    readSyncedAccountVaultCache,
+  } = await import("../../../src/browser/vault/setup");
+
+  fs.writeFileSync(
+    path.join(homeDir, "credential-providers.json"),
+    JSON.stringify({
+      providers: {
+        infisical: {
+          kind: "cli",
+          executable: process.execPath,
+          args: ["-e", "console.log('ok')"],
+          checks: [],
+          valuePath: [],
+        },
+      },
+      providerOrder: ["infisical"],
+      logins: [
+        {
+          profile: "work",
+          flow: "heuristic",
+          origin: "https://upgrade.example.com",
+          username: "alice@example.com",
+          passwordKey: "UPGRADE_PASS",
+        },
+        {
+          profile: "work",
+          flow: "heuristic",
+          origin: "https://revoked-legacy.example.com",
+          username: "bob@example.com",
+          passwordKey: "OLD_REVOKED_PASS",
+        },
+      ],
+    })
+  );
+
+  const exported = readLocalVaultBindingsForCloudSync(homeDir);
+  const upgraded = exported.find((b) => b.origin === "https://upgrade.example.com")!;
+  const revokedBeforeUpgrade = exported.find((b) => b.origin === "https://revoked-legacy.example.com")!;
+  const upgradeLegacyId = computeLegacyVaultBindingId(upgraded)!;
+  const revokedLegacyId = computeLegacyVaultBindingId(revokedBeforeUpgrade)!;
+  expect(upgradeLegacyId).not.toBe(upgraded.id);
+  expect(revokedLegacyId).not.toBe(revokedBeforeUpgrade.id);
+
+  const store = new FakeStateStore();
+  const browser = new FakeBrowserRuntime(store, new FakePolicyEvaluator(store));
+  const pushedBatches: Array<Array<Record<string, unknown>>> = [];
+  const revokedBatches: string[][] = [];
+  const callOrder: string[] = [];
+  let v2Flag = true;
+  let remoteRows: Array<Record<string, unknown>> = [
+    { ...upgraded, id: upgradeLegacyId, profile_scope: "*" },
+    { ...revokedBeforeUpgrade, id: revokedLegacyId, profile_scope: "*", revoked_at: "2026-12-23T00:00:00.000Z" },
+  ];
+
+  const mockFetch = (async (_url: string, init: RequestInit) => {
+    const { p_operation: op, p_data: data } = JSON.parse(String(init.body)) as {
+      p_operation?: string;
+      p_data?: unknown;
+    };
+    callOrder.push(op ?? "");
+    if (op === "GET/operator_accounts") {
+      return Response.json([
+        {
+          nodes_paused: false,
+          account_vault_bindings: true,
+          account_vault_bindings_v2: v2Flag,
+          profile_sync_prune: true,
+        },
+      ]);
+    }
+    if (op === "PATCH/nodes") return Response.json([{ id: "node-v2", status: "online" }]);
+    if (op === "GET/account_vault_bindings") return Response.json(remoteRows);
+    if (op === "POST/account_vault_bindings") {
+      const rows = data as Array<Record<string, unknown>>;
+      pushedBatches.push(rows);
+      remoteRows = [...remoteRows, ...rows];
+      return Response.json({ received: rows.length, upserted: rows.length });
+    }
+    if (op === "POST/account_vault_bindings_revoke") {
+      const ids = (data as { ids: string[] }).ids;
+      revokedBatches.push(ids);
+      remoteRows = remoteRows.map((r) =>
+        ids.includes(String(r.id)) ? { ...r, revoked_at: "2026-12-23T12:00:00.000Z" } : r
+      );
+      return Response.json({ revoked: ids.length });
+    }
+    if (op === "POST/node_profiles_prune") return Response.json({ pruned: 0 });
+    return Response.json([]);
+  }) as unknown as typeof fetch;
+
+  const coord = new CloudSyncCoordinator({
+    config: {
+      supabaseUrl: "https://mlsvewqfkhqfktwiaebn.supabase.co",
+      supabaseAnonKey: "sb_publishable_demo_key_12345",
+      nodeId: "node-v2",
+      environment: "qa",
+    },
+    accessToken: `hsn_node_${"5".repeat(64)}`,
+    store,
+    browser,
+    homeDir,
+    daemonVersion: "0.1.0",
+    fetchImpl: mockFetch,
+  });
+
+  // Cycle 1 (v2): pushes ONLY the upgraded scoped binding (never the legacy-revoked one),
+  // and revokes the superseded legacy wildcard row AFTER pushing the new scoped row.
+  const c1 = await coord.syncOnce();
+  expect(c1.synced).toBe(true);
+  expect(c1.error).toBeNull();
+  expect(pushedBatches).toHaveLength(1);
+  expect(pushedBatches[0]!.map((r) => r.id)).toEqual([upgraded.id]);
+  expect(revokedBatches).toEqual([[upgradeLegacyId]]);
+  expect(callOrder.indexOf("POST/account_vault_bindings")).toBeLessThan(
+    callOrder.indexOf("POST/account_vault_bindings_revoke")
+  );
+  const cacheAfter1 = readSyncedAccountVaultCache(homeDir);
+  expect(cacheAfter1.revokedIds).toContain(revokedLegacyId);
+  expect(cacheAfter1.revokedIds).toContain(revokedBeforeUpgrade.id);
+  expect(cacheAfter1.revokedIds).toContain(upgradeLegacyId);
+  expect(cacheAfter1.bindings.some((b) => b.id === upgradeLegacyId)).toBe(false);
+
+  // Cycle 2 (v2): upgraded scoped binding stays active on cloud and is NOT suppressed by its revoked legacyId!
+  const c2 = await coord.syncOnce();
+  expect(c2.synced).toBe(true);
+  const cacheAfter2 = readSyncedAccountVaultCache(homeDir);
+  expect(cacheAfter2.bindings.map((b) => b.id)).toEqual([upgraded.id]);
+  expect(pushedBatches).toHaveLength(1);
+
+  // Legacy v1 server: does NOT infer missing-row tombstones when a row disappears without revoked_at.
+  v2Flag = false;
+  remoteRows = [];
+  await coord.syncOnce();
+  const cacheAfterV1 = readSyncedAccountVaultCache(homeDir);
+  expect(cacheAfterV1.revokedIds).not.toContain(upgraded.id);
 });

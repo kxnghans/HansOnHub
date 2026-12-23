@@ -17,7 +17,6 @@ import {
 } from "../contracts";
 import { discoverInstalledBrowsers } from "./discovery";
 
-const CDP_HOST = "127.0.0.1";
 const DEFAULT_LOCK_TTL_MS = 60_000;
 const DEFAULT_LOCK_TIMEOUT_MS = 10_000;
 const DEFAULT_LOCK_POLL_MS = 50;
@@ -1013,6 +1012,3 @@ export async function transitionProfileMode(params: {
     },
   );
 }
-
-/** Keep exported constant synced with CDP loopback host for diagnostics. */
-export const SUPERVISOR_CDP_HOST = CDP_HOST;

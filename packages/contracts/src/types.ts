@@ -53,7 +53,8 @@ export type InteractActionType =
   | "scroll"
   | "dialog"
   | "upload_file"
-  | "capture_download";
+  | "capture_download"
+  | "cleanup_staged_file";
 
 export type NetworkResourceType =
   | "document"
@@ -78,6 +79,10 @@ export interface LocalProfileChoice {
   userDataDir?: string;
   profileDirectory?: string;
   cdpUrl?: string;
+  browserKind?: BrowserKind;
+  attachMode?: "devtools_active_port" | "cdp_url" | "profile_directory";
+  remoteDebuggingActive?: boolean;
+  inspectUrl?: string;
 }
 
 export interface ProfileRecord {
@@ -291,6 +296,8 @@ export interface ReadPageResult extends Partial<ReadPageAuthAdvisory> {
   takeoverHandoffId?: string;
   challengeDetected?: boolean;
   activeChallenge?: ActiveChallengeHint;
+  humanActive?: boolean;
+  humanIdleInMs?: number;
   refs?: Array<{ref:string; role:string; name:string}>;
   blockedResourceTypes?: NetworkResourceType[];
   classification?: "blocked_companion" | "sign_in_wall" | "empty_dom" | "unavailable" | "ready";
@@ -329,6 +336,9 @@ export interface SessionStatusResult {
   activeOrigin: string | null;
   status: SessionHealthStatus;
   operatorMessage: string;
+  challengeDetected?: boolean;
+  humanActive?: boolean;
+  humanIdleInMs?: number;
 }
 
 export interface ScrollReceipt {
@@ -345,6 +355,12 @@ export interface UploadReceipt {
     stagingRelativePath: string;
     bytes: number;
   }>;
+  /** Total number of files bound to the upload target (may exceed `files.length` when bounded). */
+  totalFiles?: number;
+  /** Combined byte count across all uploaded files. */
+  totalBytes?: number;
+  /** True when receipt file entries or paths were truncated to stay within the compact MCP payload ceiling. */
+  truncated?: boolean;
   method: "input_files" | "file_chooser";
 }
 
@@ -387,6 +403,11 @@ export interface InteractResult {
   dialogReceipt?: DialogReceipt;
   scrollReceipt?: ScrollReceipt;
   uploadReceipt?: UploadReceipt;
+  cleanupReceipt?: {
+    removed: boolean;
+    stagingRelativePath: string;
+    freedBytes: number;
+  };
   openPopups?: PopupTabSummary[];
 }
 

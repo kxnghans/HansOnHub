@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { z } from "zod";
@@ -11,6 +11,7 @@ import {
   infisicalScopeSchema,
   isInfisicalProvider,
   name,
+  profileScope,
   SAFE_VAULT_KEY_NAME,
   type DetectedVaultProvider,
 } from "./schemas-and-presets";
@@ -214,7 +215,7 @@ export async function bindScopedInfisicalKey(
   if (!origin.startsWith("https://") || origin.includes("*") || (input.origin !== origin && input.origin !== origin + "/")) {
     throw new HansonError("VALIDATION_ERROR", "Use the exact HTTPS origin (no path, credentials, or wildcard).");
   }
-  if (!name.safeParse(input.profileId).success || !name.safeParse(input.vault).success ||
+  if (!profileScope.safeParse(input.profileId).success || !name.safeParse(input.vault).success ||
       !SAFE_VAULT_KEY_NAME.test(input.key) || input.key.startsWith("-")) {
     throw new HansonError("VALIDATION_ERROR", "Select an existing vault key name and profile.");
   }
@@ -400,8 +401,8 @@ export async function bindVaultEntryForCli(
     return { ...res, vault: vaultName, kind, origin };
   }
 
-  if (!name.safeParse(input.profileId).success || !input.key.trim() || input.key.startsWith("-")) {
-    throw new HansonError("VALIDATION_ERROR", "Provide a valid profile ID and non-empty vault key.");
+  if (!profileScope.safeParse(input.profileId).success || !input.key.trim() || input.key.startsWith("-")) {
+    throw new HansonError("VALIDATION_ERROR", "Provide a valid profile ID (or *) and non-empty vault key.");
   }
   const username = input.username?.trim();
   const label = input.label?.trim();
@@ -473,5 +474,349 @@ export async function bindVaultEntryForCli(
     try { rmSync(temp, { force: true }); } catch { /* Best-effort cleanup. */ }
   }
   return { bound: true, created: true, vault: vaultName, kind, origin };
+}
+
+export interface SyncedAccountVaultBindingRecord {
+  id: string;
+  profile_scope: string;
+  origin: string;
+  kind: "login" | "secret";
+  flow: "heuristic" | "google";
+  provider_hint?: string | null;
+  username?: string | null;
+  label?: string | null;
+  secret_key: string;
+  totp_key?: string | null;
+  project_id?: string | null;
+  environment?: string | null;
+  folder?: string | null;
+  requires_confirmation?: boolean;
+  revoked_at?: string | null;
+}
+
+export interface SyncedAccountVaultCache {
+  pairingIdentityHash: string | null;
+  updatedAt: string | null;
+  revokedIds: string[];
+  bindings: SyncedAccountVaultBindingRecord[];
+}
+
+export interface WriteSyncedAccountVaultBindingsOptions {
+  pairingIdentityHash?: string | null;
+  updatedAt?: string;
+  revokedIds?: readonly string[];
+  /** When true, treat `records` as an authoritative snapshot from cloud (empty clears cache). */
+  authoritative?: boolean;
+}
+
+/**
+ * Compute the pre-v2 deterministic vault binding ID (omitting profile_scope and provider_hint)
+ * so upgraded nodes can fence prior revocations and revoke superseded wildcard cloud rows.
+ */
+export function computeLegacyVaultBindingId(entry: {
+  kind: "login" | "secret";
+  origin: string;
+  username?: string | null;
+  secret_key: string;
+  flow?: "heuristic" | "google";
+}): string | null {
+  let canonicalOrigin: string;
+  try {
+    canonicalOrigin = parseCanonicalOrigin(
+      entry.kind === "login" && entry.flow === "google"
+        ? "https://accounts.google.com"
+        : entry.origin,
+    );
+  } catch {
+    return null;
+  }
+  if (!canonicalOrigin.startsWith("https://")) return null;
+  const parts =
+    entry.kind === "login"
+      ? ["login", canonicalOrigin, (entry.username ?? "").toLowerCase(), entry.secret_key]
+      : ["secret", canonicalOrigin, entry.secret_key];
+  return `avb_${createHash("sha256").update(parts.join("\0")).digest("hex").slice(0, 20)}`;
+}
+
+/**
+ * Derive a secret-free SHA-256 hash identifying the current pairing (endpoint, nodeId, token digest).
+ * Switching accounts or nodes changes this hash and invalidates stale cached vault bindings.
+ */
+export function computeVaultPairingIdentityHash(identity: {
+  supabaseUrl?: string | null;
+  nodeId: string;
+  accessToken?: string | null;
+}): string {
+  const tokenDigest = identity.accessToken
+    ? createHash("sha256").update(identity.accessToken).digest("hex")
+    : "";
+  return createHash("sha256")
+    .update([identity.supabaseUrl ?? "", identity.nodeId, tokenDigest].join("\0"))
+    .digest("hex")
+    .slice(0, 32);
+}
+
+/**
+ * Read the local synced account vault binding cache, normalizing both the current
+ * `{ pairingIdentityHash, updatedAt, revokedIds, bindings }` envelope and legacy `{ logins, secrets }`.
+ */
+export function readSyncedAccountVaultCache(home: string): SyncedAccountVaultCache {
+  const targetPath = path.join(home, "synced-account-vault-bindings.json");
+  if (!existsSync(targetPath)) {
+    return { pairingIdentityHash: null, updatedAt: null, revokedIds: [], bindings: [] };
+  }
+  try {
+    const raw = JSON.parse(readFileSync(targetPath, "utf8")) as Record<string, unknown>;
+    const pairingIdentityHash =
+      typeof raw?.pairingIdentityHash === "string" && raw.pairingIdentityHash.length > 0
+        ? raw.pairingIdentityHash
+        : null;
+    const updatedAt =
+      typeof raw?.updatedAt === "string" && raw.updatedAt.length > 0 ? raw.updatedAt : null;
+    const revokedIds = Array.isArray(raw?.revokedIds)
+      ? raw.revokedIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+      : [];
+    const bindings: SyncedAccountVaultBindingRecord[] = [];
+    if (Array.isArray(raw?.bindings)) {
+      for (const item of raw.bindings) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as SyncedAccountVaultBindingRecord;
+        if (
+          typeof rec.id !== "string" ||
+          typeof rec.origin !== "string" ||
+          !rec.origin.startsWith("https://") ||
+          typeof rec.secret_key !== "string" ||
+          !rec.secret_key ||
+          !profileScope.safeParse(rec.profile_scope).success
+        ) {
+          continue;
+        }
+        bindings.push(rec);
+      }
+    }
+    return { pairingIdentityHash, updatedAt, revokedIds, bindings };
+  } catch {
+    return { pairingIdentityHash: null, updatedAt: null, revokedIds: [], bindings: [] };
+  }
+}
+
+/**
+ * Extract ONLY non-secret vault binding metadata from local `credential-providers.json`
+ * so paired nodes under the same HansOnHub account can share vault key mappings without
+ * ever transmitting passwords, tokens, or TOTP seeds to the cloud.
+ * Preserves explicit profile scopes and exports all rows (chunked into <=200 pages in sync.ts).
+ */
+export function readLocalVaultBindingsForCloudSync(home: string): SyncedAccountVaultBindingRecord[] {
+  const configPath = path.join(home, "credential-providers.json");
+  if (!existsSync(configPath)) return [];
+  let data: z.infer<typeof config>;
+  try {
+    data = config.parse(JSON.parse(readFileSync(configPath, "utf8")));
+  } catch {
+    return [];
+  }
+  const rows: SyncedAccountVaultBindingRecord[] = [];
+  const seen = new Set<string>();
+  const scope = data.infisicalScope;
+  const makeId = (parts: readonly (string | null | undefined)[]) =>
+    `avb_${createHash("sha256").update(parts.map((p) => p ?? "").join("\0")).digest("hex").slice(0, 20)}`;
+
+  for (const entry of data.logins) {
+    if (entry.flow === "form") continue;
+    if (!profileScope.safeParse(entry.profile).success) continue;
+    let canonicalOrigin: string;
+    try {
+      canonicalOrigin = parseCanonicalOrigin(
+        entry.flow === "google" ? "https://accounts.google.com" : entry.origin,
+      );
+    } catch {
+      continue;
+    }
+    if (!canonicalOrigin.startsWith("https://")) continue;
+    const providerHint = entry.provider ?? entry.providers?.[0] ?? data.providerOrder?.[0] ?? null;
+    const id = makeId([
+      "login",
+      entry.profile,
+      providerHint,
+      canonicalOrigin,
+      entry.username.toLowerCase(),
+      entry.passwordKey,
+    ]);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    rows.push({
+      id,
+      profile_scope: entry.profile,
+      origin: canonicalOrigin,
+      kind: "login",
+      flow: entry.flow,
+      provider_hint: providerHint,
+      username: entry.username,
+      label: entry.label ?? null,
+      secret_key: entry.passwordKey,
+      totp_key: entry.flow === "heuristic" ? (entry.totpKey ?? null) : null,
+      project_id: entry.projectId ?? scope?.projectId ?? null,
+      environment: entry.environment ?? scope?.environment ?? null,
+      folder: entry.folder ?? scope?.folder ?? null,
+      requires_confirmation: false,
+    });
+  }
+
+  for (const entry of data.secrets ?? []) {
+    if (!profileScope.safeParse(entry.profile).success) continue;
+    let canonicalOrigin: string;
+    try {
+      canonicalOrigin = parseCanonicalOrigin(entry.origin);
+    } catch {
+      continue;
+    }
+    if (!canonicalOrigin.startsWith("https://")) continue;
+    const providerHint = entry.provider ?? entry.providers?.[0] ?? data.providerOrder?.[0] ?? null;
+    const id = makeId(["secret", entry.profile, providerHint, canonicalOrigin, entry.secretKey]);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    rows.push({
+      id,
+      profile_scope: entry.profile,
+      origin: canonicalOrigin,
+      kind: "secret",
+      flow: "heuristic",
+      provider_hint: providerHint,
+      username: null,
+      label: entry.label ?? null,
+      secret_key: entry.secretKey,
+      totp_key: null,
+      project_id: entry.projectId ?? scope?.projectId ?? null,
+      environment: entry.environment ?? scope?.environment ?? null,
+      folder: entry.folder ?? scope?.folder ?? null,
+      requires_confirmation: entry.requiresConfirmation === true,
+    });
+  }
+
+  return rows;
+}
+
+/**
+ * Atomically persist non-secret account-level vault bindings pulled from HansOnHub Cloud
+ * into `synced-account-vault-bindings.json` (0600), leaving local `credential-providers.json` untouched.
+ * Binds cached entries to `pairingIdentityHash`, records monotonic `revokedIds`, and clears
+ * cached bindings when applying an authoritative empty snapshot.
+ */
+export function writeSyncedAccountVaultBindings(
+  home: string,
+  records: readonly SyncedAccountVaultBindingRecord[],
+  options: WriteSyncedAccountVaultBindingsOptions = {},
+): void {
+  const revokedSet = new Set<string>(options.revokedIds ?? []);
+  const bindings: SyncedAccountVaultBindingRecord[] = [];
+  const logins: Array<Record<string, unknown>> = [];
+  const secrets: Array<Record<string, unknown>> = [];
+
+  for (const rec of records) {
+    if (rec.revoked_at) {
+      if (rec.id) revokedSet.add(rec.id);
+      continue;
+    }
+    if (revokedSet.has(rec.id)) continue;
+    if (!rec.origin.startsWith("https://") || !rec.secret_key) continue;
+    // Fail closed: never widen an invalid or missing profile_scope to "*".
+    if (!profileScope.safeParse(rec.profile_scope).success) continue;
+    const scopeProfile = rec.profile_scope;
+    const normalized: SyncedAccountVaultBindingRecord = {
+      id: rec.id,
+      profile_scope: scopeProfile,
+      origin: rec.origin,
+      kind: rec.kind,
+      flow: rec.flow === "google" ? "google" : "heuristic",
+      provider_hint: rec.provider_hint ?? null,
+      username: rec.username ?? null,
+      label: rec.label ?? null,
+      secret_key: rec.secret_key,
+      totp_key: rec.flow !== "google" ? (rec.totp_key ?? null) : null,
+      project_id: rec.project_id ?? null,
+      environment: rec.environment ?? null,
+      folder: rec.folder ?? null,
+      requires_confirmation: rec.requires_confirmation === true,
+    };
+    if (rec.kind === "login" && rec.username) {
+      bindings.push(normalized);
+      logins.push({
+        flow: normalized.flow,
+        profile: scopeProfile,
+        ...(normalized.flow !== "google" ? { origin: rec.origin } : {}),
+        ...(rec.provider_hint && name.safeParse(rec.provider_hint).success ? { provider: rec.provider_hint } : {}),
+        username: rec.username,
+        passwordKey: rec.secret_key,
+        ...(rec.label ? { label: rec.label } : {}),
+        ...(normalized.flow !== "google" && rec.totp_key ? { totpKey: rec.totp_key } : {}),
+        ...(rec.project_id ? { projectId: rec.project_id } : {}),
+        ...(rec.environment ? { environment: rec.environment } : {}),
+        ...(rec.folder ? { folder: rec.folder } : {}),
+      });
+    } else if (rec.kind === "secret") {
+      bindings.push(normalized);
+      secrets.push({
+        profile: scopeProfile,
+        origin: rec.origin,
+        ...(rec.provider_hint && name.safeParse(rec.provider_hint).success ? { provider: rec.provider_hint } : {}),
+        secretKey: rec.secret_key,
+        ...(rec.label ? { label: rec.label } : {}),
+        ...(rec.project_id ? { projectId: rec.project_id } : {}),
+        ...(rec.environment ? { environment: rec.environment } : {}),
+        ...(rec.folder ? { folder: rec.folder } : {}),
+        ...(rec.requires_confirmation ? { requiresConfirmation: true as const } : {}),
+      });
+    }
+  }
+
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  const targetPath = path.join(home, "synced-account-vault-bindings.json");
+  const sortedRevokedIds = [...revokedSet].sort();
+  const nextPayloadObj = {
+    pairingIdentityHash: options.pairingIdentityHash ?? null,
+    updatedAt: options.updatedAt ?? null,
+    revokedIds: sortedRevokedIds,
+    bindings,
+    logins,
+    secrets,
+  };
+  const payload = `${JSON.stringify(nextPayloadObj, null, 2)}\n`;
+  if (existsSync(targetPath)) {
+    try {
+      const existingRaw = JSON.parse(readFileSync(targetPath, "utf8")) as Record<string, unknown>;
+      const sameContent =
+        (existingRaw?.pairingIdentityHash ?? null) === nextPayloadObj.pairingIdentityHash &&
+        JSON.stringify(existingRaw?.revokedIds ?? []) === JSON.stringify(sortedRevokedIds) &&
+        JSON.stringify(existingRaw?.bindings ?? []) === JSON.stringify(bindings) &&
+        JSON.stringify(existingRaw?.logins ?? []) === JSON.stringify(logins) &&
+        JSON.stringify(existingRaw?.secrets ?? []) === JSON.stringify(secrets);
+      if (sameContent) return;
+    } catch {
+      // Rewrite if unreadable.
+    }
+  }
+  const temp = path.join(home, `.synced-vault-bindings-${randomUUID()}.tmp`);
+  try {
+    writeFileSync(temp, payload, { flag: "wx", mode: 0o600 });
+    renameSync(temp, targetPath);
+  } finally {
+    try { rmSync(temp, { force: true }); } catch { /* Best-effort cleanup. */ }
+  }
+}
+
+/**
+ * Clear synced account vault bindings on disk (e.g., when switching accounts or nodes),
+ * optionally keeping the new `pairingIdentityHash` and fresh `revokedIds`.
+ */
+export function clearSyncedAccountVaultBindings(
+  home: string,
+  options: { pairingIdentityHash?: string | null; updatedAt?: string; revokedIds?: readonly string[] } = {},
+): void {
+  writeSyncedAccountVaultBindings(home, [], {
+    pairingIdentityHash: options.pairingIdentityHash ?? null,
+    updatedAt: options.updatedAt,
+    revokedIds: options.revokedIds ?? [],
+    authoritative: true,
+  });
 }
 

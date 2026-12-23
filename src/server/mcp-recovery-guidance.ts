@@ -19,11 +19,36 @@ export function verifiedVaultProviders(summaries: readonly DetectedVaultSummary[
   ];
 }
 
-export function authReadSteps(hint: VaultHint, canLookUp: boolean, canSubmitOtp: boolean, canTakeOver: boolean): string[] {
+const HEADLESS_HOSTILE_IDP_ORIGINS = new Set([
+  "https://accounts.google.com",
+  "https://appleid.apple.com",
+  "https://idmsa.apple.com",
+]);
+
+export function authReadSteps(
+  hint: VaultHint,
+  canLookUp: boolean,
+  canSubmitOtp: boolean,
+  canTakeOver: boolean,
+  context?: { origin?: string; headless?: boolean | null },
+): string[] {
+  const isHeadlessHostileIdp =
+    typeof context?.origin === "string" &&
+    HEADLESS_HOSTILE_IDP_ORIGINS.has(context.origin.toLowerCase());
+  const needsHeadedIdp = context?.headless === true && isHeadlessHostileIdp;
+
+  const firstStep = canLookUp
+    ? needsHeadedIdp
+      ? "This IdP often blocks headless sign-in: switch to visible mode with restart_profile(mode: 'headed') if sole holder, then check list_vault_accounts and call sign_in."
+      : hint.hasBoundLogin
+        ? "Check this origin with list_vault_accounts, then use sign_in for the approved login."
+        : isHeadlessHostileIdp
+          ? "Check list_vault_accounts on this IdP origin and call sign_in with an approved login (or bind one via hansonhub vault bind)."
+          : "Check list_vault_accounts on this origin (or click a federated SSO button like Continue with Google first to land on the IdP origin, then call list_vault_accounts and sign_in there)."
+    : null;
+
   return [
-    ...(canLookUp ? [hint.hasBoundLogin
-      ? "Check this origin with list_vault_accounts, then use sign_in for the approved login."
-      : "Check this origin with list_vault_accounts; use sign_in for a matching login or insert_secret only with explicit destination approval."] : []),
+    ...(firstStep ? [firstStep] : []),
     canSubmitOtp
       ? "For an active OTP challenge use the operator's Portal card or submit_otp with an authorized encrypted response; use the Portal for in-page QR or push."
       : "If an in-page challenge appears, let the operator respond through the Portal.",
@@ -45,6 +70,35 @@ export function authOutcomeGuidance(
   if (outcome.status === "captcha_required") {
     return { recommended_next_steps: ["Hand the verification back to the operator via takeover_url."] };
   }
+  if (outcome.status === "consent_required") {
+    return {
+      recommended_next_steps: [
+        "Operator 1-tap confirmation is pending in Portal Notifications for challenge_id. Ask the operator to approve it, then retry once with challenge_id.",
+        takeover,
+      ],
+    };
+  }
+  if (outcome.status === "vault_locked") {
+    return {
+      recommended_next_steps: [
+        "The local vault is locked on the host machine. Ask the operator to unlock it, or use takeover_url to sign in directly.",
+      ],
+    };
+  }
+  if (outcome.status === "multi_account") {
+    return {
+      recommended_next_steps: [
+        "Multiple origin-bound logins match this origin. Ask the operator in chat which account_handle to use, then call sign_in with that handle.",
+      ],
+    };
+  }
+  if (outcome.status === "secret_selection_required") {
+    return {
+      recommended_next_steps: [
+        "Multiple vault secrets match this origin. Ask the operator in chat which secret_handle to use, then call insert_secret with that handle.",
+      ],
+    };
+  }
   if (outcome.status === "otp_required") {
     return { ...(options.length ? { available_auth_options: options } : {}), recommended_next_steps: [
       canSubmitOtp
@@ -59,21 +113,37 @@ export function authOutcomeGuidance(
       : [takeover] };
   }
   if (options.length && (outcome.status === "blocked" || outcome.status === "passkey_required")) {
+    const hasPasswordPath = options.some(
+      (opt) => opt === "try_another_way" || opt === "try_signing_in_another_way" || opt === "use_password",
+    );
     return {
       available_auth_options: options,
-      recommended_next_steps: [
-        "Use read_page to confirm the available choices. Ask the operator to choose an alternative; never request verification codes in chat.",
-        "For a user-approved password option, follow the normal interact and sign_in policies.",
-        takeover,
-      ],
+      recommended_next_steps: hasPasswordPath
+        ? [
+            "Agents cannot complete OS/device passkeys directly. Use read_page and interact to choose 'Try another way' -> 'Use password', then call sign_in so the bound vault password and any 2FA flow run automatically.",
+            "If no password option is available or the operator prefers another method, ask them to choose or finish via takeover_url; never request codes in chat.",
+            takeover,
+          ]
+        : [
+            "Use read_page to confirm the available choices. Ask the operator to choose an alternative; never request verification codes in chat.",
+            "For a user-approved password option, follow the normal interact and sign_in policies.",
+            takeover,
+          ],
     };
   }
   if (outcome.status === "blocked" && outcome.headless_rejected) {
     return {
       ...(options.length ? { available_auth_options: options } : {}),
       recommended_next_steps: [
-        "This site rejected headless mode. If you are the sole holder and Hub Controls allow it, switch the profile to visible mode with restart_profile and retry sign_in.",
+        "This site rejected headless mode. If you are the sole holder and Hub Controls allow it, switch the profile to visible mode with restart_profile(mode: 'headed') and retry sign_in.",
         takeover,
+      ],
+    };
+  }
+  if (outcome.status === "blocked" && outcome.error_code) {
+    return {
+      recommended_next_steps: [
+        "Do not retry in a loop. Report the exact error_code and vault binding hint to the operator, or fall back to takeover_url.",
       ],
     };
   }
@@ -107,8 +177,117 @@ export function activeChallengeSteps(
   ];
 }
 
-export function frictionSteps(code: string): string[] | undefined {
+export function fileTransferSteps(params: {
+  stage: "page_cue" | "capture_started" | "capture_completed" | "upload_completed";
+  destinationsConfigured: boolean;
+  supportsTakeover: boolean;
+  delivery?: { provider: string; verified: "local" | "remote" };
+}): string[] {
+  const fallback = params.destinationsConfigured
+    ? "If browser upload fails, retry capture_download with a configured destination or hand off via Take Over last."
+    : params.supportsTakeover
+      ? "If browser upload fails, hand off via Take Over last."
+      : "If browser upload fails, ask the operator to finish locally.";
+
+  switch (params.stage) {
+    case "page_cue":
+      return [
+        "Keep files on the node (up to 5 GiB auto-allow; larger triggers Portal approval): use interact(type: 'capture_download', async: true) -> read_staged_file(downloadId) -> interact(type: 'upload_file', stagingPath). Verify destination size, then call cleanup_staged_file on multi-file transfers.",
+        fallback,
+      ];
+    case "capture_started":
+      return [
+        "Poll read_staged_file(profileId, downloadId) until completed, then pass downloadReceipt.stagingRelativePath to interact(type: 'upload_file') — do not read large binaries as base64 chunks.",
+      ];
+    case "capture_completed":
+      if (params.delivery?.verified === "remote") {
+        return [
+          `Verified remote delivery to ${params.delivery.provider} completed (checksum matched). No browser upload needed.`,
+        ];
+      }
+      if (params.delivery?.verified === "local") {
+        return [
+          `Verified local handoff to synced ${params.delivery.provider} folder completed (checksum matched). Report as a local handoff (cloud sync finishes via the host app); no browser upload needed.`,
+        ];
+      }
+      return [
+        "Pass downloadReceipt.stagingRelativePath directly to interact(type: 'upload_file') on the destination site, then verify the destination confirms the full size.",
+        fallback,
+      ];
+    case "upload_completed":
+      return [
+        "Verify upload completion and size with read_page (or interact(type: 'wait')) before reporting success, then call interact(type: 'cleanup_staged_file', stagingPath) during multi-file folder transfers.",
+      ];
+  }
+}
+
+export function frictionSteps(code: string, reasonCode?: string | null): string[] | undefined {
+  if (reasonCode === "DELIVERY_UNCONFIRMED") {
+    return [
+      "Destination delivery outcome is unconfirmed. Do not retry automatically; inspect the destination first to avoid duplicate files.",
+    ];
+  }
+  if (reasonCode === "LARGE_FILE_APPROVAL_REQUIRED") {
+    return [
+      "Transfer exceeds the auto-allow threshold (5 GiB default); a one-time approval was sent to Portal Notifications.",
+      "Share portalUrl so the operator can tap Approve, then retry the exact interact call once with approvalId (and maxBytes set to requestedMaxBytes for downloads) — or ask them to raise/unlimit maxStagingFileBytes.",
+    ];
+  }
+  if (reasonCode === "UNOWNED_TAB_CONFIRMATION_REQUIRED") {
+    return [
+      "Ask the user in chat to confirm closing this idle unowned tab, then retry manage_tabs(action: 'close', tabId, confirmUnowned: true).",
+    ];
+  }
+  if (reasonCode === "DOWNLOAD_TOO_LARGE" || reasonCode === "STAGING_FILE_TOO_LARGE") {
+    return [
+      "File exceeds the auto-allow threshold. Retry with explicit maxBytes to request a one-time Portal Notification approval, or ask the operator to raise/unlimit maxStagingFileBytes. Do not stream large binaries via base64.",
+    ];
+  }
+  if (reasonCode === "INSUFFICIENT_DISK_SPACE") {
+    return [
+      "Free disk space on the node is below the staging reserve. Clean up verified staged files with cleanup_staged_file or free disk space on the host before retrying.",
+    ];
+  }
+  if (reasonCode === "DOWNLOAD_STALLED" || reasonCode === "DOWNLOAD_TIMEOUT") {
+    return [
+      "Download stalled or timed out on the node. Check the source page with read_page to confirm the session is still signed in before retrying once with async: true.",
+    ];
+  }
   switch (code) {
+    case "APPROVAL_REQUIRED":
+      return [
+        "Approval request sent to Portal Notifications. Share portalUrl with the operator, wait for approval, then retry this exact call once with approvalId.",
+      ];
+    case "APPROVAL_INVALID":
+      return [
+        "Approval is invalid, expired, mismatched, or already consumed. Re-run the exact call without approvalId to issue a fresh Portal Notification approval.",
+      ];
+    case "HUMAN_ACTIVE":
+      return [
+        "The operator is actively interacting with this browser tab. Wait briefly until they finish, call read_page to inspect the updated page state, and then continue.",
+      ];
+    case "PROFILE_PAUSED":
+      return [
+        "Profile is paused for operator sign-in. Share portalUrl/takeoverUrl so the operator can finish and click Resume (or run hansonhub profile resume <profile>).",
+      ];
+    case "NODES_PAUSED":
+      return [
+        "All agent traffic is globally paused. Ask the operator to resume in the Control Portal or run hansonhub pause --resume.",
+      ];
+    case "ORIGIN_NOT_ALLOWED":
+      return [
+        "Origin is not authorized for this profile. If portalUrl is present, share it so the operator can review access; otherwise inform the user without retrying.",
+      ];
+    case "FEATURE_DISABLED":
+      return [
+        "This capability is disabled in Controls. Share portalUrl so the operator can enable it if intended; do not retry.",
+      ];
+    case "STALE_REF":
+    case "ELEMENT_NOT_INTERACTABLE":
+    case "SELECTOR_AMBIGUOUS":
+      return [
+        "Call read_page for fresh @e... refs or narrow the selector before retrying once.",
+      ];
     case "BLOCKED_BY_OVERLAY":
       return ["Use read_page for a fresh dismiss ref, then interact only with a clearly harmless overlay. Hand off any auth or consent prompt."];
     case "TAB_OWNERSHIP_VIOLATION":

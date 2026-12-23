@@ -8,7 +8,6 @@ import type {
   PortalLiveChallenge,
   PortalAuditEvent,
   PortalBlockedOrigin,
-  PortalCascadeRule,
   PortalClient,
   PortalHubControls,
   PortalOriginPolicy,
@@ -83,6 +82,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
           confirm: input.confirm ?? true,
           ...(input.origin ? { origin: input.origin } : {}),
           ...(input.handoffId ? { handoffId: input.handoffId } : {}),
+          ...(input.viewport ? { viewport: input.viewport } : {}),
         }),
       });
     }
@@ -229,7 +229,6 @@ export class LocalDaemonAdapter implements PortalAdapter {
       profilesRes,
       clientsRes,
       policiesRes,
-      cascadeRes,
       approvalsRes,
       challengesRes,
       proposalsRes,
@@ -274,7 +273,6 @@ export class LocalDaemonAdapter implements PortalAdapter {
         clients: Array<{ id: string; name: string; tokenPrefix?: string; revokedAt: string | null }>;
       }>("/api/clients"),
       localFetch<{ policies: PortalOriginPolicy[] }>("/api/policies?activeOnly=false"),
-      localFetch<{ rules: PortalCascadeRule[] }>("/api/policy-cascade").catch(() => ({ rules: [] })),
       localFetch<{ approvals: PortalApproval[] }>("/api/approvals"),
       localFetch<{ challenges: PortalLiveChallenge[] }>("/api/challenges").catch(() => ({ challenges: [] })),
       localFetch<{ proposals: PortalPolicyProposal[] }>("/api/policy-proposals").catch(() => ({ proposals: [] })),
@@ -388,7 +386,6 @@ export class LocalDaemonAdapter implements PortalAdapter {
       profileDomains: [],
       clients,
       policies,
-      cascadeRules: cascadeRes.rules ?? [],
       approvals: (approvalsRes.approvals ?? []).map((a) => ({ ...a, nodeId: a.nodeId ?? "local-node" })),
       challenges: (challengesRes.challenges ?? []).map((ch) => ({ ...ch, nodeId: ch.nodeId ?? "local-node" })),
       proposals: (proposalsRes.proposals ?? []).map((pr) => ({ ...pr, nodeId: "local-node" })),
@@ -424,7 +421,16 @@ export class LocalDaemonAdapter implements PortalAdapter {
   }
 
   public async attachProfile(choice: import("../types").LocalProfileChoice) {
-    await localFetch("/api/profiles/attach", {method:"POST", body:JSON.stringify({...choice, isProtected:true})});
+    await localFetch("/api/profiles/attach", {
+      method: "POST",
+      body: JSON.stringify({
+        name: choice.name,
+        ...(choice.cdpUrl ? { cdpUrl: choice.cdpUrl } : {}),
+        ...(choice.userDataDir ? { userDataDir: choice.userDataDir } : {}),
+        ...(choice.profileDirectory ? { profileDirectory: choice.profileDirectory } : {}),
+        isProtected: true,
+      }),
+    });
   }
 
   public async renameProfile(id:string, name:string) {

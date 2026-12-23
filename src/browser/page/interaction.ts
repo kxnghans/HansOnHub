@@ -1,5 +1,5 @@
 import type { Page } from "playwright-core";
-import { deliver, resolveDestination } from "../delivery";
+import { resolveDestination } from "../delivery";
 import {
   HansonError,
   isHansonError,
@@ -8,8 +8,12 @@ import {
   type IPolicyEvaluator,
   type IStateStore,
 } from "../../contracts";
-import { registerActiveDownload, startDownloadJob } from "../download-jobs";
-import { resolveStagedUploadFile, saveCapturedDownload } from "../staging";
+import { hasAnyEffectiveFileAccess, resolveEffectiveFilePolicy } from "../file-policy";
+import {
+  MAX_CONFIGURABLE_STAGING_FILE_BYTES,
+  removeOwnedStagedFile,
+  resolveStagedUploadFile,
+} from "../staging";
 import type { OwnedClientTab } from "../tab-manager";
 import { resetPageToBlank } from "./auth-observation";
 import {
@@ -26,9 +30,21 @@ import {
 import {
   classifyPlaywrightInteractionError,
   enforceInteractionPolicy,
+  formatReadableBytes,
   inspectClickOverlay,
   resolveInteractionTarget,
 } from "./interaction-helpers";
+import {
+  dispatchUploadAction,
+  enforceLargeUploadApproval,
+  revalidateUploadsForOrigin,
+  type UploadValidationContext,
+} from "./upload-dispatch";
+import {
+  dispatchDownloadAction,
+  evaluatePreClickDownloadApproval,
+  type DownloadApprovalState,
+} from "./download-dispatch";
 
 export async function executeInteraction(params: {
   tab: OwnedClientTab;
@@ -38,8 +54,10 @@ export async function executeInteraction(params: {
   action: InteractAction;
   dashboardBaseUrl?: string;
   onTargetPage?: (page: Page) => void;
+  /** Optional pre-dispatch hook invoked right before policy approval consumption & synthetic input. */
+  beforeDispatch?: (targetPage: Page) => Promise<void>;
 }): Promise<InteractResult> {
-  const { tab, policy, store, homeDir, action, dashboardBaseUrl } = params;
+  const { tab, policy, store, homeDir, action, dashboardBaseUrl, beforeDispatch } = params;
   const { interceptor, clientId, profileId } = tab;
   const targetPage = resolveTargetPage(tab, action.popupIndex);
   params.onTargetPage?.(targetPage);
@@ -120,6 +138,7 @@ export async function executeInteraction(params: {
 
   // Page-level read-only `scroll` primitive (direction/delta or scroll selector into view).
   if (action.type === "scroll") {
+    await beforeDispatch?.(targetPage);
     const { reasonCode } = enforceInteractionPolicy({
       policy,
       store,
@@ -131,7 +150,7 @@ export async function executeInteraction(params: {
       dashboardBaseUrl,
     });
 
-    try {
+    const runScroll = async () => {
       if (action.selector.trim().length > 0) {
         await targetPage
           .locator(action.selector.trim())
@@ -174,6 +193,10 @@ export async function executeInteraction(params: {
         );
       }
       await new Promise((resolve) => setTimeout(resolve, 60));
+    };
+
+    try {
+      await (tab.humanActivity ? tab.humanActivity.runAsAgent(runScroll) : runScroll());
     } catch (err) {
       throw classifyPlaywrightInteractionError(err, pageOrigin, action.type);
     }
@@ -288,13 +311,69 @@ export async function executeInteraction(params: {
     };
   }
 
+  // Post-verified cleanup of one client-owned managed staged capture to keep disk usage flat
+  // across multi-hundred-GB / 1 TB multi-file folder transfers.
+  if (action.type === "cleanup_staged_file") {
+    if (!homeDir) {
+      throw new HansonError("INTERNAL_ERROR", "Staging home directory is not configured");
+    }
+    const targetPath = action.stagingPath?.trim() || action.stagingPaths?.[0]?.trim() || "";
+    if (!targetPath) {
+      throw new HansonError("VALIDATION_ERROR", "cleanup_staged_file requires stagingPath");
+    }
+    const navDecision = policy.evaluateNavigation(clientId, profileId, pageUrl);
+    if (!navDecision.allowed) {
+      throw new HansonError("ORIGIN_NOT_ALLOWED", "Current page origin is not authorized", {
+        origin: navDecision.origin ?? pageOrigin,
+        reasonCode: navDecision.reasonCode,
+      });
+    }
+    enforceInteractionPolicy({
+      policy,
+      store,
+      clientId,
+      profileId,
+      currentUrl: pageUrl,
+      currentOrigin: pageOrigin,
+      action,
+      dashboardBaseUrl,
+    });
+    const canCleanSourceOrigin = (sourceOrigin: string): boolean =>
+      policy.evaluateNavigation(clientId, profileId, sourceOrigin).allowed &&
+      resolveEffectiveFilePolicy({ store, profileId, clientId, origin: sourceOrigin }).enabled;
+    const cleanupReceipt = removeOwnedStagedFile({
+      homeDir,
+      profileId,
+      clientId,
+      stagingPath: targetPath,
+      canUseSourceOrigin: canCleanSourceOrigin,
+    });
+    return {
+      executed: true,
+      status: "executed",
+      url: pageUrl,
+      origin: pageOrigin,
+      reasonCode: "CLEANED_UP",
+      message: `Removed staged capture '${cleanupReceipt.stagingRelativePath}' (freed ${formatReadableBytes(cleanupReceipt.freedBytes)})`,
+      cleanupReceipt,
+    };
+  }
+
+  const canUseSourceOrigin = (sourceOrigin: string): boolean =>
+    policy.evaluateNavigation(clientId, profileId, sourceOrigin).allowed &&
+    resolveEffectiveFilePolicy({ store, profileId, clientId, origin: sourceOrigin }).enabled;
+
   // Opt-in staging gate for sandboxed local file uploads and download capture.
+  // Check pageOrigin OR any site-level override (for cross-origin target iframes) before resolving target handle.
   if (action.type === "upload_file" || action.type === "capture_download") {
-    const profile = store?.getProfile(profileId);
-    if (!profile || profile.stagingEnabled !== true) {
+    const pagePolicy = resolveEffectiveFilePolicy({ store, profileId, clientId, origin: pageOrigin });
+    const anyFileAccess =
+      pagePolicy.enabled ||
+      hasAnyEffectiveFileAccess({ store, policy, profileId, clientId });
+    if (!anyFileAccess) {
       throw new HansonError(
         "FORBIDDEN",
-        "Local staging is disabled for this profile. Enable stagingEnabled to allow sandboxed uploads or downloads.",
+        "Local staging is disabled for this profile. Enable Files to allow sandboxed uploads or downloads.",
         {
           origin: pageOrigin,
           reasonCode: "STAGING_DISABLED",
@@ -306,27 +385,34 @@ export async function executeInteraction(params: {
     }
   }
 
-  // Validate staged upload path(s) before resolving/consuming any approval so bad paths never burn approvals (HH-45).
-  let resolvedUploads: Array<{ absolutePath: string; stagingRelativePath: string; bytes: number }> = [];
+  // Validate staged upload path syntax, containment, and provenance before resolving target frame
+  // so bad paths never burn approvals; target-frame size limits are enforced once targetUrl is resolved.
+  let rawUploadPaths: string[] = [];
   if (action.type === "upload_file" && homeDir) {
-    const rawPaths = normalizeUploadStagingPaths(action);
-    if (rawPaths.length === 0) {
+    rawUploadPaths = normalizeUploadStagingPaths(action);
+    if (rawUploadPaths.length === 0) {
       throw new HansonError("VALIDATION_ERROR", "Missing staged upload path");
     }
+    const hardCap =
+      action.maxBytes !== undefined
+        ? Math.min(MAX_CONFIGURABLE_STAGING_FILE_BYTES, action.maxBytes)
+        : MAX_CONFIGURABLE_STAGING_FILE_BYTES;
     let combinedBytes = 0;
-    const maxBudget = action.maxBytes;
-    resolvedUploads = rawPaths.map((rawPath) => {
-      const staged = resolveStagedUploadFile(homeDir, rawPath, maxBudget);
+    for (const rawPath of rawUploadPaths) {
+      const staged = resolveStagedUploadFile(homeDir, rawPath, hardCap, {
+        profileId,
+        clientId,
+        canUseSourceOrigin,
+      });
       combinedBytes += staged.bytes;
-      if (maxBudget !== undefined && combinedBytes > maxBudget) {
+      if (combinedBytes > hardCap) {
         throw new HansonError(
           "VALIDATION_ERROR",
           "Combined staged upload files exceed maximum allowed upload size",
-          { reasonCode: "STAGING_FILE_TOO_LARGE", bytes: combinedBytes, maxBytes: maxBudget }
+          { reasonCode: "STAGING_FILE_TOO_LARGE", bytes: combinedBytes, maxBytes: hardCap }
         );
       }
-      return staged;
-    });
+    }
   }
 
   const { handle, targetUrl } = await resolveInteractionTarget(
@@ -347,7 +433,9 @@ export async function executeInteraction(params: {
       handle,
       targetUrl,
       timeoutMs,
-      resolvedUploads,
+      rawUploadPaths,
+      canUseSourceOrigin,
+      beforeDispatch,
     });
   } finally {
     if (!action.selector.startsWith("@e")) await handle.dispose().catch(() => {});
@@ -371,7 +459,9 @@ async function authorizeAndDispatch(params: {
   handle: TargetHandle;
   targetUrl: string;
   timeoutMs: number;
-  resolvedUploads: Array<{ absolutePath: string; stagingRelativePath: string; bytes: number }>;
+  rawUploadPaths: string[];
+  canUseSourceOrigin: (origin: string) => boolean;
+  beforeDispatch?: (targetPage: Page) => Promise<void>;
 }): Promise<InteractResult> {
   const {
     tab,
@@ -384,7 +474,9 @@ async function authorizeAndDispatch(params: {
     handle,
     targetUrl,
     timeoutMs,
-    resolvedUploads,
+    rawUploadPaths,
+    canUseSourceOrigin,
+    beforeDispatch,
   } = params;
   const { interceptor, clientId, profileId } = tab;
 
@@ -395,6 +487,39 @@ async function authorizeAndDispatch(params: {
     });
   }
   const currentUrl = targetUrl;
+
+  const uploadValidationCtx: UploadValidationContext = {
+    homeDir,
+    store,
+    profileId,
+    clientId,
+    action,
+    rawUploadPaths,
+    canUseSourceOrigin,
+  };
+
+  // Validate actual target-frame Files permission and size bounds BEFORE approval consumption.
+  let preflightUploadInfo:
+    | { combinedBytes: number; autoAllowLimit: number | null }
+    | null = null;
+  if (action.type === "upload_file") {
+    const checked = revalidateUploadsForOrigin(uploadValidationCtx, currentOrigin, {
+      enforceAutoAllow: false,
+    });
+    preflightUploadInfo = {
+      combinedBytes: checked.combinedBytes,
+      autoAllowLimit: checked.autoAllowLimit,
+    };
+  } else if (action.type === "capture_download") {
+    const destPolicy = resolveEffectiveFilePolicy({ store, profileId, clientId, origin: currentOrigin });
+    if (!destPolicy.enabled) {
+      throw new HansonError(
+        "FORBIDDEN",
+        "Local staging is disabled for this origin.",
+        { origin: currentOrigin, reasonCode: "STAGING_DISABLED" },
+      );
+    }
+  }
 
   // A confirmed pointer obstruction is known not to have dispatched. Report it
   // before consuming a one-use approval or creating an unknown-outcome record,
@@ -447,6 +572,74 @@ async function authorizeAndDispatch(params: {
     effectiveAction.type,
     effectiveAction.selector + " " + target
   );
+  // Re-check human activity right before consuming any single-use approval or dispatching input.
+  await beforeDispatch?.(targetPage);
+
+  let approvedUploadByteCeiling: number | undefined;
+  let downloadApprovalState: DownloadApprovalState | undefined;
+  let largeFileApprovalConsumed = false;
+
+  const dashboardApprovalsUrl = dashboardBaseUrl
+    ? `${dashboardBaseUrl.replace(/\/+$/, "")}/#approvals`
+    : undefined;
+
+  const checkNotBlockedByPolicy = (checkOriginUrl: string, checkAction: InteractAction) => {
+    const baseDecision = policy.evaluateInteraction({
+      clientId,
+      profileId,
+      currentUrl: checkOriginUrl,
+      actionType: checkAction.type,
+      targetHash: policy.hashActionTarget(checkAction.type, checkAction.selector, checkAction.value),
+      actionCategory: sensitiveCategory ?? (implicitSubmit ? "submit" : undefined),
+    });
+    if (!baseDecision.allowed && !baseDecision.requiresApproval) {
+      throw new HansonError(
+        baseDecision.reasonCode.toUpperCase().includes("ORIGIN") || baseDecision.reasonCode === "SSRF_BLOCKED"
+          ? "ORIGIN_NOT_ALLOWED"
+          : "FORBIDDEN",
+        "Interaction denied by policy",
+        { origin: baseDecision.origin ?? currentOrigin, reasonCode: baseDecision.reasonCode },
+      );
+    }
+  };
+
+  if (effectiveAction.type === "upload_file" && preflightUploadInfo) {
+    const uploadGate = enforceLargeUploadApproval({
+      policy,
+      store,
+      clientId,
+      profileId,
+      currentUrl,
+      currentOrigin,
+      effectiveAction,
+      rawUploadPaths,
+      preflightUploadInfo,
+      dashboardApprovalsUrl,
+      checkNotBlockedByPolicy,
+    });
+    approvedUploadByteCeiling = uploadGate.approvedUploadByteCeiling;
+    largeFileApprovalConsumed = uploadGate.largeFileApprovalConsumed;
+  }
+
+  if (effectiveAction.type === "capture_download") {
+    downloadApprovalState = await evaluatePreClickDownloadApproval({
+      policy,
+      store,
+      homeDir,
+      clientId,
+      profileId,
+      handle,
+      currentUrl,
+      currentOrigin,
+      effectiveAction,
+      sensitiveCategory,
+      implicitSubmit,
+      dashboardApprovalsUrl,
+      checkNotBlockedByPolicy,
+    });
+    largeFileApprovalConsumed = downloadApprovalState.largeFileApprovalConsumed;
+  }
+
   const { reasonCode } = enforceInteractionPolicy({
     policy,
     store,
@@ -457,6 +650,7 @@ async function authorizeAndDispatch(params: {
     action: effectiveAction,
     dashboardBaseUrl,
     actionCategory: sensitiveCategory ?? (implicitSubmit ? "submit" : undefined),
+    skipApprovalGate: largeFileApprovalConsumed,
   });
 
   interceptor.clearLastBlocked();
@@ -470,214 +664,91 @@ async function authorizeAndDispatch(params: {
     targetSummary,
   });
   const complete = () => { if (dispatch) store?.recovery?.finish(profileId,dispatch); };
+  const runAgentInput = <T>(fn: () => Promise<T>): Promise<T> =>
+    tab.humanActivity ? tab.humanActivity.runAsAgent(fn) : fn();
   try {
     switch (effectiveAction.type) {
       case "click":
-        await handle.click({ timeout: timeoutMs });
+        await runAgentInput(() => handle.click({ timeout: timeoutMs }));
         break;
       case "fill":
-        await handle.fill(effectiveAction.value ?? "", { timeout: timeoutMs });
+        await runAgentInput(() => handle.fill(effectiveAction.value ?? "", { timeout: timeoutMs }));
         break;
       case "select":
-        await handle.selectOption(effectiveAction.value ?? "", { timeout: timeoutMs });
+        await runAgentInput(() => handle.selectOption(effectiveAction.value ?? "", { timeout: timeoutMs }));
         break;
       case "press":
-        await handle.press(effectiveAction.key ?? effectiveAction.value ?? "Enter", {
-          timeout: timeoutMs,
-        });
+        await runAgentInput(() =>
+          handle.press(effectiveAction.key ?? effectiveAction.value ?? "Enter", {
+            timeout: timeoutMs,
+          })
+        );
         break;
       case "submit": {
-        const submitted = await handle.evaluate((element) => {
-          if (element instanceof HTMLFormElement) {
-            element.requestSubmit();
-            return true;
-          }
-          const closestForm = element.closest("form");
-          if (closestForm) {
-            closestForm.requestSubmit();
-            return true;
-          }
-          return false;
-        });
+        const submitted = await runAgentInput(() =>
+          handle.evaluate((element) => {
+            if (element instanceof HTMLFormElement) {
+              element.requestSubmit();
+              return true;
+            }
+            const closestForm = element.closest("form");
+            if (closestForm) {
+              closestForm.requestSubmit();
+              return true;
+            }
+            return false;
+          })
+        );
         if (!submitted) {
-          await handle.click({ timeout: timeoutMs });
+          await runAgentInput(() => handle.click({ timeout: timeoutMs }));
         }
         break;
       }
       case "upload_file": {
-        if (resolvedUploads.length === 0) {
-          throw new HansonError("VALIDATION_ERROR", "Missing staged upload path");
-        }
-        const absolutePaths = resolvedUploads.map((item) => item.absolutePath);
-        const filePayload = absolutePaths.length === 1 ? absolutePaths[0]! : absolutePaths;
-        const isFileInput = await handle
-          .evaluate(
-            (el) => el instanceof HTMLInputElement && el.type.toLowerCase() === "file"
-          )
-          .catch(() => false);
-
-        const checkUpload=()=>{
-          if (!store?.getProfile(profileId)?.stagingEnabled || store.getPaused() || store.recovery?.state(profileId).paused ||
-              !policy.evaluateNavigation(clientId,profileId,currentOrigin).allowed)
-            throw new HansonError("FEATURE_DISABLED","Upload revoked.");
-        };
-        checkUpload();
-        if (isFileInput) {
-          const totalBytes = resolvedUploads.reduce((sum, item) => sum + item.bytes, 0);
-          const needsCdpUpload = totalBytes > 40 * 1024 * 1024;
-          let usedCdp = false;
-          if (needsCdpUpload) {
-            const ctx = typeof targetPage.context === "function" ? targetPage.context() : null;
-            if (ctx && typeof ctx.newCDPSession === "function") {
-              const marker = `hh-upload-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-              let cdp: Awaited<ReturnType<typeof ctx.newCDPSession>> | null = null;
-              try {
-                await handle.evaluate((el, id) => {
-                  el.setAttribute("data-hansonhub-upload-target", id);
-                }, marker);
-                cdp = await ctx.newCDPSession(targetPage);
-                const evalRes = (await cdp.send("Runtime.evaluate", {
-                  expression: `(() => {
-                    const sel = '[data-hansonhub-upload-target="${marker}"]';
-                    const find = (root) => {
-                      const direct = root.querySelector?.(sel);
-                      if (direct) return direct;
-                      for (const el of root.querySelectorAll?.("*") ?? []) {
-                        if (el.shadowRoot) {
-                          const nested = find(el.shadowRoot);
-                          if (nested) return nested;
-                        }
-                      }
-                      return null;
-                    };
-                    return find(document);
-                  })()`,
-                })) as { result?: { objectId?: string } };
-                const objectId = evalRes?.result?.objectId;
-                if (objectId) {
-                  await cdp.send("DOM.setFileInputFiles", {
-                    files: absolutePaths,
-                    objectId,
-                  });
-                  usedCdp = true;
-                }
-              } finally {
-                if (cdp) {
-                  await cdp.detach().catch(() => {});
-                }
-                await handle
-                  .evaluate((el) => el.removeAttribute("data-hansonhub-upload-target"))
-                  .catch(() => {});
-              }
-            }
-          }
-          if (!usedCdp) {
-            await handle.setInputFiles(filePayload);
-          }
-          uploadReceipt = {
-            files: resolvedUploads.map(({ stagingRelativePath, bytes }) => ({
-              stagingRelativePath,
-              bytes,
-            })),
-            method: "input_files",
-          };
-        } else {
-          // Modern SPA triggers (e.g. Google Drive "New -> File upload") open a native FileChooser on click.
-          const visible = await handle.isVisible().catch(() => false);
-          if (!visible) {
-            throw new HansonError(
-              "ELEMENT_NOT_INTERACTABLE",
-              "Upload trigger element is hidden or not visible in the current viewport",
-              { origin: currentOrigin, actionType: "upload_file", reasonCode: "ELEMENT_HIDDEN" }
-            );
-          }
-          const [chooser] = await Promise.all([
-            targetPage.waitForEvent("filechooser", { timeout: timeoutMs }),
-            handle.click({ timeout: timeoutMs }),
-          ]);
-          checkUpload();
-          await chooser.setFiles(filePayload);
-          uploadReceipt = {
-            files: resolvedUploads.map(({ stagingRelativePath, bytes }) => ({
-              stagingRelativePath,
-              bytes,
-            })),
-            method: "file_chooser",
-          };
-        }
+        uploadReceipt = await dispatchUploadAction({
+          validationCtx: uploadValidationCtx,
+          policy,
+          targetPage,
+          handle,
+          currentOrigin,
+          timeoutMs,
+          approvedUploadByteCeiling,
+          beforeDispatch,
+          runAgentInput,
+        });
         break;
       }
       case "capture_download": {
-        if (!homeDir) {
-          throw new HansonError("INTERNAL_ERROR", "Staging home directory is not configured");
+        const dlResult = await dispatchDownloadAction({
+          tab,
+          targetPage,
+          policy,
+          store,
+          homeDir,
+          handle,
+          currentUrl,
+          currentOrigin,
+          effectiveAction,
+          timeoutMs,
+          destination,
+          dashboardApprovalsUrl,
+          approvalState: downloadApprovalState!,
+          runAgentInput,
+          complete,
+        });
+        if ("asyncDownloadId" in dlResult) {
+          return {
+            status: "executed",
+            executed: true,
+            url: currentUrl,
+            origin: currentOrigin,
+            message:
+              "Async capture started on node disk. Poll read_staged_file(downloadId) until completed, then pass stagingPath to interact(type='upload_file').",
+            downloadId: dlResult.asyncDownloadId,
+            reasonCode,
+          };
         }
-        // Fail closed before clicking if the target link directly points to an unapproved origin.
-        const directHref = await handle
-          .evaluate((el) => {
-            const anchor = el instanceof HTMLAnchorElement ? el : el.closest("a[href]");
-            return anchor instanceof HTMLAnchorElement ? anchor.href : "";
-          })
-          .catch(() => "");
-        if (/^https?:\/\//i.test(directHref)) {
-          const hrefDecision = policy.evaluateNavigation(clientId, profileId, directHref);
-          if (!hrefDecision.allowed) {
-            throw new HansonError("ORIGIN_NOT_ALLOWED", "Download origin blocked", {
-              origin: hrefDecision.origin,
-              reasonCode: hrefDecision.reasonCode,
-            });
-          }
-        }
-        const owner = { homeDir, clientId, profileId, origin: currentOrigin };
-        const capture = interceptor.armDownloadCapture(timeoutMs, effectiveAction.maxBytes);
-        // The tab stays serialized through the click. Only the transfer may outlive the call.
-        const transfer = async (signal: AbortSignal) => {
-          signal.addEventListener("abort", capture.disarm, { once: true });
-          try {
-            const download = await capture.promise;
-            const authorized = () => store?.getProfile(profileId)?.stagingEnabled === true &&
-              !store.getPaused() && !store.recovery?.state(profileId).paused &&
-              policy.evaluateNavigation(clientId, profileId, currentOrigin).allowed;
-            const receipt=await saveCapturedDownload({
-              ...owner, download, signal, maxBytes: effectiveAction.maxBytes,
-              stillAuthorized:authorized,
-            });
-            if(!destination)return receipt;
-            const delivery=await deliver(homeDir,receipt,destination,signal,authorized);
-            return {...receipt,delivery};
-          } finally {
-            signal.removeEventListener("abort", capture.disarm);
-            capture.disarm();
-          }
-        };
-        try {
-          // The cache command must reach CDP before a repeated download can dispatch.
-          void capture.promise.catch(()=>{});
-          await capture.ready;
-          if(!store?.getProfile(profileId)?.stagingEnabled || store.getPaused() || store.recovery?.state(profileId).paused)
-            throw new HansonError("FEATURE_DISABLED","Capture revoked.");
-          if (effectiveAction.async) {
-            const downloadId = startDownloadJob(owner, transfer);
-            await handle.click({ timeout: timeoutMs, noWaitAfter: true });
-            complete();
-            return { status: "executed", executed: true, url: currentUrl, origin: currentOrigin,
-              message: "Poll read_staged_file with this downloadId.", downloadId, reasonCode };
-          }
-          const controller = new AbortController();
-          const unregister = registerActiveDownload(owner, controller);
-          const syncSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(120_000)]);
-          try {
-            [downloadReceipt] = await Promise.all([
-              transfer(syncSignal),
-              handle.click({ timeout: timeoutMs, noWaitAfter: true }),
-            ]);
-          } finally {
-            unregister();
-          }
-        } catch (err) {
-          void capture.promise.catch(() => {});
-          capture.disarm();
-          throw err;
-        }
+        downloadReceipt = dlResult.downloadReceipt;
         break;
       }
       case "wait":
@@ -745,7 +816,7 @@ async function authorizeAndDispatch(params: {
       : undefined;
   tab.lastHandledDialog = null;
 
-  return {
+  const rawResult: InteractResult = {
     executed: true,
     status: "executed",
     ...(effectiveAction.approvalId ? { approvalId: effectiveAction.approvalId } : {}),
@@ -755,7 +826,10 @@ async function authorizeAndDispatch(params: {
     message: downloadReceipt
       ? `Captured download '${downloadReceipt.filename}' (${downloadReceipt.bytes} bytes)`
       : uploadReceipt
-        ? `Uploaded ${uploadReceipt.files.length} staged ${uploadReceipt.files.length === 1 ? "file" : "files"} via ${uploadReceipt.method}`
+        ? (() => {
+            const count = uploadReceipt.totalFiles ?? uploadReceipt.files.length;
+            return `Uploaded ${count} staged ${count === 1 ? "file" : "files"} via ${uploadReceipt.method}`;
+          })()
         : effectiveAction.redact
           ? "Redacted interaction executed successfully"
           : "Interaction executed successfully",
@@ -764,5 +838,28 @@ async function authorizeAndDispatch(params: {
     ...(dialogReceipt ? { dialogReceipt } : {}),
     ...(openPopups.length > 0 ? { openPopups } : {}),
   };
+
+  if (uploadReceipt || downloadReceipt) {
+    // Enforce flat compact receipt ceiling even when the active page URL or openPopups are large.
+    if (Buffer.byteLength(JSON.stringify(rawResult), "utf8") > 3072) {
+      if (rawResult.url.length > 256) {
+        rawResult.url = `${rawResult.url.slice(0, 253)}...`;
+      }
+      if (rawResult.openPopups && Buffer.byteLength(JSON.stringify(rawResult), "utf8") > 3072) {
+        delete rawResult.openPopups;
+      }
+      if (rawResult.uploadReceipt) {
+        while (
+          rawResult.uploadReceipt.files.length > 1 &&
+          Buffer.byteLength(JSON.stringify(rawResult), "utf8") > 3072
+        ) {
+          rawResult.uploadReceipt.files.pop();
+          rawResult.uploadReceipt.truncated = true;
+        }
+      }
+    }
+  }
+
+  return rawResult;
 }
 

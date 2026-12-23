@@ -124,6 +124,16 @@ export interface AppendAuditParams {
  * Persistence contract implemented by src/core/store.ts over bun:sqlite.
  * Keeps browser session cookies out of SQLite; stores only local control metadata.
  */
+export interface AgentTabRecord {
+  tabId: string;
+  profileId: string;
+  clientId: string;
+  targetId: string;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface IStateStore {
   controls?: ControlStore;
   recovery?: Recovery;
@@ -243,6 +253,18 @@ export interface IStateStore {
     requestId: string,
     decision: "approved" | "denied"
   ): SettingChangeRequestRecord;
+
+  // Durable agent tab ownership across daemon restarts (Principle #7)
+  listAgentTabs?(filter?: { profileId?: string; clientId?: string }): AgentTabRecord[];
+  upsertAgentTab?(params: {
+    tabId: string;
+    profileId: string;
+    clientId: string;
+    targetId: string;
+    isActive?: boolean;
+  }): void;
+  setActiveAgentTab?(profileId: string, clientId: string, tabId: string): void;
+  deleteAgentTab?(tabId: string): void;
 }
 
 /**
@@ -284,7 +306,16 @@ export interface IPolicyEvaluator {
 export interface IBrowserRuntime {
   onActivity?: (active:boolean)=>void;
   autofill?(id:string,origin:string):Promise<void>;
-  takeOver?(profileId: string, confirm: boolean, origin?: string, options?: { remote?: boolean; handoffId?: string }): Promise<void>;
+  takeOver?(
+    profileId: string,
+    confirm: boolean,
+    origin?: string,
+    options?: {
+      remote?: boolean;
+      handoffId?: string;
+      viewport?: { width: number; height: number; deviceScaleFactor?: number; isMobile?: boolean };
+    },
+  ): Promise<void>;
   getTakeoverTargetId?(profileId: string): Promise<string | undefined>;
   startTakeoverStream?(profileId: string, options?: TakeoverStreamOptions): Promise<TakeoverFrameSnapshot>;
   getTakeoverFrame?(profileId: string): Promise<TakeoverFrameSnapshot | null>;
@@ -353,13 +384,21 @@ export interface IBrowserRuntime {
   ): Promise<Array<{ category: "another_client" | "extra_owned_tab" | "operator_tab_or_popup" }>>;
   listTabs?(clientId: string, profileId: string): Promise<{
     tabs: Array<{ tabId: string; origin: string; active: boolean }>;
+    unownedTabs?: Array<{ tabId: string; origin: string | null; idle: boolean }>;
   }>;
   openTab?(clientId: string, profileId: string, url: string): Promise<NavigateResult & { tabId: string }>;
   switchTab?(clientId: string, profileId: string, tabId: string): Promise<{
     tabId: string; origin: string; active: true;
   }>;
-  closeTab?(clientId: string, profileId: string, tabId: string): Promise<{
-    closed: true; activeTabId: string | null;
+  closeTab?(
+    clientId: string,
+    profileId: string,
+    tabId: string,
+    options?: { confirmUnowned?: boolean }
+  ): Promise<{
+    closed: true;
+    activeTabId: string | null;
+    unowned?: boolean;
   }>;
   /** Policy-guarded profile browser restart/visibility switch when the caller is the sole active holder. */
   restartProfileForClient?(

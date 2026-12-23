@@ -72,7 +72,71 @@ export interface PushSnapshotResult {
     auditEvents: number;
     blockedOrigins?: number;
   };
+  pruneOk?: boolean;
+  pruneError?: string | null;
+  pruneStaleSeq?: number;
 }
+
+export interface AccountVaultBindingPayload {
+  id: string;
+  profile_scope: string;
+  origin: string;
+  kind: "login" | "secret";
+  flow: "heuristic" | "google";
+  provider_hint?: string | null;
+  username?: string | null;
+  label?: string | null;
+  secret_key: string;
+  totp_key?: string | null;
+  project_id?: string | null;
+  environment?: string | null;
+  folder?: string | null;
+  requires_confirmation?: boolean;
+  revoked_at?: string | null;
+}
+
+export type PullAccountVaultBindingsResult =
+  | {
+      ok: true;
+      authoritative: true;
+      bindings: AccountVaultBindingPayload[];
+      revokedIds: string[];
+      hasMore: boolean;
+    }
+  | {
+      ok: false;
+      error: string;
+      unsupported?: boolean;
+    };
+
+export type PushAccountVaultBindingsResult =
+  | {
+      ok: true;
+      received: number;
+      upserted: number;
+      pages: number;
+    }
+  | {
+      ok: false;
+      error: string;
+      unsupported?: boolean;
+      status?: number;
+    };
+
+export type RevokeAccountVaultBindingsResult =
+  | {
+      ok: true;
+      revoked: number;
+    }
+  | {
+      ok: false;
+      error: string;
+      unsupported?: boolean;
+      status?: number;
+    };
+
+const VAULT_BINDINGS_PAGE_SIZE = 200;
+const MAX_VAULT_PULL_PAGES = 50;
 
 /** Minimal returned row shape verifying a heartbeat PATCH matched an active node. */
 const PostgrestNodeHeartbeatRowListSchema = z.array(
@@ -234,6 +298,9 @@ export class SupabaseControlPlaneClient {
   private readonly fetchImpl: typeof fetch;
   // Negotiate with the paired endpoint before sending metadata that older schemas reject.
   private supportsPortalMetadata = false;
+  private supportsProfileSyncPrune = false;
+  private supportsAccountVaultBindings = false;
+  private supportsAccountVaultBindingsV2 = false;
 
   constructor(config: CloudConfig | null, options: SupabaseControlPlaneClientOptions = {}) {
     if (config !== null) {
@@ -443,6 +510,87 @@ export class SupabaseControlPlaneClient {
   }
 
   /**
+   * Send only the lightweight node presence row (`PATCH/nodes`) so healthy nodes
+   * stay well inside the Portal's 45s presence window without re-uploading metadata tables.
+   */
+  private async sendNodeHeartbeat(
+    trimmedToken: string,
+    snapshot: Pick<
+      CloudMetadataSnapshot,
+      "nodeId" | "nodeName" | "platform" | "daemonVersion" | "status" | "syncedAt"
+    >
+  ): Promise<void> {
+    const heartbeatStatus = snapshot.status === "offline" ? "offline" : "online";
+    const { response: nodeRes, json: nodeJson } = await this.request(
+      `/rest/v1/nodes?id=eq.${encodeURIComponent(snapshot.nodeId)}&status=neq.revoked&select=id,status`,
+      {
+        method: "PATCH",
+        accessToken: trimmedToken,
+        prefer: "return=representation",
+        expectJson: true,
+        body: {
+          name: snapshot.nodeName,
+          platform: snapshot.platform,
+          daemon_version: snapshot.daemonVersion,
+          status: heartbeatStatus,
+          last_seen_at: snapshot.syncedAt,
+        },
+      }
+    );
+    if (!nodeRes.ok) {
+      throw new HansonError(
+        nodeRes.status === 401 || nodeRes.status === 403 ? "UNAUTHORIZED" : "INTERNAL_ERROR",
+        `Cloud sync failed for nodes (HTTP ${nodeRes.status})`
+      );
+    }
+
+    const updatedNodes = PostgrestNodeHeartbeatRowListSchema.safeParse(nodeJson);
+    if (
+      !updatedNodes.success ||
+      updatedNodes.data.length !== 1 ||
+      updatedNodes.data[0]?.id !== snapshot.nodeId
+    ) {
+      throw new HansonError("FORBIDDEN", "Paired node not found or has been revoked");
+    }
+  }
+
+  /**
+   * Push ONLY the lightweight node heartbeat row (`PATCH/nodes`) updating `last_seen_at`,
+   * `daemon_version`, `platform`, `name`, and `status` without re-uploading profiles/policies/etc.
+   */
+  async pushNodeHeartbeat(
+    accessToken: string,
+    rawInput: Pick<
+      RawControlPlaneSnapshotInput,
+      "nodeId" | "nodeName" | "platform" | "daemonVersion" | "status" | "syncedAt"
+    >
+  ): Promise<{ synced: boolean; skipped: boolean; syncedAt: string | null }> {
+    if (this.config === null) {
+      return { synced: false, skipped: true, syncedAt: null };
+    }
+    const configuredNodeId = this.requireConfiguredNodeId();
+    const trimmedToken = accessToken.trim();
+    if (trimmedToken.length === 0) {
+      throw new HansonError("UNAUTHORIZED", "Operator access token is required for cloud sync");
+    }
+    const snapshot = sanitizeControlPlaneSnapshot({
+      ...rawInput,
+      profiles: [],
+      policies: [],
+      approvals: [],
+      auditEvents: [],
+    });
+    if (snapshot.nodeId !== configuredNodeId) {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "Snapshot nodeId does not match configured HANSONHUB_CLOUD_NODE_ID"
+      );
+    }
+    await this.sendNodeHeartbeat(trimmedToken, snapshot);
+    return { synced: true, skipped: false, syncedAt: snapshot.syncedAt };
+  }
+
+  /**
    * Sanitize and push node metadata, profile health, policies, approvals, and minimal
    * audit rows to Supabase PostgREST. No-ops with zero network calls in Guest Mode.
    */
@@ -486,33 +634,7 @@ export class SupabaseControlPlaneClient {
     };
 
     // 1. Heartbeat active node only (never reactivates a revoked node or touches pairing_token_hash).
-    const heartbeatStatus = snapshot.status === "offline" ? "offline" : "online";
-    const { response: nodeRes, json: nodeJson } = await this.request(
-      `/rest/v1/nodes?id=eq.${encodeURIComponent(snapshot.nodeId)}&status=neq.revoked&select=id,status`,
-      {
-        method: "PATCH",
-        accessToken: trimmedToken,
-        prefer: "return=representation",
-        expectJson: true,
-        body: {
-          name: snapshot.nodeName,
-          platform: snapshot.platform,
-          daemon_version: snapshot.daemonVersion,
-          status: heartbeatStatus,
-          last_seen_at: snapshot.syncedAt,
-        },
-      }
-    );
-    assertOk(nodeRes, "nodes");
-
-    const updatedNodes = PostgrestNodeHeartbeatRowListSchema.safeParse(nodeJson);
-    if (
-      !updatedNodes.success ||
-      updatedNodes.data.length !== 1 ||
-      updatedNodes.data[0]?.id !== snapshot.nodeId
-    ) {
-      throw new HansonError("FORBIDDEN", "Paired node not found or has been revoked");
-    }
+    await this.sendNodeHeartbeat(trimmedToken, snapshot);
 
     // Finish all parent pages before uploading dependent grants and approvals. Validate
     // each overflow page with the same sanitizer and keep only one extra page in memory.
@@ -682,7 +804,8 @@ export class SupabaseControlPlaneClient {
    */
   async pushPaginatedMetadataSnapshots(
     accessToken: string,
-    rawSnapshot: RawControlPlaneSnapshotInput
+    rawSnapshot: RawControlPlaneSnapshotInput,
+    options?: { snapshotSeq?: number }
   ): Promise<PushSnapshotResult> {
     const emptyCounts = { profiles: 0, policies: 0, approvals: 0, auditEvents: 0 };
     if (this.config === null) {
@@ -713,6 +836,71 @@ export class SupabaseControlPlaneClient {
       totals.blockedOrigins += page.blockedOrigins?.length ?? 0;
     }
 
+    // Prune orphaned remote node_profiles rows for profiles deleted locally on this node.
+    // Never fail the primary metadata sync, but surface redacted errors so coordinator retries.
+    let pruneOk: boolean | undefined;
+    let pruneError: string | null | undefined;
+    let pruneStaleSeq: number | undefined;
+    if (this.supportsProfileSyncPrune && isPairingToken(accessToken.trim())) {
+      const trimmedToken = accessToken.trim();
+      const activeProfileIds = (rawSnapshot.profiles ?? [])
+        .map((p) => p.profileId)
+        .filter((id): id is string => typeof id === "string" && id.length > 0);
+      try {
+        const pruneBody: Record<string, unknown> = {
+          active_profile_ids: activeProfileIds,
+          confirm_empty: activeProfileIds.length === 0,
+          ...(typeof options?.snapshotSeq === "number" && Number.isFinite(options.snapshotSeq)
+            ? { snapshot_seq: Math.max(0, Math.floor(options.snapshotSeq)) }
+            : {}),
+        };
+        const { response: pruneRes, json: pruneJson } = await this.request(
+          "/rest/v1/node_profiles_prune",
+          {
+            method: "POST",
+            accessToken: trimmedToken,
+            body: pruneBody,
+            expectJson: true,
+          }
+        );
+        if (!pruneRes.ok) {
+          pruneOk = false;
+          pruneError = `Profile prune failed (HTTP ${pruneRes.status})`;
+        } else if (
+          pruneJson !== undefined &&
+          (typeof pruneJson !== "object" ||
+            pruneJson === null ||
+            Array.isArray(pruneJson) ||
+            ("error" in pruneJson && Boolean((pruneJson as { error?: unknown }).error)))
+        ) {
+          pruneOk = false;
+          pruneError = "Profile prune returned an invalid response";
+        } else if (
+          pruneJson !== undefined &&
+          typeof pruneJson === "object" &&
+          pruneJson !== null &&
+          (pruneJson as Record<string, unknown>).stale === true
+        ) {
+          const rawSeq = (pruneJson as Record<string, unknown>).profile_sync_seq;
+          pruneStaleSeq =
+            typeof rawSeq === "number" && Number.isSafeInteger(rawSeq) && rawSeq >= 0
+              ? rawSeq
+              : undefined;
+          pruneOk = false;
+          pruneError = "Profile prune sequence stale; resyncing";
+        } else {
+          pruneOk = true;
+          pruneError = null;
+        }
+      } catch (err) {
+        pruneOk = false;
+        pruneError = `Profile prune failed: ${formatRedactedError(err, [
+          this.config.supabaseAnonKey,
+          trimmedToken,
+        ])}`;
+      }
+    }
+
     return {
       ...lastResult,
       counts: {
@@ -724,6 +912,8 @@ export class SupabaseControlPlaneClient {
           ? { blockedOrigins: totals.blockedOrigins }
           : {}),
       },
+      ...(pruneOk !== undefined ? { pruneOk, pruneError } : {}),
+      ...(pruneStaleSeq !== undefined ? { pruneStaleSeq } : {}),
     };
   }
 
@@ -815,6 +1005,347 @@ export class SupabaseControlPlaneClient {
     }
 
     return decisions;
+  }
+
+  /**
+   * Pull non-secret account-level vault binding metadata (`0026`/`0027`) with pagination and
+   * revocation tombstones. Never collapses HTTP, transport, or capability errors into `[]`.
+   */
+  async pullAccountVaultBindings(
+    accessToken: string,
+    options: { pageSize?: number } = {}
+  ): Promise<PullAccountVaultBindingsResult> {
+    if (this.config === null || !this.supportsAccountVaultBindings) {
+      return {
+        ok: false,
+        unsupported: true,
+        error: "Account vault bindings sync is not supported on this endpoint",
+      };
+    }
+    const trimmedToken = accessToken.trim();
+    if (!trimmedToken || !isPairingToken(trimmedToken)) {
+      return {
+        ok: false,
+        unsupported: true,
+        error: "Account vault bindings sync requires a paired node credential",
+      };
+    }
+
+    const pageSize = Math.max(1, Math.min(VAULT_BINDINGS_PAGE_SIZE, Math.floor(options.pageSize ?? VAULT_BINDINGS_PAGE_SIZE)));
+    const rowSchema = z.object({
+      id: z.string().min(4).max(128),
+      profile_scope: z.string().min(1).max(64),
+      origin: z.string().url().startsWith("https://"),
+      kind: z.enum(["login", "secret"]),
+      flow: z.enum(["heuristic", "google"]).default("heuristic"),
+      provider_hint: z.string().nullable().optional(),
+      username: z.string().nullable().optional(),
+      label: z.string().nullable().optional(),
+      secret_key: z.string().min(1).max(256),
+      totp_key: z.string().nullable().optional(),
+      project_id: z.string().uuid().nullable().optional(),
+      environment: z.string().nullable().optional(),
+      folder: z.string().nullable().optional(),
+      requires_confirmation: z.boolean().optional(),
+      revoked_at: z.string().nullable().optional(),
+    });
+    const wrapperSchema = z.object({
+      bindings: z.array(rowSchema),
+      revoked_ids: z.array(z.string().min(1).max(128)).optional(),
+      has_more: z.boolean().optional(),
+    });
+
+    const activeBindings: AccountVaultBindingPayload[] = [];
+    const seenIds = new Set<string>();
+    const revokedSet = new Set<string>();
+    let offset = 0;
+    let hasMore = false;
+
+    for (let page = 0; page < MAX_VAULT_PULL_PAGES; page += 1) {
+      let response: Response;
+      let json: unknown;
+      try {
+        ({ response, json } = await this.request("/rest/v1/account_vault_bindings", {
+          method: "GET",
+          accessToken: trimmedToken,
+          body: {
+            include_revoked: true,
+            limit: pageSize,
+            offset,
+          },
+          expectJson: true,
+        }));
+      } catch (err) {
+        return {
+          ok: false,
+          error: `Account vault bindings pull failed: ${formatRedactedError(err, [
+            this.config.supabaseAnonKey,
+            trimmedToken,
+          ])}`,
+        };
+      }
+
+      if (!response.ok) {
+        return {
+          ok: false,
+          error: `Account vault bindings pull failed (HTTP ${response.status})`,
+        };
+      }
+
+      let rows: Array<z.infer<typeof rowSchema>>;
+      let explicitHasMore: boolean | undefined;
+      if (Array.isArray(json)) {
+        const parsed = z.array(rowSchema).safeParse(json);
+        if (!parsed.success) {
+          return {
+            ok: false,
+            error: "Unexpected account_vault_bindings payload from cloud",
+          };
+        }
+        rows = parsed.data;
+      } else {
+        const parsedWrapper = wrapperSchema.safeParse(json);
+        if (!parsedWrapper.success) {
+          return {
+            ok: false,
+            error: "Unexpected account_vault_bindings payload from cloud",
+          };
+        }
+        rows = parsedWrapper.data.bindings;
+        explicitHasMore = parsedWrapper.data.has_more;
+        for (const revokedId of parsedWrapper.data.revoked_ids ?? []) {
+          revokedSet.add(revokedId);
+        }
+      }
+
+      let newRowsOnPage = 0;
+      for (const row of rows) {
+        if (!seenIds.has(row.id)) {
+          seenIds.add(row.id);
+          newRowsOnPage += 1;
+        } else {
+          continue;
+        }
+        if (row.revoked_at) {
+          revokedSet.add(row.id);
+        } else {
+          activeBindings.push(row);
+        }
+      }
+
+      if (explicitHasMore === true && newRowsOnPage > 0) {
+        offset += rows.length;
+        hasMore = true;
+        continue;
+      }
+      if (explicitHasMore === undefined && rows.length >= pageSize && newRowsOnPage > 0) {
+        offset += rows.length;
+        hasMore = page + 1 >= MAX_VAULT_PULL_PAGES;
+        continue;
+      }
+      hasMore = explicitHasMore === true;
+      break;
+    }
+
+    if (hasMore) {
+      return {
+        ok: false,
+        error: "Account vault bindings pull exceeded page limit",
+      };
+    }
+
+    return {
+      ok: true,
+      authoritative: true,
+      bindings: activeBindings.filter((row) => !revokedSet.has(row.id)),
+      revokedIds: [...revokedSet].sort(),
+      hasMore: false,
+    };
+  }
+
+  /**
+   * Publish non-secret local vault binding metadata to the operator's HansOnHub account (`0026`/`0027`).
+   * Chunks rows into pages of <=200 and validates HTTP status and `{ upserted, received? }` ack per page.
+   */
+  async pushAccountVaultBindings(
+    accessToken: string,
+    bindings: ReadonlyArray<AccountVaultBindingPayload>
+  ): Promise<PushAccountVaultBindingsResult> {
+    if (this.config === null || !this.supportsAccountVaultBindings) {
+      return {
+        ok: false,
+        unsupported: true,
+        error: "Account vault bindings sync is not supported on this endpoint",
+      };
+    }
+    const trimmedToken = accessToken.trim();
+    if (!trimmedToken || !isPairingToken(trimmedToken)) {
+      return {
+        ok: false,
+        unsupported: true,
+        error: "Account vault bindings sync requires a paired node credential",
+      };
+    }
+    if (bindings.length === 0) {
+      return { ok: true, received: 0, upserted: 0, pages: 0 };
+    }
+
+    const ackSchema = z.object({
+      upserted: z.number().int().nonnegative(),
+      received: z.number().int().nonnegative().optional(),
+      skipped_unchanged_or_revoked: z.number().int().nonnegative().optional(),
+    });
+    const chunks = chunkSnapshotItems(bindings, VAULT_BINDINGS_PAGE_SIZE);
+    let totalReceived = 0;
+    let totalUpserted = 0;
+
+    for (const chunk of chunks) {
+      let response: Response;
+      let json: unknown;
+      try {
+        ({ response, json } = await this.request("/rest/v1/account_vault_bindings", {
+          method: "POST",
+          accessToken: trimmedToken,
+          body: chunk,
+          expectJson: true,
+        }));
+      } catch (err) {
+        return {
+          ok: false,
+          error: `Account vault bindings push failed: ${formatRedactedError(err, [
+            this.config.supabaseAnonKey,
+            trimmedToken,
+          ])}`,
+        };
+      }
+
+      if (!response.ok) {
+        return {
+          ok: false,
+          status: response.status,
+          error: `Account vault bindings push failed (HTTP ${response.status})`,
+        };
+      }
+
+      if (json === undefined) {
+        return {
+          ok: false,
+          error: "Missing account_vault_bindings acknowledgement from cloud",
+        };
+      }
+      const parsedAck = ackSchema.safeParse(json);
+      if (!parsedAck.success) {
+        return {
+          ok: false,
+          error: "Invalid account_vault_bindings acknowledgement from cloud",
+        };
+      }
+      const received = parsedAck.data.received ?? chunk.length;
+      const skipped = parsedAck.data.skipped_unchanged_or_revoked ?? 0;
+      const accounted = parsedAck.data.upserted + skipped;
+      totalReceived += received;
+      totalUpserted += parsedAck.data.upserted;
+      if (received !== chunk.length || accounted < chunk.length) {
+        return {
+          ok: false,
+          error: `Account vault bindings push acknowledged ${accounted}/${chunk.length} rows`,
+        };
+      }
+    }
+
+    return {
+      ok: true,
+      received: totalReceived,
+      upserted: totalUpserted,
+      pages: chunks.length,
+    };
+  }
+
+  /**
+   * Explicitly revoke superseded or removed account vault binding IDs (`0027`)
+   * using `POST/account_vault_bindings_revoke`. Requires a JSON `{ revoked }` ack.
+   */
+  async revokeAccountVaultBindings(
+    accessToken: string,
+    ids: ReadonlyArray<string>
+  ): Promise<RevokeAccountVaultBindingsResult> {
+    if (
+      this.config === null ||
+      !this.supportsAccountVaultBindings ||
+      !this.supportsAccountVaultBindingsV2
+    ) {
+      return {
+        ok: false,
+        unsupported: true,
+        error: "Account vault bindings revocation is not supported on this endpoint",
+      };
+    }
+    const trimmedToken = accessToken.trim();
+    if (!trimmedToken || !isPairingToken(trimmedToken)) {
+      return {
+        ok: false,
+        unsupported: true,
+        error: "Account vault bindings revocation requires a paired node credential",
+      };
+    }
+    const uniqueIds = [
+      ...new Set(
+        ids.filter(
+          (id) => typeof id === "string" && id.length >= 4 && id.length <= 128 && !/[\r\n\0]/.test(id)
+        )
+      ),
+    ];
+    if (uniqueIds.length === 0) {
+      return { ok: true, revoked: 0 };
+    }
+
+    const ackSchema = z.object({
+      revoked: z.number().int().nonnegative(),
+    });
+    let totalRevoked = 0;
+    for (const chunk of chunkSnapshotItems(uniqueIds, VAULT_BINDINGS_PAGE_SIZE)) {
+      let response: Response;
+      let json: unknown;
+      try {
+        ({ response, json } = await this.request("/rest/v1/account_vault_bindings_revoke", {
+          method: "POST",
+          accessToken: trimmedToken,
+          body: { ids: chunk },
+          expectJson: true,
+        }));
+      } catch (err) {
+        return {
+          ok: false,
+          error: `Account vault bindings revoke failed: ${formatRedactedError(err, [
+            this.config.supabaseAnonKey,
+            trimmedToken,
+          ])}`,
+        };
+      }
+      if (!response.ok) {
+        return {
+          ok: false,
+          status: response.status,
+          error: `Account vault bindings revoke failed (HTTP ${response.status})`,
+        };
+      }
+      if (json === undefined) {
+        return {
+          ok: false,
+          error: "Missing account_vault_bindings_revoke acknowledgement from cloud",
+        };
+      }
+      const parsedAck = ackSchema.safeParse(json);
+      if (!parsedAck.success) {
+        return {
+          ok: false,
+          error: "Invalid account_vault_bindings_revoke acknowledgement from cloud",
+        };
+      }
+      totalRevoked += parsedAck.data.revoked;
+    }
+
+    return { ok: true, revoked: totalRevoked };
   }
 
   /**
@@ -1004,6 +1535,8 @@ export class SupabaseControlPlaneClient {
     agentAutoApprove?: boolean;
     agentAutoApproveExpiresAt?: string | null;
     headlessMode?: boolean;
+    profileSyncSeq?: number;
+    accountVaultBindingsV2?: boolean;
   }> {
     if (this.config === null) {
       return { nodesPaused: null, pairingTokenExpiresAt: null, keepAwake: null };
@@ -1076,6 +1609,17 @@ export class SupabaseControlPlaneClient {
     const expiry = z.iso.datetime({ offset: true }).nullable().safeParse(firstRaw?.hub_agent_auto_approve_expires_at);
     const keepAwake = typeof firstRaw?.keep_awake === "boolean" ? firstRaw.keep_awake : null;
     this.supportsPortalMetadata = isPairingToken(trimmedToken) && firstRaw?.portal_metadata === true;
+    this.supportsProfileSyncPrune = isPairingToken(trimmedToken) && firstRaw?.profile_sync_prune === true;
+    this.supportsAccountVaultBindings =
+      isPairingToken(trimmedToken) && firstRaw?.account_vault_bindings === true;
+    this.supportsAccountVaultBindingsV2 =
+      isPairingToken(trimmedToken) && firstRaw?.account_vault_bindings_v2 === true;
+    const profileSyncSeq =
+      typeof firstRaw?.profile_sync_seq === "number" &&
+      Number.isSafeInteger(firstRaw.profile_sync_seq) &&
+      firstRaw.profile_sync_seq >= 0
+        ? firstRaw.profile_sync_seq
+        : undefined;
     const headlessMode = typeof firstRaw?.hub_headless_mode === "boolean" ? firstRaw.hub_headless_mode : undefined;
 
     const state=z.object({controls:controlsSchema,revision:z.number().int(),applied:z.number().int()}).safeParse(firstRaw?.control_state);
@@ -1087,6 +1631,8 @@ export class SupabaseControlPlaneClient {
       headlessMode,
       pairingTokenExpiresAt,
       keepAwake,
+      accountVaultBindingsV2: this.supportsAccountVaultBindingsV2,
+      ...(profileSyncSeq !== undefined ? { profileSyncSeq } : {}),
     };
   }
 
@@ -1094,11 +1640,6 @@ export class SupabaseControlPlaneClient {
     const {response,json}=await this.request("/rest/v1/controls_ack",{method:"POST",accessToken,body:{revision},expectJson:true});
     if (!response.ok || !z.object({applied:z.literal(true)}).safeParse(json).success)
       throw new HansonError("INTERNAL_ERROR","Control revision changed during sync");
-  }
-
-  async pullAccountPauseState(accessToken: string): Promise<boolean | null> {
-    const state = await this.pullAccountSyncState(accessToken);
-    return state.nodesPaused;
   }
 
   /**

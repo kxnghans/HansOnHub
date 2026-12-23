@@ -21,14 +21,6 @@ export function savePendingAuthReturn(pathWithSearch: string): void {
   }
 }
 
-export function peekPendingAuthReturn(): string | null {
-  try {
-    return sanitizePortalReturnPath(window.sessionStorage.getItem(RETURN_STORAGE_KEY));
-  } catch {
-    return null;
-  }
-}
-
 export function consumePendingAuthReturn(): string | null {
   try {
     const val = sanitizePortalReturnPath(window.sessionStorage.getItem(RETURN_STORAGE_KEY));

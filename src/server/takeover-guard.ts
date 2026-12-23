@@ -51,6 +51,40 @@ export class ProfileLifecycleGate {
   }
 }
 
+export const TAKEOVER_EXPIRED_OUTCOME = "rejected_before_dispatch" as const;
+
+export interface TakeoverFreshnessCheck {
+  deadlineMs?: number;
+  isSocketCurrent?: () => boolean;
+  nowMs?: number;
+}
+
+/**
+ * Evaluate whether a queued or inbound Takeover command is still fresh for dispatch.
+ * Returns `null` when eligible to execute, or a structured `TAKEOVER_EXPIRED` reason
+ * distinguishing rejected-before-dispatch work from unconfirmed mutations.
+ */
+export function checkTakeoverDispatchFreshness(
+  check: TakeoverFreshnessCheck,
+): { code: "TAKEOVER_EXPIRED"; outcome: typeof TAKEOVER_EXPIRED_OUTCOME; message: string } | null {
+  const nowMs = check.nowMs ?? Date.now();
+  if (typeof check.deadlineMs === "number" && Number.isFinite(check.deadlineMs) && nowMs >= check.deadlineMs) {
+    return {
+      code: "TAKEOVER_EXPIRED",
+      outcome: TAKEOVER_EXPIRED_OUTCOME,
+      message: "Takeover request deadline elapsed before dispatch",
+    };
+  }
+  if (check.isSocketCurrent && !check.isSocketCurrent()) {
+    return {
+      code: "TAKEOVER_EXPIRED",
+      outcome: TAKEOVER_EXPIRED_OUTCOME,
+      message: "Takeover request originated from a superseded relay connection",
+    };
+  }
+  return null;
+}
+
 export const takeoverOptionsSchema = z.object({
   confirm: z.boolean().optional(),
   handoffId: z.string().uuid().optional(),
@@ -58,6 +92,14 @@ export const takeoverOptionsSchema = z.object({
   origin: z.string().optional(),
   remote: z.boolean().optional(),
   force: z.boolean().optional(),
+  viewport: z
+    .object({
+      width: z.number().int().min(320).max(1920),
+      height: z.number().int().min(400).max(1600),
+      deviceScaleFactor: z.number().finite().min(1).max(3).optional(),
+      isMobile: z.boolean().optional(),
+    })
+    .optional(),
 });
 
 /**

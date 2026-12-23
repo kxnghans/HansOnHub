@@ -1,5 +1,5 @@
 import { QueryClientProvider } from "@tanstack/react-query";
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AddSitePolicy } from "./components/AddSitePolicy";
 import { ConnectClientModal } from "./components/Modals";
 import { PortalSearchModal } from "./components/PortalSearchModal";
@@ -39,14 +39,17 @@ import { initPortalMotion } from "./utils/motion";
 import { resolveSiteReview } from "./utils/site-policy";
 import { parseTakeoverFocus } from "./utils/takeover-target";
 import {
+  buildProfileLookupIndex,
   isNotExpired,
   makeProfileKey,
   pickDefaultProfileKey,
-  resolveOwningProfileKey,
   resolvePortalFocus,
+  resolveProfileFromIndex,
   type WorkspaceJumpTarget,
 } from "./utils/workspace";
-import { WorkspaceView } from "./views/WorkspaceView";
+const LazyWorkspaceView = lazy(() =>
+  import("./views/WorkspaceView").then((m) => ({ default: m.WorkspaceView }))
+);
 
 const VALID_PAGES: ReadonlyArray<PortalPage> = [
   "workspace",
@@ -353,25 +356,37 @@ function PortalAppContent({
     [actions.clearResolvedPending]
   );
 
+  const profileLookupIndex = useMemo(
+    () => buildProfileLookupIndex(snapshot.profiles),
+    [snapshot.profiles]
+  );
+
   const countProfilePolicyPending = useCallback(
     (profileKey: string, ignoreResolved = false): number => {
       if (!profileKey) return 0;
+      const resolveKey = (
+        nodeId: string | null | undefined,
+        profileId: string | null | undefined
+      ): string | null => {
+        const owner = resolveProfileFromIndex(profileLookupIndex, nodeId, profileId);
+        return owner ? makeProfileKey(owner.nodeId, owner.id) : null;
+      };
       const approvalCount = snapshot.approvals.filter(
         (a) =>
           a.status === "pending" &&
           isNotExpired(a.expiresAt) &&
-          resolveOwningProfileKey(snapshot.profiles, a.nodeId, a.profileId) === profileKey
+          resolveKey(a.nodeId, a.profileId) === profileKey
       ).length;
       const proposalCount = snapshot.proposals.filter(
         (p) =>
           p.status === "pending" &&
           isNotExpired(p.expiresAt) &&
           (ignoreResolved || !actions.resolvedProposalIds.has(p.id)) &&
-          resolveOwningProfileKey(snapshot.profiles, p.nodeId, p.profileId) === profileKey
+          resolveKey(p.nodeId, p.profileId) === profileKey
       ).length;
       return approvalCount + proposalCount;
     },
-    [snapshot.approvals, snapshot.proposals, snapshot.profiles, actions.resolvedProposalIds]
+    [snapshot.approvals, snapshot.proposals, profileLookupIndex, actions.resolvedProposalIds]
   );
 
   const handleSelectProfileKey = useCallback(
@@ -589,6 +604,57 @@ function PortalAppContent({
         }, "Signed out")
     : undefined;
 
+  const [pullDistance, setPullDistance] = useState(0);
+  const pullStartYRef = useRef<number | null>(null);
+
+  // Pull-to-refresh on touch devices at scroll top (never fires inside modals or Remote Takeover).
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const isOverlayOpen = () =>
+      Boolean(document.querySelector(".takeover-overlay, .modal-backdrop"));
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1 || window.scrollY > 2 || isOverlayOpen()) {
+        pullStartYRef.current = null;
+        return;
+      }
+      pullStartYRef.current = e.touches[0]!.clientY;
+    };
+    const onTouchMove = (e: TouchEvent) => {
+      if (pullStartYRef.current === null || e.touches.length !== 1 || isOverlayOpen()) return;
+      if (window.scrollY > 2) {
+        pullStartYRef.current = null;
+        setPullDistance(0);
+        return;
+      }
+      const dy = e.touches[0]!.clientY - pullStartYRef.current;
+      if (dy > 12) {
+        setPullDistance(Math.min(88, Math.round(dy * 0.55)));
+      } else {
+        setPullDistance(0);
+      }
+    };
+    const onTouchEnd = () => {
+      if (pullStartYRef.current === null) return;
+      pullStartYRef.current = null;
+      setPullDistance((prev) => {
+        if (prev >= 56 && !refreshing) {
+          void refresh(true);
+        }
+        return 0;
+      });
+    };
+    window.addEventListener("touchstart", onTouchStart, { passive: true });
+    window.addEventListener("touchmove", onTouchMove, { passive: true });
+    window.addEventListener("touchend", onTouchEnd, { passive: true });
+    window.addEventListener("touchcancel", onTouchEnd, { passive: true });
+    return () => {
+      window.removeEventListener("touchstart", onTouchStart);
+      window.removeEventListener("touchmove", onTouchMove);
+      window.removeEventListener("touchend", onTouchEnd);
+      window.removeEventListener("touchcancel", onTouchEnd);
+    };
+  }, [refresh, refreshing]);
+
   const isAuthFlowRoute = activePage === "oauth" || activePage === "pair";
   const showSignIn = snapshot.auth.requiresSignIn && !loading && !isAuthFlowRoute;
   const signInProps: SignInFormProps = {
@@ -606,6 +672,16 @@ function PortalAppContent({
 
   return (
     <>
+      {pullDistance > 0 && (
+        <div
+          className={pullDistance >= 56 ? "ptr-pill is-ready" : "ptr-pill"}
+          style={{ transform: `translate3d(-50%, ${Math.min(48, pullDistance - 24)}px, 0)` }}
+          role="status"
+          aria-live="polite"
+        >
+          <span>{pullDistance >= 56 ? "Release to refresh" : "Pull to refresh"}</span>
+        </div>
+      )}
       <PortalShell
         adapter={adapter}
         snapshot={snapshot}
@@ -702,7 +778,7 @@ function PortalAppContent({
             )}
 
             {activePage === "workspace" && (
-              <WorkspaceView
+              <LazyWorkspaceView
                 adapter={adapter}
                 navigate={navigate}
                 target={target}
@@ -714,7 +790,6 @@ function PortalAppContent({
                 profileDomains={snapshot.profileDomains}
                 clients={snapshot.clients}
                 policies={snapshot.policies}
-                cascadeRules={snapshot.cascadeRules}
                 approvals={snapshot.approvals}
                 challenges={snapshot.challenges ?? []}
                 proposals={snapshot.proposals}
