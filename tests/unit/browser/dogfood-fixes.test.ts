@@ -163,9 +163,12 @@ describe("Dogfooding reliability & pipeline unit invariants", () => {
     coordinator.start();
     cleanups.push(async () => coordinator.stop());
 
-    coordinator.nudgeSync(30);
-    coordinator.nudgeSync(30);
-    await new Promise((resolve) => setTimeout(resolve, 120));
+    coordinator.nudgeSync(10);
+    coordinator.nudgeSync(10);
+    const nudgeDeadline = Date.now() + 1_000;
+    while (Date.now() < nudgeDeadline && fetchCalls === 0) {
+      await Bun.sleep(10);
+    }
     expect(fetchCalls).toBeGreaterThan(0);
   });
 });

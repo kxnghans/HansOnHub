@@ -69,7 +69,6 @@ export function createInitialSnapshot(mode: PortalAdapter["mode"]): PortalSnapsh
     profileDomains: [],
     clients: [],
     policies: [],
-    cascadeRules: [],
     approvals: [],
     proposals: [],
     settingProposals: [],
@@ -117,15 +116,36 @@ export function usePortalSnapshot(
     onError(formatPortalError(err));
   }, [query.error, onError]);
 
-  // Refresh relative timestamps quietly on a 30s cadence instead of re-rendering every 4s poll.
+  // Refresh relative timestamps quietly on a 30s cadence only while visible (zero background timer wakeups).
   useEffect(() => {
     if (query.data.auth.requiresSignIn) return;
-    const clockTimer = window.setInterval(() => {
+    let clockTimer: number | null = null;
+    const stopClock = () => {
+      if (clockTimer !== null) {
+        window.clearInterval(clockTimer);
+        clockTimer = null;
+      }
+    };
+    const startClock = () => {
+      if (document.visibilityState !== "visible" || clockTimer !== null) return;
+      clockTimer = window.setInterval(() => {
+        setNowTick(Date.now());
+      }, 30_000);
+    };
+    const onVisibilityChange = () => {
       if (document.visibilityState === "visible") {
         setNowTick(Date.now());
+        startClock();
+      } else {
+        stopClock();
       }
-    }, 30_000);
-    return () => window.clearInterval(clockTimer);
+    };
+    startClock();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      stopClock();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [query.data.auth.requiresSignIn]);
 
   const refresh = useCallback(

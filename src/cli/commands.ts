@@ -1,26 +1,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import {
-  createLocalRuntime,
-  startLocalDaemon,
-  type StartLocalDaemonOptions,
-} from "../bootstrap.ts";
-import {
-  SupabaseControlPlaneClient,
-  buildCloudStatus,
-  detectCloudSyncGap,
-  inspectCloudEnv,
-  resolveCloudConfig,
-} from "../cloud/index.ts";
-import {
-  bindVaultEntryForCli,
-  configureInfisicalCliScope,
-  detectInstalledVaultProviders,
-  ensureVaultProviderConfig,
-  inspectVaultHealth,
-  verifyVaultHealth,
-} from "../browser/credential-provider.ts";
+import type { StartLocalDaemonOptions } from "../bootstrap.ts";
 import {
   HANSON_DEFAULT_HOST,
   HANSON_DEFAULT_PORT,
@@ -40,7 +21,6 @@ import {
   type RelayStatusSummary,
 } from "../contracts/index.ts";
 import {
-  SqliteStateStore,
   getConfigPath,
   getKeychainSecurityPosture,
   isSecretConfigKey,
@@ -51,17 +31,10 @@ import {
   validateConfigValue,
   writeLocalConfig,
   type LocalConfig,
-} from "../core/index.ts";
-import { startStdioBridgeToDaemon, startStdioMcpServer, type DaemonStopReason } from "../server/index.ts";
+} from "../core/config-store.ts";
+import type { DaemonStopReason } from "../server/index.ts";
 import { CLI_VERSION, formatHelp, type ParsedCliCommand } from "./args.ts";
 import { HansonAdminClient } from "./client.ts";
-import {
-  CANONICAL_RELAY_ORIGIN,
-  formatDoctorHuman,
-  isLegacyRelayOrigin,
-  probeRelayHealth,
-  runDoctor,
-} from "./doctor.ts";
 import {
   formatApproval,
   formatApprovals,
@@ -83,44 +56,9 @@ import {
   formatUpSummary,
   type StatusDiagnostics,
 } from "./format.ts";
-import {
-  detectInstalledAiClients,
-  formatInitHuman,
-  runInit,
-  vaultSetupChoices,
-  writeDetectedAiClientConfigs,
-  type InfisicalScopePromptResult,
-} from "./init.ts";
-import {
-  formatDeviceCodePrompt,
-  formatLoginResult,
-  runLogin,
-  type LoginDeviceAuthInfo,
-} from "./login.ts";
-import { formatPairResult, runPair } from "./pair.ts";
-import {
-  inspectOsServiceStatus,
-  runMatchingWindowsTask,
-  runMatchingOsService,
-  installOsService,
-  prepareWindowsServiceStop,
-  uninstallOsService,
-} from "./service.ts";
-import {
-  eligibleManagedSetup,
-  installedManagedNpmPrograms,
-  inspectManagedNpmSource,
-  managedNpmServiceOptedOut,
-  setManagedNpmServiceOptOut,
-  stageManagedNpmProgram,
-} from "./managed-npm.ts";
-import { prepareByoTunnelPlan, type TunnelPlan } from "./tunnel.ts";
-import {
-  checkForUpdates,
-  formatPerformUpdateResult,
-  formatUpdateResult,
-  performUpdate,
-} from "./update.ts";
+import type { InfisicalScopePromptResult } from "./init.ts";
+import type { LoginDeviceAuthInfo } from "./login.ts";
+import type { TunnelPlan } from "./tunnel.ts";
 
 const DEFAULT_GUEST_PROFILE_ID = "default";
 const DEFAULT_GUEST_PROFILE_NAME = "Default Guest Profile";
@@ -261,6 +199,7 @@ async function runPostLoginOnboarding(params: {
     }
 
     if (!daemonHomeUntrusted && !(await isDaemonHealthy(client))) {
+      const { eligibleManagedSetup } = await import("./managed-npm.ts");
       const setup = await ensurePackagedSetupDaemon({
         client,
         port,
@@ -327,6 +266,19 @@ async function runPostLoginOnboarding(params: {
   }
 
   // Auto-detect local password vault CLIs (read-only; never runs provider commands during discovery).
+  const [
+    {
+      configureInfisicalCliScope,
+      detectInstalledVaultProviders,
+      ensureVaultProviderConfig,
+      inspectVaultHealth,
+      verifyVaultHealth,
+    },
+    { detectInstalledAiClients, vaultSetupChoices, writeDetectedAiClientConfigs },
+  ] = await Promise.all([
+    import("../browser/credential-provider.ts"),
+    import("./init.ts"),
+  ]);
   const detectedVaults = detectInstalledVaultProviders();
   const choices = vaultSetupChoices(detectedVaults);
   writeOut("");
@@ -466,8 +418,13 @@ async function ensureDaemonRunning(params: {
     return false;
   }
 
-  if (!params.useInstalledTask || !runMatchingWindowsTask(params)) {
+  if (!params.useInstalledTask) {
     spawnDetachedDaemon(params);
+  } else {
+    const { runMatchingWindowsTask } = await import("./service.ts");
+    if (!runMatchingWindowsTask(params)) {
+      spawnDetachedDaemon(params);
+    }
   }
 
   return waitForDaemon(params.client, params.port);
@@ -518,6 +475,12 @@ async function ensurePackagedSetupDaemon(params: {
   eligible: boolean;
   enroll?: boolean;
 }): Promise<{ started: boolean; startup?: string }> {
+  const {
+    installedManagedNpmPrograms,
+    inspectManagedNpmSource,
+    managedNpmServiceOptedOut,
+    stageManagedNpmProgram,
+  } = await import("./managed-npm.ts");
   const source = params.eligible ? inspectManagedNpmSource(CLI_VERSION) : null;
   const fallback = async (reason?: string) => ({
     started: await ensureDaemonRunning(params),
@@ -532,6 +495,7 @@ async function ensurePackagedSetupDaemon(params: {
     return fallback("Startup at login remains disabled. Run service install to re-enable it.");
   }
 
+  const { inspectOsServiceStatus, installOsService, runMatchingOsService } = await import("./service.ts");
   const base = { homeDir: params.homeDir, port: params.port };
   if (inspectOsServiceStatus(base).definitionExists) {
     for (const program of installedManagedNpmPrograms(params.homeDir, source)) {
@@ -719,6 +683,7 @@ export async function runCliCommand(
 
       // Default `hansonhub start` launches silently in the background unless `--foreground` is passed.
       if (!parsed.foreground) {
+        const { eligibleManagedSetup, inspectManagedNpmSource } = await import("./managed-npm.ts");
         const client = createClient(port);
         const eligible = eligibleManagedSetup({
           disabled: Boolean(parsed.nodeId || parsed.relayUrl),
@@ -747,6 +712,7 @@ export async function runCliCommand(
         resolveStopped = resolve;
       });
 
+      const { startLocalDaemon } = await import("../bootstrap.ts");
       const handle = await startLocalDaemon({
         homeDir,
         host: HANSON_DEFAULT_HOST,
@@ -825,6 +791,7 @@ export async function runCliCommand(
       // Prepare optional BYO tunnel and auto-register its hostname into allowedHosts before daemon launch.
       let tunnelPlan: TunnelPlan | undefined;
       if (parsed.tunnel !== undefined || parsed.publicUrl !== undefined) {
+        const { prepareByoTunnelPlan } = await import("./tunnel.ts");
         tunnelPlan = prepareByoTunnelPlan({
           homeDir,
           port,
@@ -838,6 +805,7 @@ export async function runCliCommand(
         }
       }
 
+      const { eligibleManagedSetup } = await import("./managed-npm.ts");
       const client = createClient(port);
       const setup = await ensurePackagedSetupDaemon({
         client, port, homeDir, env: childSpawnEnv,
@@ -903,6 +871,7 @@ export async function runCliCommand(
       let relayHealth = null;
       let legacyRelayUrl = false;
 
+      const { detectCloudSyncGap } = await import("../cloud/config.ts");
       const gap = detectCloudSyncGap(effectiveEnv);
       const syncGap = gap.syncGap || status.cloudSync?.syncGap === true;
       if (status.cloudSync?.syncGapHint) {
@@ -924,6 +893,7 @@ export async function runCliCommand(
 
       const configuredRelayUrl = (effectiveEnv.HANSONHUB_RELAY_URL ?? "").trim();
       if (configuredRelayUrl.length > 0) {
+        const { CANONICAL_RELAY_ORIGIN, isLegacyRelayOrigin, probeRelayHealth } = await import("./doctor.ts");
         relayOrigin = configuredRelayUrl.replace(/\/+$/, "");
         if (isLegacyRelayOrigin(relayOrigin)) {
           legacyRelayUrl = true;
@@ -1044,18 +1014,35 @@ export async function runCliCommand(
           return 0;
         }
         case "attach": {
-          const profile = await client.attachProfile({
+          const attached = await client.attachProfileDetailed({
             id: parsed.profileId,
             name: parsed.name,
             ...(parsed.cdpUrl !== undefined ? { cdpUrl: parsed.cdpUrl } : {}),
+            ...(parsed.defaultBrowser !== undefined ? { defaultBrowser: parsed.defaultBrowser } : {}),
             profileDirectory: parsed.profileDirectory,
             ...(parsed.userDataDir !== undefined ? { userDataDir: parsed.userDataDir } : {}),
           });
-          writeOut(
-            parsed.json
-              ? formatJson(profile)
-              : `Attached unmanaged profile "${profile.id}" (${profile.name})`
-          );
+          if (parsed.json) {
+            // Preserve the top-level ProfileRecord JSON shape for backwards compatibility while
+            // appending optional everyday-browser discovery metadata.
+            writeOut(
+              formatJson({
+                ...attached.profile,
+                ...(attached.remoteDebuggingActive !== undefined
+                  ? { remoteDebuggingActive: attached.remoteDebuggingActive }
+                  : {}),
+                ...(attached.inspectUrl ? { inspectUrl: attached.inspectUrl } : {}),
+              })
+            );
+          } else {
+            const lines = [`Attached unmanaged profile "${attached.profile.id}" (${attached.profile.name})`];
+            if (attached.remoteDebuggingActive === true) {
+              lines.push("Live remote debugging detected — ready to co-browse in an isolated HansOnHub tab.");
+            } else if (attached.remoteDebuggingActive === false && attached.inspectUrl) {
+              lines.push(`Next step: open ${attached.inspectUrl} in that browser and toggle Remote debugging on (no restart needed).`);
+            }
+            writeOut(lines.join("\n"));
+          }
           return 0;
         }
         case "clear-cookies": {
@@ -1252,7 +1239,7 @@ export async function runCliCommand(
         }
       }
 
-      const runtime = bridgeToDaemon ? null : createLocalRuntime({ homeDir });
+      const runtime = bridgeToDaemon ? null : (await import("../bootstrap.ts")).createLocalRuntime({ homeDir });
 
       let resolveClosed: (() => void) | null = null;
       const closedPromise = new Promise<void>((resolve) => {
@@ -1299,6 +1286,7 @@ export async function runCliCommand(
 
       try {
         if (bridgeToDaemon && adminToken) {
+          const { startStdioBridgeToDaemon } = await import("../server/mcp-stdio.ts");
           stdioHandle = await startStdioBridgeToDaemon({
             clientId: parsed.clientId,
             port,
@@ -1307,6 +1295,10 @@ export async function runCliCommand(
             onError: shutdown,
           });
         } else if (runtime) {
+          const [{ inspectCloudEnv }, { startStdioMcpServer }] = await Promise.all([
+            import("../cloud/config.ts"),
+            import("../server/mcp-stdio.ts"),
+          ]);
           const cloud = inspectCloudEnv(mergeConfigIntoEnv(homeDir, env));
           stdioHandle = await startStdioMcpServer({
             pairedNodeId: cloud.state === "configured" ? cloud.config.nodeId ?? undefined : undefined,
@@ -1333,6 +1325,7 @@ export async function runCliCommand(
 
     case "cloud": {
       if (parsed.subcommand === "status") {
+        const { SupabaseControlPlaneClient, buildCloudStatus, resolveCloudConfig } = await import("../cloud/index.ts");
         const effectiveEnv = mergeConfigIntoEnv(homeDir, env);
         const config = resolveCloudConfig(effectiveEnv);
         if (config === null) {
@@ -1389,6 +1382,7 @@ export async function runCliCommand(
     }
 
     case "doctor": {
+      const { formatDoctorHuman, runDoctor } = await import("./doctor.ts");
       const effectiveEnv = mergeConfigIntoEnv(homeDir, env);
       const report = await runDoctor({
         homeDir,
@@ -1524,6 +1518,10 @@ export async function runCliCommand(
     }
 
     case "init": {
+      const [{ formatInitHuman, runInit }, { eligibleManagedSetup }] = await Promise.all([
+        import("./init.ts"),
+        import("./managed-npm.ts"),
+      ]);
       const port = resolvePort(parsed.port);
       const effectiveEnv = mergeConfigIntoEnv(homeDir, env);
       const client = createClient(port);
@@ -1587,6 +1585,12 @@ export async function runCliCommand(
     }
 
     case "vault": {
+      const {
+        bindVaultEntryForCli,
+        configureInfisicalCliScope,
+        inspectVaultHealth,
+        verifyVaultHealth,
+      } = await import("../browser/credential-provider.ts");
       switch (parsed.subcommand) {
         case "status": {
           const vaults = await verifyVaultHealth(homeDir, inspectVaultHealth(homeDir));
@@ -1626,7 +1630,9 @@ export async function runCliCommand(
           return 0;
         }
         case "bind": {
+          const { SqliteStateStore } = await import("../core/store.ts");
           const assertEligible = () => {
+            if (parsed.profileId === "*") return;
             const dbPath = getDbPath(homeDir);
             if (!fs.existsSync(dbPath)) {
               throw new HansonError("PROFILE_NOT_FOUND", `Profile "${parsed.profileId}" not found. Run hansonhub init --auto first.`);
@@ -1671,6 +1677,19 @@ export async function runCliCommand(
     }
 
     case "service": {
+      const [
+        {
+          inspectOsServiceStatus,
+          installOsService,
+          prepareWindowsServiceStop,
+          uninstallOsService,
+        },
+        {
+          inspectManagedNpmSource,
+          setManagedNpmServiceOptOut,
+          stageManagedNpmProgram,
+        },
+      ] = await Promise.all([import("./service.ts"), import("./managed-npm.ts")]);
       const port = resolvePort(parsed.port);
       const isolated = homeDir !== path.resolve(resolveHansonHome({ ...env, HANSONHUB_HOME: undefined }));
       if (port !== HANSON_DEFAULT_PORT && !isolated) {
@@ -1763,6 +1782,12 @@ export async function runCliCommand(
     }
 
     case "update": {
+      const {
+        checkForUpdates,
+        formatPerformUpdateResult,
+        formatUpdateResult,
+        performUpdate,
+      } = await import("./update.ts");
       if (parsed.checkOnly) {
         const result = await checkForUpdates({ fetchImpl: context.fetchImpl });
         writeOut(formatUpdateResult(result, parsed.json));
@@ -1779,6 +1804,7 @@ export async function runCliCommand(
     }
 
     case "login": {
+      const { formatDeviceCodePrompt, formatLoginResult, runLogin } = await import("./login.ts");
       const result = await runLogin({
         homeDir,
         nodeId: parsed.nodeId,
@@ -1838,6 +1864,7 @@ export async function runCliCommand(
     }
 
     case "pair": {
+      const { formatPairResult, runPair } = await import("./pair.ts");
       const result = await runPair({
         homeDir,
         nodeId: parsed.nodeId,

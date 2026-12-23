@@ -116,6 +116,12 @@ export interface QrChallengeMetadata {
 
 export type VisibleAuthOption = "try_another_way" | "try_signing_in_another_way" | "use_password" | "email_code" | "send_sms";
 
+export type VaultReadErrorCode =
+  | "VAULT_SECRET_NOT_FOUND"
+  | "VAULT_TIMEOUT"
+  | "VAULT_EXECUTABLE_MISSING"
+  | "VAULT_PROVIDER_ERROR";
+
 /**
  * Structured blocker / outcome payload for origin-bound `sign_in`, `insert_secret`, and `submit_otp`.
  * Unvetted QR links are NEVER blocked — they are labeled `qr_trust: 'unvetted'` with `destination_host` visible.
@@ -127,7 +133,10 @@ export interface AgentAuthBlockerPayload {
   summary: string;
   next_action: string;
   takeover_url: string;
+  takeoverUrl?: string;
   takeoverHandoffId?: string;
+  /** Fixed, non-secret diagnostic code when local vault retrieval fails. */
+  error_code?: VaultReadErrorCode;
   qr_kind?: QrKind;
   qr_payload_url?: string | null;
   qr_trust?: QrTrustLevel;

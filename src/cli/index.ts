@@ -1,18 +1,17 @@
 #!/usr/bin/env bun
-import { isHansonError } from "../contracts/index.ts";
-import { redactSensitiveValue } from "../core/index.ts";
-import { parseCliArgs } from "./args.ts";
-import { runCliCommand } from "./commands.ts";
-import { runWindowsService } from "./service-supervisor.ts";
+import { version } from "../../package.json";
 
 /**
  * Main CLI entrypoint for `hansonhub`.
- * Parses argv strictly, executes the requested command, and formats errors without leaking secrets.
+ * Fast-paths `--version`/`--help` without importing runtime, browser, SQLite, or MCP modules,
+ * then lazily loads `commands.ts` only for real command execution.
  */
 async function main(): Promise<void> {
   try {
     const args = process.argv.slice(2);
-    if (args[0] === "__service-supervise") {
+    const first = args[0];
+
+    if (first === "__service-supervise") {
       const port = Number(args[1]);
       const home = process.env.HANSONHUB_HOME;
       if (
@@ -22,14 +21,42 @@ async function main(): Promise<void> {
         console.error("Invalid Windows service launcher configuration.");
         process.exit(1);
       }
+      const { runWindowsService } = await import("./service-supervisor.ts");
       process.exit(await runWindowsService(port, home));
     }
+
+    if (first === "--version" || first === "-v" || first === "version") {
+      console.log(version);
+      return;
+    }
+
+    if (
+      !first ||
+      first === "help" ||
+      first === "--help" ||
+      first === "-h" ||
+      args.slice(1).includes("--help") ||
+      args.slice(1).includes("-h")
+    ) {
+      const { formatHelp } = await import("./args.ts");
+      console.log(formatHelp());
+      return;
+    }
+
+    const [{ parseCliArgs }, { runCliCommand }] = await Promise.all([
+      import("./args.ts"),
+      import("./commands.ts"),
+    ]);
     const parsed = parseCliArgs(args);
     const exitCode = await runCliCommand(parsed);
     if (exitCode !== 0) {
       process.exit(exitCode);
     }
   } catch (err) {
+    const [{ isHansonError }, { redactSensitiveValue }] = await Promise.all([
+      import("../contracts/schemas.ts"),
+      import("../core/redaction.ts"),
+    ]);
     if (isHansonError(err)) {
       console.error(`[${err.code}] ${redactSensitiveValue(err.message)}`);
     } else if (err instanceof Error) {

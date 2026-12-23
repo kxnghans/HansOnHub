@@ -9,7 +9,6 @@ export type ThemeMode = "system" | "light" | "dark";
 export type PermissionTier = "auto" | "ask" | "block";
 export type PermissionsPreset = "block" | "custom" | "ask" | "allow";
 export type TriStatePermission = "block" | "ask" | "allow";
-export type CascadeLevel = "global_org" | "node" | "profile" | "origin" | "action";
 export type DomainAuthState = "signed_in" | "signed_out" | "unknown";
 export type PortalSettingKey = "autoLaunch" | "stagingEnabled" | "keepAwake" | "telemetry_enabled";
 
@@ -177,18 +176,6 @@ export interface PortalOriginPolicy {
   actionRules?: Record<string, PermissionTier>;
   expiresAt?: string | null;
   revokedAt: string | null;
-}
-
-export interface PortalCascadeRule {
-  id: string;
-  scopeLevel: CascadeLevel;
-  nodeId: string | null;
-  profileId: string | null;
-  origin: string | null;
-  actionCategory: string | null;
-  tier: PermissionTier;
-  locked: boolean;
-  note: string | null;
 }
 
 export interface PortalApproval {
@@ -379,7 +366,6 @@ export interface PortalSnapshot {
   profileDomains: PortalProfileDomain[];
   clients: PortalClient[];
   policies: PortalOriginPolicy[];
-  cascadeRules: PortalCascadeRule[];
   approvals: PortalApproval[];
   challenges?: PortalLiveChallenge[];
   proposals: PortalPolicyProposal[];
@@ -394,6 +380,10 @@ export interface LocalProfileChoice {
   userDataDir?: string;
   profileDirectory?: string;
   cdpUrl?: string;
+  browserKind?: string;
+  attachMode?: "devtools_active_port" | "cdp_url" | "profile_directory";
+  remoteDebuggingActive?: boolean;
+  inspectUrl?: string;
 }
 
 export type TakeoverAction = "start" | "frame" | "input" | "autofill" | "resume" | "stop";
@@ -409,6 +399,14 @@ export interface TakeoverFrameSnapshot {
   title: string;
   timestamp: string;
   hasVaultEntry: boolean;
+  activeInput?: { editable: boolean; inputType?: string } | null;
+}
+
+export interface TakeoverViewportSpec {
+  width: number;
+  height: number;
+  deviceScaleFactor?: number;
+  isMobile?: boolean;
 }
 
 export type TakeoverInputEvent =
@@ -416,7 +414,8 @@ export type TakeoverInputEvent =
   | { type: "move"; x: number; y: number }
   | { type: "scroll"; x: number; y: number; deltaX: number; deltaY: number }
   | { type: "type"; text: string }
-  | { type: "key"; key: string; code?: string; modifiers?: number };
+  | { type: "key"; key: string; code?: string; modifiers?: number }
+  | { type: "resize"; width: number; height: number; deviceScaleFactor?: number; isMobile?: boolean };
 
 export interface TakeoverCallInput {
   handoffId?: string;
@@ -426,6 +425,7 @@ export interface TakeoverCallInput {
   confirm?: boolean;
   remote?: boolean;
   force?: boolean;
+  viewport?: TakeoverViewportSpec;
   event?: TakeoverInputEvent;
 }
 

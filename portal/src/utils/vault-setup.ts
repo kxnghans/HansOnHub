@@ -1,6 +1,7 @@
 import { CompactEncrypt, importJWK } from "jose";
 import type { VaultSetupMessage, VaultSetupTicket } from "../../../src/contracts/vault-setup";
 import { VaultSetupTicketSchema } from "../../../src/contracts/vault-setup";
+import { bytesToBase64Url } from "./challenge-e2ee";
 
 export function parseDeviceSetupCode(code: string): VaultSetupTicket {
   if (code.length > 2048) throw new Error("Invalid device setup code.");
@@ -11,7 +12,7 @@ export function parseDeviceSetupCode(code: string): VaultSetupTicket {
 
 export function newVaultSetupChallenge(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
-  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return bytesToBase64Url(bytes);
 }
 
 export async function sealVaultSetup(ticket: VaultSetupTicket, message: VaultSetupMessage): Promise<string> {

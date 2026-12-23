@@ -2,7 +2,10 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { z } from "zod";
+import { inspectCloudEnv, pairedSyncToken } from "../../cloud/config";
 import { parseCanonicalOrigin, type VaultAccountDescriptor } from "../../contracts";
+import { mergeConfigIntoEnv } from "../../core/config-store";
+import { computeVaultPairingIdentityHash } from "./setup";
 import {
   applyInfisicalScopeToSource,
   config,
@@ -56,12 +59,14 @@ export function diagnoseMappedAccount(
     return { ok: false, reason: "invalid-config", matchedCount: 0, matchedAccounts: [] };
   }
 
-  const matches = data.logins.filter((entry) => {
-    if (entry.profile !== profile) return false;
+  const profileMatches = data.logins.filter((entry) => {
+    if (entry.profile !== profile && entry.profile !== "*") return false;
     if (entry.flow === "google") return !origin;
     if (entry.flow === "form") return new URL(entry.loginUrl).origin === origin;
     return false;
   });
+  const exactMatches = profileMatches.filter((entry) => entry.profile === profile);
+  const matches = exactMatches.length > 0 ? exactMatches : profileMatches;
 
   if (matches.length === 0) {
     return { ok: false, reason: "missing-binding", matchedCount: 0, matchedAccounts: [] };
@@ -405,9 +410,151 @@ export function loadOriginBoundEntries(
     const raw = readFileSync(path.join(home, "credential-providers.json"), "utf8");
     const data = config.parse(JSON.parse(raw));
 
-    // Track explicit heuristic/form Google bindings so legacy flow:"google" entries do not collide as duplicates.
+    // Merge optional non-secret account-level vault bindings synced from HansOnHub Cloud.
+    // Local credential-providers.json entries always take precedence on matching (origin, username) or (origin, secretKey).
+    // Strictly honors profile_scope (exact match to active profile, or literal "*" only when explicitly synced as "*")
+    // and filters out any entries listed in `revokedIds`.
+    let syncedLogins: z.infer<typeof config>["logins"] = [];
+    let syncedSecrets: NonNullable<z.infer<typeof config>["secrets"]> = [];
+    const syncedPath = path.join(home, "synced-account-vault-bindings.json");
+    if (existsSync(syncedPath)) {
+      try {
+        const syncedRaw = JSON.parse(readFileSync(syncedPath, "utf8")) as {
+          pairingIdentityHash?: unknown;
+          revokedIds?: unknown;
+          bindings?: unknown;
+          logins?: unknown;
+          secrets?: unknown;
+        };
+        // Verify pairingIdentityHash against local config/env pairing credentials when present.
+        // Ignore stale cached bindings on pairing mismatch or when the node config is unpaired.
+        let pairingValid = true;
+        const hasConfigFile = existsSync(path.join(home, "config.json"));
+        const envNodeId = (process.env.HANSONHUB_CLOUD_NODE_ID ?? "").trim();
+        if (hasConfigFile || envNodeId.length > 0) {
+          const mergedEnv = mergeConfigIntoEnv(home, process.env);
+          const inspection = inspectCloudEnv(mergedEnv);
+          const accessToken = (
+            pairedSyncToken(mergedEnv) ??
+            mergedEnv.HANSONHUB_ACCESS_TOKEN ??
+            mergedEnv.HANSONHUB_CLOUD_ACCESS_TOKEN ??
+            ""
+          ).trim();
+          if (
+            inspection.state !== "configured" ||
+            inspection.config.nodeId === null ||
+            accessToken.length === 0
+          ) {
+            pairingValid = false;
+          } else {
+            const expectedPairingHash = computeVaultPairingIdentityHash({
+              supabaseUrl: inspection.config.supabaseUrl,
+              nodeId: inspection.config.nodeId,
+              accessToken,
+            });
+            pairingValid =
+              typeof syncedRaw?.pairingIdentityHash === "string" &&
+              syncedRaw.pairingIdentityHash === expectedPairingHash;
+          }
+        }
+        const revokedIds = new Set<string>(
+          Array.isArray(syncedRaw?.revokedIds)
+            ? syncedRaw.revokedIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+            : [],
+        );
+        let rawLogins: unknown[] = [];
+        let rawSecrets: unknown[] = [];
+        if (!pairingValid) {
+          rawLogins = [];
+          rawSecrets = [];
+        } else if (Array.isArray(syncedRaw?.bindings)) {
+          for (const item of syncedRaw.bindings) {
+            if (!item || typeof item !== "object") continue;
+            const rec = item as Record<string, unknown>;
+            if (typeof rec.id === "string" && revokedIds.has(rec.id)) continue;
+            if (rec.revoked_at) continue;
+            if (typeof rec.profile_scope !== "string" || !rec.profile_scope) continue;
+            if (typeof rec.origin !== "string" || !rec.origin.startsWith("https://")) continue;
+            if (typeof rec.secret_key !== "string" || !rec.secret_key) continue;
+            if (rec.kind === "login" && typeof rec.username === "string" && rec.username) {
+              rawLogins.push({
+                flow: rec.flow === "google" ? "google" : "heuristic",
+                profile: rec.profile_scope,
+                ...(rec.flow !== "google" ? { origin: rec.origin } : {}),
+                ...(typeof rec.provider_hint === "string" && name.safeParse(rec.provider_hint).success
+                  ? { provider: rec.provider_hint }
+                  : {}),
+                username: rec.username,
+                passwordKey: rec.secret_key,
+                ...(typeof rec.label === "string" && rec.label ? { label: rec.label } : {}),
+                ...(rec.flow !== "google" && typeof rec.totp_key === "string" && rec.totp_key
+                  ? { totpKey: rec.totp_key }
+                  : {}),
+                ...(typeof rec.project_id === "string" && rec.project_id ? { projectId: rec.project_id } : {}),
+                ...(typeof rec.environment === "string" && rec.environment ? { environment: rec.environment } : {}),
+                ...(typeof rec.folder === "string" && rec.folder ? { folder: rec.folder } : {}),
+              });
+            } else if (rec.kind === "secret") {
+              rawSecrets.push({
+                profile: rec.profile_scope,
+                origin: rec.origin,
+                ...(typeof rec.provider_hint === "string" && name.safeParse(rec.provider_hint).success
+                  ? { provider: rec.provider_hint }
+                  : {}),
+                secretKey: rec.secret_key,
+                ...(typeof rec.label === "string" && rec.label ? { label: rec.label } : {}),
+                ...(typeof rec.project_id === "string" && rec.project_id ? { projectId: rec.project_id } : {}),
+                ...(typeof rec.environment === "string" && rec.environment ? { environment: rec.environment } : {}),
+                ...(typeof rec.folder === "string" && rec.folder ? { folder: rec.folder } : {}),
+                ...(rec.requires_confirmation === true ? { requiresConfirmation: true as const } : {}),
+              });
+            }
+          }
+        } else {
+          rawLogins = Array.isArray(syncedRaw?.logins) ? syncedRaw.logins : [];
+          rawSecrets = Array.isArray(syncedRaw?.secrets) ? syncedRaw.secrets : [];
+        }
+        const syncedParsed = config.safeParse({
+          providers: {},
+          logins: rawLogins,
+          secrets: rawSecrets,
+        });
+        if (syncedParsed.success) {
+          syncedLogins = syncedParsed.data.logins;
+          syncedSecrets = syncedParsed.data.secrets ?? [];
+        }
+      } catch {
+        // Ignore corrupt or missing synced cache cleanly.
+      }
+    }
+
+    const allLogins = [...data.logins, ...syncedLogins];
+    const allSecrets = [...(data.secrets ?? []), ...syncedSecrets];
+
+    // Prefer profile-specific bindings over wildcard "*" (and local over synced) when the same
+    // (origin, username) or (origin, secretKey) exists, so wildcard bindings never create duplicate collisions.
+    const exactProfileLoginKeys = new Set<string>();
+    const localLoginKeys = new Set<string>();
     for (const entry of data.logins) {
-      if (entry.profile !== profile || entry.flow === "google") continue;
+      if (entry.profile !== profile && entry.profile !== "*") continue;
+      const entryUrl =
+        entry.flow === "google"
+          ? GOOGLE_IDP_ORIGIN
+          : entry.flow === "form"
+            ? entry.loginUrl
+            : entry.origin;
+      try {
+        const key = `${parseCanonicalOrigin(entryUrl)}\0${entry.username.toLowerCase()}`;
+        localLoginKeys.add(key);
+        if (entry.profile === profile) exactProfileLoginKeys.add(key);
+      } catch {
+        // Ignore invalid origin.
+      }
+    }
+
+    // Track explicit heuristic/form Google bindings so legacy flow:"google" entries do not collide as duplicates.
+    for (const entry of allLogins) {
+      if ((entry.profile !== profile && entry.profile !== "*") || entry.flow === "google") continue;
       try {
         const entryOrigin = parseCanonicalOrigin(entry.flow === "form" ? entry.loginUrl : entry.origin);
         if (entryOrigin === GOOGLE_IDP_ORIGIN) {
@@ -418,8 +565,11 @@ export function loadOriginBoundEntries(
       }
     }
 
-    for (const entry of data.logins) {
-      if (entry.profile !== profile) continue;
+    const seenSyncedLoginKeys = new Set<string>();
+    for (let idx = 0; idx < allLogins.length; idx += 1) {
+      const entry = allLogins[idx]!;
+      const isSyncedEntry = idx >= data.logins.length;
+      if (entry.profile !== profile && entry.profile !== "*") continue;
       if (
         entry.flow === "google" &&
         explicitGoogleUserKeys.has(`${entry.username.toLowerCase()}\0${entry.passwordKey}`)
@@ -438,12 +588,24 @@ export function loadOriginBoundEntries(
       } catch {
         continue;
       }
+      const dedupeKey = `${entryOrigin}\0${entry.username.toLowerCase()}`;
+      if (entry.profile === "*" && exactProfileLoginKeys.has(dedupeKey)) continue;
+      if (isSyncedEntry) {
+        if (localLoginKeys.has(dedupeKey) || seenSyncedLoginKeys.has(dedupeKey)) continue;
+        seenSyncedLoginKeys.add(dedupeKey);
+      }
       const isDirectMatch = entryOrigin === canonicalOrigin;
       const isIdpMatch = !isDirectMatch && idpOrigins.includes(entryOrigin);
       if (!isDirectMatch && !isIdpMatch) continue;
 
-      const requested =
-        entry.providers && entry.providers.length > 0
+      const requested = isSyncedEntry
+        ? [
+            ...(entry.providers ?? []),
+            ...(entry.provider ? [entry.provider] : []),
+            ...(data.providerOrder ?? []),
+            ...Object.keys(data.providers),
+          ]
+        : entry.providers && entry.providers.length > 0
           ? entry.providers
           : entry.provider
             ? [entry.provider]
@@ -522,9 +684,24 @@ export function loadOriginBoundEntries(
       });
     }
 
-    let secretDisplayIdx = 0;
+    const exactProfileSecretKeys = new Set<string>();
+    const localSecretKeys = new Set<string>();
     for (const entry of data.secrets ?? []) {
-      if (entry.profile !== profile) continue;
+      if (entry.profile !== profile && entry.profile !== "*") continue;
+      try {
+        const key = `${parseCanonicalOrigin(entry.origin)}\0${entry.secretKey}`;
+        localSecretKeys.add(key);
+        if (entry.profile === profile) exactProfileSecretKeys.add(key);
+      } catch {
+        // Ignore invalid origin.
+      }
+    }
+    const seenSyncedSecretKeys = new Set<string>();
+    let secretDisplayIdx = 0;
+    for (let idx = 0; idx < allSecrets.length; idx += 1) {
+      const entry = allSecrets[idx]!;
+      const isSyncedEntry = idx >= (data.secrets?.length ?? 0);
+      if (entry.profile !== profile && entry.profile !== "*") continue;
       let entryOrigin: string;
       try {
         entryOrigin = parseCanonicalOrigin(entry.origin);
@@ -532,9 +709,21 @@ export function loadOriginBoundEntries(
         continue;
       }
       if (entryOrigin !== canonicalOrigin) continue;
+      const secretDedupeKey = `${entryOrigin}\0${entry.secretKey}`;
+      if (entry.profile === "*" && exactProfileSecretKeys.has(secretDedupeKey)) continue;
+      if (isSyncedEntry) {
+        if (localSecretKeys.has(secretDedupeKey) || seenSyncedSecretKeys.has(secretDedupeKey)) continue;
+        seenSyncedSecretKeys.add(secretDedupeKey);
+      }
 
-      const requested =
-        entry.providers && entry.providers.length > 0
+      const requested = isSyncedEntry
+        ? [
+            ...(entry.providers ?? []),
+            ...(entry.provider ? [entry.provider] : []),
+            ...(data.providerOrder ?? []),
+            ...Object.keys(data.providers),
+          ]
+        : entry.providers && entry.providers.length > 0
           ? entry.providers
           : entry.provider
             ? [entry.provider]

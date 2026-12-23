@@ -31,54 +31,85 @@ const siteBHits: string[] = [];
 const uploadedPayloadSizes: number[] = [];
 let downloadRequests = 0;
 
-const activeRuntimes: Array<{
-  runtime: PlaywrightBrowserRuntime;
-  profileIds: string[];
-  store: SqliteStateStore;
-}> = [];
-const tempDirs: string[] = [];
+async function waitUntil(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs = 3_000,
+  intervalMs = 15
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) {
+      return;
+    }
+    await Bun.sleep(intervalMs);
+  }
+  throw new Error("Timed out waiting for condition");
+}
 
-function createStack(profileOptions?: {
+const tempDirs: string[] = [];
+let sharedStack: {
+  homeDir: string;
+  store: SqliteStateStore;
+  policy: PolicyEvaluator;
+  runtime: PlaywrightBrowserRuntime;
+  profileId: string;
+} | null = null;
+const activeTestClients: string[] = [];
+
+async function ensureSharedStack(options?: {
   autoLaunch?: boolean;
   stagingEnabled?: boolean;
-}): {
+  launch?: boolean;
+}): Promise<{
   homeDir: string;
   store: SqliteStateStore;
   policy: PolicyEvaluator;
   runtime: PlaywrightBrowserRuntime;
   clientId: string;
   profileId: string;
-} {
-  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hanson-hardening-"));
-  tempDirs.push(homeDir);
-  const store = new SqliteStateStore(path.join(homeDir, "hansonhub.db"));
-  const profile = store.createProfile({
-    id: "work",
-    name: "Work",
-    userDataDir: path.join(homeDir, "profiles", "work"),
-    autoLaunch: profileOptions?.autoLaunch ?? false,
-    stagingEnabled: profileOptions?.stagingEnabled ?? false,
-  });
-  // Strict Mode keeps these scenarios on the explicit allowlist; opt-out would allow Site B.
-  const { revision, controls } = store.controls.read();
-  store.controls.save(revision, { ...controls, hub: { ...controls.hub, strictMode: true } });
-  const created = store.createClient("Hardening Agent");
-  const policy = new PolicyEvaluator(store);
-  const runtime = new PlaywrightBrowserRuntime({
-    homeDir,
-    policy,
-    store,
-    paceMinIntervalMs: 0,
-  });
-  activeRuntimes.push({ runtime, profileIds: [profile.id], store });
+}> {
+  if (!sharedStack) {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hanson-hardening-"));
+    tempDirs.push(homeDir);
+    const store = new SqliteStateStore(path.join(homeDir, "hansonhub.db"));
+    const profile = store.createProfile({
+      id: "work",
+      name: "Work",
+      userDataDir: path.join(homeDir, "profiles", "work"),
+      autoLaunch: options?.autoLaunch ?? true,
+      stagingEnabled: options?.stagingEnabled ?? false,
+    });
+    // Strict Mode keeps these scenarios on the explicit allowlist; opt-out would allow Site B.
+    const { revision, controls } = store.controls.read();
+    store.controls.save(revision, { ...controls, hub: { ...controls.hub, strictMode: true } });
+    const policy = new PolicyEvaluator(store);
+    const runtime = new PlaywrightBrowserRuntime({
+      homeDir,
+      policy,
+      store,
+      paceMinIntervalMs: 0,
+    });
+    sharedStack = { homeDir, store, policy, runtime, profileId: profile.id };
+  } else {
+    sharedStack.store.updateProfile(sharedStack.profileId, {
+      ...(options?.autoLaunch !== undefined ? { autoLaunch: options.autoLaunch } : {}),
+      stagingEnabled: options?.stagingEnabled ?? false,
+    });
+  }
 
+  const shouldLaunch = options?.launch ?? true;
+  const status = await sharedStack.runtime.getProfileRuntimeStatus(sharedStack.profileId);
+  if (shouldLaunch && !status.running) {
+    await sharedStack.runtime.launchProfile(sharedStack.profileId, { headless: true });
+  } else if (!shouldLaunch && status.running) {
+    await sharedStack.runtime.stopProfileBrowser(sharedStack.profileId);
+  }
+
+  const created = sharedStack.store.createClient("Hardening Agent");
+  activeTestClients.push(created.client.id);
   return {
-    homeDir,
-    store,
-    policy,
-    runtime,
+    ...sharedStack,
     clientId: created.client.id,
-    profileId: profile.id,
   };
 }
 
@@ -217,7 +248,7 @@ beforeAll(() => {
           <button id="hidden-btn" style="display:none">Hidden</button>
           <button class="dup-btn">One</button>
           <button class="dup-btn">Two</button>
-          <button id="delayed-trigger" onclick="setTimeout(() => { const d = document.createElement('div'); d.id='delayed-ready'; d.textContent='ASYNC_DONE'; document.body.appendChild(d); }, 120)">Start</button>
+          <button id="delayed-trigger" onclick="setTimeout(() => { const d = document.createElement('div'); d.id='delayed-ready'; d.textContent='ASYNC_DONE'; document.body.appendChild(d); }, 40)">Start</button>
           <button id="confirm-btn" onclick="document.getElementById('dialog-out').textContent = window.confirm('Proceed?') ? 'CONFIRMED' : 'CANCELLED'">Confirm</button>
           <button id="prompt-btn" onclick="document.getElementById('dialog-out').textContent = window.prompt('Enter code') || 'NONE'">Prompt</button>
           <p id="dialog-out">IDLE</p>
@@ -240,20 +271,30 @@ afterEach(async () => {
   uploadedPayloadSizes.length = 0;
   downloadRequests = 0;
 
-  while (activeRuntimes.length > 0) {
-    const entry = activeRuntimes.pop();
-    if (!entry) {
-      continue;
+  if (sharedStack) {
+    while (activeTestClients.length > 0) {
+      const cid = activeTestClients.pop()!;
+      const listed = await sharedStack.runtime.listTabs(cid, sharedStack.profileId).catch(() => ({ tabs: [] }));
+      for (const tab of listed.tabs) {
+        await sharedStack.runtime.closeTab(cid, sharedStack.profileId, tab.tabId).catch(() => {});
+      }
     }
-    for (const profileId of entry.profileIds) {
-      await entry.runtime.stopProfileBrowser(profileId).catch(() => {});
+    const status = await sharedStack.runtime.getProfileRuntimeStatus(sharedStack.profileId).catch(() => null);
+    if (status?.running) {
+      await sharedStack.runtime.clearOriginStorage(sharedStack.profileId, originA).catch(() => {});
     }
-    await entry.runtime.detachAll().catch(() => {});
-    entry.store.close();
+    sharedStack.runtime.clearBlockedOrigins({ profileId: sharedStack.profileId });
+    sharedStack.store.updateProfile(sharedStack.profileId, { stagingEnabled: false });
   }
 });
 
 afterAll(async () => {
+  if (sharedStack) {
+    await sharedStack.runtime.stopProfileBrowser(sharedStack.profileId).catch(() => {});
+    await sharedStack.runtime.detachAll().catch(() => {});
+    sharedStack.store.close();
+    sharedStack = null;
+  }
   if (prevAllowLoopback === undefined) {
     delete process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS;
   } else {
@@ -292,114 +333,12 @@ describe("Staging path containment unit invariants", () => {
 });
 
 describe("Browser runtime hardening, selector diagnostics, staging primitives, popups, and CDP cookie clear", () => {
-  test("switches and closes only caller-owned tabs and never reveals foreign tab metadata", async () => {
-    const { store, runtime, clientId, profileId } = createStack({ autoLaunch: true });
-    const otherId = store.createClient("Other agent").client.id;
-    for (const id of [clientId, otherId]) {
-      store.upsertPolicy({ clientId: id, profileId, origin: originA, readAllowed: true, interactMode: "deny" });
-    }
-    expect(await runtime.listTabs(clientId, profileId)).toEqual({ tabs: [] });
-    await expect(runtime.openTab(clientId, profileId, `${originB}/deny`)).rejects.toMatchObject({ code: "ORIGIN_NOT_ALLOWED" });
-    await expect(runtime.openTab(clientId, profileId, "chrome://password-manager/")).rejects.toBeInstanceOf(HansonError);
-    const first = await runtime.openTab(clientId, profileId, `${originA}/settled?client-token=MY_SECRET`);
-    const other = await runtime.openTab(otherId, profileId, `${originA}/popup-child?private=OTHER_SECRET`);
-    const second = await runtime.openTab(clientId, profileId, `${originA}/overlay-fixture`);
-    const listed = await runtime.listTabs(clientId, profileId);
-    expect(listed).toEqual({ tabs: [
-      { tabId: first.tabId, origin: originA, active: false },
-      { tabId: second.tabId, origin: originA, active: true },
-    ] });
-    expect(await runtime.listTabs(clientId, profileId.toUpperCase())).toEqual(listed);
-    expect(await runtime.listBlockingTabs(clientId, profileId)).toEqual([
-      { category: "extra_owned_tab" }, { category: "another_client" },
-    ]);
-    expect((await runtime.readPage(clientId, profileId)).text).toContain("NOT_CLICKED");
-    await expect(runtime.switchTab(clientId, profileId, other.tabId)).rejects.toMatchObject({ code: "TAB_OWNERSHIP_VIOLATION" });
-    await expect(runtime.closeTab(clientId, profileId, other.tabId)).rejects.toMatchObject({ code: "TAB_OWNERSHIP_VIOLATION" });
-    await expect(runtime.switchTab(clientId, profileId, "missing-id")).rejects.toMatchObject({ code: "TAB_OWNERSHIP_VIOLATION" });
-    expect(await runtime.switchTab(clientId, profileId, first.tabId)).toEqual({ tabId: first.tabId, origin: originA, active: true });
-    expect((await runtime.readPage(clientId, profileId)).text).toContain("Settled OK");
-    const pending = store.recovery.begin(profileId, otherId, originA, { action: "click" });
-    await expect(runtime.closeTab(clientId, profileId, second.tabId)).rejects.toMatchObject({ code: "UNKNOWN_OUTCOME" });
-    store.recovery.finish(profileId, pending);
-    expect(await runtime.closeTab(clientId, profileId, second.tabId)).toEqual({ closed: true, activeTabId: first.tabId });
-    expect(await runtime.closeTab(clientId, profileId, first.tabId)).toEqual({ closed: true, activeTabId: null });
-    expect(await runtime.listTabs(clientId, profileId)).toEqual({ tabs: [] });
-    expect((await runtime.readPage(otherId, profileId)).text).toContain("Popup Workspace");
-    store.revokeClient(otherId);
-    await expect(runtime.listTabs(otherId, profileId)).rejects.toMatchObject({ code: "FORBIDDEN" });
-  }, 30_000);
-
-  test("requires actual protected-path redirect plus Login CTA for soft re-auth status", async () => {
-    const { store, runtime, clientId, profileId } = createStack({ autoLaunch: true });
-    store.upsertPolicy({ clientId, profileId, origin: originA, readAllowed: true, interactMode: "deny" });
-    for (const pathname of ["/dashboard/account", "/workspace/reauth"]) {
-      expect(await runtime.navigate(clientId, profileId, originA + pathname)).toMatchObject({
-        authStatus: "needs_reauth", signal_reason: "soft_auth_redirect",
-      });
-      expect(await runtime.readPage(clientId, profileId)).toMatchObject({
-        authStatus: "needs_reauth", signal_reason: "soft_auth_redirect", text: "Login\nPublic page",
-      });
-      expect((await runtime.sessionStatus(clientId, profileId, originA)).status).toBe("needs_reauth");
-    }
-    for (const pathname of ["/?returnUrl=%2Fdashboard%2Faccount", "/public/redirect", "/dashboard/bad-return"]) {
-      expect(await runtime.navigate(clientId, profileId, originA + pathname)).toMatchObject({
-        authStatus: "unknown", signal_reason: "header_sign_in_link",
-      });
-    }
-    expect((await runtime.navigate(clientId, profileId, originA + "/account/no-cta")).signal_reason).toBeUndefined();
-  }, 30_000);
-
-  test("reports a known overlay without clicking, leaking page text, or consuming approval", async () => {
-    const { store, policy, runtime, clientId, profileId } = createStack({ autoLaunch: true });
-    store.upsertPolicy({
-      clientId, profileId, origin: originA, readAllowed: true, interactMode: "approve",
-    });
-    await runtime.navigate(clientId, profileId, `${originA}/overlay-fixture`);
-    const click = async (selector: string) => {
-      const approval = store.createApproval({
-        clientId, profileId, origin: originA, actionType: "click",
-        targetSummary: `click(${selector})`, targetHash: policy.hashActionTarget("click", selector),
-      });
-      store.decideApproval(approval.id, "approved");
-      return { approval, action: { type: "click" as const, selector, approvalId: approval.id } };
-    };
-
-    const covered = await click("#covered");
-    let failure: unknown;
-    try {
-      await runtime.interact(clientId, profileId, covered.action);
-    } catch (error) {
-      failure = error;
-    }
-    expect(failure).toMatchObject({
-      code: "BLOCKED_BY_OVERLAY", httpStatus: 422,
-      details: { overlayKind: "modal", overlayHasForm: true, possibleDismissLabels: "Close" },
-    });
-    expect(JSON.stringify(failure)).not.toContain("PAGE_PRIVATE_TOKEN_DO_NOT_REPORT");
-    expect(store.getApproval(covered.approval.id)?.status).toBe("approved");
-    expect(JSON.stringify(await runtime.readPage(clientId, profileId))).toContain("NOT_CLICKED");
-
-    // A dialog that does not intercept this click must not block unrelated controls.
-    const clear = await click("#clear-path");
-    await runtime.interact(clientId, profileId, clear.action);
-    expect(JSON.stringify(await runtime.readPage(clientId, profileId))).toContain("CLEAR_PATH");
-
-    // Dismissal is a separate explicitly approved interaction, not an automatic retry.
-    const dismissal = await click("#dismiss");
-    await runtime.interact(clientId, profileId, dismissal.action);
-    await runtime.interact(clientId, profileId, covered.action);
-    const afterRetry = JSON.stringify(await runtime.readPage(clientId, profileId));
-    expect(afterRetry).toContain("CLICKED");
-    expect(afterRetry).not.toContain("NOT_CLICKED");
-    expect(afterRetry).not.toContain("CLEAR_PATH");
-  }, 30_000);
-
   test(
     "enforces opt-in autoLaunch, structured selector diagnostics without burning approvals, SPA blocked-auth detection, and CDP cookie clear",
     async () => {
-      const { store, policy, runtime, clientId, profileId } = createStack({
+      const { store, policy, runtime, clientId, profileId } = await ensureSharedStack({
         autoLaunch: false,
+        launch: false,
       });
       store.upsertPolicy({
         clientId,
@@ -456,7 +395,7 @@ describe("Browser runtime hardening, selector diagnostics, staging primitives, p
         runtime.interact(clientId, profileId, {
           type: "click",
           selector: "#does-not-exist",
-          timeoutMs: 300,
+          timeoutMs: 100,
         })
       ).rejects.toMatchObject({
         code: "ELEMENT_NOT_INTERACTABLE",
@@ -495,11 +434,115 @@ describe("Browser runtime hardening, selector diagnostics, staging primitives, p
     45_000
   );
 
+  test("switches and closes only caller-owned tabs and never reveals foreign tab metadata", async () => {
+    const { store, runtime, clientId, profileId } = await ensureSharedStack({ autoLaunch: true });
+    const otherId = store.createClient("Other agent").client.id;
+    activeTestClients.push(otherId);
+    for (const id of [clientId, otherId]) {
+      store.upsertPolicy({ clientId: id, profileId, origin: originA, readAllowed: true, interactMode: "deny" });
+    }
+    expect(await runtime.listTabs(clientId, profileId)).toEqual({ tabs: [] });
+    await expect(runtime.openTab(clientId, profileId, `${originB}/deny`)).rejects.toMatchObject({ code: "ORIGIN_NOT_ALLOWED" });
+    await expect(runtime.openTab(clientId, profileId, "chrome://password-manager/")).rejects.toBeInstanceOf(HansonError);
+    const first = await runtime.openTab(clientId, profileId, `${originA}/settled?client-token=MY_SECRET`);
+    const other = await runtime.openTab(otherId, profileId, `${originA}/popup-child?private=OTHER_SECRET`);
+    const second = await runtime.openTab(clientId, profileId, `${originA}/overlay-fixture`);
+    const listed = await runtime.listTabs(clientId, profileId);
+    expect(listed).toEqual({ tabs: [
+      { tabId: first.tabId, origin: originA, active: false },
+      { tabId: second.tabId, origin: originA, active: true },
+    ] });
+    expect(await runtime.listTabs(clientId, profileId.toUpperCase())).toEqual(listed);
+    expect(await runtime.listBlockingTabs(clientId, profileId)).toEqual([
+      { category: "extra_owned_tab" }, { category: "another_client" },
+    ]);
+    expect((await runtime.readPage(clientId, profileId)).text).toContain("NOT_CLICKED");
+    await expect(runtime.switchTab(clientId, profileId, other.tabId)).rejects.toMatchObject({ code: "TAB_OWNERSHIP_VIOLATION" });
+    await expect(runtime.closeTab(clientId, profileId, other.tabId)).rejects.toMatchObject({ code: "TAB_OWNERSHIP_VIOLATION" });
+    await expect(runtime.switchTab(clientId, profileId, "missing-id")).rejects.toMatchObject({ code: "TAB_OWNERSHIP_VIOLATION" });
+    expect(await runtime.switchTab(clientId, profileId, first.tabId)).toEqual({ tabId: first.tabId, origin: originA, active: true });
+    expect((await runtime.readPage(clientId, profileId)).text).toContain("Settled OK");
+    const pending = store.recovery.begin(profileId, otherId, originA, { action: "click" });
+    await expect(runtime.closeTab(clientId, profileId, second.tabId)).rejects.toMatchObject({ code: "UNKNOWN_OUTCOME" });
+    store.recovery.finish(profileId, pending);
+    expect(await runtime.closeTab(clientId, profileId, second.tabId)).toEqual({ closed: true, activeTabId: first.tabId });
+    expect(await runtime.closeTab(clientId, profileId, first.tabId)).toEqual({ closed: true, activeTabId: null });
+    expect(await runtime.listTabs(clientId, profileId)).toEqual({ tabs: [] });
+    expect((await runtime.readPage(otherId, profileId)).text).toContain("Popup Workspace");
+    store.revokeClient(otherId);
+    await expect(runtime.listTabs(otherId, profileId)).rejects.toMatchObject({ code: "FORBIDDEN" });
+  }, 30_000);
+
+  test("requires actual protected-path redirect plus Login CTA for soft re-auth status", async () => {
+    const { store, runtime, clientId, profileId } = await ensureSharedStack({ autoLaunch: true });
+    store.upsertPolicy({ clientId, profileId, origin: originA, readAllowed: true, interactMode: "deny" });
+    for (const pathname of ["/dashboard/account", "/workspace/reauth"]) {
+      expect(await runtime.navigate(clientId, profileId, originA + pathname)).toMatchObject({
+        authStatus: "needs_reauth", signal_reason: "soft_auth_redirect",
+      });
+      expect(await runtime.readPage(clientId, profileId)).toMatchObject({
+        authStatus: "needs_reauth", signal_reason: "soft_auth_redirect", text: "Login\nPublic page",
+      });
+      expect((await runtime.sessionStatus(clientId, profileId, originA)).status).toBe("needs_reauth");
+    }
+    for (const pathname of ["/?returnUrl=%2Fdashboard%2Faccount", "/public/redirect", "/dashboard/bad-return"]) {
+      expect(await runtime.navigate(clientId, profileId, originA + pathname)).toMatchObject({
+        authStatus: "unknown", signal_reason: "header_sign_in_link",
+      });
+    }
+    expect((await runtime.navigate(clientId, profileId, originA + "/account/no-cta")).signal_reason).toBeUndefined();
+  }, 30_000);
+
+  test("reports a known overlay without clicking, leaking page text, or consuming approval", async () => {
+    const { store, policy, runtime, clientId, profileId } = await ensureSharedStack({ autoLaunch: true });
+    store.upsertPolicy({
+      clientId, profileId, origin: originA, readAllowed: true, interactMode: "approve",
+    });
+    await runtime.navigate(clientId, profileId, `${originA}/overlay-fixture`);
+    const click = async (selector: string) => {
+      const approval = store.createApproval({
+        clientId, profileId, origin: originA, actionType: "click",
+        targetSummary: `click(${selector})`, targetHash: policy.hashActionTarget("click", selector),
+      });
+      store.decideApproval(approval.id, "approved");
+      return { approval, action: { type: "click" as const, selector, approvalId: approval.id } };
+    };
+
+    const covered = await click("#covered");
+    let failure: unknown;
+    try {
+      await runtime.interact(clientId, profileId, covered.action);
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toMatchObject({
+      code: "BLOCKED_BY_OVERLAY", httpStatus: 422,
+      details: { overlayKind: "modal", overlayHasForm: true, possibleDismissLabels: "Close" },
+    });
+    expect(JSON.stringify(failure)).not.toContain("PAGE_PRIVATE_TOKEN_DO_NOT_REPORT");
+    expect(store.getApproval(covered.approval.id)?.status).toBe("approved");
+    expect(JSON.stringify(await runtime.readPage(clientId, profileId))).toContain("NOT_CLICKED");
+
+    // A dialog that does not intercept this click must not block unrelated controls.
+    const clear = await click("#clear-path");
+    await runtime.interact(clientId, profileId, clear.action);
+    expect(JSON.stringify(await runtime.readPage(clientId, profileId))).toContain("CLEAR_PATH");
+
+    // Dismissal is a separate explicitly approved interaction, not an automatic retry.
+    const dismissal = await click("#dismiss");
+    await runtime.interact(clientId, profileId, dismissal.action);
+    await runtime.interact(clientId, profileId, covered.action);
+    const afterRetry = JSON.stringify(await runtime.readPage(clientId, profileId));
+    expect(afterRetry).toContain("CLICKED");
+    expect(afterRetry).not.toContain("NOT_CLICKED");
+    expect(afterRetry).not.toContain("CLEAR_PATH");
+  }, 30_000);
+
   test(
     "supports wait, native dialogs, sandboxed upload_file, capture_download, and policy-scoped allowed popups",
     async () => {
-      const { homeDir, store, runtime, clientId, profileId } = createStack({
-        autoLaunch: false,
+      const { homeDir, store, runtime, clientId, profileId } = await ensureSharedStack({
+        autoLaunch: true,
         stagingEnabled: false,
       });
 
@@ -511,7 +554,6 @@ describe("Browser runtime hardening, selector diagnostics, staging primitives, p
         interactMode: "allow",
       });
 
-      await runtime.launchProfile(profileId, { headless: true });
       await runtime.navigate(clientId, profileId, `${originA}/`);
 
       // 1. Explicit `wait` primitive catches dynamically rendered DOM content.
@@ -624,7 +666,10 @@ describe("Browser runtime hardening, selector diagnostics, staging primitives, p
         type: "click",
         selector: "#allowed-popup-link",
       });
-      await Bun.sleep(300);
+      await waitUntil(async () => {
+        const read = await runtime.readPage(clientId, profileId, { includeSnapshot: false });
+        return (read.openPopups?.length ?? 0) === 1;
+      }, 3_000, 15);
 
       const mainRead = await runtime.readPage(clientId, profileId, { includeSnapshot: false });
       expect(mainRead.openPopups?.length).toBe(1);
@@ -657,7 +702,7 @@ describe("Browser runtime hardening, selector diagnostics, staging primitives, p
         type: "click",
         selector: "#denied-popup-link",
       });
-      await Bun.sleep(250);
+      await Bun.sleep(100);
       expect(siteBHits).toHaveLength(0);
 
       await expect(runtime.interact(clientId, profileId, {
@@ -671,7 +716,7 @@ describe("Browser runtime hardening, selector diagnostics, staging primitives, p
       expect(() => downloadStatus(id, { ...scope, clientId: "other" }, () => true)).toThrow();
       expect(() => downloadStatus(id, scope, () => false)).toThrow();
       const poll = () => downloadStatus(id, scope, (origin) => origin === originA);
-      for (let i = 0; i < 120 && poll().status === "pending"; i++) await Bun.sleep(50);
+      for (let i = 0; i < 400 && poll().status === "pending"; i++) await Bun.sleep(15);
       expect(poll()).toMatchObject({ status: "completed", downloadReceipt: { filename: "quarterly-report.csv" } });
       expect(downloadRequests).toBe(3);
       expect((await runtime.readPage(clientId, profileId, {})).text).toContain("Primitives Harness");

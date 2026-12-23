@@ -453,4 +453,98 @@ describe("hansonhub login RFC 8628 device-code flow", () => {
       )
     ).rejects.toThrow(HansonError);
   });
+
+  test("retries transient poll transport/HTTP errors with bounded exponential backoff and preserves credentials on failure (HC-41)", async () => {
+    const homeDir = createTempHome();
+    const consoleOrigin = "https://hansonhub.dev";
+    const existingSecret = "hsn_node_EXISTING_CREDENTIAL_KEEP_ME_0123456789";
+    const newSecret = "hsn_node_NEW_CREDENTIAL_AFTER_RETRY_0123456789";
+    const backend = resolveKeychainBackend(homeDir, { HANSONHUB_KEYCHAIN_MODE: "file" });
+    backend.setSecret("relaySecret", existingSecret);
+
+    const sleptMs: number[] = [];
+    let pollAttempt = 0;
+    let fakeNow = 0;
+
+    const transientFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === `${consoleOrigin}/api/device-auth/start`) {
+        return Response.json({
+          device_code: `hsn_dc_${"z".repeat(64)}`,
+          user_code: "RTRY-1234",
+          verification_uri: `${consoleOrigin}/portal/pair`,
+          verification_uri_complete: `${consoleOrigin}/portal/pair?code=RTRY-1234`,
+          expires_in: 600,
+          interval: 2,
+        });
+      }
+      pollAttempt += 1;
+      if (pollAttempt === 1) {
+        throw Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+      }
+      if (pollAttempt === 2) {
+        return new Response("Bad Gateway", { status: 502 });
+      }
+      if (pollAttempt === 3) {
+        return new Response("Service Unavailable", { status: 503 });
+      }
+      return Response.json({
+        node_id: "retry-node",
+        pairing_token: newSecret,
+        relay_url: "https://relay.hansonhub.dev",
+        supabase_url: "https://demo.supabase.co",
+        supabase_publishable_key: "sb_publishable_retry_key_123456",
+        env: "production",
+      });
+    }) as typeof fetch;
+
+    const okResult = await runLogin({
+      homeDir,
+      nodeId: "retry-node",
+      openBrowser: false,
+      env: { HANSONHUB_KEYCHAIN_MODE: "file" },
+      fetchImpl: transientFetch,
+      sleepImpl: async (ms) => {
+        sleptMs.push(ms);
+        fakeNow += ms;
+      },
+      nowImpl: () => fakeNow,
+    });
+    expect(okResult.paired).toBe(true);
+    expect(backend.getSecret("relaySecret")).toBe(newSecret);
+    // Initial poll wait (2s) + 3 exponential backoff retries (2s, 4s, 8s)
+    expect(sleptMs).toEqual([2_000, 2_000, 4_000, 8_000]);
+
+    // Exhausting retries preserves the existing local credential untouched.
+    backend.setSecret("relaySecret", existingSecret);
+    const always504Fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === `${consoleOrigin}/api/device-auth/start`) {
+        return Response.json({
+          device_code: `hsn_dc_${"y".repeat(64)}`,
+          user_code: "FAIL-5678",
+          verification_uri: `${consoleOrigin}/portal/pair`,
+          verification_uri_complete: `${consoleOrigin}/portal/pair?code=FAIL-5678`,
+          expires_in: 600,
+          interval: 2,
+        });
+      }
+      return new Response("Gateway Timeout", { status: 504 });
+    }) as typeof fetch;
+
+    await expect(
+      runLogin({
+        homeDir,
+        nodeId: "retry-node",
+        openBrowser: false,
+        env: { HANSONHUB_KEYCHAIN_MODE: "file" },
+        fetchImpl: always504Fetch,
+        sleepImpl: async (ms) => {
+          fakeNow += ms;
+        },
+        nowImpl: () => fakeNow,
+      })
+    ).rejects.toThrow(/504/);
+    expect(backend.getSecret("relaySecret")).toBe(existingSecret);
+  });
 });

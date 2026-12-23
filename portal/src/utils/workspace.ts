@@ -128,6 +128,10 @@ export function formatSettingLabel(setting: PortalSettingKey): string {
   }
 }
 
+export const NOTIFICATION_STALE_MS = 30 * 60 * 1000;
+
+export type RecoveryNotificationState = "live" | "expired" | "offline" | "informational";
+
 export function formatRelativeTime(iso: string | null): string {
   if (!iso) return "never";
   const ts = Date.parse(iso);
@@ -142,7 +146,30 @@ export function formatRelativeTime(iso: string | null): string {
   return `${days}d ago`;
 }
 
-/** True when a profile has an active, live paused or pending takeover that must not be dismissed or cleared. */
+/** Format both relative age and exact local fire time (e.g. "11h ago · 3:33 AM"). */
+export function formatNotificationTimestamp(iso: string | null, nowMs = Date.now()): string {
+  if (!iso) return "";
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "";
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  const rel =
+    diffSec < 60
+      ? "just now"
+      : diffSec < 3600
+        ? `${Math.floor(diffSec / 60)}m ago`
+        : diffSec < 86400
+          ? `${Math.floor(diffSec / 3600)}h ago`
+          : `${Math.floor(diffSec / 86400)}d ago`;
+  const d = new Date(ts);
+  const timeStr = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  if (diffSec >= 86400) {
+    const dateStr = d.toLocaleDateString([], { month: "short", day: "numeric" });
+    return `${rel} · ${dateStr}, ${timeStr}`;
+  }
+  return `${rel} · ${timeStr}`;
+}
+
+/** True when a profile has a paused/pending or needs_reauth takeover signal. */
 export function isLiveTakeoverProfile(profile: PortalProfile): boolean {
   return Boolean(
     profile.recovery?.paused ||
@@ -164,14 +191,42 @@ function parseTimestampMs(iso: string | null | undefined): number {
 }
 
 /**
- * Sort takeover/recovery notifications by urgency first (pending interrupted write -> active paused takeover -> informational),
- * then newest-first within each urgency tier.
+ * Classify a takeover/recovery notification as truly active (`live`), `expired` (>30m without a
+ * pending write), `offline` (device unreachable), or `informational`.
  */
-export function sortNotificationRecoveries(profiles: readonly PortalProfile[]): PortalProfile[] {
+export function getRecoveryNotificationState(
+  profile: PortalProfile,
+  nodes?: ReadonlyArray<{ id: string; status: string }>,
+  nowMs = Date.now(),
+): RecoveryNotificationState {
+  if (!isLiveTakeoverProfile(profile)) return "informational";
+  if (nodes && profile.nodeId) {
+    const ownerNode = nodes.find((n) => n.id === profile.nodeId);
+    if (ownerNode && ownerNode.status !== "online") return "offline";
+  }
+  if (!profile.recovery?.pending) {
+    const ts = parseTimestampMs(getRecoveryTimestamp(profile));
+    if (ts > 0 && nowMs - ts >= NOTIFICATION_STALE_MS) return "expired";
+  }
+  return "live";
+}
+
+/**
+ * Sort takeover/recovery notifications by urgency first (pending interrupted write -> live takeover ->
+ * expired -> offline -> informational), then newest-first within each urgency tier.
+ */
+export function sortNotificationRecoveries(
+  profiles: readonly PortalProfile[],
+  nodes?: ReadonlyArray<{ id: string; status: string }>,
+  nowMs = Date.now(),
+): PortalProfile[] {
   const urgency = (p: PortalProfile): number => {
-    if (p.recovery?.pending) return 0;
-    if (p.recovery?.paused || p.healthStatus === "waiting_for_login" || p.healthStatus === "needs_reauth") return 1;
-    return 2;
+    const state = getRecoveryNotificationState(p, nodes, nowMs);
+    if (state === "live" && p.recovery?.pending) return 0;
+    if (state === "live") return 1;
+    if (state === "expired") return 2;
+    if (state === "offline") return 3;
+    return 4;
   };
   return [...profiles].sort((a, b) => {
     const uDiff = urgency(a) - urgency(b);
@@ -194,25 +249,33 @@ export function sortByRecencyDesc<T extends { createdAt?: string | null; expires
 }
 
 /**
- * Partition recovery notifications into visible items and clearable items.
- * Live paused/pending takeovers are protected: they stay visible regardless of dismissed signatures
- * and are excluded from `clearable` so "Clear all" never hides an active takeover.
+ * Partition recovery notifications into visible items, truly active (`live`) items, and clearable items.
+ * Live (online + unexpired or pending write) takeovers are protected from accidental dismissal;
+ * expired, offline, and informational cards remain visible with clear status labels until cleared.
  */
 export function partitionNotificationRecoveries(
   profiles: readonly PortalProfile[],
   dismissed: ReadonlySet<string>,
   signatureOf: (profile: PortalProfile) => string,
+  nodes?: ReadonlyArray<{ id: string; status: string }>,
+  nowMs = Date.now(),
 ): { visible: PortalProfile[]; live: PortalProfile[]; clearable: PortalProfile[] } {
-  const sorted = sortNotificationRecoveries(profiles);
+  const sorted = sortNotificationRecoveries(profiles, nodes, nowMs);
   const visible: PortalProfile[] = [];
   const live: PortalProfile[] = [];
   const clearable: PortalProfile[] = [];
   for (const profile of sorted) {
-    if (isLiveTakeoverProfile(profile)) {
+    const state = getRecoveryNotificationState(profile, nodes, nowMs);
+    const isLockedLive = state === "live" && Boolean(profile.recovery?.paused || profile.recovery?.pending);
+    if (isLockedLive) {
       live.push(profile);
       visible.push(profile);
     } else if (!dismissed.has(signatureOf(profile))) {
-      clearable.push(profile);
+      if (state === "live") {
+        live.push(profile);
+      } else {
+        clearable.push(profile);
+      }
       visible.push(profile);
     }
   }
@@ -475,6 +538,48 @@ export function pickDefaultProfileKey(
   return bestKey;
 }
 
+export interface ProfileLookupIndex {
+  byExactKey: Map<string, PortalProfile>;
+  byUniqueProfileId: Map<string, PortalProfile>;
+  ambiguousProfileIds: Set<string>;
+}
+
+/** Build O(1) exact and unique-profileId lookup maps once per profiles snapshot (HH-64). */
+export function buildProfileLookupIndex(profiles: readonly PortalProfile[]): ProfileLookupIndex {
+  const byExactKey = new Map<string, PortalProfile>();
+  const byUniqueProfileId = new Map<string, PortalProfile>();
+  const ambiguousProfileIds = new Set<string>();
+  for (const profile of profiles) {
+    byExactKey.set(makeProfileKey(profile.nodeId, profile.id), profile);
+    if (ambiguousProfileIds.has(profile.id)) continue;
+    if (byUniqueProfileId.has(profile.id)) {
+      byUniqueProfileId.delete(profile.id);
+      ambiguousProfileIds.add(profile.id);
+    } else {
+      byUniqueProfileId.set(profile.id, profile);
+    }
+  }
+  return { byExactKey, byUniqueProfileId, ambiguousProfileIds };
+}
+
+/** Resolve an owning profile in O(1) using a prebuilt ProfileLookupIndex (exact key, then unique profileId fallback). */
+export function resolveProfileFromIndex(
+  index: ProfileLookupIndex,
+  nodeId: string | null | undefined,
+  profileId: string | null | undefined
+): PortalProfile | null {
+  if (!profileId) return null;
+  if (nodeId) {
+    const exact = index.byExactKey.get(makeProfileKey(nodeId, profileId));
+    if (exact) return exact;
+  }
+  const only = index.byUniqueProfileId.get(profileId);
+  if (only && (!nodeId || !only.nodeId || only.nodeId === nodeId)) {
+    return only;
+  }
+  return null;
+}
+
 /* Resolve an item's owning profile key strictly by (nodeId, profileId), falling back to a unique profileId match. */
 export function resolveOwningProfileKey(
   profiles: PortalProfile[],
@@ -583,35 +688,6 @@ export function normalizeSiteOriginInput(raw: string): ParsedOriginResult {
     isHttp: parsed.protocol === "http:",
     isWildcard: false,
   };
-}
-
-export interface ClientAnalyticsDisplay {
-  label: string;
-  isUnattributed: boolean;
-  isUnresolved: boolean;
-}
-
-/* Resolve raw audit client_id into a human-friendly client label, separating unattributed daemon activity. */
-export function formatClientAnalyticsLabel(
-  clientId: string,
-  clientNameById: ReadonlyMap<string, string>
-): ClientAnalyticsDisplay {
-  const trimmed = clientId.trim();
-  if (!trimmed || trimmed.toLowerCase() === "unknown") {
-    return { label: "Unattributed activity", isUnattributed: true, isUnresolved: false };
-  }
-  const matched = clientNameById.get(trimmed)?.trim();
-  if (matched && matched.toLowerCase() !== trimmed.toLowerCase()) {
-    return { label: matched, isUnattributed: false, isUnresolved: false };
-  }
-  if (/^cli_[a-f0-9]{8,}$/i.test(trimmed)) {
-    return {
-      label: `Unnamed client · ${trimmed.slice(-4)}`,
-      isUnattributed: false,
-      isUnresolved: true,
-    };
-  }
-  return { label: trimmed, isUnattributed: false, isUnresolved: false };
 }
 
 // Resolve resource hints inside the operator's portal. The MCP link never needs to carry

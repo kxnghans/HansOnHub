@@ -3,7 +3,7 @@
  * (OTP codes or passwords) to the local node's ephemeral public key before Relay transit.
  */
 
-function bytesToBase64Url(bytes: Uint8Array): string {
+export function bytesToBase64Url(bytes: Uint8Array): string {
   let binary = "";
   for (let i = 0; i < bytes.length; i += 1) {
     binary += String.fromCharCode(bytes[i]!);

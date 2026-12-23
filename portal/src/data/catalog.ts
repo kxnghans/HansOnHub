@@ -4,7 +4,6 @@
  */
 
 export const LAUNCH_COMMAND = "hansonhub login; hansonhub up";
-export const LAUNCH_COMMAND_LABEL = "Copy HansOnHub launch command";
 export const QUICK_START_COMMAND = "npx @hansonhub/cli@beta up";
 
 export type McpClientGlyph =
@@ -236,12 +235,6 @@ export const RELAY_PLAN_SPECS = [
   { label: "Session recovery", value: "Remote takeover and local vault" },
   { label: "Activity", value: "Synced metadata audit and usage charts" },
 ] as const;
-export const RELAY_HIGHLIGHTS = [
-  `Up to ${RELAY_MAX} paired devices and 20 browser profiles`,
-  "240 req/min fair-use hosted relay budget",
-  "Remote takeover & vault · Zero-tap + Remote view",
-  "Synced metadata audit & usage charts",
-] as const;
 
 export const WAITLIST_TIERS = [
   {
@@ -267,26 +260,5 @@ export const WAITLIST_TIERS = [
       { label: "Governance", value: "Organization-wide policy controls" },
       { label: "Lifecycle", value: "One-click offboarding" },
     ],
-  },
-] as const;
-
-export const BUILTIN_CASCADE_GUARDRAILS = [
-  {
-    id: "builtin-password-change",
-    scopeLevel: "global_org" as const,
-    origin: "All origins",
-    actionCategory: "password_change",
-    tier: "block" as const,
-    locked: true,
-    note: "Built-in hard block",
-  },
-  {
-    id: "builtin-account-delete",
-    scopeLevel: "global_org" as const,
-    origin: "All origins",
-    actionCategory: "account_delete",
-    tier: "block" as const,
-    locked: true,
-    note: "Built-in hard block",
   },
 ] as const;

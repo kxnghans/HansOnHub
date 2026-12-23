@@ -51,7 +51,7 @@ export const activeControlKeys: ReadonlyArray<CanonicalControlKey> = [
 type States = Record<string, ControlState>;
 type Props = Pick<
   PortalSnapshot,
-  "nodes" | "profiles" | "clients" | "policies" | "cascadeRules" | "status"
+  "nodes" | "profiles" | "clients"
 > & {
   draft: States;
   states: States;

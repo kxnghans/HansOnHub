@@ -631,7 +631,12 @@ describe("Run in background = Auto headless-to-visible fallback", () => {
 
       const internal = runtime as unknown as {
         launcher: { getAttachedHandle: (id: string) => { state: { headless: boolean }; context: { pages: () => typeof pages }; startupPage: typeof blank } | null };
-        tabs: { getExistingTab: () => {page: typeof ownPage}; hasOtherActiveClients: (pid: string, cid: string) => boolean };
+        tabs: {
+          getExistingTab: () => {page: typeof ownPage};
+          hasOtherActiveClients: (pid: string, cid: string) => boolean;
+          reconcilePersistedTabs: () => Promise<{ adopted: number; complete: boolean }>;
+          getPageOwner: (page: unknown) => { profileId: string; clientId: string } | null;
+        };
         enqueueClientOp: (pid: string, cid: string, fn: () => Promise<void>) => Promise<void>;
         stopProfileBrowser: (pid: string) => Promise<boolean>;
         launchProfile: (pid: string, opts?: { headless?: boolean }) => Promise<{ headless: boolean }>;
@@ -643,12 +648,15 @@ describe("Run in background = Auto headless-to-visible fallback", () => {
         ) => Promise<{ id: string } | null>;
       };
 
+      const fakeContext = { pages: () => pages };
       internal.launcher = {
-        getAttachedHandle: () => ({ state: { headless: isHeadless }, context: {pages: () => pages}, startupPage: blank }),
+        getAttachedHandle: () => ({ state: { headless: isHeadless }, context: fakeContext, startupPage: blank }),
       };
       internal.tabs = {
         getExistingTab: () => ({ page: ownPage }),
         hasOtherActiveClients: () => otherClientActive,
+        reconcilePersistedTabs: async () => ({ adopted: 0, complete: true }),
+        getPageOwner: (page) => (page === ownPage ? { profileId: "work", clientId: client.id } : null),
       };
       internal.stopProfileBrowser = async () => {
         stopCalls += 1;

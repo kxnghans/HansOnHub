@@ -57,6 +57,12 @@ export function LocalProfiles({ adapter, profiles, refresh }: {
         <input className="text-input" value={name} disabled={busy} required maxLength={80}
           onChange={event => setName(event.target.value)} />
       </label>
+      {choice?.attachMode === "devtools_active_port" && choice.remoteDebuggingActive && (
+        <small>Live remote debugging detected. HansOnHub attaches to your running browser in its own isolated tab without restarting it.</small>
+      )}
+      {choice?.attachMode === "devtools_active_port" && !choice.remoteDebuggingActive && choice.inspectUrl && (
+        <small>Open {choice.inspectUrl} in that browser and toggle Remote debugging on (no restart needed).</small>
+      )}
       {choice && <small>Attached profiles start protected. Only attach a browser you trust.</small>}
       <div className="line-row">
         <button className="btn-secondary" type="button" disabled={busy} onClick={() => void run("discover")}>Find browsers</button>

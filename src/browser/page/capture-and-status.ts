@@ -181,8 +181,9 @@ export async function checkSessionStatus(params: {
   policy: IPolicyEvaluator;
   clientId: string;
   targetOrigin?: string;
+  stoppedOperatorMessage?: string;
 }): Promise<SessionStatusResult> {
-  const { profileId, running, attached, tab, policy, clientId, targetOrigin } = params;
+  const { profileId, running, attached, tab, policy, clientId, targetOrigin, stoppedOperatorMessage } = params;
 
   if (targetOrigin) {
     const canonicalTarget = parseCanonicalOrigin(targetOrigin);
@@ -203,7 +204,9 @@ export async function checkSessionStatus(params: {
       activeUrl: null,
       activeOrigin: null,
       status: "browser_stopped",
-      operatorMessage: "Browser is stopped for this profile. Launch the profile to sign in.",
+      operatorMessage:
+        stoppedOperatorMessage ??
+        "Browser is stopped for this profile. Launch the profile to sign in.",
     };
   }
 
@@ -262,19 +265,23 @@ export async function checkSessionStatus(params: {
     };
   }
 
-  const { status } = await observePageAuth(
+  const { status, advisory } = await observePageAuth(
     tab.page,
     tab.lastHttpStatus,
     tab.interceptor.getRecentBlocked(),
     tab.softAuthRedirectUrl,
   );
+  const challengeDetected = status === "needs_reauth" && advisory?.signal_reason === "auth_challenge_detected";
   const operatorMessage =
     status === "authenticated"
       ? "Session appears authenticated on the active allowed origin."
-      : status === "needs_reauth"
-        ? "Session requires re-authentication. Open the profile browser to sign in."
-        : "Unable to confirm session authentication status on the current page.";
+      : challengeDetected
+        ? "Security verification or authentication challenge detected. Switch to visible mode or complete via Take Over."
+        : status === "needs_reauth"
+          ? "Session requires re-authentication. Open the profile browser to sign in."
+          : "Unable to confirm session authentication status on the current page.";
 
+  const humanState = tab.humanActivity?.getState();
   return {
     profileId,
     browserRunning: true,
@@ -283,6 +290,10 @@ export async function checkSessionStatus(params: {
     activeOrigin: currentOrigin,
     status,
     operatorMessage,
+    ...(challengeDetected ? { challengeDetected: true } : {}),
+    ...(humanState?.humanActive
+      ? { humanActive: true, humanIdleInMs: humanState.idleInMs }
+      : {}),
   };
 }
 

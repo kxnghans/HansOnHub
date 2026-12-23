@@ -49,8 +49,8 @@ describe("embedded numbered SQLite migrations", () => {
     const dbPath = createTempDbPath();
     const db = openDatabase(dbPath);
     try {
-      expect(SCHEMA_VERSION).toBe(4);
-      expect(SCHEMA_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4]);
+      expect(SCHEMA_VERSION).toBe(5);
+      expect(SCHEMA_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5]);
       expect(getSchemaVersion(db)).toBe(SCHEMA_VERSION);
 
       const journalMode = db.query<{ journal_mode: string }, []>("PRAGMA journal_mode;").get();
@@ -78,6 +78,7 @@ describe("embedded numbered SQLite migrations", () => {
         "controls",
         "policy_cascade_rules",
         "policy_change_requests",
+        "agent_tabs",
         "setting_change_requests",
         "recovery",
         "companion_presets",
@@ -327,6 +328,68 @@ describe("embedded numbered SQLite migrations", () => {
       expect(keepAwakeReq.setting).toBe("keepAwake");
     } finally {
       store.close();
+    }
+  });
+
+  it("upgrades v4 databases to v5 preserving idx_write_approvals_origin_lookup and adding cleanup_staged_file CHECK", () => {
+    const dbPath = createLegacyDbPath();
+    const v4Db = new Database(dbPath, { create: true });
+    try {
+      // Apply migrations 1..4 on a fresh DB, then replace write_approvals with the pre-v5 CHECK constraint.
+      applyMigrations(v4Db, SCHEMA_MIGRATIONS.filter((m) => m.version <= 4));
+      v4Db.exec(`
+        DROP TABLE write_approvals;
+        CREATE TABLE write_approvals (
+          id TEXT PRIMARY KEY,
+          client_id TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+          profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+          origin TEXT NOT NULL,
+          action_type TEXT NOT NULL CHECK (action_type IN ('click', 'fill', 'select', 'press', 'submit', 'wait', 'dialog', 'upload_file', 'capture_download')),
+          target_summary TEXT NOT NULL,
+          target_hash TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied', 'consumed', 'expired')),
+          created_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          decided_at TEXT,
+          consumed_at TEXT
+        );
+        CREATE INDEX idx_write_approvals_status_expiry ON write_approvals (status, expires_at);
+        CREATE INDEX idx_write_approvals_client_status ON write_approvals (client_id, status);
+        CREATE INDEX idx_write_approvals_origin_lookup ON write_approvals (client_id, profile_id, origin, status);
+      `);
+    } finally {
+      v4Db.close();
+    }
+
+    const store = new SqliteStateStore(dbPath);
+    try {
+      store.createProfile({ id: "v4p", name: "V4", userDataDir: "/tmp/v4p" });
+      const { client } = store.createClient("V4 Client");
+      const cleanupApproval = store.createApproval({
+        clientId: client.id,
+        profileId: "v4p",
+        origin: "https://example.com",
+        actionType: "cleanup_staged_file",
+        targetSummary: "cleanup",
+        targetHash: "h-clean",
+      });
+      expect(cleanupApproval.actionType).toBe("cleanup_staged_file");
+    } finally {
+      store.close();
+    }
+
+    const checkDb = openDatabase(dbPath);
+    try {
+      expect(getSchemaVersion(checkDb)).toBe(SCHEMA_VERSION);
+      const indexes = checkDb
+        .query<{ name: string }, []>(`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'write_approvals'`)
+        .all()
+        .map((r) => r.name);
+      expect(indexes).toContain("idx_write_approvals_origin_lookup");
+      expect(indexes).toContain("idx_write_approvals_status_expiry");
+      expect(indexes).toContain("idx_write_approvals_client_status");
+    } finally {
+      checkDb.close();
     }
   });
 

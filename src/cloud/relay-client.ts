@@ -13,7 +13,7 @@ import {
   type RelayConnectionState,
   type RelayMcpRequestFrame,
   type RelayMcpResponseFrame,
-  type RelayTakeoverRequestFrame,
+  type RelayTakeoverRequestWireFrame,
   type RelayTakeoverResponseFrame,
   type RelayStatusSummary,
 } from "../contracts/relay";
@@ -35,8 +35,15 @@ type BunWebSocketConstructor = new (
   options?: { headers?: Record<string, string> }
 ) => WebSocket;
 
+export interface RelayTakeoverDispatchMeta {
+  /** Local monotonic wall-clock deadline computed on arrival from `frame.ttlMs` (clock-skew safe). */
+  deadlineMs?: number;
+  isConnectionFresh: () => boolean;
+}
+
 export type RelayTakeoverDispatcher = (
-  frame: RelayTakeoverRequestFrame,
+  frame: RelayTakeoverRequestWireFrame,
+  meta?: RelayTakeoverDispatchMeta,
 ) => Promise<Omit<RelayTakeoverResponseFrame, "type" | "id">>;
 
 export interface NodeRelayClientOptions {
@@ -216,6 +223,8 @@ export class NodeRelayClient {
   private lastError: string | null = null;
   private socket: WebSocket | null = null;
   private readonly catalogGeneration = new WeakMap<WebSocket, symbol>();
+  private readonly wsConnGen = new WeakMap<WebSocket, number>();
+  private currentConnGen = 0;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private pendingPingTs: number | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -390,6 +399,8 @@ export class NodeRelayClient {
       return;
     }
 
+    this.currentConnGen += 1;
+    this.wsConnGen.set(ws, this.currentConnGen);
     this.catalogGeneration.set(ws, Symbol("relay-connection"));
     this.socket = ws;
 
@@ -537,7 +548,7 @@ export class NodeRelayClient {
    * Reconstruct a synthetic loopback Request for `/mcp`, invoke the local MCP handler,
    * and frame the allowlisted HTTP response back over the relay WebSocket.
    */
-  private async handleTakeoverRequest(ws: WebSocket, frame: RelayTakeoverRequestFrame): Promise<void> {
+  private async handleTakeoverRequest(ws: WebSocket, frame: RelayTakeoverRequestWireFrame): Promise<void> {
     if (!this.dispatchTakeover) {
       this.safeSend(ws, {
         type: "takeover_response",
@@ -548,8 +559,49 @@ export class NodeRelayClient {
       });
       return;
     }
+
+    const expectedConnGen = this.wsConnGen.get(ws) ?? this.currentConnGen;
+    const isConnectionFresh = (): boolean =>
+      !this.stopped && this.socket === ws && this.currentConnGen === expectedConnGen;
+
+    // Prefer relative `ttlMs` anchored to local arrival time so cross-machine clock skew
+    // between Cloudflare Workers and the daemon never causes false expirations.
+    const localDeadlineMs =
+      typeof frame.ttlMs === "number" && Number.isFinite(frame.ttlMs)
+        ? Date.now() + frame.ttlMs
+        : typeof frame.deadlineMs === "number" && Number.isFinite(frame.deadlineMs)
+          ? frame.deadlineMs
+          : undefined;
+
+    if (typeof localDeadlineMs === "number" && Date.now() >= localDeadlineMs) {
+      this.safeSend(ws, {
+        type: "takeover_response",
+        id: frame.id,
+        status: 504,
+        ok: false,
+        data: { outcome: "rejected_before_dispatch" },
+        error: { code: "TAKEOVER_EXPIRED", message: "Takeover request deadline elapsed before dispatch" },
+      });
+      return;
+    }
+
+    if (!isConnectionFresh()) {
+      this.safeSend(ws, {
+        type: "takeover_response",
+        id: frame.id,
+        status: 504,
+        ok: false,
+        data: { outcome: "rejected_before_dispatch" },
+        error: { code: "TAKEOVER_EXPIRED", message: "Takeover request originated from a superseded connection" },
+      });
+      return;
+    }
+
     try {
-      const result = await this.dispatchTakeover(frame);
+      const result = await this.dispatchTakeover(frame, {
+        deadlineMs: localDeadlineMs,
+        isConnectionFresh,
+      });
       this.safeSend(ws, {
         type: "takeover_response",
         id: frame.id,

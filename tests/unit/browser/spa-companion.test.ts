@@ -279,7 +279,7 @@ describe("Multi-origin SPA auth detection and companion origin tracking (real Ch
           authenticated = true;
           break;
         }
-        await Bun.sleep(100);
+        await Bun.sleep(15);
       }
       expect(authenticated).toBe(true);
 
@@ -413,7 +413,7 @@ describe("Multi-origin SPA auth detection and companion origin tracking (real Ch
             );
           }
           if (pathname === "/api/session") {
-            await Bun.sleep(150);
+            await Bun.sleep(50);
             return Response.json(
               { authenticated: false },
               { status: 401, headers: { "Cache-Control": "no-store" } }

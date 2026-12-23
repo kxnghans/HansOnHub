@@ -112,4 +112,24 @@ describe("local vault health", () => {
       expect(expiredRes[0]?.state).toBe("locked");
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
+
+  test("skips verify() when inspect() finds zero installed/configured vault providers", async () => {
+    let verifyCalls = 0;
+    const monitor = new VaultHealthMonitor(
+      "/fake",
+      () => [],
+      async () => {
+        verifyCalls += 1;
+        return [];
+      },
+    );
+    try {
+      monitor.start();
+      await monitor.refresh();
+      expect(verifyCalls).toBe(0);
+      expect(monitor.snapshot()).toEqual([]);
+    } finally {
+      monitor.stop();
+    }
+  });
 });

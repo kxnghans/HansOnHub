@@ -5,7 +5,12 @@ import { OverrideBadge } from "../../portal/src/components/OverrideBadge";
 import { PolicyRequestActions, proposalApprovalMode } from "../../portal/src/components/PolicyRequestActions";
 import { Recovery } from "../../portal/src/components/Recovery";
 import { SiteFavicon, extractFaviconHost } from "../../portal/src/components/SiteFavicon";
-import type { PortalAdapter, PortalPolicyProposal } from "../../portal/src/types";
+import { WorkspaceView } from "../../portal/src/views/WorkspaceView";
+import {
+  buildProfileLookupIndex,
+  resolveProfileFromIndex,
+} from "../../portal/src/utils/workspace";
+import type { PortalAdapter, PortalPolicyProposal, PortalProfile } from "../../portal/src/types";
 
 describe("Portal policy notifications", () => {
   test("approval can apply only the exact requested mode", () => {
@@ -107,5 +112,154 @@ describe("Portal policy notifications", () => {
     expect(html).toContain("Take over");
     expect(html).toContain("notif-dismiss");
     expect(html).toContain("/api/favicon?host=mail.yahoo.com");
+  });
+
+  test("HH-51: WorkspaceView renders timestamped vault-plugin proposals, fallback policy proposals, and fallback approvals without crashing", () => {
+    const adapter = { mode: "cloud" } as unknown as PortalAdapter;
+    const now = Date.now();
+    const createdAt = new Date(now - 5 * 60_000).toISOString();
+    const expiresAt = new Date(now + 10 * 60_000).toISOString();
+    const html = renderToStaticMarkup(
+      createElement(WorkspaceView, {
+        navigate: () => {},
+        target: {},
+        adapter,
+        mode: "cloud",
+        account: {
+          id: "u1",
+          email: "op@example.com",
+          displayName: "Operator",
+          username: "op",
+          providers: ["email"],
+          hasPassword: true,
+          createdAt: null,
+        },
+        status: {
+          connected: true,
+          mode: "cloud",
+          version: "0.1.0-beta.17",
+          endpoint: "https://relay.hansonhub.dev/mcp",
+          paused: false,
+          telemetryEnabled: false,
+        },
+        nodes: [
+          {
+            id: "node-a",
+            name: "Mac Studio",
+            platform: "darwin",
+            daemonVersion: "0.1.0-beta.17",
+            status: "online",
+            transport: "relay",
+            lastSeenAt: createdAt,
+          },
+          {
+            id: "node-b",
+            name: "Linux Box",
+            platform: "linux",
+            daemonVersion: "0.1.0-beta.17",
+            status: "online",
+            transport: "relay",
+            lastSeenAt: createdAt,
+          },
+        ],
+        profiles: [
+          { id: "shared", nodeId: "node-a", name: "Shared A", healthStatus: "authenticated" },
+          { id: "shared", nodeId: "node-b", name: "Shared B", healthStatus: "authenticated" },
+        ],
+        profileDomains: [],
+        clients: [{ id: "cli-1", nodeId: "node-a", name: "Executor", revokedAt: null }],
+        policies: [],
+        // Unowned/ambiguous profileId forces fallback otherApprovals and otherProposals branches.
+        approvals: [
+          {
+            id: "apr-fallback",
+            nodeId: undefined,
+            clientId: "cli-1",
+            profileId: "shared",
+            origin: "https://example.org",
+            actionType: "form_submit",
+            targetSummary: "Submit order",
+            status: "pending",
+            createdAt,
+            expiresAt,
+          },
+        ],
+        proposals: [
+          {
+            id: "prop-fallback",
+            nodeId: undefined,
+            clientId: "cli-1",
+            profileId: "shared",
+            origin: "https://example.net",
+            actionCategory: null,
+            requestedTier: "ask",
+            reason: "Check status",
+            status: "pending",
+            createdAt,
+            expiresAt,
+          },
+        ],
+        initialVaultPluginProposals: [
+          {
+            id: "vp-1",
+            clientId: "cli-1",
+            profileId: "shared",
+            origin: "https://vault.example.com",
+            adapterId: "adapter-12345678",
+            createdAt,
+            expiresAt,
+          },
+        ],
+        settingProposals: [],
+        blockedOrigins: [],
+        audit: [],
+        busy: false,
+        selectedProfileKey: "node-a::shared",
+        onSelectProfileKey: () => {},
+        activeTab: "pending",
+        onSelectTab: () => {},
+        nowTick: now,
+        highlightId: null,
+        optimisticSiteModes: {},
+        rowSaveStates: {},
+        resolvedProposals: {},
+        resolvedSettings: {},
+        resolvedBlocked: {},
+        decidingApprovals: {},
+        onClearResolved: () => {},
+        onSelectSiteMode: () => {},
+        onCustomizeSite: () => {},
+        onDecideProposalTier: () => {},
+        onDecideSettingProposal: () => {},
+        onDecideBlockedOrigin: () => {},
+        onDecideApproval: async () => {},
+        onOpenAddSite: () => {},
+        onOpenConnectClient: () => {},
+        onOpenAccount: () => {},
+        onCopyCommand: () => {},
+        onRefresh: () => {},
+      }),
+    );
+    expect(html).toContain("Use local vault adapter adapter-");
+    expect(html).toContain("example.net");
+    expect(html).toContain("example.org");
+    expect(html).toContain("5m ago");
+  });
+
+  test("HH-64: buildProfileLookupIndex resolves exact and unique profileId in O(1) and rejects ambiguous IDs", () => {
+    const profiles: PortalProfile[] = [
+      { id: "work", nodeId: "node-a", name: "Work A", healthStatus: "authenticated" },
+      { id: "work", nodeId: "node-b", name: "Work B", healthStatus: "authenticated" },
+      { id: "solo", nodeId: "node-a", name: "Solo A", healthStatus: "authenticated", isProtected: true },
+    ];
+    const index = buildProfileLookupIndex(profiles);
+    expect(resolveProfileFromIndex(index, "node-a", "work")?.name).toBe("Work A");
+    expect(resolveProfileFromIndex(index, "node-b", "work")?.name).toBe("Work B");
+    expect(resolveProfileFromIndex(index, undefined, "work")).toBeNull();
+    expect(resolveProfileFromIndex(index, "node-c", "work")).toBeNull();
+    expect(resolveProfileFromIndex(index, undefined, "solo")?.name).toBe("Solo A");
+    expect(resolveProfileFromIndex(index, "node-a", "solo")?.isProtected).toBe(true);
+    expect(resolveProfileFromIndex(index, "node-b", "solo")).toBeNull();
+    expect(resolveProfileFromIndex(index, "node-a", "missing")).toBeNull();
   });
 });

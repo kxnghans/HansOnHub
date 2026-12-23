@@ -334,7 +334,50 @@ let originB = "";
 const siteBHits: Array<{ method: string; path: string }> = [];
 let siteAClicks = 0;
 
-const activeRuntimes: Array<{ runtime: PlaywrightBrowserRuntime; profileIds: string[] }> = [];
+async function waitUntil(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) {
+      return;
+    }
+    await Bun.sleep(10);
+  }
+  throw new Error("Timed out waiting for condition");
+}
+
+const SHARED_PROFILE_ID = "shared-opener-pacing-prof";
+let sharedPolicy: MockPolicyEvaluator | null = null;
+let sharedRuntime: PlaywrightBrowserRuntime | null = null;
+let activePacerDelegate: InteractionPacer = new InteractionPacer({ minIntervalMs: 0 });
+const delegatingPacer = new InteractionPacer({ minIntervalMs: 0 });
+delegatingPacer.pace = (profileId, origin) => activePacerDelegate.pace(profileId, origin);
+delegatingPacer.clear = (profileId) => activePacerDelegate.clear(profileId);
+
+async function ensureSharedRuntime(): Promise<{
+  profileId: string;
+  policy: MockPolicyEvaluator;
+  runtime: PlaywrightBrowserRuntime;
+}> {
+  if (!sharedRuntime || !sharedPolicy) {
+    const homeDir = createTestHomeDir();
+    sharedPolicy = new MockPolicyEvaluator();
+    sharedRuntime = new PlaywrightBrowserRuntime({
+      homeDir,
+      policy: sharedPolicy,
+      pacer: delegatingPacer,
+    });
+  }
+  const status = await sharedRuntime.getProfileRuntimeStatus(SHARED_PROFILE_ID);
+  if (!status.running) {
+    await sharedRuntime.launchProfile(SHARED_PROFILE_ID, { headless: true });
+  }
+  return {
+    profileId: SHARED_PROFILE_ID,
+    policy: sharedPolicy,
+    runtime: sharedRuntime,
+  };
+}
+
 const tempHomeDirs: string[] = [];
 
 function createTestHomeDir(): string {
@@ -394,20 +437,16 @@ beforeAll(() => {
 afterEach(async () => {
   siteBHits.length = 0;
   siteAClicks = 0;
-
-  while (activeRuntimes.length > 0) {
-    const entry = activeRuntimes.pop();
-    if (!entry) {
-      continue;
-    }
-    for (const profileId of entry.profileIds) {
-      await entry.runtime.stopProfileBrowser(profileId).catch(() => {});
-    }
-    await entry.runtime.detachAll().catch(() => {});
-  }
+  activePacerDelegate = new InteractionPacer({ minIntervalMs: 0 });
 });
 
 afterAll(async () => {
+  if (sharedRuntime) {
+    await sharedRuntime.stopProfileBrowser(SHARED_PROFILE_ID).catch(() => {});
+    await sharedRuntime.detachAll().catch(() => {});
+    sharedRuntime = null;
+    sharedPolicy = null;
+  }
   if (prevAllowLoopback === undefined) {
     delete process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS;
   } else {
@@ -428,20 +467,10 @@ describe("CDP opener tracking and runtime interaction pacing (real Chromium)", (
   test(
     "preserves manually opened operator tabs on ungranted origins while blocking rel=noopener agent popups with zero Site B hits",
     async () => {
-      const homeDir = createTestHomeDir();
-      const policy = new MockPolicyEvaluator();
-      const profileId = "opener-tracking-prof";
+      const { profileId, policy, runtime } = await ensureSharedRuntime();
       const clientId = "agent-client";
       policy.grant(clientId, profileId, originA, { readAllowed: true, interactMode: "allow" });
 
-      const runtime = new PlaywrightBrowserRuntime({
-        homeDir,
-        policy,
-        paceMinIntervalMs: 0,
-      });
-      activeRuntimes.push({ runtime, profileIds: [profileId] });
-
-      await runtime.launchProfile(profileId, { headless: true });
       await runtime.navigate(clientId, profileId, `${originA}/popup-host`);
 
       const agentTab = runtime.getClientTabManager().getExistingTab(profileId, clientId);
@@ -451,52 +480,65 @@ describe("CDP opener tracking and runtime interaction pacing (real Chromium)", (
       // (a) Simulate the human operator opening a new manual tab while the agent tab is active
       //     and navigating freely to Site B (which is NOT granted to the agent).
       const manualTab = await context.newPage();
-      await manualTab.goto(`${originB}/manual-signin`, { waitUntil: "domcontentloaded" });
-      expect(manualTab.isClosed()).toBe(false);
-      expect(manualTab.url()).toBe(`${originB}/manual-signin`);
-      const manualText = await manualTab.locator("body").innerText();
-      expect(manualText).toContain("Site B Manual Destination");
-      expect(siteBHits.some((hit) => hit.path === "/manual-signin")).toBe(true);
+      try {
+        await manualTab.goto(`${originB}/manual-signin`, { waitUntil: "domcontentloaded" });
+        expect(manualTab.isClosed()).toBe(false);
+        expect(manualTab.url()).toBe(`${originB}/manual-signin`);
+        const manualText = await manualTab.locator("body").innerText();
+        expect(manualText).toContain("Site B Manual Destination");
+        expect(siteBHits.some((hit) => hit.path === "/manual-signin")).toBe(true);
 
-      // Reset Site B hit counter before testing agent-spawned popups.
-      siteBHits.length = 0;
+        // Reset Site B hit counter before testing agent-spawned popups.
+        siteBHits.length = 0;
 
-      // (b) Clicking a `target="_blank" rel="noopener"` link inside the agent tab must block
-      //     with 0 Site B hits and close the spawned popup while preserving the manual tab.
-      const pagesBeforeNoopener = context.pages().length;
-      await runtime.interact(clientId, profileId, {
-        type: "click",
-        selector: "#noopener-link",
-      });
-      await Bun.sleep(300);
-      expect(siteBHits).toHaveLength(0);
-      expect(manualTab.isClosed()).toBe(false);
-      expect(context.pages().length).toBeLessThanOrEqual(pagesBeforeNoopener);
+        const waitForPopupClosed = async (maxCount: number, timeoutMs = 2_000): Promise<void> => {
+          await Bun.sleep(100);
+          const deadline = Date.now() + timeoutMs;
+          while (context.pages().length > maxCount && Date.now() < deadline) {
+            await Bun.sleep(25);
+          }
+        };
 
-      // Even `rel="noopener noreferrer"` (no DOM opener AND no Referer header) is caught via
-      // Chromium CDP openerId/openerFrameId and blocked with 0 Site B hits.
-      await runtime.interact(clientId, profileId, {
-        type: "click",
-        selector: "#noreferrer-link",
-      });
-      await Bun.sleep(300);
-      expect(siteBHits).toHaveLength(0);
-      expect(manualTab.isClosed()).toBe(false);
-      expect(context.pages().length).toBeLessThanOrEqual(pagesBeforeNoopener);
+        // (b) Clicking a `target="_blank" rel="noopener"` link inside the agent tab must block
+        //     with 0 Site B hits and close the spawned popup while preserving the manual tab.
+        const pagesBeforeNoopener = context.pages().length;
+        await runtime.interact(clientId, profileId, {
+          type: "click",
+          selector: "#noopener-link",
+        });
+        await waitForPopupClosed(pagesBeforeNoopener);
+        expect(siteBHits).toHaveLength(0);
+        expect(manualTab.isClosed()).toBe(false);
+        expect(context.pages().length).toBeLessThanOrEqual(pagesBeforeNoopener);
 
-      // Standard `window.open` to Site B is also blocked with 0 Site B hits.
-      await runtime.interact(clientId, profileId, {
-        type: "click",
-        selector: "#win-open-btn",
-      });
-      await Bun.sleep(300);
-      expect(siteBHits).toHaveLength(0);
-      expect(manualTab.isClosed()).toBe(false);
+        // Even `rel="noopener noreferrer"` (no DOM opener AND no Referer header) is caught via
+        // Chromium CDP openerId/openerFrameId and blocked with 0 Site B hits.
+        await runtime.interact(clientId, profileId, {
+          type: "click",
+          selector: "#noreferrer-link",
+        });
+        await waitForPopupClosed(pagesBeforeNoopener);
+        expect(siteBHits).toHaveLength(0);
+        expect(manualTab.isClosed()).toBe(false);
+        expect(context.pages().length).toBeLessThanOrEqual(pagesBeforeNoopener);
 
-      // Confirm the manual operator tab remains completely unrestricted afterward.
-      await manualTab.goto(`${originB}/manual-after-blocks`, { waitUntil: "domcontentloaded" });
-      expect(manualTab.isClosed()).toBe(false);
-      expect(siteBHits.some((hit) => hit.path === "/manual-after-blocks")).toBe(true);
+        // Standard `window.open` to Site B is also blocked with 0 Site B hits.
+        await runtime.interact(clientId, profileId, {
+          type: "click",
+          selector: "#win-open-btn",
+        });
+        await waitForPopupClosed(pagesBeforeNoopener);
+        expect(siteBHits).toHaveLength(0);
+        expect(manualTab.isClosed()).toBe(false);
+        expect(context.pages().length).toBeLessThanOrEqual(pagesBeforeNoopener);
+
+        // Confirm the manual operator tab remains completely unrestricted afterward.
+        await manualTab.goto(`${originB}/manual-after-blocks`, { waitUntil: "domcontentloaded" });
+        expect(manualTab.isClosed()).toBe(false);
+        expect(siteBHits.some((hit) => hit.path === "/manual-after-blocks")).toBe(true);
+      } finally {
+        await manualTab.close().catch(() => {});
+      }
     },
     30_000
   );
@@ -504,9 +546,7 @@ describe("CDP opener tracking and runtime interaction pacing (real Chromium)", (
   test(
     "paces allowed back-to-back writes, skips pacing on denied or approval_required calls, and clears on stopProfileBrowser",
     async () => {
-      const homeDir = createTestHomeDir();
-      const policy = new MockPolicyEvaluator();
-      const profileId = "pacing-runtime-prof";
+      const { profileId, policy, runtime } = await ensureSharedRuntime();
       const allowClient = "allow-client";
       const denyClient = "deny-client";
       const approveClient = "approve-client";
@@ -533,11 +573,8 @@ describe("CDP opener tracking and runtime interaction pacing (real Chromium)", (
         paceCalls.push({ profileId: profId, origin, waitedMs });
         return waitedMs;
       };
+      activePacerDelegate = pacer;
 
-      const runtime = new PlaywrightBrowserRuntime({ homeDir, policy, pacer });
-      activeRuntimes.push({ runtime, profileIds: [profileId] });
-
-      await runtime.launchProfile(profileId, { headless: true });
       await runtime.navigate(denyClient, profileId, `${originA}/popup-host`);
       await runtime.navigate(approveClient, profileId, `${originA}/popup-host`);
       await runtime.navigate(allowClient, profileId, `${originA}/popup-host`);
@@ -568,7 +605,7 @@ describe("CDP opener tracking and runtime interaction pacing (real Chromium)", (
       await runtime.interact(allowClient, profileId, { type: "click", selector: "#pace-btn" });
       fakeNow += 50;
       await runtime.interact(allowClient, profileId, { type: "click", selector: "#pace-btn" });
-      await Bun.sleep(150);
+      await waitUntil(() => siteAClicks === 2);
 
       expect(siteAClicks).toBe(2);
       expect(paceCalls).toEqual([

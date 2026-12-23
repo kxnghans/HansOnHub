@@ -16,6 +16,28 @@ const config = z.object({
 });
 type Destination = z.infer<typeof config>;
 
+export function hasConfiguredDestination(
+  home: string,
+  profile: string,
+  client: string,
+  origin?: string,
+): boolean {
+  try {
+    const raw = JSON.parse(readFileSync(path.join(home, "destinations.json"), "utf8")) as unknown;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+    for (const value of Object.values(raw as Record<string, unknown>)) {
+      const parsed = config.safeParse(value);
+      if (!parsed.success) continue;
+      if (parsed.data.profile !== profile || parsed.data.client !== client) continue;
+      if (origin && parsed.data.origin !== origin) continue;
+      return true;
+    }
+  } catch {
+    // Missing or unreadable destinations.json simply means no destination is configured.
+  }
+  return false;
+}
+
 export function resolveDestination(
   home: string,
   name: string,
@@ -55,6 +77,11 @@ export async function deliver(
     if (target.provider === "s3") {
       const [bucket, ...prefix] = target.folder.split("/");
       const checksum = Buffer.from(receipt.sha256, "hex").toString("base64");
+      // Adaptive S3 timeout: at least 2 min, scaling cleanly up to 20 min for 637 MB–1 GiB+ objects.
+      const s3TimeoutMs = Math.max(
+        120_000,
+        Math.min(20 * 60_000, Math.ceil(receipt.bytes / (256 * 1024)) * 1_000),
+      );
       const { stdout } = await promisify(execFile)(
         "aws",
         [
@@ -74,7 +101,7 @@ export async function deliver(
           "json",
           "--no-cli-pager",
         ],
-        { signal, timeout: 90000, windowsHide: true },
+        { signal, timeout: s3TimeoutMs, windowsHide: true },
       );
       if (JSON.parse(stdout).ChecksumSHA256 !== checksum) throw new Error();
       return { provider: target.provider, name, verified: "remote" as const };

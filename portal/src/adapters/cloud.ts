@@ -1,6 +1,7 @@
 import { createClient, type Session, type SupabaseClient, type SupportedStorage } from "@supabase/supabase-js";
 import { RELAY_MAX } from "../data/catalog";
 import { isDevicePairLocation, savePendingAuthReturn } from "../utils/auth-handoff";
+import { bytesToBase64Url } from "../utils/challenge-e2ee";
 import { sanitizeControlsForDaemon } from "../utils/controls-compat";
 import {
   getFallbackRuntimeConfig,
@@ -10,7 +11,6 @@ import {
   type RuntimeCloudConfig,
 } from "../utils/runtime-config";
 import type {
-  CascadeLevel,
   CloudEnvKey,
   DevicePairingDecisionResult,
   DevicePairingDetails,
@@ -360,8 +360,137 @@ function parseActionRules(raw: unknown): Record<string, PermissionTier> | undefi
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+interface TakeoverE2eeMeta {
+  jwk?: JsonWebKey & { kid?: string };
+  pem?: string;
+  lockId?: string;
+}
+
+function isRsaJwk(value: unknown): value is JsonWebKey & { kid?: string } {
+  if (!value || typeof value !== "object") return false;
+  const jwk = value as JsonWebKey;
+  return jwk.kty === "RSA" && typeof jwk.n === "string" && typeof jwk.e === "string";
+}
+
+function extractTakeoverE2eeMeta(root: unknown): TakeoverE2eeMeta {
+  const candidates: Array<Record<string, unknown>> = [];
+  const pushObj = (v: unknown) => {
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      candidates.push(v as Record<string, unknown>);
+    }
+  };
+  pushObj(root);
+  for (let i = 0; i < candidates.length && candidates.length < 6; i += 1) {
+    const obj = candidates[i]!;
+    if (obj.frame) pushObj(obj.frame);
+    if (obj.data) pushObj(obj.data);
+  }
+  const meta: TakeoverE2eeMeta = {};
+  for (const obj of candidates) {
+    if (!meta.jwk && isRsaJwk(obj.e2eePublicKey)) {
+      meta.jwk = obj.e2eePublicKey;
+    }
+    const pemCandidate =
+      typeof obj.publicKeyPem === "string"
+        ? obj.publicKeyPem
+        : typeof obj.encryptionPublicKeyPem === "string"
+          ? obj.encryptionPublicKeyPem
+          : undefined;
+    if (!meta.pem && pemCandidate && pemCandidate.includes("BEGIN PUBLIC KEY")) {
+      meta.pem = pemCandidate;
+    }
+    if (!meta.lockId && typeof obj.lockId === "string" && obj.lockId.trim()) {
+      meta.lockId = obj.lockId.trim();
+    }
+  }
+  return meta;
+}
+
+function spkiPemToArrayBuffer(pem: string): ArrayBuffer {
+  const body = pem
+    .replace(/-----BEGIN PUBLIC KEY-----/g, "")
+    .replace(/-----END PUBLIC KEY-----/g, "")
+    .replace(/\s+/g, "");
+  const binary = atob(body);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
+async function sealTakeoverText(
+  plaintext: string,
+  profileId: string,
+  meta: TakeoverE2eeMeta | undefined,
+): Promise<string | null> {
+  if (!meta) return null;
+  const encoded = new TextEncoder().encode(plaintext);
+  if (encoded.length === 0 || encoded.length > 1_024) return null;
+  if (meta.jwk) {
+    try {
+      const { CompactEncrypt, importJWK } = await import("jose");
+      const key = await importJWK(meta.jwk, "RSA-OAEP-256");
+      const envelope = JSON.stringify({
+        payload: plaintext,
+        profileId,
+        ...(meta.lockId ? { sessionId: meta.lockId } : {}),
+        exp: Date.now() + 60_000,
+      });
+      return await new CompactEncrypt(new TextEncoder().encode(envelope))
+        .setProtectedHeader({
+          alg: "RSA-OAEP-256",
+          enc: "A256GCM",
+          typ: "hansonhub-takeover-input-v1",
+          ...(meta.jwk.kid ? { kid: meta.jwk.kid } : {}),
+        })
+        .encrypt(key);
+    } catch {
+      return null;
+    }
+  }
+  if (meta.pem) {
+    if (typeof globalThis.crypto?.subtle?.importKey === "function" && encoded.length <= 190) {
+      try {
+        const key = await globalThis.crypto.subtle.importKey(
+          "spki",
+          spkiPemToArrayBuffer(meta.pem),
+          { name: "RSA-OAEP", hash: "SHA-256" },
+          false,
+          ["encrypt"],
+        );
+        const encrypted = await globalThis.crypto.subtle.encrypt({ name: "RSA-OAEP" }, key, encoded);
+        return bytesToBase64Url(new Uint8Array(encrypted));
+      } catch {
+        return null;
+      }
+    }
+    try {
+      const { CompactEncrypt, importSPKI } = await import("jose");
+      const key = await importSPKI(meta.pem, "RSA-OAEP-256");
+      const envelope = JSON.stringify({
+        payload: plaintext,
+        profileId,
+        ...(meta.lockId ? { sessionId: meta.lockId } : {}),
+        exp: Date.now() + 60_000,
+      });
+      return await new CompactEncrypt(new TextEncoder().encode(envelope))
+        .setProtectedHeader({
+          alg: "RSA-OAEP-256",
+          enc: "A256GCM",
+          typ: "hansonhub-takeover-input-v1",
+        })
+        .encrypt(key);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 export class CloudSupabaseAdapter implements PortalAdapter {
   private readonly nodeVersions = new Map<string, string>();
+  private readonly takeoverE2eeKeys = new Map<string, TakeoverE2eeMeta>();
 
   async readControls(node:string) {
     const [row]=await this.supa<Array<{desired_controls:import("../types").ControlState["controls"]|null;
@@ -406,21 +535,59 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   async takeover(
     id: string,
     action: import("../types").TakeoverAction,
-    input: import("../types").TakeoverCallInput = {},
+    input: import("../types").TakeoverCallInput & {
+      ifNoneMatch?: string;
+      publicKeyPem?: string;
+      encryptionPublicKeyPem?: string;
+      e2eePublicKey?: JsonWebKey & { kid?: string };
+      lockId?: string;
+    } = {},
   ): Promise<import("../types").TakeoverCallResult> {
     const token = this.session?.access_token;
     if (!token) throw new Error("Sign in to use remote interactive takeover.");
     if (!input.nodeId) throw new Error("Select a paired device to use remote interactive takeover.");
+    const sessionKey = `${input.nodeId}::${id}`;
     let payload: Record<string, unknown> | undefined;
     if (action === "start") {
       payload = {
         remote: input.remote ?? true,
         confirm: input.confirm ?? true,
         ...(input.origin ? { origin: input.origin } : {}),
-          ...(input.handoffId ? { handoffId: input.handoffId } : {}),
+        ...(input.handoffId ? { handoffId: input.handoffId } : {}),
+        ...(input.viewport ? { viewport: input.viewport } : {}),
       };
+    } else if (action === "frame") {
+      if (typeof input.ifNoneMatch === "string" && input.ifNoneMatch.length > 0) {
+        payload = { ifNoneMatch: input.ifNoneMatch };
+      }
     } else if (action === "input") {
-      payload = input.event ? (input.event as unknown as Record<string, unknown>) : undefined;
+      const rawEvent = input.event as (Record<string, unknown> | undefined);
+      if (rawEvent && (rawEvent.type === "type" || rawEvent.type === "paste")) {
+        // HH-54: Never transmit plaintext typed or pasted secrets through the Relay.
+        const plaintext = typeof rawEvent.text === "string" ? rawEvent.text : "";
+        const cached = this.takeoverE2eeKeys.get(sessionKey);
+        const inlineMeta = extractTakeoverE2eeMeta(input);
+        const effectiveMeta: TakeoverE2eeMeta = {
+          jwk: inlineMeta.jwk ?? cached?.jwk,
+          pem: inlineMeta.pem ?? cached?.pem,
+          lockId: inlineMeta.lockId ?? cached?.lockId,
+        };
+        const sealedCiphertext = await sealTakeoverText(plaintext, id, effectiveMeta);
+        if (!sealedCiphertext) {
+          const err = new Error(
+            "End-to-end encryption key unavailable for this takeover session. Use Autofill or reopen Take Over after updating the device.",
+          ) as Error & { status?: number; code?: string };
+          err.status = 409;
+          err.code = "E2EE_UNAVAILABLE";
+          throw err;
+        }
+        payload = {
+          type: "sealed_input",
+          sealedCiphertext,
+        };
+      } else {
+        payload = rawEvent ? { ...rawEvent } : undefined;
+      }
     } else if (action === "autofill") {
       payload = input.origin ? { origin: input.origin } : {};
     } else if (action === "resume") {
@@ -475,6 +642,19 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         err.code = errObj.code;
       }
       throw err;
+    }
+    if (action === "stop" || action === "resume") {
+      this.takeoverE2eeKeys.delete(sessionKey);
+    } else {
+      const nextMeta = extractTakeoverE2eeMeta(data);
+      if (nextMeta.jwk || nextMeta.pem || nextMeta.lockId) {
+        const prev = this.takeoverE2eeKeys.get(sessionKey);
+        this.takeoverE2eeKeys.set(sessionKey, {
+          jwk: nextMeta.jwk ?? prev?.jwk,
+          pem: nextMeta.pem ?? prev?.pem,
+          lockId: nextMeta.lockId ?? prev?.lockId,
+        });
+      }
     }
     return data as import("../types").TakeoverCallResult;
   }
@@ -575,10 +755,6 @@ export class CloudSupabaseAdapter implements PortalAdapter {
 
   public getAccessToken(): string | null {
     return this.session?.access_token ?? null;
-  }
-
-  public getRuntimeConfig(): RuntimeCloudConfig {
-    return this.runtimeConfig;
   }
 
   public getPrefillEmail(): string | null {
@@ -696,10 +872,10 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       }
     );
     const data = (await res.json().catch(() => null)) as
-      | (DevicePairingDetails & { error?: string })
+      | (DevicePairingDetails & { error?: string; message?: string; ok?: boolean })
       | null;
-    if (!res.ok || !data || !data.user_code) {
-      throw new Error(data?.error || "Device pairing code not found or expired.");
+    if (!res.ok || !data || data.ok === false || !data.user_code) {
+      throw new Error(data?.message || data?.error || "Device pairing code not found or expired.");
     }
     return data;
   }
@@ -716,10 +892,10 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       body: JSON.stringify({ user_code: userCode.trim().toUpperCase() }),
     });
     const data = (await res.json().catch(() => null)) as
-      | (DevicePairingDecisionResult & { error?: string })
+      | (DevicePairingDecisionResult & { error?: string; message?: string; ok?: boolean })
       | null;
-    if (!res.ok || !data) {
-      throw new Error(data?.error || "Unable to approve device pairing code.");
+    if (!res.ok || !data || data.ok === false) {
+      throw new Error(data?.message || data?.error || "Unable to approve device pairing code.");
     }
     return data;
   }
@@ -736,10 +912,10 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       body: JSON.stringify({ user_code: userCode.trim().toUpperCase() }),
     });
     const data = (await res.json().catch(() => null)) as
-      | (DevicePairingDecisionResult & { error?: string })
+      | (DevicePairingDecisionResult & { error?: string; message?: string; ok?: boolean })
       | null;
-    if (!res.ok || !data) {
-      throw new Error(data?.error || "Unable to deny device pairing code.");
+    if (!res.ok || !data || data.ok === false) {
+      throw new Error(data?.message || data?.error || "Unable to deny device pairing code.");
     }
     return data;
   }
@@ -975,6 +1151,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   public switchEnv(env: CloudEnvKey): void {
     this.sessionGeneration += 1;
     this.refreshPromises.clear();
+    this.takeoverE2eeKeys.clear();
     this.accountTelemetryEnabled = null;
     this.env = env;
     this.runtimeConfig = getFallbackRuntimeConfig(env);
@@ -1043,6 +1220,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     const env = this.env;
     this.sessionGeneration += 1;
     this.refreshPromises.clear();
+    this.takeoverE2eeKeys.clear();
     this.accountTelemetryEnabled = null;
     this.prefillEmail = null;
     this.session = null;
@@ -1101,7 +1279,6 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       profileDomains: [],
       clients: [],
       policies: [],
-      cascadeRules: [],
       approvals: [],
       proposals: [],
       settingProposals: [],
@@ -1159,7 +1336,6 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       profileDomains,
       clients,
       policies,
-      cascadeRules,
       pendingApprovalsRaw,
       reviewedApprovalsRaw,
       pendingProposalsRaw,
@@ -1200,7 +1376,11 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         ).catch(() => [])
       ),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled,updated_at&order=updated_at.desc"
+        "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled,health_changed_at,updated_at&order=updated_at.desc"
+      ).catch(() =>
+        this.supa<Array<Record<string, unknown>>>(
+          "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled,updated_at&order=updated_at.desc"
+        )
       ).catch(() =>
         this.supa<Array<Record<string, unknown>>>(
           "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled&order=updated_at.desc"
@@ -1231,9 +1411,6 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           ).catch(() => [])
         )
       ),
-      this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/policy_cascade_rules?select=id,scope_level,node_id,profile_id,origin,action_category,tier,locked,note,revoked_at&revoked_at=is.null&order=updated_at.desc"
-      ).catch(() => []),
       // Query unexpired pending rows separately so newer reviewed history never crowds them out.
       this.supa<Array<Record<string, unknown>>>(
         `/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
@@ -1552,7 +1729,12 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         nodeId: String(p.node_id),
         name: String(p.display_name || p.profile_id),
         healthStatus: String(p.health_status || "unknown"),
-        updatedAt: typeof p.updated_at === "string" ? p.updated_at : null,
+        updatedAt:
+          typeof p.health_changed_at === "string"
+            ? p.health_changed_at
+            : typeof p.updated_at === "string"
+              ? p.updated_at
+              : null,
         autoLaunch: p.auto_launch === true,
         stagingEnabled: p.staging_enabled === true,
         isProtected: typeof p.is_protected === "boolean" ? p.is_protected : undefined,
@@ -1582,17 +1764,6 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         actionRules: parseActionRules(p.action_rules),
         expiresAt: typeof p.expires_at === "string" ? p.expires_at : null,
         revokedAt: typeof p.revoked_at === "string" ? p.revoked_at : null,
-      })),
-      cascadeRules: cascadeRules.map((r) => ({
-        id: String(r.id),
-        scopeLevel: r.scope_level as CascadeLevel,
-        nodeId: typeof r.node_id === "string" ? r.node_id : null,
-        profileId: typeof r.profile_id === "string" ? r.profile_id : null,
-        origin: typeof r.origin === "string" ? r.origin : null,
-        actionCategory: typeof r.action_category === "string" ? r.action_category : null,
-        tier: r.tier as PermissionTier,
-        locked: r.locked === true,
-        note: typeof r.note === "string" ? r.note : null,
       })),
       approvals: approvals.map((a) => ({
         id: String(a.id),

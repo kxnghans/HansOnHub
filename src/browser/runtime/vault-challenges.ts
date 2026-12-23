@@ -36,6 +36,7 @@ export interface RuntimeVaultChallengesHost {
   requireExistingClientTab(clientId: string, profileId: string): Promise<OwnedClientTab>;
   resolveBoundChallengePage(tab: OwnedClientTab, pageId?: string): Page | null;
   watchPageChallenges(page: Page): void;
+  yieldForHumanActivity?(tab: OwnedClientTab, targetPage?: Page): Promise<void>;
 }
 
 export async function runtimeInsertVaultSecret(
@@ -159,7 +160,10 @@ export async function runtimeInsertVaultSecret(
 
       // Unbound flat vault-folder keys ALWAYS require 1-tap operator destination confirmation, even under Allow.
       // Any supplied challenge_id is always validated and consumed once, even under Allow.
+      let tab: OwnedClientTab | null = null;
       if (suppliedChallengeId) {
+        tab = await host.requireExistingClientTab(clientId, safeId);
+        await host.yieldForHumanActivity?.(tab);
         const consumed = host.authChallenges.consume(suppliedChallengeId, {
           clientId,
           profileId: safeId,
@@ -201,14 +205,20 @@ export async function runtimeInsertVaultSecret(
         };
       }
 
-      const tab = await host.requireExistingClientTab(clientId, safeId);
-      return executeHeuristicInsertSecret({
-        page: tab.page,
-        binding,
-        expectedOrigin: origin,
-        takeoverUrl,
-        ...(isPlugin ? { authorize: () => resolvePlugin()?.fingerprint === binding.fingerprint } : {}),
-      });
+      if (!tab) {
+        tab = await host.requireExistingClientTab(clientId, safeId);
+        await host.yieldForHumanActivity?.(tab);
+      }
+      const activeTab = tab;
+      const runInsert = () =>
+        executeHeuristicInsertSecret({
+          page: activeTab.page,
+          binding,
+          expectedOrigin: origin,
+          takeoverUrl,
+          ...(isPlugin ? { authorize: () => resolvePlugin()?.fingerprint === binding.fingerprint } : {}),
+        });
+      return activeTab.humanActivity ? activeTab.humanActivity.runAsAgent(runInsert) : runInsert();
     });
   }
 
@@ -297,6 +307,21 @@ export async function runtimeSubmitAuthOtp(
         };
       }
 
+      // Wait for any active operator typing on the exact bound page BEFORE consuming the OTP challenge.
+      await host.yieldForHumanActivity?.(tab, boundPage);
+      const recheckedOrigin = !boundPage.isClosed() ? host.policy.normalizeOrigin(boundPage.url()) : null;
+      if (boundPage.isClosed() || recheckedOrigin !== origin) {
+        host.authChallenges.cancel(challengeId);
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin,
+          summary: "The sign-in tab bound to this OTP challenge changed or closed while waiting for the operator.",
+          next_action: "Start a fresh sign-in or complete verification via Take Over.",
+          takeover_url: host.buildTakeoverUrl(profileId, options?.dashboardBaseUrl),
+        };
+      }
+
       const consumed = host.authChallenges.consume(challengeId, {
         clientId,
         profileId,
@@ -315,15 +340,17 @@ export async function runtimeSubmitAuthOtp(
         };
       }
 
-      const result = await executeHeuristicSubmitOtp({
-        page: boundPage,
-        expectedOrigin: origin,
-        code,
-        takeoverUrl: host.buildTakeoverUrl(profileId, options?.dashboardBaseUrl),
-        challenges: host.authChallenges,
-        clientId,
-        profileId,
-      });
+      const runSubmitOtp = () =>
+        executeHeuristicSubmitOtp({
+          page: boundPage,
+          expectedOrigin: origin,
+          code,
+          takeoverUrl: host.buildTakeoverUrl(profileId, options?.dashboardBaseUrl),
+          challenges: host.authChallenges,
+          clientId,
+          profileId,
+        });
+      const result = await (tab.humanActivity ? tab.humanActivity.runAsAgent(runSubmitOtp) : runSubmitOtp());
       if (result.status === "signed_in") {
         const boundPageId = getPageId(boundPage);
         host.signInBreaker.reset(profileId, origin);

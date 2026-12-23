@@ -81,6 +81,29 @@ export async function observePageAuth(
   }
 
   const wasSignInRoute = isSignInRoute(currentUrl);
+  // Check child frames for known anti-bot/CAPTCHA challenge providers (hCaptcha, reCAPTCHA,
+  // Arkose, Cloudflare Turnstile) even when embedded inside Shadow DOM or cross-origin frames.
+  // Distinguish explicit CAPTCHA frames (always blocking) from Cloudflare Turnstile frames
+  // (which may also load passively in the background on a fully usable login page like dash.cloudflare.com/login).
+  const frameUrls =
+    typeof page.frames === "function"
+      ? page.frames().map((frame) => {
+          try {
+            return frame.url();
+          } catch {
+            return "";
+          }
+        })
+      : [];
+  const hasExplicitCaptchaFrame = frameUrls.some((u) =>
+    /^https?:\/\/[^/]*(?:hcaptcha\.com|arkoselabs\.com)\b/i.test(u),
+  );
+  const hasPassiveRecaptchaFrame = frameUrls.some((u) =>
+    /(?:^https?:\/\/[^/]*recaptcha\.net\b|google\.com\/recaptcha\/)/i.test(u),
+  );
+  const hasTurnstileFrame = frameUrls.some((u) =>
+    /^https?:\/\/[^/]*challenges\.cloudflare\.com\b/i.test(u),
+  );
   // Inspect DOM for visible password fields, sign-in forms, or empty blocked-auth SPA shells.
   try {
     const readSignals = () =>
@@ -191,14 +214,67 @@ export async function observePageAuth(
           /\/challenge\/dp\b/i.test(location.pathname) ||
           new RegExp(pushTextSource, "i").test(trimmedText);
 
+        // Detect Cloudflare Turnstile / hCaptcha / reCAPTCHA anti-bot walls so they are NEVER
+        // misclassified as authenticated + ready (including 403/200 JS challenge interstitials).
+        const hasVisibleAntiBotWidget = Array.from(
+          document.querySelectorAll(
+            'iframe[src*="captcha" i],iframe[src*="turnstile" i],iframe[src*="challenges.cloudflare.com" i],iframe[src*="hcaptcha" i],iframe[src*="recaptcha" i],iframe[title*="hcaptcha" i],iframe[title*="recaptcha" i],[data-sitekey],#captchaimg,#challenge-running,#cf-challenge-running,.cf-turnstile,.h-captcha,.g-recaptcha',
+          ),
+        ).some(isVisibleEl);
+        const hasAntiBotInterstitialText =
+          !hasExplicitAuthSignal &&
+          (/\b(?:performing security verification|your browser does not support the security verification|checking if the site connection is secure|verify you are human|about hcaptcha|this browser or app may not be secure)\b/i.test(
+            trimmedText,
+          ) ||
+            /\/signin\/rejected\b/i.test(location.pathname) ||
+            (/just a moment/i.test(document.title) &&
+              /(?:__cf_chl_rt_tk=|\/cdn-cgi\/challenge-platform)/i.test(location.href)));
+
+        // Detect modern SPA full-page sign-in forms (e.g. Control Portal / React login cards
+        // without `<form action="...login">` or `/login` URL path). Requires visible password input
+        // alongside either federated SSO buttons or a visible email/username input + Sign in CTA,
+        // and no explicit logged-in markers.
+        const hasVisibleIdentifierInput = Array.from(
+          document.querySelectorAll(
+            'input[type="email"],input[autocomplete~="username" i],input[name*="email" i],input[name*="user" i]',
+          ),
+        ).some((el) => el instanceof HTMLInputElement && !el.disabled && !el.readOnly && isVisibleEl(el));
+        const hasSignInSubmitCta =
+          !hasExplicitAuthSignal &&
+          Array.from(document.querySelectorAll('button, input[type="submit"], [role="button"]')).some((el) => {
+            if (!isVisibleEl(el)) return false;
+            const label = (
+              el instanceof HTMLInputElement
+                ? el.value
+                : el.getAttribute("aria-label") || el.textContent || ""
+            )
+              .replace(/\s+/g, " ")
+              .trim();
+            return /^(?:sign in|log in|sign in with email|log in with email)$/i.test(label);
+          });
+        const hasDedicatedSignInForm =
+          !hasExplicitAuthSignal &&
+          hasVisiblePassword &&
+          trimmedText.length < 2500 &&
+          (hasFederatedLogin || (hasVisibleIdentifierInput && hasSignInSubmitCta));
+
+        const hasUsableLoginInput = hasVisiblePassword || hasVisibleIdentifierInput || hasFederatedLogin;
+
         return {
           hasErrorPanel,
           hasVisiblePassword,
+          hasVisibleIdentifierInput,
           hasVisibleLoginForm: loginForms.some(isVisibleEl),
           hasLoginPassword: loginForms.some((form) =>
             passwordInputs.some((input) => form.contains(input) && isVisibleEl(input))
           ),
-          hasVisibleChallenge: hasVisibleOtp || hasVisibleQr || hasVisiblePush,
+          hasDedicatedSignInForm,
+          hasVisibleChallenge:
+            hasVisibleOtp ||
+            (hasVisibleQr && !hasUsableLoginInput) ||
+            hasVisiblePush ||
+            hasAntiBotInterstitialText ||
+            (hasVisibleAntiBotWidget && !hasUsableLoginInput),
           hasFederatedLogin,
           hasHeaderLoginCta,
           trimmedText: trimmedText.slice(0, 120),
@@ -217,12 +293,22 @@ export async function observePageAuth(
       // A login route or a status code alone is not enough to trigger local
       // recovery. Require a visible password input and independent login context.
       const signInRoute = isSignInRoute(page.url());
-      if (lastHttpStatus === 403) return authAdvisory("http_forbidden");
-      if (signals.hasVisiblePassword && (signals.hasLoginPassword || signInRoute || lastHttpStatus === 401)) {
-        return authAdvisory("visible_login_form", "needs_reauth");
-      }
-      if (signals.hasVisibleChallenge) {
+      // Detect anti-bot / OTP / QR / push challenges even when the response returned HTTP 403
+      // (e.g. Cloudflare Turnstile interstitial / "Just a moment..." / "Browser not supported" / hCaptcha).
+      // Ignore passive background Turnstile frames when a real login form is already rendered and usable.
+      const hasUsableLoginForm =
+        signals.hasVisiblePassword || signals.hasVisibleIdentifierInput || signals.hasFederatedLogin;
+      const hasBlockingTurnstile =
+        (hasTurnstileFrame || hasPassiveRecaptchaFrame) && !hasUsableLoginForm;
+      if (signals.hasVisibleChallenge || hasExplicitCaptchaFrame || hasBlockingTurnstile) {
         return authAdvisory("auth_challenge_detected", "needs_reauth");
+      }
+      if (lastHttpStatus === 403) return authAdvisory("http_forbidden");
+      if (
+        signals.hasVisiblePassword &&
+        (signals.hasLoginPassword || signals.hasDedicatedSignInForm || signInRoute || lastHttpStatus === 401)
+      ) {
+        return authAdvisory("visible_login_form", "needs_reauth");
       }
       if (lastHttpStatus === 401) return authAdvisory("http_auth_status", "needs_reauth");
       if (signals.hasErrorPanel) return { status: "unknown" };

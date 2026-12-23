@@ -29,6 +29,32 @@ export const DEFAULT_LOGIN_TIMEOUT_MS = 600_000;
 export const DEFAULT_DEVICE_POLL_INTERVAL_SECONDS = 5;
 const DEVICE_POLL_SLOW_DOWN_INCREMENT_MS = 5_000;
 const REQUEST_TIMEOUT_MS = 15_000;
+const MAX_CONSECUTIVE_POLL_RETRIES = 3;
+const TRANSIENT_POLL_HTTP_STATUSES = new Set([502, 503, 504]);
+const TRANSIENT_ERROR_CODE_RE =
+  /\b(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET)\b/i;
+const TRANSIENT_ERROR_MESSAGE_RE =
+  /\b(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|socket hang up|fetch failed|network|timed?\s*out|abort(?:ed)?)\b/i;
+
+function isTransientPollError(err: unknown): boolean {
+  if (!err || typeof err !== "object") {
+    return TRANSIENT_ERROR_MESSAGE_RE.test(String(err));
+  }
+  const maybeErr = err as { name?: unknown; code?: unknown; message?: unknown; cause?: unknown };
+  if (maybeErr.name === "AbortError" || maybeErr.name === "TimeoutError") return true;
+  if (typeof maybeErr.code === "string" && TRANSIENT_ERROR_CODE_RE.test(maybeErr.code)) return true;
+  if (typeof maybeErr.message === "string" && TRANSIENT_ERROR_MESSAGE_RE.test(maybeErr.message)) {
+    return true;
+  }
+  if (maybeErr.cause && typeof maybeErr.cause === "object") {
+    const cause = maybeErr.cause as { code?: unknown; message?: unknown };
+    if (typeof cause.code === "string" && TRANSIENT_ERROR_CODE_RE.test(cause.code)) return true;
+    if (typeof cause.message === "string" && TRANSIENT_ERROR_MESSAGE_RE.test(cause.message)) {
+      return true;
+    }
+  }
+  return false;
+}
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const USER_CODE_RE = /^[A-Z0-9]{4}-[A-Z0-9]{4}$/;
 
@@ -70,15 +96,6 @@ export interface LoginDeviceAuthInfo {
   verificationUriComplete: string;
   expiresIn: number;
   interval: number;
-}
-
-/** @deprecated Legacy loopback callback info type retained for compatibility. */
-export interface LoginListeningInfo {
-  port: number;
-  state: string;
-  nodeId: string;
-  consoleOrigin: string;
-  loginUrl: string;
 }
 
 export interface RunLoginOptions {
@@ -383,6 +400,8 @@ export async function runLogin(options: RunLoginOptions): Promise<LoginResult> {
   const effectiveTimeoutMs = Math.min(timeoutMs, Math.round(start.expires_in * 1000));
   const deadline = nowImpl() + effectiveTimeoutMs;
   const pollUrl = `${consoleOrigin}/api/device-auth/poll`;
+  let consecutiveTransientFailures = 0;
+  let skipNextIntervalSleep = false;
 
   while (true) {
     const remainingMs = deadline - nowImpl();
@@ -393,8 +412,12 @@ export async function runLogin(options: RunLoginOptions): Promise<LoginResult> {
       );
     }
 
-    const waitMs = Math.min(pollIntervalMs, remainingMs);
-    await sleepImpl(waitMs);
+    if (skipNextIntervalSleep) {
+      skipNextIntervalSleep = false;
+    } else {
+      const waitMs = Math.min(pollIntervalMs, remainingMs);
+      await sleepImpl(waitMs);
+    }
 
     if (nowImpl() >= deadline) {
       throw new HansonError(
@@ -410,6 +433,23 @@ export async function runLogin(options: RunLoginOptions): Promise<LoginResult> {
       });
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
+      if (isTransientPollError(err) && consecutiveTransientFailures < MAX_CONSECUTIVE_POLL_RETRIES) {
+        consecutiveTransientFailures += 1;
+        const backoffRemainingMs = deadline - nowImpl();
+        if (backoffRemainingMs <= 0) {
+          throw new HansonError(
+            "INTERNAL_ERROR",
+            `Login timed out after ${Math.max(1, Math.round(effectiveTimeoutMs / 1000))}s waiting for device authorization`
+          );
+        }
+        const backoffMs = Math.min(
+          pollIntervalMs * Math.pow(2, consecutiveTransientFailures - 1),
+          backoffRemainingMs
+        );
+        await sleepImpl(backoffMs);
+        skipNextIntervalSleep = true;
+        continue;
+      }
       throw new HansonError(
         "INTERNAL_ERROR",
         `Failed to poll device pairing endpoint at ${pollUrl}: ${detail}`
@@ -417,6 +457,7 @@ export async function runLogin(options: RunLoginOptions): Promise<LoginResult> {
     }
 
     if (pollResponse.ok) {
+      consecutiveTransientFailures = 0;
       const approved = DeviceAuthPollApprovedSchema.safeParse(pollResponse.data);
       if (!approved.success) {
         const issue = approved.error.issues[0];
@@ -455,7 +496,13 @@ export async function runLogin(options: RunLoginOptions): Promise<LoginResult> {
 
       // Persist ONLY the revocable node pairing token in the OS Keychain.
       // Never request or retain operator Supabase access/refresh tokens.
-      backend.setSecret("relaySecret", payload.pairing_token);
+      // Restore prior config if keychain persistence fails so existing local state stays consistent.
+      try {
+        backend.setSecret("relaySecret", payload.pairing_token);
+      } catch (err) {
+        writeLocalConfig(options.homeDir, currentConfig);
+        throw err;
+      }
       backend.deleteSecret("cloudAccessToken");
 
       const remoteMcpUrl = buildRemoteMcpUrl(payload.relay_url, payload.node_id);
@@ -473,14 +520,37 @@ export async function runLogin(options: RunLoginOptions): Promise<LoginResult> {
       };
     }
 
+    if (
+      TRANSIENT_POLL_HTTP_STATUSES.has(pollResponse.status) &&
+      consecutiveTransientFailures < MAX_CONSECUTIVE_POLL_RETRIES
+    ) {
+      consecutiveTransientFailures += 1;
+      const backoffRemainingMs = deadline - nowImpl();
+      if (backoffRemainingMs <= 0) {
+        throw new HansonError(
+          "INTERNAL_ERROR",
+          `Login timed out after ${Math.max(1, Math.round(effectiveTimeoutMs / 1000))}s waiting for device authorization`
+        );
+      }
+      const backoffMs = Math.min(
+        pollIntervalMs * Math.pow(2, consecutiveTransientFailures - 1),
+        backoffRemainingMs
+      );
+      await sleepImpl(backoffMs);
+      skipNextIntervalSleep = true;
+      continue;
+    }
+
     const parsedErr = DeviceAuthPollErrorSchema.safeParse(pollResponse.data);
     const errorCode = parsedErr.success ? parsedErr.data.error : "server_error";
 
     if (errorCode === "authorization_pending") {
+      consecutiveTransientFailures = 0;
       continue;
     }
 
     if (errorCode === "slow_down") {
+      consecutiveTransientFailures = 0;
       const retryAfterMs =
         parsedErr.success && parsedErr.data.retry_after !== undefined
           ? Math.round(parsedErr.data.retry_after * 1000)

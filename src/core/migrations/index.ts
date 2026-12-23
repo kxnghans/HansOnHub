@@ -3,7 +3,9 @@ import initialSchemaSql from "./0001_initial_schema.sql" with { type: "text" };
 import controlsAndPoliciesSql from "./0002_controls_and_policies.sql" with { type: "text" };
 import recoveryAndWorkflowsSql from "./0003_recovery_and_workflows.sql" with { type: "text" };
 import pausedAtAndIndexesSql from "./0004_paused_at_and_indexes.sql" with { type: "text" };
+import agentTabsSql from "./0005_agent_tabs.sql" with { type: "text" };
 import {
+  ensureWriteApprovalsCleanupCheck,
   reconcileLegacyCoreTables,
   reconcileLegacyPolicyTables,
   reconcileLegacyRecoveryTable,
@@ -73,6 +75,12 @@ export const SCHEMA_MIGRATIONS: readonly SqlMigration[] = [
       }
     },
     afterApply: reconcileLegacyRecoveryTable,
+  },
+  {
+    version: 5,
+    name: "0005_agent_tabs",
+    sql: agentTabsSql,
+    afterApply: ensureWriteApprovalsCleanupCheck,
   },
 ];
 

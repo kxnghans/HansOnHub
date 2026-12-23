@@ -23,6 +23,7 @@ import {
   OTP_INPUT_SELECTOR,
   PASSWORD_FALLBACK_BUTTON_TEXT_SOURCE,
   SPLIT_OTP_INPUT_SELECTOR,
+  TRY_ANOTHER_WAY_BUTTON_TEXT_SOURCE,
   getPageId,
   hasTrustedAuthFrameRule,
   resolveTrustedAuthFrameWithOrigin,
@@ -31,7 +32,11 @@ import {
 } from "./trusted-frames";
 
 export interface HeuristicVaultReader {
-  readSecret(binding: ResolvedVaultBinding): Promise<{ value?: string; locked: boolean }>;
+  readSecret(binding: ResolvedVaultBinding): Promise<{
+    value?: string;
+    locked: boolean;
+    errorCode?: AgentAuthBlockerPayload["error_code"];
+  }>;
   readTotp?(binding: ResolvedVaultBinding): Promise<string | undefined>;
 }
 
@@ -327,12 +332,17 @@ export async function executeHeuristicSignIn(params: {
     }
     if (activeWall.blocker === "qr_required") {
       if (activeWall.qrSuppressed) {
+        const isUnclassified = activeWall.qrSuppressionReason === "unclassified";
         return {
           status: "qr_required",
           challenge_id: null,
           origin: expectedOrigin,
-          summary: "Sensitive authenticator provisioning QR detected and withheld from remote relay.",
-          next_action: "Complete authenticator setup directly on the host via Take Over.",
+          summary: isUnclassified
+            ? "Unclassified QR image could not be verified as a sign-in challenge and was withheld from remote relay."
+            : "Sensitive authenticator provisioning QR detected and withheld from remote relay.",
+          next_action: isUnclassified
+            ? "Complete sign-in directly on the host via Take Over."
+            : "Complete authenticator setup directly on the host via Take Over.",
           takeover_url: takeoverUrl,
           qr_kind: "opaque",
           qr_payload_url: null,
@@ -475,12 +485,28 @@ export async function executeHeuristicSignIn(params: {
     };
   }
   if (!secretOutcome.value) {
+    const errorCode = secretOutcome.errorCode ?? "VAULT_PROVIDER_ERROR";
+    const summaryByCode: Record<NonNullable<AgentAuthBlockerPayload["error_code"]>, string> = {
+      VAULT_SECRET_NOT_FOUND: `Vault key "${binding.secretKey}" was not found in local vault "${binding.descriptor.vault}".`,
+      VAULT_TIMEOUT: `Local vault "${binding.descriptor.vault}" timed out while reading "${binding.secretKey}".`,
+      VAULT_EXECUTABLE_MISSING: `Local vault executable for "${binding.descriptor.vault}" was not found on the host.`,
+      VAULT_PROVIDER_ERROR: `Could not retrieve credential "${binding.secretKey}" from local vault "${binding.descriptor.vault}".`,
+    };
+    const nextActionByCode: Record<NonNullable<AgentAuthBlockerPayload["error_code"]>, string> = {
+      VAULT_SECRET_NOT_FOUND:
+        "Verify the key name in your local vault or re-bind this login with `hansonhub vault bind`, or sign in via Take Over.",
+      VAULT_TIMEOUT: "Confirm the local vault CLI is responsive on the host and retry, or sign in via Take Over.",
+      VAULT_EXECUTABLE_MISSING:
+        "Re-verify vault setup with `hansonhub vault status` on the host, or sign in via Take Over.",
+      VAULT_PROVIDER_ERROR: "Verify vault configuration (`hansonhub vault status`) or sign in via Take Over.",
+    };
     return {
       status: "blocked",
       challenge_id: null,
       origin: expectedOrigin,
-      summary: "Could not retrieve credential from local vault.",
-      next_action: "Verify vault configuration or sign in via Take Over.",
+      error_code: errorCode,
+      summary: summaryByCode[errorCode],
+      next_action: nextActionByCode[errorCode],
       takeover_url: takeoverUrl,
     };
   }
@@ -537,11 +563,26 @@ export async function executeHeuristicSignIn(params: {
       submitSel?: string;
     }) => {
       if (document.location.origin !== origin) return "origin_mismatch";
-      const isVisible = (el: Element): el is HTMLInputElement =>
-        el instanceof HTMLInputElement &&
-        !el.disabled &&
-        !el.readOnly &&
-        el.getClientRects().length > 0;
+      const isVisible = (el: Element): el is HTMLInputElement => {
+        if (!(el instanceof HTMLInputElement) || el.disabled || el.readOnly) return false;
+        if (!el.getClientRects().length) return false;
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 1 || rect.height <= 1) return false;
+        let cur: Element | null = el;
+        while (cur && cur instanceof HTMLElement) {
+          if (cur.hidden || cur.getAttribute("aria-hidden") === "true") return false;
+          const st = getComputedStyle(cur);
+          if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity || "1") <= 0.01) {
+            return false;
+          }
+          if (cur !== el && (st.overflow === "hidden" || st.overflowY === "hidden" || st.overflow === "clip")) {
+            const cRect = cur.getBoundingClientRect();
+            if (cRect.height <= 1 || cRect.width <= 1) return false;
+          }
+          cur = cur.parentElement;
+        }
+        return true;
+      };
       const sameOriginForm = (el: HTMLInputElement, btn?: HTMLElement | null): boolean => {
         try {
           if (el.form?.action && new URL(el.form.action, document.baseURI).origin !== origin) {
@@ -607,8 +648,10 @@ export async function executeHeuristicSignIn(params: {
         setNative(pEl, pVal);
         const btn = findSubmitButton(pEl);
         if (btn && !sameOriginForm(pEl, btn)) return "origin_mismatch";
+        const btnLabel = (btn?.getAttribute("aria-label") || btn?.textContent || "").replace(/\s+/g, " ").trim();
         if (btn) btn.click();
-        return btn ? "submitted_combined" : "submitted_combined_no_btn";
+        if (!btn) return "submitted_combined_no_btn";
+        return /^(?:next|continue)$/i.test(btnLabel) ? "submitted_combined_continue" : "submitted_combined";
       }
       if (uEl && !pEl) {
         if (!sameOriginForm(uEl, findSubmitButton(uEl))) return "origin_mismatch";
@@ -644,14 +687,56 @@ export async function executeHeuristicSignIn(params: {
 
   // Fall back to pressing Enter on the active input when a login wall uses a key handler instead of a submit button.
   let step1Status = fillAndSubmitCombined;
-  if (step1Status === "missing_next") {
-    const pressed = await activeTarget
-      .locator(userSelector)
+  if (step1Status === "submitted_combined_continue") {
+    // Some 2-step SPAs (e.g. Apple idmsa.apple.com) keep the password input mounted during step 1
+    // while the primary button says "Continue"; clicking Continue reveals/resets step 2 instead of signing in.
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    const stillNeedsStep2 = await activeTarget
+      .evaluate(
+        ({ pSel }: { pSel: string }) => {
+          const pEl = Array.from(document.querySelectorAll(pSel)).find(
+            (el): el is HTMLInputElement =>
+              el instanceof HTMLInputElement && !el.disabled && !el.readOnly && el.getClientRects().length > 0,
+          );
+          if (!pEl) return false;
+          const signInBtn = Array.from(document.querySelectorAll('button, input[type="submit"]')).some((b) => {
+            if (!(b instanceof HTMLElement) || !b.getClientRects().length) return false;
+            const txt = (b.getAttribute("aria-label") || b.textContent || "").replace(/\s+/g, " ").trim();
+            return /^(?:sign in|log in)$/i.test(txt);
+          });
+          return pEl.value.length === 0 || signInBtn;
+        },
+        { pSel: passSelector },
+      )
+      .catch(() => false);
+    step1Status = stillNeedsStep2 ? "clicked_next" : "submitted_combined";
+  } else if (step1Status === "missing_next") {
+    // Modern SPA 2-step walls (e.g. Apple idmsa Ember, Microsoft, Okta) keep the Next/Continue button
+    // `:disabled` until real keyboard/input events run asynchronously. Use Playwright `.fill()` on the
+    // identifier input, wait briefly for an enabled Continue/Next button, and click it (or press Enter).
+    const userLoc = activeTarget.locator(userSelector).first();
+    if (username) {
+      await userLoc.fill(username, { timeout: 2500 }).catch(() => undefined);
+    }
+    const nextBtnSelector =
+      binding.nextSelector ??
+      binding.submitSelector ??
+      '#sign-in:not(:disabled), button[type="submit"]:not(#swp):not(:disabled):not(:has-text("Passkey")), input[type="submit"]:not(:disabled), button:has-text("Continue"):not(#swp):not(:disabled):not(:has-text("Passkey")), button:has-text("Next"):not(:disabled)';
+    const clickedNext = await activeTarget
+      .locator(nextBtnSelector)
       .first()
-      .press("Enter", { timeout: 2000 })
+      .click({ timeout: 2500 })
       .then(() => true)
       .catch(() => false);
-    if (pressed) step1Status = "clicked_next";
+    if (clickedNext) {
+      step1Status = "clicked_next";
+    } else {
+      const pressed = await userLoc
+        .press("Enter", { timeout: 2000 })
+        .then(() => true)
+        .catch(() => false);
+      if (pressed) step1Status = "clicked_next";
+    }
   } else if (step1Status === "submitted_combined_no_btn" || step1Status === "submitted_password_only_no_btn") {
     // Modern SPA login widgets (e.g. Apple idmsa) may reset or enable submit asynchronously after
     // native input events; ensure the password field actually holds the secret via Playwright fill,
@@ -685,88 +770,307 @@ export async function executeHeuristicSignIn(params: {
       return fresh ? { target: fresh.frame, origin: fresh.origin } : { target: activeTarget, origin: targetOrigin };
     };
 
+    // Ensure Step 1 actually triggered a transition if the SPA ignored synthetic `setNative` input events
+    // (e.g. Apple idmsa.apple.com where #sign-in was clicked before Ember committed the username value).
+    if (fillAndSubmitCombined === "clicked_next" && username) {
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      const stillOnUnchangedStep1 = await activeTarget
+        .evaluate(
+          ({ uSel, pSel }: { uSel: string; pSel: string }) => {
+            const isVis = (el: Element | null): el is HTMLInputElement => {
+              if (!(el instanceof HTMLInputElement) || el.disabled || el.readOnly) return false;
+              const r = el.getBoundingClientRect();
+              if (r.width <= 1 || r.height <= 1) return false;
+              let cur: Element | null = el;
+              while (cur && cur instanceof HTMLElement) {
+                if (cur.hidden || cur.getAttribute("aria-hidden") === "true") return false;
+                const st = getComputedStyle(cur);
+                if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity || "1") <= 0.01) return false;
+                cur = cur.parentElement;
+              }
+              return true;
+            };
+            const uEl = Array.from(document.querySelectorAll(uSel)).find(isVis);
+            const pEl = Array.from(document.querySelectorAll(pSel)).find(isVis);
+            return Boolean(uEl && !pEl && uEl.value.length === 0);
+          },
+          { uSel: userSelector, pSel: passSelector },
+        )
+        .catch(() => false);
+      if (stillOnUnchangedStep1) {
+        const userLoc = activeTarget.locator(userSelector).first();
+        await userLoc.fill(username, { timeout: 2500 }).catch(() => undefined);
+        const nextBtnSelector =
+          binding.nextSelector ??
+          binding.submitSelector ??
+          '#sign-in:not(:disabled), button[type="submit"]:not(#swp):not(:disabled):not(:has-text("Passkey")), button:has-text("Continue"):not(#swp):not(:disabled):not(:has-text("Passkey")), button:has-text("Next"):not(:disabled)';
+        const clicked = await activeTarget
+          .locator(nextBtnSelector)
+          .first()
+          .click({ timeout: 2000 })
+          .then(() => true)
+          .catch(() => false);
+        if (!clicked) {
+          await userLoc.press("Enter", { timeout: 2000 }).catch(() => undefined);
+        }
+      }
+    }
+
     const waitForPasswordOrPasskeyFallback = async (): Promise<boolean> => {
       const deadline = Date.now() + 5500;
-      let clickedPasswordFallback = false;
-      while (Date.now() < deadline) {
+      const remainingBudget = () => Math.max(0, deadline - Date.now());
+      const withRemainingDeadline = async <T>(promise: Promise<T>, fallback: T): Promise<T> => {
+        const ms = remainingBudget();
+        if (ms <= 0) return fallback;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        try {
+          return await Promise.race([
+            promise,
+            new Promise<T>((resolve) => {
+              timer = setTimeout(() => resolve(fallback), Math.max(1, ms));
+            }),
+          ]);
+        } finally {
+          if (timer !== null) clearTimeout(timer);
+        }
+      };
+      const consumedControlsByDoc = new Map<string, Set<string>>();
+      const getDocKey = (target: AuthEvalTarget, origin: string): string => {
+        const maybeUrl =
+          typeof (target as { url?: () => string }).url === "function"
+            ? (target as { url: () => string }).url()
+            : "";
+        return `${origin}|${maybeUrl || page.url()}`;
+      };
+      const getConsumedForDoc = (docKey: string): Set<string> => {
+        let set = consumedControlsByDoc.get(docKey);
+        if (!set) {
+          set = new Set<string>();
+          consumedControlsByDoc.set(docKey, set);
+        }
+        return set;
+      };
+      const sleepBounded = async (ms: number): Promise<void> => {
+        const waitMs = Math.min(ms, remainingBudget());
+        if (waitMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
+        }
+      };
+      const checkPasswordOrOtpVisible = async (
+        target: AuthEvalTarget,
+        origin: string,
+      ): Promise<"password_visible" | "otp_visible" | "origin_mismatch" | "waiting"> => {
+        return withRemainingDeadline(
+          target
+            .evaluate(
+              ({
+                expected,
+                pSel,
+                otpSel,
+                apple2faSel,
+              }: {
+                expected: string;
+                pSel: string;
+                otpSel: string;
+                apple2faSel: string;
+              }) => {
+                if (document.location.origin !== expected) return "origin_mismatch" as const;
+                const isVis = (el: Element | null): el is HTMLElement => {
+                  if (!(el instanceof HTMLElement) || !el.getClientRects().length) return false;
+                  const rect = el.getBoundingClientRect();
+                  if (rect.width <= 1 || rect.height <= 1) return false;
+                  let cur: Element | null = el;
+                  while (cur && cur instanceof HTMLElement) {
+                    if (cur.hidden || cur.getAttribute("aria-hidden") === "true") return false;
+                    const st = getComputedStyle(cur);
+                    if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity || "1") <= 0.01) {
+                      return false;
+                    }
+                    if (cur !== el && (st.overflow === "hidden" || st.overflowY === "hidden" || st.overflow === "clip")) {
+                      const cRect = cur.getBoundingClientRect();
+                      if (cRect.height <= 1 || cRect.width <= 1) return false;
+                    }
+                    cur = cur.parentElement;
+                  }
+                  return true;
+                };
+                const isEditableVisibleInput = (el: Element): boolean =>
+                  el instanceof HTMLInputElement && !el.disabled && !el.readOnly && isVis(el);
+                if (Array.from(document.querySelectorAll(pSel)).some(isEditableVisibleInput)) {
+                  return "password_visible" as const;
+                }
+                if (Array.from(document.querySelectorAll(`${otpSel},${apple2faSel}`)).some(isEditableVisibleInput)) {
+                  return "otp_visible" as const;
+                }
+                return "waiting" as const;
+              },
+              {
+                expected: origin,
+                pSel: passSelector,
+                otpSel: OTP_INPUT_SELECTOR,
+                apple2faSel: SPLIT_OTP_INPUT_SELECTOR,
+              },
+            )
+            .catch(() => "waiting" as const),
+          "waiting" as const,
+        );
+      };
+
+      const clickedTryAnotherWayDocs = new Set<string>();
+      while (remainingBudget() > 0) {
         if (parseCanonicalOrigin(page.url()) !== expectedOrigin) return false;
         const current = refreshTarget();
         activeTarget = current.target;
         targetOrigin = current.origin;
+        const docKey = getDocKey(activeTarget, targetOrigin);
+        const consumedControls = getConsumedForDoc(docKey);
 
-        const state = await activeTarget
-          .evaluate(
-            ({
-              expected,
-              pSel,
-              fallbackSource,
-              otpSel,
-              apple2faSel,
-            }: {
-              expected: string;
-              pSel: string;
-              fallbackSource: string;
-              otpSel: string;
-              apple2faSel: string;
-            }) => {
-              if (document.location.origin !== expected) return "origin_mismatch";
-              const isVis = (el: Element | null): el is HTMLElement => {
-                if (!(el instanceof HTMLElement) || !el.getClientRects().length) return false;
-                const st = getComputedStyle(el);
-                return st.visibility !== "hidden" && st.display !== "none";
-              };
-              const hasPass = Array.from(document.querySelectorAll(pSel)).some(
-                (el) => el instanceof HTMLInputElement && !el.disabled && !el.readOnly && isVis(el),
-              );
-              if (hasPass) return "password_visible";
+        const evalResult = await withRemainingDeadline(
+          activeTarget
+            .evaluate(
+              ({
+                expected,
+                pSel,
+                fallbackSource,
+                tryAnotherWaySource,
+                allowTryAnotherWay,
+                allowExactPasswordChoice,
+                consumedControlKeys,
+                otpSel,
+                apple2faSel,
+              }: {
+                expected: string;
+                pSel: string;
+                fallbackSource: string;
+                tryAnotherWaySource: string;
+                allowTryAnotherWay: boolean;
+                allowExactPasswordChoice: boolean;
+                consumedControlKeys: string[];
+                otpSel: string;
+                apple2faSel: string;
+              }) => {
+                if (document.location.origin !== expected) return { state: "origin_mismatch" as const, controlKey: null };
+                const consumedSet = new Set(consumedControlKeys);
+                const isVis = (el: Element | null): el is HTMLElement => {
+                  if (!(el instanceof HTMLElement) || !el.getClientRects().length) return false;
+                  const rect = el.getBoundingClientRect();
+                  if (rect.width <= 1 || rect.height <= 1) return false;
+                  let cur: Element | null = el;
+                  while (cur && cur instanceof HTMLElement) {
+                    if (cur.hidden || cur.getAttribute("aria-hidden") === "true") return false;
+                    const st = getComputedStyle(cur);
+                    if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity || "1") <= 0.01) {
+                      return false;
+                    }
+                    if (cur !== el && (st.overflow === "hidden" || st.overflowY === "hidden" || st.overflow === "clip")) {
+                      const cRect = cur.getBoundingClientRect();
+                      if (cRect.height <= 1 || cRect.width <= 1) return false;
+                    }
+                    cur = cur.parentElement;
+                  }
+                  return true;
+                };
+                const isEditableVisibleInput = (el: Element): boolean =>
+                  el instanceof HTMLInputElement && !el.disabled && !el.readOnly && isVis(el);
+                if (Array.from(document.querySelectorAll(pSel)).some(isEditableVisibleInput)) {
+                  return { state: "password_visible" as const, controlKey: null };
+                }
+                if (Array.from(document.querySelectorAll(`${otpSel},${apple2faSel}`)).some(isEditableVisibleInput)) {
+                  return { state: "otp_visible" as const, controlKey: null };
+                }
 
-              const hasOtpNow = Array.from(document.querySelectorAll(`${otpSel},${apple2faSel}`)).some(
-                (el) => el instanceof HTMLInputElement && !el.disabled && !el.readOnly && isVis(el),
-              );
-              if (hasOtpNow) return "otp_visible";
+                const controlSignature = (el: HTMLElement): string => {
+                  const txt = (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+                  const role = el.getAttribute("role") ?? "";
+                  return `${el.tagName.toLowerCase()}|${el.id}|${role}|${txt}`;
+                };
+                const isUnconsumed = (el: HTMLElement): boolean =>
+                  !el.hasAttribute("data-hansonhub-fallback-clicked") && !consumedSet.has(controlSignature(el));
 
-              const re = new RegExp(fallbackSource, "i");
-              const directBtn = document.querySelector("#continue-password");
-              const candidates = [
-                ...(directBtn ? [directBtn] : []),
-                ...Array.from(document.querySelectorAll('button,a,[role="button"]')),
-              ];
-              const fallbackBtn = candidates.find((el): el is HTMLElement => {
-                if (!isVis(el) || el.matches(':disabled,[aria-disabled="true"]')) return false;
-                if (el.id === "continue-password") return true;
-                const txt = (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim();
-                return re.test(txt);
-              });
-              if (fallbackBtn) {
-                fallbackBtn.click();
-                return "clicked_password_fallback";
-              }
-              return "waiting";
-            },
-            {
-              expected: targetOrigin,
-              pSel: passSelector,
-              fallbackSource: PASSWORD_FALLBACK_BUTTON_TEXT_SOURCE,
-              otpSel: OTP_INPUT_SELECTOR,
-              apple2faSel: SPLIT_OTP_INPUT_SELECTOR,
-            },
-          )
-          .catch(() => "waiting");
+                const re = new RegExp(fallbackSource, "i");
+                const directBtn = document.querySelector("#continue-password");
+                const clickable = Array.from(
+                  document.querySelectorAll('button,a,[role="button"],[role="link"],li[data-challengetype]'),
+                );
+                const candidates = [...(directBtn ? [directBtn] : []), ...clickable];
+                const fallbackBtn = candidates.find((el): el is HTMLElement => {
+                  if (!isVis(el) || el.matches(':disabled,[aria-disabled="true"]')) return false;
+                  if (!isUnconsumed(el)) return false;
+                  if (el.id === "continue-password") return true;
+                  const txt = (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim();
+                  if (!txt || /\bforgot\b/i.test(txt)) return false;
+                  if (re.test(txt)) return true;
+                  if (allowExactPasswordChoice && /^password$/i.test(txt)) return true;
+                  return false;
+                });
+                if (fallbackBtn) {
+                  const key = controlSignature(fallbackBtn);
+                  fallbackBtn.setAttribute("data-hansonhub-fallback-clicked", "1");
+                  fallbackBtn.click();
+                  return { state: "clicked_password_fallback" as const, controlKey: key };
+                }
 
+                if (allowTryAnotherWay) {
+                  const tryRe = new RegExp(`^(?:${tryAnotherWaySource})$`, "i");
+                  const tryBtn = clickable.find((el): el is HTMLElement => {
+                    if (!isVis(el) || el.matches(':disabled,[aria-disabled="true"]')) return false;
+                    if (!isUnconsumed(el)) return false;
+                    const txt = (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim();
+                    return tryRe.test(txt);
+                  });
+                  if (tryBtn) {
+                    const key = controlSignature(tryBtn);
+                    tryBtn.setAttribute("data-hansonhub-fallback-clicked", "1");
+                    tryBtn.click();
+                    return { state: "clicked_try_another_way" as const, controlKey: key };
+                  }
+                }
+                return { state: "waiting" as const, controlKey: null };
+              },
+              {
+                expected: targetOrigin,
+                pSel: passSelector,
+                fallbackSource: PASSWORD_FALLBACK_BUTTON_TEXT_SOURCE,
+                tryAnotherWaySource: TRY_ANOTHER_WAY_BUTTON_TEXT_SOURCE,
+                allowTryAnotherWay: !clickedTryAnotherWayDocs.has(docKey),
+                allowExactPasswordChoice: clickedTryAnotherWayDocs.has(docKey),
+                consumedControlKeys: [...consumedControls],
+                otpSel: OTP_INPUT_SELECTOR,
+                apple2faSel: SPLIT_OTP_INPUT_SELECTOR,
+              },
+            )
+            .catch(() => ({ state: "waiting" as const, controlKey: null })),
+          { state: "waiting" as const, controlKey: null },
+        );
+
+        const state = evalResult.state;
         if (state === "password_visible") return true;
         if (state === "otp_visible" || state === "origin_mismatch") return false;
-        if (state === "clicked_password_fallback") {
-          clickedPasswordFallback = true;
-          // Give the page/frame a moment to reveal the password input after clicking Continue with Password.
-          const afterClickVisible = await activeTarget
-            .locator(passSelector)
-            .first()
-            .waitFor({ state: "visible", timeout: 4500 })
-            .then(() => true)
-            .catch(() => false);
-          if (afterClickVisible) return true;
+        if (Date.now() >= deadline) break;
+        if (state === "clicked_try_another_way") {
+          clickedTryAnotherWayDocs.add(docKey);
+          if (evalResult.controlKey) consumedControls.add(evalResult.controlKey);
+          await sleepBounded(350);
+          continue;
         }
-        await new Promise((resolve) => setTimeout(resolve, clickedPasswordFallback ? 200 : 150));
+        if (state === "clicked_password_fallback") {
+          if (evalResult.controlKey) consumedControls.add(evalResult.controlKey);
+          // Poll using the exact same visible+editable helper across ALL matching password inputs,
+          // strictly bounded by the remaining outer deadline budget.
+          while (remainingBudget() > 0) {
+            if (parseCanonicalOrigin(page.url()) !== expectedOrigin) return false;
+            const followUpTarget = refreshTarget();
+            activeTarget = followUpTarget.target;
+            targetOrigin = followUpTarget.origin;
+            const followUpState = await checkPasswordOrOtpVisible(activeTarget, targetOrigin);
+            if (followUpState === "password_visible") return true;
+            if (followUpState === "otp_visible" || followUpState === "origin_mismatch") return false;
+            if (Date.now() >= deadline) break;
+            await sleepBounded(150);
+          }
+          return false;
+        }
+        await sleepBounded(150);
       }
       return false;
     };
@@ -911,11 +1215,24 @@ export async function executeHeuristicSignIn(params: {
       },
     );
     if (step2Result === "submitted_no_btn") {
-      await activeTarget
-        .locator(passSelector)
+      // Ensure modern SPA frameworks (Ember/Apple, React, Vue) register the password value and enable submit.
+      const passLoc = activeTarget.locator(passSelector).first();
+      const currentPassLen = await passLoc.inputValue({ timeout: 1000 }).then((v) => v.length).catch(() => 0);
+      if (currentPassLen === 0 && password) {
+        await passLoc.fill(password, { timeout: 2000 }).catch(() => undefined);
+      }
+      const submitBtnSelector =
+        binding.submitSelector ??
+        '#sign-in:not(:disabled), button[type="submit"]:not(#swp):not(:disabled):not(:has-text("Passkey")), input[type="submit"]:not(:disabled), button:has-text("Sign In"):not(#swp):not(:disabled):not(:has-text("Passkey")), button:has-text("Log In"):not(:disabled)';
+      const clickedAfterFill = await activeTarget
+        .locator(submitBtnSelector)
         .first()
-        .press("Enter", { timeout: 2000 })
-        .catch(() => undefined);
+        .click({ timeout: 2000 })
+        .then(() => true)
+        .catch(() => false);
+      if (!clickedAfterFill) {
+        await passLoc.press("Enter", { timeout: 2000 }).catch(() => undefined);
+      }
     } else if (step2Result !== "submitted") {
       return {
         status: "blocked",
@@ -925,6 +1242,27 @@ export async function executeHeuristicSignIn(params: {
         next_action: "Complete sign-in via Take Over.",
         takeover_url: takeoverUrl,
       };
+    } else {
+      // Some SPAs clear or ignore synthetic `input` events on step 2; verify briefly that either
+      // submit initiated or retry once with Playwright `.fill()` + submit if password field stayed blank.
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      const passLoc = activeTarget.locator(passSelector).first();
+      const stillEmpty = await passLoc.inputValue({ timeout: 600 }).then((v) => v.length === 0).catch(() => false);
+      if (stillEmpty && password) {
+        await passLoc.fill(password, { timeout: 2000 }).catch(() => undefined);
+        const submitBtnSelector =
+          binding.submitSelector ??
+          '#sign-in:not(:disabled), button[type="submit"]:not(#swp):not(:disabled):not(:has-text("Passkey")), input[type="submit"]:not(:disabled), button:has-text("Sign In"):not(#swp):not(:disabled):not(:has-text("Passkey")), button:has-text("Log In"):not(:disabled)';
+        const clickedRetry = await activeTarget
+          .locator(submitBtnSelector)
+          .first()
+          .click({ timeout: 1500 })
+          .then(() => true)
+          .catch(() => false);
+        if (!clickedRetry) {
+          await passLoc.press("Enter", { timeout: 1500 }).catch(() => undefined);
+        }
+      }
     }
   } else if (
     step1Status !== "submitted_combined" &&
@@ -943,17 +1281,22 @@ export async function executeHeuristicSignIn(params: {
     };
   }
 
-  // Allow brief navigation/SPA transition after submitting credentials before inspecting postWall.
+  // Allow navigation, 2FA challenge render, or login-form dismissal before inspecting postWall.
   const preSubmitUrl = page.url();
   const postChallengeSelector = `${OTP_INPUT_SELECTOR},${SPLIT_OTP_INPUT_SELECTOR},[data-push-approval],[data-challenge-number],iframe[src*="captcha" i]`;
   await Promise.race([
-    page.waitForURL((u) => u.href !== preSubmitUrl, { timeout: 4500 }).catch(() => undefined),
+    page.waitForURL((u) => u.href !== preSubmitUrl, { timeout: 5000 }).catch(() => undefined),
     activeTarget
       .locator(postChallengeSelector)
       .first()
-      .waitFor({ state: "visible", timeout: 4500 })
+      .waitFor({ state: "visible", timeout: 5000 })
       .catch(() => undefined),
-    new Promise((resolve) => setTimeout(resolve, 1500)),
+    activeTarget
+      .locator(passSelector)
+      .first()
+      .waitFor({ state: "hidden", timeout: 5000 })
+      .catch(() => undefined),
+    new Promise((resolve) => setTimeout(resolve, 2500)),
   ]);
 
   // Post-submit verification: route QR/push/CAPTCHA/passkey/OTP blockers and only reset breaker on verified auth.
@@ -1023,6 +1366,17 @@ export async function executeHeuristicSignIn(params: {
         takeover_url: takeoverUrl,
       };
     }
+    if (postWall.hasChallengeRoute) {
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary: "Credentials submitted; additional verification method selection is required to finish sign-in.",
+        next_action: "Use read_page to inspect the verification options or complete verification via Take Over.",
+        ...(postWall.availableAuthOptions?.length ? { available_auth_options: postWall.availableAuthOptions } : {}),
+        takeover_url: takeoverUrl,
+      };
+    }
   } else {
     // Origin changed after submit (e.g. SSO/MFA redirect): verify settled destination has no login/OTP/blocker wall.
     const settledOrigin = (() => {
@@ -1052,12 +1406,17 @@ export async function executeHeuristicSignIn(params: {
       ) {
         if (settledWall.blocker === "qr_required") {
           if (settledWall.qrSuppressed) {
+            const isUnclassified = settledWall.qrSuppressionReason === "unclassified";
             return {
               status: "qr_required",
               challenge_id: null,
               origin: settledOrigin,
-              summary: "Sensitive authenticator provisioning QR detected and withheld from remote relay.",
-              next_action: "Complete authenticator setup directly on the host via Take Over.",
+              summary: isUnclassified
+                ? "Unclassified QR image could not be verified as a sign-in challenge and was withheld from remote relay."
+                : "Sensitive authenticator provisioning QR detected and withheld from remote relay.",
+              next_action: isUnclassified
+                ? "Complete sign-in directly on the host via Take Over."
+                : "Complete authenticator setup directly on the host via Take Over.",
               takeover_url: takeoverUrl,
               qr_kind: "opaque",
               qr_payload_url: null,

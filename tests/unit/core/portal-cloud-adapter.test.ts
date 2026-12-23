@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { compactDecrypt } from "jose";
 import { CloudSupabaseAdapter, StaleSessionError } from "../../../portal/src/adapters/cloud";
 import { buildProfileSiteRows, resolvePortalFocus } from "../../../portal/src/utils/workspace";
 import { LocalDaemonAdapter } from "../../../portal/src/adapters/local";
+import type { TakeoverCallInput, TakeoverInputEvent } from "../../../portal/src/types";
 
 interface MockStorage {
   getItem(key: string): string | null;
@@ -694,5 +696,135 @@ describe("CloudSupabaseAdapter", () => {
       readAllowed: false,
       interactMode: "deny",
     });
+  });
+
+  test("HH-54: hosted takeover type/paste input seals with RSA-OAEP and fails closed when no public key is available", async () => {
+    installMockWindow({
+      sessionStorage: {
+        "hansonhub.portal.session.prod": JSON.stringify(makeSession()),
+      },
+    });
+    const secret = "S3cr3t!TakeoverPassword";
+    const relayCalls: Array<{ url: string; rawBody: string }> = [];
+    const pair = await crypto.subtle.generateKey(
+      {
+        name: "RSA-OAEP",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+      true,
+      ["encrypt", "decrypt"],
+    );
+    const pubJwk = await crypto.subtle.exportKey("jwk", pair.publicKey);
+    const spkiDer = await crypto.subtle.exportKey("spki", pair.publicKey);
+    const spkiB64 = Buffer.from(spkiDer).toString("base64");
+    const pubPem = `-----BEGIN PUBLIC KEY-----\n${spkiB64}\n-----END PUBLIC KEY-----`;
+
+    let nextResponse: unknown = { ok: true, profileId: "work" };
+    setMockFetch(async (url, init) => {
+      relayCalls.push({ url, rawBody: String(init?.body ?? "") });
+      return jsonRes(nextResponse);
+    });
+
+    const adapter = new CloudSupabaseAdapter();
+
+    // 1. Fail closed when session has no public key — ZERO outbound Relay call made.
+    await expect(
+      adapter.takeover("work", "input", {
+        nodeId: "node-1",
+        event: { type: "type", text: secret },
+      }),
+    ).rejects.toMatchObject({ code: "E2EE_UNAVAILABLE" });
+    expect(relayCalls).toHaveLength(0);
+
+    // 2. Start advertises ephemeral RSA-OAEP JWK + lockId -> type & paste seal as compact JWE.
+    nextResponse = {
+      profileId: "work",
+      paused: true,
+      e2eePublicKey: { kty: pubJwk.kty, n: pubJwk.n, e: pubJwk.e, kid: "kid-test-1" },
+      lockId: "lock-abc",
+    };
+    await adapter.takeover("work", "start", { nodeId: "node-1", origin: "https://example.com" });
+
+    nextResponse = { ok: true, profileId: "work" };
+    await adapter.takeover("work", "input", {
+      nodeId: "node-1",
+      event: { type: "type", text: secret },
+    });
+    const jweCall = relayCalls.at(-1)!;
+    expect(jweCall.rawBody).not.toContain(secret);
+    const jweParsed = JSON.parse(jweCall.rawBody) as {
+      payload: { type: string; sealedCiphertext: string };
+    };
+    expect(jweParsed.payload.type).toBe("sealed_input");
+    const decrypted = await compactDecrypt(jweParsed.payload.sealedCiphertext, pair.privateKey, {
+      keyManagementAlgorithms: ["RSA-OAEP-256"],
+      contentEncryptionAlgorithms: ["A256GCM"],
+    });
+    expect(decrypted.protectedHeader.typ).toBe("hansonhub-takeover-input-v1");
+    expect(decrypted.protectedHeader.kid).toBe("kid-test-1");
+    expect(JSON.parse(new TextDecoder().decode(decrypted.plaintext))).toMatchObject({
+      payload: secret,
+      profileId: "work",
+      sessionId: "lock-abc",
+    });
+
+    // 3. Paste event also seals and never leaks plaintext.
+    await adapter.takeover("work", "input", {
+      nodeId: "node-1",
+      event: { type: "paste", text: secret } as unknown as TakeoverInputEvent,
+    });
+    expect(relayCalls.at(-1)!.rawBody).not.toContain(secret);
+    expect(JSON.parse(relayCalls.at(-1)!.rawBody).payload.type).toBe("sealed_input");
+
+    // 4. Pointer, navigation key, and frame ifNoneMatch continue to work cleanly.
+    await adapter.takeover("work", "input", {
+      nodeId: "node-1",
+      event: { type: "click", x: 10, y: 20, button: "left", clickCount: 1 },
+    });
+    expect(JSON.parse(relayCalls.at(-1)!.rawBody).payload).toMatchObject({ type: "click", x: 10, y: 20 });
+    await adapter.takeover("work", "input", {
+      nodeId: "node-1",
+      event: { type: "key", key: "Enter", code: "Enter", modifiers: 0 },
+    });
+    expect(JSON.parse(relayCalls.at(-1)!.rawBody).payload).toMatchObject({ type: "key", key: "Enter" });
+    await adapter.takeover("work", "frame", {
+      nodeId: "node-1",
+      ifNoneMatch: "hash-v1",
+    } as TakeoverCallInput);
+    expect(JSON.parse(relayCalls.at(-1)!.rawBody).payload).toEqual({ ifNoneMatch: "hash-v1" });
+
+    // 5. Stop clears cached JWK so subsequent type fails closed again.
+    await adapter.takeover("work", "stop", { nodeId: "node-1" });
+    const countBefore = relayCalls.length;
+    await expect(
+      adapter.takeover("work", "input", {
+        nodeId: "node-1",
+        event: { type: "type", text: secret },
+      }),
+    ).rejects.toMatchObject({ code: "E2EE_UNAVAILABLE" });
+    expect(relayCalls).toHaveLength(countBefore);
+
+    // 6. SPKI PEM advertised on frame response seals via WebCrypto RSA-OAEP without leaking plaintext.
+    nextResponse = { profileId: "work", publicKeyPem: pubPem };
+    await adapter.takeover("work", "frame", { nodeId: "node-1" });
+    nextResponse = { ok: true, profileId: "work" };
+    await adapter.takeover("work", "input", {
+      nodeId: "node-1",
+      event: { type: "type", text: secret },
+    });
+    const pemCall = relayCalls.at(-1)!;
+    expect(pemCall.rawBody).not.toContain(secret);
+    const pemParsed = JSON.parse(pemCall.rawBody) as {
+      payload: { type: string; sealedCiphertext: string };
+    };
+    expect(pemParsed.payload.type).toBe("sealed_input");
+    const cipherBytes = Uint8Array.from(
+      atob(pemParsed.payload.sealedCiphertext.replace(/-/g, "+").replace(/_/g, "/")),
+      (c) => c.charCodeAt(0),
+    );
+    const plainBuf = await crypto.subtle.decrypt({ name: "RSA-OAEP" }, pair.privateKey, cipherBytes);
+    expect(new TextDecoder().decode(plainBuf)).toBe(secret);
   });
 });

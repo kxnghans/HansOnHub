@@ -50,9 +50,11 @@ export class VaultHealthMonitor {
     const generation = this.generation;
     const refresh = Promise.resolve().then(async () => {
       const local = this.inspect(this.home);
-      const next = await this.verify(this.home, local);
+      const next = local.length === 0 ? [] : await this.verify(this.home, local);
       if (this.active && this.generation === generation) {
-        this.summary = next;
+        if (JSON.stringify(this.summary) !== JSON.stringify(next)) {
+          this.summary = next;
+        }
         this.checkedAt = this.now();
       }
     }).catch(() => {

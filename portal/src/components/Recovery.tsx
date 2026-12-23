@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Select } from "@hansonhub/ui";
 import type {
@@ -6,15 +7,16 @@ import type {
   TakeoverCallResult,
   TakeoverFrameSnapshot,
   TakeoverInputEvent,
+  TakeoverViewportSpec,
 } from "../types";
-import { PortalModal } from "./Modals";
 import { PortalIcon } from "./Icons";
 import { ClientBadge } from "./ClientBadge";
 import { SiteFavicon } from "./SiteFavicon";
 import { matchesPolicyOrigin } from "../utils/origin-scope";
 import {
   formatHost,
-  formatRelativeTime,
+  formatNotificationTimestamp,
+  getRecoveryNotificationState,
   getRecoveryTimestamp,
   normalizeSiteOriginInput,
 } from "../utils/workspace";
@@ -49,6 +51,265 @@ function extractFrame(res: TakeoverCallResult): TakeoverFrameSnapshot | null {
   return null;
 }
 
+export interface UnchangedFrameMetadata {
+  activeInput?: { editable: boolean; inputType?: string } | null;
+  url?: string;
+  origin?: string | null;
+  title?: string;
+  viewportWidth?: number;
+  viewportHeight?: number;
+  frameHash?: string;
+  timestamp?: string;
+  hasVaultEntry?: boolean;
+}
+
+function isUnchangedFrameResponse(res: TakeoverCallResult): boolean {
+  if (!res || typeof res !== "object") return false;
+  if ("unchanged" in res && (res as { unchanged?: unknown }).unchanged === true) return true;
+  if ("data" in res && res.data && typeof res.data === "object") {
+    return (res.data as { unchanged?: unknown }).unchanged === true;
+  }
+  if ("frame" in res && res.frame && typeof res.frame === "object") {
+    return (res.frame as { unchanged?: unknown }).unchanged === true;
+  }
+  return false;
+}
+
+/** Extract updated frame metadata carried on `{ unchanged: true, ... }` poll responses. */
+export function extractUnchangedMetadata(res: TakeoverCallResult): UnchangedFrameMetadata | null {
+  if (!res || typeof res !== "object") return null;
+  const candidate =
+    "unchanged" in res && (res as { unchanged?: unknown }).unchanged === true
+      ? (res as Record<string, unknown>)
+      : "data" in res &&
+          res.data &&
+          typeof res.data === "object" &&
+          (res.data as { unchanged?: unknown }).unchanged === true
+        ? (res.data as Record<string, unknown>)
+        : "frame" in res &&
+            res.frame &&
+            typeof res.frame === "object" &&
+            (res.frame as { unchanged?: unknown }).unchanged === true
+          ? (res.frame as unknown as Record<string, unknown>)
+          : null;
+  if (!candidate) return null;
+  const meta: UnchangedFrameMetadata = {};
+  if ("activeInput" in candidate) {
+    meta.activeInput = candidate.activeInput as UnchangedFrameMetadata["activeInput"];
+  }
+  if (typeof candidate.url === "string") meta.url = candidate.url;
+  if (candidate.origin === null || typeof candidate.origin === "string") {
+    meta.origin = candidate.origin;
+  }
+  if (typeof candidate.title === "string") meta.title = candidate.title;
+  if (
+    typeof candidate.viewportWidth === "number" &&
+    Number.isFinite(candidate.viewportWidth) &&
+    candidate.viewportWidth > 0
+  ) {
+    meta.viewportWidth = candidate.viewportWidth;
+  }
+  if (
+    typeof candidate.viewportHeight === "number" &&
+    Number.isFinite(candidate.viewportHeight) &&
+    candidate.viewportHeight > 0
+  ) {
+    meta.viewportHeight = candidate.viewportHeight;
+  }
+  const hash =
+    typeof candidate.frameHash === "string" && candidate.frameHash.length > 0
+      ? candidate.frameHash
+      : typeof candidate.hash === "string" && candidate.hash.length > 0
+        ? candidate.hash
+        : undefined;
+  if (hash) meta.frameHash = hash;
+  if (typeof candidate.timestamp === "string") meta.timestamp = candidate.timestamp;
+  if (typeof candidate.hasVaultEntry === "boolean") meta.hasVaultEntry = candidate.hasVaultEntry;
+  return meta;
+}
+
+/** Merge metadata from an `{ unchanged: true }` poll into the currently displayed frame snapshot. */
+export function mergeUnchangedFrameMetadata(
+  prev: TakeoverFrameSnapshot,
+  meta: UnchangedFrameMetadata,
+): TakeoverFrameSnapshot {
+  const prevWithHash = prev as TakeoverFrameSnapshot & { frameHash?: string };
+  const nextWidth =
+    typeof meta.viewportWidth === "number" && meta.viewportWidth > 0 ? meta.viewportWidth : prev.width;
+  const nextHeight =
+    typeof meta.viewportHeight === "number" && meta.viewportHeight > 0 ? meta.viewportHeight : prev.height;
+  const nextUrl = meta.url !== undefined ? meta.url : prev.url;
+  const nextOrigin = meta.origin !== undefined ? meta.origin : prev.origin;
+  const nextTitle = meta.title !== undefined ? meta.title : prev.title;
+  const nextActiveInput = meta.activeInput !== undefined ? meta.activeInput : prev.activeInput;
+  const nextTimestamp = meta.timestamp !== undefined ? meta.timestamp : prev.timestamp;
+  const nextHasVaultEntry =
+    meta.hasVaultEntry !== undefined ? meta.hasVaultEntry : prev.hasVaultEntry;
+  const nextHash = meta.frameHash ?? extractFrameHash(prev);
+  const activeInputSame =
+    nextActiveInput === prev.activeInput ||
+    (nextActiveInput != null &&
+      prev.activeInput != null &&
+      nextActiveInput.editable === prev.activeInput.editable &&
+      nextActiveInput.inputType === prev.activeInput.inputType);
+  if (
+    nextWidth === prev.width &&
+    nextHeight === prev.height &&
+    nextUrl === prev.url &&
+    nextOrigin === prev.origin &&
+    nextTitle === prev.title &&
+    activeInputSame &&
+    nextTimestamp === prev.timestamp &&
+    nextHasVaultEntry === prev.hasVaultEntry &&
+    nextHash === prevWithHash.frameHash
+  ) {
+    return prev;
+  }
+  const merged: TakeoverFrameSnapshot & { frameHash?: string } = {
+    ...prev,
+    width: nextWidth,
+    height: nextHeight,
+    url: nextUrl,
+    origin: nextOrigin,
+    title: nextTitle,
+    activeInput: nextActiveInput,
+    timestamp: nextTimestamp,
+    hasVaultEntry: nextHasVaultEntry,
+    ...(nextHash ? { frameHash: nextHash } : {}),
+  };
+  return merged;
+}
+
+function extractFrameHash(snap: TakeoverFrameSnapshot): string | undefined {
+  const candidate = snap as TakeoverFrameSnapshot & { hash?: unknown; frameHash?: unknown };
+  if (typeof candidate.hash === "string" && candidate.hash.length > 0) return candidate.hash;
+  if (typeof candidate.frameHash === "string" && candidate.frameHash.length > 0) return candidate.frameHash;
+  return undefined;
+}
+
+/**
+ * Split raw text or multiline paste content into an ordered sequence of `type` and `Enter` events
+ * so callers can enqueue them atomically in exact user order (HH-58).
+ */
+export function splitPasteIntoInputEvents(raw: string): TakeoverInputEvent[] {
+  if (!raw) return [];
+  const parts = raw.split(/\r?\n/);
+  const events: TakeoverInputEvent[] = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    const segment = parts[i]!;
+    if (segment.length > 0) {
+      events.push({ type: "type", text: segment });
+    }
+    if (i < parts.length - 1) {
+      events.push({ type: "key", key: "Enter", code: "Enter", modifiers: 0 });
+    }
+  }
+  return events;
+}
+
+/** Return true for non-character navigation/editing keys handled by the proxy textarea directly. */
+export function shouldForwardProxyKey(key: string): boolean {
+  return (
+    key === "Backspace" ||
+    key === "Enter" ||
+    key === "Tab" ||
+    key === "Delete" ||
+    key === "Home" ||
+    key === "End" ||
+    key === "PageUp" ||
+    key === "PageDown" ||
+    key.startsWith("Arrow")
+  );
+}
+
+/** Monotonic sequence gate ensuring stale/out-of-order frame responses never overwrite newer frames (HH-61). */
+export function createFrameRevisionGate() {
+  let issued = 0;
+  let applied = 0;
+  return {
+    next(): number {
+      issued += 1;
+      return issued;
+    },
+    accept(seq: number): boolean {
+      if (seq < applied) return false;
+      applied = seq;
+      return true;
+    },
+    reset(): void {
+      issued = 0;
+      applied = 0;
+    },
+  };
+}
+
+/** Per-session FIFO promise queue so rapid typing and multiline pastes execute strictly in order (HH-58). */
+export function createSerialInputQueue() {
+  let tail: Promise<unknown> = Promise.resolve();
+  let generation = 0;
+  return {
+    enqueue<T>(fn: () => Promise<T>, isActive?: () => boolean): Promise<T | null> {
+      const gen = generation;
+      const run = tail
+        .catch(() => {})
+        .then(async () => {
+          if (generation !== gen || (isActive && !isActive())) return null;
+          return fn();
+        });
+      tail = run;
+      return run;
+    },
+    reset(): void {
+      generation += 1;
+      tail = Promise.resolve();
+    },
+  };
+}
+
+/**
+ * Dispatch an ordered batch of input events (such as a multiline paste) as ONE atomic FIFO task.
+ * Stops immediately on the first failed or null step so remaining lines and Enter events are not sent.
+ */
+export function enqueueAtomicInputBatch<T>(
+  queue: ReturnType<typeof createSerialInputQueue>,
+  events: readonly TakeoverInputEvent[],
+  dispatch: (event: TakeoverInputEvent) => Promise<T | null>,
+  isActive?: () => boolean,
+): Promise<boolean> {
+  if (events.length === 0) return Promise.resolve(true);
+  return queue
+    .enqueue(async () => {
+      for (const event of events) {
+        if (isActive && !isActive()) return false;
+        let result: T | null;
+        try {
+          result = await dispatch(event);
+        } catch {
+          return false;
+        }
+        if (result === null) return false;
+      }
+      return true;
+    }, isActive)
+    .then((ok) => ok === true);
+}
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  const selector = [
+    "button:not([disabled])",
+    "a[href]",
+    "input:not([disabled]):not([type='hidden'])",
+    "select:not([disabled])",
+    "textarea:not([disabled])",
+    "[tabindex]:not([tabindex='-1'])",
+  ].join(",");
+  return Array.from(container.querySelectorAll<HTMLElement>(selector)).filter((el) => {
+    if (el.tabIndex < 0) return false;
+    if (el.hasAttribute("disabled") || el.getAttribute("aria-hidden") === "true") return false;
+    return el.getClientRects().length > 0;
+  });
+}
+
 type TakeoverConnectionState = "idle" | "connecting" | "connected" | "expired" | "disconnected";
 
 function classifyTakeoverFailure(err: unknown): "expired" | "disconnected" | "transient" {
@@ -79,11 +340,87 @@ function classifyTakeoverFailure(err: unknown): "expired" | "disconnected" | "tr
   return "transient";
 }
 
+function isNarrowViewport(): boolean {
+  return typeof window !== "undefined" && window.innerWidth <= 768;
+}
+
+function computeDesiredViewport(
+  stageEl: HTMLElement | null,
+  forceDesktop: boolean,
+): TakeoverViewportSpec {
+  if (forceDesktop) {
+    return { width: 1280, height: 800, deviceScaleFactor: 1.5, isMobile: false };
+  }
+  if (typeof window === "undefined") {
+    return { width: 1280, height: 800, deviceScaleFactor: 2, isMobile: false };
+  }
+  const rect = stageEl?.getBoundingClientRect();
+  const rawW = rect && rect.width >= 200 ? rect.width : window.innerWidth;
+  const rawH =
+    rect && rect.height >= 240
+      ? rect.height
+      : (window.visualViewport?.height ?? window.innerHeight);
+  const mobile = window.innerWidth <= 768;
+  const width = Math.min(1600, Math.max(360, Math.round(rawW)));
+  const height = Math.min(1400, Math.max(480, Math.round(rawH)));
+  const dpr = Math.min(2, Math.max(1, Math.round((window.devicePixelRatio || 1) * 10) / 10));
+  return { width, height, deviceScaleFactor: dpr, isMobile: mobile };
+}
+
+/**
+ * Map client pointer coordinates strictly against the rendered `object-fit: contain` image
+ * bounds inside the stage so letterboxed views never offset clicks vertically or horizontally.
+ */
+function mapPointerToRemoteCoords(
+  stageRect: DOMRect,
+  frameWidth: number,
+  frameHeight: number,
+  clientX: number,
+  clientY: number,
+): { x: number; y: number } {
+  const targetW = frameWidth > 0 ? frameWidth : 1280;
+  const targetH = frameHeight > 0 ? frameHeight : 800;
+  const stageW = Math.max(1, stageRect.width);
+  const stageH = Math.max(1, stageRect.height);
+  const scale = Math.min(stageW / targetW, stageH / targetH);
+  const renderedW = targetW * scale;
+  const renderedH = targetH * scale;
+  const offsetX = (stageW - renderedW) / 2;
+  const offsetY = (stageH - renderedH) / 2;
+  const relX = (clientX - stageRect.left - offsetX) / Math.max(1, renderedW);
+  const relY = (clientY - stageRect.top - offsetY) / Math.max(1, renderedH);
+  return {
+    x: Math.max(0, Math.min(targetW, Math.round(relX * targetW))),
+    y: Math.max(0, Math.min(targetH, Math.round(relY * targetH))),
+  };
+}
+
+function inputModeForRemoteType(inputType?: string): React.HTMLAttributes<HTMLTextAreaElement>["inputMode"] {
+  switch (inputType) {
+    case "email":
+      return "email";
+    case "tel":
+      return "tel";
+    case "number":
+      return "numeric";
+    case "url":
+      return "url";
+    case "search":
+      return "search";
+    default:
+      return "text";
+  }
+}
+
 export function Recovery({ focus, manual, autoStart, handoffId, profiles, clients, nodes, policies, adapter, refresh, onDismiss }: Props) {
   const [open, setOpen] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
+  const [desktopMode, setDesktopMode] = useState(false);
   const [touchKeyboardOpen, setTouchKeyboardOpen] = useState(false);
-  const [quickText, setQuickText] = useState("");
+  const [remoteInputType, setRemoteInputType] = useState<string | undefined>(undefined);
+  const [visualHeight, setVisualHeight] = useState<number | null>(null);
+  const [swipeOffset, setSwipeOffset] = useState(0);
+  const [swiping, setSwiping] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [statusNote, setStatusNote] = useState("");
@@ -95,11 +432,26 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
   const autoStartKeyRef = useRef<string | null>(null);
   const cleanupRef = useRef<Promise<void>>(Promise.resolve());
   const takeoverSessionSeqRef = useRef(0);
+  const viewportRevRef = useRef(0);
+  const takeoverActiveRef = useRef(false);
+  const frameGateRef = useRef(createFrameRevisionGate());
+  const inputQueueRef = useRef(createSerialInputQueue());
+  const inputInFlightCountRef = useRef(0);
+  const lastFrameHashRef = useRef<string | undefined>(undefined);
   const frameKickRef = useRef<(() => void) | null>(null);
   const inputRefreshTimerRef = useRef<number | null>(null);
+  const resizeTimerRef = useRef<number | null>(null);
+  const lastViewportRef = useRef<string>("");
+  const resizeInFlightKeyRef = useRef<string>("");
+  const lastAckDesktopModeRef = useRef(false);
   const profileRef = useRef<{ id: string; nodeId?: string } | null>(null);
+  const overlayRef = useRef<HTMLDivElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const triggerElementRef = useRef<HTMLElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const kbdProxyRef = useRef<HTMLTextAreaElement | null>(null);
   const composingRef = useRef(false);
+  const cardSwipeRef = useRef<{ startX: number; startY: number; locked: "h" | "v" | null } | null>(null);
   const touchDragRef = useRef<{
     startX: number;
     startY: number;
@@ -122,7 +474,6 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
   const activeNodeId = p?.nodeId;
   const activeProfileKey = p ? `${p.nodeId}:${p.id}` : "";
 
-
   const clearInputRefreshTimer = useCallback(() => {
     if (inputRefreshTimerRef.current !== null) {
       window.clearTimeout(inputRefreshTimerRef.current);
@@ -130,9 +481,45 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     }
   }, []);
 
+  const applyFrameIfFresh = useCallback(
+    (
+      snap: TakeoverFrameSnapshot | null,
+      reqSeq: number,
+      sessionSeq: number,
+      viewportRev: number,
+    ): boolean => {
+      if (
+        takeoverSessionSeqRef.current !== sessionSeq ||
+        viewportRevRef.current !== viewportRev ||
+        !snap
+      ) {
+        return false;
+      }
+      if (!frameGateRef.current.accept(reqSeq)) return false;
+      const hash = extractFrameHash(snap);
+      if (hash) lastFrameHashRef.current = hash;
+      setFrame(snap);
+      setConnState("connected");
+      return true;
+    },
+    []
+  );
+
   const dispatchStop = useCallback(() => {
     clearInputRefreshTimer();
+    if (resizeTimerRef.current !== null) {
+      window.clearTimeout(resizeTimerRef.current);
+      resizeTimerRef.current = null;
+    }
     takeoverSessionSeqRef.current += 1;
+    takeoverActiveRef.current = false;
+    frameGateRef.current.reset();
+    inputQueueRef.current.reset();
+    inputInFlightCountRef.current = 0;
+    lastFrameHashRef.current = undefined;
+    lastViewportRef.current = "";
+    resizeInFlightKeyRef.current = "";
+    lastAckDesktopModeRef.current = false;
     const target = profileRef.current;
     profileRef.current = null;
     setTakeover(false);
@@ -149,14 +536,20 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     (kind: "expired" | "disconnected") => {
       clearInputRefreshTimer();
       takeoverSessionSeqRef.current += 1;
+      takeoverActiveRef.current = false;
+      frameGateRef.current.reset();
+      inputQueueRef.current.reset();
+      inputInFlightCountRef.current = 0;
+      lastFrameHashRef.current = undefined;
+      resizeInFlightKeyRef.current = "";
       setBusy(false);
       setFrame(null);
       setTakeover(false);
       setConnState(kind);
       setError(
         kind === "expired"
-          ? "Takeover session expired. Retry takeover to continue. No pending writes were replayed."
-          : "Disconnected from the remote browser. Reconnect takeover when the device is online. No pending writes were replayed."
+          ? "Session expired. Tap retry to reconnect."
+          : "Connection lost. Reconnect when the device is online."
       );
     },
     [clearInputRefreshTimer]
@@ -165,12 +558,21 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
   useEffect(() => {
     clearInputRefreshTimer();
     takeoverSessionSeqRef.current += 1;
+    takeoverActiveRef.current = false;
+    frameGateRef.current.reset();
+    inputQueueRef.current.reset();
+    inputInFlightCountRef.current = 0;
+    lastFrameHashRef.current = undefined;
+    lastViewportRef.current = "";
+    resizeInFlightKeyRef.current = "";
+    lastAckDesktopModeRef.current = false;
     setDestination("");
     setRemoteRecovery(null);
     setOpen(false);
     setFullscreen(false);
+    setDesktopMode(false);
     setTouchKeyboardOpen(false);
-    setQuickText("");
+    setRemoteInputType(undefined);
     setTakeover(false);
     setConnState("idle");
     setFrame(null);
@@ -178,8 +580,100 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     setError("");
   }, [activeProfileKey, clearInputRefreshTimer]);
 
-  // Poll frames every 1.5s (40/min stays under the 60 req/min Free Relay burst cap, input calls included).
-  // Depend on stable profile/node IDs so 4s snapshot refreshes never reset the consecutive-failure counter.
+  // Pin takeover overlay cleanly to visualViewport height, trap focus, and restore trigger focus on close (HH-66).
+  useEffect(() => {
+    if (!open || typeof window === "undefined") {
+      setVisualHeight(null);
+      return;
+    }
+    triggerElementRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const updateVisualHeight = () => {
+      const vv = window.visualViewport;
+      setVisualHeight(vv ? Math.round(vv.height) : window.innerHeight);
+    };
+    updateVisualHeight();
+    const vv = window.visualViewport;
+    vv?.addEventListener("resize", updateVisualHeight);
+    vv?.addEventListener("scroll", updateVisualHeight);
+    window.addEventListener("resize", updateVisualHeight);
+
+    const focusRaf = window.requestAnimationFrame(() => {
+      const overlay = overlayRef.current;
+      if (!overlay) return;
+      if (stageRef.current) {
+        stageRef.current.focus({ preventScroll: true });
+        return;
+      }
+      const focusables = getFocusableElements(overlay);
+      (focusables[0] ?? overlay).focus({ preventScroll: true });
+    });
+
+    const onModalKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        if (event.defaultPrevented || event.isComposing || composingRef.current || event.keyCode === 229) {
+          return;
+        }
+        const active = document.activeElement as HTMLElement | null;
+        const inStage =
+          takeoverActiveRef.current &&
+          Boolean(
+            active &&
+              ((stageRef.current && stageRef.current.contains(active)) ||
+                active === kbdProxyRef.current),
+          );
+        if (inStage && closeBtnRef.current) {
+          event.preventDefault();
+          closeBtnRef.current.focus({ preventScroll: true });
+          return;
+        }
+        dispatchStop();
+        setRemoteRecovery(null);
+        setFullscreen(false);
+        setTouchKeyboardOpen(false);
+        setOpen(false);
+        return;
+      }
+      if (event.key !== "Tab" || !overlayRef.current) return;
+      const focusables = getFocusableElements(overlayRef.current);
+      if (focusables.length === 0) {
+        event.preventDefault();
+        overlayRef.current.focus({ preventScroll: true });
+        return;
+      }
+      const first = focusables[0]!;
+      const last = focusables[focusables.length - 1]!;
+      const active = document.activeElement as HTMLElement | null;
+      const inside = active ? overlayRef.current.contains(active) : false;
+      if (event.shiftKey) {
+        if (!inside || active === first || active === overlayRef.current) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (!inside || active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener("keydown", onModalKeyDown);
+    return () => {
+      window.cancelAnimationFrame(focusRaf);
+      document.body.style.overflow = prevOverflow;
+      vv?.removeEventListener("resize", updateVisualHeight);
+      vv?.removeEventListener("scroll", updateVisualHeight);
+      window.removeEventListener("resize", updateVisualHeight);
+      window.removeEventListener("keydown", onModalKeyDown);
+      const trigger = triggerElementRef.current;
+      triggerElementRef.current = null;
+      if (trigger && trigger.isConnected) {
+        trigger.focus({ preventScroll: true });
+      }
+    };
+  }, [open, dispatchStop]);
+
+  // Poll frames every 1.5s, coalescing while inputs are in flight and sending ifNoneMatch (Optimization #1).
   useEffect(() => {
     if (!open || !takeover || !activeProfileId || !adapter.takeover) return;
     const sessionSeq = takeoverSessionSeqRef.current;
@@ -187,16 +681,41 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     let inFlight = false;
     let consecutiveFailures = 0;
     const poll = async () => {
-      if (cancelled || inFlight || document.hidden || !adapter.takeover) return;
+      if (
+        cancelled ||
+        inFlight ||
+        inputInFlightCountRef.current > 0 ||
+        document.hidden ||
+        !adapter.takeover
+      ) {
+        return;
+      }
       inFlight = true;
+      const viewportRev = viewportRevRef.current;
+      const reqSeq = frameGateRef.current.next();
       try {
-        const res = await adapter.takeover(activeProfileId, "frame", { nodeId: activeNodeId });
+        const frameInput = lastFrameHashRef.current
+          ? ({ nodeId: activeNodeId, ifNoneMatch: lastFrameHashRef.current } as { nodeId?: string; ifNoneMatch?: string })
+          : { nodeId: activeNodeId };
+        const res = await adapter.takeover(activeProfileId, "frame", frameInput);
         if (cancelled || takeoverSessionSeqRef.current !== sessionSeq) return;
-        const snap = extractFrame(res);
         consecutiveFailures = 0;
-        if (snap) {
-          setFrame(snap);
+        if (viewportRevRef.current !== viewportRev) return;
+        if (isUnchangedFrameResponse(res)) {
+          if (!frameGateRef.current.accept(reqSeq)) return;
+          const meta = extractUnchangedMetadata(res);
+          if (meta?.frameHash) {
+            lastFrameHashRef.current = meta.frameHash;
+          }
+          if (meta) {
+            setFrame((prev) => (prev ? mergeUnchangedFrameMetadata(prev, meta) : prev));
+          }
           setConnState("connected");
+          return;
+        }
+        const snap = extractFrame(res);
+        if (snap) {
+          applyFrameIfFresh(snap, reqSeq, sessionSeq, viewportRev);
         }
       } catch (err) {
         if (cancelled || takeoverSessionSeqRef.current !== sessionSeq) return;
@@ -213,16 +732,136 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
         inFlight = false;
       }
     };
-    const timer = window.setInterval(() => void poll(), 1500);
+    let timer: number | null = null;
+    const stopTimer = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+    const startTimer = () => {
+      if (cancelled || document.hidden || timer !== null) return;
+      timer = window.setInterval(() => void poll(), 1500);
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stopTimer();
+      } else {
+        void poll();
+        startTimer();
+      }
+    };
+    startTimer();
+    document.addEventListener("visibilitychange", onVisibilityChange);
     frameKickRef.current = () => void poll();
     return () => {
       cancelled = true;
       frameKickRef.current = null;
-      window.clearInterval(timer);
+      stopTimer();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [open, takeover, activeProfileId, activeNodeId, adapter, handleTerminalFailure]);
+  }, [open, takeover, activeProfileId, activeNodeId, adapter, applyFrameIfFresh, handleTerminalFailure]);
 
-  // Keep cleanup bound to the profile that started the stream, even after a snapshot changes selection.
+  // Route remote viewport resize through inputQueueRef so coordinate clicks cannot race it (HH-61).
+  useEffect(() => {
+    if (!open || !takeover || !activeProfileId || !adapter.takeover) return;
+    const sessionSeq = takeoverSessionSeqRef.current;
+    const scheduleResize = () => {
+      if (resizeTimerRef.current !== null) window.clearTimeout(resizeTimerRef.current);
+      resizeTimerRef.current = window.setTimeout(() => {
+        if (takeoverSessionSeqRef.current !== sessionSeq || !adapter.takeover) return;
+        const spec = computeDesiredViewport(stageRef.current, desktopMode);
+        const key = `${spec.width}x${spec.height}:${spec.isMobile ? 1 : 0}`;
+        if (lastViewportRef.current === key || resizeInFlightKeyRef.current === key) return;
+        resizeInFlightKeyRef.current = key;
+        const attemptedDesktopMode = desktopMode;
+        void inputQueueRef.current.enqueue(
+          async () => {
+            if (takeoverSessionSeqRef.current !== sessionSeq || !adapter.takeover) {
+              resizeInFlightKeyRef.current = "";
+              return null;
+            }
+            if (lastViewportRef.current === key) {
+              resizeInFlightKeyRef.current = "";
+              return null;
+            }
+            const reqSeq = frameGateRef.current.next();
+            inputInFlightCountRef.current += 1;
+            try {
+              const res = await adapter.takeover(activeProfileId, "input", {
+                nodeId: activeNodeId,
+                event: {
+                  type: "resize",
+                  width: spec.width,
+                  height: spec.height,
+                  deviceScaleFactor: spec.deviceScaleFactor,
+                  isMobile: spec.isMobile,
+                },
+              });
+              if (takeoverSessionSeqRef.current !== sessionSeq) return null;
+              resizeInFlightKeyRef.current = "";
+              lastViewportRef.current = key;
+              lastAckDesktopModeRef.current = attemptedDesktopMode;
+              viewportRevRef.current += 1;
+              const ackViewportRev = viewportRevRef.current;
+              const snap = extractFrame(res);
+              if (snap) {
+                applyFrameIfFresh(snap, reqSeq, sessionSeq, ackViewportRev);
+              } else {
+                lastFrameHashRef.current = undefined;
+                clearInputRefreshTimer();
+                inputRefreshTimerRef.current = window.setTimeout(() => {
+                  if (
+                    takeoverSessionSeqRef.current === sessionSeq &&
+                    viewportRevRef.current === ackViewportRev
+                  ) {
+                    frameKickRef.current?.();
+                  }
+                }, 150);
+              }
+              return snap;
+            } catch {
+              if (takeoverSessionSeqRef.current !== sessionSeq) return null;
+              resizeInFlightKeyRef.current = "";
+              // Leave lastViewportRef unchanged so future observer events or retries can re-apply it.
+              if (attemptedDesktopMode !== lastAckDesktopModeRef.current) {
+                setDesktopMode(lastAckDesktopModeRef.current);
+              }
+              setError("Could not resize remote viewport.");
+              return null;
+            } finally {
+              inputInFlightCountRef.current = Math.max(0, inputInFlightCountRef.current - 1);
+            }
+          },
+          () => takeoverSessionSeqRef.current === sessionSeq,
+        );
+      }, 220);
+    };
+    scheduleResize();
+    const el = stageRef.current;
+    if (!el || typeof ResizeObserver === "undefined") {
+      return () => {
+        if (resizeTimerRef.current !== null) window.clearTimeout(resizeTimerRef.current);
+      };
+    }
+    const ro = new ResizeObserver(() => scheduleResize());
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      if (resizeTimerRef.current !== null) window.clearTimeout(resizeTimerRef.current);
+    };
+  }, [
+    open,
+    takeover,
+    desktopMode,
+    fullscreen,
+    activeProfileId,
+    activeNodeId,
+    adapter,
+    applyFrameIfFresh,
+    clearInputRefreshTimer,
+  ]);
+
   useEffect(() => {
     return () => {
       dispatchStop();
@@ -242,9 +881,8 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
       r.origin.startsWith("https://") &&
       r.actionRules?.read !== "block"
   );
-  const sites = [...new Set(readable.filter((r) => !r.origin.includes("*")).map((r) => r.origin))];
+  const sites = [...new Set(readable.filter((r) => !r.origin.includes("*")).map((r) => r.origin))].sort();
   const wildcard = readable.some((r) => r.origin.includes("*"));
-  // A profile in opt-out mode can have no saved sites. The daemon makes the final authorization decision.
   const needsHost = wildcard || sites.length === 0;
   const fixedOrigin = remoteRecovery?.origin ?? (pending || p?.recovery?.paused ? p?.recovery?.origin : undefined);
   const parsed = normalizeSiteOriginInput(destination);
@@ -255,7 +893,7 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
       : undefined;
   const origin =
     fixedOrigin ??
-    (destination ? selected : p?.loginOrigin ?? sites[0]);
+    (destination ? selected : p?.loginOrigin ?? (sites.length === 1 ? sites[0] : undefined));
   const invalidSite = !fixedOrigin && !!destination && !selected;
   const device = nodes.find((n) => n.id === p?.nodeId);
   const matches = policies.filter(
@@ -272,7 +910,6 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     setRemoteRecovery(null);
     setFullscreen(false);
     setTouchKeyboardOpen(false);
-    setQuickText("");
     setOpen(false);
   };
 
@@ -284,6 +921,14 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     if (!p || !adapter.takeover || busy) return;
     const effectiveOrigin = explicitOrigin ?? origin;
     const sessionSeq = kind === "start" ? ++takeoverSessionSeqRef.current : takeoverSessionSeqRef.current;
+    if (kind === "start") {
+      frameGateRef.current.reset();
+      inputQueueRef.current.reset();
+      lastFrameHashRef.current = undefined;
+      lastViewportRef.current = "";
+      resizeInFlightKeyRef.current = "";
+    }
+    const reqSeq = frameGateRef.current.next();
     setBusy(true);
     setError("");
     setStatusNote("");
@@ -294,40 +939,57 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     try {
       await cleanupRef.current;
       if (takeoverSessionSeqRef.current !== sessionSeq) return;
+      const initialViewport =
+        kind === "start" ? computeDesiredViewport(stageRef.current, desktopMode) : undefined;
       const request = adapter.takeover(p.id, kind, {
         nodeId: p.nodeId,
         origin: kind === "start" && handoffId ? undefined : effectiveOrigin,
         ...(kind === "start" && handoffId ? { handoffId } : {}),
+        ...(initialViewport ? { viewport: initialViewport } : {}),
         pending,
         ...(kind === "resume" && opts?.force && !pending ? { force: true } : {}),
         confirm: true,
         remote: true,
       });
       if (kind === "start") {
-        // Closing during a slow start must stop that stream before a new start can run.
         profileRef.current = { id: p.id, nodeId: p.nodeId };
         cleanupRef.current = request.then(() => {}, () => {});
       }
       const res = await request;
       if (takeoverSessionSeqRef.current !== sessionSeq) return;
       const snap = extractFrame(res);
-      if (snap) setFrame(snap);
-      if (kind === "autofill") {
-        setStatusNote("Local vault autofill dispatched to device.");
-        clearInputRefreshTimer();
-        inputRefreshTimerRef.current = window.setTimeout(() => frameKickRef.current?.(), 400);
-      } else if (kind === "start") {
+      if (kind === "start") {
+        viewportRevRef.current += 1;
+        const ackViewportRev = viewportRevRef.current;
+        if (snap) applyFrameIfFresh(snap, reqSeq, sessionSeq, ackViewportRev);
+        if (initialViewport) {
+          lastViewportRef.current = `${initialViewport.width}x${initialViewport.height}:${initialViewport.isMobile ? 1 : 0}`;
+          lastAckDesktopModeRef.current = desktopMode;
+        }
         if (res && !("base64" in res)) {
           setRemoteRecovery({ pending: res.pending ?? null, origin: res.origin });
         }
+        takeoverActiveRef.current = true;
         setTakeover(true);
         setConnState(snap ? "connected" : "connecting");
+      } else if (kind === "autofill") {
+        const viewportRev = viewportRevRef.current;
+        if (snap) applyFrameIfFresh(snap, reqSeq, sessionSeq, viewportRev);
+        setStatusNote("Vault autofill sent");
+        clearInputRefreshTimer();
+        inputRefreshTimerRef.current = window.setTimeout(() => {
+          if (
+            takeoverSessionSeqRef.current === sessionSeq &&
+            viewportRevRef.current === viewportRev
+          ) {
+            frameKickRef.current?.();
+          }
+        }, 400);
       } else if (kind === "resume") {
         profileRef.current = null;
         setRemoteRecovery(null);
         setFullscreen(false);
         setTouchKeyboardOpen(false);
-        setQuickText("");
         dispatchStop();
         setOpen(false);
       }
@@ -340,15 +1002,13 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
       setError(
         e instanceof Error && e.message
           ? e.message
-          : "Couldn't reach the remote browser view. Verify the device is online and try again."
+          : "Couldn't connect. Check that the device is online."
       );
     } finally {
       if (takeoverSessionSeqRef.current === sessionSeq) setBusy(false);
     }
   };
 
-  // Explicit links open one modal. Deferring until after mount avoids a duplicate
-  // start on React's development mount/cleanup replay; do not auto-retry failures.
   const canImmediateStart = Boolean(handoffId || (origin && !invalidSite));
   useEffect(() => {
     if (!autoStart || !activeProfileKey || !canTakeover) return;
@@ -358,9 +1018,8 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     queueMicrotask(() => {
       if (cancelled || autoStartKeyRef.current === key) return;
       autoStartKeyRef.current = key;
+      setFullscreen(isNarrowViewport());
       setOpen(true);
-      // A bare profile link has no daemon-issued correlation and cannot start
-      // an operator session merely because an external page linked to it.
       if (handoffId) void runAction("start");
     });
     return () => { cancelled = true; };
@@ -368,52 +1027,105 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
 
   if (!p) return null;
 
-  const sendInput = async (event: TakeoverInputEvent) => {
-    if (!p || !adapter.takeover || !takeover) return;
-    const sessionSeq = takeoverSessionSeqRef.current;
+  const dispatchSingleInput = async (
+    event: TakeoverInputEvent,
+    sessionSeq: number,
+  ): Promise<{ frame: TakeoverFrameSnapshot | null } | null> => {
+    if (!adapter.takeover || takeoverSessionSeqRef.current !== sessionSeq) return null;
+    const viewportRev = viewportRevRef.current;
+    const reqSeq = frameGateRef.current.next();
+    inputInFlightCountRef.current += 1;
     try {
       const res = await adapter.takeover(p.id, "input", { nodeId: p.nodeId, event });
-      if (takeoverSessionSeqRef.current !== sessionSeq) return;
+      if (takeoverSessionSeqRef.current !== sessionSeq) return null;
       const snap = extractFrame(res);
       if (snap) {
-        setFrame(snap);
-        setConnState("connected");
+        applyFrameIfFresh(snap, reqSeq, sessionSeq, viewportRev);
       }
-      // Follow up once after delayed client-side navigation or animation settles.
       clearInputRefreshTimer();
       inputRefreshTimerRef.current = window.setTimeout(() => {
-        if (takeoverSessionSeqRef.current === sessionSeq) {
+        if (
+          takeoverSessionSeqRef.current === sessionSeq &&
+          viewportRevRef.current === viewportRev
+        ) {
           frameKickRef.current?.();
         }
       }, 350);
+      return { frame: snap };
     } catch (err) {
-      if (takeoverSessionSeqRef.current !== sessionSeq) return;
+      if (takeoverSessionSeqRef.current !== sessionSeq) return null;
+      const code =
+        err && typeof err === "object" && "code" in err && typeof err.code === "string"
+          ? err.code
+          : undefined;
+      if (code === "E2EE_UNAVAILABLE" && err instanceof Error && err.message) {
+        setError(err.message);
+        return null;
+      }
       const failure = classifyTakeoverFailure(err);
       if (failure === "expired" || failure === "disconnected") {
         handleTerminalFailure(failure);
-        return;
+        return null;
       }
-      setError("Failed to forward input to the remote browser.");
+      setError("Failed to forward input.");
+      return null;
+    } finally {
+      inputInFlightCountRef.current = Math.max(0, inputInFlightCountRef.current - 1);
     }
   };
 
-  const mapPointerCoords = (rect: DOMRect, clientX: number, clientY: number) => {
-    const targetW = frame?.width && frame.width > 0 ? frame.width : 1280;
-    const targetH = frame?.height && frame.height > 0 ? frame.height : 800;
-    const x = Math.max(0, Math.min(targetW, Math.round(((clientX - rect.left) / Math.max(1, rect.width)) * targetW)));
-    const y = Math.max(0, Math.min(targetH, Math.round(((clientY - rect.top) / Math.max(1, rect.height)) * targetH)));
-    return { x, y };
+  const sendInput = (event: TakeoverInputEvent): Promise<TakeoverFrameSnapshot | null> => {
+    if (!p || !adapter.takeover || !takeover) return Promise.resolve(null);
+    const sessionSeq = takeoverSessionSeqRef.current;
+    return inputQueueRef.current
+      .enqueue(
+        () => dispatchSingleInput(event, sessionSeq),
+        () => takeoverSessionSeqRef.current === sessionSeq,
+      )
+      .then((res) => (res ? res.frame : null));
+  };
+
+  const sendInputBatch = (events: readonly TakeoverInputEvent[]): Promise<boolean> => {
+    if (!p || !adapter.takeover || !takeover || events.length === 0) return Promise.resolve(false);
+    const sessionSeq = takeoverSessionSeqRef.current;
+    return enqueueAtomicInputBatch(
+      inputQueueRef.current,
+      events,
+      (event) => dispatchSingleInput(event, sessionSeq),
+      () => takeoverSessionSeqRef.current === sessionSeq,
+    );
   };
 
   const handleViewportClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!takeover) return;
-    if (touchKeyboardOpen && kbdProxyRef.current) {
-      kbdProxyRef.current.focus({ preventScroll: true });
-    } else {
-      e.currentTarget.focus();
+    const rect = e.currentTarget.getBoundingClientRect();
+    const { x, y } = mapPointerToRemoteCoords(
+      rect,
+      frame?.width ?? 1280,
+      frame?.height ?? 800,
+      e.clientX,
+      e.clientY,
+    );
+    const coarseTouch =
+      typeof window !== "undefined" &&
+      (window.matchMedia?.("(pointer: coarse)").matches || isNarrowViewport());
+    if (!coarseTouch) {
+      e.currentTarget.focus({ preventScroll: true });
     }
-    const { x, y } = mapPointerCoords(e.currentTarget.getBoundingClientRect(), e.clientX, e.clientY);
-    void sendInput({ type: "click", x, y, button: "left", clickCount: e.detail > 1 ? 2 : 1 });
+    void sendInput({ type: "click", x, y, button: "left", clickCount: e.detail > 1 ? 2 : 1 }).then((snap) => {
+      if (!coarseTouch) return;
+      const activeInput = snap?.activeInput;
+      if (activeInput?.editable) {
+        setRemoteInputType(activeInput.inputType);
+        setTouchKeyboardOpen(true);
+        window.setTimeout(() => {
+          kbdProxyRef.current?.focus({ preventScroll: true });
+        }, 0);
+      } else if (activeInput && !activeInput.editable && touchKeyboardOpen) {
+        setTouchKeyboardOpen(false);
+        kbdProxyRef.current?.blur();
+      }
+    });
   };
 
   const handleViewportTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
@@ -452,7 +1164,13 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     if (!takeover || !drag || !drag.moved) return;
     e.preventDefault();
     const rect = e.currentTarget.getBoundingClientRect();
-    const { x, y } = mapPointerCoords(rect, drag.lastX, drag.lastY);
+    const { x, y } = mapPointerToRemoteCoords(
+      rect,
+      frame?.width ?? 1280,
+      frame?.height ?? 800,
+      drag.lastX,
+      drag.lastY,
+    );
     const deltaX = Math.round(drag.accX * 1.4);
     const deltaY = Math.round(drag.accY * 1.4);
     if (deltaX !== 0 || deltaY !== 0) {
@@ -474,23 +1192,24 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
 
   const flushProxyText = (raw: string) => {
     if (!raw || !takeover) return;
-    // Dispatch typed text cleanly without retaining it in the local DOM.
     if (kbdProxyRef.current) kbdProxyRef.current.value = "";
-    const parts = raw.split(/\r?\n/);
-    for (let i = 0; i < parts.length; i += 1) {
-      const segment = parts[i]!;
-      if (segment.length > 0) {
-        void sendInput({ type: "type", text: segment });
-      }
-      if (i < parts.length - 1) {
-        void sendInput({ type: "key", key: "Enter", code: "Enter", modifiers: 0 });
-      }
-    }
+    const events = splitPasteIntoInputEvents(raw);
+    if (events.length === 0) return;
+    void sendInputBatch(events);
   };
 
   const handleKbdProxyKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (!takeover || composingRef.current) return;
-    if (e.key === "Backspace" || e.key === "Enter" || e.key === "Tab" || e.key.startsWith("Arrow")) {
+    // Always stop propagation from the proxy textarea so parent viewport never dispatches keys twice (HH-58).
+    e.stopPropagation();
+    const isImeEvent =
+      composingRef.current || e.nativeEvent?.isComposing || e.keyCode === 229;
+    if (!takeover || isImeEvent) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeBtnRef.current?.focus({ preventScroll: true });
+      return;
+    }
+    if (shouldForwardProxyKey(e.key)) {
       e.preventDefault();
       const modifiers =
         (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
@@ -498,17 +1217,15 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     }
   };
 
-  const handleQuickSend = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!takeover || !quickText) return;
-    const text = quickText;
-    setQuickText("");
-    void sendInput({ type: "type", text });
-  };
-
   const handleViewportWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     if (!takeover) return;
-    const { x, y } = mapPointerCoords(e.currentTarget.getBoundingClientRect(), e.clientX, e.clientY);
+    const { x, y } = mapPointerToRemoteCoords(
+      e.currentTarget.getBoundingClientRect(),
+      frame?.width ?? 1280,
+      frame?.height ?? 800,
+      e.clientX,
+      e.clientY,
+    );
     void sendInput({
       type: "scroll",
       x,
@@ -520,7 +1237,14 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
 
   const handleViewportKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (!takeover) return;
-    if (e.key === "Escape") return;
+    if (e.target === kbdProxyRef.current) return;
+    if (composingRef.current || e.nativeEvent?.isComposing || e.keyCode === 229) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeBtnRef.current?.focus({ preventScroll: true });
+      return;
+    }
     e.preventDefault();
     const modifiers =
       (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
@@ -538,354 +1262,433 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
 
   const frameDataUrl = frame ? `data:${frame.mimeType};base64,${frame.base64}` : null;
   const displayHost = frame?.origin ? formatHost(frame.origin) : origin ? formatHost(origin) : p.name;
-  const statusLabel =
-    connState === "connected"
-      ? "Remote view · Active"
-      : connState === "connecting"
-        ? "Connecting…"
-        : connState === "expired"
-          ? "Session expired"
-          : connState === "disconnected"
-            ? "Disconnected"
-            : "Ready";
-  const statusBadgeClass =
+  const statusDotClass =
     connState === "expired"
-      ? "takeover-status-badge is-warn"
+      ? "takeover-pill-dot is-warn"
       : connState === "disconnected"
-        ? "takeover-status-badge is-danger"
+        ? "takeover-pill-dot is-danger"
         : connState === "connected"
-          ? "takeover-status-badge"
-          : "takeover-status-badge is-muted";
+          ? "takeover-pill-dot is-live"
+          : "takeover-pill-dot is-muted";
 
   const titleLabel = pending ? "Verify outcome" : optional ? "Browser session" : "Sign in";
   const contextLabel = !client && device?.name ? device.name : "";
   const recoveryTimestamp = getRecoveryTimestamp(p);
-  const relativeAge = recoveryTimestamp ? formatRelativeTime(recoveryTimestamp) : "";
-  const isLivePaused = Boolean(p.recovery?.paused || p.recovery?.pending);
-  const showQuickResume = Boolean(p.recovery?.paused && !pending && !takeover && canTakeover);
+  const formattedTime = recoveryTimestamp ? formatNotificationTimestamp(recoveryTimestamp) : "";
+  const notifState = getRecoveryNotificationState(p, nodes);
+  const isLiveTakeover = notifState === "live";
+  const isExpired = notifState === "expired";
+  const isOffline = notifState === "offline";
+  const isLivePaused = Boolean(isLiveTakeover && (p.recovery?.paused || p.recovery?.pending));
+  const showQuickResume = Boolean(p.recovery?.paused && !pending && !takeover && canTakeover && !isOffline);
   const showDismiss = Boolean(onDismiss && !isLivePaused);
 
-  return (
-    <section className={isLivePaused ? "notif-card sign-strip is-live-takeover" : "notif-card sign-strip"}>
-      <div className="notif-card-top">
-        <div className="needs-you-title-row">
-          <strong>{titleLabel}</strong>
-          {client ? (
-            <>
-              <span className="needs-you-sep" aria-hidden="true">·</span>
-              <ClientBadge client={client.name} size="xs" />
-            </>
-          ) : contextLabel ? (
-            <>
-              <span className="needs-you-sep" aria-hidden="true">·</span>
-              <span className="notif-context-label">{contextLabel}</span>
-            </>
-          ) : null}
-        </div>
-        <div className="notif-card-top-meta">
-          {relativeAge && (
-            <span className="notif-age" title={recoveryTimestamp ?? undefined}>
-              {relativeAge}
-            </span>
-          )}
-          {showDismiss && onDismiss && (
-            <button
-              type="button"
-              className="notif-dismiss"
-              aria-label={`Clear ${titleLabel.toLowerCase()} notification for ${origin ? formatHost(origin) : p.name}`}
-              title="Clear"
-              onClick={onDismiss}
-            >
-              ×
-            </button>
-          )}
-        </div>
-      </div>
-      <div className="notif-divider" aria-hidden="true" />
-      <div className="notif-card-body">
-        <div className="person">
-          <small className="needs-you-site">
-            {origin ? (
-              <SiteFavicon originOrHost={origin} mode={adapter.mode} size={14} className="site-favicon-inline" />
-            ) : (
-              <PortalIcon name="globe" size={14} className="needs-you-url-globe" />
-            )}
-            <span className={origin ? "mono needs-you-site-host" : "needs-you-site-host"}>
-              {origin ? formatHost(origin) : p.name}
-            </span>
-          </small>
-        </div>
-        <div className="notif-card-actions">
-          {showQuickResume && (
-            <button
-              type="button"
-              className="btn-secondary btn-sm"
-              disabled={busy}
-              onClick={() => void runAction("resume", origin, { force: true })}
-            >
-              Resume agents
-            </button>
-          )}
-          <button
-            type="button"
-            className="btn-primary btn-sm"
-            onClick={() => {
-              setOpen(true);
-              if (!takeover && canTakeover && canImmediateStart) {
-                void runAction("start", origin);
-              }
+  // Horizontal swipe-left to dismiss on touch devices (preserves vertical scrolling & live-pause guard).
+  const handleCardTouchStart = (e: React.TouchEvent<HTMLElement>) => {
+    if (!showDismiss || e.touches.length !== 1) return;
+    const t = e.touches[0]!;
+    cardSwipeRef.current = { startX: t.clientX, startY: t.clientY, locked: null };
+  };
+
+  const handleCardTouchMove = (e: React.TouchEvent<HTMLElement>) => {
+    const swipe = cardSwipeRef.current;
+    if (!showDismiss || !swipe || e.touches.length !== 1) return;
+    const t = e.touches[0]!;
+    const dx = t.clientX - swipe.startX;
+    const dy = t.clientY - swipe.startY;
+    if (!swipe.locked) {
+      if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+      swipe.locked = Math.abs(dx) > Math.abs(dy) * 1.35 ? "h" : "v";
+    }
+    if (swipe.locked !== "h") return;
+    if (dx < 0) {
+      setSwiping(true);
+      setSwipeOffset(Math.max(-116, dx));
+    } else {
+      setSwipeOffset(0);
+    }
+  };
+
+  const handleCardTouchEnd = () => {
+    cardSwipeRef.current = null;
+    setSwiping(false);
+    if (swipeOffset <= -72 && onDismiss) {
+      setSwipeOffset(0);
+      onDismiss();
+      return;
+    }
+    setSwipeOffset(0);
+  };
+
+  const cardClass = [
+    "notif-card",
+    "sign-strip",
+    isLiveTakeover ? "is-live-takeover" : "",
+    isExpired ? "is-expired" : "",
+    isOffline ? "is-offline" : "",
+    swiping ? "is-swiping" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const overlayClass = [
+    "takeover-overlay",
+    fullscreen ? "is-fullscreen" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const overlayStyle =
+    fullscreen && visualHeight
+      ? ({ ["--takeover-vvh" as string]: `${visualHeight}px` } as React.CSSProperties)
+      : undefined;
+
+  const takeoverOverlay =
+    open && typeof document !== "undefined"
+      ? createPortal(
+          <div
+            ref={overlayRef}
+            className={overlayClass}
+            style={overlayStyle}
+            tabIndex={-1}
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Remote browser takeover for ${displayHost}`}
+            onClick={(e) => {
+              if (!fullscreen && e.target === e.currentTarget) handleClose();
             }}
           >
-            {pending ? "Check site" : "Take over"}
-          </button>
-        </div>
-      </div>
-      {!open && error && (
-        <p role="alert" className="notif-inline-error">
-          {error}
-        </p>
-      )}
+            <div className="takeover-shell" onClick={(e) => e.stopPropagation()}>
+              {/* Minimal floating glass top bar */}
+              <div className="takeover-floating-top">
+                <button
+                  ref={closeBtnRef}
+                  type="button"
+                  className="takeover-glass-circle"
+                  aria-label="Close takeover"
+                  onClick={handleClose}
+                >
+                  <PortalIcon name="close" size={16} />
+                </button>
 
-      <PortalModal
-        icon="monitor"
-        open={open}
-        wide
-        fullscreen={fullscreen}
-        className="takeover-modal"
-        onClose={handleClose}
-        title={pending ? "Check before retrying" : "Remote Interactive Takeover"}
-        headerActions={
-          <button
-            type="button"
-            className={fullscreen ? "icon-btn is-active" : "icon-btn"}
-            aria-label={fullscreen ? "Exit full screen" : "Full screen"}
-            aria-pressed={fullscreen}
-            title={fullscreen ? "Exit full screen" : "Full screen"}
-            onClick={() => setFullscreen((prev) => !prev)}
-          >
-            <PortalIcon name={fullscreen ? "minimize" : "expand"} size={15} />
-          </button>
-        }
-      >
-        <div className="modal-body">
-          <div className="line-row takeover-modal-head">
-            <strong className="takeover-modal-host">{displayHost}</strong>
-            <small>
-              {device?.name ? `${device.name} · ` : ""}
-              {p.name}
-            </small>
-          </div>
+                <div className="takeover-glass-pill" title={frame?.url || origin || p.name}>
+                  <span className={statusDotClass} aria-hidden="true" />
+                  <span className="takeover-pill-host mono">{displayHost}</span>
+                  {device?.name && (
+                    <span className="takeover-pill-sub">{device.name}</span>
+                  )}
+                </div>
 
-          {!takeover && !handoffId && !fixedOrigin && needsHost && (
-            <label>
-              Approved site
-              <input
-                className="text-input"
-                list="login-sites"
-                placeholder="Enter an approved host"
-                value={destination}
-                onChange={(e) => setDestination(e.target.value)}
-              />
-              <datalist id="login-sites">
-                {sites.map((site) => (
-                  <option key={site} value={site} />
-                ))}
-              </datalist>
-              {invalidSite && <small>Choose an exact HTTPS site covered by this profile.</small>}
-            </label>
-          )}
-          {!takeover && !handoffId && !fixedOrigin && !needsHost && sites.length > 1 && (
-            <label>
-              Approved site
-              <Select
-                className="select-input"
-                value={origin}
-                onChange={(e) => setDestination(e.target.value)}
-              >
-                {sites.map((site) => (
-                  <option key={site} value={site}>
-                    {formatHost(site)}
-                  </option>
-                ))}
-              </Select>
-            </label>
-          )}
-
-          <div className="takeover-viewport" aria-label="Remote browser takeover viewport">
-            <div className="takeover-viewport-bar">
-              <span className={statusBadgeClass}>
-                <span className="takeover-status-dot" aria-hidden="true" />
-                <span>{statusLabel}</span>
-              </span>
-              <div className="takeover-viewport-bar-right">
-                <span className="mono takeover-viewport-host">{displayHost}</span>
-                {takeover && (
+                <div className="takeover-top-actions">
+                  {takeover && (
+                    <>
+                      <button
+                        type="button"
+                        className={touchKeyboardOpen ? "takeover-glass-circle is-active" : "takeover-glass-circle"}
+                        aria-label={touchKeyboardOpen ? "Hide keyboard" : "Show keyboard"}
+                        aria-pressed={touchKeyboardOpen}
+                        title={touchKeyboardOpen ? "Hide keyboard" : "Keyboard"}
+                        onClick={toggleTouchKeyboard}
+                      >
+                        <PortalIcon name="keyboard" size={15} />
+                      </button>
+                      <button
+                        type="button"
+                        className={desktopMode ? "takeover-glass-circle is-active" : "takeover-glass-circle"}
+                        aria-label={desktopMode ? "Switch to fit viewport" : "Switch to desktop viewport"}
+                        aria-pressed={desktopMode}
+                        title={desktopMode ? "Fit screen" : "Desktop view"}
+                        onClick={() => setDesktopMode((prev) => !prev)}
+                      >
+                        <PortalIcon name={desktopMode ? "smartphone" : "monitor"} size={15} />
+                      </button>
+                    </>
+                  )}
                   <button
                     type="button"
-                    className={touchKeyboardOpen ? "takeover-kbd-btn is-active" : "takeover-kbd-btn"}
-                    aria-label={touchKeyboardOpen ? "Hide touch keyboard" : "Show touch keyboard"}
-                    aria-pressed={touchKeyboardOpen}
-                    title={touchKeyboardOpen ? "Hide touch keyboard" : "Show touch keyboard (iPad / touch)"}
-                    onClick={toggleTouchKeyboard}
+                    className={fullscreen ? "takeover-glass-circle takeover-expand-btn is-active" : "takeover-glass-circle takeover-expand-btn"}
+                    aria-label={fullscreen ? "Exit full screen" : "Full screen"}
+                    aria-pressed={fullscreen}
+                    title={fullscreen ? "Exit full screen" : "Full screen"}
+                    onClick={() => setFullscreen((prev) => !prev)}
                   >
-                    <PortalIcon name="keyboard" size={14} />
-                    <span>Keyboard</span>
+                    <PortalIcon name={fullscreen ? "minimize" : "expand"} size={15} />
                   </button>
-                )}
+                </div>
               </div>
-            </div>
-            <div
-              className={takeover ? "takeover-stage is-interactive" : "takeover-stage"}
-              tabIndex={0}
-              role="application"
-              aria-label="Interactive remote browser viewport. Click and type to sign in."
-              onClick={handleViewportClick}
-              onTouchStart={handleViewportTouchStart}
-              onTouchMove={handleViewportTouchMove}
-              onTouchEnd={handleViewportTouchEnd}
-              onWheel={handleViewportWheel}
-              onKeyDown={handleViewportKeyDown}
-            >
-              <textarea
-                ref={kbdProxyRef}
-                className="takeover-kbd-proxy"
-                aria-label="Remote browser touch keyboard input"
-                autoCapitalize="none"
-                autoCorrect="off"
-                spellCheck={false}
-                tabIndex={-1}
-                onFocus={() => setTouchKeyboardOpen(true)}
-                onBlur={() => setTouchKeyboardOpen(false)}
-                onCompositionStart={() => {
-                  composingRef.current = true;
-                }}
-                onCompositionEnd={(e) => {
-                  composingRef.current = false;
-                  flushProxyText(e.currentTarget.value);
-                }}
-                onChange={(e) => {
-                  if (!composingRef.current) {
-                    flushProxyText(e.currentTarget.value);
-                  }
-                }}
-                onPaste={(e) => {
-                  const pasted = e.clipboardData?.getData("text");
-                  if (pasted) {
-                    e.preventDefault();
-                    flushProxyText(pasted);
-                  }
-                }}
-                onKeyDown={handleKbdProxyKeyDown}
-              />
-              {frameDataUrl && connState !== "expired" && connState !== "disconnected" ? (
-                <img src={frameDataUrl} alt={`Remote browser snapshot for ${displayHost}`} draggable={false} />
-              ) : (
-                <div className="takeover-stage-placeholder">
-                  <PortalIcon name="monitor" size={24} />
-                  <span>
-                    {busy || connState === "connecting"
-                      ? "Connecting to remote browser…"
-                      : connState === "expired"
-                        ? "This takeover session expired. Restart takeover to capture a fresh snapshot."
-                        : connState === "disconnected"
-                          ? (error || "Connection to the remote browser dropped. Reconnect when the device is online.")
-                          : "Choose an approved site to open its live browser view."}
-                  </span>
-                  {!busy && (error || (!takeover && (!autoStart || !canImmediateStart || !handoffId))) && (
+
+              {/* Site picker overlay when starting manually without an origin */}
+              {!takeover && !handoffId && !fixedOrigin && (needsHost || sites.length > 1) ? (
+                <div className="takeover-picker-stage">
+                  <div className="takeover-picker-card">
+                    <strong>Choose site</strong>
+                    {needsHost ? (
+                      <>
+                        <input
+                          className="text-input takeover-site-input"
+                          list="login-sites"
+                          placeholder="https://example.com"
+                          value={destination}
+                          onChange={(e) => setDestination(e.target.value)}
+                        />
+                        <datalist id="login-sites">
+                          {sites.map((site) => (
+                            <option key={site} value={site} />
+                          ))}
+                        </datalist>
+                        {invalidSite && <small className="takeover-inline-warn">Enter a valid HTTPS site.</small>}
+                      </>
+                    ) : (
+                      <Select
+                        className="select-input"
+                        value={origin}
+                        onChange={(e) => setDestination(e.target.value)}
+                      >
+                        {sites.map((site) => (
+                          <option key={site} value={site}>
+                            {formatHost(site)}
+                          </option>
+                        ))}
+                      </Select>
+                    )}
                     <button
                       type="button"
-                      className="btn-secondary btn-sm"
-                      disabled={invalidSite || (!origin && !handoffId) || !canTakeover}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void runAction("start");
-                      }}
+                      className="btn-primary"
+                      disabled={busy || invalidSite || !origin || !canTakeover}
+                      onClick={() => void runAction("start")}
                     >
-                      {error ? "Retry takeover" : "Open selected site"}
+                      Open
                     </button>
+                  </div>
+                </div>
+              ) : (
+                <div
+                  ref={stageRef}
+                  className={takeover ? "takeover-canvas-stage is-interactive" : "takeover-canvas-stage"}
+                  tabIndex={0}
+                  role="application"
+                  aria-label="Interactive remote browser viewport. Click and type to sign in. Press Escape to return to the toolbar; press Escape again to close."
+                  onClick={handleViewportClick}
+                  onTouchStart={handleViewportTouchStart}
+                  onTouchMove={handleViewportTouchMove}
+                  onTouchEnd={handleViewportTouchEnd}
+                  onWheel={handleViewportWheel}
+                  onKeyDown={handleViewportKeyDown}
+                >
+                  {takeover && (
+                    <span className="takeover-stage-hint" aria-hidden="true">
+                      Press Esc to exit viewport
+                    </span>
+                  )}
+                  <textarea
+                    ref={kbdProxyRef}
+                    className="takeover-kbd-proxy"
+                    aria-label="Remote browser touch keyboard input"
+                    inputMode={inputModeForRemoteType(remoteInputType)}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    tabIndex={-1}
+                    onFocus={() => setTouchKeyboardOpen(true)}
+                    onBlur={() => setTouchKeyboardOpen(false)}
+                    onCompositionStart={() => {
+                      composingRef.current = true;
+                    }}
+                    onCompositionEnd={(e) => {
+                      composingRef.current = false;
+                      flushProxyText(e.currentTarget.value);
+                    }}
+                    onChange={(e) => {
+                      if (!composingRef.current) {
+                        flushProxyText(e.currentTarget.value);
+                      }
+                    }}
+                    onPaste={(e) => {
+                      const pasted = e.clipboardData?.getData("text");
+                      if (pasted) {
+                        e.preventDefault();
+                        flushProxyText(pasted);
+                      }
+                    }}
+                    onKeyDown={handleKbdProxyKeyDown}
+                  />
+                  {frameDataUrl && connState !== "expired" && connState !== "disconnected" ? (
+                    <img
+                      src={frameDataUrl}
+                      alt={`Remote browser view for ${displayHost}`}
+                      draggable={false}
+                    />
+                  ) : (
+                    <div className="takeover-stage-placeholder">
+                      <PortalIcon name="monitor" size={26} />
+                      <span>
+                        {busy || connState === "connecting"
+                          ? "Connecting…"
+                          : connState === "expired"
+                            ? "Session expired."
+                            : connState === "disconnected"
+                              ? (error || "Disconnected.")
+                              : "Ready."}
+                      </span>
+                      {!busy && (error || connState === "expired" || connState === "disconnected" || (!takeover && canImmediateStart)) && (
+                        <button
+                          type="button"
+                          className="btn-secondary btn-sm takeover-retry-btn"
+                          disabled={invalidSite || (!origin && !handoffId) || !canTakeover}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void runAction("start");
+                          }}
+                        >
+                          {error || connState === "expired" || connState === "disconnected" ? "Retry" : "Start"}
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               )}
+
+              {/* Minimal floating glass bottom dock */}
+              <div className="takeover-floating-bottom">
+                {(statusNote || error) && (
+                  <div
+                    className={error ? "takeover-toast is-error" : "takeover-toast"}
+                    role={error ? "alert" : "status"}
+                  >
+                    {error || statusNote}
+                  </div>
+                )}
+                <div className="takeover-dock-pill">
+                  <button
+                    type="button"
+                    className="takeover-dock-secondary"
+                    disabled={busy || !takeover || !origin || !canTakeover}
+                    onClick={() => void runAction("autofill")}
+                  >
+                    <PortalIcon name="key" size={14} />
+                    <span>Autofill</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="takeover-dock-primary"
+                    disabled={busy || !takeover || !canTakeover}
+                    onClick={() => void runAction("resume", undefined, { force: !pending })}
+                  >
+                    <PortalIcon name="check" size={14} />
+                    <span>{pending ? "Resume" : "I've signed in"}</span>
+                  </button>
+                </div>
+              </div>
             </div>
-          </div>
+          </div>,
+          document.body,
+        )
+      : null;
 
-          {takeover && (
-            <form className="takeover-send-bar" onSubmit={handleQuickSend}>
-              <input
-                type="text"
-                className="text-input takeover-send-input"
-                aria-label="Type or paste text to send to remote browser"
-                placeholder="Type or paste email, password, or code…"
-                autoCapitalize="none"
-                autoCorrect="off"
-                spellCheck={false}
-                value={quickText}
-                onChange={(e) => setQuickText(e.target.value)}
-              />
-              <button
-                type="submit"
-                className="btn-secondary btn-sm"
-                disabled={!quickText}
-              >
-                Send
-              </button>
-              <button
-                type="button"
-                className="btn-ghost btn-sm"
-                aria-label="Send Enter key"
-                title="Send Enter"
-                onClick={() => void sendInput({ type: "key", key: "Enter", code: "Enter", modifiers: 0 })}
-              >
-                Enter
-              </button>
-              <button
-                type="button"
-                className="btn-ghost btn-sm"
-                aria-label="Send Backspace key"
-                title="Send Backspace"
-                onClick={() => void sendInput({ type: "key", key: "Backspace", code: "Backspace", modifiers: 0 })}
-              >
-                ⌫
-              </button>
-            </form>
-          )}
-
-          {pending ? (
-            <p className="card-sub">
-              Check the page before resuming. Interrupted writes never auto-replay.
-            </p>
-          ) : (
-            <p className="card-sub">
-              Click or type directly, or autofill from your vault. Agents stay paused until you resume;
-              interrupted writes never replay.
-            </p>
-          )}
-
-          <div className="takeover-actions">
-            <button
-              type="button"
-              className="btn-secondary"
-              disabled={busy || !takeover || !origin || !canTakeover}
-              onClick={() => void runAction("autofill")}
-            >
-              <PortalIcon name="key" size={14} />
-              <span>Autofill locally</span>
-            </button>
-            <button
-              type="button"
-              className="btn-primary"
-              disabled={busy || !takeover || !canTakeover}
-              onClick={() => void runAction("resume", undefined, { force: !pending })}
-            >
-              <PortalIcon name="check" size={14} />
-              <span>{pending ? "I checked the site · Resume" : "I've signed in"}</span>
-            </button>
-          </div>
-
-          {statusNote && <p role="status">{statusNote}</p>}
-          {error && <p role="alert">{error}</p>}
+  return (
+    <div className={showDismiss ? "notif-swipe-shell" : undefined}>
+      {showDismiss && (
+        <div className="notif-swipe-bg" aria-hidden="true">
+          <span>Clear</span>
         </div>
-      </PortalModal>
-    </section>
+      )}
+      <section
+        className={cardClass}
+        style={
+          showDismiss && swipeOffset !== 0
+            ? { transform: `translate3d(${swipeOffset}px, 0, 0)` }
+            : undefined
+        }
+        onTouchStart={handleCardTouchStart}
+        onTouchMove={handleCardTouchMove}
+        onTouchEnd={handleCardTouchEnd}
+        onTouchCancel={handleCardTouchEnd}
+      >
+        <div className="notif-card-top">
+          <div className="needs-you-title-row">
+            <strong>{titleLabel}</strong>
+            {client ? (
+              <>
+                <span className="needs-you-sep" aria-hidden="true">·</span>
+                <ClientBadge client={client.name} size="xs" />
+              </>
+            ) : contextLabel ? (
+              <>
+                <span className="needs-you-sep" aria-hidden="true">·</span>
+                <span className="notif-context-label">{contextLabel}</span>
+              </>
+            ) : null}
+            {isExpired && <span className="notif-state-pill is-expired">Expired</span>}
+            {isOffline && <span className="notif-state-pill is-offline">Device offline</span>}
+          </div>
+          <div className="notif-card-top-meta">
+            {formattedTime && (
+              <span className="notif-age" title={recoveryTimestamp ?? undefined}>
+                {formattedTime}
+              </span>
+            )}
+            {showDismiss && onDismiss && (
+              <button
+                type="button"
+                className="notif-dismiss"
+                aria-label={`Clear ${titleLabel.toLowerCase()} notification for ${origin ? formatHost(origin) : p.name}`}
+                title="Clear"
+                onClick={onDismiss}
+              >
+                ×
+              </button>
+            )}
+          </div>
+        </div>
+        <div className="notif-divider" aria-hidden="true" />
+        <div className="notif-card-body">
+          <div className="person">
+            <small className="needs-you-site">
+              {origin ? (
+                <SiteFavicon originOrHost={origin} mode={adapter.mode} size={14} className="site-favicon-inline" />
+              ) : (
+                <PortalIcon name="globe" size={14} className="needs-you-url-globe" />
+              )}
+              <span className={origin ? "mono needs-you-site-host" : "needs-you-site-host"}>
+                {origin ? formatHost(origin) : p.name}
+              </span>
+            </small>
+          </div>
+          <div className="notif-card-actions">
+            {showQuickResume && (
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                disabled={busy}
+                onClick={() => void runAction("resume", origin, { force: true })}
+              >
+                Resume agents
+              </button>
+            )}
+            <button
+              type="button"
+              className={isExpired || isOffline ? "btn-secondary btn-sm" : "btn-primary btn-sm"}
+              disabled={isOffline}
+              title={isOffline ? "Device is offline" : undefined}
+              onClick={() => {
+                setFullscreen(isNarrowViewport());
+                setOpen(true);
+                if (!takeover && canTakeover && canImmediateStart) {
+                  void runAction("start", origin);
+                }
+              }}
+            >
+              {pending ? "Check site" : "Take over"}
+            </button>
+          </div>
+        </div>
+        {!open && error && (
+          <p role="alert" className="notif-inline-error">
+            {error}
+          </p>
+        )}
+        {takeoverOverlay}
+      </section>
+    </div>
   );
 }

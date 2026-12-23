@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import os from "node:os";
 import type {
   CloudCascadeRule,
@@ -10,11 +11,24 @@ import type { IBrowserRuntime, IStateStore } from "../contracts/interfaces";
 import { HansonError, SafeIdentifierSchema } from "../contracts/schemas";
 import type { BlockedOriginSummary } from "../contracts/types";
 import { redactSensitiveValue } from "../core/redaction";
+import {
+  readLocalVaultBindingsForCloudSync,
+  writeSyncedAccountVaultBindings,
+} from "../browser/credential-provider";
+import {
+  clearSyncedAccountVaultBindings,
+  computeLegacyVaultBindingId,
+  computeVaultPairingIdentityHash,
+  readSyncedAccountVaultCache,
+  type SyncedAccountVaultBindingRecord,
+} from "../browser/vault/setup";
 import { CLOUD_SYNC_GAP_HINT, inspectCloudEnv, pairedSyncToken } from "./config";
 import { isWithinCloudHistoryRetention, type RawControlPlaneSnapshotInput } from "./sanitizer";
 import { SupabaseControlPlaneClient } from "./sync";
 
 export const DEFAULT_CLOUD_SYNC_INTERVAL_MS = 10_000;
+const METADATA_REFRESH_INTERVAL_MS = 60_000;
+const HEARTBEAT_REFRESH_INTERVAL_MS = 20_000;
 
 export interface CloudSyncCoordinatorOptions {
   config: CloudConfig | null;
@@ -23,6 +37,7 @@ export interface CloudSyncCoordinatorOptions {
   isRelayConnected?: () => boolean;
   store: IStateStore;
   browser: IBrowserRuntime;
+  homeDir?: string;
   daemonVersion: string;
   nodeName?: string;
   platform?: string;
@@ -60,6 +75,8 @@ export interface CloudCoordinatorStatus {
   remotePaused: boolean | null;
   syncGap: boolean;
   syncGapHint: string | null;
+  pendingProfilePrune?: boolean;
+  lastPruneError?: string | null;
 }
 
 /**
@@ -90,6 +107,13 @@ function policyKey(row: Pick<CloudRemotePolicy, "clientId" | "profileId" | "orig
   return JSON.stringify([row.clientId, row.profileId, row.origin]);
 }
 
+function computeVaultExportFingerprint(
+  bindings: readonly SyncedAccountVaultBindingRecord[]
+): string {
+  const sorted = [...bindings].sort((a, b) => a.id.localeCompare(b.id));
+  return createHash("sha256").update(JSON.stringify(sorted)).digest("hex");
+}
+
 function scrubSyncError(err: unknown, secrets: readonly string[]): string {
   const raw = err instanceof Error ? err.message : String(err);
   let cleaned = raw;
@@ -111,6 +135,7 @@ export class CloudSyncCoordinator {
   private accessToken: string | null;
   private readonly store: IStateStore;
   private readonly browser: IBrowserRuntime;
+  private readonly homeDir?: string;
   private readonly daemonVersion: string;
   private readonly nodeName: string;
   private readonly platform: string;
@@ -142,6 +167,16 @@ export class CloudSyncCoordinator {
   private appliedPoliciesCount = 0;
   private lastRemotePaused: boolean | null = null;
   private lastRemoteKeepAwake: boolean | null = null;
+  private profileSnapshotSeq = 0;
+  private pendingProfilePrune = false;
+  private lastPruneError: string | null = null;
+  private lastVaultExportFingerprint: string | null = null;
+  private lastVaultExportPairingHash: string | null = null;
+  private lastVaultPairingHash: string | null = null;
+  private lastAcknowledgedVaultIds = new Set<string>();
+  private lastPushedMetadataHash: string | null = null;
+  private lastMetadataPushAt = 0;
+  private lastHeartbeatAt = 0;
 
   constructor(options: CloudSyncCoordinatorOptions) {
     const trimmedToken = (options.accessToken ?? "").trim();
@@ -154,6 +189,7 @@ export class CloudSyncCoordinator {
     this.relaySecretConfigured = options.relaySecretConfigured === true;
     this.store = options.store;
     this.browser = options.browser;
+    this.homeDir = options.homeDir;
     this.daemonVersion = options.daemonVersion;
     this.nodeName = (options.nodeName ?? os.hostname() ?? "hansonhub-node").trim() || "hansonhub-node";
     this.platform = options.platform ?? process.platform;
@@ -194,6 +230,8 @@ export class CloudSyncCoordinator {
       syncGapHint: this.authRejected
         ? "Cloud sync authorization expired or was rejected. Run hansonhub login and restart the daemon."
         : syncGap ? CLOUD_SYNC_GAP_HINT : null,
+      pendingProfilePrune: this.pendingProfilePrune,
+      lastPruneError: this.lastPruneError,
     };
   }
 
@@ -211,7 +249,7 @@ export class CloudSyncCoordinator {
     }
 
     this.timer = setInterval(() => {
-      void this.syncOnce();
+      void this.syncOnce({ background: true });
     }, this.intervalMs);
 
     // Prevent the background timer from blocking graceful process shutdown.
@@ -264,7 +302,7 @@ export class CloudSyncCoordinator {
    * Execute a single bounded push + pull reconciliation cycle.
    * Never throws unhandled errors into the daemon event loop.
    */
-  public async syncOnce(): Promise<CloudSyncCycleResult> {
+  public async syncOnce(options?: { background?: boolean }): Promise<CloudSyncCycleResult> {
     if (!this.enabled || !this.config || !this.config.nodeId || !this.accessToken || !this.client) {
       return {
         synced: false,
@@ -298,6 +336,13 @@ export class CloudSyncCoordinator {
       // Pull global account pause state (+ pairing expiry), remote approval decisions, and cloud-managed policies
       // BEFORE pushing local metadata so console revocations and global pauses apply immediately.
       const accountState = await this.client.pullAccountSyncState(this.accessToken);
+      if (
+        typeof accountState.profileSyncSeq === "number" &&
+        Number.isSafeInteger(accountState.profileSyncSeq) &&
+        accountState.profileSyncSeq >= 0
+      ) {
+        this.profileSnapshotSeq = Math.max(this.profileSnapshotSeq, accountState.profileSyncSeq);
+      }
       if (accountState.agentAutoApprove !== true) {
         this.store.setAgentControls?.(false, accountState.agentAutoApproveExpiresAt ?? null);
       }
@@ -320,7 +365,18 @@ export class CloudSyncCoordinator {
             secrets.push(rotated.relaySecret);
             // The control plane has already committed the new hash; adopt it in memory so
             // subsequent sync requests keep working even if local persistence fails.
+            const prevPairingHash = this.lastVaultPairingHash;
             this.accessToken = rotated.relaySecret;
+            const rotatedPairingHash = computeVaultPairingIdentityHash({
+              supabaseUrl: this.config.supabaseUrl,
+              nodeId: this.config.nodeId,
+              accessToken: this.accessToken,
+            });
+            // Preserve in-process vault cache tracking across sliding-window rotation of the same account.
+            if (prevPairingHash && this.lastVaultExportPairingHash === prevPairingHash) {
+              this.lastVaultExportPairingHash = rotatedPairingHash;
+            }
+            this.lastVaultPairingHash = rotatedPairingHash;
             try {
               await this.onSecretRotated?.(rotated.relaySecret, rotated.expiresAt ?? null);
               this.rotationPersistError = null;
@@ -346,34 +402,35 @@ export class CloudSyncCoordinator {
         }
       }
 
-      const decisions = await this.client.pullApprovalDecisions(
-        this.accessToken,
-        this.config.nodeId
+      // Run independent control-plane read pulls concurrently while applying results in
+      // the exact deterministic order below.
+      const pullToken = this.accessToken;
+      const pullNodeId = this.config.nodeId;
+      const pullResults = await Promise.allSettled([
+        this.client.pullApprovalDecisions(pullToken, pullNodeId),
+        this.client.pullRemotePolicies(pullToken, pullNodeId),
+        this.client.pullPolicyProposalDecisions(pullToken, pullNodeId),
+        this.client.pullSettingProposalDecisions(pullToken, pullNodeId),
+        this.client.pullRemoteProfileControls(pullToken, pullNodeId),
+        this.client.pullCloudClients(pullToken, pullNodeId),
+        this.client.pullPolicyCascadeRules(pullToken, pullNodeId),
+      ]);
+      const firstUnauthorized = pullResults.find(
+        (res): res is PromiseRejectedResult =>
+          res.status === "rejected" && res.reason instanceof HansonError && res.reason.code === "UNAUTHORIZED"
       );
-      const remotePolicies = await this.client.pullRemotePolicies(
-        this.accessToken,
-        this.config.nodeId
-      );
-      const proposalDecisions = await this.client.pullPolicyProposalDecisions(
-        this.accessToken,
-        this.config.nodeId
-      );
-      const settingProposalDecisions = await this.client.pullSettingProposalDecisions(
-        this.accessToken,
-        this.config.nodeId
-      );
-      const remoteProfileControls = await this.client.pullRemoteProfileControls(
-        this.accessToken,
-        this.config.nodeId
-      );
-      const remoteClients = await this.client.pullCloudClients(
-        this.accessToken,
-        this.config.nodeId
-      );
-      const cascadeRules = await this.client.pullPolicyCascadeRules(
-        this.accessToken,
-        this.config.nodeId
-      );
+      if (firstUnauthorized) throw firstUnauthorized.reason;
+      const unwrapPull = <T>(res: PromiseSettledResult<T>): T => {
+        if (res.status === "rejected") throw res.reason;
+        return res.value;
+      };
+      const decisions = unwrapPull(pullResults[0]);
+      const remotePolicies = unwrapPull(pullResults[1]);
+      const proposalDecisions = unwrapPull(pullResults[2]);
+      const settingProposalDecisions = unwrapPull(pullResults[3]);
+      const remoteProfileControls = unwrapPull(pullResults[4]);
+      const remoteClients = unwrapPull(pullResults[5]);
+      const cascadeRules = unwrapPull(pullResults[6]);
 
       let applied = 0;
       for (const decision of decisions) {
@@ -526,39 +583,284 @@ export class CloudSyncCoordinator {
       // A failed proposal upload must not starve the other queue, presence or metadata.
       const partialErrors: string[] = this.rotationPersistError ? [this.rotationPersistError] : [];
       let proposalAuthError = false;
+      let proposalPushFailed = false;
       const recordFailure = (error: unknown) => {
+        proposalPushFailed = true;
         if (error instanceof HansonError && error.code === "UNAUTHORIZED") {
           proposalAuthError = true;
           this.store.setAgentControls?.(false, null);
         }
         partialErrors.push(scrubSyncError(error, secrets));
       };
-      try {
-        await this.client.pushPolicyChangeRequests(this.accessToken,
-          this.store.listPolicyChangeRequests?.({ forUpload: true }) ?? [], this.config.nodeId, cycleNowMs,
-          (id, reason) => this.store.quarantineProposal?.("policy", id, reason));
-      } catch (err) {
-        recordFailure(err);
-      }
-      try {
-        await this.client.pushSettingChangeRequests(this.accessToken,
-          this.store.listSettingChangeRequests?.({ forUpload: true }) ?? [], this.config.nodeId, cycleNowMs,
-          (id, reason) => this.store.quarantineProposal?.("setting", id, reason));
-      } catch (err) {
-        recordFailure(err);
-      }
 
+      const policyProposals = this.store.listPolicyChangeRequests?.({ forUpload: true }) ?? [];
+      const settingProposals = this.store.listSettingChangeRequests?.({ forUpload: true }) ?? [];
       const snapshot = await this.buildRawSnapshot(this.config.nodeId, grants, cycleNowMs);
-      const pushResult = await this.client.pushPaginatedMetadataSnapshots(
-        this.accessToken,
-        snapshot
-      );
-
-      // Push sanitized local client metadata after heartbeat + cloud client reconciliation succeed
-      // so locally revoked clients propagate and cloud-revoked clients are never un-revoked.
       const localClients = this.store.listClients();
-      if (localClients.length > 0) {
-        await this.client.pushClients(this.accessToken, localClients, this.config.nodeId);
+
+      const metadataHash = createHash("sha256")
+        .update(
+          JSON.stringify({
+            nodeId: snapshot.nodeId,
+            nodeName: snapshot.nodeName,
+            platform: snapshot.platform,
+            daemonVersion: snapshot.daemonVersion,
+            status: snapshot.status,
+            profiles: (snapshot.profiles ?? []).map(({ lastHealthCheckAt: _ts, ...rest }) => rest),
+            policies: snapshot.policies,
+            approvals: snapshot.approvals,
+            auditEvents: snapshot.auditEvents,
+            blockedOrigins: snapshot.blockedOrigins ?? [],
+            clients: localClients,
+            policyProposals,
+            settingProposals,
+          })
+        )
+        .digest("hex");
+
+      const canSkipMetadataPush =
+        options?.background === true &&
+        !this.pendingProfilePrune &&
+        applied === 0 &&
+        appliedPolicies === 0 &&
+        this.lastPushedMetadataHash === metadataHash &&
+        cycleNowMs - this.lastMetadataPushAt < METADATA_REFRESH_INTERVAL_MS;
+
+      let pushResult: {
+        synced: boolean;
+        skipped: boolean;
+        syncedAt: string | null;
+        pruneOk?: boolean;
+        pruneError?: string | null;
+        pruneStaleSeq?: number;
+      };
+
+      if (canSkipMetadataPush) {
+        // Keep Portal node presence fresh (<45s) with a lightweight PATCH/nodes heartbeat
+        // even while skipping full metadata table uploads for up to 60s.
+        if (cycleNowMs - this.lastHeartbeatAt >= HEARTBEAT_REFRESH_INTERVAL_MS) {
+          const heartbeatRes = await this.client.pushNodeHeartbeat(this.accessToken, {
+            nodeId: snapshot.nodeId,
+            nodeName: snapshot.nodeName,
+            platform: snapshot.platform,
+            daemonVersion: snapshot.daemonVersion,
+            status: snapshot.status === "offline" ? "offline" : "online",
+            syncedAt: snapshot.syncedAt,
+          });
+          if (heartbeatRes.synced) {
+            this.lastHeartbeatAt = cycleNowMs;
+          }
+          pushResult = {
+            synced: heartbeatRes.synced,
+            skipped: true,
+            syncedAt: heartbeatRes.syncedAt ?? this.lastSyncedAt,
+          };
+        } else {
+          pushResult = { synced: true, skipped: true, syncedAt: this.lastSyncedAt };
+        }
+      } else {
+        try {
+          await this.client.pushPolicyChangeRequests(this.accessToken,
+            policyProposals, this.config.nodeId, cycleNowMs,
+            (id, reason) => this.store.quarantineProposal?.("policy", id, reason));
+        } catch (err) {
+          recordFailure(err);
+        }
+        try {
+          await this.client.pushSettingChangeRequests(this.accessToken,
+            settingProposals, this.config.nodeId, cycleNowMs,
+            (id, reason) => this.store.quarantineProposal?.("setting", id, reason));
+        } catch (err) {
+          recordFailure(err);
+        }
+
+        this.profileSnapshotSeq += 1;
+        pushResult = await this.client.pushPaginatedMetadataSnapshots(
+          this.accessToken,
+          snapshot,
+          { snapshotSeq: this.profileSnapshotSeq }
+        );
+        if (pushResult.synced && !pushResult.skipped) {
+          this.lastHeartbeatAt = cycleNowMs;
+        }
+        if (pushResult.pruneOk === false) {
+          if (
+            typeof pushResult.pruneStaleSeq === "number" &&
+            Number.isSafeInteger(pushResult.pruneStaleSeq) &&
+            pushResult.pruneStaleSeq >= 0
+          ) {
+            this.profileSnapshotSeq =
+              Math.max(this.profileSnapshotSeq, pushResult.pruneStaleSeq) + 1;
+          }
+          this.pendingProfilePrune = true;
+          this.lastPruneError = scrubSyncError(pushResult.pruneError ?? "Profile prune failed", secrets);
+          partialErrors.push(this.lastPruneError);
+          this.store.appendAudit({
+            action: "cloud.profile_prune",
+            decision: "error",
+            reasonCode: "PRUNE_FAILED",
+          });
+        } else if (pushResult.pruneOk === true) {
+          this.pendingProfilePrune = false;
+          this.lastPruneError = null;
+        }
+
+        // Push sanitized local client metadata after heartbeat + cloud client reconciliation succeed
+        // so locally revoked clients propagate and cloud-revoked clients are never un-revoked.
+        if (localClients.length > 0) {
+          await this.client.pushClients(this.accessToken, localClients, this.config.nodeId);
+        }
+
+        if (pushResult.synced && !this.pendingProfilePrune && !proposalPushFailed) {
+          this.lastPushedMetadataHash = metadataHash;
+          this.lastMetadataPushAt = cycleNowMs;
+        }
+      }
+
+      // Sync non-secret account-level vault binding metadata across all paired nodes (`0026`/`0027`).
+      // Pull BEFORE pushing so revocations are monotonic and stale nodes never resurrect removed rows.
+      if (this.homeDir) {
+        const pairingIdentityHash = computeVaultPairingIdentityHash({
+          supabaseUrl: this.config.supabaseUrl,
+          nodeId: this.config.nodeId,
+          accessToken: this.accessToken,
+        });
+        const existingCache = readSyncedAccountVaultCache(this.homeDir);
+        const pairingSwitched =
+          existingCache.pairingIdentityHash !== null &&
+          existingCache.pairingIdentityHash !== pairingIdentityHash &&
+          this.lastVaultPairingHash !== pairingIdentityHash;
+        if (pairingSwitched) {
+          clearSyncedAccountVaultBindings(this.homeDir, {
+            pairingIdentityHash,
+            updatedAt: new Date(cycleNowMs).toISOString(),
+            revokedIds: [],
+          });
+          this.lastVaultExportFingerprint = null;
+          this.lastVaultExportPairingHash = null;
+          this.lastAcknowledgedVaultIds.clear();
+        }
+        const samePairingCache =
+          !pairingSwitched &&
+          (existingCache.pairingIdentityHash === null ||
+            existingCache.pairingIdentityHash === pairingIdentityHash ||
+            this.lastVaultPairingHash === pairingIdentityHash);
+        const priorRevokedIds = samePairingCache ? existingCache.revokedIds : [];
+        const priorCachedIds = samePairingCache ? existingCache.bindings.map((b) => b.id) : [];
+
+        const vaultV2Supported = accountState.accountVaultBindingsV2 === true;
+        const pullRes = await this.client.pullAccountVaultBindings(this.accessToken);
+        if (pullRes.ok && pullRes.authoritative) {
+          const activeRemoteIds = new Set(pullRes.bindings.map((b) => b.id));
+          const activeRemoteById = new Map(pullRes.bindings.map((b) => [b.id, b]));
+          const revokedSet = new Set<string>([...priorRevokedIds, ...pullRes.revokedIds]);
+          // Only infer tombstones from unreturned rows on v2 endpoints that guarantee paginated tombstone pulls.
+          if (vaultV2Supported && !pullRes.hasMore) {
+            for (const prevId of [...priorCachedIds, ...this.lastAcknowledgedVaultIds]) {
+              if (!activeRemoteIds.has(prevId)) {
+                revokedSet.add(prevId);
+              }
+            }
+          }
+
+          const allLocalBindings = readLocalVaultBindingsForCloudSync(this.homeDir);
+          const localBindings: SyncedAccountVaultBindingRecord[] = [];
+          const supersededLegacyIds = new Set<string>();
+          for (const binding of allLocalBindings) {
+            const legacyId = computeLegacyVaultBindingId(binding);
+            const revokedByLegacy =
+              legacyId !== null &&
+              revokedSet.has(legacyId) &&
+              !activeRemoteIds.has(binding.id) &&
+              !priorCachedIds.includes(binding.id) &&
+              !this.lastAcknowledgedVaultIds.has(binding.id);
+            if (revokedSet.has(binding.id) || revokedByLegacy) {
+              if (revokedByLegacy) {
+                revokedSet.add(binding.id);
+              }
+              continue;
+            }
+            localBindings.push(binding);
+            // When upgrading an explicitly-scoped binding over an active legacy wildcard row,
+            // push the new scoped row first and then revoke the superseded legacy wildcard ID.
+            if (
+              vaultV2Supported &&
+              binding.profile_scope !== "*" &&
+              legacyId !== null &&
+              legacyId !== binding.id
+            ) {
+              const remoteLegacy = activeRemoteById.get(legacyId);
+              if (remoteLegacy && remoteLegacy.profile_scope === "*") {
+                supersededLegacyIds.add(legacyId);
+              }
+            }
+          }
+
+          const nextRevokedIds = [...revokedSet].sort();
+          writeSyncedAccountVaultBindings(this.homeDir, pullRes.bindings, {
+            pairingIdentityHash,
+            updatedAt: new Date(cycleNowMs).toISOString(),
+            revokedIds: nextRevokedIds,
+            authoritative: vaultV2Supported,
+          });
+          this.lastVaultPairingHash = pairingIdentityHash;
+
+          let scopedBindingsReady = false;
+          if (localBindings.length > 0) {
+            const fingerprint = computeVaultExportFingerprint(localBindings);
+            const alreadySynced =
+              this.lastVaultExportPairingHash === pairingIdentityHash &&
+              this.lastVaultExportFingerprint === fingerprint;
+            if (alreadySynced) {
+              scopedBindingsReady = true;
+            } else {
+              const pushVaultRes = await this.client.pushAccountVaultBindings(
+                this.accessToken,
+                localBindings
+              );
+              if (pushVaultRes.ok) {
+                scopedBindingsReady = true;
+                this.lastVaultExportFingerprint = fingerprint;
+                this.lastVaultExportPairingHash = pairingIdentityHash;
+                for (const binding of localBindings) {
+                  this.lastAcknowledgedVaultIds.add(binding.id);
+                }
+              } else if (!pushVaultRes.unsupported) {
+                partialErrors.push(scrubSyncError(pushVaultRes.error, secrets));
+              }
+            }
+          } else {
+            scopedBindingsReady = true;
+            this.lastVaultExportFingerprint = computeVaultExportFingerprint([]);
+            this.lastVaultExportPairingHash = pairingIdentityHash;
+          }
+
+          if (vaultV2Supported && scopedBindingsReady && supersededLegacyIds.size > 0) {
+            const revokeRes = await this.client.revokeAccountVaultBindings(this.accessToken, [
+              ...supersededLegacyIds,
+            ]);
+            if (revokeRes.ok) {
+              for (const id of supersededLegacyIds) {
+                revokedSet.add(id);
+              }
+              writeSyncedAccountVaultBindings(
+                this.homeDir,
+                pullRes.bindings.filter((b) => !supersededLegacyIds.has(b.id)),
+                {
+                  pairingIdentityHash,
+                  updatedAt: new Date(cycleNowMs).toISOString(),
+                  revokedIds: [...revokedSet].sort(),
+                  authoritative: true,
+                }
+              );
+            } else if (!revokeRes.unsupported) {
+              partialErrors.push(scrubSyncError(revokeRes.error, secrets));
+            }
+          }
+        } else if (!pullRes.ok && !pullRes.unsupported) {
+          // Preserve existing local synced cache untouched on transient/HTTP failures.
+          partialErrors.push(scrubSyncError(pullRes.error, secrets));
+        }
       }
 
       this.appliedDecisionsCount += applied;
@@ -973,19 +1275,25 @@ export class CloudSyncCoordinator {
     const activeIds = new Set(await this.browser.listActiveProfileIds());
     const nowIso = new Date(nowMs).toISOString();
 
-    const profiles = this.store.listProfiles().map((profile) => ({
-      profileId: profile.id,
-      displayName: profile.name,
-      healthStatus: this.store.recovery?.state(profile.id).paused
-        ? ("needs_reauth" as const)
-        : activeIds.has(profile.id)
-          ? ("unknown" as const)
-          : ("browser_stopped" as const),
-      lastHealthCheckAt: nowIso,
-      autoLaunch: profile.autoLaunch === true,
-      stagingEnabled: profile.stagingEnabled === true,
-      isProtected: profile.isProtected === true,
-    }));
+    const profiles = this.store.listProfiles().map((profile) => {
+      const recovery = this.store.recovery?.state(profile.id);
+      const isRunning = activeIds.has(profile.id);
+      // Do not keep broadcasting needs_reauth on every heartbeat for a stopped browser with no pending write.
+      const hasLiveReauth = Boolean(recovery?.pending) || (isRunning && Boolean(recovery?.paused));
+      return {
+        profileId: profile.id,
+        displayName: profile.name,
+        healthStatus: hasLiveReauth
+          ? ("needs_reauth" as const)
+          : isRunning
+            ? ("unknown" as const)
+            : ("browser_stopped" as const),
+        lastHealthCheckAt: nowIso,
+        autoLaunch: profile.autoLaunch === true,
+        stagingEnabled: profile.stagingEnabled === true,
+        isProtected: profile.isProtected === true,
+      };
+    });
 
     const blockedOrigins = this.getBlockedOrigins
       ? this.getBlockedOrigins()

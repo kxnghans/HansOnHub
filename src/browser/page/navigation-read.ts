@@ -327,6 +327,8 @@ export async function navigatePage(params: {
     if (auth.advisory?.signal_reason === "soft_auth_redirect" && page.url() === settledUrl) {
       tab.softAuthRedirectUrl = settledUrl;
     }
+    const navChallengeDetected =
+      auth.status === "needs_reauth" && auth.advisory?.signal_reason === "auth_challenge_detected";
     return {
       url: settledUrl,
       origin: settledOrigin,
@@ -334,6 +336,7 @@ export async function navigatePage(params: {
       httpStatus,
       authStatus: auth.status,
       ...auth.advisory,
+      ...(navChallengeDetected ? { challengeDetected: true } : {}),
       ...(auth.advisory ? { untrustedContentNotice: UNTRUSTED_CONTENT_NOTICE } : {}),
     };
   } finally {
@@ -684,11 +687,14 @@ export async function readPage(params: {
     challengeDetected:
       (authStatus === "needs_reauth" && advisory?.signal_reason === "auth_challenge_detected") ||
       redactionScan.hasPush ||
-      redactionScan.qrPayloads.length > 0
+      redactionScan.qrPayloads.length > 0 ||
+      safeRefs.some((r) => /\b(?:about hcaptcha|hcaptcha|verify you are human)\b/i.test(r.name))
         ? true
         : await targetPage
             .locator(
-              `iframe[src*="captcha"],[data-sitekey],#captchaimg,${OTP_INPUT_SELECTOR},${QR_CHALLENGE_SELECTOR},${PUSH_CHALLENGE_SELECTOR}`,
+              advisory?.signal_reason === "visible_login_form"
+                ? `iframe[src*="hcaptcha" i],iframe[src*="recaptcha" i],iframe[title*="hcaptcha" i],iframe[title*="recaptcha" i],#captchaimg,.h-captcha,.g-recaptcha,${OTP_INPUT_SELECTOR},${QR_CHALLENGE_SELECTOR},${PUSH_CHALLENGE_SELECTOR}`
+                : `iframe[src*="captcha" i],iframe[src*="turnstile" i],iframe[src*="challenges.cloudflare.com" i],iframe[src*="hcaptcha" i],iframe[src*="recaptcha" i],iframe[title*="hcaptcha" i],iframe[title*="recaptcha" i],[data-sitekey],#captchaimg,#challenge-running,#cf-challenge-running,.cf-turnstile,.h-captcha,.g-recaptcha,${OTP_INPUT_SELECTOR},${QR_CHALLENGE_SELECTOR},${PUSH_CHALLENGE_SELECTOR}`,
             )
             .first()
             .isVisible()

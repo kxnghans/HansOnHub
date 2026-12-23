@@ -93,18 +93,23 @@ export interface DetectedAuthWall {
   /** True when a Passkey prompt also offers a visible "Try another way" / password fallback. */
   hasPasskeyFallback?: boolean;
   availableAuthOptions?: AgentAuthBlockerPayload["available_auth_options"];
-  /** True when a detected QR appears to be a sensitive TOTP/2FA provisioning seed and was suppressed. */
+  /** True when a detected QR was suppressed (sensitive provisioning or unclassified image). */
   qrSuppressed?: boolean;
+  /** Reason a detected QR image/payload was withheld locally from remote challenge export. */
+  qrSuppressionReason?: "sensitive_provisioning" | "unclassified";
   /** True when the IdP explicitly rejected automated/headless sign-in (e.g. Google /v3/signin/rejected). */
   hasHeadlessRejection?: boolean;
+  /** True when the settled URL/copy is still on a 2FA/verification challenge selector route (e.g. /account/challenge/challenge-selector). */
+  hasChallengeRoute?: boolean;
 }
 
 const SENSITIVE_QR_PAYLOAD_PATTERN =
-  /^(?:otpauth(?:-migration)?:|webauthn:|fido:)|[?&](?:secret|seed|private[_-]?key|recovery[_-]?key)=/i;
+  /^(?:otpauth(?:-migration)?:|fido:|webauthn:|passkey\b)|[?&](?:secret|seed|private[_-]?key|recovery[_-]?key)=/i;
 const SENSITIVE_QR_CONTEXT_PATTERN =
   /\b(?:authenticator(?:\s+app)?|two[\s-]?factor|2fa|totp|mfa|recovery\s+key|backup\s+code|enroll(?:ment)?|setup\s+key|secret\s+key)\b/i;
+const SAFE_SIGN_IN_QR_SCHEME_PATTERN = /^(?:signin|login|auth|sso|device-auth):\/\/\S+$/i;
 
-/** Return true if a QR payload or page context indicates a sensitive TOTP/seed provisioning QR. */
+/** Return true if a QR payload or page context indicates a sensitive TOTP/seed/FIDO provisioning QR. */
 export function isSensitiveProvisioningQr(
   payload: string | null | undefined,
   pageContextText?: string | null,
@@ -116,6 +121,36 @@ export function isSensitiveProvisioningQr(
     return true;
   }
   return false;
+}
+
+/**
+ * Fail-closed QR image safety classifier: return true ONLY when a QR challenge has a
+ * locally decoded non-empty payload that positively matches a sign-in/auth URL or scheme
+ * (never null/empty, never otpauth/FIDO/passkey/opaque blobs, and never provisioning/2FA context).
+ */
+export function isVerifiedSignInQr(
+  payload: string | null | undefined,
+  pageContextText?: string | null,
+): boolean {
+  if (typeof payload !== "string") {
+    return false;
+  }
+  const trimmed = payload.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  if (isSensitiveProvisioningQr(trimmed, pageContextText)) {
+    return false;
+  }
+  if (trimmed.toLowerCase().startsWith("https://")) {
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === "https:" && parsed.hostname.length > 0;
+    } catch {
+      return false;
+    }
+  }
+  return SAFE_SIGN_IN_QR_SCHEME_PATTERN.test(trimmed);
 }
 
 /** Decode a QR payload strictly on the local host from bounded RGBA pixel data. */
@@ -189,11 +224,23 @@ async function detectAuthWallOnTarget(
         };
       }
 
-      const hasCaptcha = Array.from(
-        document.querySelectorAll(
-          'iframe[src*="captcha" i],iframe[src*="turnstile" i],[data-sitekey],#captchaimg',
-        ),
-      ).some(isVisible);
+      const bodyText = (document.body?.innerText ?? "").slice(0, 4000);
+      const cfChallengeText =
+        /\b(?:performing security verification|your browser does not support the security verification|checking if the site connection is secure|verify you are human)\b/i.test(
+          bodyText,
+        ) ||
+        (/just a moment/i.test(document.title) &&
+          /(?:__cf_chl_rt_tk=|\/cdn-cgi\/challenge-platform)/i.test(document.location.href));
+      const hcaptchaText = /\babout hcaptcha\b/i.test(bodyText);
+
+      const hasCaptcha =
+        cfChallengeText ||
+        hcaptchaText ||
+        Array.from(
+          document.querySelectorAll(
+            'iframe[src*="captcha" i],iframe[src*="turnstile" i],iframe[src*="challenges.cloudflare.com" i],iframe[src*="hcaptcha" i],iframe[src*="recaptcha" i],iframe[title*="hcaptcha" i],iframe[title*="recaptcha" i],[data-sitekey],#captchaimg,#challenge-running,#cf-challenge-running,.cf-turnstile,.h-captcha,.g-recaptcha',
+          ),
+        ).some(isVisible);
 
       const hasPasskey = Array.from(
         document.querySelectorAll('input[autocomplete~="webauthn" i],[data-webauthn]'),
@@ -233,8 +280,11 @@ async function detectAuthWallOnTarget(
             passwordFallbackRe.test(text)
           ) {
             choices.add("use_password");
-          } else if (/^email (?:me )?a code$/i.test(text)) choices.add("email_code");
-          else if (/^send (?:an? )?sms(?: code)?$/i.test(text)) choices.add("send_sms");
+          } else if (/^(?:email (?:me )?a code|get a code at .+@.+)$/i.test(text) || /^email\b.*get a code/i.test(text)) {
+            choices.add("email_code");
+          } else if (/^(?:send (?:an? )?sms(?: code)?|text message\b.*)$/i.test(text)) {
+            choices.add("send_sms");
+          }
         }
         availableAuthOptions.push(...choices);
       }
@@ -286,7 +336,6 @@ async function detectAuthWallOnTarget(
         }
       }
 
-      const bodyText = (document.body?.innerText ?? "").slice(0, 4000);
       const pushEl = Array.from(document.querySelectorAll(pushSel)).find(isVisible);
       const hasPush =
         Boolean(pushEl) ||
@@ -369,15 +418,31 @@ async function detectAuthWallOnTarget(
 
       const hasHeadlessRejection =
         /\/signin\/rejected\b/i.test(document.location.pathname) ||
-        /this browser or app may not be secure/i.test(bodyText);
+        /this browser or app may not be secure/i.test(bodyText) ||
+        /your browser does not support the security verification/i.test(bodyText);
+
+      const hasChallengeRoute =
+        /\/(?:account\/)?challenge(?:\/|$)|\/(?:mfa|2fa)(?:\/|$)/i.test(document.location.pathname) ||
+        /\b(?:select a verification method|choose how (?:you want )?to verify|choose a way to sign in|verify your identity)\b/i.test(
+          bodyText,
+        );
 
       const isOtpWall = (hasOtp && !hasPassword) || (!hasPassword && !hasUsername && hasTwoFactorText);
+
+      const isExplicitQrChallenge = Boolean(
+        qrEl &&
+          (qrEl.hasAttribute("data-qr-url") ||
+            qrEl.hasAttribute("data-qr-payload") ||
+            qrEl.hasAttribute("data-qr") ||
+            qrEl.hasAttribute("data-qr-code") ||
+            (!hasUsername && !hasPassword)),
+      );
 
       const blocker = hasCaptcha
         ? "captcha_required"
         : hasPasskey && !hasPassword
           ? "passkey_required"
-          : qrEl
+          : isExplicitQrChallenge
             ? "qr_required"
             : hasPush
               ? "push_approval_required"
@@ -411,6 +476,7 @@ async function detectAuthWallOnTarget(
         hasPasskeyFallback,
         availableAuthOptions,
         hasHeadlessRejection,
+        hasChallengeRoute,
       };
     },
     {
@@ -427,20 +493,98 @@ async function detectAuthWallOnTarget(
 
   // Pixel-level local QR decode fallback when DOM attributes lacked a URL/payload.
   let decodedQrPayload = raw.qrRawPayload;
+  let capturedQrDataUrl = raw.qrDataUrl ?? null;
   if (!decodedQrPayload && raw.qrPixels) {
     decodedQrPayload = decodeQrFromRgba(raw.qrPixels.data, raw.qrPixels.width, raw.qrPixels.height);
   }
 
-  // Suppress TOTP/2FA provisioning QR images and sensitive payloads so seeds never transit Relay.
-  const qrSuppressed =
+  // Fallback for cross-origin <img>, <svg>, or container QR elements where in-page canvas
+  // readback threw a CORS SecurityError or yielded no image: screenshot via Playwright (bypasses
+  // CORS taint) and rasterize the same-origin data URL to decode locally and produce a crisp PNG.
+  if (
+    raw.blocker === "qr_required" &&
+    (!capturedQrDataUrl || !decodedQrPayload) &&
+    typeof target.locator === "function"
+  ) {
+    try {
+      const qrLocator = target.locator(QR_CHALLENGE_SELECTOR);
+      const matchCount = Math.min(await qrLocator.count().catch(() => 0), 8);
+      for (let idx = 0; idx < matchCount; idx += 1) {
+        const candidate = qrLocator.nth(idx);
+        const visible = await candidate.isVisible().catch(() => false);
+        if (!visible) continue;
+        const shotBuf = await candidate.screenshot({ type: "png", timeout: 2500 }).catch(() => null);
+        if (!shotBuf || shotBuf.length === 0) break;
+        const rawShotDataUrl = `data:image/png;base64,${shotBuf.toString("base64")}`;
+        const rasterized = await target
+          .evaluate(async (srcUrl: string) => {
+            try {
+              const img = new Image();
+              await new Promise<void>((resolve, reject) => {
+                img.onload = () => resolve();
+                img.onerror = () => reject(new Error("qr_image_load_failed"));
+                img.src = srcUrl;
+              });
+              const maxDim = 320;
+              const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+              const w = Math.max(1, Math.round((img.naturalWidth || maxDim) * scale));
+              const h = Math.max(1, Math.round((img.naturalHeight || maxDim) * scale));
+              const canvas = document.createElement("canvas");
+              canvas.width = w;
+              canvas.height = h;
+              const ctx = canvas.getContext("2d");
+              if (!ctx) return null;
+              ctx.fillStyle = "#ffffff";
+              ctx.fillRect(0, 0, w, h);
+              ctx.drawImage(img, 0, 0, w, h);
+              const imgData = ctx.getImageData(0, 0, w, h);
+              const compactUrl = canvas.toDataURL("image/png");
+              return {
+                width: w,
+                height: h,
+                data: Array.from(imgData.data),
+                dataUrl: compactUrl.length <= 65536 ? compactUrl : null,
+              };
+            } catch {
+              return null;
+            }
+          }, rawShotDataUrl)
+          .catch(() => null);
+        if (rasterized) {
+          if (!decodedQrPayload) {
+            decodedQrPayload = decodeQrFromRgba(rasterized.data, rasterized.width, rasterized.height);
+          }
+          if (!capturedQrDataUrl && rasterized.dataUrl) {
+            capturedQrDataUrl = rasterized.dataUrl;
+          }
+        }
+        break;
+      }
+    } catch {
+      // Best-effort QR screenshot fallback; never fail auth wall detection.
+    }
+  }
+
+  // Fail closed: suppress TOTP/2FA provisioning QR images AND any undecoded/unclassified QR
+  // images that lack positive local classification as a safe sign-in QR.
+  const qrSensitive =
     raw.blocker === "qr_required" && isSensitiveProvisioningQr(decodedQrPayload, raw.bodyTextSample);
+  const qrVerifiedSignIn =
+    raw.blocker === "qr_required" && isVerifiedSignInQr(decodedQrPayload, raw.bodyTextSample);
+  const qrSuppressed = raw.blocker === "qr_required" && (qrSensitive || !qrVerifiedSignIn);
+  const qrSuppressionReason: DetectedAuthWall["qrSuppressionReason"] = qrSuppressed
+    ? qrSensitive
+      ? "sensitive_provisioning"
+      : "unclassified"
+    : undefined;
 
   return {
     originMatches: raw.originMatches,
     blocker: raw.blocker,
     qrRawPayload: qrSuppressed ? null : decodedQrPayload,
-    qrDataUrl: qrSuppressed ? null : raw.qrDataUrl,
+    qrDataUrl: qrSuppressed ? null : capturedQrDataUrl,
     qrSuppressed,
+    ...(qrSuppressionReason ? { qrSuppressionReason } : {}),
     pushNumber: raw.pushNumber,
     hasUsername: raw.hasUsername,
     hasPassword: raw.hasPassword,
@@ -451,6 +595,7 @@ async function detectAuthWallOnTarget(
     hasPasskeyFallback: raw.hasPasskeyFallback,
     availableAuthOptions: raw.availableAuthOptions,
     hasHeadlessRejection: raw.hasHeadlessRejection,
+    hasChallengeRoute: raw.hasChallengeRoute,
   };
 }
 
