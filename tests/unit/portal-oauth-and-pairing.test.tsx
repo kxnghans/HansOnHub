@@ -136,11 +136,76 @@ describe("PA-02 runtime /config.json isolation", () => {
     ).toBe("prod");
     expect(
       resolveInitialEnvKey({
+        hostname: "beta.hansonhub.dev",
+        search: "",
+        storedEnv: null,
+      })
+    ).toBe("qa");
+    expect(
+      resolveInitialEnvKey({
+        hostname: "qa.hansonhub.dev",
+        search: "",
+        storedEnv: null,
+      })
+    ).toBe("qa");
+    expect(
+      resolveInitialEnvKey({
+        hostname: "localhost",
+        search: "?env=stable",
+        storedEnv: "qa",
+      })
+    ).toBe("prod");
+    expect(
+      resolveInitialEnvKey({
+        hostname: "localhost",
+        search: "?env=beta",
+        storedEnv: "prod",
+      })
+    ).toBe("qa");
+    expect(
+      resolveInitialEnvKey({
         hostname: "localhost",
         search: "",
         storedEnv: "qa",
       })
     ).toBe("qa");
+  });
+
+  test("loadRuntimeConfig accepts beta and stable /config.json payloads cleanly", async () => {
+    const beta = await loadRuntimeConfig({
+      hostname: "beta.hansonhub.dev",
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            env: "beta",
+            supabaseUrl: "https://mlsvewqfkhqfktwiaebn.supabase.co",
+            supabasePublishableKey: "sb_publishable_beta",
+            relayUrl: "https://beta-relay.hansonhub.dev",
+            portalOrigin: "https://beta.hansonhub.dev",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )) as unknown as typeof fetch,
+    });
+    expect(beta).toEqual({
+      env: "qa",
+      supabaseUrl: "https://mlsvewqfkhqfktwiaebn.supabase.co",
+      supabasePublishableKey: "sb_publishable_beta",
+      relayUrl: "https://beta-relay.hansonhub.dev",
+      portalOrigin: "https://beta.hansonhub.dev",
+      source: "runtime",
+    });
+
+    const stable = parseRuntimeConfigPayload(
+      {
+        env: "stable",
+        supabaseUrl: "https://apunsfabsndizoedcbuv.supabase.co",
+        supabasePublishableKey: "sb_publishable_prod",
+        relayUrl: "https://relay.hansonhub.dev",
+        portalOrigin: "https://hansonhub.dev",
+      },
+      { allowHttpLocal: false }
+    );
+    expect(stable?.env).toBe("prod");
   });
 
   test("loadRuntimeConfig validates /config.json strictly and rejects cross-scheme URLs", async () => {
@@ -195,6 +260,8 @@ describe("PA-02 runtime /config.json isolation", () => {
     });
     expect(localFallback.source).toBe("fallback");
     expect(localFallback.env).toBe("qa");
+    expect(localFallback.relayUrl).toBe("https://beta-relay.hansonhub.dev");
+    expect(localFallback.portalOrigin).toBe("https://beta.hansonhub.dev");
   });
 });
 

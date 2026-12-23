@@ -22,15 +22,16 @@ class_name = "NodeRelayDO"
 tag = "v1"
 new_sqlite_classes = ["NodeRelayDO"]
 
-[env.qa]
-name = "hansonhub-relay-qa"
+[env.beta]
+name = "hansonhub-relay-beta"
 routes = [
+  { pattern = "beta-relay.hansonhub.dev", custom_domain = true },
   { pattern = "qa-relay.hansonhub.dev", custom_domain = true }
 ]
 
-[env.qa.vars]
-OAUTH_AUTHORIZATION_ENDPOINT = "https://qa.hansonhub.dev/oauth"
+[env.beta.vars]
+OAUTH_AUTHORIZATION_ENDPOINT = "https://beta.hansonhub.dev/oauth"
 
-[[env.qa.durable_objects.bindings]]
+[[env.beta.durable_objects.bindings]]
 name = "NODE_RELAY"
 class_name = "NodeRelayDO"
