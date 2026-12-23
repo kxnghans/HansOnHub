@@ -17,6 +17,8 @@ interface LiveChallengeBannerProps {
   adapter: PortalAdapter;
   formatClientName: (clientId: string) => string;
   onRefresh: () => void;
+  onChallengeResolved?: (id: string) => void;
+  onNotify?: (message: string, tone?: "good" | "info" | "danger") => void;
 }
 
 interface VaultGroup {
@@ -57,11 +59,15 @@ function ChallengeCard({
   adapter,
   clientLabel,
   onRefresh,
+  onResolved,
+  onNotify,
 }: {
   challenge: PortalLiveChallenge;
   adapter: PortalAdapter;
   clientLabel: string;
   onRefresh: () => void;
+  onResolved: (id: string) => void;
+  onNotify?: (message: string, tone?: "good" | "info" | "danger") => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -82,6 +88,16 @@ function ChallengeCard({
     setError("");
     try {
       await adapter.respondChallenge(challenge.id, payload, challenge.nodeId);
+      onResolved(challenge.id);
+      const toastMsg =
+        payload.decision === "approve"
+          ? "Approved — agent can continue"
+          : payload.decision === "submit"
+            ? "Verification code submitted"
+            : payload.decision === "deny"
+              ? "Request denied"
+              : "Request canceled";
+      onNotify?.(toastMsg, payload.decision === "approve" || payload.decision === "submit" ? "good" : "info");
       onRefresh();
     } catch (err) {
       setError(err instanceof Error && err.message ? err.message : "Could not send response. Try again.");
@@ -699,15 +715,23 @@ export function LiveChallengeBanner({
   adapter,
   formatClientName,
   onRefresh,
+  onChallengeResolved,
+  onNotify,
 }: LiveChallengeBannerProps) {
+  const [resolvedIds, setResolvedIds] = useState<Record<string, true>>({});
+  const markResolved = (id: string) => {
+    setResolvedIds((prev) => (prev[id] ? prev : { ...prev, [id]: true }));
+    onChallengeResolved?.(id);
+  };
   const active = useMemo(
     () =>
       challenges.filter(
         (c) =>
+          !resolvedIds[c.id] &&
           (!c.status || c.status === "pending") &&
           (!c.expiresAt || Date.parse(c.expiresAt) > Date.now())
       ),
-    [challenges]
+    [challenges, resolvedIds]
   );
 
   if (active.length === 0) return null;
@@ -721,6 +745,8 @@ export function LiveChallengeBanner({
           adapter={adapter}
           clientLabel={challenge.clientName ?? (challenge.clientId ? formatClientName(challenge.clientId) : "MCP Client")}
           onRefresh={onRefresh}
+          onResolved={markResolved}
+          onNotify={onNotify}
         />
       ))}
     </div>

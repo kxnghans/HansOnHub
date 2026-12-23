@@ -104,6 +104,7 @@ export interface AuthChallengeRecord {
 }
 
 const DEFAULT_CHALLENGE_TTL_MS = 5 * 60 * 1000;
+const AUTO_LAUNCH_CHALLENGE_TTL_MS = 10 * 60 * 1000;
 const MAX_TOMBSTONE_IDS = 2048;
 
 function defaultPortalKindFor(kind: AuthChallengeKind): PortalChallengeKind {
@@ -168,11 +169,14 @@ export class SignInChallengeRegistry {
   }): AuthChallengeRecord {
     const now = Date.now();
     this.pruneExpired(now);
+    const defaultTtlMs =
+      params.kind === "auto_launch" ? AUTO_LAUNCH_CHALLENGE_TTL_MS : DEFAULT_CHALLENGE_TTL_MS;
     const dedupable =
       params.kind === "otp" ||
       params.kind === "phone_push" ||
       params.kind === "qr_link" ||
-      params.kind === "qr_opaque";
+      params.kind === "qr_opaque" ||
+      params.kind === "auto_launch";
     if (dedupable) {
       for (const existing of this.challenges.values()) {
         if (
@@ -182,9 +186,10 @@ export class SignInChallengeRegistry {
           existing.profileId === params.profileId &&
           existing.origin === params.origin &&
           existing.kind === params.kind &&
-          existing.pageId === params.pageId
+          existing.pageId === params.pageId &&
+          (params.kind !== "auto_launch" || existing.accountHandle === (params.accountHandle ?? null))
         ) {
-          existing.expiresAt = now + (params.ttlMs ?? DEFAULT_CHALLENGE_TTL_MS);
+          existing.expiresAt = now + (params.ttlMs ?? defaultTtlMs);
           if (params.requestedOrigin !== undefined) existing.requestedOrigin = params.requestedOrigin;
           if (params.pageUrl !== undefined) existing.pageUrl = params.pageUrl;
           if (params.qrUrl !== undefined) existing.qrUrl = params.qrUrl;
@@ -224,7 +229,7 @@ export class SignInChallengeRegistry {
       ...(params.hint !== undefined ? { hint: params.hint } : {}),
       status: "pending",
       createdAt: now,
-      expiresAt: now + (params.ttlMs ?? DEFAULT_CHALLENGE_TTL_MS),
+      expiresAt: now + (params.ttlMs ?? defaultTtlMs),
     };
     this.challenges.set(record.challengeId, record);
     return { ...record };

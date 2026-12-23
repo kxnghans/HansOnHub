@@ -30,8 +30,8 @@ const settingsByPreset: Record<Exclude<AgentActionsPreset, "custom">, Required<A
 };
 
 export function agentActionsPreset(settings: AgentActionSettings): AgentActionsPreset {
-  const sys = settings.systemManagement ?? settings.agentSecretsSignIn;
-  const sec = settings.securityConfig ?? settings.agentSecretsSignIn;
+  const sys = settings.systemManagement ?? "ask";
+  const sec = settings.securityConfig ?? "ask";
   for (const preset of ["block", "ask", "allow"] as const) {
     const target = settingsByPreset[preset];
     if (
