@@ -279,8 +279,8 @@ export function BurgerMenu({
                 value={env}
                 onChange={onSwitchEnv}
                 options={[
-                  { value: "prod" as CloudEnvKey, label: "PROD", tone: "accent" },
-                  { value: "qa" as CloudEnvKey, label: "QA", tone: "accent" },
+                  { value: "prod" as CloudEnvKey, label: "STABLE", tone: "accent" },
+                  { value: "qa" as CloudEnvKey, label: "BETA", tone: "accent" },
                 ]}
               />
             </div>

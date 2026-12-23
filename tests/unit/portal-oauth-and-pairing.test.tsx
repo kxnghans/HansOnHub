@@ -136,11 +136,50 @@ describe("PA-02 runtime /config.json isolation", () => {
     ).toBe("prod");
     expect(
       resolveInitialEnvKey({
+        hostname: "beta.hansonhub.dev",
+        search: "",
+        storedEnv: null,
+      })
+    ).toBe("qa");
+    expect(
+      resolveInitialEnvKey({
+        hostname: "localhost",
+        search: "?env=beta",
+        storedEnv: "prod",
+      })
+    ).toBe("qa");
+    expect(
+      resolveInitialEnvKey({
         hostname: "localhost",
         search: "",
         storedEnv: "qa",
       })
     ).toBe("qa");
+  });
+
+  test("loadRuntimeConfig accepts beta /config.json payloads cleanly", async () => {
+    const beta = await loadRuntimeConfig({
+      hostname: "beta.hansonhub.dev",
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            env: "beta",
+            supabaseUrl: "https://mlsvewqfkhqfktwiaebn.supabase.co",
+            supabasePublishableKey: "sb_publishable_beta",
+            relayUrl: "https://beta-relay.hansonhub.dev",
+            portalOrigin: "https://beta.hansonhub.dev",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )) as unknown as typeof fetch,
+    });
+    expect(beta).toEqual({
+      env: "qa",
+      supabaseUrl: "https://mlsvewqfkhqfktwiaebn.supabase.co",
+      supabasePublishableKey: "sb_publishable_beta",
+      relayUrl: "https://beta-relay.hansonhub.dev",
+      portalOrigin: "https://beta.hansonhub.dev",
+      source: "runtime",
+    });
   });
 
   test("loadRuntimeConfig validates /config.json strictly and rejects cross-scheme URLs", async () => {
