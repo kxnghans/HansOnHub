@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { defaults, resolveControls } from "../../packages/contracts/src/resolve-controls";
+import { agentActionsPreset } from "../../portal/src/utils/agent-actions";
 import { SignInChallengeRegistry } from "../../src/browser/login/challenge-registry";
 import { PlaywrightBrowserRuntime } from "../../src/browser/runtime";
 import { PolicyEvaluator } from "../../src/core/policy";
@@ -13,33 +14,44 @@ function createTempHome(): string {
 }
 
 describe("Global permission alignment and approval registration", () => {
-  test("preserves safe new-user defaults while aligning legacy agentSecretsSignIn configs with Portal fallback", () => {
-    // New-user defaults stay at safe Ask posture.
+  test("preserves strict scope isolation between agentSecretsSignIn and systemManagement in daemon and Portal", () => {
     expect(defaults.systemManagement).toBe("ask");
     expect(defaults.agentSecretsSignIn).toBe("ask");
     expect(defaults.securityConfig).toBe("ask");
 
-    // Legacy hub layer setting agentSecretsSignIn: "allow" without explicit systemManagement
-    // resolves systemManagement: "allow" (matching Portal's agent-actions fallback).
-    const legacyAllow = resolveControls({
-      hub: { agentSecretsSignIn: "allow", allowAgentsToAddSites: true },
-      node: {},
-      profiles: {},
-      advanced: [],
-      grants: [],
-    });
-    expect(legacyAllow.systemManagement).toBe("allow");
-    expect(legacyAllow.securityConfig).toBe("ask");
+    // Child overriding only agentSecretsSignIn must NEVER escalate parent systemManagement: "block".
+    const blockedParent = resolveControls(
+      {
+        hub: { systemManagement: "block" },
+        node: { agentSecretsSignIn: "allow" },
+        profiles: {},
+        advanced: [],
+        grants: [],
+      },
+      { profileId: "default" },
+    );
+    expect(blockedParent.agentSecretsSignIn).toBe("allow");
+    expect(blockedParent.systemManagement).toBe("block");
 
-    // Explicit systemManagement always wins over agentSecretsSignIn.
-    const explicitOverride = resolveControls({
-      hub: { agentSecretsSignIn: "allow", systemManagement: "block" },
+    // Portal agentActionsPreset must NOT falsely display "allow" when systemManagement is unset (defaults to "ask").
+    expect(
+      agentActionsPreset({
+        allowAgentsToAddSites: true,
+        agentSecretsSignIn: "allow",
+      }),
+    ).toBe("custom");
+
+    // Explicit Agent Actions: allow sets systemManagement: "allow" cleanly.
+    const explicitAllow = resolveControls({
+      hub: { agentActionsPreset: "allow" },
       node: {},
       profiles: {},
       advanced: [],
       grants: [],
     });
-    expect(explicitOverride.systemManagement).toBe("block");
+    expect(explicitAllow.systemManagement).toBe("allow");
+    expect(explicitAllow.securityConfig).toBe("ask");
+    expect(agentActionsPreset(explicitAllow)).toBe("allow");
   });
 
   test("deduplicates pending auto_launch challenges per operation handle and keeps stop separate from restart", () => {
@@ -62,7 +74,6 @@ describe("Global permission alignment and approval registration", () => {
     });
     expect(retry.challengeId).toBe(first.challengeId);
     expect(registry.listPending()).toHaveLength(1);
-    // 10-minute window for auto_launch approvals.
     expect(retry.expiresAt - retry.createdAt).toBeGreaterThanOrEqual(9 * 60 * 1000);
 
     const stop = registry.create({
@@ -77,7 +88,7 @@ describe("Global permission alignment and approval registration", () => {
     expect(registry.listPending()).toHaveLength(2);
   });
 
-  test("restart_profile prompts with AUTO_LAUNCH_ASK_REQUIRED when autoLaunchBrowser is ask on a stopped profile", async () => {
+  test("restart_profile on stopped profile avoids approval ping-pong when both autoLaunchBrowser and systemManagement are ask", async () => {
     const home = createTempHome();
     const store = new SqliteStateStore(path.join(home, "state.db"));
     const policy = new PolicyEvaluator(store);
@@ -87,58 +98,73 @@ describe("Global permission alignment and approval registration", () => {
       const cur = store.controls.read();
       store.controls.save(cur.revision, {
         ...cur.controls,
-        hub: { ...cur.controls.hub, systemManagement: "allow", autoLaunchBrowser: "ask" },
+        hub: { ...cur.controls.hub, systemManagement: "ask", autoLaunchBrowser: "ask", runInBackground: "auto" },
       });
 
-      let caught: { code?: string; details?: { reasonCode?: string; challengeId?: string } } | null = null;
+      // 1. First call requests system:launch approval.
+      let launchChallengeId = "";
       try {
         await runtime.restartProfileForClient("client-a", profile.id, { mode: "restart" });
       } catch (err) {
-        caught = err as { code?: string; details?: { reasonCode?: string; challengeId?: string } };
+        const e = err as { code?: string; details?: { reasonCode?: string; challengeId?: string } };
+        expect(e.code).toBe("APPROVAL_REQUIRED");
+        expect(e.details?.reasonCode).toBe("AUTO_LAUNCH_ASK_REQUIRED");
+        launchChallengeId = String(e.details?.challengeId ?? "");
       }
-      expect(caught?.code).toBe("APPROVAL_REQUIRED");
-      expect(caught?.details?.reasonCode).toBe("AUTO_LAUNCH_ASK_REQUIRED");
-      expect(caught?.details?.challengeId).toBeTruthy();
+      expect(launchChallengeId).toBeTruthy();
+
+      // Approve system:launch.
+      expect((await runtime.respondAuthChallenge(launchChallengeId, { action: "approve" })).ok).toBe(true);
+
+      // 2. Second call must request system:restart WITHOUT consuming/burning system:launch!
+      let restartChallengeId = "";
+      try {
+        await runtime.restartProfileForClient("client-a", profile.id, { mode: "restart" });
+      } catch (err) {
+        const e = err as { code?: string; details?: { reasonCode?: string; challengeId?: string } };
+        expect(e.code).toBe("APPROVAL_REQUIRED");
+        expect(e.details?.reasonCode).toBe("SYSTEM_MANAGEMENT_ASK_REQUIRED");
+        restartChallengeId = String(e.details?.challengeId ?? "");
+      }
+      expect(restartChallengeId).toBeTruthy();
+
+      // Verify system:launch is STILL approved (not prematurely consumed).
+      const stillApproved = (runtime as unknown as {
+        authChallenges: SignInChallengeRegistry;
+      }).authChallenges.findApproved({
+        clientId: "client-a",
+        profileId: profile.id,
+        kind: "auto_launch",
+        origin: "https://localhost",
+        expectedHandle: "system:launch",
+      });
+      expect(stillApproved?.challengeId).toBe(launchChallengeId);
+
+      // Also verify runInBackground="on" rejects headed BEFORE consuming system:launch.
+      const nextCtrl = store.controls.read();
+      store.controls.save(nextCtrl.revision, {
+        ...nextCtrl.controls,
+        hub: { ...nextCtrl.controls.hub, runInBackground: "on" },
+      });
+      let forbiddenCode = "";
+      try {
+        await runtime.restartProfileForClient("client-a", profile.id, { mode: "headed" });
+      } catch (err) {
+        forbiddenCode = String((err as { code?: string }).code ?? "");
+      }
+      expect(forbiddenCode).toBe("FORBIDDEN");
+      const stillApprovedAfterForbidden = (runtime as unknown as {
+        authChallenges: SignInChallengeRegistry;
+      }).authChallenges.findApproved({
+        clientId: "client-a",
+        profileId: profile.id,
+        kind: "auto_launch",
+        origin: "https://localhost",
+        expectedHandle: "system:launch",
+      });
+      expect(stillApprovedAfterForbidden?.challengeId).toBe(launchChallengeId);
     } finally {
       await runtime.detachAll();
-      store.close();
-    }
-  });
-
-  test("tryGrantAgentSite grants allow when Agent Actions preset is allow and write is enabled, and ask by default", () => {
-    const home = createTempHome();
-    const store = new SqliteStateStore(path.join(home, "state.db"));
-    try {
-      const { client } = store.createClient("agent-test");
-      const profile = store.createProfile({ name: "work", userDataDir: path.join(home, "profiles", "work") });
-      const cur = store.controls.read();
-      const until = new Date(Date.now() + 3_600_000).toISOString();
-
-      // Default ask preset grants interactMode: "approve".
-      store.controls.save(cur.revision, {
-        ...cur.controls,
-        hub: { ...cur.controls.hub, read: true, write: true, allowAgentsToAddSites: true },
-        grants: [{ clientId: client.id, profileId: profile.id, until, remaining: 5 }],
-      });
-      const askGrant = store.tryGrantAgentSite(client.id, profile.id, "https://example.com");
-      expect(askGrant?.interactMode).toBe("approve");
-
-      // Explicit Agent Actions: allow grants interactMode: "allow".
-      const next = store.controls.read();
-      store.controls.save(next.revision, {
-        ...next.controls,
-        hub: {
-          ...next.controls.hub,
-          agentActionsPreset: "allow",
-          allowAgentsToAddSites: true,
-          agentSecretsSignIn: "allow",
-          systemManagement: "allow",
-          securityConfig: "ask",
-        },
-      });
-      const allowGrant = store.tryGrantAgentSite(client.id, profile.id, "https://stripe.com");
-      expect(allowGrant?.interactMode).toBe("allow");
-    } finally {
       store.close();
     }
   });

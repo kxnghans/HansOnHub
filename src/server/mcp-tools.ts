@@ -1351,13 +1351,8 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           if (grant) {
             onPendingRequestCreated?.();
             return jsonTextResult({
-              status: "approved",
-              grantedBy: "agent",
-              grantedTier: grant.interactMode === "allow" ? "auto" : "ask",
-              profileId: profile.id,
-              origin: grant.origin,
-              expiresAt: grant.expiresAt,
-              policyId: grant.id,
+              status: "approved", grantedBy: "agent", grantedTier: "ask", profileId: profile.id,
+              origin: grant.origin, expiresAt: grant.expiresAt, policyId: grant.id,
               portalUrl: portalUrl("site", grant.id),
             });
           }

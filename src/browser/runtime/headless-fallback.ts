@@ -150,7 +150,9 @@ export async function runtimeRestartProfileForClient(
         }
       }
 
-      const enforceSystemManagementApproval = (): void => {
+      // Prepare (verify without consuming) systemManagement approval so callers that need multiple
+      // approvals (e.g., auto_launch + systemManagement) never burn one approval before checking the next.
+      const prepareSystemManagementApproval = (): (() => void) => {
         const restartControlsSnapshot = host.store?.controls?.read().controls;
         const systemManagementMode = restartControlsSnapshot
           ? resolveControls(restartControlsSnapshot, { profileId: safeId, clientId }).systemManagement
@@ -158,71 +160,73 @@ export async function runtimeRestartProfileForClient(
         if (systemManagementMode === "block") {
           throw new HansonError("FEATURE_DISABLED", "System management actions are blocked for this scope.");
         }
-        if (systemManagementMode === "ask") {
-          const restartOrigin = "https://localhost";
-          const operationHandle = `system:${requestedMode}`;
-          const promptByMode: Record<string, string> = {
-            stop: "Approve stopping this browser profile",
-            headed: "Approve restarting this browser profile in a visible window",
-            headless: "Approve restarting this browser profile in the background",
-            restart: "Approve restarting this browser profile",
-          };
-          const promptText = promptByMode[requestedMode] ?? "Approve restarting this browser profile";
-          const approvedRestart =
-            host.authChallenges.findApproved({
-              clientId,
-              profileId: safeId,
-              kind: "auto_launch",
-              origin: restartOrigin,
-              expectedHandle: operationHandle,
-            }) ??
-            (requestedMode !== "stop" && operationHandle !== "system:restart"
-              ? host.authChallenges.findApproved({
-                  clientId,
-                  profileId: safeId,
-                  kind: "auto_launch",
-                  origin: restartOrigin,
-                  expectedHandle: "system:restart",
-                })
-              : null);
-          if (approvedRestart) {
-            const approvedHandle = approvedRestart.selectedHandle ?? approvedRestart.accountHandle ?? operationHandle;
-            const consumed = host.authChallenges.consume(approvedRestart.challengeId, {
-              clientId,
-              profileId: safeId,
-              origin: restartOrigin,
-              kind: "auto_launch",
-              expectedHandle: approvedHandle,
-            });
-            if (!consumed.ok) {
-              throw new HansonError(
-                "APPROVAL_REQUIRED",
-                `${promptText} in the Control Portal.`,
-                { profileId: safeId, reasonCode: "SYSTEM_MANAGEMENT_ASK_REQUIRED" },
-              );
-            }
-          } else {
-            const restartChallenge = host.authChallenges.create({
-              clientId,
+        if (systemManagementMode !== "ask") {
+          return () => {};
+        }
+        const restartOrigin = "https://localhost";
+        const operationHandle = `system:${requestedMode}`;
+        const promptByMode: Record<string, string> = {
+          stop: "Approve stopping this browser profile",
+          headed: "Approve restarting this browser profile in a visible window",
+          headless: "Approve restarting this browser profile in the background",
+          restart: "Approve restarting this browser profile",
+        };
+        const promptText = promptByMode[requestedMode] ?? "Approve restarting this browser profile";
+        const approvedRestart =
+          host.authChallenges.findApproved({
+            clientId,
+            profileId: safeId,
+            kind: "auto_launch",
+            origin: restartOrigin,
+            expectedHandle: operationHandle,
+          }) ??
+          (requestedMode !== "stop" && operationHandle !== "system:restart"
+            ? host.authChallenges.findApproved({
+                clientId,
+                profileId: safeId,
+                kind: "auto_launch",
+                origin: restartOrigin,
+                expectedHandle: "system:restart",
+              })
+            : null);
+        if (!approvedRestart) {
+          const restartChallenge = host.authChallenges.create({
+            clientId,
+            profileId: safeId,
+            origin: restartOrigin,
+            kind: "auto_launch",
+            portalKind: "auto_launch",
+            accountHandle: operationHandle,
+            promptText,
+          });
+          throw new HansonError(
+            "APPROVAL_REQUIRED",
+            `${promptText} in the Control Portal.`,
+            {
               profileId: safeId,
               origin: restartOrigin,
-              kind: "auto_launch",
-              portalKind: "auto_launch",
-              accountHandle: operationHandle,
-              promptText,
-            });
+              challengeId: restartChallenge.challengeId,
+              reasonCode: "SYSTEM_MANAGEMENT_ASK_REQUIRED",
+            },
+          );
+        }
+        const approvedHandle = approvedRestart.selectedHandle ?? approvedRestart.accountHandle ?? operationHandle;
+        return () => {
+          const consumed = host.authChallenges.consume(approvedRestart.challengeId, {
+            clientId,
+            profileId: safeId,
+            origin: restartOrigin,
+            kind: "auto_launch",
+            expectedHandle: approvedHandle,
+          });
+          if (!consumed.ok) {
             throw new HansonError(
               "APPROVAL_REQUIRED",
               `${promptText} in the Control Portal.`,
-              {
-                profileId: safeId,
-                origin: restartOrigin,
-                challengeId: restartChallenge.challengeId,
-                reasonCode: "SYSTEM_MANAGEMENT_ASK_REQUIRED",
-              },
+              { profileId: safeId, reasonCode: "SYSTEM_MANAGEMENT_ASK_REQUIRED" },
             );
           }
-        }
+        };
       };
 
       if (requestedMode === "stop") {
@@ -235,7 +239,8 @@ export async function runtimeRestartProfileForClient(
             message: `Profile "${safeId}" is already stopped.`,
           };
         }
-        enforceSystemManagementApproval();
+        const consumeStopApproval = prepareSystemManagementApproval();
+        consumeStopApproval();
         let releaseStop!: () => void;
         const stopBarrier = new Promise<void>((resolve) => {
           releaseStop = resolve;
@@ -261,7 +266,7 @@ export async function runtimeRestartProfileForClient(
         }
       }
 
-      // Enforce Hub visibility & auto-launch policies before relaunching.
+      // Enforce Hub visibility, display availability, and auto-launch policies before checking/consuming approvals.
       const bgMode = host.resolveRunInBackgroundMode(safeId, storedProfile);
       const controlsSnapshot = host.store?.controls?.read().controls;
       const autoLaunchMode = controlsSnapshot
@@ -275,53 +280,6 @@ export async function runtimeRestartProfileForClient(
           "FORBIDDEN",
           `Auto-launch is set to "block" for profile "${safeId}".`,
         );
-      }
-      if (!handle && autoLaunchMode === "ask") {
-        const launchOrigin = "https://localhost";
-        const launchHandle = "system:launch";
-        const approvedLaunch = host.authChallenges.findApproved({
-          clientId,
-          profileId: safeId,
-          kind: "auto_launch",
-          origin: launchOrigin,
-          expectedHandle: launchHandle,
-        });
-        if (approvedLaunch) {
-          const consumed = host.authChallenges.consume(approvedLaunch.challengeId, {
-            clientId,
-            profileId: safeId,
-            origin: launchOrigin,
-            kind: "auto_launch",
-            expectedHandle: launchHandle,
-          });
-          if (!consumed.ok) {
-            throw new HansonError(
-              "APPROVAL_REQUIRED",
-              "Approve launching this browser profile in the Control Portal.",
-              { profileId: safeId, origin: launchOrigin, reasonCode: "AUTO_LAUNCH_ASK_REQUIRED" },
-            );
-          }
-        } else {
-          const launchChallenge = host.authChallenges.create({
-            clientId,
-            profileId: safeId,
-            origin: launchOrigin,
-            kind: "auto_launch",
-            portalKind: "auto_launch",
-            accountHandle: launchHandle,
-            promptText: "Approve launching this browser profile",
-          });
-          throw new HansonError(
-            "APPROVAL_REQUIRED",
-            "Approve launching this browser profile in the Control Portal.",
-            {
-              profileId: safeId,
-              origin: launchOrigin,
-              challengeId: launchChallenge.challengeId,
-              reasonCode: "AUTO_LAUNCH_ASK_REQUIRED",
-            },
-          );
-        }
       }
 
       const targetHeadless =
@@ -368,7 +326,59 @@ export async function runtimeRestartProfileForClient(
         };
       }
 
-      enforceSystemManagementApproval();
+      let consumeLaunchApproval: (() => void) | null = null;
+      if (!handle && autoLaunchMode === "ask") {
+        const launchOrigin = "https://localhost";
+        const launchHandle = "system:launch";
+        const approvedLaunch = host.authChallenges.findApproved({
+          clientId,
+          profileId: safeId,
+          kind: "auto_launch",
+          origin: launchOrigin,
+          expectedHandle: launchHandle,
+        });
+        if (!approvedLaunch) {
+          const launchChallenge = host.authChallenges.create({
+            clientId,
+            profileId: safeId,
+            origin: launchOrigin,
+            kind: "auto_launch",
+            portalKind: "auto_launch",
+            accountHandle: launchHandle,
+            promptText: "Approve launching this browser profile",
+          });
+          throw new HansonError(
+            "APPROVAL_REQUIRED",
+            "Approve launching this browser profile in the Control Portal.",
+            {
+              profileId: safeId,
+              origin: launchOrigin,
+              challengeId: launchChallenge.challengeId,
+              reasonCode: "AUTO_LAUNCH_ASK_REQUIRED",
+            },
+          );
+        }
+        consumeLaunchApproval = () => {
+          const consumed = host.authChallenges.consume(approvedLaunch.challengeId, {
+            clientId,
+            profileId: safeId,
+            origin: launchOrigin,
+            kind: "auto_launch",
+            expectedHandle: launchHandle,
+          });
+          if (!consumed.ok) {
+            throw new HansonError(
+              "APPROVAL_REQUIRED",
+              "Approve launching this browser profile in the Control Portal.",
+              { profileId: safeId, origin: launchOrigin, reasonCode: "AUTO_LAUNCH_ASK_REQUIRED" },
+            );
+          }
+        };
+      }
+
+      const consumeSystemApproval = prepareSystemManagementApproval();
+      consumeLaunchApproval?.();
+      consumeSystemApproval();
 
       let releaseRestart!: () => void;
       const restartBarrier = new Promise<void>((resolve) => {

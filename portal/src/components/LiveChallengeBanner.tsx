@@ -17,6 +17,7 @@ interface LiveChallengeBannerProps {
   adapter: PortalAdapter;
   formatClientName: (clientId: string) => string;
   onRefresh: () => void;
+  onChallengeResolved?: (id: string) => void;
   onNotify?: (message: string, tone?: "good" | "info" | "danger") => void;
 }
 
@@ -714,11 +715,13 @@ export function LiveChallengeBanner({
   adapter,
   formatClientName,
   onRefresh,
+  onChallengeResolved,
   onNotify,
 }: LiveChallengeBannerProps) {
   const [resolvedIds, setResolvedIds] = useState<Record<string, true>>({});
   const markResolved = (id: string) => {
     setResolvedIds((prev) => (prev[id] ? prev : { ...prev, [id]: true }));
+    onChallengeResolved?.(id);
   };
   const active = useMemo(
     () =>

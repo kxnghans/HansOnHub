@@ -274,15 +274,13 @@ export class PoliciesRepository {
           return null;
         }
 
-        const interactMode =
-          resolved.agentActionsPreset === "allow" && resolved.write ? "allow" : "approve";
         const grant = this.upsertPolicy({
           clientId,
           profileId,
           origin,
           grantedBy: "agent",
           readAllowed: true,
-          interactMode,
+          interactMode: "approve",
           expiresAt: new Date(Math.min(until, now + 86_400_000)).toISOString(),
         });
         permit.remaining--;
@@ -293,7 +291,7 @@ export class PoliciesRepository {
           origin,
           action: "policy.agent_auto_approved",
           decision: "allow",
-          reasonCode: interactMode === "allow" ? "AGENT_SITE_ALLOW" : "AGENT_SITE_ASK",
+          reasonCode: "AGENT_SITE_ASK",
         });
         return grant;
       })

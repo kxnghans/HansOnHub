@@ -443,9 +443,26 @@ export function WorkspaceView({
     nowTick,
   ]);
 
+  const [resolvedChallengeIds, setResolvedChallengeIds] = useState<Record<string, true>>({});
+  useEffect(() => {
+    setResolvedChallengeIds((prev) => {
+      const present = new Set(challenges.map((item) => item.id));
+      let changed = false;
+      const next: Record<string, true> = {};
+      for (const id of Object.keys(prev)) {
+        if (present.has(id)) next[id] = true;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [challenges]);
+
   const pendingChallenges = sortByRecencyDesc(
     challenges.filter(
-      (item) => (!item.status || item.status === "pending") && (!item.expiresAt || isNotExpired(item.expiresAt))
+      (item) =>
+        !resolvedChallengeIds[item.id] &&
+        (!item.status || item.status === "pending") &&
+        (!item.expiresAt || isNotExpired(item.expiresAt))
     ),
   );
   // Bind recovery cards to a single exact device and profile; bare profile IDs can collide.
@@ -733,6 +750,9 @@ export function WorkspaceView({
             adapter={adapter}
             formatClientName={formatClientName}
             onRefresh={onRefresh}
+            onChallengeResolved={(id) =>
+              setResolvedChallengeIds((prev) => (prev[id] ? prev : { ...prev, [id]: true }))
+            }
             onNotify={onNotify}
           />
           {/* Urgency 2: Vault plugin proposals, profile approvals, and policy/setting requests */}
