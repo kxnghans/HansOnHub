@@ -626,6 +626,7 @@ interface PendingDownloadCapture {
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
   maxBytes: number;
+  resolveMaxBytesForUrl?: (responseUrl: string) => number | null;
   captureEpoch: number;
   deadlineAt: number;
   aborted: boolean;
@@ -666,6 +667,8 @@ export class PagePolicyInterceptor {
   private readonly policy: IPolicyEvaluator;
   private readonly coordinator: ContextPolicyCoordinator;
   private readonly blockedOrigins?: BlockedOriginTracker;
+  private readonly onPopupRegistered?: (targetId: string, popup: Page) => void;
+  private readonly onPopupClosed?: (targetId: string, popup: Page) => void;
   private cdpSession: CDPSession | null = null;
   private mainFrameId: string | null = null;
   private attached = false;
@@ -1028,6 +1031,8 @@ export class PagePolicyInterceptor {
     policy: IPolicyEvaluator;
     coordinator: ContextPolicyCoordinator;
     blockedOrigins?: BlockedOriginTracker;
+    onPopupRegistered?: (targetId: string, popup: Page) => void;
+    onPopupClosed?: (targetId: string, popup: Page) => void;
   }) {
     this.profileId = params.profileId;
     this.clientId = params.clientId;
@@ -1036,6 +1041,8 @@ export class PagePolicyInterceptor {
     this.policy = params.policy;
     this.coordinator = params.coordinator;
     this.blockedOrigins = params.blockedOrigins;
+    this.onPopupRegistered = params.onPopupRegistered;
+    this.onPopupClosed = params.onPopupClosed;
   }
 
   public recordBlocked(record: BlockedRequestRecord): void {
@@ -1080,7 +1087,8 @@ export class PagePolicyInterceptor {
    */
   public armDownloadCapture(
     timeoutMs: number,
-    maxBytes?: number
+    maxBytes?: number,
+    resolveMaxBytesForUrl?: (responseUrl: string) => number | null,
   ): {
     ready: Promise<void>;
     promise: Promise<CapturedDownload>;
@@ -1113,6 +1121,7 @@ export class PagePolicyInterceptor {
         MAX_CONFIGURABLE_STAGING_FILE_BYTES,
         Math.max(1, Math.floor(maxBytes ?? DEFAULT_MAX_STAGING_FILE_BYTES)),
       ),
+      ...(resolveMaxBytesForUrl ? { resolveMaxBytesForUrl } : {}),
     };
 
     captureObj.timer = setTimeout(() => {
@@ -1186,6 +1195,25 @@ export class PagePolicyInterceptor {
       clearTimeout(pending.timer);
       pending.reject(error);
     }
+  }
+
+  /** Return true if `page` is a live policy-guarded popup page owned by this client tab. */
+  public ownsPopupPage(page: Page): boolean {
+    return this.popupPages.has(page);
+  }
+
+  /**
+   * Re-link a surviving persisted popup page onto its owner tab's interceptor after restart
+   * reconciliation so `getAllowedPopups()` and `popupIndex` flows immediately rediscover it.
+   */
+  public adoptRestoredPopup(popup: Page): void {
+    if (popup.isClosed() || this.popupPages.has(popup)) {
+      return;
+    }
+    this.popupPages.add(popup);
+    popup.once("close", () => {
+      this.popupPages.delete(popup);
+    });
   }
 
   /**
@@ -1399,6 +1427,10 @@ export class PagePolicyInterceptor {
       const popupTargetId = popupTargetRes?.targetInfo?.targetId;
       if (popupTargetId) {
         this.coordinator.registerPopupTarget(popup, this, popupTargetId, popupMainFrameId);
+        this.onPopupRegistered?.(popupTargetId, popup);
+      } else if (this.onPopupRegistered) {
+        // Fail closed when ownership persistence is active so no surviving popup lacks a targetId.
+        throw new Error("Popup CDP targetId could not be resolved");
       }
 
       popupSession.on("Fetch.requestPaused", (event) => {
@@ -1439,6 +1471,9 @@ export class PagePolicyInterceptor {
       popup.once("close", () => {
         this.popupPages.delete(popup);
         this.popupSessions.delete(popupSession);
+        if (popupTargetId) {
+          this.onPopupClosed?.(popupTargetId, popup);
+        }
         void popupSession.detach().catch(() => {});
       });
 
@@ -1467,8 +1502,12 @@ export class PagePolicyInterceptor {
    */
   public async closeAgentPages(): Promise<void> {
     const pagesToClose = [this.page, ...this.popupPages];
-    this.popupPages.clear();
     await closePagesPreservingBrowser(this.context, pagesToClose);
+    for (const page of pagesToClose) {
+      if (page.isClosed()) {
+        this.popupPages.delete(page);
+      }
+    }
   }
 
   /**
@@ -1530,14 +1569,17 @@ export class PagePolicyInterceptor {
         await this.cdpSession?.send("Network.setCacheDisabled", { cacheDisabled: false }).catch(() => {});
       }
     };
-    if (Number.isSafeInteger(declared) && declared > pending.maxBytes) {
+    const effectiveHeaderCap = pending.resolveMaxBytesForUrl
+      ? pending.resolveMaxBytesForUrl(event.request.url)
+      : pending.maxBytes;
+    if (effectiveHeaderCap !== null && Number.isSafeInteger(declared) && declared > effectiveHeaderCap) {
       this.downloadCaptureArmed = false;
       clearTimeout(pending.timer);
       if (this.activeDownloadCapture === pending) {
         this.activeDownloadCapture = null;
       }
       await retireNavigation();
-      pending.reject(this.downloadTooLarge(declared, pending.maxBytes));
+      pending.reject(this.downloadTooLarge(declared, effectiveHeaderCap, event.request.url));
       return true;
     }
     // Keep HTTP attachments out of Chromium's download manager. Its native handling
@@ -1588,11 +1630,23 @@ export class PagePolicyInterceptor {
     return true;
   }
 
-  private downloadTooLarge(bytes: number, maxBytes: number): HansonError {
+  private downloadTooLarge(bytes: number, maxBytes: number, responseUrl?: string): HansonError {
+    let responseOrigin: string | undefined;
+    if (responseUrl) {
+      try {
+        const parsed = new URL(responseUrl);
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+          responseOrigin = parsed.origin;
+        }
+      } catch {
+        // Ignore unparseable response URLs.
+      }
+    }
     return new HansonError("VALIDATION_ERROR", "Captured download exceeds maximum allowed size", {
       reasonCode: "DOWNLOAD_TOO_LARGE",
       bytes,
       maxBytes,
+      ...(responseOrigin ? { origin: responseOrigin } : {}),
     });
   }
 

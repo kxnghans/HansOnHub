@@ -2,6 +2,7 @@ import {
   CLOUD_APPROVAL_ACTION_SUMMARIES,
   CLOUD_DISPLAY_NAME_MAX_CHARS,
   CLOUD_NODE_NAME_MAX_CHARS,
+  CLOUD_TARGET_SUMMARY_MAX_CHARS,
   CloudMetadataSnapshotSchema,
   CloudNodeClientSnapshotSchema,
   SNAPSHOT_LIMITS,
@@ -224,8 +225,55 @@ function normalizeCloudActionType(actionType: CloudActionType | InteractActionTy
   return "click";
 }
 
-/** Build a fixed, non-PII cloud approval summary from the normalized action type alone. */
-export function buildCloudApprovalSummary(actionType: CloudActionType): string {
+const LARGE_FILE_APPROVAL_SUMMARY_RE =
+  /^Large file (upload|download) \((up to )?(\d+(?:\.\d{1,2})? (?:B|MiB|GiB|TiB)) > (\d+(?:\.\d{1,2})? (?:B|MiB|GiB|TiB)) auto-allow\)(?: from (https?:\/\/[^\s]+) via (https?:\/\/[^\s]+))?/;
+
+/** Build a fixed, non-PII cloud approval summary preserving file transfer direction, size bounds, and validated dual origins. */
+export function buildCloudApprovalSummary(
+  actionType: CloudActionType,
+  rawActionType?: CloudActionType | InteractActionType,
+  rawTargetSummary?: string,
+): string {
+  if (rawActionType === "upload_file" || rawActionType === "capture_download") {
+    const match = typeof rawTargetSummary === "string"
+      ? LARGE_FILE_APPROVAL_SUMMARY_RE.exec(rawTargetSummary.trim())
+      : null;
+    if (match) {
+      const direction = rawActionType === "upload_file" ? "upload" : "download";
+      const upTo = match[2] ?? "";
+      // Guard against SQLite-truncated summaries (>= 240 chars) so we never fabricate a partial hostname.
+      const trimmedSummary = typeof rawTargetSummary === "string" ? rawTargetSummary.trim() : "";
+      if (match[5] && match[6] && trimmedSummary.length < 240) {
+        try {
+          const sourceOrigin = parseCanonicalOrigin(match[5]);
+          const viaOrigin = parseCanonicalOrigin(match[6]);
+          if (sourceOrigin !== viaOrigin) {
+            const full = `Large file ${direction} (${upTo}${match[3]} > ${match[4]} auto-allow) from ${sourceOrigin} via ${viaOrigin}`;
+            if (full.length <= CLOUD_TARGET_SUMMARY_MAX_CHARS) {
+              return full;
+            }
+            const compact = `Large file ${direction} (${upTo}${match[3]} > ${match[4]}) from ${sourceOrigin} via ${viaOrigin}`;
+            if (compact.length <= CLOUD_TARGET_SUMMARY_MAX_CHARS) {
+              return compact;
+            }
+            const sourceOnly = `Large file ${direction} (${upTo}${match[3]} > ${match[4]}) from ${sourceOrigin}`;
+            if (sourceOnly.length <= CLOUD_TARGET_SUMMARY_MAX_CHARS) {
+              return sourceOnly;
+            }
+          }
+        } catch {
+          // Fall through to generic approved-origin wording if either origin fails strict validation.
+        }
+      }
+      return `Large file ${direction} (${upTo}${match[3]} > ${match[4]} auto-allow) on approved origin`;
+    }
+    return rawActionType === "upload_file"
+      ? "File upload on approved origin"
+      : "File download on approved origin";
+  }
+  if (rawActionType === "cleanup_staged_file") {
+    return "Staged file cleanup on approved origin";
+  }
   return CLOUD_APPROVAL_ACTION_SUMMARIES[actionType];
 }
 
@@ -301,8 +349,12 @@ export function buildSanitizedApprovals(
         profileId: approval.profileId.trim(),
         origin: parseCanonicalOrigin(approval.origin),
         actionType: normalizedAction,
-        // Never forward raw CSS selectors, form values, or unkeyed action hashes to cloud storage.
-        targetSummary: buildCloudApprovalSummary(normalizedAction),
+        // Never forward raw CSS selectors, form values, filenames, or unkeyed action hashes to cloud storage.
+        targetSummary: buildCloudApprovalSummary(
+          normalizedAction,
+          approval.actionType,
+          approval.targetSummary,
+        ),
         status: approval.status,
         expiresAt: normalizeRequiredIsoTimestamp(approval.expiresAt),
         decidedAt: normalizeOptionalIsoTimestamp(approval.decidedAt),

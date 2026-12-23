@@ -106,8 +106,8 @@ export interface ResolvedControls extends PermissionControlSet {
   stagingEnabled: boolean;
   groupSubdomains: boolean;
 
-  // Advanced local file staging allowances (never alter permissionsPreset)
-  maxStagingFileBytes: number;
+  // Advanced local file staging allowances (never alter permissionsPreset; null = unlimited, disk-reserve-bounded)
+  maxStagingFileBytes: number | null;
   stagingDiskReserveBytes: number;
   stagingRetentionMs: number;
 }
@@ -149,8 +149,8 @@ export const defaults: ResolvedControls = {
   stagingEnabled: false,
   groupSubdomains: false,
 
-  // Advanced local file staging allowances (1 GiB default per-file cap, 2 GiB free-disk reserve, 24h TTL)
-  maxStagingFileBytes: 1024 * 1024 * 1024,
+  // Advanced local file staging allowances (5 GiB default auto-allow threshold, 2 GiB free-disk reserve, 24h TTL)
+  maxStagingFileBytes: 5 * 1024 * 1024 * 1024,
   stagingDiskReserveBytes: 2 * 1024 * 1024 * 1024,
   stagingRetentionMs: 24 * 60 * 60 * 1000,
 };

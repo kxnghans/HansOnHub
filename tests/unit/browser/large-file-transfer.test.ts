@@ -30,6 +30,7 @@ import { executeInteraction } from "../../../src/browser/page/interaction";
 import { PagePolicyInterceptor } from "../../../src/browser/interceptor";
 import type { OwnedClientTab } from "../../../src/browser/tab-manager";
 import { sanitizeControlsForDaemon } from "../../../portal/src/utils/controls-compat";
+import { buildCloudApprovalSummary, buildSanitizedApprovals } from "../../../src/cloud/sanitizer";
 import { fileTransferSteps } from "../../../src/server/mcp-recovery-guidance";
 import {
   getProfileStagingDir,
@@ -107,8 +108,9 @@ describe("Native large-file staging release gate (22 MiB, 53 MiB, 637 MiB, 1 GiB
         { label: "22mb.mp4", bytes: 22 * 1024 * 1024 },
         { label: "53mb.mp4", bytes: 53 * 1024 * 1024 },
         { label: "637mb-piano.mp4", bytes: 637 * 1024 * 1024 },
-        { label: "1gib-exact.mp4", bytes: DEFAULT_MAX_STAGING_FILE_BYTES }, // Exact 1 GiB
+        { label: "1gib-exact.mp4", bytes: 1024 * 1024 * 1024 }, // Exact 1 GiB
       ];
+      expect(DEFAULT_MAX_STAGING_FILE_BYTES).toBe(5 * 1024 * 1024 * 1024);
 
       for (const item of sizes) {
         const { download, expectedSha256 } = makeStreamingDownload(item.label, item.bytes, {
@@ -142,7 +144,7 @@ describe("Native large-file staging release gate (22 MiB, 53 MiB, 637 MiB, 1 GiB
         fs.rmSync(resolved.absolutePath, { force: true });
       }
 
-      // 1 GiB + 1 byte must be rejected immediately by the default 1 GiB cap.
+      // 5 GiB + 1 byte exceeds the default 5 GiB auto-allow threshold via header-time check.
       const overCap = makeStreamingDownload("too-big.mp4", DEFAULT_MAX_STAGING_FILE_BYTES + 1);
       await expect(
         saveCapturedDownload({
@@ -1699,5 +1701,1090 @@ describe("Native large-file staging release gate (22 MiB, 53 MiB, 637 MiB, 1 GiB
       code: "FORBIDDEN",
       details: { reasonCode: "DOWNLOAD_CANCELLED" },
     });
+  });
+
+  it("supports unlimited maxStagingFileBytes (null), Portal approval above soft threshold for upload & download, and owned cleanup_staged_file", async () => {
+    const homeDir = makeTempDir("hh-soft-approval-");
+    const store = new SqliteStateStore(path.join(homeDir, "state.db"));
+    try {
+      // 1. Unlimited (null) site override overrides numeric parent threshold cleanly.
+      const unlimitedControls: Controls = {
+        hub: { files: true, maxStagingFileBytes: 5 * 1024 * 1024 * 1024 },
+        node: {},
+        profiles: { work: {} },
+        sites: { "https://photos.example.com": { maxStagingFileBytes: null } },
+        clients: {},
+        advanced: [],
+        grants: [],
+      };
+      expect(resolveControls(unlimitedControls, { profileId: "work" }).maxStagingFileBytes).toBe(
+        5 * 1024 * 1024 * 1024,
+      );
+      expect(
+        resolveControls(unlimitedControls, { profileId: "work", origin: "https://photos.example.com" })
+          .maxStagingFileBytes,
+      ).toBeNull();
+
+      // 2. Soft threshold (1 MiB) + Portal Notification approval for >1 MiB upload and >1 MiB download.
+      store.createProfile({
+        id: "work",
+        name: "Work",
+        userDataDir: path.join(homeDir, "profiles", "work"),
+        stagingEnabled: true,
+      });
+      const { client } = store.createClient("Wedding Agent");
+      const { client: otherClient } = store.createClient("Other Agent");
+      for (const origin of ["https://photos.example.com", "https://drive.example.com"]) {
+        store.upsertPolicy({
+          clientId: client.id,
+          profileId: "work",
+          origin,
+          readAllowed: true,
+          interactMode: "allow",
+        });
+      }
+      const snap = store.controls.read();
+      store.controls.save(snap.revision, {
+        ...snap.controls,
+        hub: {
+          ...snap.controls.hub,
+          files: true,
+          maxStagingFileBytes: 1024 * 1024, // 1 MiB soft threshold for fast test
+          stagingDiskReserveBytes: 128 * 1024 * 1024,
+        },
+      });
+      const policy = new PolicyEvaluator(store);
+
+      // Stage a 2 MiB clip owned by `client`.
+      const twoMb = 2 * 1024 * 1024;
+      const cap = makeStreamingDownload("wedding-2mb.mp4", twoMb);
+      const staged = await saveCapturedDownload({
+        homeDir,
+        profileId: "work",
+        clientId: client.id,
+        origin: "https://photos.example.com",
+        download: cap.download,
+        maxBytes: null,
+        diskReserveBytes: 0,
+      });
+
+      const makeInteractTab = (opts: {
+        pageUrl: string;
+        isFileInput?: boolean;
+        download?: CapturedDownload;
+        onSetFiles?: (p: unknown) => void;
+      }) => {
+        const fakeMainFrame = { url: () => opts.pageUrl };
+        const fakeHandle = {
+          ownerFrame: async () => fakeMainFrame,
+          evaluate: async () => (opts.isFileInput ? true : ""),
+          isVisible: async () => true,
+          setInputFiles: async (payload: unknown) => {
+            opts.onSetFiles?.(payload);
+          },
+          click: async () => {},
+          dispose: async () => {},
+        };
+        const fakePage = {
+          url: () => opts.pageUrl,
+          mainFrame: () => fakeMainFrame,
+          isClosed: () => false,
+          locator: () => ({
+            count: async () => 1,
+            first: () => ({ waitFor: async () => {}, elementHandle: async () => fakeHandle }),
+          }),
+        };
+        const fakeInterceptor = {
+          ensureAttached: async () => {},
+          clearLastBlocked: () => {},
+          getLastBlocked: () => null,
+          getAllowedPopups: () => [],
+          armDownloadCapture: (_t: number, capBytes?: number) => ({
+            ready: Promise.resolve(),
+            promise: (async () => {
+              const dl = opts.download!;
+              if (dl.expectedBytes && capBytes && dl.expectedBytes > capBytes) {
+                throw new HansonError("VALIDATION_ERROR", "Captured download exceeds maximum allowed size", {
+                  reasonCode: "DOWNLOAD_TOO_LARGE",
+                  bytes: dl.expectedBytes,
+                  maxBytes: capBytes,
+                });
+              }
+              return dl;
+            })(),
+            disarm: () => {},
+          }),
+        };
+        return {
+          clientId: client.id,
+          profileId: "work",
+          page: fakePage,
+          popups: [],
+          lastHandledDialog: null,
+          lastHttpStatus: 200,
+          interceptor: fakeInterceptor,
+        } as unknown as OwnedClientTab;
+      };
+
+      // Upload > 1 MiB threshold without approvalId triggers Portal Notification APPROVAL_REQUIRED.
+      let uploadedPayload: unknown = null;
+      const uploadTab = makeInteractTab({
+        pageUrl: "https://drive.example.com/upload",
+        isFileInput: true,
+        onSetFiles: (p) => {
+          uploadedPayload = p;
+        },
+      });
+      let uploadApprovalId: string | undefined;
+      try {
+        await executeInteraction({
+          tab: uploadTab,
+          policy,
+          store,
+          homeDir,
+          action: {
+            type: "upload_file",
+            selector: "#file-input",
+            stagingPath: staged.stagingRelativePath,
+          },
+        });
+        throw new Error("Expected APPROVAL_REQUIRED");
+      } catch (err) {
+        expect(err).toBeInstanceOf(HansonError);
+        const he = err as HansonError;
+        expect(he.code).toBe("APPROVAL_REQUIRED");
+        expect(he.details?.reasonCode).toBe("LARGE_FILE_APPROVAL_REQUIRED");
+        expect(typeof he.details?.approvalId).toBe("string");
+        uploadApprovalId = he.details!.approvalId as string;
+      }
+
+      // Operator approves in Portal Notifications -> retry with approvalId succeeds!
+      store.decideApproval(uploadApprovalId!, "approved");
+      const upOk = await executeInteraction({
+        tab: uploadTab,
+        policy,
+        store,
+        homeDir,
+        action: {
+          type: "upload_file",
+          selector: "#file-input",
+          stagingPath: staged.stagingRelativePath,
+          approvalId: uploadApprovalId,
+        },
+      });
+      expect(upOk.executed).toBe(true);
+      expect(typeof uploadedPayload).toBe("string");
+
+      // Replaying the consumed approvalId fails closed with APPROVAL_INVALID!
+      await expect(
+        executeInteraction({
+          tab: uploadTab,
+          policy,
+          store,
+          homeDir,
+          action: {
+            type: "upload_file",
+            selector: "#file-input",
+            stagingPath: staged.stagingRelativePath,
+            approvalId: uploadApprovalId,
+          },
+        }),
+      ).rejects.toMatchObject({ code: "APPROVAL_INVALID" });
+
+      // Download > 1 MiB threshold without maxBytes escalates directly to Portal Notification APPROVAL_REQUIRED.
+      const makeDlTab = () =>
+        makeInteractTab({
+          pageUrl: "https://photos.example.com/wedding",
+          download: {
+            ...makeStreamingDownload("raw-2mb.mp4", twoMb).download,
+            isStreamingCdp: true,
+            sourceUrl: "https://photos.example.com/raw-2mb.mp4",
+          },
+        });
+      let dlApprovalId: string | undefined;
+      let requestedMaxBytes: number | undefined;
+      try {
+        await executeInteraction({
+          tab: makeDlTab(),
+          policy,
+          store,
+          homeDir,
+          action: { type: "capture_download", selector: "#dl-btn" },
+        });
+        throw new Error("Expected APPROVAL_REQUIRED");
+      } catch (err) {
+        const he = err as HansonError;
+        expect(he.code).toBe("APPROVAL_REQUIRED");
+        expect(he.details?.reasonCode).toBe("LARGE_FILE_APPROVAL_REQUIRED");
+        dlApprovalId = he.details!.approvalId as string;
+        requestedMaxBytes = he.details!.requestedMaxBytes as number;
+      }
+      store.decideApproval(dlApprovalId!, "approved");
+      const dlOk = await executeInteraction({
+        tab: makeDlTab(),
+        policy,
+        store,
+        homeDir,
+        action: {
+          type: "capture_download",
+          selector: "#dl-btn",
+          maxBytes: requestedMaxBytes,
+          approvalId: dlApprovalId,
+        },
+      });
+      expect(dlOk.executed).toBe(true);
+      expect(dlOk.downloadReceipt?.bytes).toBe(twoMb);
+
+      // 3. cleanup_staged_file removes ONLY the client's own managed capture and preserves manual operator files.
+      const manualPath = path.join(getProfileStagingDir("work", homeDir), "operator-keep.txt");
+      fs.writeFileSync(manualPath, "keep-me");
+      await expect(
+        executeInteraction({
+          tab: uploadTab,
+          policy,
+          store,
+          homeDir,
+          action: { type: "cleanup_staged_file", selector: "", stagingPath: "work/operator-keep.txt" },
+        }),
+      ).rejects.toThrow(HansonError);
+      expect(fs.existsSync(manualPath)).toBe(true);
+
+      // Another client cannot clean up `client`'s capture.
+      const otherTab = { ...uploadTab, clientId: otherClient.id } as unknown as OwnedClientTab;
+      await expect(
+        executeInteraction({
+          tab: otherTab,
+          policy,
+          store,
+          homeDir,
+          action: { type: "cleanup_staged_file", selector: "", stagingPath: staged.stagingRelativePath },
+        }),
+      ).rejects.toThrow(HansonError);
+
+      // Owning client cleans up its own verified capture cleanly!
+      const cleaned = await executeInteraction({
+        tab: uploadTab,
+        policy,
+        store,
+        homeDir,
+        action: { type: "cleanup_staged_file", selector: "", stagingPath: staged.stagingRelativePath },
+      });
+      expect(cleaned.executed).toBe(true);
+      expect(cleaned.cleanupReceipt).toMatchObject({
+        removed: true,
+        stagingRelativePath: staged.stagingRelativePath,
+        freedBytes: twoMb,
+      });
+      expect(fs.existsSync(path.join(homeDir, "staging", staged.stagingRelativePath))).toBe(false);
+
+      // 4. P1-1: Cloud approval sanitizer preserves large upload/download direction & sizes without leaking paths/filenames.
+      const sanitizedCloud = buildSanitizedApprovals([
+        {
+          id: "apr_up",
+          clientId: client.id,
+          profileId: "work",
+          origin: "https://drive.example.com",
+          actionType: "upload_file",
+          targetSummary: "Large file upload (18.40 GiB > 5.00 GiB auto-allow) on https://drive.example.com",
+          status: "pending",
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          decidedAt: null,
+        },
+        {
+          id: "apr_dl",
+          clientId: client.id,
+          profileId: "work",
+          origin: "https://photos.example.com",
+          actionType: "capture_download",
+          targetSummary: "Large file download (up to 18.40 GiB > 5.00 GiB auto-allow) from https://photos.example.com",
+          status: "pending",
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          decidedAt: null,
+        },
+      ]);
+      expect(sanitizedCloud[0]?.targetSummary).toBe(
+        "Large file upload (18.40 GiB > 5.00 GiB auto-allow) on approved origin",
+      );
+      expect(sanitizedCloud[1]?.targetSummary).toBe(
+        "Large file download (up to 18.40 GiB > 5.00 GiB auto-allow) on approved origin",
+      );
+
+      // 5. P1-3: assertSufficientDiskSpace works on a fresh profile whose staging directory does not yet exist!
+      expect(() =>
+        assertSufficientDiskSpace(
+          path.join(homeDir, "staging", "brand-new-nonexistent-profile"),
+          1024,
+          1024,
+        ),
+      ).not.toThrow();
+
+      // 6. P1-2: Upload TOCTOU growth bypass — file starts under 1 MiB threshold, grows to 2 MiB before binding -> blocked!
+      const toctouCap = makeStreamingDownload("grow.bin", 512 * 1024);
+      const toctouStaged = await saveCapturedDownload({
+        homeDir,
+        profileId: "work",
+        clientId: client.id,
+        origin: "https://photos.example.com",
+        download: toctouCap.download,
+        maxBytes: null,
+        diskReserveBytes: 0,
+      });
+      const toctouDiskPath = path.join(homeDir, "staging", toctouStaged.stagingRelativePath);
+      let toctouBound = false;
+      const toctouTab = makeInteractTab({
+        pageUrl: "https://drive.example.com/upload",
+        isFileInput: true,
+        onSetFiles: () => {
+          toctouBound = true;
+        },
+      });
+      await expect(
+        executeInteraction({
+          tab: toctouTab,
+          policy,
+          store,
+          homeDir,
+          action: {
+            type: "upload_file",
+            selector: "#file-input",
+            stagingPath: toctouStaged.stagingRelativePath,
+          },
+          beforeDispatch: async () => {
+            // File mutates above the 1 MiB auto-allow threshold after preflight!
+            fs.writeFileSync(toctouDiskPath, Buffer.alloc(2 * 1024 * 1024, 1));
+          },
+        }),
+      ).rejects.toMatchObject({
+        code: "VALIDATION_ERROR",
+        details: { reasonCode: "STAGING_FILE_TOO_LARGE" },
+      });
+      expect(toctouBound).toBe(false);
+
+      // 7. P2-1 & P2-2: Redirected large-download with Content-Length AND unknown-length both preserve final origin & scale unknown totals!
+      store.upsertPolicy({
+        clientId: client.id,
+        profileId: "work",
+        origin: "https://cdn-redirect.example.com",
+        readAllowed: true,
+        interactMode: "allow",
+      });
+      const makeRedirectDlTab = (opts?: { declareHeaderLength?: boolean; onClick?: () => void }) => {
+        const base = makeInteractTab({
+          pageUrl: "https://photos.example.com/wedding",
+          download: {
+            ...makeStreamingDownload("redirect-2mb.mp4", twoMb, {
+              declareLength: opts?.declareHeaderLength === true,
+            }).download,
+            isStreamingCdp: true,
+            sourceUrl: "https://cdn-redirect.example.com/media/redirect-2mb.mp4",
+          },
+        });
+        // Preserve header-stage origin in armDownloadCapture mock when Content-Length is declared.
+        const origArm = (base.interceptor as unknown as { armDownloadCapture: (t: number, m?: number) => unknown })
+          .armDownloadCapture;
+        (base.interceptor as unknown as { armDownloadCapture: (t: number, m?: number) => unknown }).armDownloadCapture =
+          (t: number, capBytes?: number) => {
+            if (opts?.declareHeaderLength && capBytes && twoMb > capBytes) {
+              return {
+                ready: Promise.resolve(),
+                promise: Promise.reject(
+                  new HansonError("VALIDATION_ERROR", "Captured download exceeds maximum allowed size", {
+                    reasonCode: "DOWNLOAD_TOO_LARGE",
+                    bytes: twoMb,
+                    maxBytes: capBytes,
+                    origin: "https://cdn-redirect.example.com",
+                  }),
+                ),
+                disarm: () => {},
+              };
+            }
+            return origArm(t, capBytes);
+          };
+        if (opts?.onClick) {
+          const fakeLoc = (base.page as unknown as { locator: () => { first: () => { elementHandle: () => Promise<{ click: () => Promise<void> }> } } }).locator;
+          (base.page as unknown as { locator: () => unknown }).locator = () => {
+            const loc = fakeLoc();
+            const origFirst = loc.first;
+            return {
+              ...loc,
+              first: () => {
+                const f = origFirst();
+                const origHandle = f.elementHandle;
+                return {
+                  ...f,
+                  elementHandle: async () => {
+                    const h = await origHandle();
+                    return {
+                      ...h,
+                      click: async () => {
+                        opts.onClick?.();
+                      },
+                    };
+                  },
+                };
+              },
+            };
+          };
+        }
+        return base;
+      };
+      // 7a. Unknown-length stream redirects to cdn-redirect -> scales approval ceiling to 4x autoLimit (4 MiB).
+      let redirApprovalId: string | undefined;
+      let redirMaxBytes: number | undefined;
+      try {
+        await executeInteraction({
+          tab: makeRedirectDlTab({ declareHeaderLength: false }),
+          policy,
+          store,
+          homeDir,
+          action: { type: "capture_download", selector: "#dl-redir" },
+        });
+        throw new Error("Expected APPROVAL_REQUIRED");
+      } catch (err) {
+        const he = err as HansonError;
+        expect(he.code).toBe("APPROVAL_REQUIRED");
+        expect(he.details?.reasonCode).toBe("LARGE_FILE_APPROVAL_REQUIRED");
+        expect(he.details?.origin).toBe("https://cdn-redirect.example.com");
+        redirApprovalId = he.details!.approvalId as string;
+        redirMaxBytes = he.details!.requestedMaxBytes as number;
+        expect(redirMaxBytes).toBe(4 * 1024 * 1024); // 4x 1 MiB threshold for unknownTotal!
+      }
+      store.decideApproval(redirApprovalId!, "approved");
+      // 7b. P1-1: Deferred redirect approval CANNOT bypass an Ask gate on the initiating page!
+      store.upsertPolicy({
+        clientId: client.id,
+        profileId: "work",
+        origin: "https://photos.example.com",
+        readAllowed: true,
+        interactMode: "approve",
+      });
+      let askClicks = 0;
+      await expect(
+        executeInteraction({
+          tab: makeRedirectDlTab({
+            declareHeaderLength: false,
+            onClick: () => {
+              askClicks += 1;
+            },
+          }),
+          policy,
+          store,
+          homeDir,
+          action: {
+            type: "capture_download",
+            selector: "#dl-redir",
+            maxBytes: redirMaxBytes,
+            approvalId: redirApprovalId,
+          },
+        }),
+      ).rejects.toMatchObject({ code: "APPROVAL_INVALID" });
+      expect(askClicks).toBe(0);
+
+      // Restore allow on photos -> deferred redirect approval now succeeds against cdn-redirect!
+      store.upsertPolicy({
+        clientId: client.id,
+        profileId: "work",
+        origin: "https://photos.example.com",
+        readAllowed: true,
+        interactMode: "allow",
+      });
+      const redirOk = await executeInteraction({
+        tab: makeRedirectDlTab({ declareHeaderLength: false }),
+        policy,
+        store,
+        homeDir,
+        action: {
+          type: "capture_download",
+          selector: "#dl-redir",
+          maxBytes: redirMaxBytes,
+          approvalId: redirApprovalId,
+        },
+      });
+      expect(redirOk.executed).toBe(true);
+      expect(redirOk.downloadReceipt?.bytes).toBe(twoMb);
+
+      // 7c. P2-1: Header-stage Content-Length rejection on redirected origin issues approval against redirect origin!
+      try {
+        await executeInteraction({
+          tab: makeRedirectDlTab({ declareHeaderLength: true }),
+          policy,
+          store,
+          homeDir,
+          action: { type: "capture_download", selector: "#dl-redir-hdr" },
+        });
+        throw new Error("Expected APPROVAL_REQUIRED");
+      } catch (err) {
+        const he = err as HansonError;
+        expect(he.code).toBe("APPROVAL_REQUIRED");
+        expect(he.details?.origin).toBe("https://cdn-redirect.example.com");
+        expect(he.details?.bytes).toBe(twoMb);
+      }
+
+      // 8. P1-5: cleanup_staged_file works cleanly under Ask policy, persists in SQLite write_approvals,
+      // and binds its approval hash strictly to the exact staged path!
+      const askCapA = makeStreamingDownload("ask-clean-a.bin", 64);
+      const askStagedA = await saveCapturedDownload({
+        homeDir,
+        profileId: "work",
+        clientId: client.id,
+        origin: "https://photos.example.com",
+        download: askCapA.download,
+        maxBytes: null,
+        diskReserveBytes: 0,
+      });
+      const askCapB = makeStreamingDownload("ask-clean-b.bin", 64);
+      const askStagedB = await saveCapturedDownload({
+        homeDir,
+        profileId: "work",
+        clientId: client.id,
+        origin: "https://photos.example.com",
+        download: askCapB.download,
+        maxBytes: null,
+        diskReserveBytes: 0,
+      });
+      store.upsertPolicy({
+        clientId: client.id,
+        profileId: "work",
+        origin: "https://drive.example.com",
+        readAllowed: true,
+        interactMode: "approve",
+      });
+      let cleanupApprovalId: string | undefined;
+      try {
+        await executeInteraction({
+          tab: uploadTab,
+          policy,
+          store,
+          homeDir,
+          action: {
+            type: "cleanup_staged_file",
+            selector: "",
+            stagingPath: askStagedA.stagingRelativePath,
+          },
+        });
+        throw new Error("Expected APPROVAL_REQUIRED");
+      } catch (err) {
+        const he = err as HansonError;
+        expect(he.code).toBe("APPROVAL_REQUIRED");
+        cleanupApprovalId = he.details!.approvalId as string;
+      }
+      store.decideApproval(cleanupApprovalId!, "approved");
+      // Cannot apply approval for A to file B!
+      await expect(
+        executeInteraction({
+          tab: uploadTab,
+          policy,
+          store,
+          homeDir,
+          action: {
+            type: "cleanup_staged_file",
+            selector: "",
+            stagingPath: askStagedB.stagingRelativePath,
+            approvalId: cleanupApprovalId,
+          },
+        }),
+      ).rejects.toMatchObject({ code: "APPROVAL_INVALID" });
+      // Exact file A succeeds with its approval!
+      const askCleaned = await executeInteraction({
+        tab: uploadTab,
+        policy,
+        store,
+        homeDir,
+        action: {
+          type: "cleanup_staged_file",
+          selector: "",
+          stagingPath: askStagedA.stagingRelativePath,
+          approvalId: cleanupApprovalId,
+        },
+      });
+      expect(askCleaned.executed).toBe(true);
+      expect(fs.existsSync(path.join(homeDir, "staging", askStagedA.stagingRelativePath))).toBe(false);
+      expect(fs.existsSync(path.join(homeDir, "staging", askStagedB.stagingRelativePath))).toBe(true);
+      store.upsertPolicy({
+        clientId: client.id,
+        profileId: "work",
+        origin: "https://drive.example.com",
+        readAllowed: true,
+        interactMode: "allow",
+      });
+
+      // 9. P1-7: cleanup_staged_file enforces live source-origin Files authorization (revoking source origin blocks cleanup!).
+      const snapRevoke = store.controls.read();
+      store.controls.save(snapRevoke.revision, {
+        ...snapRevoke.controls,
+        sites: {
+          ...snapRevoke.controls.sites,
+          "https://photos.example.com": { files: false },
+        },
+      });
+      await expect(
+        executeInteraction({
+          tab: uploadTab,
+          policy,
+          store,
+          homeDir,
+          action: {
+            type: "cleanup_staged_file",
+            selector: "",
+            stagingPath: toctouStaged.stagingRelativePath,
+          },
+        }),
+      ).rejects.toMatchObject({ code: "ORIGIN_NOT_ALLOWED" });
+      expect(fs.existsSync(toctouDiskPath)).toBe(true);
+
+      // 10. Round-3 regressions:
+      // 10a. Direct cross-origin link on Ask-mode initiating page MUST NOT execute with a CDN-only approval;
+      // requires dual-origin approval authorizing BOTH initiating origin and CDN origin.
+      const snapRestore = store.controls.read();
+      store.controls.save(snapRestore.revision, {
+        ...snapRestore.controls,
+        hub: {
+          ...snapRestore.controls.hub,
+          files: true,
+          maxStagingFileBytes: 1024 * 1024, // 1 MiB default
+        },
+        sites: {
+          "https://photos.example.com": { files: true, maxStagingFileBytes: 5 * 1024 * 1024 },
+          "https://cdn-redirect.example.com": { files: true, maxStagingFileBytes: 1024 * 1024 },
+        },
+      });
+      store.upsertPolicy({
+        clientId: client.id,
+        profileId: "work",
+        origin: "https://cdn-redirect.example.com",
+        readAllowed: true,
+        interactMode: "allow",
+      });
+      store.upsertPolicy({
+        clientId: client.id,
+        profileId: "work",
+        origin: "https://photos.example.com",
+        readAllowed: true,
+        interactMode: "approve",
+      });
+
+      let directClicks = 0;
+      const directCrossOriginTab = (() => {
+        const fakeMainFrame = { url: () => "https://photos.example.com/album" };
+        const fakeHandle = {
+          ownerFrame: async () => fakeMainFrame,
+          evaluate: async () => "https://cdn-redirect.example.com/direct-2mb.mp4",
+          isVisible: async () => true,
+          click: async () => {
+            directClicks += 1;
+          },
+          dispose: async () => {},
+        };
+        const fakePage = {
+          url: () => "https://photos.example.com/album",
+          mainFrame: () => fakeMainFrame,
+          isClosed: () => false,
+          locator: () => ({
+            count: async () => 1,
+            first: () => ({ waitFor: async () => {}, elementHandle: async () => fakeHandle }),
+          }),
+        };
+        const fakeInterceptor = {
+          ensureAttached: async () => {},
+          clearLastBlocked: () => {},
+          getLastBlocked: () => null,
+          getAllowedPopups: () => [],
+          armDownloadCapture: () => ({
+            ready: Promise.resolve(),
+            promise: Promise.resolve({
+              ...makeStreamingDownload("direct-2mb.mp4", twoMb).download,
+              url: () => "https://cdn-redirect.example.com/direct-2mb.mp4",
+              sourceFrameUrl: "https://photos.example.com/album",
+            }),
+            disarm: () => {},
+          }),
+        };
+        return {
+          clientId: client.id,
+          profileId: "work",
+          page: fakePage,
+          popups: [],
+          lastHandledDialog: null,
+          lastHttpStatus: 200,
+          interceptor: fakeInterceptor,
+        } as unknown as OwnedClientTab;
+      })();
+
+      // Create a CDN-only approval and prove it CANNOT bypass photos.example.com's Ask gate!
+      const cdnOnlyHash = policy.hashActionTarget(
+        "capture_download",
+        "#direct-cdn-btn",
+        `large_download:${twoMb}|`,
+      );
+      const cdnOnlyApproval = store.createApproval({
+        clientId: client.id,
+        profileId: "work",
+        origin: "https://cdn-redirect.example.com",
+        actionType: "capture_download",
+        targetSummary: "CDN-only approval",
+        targetHash: cdnOnlyHash,
+      });
+      store.decideApproval(cdnOnlyApproval.id, "approved");
+
+      await expect(
+        executeInteraction({
+          tab: directCrossOriginTab,
+          policy,
+          store,
+          homeDir,
+          action: {
+            type: "capture_download",
+            selector: "#direct-cdn-btn",
+            maxBytes: twoMb,
+            approvalId: cdnOnlyApproval.id,
+          },
+        }),
+      ).rejects.toMatchObject({ code: "APPROVAL_INVALID" });
+      expect(directClicks).toBe(0);
+
+      // Without approvalId -> requests dual-origin approval on photos.example.com, then retry succeeds!
+      let dualApprovalId: string | undefined;
+      try {
+        await executeInteraction({
+          tab: directCrossOriginTab,
+          policy,
+          store,
+          homeDir,
+          action: {
+            type: "capture_download",
+            selector: "#direct-cdn-btn",
+            maxBytes: twoMb,
+          },
+        });
+        throw new Error("Expected APPROVAL_REQUIRED");
+      } catch (err) {
+        const he = err as HansonError;
+        expect(he.code).toBe("APPROVAL_REQUIRED");
+        expect(he.details?.origin).toBe("https://photos.example.com");
+        dualApprovalId = he.details?.approvalId as string;
+      }
+      store.decideApproval(dualApprovalId!, "approved");
+      const dualResult = await executeInteraction({
+        tab: directCrossOriginTab,
+        policy,
+        store,
+        homeDir,
+        action: {
+          type: "capture_download",
+          selector: "#direct-cdn-btn",
+          maxBytes: twoMb,
+          approvalId: dualApprovalId,
+        },
+      });
+      expect(dualResult.executed).toBe(true);
+      expect(dualResult.downloadReceipt?.bytes).toBe(twoMb);
+      expect(directClicks).toBe(1);
+
+      // 10b. Differing thresholds: 5 MiB initiating (Allow), 1 MiB CDN, 2 MiB redirected download.
+      // Approval issued for CDN MUST be consumed on retry even though 2 MiB <= 5 MiB initiating threshold!
+      store.upsertPolicy({
+        clientId: client.id,
+        profileId: "work",
+        origin: "https://photos.example.com",
+        readAllowed: true,
+        interactMode: "allow",
+      });
+      const makeDifferingThresholdTab = () =>
+        makeInteractTab({
+          pageUrl: "https://photos.example.com/album",
+          download: {
+            ...makeStreamingDownload("diff-2mb.mp4", twoMb).download,
+            url: () => "https://cdn-redirect.example.com/diff-2mb.mp4",
+            sourceFrameUrl: "https://photos.example.com/album",
+          },
+        });
+      let diffApprovalId: string | undefined;
+      let diffRequestedMax: number | undefined;
+      try {
+        await executeInteraction({
+          tab: makeDifferingThresholdTab(),
+          policy,
+          store,
+          homeDir,
+          action: {
+            type: "capture_download",
+            selector: "#diff-threshold-btn",
+          },
+        });
+        throw new Error("Expected APPROVAL_REQUIRED");
+      } catch (err) {
+        const he = err as HansonError;
+        expect(he.code).toBe("APPROVAL_REQUIRED");
+        expect(he.details?.origin).toBe("https://cdn-redirect.example.com");
+        diffApprovalId = he.details?.approvalId as string;
+        diffRequestedMax = he.details?.requestedMaxBytes as number;
+      }
+      expect(diffRequestedMax).toBe(twoMb);
+      store.decideApproval(diffApprovalId!, "approved");
+      const diffResult = await executeInteraction({
+        tab: makeDifferingThresholdTab(),
+        policy,
+        store,
+        homeDir,
+        action: {
+          type: "capture_download",
+          selector: "#diff-threshold-btn",
+          maxBytes: diffRequestedMax,
+          approvalId: diffApprovalId,
+        },
+      });
+      expect(diffResult.executed).toBe(true);
+      expect(diffResult.downloadReceipt?.bytes).toBe(twoMb);
+
+      // 10c. Native progress unknown-length (totalBytes: null) exceeding maxBytes sets unknownTotal: true.
+      let progressListener: ((p: { receivedBytes: number; totalBytes: number | null; state: string }) => void) | null =
+        null;
+      const unknownNativeDownload: CapturedDownload = {
+        suggestedFilename: () => "unknown-stream.bin",
+        url: () => "https://photos.example.com/unknown-stream.bin",
+        expectedBytes: undefined,
+        isStreamingCdp: false,
+        subscribeProgress: (cb) => {
+          progressListener = cb;
+          setTimeout(() => {
+            progressListener?.({ receivedBytes: 2 * 1024 * 1024, totalBytes: null, state: "inProgress" });
+          }, 10);
+          return () => {
+            progressListener = null;
+          };
+        },
+        createReadStream: () => new Promise(() => {}),
+        cancel: async () => {},
+        delete: async () => {},
+      };
+      await expect(
+        saveCapturedDownload({
+          homeDir,
+          profileId: "work",
+          clientId: client.id,
+          origin: "https://photos.example.com",
+          download: unknownNativeDownload,
+          maxBytes: 1024 * 1024,
+          diskReserveBytes: 0,
+        }),
+      ).rejects.toMatchObject({
+        code: "VALIDATION_ERROR",
+        details: {
+          reasonCode: "DOWNLOAD_TOO_LARGE",
+          unknownTotal: true,
+        },
+      });
+
+      // 11. Round-4 regressions:
+      // 11a. Ask-mode oversized download WITHOUT initial maxBytes (both direct cross-origin link AND redirect)
+      // issues a consumable dual-origin approval on escalation, and retry succeeds cleanly!
+      store.upsertPolicy({
+        clientId: client.id,
+        profileId: "work",
+        origin: "https://photos.example.com",
+        readAllowed: true,
+        interactMode: "approve",
+      });
+      // Redirect path in Ask mode (no initial maxBytes):
+      const askRedirectTab = () =>
+        makeInteractTab({
+          pageUrl: "https://photos.example.com/album",
+          download: {
+            ...makeStreamingDownload("ask-redir-2mb.mp4", twoMb).download,
+            url: () => "https://cdn-redirect.example.com/ask-redir-2mb.mp4",
+            sourceFrameUrl: "https://photos.example.com/album",
+          },
+        });
+      let askClickApprovalId: string | undefined;
+      try {
+        await executeInteraction({
+          tab: askRedirectTab(),
+          policy,
+          store,
+          homeDir,
+          action: { type: "capture_download", selector: "#ask-redir-btn" },
+        });
+        throw new Error("Expected APPROVAL_REQUIRED for Ask-mode click");
+      } catch (err) {
+        const he = err as HansonError;
+        expect(he.code).toBe("APPROVAL_REQUIRED");
+        askClickApprovalId = he.details?.approvalId as string;
+      }
+      store.decideApproval(askClickApprovalId!, "approved");
+      let askEscApprovalId: string | undefined;
+      let askEscRequestedMax: number | undefined;
+      try {
+        await executeInteraction({
+          tab: askRedirectTab(),
+          policy,
+          store,
+          homeDir,
+          action: { type: "capture_download", selector: "#ask-redir-btn", approvalId: askClickApprovalId },
+        });
+        throw new Error("Expected LARGE_FILE_APPROVAL_REQUIRED on escalation");
+      } catch (err) {
+        const he = err as HansonError;
+        expect(he.code).toBe("APPROVAL_REQUIRED");
+        expect(he.details?.reasonCode).toBe("LARGE_FILE_APPROVAL_REQUIRED");
+        expect(he.details?.origin).toBe("https://photos.example.com");
+        expect(he.details?.sourceOrigin).toBe("https://cdn-redirect.example.com");
+        askEscApprovalId = he.details?.approvalId as string;
+        askEscRequestedMax = he.details?.requestedMaxBytes as number;
+      }
+      // Verify cloud sanitizer preserves BOTH canonical origins and stays <= 200 chars!
+      const rawEscRecord = store.getApproval(askEscApprovalId!)!;
+      const sanitizedEsc = buildCloudApprovalSummary("click", rawEscRecord.actionType, rawEscRecord.targetSummary);
+      expect(sanitizedEsc).toContain("from https://cdn-redirect.example.com via https://photos.example.com");
+      expect(sanitizedEsc.length).toBeLessThanOrEqual(200);
+      store.decideApproval(askEscApprovalId!, "approved");
+      const askEscResult = await executeInteraction({
+        tab: askRedirectTab(),
+        policy,
+        store,
+        homeDir,
+        action: {
+          type: "capture_download",
+          selector: "#ask-redir-btn",
+          maxBytes: askEscRequestedMax,
+          approvalId: askEscApprovalId,
+        },
+      });
+      expect(askEscResult.executed).toBe(true);
+      expect(askEscResult.downloadReceipt?.bytes).toBe(twoMb);
+
+      // 11b. Reverse threshold mismatch: 1 MiB initiating threshold -> 5 MiB (or unlimited null) CDN threshold
+      // with declared 2 MiB download MUST pass header-time check without inflated approval or error!
+      store.upsertPolicy({
+        clientId: client.id,
+        profileId: "work",
+        origin: "https://photos.example.com",
+        readAllowed: true,
+        interactMode: "allow",
+      });
+      const snapRevThresh = store.controls.read();
+      store.controls.save(snapRevThresh.revision, {
+        ...snapRevThresh.controls,
+        sites: {
+          "https://photos.example.com": { files: true, maxStagingFileBytes: 1024 * 1024 },
+          "https://cdn-redirect.example.com": { files: true, maxStagingFileBytes: 5 * 1024 * 1024 },
+        },
+      });
+      let resolvedCdnHeaderCap: number | null | undefined;
+      const revTab = makeInteractTab({
+        pageUrl: "https://photos.example.com/album",
+        download: {
+          ...makeStreamingDownload("rev-2mb.mp4", twoMb).download,
+          url: () => "https://cdn-redirect.example.com/rev-2mb.mp4",
+          sourceFrameUrl: "https://photos.example.com/album",
+        },
+      });
+      const origArm = revTab.interceptor.armDownloadCapture;
+      revTab.interceptor.armDownloadCapture = (t, cap, resolveCap) => {
+        resolvedCdnHeaderCap = resolveCap?.("https://cdn-redirect.example.com/rev-2mb.mp4");
+        return origArm(t, resolvedCdnHeaderCap ?? cap);
+      };
+      const revResult = await executeInteraction({
+        tab: revTab,
+        policy,
+        store,
+        homeDir,
+        action: { type: "capture_download", selector: "#rev-btn" },
+      });
+      expect(resolvedCdnHeaderCap).toBe(5 * 1024 * 1024);
+      expect(revResult.executed).toBe(true);
+      expect(revResult.downloadReceipt?.bytes).toBe(twoMb);
+
+      // 11c. Long-origin (>190 chars combined) Ask-mode redirect approval MUST work cleanly via fixed-length
+      // `dual:<initHash>:<srcHash>` binding (zero dependence on truncated targetSummary prose), and cloud
+      // sanitizer MUST NEVER fabricate a mid-hostname truncated origin!
+      const longInitOrigin =
+        "https://photos-gallery-portal-prod-01.workspace-alpha.region-west-02.example-organization-cloud.com";
+      const longCdnOrigin =
+        "https://media-storage-delivery-node-01.archive-beta.region-east-03.example-cdn-infrastructure.com";
+      store.upsertPolicy({
+        clientId: client.id,
+        profileId: "work",
+        origin: longInitOrigin,
+        readAllowed: true,
+        interactMode: "approve",
+      });
+      store.upsertPolicy({
+        clientId: client.id,
+        profileId: "work",
+        origin: longCdnOrigin,
+        readAllowed: true,
+        interactMode: "allow",
+      });
+      const snapLong = store.controls.read();
+      store.controls.save(snapLong.revision, {
+        ...snapLong.controls,
+        sites: {
+          ...snapLong.controls.sites,
+          [longInitOrigin]: { files: true, maxStagingFileBytes: 5 * 1024 * 1024 },
+          [longCdnOrigin]: { files: true, maxStagingFileBytes: 1024 * 1024 },
+        },
+      });
+      const longRedirTab = () =>
+        makeInteractTab({
+          pageUrl: `${longInitOrigin}/album`,
+          download: {
+            ...makeStreamingDownload("long-origin-2mb.mp4", twoMb).download,
+            url: () => `${longCdnOrigin}/long-origin-2mb.mp4`,
+            sourceFrameUrl: `${longInitOrigin}/album`,
+          },
+        });
+      let longClickApprovalId: string | undefined;
+      try {
+        await executeInteraction({
+          tab: longRedirTab(),
+          policy,
+          store,
+          homeDir,
+          action: { type: "capture_download", selector: "#long-redir-btn" },
+        });
+        throw new Error("Expected APPROVAL_REQUIRED");
+      } catch (err) {
+        longClickApprovalId = (err as HansonError).details?.approvalId as string;
+      }
+      store.decideApproval(longClickApprovalId!, "approved");
+      let longEscApprovalId: string | undefined;
+      let longEscMax: number | undefined;
+      try {
+        await executeInteraction({
+          tab: longRedirTab(),
+          policy,
+          store,
+          homeDir,
+          action: { type: "capture_download", selector: "#long-redir-btn", approvalId: longClickApprovalId },
+        });
+        throw new Error("Expected LARGE_FILE_APPROVAL_REQUIRED");
+      } catch (err) {
+        const he = err as HansonError;
+        expect(he.details?.reasonCode).toBe("LARGE_FILE_APPROVAL_REQUIRED");
+        longEscApprovalId = he.details?.approvalId as string;
+        longEscMax = he.details?.requestedMaxBytes as number;
+      }
+      const longRawRec = store.getApproval(longEscApprovalId!)!;
+      expect(longRawRec.targetSummary.length).toBe(240); // Truncated in SQLite, yet authorization STILL succeeds!
+      const longSanitized = buildCloudApprovalSummary("click", longRawRec.actionType, longRawRec.targetSummary);
+      expect(longSanitized).toBe("Large file download (2.0 MiB > 1.0 MiB auto-allow) on approved origin");
+      store.decideApproval(longEscApprovalId!, "approved");
+      const longResult = await executeInteraction({
+        tab: longRedirTab(),
+        policy,
+        store,
+        homeDir,
+        action: {
+          type: "capture_download",
+          selector: "#long-redir-btn",
+          maxBytes: longEscMax,
+          approvalId: longEscApprovalId,
+        },
+      });
+      expect(longResult.executed).toBe(true);
+      expect(longResult.downloadReceipt?.bytes).toBe(twoMb);
+    } finally {
+      store.close();
+    }
   });
 });

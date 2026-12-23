@@ -122,8 +122,8 @@ export function fileTransferSteps(params: {
   switch (params.stage) {
     case "page_cue":
       return [
-        "Keep large files on the node: use interact(type: 'capture_download', async: true), poll read_staged_file(downloadId) until completed, and upload via interact(type: 'upload_file', stagingPath) — never pull large binaries in base64 chunks.",
-        "After uploading, verify the destination page shows the uploaded file and expected size before reporting success.",
+        "Keep large files on the node: once Files is enabled, transfers up to 5 GiB run automatically and larger files trigger Portal Notification approval (no hard ceiling beyond local free disk reserve). Use interact(type: 'capture_download', async: true), poll read_staged_file(downloadId), and upload via interact(type: 'upload_file', stagingPath) — never pull large binaries in base64 chunks.",
+        "After uploading, verify the destination page shows the uploaded file and expected size, then call interact(type: 'cleanup_staged_file', stagingPath) on multi-file folder transfers to free local disk space.",
         fallback,
       ];
     case "capture_started":
@@ -150,6 +150,7 @@ export function fileTransferSteps(params: {
     case "upload_completed":
       return [
         "Call read_page (or interact(type: 'wait')) to verify the destination site shows upload completion and the expected file size before reporting success.",
+        "Once verified on the destination, call interact(type: 'cleanup_staged_file', stagingPath) during multi-file folder transfers to reclaim local disk space immediately.",
       ];
   }
 }
@@ -160,9 +161,16 @@ export function frictionSteps(code: string, reasonCode?: string | null): string[
       "Destination delivery outcome is unconfirmed. Do not retry automatically; inspect the destination first to avoid duplicate files.",
     ];
   }
+  if (reasonCode === "LARGE_FILE_APPROVAL_REQUIRED") {
+    return [
+      "This transfer exceeds the profile's auto-allow file size threshold (5 GiB default), so a one-time approval request has been sent to Portal Notifications.",
+      "Ask the operator to tap Approve in Portal Notifications, then retry the exact interact call with approvalId (and maxBytes set to requestedMaxBytes for downloads) — or ask the operator to raise/unlimit maxStagingFileBytes for this profile or site.",
+    ];
+  }
   if (reasonCode === "DOWNLOAD_TOO_LARGE" || reasonCode === "STAGING_FILE_TOO_LARGE") {
     return [
-      "The file exceeds this profile's configured local staging limit. Ask the operator to raise the node's local staging allowance or complete the transfer via Take Over.",
+      "The file exceeds the current auto-allow size threshold. Retry with an explicit maxBytes value to trigger a one-time Portal Notification approval, or ask the operator to raise/unlimit maxStagingFileBytes in advanced controls.",
+      "Do not try to transfer large binaries through base64 chunks over MCP/Relay.",
     ];
   }
   if (reasonCode === "INSUFFICIENT_DISK_SPACE") {

@@ -1,12 +1,13 @@
 import crypto from "node:crypto";
 import type { BrowserContext, Dialog, Page } from "playwright-core";
-import { HansonError, type IPolicyEvaluator } from "../contracts";
+import { HansonError, type IPolicyEvaluator, type IStateStore } from "../contracts";
 import {
   ContextPolicyCoordinator,
   PagePolicyInterceptor,
   type BlockedOriginTracker,
 } from "./interceptor";
 import { TabHumanActivityTracker } from "./human-activity";
+import { getPageTargetId } from "./launcher";
 
 export interface BlockingTabDescriptor {
   category: "another_client" | "extra_owned_tab" | "operator_tab_or_popup";
@@ -27,6 +28,7 @@ export interface HandledDialogSummary {
 
 export interface OwnedClientTab {
   tabId: string;
+  targetId?: string;
   profileId: string;
   clientId: string;
   page: Page;
@@ -51,6 +53,7 @@ export interface OwnedClientTab {
 export class ClientTabManager {
   private readonly policy: IPolicyEvaluator;
   private readonly blockedOrigins?: BlockedOriginTracker;
+  private readonly store?: IStateStore;
   private readonly tabsByKey = new Map<string, OwnedClientTab>();
   private readonly tabsById = new Map<string, OwnedClientTab>();
   private readonly ownerByPage = new Map<Page, { profileId: string; clientId: string }>();
@@ -58,9 +61,33 @@ export class ClientTabManager {
   private readonly coordinatorsByProfile = new Map<string, ContextPolicyCoordinator>();
   private readonly inFlightTabs = new Map<string, Promise<OwnedClientTab>>();
 
-  constructor(policy: IPolicyEvaluator, blockedOrigins?: BlockedOriginTracker) {
+  constructor(policy: IPolicyEvaluator, blockedOrigins?: BlockedOriginTracker, store?: IStateStore) {
     this.policy = policy;
     this.blockedOrigins = blockedOrigins;
+    this.store = store;
+  }
+
+  public getPageOwner(page: Page): { profileId: string; clientId: string } | null {
+    const direct = this.ownerByPage.get(page);
+    if (direct) return direct;
+    // Also recognize interceptor-managed popups owned by any active client tab so another
+    // client can never see or close an active client's popup as an unowned tab.
+    for (const tab of this.tabsById.values()) {
+      if (!tab.page.isClosed() && tab.interceptor.ownsPopupPage(page)) {
+        return { profileId: tab.profileId, clientId: tab.clientId };
+      }
+    }
+    return null;
+  }
+
+  /** Return true if the operator is actively interacting with ANY owned tab on `profileId`. */
+  public isAnyHumanActiveOnProfile(profileId: string): boolean {
+    for (const tab of this.tabsById.values()) {
+      if (tab.profileId === profileId && !tab.page.isClosed() && tab.humanActivity?.isHumanActive()) {
+        return true;
+      }
+    }
+    return false;
   }
 
   public localErrors(profileId: string) {
@@ -129,7 +156,7 @@ export class ClientTabManager {
 
   public ownedTabs(profileId: string, clientId: string): OwnedClientTab[] {
     return [...this.tabsById.values()].filter(tab =>
-      tab.profileId === profileId && tab.clientId === clientId && !tab.page.isClosed());
+      tab.profileId === profileId && tab.clientId === clientId && !tab.isPopup && !tab.page.isClosed());
   }
 
   public requireOwnedTab(profileId: string, clientId: string, tabId: string): OwnedClientTab {
@@ -144,6 +171,7 @@ export class ClientTabManager {
   public selectTab(tab: OwnedClientTab): void {
     this.assertTabOwnership(tab.page, tab.profileId, tab.clientId);
     this.tabsByKey.set(ClientTabManager.makeKey(tab.profileId, tab.clientId), tab);
+    this.store?.setActiveAgentTab?.(tab.profileId, tab.clientId, tab.tabId);
   }
 
   public async openTab(
@@ -166,6 +194,147 @@ export class ClientTabManager {
       throw new HansonError("BROWSER_UNAVAILABLE", "Tab could not be closed. Inspect live state before retrying.");
     }
     await tab.interceptor.detach().catch(() => {});
+    this.store?.deleteAgentTab?.(tab.tabId);
+  }
+
+  /**
+   * Re-adopt surviving persisted agent tabs (and popups) after a daemon restart or crash so
+   * active agent pages keep their ownership and CDP guards instead of being orphaned as operator tabs.
+   *
+   * Fail-closed guarantee: if ANY live page's CDP targetId lookup fails or re-attachment fails,
+   * returns `complete: false` and NEVER deletes unmatched persisted rows so transient CDP hiccups
+   * can never erase ownership or expose another client's tabs as unowned.
+   */
+  public async reconcilePersistedTabs(
+    profileId: string,
+    context: BrowserContext,
+    options?: { headless?: boolean; externalBrowser?: boolean },
+  ): Promise<{ adopted: number; complete: boolean }> {
+    const persisted = this.store?.listAgentTabs?.({ profileId }) ?? [];
+    if (persisted.length === 0) return { adopted: 0, complete: true };
+
+    const liveByTargetId = new Map<string, Page>();
+    let hadLookupFailure = false;
+    for (const page of context.pages()) {
+      if (page.isClosed()) continue;
+      const targetId = await getPageTargetId(page).catch(() => null);
+      if (targetId) {
+        liveByTargetId.set(targetId, page);
+      } else if (!page.isClosed()) {
+        hadLookupFailure = true;
+      }
+    }
+
+    const coordinator = this.getOrCreateCoordinator(
+      profileId,
+      context,
+      options?.externalBrowser === true,
+    );
+    await coordinator.ensureInstalled();
+
+    let adopted = 0;
+    let complete = !hadLookupFailure;
+    const staleTabIds: string[] = [];
+    // Process primary tabs before popup rows so restored popups can be re-linked onto their opener's interceptor.
+    const orderedPersisted = [...persisted].sort((a, b) => {
+      const aPop = a.tabId.startsWith("popup:") ? 1 : 0;
+      const bPop = b.tabId.startsWith("popup:") ? 1 : 0;
+      return aPop - bPop;
+    });
+    for (const row of orderedPersisted) {
+      const client = this.store?.getClient(row.clientId);
+      if (!client || client.revokedAt !== null) {
+        this.store?.deleteAgentTab?.(row.tabId);
+        continue;
+      }
+      const page = liveByTargetId.get(row.targetId);
+      if (!page || page.isClosed()) {
+        // Defer pruning unmatched persisted rows until reconciliation succeeds with zero failures.
+        staleTabIds.push(row.tabId);
+        continue;
+      }
+      if (this.ownerByPage.has(page) || this.tabsById.has(row.tabId)) {
+        continue;
+      }
+      const isPopupRow = row.tabId.startsWith("popup:");
+      const interceptor = this.createInterceptorForTab(profileId, row.clientId, page, context, coordinator);
+      try {
+        const ownedTab = await this.bindOwnedPage({
+          tabId: row.tabId,
+          targetId: row.targetId,
+          profileId,
+          clientId: row.clientId,
+          page,
+          interceptor,
+          headless: options?.headless,
+          persist: false,
+          isPopup: isPopupRow,
+        });
+        const key = ClientTabManager.makeKey(profileId, row.clientId);
+        if (!isPopupRow) {
+          if (row.isActive || !this.tabsByKey.has(key)) {
+            this.tabsByKey.set(key, ownedTab);
+          }
+        } else {
+          // Re-link restored popup onto the owner's primary tab so `getAllowedPopups()` and `popupIndex` rediscover it.
+          const ownerPrimary = this.tabsByKey.get(key);
+          if (ownerPrimary && !ownerPrimary.page.isClosed()) {
+            ownerPrimary.interceptor.adoptRestoredPopup(page);
+          }
+        }
+        adopted += 1;
+      } catch {
+        // Preserve persisted ownership on transient attach failure and mark reconciliation incomplete.
+        complete = false;
+      }
+    }
+    if (complete) {
+      for (const staleTabId of staleTabIds) {
+        this.store?.deleteAgentTab?.(staleTabId);
+      }
+    }
+    return { adopted, complete };
+  }
+
+  private createInterceptorForTab(
+    profileId: string,
+    clientId: string,
+    page: Page,
+    context: BrowserContext,
+    coordinator: ContextPolicyCoordinator,
+  ): PagePolicyInterceptor {
+    return new PagePolicyInterceptor({
+      profileId,
+      clientId,
+      page,
+      context,
+      policy: this.policy,
+      coordinator,
+      blockedOrigins: this.blockedOrigins,
+      onPopupRegistered: (popupTargetId) => {
+        // Fail closed if ownership persistence is configured and fails so no surviving popup
+        // can ever exist without a durable ownership record across disconnects.
+        this.store?.upsertAgentTab?.({
+          tabId: `popup:${popupTargetId}`,
+          profileId,
+          clientId,
+          targetId: popupTargetId,
+          isActive: false,
+        });
+      },
+      onPopupClosed: (popupTargetId, popupPage) => {
+        const browser = popupPage.context().browser();
+        const timer = setTimeout(() => {
+          if (browser?.isConnected() !== true) return;
+          try {
+            this.store?.deleteAgentTab?.(`popup:${popupTargetId}`);
+          } catch {
+            // Ignore if store closed during teardown.
+          }
+        }, 25);
+        timer.unref?.();
+      },
+    });
   }
 
   /** Browser privacy boundary: no foreign tab titles, URLs, IDs, owner IDs or timing. */
@@ -235,17 +404,47 @@ export class ClientTabManager {
     await coordinator.ensureInstalled();
 
     const { page, interceptor } = await coordinator.createOwnedPage(
-      (createdPage) =>
-        new PagePolicyInterceptor({
-          profileId,
-          clientId,
-          page: createdPage,
-          context,
-          policy: this.policy,
-          coordinator,
-          blockedOrigins: this.blockedOrigins,
-        })
+      (createdPage) => this.createInterceptorForTab(profileId, clientId, createdPage, context, coordinator),
     );
+
+    let targetId: string | undefined;
+    try {
+      targetId = await getPageTargetId(page);
+    } catch (error) {
+      if (this.store?.upsertAgentTab) {
+        await interceptor.closeAgentPages().catch(() => {});
+        throw error;
+      }
+    }
+    if (!targetId && this.store?.upsertAgentTab) {
+      await interceptor.closeAgentPages().catch(() => {});
+      throw new HansonError("BROWSER_UNAVAILABLE", "Could not resolve CDP target ID for new agent tab.");
+    }
+    return this.bindOwnedPage({
+      tabId: crypto.randomUUID().slice(0, 12),
+      targetId,
+      profileId,
+      clientId,
+      page,
+      interceptor,
+      headless: options?.headless,
+      persist: true,
+    });
+  }
+
+  private async bindOwnedPage(params: {
+    tabId: string;
+    targetId?: string;
+    profileId: string;
+    clientId: string;
+    page: Page;
+    interceptor: PagePolicyInterceptor;
+    headless?: boolean;
+    persist: boolean;
+    isPopup?: boolean;
+  }): Promise<OwnedClientTab> {
+    const { tabId, targetId, profileId, clientId, page, interceptor, headless, persist, isPopup } = params;
+    const key = ClientTabManager.makeKey(profileId, clientId);
 
     // Keep counts for the lifetime of this tab only. Never retain console text or request URLs.
     const errors = {consoleErrors:0, networkErrors:0};
@@ -254,13 +453,14 @@ export class ClientTabManager {
     page.on("requestfailed", () => { errors.networkErrors++; });
     page.on("response", response => { if (response.status() >= 400) errors.networkErrors++; });
     const ownedTab: OwnedClientTab = {
-      tabId: crypto.randomUUID().slice(0, 12),
+      tabId,
+      ...(targetId ? { targetId } : {}),
       errors,
       profileId,
       clientId,
       page,
       interceptor,
-      isPopup: false,
+      isPopup: isPopup === true,
       lastActivityMs: Date.now(),
       lastHttpStatus: null,
       pendingDialog: null,
@@ -299,15 +499,41 @@ export class ClientTabManager {
     try {
       await interceptor.ensureAttached();
     } catch (error) {
-      await interceptor.closeAgentPages().catch(() => {});
+      if (persist) {
+        // Newly created tab failed to attach guards — close it so no unguarded tab escapes.
+        await interceptor.closeAgentPages().catch(() => {});
+      } else {
+        // Re-adopting an existing surviving tab failed transiently — detach without destroying the tab.
+        await interceptor.detach().catch(() => {});
+      }
       this.tabsById.delete(ownedTab.tabId);
       this.ownerByPage.delete(page);
       throw error;
     }
 
+    if (persist && this.store?.upsertAgentTab) {
+      try {
+        if (!targetId) {
+          throw new HansonError("BROWSER_UNAVAILABLE", "Missing CDP target ID for new agent tab.");
+        }
+        this.store.upsertAgentTab({
+          tabId: ownedTab.tabId,
+          profileId,
+          clientId,
+          targetId,
+          isActive: !this.tabsByKey.has(key),
+        });
+      } catch (error) {
+        await interceptor.closeAgentPages().catch(() => {});
+        this.tabsById.delete(ownedTab.tabId);
+        this.ownerByPage.delete(page);
+        throw error;
+      }
+    }
+
     // On headed / attached browser tabs, arm lightweight zero-PII human activity detection
     // so co-browsing automatically yields to the operator and seamlessly auto-resumes on idle.
-    if (options?.headless !== true) {
+    if (headless !== true) {
       const tracker = new TabHumanActivityTracker();
       ownedTab.humanActivity = tracker;
       await tracker.attachToPage(page).catch(() => {});
@@ -337,9 +563,49 @@ export class ClientTabManager {
       }
       this.tabsById.delete(ownedTab.tabId);
       this.ownerByPage.delete(page);
+      // Playwright fires synthetic `page.close` events BEFORE flipping `browser.isConnected()` to false
+      // during CDP disconnect (`browser.close()` / daemon crash). Check on the next turn so genuine
+      // live tab closures prune SQLite while CDP disconnects preserve persisted `agent_tabs` rows!
+      const browser = page.context().browser();
+      const timer = setTimeout(() => {
+        if (browser?.isConnected() !== true) return;
+        try {
+          this.store?.deleteAgentTab?.(ownedTab.tabId);
+        } catch {
+          // Ignore if the SQLite store was already closed during daemon shutdown.
+        }
+      }, 25);
+      timer.unref?.();
     });
 
     return ownedTab;
+  }
+
+  /**
+   * Drop in-memory tab bindings after an unexpected browser/CDP disconnect WITHOUT deleting
+   * persisted SQLite `agent_tabs` rows so surviving tabs can be re-adopted on reconnect.
+   */
+  public async releaseProfileInMemory(profileId: string): Promise<void> {
+    const matching: OwnedClientTab[] = [];
+    for (const [tabId, tab] of this.tabsById.entries()) {
+      if (tab.profileId === profileId) {
+        matching.push(tab);
+        this.tabsById.delete(tabId);
+        this.tabsByKey.delete(ClientTabManager.makeKey(profileId, tab.clientId));
+        this.ownerByPage.delete(tab.page);
+      }
+    }
+    await Promise.all(
+      matching.map(async (tab) => {
+        await tab.humanActivity?.detachAll().catch(() => {});
+        await tab.interceptor.detach().catch(() => {});
+      }),
+    );
+    const coordinator = this.coordinatorsByProfile.get(profileId);
+    if (coordinator) {
+      this.coordinatorsByProfile.delete(profileId);
+      await coordinator.uninstall().catch(() => {});
+    }
   }
 
   /**
@@ -358,6 +624,12 @@ export class ClientTabManager {
     }
 
     await ClientTabManager.closeAndDetach(matching);
+    for (const tab of matching) {
+      // Only erase durable ownership when closure is confirmed; surviving pages stay persisted for recovery.
+      if (tab.page.isClosed()) {
+        this.store?.deleteAgentTab?.(tab.tabId);
+      }
+    }
 
     const coordinator = this.coordinatorsByProfile.get(profileId);
     if (coordinator) {
@@ -376,6 +648,12 @@ export class ClientTabManager {
     this.ownerByPage.clear();
 
     await ClientTabManager.closeAndDetach(tabs);
+    for (const tab of tabs) {
+      // Only erase durable ownership when closure is confirmed; surviving pages stay persisted for recovery.
+      if (tab.page.isClosed()) {
+        this.store?.deleteAgentTab?.(tab.tabId);
+      }
+    }
 
     const coordinators = Array.from(this.coordinatorsByProfile.values());
     this.coordinatorsByProfile.clear();

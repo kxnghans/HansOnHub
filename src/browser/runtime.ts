@@ -1,4 +1,4 @@
-import type { Page } from "playwright-core";
+import type { BrowserContext, Page } from "playwright-core";
 import {
   detectAndSurfaceActiveChallenge,
   detectAuthWallHeuristics,
@@ -82,6 +82,7 @@ import {
   type TakeoverStreamOptions,
 } from "./takeover-session";
 import { TakeoverTargets } from "./takeover-targets";
+import { TabHumanActivityTracker } from "./human-activity";
 import { ClientTabManager, type OwnedClientTab } from "./tab-manager";
 import {
   runtimeIsHeadlessBlock,
@@ -161,7 +162,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       new InteractionPacer({
         minIntervalMs: options.paceMinIntervalMs ?? resolvePaceMinIntervalMs(process.env),
       });
-    this.tabs = new ClientTabManager(this.policy, this.blockedOrigins);
+    this.tabs = new ClientTabManager(this.policy, this.blockedOrigins, this.store);
 
     this.keepAlive = new SessionKeepAlive({
       isProfileIdle: (profileId) => this.isProfileIdle(profileId),
@@ -178,11 +179,16 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       this.keepAlive.clearProfile(profileId);
       this.takeoverPages.delete(profileId);
       void this.takeoverSessions.stop(profileId);
-      void this.tabs.releaseProfile(profileId);
+      // Preserve SQLite `agent_tabs` rows on unexpected CDP disconnect so surviving tabs
+      // are re-adopted automatically on reconnect (explicit stopProfileBrowser deletes rows).
+      void this.tabs.releaseProfileInMemory(profileId);
     });
   }
 
   private readonly watchedChallengePages = new WeakSet<Page>();
+  private readonly reconciliationPromises = new WeakMap<BrowserContext, Promise<boolean>>();
+  private readonly reconciledCompleteContexts = new WeakSet<BrowserContext>();
+  private readonly unownedActivityTrackers = new WeakMap<Page, TabHumanActivityTracker>();
   private readonly pendingBreakerResets = new WeakMap<
     Page,
     Array<{ profileId: string; challengeOrigin: string; requestedOrigin?: string }>
@@ -556,6 +562,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       profileRestarts: this.profileRestarts,
       opQueues: this.opQueues,
       canonicalTabProfileId: (profileId) => this.canonicalTabProfileId(profileId),
+      isContextReconciled: (context) => this.reconciledCompleteContexts.has(context),
+      ensureContextReconciled: (profileId, handle) => this.ensureContextReconciled(profileId, handle),
       enqueueClientOp: (profileId, clientId, operation, options) => this.enqueueClientOp(profileId, clientId, operation, options),
       getDedicatedTakeoverPage: (profileId) => this.getDedicatedTakeoverPage(profileId),
       launchProfile: (profileId, options) => this.launchProfile(profileId, options),
@@ -1023,13 +1031,20 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   public async attachProfile(profileId: string): Promise<BrowserRuntimeState | null> {
     const safeId = assertSafeProfileId(profileId);
     const storedProfile = this.store?.getProfile(safeId);
+    let state: BrowserRuntimeState | null = null;
     if (storedProfile?.unmanaged) {
-      const attached = await this.tryAttachUnmanagedProfile(safeId, storedProfile);
-      if (attached || this.isExternalAttachOnlyProfile(storedProfile)) {
-        return attached;
+      state = await this.tryAttachUnmanagedProfile(safeId, storedProfile);
+      if (!state && !this.isExternalAttachOnlyProfile(storedProfile)) {
+        state = await this.launcher.attachProfile(safeId);
       }
+    } else {
+      state = await this.launcher.attachProfile(safeId);
     }
-    return this.launcher.attachProfile(safeId);
+    const handle = this.launcher.getAttachedHandle(safeId);
+    if (handle) {
+      await this.ensureContextReconciled(safeId, handle);
+    }
+    return state;
   }
 
   public localErrors(profileId:string) {
@@ -1418,6 +1433,11 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     // WebSocket handshake that could pop up Chrome's remote-debugging authorization prompt).
     if (runtimeStatus.running && !runtimeStatus.attached && !this.isExternalAttachOnlyProfile(storedProfile)) {
       await this.attachProfile(safeId);
+    } else if (runtimeStatus.attached) {
+      const existingHandle = this.launcher.getAttachedHandle(safeId);
+      if (existingHandle) {
+        await this.ensureContextReconciled(safeId, existingHandle);
+      }
     }
 
     const refreshed = await this.getProfileRuntimeStatus(safeId);
@@ -1663,6 +1683,51 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   }
 
   /**
+   * Single-flight persisted-tab reconciliation per attached BrowserContext so concurrent
+   * calls or early attaches (`sessionStatus`, `attachProfile`) can never race or skip re-adoption.
+   * Returns `true` only when reconciliation completed without any transient target lookup/attach failure;
+   * unowned tab listing & cleanup fail closed until `reconciledCompleteContexts` is established.
+   */
+  private ensureContextReconciled(profileId: string, handle: AttachedBrowserHandle): Promise<boolean> {
+    if (this.reconciledCompleteContexts.has(handle.context)) {
+      return Promise.resolve(true);
+    }
+    let pending = this.reconciliationPromises.get(handle.context);
+    if (!pending) {
+      const storedProfile = this.store?.getProfile(profileId);
+      pending = this.tabs
+        .reconcilePersistedTabs(profileId, handle.context, {
+          headless: handle.state.headless,
+          externalBrowser: this.isExternalAttachOnlyProfile(storedProfile),
+        })
+        .then((res) => {
+          // Remove any newly adopted owned pages from reattachedOrphanPages so restart/fallback
+          // blocker checks never misclassify restored client tabs or popups as disposable orphans.
+          if (handle.reattachedOrphanPages) {
+            for (const page of handle.context.pages()) {
+              if (this.tabs.getPageOwner(page) !== null) {
+                handle.reattachedOrphanPages.delete(page);
+              }
+            }
+          }
+          if (res.complete) {
+            this.reconciledCompleteContexts.add(handle.context);
+            return true;
+          }
+          // Allow the next call to retry reconciliation cleanly.
+          this.reconciliationPromises.delete(handle.context);
+          return false;
+        })
+        .catch(() => {
+          this.reconciliationPromises.delete(handle.context);
+          return false;
+        });
+      this.reconciliationPromises.set(handle.context, pending);
+    }
+    return pending;
+  }
+
+  /**
    * Ensure the profile's Chromium instance is attached via CDP, auto-reattaching
    * across daemon restarts when `.runtime.json` points to a live browser, and
    * honoring opt-in per-profile `autoLaunch` on authorized `navigate` calls.
@@ -1673,6 +1738,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   ): Promise<AttachedBrowserHandle> {
     const existing = this.launcher.getAttachedHandle(profileId);
     if (existing) {
+      await this.ensureContextReconciled(profileId, existing);
       return existing;
     }
 
@@ -1777,6 +1843,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         profileId,
       });
     }
+    await this.ensureContextReconciled(profileId, handle);
     return handle;
   }
 
@@ -1828,13 +1895,145 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     };
   }
 
+  private isInternalNonClosableUrl(rawUrl: string): boolean {
+    return /^(?:chrome|devtools|edge|brave|chrome-extension|vivaldi):/i.test(rawUrl.trim());
+  }
+
+  /**
+   * Closing an unowned tab is a destructive write action: require BOTH navigation read access AND
+   * effective write permission on that origin (blocks read-only clients, `write: false`, `interactMode: "deny"`,
+   * and Ask-only origins from silently closing operator tabs).
+   */
+  private canModifyUnownedOrigin(clientId: string, profileId: string, rawUrl: string): boolean {
+    if (!this.policy.evaluateNavigation(clientId, profileId, rawUrl).allowed) {
+      return false;
+    }
+    const writeDecision = this.policy.evaluateInteraction({
+      clientId,
+      profileId,
+      currentUrl: rawUrl,
+      actionType: "click",
+      targetHash: "unowned_tab_close",
+    });
+    return writeDecision.allowed;
+  }
+
+  private isAnyUnownedHumanActiveOnContext(context: BrowserContext): boolean {
+    for (const page of context.pages()) {
+      if (page.isClosed()) continue;
+      const tracker = this.unownedActivityTrackers.get(page);
+      if (tracker?.isHumanActive(page)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async isUnownedPageHumanActive(page: Page, headless: boolean): Promise<boolean> {
+    if (headless) {
+      return false;
+    }
+    let tracker = this.unownedActivityTrackers.get(page);
+    if (!tracker) {
+      // Store the tracker BEFORE awaiting CDP attach so concurrent callers share one instance
+      // and never overwrite or lose human-input signals recorded on the page.
+      tracker = new TabHumanActivityTracker();
+      this.unownedActivityTrackers.set(page, tracker);
+      if (typeof page.once === "function") {
+        page.once("close", () => {
+          if (this.unownedActivityTrackers.get(page) === tracker) {
+            this.unownedActivityTrackers.delete(page);
+          }
+          void tracker?.detachAll().catch(() => {});
+        });
+      }
+    }
+    if (!tracker.isAttachedToPage(page)) {
+      const attached = await tracker.attachToPage(page).catch(() => false);
+      if (!attached || !tracker.isAttachedToPage(page)) {
+        // Fail closed on headed browsers: if activity tracking cannot attach, assume operator may be active.
+        return true;
+      }
+    }
+    if (tracker.isHumanActive(page)) {
+      return true;
+    }
+    // Lightweight zero-PII DOM probe: fail closed (true) if probe throws on a headed page.
+    try {
+      return await page.evaluate(() => {
+        if (!document.hasFocus()) return false;
+        const ua = (navigator as Navigator & { userActivation?: { isActive?: boolean } }).userActivation;
+        if (ua?.isActive) return true;
+        const active = document.activeElement;
+        if (!active) return false;
+        const tag = active.tagName.toLowerCase();
+        return tag === "input" || tag === "textarea" || (active as HTMLElement).isContentEditable === true;
+      });
+    } catch {
+      return true;
+    }
+  }
+
+  private async collectUnownedTabs(
+    clientId: string,
+    profileId: string,
+    handle: AttachedBrowserHandle,
+  ): Promise<Array<{ tabId: string; origin: string | null; idle: boolean; page: Page }>> {
+    const profile = this.store?.getProfile(profileId);
+    if (profile?.isProtected || profile?.unmanaged) {
+      return [];
+    }
+    // Fail closed if persisted-tab reconciliation did not complete cleanly (another client's tabs may still be unadopted).
+    if (!this.reconciledCompleteContexts.has(handle.context)) {
+      return [];
+    }
+    const takeoverPage = this.takeoverPages.get(profileId) ?? null;
+    const result: Array<{ tabId: string; origin: string | null; idle: boolean; page: Page }> = [];
+    for (const page of handle.context.pages()) {
+      if (page.isClosed()) continue;
+      if (this.tabs.getPageOwner(page) !== null) continue;
+      if (takeoverPage && page === takeoverPage) continue;
+      const rawUrl = page.url();
+      if (this.isInternalNonClosableUrl(rawUrl)) continue;
+      const isBlank = rawUrl === "about:blank" || rawUrl === "";
+      // Never flag Chrome's single blank keep-alive tab as unowned clutter.
+      if (isBlank) continue;
+      if (!this.canModifyUnownedOrigin(clientId, profileId, rawUrl)) continue;
+      const origin = this.policy.normalizeOrigin(rawUrl);
+      if (!origin) continue;
+      const targetId = await getPageTargetId(page).catch(() => null);
+      if (!targetId) continue;
+      const activeNow = await this.isUnownedPageHumanActive(page, handle.state.headless);
+      result.push({
+        tabId: `unowned:${targetId}`,
+        origin,
+        idle: !activeNow,
+        page,
+      });
+    }
+    return result;
+  }
+
   public async listTabs(clientId: string, profileId: string) {
     const safeId = this.canonicalTabProfileId(profileId);
     return this.enqueueClientOp(safeId, clientId, async () => {
       this.assertTabLifecycleAllowed(clientId, safeId, false);
+      // Attach and strictly await single-flight persisted-tab reconciliation before listing.
+      let handle = this.launcher.getAttachedHandle(safeId);
+      if (!handle) {
+        await this.requireAttachedHandle(safeId, { allowAutoLaunch: false }).catch(() => null);
+        handle = this.launcher.getAttachedHandle(safeId);
+      } else {
+        await this.ensureContextReconciled(safeId, handle);
+      }
       const tabs = this.tabs.ownedTabs(safeId, clientId)
         .map(tab => this.describeOwnedTab(tab)).filter(tab => tab !== null);
-      return { tabs };
+      const unownedRaw = handle ? await this.collectUnownedTabs(clientId, safeId, handle) : [];
+      const unownedTabs = unownedRaw.map(({ tabId, origin, idle }) => ({ tabId, origin, idle }));
+      return {
+        tabs,
+        ...(unownedTabs.length > 0 ? { unownedTabs } : {}),
+      };
     });
   }
 
@@ -1883,10 +2082,167 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     }));
   }
 
-  public async closeTab(clientId: string, profileId: string, tabId: string) {
+  public async closeTab(
+    clientId: string,
+    profileId: string,
+    tabId: string,
+    options?: { confirmUnowned?: boolean },
+  ) {
     const safeId = this.canonicalTabProfileId(profileId);
     return this.enqueueClientOp(safeId, clientId, () => this.enqueueProfileWrite(safeId, async () => {
       this.assertTabLifecycleAllowed(clientId, safeId, true);
+
+      if (tabId.startsWith("unowned:")) {
+        const profile = this.store?.getProfile(safeId);
+        if (profile?.isProtected || profile?.unmanaged) {
+          throw new HansonError(
+            "TAB_OWNERSHIP_VIOLATION",
+            "Unowned tabs cannot be closed on protected or external browser profiles.",
+          );
+        }
+        if (options?.confirmUnowned !== true) {
+          throw new HansonError(
+            "VALIDATION_ERROR",
+            "This tab was not opened by your client. Ask the user in chat to confirm closing it, then retry manage_tabs(action: 'close', tabId, confirmUnowned: true).",
+            { reasonCode: "UNOWNED_TAB_CONFIRMATION_REQUIRED" },
+          );
+        }
+        // Never close an unowned tab while the human operator is actively interacting anywhere on this profile.
+        if (this.tabs.isAnyHumanActiveOnProfile(safeId)) {
+          throw new HansonError(
+            "HUMAN_ACTIVE",
+            "Operator is actively using the browser. Wait until they finish before closing unowned tabs.",
+            { reasonCode: "HUMAN_ACTIVE" },
+          );
+        }
+        const handle = await this.requireAttachedHandle(safeId, { allowAutoLaunch: false });
+        const reconciledOk = await this.ensureContextReconciled(safeId, handle);
+        if (!reconciledOk) {
+          throw new HansonError(
+            "BROWSER_UNAVAILABLE",
+            "Tab ownership reconciliation is incomplete; refusing to close unowned tabs.",
+          );
+        }
+        const unowned = await this.collectUnownedTabs(clientId, safeId, handle);
+        const match = unowned.find((entry) => entry.tabId === tabId);
+        if (!match || match.page.isClosed()) {
+          throw new HansonError(
+            "TAB_OWNERSHIP_VIOLATION",
+            "Requested unowned tab is unavailable or belongs to another client.",
+          );
+        }
+        if (!match.idle || (await this.isUnownedPageHumanActive(match.page, handle.state.headless))) {
+          throw new HansonError(
+            "HUMAN_ACTIVE",
+            "Operator is actively using this tab. Wait until it is idle before closing.",
+            { reasonCode: "HUMAN_ACTIVE" },
+          );
+        }
+        // On headed browsers, also verify the operator is not actively interacting in ANY other
+        // unowned tab on this profile (including origins hidden from this client's write scope).
+        if (!handle.state.headless) {
+          for (const otherPage of handle.context.pages()) {
+            if (
+              otherPage === match.page ||
+              otherPage.isClosed() ||
+              this.tabs.getPageOwner(otherPage) !== null
+            ) {
+              continue;
+            }
+            const otherUrl = otherPage.url();
+            if (this.isInternalNonClosableUrl(otherUrl) || otherUrl === "about:blank" || otherUrl === "") {
+              continue;
+            }
+            if (await this.isUnownedPageHumanActive(otherPage, false)) {
+              throw new HansonError(
+                "HUMAN_ACTIVE",
+                "Operator is actively using another tab on this profile. Wait until they finish before closing unowned tabs.",
+                { reasonCode: "HUMAN_ACTIVE" },
+              );
+            }
+          }
+        }
+        // Re-verify live authorization, ownership, profile protection, and human activity immediately
+        // before closing so an async navigation to a blocked origin or takeover can never be closed.
+        const verifyCanCloseUnownedNow = () => {
+          this.assertTabLifecycleAllowed(clientId, safeId, true);
+          const liveProfile = this.store?.getProfile(safeId);
+          if (liveProfile?.isProtected || liveProfile?.unmanaged) {
+            throw new HansonError(
+              "TAB_OWNERSHIP_VIOLATION",
+              "Unowned tabs cannot be closed on protected or external browser profiles.",
+            );
+          }
+          if (this.tabs.getPageOwner(match.page) !== null || this.takeoverPages.get(safeId) === match.page) {
+            throw new HansonError(
+              "TAB_OWNERSHIP_VIOLATION",
+              "Requested tab is no longer unowned.",
+            );
+          }
+          const targetTracker = this.unownedActivityTrackers.get(match.page);
+          if (
+            this.tabs.isAnyHumanActiveOnProfile(safeId) ||
+            this.isAnyUnownedHumanActiveOnContext(handle.context) ||
+            targetTracker?.isHumanActive(match.page) === true ||
+            (!handle.state.headless && (!targetTracker || !targetTracker.isAttachedToPage(match.page)))
+          ) {
+            throw new HansonError(
+              "HUMAN_ACTIVE",
+              "Operator is actively using the browser. Wait until they finish before closing unowned tabs.",
+              { reasonCode: "HUMAN_ACTIVE" },
+            );
+          }
+          const liveUrl = match.page.url();
+          if (
+            this.isInternalNonClosableUrl(liveUrl) ||
+            liveUrl === "about:blank" ||
+            liveUrl === "" ||
+            !this.policy.evaluateNavigation(clientId, safeId, liveUrl).allowed
+          ) {
+            throw new HansonError(
+              "ORIGIN_NOT_ALLOWED",
+              "Tab navigated to a disallowed or internal origin before closure.",
+            );
+          }
+          if (!this.canModifyUnownedOrigin(clientId, safeId, liveUrl)) {
+            throw new HansonError(
+              "FORBIDDEN",
+              "Closing an unowned tab requires effective write authorization on its origin.",
+            );
+          }
+        };
+        verifyCanCloseUnownedNow();
+        // Keep at least one blank page open so detached Chrome stays running and preserves sessions (Principle #7).
+        const openRegularPages = handle.context
+          .pages()
+          .filter((p) => !p.isClosed() && !this.isInternalNonClosableUrl(p.url()));
+        if (openRegularPages.length <= 1) {
+          let keepAlivePage: Page;
+          try {
+            keepAlivePage = await handle.context.newPage();
+          } catch {
+            throw new HansonError(
+              "BROWSER_UNAVAILABLE",
+              "Could not open a keep-alive blank tab before closing the last page.",
+            );
+          }
+          if (keepAlivePage.isClosed()) {
+            throw new HansonError(
+              "BROWSER_UNAVAILABLE",
+              "Keep-alive blank tab closed unexpectedly; refusing to terminate the last page.",
+            );
+          }
+        }
+        verifyCanCloseUnownedNow();
+        await match.page.close();
+        const active = this.tabs.getExistingTab(safeId, clientId);
+        return {
+          closed: true as const,
+          activeTabId: active ? this.describeOwnedTab(active)?.tabId ?? null : null,
+          unowned: true as const,
+        };
+      }
+
       const tab = this.tabs.requireOwnedTab(safeId, clientId, tabId);
       const selected = this.describeOwnedTab(tab);
       if (!selected) throw new HansonError("TAB_OWNERSHIP_VIOLATION", "Requested tab is not available to this client.");

@@ -10,10 +10,10 @@ import {
   type DownloadReceipt,
 } from "../contracts";
 
-/** Default local node per-file staging allowance (1 GiB). Bulk bytes stay on node disk, never on Relay. */
-export const DEFAULT_MAX_STAGING_FILE_BYTES = 1024 * 1024 * 1024;
-/** Hard upper bound for operator-configured per-file allowance (4 GiB). */
-export const MAX_CONFIGURABLE_STAGING_FILE_BYTES = 4 * 1024 * 1024 * 1024;
+/** Default local node auto-allow per-file threshold (5 GiB). Larger transfers trigger Portal approval; bulk bytes stay on node disk, never on Relay. */
+export const DEFAULT_MAX_STAGING_FILE_BYTES = 5 * 1024 * 1024 * 1024;
+/** Unlimited configurable ceiling (bounded strictly by physical disk space and `stagingDiskReserveBytes`). */
+export const MAX_CONFIGURABLE_STAGING_FILE_BYTES = Number.MAX_SAFE_INTEGER;
 /** Default free disk reserve required before and during large-file staging (2 GiB). */
 export const DEFAULT_STAGING_DISK_RESERVE_BYTES = 2 * 1024 * 1024 * 1024;
 /** Default staged file retention TTL (24 hours) before automatic pruning. */
@@ -79,7 +79,10 @@ export interface StagedFileProvenance {
   managed?: boolean;
 }
 
-function clampStagingLimit(raw: number | undefined, fallback: number): number {
+function clampStagingLimit(raw: number | null | undefined, fallback: number): number {
+  if (raw === null) {
+    return MAX_CONFIGURABLE_STAGING_FILE_BYTES;
+  }
   if (raw === undefined || !Number.isFinite(raw)) {
     return fallback;
   }
@@ -128,7 +131,15 @@ export function assertSufficientDiskSpace(
   }
   let freeBytes: number;
   try {
-    const stats = fs.statfsSync(targetDir);
+    // Walk up to the nearest existing ancestor so fresh profiles whose staging directory
+    // does not yet exist can still check physical free disk space without ENOENT.
+    let probeDir = path.resolve(targetDir);
+    while (!fs.existsSync(probeDir)) {
+      const parent = path.dirname(probeDir);
+      if (parent === probeDir) break;
+      probeDir = parent;
+    }
+    const stats = fs.statfsSync(probeDir);
     const availBlocks = Number(stats.bavail ?? stats.bfree ?? 0);
     const blockSize = Number(stats.bsize ?? 0);
     if (!Number.isFinite(availBlocks) || !Number.isFinite(blockSize) || blockSize <= 0) {
@@ -640,7 +651,7 @@ interface CaptureOptions {
   download: CapturedDownload;
   signal?: AbortSignal;
   stillAuthorized?: () => boolean;
-  maxBytes?: number;
+  maxBytes?: number | null;
   diskReserveBytes?: number;
   retentionMs?: number;
   onProgress?: (progress: DownloadProgressSnapshot) => void;
@@ -788,6 +799,7 @@ async function stageDownload(params: CaptureOptions): Promise<DownloadReceipt> {
               reasonCode: "DOWNLOAD_TOO_LARGE",
               bytes: Math.max(observedBytes, reportedTotal ?? 0),
               maxBytes,
+              ...(reportedTotal === null ? { unknownTotal: true } : {}),
             }),
           );
           return;
@@ -848,6 +860,7 @@ async function stageDownload(params: CaptureOptions): Promise<DownloadReceipt> {
             reasonCode: "DOWNLOAD_TOO_LARGE",
             bytes: nextBytes,
             maxBytes,
+            ...(declaredTotal === null ? { unknownTotal: true } : {}),
           });
         }
         // Check disk reserve BEFORE writing every chunk so unknown-length downloads can never
@@ -996,10 +1009,10 @@ export function readProfileStagedFileChunk(params: {
   stagingPath: string;
   clientId?: string;
   canReadOrigin?: (origin: string) => boolean;
-  resolveMaxFileBytesForOrigin?: (origin: string) => number;
+  resolveMaxFileBytesForOrigin?: (origin: string) => number | null;
   offsetBytes?: number;
   maxBytes?: number;
-  maxFileBytes?: number;
+  maxFileBytes?: number | null;
 }): StagedFileChunk {
   const { homeDir, profileId, stagingPath, clientId, canReadOrigin } = params;
   const normalizedInput = stagingPath.trim().replace(/\\/g, "/");
@@ -1022,7 +1035,7 @@ export function readProfileStagedFileChunk(params: {
     );
   }
   const baseName = path.basename(resolved.stagingRelativePath);
-  let effectiveMaxFileBytes = params.maxFileBytes ?? MAX_CONFIGURABLE_STAGING_FILE_BYTES;
+  let effectiveMaxFileBytes = clampStagingLimit(params.maxFileBytes, MAX_CONFIGURABLE_STAGING_FILE_BYTES);
   const manifestRes = readProvenanceManifestStrict(path.dirname(resolved.absolutePath));
   if (!manifestRes.ok) {
     throw new HansonError(
@@ -1056,10 +1069,13 @@ export function readProfileStagedFileChunk(params: {
         { reasonCode: "STAGING_ORIGIN_DENIED" }
       );
     }
-    // Use the capture origin's resolved allowance directly so site-specific larger allowances
+    // Use the capture origin's resolved allowance directly so site-specific larger/unlimited allowances
     // can legitimately override smaller profile defaults (per Global -> Device -> Profile -> Site inheritance).
     if (meta?.origin && params.resolveMaxFileBytesForOrigin) {
-      effectiveMaxFileBytes = params.resolveMaxFileBytesForOrigin(meta.origin);
+      effectiveMaxFileBytes = clampStagingLimit(
+        params.resolveMaxFileBytesForOrigin(meta.origin),
+        MAX_CONFIGURABLE_STAGING_FILE_BYTES,
+      );
     }
   }
 
@@ -1124,5 +1140,73 @@ export function readProfileStagedFileChunk(params: {
     hasMore,
     nextOffsetBytes: hasMore ? nextOffset : null,
     base64: buffer.toString("base64"),
+  };
+}
+
+/**
+ * Explicitly remove one managed staged capture owned by `(profileId, clientId)` after
+ * verified destination upload/delivery so multi-hundred-GB folder migrations stream cleanly
+ * on smaller local SSDs without waiting for the 24h TTL.
+ *
+ * Guarantees:
+ * - Never deletes manually staged operator files (`meta.managed !== true`).
+ * - Never deletes another client's or another profile's captures.
+ * - Never deletes symlinks, `.part` files, or `.hansonhub-provenance.json`.
+ */
+export function removeOwnedStagedFile(params: {
+  homeDir: string;
+  profileId: string;
+  clientId: string;
+  stagingPath: string;
+  canUseSourceOrigin?: (origin: string) => boolean;
+}): { removed: boolean; stagingRelativePath: string; freedBytes: number } {
+  const { homeDir, profileId, clientId, stagingPath, canUseSourceOrigin } = params;
+  const normalizedInput = stagingPath.trim().replace(/\\/g, "/");
+  const candidateRelative = normalizedInput.startsWith(`${profileId}/`)
+    ? normalizedInput
+    : `${profileId}/${normalizedInput}`;
+
+  const resolved = resolveStagedUploadFile(
+    homeDir,
+    candidateRelative,
+    MAX_CONFIGURABLE_STAGING_FILE_BYTES,
+    { profileId, clientId, canUseSourceOrigin },
+  );
+  const parentDir = path.dirname(resolved.absolutePath);
+  const baseName = path.basename(resolved.absolutePath);
+  const manifestRes = readProvenanceManifestStrict(parentDir);
+  if (!manifestRes.ok) {
+    throw new HansonError("FORBIDDEN", "Staged file provenance metadata is unreadable", {
+      reasonCode: "STAGING_PROVENANCE_INVALID",
+    });
+  }
+  const meta = Object.prototype.hasOwnProperty.call(manifestRes.entries, baseName)
+    ? manifestRes.entries[baseName]
+    : undefined;
+  if (!meta || meta.managed !== true || meta.clientId !== clientId) {
+    throw new HansonError(
+      "FORBIDDEN",
+      "Only managed captures owned by this client can be cleaned up via cleanup_staged_file",
+      { reasonCode: "STAGING_CLIENT_MISMATCH" },
+    );
+  }
+  if (fs.lstatSync(resolved.absolutePath).isSymbolicLink()) {
+    throw new HansonError("FORBIDDEN", "Symlinks cannot be deleted via cleanup_staged_file", {
+      reasonCode: "STAGING_PATH_ESCAPE",
+    });
+  }
+
+  fs.rmSync(resolved.absolutePath, { force: true });
+  delete manifestRes.entries[baseName];
+  try {
+    writeProvenanceManifest(parentDir, manifestRes.entries);
+  } catch {
+    // Non-fatal if manifest rewrite fails after unlink.
+  }
+
+  return {
+    removed: true,
+    stagingRelativePath: resolved.stagingRelativePath,
+    freedBytes: resolved.bytes,
   };
 }

@@ -89,7 +89,7 @@ export interface AttachedBrowserHandle {
   state: BrowserRuntimeState;
   startupPage?: Page;
   /** Pages already open inside a headless managed browser before daemon reattach (cannot be manual operator tabs). */
-  reattachedOrphanPages?: ReadonlySet<Page>;
+  reattachedOrphanPages?: Set<Page>;
 }
 
 /**

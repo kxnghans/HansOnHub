@@ -124,6 +124,16 @@ export interface AppendAuditParams {
  * Persistence contract implemented by src/core/store.ts over bun:sqlite.
  * Keeps browser session cookies out of SQLite; stores only local control metadata.
  */
+export interface AgentTabRecord {
+  tabId: string;
+  profileId: string;
+  clientId: string;
+  targetId: string;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface IStateStore {
   controls?: ControlStore;
   recovery?: Recovery;
@@ -243,6 +253,19 @@ export interface IStateStore {
     requestId: string,
     decision: "approved" | "denied"
   ): SettingChangeRequestRecord;
+
+  // Durable agent tab ownership across daemon restarts (Principle #7)
+  listAgentTabs?(filter?: { profileId?: string; clientId?: string }): AgentTabRecord[];
+  upsertAgentTab?(params: {
+    tabId: string;
+    profileId: string;
+    clientId: string;
+    targetId: string;
+    isActive?: boolean;
+  }): void;
+  setActiveAgentTab?(profileId: string, clientId: string, tabId: string): void;
+  deleteAgentTab?(tabId: string): void;
+  deleteAgentTabsForProfile?(profileId: string, clientId?: string): void;
 }
 
 /**
@@ -353,13 +376,21 @@ export interface IBrowserRuntime {
   ): Promise<Array<{ category: "another_client" | "extra_owned_tab" | "operator_tab_or_popup" }>>;
   listTabs?(clientId: string, profileId: string): Promise<{
     tabs: Array<{ tabId: string; origin: string; active: boolean }>;
+    unownedTabs?: Array<{ tabId: string; origin: string | null; idle: boolean }>;
   }>;
   openTab?(clientId: string, profileId: string, url: string): Promise<NavigateResult & { tabId: string }>;
   switchTab?(clientId: string, profileId: string, tabId: string): Promise<{
     tabId: string; origin: string; active: true;
   }>;
-  closeTab?(clientId: string, profileId: string, tabId: string): Promise<{
-    closed: true; activeTabId: string | null;
+  closeTab?(
+    clientId: string,
+    profileId: string,
+    tabId: string,
+    options?: { confirmUnowned?: boolean }
+  ): Promise<{
+    closed: true;
+    activeTabId: string | null;
+    unowned?: boolean;
   }>;
   /** Policy-guarded profile browser restart/visibility switch when the caller is the sole active holder. */
   restartProfileForClient?(

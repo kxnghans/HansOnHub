@@ -9,7 +9,8 @@ import { DEFAULT_MAX_STAGING_FILE_BYTES } from "./staging";
 
 export interface EffectiveFilePolicy {
   enabled: boolean;
-  maxFileBytes: number;
+  /** Auto-allow per-transfer byte threshold (defaults to 5 GiB; `null` = unlimited, bounded only by disk reserve). */
+  maxFileBytes: number | null;
   diskReserveBytes?: number;
   retentionMs?: number;
 }

@@ -53,7 +53,8 @@ export type InteractActionType =
   | "scroll"
   | "dialog"
   | "upload_file"
-  | "capture_download";
+  | "capture_download"
+  | "cleanup_staged_file";
 
 export type NetworkResourceType =
   | "document"
@@ -402,6 +403,11 @@ export interface InteractResult {
   dialogReceipt?: DialogReceipt;
   scrollReceipt?: ScrollReceipt;
   uploadReceipt?: UploadReceipt;
+  cleanupReceipt?: {
+    removed: boolean;
+    stagingRelativePath: string;
+    freedBytes: number;
+  };
   openPopups?: PopupTabSummary[];
 }
 

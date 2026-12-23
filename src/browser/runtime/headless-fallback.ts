@@ -1,4 +1,4 @@
-import type { Page } from "playwright-core";
+import type { BrowserContext, Page } from "playwright-core";
 import {
   HansonError,
   type BrowserRuntimeState,
@@ -13,7 +13,7 @@ import {
   describeBrowserInternalPage,
   restartBlockerHint,
 } from "../internal-page-hints";
-import type { ProfileBrowserLauncher } from "../launcher";
+import type { AttachedBrowserHandle, ProfileBrowserLauncher } from "../launcher";
 import type { SignInChallengeRegistry } from "../local-login";
 import type { ClientTabManager, OwnedClientTab } from "../tab-manager";
 import type { TakeoverSessionManager } from "../takeover-session";
@@ -27,6 +27,8 @@ export interface RuntimeHeadlessFallbackHost {
   profileRestarts: Map<string, Promise<void>>;
   opQueues: Map<string, Promise<unknown>>;
   canonicalTabProfileId(profileId: string): string;
+  isContextReconciled(context: BrowserContext): boolean;
+  ensureContextReconciled(profileId: string, handle: AttachedBrowserHandle): Promise<boolean>;
   enqueueClientOp<T>(profileId: string, clientId: string, operation: () => Promise<T>, options?: { allowPausedHeadedRecovery?: boolean }): Promise<T>;
   getDedicatedTakeoverPage(profileId: string): Page | undefined;
   launchProfile(profileId: string, options?: LaunchProfileOptions): Promise<BrowserRuntimeState>;
@@ -113,9 +115,26 @@ export async function runtimeRestartProfileForClient(
         }
       }
       if (handle) {
+        const reconciled = await host.ensureContextReconciled(safeId, handle);
+        if (!reconciled) {
+          throw new HansonError(
+            "TAB_OWNERSHIP_VIOLATION",
+            "Persisted tab ownership reconciliation is incomplete; refusing to restart this browser profile.",
+          );
+        }
+        if (host.tabs.hasOtherActiveClients(safeId, clientId)) {
+          const blockingTabs = await host.tabs.describeBlockingTabs(safeId, clientId, handle.context.pages(), handle.startupPage);
+          throw new HansonError(
+            "TAB_OWNERSHIP_VIOLATION",
+            "Another MCP client has an active tab open on this profile. Wait until it finishes before restarting.",
+            { blockingTabCount: blockingTabs.length, blockingTabs: JSON.stringify(blockingTabs) },
+          );
+        }
         const ownTab = host.tabs.getExistingTab(safeId, clientId);
         const livePages = handle.reattachedOrphanPages
-          ? handle.context.pages().filter((p) => !handle.reattachedOrphanPages!.has(p))
+          ? handle.context.pages().filter(
+              (p) => !handle.reattachedOrphanPages!.has(p) || host.tabs.getPageOwner(p) !== null,
+            )
           : handle.context.pages();
         const blockerType = restartBlockerHint(livePages, ownTab?.page, handle.startupPage);
         if (blockerType) {
@@ -410,16 +429,21 @@ export async function runtimeTryAutoHeadedFallback(
     if (host.resolveRunInBackgroundMode(profileId, storedProfile) !== "auto") {
       return null;
     }
+    if (!host.isContextReconciled(handle.context)) {
+      if (!(await host.ensureContextReconciled(profileId, handle))) {
+        return null;
+      }
+    }
     if (host.tabs.hasOtherActiveClients(profileId, clientId)) {
       return null;
     }
-    // Preserve manually opened operator tabs and any live popups owned outside this client's single main tab,
-    // while ignoring orphaned pre-restart tabs left inside a reattached headless browser.
+    // Preserve manually opened operator tabs and any live popups/extra tabs owned outside this client's single main tab,
+    // while ignoring unowned orphaned pre-restart tabs left inside a reattached headless browser.
     const ownTab = host.tabs.getExistingTab(profileId, clientId);
     if (!ownTab || handle.context.pages().some(page =>
       !page.isClosed() &&
       page !== ownTab.page &&
-      !handle.reattachedOrphanPages?.has(page) &&
+      (host.tabs.getPageOwner(page) !== null || !handle.reattachedOrphanPages?.has(page)) &&
       !(page === handle.startupPage && (page.url() === "about:blank" || page.url().startsWith("chrome://newtab")))
     )) return null;
     const ownQueueKey = `${profileId}:${clientId}`;

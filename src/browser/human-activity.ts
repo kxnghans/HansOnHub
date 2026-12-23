@@ -159,6 +159,8 @@ export class TabHumanActivityTracker {
   private readonly clock: () => number;
   private readonly attachedPages = new WeakSet<Page>();
   private readonly cdpSessions = new Map<Page, CDPSession>();
+  private readonly activeContextIdsByPage = new Map<Page, Set<number>>();
+  private readonly inFlightAttaches = new Map<Page, Promise<boolean>>();
   private readonly activeUntilByPage = new Map<Page, number>();
   private readonly defaultKey = Symbol("default");
 
@@ -176,16 +178,58 @@ export class TabHumanActivityTracker {
   }
 
   /**
-   * Attach isolated-world trusted-input listeners to a headed/attached Playwright `Page`.
-   * Safe to call on mock pages (no-op when CDP sessions are unavailable) and idempotent.
+   * Returns true only when this tracker has an active CDP session AND at least one live
+   * isolated-world execution context currently armed on `page`.
    */
-  public async attachToPage(page: Page): Promise<void> {
-    if (this.attachedPages.has(page) || page.isClosed()) {
-      return;
+  public isAttachedToPage(page: Page): boolean {
+    const contexts = this.activeContextIdsByPage.get(page);
+    return (
+      !page.isClosed() &&
+      this.attachedPages.has(page) &&
+      this.cdpSessions.has(page) &&
+      Boolean(contexts && contexts.size > 0)
+    );
+  }
+
+  /**
+   * Attach isolated-world trusted-input listeners to a headed/attached Playwright `Page`.
+   * Returns `true` only when CDP listeners are genuinely attached and armed on the page;
+   * returns `false` on mock pages without CDP or when attachment fails so fail-closed callers
+   * (such as headed unowned-tab cleanup) can treat unverified pages as active.
+   */
+  public async attachToPage(page: Page): Promise<boolean> {
+    if (page.isClosed()) {
+      return false;
+    }
+    if (this.isAttachedToPage(page)) {
+      return true;
+    }
+    const existingAttach = this.inFlightAttaches.get(page);
+    if (existingAttach) {
+      return existingAttach;
+    }
+    const attachPromise = this.attachToPageInternal(page).finally(() => {
+      if (this.inFlightAttaches.get(page) === attachPromise) {
+        this.inFlightAttaches.delete(page);
+      }
+    });
+    this.inFlightAttaches.set(page, attachPromise);
+    return attachPromise;
+  }
+
+  private async attachToPageInternal(page: Page): Promise<boolean> {
+    // If a prior session lost its isolated execution context (e.g. executionContextsCleared),
+    // tear down the stale session cleanly before re-attaching.
+    const staleSession = this.cdpSessions.get(page);
+    if (staleSession) {
+      this.attachedPages.delete(page);
+      this.cdpSessions.delete(page);
+      this.activeContextIdsByPage.delete(page);
+      await staleSession.detach().catch(() => {});
     }
     const ctx = typeof page.context === "function" ? page.context() : null;
     if (!ctx || typeof ctx.newCDPSession !== "function") {
-      return;
+      return false;
     }
     this.attachedPages.add(page);
 
@@ -200,6 +244,7 @@ export class TabHumanActivityTracker {
       this.cdpSessions.set(page, session);
 
       const isolatedContextIds = new Set<number>();
+      this.activeContextIdsByPage.set(page, isolatedContextIds);
 
       session.on("Runtime.executionContextCreated", (event) => {
         const ctxInfo = event.context as {
@@ -246,29 +291,32 @@ export class TabHumanActivityTracker {
       });
 
       // Immediately arm the currently loaded top-level frame in our isolated world.
-      const frameTree = await session.send("Page.getFrameTree").catch(() => null);
-      const mainFrameId = frameTree?.frameTree.frame.id;
-      if (mainFrameId) {
-        const created = await session
-          .send("Page.createIsolatedWorld", {
-            frameId: mainFrameId,
-            worldName,
-            grantUniveralAccess: false,
-          })
-          .catch(() => null);
-        if (created && typeof created.executionContextId === "number") {
-          isolatedContextIds.add(created.executionContextId);
-          await session
-            .send("Runtime.evaluate", {
-              contextId: created.executionContextId,
-              expression: source,
-              silent: true,
-            })
-            .catch(() => {});
-        }
+      const frameTree = await session.send("Page.getFrameTree");
+      const mainFrameId = frameTree?.frameTree?.frame?.id;
+      if (!mainFrameId) {
+        throw new Error("Main frame unavailable for human-activity isolated world");
+      }
+      const created = await session.send("Page.createIsolatedWorld", {
+        frameId: mainFrameId,
+        worldName,
+        grantUniveralAccess: false,
+      });
+      if (!created || typeof created.executionContextId !== "number") {
+        throw new Error("Failed to create human-activity isolated world");
+      }
+      isolatedContextIds.add(created.executionContextId);
+      const evalRes = await session.send("Runtime.evaluate", {
+        contextId: created.executionContextId,
+        expression: source,
+        silent: true,
+      });
+      if (evalRes && "exceptionDetails" in evalRes && evalRes.exceptionDetails) {
+        throw new Error("Human-activity listener evaluation failed with exceptionDetails");
       }
 
       page.once("close", () => {
+        this.attachedPages.delete(page);
+        this.activeContextIdsByPage.delete(page);
         this.activeUntilByPage.delete(page);
         const existing = this.cdpSessions.get(page);
         if (existing === session) {
@@ -276,14 +324,19 @@ export class TabHumanActivityTracker {
         }
         void session?.detach().catch(() => {});
       });
+      return this.isAttachedToPage(page);
     } catch {
-      this.attachedPages.delete(page);
+      if (!session || this.cdpSessions.get(page) === session || !this.cdpSessions.has(page)) {
+        this.attachedPages.delete(page);
+        this.activeContextIdsByPage.delete(page);
+      }
       if (session) {
         if (this.cdpSessions.get(page) === session) {
           this.cdpSessions.delete(page);
         }
         await session.detach().catch(() => {});
       }
+      return false;
     }
   }
 
@@ -291,8 +344,12 @@ export class TabHumanActivityTracker {
    * Detach all per-page CDP isolated-world sessions cleanly.
    */
   public async detachAll(): Promise<void> {
+    for (const trackedPage of this.cdpSessions.keys()) {
+      this.attachedPages.delete(trackedPage);
+    }
     const sessions = Array.from(this.cdpSessions.values());
     this.cdpSessions.clear();
+    this.activeContextIdsByPage.clear();
     this.activeUntilByPage.clear();
     this.defaultActiveUntilMs = 0;
     await Promise.all(sessions.map((s) => s.detach().catch(() => {})));

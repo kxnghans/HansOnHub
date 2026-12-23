@@ -129,6 +129,7 @@ function normalizeInteractType(
     | "dialog"
     | "upload_file"
     | "capture_download"
+    | "cleanup_staged_file"
 ): InteractActionType {
   // Support "type" as an ergonomic alias for contract action "fill".
   return rawType === "type" ? "fill" : rawType;
@@ -543,7 +544,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           stagingEnabled: boolean;
           fileTransfer: {
             enabled: boolean;
-            maxFileBytes: number;
+            maxFileBytes: number | null;
             asyncCaptureRecommended: true;
             chunkReadMaxBytes: number;
             destinationsConfigured: boolean;
@@ -999,11 +1000,18 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       try {
         assertProfileVisible(args.profileId, false);
 
-        if (normalizedType === "upload_file" || normalizedType === "capture_download") {
+        if (
+          normalizedType === "upload_file" ||
+          normalizedType === "capture_download" ||
+          normalizedType === "cleanup_staged_file"
+        ) {
           const { profile } = assertProfileVisible(args.profileId, true);
           if (!resolveEffectiveFileTransfer(profile).enabled) throw disabled("File staging");
         }
-        if (args.ref && (args.selector || ["wait","scroll","dialog"].includes(normalizedType))) {
+        if (
+          args.ref &&
+          (args.selector || ["wait", "scroll", "dialog", "cleanup_staged_file"].includes(normalizedType))
+        ) {
           throw new HansonError("VALIDATION_ERROR","Use a ref instead of a selector for a targeted action.");
         }
         const selector = args.ref ?? args.selector?.trim() ?? "";
@@ -1011,6 +1019,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           normalizedType !== "wait" &&
           normalizedType !== "scroll" &&
           normalizedType !== "dialog" &&
+          normalizedType !== "cleanup_staged_file" &&
           selector.length === 0
         ) {
           throw new HansonError(
@@ -1584,7 +1593,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     {
       title: "Read Staged File",
       description:
-        "Poll downloadId, list newest-first files in a profile's sandboxed staging directory (optional limit/offset), or read a bounded base64 chunk (up to 160 KiB raw per call). Large files up to the profile's maxFileBytes (default 1 GiB) stay on node disk — pass stagingPath directly to interact(type='upload_file') instead of reading byte chunks.",
+        "Poll downloadId, list newest-first files in a profile's sandboxed staging directory (optional limit/offset), or read a bounded base64 chunk (up to 160 KiB raw per call). Large files up to the profile's maxFileBytes (default 5 GiB auto-allow; larger files request Portal approval) stay on node disk — pass stagingPath directly to interact(type='upload_file') instead of reading byte chunks.",
       inputSchema: {
         profileId: SafeIdentifierSchema,
         downloadId: z.uuid().optional(),
@@ -1634,9 +1643,16 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
               : dl.status === "failed"
                 ? frictionSteps("VALIDATION_ERROR", dl.reasonCode)
                 : undefined;
+          if (dl.status === "failed" && dl.reasonCode === "LARGE_FILE_APPROVAL_REQUIRED" && dl.approvalId) {
+            notifyApprovalCreated(dl.approvalId);
+            onPendingRequestCreated?.();
+          }
           return jsonTextResult({
             downloadId: args.downloadId,
             ...dl,
+            ...(dl.status === "failed" && dl.approvalId
+              ? { portalUrl: portalUrl("approval", dl.approvalId) }
+              : {}),
             ...(nextSteps ? { recommended_next_steps: nextSteps } : {}),
           });
         }
@@ -1771,14 +1787,15 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     catalog.set("manage_tabs", server.registerTool(
       "manage_tabs",
       {
-        title: "Manage Owned Browser Tabs",
+        title: "Manage Browser Tabs",
         description:
-          "List, open, switch, or close this client's own tabs within one approved profile. List first; use an opaque tabId from this tool. Opening uses the same navigation policy. Operator and other-client tabs are never returned or reclaimed.",
+          "List, open, switch, or close this client's tabs within one approved profile (owned tabs persist across daemon restarts). On unprotected managed profiles, list may also surface idle unownedTabs (e.g. leftover tabs); ask the user in chat to confirm before closing an unowned tab with confirmUnowned=true. Other active MCP clients' tabs and Protected/external browser operator tabs are never returned or touched.",
         inputSchema: {
           profileId: SafeIdentifierSchema,
           action: z.enum(["list", "open", "switch", "close"]),
           url: z.string().trim().url().max(2048).optional(),
           tabId: z.string().trim().min(1).max(128).optional(),
+          confirmUnowned: z.boolean().optional(),
         },
       },
       async (args) => {
@@ -1790,9 +1807,27 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           }
           let result: unknown;
           switch (args.action) {
-            case "list":
-              result = await browser.listTabs!(clientId, profile.id);
+            case "list": {
+              const listed = await browser.listTabs!(clientId, profile.id);
+              const idleUnownedCount = listed.unownedTabs?.filter((t) => t.idle).length ?? 0;
+              const activeUnownedCount = (listed.unownedTabs?.length ?? 0) - idleUnownedCount;
+              const nextSteps: string[] = [];
+              if (idleUnownedCount > 0) {
+                nextSteps.push(
+                  `Found ${idleUnownedCount} idle unowned tab${idleUnownedCount === 1 ? "" : "s"} on this profile (not owned by another active client). Confirm with the user in chat before calling manage_tabs(action: 'close', tabId: 'unowned:...', confirmUnowned: true).`,
+                );
+              }
+              if (activeUnownedCount > 0) {
+                nextSteps.push(
+                  `${activeUnownedCount} unowned tab${activeUnownedCount === 1 ? " is" : "s are"} currently active (in use by the operator); do not close active tabs.`,
+                );
+              }
+              result = {
+                ...listed,
+                ...(nextSteps.length > 0 ? { recommended_next_steps: nextSteps } : {}),
+              };
               break;
+            }
             case "open": {
               const decision = policy.evaluateNavigation(clientId, profile.id, args.url!);
               if (!decision.allowed) {
@@ -1805,13 +1840,15 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
               result = await browser.switchTab!(clientId, profile.id, args.tabId!);
               break;
             case "close":
-              result = await browser.closeTab!(clientId, profile.id, args.tabId!);
+              result = await browser.closeTab!(clientId, profile.id, args.tabId!, {
+                confirmUnowned: args.confirmUnowned,
+              });
               break;
           }
           assertProfileVisible(profile.id, true);
           store.appendAudit({
             clientId, profileId: profile.id, action: "mcp.manage_tabs", origin: null,
-            decision: "allow", reasonCode: args.action.toUpperCase(),
+            decision: "allow", reasonCode: args.action === "close" && args.tabId?.startsWith("unowned:") ? "CLOSE_UNOWNED" : args.action.toUpperCase(),
           });
           return jsonTextResult(result);
         } catch (err) {
@@ -2356,7 +2393,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         ? z.toJSONSchema(schema as z.core.$ZodType, { io: "input", unrepresentable: "any" })
         : {};
       if (!files && name==="interact" && inputSchema.properties) {
-        inputSchema.properties.type={type:"string",enum:InteractToolInputShape.type.options.filter(t=>t!=="upload_file" && t!=="capture_download")};
+        inputSchema.properties.type={type:"string",enum:InteractToolInputShape.type.options.filter(t=>t!=="upload_file" && t!=="capture_download" && t!=="cleanup_staged_file")};
         for (const key of ["async","destination","stagingPath","stagingPaths","maxBytes"]) delete inputSchema.properties[key];
       }
       return [{name,title:tool.title,description:!files && name==="interact" ? INTERACT_GUIDANCE : tool.description,

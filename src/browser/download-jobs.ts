@@ -20,7 +20,16 @@ export type CaptureStatus =
       elapsedMs: number;
     }
   | { status: "completed"; downloadReceipt: DownloadReceipt }
-  | { status: "failed"; reasonCode: string; origin?: string; retry?: false };
+  | {
+      status: "failed";
+      reasonCode: string;
+      origin?: string;
+      retry?: false;
+      approvalId?: string;
+      bytes?: number;
+      maxBytes?: number;
+      requestedMaxBytes?: number;
+    };
 
 export interface DownloadJobOptions {
   /** Maximum idle gap with zero new bytes during capture phase before aborting a stalled transfer. Defaults to 60s. */
@@ -38,13 +47,17 @@ export interface DownloadJobContext {
 export const DEFAULT_DOWNLOAD_STALL_TIMEOUT_MS = 60_000;
 export const DEFAULT_DOWNLOAD_MAX_DURATION_MS = 20 * 60_000;
 
-export function resolveAdaptiveMaxDurationMs(expectedOrMaxBytes?: number): number {
+export function resolveAdaptiveMaxDurationMs(expectedOrMaxBytes?: number | null): number {
+  if (expectedOrMaxBytes === null) {
+    // Unlimited operator cap: allow long multi-100-GiB streams (up to 6h) while the 60s stall timer catches dead streams.
+    return 6 * 60 * 60_000;
+  }
   if (!expectedOrMaxBytes || !Number.isFinite(expectedOrMaxBytes) || expectedOrMaxBytes <= 0) {
     return DEFAULT_DOWNLOAD_MAX_DURATION_MS;
   }
-  // Allow at least 2 minutes and scale conservatively up to 30 minutes for multi-GiB files.
+  // Allow at least 20 minutes and scale conservatively up to 6 hours for multi-100-GiB files.
   const scaledMs = Math.ceil(expectedOrMaxBytes / (1024 * 1024)) * 1_500;
-  return Math.max(120_000, Math.min(30 * 60_000, Math.max(DEFAULT_DOWNLOAD_MAX_DURATION_MS, scaledMs)));
+  return Math.max(120_000, Math.min(6 * 60 * 60_000, Math.max(DEFAULT_DOWNLOAD_MAX_DURATION_MS, scaledMs)));
 }
 
 export interface AdaptiveWatchdog {
@@ -311,6 +324,12 @@ export function startDownloadJob(
         status: "failed",
         reasonCode,
         ...(typeof detail?.origin === "string" ? { origin: detail.origin } : {}),
+        ...(typeof detail?.approvalId === "string" ? { approvalId: detail.approvalId } : {}),
+        ...(typeof detail?.bytes === "number" ? { bytes: detail.bytes } : {}),
+        ...(typeof detail?.maxBytes === "number" ? { maxBytes: detail.maxBytes } : {}),
+        ...(typeof detail?.requestedMaxBytes === "number"
+          ? { requestedMaxBytes: detail.requestedMaxBytes }
+          : {}),
       };
     })
     .finally(() => {

@@ -438,6 +438,7 @@ export const InteractActionTypeSchema = z.enum([
   "dialog",
   "upload_file",
   "capture_download",
+  "cleanup_staged_file",
 ]);
 
 export const OriginInputSchema = z.string().trim().min(1).transform((raw, ctx) => {
@@ -681,6 +682,7 @@ export const InteractToolInputShape = {
     "dialog",
     "upload_file",
     "capture_download",
+    "cleanup_staged_file",
   ]),
   ref: z.string().regex(/^@e[0-9]+$/).optional(),
   selector: z.string().trim().max(512).optional(),
@@ -692,7 +694,7 @@ export const InteractToolInputShape = {
   dialogAction: z.enum(["accept", "dismiss"]).optional(),
   stagingPath: z.string().trim().min(1).max(512).optional(),
   stagingPaths: z.array(z.string().trim().min(1).max(512)).min(1).max(20).optional(),
-  maxBytes: z.number().int().min(1).max(4 * 1024 * 1024 * 1024).optional(),
+  maxBytes: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
   popupIndex: z.number().int().min(0).max(16).optional(),
   direction: z.enum(["down", "up", "top", "bottom"]).optional(),
   deltaY: z.number().int().min(-20_000).max(20_000).optional(),
