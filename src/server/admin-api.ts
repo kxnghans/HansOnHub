@@ -48,6 +48,7 @@ import {
   UpsertPolicyCascadeRuleInputSchema,
   buildOnboardingConfig,
   createDisabledRelayStatus,
+  formatLoopbackUrl,
   getCompanionPresetById,
   getProfileDir,
   getProfilesRootDir,
@@ -69,7 +70,6 @@ import {
   buildClearedAdminSessionCookie,
   constantTimeTokenEquals,
   errorResponse,
-  formatLoopbackBaseUrl,
   isAllowedExactOriginHeader,
   isAllowedLoopbackHostHeader,
   isAllowedSecFetchSiteHeader,
@@ -325,7 +325,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         const expectedHost = request.headers.get("host")?.trim();
         const expectedOrigin = expectedHost
           ? `http://${expectedHost}`
-          : formatLoopbackBaseUrl(getHost(), getPort());
+          : formatLoopbackUrl(getHost(), getPort());
         const headerToken = request.headers.get(ADMIN_TOKEN_HEADER)?.trim() ?? "";
         const hasValidHeaderToken =
           headerToken.length > 0 && constantTimeTokenEquals(headerToken, getAdminToken());

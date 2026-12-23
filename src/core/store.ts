@@ -525,14 +525,4 @@ export class SqliteStateStore implements IStateStore {
   public deleteAgentTab(tabId: string): void {
     this.db.query("DELETE FROM agent_tabs WHERE tab_id = ?").run(tabId);
   }
-
-  public deleteAgentTabsForProfile(profileId: string, clientId?: string): void {
-    if (clientId) {
-      this.db
-        .query("DELETE FROM agent_tabs WHERE profile_id = ? AND client_id = ?")
-        .run(profileId, clientId);
-      return;
-    }
-    this.db.query("DELETE FROM agent_tabs WHERE profile_id = ?").run(profileId);
-  }
 }

@@ -167,9 +167,9 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
         nodeId: "dev-box-1",
         relaySecret,
       },
-      pingIntervalMs: 120,
-      reconnectBaseMs: 30,
-      reconnectMaxMs: 120,
+      pingIntervalMs: 100,
+      reconnectBaseMs: 10,
+      reconnectMaxMs: 30,
       onStatusChange: (status) => {
         statusHistory.push(status);
       },
@@ -291,8 +291,8 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
         relaySecret,
       },
       pingIntervalMs: 500,
-      reconnectBaseMs: 25,
-      reconnectMaxMs: 100,
+      reconnectBaseMs: 10,
+      reconnectMaxMs: 30,
       dispatchLocalMcp: async () => {
         throw new Error(`Boom leaking ${relaySecret} and Bearer hsn_secret_token_xyz`);
       },
@@ -332,7 +332,7 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
     expect(client.getStatus().state).toBe("disconnected");
     expect(JSON.stringify(client.getStatus())).not.toContain(relaySecret);
 
-    await Bun.sleep(150);
+    await Bun.sleep(60);
     expect(harness.upgradeSecrets.length).toBe(connectionsBeforeStop);
   });
 
@@ -352,8 +352,8 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
         relaySecret,
       },
       pingIntervalMs: 100,
-      reconnectBaseMs: 25,
-      reconnectMaxMs: 60,
+      reconnectBaseMs: 10,
+      reconnectMaxMs: 25,
       onStatusChange: (status) => {
         statusHistory.push(status);
       },
@@ -622,7 +622,99 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
     expect(seen).toEqual(["a", "b"]);
     client.stop();
     gates.shift()?.();
-    await Bun.sleep(30);
+    await Bun.sleep(20);
     expect(seen).toEqual(["a", "b"]);
+  });
+
+  test("rejects expired takeover_request frames before dispatch with TAKEOVER_EXPIRED (HH-55)", async () => {
+    const relaySecret = "takeover-fence-secret-123456";
+    const harness = startMockRelayServer(relaySecret);
+    activeServers.push(harness.server);
+
+    let dispatched = 0;
+    const isFreshHolder: { fn: (() => boolean) | null } = { fn: null };
+    const replies: Array<{ id: string; status: number; ok: boolean; data?: unknown; error?: { code: string } }> = [];
+
+    const client = new NodeRelayClient({
+      config: { nodeId: "fence-node", relayUrl: harness.origin, relaySecret },
+      dispatchLocalMcp: async () => new Response("ok"),
+      dispatchTakeover: async (_frame, meta) => {
+        dispatched += 1;
+        isFreshHolder.fn = meta?.isConnectionFresh ?? null;
+        return { status: 200, ok: true, data: { ok: true } };
+      },
+    });
+    activeClients.push(client);
+    client.start();
+    await waitUntil(() => client.getStatus().state === "connected");
+
+    const ws = harness.getActiveSocket()!;
+    const origMessage = harness.server.reload;
+    void origMessage;
+
+    const replyPromise = new Promise<void>((resolve) => {
+      const serverWithListener = Bun.serve<MockRelaySocketData>({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(req, s) {
+          if (s.upgrade(req, { data: { nodeId: "fence-node-2" } })) return undefined;
+          return new Response("no", { status: 400 });
+        },
+        websocket: {
+          open(sock) {
+            // Send an already-expired frame first, then a fresh frame.
+            sock.send(JSON.stringify({
+              type: "takeover_request",
+              id: "expired-1",
+              deadlineMs: Date.now() - 500,
+              connGen: 1,
+              profileId: "work",
+              action: "input",
+              payload: { type: "type", text: "stale" },
+            }));
+            sock.send(JSON.stringify({
+              type: "takeover_request",
+              id: "fresh-1",
+              deadlineMs: Date.now() + 10_000,
+              connGen: 1,
+              profileId: "work",
+              action: "frame",
+            }));
+          },
+          message(_sock, raw) {
+            const parsed = JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(new Uint8Array(raw)));
+            if (parsed.type === "takeover_response") {
+              replies.push(parsed);
+              if (replies.length >= 2) resolve();
+            }
+          },
+        },
+      });
+      activeServers.push(serverWithListener);
+      const client2 = new NodeRelayClient({
+        config: { nodeId: "fence-node-2", relayUrl: `http://127.0.0.1:${serverWithListener.port}`, relaySecret },
+        dispatchLocalMcp: async () => new Response("ok"),
+        dispatchTakeover: async (_frame, meta) => {
+          dispatched += 1;
+          isFreshHolder.fn = meta?.isConnectionFresh ?? null;
+          return { status: 200, ok: true, data: { ok: true } };
+        },
+      });
+      activeClients.push(client2);
+      client2.start();
+    });
+    void ws;
+
+    await replyPromise;
+    expect(dispatched).toBe(1);
+    const expiredReply = replies.find((r) => r.id === "expired-1");
+    expect(expiredReply?.status).toBe(504);
+    expect(expiredReply?.ok).toBe(false);
+    expect(expiredReply?.error?.code).toBe("TAKEOVER_EXPIRED");
+    expect(expiredReply?.data).toEqual({ outcome: "rejected_before_dispatch" });
+    const freshReply = replies.find((r) => r.id === "fresh-1");
+    expect(freshReply?.status).toBe(200);
+    expect(freshReply?.ok).toBe(true);
+    expect(isFreshHolder.fn?.()).toBe(true);
   });
 });

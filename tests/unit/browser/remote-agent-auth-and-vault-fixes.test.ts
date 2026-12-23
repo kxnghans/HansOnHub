@@ -265,4 +265,439 @@ describe("Remote-agent auth classification & vault diagnostic fixes", () => {
     // 1-try circuit breaker still trips to prevent hammering a misconfigured vault binding.
     expect(breaker.isTripped("mac", "https://appstoreconnect.apple.com")).toBe(true);
   });
+
+  it("preserves explicit profile scopes, derives scoped IDs, exports >200 rows, and isolates synced bindings (HH-52/HH-59)", async () => {
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const {
+      readLocalVaultBindingsForCloudSync,
+      writeSyncedAccountVaultBindings,
+    } = await import("../../../src/browser/vault/setup");
+    const { listVaultAccounts } = await import("../../../src/browser/vault/bindings");
+
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "hh-vault-scope-"));
+    try {
+      const secrets = Array.from({ length: 205 }, (_, i) => ({
+        profile: i === 0 ? "work" : i === 1 ? "personal" : "*",
+        origin: i <= 1 ? "https://shared.example.com" : `https://svc${i}.example.com`,
+        provider: i === 1 ? "bitwarden" : "infisical",
+        secretKey: i <= 1 ? "SHARED_KEY" : `KEY_${i}`,
+      }));
+      fs.writeFileSync(
+        path.join(home, "credential-providers.json"),
+        JSON.stringify({
+          providers: {
+            infisical: { kind: "cli", executable: process.execPath, args: ["-e", "console.log('ok')"], checks: [], valuePath: [] },
+            bitwarden: { kind: "cli", executable: process.execPath, args: ["-e", "console.log('ok')"], checks: [], valuePath: [] },
+          },
+          providerOrder: ["infisical"],
+          logins: [
+            {
+              profile: "work",
+              flow: "heuristic",
+              origin: "https://work-only.example.com",
+              provider: "infisical",
+              username: "alice@example.com",
+              passwordKey: "WORK_PASS",
+            },
+            {
+              profile: "personal",
+              flow: "heuristic",
+              origin: "https://work-only.example.com",
+              provider: "bitwarden",
+              username: "alice@example.com",
+              passwordKey: "WORK_PASS",
+            },
+          ],
+          secrets,
+        })
+      );
+
+      const exported = readLocalVaultBindingsForCloudSync(home);
+      // No silent 200-row truncation.
+      expect(exported.length).toBe(207);
+
+      const workLogin = exported.find((r) => r.kind === "login" && r.profile_scope === "work");
+      const personalLogin = exported.find((r) => r.kind === "login" && r.profile_scope === "personal");
+      expect(workLogin).toBeDefined();
+      expect(personalLogin).toBeDefined();
+      expect(workLogin?.id).not.toBe(personalLogin?.id);
+
+      // Synced profile-specific binding must NOT match other profiles, and revoked IDs stay hidden.
+      writeSyncedAccountVaultBindings(
+        home,
+        [
+          {
+            id: "avb_work_only",
+            profile_scope: "work",
+            origin: "https://only-work.example.com",
+            kind: "login",
+            flow: "heuristic",
+            provider_hint: "infisical",
+            username: "bob@example.com",
+            secret_key: "BOB_PASS",
+          },
+          {
+            id: "avb_revoked",
+            profile_scope: "*",
+            origin: "https://revoked.example.com",
+            kind: "login",
+            flow: "heuristic",
+            provider_hint: "infisical",
+            username: "old@example.com",
+            secret_key: "OLD_PASS",
+          },
+        ],
+        { pairingIdentityHash: "pair_hash_1", revokedIds: ["avb_revoked"], authoritative: true }
+      );
+      expect(listVaultAccounts(home, "work", "https://only-work.example.com")).toHaveLength(1);
+      expect(listVaultAccounts(home, "personal", "https://only-work.example.com")).toHaveLength(0);
+      expect(listVaultAccounts(home, "work", "https://revoked.example.com")).toHaveLength(0);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("withholds unclassified or undecoded QR images (even with generic Sign in text) and passes verified sign-in URL QRs through (HH-57)", async () => {
+    const { detectAuthWallHeuristics, isVerifiedSignInQr } = await import(
+      "../../../src/browser/login/auth-wall-detection"
+    );
+    expect(isVerifiedSignInQr(null, "Scan this code")).toBe(false);
+    expect(isVerifiedSignInQr(null, "Sign in")).toBe(false);
+    expect(isVerifiedSignInQr(null, "Scan this QR code to sign in")).toBe(false);
+    expect(isVerifiedSignInQr("", "Scan this QR code to sign in")).toBe(false);
+    expect(isVerifiedSignInQr(null, "")).toBe(false);
+    expect(isVerifiedSignInQr("otpauth://totp/App?secret=ABC", "Sign in")).toBe(false);
+    expect(isVerifiedSignInQr("otpauth-migration://offline?data=abc", "Sign in")).toBe(false);
+    expect(isVerifiedSignInQr("FIDO:/1234567890", "Sign in")).toBe(false);
+    expect(isVerifiedSignInQr("opaque-unrecognized-blob", "Sign in")).toBe(false);
+    expect(isVerifiedSignInQr(null, "Log in to set up your authenticator app")).toBe(false);
+    expect(isVerifiedSignInQr("https://accounts.google.com/qr?token=xyz", "")).toBe(true);
+    expect(isVerifiedSignInQr("signin://challenge/abc", "Sign in")).toBe(true);
+
+    const unclassifiedPage = {
+      url: () => "https://accounts.example.com/qr",
+      frames: () => [],
+      evaluate: async () => ({
+        originMatches: true,
+        blocker: "qr_required",
+        qrRawPayload: null,
+        qrDataUrl: "data:image/png;base64,UNVERIFIED_IMAGE",
+        qrPixels: null,
+        bodyTextSample: "Sign in",
+        pushNumber: null,
+        hasUsername: false,
+        hasPassword: false,
+        hasOtp: false,
+        hasNextOrSubmit: false,
+        hasAccountChooser: false,
+        ssoOptions: [],
+        hasPasskeyFallback: false,
+      }),
+    } as unknown as Page;
+
+    const suppressed = await detectAuthWallHeuristics(unclassifiedPage, "https://accounts.example.com");
+    expect(suppressed.blocker).toBe("qr_required");
+    expect(suppressed.qrSuppressed).toBe(true);
+    expect(suppressed.qrSuppressionReason).toBe("unclassified");
+    expect(suppressed.qrRawPayload).toBeNull();
+    expect(suppressed.qrDataUrl).toBeNull();
+
+    const verifiedPage = {
+      url: () => "https://accounts.example.com/qr",
+      frames: () => [],
+      evaluate: async () => ({
+        originMatches: true,
+        blocker: "qr_required",
+        qrRawPayload: "https://accounts.example.com/qr?t=123",
+        qrDataUrl: "data:image/png;base64,SAFE_SIGN_IN_QR",
+        qrPixels: null,
+        bodyTextSample: "Sign in with QR code",
+        pushNumber: null,
+        hasUsername: false,
+        hasPassword: false,
+        hasOtp: false,
+        hasNextOrSubmit: false,
+        hasAccountChooser: false,
+        ssoOptions: [],
+        hasPasskeyFallback: false,
+      }),
+    } as unknown as Page;
+
+    const verified = await detectAuthWallHeuristics(verifiedPage, "https://accounts.example.com");
+    expect(verified.qrSuppressed).toBe(false);
+    expect(verified.qrDataUrl).toBe("data:image/png;base64,SAFE_SIGN_IN_QR");
+  });
+
+  it("clicks passkey password fallback at most once per document and bounds follow-up waits to the remaining deadline (HH-67)", async () => {
+    let fallbackClicks = 0;
+    let passwordVisible = false;
+    let evalCount = 0;
+
+    const makeFakeElement = (opts: {
+      tag: "BUTTON" | "INPUT";
+      id?: string;
+      text?: string;
+      type?: string;
+      disabled?: boolean;
+      hidden?: boolean;
+    }) => {
+      const attrs = new Map<string, string>();
+      if (opts.type) attrs.set("type", opts.type);
+      return {
+        tagName: opts.tag,
+        id: opts.id ?? "",
+        type: opts.type ?? "",
+        textContent: opts.text ?? "",
+        disabled: opts.disabled ?? false,
+        readOnly: false,
+        hidden: opts.hidden ?? false,
+        value: opts.tag === "INPUT" && opts.type === "email" ? "alice@example.com" : "",
+        form: null,
+        getAttribute: (k: string) => attrs.get(k) ?? null,
+        hasAttribute: (k: string) => attrs.has(k),
+        setAttribute: (k: string, v: string) => {
+          attrs.set(k, v);
+        },
+        matches: () => Boolean(opts.disabled),
+        getClientRects: () => (opts.hidden ? [] : [{ width: 120, height: 32 }]),
+        getBoundingClientRect: () => (opts.hidden ? { width: 0, height: 0 } : { width: 120, height: 32 }),
+        parentElement: null,
+        dispatchEvent: () => true,
+        click: () => {
+          if (opts.id === "continue-password") {
+            fallbackClicks += 1;
+            // Reveal only the SECOND password input after a short delay while leaving #continue-password visible.
+            setTimeout(() => {
+              passwordVisible = true;
+            }, 60);
+          }
+        },
+      };
+    };
+
+    const page = {
+      url: () => "https://accounts.example.com/login",
+      frames: () => [],
+      mainFrame: () => ({}),
+      waitForURL: async () => undefined,
+      locator: () => ({
+        first: () => ({
+          waitFor: async () => {
+            throw new Error("should not call unbounded .first().waitFor");
+          },
+          inputValue: async () => "secret",
+          fill: async () => undefined,
+          click: async () => undefined,
+          press: async () => undefined,
+        }),
+      }),
+      evaluate: async (fn: (...args: unknown[]) => unknown, arg?: unknown) => {
+        evalCount += 1;
+        const fnSrc = fn.toString();
+        // Initial auth wall detection: username-first step 1.
+        if (evalCount === 1) {
+          return {
+            originMatches: true,
+            blocker: null,
+            qrRawPayload: null,
+            hasUsername: true,
+            hasPassword: false,
+            hasOtp: false,
+            hasNextOrSubmit: true,
+          };
+        }
+        // Step 1 evaluate: return clicked_next.
+        if (fnSrc.includes("clicked_next")) {
+          return "clicked_next";
+        }
+        // Run actual waitForPasswordOrPasskeyFallback / step2 logic against synthetic DOM.
+        const prevDoc = (globalThis as Record<string, unknown>).document;
+        const prevStyle = (globalThis as Record<string, unknown>).getComputedStyle;
+        const prevEl = (globalThis as Record<string, unknown>).HTMLElement;
+        const prevInput = (globalThis as Record<string, unknown>).HTMLInputElement;
+        const fallbackBtn = makeFakeElement({
+          tag: "BUTTON",
+          id: "continue-password",
+          text: "Continue with Password",
+        });
+        const hiddenPass = makeFakeElement({ tag: "INPUT", type: "password", hidden: true });
+        const realPass = makeFakeElement({ tag: "INPUT", type: "password", hidden: !passwordVisible });
+        const baseObj = {};
+        Object.setPrototypeOf(fallbackBtn, baseObj);
+        Object.setPrototypeOf(hiddenPass, baseObj);
+        Object.setPrototypeOf(realPass, baseObj);
+        const FakeBase = function () {} as unknown as { prototype: object };
+        FakeBase.prototype = baseObj;
+
+        (globalThis as Record<string, unknown>).HTMLElement = FakeBase;
+        (globalThis as Record<string, unknown>).HTMLInputElement = FakeBase;
+        (globalThis as Record<string, unknown>).getComputedStyle = () => ({
+          display: "block",
+          visibility: "visible",
+          opacity: "1",
+          overflow: "visible",
+          overflowY: "visible",
+        });
+        (globalThis as Record<string, unknown>).document = {
+          location: { origin: "https://accounts.example.com" },
+          baseURI: "https://accounts.example.com/login",
+          querySelector: (sel: string) => (sel === "#continue-password" ? fallbackBtn : null),
+          querySelectorAll: (sel: string) => {
+            if (sel.includes('type="password"')) return [hiddenPass, realPass];
+            if (sel.includes("button")) return [fallbackBtn];
+            return [];
+          },
+        };
+        try {
+          if (fnSrc.includes("postChallengeSelector") || fnSrc.includes("twoFactorTextSource")) {
+            return {
+              originMatches: true,
+              blocker: null,
+              qrRawPayload: null,
+              hasUsername: false,
+              hasPassword: false,
+              hasOtp: false,
+              hasNextOrSubmit: false,
+            };
+          }
+          if (fnSrc.includes("data-hansonhub-fallback-clicked") || fnSrc.includes("isEditableVisibleInput")) {
+            return fn(arg);
+          }
+          if (fnSrc.includes("submitted_no_btn")) {
+            return "submitted";
+          }
+          return false;
+        } finally {
+          (globalThis as Record<string, unknown>).document = prevDoc;
+          (globalThis as Record<string, unknown>).getComputedStyle = prevStyle;
+          (globalThis as Record<string, unknown>).HTMLElement = prevEl;
+          (globalThis as Record<string, unknown>).HTMLInputElement = prevInput;
+        }
+      },
+    } as unknown as Page;
+
+    const breaker = new SignInCircuitBreaker();
+    const startMs = Date.now();
+    await executeHeuristicSignIn({
+      page,
+      clientId: "cli_test",
+      profileId: "work",
+      expectedOrigin: "https://accounts.example.com",
+      binding: {
+        descriptor: {
+          account_handle: "acct-pk",
+          vault: "infisical",
+          label: "Alice",
+          username: "alice@example.com",
+          origin: "https://accounts.example.com",
+          kind: "login",
+        },
+        kind: "login",
+        origin: "https://accounts.example.com",
+        username: "alice@example.com",
+        secretKey: "PASS_KEY",
+        sources: [],
+      },
+      takeoverUrl: "https://hansonhub.dev/portal/?focus=takeover:work",
+      challenges: new SignInChallengeRegistry(),
+      circuitBreaker: breaker,
+      vaultReader: { readSecret: async () => ({ value: "s3cr3t", locked: false }) },
+    });
+
+    expect(fallbackClicks).toBe(1);
+    expect(passwordVisible).toBe(true);
+    expect(Date.now() - startMs).toBeLessThan(6500);
+  });
+
+  it("ignores stale synced vault bindings when pairingIdentityHash mismatches or config is unpaired", async () => {
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const {
+      computeVaultPairingIdentityHash,
+      writeSyncedAccountVaultBindings,
+    } = await import("../../../src/browser/vault/setup");
+    const { listVaultAccounts } = await import("../../../src/browser/vault/bindings");
+    const { resolveKeychainBackend, writeLocalConfig } = await import("../../../src/core/config-store");
+
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "hh-vault-pair-check-"));
+    const prevKeychainMode = process.env.HANSONHUB_KEYCHAIN_MODE;
+    process.env.HANSONHUB_KEYCHAIN_MODE = "file";
+    try {
+      fs.writeFileSync(
+        path.join(home, "credential-providers.json"),
+        JSON.stringify({
+          providers: {
+            testvault: {
+              kind: "cli",
+              executable: process.execPath,
+              args: ["-e", "console.log('ok')"],
+              checks: [],
+              valuePath: [],
+            },
+          },
+          providerOrder: ["testvault"],
+          logins: [],
+          secrets: [],
+        })
+      );
+
+      const token = `hsn_node_${"7".repeat(64)}`;
+      const matchingHash = computeVaultPairingIdentityHash({
+        supabaseUrl: "https://mlsvewqfkhqfktwiaebn.supabase.co",
+        nodeId: "node-paired-1",
+        accessToken: token,
+      });
+
+      writeSyncedAccountVaultBindings(
+        home,
+        [
+          {
+            id: "avb_pair_bound",
+            profile_scope: "work",
+            origin: "https://pair-check.example.com",
+            kind: "login",
+            flow: "heuristic",
+            provider_hint: "testvault",
+            username: "carol@example.com",
+            secret_key: "CAROL_PASS",
+          },
+        ],
+        { pairingIdentityHash: matchingHash, authoritative: true }
+      );
+
+      // Unpaired config.json must ignore stale cached bindings.
+      writeLocalConfig(home, { supabaseUrl: "https://mlsvewqfkhqfktwiaebn.supabase.co" });
+      expect(listVaultAccounts(home, "work", "https://pair-check.example.com")).toHaveLength(0);
+
+      // Paired config.json with matching pairingIdentityHash allows cached bindings.
+      writeLocalConfig(home, {
+        supabaseUrl: "https://mlsvewqfkhqfktwiaebn.supabase.co",
+        supabaseAnonKey: "sb_publishable_demo_key_12345",
+        cloudNodeId: "node-paired-1",
+      });
+      resolveKeychainBackend(home, { HANSONHUB_KEYCHAIN_MODE: "file" }).setSecret(
+        "cloudAccessToken",
+        token
+      );
+      expect(listVaultAccounts(home, "work", "https://pair-check.example.com")).toHaveLength(1);
+
+      // Mismatched nodeId / token invalidates cached bindings immediately.
+      writeLocalConfig(home, {
+        supabaseUrl: "https://mlsvewqfkhqfktwiaebn.supabase.co",
+        supabaseAnonKey: "sb_publishable_demo_key_12345",
+        cloudNodeId: "node-other-2",
+      });
+      expect(listVaultAccounts(home, "work", "https://pair-check.example.com")).toHaveLength(0);
+    } finally {
+      if (prevKeychainMode === undefined) {
+        delete process.env.HANSONHUB_KEYCHAIN_MODE;
+      } else {
+        process.env.HANSONHUB_KEYCHAIN_MODE = prevKeychainMode;
+      }
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
 });

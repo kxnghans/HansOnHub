@@ -51,6 +51,265 @@ function extractFrame(res: TakeoverCallResult): TakeoverFrameSnapshot | null {
   return null;
 }
 
+export interface UnchangedFrameMetadata {
+  activeInput?: { editable: boolean; inputType?: string } | null;
+  url?: string;
+  origin?: string | null;
+  title?: string;
+  viewportWidth?: number;
+  viewportHeight?: number;
+  frameHash?: string;
+  timestamp?: string;
+  hasVaultEntry?: boolean;
+}
+
+function isUnchangedFrameResponse(res: TakeoverCallResult): boolean {
+  if (!res || typeof res !== "object") return false;
+  if ("unchanged" in res && (res as { unchanged?: unknown }).unchanged === true) return true;
+  if ("data" in res && res.data && typeof res.data === "object") {
+    return (res.data as { unchanged?: unknown }).unchanged === true;
+  }
+  if ("frame" in res && res.frame && typeof res.frame === "object") {
+    return (res.frame as { unchanged?: unknown }).unchanged === true;
+  }
+  return false;
+}
+
+/** Extract updated frame metadata carried on `{ unchanged: true, ... }` poll responses. */
+export function extractUnchangedMetadata(res: TakeoverCallResult): UnchangedFrameMetadata | null {
+  if (!res || typeof res !== "object") return null;
+  const candidate =
+    "unchanged" in res && (res as { unchanged?: unknown }).unchanged === true
+      ? (res as Record<string, unknown>)
+      : "data" in res &&
+          res.data &&
+          typeof res.data === "object" &&
+          (res.data as { unchanged?: unknown }).unchanged === true
+        ? (res.data as Record<string, unknown>)
+        : "frame" in res &&
+            res.frame &&
+            typeof res.frame === "object" &&
+            (res.frame as { unchanged?: unknown }).unchanged === true
+          ? (res.frame as unknown as Record<string, unknown>)
+          : null;
+  if (!candidate) return null;
+  const meta: UnchangedFrameMetadata = {};
+  if ("activeInput" in candidate) {
+    meta.activeInput = candidate.activeInput as UnchangedFrameMetadata["activeInput"];
+  }
+  if (typeof candidate.url === "string") meta.url = candidate.url;
+  if (candidate.origin === null || typeof candidate.origin === "string") {
+    meta.origin = candidate.origin;
+  }
+  if (typeof candidate.title === "string") meta.title = candidate.title;
+  if (
+    typeof candidate.viewportWidth === "number" &&
+    Number.isFinite(candidate.viewportWidth) &&
+    candidate.viewportWidth > 0
+  ) {
+    meta.viewportWidth = candidate.viewportWidth;
+  }
+  if (
+    typeof candidate.viewportHeight === "number" &&
+    Number.isFinite(candidate.viewportHeight) &&
+    candidate.viewportHeight > 0
+  ) {
+    meta.viewportHeight = candidate.viewportHeight;
+  }
+  const hash =
+    typeof candidate.frameHash === "string" && candidate.frameHash.length > 0
+      ? candidate.frameHash
+      : typeof candidate.hash === "string" && candidate.hash.length > 0
+        ? candidate.hash
+        : undefined;
+  if (hash) meta.frameHash = hash;
+  if (typeof candidate.timestamp === "string") meta.timestamp = candidate.timestamp;
+  if (typeof candidate.hasVaultEntry === "boolean") meta.hasVaultEntry = candidate.hasVaultEntry;
+  return meta;
+}
+
+/** Merge metadata from an `{ unchanged: true }` poll into the currently displayed frame snapshot. */
+export function mergeUnchangedFrameMetadata(
+  prev: TakeoverFrameSnapshot,
+  meta: UnchangedFrameMetadata,
+): TakeoverFrameSnapshot {
+  const prevWithHash = prev as TakeoverFrameSnapshot & { frameHash?: string };
+  const nextWidth =
+    typeof meta.viewportWidth === "number" && meta.viewportWidth > 0 ? meta.viewportWidth : prev.width;
+  const nextHeight =
+    typeof meta.viewportHeight === "number" && meta.viewportHeight > 0 ? meta.viewportHeight : prev.height;
+  const nextUrl = meta.url !== undefined ? meta.url : prev.url;
+  const nextOrigin = meta.origin !== undefined ? meta.origin : prev.origin;
+  const nextTitle = meta.title !== undefined ? meta.title : prev.title;
+  const nextActiveInput = meta.activeInput !== undefined ? meta.activeInput : prev.activeInput;
+  const nextTimestamp = meta.timestamp !== undefined ? meta.timestamp : prev.timestamp;
+  const nextHasVaultEntry =
+    meta.hasVaultEntry !== undefined ? meta.hasVaultEntry : prev.hasVaultEntry;
+  const nextHash = meta.frameHash ?? extractFrameHash(prev);
+  const activeInputSame =
+    nextActiveInput === prev.activeInput ||
+    (nextActiveInput != null &&
+      prev.activeInput != null &&
+      nextActiveInput.editable === prev.activeInput.editable &&
+      nextActiveInput.inputType === prev.activeInput.inputType);
+  if (
+    nextWidth === prev.width &&
+    nextHeight === prev.height &&
+    nextUrl === prev.url &&
+    nextOrigin === prev.origin &&
+    nextTitle === prev.title &&
+    activeInputSame &&
+    nextTimestamp === prev.timestamp &&
+    nextHasVaultEntry === prev.hasVaultEntry &&
+    nextHash === prevWithHash.frameHash
+  ) {
+    return prev;
+  }
+  const merged: TakeoverFrameSnapshot & { frameHash?: string } = {
+    ...prev,
+    width: nextWidth,
+    height: nextHeight,
+    url: nextUrl,
+    origin: nextOrigin,
+    title: nextTitle,
+    activeInput: nextActiveInput,
+    timestamp: nextTimestamp,
+    hasVaultEntry: nextHasVaultEntry,
+    ...(nextHash ? { frameHash: nextHash } : {}),
+  };
+  return merged;
+}
+
+function extractFrameHash(snap: TakeoverFrameSnapshot): string | undefined {
+  const candidate = snap as TakeoverFrameSnapshot & { hash?: unknown; frameHash?: unknown };
+  if (typeof candidate.hash === "string" && candidate.hash.length > 0) return candidate.hash;
+  if (typeof candidate.frameHash === "string" && candidate.frameHash.length > 0) return candidate.frameHash;
+  return undefined;
+}
+
+/**
+ * Split raw text or multiline paste content into an ordered sequence of `type` and `Enter` events
+ * so callers can enqueue them atomically in exact user order (HH-58).
+ */
+export function splitPasteIntoInputEvents(raw: string): TakeoverInputEvent[] {
+  if (!raw) return [];
+  const parts = raw.split(/\r?\n/);
+  const events: TakeoverInputEvent[] = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    const segment = parts[i]!;
+    if (segment.length > 0) {
+      events.push({ type: "type", text: segment });
+    }
+    if (i < parts.length - 1) {
+      events.push({ type: "key", key: "Enter", code: "Enter", modifiers: 0 });
+    }
+  }
+  return events;
+}
+
+/** Return true for non-character navigation/editing keys handled by the proxy textarea directly. */
+export function shouldForwardProxyKey(key: string): boolean {
+  return (
+    key === "Backspace" ||
+    key === "Enter" ||
+    key === "Tab" ||
+    key === "Delete" ||
+    key === "Home" ||
+    key === "End" ||
+    key === "PageUp" ||
+    key === "PageDown" ||
+    key.startsWith("Arrow")
+  );
+}
+
+/** Monotonic sequence gate ensuring stale/out-of-order frame responses never overwrite newer frames (HH-61). */
+export function createFrameRevisionGate() {
+  let issued = 0;
+  let applied = 0;
+  return {
+    next(): number {
+      issued += 1;
+      return issued;
+    },
+    accept(seq: number): boolean {
+      if (seq < applied) return false;
+      applied = seq;
+      return true;
+    },
+    reset(): void {
+      issued = 0;
+      applied = 0;
+    },
+  };
+}
+
+/** Per-session FIFO promise queue so rapid typing and multiline pastes execute strictly in order (HH-58). */
+export function createSerialInputQueue() {
+  let tail: Promise<unknown> = Promise.resolve();
+  let generation = 0;
+  return {
+    enqueue<T>(fn: () => Promise<T>, isActive?: () => boolean): Promise<T | null> {
+      const gen = generation;
+      const run = tail
+        .catch(() => {})
+        .then(async () => {
+          if (generation !== gen || (isActive && !isActive())) return null;
+          return fn();
+        });
+      tail = run;
+      return run;
+    },
+    reset(): void {
+      generation += 1;
+      tail = Promise.resolve();
+    },
+  };
+}
+
+/**
+ * Dispatch an ordered batch of input events (such as a multiline paste) as ONE atomic FIFO task.
+ * Stops immediately on the first failed or null step so remaining lines and Enter events are not sent.
+ */
+export function enqueueAtomicInputBatch<T>(
+  queue: ReturnType<typeof createSerialInputQueue>,
+  events: readonly TakeoverInputEvent[],
+  dispatch: (event: TakeoverInputEvent) => Promise<T | null>,
+  isActive?: () => boolean,
+): Promise<boolean> {
+  if (events.length === 0) return Promise.resolve(true);
+  return queue
+    .enqueue(async () => {
+      for (const event of events) {
+        if (isActive && !isActive()) return false;
+        let result: T | null;
+        try {
+          result = await dispatch(event);
+        } catch {
+          return false;
+        }
+        if (result === null) return false;
+      }
+      return true;
+    }, isActive)
+    .then((ok) => ok === true);
+}
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  const selector = [
+    "button:not([disabled])",
+    "a[href]",
+    "input:not([disabled]):not([type='hidden'])",
+    "select:not([disabled])",
+    "textarea:not([disabled])",
+    "[tabindex]:not([tabindex='-1'])",
+  ].join(",");
+  return Array.from(container.querySelectorAll<HTMLElement>(selector)).filter((el) => {
+    if (el.tabIndex < 0) return false;
+    if (el.hasAttribute("disabled") || el.getAttribute("aria-hidden") === "true") return false;
+    return el.getClientRects().length > 0;
+  });
+}
+
 type TakeoverConnectionState = "idle" | "connecting" | "connected" | "expired" | "disconnected";
 
 function classifyTakeoverFailure(err: unknown): "expired" | "disconnected" | "transient" {
@@ -173,11 +432,22 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
   const autoStartKeyRef = useRef<string | null>(null);
   const cleanupRef = useRef<Promise<void>>(Promise.resolve());
   const takeoverSessionSeqRef = useRef(0);
+  const viewportRevRef = useRef(0);
+  const takeoverActiveRef = useRef(false);
+  const frameGateRef = useRef(createFrameRevisionGate());
+  const inputQueueRef = useRef(createSerialInputQueue());
+  const inputInFlightCountRef = useRef(0);
+  const lastFrameHashRef = useRef<string | undefined>(undefined);
   const frameKickRef = useRef<(() => void) | null>(null);
   const inputRefreshTimerRef = useRef<number | null>(null);
   const resizeTimerRef = useRef<number | null>(null);
   const lastViewportRef = useRef<string>("");
+  const resizeInFlightKeyRef = useRef<string>("");
+  const lastAckDesktopModeRef = useRef(false);
   const profileRef = useRef<{ id: string; nodeId?: string } | null>(null);
+  const overlayRef = useRef<HTMLDivElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const triggerElementRef = useRef<HTMLElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const kbdProxyRef = useRef<HTMLTextAreaElement | null>(null);
   const composingRef = useRef(false);
@@ -211,6 +481,30 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     }
   }, []);
 
+  const applyFrameIfFresh = useCallback(
+    (
+      snap: TakeoverFrameSnapshot | null,
+      reqSeq: number,
+      sessionSeq: number,
+      viewportRev: number,
+    ): boolean => {
+      if (
+        takeoverSessionSeqRef.current !== sessionSeq ||
+        viewportRevRef.current !== viewportRev ||
+        !snap
+      ) {
+        return false;
+      }
+      if (!frameGateRef.current.accept(reqSeq)) return false;
+      const hash = extractFrameHash(snap);
+      if (hash) lastFrameHashRef.current = hash;
+      setFrame(snap);
+      setConnState("connected");
+      return true;
+    },
+    []
+  );
+
   const dispatchStop = useCallback(() => {
     clearInputRefreshTimer();
     if (resizeTimerRef.current !== null) {
@@ -218,7 +512,14 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
       resizeTimerRef.current = null;
     }
     takeoverSessionSeqRef.current += 1;
+    takeoverActiveRef.current = false;
+    frameGateRef.current.reset();
+    inputQueueRef.current.reset();
+    inputInFlightCountRef.current = 0;
+    lastFrameHashRef.current = undefined;
     lastViewportRef.current = "";
+    resizeInFlightKeyRef.current = "";
+    lastAckDesktopModeRef.current = false;
     const target = profileRef.current;
     profileRef.current = null;
     setTakeover(false);
@@ -235,6 +536,12 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     (kind: "expired" | "disconnected") => {
       clearInputRefreshTimer();
       takeoverSessionSeqRef.current += 1;
+      takeoverActiveRef.current = false;
+      frameGateRef.current.reset();
+      inputQueueRef.current.reset();
+      inputInFlightCountRef.current = 0;
+      lastFrameHashRef.current = undefined;
+      resizeInFlightKeyRef.current = "";
       setBusy(false);
       setFrame(null);
       setTakeover(false);
@@ -251,7 +558,14 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
   useEffect(() => {
     clearInputRefreshTimer();
     takeoverSessionSeqRef.current += 1;
+    takeoverActiveRef.current = false;
+    frameGateRef.current.reset();
+    inputQueueRef.current.reset();
+    inputInFlightCountRef.current = 0;
+    lastFrameHashRef.current = undefined;
     lastViewportRef.current = "";
+    resizeInFlightKeyRef.current = "";
+    lastAckDesktopModeRef.current = false;
     setDestination("");
     setRemoteRecovery(null);
     setOpen(false);
@@ -266,12 +580,14 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     setError("");
   }, [activeProfileKey, clearInputRefreshTimer]);
 
-  // Pin takeover overlay cleanly to visualViewport height so iOS/Android keyboards never zoom or push it out of frame.
+  // Pin takeover overlay cleanly to visualViewport height, trap focus, and restore trigger focus on close (HH-66).
   useEffect(() => {
     if (!open || typeof window === "undefined") {
       setVisualHeight(null);
       return;
     }
+    triggerElementRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     const updateVisualHeight = () => {
@@ -283,26 +599,81 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     vv?.addEventListener("resize", updateVisualHeight);
     vv?.addEventListener("scroll", updateVisualHeight);
     window.addEventListener("resize", updateVisualHeight);
-    const onEsc = (event: KeyboardEvent) => {
+
+    const focusRaf = window.requestAnimationFrame(() => {
+      const overlay = overlayRef.current;
+      if (!overlay) return;
+      if (stageRef.current) {
+        stageRef.current.focus({ preventScroll: true });
+        return;
+      }
+      const focusables = getFocusableElements(overlay);
+      (focusables[0] ?? overlay).focus({ preventScroll: true });
+    });
+
+    const onModalKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        if (event.defaultPrevented || event.isComposing || composingRef.current || event.keyCode === 229) {
+          return;
+        }
+        const active = document.activeElement as HTMLElement | null;
+        const inStage =
+          takeoverActiveRef.current &&
+          Boolean(
+            active &&
+              ((stageRef.current && stageRef.current.contains(active)) ||
+                active === kbdProxyRef.current),
+          );
+        if (inStage && closeBtnRef.current) {
+          event.preventDefault();
+          closeBtnRef.current.focus({ preventScroll: true });
+          return;
+        }
         dispatchStop();
         setRemoteRecovery(null);
         setFullscreen(false);
         setTouchKeyboardOpen(false);
         setOpen(false);
+        return;
+      }
+      if (event.key !== "Tab" || !overlayRef.current) return;
+      const focusables = getFocusableElements(overlayRef.current);
+      if (focusables.length === 0) {
+        event.preventDefault();
+        overlayRef.current.focus({ preventScroll: true });
+        return;
+      }
+      const first = focusables[0]!;
+      const last = focusables[focusables.length - 1]!;
+      const active = document.activeElement as HTMLElement | null;
+      const inside = active ? overlayRef.current.contains(active) : false;
+      if (event.shiftKey) {
+        if (!inside || active === first || active === overlayRef.current) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (!inside || active === last) {
+        event.preventDefault();
+        first.focus();
       }
     };
-    window.addEventListener("keydown", onEsc);
+    window.addEventListener("keydown", onModalKeyDown);
     return () => {
+      window.cancelAnimationFrame(focusRaf);
       document.body.style.overflow = prevOverflow;
       vv?.removeEventListener("resize", updateVisualHeight);
       vv?.removeEventListener("scroll", updateVisualHeight);
       window.removeEventListener("resize", updateVisualHeight);
-      window.removeEventListener("keydown", onEsc);
+      window.removeEventListener("keydown", onModalKeyDown);
+      const trigger = triggerElementRef.current;
+      triggerElementRef.current = null;
+      if (trigger && trigger.isConnected) {
+        trigger.focus({ preventScroll: true });
+      }
     };
   }, [open, dispatchStop]);
 
-  // Poll frames every 1.5s (40/min stays under the 60 req/min Free Relay burst cap, input calls included).
+  // Poll frames every 1.5s, coalescing while inputs are in flight and sending ifNoneMatch (Optimization #1).
   useEffect(() => {
     if (!open || !takeover || !activeProfileId || !adapter.takeover) return;
     const sessionSeq = takeoverSessionSeqRef.current;
@@ -310,16 +681,41 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     let inFlight = false;
     let consecutiveFailures = 0;
     const poll = async () => {
-      if (cancelled || inFlight || document.hidden || !adapter.takeover) return;
+      if (
+        cancelled ||
+        inFlight ||
+        inputInFlightCountRef.current > 0 ||
+        document.hidden ||
+        !adapter.takeover
+      ) {
+        return;
+      }
       inFlight = true;
+      const viewportRev = viewportRevRef.current;
+      const reqSeq = frameGateRef.current.next();
       try {
-        const res = await adapter.takeover(activeProfileId, "frame", { nodeId: activeNodeId });
+        const frameInput = lastFrameHashRef.current
+          ? ({ nodeId: activeNodeId, ifNoneMatch: lastFrameHashRef.current } as { nodeId?: string; ifNoneMatch?: string })
+          : { nodeId: activeNodeId };
+        const res = await adapter.takeover(activeProfileId, "frame", frameInput);
         if (cancelled || takeoverSessionSeqRef.current !== sessionSeq) return;
-        const snap = extractFrame(res);
         consecutiveFailures = 0;
-        if (snap) {
-          setFrame(snap);
+        if (viewportRevRef.current !== viewportRev) return;
+        if (isUnchangedFrameResponse(res)) {
+          if (!frameGateRef.current.accept(reqSeq)) return;
+          const meta = extractUnchangedMetadata(res);
+          if (meta?.frameHash) {
+            lastFrameHashRef.current = meta.frameHash;
+          }
+          if (meta) {
+            setFrame((prev) => (prev ? mergeUnchangedFrameMetadata(prev, meta) : prev));
+          }
           setConnState("connected");
+          return;
+        }
+        const snap = extractFrame(res);
+        if (snap) {
+          applyFrameIfFresh(snap, reqSeq, sessionSeq, viewportRev);
         }
       } catch (err) {
         if (cancelled || takeoverSessionSeqRef.current !== sessionSeq) return;
@@ -336,16 +732,37 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
         inFlight = false;
       }
     };
-    const timer = window.setInterval(() => void poll(), 1500);
+    let timer: number | null = null;
+    const stopTimer = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+    const startTimer = () => {
+      if (cancelled || document.hidden || timer !== null) return;
+      timer = window.setInterval(() => void poll(), 1500);
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stopTimer();
+      } else {
+        void poll();
+        startTimer();
+      }
+    };
+    startTimer();
+    document.addEventListener("visibilitychange", onVisibilityChange);
     frameKickRef.current = () => void poll();
     return () => {
       cancelled = true;
       frameKickRef.current = null;
-      window.clearInterval(timer);
+      stopTimer();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [open, takeover, activeProfileId, activeNodeId, adapter, handleTerminalFailure]);
+  }, [open, takeover, activeProfileId, activeNodeId, adapter, applyFrameIfFresh, handleTerminalFailure]);
 
-  // Sync remote browser viewport size dynamically whenever the stage resizes or Desktop/Mobile mode toggles.
+  // Route remote viewport resize through inputQueueRef so coordinate clicks cannot race it (HH-61).
   useEffect(() => {
     if (!open || !takeover || !activeProfileId || !adapter.takeover) return;
     const sessionSeq = takeoverSessionSeqRef.current;
@@ -355,25 +772,69 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
         if (takeoverSessionSeqRef.current !== sessionSeq || !adapter.takeover) return;
         const spec = computeDesiredViewport(stageRef.current, desktopMode);
         const key = `${spec.width}x${spec.height}:${spec.isMobile ? 1 : 0}`;
-        if (lastViewportRef.current === key) return;
-        lastViewportRef.current = key;
-        void adapter.takeover(activeProfileId, "input", {
-          nodeId: activeNodeId,
-          event: {
-            type: "resize",
-            width: spec.width,
-            height: spec.height,
-            deviceScaleFactor: spec.deviceScaleFactor,
-            isMobile: spec.isMobile,
+        if (lastViewportRef.current === key || resizeInFlightKeyRef.current === key) return;
+        resizeInFlightKeyRef.current = key;
+        const attemptedDesktopMode = desktopMode;
+        void inputQueueRef.current.enqueue(
+          async () => {
+            if (takeoverSessionSeqRef.current !== sessionSeq || !adapter.takeover) {
+              resizeInFlightKeyRef.current = "";
+              return null;
+            }
+            if (lastViewportRef.current === key) {
+              resizeInFlightKeyRef.current = "";
+              return null;
+            }
+            const reqSeq = frameGateRef.current.next();
+            inputInFlightCountRef.current += 1;
+            try {
+              const res = await adapter.takeover(activeProfileId, "input", {
+                nodeId: activeNodeId,
+                event: {
+                  type: "resize",
+                  width: spec.width,
+                  height: spec.height,
+                  deviceScaleFactor: spec.deviceScaleFactor,
+                  isMobile: spec.isMobile,
+                },
+              });
+              if (takeoverSessionSeqRef.current !== sessionSeq) return null;
+              resizeInFlightKeyRef.current = "";
+              lastViewportRef.current = key;
+              lastAckDesktopModeRef.current = attemptedDesktopMode;
+              viewportRevRef.current += 1;
+              const ackViewportRev = viewportRevRef.current;
+              const snap = extractFrame(res);
+              if (snap) {
+                applyFrameIfFresh(snap, reqSeq, sessionSeq, ackViewportRev);
+              } else {
+                lastFrameHashRef.current = undefined;
+                clearInputRefreshTimer();
+                inputRefreshTimerRef.current = window.setTimeout(() => {
+                  if (
+                    takeoverSessionSeqRef.current === sessionSeq &&
+                    viewportRevRef.current === ackViewportRev
+                  ) {
+                    frameKickRef.current?.();
+                  }
+                }, 150);
+              }
+              return snap;
+            } catch {
+              if (takeoverSessionSeqRef.current !== sessionSeq) return null;
+              resizeInFlightKeyRef.current = "";
+              // Leave lastViewportRef unchanged so future observer events or retries can re-apply it.
+              if (attemptedDesktopMode !== lastAckDesktopModeRef.current) {
+                setDesktopMode(lastAckDesktopModeRef.current);
+              }
+              setError("Could not resize remote viewport.");
+              return null;
+            } finally {
+              inputInFlightCountRef.current = Math.max(0, inputInFlightCountRef.current - 1);
+            }
           },
-        }).then((res) => {
-          if (takeoverSessionSeqRef.current !== sessionSeq) return;
-          const snap = extractFrame(res);
-          if (snap) {
-            setFrame(snap);
-            setConnState("connected");
-          }
-        }).catch(() => {});
+          () => takeoverSessionSeqRef.current === sessionSeq,
+        );
       }, 220);
     };
     scheduleResize();
@@ -389,7 +850,17 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
       ro.disconnect();
       if (resizeTimerRef.current !== null) window.clearTimeout(resizeTimerRef.current);
     };
-  }, [open, takeover, desktopMode, fullscreen, activeProfileId, activeNodeId, adapter]);
+  }, [
+    open,
+    takeover,
+    desktopMode,
+    fullscreen,
+    activeProfileId,
+    activeNodeId,
+    adapter,
+    applyFrameIfFresh,
+    clearInputRefreshTimer,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -450,6 +921,14 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     if (!p || !adapter.takeover || busy) return;
     const effectiveOrigin = explicitOrigin ?? origin;
     const sessionSeq = kind === "start" ? ++takeoverSessionSeqRef.current : takeoverSessionSeqRef.current;
+    if (kind === "start") {
+      frameGateRef.current.reset();
+      inputQueueRef.current.reset();
+      lastFrameHashRef.current = undefined;
+      lastViewportRef.current = "";
+      resizeInFlightKeyRef.current = "";
+    }
+    const reqSeq = frameGateRef.current.next();
     setBusy(true);
     setError("");
     setStatusNote("");
@@ -462,9 +941,6 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
       if (takeoverSessionSeqRef.current !== sessionSeq) return;
       const initialViewport =
         kind === "start" ? computeDesiredViewport(stageRef.current, desktopMode) : undefined;
-      if (initialViewport) {
-        lastViewportRef.current = `${initialViewport.width}x${initialViewport.height}:${initialViewport.isMobile ? 1 : 0}`;
-      }
       const request = adapter.takeover(p.id, kind, {
         nodeId: p.nodeId,
         origin: kind === "start" && handoffId ? undefined : effectiveOrigin,
@@ -482,17 +958,33 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
       const res = await request;
       if (takeoverSessionSeqRef.current !== sessionSeq) return;
       const snap = extractFrame(res);
-      if (snap) setFrame(snap);
-      if (kind === "autofill") {
-        setStatusNote("Vault autofill sent");
-        clearInputRefreshTimer();
-        inputRefreshTimerRef.current = window.setTimeout(() => frameKickRef.current?.(), 400);
-      } else if (kind === "start") {
+      if (kind === "start") {
+        viewportRevRef.current += 1;
+        const ackViewportRev = viewportRevRef.current;
+        if (snap) applyFrameIfFresh(snap, reqSeq, sessionSeq, ackViewportRev);
+        if (initialViewport) {
+          lastViewportRef.current = `${initialViewport.width}x${initialViewport.height}:${initialViewport.isMobile ? 1 : 0}`;
+          lastAckDesktopModeRef.current = desktopMode;
+        }
         if (res && !("base64" in res)) {
           setRemoteRecovery({ pending: res.pending ?? null, origin: res.origin });
         }
+        takeoverActiveRef.current = true;
         setTakeover(true);
         setConnState(snap ? "connected" : "connecting");
+      } else if (kind === "autofill") {
+        const viewportRev = viewportRevRef.current;
+        if (snap) applyFrameIfFresh(snap, reqSeq, sessionSeq, viewportRev);
+        setStatusNote("Vault autofill sent");
+        clearInputRefreshTimer();
+        inputRefreshTimerRef.current = window.setTimeout(() => {
+          if (
+            takeoverSessionSeqRef.current === sessionSeq &&
+            viewportRevRef.current === viewportRev
+          ) {
+            frameKickRef.current?.();
+          }
+        }, 400);
       } else if (kind === "resume") {
         profileRef.current = null;
         setRemoteRecovery(null);
@@ -535,26 +1027,41 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
 
   if (!p) return null;
 
-  const sendInput = async (event: TakeoverInputEvent): Promise<TakeoverFrameSnapshot | null> => {
-    if (!p || !adapter.takeover || !takeover) return null;
-    const sessionSeq = takeoverSessionSeqRef.current;
+  const dispatchSingleInput = async (
+    event: TakeoverInputEvent,
+    sessionSeq: number,
+  ): Promise<{ frame: TakeoverFrameSnapshot | null } | null> => {
+    if (!adapter.takeover || takeoverSessionSeqRef.current !== sessionSeq) return null;
+    const viewportRev = viewportRevRef.current;
+    const reqSeq = frameGateRef.current.next();
+    inputInFlightCountRef.current += 1;
     try {
       const res = await adapter.takeover(p.id, "input", { nodeId: p.nodeId, event });
       if (takeoverSessionSeqRef.current !== sessionSeq) return null;
       const snap = extractFrame(res);
       if (snap) {
-        setFrame(snap);
-        setConnState("connected");
+        applyFrameIfFresh(snap, reqSeq, sessionSeq, viewportRev);
       }
       clearInputRefreshTimer();
       inputRefreshTimerRef.current = window.setTimeout(() => {
-        if (takeoverSessionSeqRef.current === sessionSeq) {
+        if (
+          takeoverSessionSeqRef.current === sessionSeq &&
+          viewportRevRef.current === viewportRev
+        ) {
           frameKickRef.current?.();
         }
       }, 350);
-      return snap;
+      return { frame: snap };
     } catch (err) {
       if (takeoverSessionSeqRef.current !== sessionSeq) return null;
+      const code =
+        err && typeof err === "object" && "code" in err && typeof err.code === "string"
+          ? err.code
+          : undefined;
+      if (code === "E2EE_UNAVAILABLE" && err instanceof Error && err.message) {
+        setError(err.message);
+        return null;
+      }
       const failure = classifyTakeoverFailure(err);
       if (failure === "expired" || failure === "disconnected") {
         handleTerminalFailure(failure);
@@ -562,7 +1069,31 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
       }
       setError("Failed to forward input.");
       return null;
+    } finally {
+      inputInFlightCountRef.current = Math.max(0, inputInFlightCountRef.current - 1);
     }
+  };
+
+  const sendInput = (event: TakeoverInputEvent): Promise<TakeoverFrameSnapshot | null> => {
+    if (!p || !adapter.takeover || !takeover) return Promise.resolve(null);
+    const sessionSeq = takeoverSessionSeqRef.current;
+    return inputQueueRef.current
+      .enqueue(
+        () => dispatchSingleInput(event, sessionSeq),
+        () => takeoverSessionSeqRef.current === sessionSeq,
+      )
+      .then((res) => (res ? res.frame : null));
+  };
+
+  const sendInputBatch = (events: readonly TakeoverInputEvent[]): Promise<boolean> => {
+    if (!p || !adapter.takeover || !takeover || events.length === 0) return Promise.resolve(false);
+    const sessionSeq = takeoverSessionSeqRef.current;
+    return enqueueAtomicInputBatch(
+      inputQueueRef.current,
+      events,
+      (event) => dispatchSingleInput(event, sessionSeq),
+      () => takeoverSessionSeqRef.current === sessionSeq,
+    );
   };
 
   const handleViewportClick = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -662,21 +1193,23 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
   const flushProxyText = (raw: string) => {
     if (!raw || !takeover) return;
     if (kbdProxyRef.current) kbdProxyRef.current.value = "";
-    const parts = raw.split(/\r?\n/);
-    for (let i = 0; i < parts.length; i += 1) {
-      const segment = parts[i]!;
-      if (segment.length > 0) {
-        void sendInput({ type: "type", text: segment });
-      }
-      if (i < parts.length - 1) {
-        void sendInput({ type: "key", key: "Enter", code: "Enter", modifiers: 0 });
-      }
-    }
+    const events = splitPasteIntoInputEvents(raw);
+    if (events.length === 0) return;
+    void sendInputBatch(events);
   };
 
   const handleKbdProxyKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (!takeover || composingRef.current) return;
-    if (e.key === "Backspace" || e.key === "Enter" || e.key === "Tab" || e.key.startsWith("Arrow")) {
+    // Always stop propagation from the proxy textarea so parent viewport never dispatches keys twice (HH-58).
+    e.stopPropagation();
+    const isImeEvent =
+      composingRef.current || e.nativeEvent?.isComposing || e.keyCode === 229;
+    if (!takeover || isImeEvent) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeBtnRef.current?.focus({ preventScroll: true });
+      return;
+    }
+    if (shouldForwardProxyKey(e.key)) {
       e.preventDefault();
       const modifiers =
         (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
@@ -704,7 +1237,14 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
 
   const handleViewportKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (!takeover) return;
-    if (e.key === "Escape") return;
+    if (e.target === kbdProxyRef.current) return;
+    if (composingRef.current || e.nativeEvent?.isComposing || e.keyCode === 229) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeBtnRef.current?.focus({ preventScroll: true });
+      return;
+    }
     e.preventDefault();
     const modifiers =
       (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
@@ -807,8 +1347,10 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     open && typeof document !== "undefined"
       ? createPortal(
           <div
+            ref={overlayRef}
             className={overlayClass}
             style={overlayStyle}
+            tabIndex={-1}
             role="dialog"
             aria-modal="true"
             aria-label={`Remote browser takeover for ${displayHost}`}
@@ -820,6 +1362,7 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
               {/* Minimal floating glass top bar */}
               <div className="takeover-floating-top">
                 <button
+                  ref={closeBtnRef}
                   type="button"
                   className="takeover-glass-circle"
                   aria-label="Close takeover"
@@ -924,7 +1467,7 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
                   className={takeover ? "takeover-canvas-stage is-interactive" : "takeover-canvas-stage"}
                   tabIndex={0}
                   role="application"
-                  aria-label="Interactive remote browser viewport. Click and type to sign in."
+                  aria-label="Interactive remote browser viewport. Click and type to sign in. Press Escape to return to the toolbar; press Escape again to close."
                   onClick={handleViewportClick}
                   onTouchStart={handleViewportTouchStart}
                   onTouchMove={handleViewportTouchMove}
@@ -932,6 +1475,11 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
                   onWheel={handleViewportWheel}
                   onKeyDown={handleViewportKeyDown}
                 >
+                  {takeover && (
+                    <span className="takeover-stage-hint" aria-hidden="true">
+                      Press Esc to exit viewport
+                    </span>
+                  )}
                   <textarea
                     ref={kbdProxyRef}
                     className="takeover-kbd-proxy"
@@ -985,7 +1533,7 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
                       {!busy && (error || connState === "expired" || connState === "disconnected" || (!takeover && canImmediateStart)) && (
                         <button
                           type="button"
-                          className="btn-secondary btn-sm"
+                          className="btn-secondary btn-sm takeover-retry-btn"
                           disabled={invalidSite || (!origin && !handoffId) || !canTakeover}
                           onClick={(e) => {
                             e.stopPropagation();

@@ -9,7 +9,6 @@ export type ThemeMode = "system" | "light" | "dark";
 export type PermissionTier = "auto" | "ask" | "block";
 export type PermissionsPreset = "block" | "custom" | "ask" | "allow";
 export type TriStatePermission = "block" | "ask" | "allow";
-export type CascadeLevel = "global_org" | "node" | "profile" | "origin" | "action";
 export type DomainAuthState = "signed_in" | "signed_out" | "unknown";
 export type PortalSettingKey = "autoLaunch" | "stagingEnabled" | "keepAwake" | "telemetry_enabled";
 
@@ -177,18 +176,6 @@ export interface PortalOriginPolicy {
   actionRules?: Record<string, PermissionTier>;
   expiresAt?: string | null;
   revokedAt: string | null;
-}
-
-export interface PortalCascadeRule {
-  id: string;
-  scopeLevel: CascadeLevel;
-  nodeId: string | null;
-  profileId: string | null;
-  origin: string | null;
-  actionCategory: string | null;
-  tier: PermissionTier;
-  locked: boolean;
-  note: string | null;
 }
 
 export interface PortalApproval {
@@ -379,7 +366,6 @@ export interface PortalSnapshot {
   profileDomains: PortalProfileDomain[];
   clients: PortalClient[];
   policies: PortalOriginPolicy[];
-  cascadeRules: PortalCascadeRule[];
   approvals: PortalApproval[];
   challenges?: PortalLiveChallenge[];
   proposals: PortalPolicyProposal[];

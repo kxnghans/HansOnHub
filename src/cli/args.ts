@@ -1,4 +1,4 @@
-import packageJson from "../../package.json";
+import { version } from "../../package.json";
 import {
   SupabaseAnonKeySchema,
   parseSupabaseOrigin,
@@ -29,7 +29,7 @@ import {
 } from "./tunnel";
 
 /** CLI version aligned with package.json for --version output. */
-export const CLI_VERSION: string = packageJson.version;
+export const CLI_VERSION: string = version;
 
 export type ParsedCliCommand =
   | {

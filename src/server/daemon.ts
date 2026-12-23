@@ -1,7 +1,13 @@
 import { bindScopedInfisicalKey, configureInfisicalApiProvider } from "../browser/credential-provider";
 import { VaultSetupEnrollment } from "./vault-setup";
 import { resolveControls } from "../contracts/controls";
-import { TakeoverInputEventSchema } from "../browser/takeover-session";
+import { sweepAllExpiredStagingProfiles } from "../browser/staging";
+import {
+  TakeoverInputEventSchema,
+  type TakeoverFrameQueryOptions,
+  type TakeoverFrameSnapshot,
+  type TakeoverUnchangedFrame,
+} from "../browser/takeover-session";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -17,6 +23,7 @@ import {
   HANSON_DEFAULT_HOST,
   HANSON_DEFAULT_PORT,
   createDisabledRelayStatus,
+  formatLoopbackUrl,
   getAdminTokenPath,
   getDaemonStatePath,
   parseRelayConfig,
@@ -45,14 +52,18 @@ import {
   baseSecurityHeaders,
   buildAdminSessionCookie,
   constantTimeTokenEquals,
-  formatLoopbackBaseUrl,
   isAllowedLoopbackHostHeader,
   jsonResponse,
   serveDashboardStatic,
 } from "./http.ts";
 import { createMcpHttpHandler, isRelayCatalogListenRequest, type McpHttpHandler } from "./mcp-http.ts";
 import { IdleAutoUpdater } from "./idle-updater.ts";
-import { ProfileLifecycleGate, takeoverOptionsSchema, validateTakeoverOrigin } from "./takeover-guard.ts";
+import {
+  ProfileLifecycleGate,
+  checkTakeoverDispatchFreshness,
+  takeoverOptionsSchema,
+  validateTakeoverOrigin,
+} from "./takeover-guard.ts";
 import { IdleRssWatchdog } from "./watchdog.ts";
 import type { UpdateCheckResult } from "../cli/update.ts";
 
@@ -295,12 +306,22 @@ export class DaemonServer implements IDaemonServer {
     this.unwatchControls=this.store.controls?.subscribe(()=>this.syncKeepAwake());
     this.startedAt = new Date().toISOString();
     this.store.pruneExpiredRequests?.(14);
+    try {
+      sweepAllExpiredStagingProfiles(this.homeDir);
+    } catch {
+      // Keep startup staging sweep non-fatal to daemon boot.
+    }
     if (this.store.pruneExpiredRequests) {
       this.pruneTimer = setInterval(() => {
         try {
           this.store.pruneExpiredRequests?.(14);
         } catch {
           // Keep background retention sweeps non-fatal to the live daemon.
+        }
+        try {
+          sweepAllExpiredStagingProfiles(this.homeDir);
+        } catch {
+          // Keep inactive-profile staging sweep non-fatal.
         }
       }, this.pruneIntervalMs);
       if (typeof this.pruneTimer === "object" && this.pruneTimer !== null && "unref" in this.pruneTimer) {
@@ -316,7 +337,7 @@ export class DaemonServer implements IDaemonServer {
     });
 
     this.boundPort = this.bunServer.port ?? this.configuredPort;
-    const dashboardBaseUrl = formatLoopbackBaseUrl(this.host, this.boundPort);
+    const dashboardBaseUrl = formatLoopbackUrl(this.host, this.boundPort);
 
     this.mcpHandler = createMcpHttpHandler({
       store: this.store,
@@ -388,9 +409,24 @@ export class DaemonServer implements IDaemonServer {
           // Counting it as busy would make the idle watchdog and updater starvation-prone.
           return isRelayCatalogListenRequest(request) ? dispatch() : this.trackInFlight(dispatch);
         },
-        dispatchTakeover: async (frame) =>
+        dispatchTakeover: async (frame, dispatchMeta) =>
           this.trackInFlight(async () => {
             const { action, payload } = frame;
+            const frameDeadlineMs = frame.deadlineMs;
+            const checkFresh = () =>
+              checkTakeoverDispatchFreshness({
+                deadlineMs: frameDeadlineMs,
+                isSocketCurrent: dispatchMeta?.isConnectionFresh,
+              });
+            const preCheck = checkFresh();
+            if (preCheck) {
+              return {
+                status: 504,
+                ok: false,
+                data: { outcome: preCheck.outcome },
+                error: { code: preCheck.code, message: preCheck.message },
+              };
+            }
             // Handle beta.13 operator relay actions (review screenshots & live auth challenges)
             if (action === "vault_setup") {
               const denied = { status: 403, ok: false, error: { code: "FORBIDDEN", message: "Vault setup code unavailable or expired." } };
@@ -539,12 +575,31 @@ export class DaemonServer implements IDaemonServer {
               return { status: 400, ok: false, error: { code: "VALIDATION_ERROR", message: "Invalid takeover request" } };
             }
             const profileId = id.data;
+            const browserExt = this.browser as typeof this.browser & {
+              getTakeoverFrame?: (
+                id: string,
+                options?: TakeoverFrameQueryOptions,
+              ) => Promise<TakeoverFrameSnapshot | TakeoverUnchangedFrame | null>;
+              getTakeoverPublicKeyPem?: (id: string) => string | null;
+              dispatchEncryptedTakeoverInput?: (
+                id: string,
+                sealedPayload: string,
+              ) => Promise<TakeoverFrameSnapshot | null>;
+            };
+            const expiredResponse = (rejected: NonNullable<ReturnType<typeof checkFresh>>) => ({
+              status: 504,
+              ok: false,
+              data: { outcome: rejected.outcome },
+              error: { code: rejected.code, message: rejected.message },
+            });
             try {
               if (action === "start") {
                 if (!this.browser.takeOver) {
                   return { status: 503, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "Takeover unavailable" } };
                 }
                 return await this.lifecycleGate.runForProfile(profileId, async () => {
+                  const gateCheck = checkFresh();
+                  if (gateCheck) return expiredResponse(gateCheck);
                   const confirm = input.data.confirm === true;
                   const origin = validateTakeoverOrigin(this.store, profileId, input.data.origin, "takeover");
                   await this.browser.takeOver!(profileId, confirm, origin, {
@@ -553,12 +608,37 @@ export class DaemonServer implements IDaemonServer {
                     ...(input.data.viewport ? { viewport: input.data.viewport } : {}),
                   });
                   const snapshot = await this.browser.getTakeoverFrame?.(profileId);
+                  const publicKeyPem = snapshot?.publicKeyPem ?? browserExt.getTakeoverPublicKeyPem?.(profileId) ?? null;
                   this.store.appendAudit({ profileId, origin, action: "relay.profile.takeover", decision: "allow", reasonCode: "OK" });
-                  return { status: 200, ok: true, data: { profileId, paused: true, origin: this.store.recovery?.state(profileId).origin ?? origin, pending: this.store.recovery?.state(profileId).pending ?? null, frame: snapshot ?? null } };
+                  return {
+                    status: 200,
+                    ok: true,
+                    data: {
+                      profileId,
+                      paused: true,
+                      origin: this.store.recovery?.state(profileId).origin ?? origin,
+                      pending: this.store.recovery?.state(profileId).pending ?? null,
+                      ...(publicKeyPem ? { publicKeyPem } : {}),
+                      frame: snapshot ?? null,
+                    },
+                  };
                 });
               }
               if (action === "frame") {
-                const snapshot = await this.lifecycleGate.runForProfile(profileId, async () => this.browser.getTakeoverFrame?.(profileId));
+                const ifNoneMatch =
+                  typeof payload?.ifNoneMatch === "string" ? payload.ifNoneMatch : undefined;
+                const lastFrameHash =
+                  typeof payload?.lastFrameHash === "string" ? payload.lastFrameHash : undefined;
+                const frameOpts =
+                  ifNoneMatch || lastFrameHash ? { ifNoneMatch, lastFrameHash } : undefined;
+                const snapshot = await this.lifecycleGate.runForProfile(profileId, async () => {
+                  const gateCheck = checkFresh();
+                  if (gateCheck) return gateCheck;
+                  return browserExt.getTakeoverFrame?.(profileId, frameOpts);
+                });
+                if (snapshot && "outcome" in snapshot) {
+                  return expiredResponse(snapshot);
+                }
                 if (!snapshot) {
                   return { status: 404, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "No active takeover session" } };
                 }
@@ -568,18 +648,80 @@ export class DaemonServer implements IDaemonServer {
                 if (!this.browser.sendTakeoverInput) {
                   return { status: 503, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "Remote input unavailable" } };
                 }
+                // HH-54: Forward sealed_input directly to local decryption without logging or inspecting plaintext.
+                const rawSealed =
+                  payload && typeof payload.sealed_input === "string"
+                    ? payload.sealed_input
+                    : payload &&
+                        payload.type === "sealed_input" &&
+                        typeof payload.sealedCiphertext === "string"
+                      ? payload.sealedCiphertext
+                      : payload &&
+                          payload.type === "sealed_input" &&
+                          typeof payload.ciphertext === "string"
+                        ? payload.ciphertext
+                        : null;
+                if (rawSealed !== null) {
+                  const sealedEvent = TakeoverInputEventSchema.safeParse({
+                    type: "sealed_input",
+                    ciphertext: rawSealed,
+                  });
+                  if (!sealedEvent.success) {
+                    return { status: 400, ok: false, error: { code: "VALIDATION_ERROR", message: "Invalid sealed input event" } };
+                  }
+                  const gateResult = await this.lifecycleGate.runForProfile(profileId, async () => {
+                    const gateCheck = checkFresh();
+                    if (gateCheck) return { expired: gateCheck };
+                    const frameSnap = await this.browser.sendTakeoverInput!(profileId, sealedEvent.data);
+                    return { frameSnap };
+                  });
+                  if ("expired" in gateResult && gateResult.expired) {
+                    return expiredResponse(gateResult.expired);
+                  }
+                  const frameSnap = "frameSnap" in gateResult ? gateResult.frameSnap : null;
+                  return {
+                    status: 200,
+                    ok: true,
+                    data: { ok: true, profileId, ...(frameSnap ? { frame: frameSnap } : {}) },
+                  };
+                }
                 const parsed = TakeoverInputEventSchema.safeParse(payload);
                 if (!parsed.success) {
                   return { status: 400, ok: false, error: { code: "VALIDATION_ERROR", message: "Invalid remote input event" } };
                 }
-                const frameSnap = await this.lifecycleGate.runForProfile(profileId, () => this.browser.sendTakeoverInput!(profileId, parsed.data));
-                return { status: 200, ok: true, data: { ok: true, profileId, ...(frameSnap ? { frame: frameSnap } : {}) } };
+                if (parsed.data.type === "type") {
+                  return {
+                    status: 400,
+                    ok: false,
+                    error: {
+                      code: "VALIDATION_ERROR",
+                      message: "Plaintext text input is not allowed over hosted Relay; use sealed_input",
+                    },
+                  };
+                }
+                const gateResult = await this.lifecycleGate.runForProfile(profileId, async () => {
+                  const gateCheck = checkFresh();
+                  if (gateCheck) return { expired: gateCheck };
+                  const frameSnap = await this.browser.sendTakeoverInput!(profileId, parsed.data);
+                  return { frameSnap };
+                });
+                if ("expired" in gateResult && gateResult.expired) {
+                  return expiredResponse(gateResult.expired);
+                }
+                const frameSnap = "frameSnap" in gateResult ? gateResult.frameSnap : null;
+                return {
+                  status: 200,
+                  ok: true,
+                  data: { ok: true, profileId, ...(frameSnap ? { frame: frameSnap } : {}) },
+                };
               }
               if (action === "autofill") {
                 if (!this.browser.autofill) {
                   return { status: 400, ok: false, error: { code: "FORBIDDEN", message: "Local sign-in unavailable" } };
                 }
                 return await this.lifecycleGate.runForProfile(profileId, async () => {
+                  const gateCheck = checkFresh();
+                  if (gateCheck) return expiredResponse(gateCheck);
                   const origin = validateTakeoverOrigin(this.store, profileId, input.data.origin, "autofill");
                   await this.browser.autofill!(profileId, origin!);
                   this.store.appendAudit({ profileId, origin, action: "relay.profile.autofill", decision: "allow", reasonCode: "OK" });
@@ -591,6 +733,8 @@ export class DaemonServer implements IDaemonServer {
                   return { status: 503, ok: false, error: { code: "BROWSER_UNAVAILABLE", message: "Resume unavailable" } };
                 }
                 return await this.lifecycleGate.runForProfile(profileId, async () => {
+                  const gateCheck = checkFresh();
+                  if (gateCheck) return expiredResponse(gateCheck);
                   const pending = input.data.pending ?? null;
                   const origin = validateTakeoverOrigin(this.store, profileId, input.data.origin, "resume");
                   await this.browser.resumeProfile!(profileId, pending, origin, {
@@ -601,7 +745,13 @@ export class DaemonServer implements IDaemonServer {
                 });
               }
               if (action === "stop") {
-                await this.lifecycleGate.runForProfile(profileId, async () => this.browser.stopTakeoverStream?.(profileId));
+                const stopped = await this.lifecycleGate.runForProfile(profileId, async () => {
+                  const gateCheck = checkFresh();
+                  if (gateCheck) return gateCheck;
+                  await this.browser.stopTakeoverStream?.(profileId);
+                  return null;
+                });
+                if (stopped) return expiredResponse(stopped);
                 return { status: 200, ok: true, data: { ok: true, profileId } };
               }
               return { status: 400, ok: false, error: { code: "VALIDATION_ERROR", message: "Unsupported takeover action" } };
@@ -910,7 +1060,11 @@ export class DaemonServer implements IDaemonServer {
 
     // Static local Guest Dashboard assets
     if (request.method.toUpperCase() === "GET") {
-      const staticResponse = serveDashboardStatic(pathname);
+      const staticResponse = serveDashboardStatic(
+        pathname,
+        undefined,
+        request.headers.get("accept-encoding"),
+      );
       if (staticResponse) {
         return staticResponse;
       }

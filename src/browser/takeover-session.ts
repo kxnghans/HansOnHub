@@ -1,4 +1,13 @@
-import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import {
+  constants as cryptoConstants,
+  createHash,
+  generateKeyPairSync,
+  privateDecrypt,
+  randomBytes,
+  randomUUID,
+  timingSafeEqual,
+  type KeyObject,
+} from "node:crypto";
 import type { CDPSession, Page } from "playwright-core";
 import { z } from "zod";
 import { HansonError } from "../contracts";
@@ -51,6 +60,12 @@ export const TakeoverInputEventSchema = z.discriminatedUnion("type", [
       height: z.number().int().min(400).max(1600),
       deviceScaleFactor: z.number().finite().min(1).max(3).optional().default(2),
       isMobile: z.boolean().optional().default(false),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("sealed_input"),
+      ciphertext: z.string().min(1).max(8_192),
     })
     .strict(),
 ]);
@@ -149,6 +164,8 @@ export interface TakeoverStreamOptions {
   bandwidthProfile?: TakeoverBandwidthProfile;
   hasVaultEntry?: boolean;
   idleTimeoutMs?: number;
+  /** Pause CDP screencast and release cached JPEG frame after this many ms without client access. */
+  screencastIdlePauseMs?: number;
   operatorId?: string;
   /** Override an existing lock held by another operator (admin recovery only). */
   forceTakeover?: boolean;
@@ -167,12 +184,55 @@ export interface TakeoverFrameSnapshot {
   title: string;
   timestamp: string;
   hasVaultEntry: boolean;
+  frameHash?: string;
+  frameRevision?: number;
+  publicKeyPem?: string;
   lockId?: string;
   lockExpiresAt?: string;
   resumeToken?: string;
   bandwidthProfile?: TakeoverBandwidthProfile;
   barrier?: TakeoverBarrierClassification | null;
   activeInput?: TakeoverActiveInputInfo | null;
+}
+
+export interface TakeoverUnchangedFrame {
+  unchanged: true;
+  profileId: string;
+  frameHash: string;
+  frameRevision: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  url: string;
+  origin: string | null;
+  title: string;
+  timestamp: string;
+  hasVaultEntry: boolean;
+  publicKeyPem?: string;
+  lockId?: string;
+  lockExpiresAt?: string;
+  bandwidthProfile?: TakeoverBandwidthProfile;
+  barrier?: TakeoverBarrierClassification | null;
+  activeInput?: TakeoverActiveInputInfo | null;
+}
+
+export interface TakeoverFrameQueryOptions {
+  ifNoneMatch?: string;
+  lastFrameHash?: string;
+}
+
+function hashFrameData(base64: string): string {
+  return createHash("sha256").update(base64).digest("hex").slice(0, 32);
+}
+
+function createSessionRsaKeyPair(): { publicKeyPem: string; privateKey: KeyObject } {
+  const pair = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: "spki", format: "pem" },
+  });
+  return {
+    publicKeyPem: pair.publicKey,
+    privateKey: pair.privateKey,
+  };
 }
 
 interface ScreencastFramePayload {
@@ -191,6 +251,10 @@ interface ActiveTakeoverSession {
   lockId: string;
   operatorId: string;
   resumeToken: string;
+  publicKeyPem: string;
+  privateKey: KeyObject;
+  frameHash: string | null;
+  frameRevision: number;
   acquiredAt: string;
   bandwidthProfile: TakeoverBandwidthProfile;
   quality: number;
@@ -202,6 +266,10 @@ interface ActiveTakeoverSession {
   hasVaultEntry: boolean;
   idleTimeoutMs: number;
   lastActivityAt: number;
+  lastClientAccessAt: number;
+  screencastIdlePauseMs: number;
+  screencastPaused: boolean;
+  screencastIdleTimer: ReturnType<typeof setTimeout> | null;
   reconnectCount: number;
   latestFrame: TakeoverFrameSnapshot | null;
   lastBarrier: TakeoverBarrierClassification | null;
@@ -220,6 +288,8 @@ const MAX_FRAME_AGE_MS = 1500;
 const DEFAULT_INPUT_SETTLE_MS = 120;
 // Expire idle takeover sessions automatically so stale tabs never linger open indefinitely.
 const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
+// Pause CDP JPEG encoding and release cached frame RAM when no client has polled or sent input recently.
+export const DEFAULT_SCREENCAST_IDLE_PAUSE_MS = 12_000;
 
 function safeOrigin(url: string): string | null {
   try {
@@ -373,6 +443,83 @@ export async function detectTakeoverBarrier(page: Page): Promise<TakeoverBarrier
 export class TakeoverSessionManager {
   private readonly sessions = new Map<string, ActiveTakeoverSession>();
   private readonly expiredProfiles = new Set<string>();
+  private readonly defaultScreencastIdlePauseMs: number;
+
+  constructor(options?: { screencastIdlePauseMs?: number }) {
+    this.defaultScreencastIdlePauseMs = Math.max(
+      100,
+      Math.round(options?.screencastIdlePauseMs ?? DEFAULT_SCREENCAST_IDLE_PAUSE_MS),
+    );
+  }
+
+  private clearScreencastIdleTimer(session: ActiveTakeoverSession): void {
+    if (session.screencastIdleTimer) {
+      clearTimeout(session.screencastIdleTimer);
+      session.screencastIdleTimer = null;
+    }
+  }
+
+  private scheduleScreencastIdlePause(session: ActiveTakeoverSession, delayMs?: number): void {
+    this.clearScreencastIdleTimer(session);
+    if (
+      this.sessions.get(session.profileId) !== session ||
+      session.page.isClosed() ||
+      session.screencastPaused
+    ) {
+      return;
+    }
+    const waitMs = Math.max(10, Math.round(delayMs ?? session.screencastIdlePauseMs));
+    session.screencastIdleTimer = setTimeout(() => {
+      session.screencastIdleTimer = null;
+      if (this.sessions.get(session.profileId) !== session || session.page.isClosed()) {
+        return;
+      }
+      const now = Date.now();
+      if (!this.pauseScreencastIfIdle(session, now)) {
+        const remaining = session.screencastIdlePauseMs - (now - session.lastClientAccessAt);
+        this.scheduleScreencastIdlePause(session, Math.max(10, remaining));
+      }
+    }, waitMs);
+    session.screencastIdleTimer.unref?.();
+  }
+
+  private pauseScreencastIfIdle(session: ActiveTakeoverSession, now = Date.now()): boolean {
+    if (session.screencastPaused) {
+      this.clearScreencastIdleTimer(session);
+      return true;
+    }
+    if (now - session.lastClientAccessAt < session.screencastIdlePauseMs) {
+      return false;
+    }
+    this.clearScreencastIdleTimer(session);
+    session.screencastPaused = true;
+    session.latestFrame = null;
+    void session.cdp.send("Page.stopScreencast").catch(() => {});
+    return true;
+  }
+
+  private async ensureScreencastActive(session: ActiveTakeoverSession): Promise<void> {
+    session.lastClientAccessAt = Date.now();
+    if (!session.screencastPaused) {
+      this.scheduleScreencastIdlePause(session);
+      return;
+    }
+    try {
+      await session.cdp.send("Page.startScreencast", {
+        format: "jpeg",
+        quality: session.quality,
+        maxWidth: session.maxWidth,
+        maxHeight: session.maxHeight,
+        everyNthFrame: session.everyNthFrame,
+      });
+      if (this.sessions.get(session.profileId) === session && !session.page.isClosed()) {
+        session.screencastPaused = false;
+        this.scheduleScreencastIdlePause(session);
+      }
+    } catch {
+      session.screencastPaused = true;
+    }
+  }
 
   private expireIfIdle(profileId: string): boolean {
     const session = this.sessions.get(profileId);
@@ -430,6 +577,17 @@ export class TakeoverSessionManager {
     }
     const session = this.sessions.get(profileId);
     return session ? this.lockInfoFor(session) : null;
+  }
+
+  /**
+   * Return the session's ephemeral RSA-OAEP public key (SPKI PEM) so remote clients
+   * can seal keyboard/paste input locally before sending over the Relay.
+   */
+  public getPublicKeyPem(profileId: string): string | null {
+    if (!this.isActive(profileId)) {
+      return null;
+    }
+    return this.sessions.get(profileId)?.publicKeyPem ?? null;
   }
 
   /**
@@ -494,7 +652,15 @@ export class TakeoverSessionManager {
         return;
       }
       const now = Date.now();
+      if (this.pauseScreencastIfIdle(session, now)) {
+        return;
+      }
       const url = session.page.url();
+      const frameHash = hashFrameData(payload.data);
+      if (frameHash !== session.frameHash) {
+        session.frameHash = frameHash;
+        session.frameRevision += 1;
+      }
       const snapshot: TakeoverFrameSnapshot = {
         profileId: session.profileId,
         mimeType: "image/jpeg",
@@ -506,6 +672,9 @@ export class TakeoverSessionManager {
         title: session.latestFrame?.title ?? "",
         timestamp: new Date(now).toISOString(),
         hasVaultEntry: session.hasVaultEntry,
+        frameHash,
+        frameRevision: session.frameRevision,
+        publicKeyPem: session.publicKeyPem,
         lockId: session.lockId,
         lockExpiresAt: new Date(session.lastActivityAt + session.idleTimeoutMs).toISOString(),
         bandwidthProfile: session.bandwidthProfile,
@@ -558,9 +727,14 @@ export class TakeoverSessionManager {
     const tuning = resolveStreamTuning(options);
     const hasVaultEntry = Boolean(options?.hasVaultEntry);
     const idleTimeoutMs = Math.max(1_000, Math.round(options?.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS));
+    const screencastIdlePauseMs = Math.max(
+      100,
+      Math.round(options?.screencastIdlePauseMs ?? this.defaultScreencastIdlePauseMs),
+    );
     const now = Date.now();
     const lockId = `tkl_${randomUUID()}`;
     const resumeToken = randomBytes(24).toString("base64url");
+    const { publicKeyPem, privateKey } = createSessionRsaKeyPair();
 
     const cdp = await page.context().newCDPSession(page);
     const session: ActiveTakeoverSession = {
@@ -570,6 +744,10 @@ export class TakeoverSessionManager {
       lockId,
       operatorId: requestedOperatorId,
       resumeToken,
+      publicKeyPem,
+      privateKey,
+      frameHash: null,
+      frameRevision: 0,
       acquiredAt: new Date(now).toISOString(),
       bandwidthProfile: tuning.bandwidthProfile,
       quality: tuning.quality,
@@ -581,6 +759,10 @@ export class TakeoverSessionManager {
       hasVaultEntry,
       idleTimeoutMs,
       lastActivityAt: now,
+      lastClientAccessAt: now,
+      screencastIdlePauseMs,
+      screencastPaused: false,
+      screencastIdleTimer: null,
       reconnectCount: 0,
       latestFrame: null,
       lastBarrier: null,
@@ -628,6 +810,7 @@ export class TakeoverSessionManager {
         maxHeight: session.maxHeight,
         everyNthFrame: session.everyNthFrame,
       });
+      this.scheduleScreencastIdlePause(session);
       session.lastBarrier = await detectTakeoverBarrier(page);
       const snapshot = await this.captureSnapshot(session, session.maxWidth, session.maxHeight);
       return {
@@ -671,7 +854,9 @@ export class TakeoverSessionManager {
       );
     }
 
-    session.lastActivityAt = Date.now();
+    const now = Date.now();
+    session.lastActivityAt = now;
+    session.lastClientAccessAt = now;
     session.reconnectCount += 1;
 
     if (options?.bandwidthProfile && options.bandwidthProfile !== session.bandwidthProfile) {
@@ -686,7 +871,10 @@ export class TakeoverSessionManager {
           maxHeight: session.maxHeight,
           everyNthFrame: session.everyNthFrame,
         });
+        session.screencastPaused = false;
+        this.scheduleScreencastIdlePause(session);
       } catch {
+        session.screencastPaused = true;
         // Re-create CDP session if the old session detached during transport loss.
         const freshCdp = await session.page.context().newCDPSession(session.page);
         session.cdp = freshCdp;
@@ -698,6 +886,8 @@ export class TakeoverSessionManager {
           maxHeight: session.maxHeight,
           everyNthFrame: session.everyNthFrame,
         });
+        session.screencastPaused = false;
+        this.scheduleScreencastIdlePause(session);
       }
     }
 
@@ -737,6 +927,7 @@ export class TakeoverSessionManager {
       );
     }
     const preset = TAKEOVER_BANDWIDTH_PRESETS[profile];
+    session.lastClientAccessAt = Date.now();
     session.bandwidthProfile = profile;
     session.quality = preset.quality;
     session.maxWidth = preset.maxWidth;
@@ -744,6 +935,8 @@ export class TakeoverSessionManager {
     session.everyNthFrame = preset.everyNthFrame;
     session.minFrameIntervalMs = preset.minFrameIntervalMs;
 
+    session.screencastPaused = true;
+    this.clearScreencastIdleTimer(session);
     await session.cdp.send("Page.stopScreencast").catch(() => {});
     await session.cdp.send("Page.startScreencast", {
       format: "jpeg",
@@ -752,10 +945,20 @@ export class TakeoverSessionManager {
       maxHeight: session.maxHeight,
       everyNthFrame: session.everyNthFrame,
     });
+    session.screencastPaused = false;
+    this.scheduleScreencastIdlePause(session);
     return { ...preset };
   }
 
-  public async getLatestFrame(profileId: string): Promise<TakeoverFrameSnapshot | null> {
+  public async getLatestFrame(profileId: string): Promise<TakeoverFrameSnapshot | null>;
+  public async getLatestFrame(
+    profileId: string,
+    options?: TakeoverFrameQueryOptions,
+  ): Promise<TakeoverFrameSnapshot | TakeoverUnchangedFrame | null>;
+  public async getLatestFrame(
+    profileId: string,
+    options?: TakeoverFrameQueryOptions,
+  ): Promise<TakeoverFrameSnapshot | TakeoverUnchangedFrame | null> {
     if (this.expireIfIdle(profileId)) {
       throw new HansonError(
         "SESSION_EXPIRED",
@@ -767,7 +970,34 @@ export class TakeoverSessionManager {
       this.sessions.delete(profileId);
       return null;
     }
+    const clientHash = options?.ifNoneMatch?.trim() || options?.lastFrameHash?.trim() || "";
+    const maybeUnchanged = (snap: TakeoverFrameSnapshot): TakeoverFrameSnapshot | TakeoverUnchangedFrame => {
+      if (clientHash && snap.frameHash && clientHash === snap.frameHash) {
+        return {
+          unchanged: true,
+          profileId: snap.profileId,
+          frameHash: snap.frameHash,
+          frameRevision: snap.frameRevision ?? session.frameRevision,
+          viewportWidth: snap.width,
+          viewportHeight: snap.height,
+          url: snap.url,
+          origin: snap.origin,
+          title: snap.title,
+          timestamp: snap.timestamp,
+          hasVaultEntry: snap.hasVaultEntry,
+          publicKeyPem: session.publicKeyPem,
+          lockId: snap.lockId,
+          lockExpiresAt: snap.lockExpiresAt,
+          bandwidthProfile: snap.bandwidthProfile,
+          barrier: snap.barrier,
+          activeInput: snap.activeInput,
+        };
+      }
+      return snap;
+    };
     // Passive frame polling never extends operator idle timeout; only start(), reconnect(), and dispatchInput() do.
+    // It does wake a paused screencast and records client access so GPU encoding stops again once the viewer goes idle.
+    await this.ensureScreencastActive(session);
     const frameAgeMs = session.latestFrame ? Date.now() - Date.parse(session.latestFrame.timestamp) : Infinity;
     if (session.latestFrame && frameAgeMs <= MAX_FRAME_AGE_MS) {
       const url = session.page.url();
@@ -777,14 +1007,145 @@ export class TakeoverSessionManager {
         url,
         origin: safeOrigin(url),
         title,
+        publicKeyPem: session.publicKeyPem,
+        frameHash: session.latestFrame.frameHash ?? hashFrameData(session.latestFrame.base64),
+        frameRevision: session.latestFrame.frameRevision ?? session.frameRevision,
         lockId: session.lockId,
         lockExpiresAt: new Date(session.lastActivityAt + session.idleTimeoutMs).toISOString(),
         bandwidthProfile: session.bandwidthProfile,
         barrier: session.lastBarrier,
       };
-      return session.latestFrame;
+      return maybeUnchanged(session.latestFrame);
     }
-    return this.captureSnapshot(session, session.maxWidth, session.maxHeight);
+    const fresh = await this.captureSnapshot(session, session.maxWidth, session.maxHeight);
+    return maybeUnchanged(fresh);
+  }
+
+  /**
+   * Decrypt a session-scoped RSA-OAEP (SHA-256) base64 ciphertext locally inside the node
+   * and dispatch keyboard/paste input to Playwright without logging or persisting plaintext.
+   */
+  public async dispatchSealedInput(
+    profileId: string,
+    sealedPayload: string,
+    options?: { settleMs?: number; e2eeBox?: ChallengeE2eeBox; requireBound?: boolean },
+  ): Promise<TakeoverFrameSnapshot | null> {
+    if (this.expireIfIdle(profileId)) {
+      throw new HansonError(
+        "SESSION_EXPIRED",
+        "Remote takeover session expired. Start takeover again.",
+      );
+    }
+    const session = this.sessions.get(profileId);
+    if (!session || session.page.isClosed()) {
+      throw new HansonError(
+        "BROWSER_UNAVAILABLE",
+        "No active remote takeover session for this profile. Start takeover first.",
+      );
+    }
+
+    session.lastClientAccessAt = Date.now();
+    this.scheduleScreencastIdlePause(session);
+    const trimmed = sealedPayload.trim();
+    const isCompactJwe = trimmed.split(".").length === 5;
+
+    let plaintext: string;
+    if (isCompactJwe) {
+      let pemPlaintext: string | null = null;
+      try {
+        const { compactDecrypt } = await import("jose");
+        const { plaintext: rawBytes, protectedHeader } = await compactDecrypt(
+          trimmed,
+          session.privateKey,
+          {
+            keyManagementAlgorithms: ["RSA-OAEP-256"],
+            contentEncryptionAlgorithms: ["A256GCM"],
+          },
+        );
+        if (protectedHeader.typ !== "hansonhub-takeover-input-v1") {
+          throw new Error("Invalid JWE typ");
+        }
+        const decoded = new TextDecoder("utf-8", { fatal: true }).decode(rawBytes);
+        const envelope = JSON.parse(decoded) as {
+          payload?: unknown;
+          profileId?: unknown;
+          sessionId?: unknown;
+          exp?: unknown;
+        };
+        if (
+          typeof envelope.payload !== "string" ||
+          envelope.profileId !== profileId ||
+          (envelope.sessionId !== undefined && envelope.sessionId !== session.lockId) ||
+          typeof envelope.exp !== "number" ||
+          !Number.isFinite(envelope.exp) ||
+          envelope.exp < Date.now()
+        ) {
+          throw new Error("Invalid envelope");
+        }
+        pemPlaintext = envelope.payload;
+      } catch {
+        pemPlaintext = null;
+      }
+
+      if (pemPlaintext === null) {
+        if (options?.e2eeBox) {
+          return this.dispatchEncryptedInput(profileId, trimmed, options.e2eeBox, {
+            settleMs: options.settleMs,
+            requireBound: options.requireBound,
+          });
+        }
+        throw new HansonError(
+          "VALIDATION_ERROR",
+          "Sealed takeover input failed JWE decryption.",
+          { reasonCode: "E2EE_INPUT_INVALID", profileId },
+        );
+      }
+      plaintext = pemPlaintext;
+    } else {
+      try {
+        // Support both standard base64 and unpadded base64url from browser WebCrypto.
+        const normalizedB64 = trimmed.replace(/-/g, "+").replace(/_/g, "/");
+        const ciphertextBuf = Buffer.from(normalizedB64, "base64");
+        const decrypted = privateDecrypt(
+          {
+            key: session.privateKey,
+            padding: cryptoConstants.RSA_PKCS1_OAEP_PADDING,
+            oaepHash: "sha256",
+          },
+          ciphertextBuf,
+        );
+        plaintext = decrypted.toString("utf8");
+      } catch {
+        throw new HansonError(
+          "VALIDATION_ERROR",
+          "Sealed takeover input failed RSA-OAEP decryption.",
+          { reasonCode: "E2EE_INPUT_INVALID", profileId },
+        );
+      }
+    }
+
+    if (plaintext.length === 0 || plaintext.length > 1_024) {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "Sealed takeover input payload size is out of bounds.",
+        { reasonCode: "E2EE_INPUT_INVALID", profileId },
+      );
+    }
+
+    // Allow either raw UTF-8 text or a structured JSON event ({ type: "type"|"key", ... }).
+    if (plaintext.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(plaintext) as unknown;
+        const checked = TakeoverInputEventSchema.safeParse(parsed);
+        if (checked.success && (checked.data.type === "type" || checked.data.type === "key")) {
+          return this.dispatchInput(profileId, checked.data, options);
+        }
+      } catch {
+        // Fall through to inserting literal text.
+      }
+    }
+
+    return this.dispatchInput(profileId, { type: "type", text: plaintext }, options);
   }
 
   /**
@@ -854,6 +1215,7 @@ export class TakeoverSessionManager {
     }
 
     const event = TakeoverInputEventSchema.parse(rawEvent);
+    await this.ensureScreencastActive(session);
     const { cdp } = session;
 
     switch (event.type) {
@@ -935,18 +1297,29 @@ export class TakeoverSessionManager {
         session.overrideHeight = vh;
         session.maxWidth = vw;
         session.maxHeight = vh;
+        session.screencastPaused = true;
+        this.clearScreencastIdleTimer(session);
         await cdp.send("Page.stopScreencast").catch(() => {});
-        await cdp
-          .send("Page.startScreencast", {
+        try {
+          await cdp.send("Page.startScreencast", {
             format: "jpeg",
             quality: session.quality,
             maxWidth: vw,
             maxHeight: vh,
             everyNthFrame: session.everyNthFrame,
-          })
-          .catch(() => {});
+          });
+          if (this.sessions.get(session.profileId) === session && !session.page.isClosed()) {
+            session.screencastPaused = false;
+            this.scheduleScreencastIdlePause(session);
+          }
+        } catch {
+          session.screencastPaused = true;
+        }
         break;
       }
+
+      case "sealed_input":
+        return this.dispatchSealedInput(profileId, event.ciphertext, options);
     }
 
     // Invalidate any pre-input cached frame so subsequent polls never show stale state.
@@ -1031,6 +1404,7 @@ export class TakeoverSessionManager {
       return;
     }
     this.sessions.delete(profileId);
+    this.clearScreencastIdleTimer(session);
     session.page.off?.("close", session.onClose);
     session.listeners.clear();
     try {
@@ -1123,6 +1497,11 @@ export class TakeoverSessionManager {
             })
             .catch(() => null)
         : null;
+    const frameHash = hashFrameData(result.data);
+    if (frameHash !== session.frameHash) {
+      session.frameHash = frameHash;
+      session.frameRevision += 1;
+    }
     const snapshot: TakeoverFrameSnapshot = {
       profileId: session.profileId,
       mimeType: "image/jpeg",
@@ -1134,6 +1513,9 @@ export class TakeoverSessionManager {
       title,
       timestamp: new Date().toISOString(),
       hasVaultEntry: session.hasVaultEntry,
+      frameHash,
+      frameRevision: session.frameRevision,
+      publicKeyPem: session.publicKeyPem,
       lockId: session.lockId,
       lockExpiresAt: new Date(session.lastActivityAt + session.idleTimeoutMs).toISOString(),
       bandwidthProfile: session.bandwidthProfile,

@@ -77,6 +77,78 @@ export interface StagedFileProvenance {
   capturedAt?: string;
   expiresAt?: string;
   managed?: boolean;
+  status?: "pending" | "published";
+  sizeBytes?: number;
+  sha256?: string;
+}
+
+const MAX_MANIFEST_CACHE_ENTRIES = 256;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const MANIFEST_TMP_RE = /^\.hansonhub-provenance\.json\.tmp\.\d+\.[0-9a-f]+$/i;
+const manifestCache = new Map<
+  string,
+  { mtimeMs: number; size: number; ino: number; res: ProvenanceReadResult }
+>();
+
+function cloneProvenanceEntries(
+  source: Record<string, StagedFileProvenance>,
+): Record<string, StagedFileProvenance> {
+  const copy = Object.create(null) as Record<string, StagedFileProvenance>;
+  for (const key of Object.keys(source)) {
+    const val = source[key];
+    if (val) {
+      copy[key] = { ...val };
+    }
+  }
+  return copy;
+}
+
+function setManifestCache(
+  realProfileDir: string,
+  stat: fs.Stats,
+  res: ProvenanceReadResult,
+): void {
+  if (manifestCache.size >= MAX_MANIFEST_CACHE_ENTRIES) {
+    const oldest = manifestCache.keys().next().value;
+    if (oldest !== undefined) {
+      manifestCache.delete(oldest);
+    }
+  }
+  manifestCache.set(realProfileDir, {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    ino: stat.ino,
+    res,
+  });
+}
+
+function invalidateManifestCache(realProfileDir: string): void {
+  manifestCache.delete(realProfileDir);
+}
+
+function computeFileSha256Sync(filePath: string): string | null {
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const hash = crypto.createHash("sha256");
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    while (true) {
+      const read = fs.readSync(fd, buf, 0, buf.length, null);
+      if (read <= 0) break;
+      hash.update(read === buf.length ? buf : buf.subarray(0, read));
+    }
+    return hash.digest("hex");
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error.
+      }
+    }
+  }
 }
 
 function clampStagingLimit(raw: number | null | undefined, fallback: number): number {
@@ -181,18 +253,43 @@ interface ProvenanceReadResult {
 
 function readProvenanceManifestStrict(realProfileDir: string): ProvenanceReadResult {
   const manifestPath = path.join(realProfileDir, PROVENANCE_MANIFEST_FILENAME);
-  if (!fs.existsSync(manifestPath)) {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(manifestPath);
+  } catch {
+    invalidateManifestCache(realProfileDir);
     return { ok: true, exists: false, entries: Object.create(null) as Record<string, StagedFileProvenance> };
+  }
+  const cached = manifestCache.get(realProfileDir);
+  if (
+    cached &&
+    cached.mtimeMs === stat.mtimeMs &&
+    cached.size === stat.size &&
+    cached.ino === stat.ino
+  ) {
+    return cached.res;
   }
   try {
     const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return { ok: false, exists: true, entries: Object.create(null) as Record<string, StagedFileProvenance> };
+      const bad: ProvenanceReadResult = {
+        ok: false,
+        exists: true,
+        entries: Object.create(null) as Record<string, StagedFileProvenance>,
+      };
+      setManifestCache(realProfileDir, stat, bad);
+      return bad;
     }
     const safe = Object.create(null) as Record<string, StagedFileProvenance>;
     for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
       if (!v || typeof v !== "object" || Array.isArray(v)) {
-        return { ok: false, exists: true, entries: Object.create(null) as Record<string, StagedFileProvenance> };
+        const bad: ProvenanceReadResult = {
+          ok: false,
+          exists: true,
+          entries: Object.create(null) as Record<string, StagedFileProvenance>,
+        };
+        setManifestCache(realProfileDir, stat, bad);
+        return bad;
       }
       const entry = v as Record<string, unknown>;
       if (entry.clientId !== undefined && (typeof entry.clientId !== "string" || entry.clientId.trim().length === 0)) {
@@ -210,26 +307,150 @@ function readProvenanceManifestStrict(realProfileDir: string): ProvenanceReadRes
       if (entry.managed !== undefined && typeof entry.managed !== "boolean") {
         return { ok: false, exists: true, entries: Object.create(null) as Record<string, StagedFileProvenance> };
       }
+      if (entry.status !== undefined && entry.status !== "pending" && entry.status !== "published") {
+        return { ok: false, exists: true, entries: Object.create(null) as Record<string, StagedFileProvenance> };
+      }
+      if (
+        entry.sizeBytes !== undefined &&
+        (typeof entry.sizeBytes !== "number" || !Number.isSafeInteger(entry.sizeBytes) || entry.sizeBytes < 0)
+      ) {
+        return { ok: false, exists: true, entries: Object.create(null) as Record<string, StagedFileProvenance> };
+      }
+      if (entry.sha256 !== undefined && (typeof entry.sha256 !== "string" || !SHA256_HEX_RE.test(entry.sha256))) {
+        return { ok: false, exists: true, entries: Object.create(null) as Record<string, StagedFileProvenance> };
+      }
       safe[k] = {
         ...(typeof entry.clientId === "string" ? { clientId: entry.clientId } : {}),
         ...(typeof entry.origin === "string" ? { origin: entry.origin } : {}),
         ...(typeof entry.capturedAt === "string" ? { capturedAt: entry.capturedAt } : {}),
         ...(typeof entry.expiresAt === "string" ? { expiresAt: entry.expiresAt } : {}),
         ...(typeof entry.managed === "boolean" ? { managed: entry.managed } : {}),
+        ...(entry.status === "pending" || entry.status === "published" ? { status: entry.status } : {}),
+        ...(typeof entry.sizeBytes === "number" ? { sizeBytes: entry.sizeBytes } : {}),
+        ...(typeof entry.sha256 === "string" ? { sha256: entry.sha256 } : {}),
       };
     }
-    return { ok: true, exists: true, entries: safe };
+    const okRes: ProvenanceReadResult = { ok: true, exists: true, entries: safe };
+    setManifestCache(realProfileDir, stat, okRes);
+    return okRes;
   } catch {
-    return { ok: false, exists: true, entries: Object.create(null) as Record<string, StagedFileProvenance> };
+    const bad: ProvenanceReadResult = {
+      ok: false,
+      exists: true,
+      entries: Object.create(null) as Record<string, StagedFileProvenance>,
+    };
+    invalidateManifestCache(realProfileDir);
+    return bad;
   }
 }
 
+/**
+ * Atomically replace the profile's provenance manifest via temp file + fsync + rename
+ * so a crash mid-write can never truncate or corrupt existing capture ownership records.
+ */
 function writeProvenanceManifest(
   realProfileDir: string,
   manifest: Record<string, StagedFileProvenance>,
 ): void {
   const manifestPath = path.join(realProfileDir, PROVENANCE_MANIFEST_FILENAME);
-  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), { mode: 0o600 });
+  const tmpPath = `${manifestPath}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
+  const data = Buffer.from(JSON.stringify(manifest, null, 2), "utf8");
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(tmpPath, "w", 0o600);
+    let offset = 0;
+    while (offset < data.byteLength) {
+      const written = fs.writeSync(fd, data, offset, data.byteLength - offset);
+      if (written <= 0) {
+        throw new Error("Short write to provenance manifest temp file");
+      }
+      offset += written;
+    }
+    try {
+      fs.fsyncSync(fd);
+    } catch {
+      // Some filesystems do not support fsync on regular files; rename remains atomic.
+    }
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmpPath, manifestPath);
+    invalidateManifestCache(realProfileDir);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error.
+      }
+    }
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore cleanup error.
+    }
+    throw err;
+  }
+}
+
+/**
+ * Reconcile any `"pending"` provenance entries written before a rename crash boundary.
+ * - Finalized regular file exists with matching size (and SHA-256 when recorded): promote to `"published"`.
+ * - Finalized file is missing on disk: remove the stale `"pending"` record.
+ * - Never infers ownership from filenames alone!
+ */
+function reconcilePendingProvenance(
+  realProfileDir: string,
+  manifestRes: ProvenanceReadResult,
+): ProvenanceReadResult {
+  if (!manifestRes.ok || !manifestRes.exists) {
+    return manifestRes;
+  }
+  const pendingKeys = Object.keys(manifestRes.entries).filter(
+    (key) => manifestRes.entries[key]?.status === "pending",
+  );
+  if (pendingKeys.length === 0) {
+    return manifestRes;
+  }
+  const next = cloneProvenanceEntries(manifestRes.entries);
+  let dirty = false;
+  for (const key of pendingKeys) {
+    const entry = next[key];
+    if (!entry) continue;
+    const candidate = path.join(realProfileDir, key);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(candidate);
+    } catch {
+      // Finalized file missing — drop stale pending record safely.
+      delete next[key];
+      dirty = true;
+      continue;
+    }
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      continue;
+    }
+    const sizeMatches = entry.sizeBytes === undefined || stat.size === entry.sizeBytes;
+    if (!sizeMatches) {
+      continue;
+    }
+    if (entry.sha256) {
+      const actualSha = computeFileSha256Sync(candidate);
+      if (actualSha !== entry.sha256) {
+        continue;
+      }
+    }
+    next[key] = { ...entry, status: "published" };
+    dirty = true;
+  }
+  if (dirty) {
+    try {
+      writeProvenanceManifest(realProfileDir, next);
+      return { ok: true, exists: true, entries: next };
+    } catch {
+      return manifestRes;
+    }
+  }
+  return manifestRes;
 }
 
 function recordFileProvenance(
@@ -244,19 +465,39 @@ function recordFileProvenance(
       reasonCode: "STAGING_PROVENANCE_INVALID",
     });
   }
-  const manifest = current.entries;
+  const manifest = cloneProvenanceEntries(current.entries);
   manifest[filename] = {
     ...meta,
     managed: true,
+    status: meta.status ?? "published",
     capturedAt: meta.capturedAt ?? new Date().toISOString(),
   };
-  // Prune only stale manifest entries whose files were removed from disk; never drop metadata for existing files (HH-44).
+  // Prune only stale non-pending manifest entries whose files were removed from disk;
+  // never drop metadata for existing files (HH-44) or in-flight pending entries (HH-56).
   for (const existingKey of Object.keys(manifest)) {
-    if (existingKey !== filename && !fs.existsSync(path.join(realProfileDir, existingKey))) {
+    if (
+      existingKey !== filename &&
+      manifest[existingKey]?.status !== "pending" &&
+      !fs.existsSync(path.join(realProfileDir, existingKey))
+    ) {
       delete manifest[existingKey];
     }
   }
   writeProvenanceManifest(realProfileDir, manifest);
+}
+
+function removeFileProvenanceEntry(realProfileDir: string, filename: string): void {
+  try {
+    const current = readProvenanceManifestStrict(realProfileDir);
+    if (!current.ok || !Object.prototype.hasOwnProperty.call(current.entries, filename)) {
+      return;
+    }
+    const manifest = cloneProvenanceEntries(current.entries);
+    delete manifest[filename];
+    writeProvenanceManifest(realProfileDir, manifest);
+  } catch {
+    // Best-effort cleanup after failed publication.
+  }
 }
 
 /**
@@ -297,8 +538,9 @@ export function pruneExpiredStagedFiles(
   let removedFiles = 0;
   let reclaimedBytes = 0;
   let manifestDirty = false;
-  const manifestRes = readProvenanceManifestStrict(realProfileDir);
-  const manifest = manifestRes.entries;
+  const rawManifestRes = readProvenanceManifestStrict(realProfileDir);
+  const manifestRes = reconcilePendingProvenance(realProfileDir, rawManifestRes);
+  const manifest = cloneProvenanceEntries(manifestRes.entries);
 
   let entries: fs.Dirent[];
   try {
@@ -318,7 +560,8 @@ export function pruneExpiredStagedFiles(
     }
     if (!stat.isFile() || stat.isSymbolicLink()) continue;
 
-    const isOrphanPart = GENERATED_PART_FILENAME_RE.test(dirent.name);
+    const isOrphanPart =
+      GENERATED_PART_FILENAME_RE.test(dirent.name) || MANIFEST_TMP_RE.test(dirent.name);
     if (isOrphanPart) {
       if (activePartPaths.has(candidate)) continue;
       // Fail closed when an existing manifest is corrupt: never unlink a file that may be marked unmanaged.
@@ -369,6 +612,55 @@ export function pruneExpiredStagedFiles(
   }
 
   return { removedFiles, reclaimedBytes };
+}
+
+let stagingSweepCursor = 0;
+
+/**
+ * Bounded startup/idle sweep across ALL known staging profile directories so expired
+ * managed captures and orphaned `.part`/`.tmp` files on inactive profiles are reclaimed.
+ * Rotates a cursor across sweeps so installations with >200 profiles scan every directory.
+ * Never touches manually staged operator files or symlinks.
+ */
+export function sweepAllExpiredStagingProfiles(
+  homeDir: string,
+  options?: { nowMs?: number; maxProfiles?: number },
+): { profilesScanned: number; removedFiles: number; reclaimedBytes: number } {
+  const stagingRoot = path.resolve(getStagingRootDir(homeDir));
+  if (!fs.existsSync(stagingRoot)) {
+    return { profilesScanned: 0, removedFiles: 0, reclaimedBytes: 0 };
+  }
+  const maxProfiles = Math.max(1, Math.min(1_000, Math.floor(options?.maxProfiles ?? 200)));
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(stagingRoot, { withFileTypes: true });
+  } catch {
+    return { profilesScanned: 0, removedFiles: 0, reclaimedBytes: 0 };
+  }
+
+  const profileNames = entries
+    .filter((dirent) => dirent.isDirectory() && !dirent.isSymbolicLink() && !dirent.name.startsWith("."))
+    .map((dirent) => dirent.name)
+    .sort();
+  if (profileNames.length === 0) {
+    stagingSweepCursor = 0;
+    return { profilesScanned: 0, removedFiles: 0, reclaimedBytes: 0 };
+  }
+
+  const startOffset = stagingSweepCursor % profileNames.length;
+  const scanCount = Math.min(maxProfiles, profileNames.length);
+  let profilesScanned = 0;
+  let removedFiles = 0;
+  let reclaimedBytes = 0;
+  for (let i = 0; i < scanCount; i += 1) {
+    const profileName = profileNames[(startOffset + i) % profileNames.length]!;
+    profilesScanned += 1;
+    const report = pruneExpiredStagedFiles(homeDir, profileName, { nowMs: options?.nowMs });
+    removedFiles += report.removedFiles;
+    reclaimedBytes += report.reclaimedBytes;
+  }
+  stagingSweepCursor = (startOffset + profilesScanned) % profileNames.length;
+  return { profilesScanned, removedFiles, reclaimedBytes };
 }
 
 export interface StagedFileEntry {
@@ -506,6 +798,7 @@ export function resolveStagedUploadFile(
   const baseName = path.basename(realTarget);
   if (
     baseName === PROVENANCE_MANIFEST_FILENAME ||
+    MANIFEST_TMP_RE.test(baseName) ||
     (baseName.startsWith(".capture-") && baseName.endsWith(".part"))
   ) {
     throw new HansonError(
@@ -550,6 +843,13 @@ export function resolveStagedUploadFile(
     }
 
     if (meta) {
+      if (meta.status === "pending") {
+        throw new HansonError(
+          "FORBIDDEN",
+          "Captured staged file publication is pending reconciliation",
+          { reasonCode: "STAGING_PROVENANCE_MISSING" },
+        );
+      }
       if (isProvenanceExpired(meta)) {
         throw new HansonError(
           "FORBIDDEN",
@@ -891,28 +1191,37 @@ async function stageDownload(params: CaptureOptions): Promise<DownloadReceipt> {
     } finally {
       await file.close();
     }
+    const expectedSha256 = hash.digest("hex");
+
     params.signal?.throwIfAborted();
     if (params.stillAuthorized && !params.stillAuthorized()) {
       throw new HansonError("FORBIDDEN", "Download authorization revoked");
     }
-    fs.renameSync(tempPath, targetPath);
-    published = true;
     const capturedAtMs = Date.now();
-    recordFileProvenance(realProfileDir, storedName, {
+    const provenancePayload: StagedFileProvenance = {
       clientId: params.clientId,
       origin: params.origin,
       managed: true,
       capturedAt: new Date(capturedAtMs).toISOString(),
       expiresAt: new Date(capturedAtMs + retentionMs).toISOString(),
-    });
+      sizeBytes: bytes,
+      sha256: expectedSha256,
+    };
+    // HH-56: Write recoverable "pending" provenance BEFORE renaming into the final path so a crash
+    // across the rename boundary never orphans a finalized file without ownership metadata.
+    recordFileProvenance(realProfileDir, storedName, { ...provenancePayload, status: "pending" });
+    fs.renameSync(tempPath, targetPath);
+    published = true;
+    recordFileProvenance(realProfileDir, storedName, { ...provenancePayload, status: "published" });
     return {
       filename: safeFilename,
       bytes,
-      sha256: hash.digest("hex"),
+      sha256: expectedSha256,
       stagingRelativePath: path.relative(realStagingRoot, targetPath).replace(/\\/g, "/"),
     };
   } catch (err) {
     fs.rmSync(published ? targetPath : tempPath, { force: true });
+    removeFileProvenanceEntry(realProfileDir, storedName);
     throw err;
   } finally {
     activePartPaths.delete(tempPath);
@@ -944,19 +1253,29 @@ export function listProfileStagedFiles(
     });
   }
 
-  const manifestRes = readProvenanceManifestStrict(realProfileDir);
+  const manifestRes = reconcilePendingProvenance(
+    realProfileDir,
+    readProvenanceManifestStrict(realProfileDir),
+  );
   if (!manifestRes.ok) {
     return [];
   }
   const provenance = manifestRes.entries;
   const entries: StagedFileEntry[] = [];
   for (const dirent of fs.readdirSync(realProfileDir, { withFileTypes: true })) {
-    if (dirent.name === PROVENANCE_MANIFEST_FILENAME || dirent.name.startsWith(".capture-")) {
+    if (
+      dirent.name === PROVENANCE_MANIFEST_FILENAME ||
+      MANIFEST_TMP_RE.test(dirent.name) ||
+      dirent.name.startsWith(".capture-")
+    ) {
       continue;
     }
     const meta = Object.prototype.hasOwnProperty.call(provenance, dirent.name)
       ? provenance[dirent.name]
       : undefined;
+    if (meta?.status === "pending") {
+      continue;
+    }
     // Fail closed for MCP clients: require explicit matching client ownership and active origin authorization (HH-44).
     if (clientId && meta?.clientId !== clientId) {
       continue;
@@ -1144,6 +1463,156 @@ export function readProfileStagedFileChunk(params: {
 }
 
 /**
+ * Async chunk read variant using `fs.promises.open` + `handle.read` and cached manifest
+ * reads so repeated MCP `read_staged_file` calls never block the event loop or re-parse JSON.
+ */
+export async function readProfileStagedFileChunkAsync(params: {
+  homeDir: string;
+  profileId: string;
+  stagingPath: string;
+  clientId?: string;
+  canReadOrigin?: (origin: string) => boolean;
+  resolveMaxFileBytesForOrigin?: (origin: string) => number | null;
+  offsetBytes?: number;
+  maxBytes?: number;
+  maxFileBytes?: number | null;
+}): Promise<StagedFileChunk> {
+  const { homeDir, profileId, stagingPath, clientId, canReadOrigin } = params;
+  const normalizedInput = stagingPath.trim().replace(/\\/g, "/");
+  const candidateRelative = normalizedInput.startsWith(`${profileId}/`)
+    ? normalizedInput
+    : `${profileId}/${normalizedInput}`;
+
+  const resolved = resolveStagedUploadFile(
+    homeDir,
+    candidateRelative,
+    MAX_CONFIGURABLE_STAGING_FILE_BYTES,
+  );
+  const expectedPrefix = `${profileId}/`;
+  if (!resolved.stagingRelativePath.startsWith(expectedPrefix)) {
+    throw new HansonError(
+      "FORBIDDEN",
+      "Staged file does not belong to the requested profile staging directory",
+      { reasonCode: "STAGING_PROFILE_MISMATCH" },
+    );
+  }
+  const baseName = path.basename(resolved.stagingRelativePath);
+  let effectiveMaxFileBytes = clampStagingLimit(params.maxFileBytes, MAX_CONFIGURABLE_STAGING_FILE_BYTES);
+  const manifestRes = reconcilePendingProvenance(
+    path.dirname(resolved.absolutePath),
+    readProvenanceManifestStrict(path.dirname(resolved.absolutePath)),
+  );
+  if (!manifestRes.ok) {
+    throw new HansonError(
+      "FORBIDDEN",
+      "Staged file provenance metadata is unreadable",
+      { reasonCode: "STAGING_PROVENANCE_INVALID" },
+    );
+  }
+  const meta = Object.prototype.hasOwnProperty.call(manifestRes.entries, baseName)
+    ? manifestRes.entries[baseName]
+    : undefined;
+  if (meta?.status === "pending") {
+    throw new HansonError(
+      "FORBIDDEN",
+      "Captured staged file publication is pending reconciliation",
+      { reasonCode: "STAGING_PROVENANCE_MISSING" },
+    );
+  }
+  if (isProvenanceExpired(meta)) {
+    throw new HansonError(
+      "FORBIDDEN",
+      "Captured staged file has expired and is no longer available",
+      { reasonCode: "STAGING_FILE_EXPIRED" },
+    );
+  }
+  if (clientId || canReadOrigin || params.resolveMaxFileBytesForOrigin) {
+    if (clientId && meta?.clientId !== clientId) {
+      throw new HansonError(
+        "FORBIDDEN",
+        "Staged file is not owned by this MCP client",
+        { reasonCode: "STAGING_CLIENT_MISMATCH" },
+      );
+    }
+    if (canReadOrigin && (!meta?.origin || !canReadOrigin(meta.origin))) {
+      throw new HansonError(
+        "ORIGIN_NOT_ALLOWED",
+        "Current site policy does not allow reading files captured from this origin",
+        { reasonCode: "STAGING_ORIGIN_DENIED" },
+      );
+    }
+    if (meta?.origin && params.resolveMaxFileBytesForOrigin) {
+      effectiveMaxFileBytes = clampStagingLimit(
+        params.resolveMaxFileBytesForOrigin(meta.origin),
+        MAX_CONFIGURABLE_STAGING_FILE_BYTES,
+      );
+    }
+  }
+
+  if (resolved.bytes > effectiveMaxFileBytes) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "Staged file exceeds maximum allowed file size for this scope",
+      { reasonCode: "STAGING_FILE_TOO_LARGE", bytes: resolved.bytes, maxBytes: effectiveMaxFileBytes },
+    );
+  }
+
+  const totalBytes = resolved.bytes;
+  const offsetBytes = Math.max(0, Math.floor(params.offsetBytes ?? 0));
+  if (offsetBytes > totalBytes) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "offsetBytes exceeds staged file length",
+      { reasonCode: "INVALID_OFFSET", offsetBytes, totalBytes },
+    );
+  }
+
+  const maxBytes = Math.max(
+    1,
+    Math.min(MAX_STAGED_CHUNK_BYTES, Math.floor(params.maxBytes ?? MAX_STAGED_CHUNK_BYTES)),
+  );
+  const toRead = Math.max(0, Math.min(maxBytes, totalBytes - offsetBytes));
+  const buffer = Buffer.alloc(toRead);
+
+  if (toRead > 0) {
+    const handle = await fs.promises.open(resolved.absolutePath, "r");
+    try {
+      let bytesReadTotal = 0;
+      while (bytesReadTotal < toRead) {
+        const { bytesRead } = await handle.read(
+          buffer,
+          bytesReadTotal,
+          toRead - bytesReadTotal,
+          offsetBytes + bytesReadTotal,
+        );
+        if (bytesRead <= 0) {
+          break;
+        }
+        bytesReadTotal += bytesRead;
+      }
+    } finally {
+      await handle.close();
+    }
+  }
+
+  const nextOffset = offsetBytes + toRead;
+  const hasMore = nextOffset < totalBytes;
+  const filename = path.basename(resolved.stagingRelativePath);
+
+  return {
+    filename,
+    stagingRelativePath: resolved.stagingRelativePath,
+    mimeType: guessMimeTypeFromFilename(filename),
+    totalBytes,
+    offsetBytes,
+    chunkBytes: toRead,
+    hasMore,
+    nextOffsetBytes: hasMore ? nextOffset : null,
+    base64: buffer.toString("base64"),
+  };
+}
+
+/**
  * Explicitly remove one managed staged capture owned by `(profileId, clientId)` after
  * verified destination upload/delivery so multi-hundred-GB folder migrations stream cleanly
  * on smaller local SSDs without waiting for the 24h TTL.
@@ -1197,9 +1666,10 @@ export function removeOwnedStagedFile(params: {
   }
 
   fs.rmSync(resolved.absolutePath, { force: true });
-  delete manifestRes.entries[baseName];
+  const nextManifest = cloneProvenanceEntries(manifestRes.entries);
+  delete nextManifest[baseName];
   try {
-    writeProvenanceManifest(parentDir, manifestRes.entries);
+    writeProvenanceManifest(parentDir, nextManifest);
   } catch {
     // Non-fatal if manifest rewrite fails after unlink.
   }

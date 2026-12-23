@@ -1,5 +1,5 @@
 import { QueryClientProvider } from "@tanstack/react-query";
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AddSitePolicy } from "./components/AddSitePolicy";
 import { ConnectClientModal } from "./components/Modals";
 import { PortalSearchModal } from "./components/PortalSearchModal";
@@ -39,14 +39,17 @@ import { initPortalMotion } from "./utils/motion";
 import { resolveSiteReview } from "./utils/site-policy";
 import { parseTakeoverFocus } from "./utils/takeover-target";
 import {
+  buildProfileLookupIndex,
   isNotExpired,
   makeProfileKey,
   pickDefaultProfileKey,
-  resolveOwningProfileKey,
   resolvePortalFocus,
+  resolveProfileFromIndex,
   type WorkspaceJumpTarget,
 } from "./utils/workspace";
-import { WorkspaceView } from "./views/WorkspaceView";
+const LazyWorkspaceView = lazy(() =>
+  import("./views/WorkspaceView").then((m) => ({ default: m.WorkspaceView }))
+);
 
 const VALID_PAGES: ReadonlyArray<PortalPage> = [
   "workspace",
@@ -353,25 +356,37 @@ function PortalAppContent({
     [actions.clearResolvedPending]
   );
 
+  const profileLookupIndex = useMemo(
+    () => buildProfileLookupIndex(snapshot.profiles),
+    [snapshot.profiles]
+  );
+
   const countProfilePolicyPending = useCallback(
     (profileKey: string, ignoreResolved = false): number => {
       if (!profileKey) return 0;
+      const resolveKey = (
+        nodeId: string | null | undefined,
+        profileId: string | null | undefined
+      ): string | null => {
+        const owner = resolveProfileFromIndex(profileLookupIndex, nodeId, profileId);
+        return owner ? makeProfileKey(owner.nodeId, owner.id) : null;
+      };
       const approvalCount = snapshot.approvals.filter(
         (a) =>
           a.status === "pending" &&
           isNotExpired(a.expiresAt) &&
-          resolveOwningProfileKey(snapshot.profiles, a.nodeId, a.profileId) === profileKey
+          resolveKey(a.nodeId, a.profileId) === profileKey
       ).length;
       const proposalCount = snapshot.proposals.filter(
         (p) =>
           p.status === "pending" &&
           isNotExpired(p.expiresAt) &&
           (ignoreResolved || !actions.resolvedProposalIds.has(p.id)) &&
-          resolveOwningProfileKey(snapshot.profiles, p.nodeId, p.profileId) === profileKey
+          resolveKey(p.nodeId, p.profileId) === profileKey
       ).length;
       return approvalCount + proposalCount;
     },
-    [snapshot.approvals, snapshot.proposals, snapshot.profiles, actions.resolvedProposalIds]
+    [snapshot.approvals, snapshot.proposals, profileLookupIndex, actions.resolvedProposalIds]
   );
 
   const handleSelectProfileKey = useCallback(
@@ -763,7 +778,7 @@ function PortalAppContent({
             )}
 
             {activePage === "workspace" && (
-              <WorkspaceView
+              <LazyWorkspaceView
                 adapter={adapter}
                 navigate={navigate}
                 target={target}
@@ -775,7 +790,6 @@ function PortalAppContent({
                 profileDomains={snapshot.profileDomains}
                 clients={snapshot.clients}
                 policies={snapshot.policies}
-                cascadeRules={snapshot.cascadeRules}
                 approvals={snapshot.approvals}
                 challenges={snapshot.challenges ?? []}
                 proposals={snapshot.proposals}

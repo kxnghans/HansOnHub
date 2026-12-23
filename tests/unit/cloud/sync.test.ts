@@ -473,4 +473,351 @@ describe("SupabaseControlPlaneClient", () => {
     expect((stalledErr as Error).message).not.toContain(anonKey);
     expect((stalledErr as Error).message).not.toContain(accessToken);
   });
+
+  test("account vault bindings pull returns structured errors vs authoritative empty and paginates >200 rows with revocations (HH-53/HH-59)", async () => {
+    const token = `hsn_node_${"1".repeat(64)}`;
+    let pullMode: "empty" | "error_503" | "invalid_json" | "paginated" = "empty";
+    const pullRequests: Array<Record<string, unknown>> = [];
+
+    const makeRow = (idx: number, revokedAt: string | null = null) => ({
+      id: `avb_${String(idx).padStart(6, "0")}`,
+      profile_scope: idx % 2 === 0 ? "work" : "*",
+      origin: `https://site${idx}.example.com`,
+      kind: "login" as const,
+      flow: "heuristic" as const,
+      provider_hint: "infisical",
+      username: `user${idx}@example.com`,
+      label: `Site ${idx}`,
+      secret_key: `KEY_${idx}`,
+      revoked_at: revokedAt,
+    });
+
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      const payload = JSON.parse(String(init.body)) as {
+        p_operation?: string;
+        p_data?: Record<string, unknown>;
+      };
+      if (payload.p_operation === "GET/operator_accounts") {
+        return Response.json([{ nodes_paused: false, account_vault_bindings: true, profile_sync_prune: true }]);
+      }
+      if (payload.p_operation === "GET/account_vault_bindings") {
+        pullRequests.push(payload.p_data ?? {});
+        if (pullMode === "empty") return Response.json([]);
+        if (pullMode === "error_503") return new Response("unavailable", { status: 503 });
+        if (pullMode === "invalid_json") return Response.json([{ broken: true }]);
+        const offset = Number(payload.p_data?.offset ?? 0);
+        if (offset === 0) {
+          return Response.json(
+            Array.from({ length: 200 }, (_, i) => makeRow(i, i === 5 ? "2026-12-23T00:00:00.000Z" : null))
+          );
+        }
+        return Response.json([makeRow(200), makeRow(201)]);
+      }
+      return Response.json([]);
+    }) as unknown as typeof fetch;
+
+    const client = new SupabaseControlPlaneClient(
+      {
+        supabaseUrl: "https://hansonhub.supabase.co",
+        supabaseAnonKey: "sb_publishable_demo_key_12345",
+        nodeId: "node-vault-sync",
+        environment: "production",
+      },
+      { fetchImpl }
+    );
+
+    // Before capability negotiation, returns structured unsupported error (never []).
+    const unsupported = await client.pullAccountVaultBindings(token);
+    expect(unsupported.ok).toBe(false);
+    if (!unsupported.ok) expect(unsupported.unsupported).toBe(true);
+
+    await client.pullAccountSyncState(token);
+
+    // Authoritative empty snapshot
+    pullMode = "empty";
+    const emptyRes = await client.pullAccountVaultBindings(token);
+    expect(emptyRes).toEqual({
+      ok: true,
+      authoritative: true,
+      bindings: [],
+      revokedIds: [],
+      hasMore: false,
+    });
+
+    // HTTP error is never collapsed into []
+    pullMode = "error_503";
+    const errRes = await client.pullAccountVaultBindings(token);
+    expect(errRes.ok).toBe(false);
+    if (!errRes.ok) expect(errRes.error).toContain("503");
+
+    // Schema error is never collapsed into []
+    pullMode = "invalid_json";
+    const invalidRes = await client.pullAccountVaultBindings(token);
+    expect(invalidRes.ok).toBe(false);
+
+    // Paginated pull (>200 rows) + revoked_at tombstone extraction
+    pullMode = "paginated";
+    pullRequests.length = 0;
+    const pagedRes = await client.pullAccountVaultBindings(token);
+    expect(pagedRes.ok).toBe(true);
+    if (pagedRes.ok) {
+      expect(pagedRes.bindings).toHaveLength(201);
+      expect(pagedRes.revokedIds).toEqual(["avb_000005"]);
+      expect(pagedRes.hasMore).toBe(false);
+    }
+    expect(pullRequests).toEqual([
+      { include_revoked: true, limit: 200, offset: 0 },
+      { include_revoked: true, limit: 200, offset: 200 },
+    ]);
+  });
+
+  test("pushAccountVaultBindings chunks >200 rows and verifies ack per page; prune sends 0027 payload and surfaces failures (HH-59/HH-68)", async () => {
+    const token = `hsn_node_${"2".repeat(64)}`;
+    const pushSizes: number[] = [];
+    let shortAck = false;
+    let failPrune = false;
+    const pruneBodies: Array<Record<string, unknown>> = [];
+
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      const payload = JSON.parse(String(init.body)) as {
+        p_operation?: string;
+        p_data?: unknown;
+      };
+      if (payload.p_operation === "GET/operator_accounts") {
+        return Response.json([{ nodes_paused: false, account_vault_bindings: true, profile_sync_prune: true }]);
+      }
+      if (payload.p_operation === "POST/account_vault_bindings") {
+        const rows = payload.p_data as Array<unknown>;
+        pushSizes.push(rows.length);
+        return Response.json({
+          received: rows.length,
+          upserted: shortAck ? Math.max(0, rows.length - 1) : rows.length,
+        });
+      }
+      if (payload.p_operation === "PATCH/nodes") {
+        return Response.json([{ id: "node-chunk-1", status: "online" }]);
+      }
+      if (payload.p_operation === "POST/node_profiles_prune") {
+        pruneBodies.push(payload.p_data as Record<string, unknown>);
+        if (failPrune) return new Response("boom", { status: 500 });
+        return Response.json({ pruned: 1 });
+      }
+      return Response.json([]);
+    }) as unknown as typeof fetch;
+
+    const client = new SupabaseControlPlaneClient(
+      {
+        supabaseUrl: "https://hansonhub.supabase.co",
+        supabaseAnonKey: "sb_publishable_demo_key_12345",
+        nodeId: "node-chunk-1",
+        environment: "production",
+      },
+      { fetchImpl }
+    );
+    await client.pullAccountSyncState(token);
+
+    const rows = Array.from({ length: 205 }, (_, i) => ({
+      id: `avb_push_${String(i).padStart(4, "0")}`,
+      profile_scope: "work",
+      origin: `https://app${i}.example.com`,
+      kind: "secret" as const,
+      flow: "heuristic" as const,
+      secret_key: `SECRET_${i}`,
+    }));
+
+    const pushOk = await client.pushAccountVaultBindings(token, rows);
+    expect(pushOk).toEqual({ ok: true, received: 205, upserted: 205, pages: 2 });
+    expect(pushSizes).toEqual([200, 5]);
+
+    shortAck = true;
+    const pushShort = await client.pushAccountVaultBindings(token, rows.slice(0, 3));
+    expect(pushShort.ok).toBe(false);
+    if (!pushShort.ok) expect(pushShort.error).toContain("2/3");
+
+    // Prune sends confirm_empty=true and snapshot_seq when active profiles are empty, and surfaces HTTP 500.
+    failPrune = true;
+    const snapFail = await client.pushPaginatedMetadataSnapshots(
+      token,
+      {
+        nodeId: "node-chunk-1",
+        nodeName: "Node",
+        platform: "darwin",
+        daemonVersion: "0.1.0",
+        profiles: [],
+      },
+      { snapshotSeq: 7 }
+    );
+    expect(snapFail.synced).toBe(true);
+    expect(snapFail.pruneOk).toBe(false);
+    expect(snapFail.pruneError).toContain("500");
+    expect(pruneBodies[0]).toEqual({
+      active_profile_ids: [],
+      confirm_empty: true,
+      snapshot_seq: 7,
+    });
+
+    failPrune = false;
+    const snapOk = await client.pushPaginatedMetadataSnapshots(
+      token,
+      {
+        nodeId: "node-chunk-1",
+        nodeName: "Node",
+        platform: "darwin",
+        daemonVersion: "0.1.0",
+        profiles: [{ profileId: "work" }],
+      },
+      { snapshotSeq: 8 }
+    );
+    expect(snapOk.synced).toBe(true);
+    expect(snapOk.pruneOk).toBe(true);
+    expect(pruneBodies[1]).toEqual({
+      active_profile_ids: ["work"],
+      confirm_empty: false,
+      snapshot_seq: 8,
+    });
+  });
+
+  test("handles stale profile prune, 204 vault push rejection, truncated vault pull rejection, revoke ack, and lightweight heartbeat", async () => {
+    const token = `hsn_node_${"3".repeat(64)}`;
+    let pullPageCount = 0;
+    const recordedOps: string[] = [];
+    let pushReturns204 = true;
+    let revokeReturns204 = false;
+
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      const payload = JSON.parse(String(init.body)) as {
+        p_operation?: string;
+        p_data?: Record<string, unknown>;
+      };
+      const op = payload.p_operation ?? "";
+      recordedOps.push(op);
+      if (op === "GET/operator_accounts") {
+        return Response.json([
+          {
+            nodes_paused: false,
+            account_vault_bindings: true,
+            account_vault_bindings_v2: true,
+            profile_sync_prune: true,
+            profile_sync_seq: 42,
+          },
+        ]);
+      }
+      if (op === "PATCH/nodes") {
+        return Response.json([{ id: "node-p2", status: "online" }]);
+      }
+      if (op === "POST/node_profiles_prune") {
+        return Response.json({ pruned: 0, stale: true, profile_sync_seq: 99 });
+      }
+      if (op === "POST/account_vault_bindings") {
+        if (pushReturns204) return new Response(null, { status: 204 });
+        return Response.json({ received: 1, upserted: 1 });
+      }
+      if (op === "GET/account_vault_bindings") {
+        pullPageCount += 1;
+        return Response.json({
+          bindings: [
+            {
+              id: `avb_page_${String(pullPageCount).padStart(4, "0")}`,
+              profile_scope: "work",
+              origin: `https://page${pullPageCount}.example.com`,
+              kind: "secret",
+              flow: "heuristic",
+              secret_key: `KEY_${pullPageCount}`,
+            },
+          ],
+          has_more: true,
+        });
+      }
+      if (op === "POST/account_vault_bindings_revoke") {
+        if (revokeReturns204) return new Response(null, { status: 204 });
+        return Response.json({ revoked: 1 });
+      }
+      return Response.json([]);
+    }) as unknown as typeof fetch;
+
+    const client = new SupabaseControlPlaneClient(
+      {
+        supabaseUrl: "https://hansonhub.supabase.co",
+        supabaseAnonKey: "sb_publishable_demo_key_12345",
+        nodeId: "node-p2",
+        environment: "production",
+      },
+      { fetchImpl }
+    );
+
+    const state = await client.pullAccountSyncState(token);
+    expect(state.profileSyncSeq).toBe(42);
+    expect(state.accountVaultBindingsV2).toBe(true);
+
+    // Lightweight heartbeat sends ONLY PATCH/nodes.
+    recordedOps.length = 0;
+    const hb = await client.pushNodeHeartbeat(token, {
+      nodeId: "node-p2",
+      nodeName: "Node P2",
+      platform: "darwin",
+      daemonVersion: "0.1.0",
+      status: "online",
+    });
+    expect(hb.synced).toBe(true);
+    expect(recordedOps).toEqual(["PATCH/nodes"]);
+
+    // stale: true prune response must NOT be treated as pruneOk: true.
+    const staleRes = await client.pushPaginatedMetadataSnapshots(
+      token,
+      {
+        nodeId: "node-p2",
+        nodeName: "Node P2",
+        platform: "darwin",
+        daemonVersion: "0.1.0",
+        profiles: [{ profileId: "work" }],
+      },
+      { snapshotSeq: 43 }
+    );
+    expect(staleRes.pruneOk).toBe(false);
+    expect(staleRes.pruneStaleSeq).toBe(99);
+    expect(staleRes.pruneError).toBe("Profile prune sequence stale; resyncing");
+
+    // HTTP 204 / empty body on POST/account_vault_bindings must fail closed.
+    const push204 = await client.pushAccountVaultBindings(token, [
+      {
+        id: "avb_ack_test",
+        profile_scope: "work",
+        origin: "https://ack.example.com",
+        kind: "secret",
+        flow: "heuristic",
+        secret_key: "ACK_KEY",
+      },
+    ]);
+    expect(push204.ok).toBe(false);
+    if (!push204.ok) expect(push204.error).toContain("Missing account_vault_bindings acknowledgement");
+
+    pushReturns204 = false;
+    const pushOk = await client.pushAccountVaultBindings(token, [
+      {
+        id: "avb_ack_test",
+        profile_scope: "work",
+        origin: "https://ack.example.com",
+        kind: "secret",
+        flow: "heuristic",
+        secret_key: "ACK_KEY",
+      },
+    ]);
+    expect(pushOk).toEqual({ ok: true, received: 1, upserted: 1, pages: 1 });
+
+    // Truncated pull hitting MAX_VAULT_PULL_PAGES with has_more=true must fail closed.
+    const truncated = await client.pullAccountVaultBindings(token);
+    expect(truncated.ok).toBe(false);
+    if (!truncated.ok) expect(truncated.error).toContain("exceeded page limit");
+    expect(pullPageCount).toBe(50);
+
+    // Explicit revoke validates JSON ack and rejects HTTP 204.
+    const revokeOk = await client.revokeAccountVaultBindings(token, ["avb_old_wild"]);
+    expect(revokeOk).toEqual({ ok: true, revoked: 1 });
+    revokeReturns204 = true;
+    const revoke204 = await client.revokeAccountVaultBindings(token, ["avb_old_wild"]);
+    expect(revoke204.ok).toBe(false);
+    if (!revoke204.ok) {
+      expect(revoke204.error).toContain("Missing account_vault_bindings_revoke acknowledgement");
+    }
+  });
 });

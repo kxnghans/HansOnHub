@@ -265,7 +265,6 @@ export interface IStateStore {
   }): void;
   setActiveAgentTab?(profileId: string, clientId: string, tabId: string): void;
   deleteAgentTab?(tabId: string): void;
-  deleteAgentTabsForProfile?(profileId: string, clientId?: string): void;
 }
 
 /**

@@ -330,14 +330,6 @@
 
 /* Policies Page */
 
-.lock-tag {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 12px;
-  color: var(--ink-muted);
-}
-
 .audit-list {
   display: flex;
   flex-direction: column;
@@ -991,11 +983,6 @@
   gap: 10px;
 }
 
-.oauth-btn {
-  width: 100%;
-  height: 40px;
-}
-
 .divider-label {
   display: flex;
   align-items: center;
@@ -1207,7 +1194,7 @@
   overflow: hidden;
 }
 
-.has-bg-art > *:not(.stat-art):not(.card-bg-art) {
+.has-bg-art > *:not(.stat-art) {
   position: relative;
   z-index: 1;
 }
@@ -1284,10 +1271,6 @@
   .mcp-syntax-well pre {
     padding-right: 0;
     padding-top: 0;
-  }
-
-  .mcp-prompt-well {
-    padding-right: 14px;
   }
 }
 
@@ -1680,15 +1663,6 @@
 }
 .portal-main [id] {
   scroll-margin-top: calc(var(--header-h) + 24px);
-}
-.hoh-hero-grid {
-  background-color: var(--surface);
-  background-image:
-    radial-gradient(var(--line) 0.8px, transparent 0.9px),
-    radial-gradient(ellipse at 90% 0%, color-mix(in srgb, var(--accent) 8%, transparent), transparent 65%);
-  background-size:
-    14px 14px,
-    100% 100%;
 }
 
 /* Shared Stitch auth/consent/pairing layouts */
@@ -2189,7 +2163,7 @@ body:has(.modal-backdrop) {
 }
 
 /* Stitch Parity v2 layout rules */
-.hub-toggle-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;}.hub-toggle-tile {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:var(--surface-alt);}.hub-toggle-tile.is-full {grid-column:1 / -1;}.hub-toggle-copy {display:flex;flex-direction:column;gap:2px;min-width:0;}.hub-toggle-label {font-size:13.5px;font-weight:600;color:var(--ink);}.hub-toggle-sub {font-size:12px;color:var(--ink-muted);}.hub-toggle-tile .toggle-switch.is-on {background-color:var(--good);border-color:var(--good);}.hub-runtime-stack {display:flex;flex-direction:column;gap:12px;margin-top:4px;padding-top:12px;border-top:1px solid var(--line);}.hub-runtime-row {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;}.hub-runtime-copy {display:flex;flex-direction:column;gap:2px;}.hub-runtime-copy strong {font-size:13.5px;font-weight:600;color:var(--ink);}.hub-runtime-copy small {font-size:12px;color:var(--ink-muted);}.vault-identity {display:flex;align-items:center;gap:10px;min-width:0;}.vault-list {display:flex;flex-direction:column;gap:8px;}.vault-row {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border-radius:12px;border:1px solid var(--line);background:var(--surface-alt);}.vault-copy {display:flex;flex-direction:column;gap:2px;min-width:0;}.vault-copy small {font-size:12px;color:var(--ink-muted);margin:0;}.vault-actions {display:flex;align-items:center;gap:8px;flex-shrink:0;}.provider-divider {height:1px;background:var(--line);margin:6px 0;}.session-footer-line {display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding-top:12px;margin-top:12px;border-top:1px solid var(--line);font-size:12.5px;color:var(--ink-muted);}.vault-custom-form {display:flex;flex-direction:column;gap:10px;padding:12px;border-radius:12px;border:1px solid var(--line-strong);background:var(--well-bg);}.takeover-viewport {display:flex;flex-direction:column;border-radius:12px;border:1px solid var(--line-strong);background:var(--well-bg);overflow:hidden;}.takeover-viewport-bar {display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 12px;background:var(--surface-elevated);border-bottom:1px solid var(--line);font-size:12px;}.takeover-status-badge {display:inline-flex;align-items:center;gap:6px;padding:2px 8px;border-radius:999px;background:var(--good-wash);border:1px solid color-mix(in srgb,var(--good) 40%,transparent);color:var(--good);font-weight:600;font-size:11.5px;white-space:nowrap;flex-shrink:0;}.takeover-status-badge.is-warn {background:var(--warm-wash);border-color:color-mix(in srgb,var(--warm) 40%,transparent);color:var(--warm);}.takeover-status-badge.is-danger {background:var(--danger-wash);border-color:color-mix(in srgb,var(--danger) 40%,transparent);color:var(--danger);}.takeover-status-badge.is-muted {background:var(--surface-alt);border-color:var(--line);color:var(--ink-muted);}.takeover-status-dot {width:7px;height:7px;border-radius:999px;background:currentColor;box-shadow:0 0 8px currentColor;flex-shrink:0;}.takeover-stage {position:relative;width:100%;aspect-ratio:16/10;background:var(--bg);display:flex;align-items:center;justify-content:center;overflow:hidden;cursor:crosshair;}.takeover-stage img {width:100%;height:100%;object-fit:contain;display:block;}.takeover-stage-placeholder {display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:20px;text-align:center;color:var(--ink-muted);font-size:12.5px;}.takeover-actions {display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;}
+.hub-toggle-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;}.hub-toggle-tile {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:var(--surface-alt);}.hub-toggle-tile.is-full {grid-column:1 / -1;}.hub-toggle-copy {display:flex;flex-direction:column;gap:2px;min-width:0;}.hub-toggle-label {font-size:13.5px;font-weight:600;color:var(--ink);}.hub-toggle-sub {font-size:12px;color:var(--ink-muted);}.hub-toggle-tile .toggle-switch.is-on {background-color:var(--good);border-color:var(--good);}.hub-runtime-stack {display:flex;flex-direction:column;gap:12px;margin-top:4px;padding-top:12px;border-top:1px solid var(--line);}.hub-runtime-row {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;}.hub-runtime-copy {display:flex;flex-direction:column;gap:2px;}.hub-runtime-copy strong {font-size:13.5px;font-weight:600;color:var(--ink);}.hub-runtime-copy small {font-size:12px;color:var(--ink-muted);}.vault-identity {display:flex;align-items:center;gap:10px;min-width:0;}.vault-list {display:flex;flex-direction:column;gap:8px;}.vault-row {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border-radius:12px;border:1px solid var(--line);background:var(--surface-alt);}.vault-copy {display:flex;flex-direction:column;gap:2px;min-width:0;}.vault-copy small {font-size:12px;color:var(--ink-muted);margin:0;}.vault-actions {display:flex;align-items:center;gap:8px;flex-shrink:0;}.provider-divider {height:1px;background:var(--line);margin:6px 0;}.session-footer-line {display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding-top:12px;margin-top:12px;border-top:1px solid var(--line);font-size:12.5px;color:var(--ink-muted);}.vault-custom-form {display:flex;flex-direction:column;gap:10px;padding:12px;border-radius:12px;border:1px solid var(--line-strong);background:var(--well-bg);}.takeover-stage-placeholder {display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:20px;text-align:center;color:var(--ink-muted);font-size:12.5px;}
 
 /* Stitch parity v2 follow-ups: mobile layout corrections (tiles, stacked runtime rows, Agent access panel). */
 .scope-picker > .line-row { display: flex; align-items: center; gap: 12px; }
@@ -3147,8 +3121,10 @@ body:has(.modal-backdrop) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 38px;
-  height: 38px;
+  min-width: 44px;
+  min-height: 44px;
+  width: 44px;
+  height: 44px;
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--line-strong) 80%, transparent);
   background: color-mix(in srgb, var(--surface-elevated) 82%, transparent);
@@ -3251,6 +3227,40 @@ body:has(.modal-backdrop) {
   outline: none;
 }
 
+.takeover-canvas-stage:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.takeover-stage-hint {
+  position: absolute;
+  top: 66px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 4;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: color-mix(in srgb, var(--surface-elevated) 92%, transparent);
+  color: var(--ink);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-silk);
+}
+
+.takeover-canvas-stage:focus-visible .takeover-stage-hint {
+  opacity: 1;
+}
+
+.takeover-retry-btn {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 18px;
+}
+
 .takeover-canvas-stage.is-interactive {
   touch-action: none;
 }
@@ -3334,7 +3344,9 @@ body:has(.modal-backdrop) {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  height: 36px;
+  min-width: 44px;
+  min-height: 44px;
+  height: 44px;
   padding: 0 14px;
   border-radius: 999px;
   font-size: 13px;
@@ -3477,8 +3489,7 @@ body:has(.modal-backdrop) {
 .plan-head,
 .pass-links button,
 .site-customize-btn,
-.header-back-link,
-.takeover-kbd-btn {
+.header-back-link {
   transition:
     color var(--dur-fast) var(--ease-silk),
     background-color var(--dur-fast) var(--ease-silk),
@@ -3489,8 +3500,7 @@ body:has(.modal-backdrop) {
 .plan-head:active,
 .pass-links button:active,
 .site-customize-btn:active,
-.header-back-link:active,
-.takeover-kbd-btn:active {
+.header-back-link:active {
   transform: scale(0.985);
 }
 
@@ -3556,7 +3566,6 @@ body:has(.modal-backdrop) {
 }
 
 .modal-card {
-  will-change: transform, opacity;
   animation: modalPopIn var(--dur-slow) var(--ease-silk) both;
 }
 

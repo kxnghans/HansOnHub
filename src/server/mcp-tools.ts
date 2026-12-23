@@ -32,7 +32,7 @@ import packageJson from "../../package.json";
 import {
   listProfileStagedFiles,
   MAX_STAGED_CHUNK_BYTES,
-  readProfileStagedFileChunk,
+  readProfileStagedFileChunkAsync,
 } from "../browser/staging.ts";
 import {
   HANSON_DEFAULT_PORT,
@@ -1117,7 +1117,19 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
                   };
                 })()
               : {};
-          const finalPayload: Record<string, unknown> = {
+          type CompactFileInteractPayload = typeof result &
+            typeof challengeGuidance & {
+              fileHint?: {
+                enabled: boolean;
+                maxFileBytes: number | null;
+                asyncCaptureRecommended: true;
+                destinationsConfigured: boolean;
+                localOnly: true;
+              };
+              recommended_next_steps?: string[];
+              truncated?: true;
+            };
+          const finalPayload: CompactFileInteractPayload = {
             ...result,
             ...challengeGuidance,
             ...fileInteractGuidance,
@@ -1126,66 +1138,60 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
             // Guarantee the FULL serialized MCP CallToolResult envelope (including JSON-escaped inner text
             // and heavily escaped fields like dialogReceipt/approvalId/filename) ALWAYS stays <= 4096 bytes.
             const MAX_COMPACT_MCP_FILE_PAYLOAD_BYTES = 4096;
-            const serializedEnvelopeLen = (obj: Record<string, unknown>) =>
+            const serializedEnvelopeLen = (obj: object) =>
               Buffer.byteLength(JSON.stringify(jsonTextResult(obj, false)), "utf8");
+
             if (serializedEnvelopeLen(finalPayload) > MAX_COMPACT_MCP_FILE_PAYLOAD_BYTES) {
-              if (typeof finalPayload.url === "string" && finalPayload.url.length > 256) {
+              if (finalPayload.url.length > 256) {
                 finalPayload.url = `${finalPayload.url.slice(0, 253)}...`;
               }
-              if ("openPopups" in finalPayload && serializedEnvelopeLen(finalPayload) > MAX_COMPACT_MCP_FILE_PAYLOAD_BYTES) {
+              if (finalPayload.openPopups && serializedEnvelopeLen(finalPayload) > MAX_COMPACT_MCP_FILE_PAYLOAD_BYTES) {
                 delete finalPayload.openPopups;
               }
-              const origUr = finalPayload.uploadReceipt as
-                | {
-                    files?: Array<{ stagingRelativePath: string; bytes: number }>;
-                    totalFiles?: number;
-                    totalBytes?: number;
-                    truncated?: boolean;
-                    method?: "input_files" | "file_chooser";
-                  }
-                | undefined;
-              if (origUr && Array.isArray(origUr.files)) {
-                const ur = {
-                  ...origUr,
-                  files: [...origUr.files],
-                  totalFiles: origUr.totalFiles ?? origUr.files.length,
+              if (finalPayload.uploadReceipt) {
+                const compactUploadReceipt = {
+                  ...finalPayload.uploadReceipt,
+                  files: [...finalPayload.uploadReceipt.files],
+                  totalFiles:
+                    finalPayload.uploadReceipt.totalFiles ?? finalPayload.uploadReceipt.files.length,
                   totalBytes:
-                    origUr.totalBytes ?? origUr.files.reduce((sum, item) => sum + item.bytes, 0),
+                    finalPayload.uploadReceipt.totalBytes ??
+                    finalPayload.uploadReceipt.files.reduce((sum, item) => sum + item.bytes, 0),
                 };
-                finalPayload.uploadReceipt = ur;
-                while (ur.files.length > 0 && serializedEnvelopeLen(finalPayload) > MAX_COMPACT_MCP_FILE_PAYLOAD_BYTES) {
-                  ur.files.pop();
-                  ur.truncated = true;
+                finalPayload.uploadReceipt = compactUploadReceipt;
+                while (
+                  compactUploadReceipt.files.length > 0 &&
+                  serializedEnvelopeLen(finalPayload) > MAX_COMPACT_MCP_FILE_PAYLOAD_BYTES
+                ) {
+                  compactUploadReceipt.files.pop();
+                  compactUploadReceipt.truncated = true;
                 }
               }
               if (
-                Array.isArray(finalPayload.recommended_next_steps) &&
+                finalPayload.recommended_next_steps &&
                 serializedEnvelopeLen(finalPayload) > MAX_COMPACT_MCP_FILE_PAYLOAD_BYTES
               ) {
-                finalPayload.recommended_next_steps = (
-                  finalPayload.recommended_next_steps as unknown[]
-                ).slice(0, 2);
+                finalPayload.recommended_next_steps = finalPayload.recommended_next_steps.slice(0, 2);
               }
               if (
-                "recommended_next_steps" in finalPayload &&
+                finalPayload.recommended_next_steps &&
                 serializedEnvelopeLen(finalPayload) > MAX_COMPACT_MCP_FILE_PAYLOAD_BYTES
               ) {
                 delete finalPayload.recommended_next_steps;
               }
               if (
-                "fileHint" in finalPayload &&
+                finalPayload.fileHint &&
                 serializedEnvelopeLen(finalPayload) > MAX_COMPACT_MCP_FILE_PAYLOAD_BYTES
               ) {
                 delete finalPayload.fileHint;
               }
               if (
-                "dialogReceipt" in finalPayload &&
+                finalPayload.dialogReceipt &&
                 serializedEnvelopeLen(finalPayload) > MAX_COMPACT_MCP_FILE_PAYLOAD_BYTES
               ) {
                 delete finalPayload.dialogReceipt;
               }
               if (
-                typeof finalPayload.message === "string" &&
                 finalPayload.message.length > 160 &&
                 serializedEnvelopeLen(finalPayload) > MAX_COMPACT_MCP_FILE_PAYLOAD_BYTES
               ) {
@@ -1193,14 +1199,15 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
               }
               // Hard final fallback: mathematically guarantees <= 4096 bytes even under adversarial escaping.
               if (serializedEnvelopeLen(finalPayload) > MAX_COMPACT_MCP_FILE_PAYLOAD_BYTES) {
-                const minimal: Record<string, unknown> = {
-                  executed: Boolean(finalPayload.executed),
-                  status: finalPayload.status ?? "executed",
-                  origin: typeof finalPayload.origin === "string" ? finalPayload.origin.slice(0, 256) : "",
-                  reasonCode: typeof finalPayload.reasonCode === "string" ? finalPayload.reasonCode.slice(0, 64) : "ALLOWED",
+                const minimal: CompactFileInteractPayload = {
+                  executed: finalPayload.executed,
+                  status: finalPayload.status,
+                  url: finalPayload.url.slice(0, 256),
+                  origin: finalPayload.origin.slice(0, 256),
+                  reasonCode: finalPayload.reasonCode.slice(0, 64),
                   message: "File transfer completed (compact receipt).",
                   truncated: true,
-                  ...(typeof finalPayload.downloadId === "string" ? { downloadId: finalPayload.downloadId } : {}),
+                  ...(finalPayload.downloadId ? { downloadId: finalPayload.downloadId } : {}),
                   ...(result.uploadReceipt
                     ? {
                         uploadReceipt: {
@@ -1693,7 +1700,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           });
         }
 
-        const chunk = readProfileStagedFileChunk({
+        const chunk = await readProfileStagedFileChunkAsync({
           homeDir,
           profileId: profile.id,
           stagingPath: args.stagingPath,
@@ -2393,7 +2400,20 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     }
   ));
 
-  // Discovery is recomputed for long-lived clients. Keep handlers registered for structured cached-call denials.
+  // Memoize the 4 public MCP tool catalog variants (filesEnabled x advancedEnabled)
+  // so tools/list and control updates avoid recompiling Zod schemas and hashing identical descriptors.
+  // Permissions and revocation are still strictly rechecked on every call!
+  type CatalogVariant = {
+    tools: Array<{
+      name: string;
+      title: string | undefined;
+      description: string | undefined;
+      annotations: RegisteredTool["annotations"];
+      inputSchema: Record<string, unknown> & { type: "object" };
+    }>;
+    _meta: { [TOOL_LIST_REVISION_META_KEY]: string };
+  };
+  const catalogVariantCache = new Map<string, CatalogVariant>();
   const currentCatalog = () => {
     // HTTP verifies this before dispatch. Also deny discovery for a revoked
     // client on an already-established stdio transport.
@@ -2402,6 +2422,11 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     }
     const files = hasFiles();
     const extra = advanced();
+    const variantKey = `${files ? "1" : "0"}:${extra ? "1" : "0"}`;
+    const cached = catalogVariantCache.get(variantKey);
+    if (cached) {
+      return cached;
+    }
     const tools = [...catalog].flatMap(([name, tool]) => {
       if ((!extra && ["node_diagnostics","request_policy_change","propose_vault_plugin"].includes(name)) ||
           (!files && name==="read_staged_file")) return [];
@@ -2423,7 +2448,9 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     const revision = createHash("sha256")
       .update(JSON.stringify([MCP_SERVER_VERSION, tools]))
       .digest("hex");
-    return { tools, _meta: { [TOOL_LIST_REVISION_META_KEY]: revision } };
+    const built: CatalogVariant = { tools, _meta: { [TOOL_LIST_REVISION_META_KEY]: revision } };
+    catalogVariantCache.set(variantKey, built);
+    return built;
   };
   server.server.setRequestHandler(ListToolsRequestSchema, () => {
     const result = currentCatalog();

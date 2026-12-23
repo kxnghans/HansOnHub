@@ -38,7 +38,7 @@ jobs:
         run: bun run typecheck
 
       - name: Typecheck portal UI
-        run: bun run --cwd portal typecheck
+        run: bunx tsc -p portal/tsconfig.json --noEmit
 
       - name: Typecheck Cloudflare relay
         run: bunx tsc -p relay/tsconfig.json --noEmit

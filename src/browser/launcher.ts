@@ -29,16 +29,11 @@ import {
   assessBrowserAvailability,
   assertDedicatedProfileDir,
   gracefulShutdownBrowser,
-  reconcileProfileState,
-  reconnectAfterSleepOrDrop,
   transitionProfileMode,
   withProfileLock,
   type GracefulShutdownResult,
   type ModeTransitionResult,
   type PendingTaskState,
-  type ProfileReconciliationResult,
-  type ReconnectOptions,
-  type ReconnectResult,
 } from "./profile-supervisor";
 
 const CDP_HOST = "127.0.0.1";
@@ -73,10 +68,29 @@ const CdpVersionResponseSchema = z.object({
 });
 
 // The CLI and daemon attach over separate CDP connections, so page order and object identity differ.
+const pageTargetIdCache = new WeakMap<Page, string>();
+const pageTargetIdCloseBound = new WeakSet<Page>();
+
 export async function getPageTargetId(page: Page): Promise<string> {
+  if (!page.isClosed()) {
+    const cached = pageTargetIdCache.get(page);
+    if (cached) {
+      return cached;
+    }
+  }
   const session = await page.context().newCDPSession(page);
   try {
-    return (await session.send("Target.getTargetInfo")).targetInfo.targetId;
+    const targetId = (await session.send("Target.getTargetInfo")).targetInfo.targetId;
+    if (!page.isClosed()) {
+      pageTargetIdCache.set(page, targetId);
+      if (!pageTargetIdCloseBound.has(page) && typeof page.once === "function") {
+        pageTargetIdCloseBound.add(page);
+        page.once("close", () => {
+          pageTargetIdCache.delete(page);
+        });
+      }
+    }
+    return targetId;
   } finally {
     await session.detach().catch(() => {});
   }
@@ -662,6 +676,9 @@ export class ProfileBrowserLauncher {
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-domain-reliability",
+        "--metrics-recording-only",
         "--disable-background-timer-throttling",
         "--disable-backgrounding-occluded-windows",
         "--disable-renderer-backgrounding",
@@ -1139,34 +1156,6 @@ export class ProfileBrowserLauncher {
     staleLockPaths: string[];
   }> {
     return cleanupStaleLocks(this.homeDir);
-  }
-
-  /**
-   * Reconcile a profile's persisted runtime state against live PID/CDP ownership,
-   * optionally cleaning confirmed stale runtime files and orphaned Chromium locks.
-   */
-  public async reconcileProfile(
-    profileId: string,
-    options?: { removeStale?: boolean }
-  ): Promise<ProfileReconciliationResult> {
-    const safeId = assertSafeProfileId(profileId);
-    return reconcileProfileState(safeId, this.homeDir, {
-      runtime: readRuntimeState(safeId, this.homeDir),
-      probeCdp: probeCdpEndpoint,
-      profileDir: getProfileDir(safeId, this.homeDir),
-      removeStale: options?.removeStale,
-    });
-  }
-
-  /**
-   * Retry attaching to a profile after host sleep or transient network interruption.
-   */
-  public async reconnectProfile(
-    profileId: string,
-    options?: ReconnectOptions
-  ): Promise<ReconnectResult> {
-    const safeId = assertSafeProfileId(profileId);
-    return reconnectAfterSleepOrDrop(() => this.attachProfile(safeId), options);
   }
 
   /**

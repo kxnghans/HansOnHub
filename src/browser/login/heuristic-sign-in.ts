@@ -332,12 +332,17 @@ export async function executeHeuristicSignIn(params: {
     }
     if (activeWall.blocker === "qr_required") {
       if (activeWall.qrSuppressed) {
+        const isUnclassified = activeWall.qrSuppressionReason === "unclassified";
         return {
           status: "qr_required",
           challenge_id: null,
           origin: expectedOrigin,
-          summary: "Sensitive authenticator provisioning QR detected and withheld from remote relay.",
-          next_action: "Complete authenticator setup directly on the host via Take Over.",
+          summary: isUnclassified
+            ? "Unclassified QR image could not be verified as a sign-in challenge and was withheld from remote relay."
+            : "Sensitive authenticator provisioning QR detected and withheld from remote relay.",
+          next_action: isUnclassified
+            ? "Complete sign-in directly on the host via Take Over."
+            : "Complete authenticator setup directly on the host via Take Over.",
           takeover_url: takeoverUrl,
           qr_kind: "opaque",
           qr_payload_url: null,
@@ -812,133 +817,260 @@ export async function executeHeuristicSignIn(params: {
     }
 
     const waitForPasswordOrPasskeyFallback = async (): Promise<boolean> => {
-      let deadline = Date.now() + 5500;
-      let clickedPasswordFallback = false;
-      let clickedTryAnotherWay = false;
-      while (Date.now() < deadline) {
+      const deadline = Date.now() + 5500;
+      const remainingBudget = () => Math.max(0, deadline - Date.now());
+      const withRemainingDeadline = async <T>(promise: Promise<T>, fallback: T): Promise<T> => {
+        const ms = remainingBudget();
+        if (ms <= 0) return fallback;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        try {
+          return await Promise.race([
+            promise,
+            new Promise<T>((resolve) => {
+              timer = setTimeout(() => resolve(fallback), Math.max(1, ms));
+            }),
+          ]);
+        } finally {
+          if (timer !== null) clearTimeout(timer);
+        }
+      };
+      const consumedControlsByDoc = new Map<string, Set<string>>();
+      const getDocKey = (target: AuthEvalTarget, origin: string): string => {
+        const maybeUrl =
+          typeof (target as { url?: () => string }).url === "function"
+            ? (target as { url: () => string }).url()
+            : "";
+        return `${origin}|${maybeUrl || page.url()}`;
+      };
+      const getConsumedForDoc = (docKey: string): Set<string> => {
+        let set = consumedControlsByDoc.get(docKey);
+        if (!set) {
+          set = new Set<string>();
+          consumedControlsByDoc.set(docKey, set);
+        }
+        return set;
+      };
+      const sleepBounded = async (ms: number): Promise<void> => {
+        const waitMs = Math.min(ms, remainingBudget());
+        if (waitMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
+        }
+      };
+      const checkPasswordOrOtpVisible = async (
+        target: AuthEvalTarget,
+        origin: string,
+      ): Promise<"password_visible" | "otp_visible" | "origin_mismatch" | "waiting"> => {
+        return withRemainingDeadline(
+          target
+            .evaluate(
+              ({
+                expected,
+                pSel,
+                otpSel,
+                apple2faSel,
+              }: {
+                expected: string;
+                pSel: string;
+                otpSel: string;
+                apple2faSel: string;
+              }) => {
+                if (document.location.origin !== expected) return "origin_mismatch" as const;
+                const isVis = (el: Element | null): el is HTMLElement => {
+                  if (!(el instanceof HTMLElement) || !el.getClientRects().length) return false;
+                  const rect = el.getBoundingClientRect();
+                  if (rect.width <= 1 || rect.height <= 1) return false;
+                  let cur: Element | null = el;
+                  while (cur && cur instanceof HTMLElement) {
+                    if (cur.hidden || cur.getAttribute("aria-hidden") === "true") return false;
+                    const st = getComputedStyle(cur);
+                    if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity || "1") <= 0.01) {
+                      return false;
+                    }
+                    if (cur !== el && (st.overflow === "hidden" || st.overflowY === "hidden" || st.overflow === "clip")) {
+                      const cRect = cur.getBoundingClientRect();
+                      if (cRect.height <= 1 || cRect.width <= 1) return false;
+                    }
+                    cur = cur.parentElement;
+                  }
+                  return true;
+                };
+                const isEditableVisibleInput = (el: Element): boolean =>
+                  el instanceof HTMLInputElement && !el.disabled && !el.readOnly && isVis(el);
+                if (Array.from(document.querySelectorAll(pSel)).some(isEditableVisibleInput)) {
+                  return "password_visible" as const;
+                }
+                if (Array.from(document.querySelectorAll(`${otpSel},${apple2faSel}`)).some(isEditableVisibleInput)) {
+                  return "otp_visible" as const;
+                }
+                return "waiting" as const;
+              },
+              {
+                expected: origin,
+                pSel: passSelector,
+                otpSel: OTP_INPUT_SELECTOR,
+                apple2faSel: SPLIT_OTP_INPUT_SELECTOR,
+              },
+            )
+            .catch(() => "waiting" as const),
+          "waiting" as const,
+        );
+      };
+
+      const clickedTryAnotherWayDocs = new Set<string>();
+      while (remainingBudget() > 0) {
         if (parseCanonicalOrigin(page.url()) !== expectedOrigin) return false;
         const current = refreshTarget();
         activeTarget = current.target;
         targetOrigin = current.origin;
+        const docKey = getDocKey(activeTarget, targetOrigin);
+        const consumedControls = getConsumedForDoc(docKey);
 
-        const state = await activeTarget
-          .evaluate(
-            ({
-              expected,
-              pSel,
-              fallbackSource,
-              tryAnotherWaySource,
-              allowTryAnotherWay,
-              allowExactPasswordChoice,
-              otpSel,
-              apple2faSel,
-            }: {
-              expected: string;
-              pSel: string;
-              fallbackSource: string;
-              tryAnotherWaySource: string;
-              allowTryAnotherWay: boolean;
-              allowExactPasswordChoice: boolean;
-              otpSel: string;
-              apple2faSel: string;
-            }) => {
-              if (document.location.origin !== expected) return "origin_mismatch";
-              const isVis = (el: Element | null): el is HTMLElement => {
-                if (!(el instanceof HTMLElement) || !el.getClientRects().length) return false;
-                const rect = el.getBoundingClientRect();
-                if (rect.width <= 1 || rect.height <= 1) return false;
-                let cur: Element | null = el;
-                while (cur && cur instanceof HTMLElement) {
-                  if (cur.hidden || cur.getAttribute("aria-hidden") === "true") return false;
-                  const st = getComputedStyle(cur);
-                  if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity || "1") <= 0.01) {
-                    return false;
+        const evalResult = await withRemainingDeadline(
+          activeTarget
+            .evaluate(
+              ({
+                expected,
+                pSel,
+                fallbackSource,
+                tryAnotherWaySource,
+                allowTryAnotherWay,
+                allowExactPasswordChoice,
+                consumedControlKeys,
+                otpSel,
+                apple2faSel,
+              }: {
+                expected: string;
+                pSel: string;
+                fallbackSource: string;
+                tryAnotherWaySource: string;
+                allowTryAnotherWay: boolean;
+                allowExactPasswordChoice: boolean;
+                consumedControlKeys: string[];
+                otpSel: string;
+                apple2faSel: string;
+              }) => {
+                if (document.location.origin !== expected) return { state: "origin_mismatch" as const, controlKey: null };
+                const consumedSet = new Set(consumedControlKeys);
+                const isVis = (el: Element | null): el is HTMLElement => {
+                  if (!(el instanceof HTMLElement) || !el.getClientRects().length) return false;
+                  const rect = el.getBoundingClientRect();
+                  if (rect.width <= 1 || rect.height <= 1) return false;
+                  let cur: Element | null = el;
+                  while (cur && cur instanceof HTMLElement) {
+                    if (cur.hidden || cur.getAttribute("aria-hidden") === "true") return false;
+                    const st = getComputedStyle(cur);
+                    if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity || "1") <= 0.01) {
+                      return false;
+                    }
+                    if (cur !== el && (st.overflow === "hidden" || st.overflowY === "hidden" || st.overflow === "clip")) {
+                      const cRect = cur.getBoundingClientRect();
+                      if (cRect.height <= 1 || cRect.width <= 1) return false;
+                    }
+                    cur = cur.parentElement;
                   }
-                  if (cur !== el && (st.overflow === "hidden" || st.overflowY === "hidden" || st.overflow === "clip")) {
-                    const cRect = cur.getBoundingClientRect();
-                    if (cRect.height <= 1 || cRect.width <= 1) return false;
-                  }
-                  cur = cur.parentElement;
+                  return true;
+                };
+                const isEditableVisibleInput = (el: Element): boolean =>
+                  el instanceof HTMLInputElement && !el.disabled && !el.readOnly && isVis(el);
+                if (Array.from(document.querySelectorAll(pSel)).some(isEditableVisibleInput)) {
+                  return { state: "password_visible" as const, controlKey: null };
                 }
-                return true;
-              };
-              const hasPass = Array.from(document.querySelectorAll(pSel)).some(
-                (el) => el instanceof HTMLInputElement && !el.disabled && !el.readOnly && isVis(el),
-              );
-              if (hasPass) return "password_visible";
+                if (Array.from(document.querySelectorAll(`${otpSel},${apple2faSel}`)).some(isEditableVisibleInput)) {
+                  return { state: "otp_visible" as const, controlKey: null };
+                }
 
-              const hasOtpNow = Array.from(document.querySelectorAll(`${otpSel},${apple2faSel}`)).some(
-                (el) => el instanceof HTMLInputElement && !el.disabled && !el.readOnly && isVis(el),
-              );
-              if (hasOtpNow) return "otp_visible";
+                const controlSignature = (el: HTMLElement): string => {
+                  const txt = (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+                  const role = el.getAttribute("role") ?? "";
+                  return `${el.tagName.toLowerCase()}|${el.id}|${role}|${txt}`;
+                };
+                const isUnconsumed = (el: HTMLElement): boolean =>
+                  !el.hasAttribute("data-hansonhub-fallback-clicked") && !consumedSet.has(controlSignature(el));
 
-              const re = new RegExp(fallbackSource, "i");
-              const directBtn = document.querySelector("#continue-password");
-              const clickable = Array.from(
-                document.querySelectorAll('button,a,[role="button"],[role="link"],li[data-challengetype]'),
-              );
-              const candidates = [...(directBtn ? [directBtn] : []), ...clickable];
-              const fallbackBtn = candidates.find((el): el is HTMLElement => {
-                if (!isVis(el) || el.matches(':disabled,[aria-disabled="true"]')) return false;
-                if (el.id === "continue-password") return true;
-                const txt = (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim();
-                if (!txt || /\bforgot\b/i.test(txt)) return false;
-                if (re.test(txt)) return true;
-                if (allowExactPasswordChoice && /^password$/i.test(txt)) return true;
-                return false;
-              });
-              if (fallbackBtn) {
-                fallbackBtn.click();
-                return "clicked_password_fallback";
-              }
-
-              if (allowTryAnotherWay) {
-                const tryRe = new RegExp(`^(?:${tryAnotherWaySource})$`, "i");
-                const tryBtn = clickable.find((el): el is HTMLElement => {
+                const re = new RegExp(fallbackSource, "i");
+                const directBtn = document.querySelector("#continue-password");
+                const clickable = Array.from(
+                  document.querySelectorAll('button,a,[role="button"],[role="link"],li[data-challengetype]'),
+                );
+                const candidates = [...(directBtn ? [directBtn] : []), ...clickable];
+                const fallbackBtn = candidates.find((el): el is HTMLElement => {
                   if (!isVis(el) || el.matches(':disabled,[aria-disabled="true"]')) return false;
+                  if (!isUnconsumed(el)) return false;
+                  if (el.id === "continue-password") return true;
                   const txt = (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim();
-                  return tryRe.test(txt);
+                  if (!txt || /\bforgot\b/i.test(txt)) return false;
+                  if (re.test(txt)) return true;
+                  if (allowExactPasswordChoice && /^password$/i.test(txt)) return true;
+                  return false;
                 });
-                if (tryBtn) {
-                  tryBtn.click();
-                  return "clicked_try_another_way";
+                if (fallbackBtn) {
+                  const key = controlSignature(fallbackBtn);
+                  fallbackBtn.setAttribute("data-hansonhub-fallback-clicked", "1");
+                  fallbackBtn.click();
+                  return { state: "clicked_password_fallback" as const, controlKey: key };
                 }
-              }
-              return "waiting";
-            },
-            {
-              expected: targetOrigin,
-              pSel: passSelector,
-              fallbackSource: PASSWORD_FALLBACK_BUTTON_TEXT_SOURCE,
-              tryAnotherWaySource: TRY_ANOTHER_WAY_BUTTON_TEXT_SOURCE,
-              allowTryAnotherWay: !clickedTryAnotherWay,
-              allowExactPasswordChoice: clickedTryAnotherWay,
-              otpSel: OTP_INPUT_SELECTOR,
-              apple2faSel: SPLIT_OTP_INPUT_SELECTOR,
-            },
-          )
-          .catch(() => "waiting");
 
+                if (allowTryAnotherWay) {
+                  const tryRe = new RegExp(`^(?:${tryAnotherWaySource})$`, "i");
+                  const tryBtn = clickable.find((el): el is HTMLElement => {
+                    if (!isVis(el) || el.matches(':disabled,[aria-disabled="true"]')) return false;
+                    if (!isUnconsumed(el)) return false;
+                    const txt = (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim();
+                    return tryRe.test(txt);
+                  });
+                  if (tryBtn) {
+                    const key = controlSignature(tryBtn);
+                    tryBtn.setAttribute("data-hansonhub-fallback-clicked", "1");
+                    tryBtn.click();
+                    return { state: "clicked_try_another_way" as const, controlKey: key };
+                  }
+                }
+                return { state: "waiting" as const, controlKey: null };
+              },
+              {
+                expected: targetOrigin,
+                pSel: passSelector,
+                fallbackSource: PASSWORD_FALLBACK_BUTTON_TEXT_SOURCE,
+                tryAnotherWaySource: TRY_ANOTHER_WAY_BUTTON_TEXT_SOURCE,
+                allowTryAnotherWay: !clickedTryAnotherWayDocs.has(docKey),
+                allowExactPasswordChoice: clickedTryAnotherWayDocs.has(docKey),
+                consumedControlKeys: [...consumedControls],
+                otpSel: OTP_INPUT_SELECTOR,
+                apple2faSel: SPLIT_OTP_INPUT_SELECTOR,
+              },
+            )
+            .catch(() => ({ state: "waiting" as const, controlKey: null })),
+          { state: "waiting" as const, controlKey: null },
+        );
+
+        const state = evalResult.state;
         if (state === "password_visible") return true;
         if (state === "otp_visible" || state === "origin_mismatch") return false;
+        if (Date.now() >= deadline) break;
         if (state === "clicked_try_another_way") {
-          clickedTryAnotherWay = true;
-          deadline = Math.max(deadline, Date.now() + 4500);
-          await new Promise((resolve) => setTimeout(resolve, 350));
+          clickedTryAnotherWayDocs.add(docKey);
+          if (evalResult.controlKey) consumedControls.add(evalResult.controlKey);
+          await sleepBounded(350);
           continue;
         }
         if (state === "clicked_password_fallback") {
-          clickedPasswordFallback = true;
-          // Give the page/frame a moment to reveal the password input after clicking Continue with Password.
-          const afterClickVisible = await activeTarget
-            .locator(passSelector)
-            .first()
-            .waitFor({ state: "visible", timeout: 4500 })
-            .then(() => true)
-            .catch(() => false);
-          if (afterClickVisible) return true;
+          if (evalResult.controlKey) consumedControls.add(evalResult.controlKey);
+          // Poll using the exact same visible+editable helper across ALL matching password inputs,
+          // strictly bounded by the remaining outer deadline budget.
+          while (remainingBudget() > 0) {
+            if (parseCanonicalOrigin(page.url()) !== expectedOrigin) return false;
+            const followUpTarget = refreshTarget();
+            activeTarget = followUpTarget.target;
+            targetOrigin = followUpTarget.origin;
+            const followUpState = await checkPasswordOrOtpVisible(activeTarget, targetOrigin);
+            if (followUpState === "password_visible") return true;
+            if (followUpState === "otp_visible" || followUpState === "origin_mismatch") return false;
+            if (Date.now() >= deadline) break;
+            await sleepBounded(150);
+          }
+          return false;
         }
-        await new Promise((resolve) => setTimeout(resolve, clickedPasswordFallback ? 200 : 150));
+        await sleepBounded(150);
       }
       return false;
     };
@@ -1274,12 +1406,17 @@ export async function executeHeuristicSignIn(params: {
       ) {
         if (settledWall.blocker === "qr_required") {
           if (settledWall.qrSuppressed) {
+            const isUnclassified = settledWall.qrSuppressionReason === "unclassified";
             return {
               status: "qr_required",
               challenge_id: null,
               origin: settledOrigin,
-              summary: "Sensitive authenticator provisioning QR detected and withheld from remote relay.",
-              next_action: "Complete authenticator setup directly on the host via Take Over.",
+              summary: isUnclassified
+                ? "Unclassified QR image could not be verified as a sign-in challenge and was withheld from remote relay."
+                : "Sensitive authenticator provisioning QR detected and withheld from remote relay.",
+              next_action: isUnclassified
+                ? "Complete sign-in directly on the host via Take Over."
+                : "Complete authenticator setup directly on the host via Take Over.",
               takeover_url: takeoverUrl,
               qr_kind: "opaque",
               qr_payload_url: null,

@@ -93,8 +93,10 @@ export interface DetectedAuthWall {
   /** True when a Passkey prompt also offers a visible "Try another way" / password fallback. */
   hasPasskeyFallback?: boolean;
   availableAuthOptions?: AgentAuthBlockerPayload["available_auth_options"];
-  /** True when a detected QR appears to be a sensitive TOTP/2FA provisioning seed and was suppressed. */
+  /** True when a detected QR was suppressed (sensitive provisioning or unclassified image). */
   qrSuppressed?: boolean;
+  /** Reason a detected QR image/payload was withheld locally from remote challenge export. */
+  qrSuppressionReason?: "sensitive_provisioning" | "unclassified";
   /** True when the IdP explicitly rejected automated/headless sign-in (e.g. Google /v3/signin/rejected). */
   hasHeadlessRejection?: boolean;
   /** True when the settled URL/copy is still on a 2FA/verification challenge selector route (e.g. /account/challenge/challenge-selector). */
@@ -102,11 +104,12 @@ export interface DetectedAuthWall {
 }
 
 const SENSITIVE_QR_PAYLOAD_PATTERN =
-  /^(?:otpauth(?:-migration)?:)|[?&](?:secret|seed|private[_-]?key|recovery[_-]?key)=/i;
+  /^(?:otpauth(?:-migration)?:|fido:|webauthn:|passkey\b)|[?&](?:secret|seed|private[_-]?key|recovery[_-]?key)=/i;
 const SENSITIVE_QR_CONTEXT_PATTERN =
   /\b(?:authenticator(?:\s+app)?|two[\s-]?factor|2fa|totp|mfa|recovery\s+key|backup\s+code|enroll(?:ment)?|setup\s+key|secret\s+key)\b/i;
+const SAFE_SIGN_IN_QR_SCHEME_PATTERN = /^(?:signin|login|auth|sso|device-auth):\/\/\S+$/i;
 
-/** Return true if a QR payload or page context indicates a sensitive TOTP/seed provisioning QR. */
+/** Return true if a QR payload or page context indicates a sensitive TOTP/seed/FIDO provisioning QR. */
 export function isSensitiveProvisioningQr(
   payload: string | null | undefined,
   pageContextText?: string | null,
@@ -118,6 +121,36 @@ export function isSensitiveProvisioningQr(
     return true;
   }
   return false;
+}
+
+/**
+ * Fail-closed QR image safety classifier: return true ONLY when a QR challenge has a
+ * locally decoded non-empty payload that positively matches a sign-in/auth URL or scheme
+ * (never null/empty, never otpauth/FIDO/passkey/opaque blobs, and never provisioning/2FA context).
+ */
+export function isVerifiedSignInQr(
+  payload: string | null | undefined,
+  pageContextText?: string | null,
+): boolean {
+  if (typeof payload !== "string") {
+    return false;
+  }
+  const trimmed = payload.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  if (isSensitiveProvisioningQr(trimmed, pageContextText)) {
+    return false;
+  }
+  if (trimmed.toLowerCase().startsWith("https://")) {
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === "https:" && parsed.hostname.length > 0;
+    } catch {
+      return false;
+    }
+  }
+  return SAFE_SIGN_IN_QR_SCHEME_PATTERN.test(trimmed);
 }
 
 /** Decode a QR payload strictly on the local host from bounded RGBA pixel data. */
@@ -518,14 +551,12 @@ async function detectAuthWallOnTarget(
           }, rawShotDataUrl)
           .catch(() => null);
         if (rasterized) {
-          if (!capturedQrDataUrl && rasterized.dataUrl) {
-            capturedQrDataUrl = rasterized.dataUrl;
-          }
           if (!decodedQrPayload) {
             decodedQrPayload = decodeQrFromRgba(rasterized.data, rasterized.width, rasterized.height);
           }
-        } else if (!capturedQrDataUrl && rawShotDataUrl.length <= 65536) {
-          capturedQrDataUrl = rawShotDataUrl;
+          if (!capturedQrDataUrl && rasterized.dataUrl) {
+            capturedQrDataUrl = rasterized.dataUrl;
+          }
         }
         break;
       }
@@ -534,9 +565,18 @@ async function detectAuthWallOnTarget(
     }
   }
 
-  // Suppress TOTP/2FA provisioning QR images and sensitive payloads so seeds never transit Relay.
-  const qrSuppressed =
+  // Fail closed: suppress TOTP/2FA provisioning QR images AND any undecoded/unclassified QR
+  // images that lack positive local classification as a safe sign-in QR.
+  const qrSensitive =
     raw.blocker === "qr_required" && isSensitiveProvisioningQr(decodedQrPayload, raw.bodyTextSample);
+  const qrVerifiedSignIn =
+    raw.blocker === "qr_required" && isVerifiedSignInQr(decodedQrPayload, raw.bodyTextSample);
+  const qrSuppressed = raw.blocker === "qr_required" && (qrSensitive || !qrVerifiedSignIn);
+  const qrSuppressionReason: DetectedAuthWall["qrSuppressionReason"] = qrSuppressed
+    ? qrSensitive
+      ? "sensitive_provisioning"
+      : "unclassified"
+    : undefined;
 
   return {
     originMatches: raw.originMatches,
@@ -544,6 +584,7 @@ async function detectAuthWallOnTarget(
     qrRawPayload: qrSuppressed ? null : decodedQrPayload,
     qrDataUrl: qrSuppressed ? null : capturedQrDataUrl,
     qrSuppressed,
+    ...(qrSuppressionReason ? { qrSuppressionReason } : {}),
     pushNumber: raw.pushNumber,
     hasUsername: raw.hasUsername,
     hasPassword: raw.hasPassword,

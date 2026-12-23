@@ -265,17 +265,25 @@
   transition: none;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .notif-swipe-shell > .notif-card {
+    transition: none;
+  }
+}
+
 .notif-dismiss {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
+  min-width: 44px;
+  min-height: 44px;
+  width: 44px;
+  height: 44px;
+  border-radius: 8px;
   background: transparent;
-  border: 1px solid var(--line);
+  border: 1px solid transparent;
   color: var(--ink-muted);
-  font-size: 14px;
+  font-size: 16px;
   line-height: 1;
   flex-shrink: 0;
   cursor: pointer;

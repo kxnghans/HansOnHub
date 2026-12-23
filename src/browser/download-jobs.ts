@@ -1,6 +1,159 @@
-import { randomUUID } from "node:crypto";
-import { HansonError, type DownloadReceipt } from "../contracts";
+import { randomBytes, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { HansonError, getStagingRootDir, type DownloadReceipt } from "../contracts";
 import type { DownloadProgressSnapshot } from "./staging";
+
+const RECEIPT_JOURNAL_FILENAME = ".hansonhub-download-receipts.json";
+const MAX_PERSISTED_RECEIPTS = 200;
+const PERSISTED_RECEIPT_TTL_MS = 24 * 60 * 60 * 1000;
+
+type PersistedReceiptResult =
+  | { status: "running"; startedAt: number }
+  | Exclude<CaptureStatus, { status: "pending" | "interrupted" }>;
+
+interface PersistedDownloadReceipt {
+  id: string;
+  homeDir: string;
+  clientId: string;
+  profileId: string;
+  origin: string;
+  finishedAt: number;
+  result: PersistedReceiptResult;
+}
+
+const receiptJournalCache = new Map<
+  string,
+  { mtimeMs: number; size: number; ino: number; records: Map<string, PersistedDownloadReceipt> }
+>();
+
+function getReceiptJournalPath(homeDir: string): string {
+  return path.join(path.resolve(getStagingRootDir(homeDir)), RECEIPT_JOURNAL_FILENAME);
+}
+
+function loadPersistedReceipts(homeDir: string): Map<string, PersistedDownloadReceipt> {
+  const journalPath = getReceiptJournalPath(homeDir);
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(journalPath);
+  } catch {
+    receiptJournalCache.delete(journalPath);
+    return new Map();
+  }
+  const cached = receiptJournalCache.get(journalPath);
+  if (
+    cached &&
+    cached.mtimeMs === stat.mtimeMs &&
+    cached.size === stat.size &&
+    cached.ino === stat.ino
+  ) {
+    return cached.records;
+  }
+  const records = new Map<string, PersistedDownloadReceipt>();
+  try {
+    const parsed = JSON.parse(fs.readFileSync(journalPath, "utf8")) as unknown;
+    if (Array.isArray(parsed)) {
+      const nowMs = Date.now();
+      for (const item of parsed) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        const rec = item as Partial<PersistedDownloadReceipt>;
+        if (
+          typeof rec.id !== "string" ||
+          typeof rec.homeDir !== "string" ||
+          typeof rec.clientId !== "string" ||
+          typeof rec.profileId !== "string" ||
+          typeof rec.origin !== "string" ||
+          typeof rec.finishedAt !== "number" ||
+          !Number.isFinite(rec.finishedAt) ||
+          !rec.result ||
+          (rec.result.status !== "completed" &&
+            rec.result.status !== "failed" &&
+            rec.result.status !== "running")
+        ) {
+          continue;
+        }
+        if (nowMs - rec.finishedAt > PERSISTED_RECEIPT_TTL_MS) continue;
+        records.set(rec.id, rec as PersistedDownloadReceipt);
+      }
+    }
+  } catch {
+    // Ignore corrupt journal and return empty map (fail closed).
+  }
+  receiptJournalCache.set(journalPath, {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    ino: stat.ino,
+    records,
+  });
+  return records;
+}
+
+function persistDownloadReceipt(
+  id: string,
+  owner: CaptureOwner,
+  result: PersistedReceiptResult,
+): void {
+  const stagingRoot = path.resolve(getStagingRootDir(owner.homeDir));
+  const journalPath = getReceiptJournalPath(owner.homeDir);
+  const nowMs = Date.now();
+  try {
+    fs.mkdirSync(stagingRoot, { recursive: true, mode: 0o700 });
+    const existing = new Map(loadPersistedReceipts(owner.homeDir));
+    for (const [key, rec] of existing.entries()) {
+      if (nowMs - rec.finishedAt > PERSISTED_RECEIPT_TTL_MS) {
+        existing.delete(key);
+      }
+    }
+    existing.set(id, {
+      id,
+      homeDir: owner.homeDir,
+      clientId: owner.clientId,
+      profileId: owner.profileId,
+      origin: owner.origin,
+      finishedAt: nowMs,
+      result,
+    });
+    const bounded = [...existing.values()]
+      .sort((a, b) => a.finishedAt - b.finishedAt)
+      .slice(-MAX_PERSISTED_RECEIPTS);
+    const tmpPath = `${journalPath}.tmp.${process.pid}.${randomBytes(6).toString("hex")}`;
+    const bytes = Buffer.from(JSON.stringify(bounded), "utf8");
+    let fd: number | null = null;
+    try {
+      fd = fs.openSync(tmpPath, "w", 0o600);
+      let offset = 0;
+      while (offset < bytes.byteLength) {
+        const written = fs.writeSync(fd, bytes, offset, bytes.byteLength - offset);
+        if (written <= 0) break;
+        offset += written;
+      }
+      try {
+        fs.fsyncSync(fd);
+      } catch {
+        // Non-fatal on filesystems without fsync.
+      }
+      fs.closeSync(fd);
+      fd = null;
+      fs.renameSync(tmpPath, journalPath);
+      receiptJournalCache.delete(journalPath);
+    } catch {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // Ignore close error.
+        }
+      }
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // Ignore cleanup error.
+      }
+    }
+  } catch {
+    // Non-fatal: in-memory receipt remains available until eviction.
+  }
+}
 
 interface CaptureOwner {
   homeDir: string;
@@ -29,6 +182,11 @@ export type CaptureStatus =
       bytes?: number;
       maxBytes?: number;
       requestedMaxBytes?: number;
+    }
+  | {
+      status: "interrupted";
+      reasonCode: "DOWNLOAD_INTERRUPTED";
+      retry: false;
     };
 
 export interface DownloadJobOptions {
@@ -36,12 +194,6 @@ export interface DownloadJobOptions {
   stallTimeoutMs?: number;
   /** Maximum total wall-clock duration across capture + delivery. Defaults to 20m. */
   maxDurationMs?: number;
-}
-
-export interface DownloadJobContext {
-  signal: AbortSignal;
-  reportProgress: (progress: DownloadProgressSnapshot) => void;
-  setPhase: (phase: TransferPhase) => void;
 }
 
 export const DEFAULT_DOWNLOAD_STALL_TIMEOUT_MS = 60_000;
@@ -239,6 +391,7 @@ export function startDownloadJob(
         };
       }
       watchdog.dispose();
+      persistDownloadReceipt(id, target.owner, target.result);
       scheduleEviction(target);
     },
   });
@@ -255,6 +408,10 @@ export function startDownloadJob(
   };
   jobRef.current = job;
   jobs.set(id, job);
+
+  // Persist owner-bound running entry BEFORE starting the download stream so a daemon
+  // restart mid-download reports status "interrupted" instead of an unknown ID.
+  persistDownloadReceipt(id, owner, { status: "running", startedAt });
 
   const reportProgress = (progress: DownloadProgressSnapshot) => {
     if (job.result.status !== "pending") return;
@@ -334,6 +491,9 @@ export function startDownloadJob(
     })
     .finally(() => {
       watchdog.dispose();
+      if (job.result.status !== "pending" && job.result.status !== "interrupted") {
+        persistDownloadReceipt(id, job.owner, job.result);
+      }
       scheduleEviction(job);
     });
 
@@ -346,25 +506,47 @@ export function downloadStatus(
   canRead: (origin: string) => boolean,
 ): CaptureStatus {
   const job = jobs.get(id);
+  if (job) {
+    if (
+      job.owner.clientId !== scope.clientId ||
+      job.owner.profileId !== scope.profileId ||
+      job.owner.homeDir !== scope.homeDir ||
+      !canRead(job.owner.origin)
+    ) {
+      throw new HansonError("FORBIDDEN", "Download unavailable");
+    }
+    if (job.result.status === "pending") {
+      return {
+        status: "pending",
+        phase: job.phase,
+        bytesTransferred: job.bytesTransferred,
+        totalBytes: job.totalBytes,
+        elapsedMs: Math.max(0, Date.now() - job.startedAt),
+      };
+    }
+    return job.result;
+  }
+
+  // HH-62: Fall back to bounded owner-bound persisted receipt journal after 5m eviction or restart.
+  const persisted = loadPersistedReceipts(scope.homeDir).get(id);
   if (
-    !job ||
-    job.owner.clientId !== scope.clientId ||
-    job.owner.profileId !== scope.profileId ||
-    job.owner.homeDir !== scope.homeDir ||
-    !canRead(job.owner.origin)
+    !persisted ||
+    Date.now() - persisted.finishedAt > PERSISTED_RECEIPT_TTL_MS ||
+    persisted.clientId !== scope.clientId ||
+    persisted.profileId !== scope.profileId ||
+    persisted.homeDir !== scope.homeDir ||
+    !canRead(persisted.origin)
   ) {
     throw new HansonError("FORBIDDEN", "Download unavailable");
   }
-  if (job.result.status === "pending") {
+  if (persisted.result.status === "running") {
     return {
-      status: "pending",
-      phase: job.phase,
-      bytesTransferred: job.bytesTransferred,
-      totalBytes: job.totalBytes,
-      elapsedMs: Math.max(0, Date.now() - job.startedAt),
+      status: "interrupted",
+      reasonCode: "DOWNLOAD_INTERRUPTED",
+      retry: false,
     };
   }
-  return job.result;
+  return persisted.result;
 }
 
 export function cancelDownloadJob(id: string): void {

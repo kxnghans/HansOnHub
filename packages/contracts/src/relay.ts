@@ -171,10 +171,15 @@ export const RelayTakeoverActionSchema = z.enum(RELAY_TAKEOVER_ACTIONS);
 export const RelayTakeoverRequestFrameSchema = z.object({
   type: z.literal("takeover_request"),
   id: z.string().min(1).max(128),
+  requestId: z.string().min(1).max(128).optional(),
+  deadlineMs: z.number().int().positive().optional(),
+  connGen: z.number().int().nonnegative().optional(),
+  connectionGeneration: z.number().int().nonnegative().optional(),
   profileId: z.string().min(1).max(128),
   action: RelayTakeoverActionSchema,
   payload: z.record(z.string(), z.unknown()).optional(),
 });
+export type RelayTakeoverRequestWireFrame = z.infer<typeof RelayTakeoverRequestFrameSchema>;
 
 export const RelayTakeoverResponseFrameSchema = z.object({
   type: z.literal("takeover_response"),

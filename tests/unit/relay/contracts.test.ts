@@ -207,4 +207,29 @@ describe("relay contracts and config parsing", () => {
     expect("relaySecret" in disabledStatus).toBe(false);
     expect(Object.keys(RelayStatusSummarySchema.shape)).not.toContain("relaySecret");
   });
+
+  test("preserves deadlineMs, connGen, connectionGeneration, and requestId on takeover_request frames (HH-55)", () => {
+    const parsed = RelayFrameSchema.parse({
+      type: "takeover_request",
+      id: "to-1",
+      requestId: "to-1",
+      deadlineMs: 1_800_000_000_000,
+      connGen: 3,
+      connectionGeneration: 3,
+      profileId: "work",
+      action: "input",
+      payload: { sealed_input: "abc123" },
+    });
+    expect(parsed).toEqual({
+      type: "takeover_request",
+      id: "to-1",
+      requestId: "to-1",
+      deadlineMs: 1_800_000_000_000,
+      connGen: 3,
+      connectionGeneration: 3,
+      profileId: "work",
+      action: "input",
+      payload: { sealed_input: "abc123" },
+    });
+  });
 });

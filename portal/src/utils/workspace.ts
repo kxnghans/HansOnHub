@@ -538,6 +538,48 @@ export function pickDefaultProfileKey(
   return bestKey;
 }
 
+export interface ProfileLookupIndex {
+  byExactKey: Map<string, PortalProfile>;
+  byUniqueProfileId: Map<string, PortalProfile>;
+  ambiguousProfileIds: Set<string>;
+}
+
+/** Build O(1) exact and unique-profileId lookup maps once per profiles snapshot (HH-64). */
+export function buildProfileLookupIndex(profiles: readonly PortalProfile[]): ProfileLookupIndex {
+  const byExactKey = new Map<string, PortalProfile>();
+  const byUniqueProfileId = new Map<string, PortalProfile>();
+  const ambiguousProfileIds = new Set<string>();
+  for (const profile of profiles) {
+    byExactKey.set(makeProfileKey(profile.nodeId, profile.id), profile);
+    if (ambiguousProfileIds.has(profile.id)) continue;
+    if (byUniqueProfileId.has(profile.id)) {
+      byUniqueProfileId.delete(profile.id);
+      ambiguousProfileIds.add(profile.id);
+    } else {
+      byUniqueProfileId.set(profile.id, profile);
+    }
+  }
+  return { byExactKey, byUniqueProfileId, ambiguousProfileIds };
+}
+
+/** Resolve an owning profile in O(1) using a prebuilt ProfileLookupIndex (exact key, then unique profileId fallback). */
+export function resolveProfileFromIndex(
+  index: ProfileLookupIndex,
+  nodeId: string | null | undefined,
+  profileId: string | null | undefined
+): PortalProfile | null {
+  if (!profileId) return null;
+  if (nodeId) {
+    const exact = index.byExactKey.get(makeProfileKey(nodeId, profileId));
+    if (exact) return exact;
+  }
+  const only = index.byUniqueProfileId.get(profileId);
+  if (only && (!nodeId || !only.nodeId || only.nodeId === nodeId)) {
+    return only;
+  }
+  return null;
+}
+
 /* Resolve an item's owning profile key strictly by (nodeId, profileId), falling back to a unique profileId match. */
 export function resolveOwningProfileKey(
   profiles: PortalProfile[],
@@ -646,35 +688,6 @@ export function normalizeSiteOriginInput(raw: string): ParsedOriginResult {
     isHttp: parsed.protocol === "http:",
     isWildcard: false,
   };
-}
-
-export interface ClientAnalyticsDisplay {
-  label: string;
-  isUnattributed: boolean;
-  isUnresolved: boolean;
-}
-
-/* Resolve raw audit client_id into a human-friendly client label, separating unattributed daemon activity. */
-export function formatClientAnalyticsLabel(
-  clientId: string,
-  clientNameById: ReadonlyMap<string, string>
-): ClientAnalyticsDisplay {
-  const trimmed = clientId.trim();
-  if (!trimmed || trimmed.toLowerCase() === "unknown") {
-    return { label: "Unattributed activity", isUnattributed: true, isUnresolved: false };
-  }
-  const matched = clientNameById.get(trimmed)?.trim();
-  if (matched && matched.toLowerCase() !== trimmed.toLowerCase()) {
-    return { label: matched, isUnattributed: false, isUnresolved: false };
-  }
-  if (/^cli_[a-f0-9]{8,}$/i.test(trimmed)) {
-    return {
-      label: `Unnamed client · ${trimmed.slice(-4)}`,
-      isUnattributed: false,
-      isUnresolved: true,
-    };
-  }
-  return { label: trimmed, isUnattributed: false, isUnresolved: false };
 }
 
 // Resolve resource hints inside the operator's portal. The MCP link never needs to carry

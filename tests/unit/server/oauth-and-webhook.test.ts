@@ -292,6 +292,16 @@ describe("Trusted relay OAuth client handling (zero-trust default-deny)", () => 
     });
     activeDaemons.push(daemon);
     await daemon.start();
+    // Tighten reconnect backoff for deterministic restart assertions (DaemonServerOptions does not expose it).
+    const relayInternal = (
+      daemon as unknown as {
+        relayClient?: { reconnectBaseMs: number; reconnectMaxMs: number };
+      }
+    ).relayClient;
+    if (relayInternal) {
+      relayInternal.reconnectBaseMs = 15;
+      relayInternal.reconnectMaxMs = 25;
+    }
 
     await waitUntil(() => activeSocket !== null);
 

@@ -118,6 +118,8 @@ export interface NodeRelayDODeps {
   ) => Response;
   requestTimeoutMs?: number;
   maxInFlightForwards?: number;
+  maxInFlightTakeover?: number;
+  maxInFlightTakeoverControl?: number;
   maxRequestsPerMinute?: number;
   maxBodyBytes?: number;
   rateLimitWindowMs?: number;
@@ -170,6 +172,7 @@ interface TaggedRelayMcpRequestFrame extends RelayMcpRequestFrame {
 interface TaggedRelayTakeoverRequestFrame extends RelayTakeoverRequestFrame {
   requestId: string;
   deadlineMs: number;
+  connGen: number;
   connectionGeneration: number;
 }
 
@@ -179,7 +182,11 @@ const DEFAULT_RATE_LIMIT_WINDOW_MS = 60_000;
 const DEFAULT_DO_AUTH_CACHE_TTL_MS = 60_000;
 const DEFAULT_DO_AUTH_CACHE_MAX_ENTRIES = 500;
 const DEFAULT_SUPABASE_AUTH_TIMEOUT_MS = 4_000;
+const DEFAULT_MAX_IN_FLIGHT_TAKEOVER = 4;
+const DEFAULT_MAX_IN_FLIGHT_TAKEOVER_CONTROL = 2;
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+
+const TAKEOVER_CONTROL_ACTIONS = new Set<RelayTakeoverAction>(["stop", "resume"]);
 
 const NON_MUTATING_JSONRPC_METHODS = new Set([
   "initialize",
@@ -366,6 +373,8 @@ export class NodeRelayDO {
   ) => Response;
   private readonly requestTimeoutMs: number;
   private readonly overrideMaxInFlight: number | undefined;
+  private readonly maxInFlightTakeover: number;
+  private readonly maxInFlightTakeoverControl: number;
   private readonly overrideMaxRequestsPerMinute: number | undefined;
   private readonly overrideMaxBodyBytes: number | undefined;
   private readonly rateLimitWindowMs: number;
@@ -389,6 +398,8 @@ export class NodeRelayDO {
   private catalogWaiters = 0;
   private readonly requestTimestamps: number[] = [];
   private inFlightForwards = 0;
+  private inFlightTakeover = 0;
+  private inFlightTakeoverControl = 0;
 
   constructor(ctx: RelayDurableObjectState, env: RelayWorkerEnv, deps?: NodeRelayDODeps) {
     this.ctx = ctx;
@@ -398,6 +409,11 @@ export class NodeRelayDO {
     this.requestTimeoutMs = deps?.requestTimeoutMs ?? RELAY_REQUEST_TIMEOUT_MS;
     this.overrideMaxInFlight =
       deps?.maxInFlightForwards !== undefined ? Math.max(1, deps.maxInFlightForwards) : undefined;
+    this.maxInFlightTakeover = Math.max(1, deps?.maxInFlightTakeover ?? DEFAULT_MAX_IN_FLIGHT_TAKEOVER);
+    this.maxInFlightTakeoverControl = Math.max(
+      1,
+      deps?.maxInFlightTakeoverControl ?? DEFAULT_MAX_IN_FLIGHT_TAKEOVER_CONTROL
+    );
     this.overrideMaxRequestsPerMinute =
       deps?.maxRequestsPerMinute !== undefined ? Math.max(1, deps.maxRequestsPerMinute) : undefined;
     this.overrideMaxBodyBytes =
@@ -506,16 +522,6 @@ export class NodeRelayDO {
 
     this.setCachedToken(cacheKey, parsed.relayTier, this.now());
     return { ok: true, relayTier: parsed.relayTier, cached: false };
-  }
-
-  /** Evict a cached positive token verification entry by SHA-256 hash. */
-  public evictCachedToken(nodeId: string, tokenHash: string): void {
-    this.tokenCache.delete(`${nodeId}:${tokenHash}`);
-  }
-
-  /** Clear the in-memory DO token verification cache. */
-  public clearTokenCache(): void {
-    this.tokenCache.clear();
   }
 
   public async fetch(request: Request): Promise<Response> {
@@ -1124,7 +1130,14 @@ export class NodeRelayDO {
     } catch (err) {
       if (err instanceof GatewayTimeoutError) {
         return jsonSecurityResponse(
-          { error: { code: "GATEWAY_TIMEOUT", message: err.message, requestId: err.requestId } },
+          isMutating
+            ? {
+                outcome: "indeterminate",
+                error: { code: "GATEWAY_TIMEOUT", message: err.message, requestId: err.requestId },
+              }
+            : {
+                error: { code: "GATEWAY_TIMEOUT", message: err.message, requestId: err.requestId },
+              },
           504,
           { [RELAY_REQUEST_ID_HEADER]: err.requestId }
         );
@@ -1284,20 +1297,56 @@ export class NodeRelayDO {
 
     const requestId = crypto.randomUUID();
     const isMutating = !NON_MUTATING_TAKEOVER_ACTIONS.has(rec.action);
+    const isControlAction = TAKEOVER_CONTROL_ACTIONS.has(rec.action);
     const connectionGeneration = this.getSocketGeneration(daemonSocket);
     const deadlineMs = this.now() + this.requestTimeoutMs;
+
+    // Dedicated per-node Takeover admission caps (separate from MCP). Control actions
+    // (`stop`/`resume`) use their own bounded lane so they still succeed when the
+    // interactive lane is saturated without allowing unbounded concurrent bypass.
+    if (isControlAction) {
+      if (this.inFlightTakeoverControl >= this.maxInFlightTakeoverControl) {
+        return jsonSecurityResponse(
+          {
+            error: {
+              code: "RELAY_BUSY",
+              message: "Too many concurrent takeover control requests for this node",
+            },
+          },
+          429,
+          { "Retry-After": "1" }
+        );
+      }
+    } else if (this.inFlightTakeover >= this.maxInFlightTakeover) {
+      return jsonSecurityResponse(
+        {
+          error: {
+            code: "RELAY_BUSY",
+            message: "Too many concurrent takeover requests for this node",
+          },
+        },
+        429,
+        { "Retry-After": "1" }
+      );
+    }
 
     const frame: TaggedRelayTakeoverRequestFrame = {
       type: "takeover_request",
       id: requestId,
       requestId,
       deadlineMs,
+      connGen: connectionGeneration,
       connectionGeneration,
       profileId: rec.profileId.trim(),
       action: rec.action,
       ...(payload ? { payload } : {}),
     };
 
+    if (isControlAction) {
+      this.inFlightTakeoverControl += 1;
+    } else {
+      this.inFlightTakeover += 1;
+    }
     try {
       const response = await new Promise<RelayTakeoverResponseFrame>((resolve, reject) => {
         const timer = setTimeout(() => {
@@ -1329,16 +1378,34 @@ export class NodeRelayDO {
         }
       });
 
+      const responseRecord =
+        response.data && typeof response.data === "object" && !Array.isArray(response.data)
+          ? (response.data as Record<string, unknown>)
+          : null;
+      const errorOutcome =
+        !response.ok && typeof responseRecord?.outcome === "string"
+          ? responseRecord.outcome
+          : undefined;
       return jsonSecurityResponse(
         response.ok
           ? (response.data ?? { ok: true })
-          : { error: response.error ?? { code: "TAKEOVER_FAILED", message: "Takeover command failed" } },
+          : {
+              ...(errorOutcome ? { outcome: errorOutcome } : {}),
+              error: response.error ?? { code: "TAKEOVER_FAILED", message: "Takeover command failed" },
+            },
         response.status
       );
     } catch (err) {
       if (err instanceof GatewayTimeoutError) {
         return jsonSecurityResponse(
-          { error: { code: "GATEWAY_TIMEOUT", message: err.message, requestId: err.requestId } },
+          isMutating
+            ? {
+                outcome: "indeterminate",
+                error: { code: "GATEWAY_TIMEOUT", message: err.message, requestId: err.requestId },
+              }
+            : {
+                error: { code: "GATEWAY_TIMEOUT", message: err.message, requestId: err.requestId },
+              },
           504,
           { [RELAY_REQUEST_ID_HEADER]: err.requestId }
         );
@@ -1375,6 +1442,12 @@ export class NodeRelayDO {
         { error: { code: "BAD_GATEWAY", message: err instanceof Error ? err.message : "Takeover relay failed" } },
         502
       );
+    } finally {
+      if (isControlAction) {
+        this.inFlightTakeoverControl = Math.max(0, this.inFlightTakeoverControl - 1);
+      } else {
+        this.inFlightTakeover = Math.max(0, this.inFlightTakeover - 1);
+      }
     }
   }
 

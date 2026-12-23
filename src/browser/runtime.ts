@@ -72,14 +72,12 @@ import { resolveControls } from "../contracts/controls";
 import { SessionKeepAlive } from "./session-keepalive";
 import {
   TakeoverSessionManager,
-  type TakeoverBandwidthPreset,
-  type TakeoverBandwidthProfile,
+  type TakeoverFrameQueryOptions,
   type TakeoverFrameSnapshot,
   type TakeoverInputEvent,
-  type TakeoverReconnectResult,
   type TakeoverResumeResult,
-  type TakeoverSessionInfo,
   type TakeoverStreamOptions,
+  type TakeoverUnchangedFrame,
 } from "./takeover-session";
 import { TakeoverTargets } from "./takeover-targets";
 import { TabHumanActivityTracker } from "./human-activity";
@@ -439,11 +437,23 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return this.takeoverSessions.start(id, page, { ...options, hasVaultEntry });
   }
 
-  public async getTakeoverFrame(id: string): Promise<TakeoverFrameSnapshot | null> {
+  public getTakeoverPublicKeyPem(id: string): string | null {
+    return this.takeoverSessions.getPublicKeyPem(id);
+  }
+
+  public async getTakeoverFrame(id: string): Promise<TakeoverFrameSnapshot | null>;
+  public async getTakeoverFrame(
+    id: string,
+    options?: TakeoverFrameQueryOptions,
+  ): Promise<TakeoverFrameSnapshot | TakeoverUnchangedFrame | null>;
+  public async getTakeoverFrame(
+    id: string,
+    options?: TakeoverFrameQueryOptions,
+  ): Promise<TakeoverFrameSnapshot | TakeoverUnchangedFrame | null> {
     if (!this.store?.recovery?.state(id).paused) {
       return null;
     }
-    return this.takeoverSessions.getLatestFrame(id);
+    return this.takeoverSessions.getLatestFrame(id, options);
   }
 
   public async sendTakeoverInput(
@@ -452,6 +462,11 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   ): Promise<TakeoverFrameSnapshot | null> {
     if (!this.store?.recovery?.state(id).paused) {
       throw new HansonError("FORBIDDEN", "Profile must be in Take over mode to accept remote input.");
+    }
+    if (event.type === "sealed_input") {
+      return this.takeoverSessions.dispatchSealedInput(id, event.ciphertext, {
+        e2eeBox: this.challengeE2ee,
+      });
     }
     return this.takeoverSessions.dispatchInput(id, event);
   }
@@ -473,25 +488,6 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return this.takeoverSessions.hasAnyActive();
   }
 
-  public getTakeoverSessionInfo(id: string): TakeoverSessionInfo | null {
-    return this.takeoverSessions.getSessionInfo(id);
-  }
-
-  public async reconnectTakeoverStream(
-    id: string,
-    resumeToken: string,
-    options?: { bandwidthProfile?: TakeoverBandwidthProfile },
-  ): Promise<TakeoverReconnectResult> {
-    return this.takeoverSessions.reconnect(id, resumeToken, options);
-  }
-
-  public async setTakeoverBandwidthProfile(
-    id: string,
-    profile: TakeoverBandwidthProfile,
-  ): Promise<TakeoverBandwidthPreset> {
-    return this.takeoverSessions.setBandwidthProfile(id, profile);
-  }
-
   public async dispatchEncryptedTakeoverInput(
     id: string,
     sealedPayload: string,
@@ -500,7 +496,11 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     if (!this.store?.recovery?.state(id).paused) {
       throw new HansonError("FORBIDDEN", "Profile must be in Take over mode to accept remote input.");
     }
-    return this.takeoverSessions.dispatchEncryptedInput(id, sealedPayload, this.challengeE2ee, options);
+    return this.takeoverSessions.dispatchSealedInput(id, sealedPayload, {
+      settleMs: options?.settleMs,
+      e2eeBox: this.challengeE2ee,
+      requireBound: options?.requireBound,
+    });
   }
 
   /**
@@ -1720,11 +1720,11 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           externalBrowser: this.isExternalAttachOnlyProfile(storedProfile),
         })
         .then((res) => {
-          // Remove any newly adopted owned pages from reattachedOrphanPages so restart/fallback
-          // blocker checks never misclassify restored client tabs or popups as disposable orphans.
+          // Remove any newly adopted or quarantined pages from reattachedOrphanPages so restart/fallback
+          // blocker checks never misclassify restored client tabs, popups, or revoked-client tabs as disposable orphans (HH-63).
           if (handle.reattachedOrphanPages) {
             for (const page of handle.context.pages()) {
-              if (this.tabs.getPageOwner(page) !== null) {
+              if (this.tabs.getPageOwner(page) !== null || this.tabs.isQuarantinedPage(page)) {
                 handle.reattachedOrphanPages.delete(page);
               }
             }
@@ -2010,7 +2010,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     const result: Array<{ tabId: string; origin: string | null; idle: boolean; page: Page }> = [];
     for (const page of handle.context.pages()) {
       if (page.isClosed()) continue;
-      if (this.tabs.getPageOwner(page) !== null) continue;
+      if (this.tabs.getPageOwner(page) !== null || this.tabs.isQuarantinedPage(page)) continue;
       if (takeoverPage && page === takeoverPage) continue;
       const rawUrl = page.url();
       if (this.isInternalNonClosableUrl(rawUrl)) continue;

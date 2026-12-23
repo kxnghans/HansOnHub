@@ -1,11 +1,12 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { HansonError, formatLoopbackUrl, isHansonError } from "../contracts/index.ts";
-import embeddedIndexHtml from "../dashboard/index.html" with { type: "text" };
-import embeddedStylesCss from "../dashboard/styles.css" with { type: "text" };
-import embeddedAppJs from "../dashboard/app.js" with { type: "text" };
-import embeddedLogoSvg from "../dashboard/logo.svg" with { type: "text" };
+import zlib from "node:zlib";
+import { HansonError, isHansonError } from "../contracts/index.ts";
+import {
+  EMBEDDED_DASHBOARD_ASSETS,
+  type EmbeddedDashboardAssetName,
+} from "../dashboard/embedded-assets.ts";
 
 export const ADMIN_COOKIE_NAME = "hansonhub_admin";
 export const ADMIN_TOKEN_HEADER = "x-hansonhub-admin-token";
@@ -18,46 +19,85 @@ const DEFAULT_MAX_JSON_BODY_BYTES = 256 * 1024;
 export const DASHBOARD_CSP =
   "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'";
 
-/**
- * Extract raw text from a Bun text-asset import while satisfying @types/bun's HTMLBundle typing.
- */
-function coerceEmbeddedAssetText(asset: unknown): string {
-  return typeof asset === "string" ? asset : "";
+const embeddedGzipCache = new Map<EmbeddedDashboardAssetName, Uint8Array<ArrayBuffer>>();
+const embeddedRawCache = new Map<EmbeddedDashboardAssetName, Uint8Array<ArrayBuffer>>();
+
+function toOwnedUint8Array(buf: Buffer): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(new ArrayBuffer(buf.byteLength));
+  out.set(buf);
+  return out;
+}
+
+function getEmbeddedGzipBytes(fileName: EmbeddedDashboardAssetName): Uint8Array<ArrayBuffer> {
+  let cached = embeddedGzipCache.get(fileName);
+  if (!cached) {
+    cached = toOwnedUint8Array(Buffer.from(EMBEDDED_DASHBOARD_ASSETS[fileName].gzipBase64, "base64"));
+    embeddedGzipCache.set(fileName, cached);
+  }
+  return cached;
+}
+
+function getEmbeddedRawBytes(fileName: EmbeddedDashboardAssetName): Uint8Array<ArrayBuffer> {
+  let cached = embeddedRawCache.get(fileName);
+  if (!cached) {
+    cached = toOwnedUint8Array(zlib.gunzipSync(getEmbeddedGzipBytes(fileName)));
+    embeddedRawCache.set(fileName, cached);
+  }
+  return cached;
+}
+
+function acceptsGzip(acceptEncoding: string | null): boolean {
+  if (!acceptEncoding) {
+    return false;
+  }
+  for (const part of acceptEncoding.split(",")) {
+    const segments = part.trim().toLowerCase().split(";");
+    const coding = segments[0]?.trim();
+    if (coding !== "gzip") {
+      continue;
+    }
+    let quality = 1;
+    for (let i = 1; i < segments.length; i += 1) {
+      const param = segments[i]?.trim();
+      if (param?.startsWith("q=")) {
+        const parsed = Number(param.slice(2).trim());
+        if (Number.isFinite(parsed)) {
+          quality = parsed;
+        }
+      }
+    }
+    return quality > 0;
+  }
+  return false;
 }
 
 const STATIC_DASHBOARD_FILES: Record<
   string,
-  { fileName: string; contentType: string; embedded: string }
+  { fileName: EmbeddedDashboardAssetName; contentType: string }
 > = {
   "/": {
     fileName: "index.html",
     contentType: "text/html; charset=utf-8",
-    embedded: coerceEmbeddedAssetText(embeddedIndexHtml),
   },
   "/index.html": {
     fileName: "index.html",
     contentType: "text/html; charset=utf-8",
-    embedded: coerceEmbeddedAssetText(embeddedIndexHtml),
   },
   "/styles.css": {
     fileName: "styles.css",
     contentType: "text/css; charset=utf-8",
-    embedded: coerceEmbeddedAssetText(embeddedStylesCss),
   },
   "/app.js": {
     fileName: "app.js",
     contentType: "application/javascript; charset=utf-8",
-    embedded: coerceEmbeddedAssetText(embeddedAppJs),
   },
   "/artwork/logo.svg": {
     fileName: "logo.svg",
     contentType: "image/svg+xml; charset=utf-8",
-    embedded: coerceEmbeddedAssetText(embeddedLogoSvg),
   },
   "/favicon.ico": {
     fileName: "logo.svg",
     contentType: "image/svg+xml; charset=utf-8",
-    embedded: coerceEmbeddedAssetText(embeddedLogoSvg),
   },
 };
 
@@ -327,12 +367,13 @@ export function getDashboardDir(): string {
 
 /**
  * Serve allowlisted static dashboard assets with strict CSP and anti-framing headers.
- * Reads from disk when available during source execution, and falls back to Bun-embedded
- * text assets so standalone compiled binaries serve the dashboard without external files.
+ * Reads from disk when available during source execution, and falls back to pre-gzipped
+ * embedded assets so standalone compiled binaries serve the dashboard without external files.
  */
 export function serveDashboardStatic(
   pathname: string,
-  dashboardDir = getDashboardDir()
+  dashboardDir = getDashboardDir(),
+  acceptEncoding: string | null = null
 ): Response | null {
   const entry = STATIC_DASHBOARD_FILES[pathname];
   if (!entry) {
@@ -340,19 +381,21 @@ export function serveDashboardStatic(
   }
 
   const fullPath = path.join(dashboardDir, entry.fileName);
-  const content = fs.existsSync(fullPath) ? fs.readFileSync(fullPath, "utf8") : entry.embedded;
   const headers = baseSecurityHeaders({
     "Content-Type": entry.contentType,
     "Content-Security-Policy": DASHBOARD_CSP,
     "Cache-Control": "no-store",
   });
 
-  return new Response(content, { status: 200, headers });
-}
+  if (fs.existsSync(fullPath)) {
+    return new Response(fs.readFileSync(fullPath, "utf8"), { status: 200, headers });
+  }
 
-/**
- * Format a loopback URL safely, wrapping IPv6 ::1 in brackets.
- */
-export function formatLoopbackBaseUrl(host: string, port: number): string {
-  return formatLoopbackUrl(host, port);
+  headers.set("Vary", "Accept-Encoding");
+  if (acceptsGzip(acceptEncoding)) {
+    headers.set("Content-Encoding", "gzip");
+    return new Response(getEmbeddedGzipBytes(entry.fileName), { status: 200, headers });
+  }
+
+  return new Response(getEmbeddedRawBytes(entry.fileName), { status: 200, headers });
 }

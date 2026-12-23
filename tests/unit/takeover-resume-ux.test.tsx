@@ -15,7 +15,16 @@ import type { HansonAdminClient } from "../../src/cli/client";
 import { PolicyEvaluator, SqliteStateStore } from "../../src/core";
 import { Recovery } from "../../src/core/recovery";
 import { DaemonServer } from "../../src/server";
-import { Recovery as PortalRecovery } from "../../portal/src/components/Recovery";
+import {
+  Recovery as PortalRecovery,
+  createFrameRevisionGate,
+  createSerialInputQueue,
+  enqueueAtomicInputBatch,
+  extractUnchangedMetadata,
+  mergeUnchangedFrameMetadata,
+  shouldForwardProxyKey,
+  splitPasteIntoInputEvents,
+} from "../../portal/src/components/Recovery";
 import { SegmentedControl } from "../../portal/src/components/SegmentedControl";
 import { WorkspaceView } from "../../portal/src/views/WorkspaceView";
 import type { PortalAdapter, PortalProfile, PortalSnapshot } from "../../portal/src/types";
@@ -763,7 +772,6 @@ describe("Track C & D — Unified Notifications, protected Clear all, timestamps
         profileDomains: [],
         clients: [],
         policies: [],
-        cascadeRules: [],
         approvals: [],
         challenges: [],
         proposals: [],
@@ -825,7 +833,6 @@ describe("Track C & D — Unified Notifications, protected Clear all, timestamps
       profileDomains: [],
       clients: [],
       policies: [],
-      cascadeRules: [],
       approvals: [],
       proposals: [],
       settingProposals: [],
@@ -852,5 +859,155 @@ describe("Track C & D — Unified Notifications, protected Clear all, timestamps
     );
     expect(segHtml).toContain("seg-pill-thumb");
     expect(segHtml).toContain('data-active-tone="approve"');
+  });
+
+  test("HH-58 & HH-61: takeover input queue preserves FIFO order across reversed completion and frame gate discards stale responses", async () => {
+    // Multiline paste splits cleanly into ordered type + Enter events.
+    const events = splitPasteIntoInputEvents("line1\r\nline2\n\nline4");
+    expect(events).toEqual([
+      { type: "type", text: "line1" },
+      { type: "key", key: "Enter", code: "Enter", modifiers: 0 },
+      { type: "type", text: "line2" },
+      { type: "key", key: "Enter", code: "Enter", modifiers: 0 },
+      { type: "key", key: "Enter", code: "Enter", modifiers: 0 },
+      { type: "type", text: "line4" },
+    ]);
+    expect(shouldForwardProxyKey("Backspace")).toBe(true);
+    expect(shouldForwardProxyKey("Enter")).toBe(true);
+    expect(shouldForwardProxyKey("Tab")).toBe(true);
+    expect(shouldForwardProxyKey("ArrowDown")).toBe(true);
+    expect(shouldForwardProxyKey("a")).toBe(false);
+
+    // FIFO queue dispatches strictly in order even when earlier items take longer.
+    const queue = createSerialInputQueue();
+    const order: string[] = [];
+    const p1 = queue.enqueue(async () => {
+      order.push("start:1");
+      await new Promise((r) => setTimeout(r, 25));
+      order.push("end:1");
+      return "r1";
+    });
+    const p2 = queue.enqueue(async () => {
+      order.push("start:2");
+      order.push("end:2");
+      return "r2";
+    });
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect([r1, r2]).toEqual(["r1", "r2"]);
+    expect(order).toEqual(["start:1", "end:1", "start:2", "end:2"]);
+
+    // Resetting the queue immediately drops queued stale work from the retired session.
+    const dropped: string[] = [];
+    const stale1 = queue.enqueue(async () => {
+      await new Promise((r) => setTimeout(r, 15));
+      dropped.push("first");
+      return 1;
+    });
+    const stale2 = queue.enqueue(async () => {
+      dropped.push("second");
+      return 2;
+    });
+    queue.reset();
+    expect(await Promise.all([stale1, stale2])).toEqual([null, null]);
+    expect(dropped).toEqual([]);
+
+    // Monotonic frame revision gate discards older out-of-order responses.
+    const gate = createFrameRevisionGate();
+    const s1 = gate.next();
+    const s2 = gate.next();
+    expect(gate.accept(s2)).toBe(true);
+    expect(gate.accept(s1)).toBe(false);
+    gate.reset();
+    const s3 = gate.next();
+    expect(gate.accept(s3)).toBe(true);
+  });
+
+  test("Pass-2: multiline paste atomic batch aborts immediately on first failure without sending line 2 or Enter", async () => {
+    const events = splitPasteIntoInputEvents("line1\nline2");
+    expect(events).toEqual([
+      { type: "type", text: "line1" },
+      { type: "key", key: "Enter", code: "Enter", modifiers: 0 },
+      { type: "type", text: "line2" },
+    ]);
+
+    // Case 1: line 1 throws -> Enter and line 2 are NOT dispatched.
+    const queue1 = createSerialInputQueue();
+    const sentOnThrow: typeof events = [];
+    const okThrow = await enqueueAtomicInputBatch(queue1, events, async (event) => {
+      sentOnThrow.push(event);
+      if (event.type === "type" && event.text === "line1") {
+        throw new Error("Network failure on line 1");
+      }
+      return { frame: null };
+    });
+    expect(okThrow).toBe(false);
+    expect(sentOnThrow).toEqual([{ type: "type", text: "line1" }]);
+
+    // Case 2: line 1 returns null -> Enter and line 2 are NOT dispatched.
+    const queue2 = createSerialInputQueue();
+    const sentOnNull: typeof events = [];
+    const okNull = await enqueueAtomicInputBatch(queue2, events, async (event) => {
+      sentOnNull.push(event);
+      return event.type === "type" && event.text === "line1" ? null : { frame: null };
+    });
+    expect(okNull).toBe(false);
+    expect(sentOnNull).toEqual([{ type: "type", text: "line1" }]);
+
+    // Case 3: all steps succeed -> dispatched atomically with no interleaving from queued events.
+    const queue3 = createSerialInputQueue();
+    const trace: string[] = [];
+    const batchPromise = enqueueAtomicInputBatch(queue3, events, async (event) => {
+      trace.push(event.type === "type" ? `type:${event.text}` : `key:${event.key}`);
+      await new Promise((r) => setTimeout(r, 5));
+      return { frame: null };
+    });
+    const afterPromise = queue3.enqueue(async () => {
+      trace.push("after");
+      return true;
+    });
+    const [okAll, afterRes] = await Promise.all([batchPromise, afterPromise]);
+    expect(okAll).toBe(true);
+    expect(afterRes).toBe(true);
+    expect(trace).toEqual(["type:line1", "key:Enter", "type:line2", "after"]);
+  });
+
+  test("Pass-2: unchanged frame responses preserve updated metadata instead of discarding it", () => {
+    const baseFrame = {
+      profileId: "mac",
+      mimeType: "image/jpeg" as const,
+      base64: "abc123",
+      width: 1280,
+      height: 800,
+      url: "https://accounts.google.com/v3/signin/identifier",
+      origin: "https://accounts.google.com",
+      title: "Sign in",
+      timestamp: "2026-12-23T16:00:00.000Z",
+      hasVaultEntry: false,
+      activeInput: { editable: false },
+    };
+
+    const meta = extractUnchangedMetadata({
+      unchanged: true,
+      profileId: "mac",
+      frameHash: "hash-2",
+      viewportWidth: 390,
+      viewportHeight: 844,
+      url: "https://accounts.google.com/v3/signin/challenge/pwd",
+      origin: "https://accounts.google.com",
+      title: "Enter password",
+      activeInput: { editable: true, inputType: "password" },
+    } as unknown as Parameters<typeof extractUnchangedMetadata>[0]);
+    expect(meta).not.toBeNull();
+    const merged = mergeUnchangedFrameMetadata(baseFrame, meta!);
+    expect(merged.base64).toBe("abc123");
+    expect(merged.width).toBe(390);
+    expect(merged.height).toBe(844);
+    expect(merged.url).toBe("https://accounts.google.com/v3/signin/challenge/pwd");
+    expect(merged.title).toBe("Enter password");
+    expect(merged.activeInput).toEqual({ editable: true, inputType: "password" });
+    expect((merged as typeof merged & { frameHash?: string }).frameHash).toBe("hash-2");
+
+    // Identical unchanged metadata returns the exact same object reference.
+    expect(mergeUnchangedFrameMetadata(merged, meta!)).toBe(merged);
   });
 });

@@ -516,11 +516,6 @@ export class HansonAdminClient {
     return unwrapEnvelope<ClientRecord>(data, "client");
   }
 
-  public async listCompanionPresets(): Promise<CompanionPresetSummary[]> {
-    const data = await this.request<unknown>("GET", "/api/companion-presets");
-    return unwrapEnvelope<CompanionPresetSummary[]>(data, "presets");
-  }
-
   public async applyPolicyPreset(input: {
     clientId: string;
     profileId: string;

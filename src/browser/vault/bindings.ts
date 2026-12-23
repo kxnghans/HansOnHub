@@ -2,7 +2,10 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { z } from "zod";
+import { inspectCloudEnv, pairedSyncToken } from "../../cloud/config";
 import { parseCanonicalOrigin, type VaultAccountDescriptor } from "../../contracts";
+import { mergeConfigIntoEnv } from "../../core/config-store";
+import { computeVaultPairingIdentityHash } from "./setup";
 import {
   applyInfisicalScopeToSource,
   config,
@@ -409,19 +412,112 @@ export function loadOriginBoundEntries(
 
     // Merge optional non-secret account-level vault bindings synced from HansOnHub Cloud.
     // Local credential-providers.json entries always take precedence on matching (origin, username) or (origin, secretKey).
+    // Strictly honors profile_scope (exact match to active profile, or literal "*" only when explicitly synced as "*")
+    // and filters out any entries listed in `revokedIds`.
     let syncedLogins: z.infer<typeof config>["logins"] = [];
     let syncedSecrets: NonNullable<z.infer<typeof config>["secrets"]> = [];
     const syncedPath = path.join(home, "synced-account-vault-bindings.json");
     if (existsSync(syncedPath)) {
       try {
         const syncedRaw = JSON.parse(readFileSync(syncedPath, "utf8")) as {
+          pairingIdentityHash?: unknown;
+          revokedIds?: unknown;
+          bindings?: unknown;
           logins?: unknown;
           secrets?: unknown;
         };
+        // Verify pairingIdentityHash against local config/env pairing credentials when present.
+        // Ignore stale cached bindings on pairing mismatch or when the node config is unpaired.
+        let pairingValid = true;
+        const hasConfigFile = existsSync(path.join(home, "config.json"));
+        const envNodeId = (process.env.HANSONHUB_CLOUD_NODE_ID ?? "").trim();
+        if (hasConfigFile || envNodeId.length > 0) {
+          const mergedEnv = mergeConfigIntoEnv(home, process.env);
+          const inspection = inspectCloudEnv(mergedEnv);
+          const accessToken = (
+            pairedSyncToken(mergedEnv) ??
+            mergedEnv.HANSONHUB_ACCESS_TOKEN ??
+            mergedEnv.HANSONHUB_CLOUD_ACCESS_TOKEN ??
+            ""
+          ).trim();
+          if (
+            inspection.state !== "configured" ||
+            inspection.config.nodeId === null ||
+            accessToken.length === 0
+          ) {
+            pairingValid = false;
+          } else {
+            const expectedPairingHash = computeVaultPairingIdentityHash({
+              supabaseUrl: inspection.config.supabaseUrl,
+              nodeId: inspection.config.nodeId,
+              accessToken,
+            });
+            pairingValid =
+              typeof syncedRaw?.pairingIdentityHash === "string" &&
+              syncedRaw.pairingIdentityHash === expectedPairingHash;
+          }
+        }
+        const revokedIds = new Set<string>(
+          Array.isArray(syncedRaw?.revokedIds)
+            ? syncedRaw.revokedIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+            : [],
+        );
+        let rawLogins: unknown[] = [];
+        let rawSecrets: unknown[] = [];
+        if (!pairingValid) {
+          rawLogins = [];
+          rawSecrets = [];
+        } else if (Array.isArray(syncedRaw?.bindings)) {
+          for (const item of syncedRaw.bindings) {
+            if (!item || typeof item !== "object") continue;
+            const rec = item as Record<string, unknown>;
+            if (typeof rec.id === "string" && revokedIds.has(rec.id)) continue;
+            if (rec.revoked_at) continue;
+            if (typeof rec.profile_scope !== "string" || !rec.profile_scope) continue;
+            if (typeof rec.origin !== "string" || !rec.origin.startsWith("https://")) continue;
+            if (typeof rec.secret_key !== "string" || !rec.secret_key) continue;
+            if (rec.kind === "login" && typeof rec.username === "string" && rec.username) {
+              rawLogins.push({
+                flow: rec.flow === "google" ? "google" : "heuristic",
+                profile: rec.profile_scope,
+                ...(rec.flow !== "google" ? { origin: rec.origin } : {}),
+                ...(typeof rec.provider_hint === "string" && name.safeParse(rec.provider_hint).success
+                  ? { provider: rec.provider_hint }
+                  : {}),
+                username: rec.username,
+                passwordKey: rec.secret_key,
+                ...(typeof rec.label === "string" && rec.label ? { label: rec.label } : {}),
+                ...(rec.flow !== "google" && typeof rec.totp_key === "string" && rec.totp_key
+                  ? { totpKey: rec.totp_key }
+                  : {}),
+                ...(typeof rec.project_id === "string" && rec.project_id ? { projectId: rec.project_id } : {}),
+                ...(typeof rec.environment === "string" && rec.environment ? { environment: rec.environment } : {}),
+                ...(typeof rec.folder === "string" && rec.folder ? { folder: rec.folder } : {}),
+              });
+            } else if (rec.kind === "secret") {
+              rawSecrets.push({
+                profile: rec.profile_scope,
+                origin: rec.origin,
+                ...(typeof rec.provider_hint === "string" && name.safeParse(rec.provider_hint).success
+                  ? { provider: rec.provider_hint }
+                  : {}),
+                secretKey: rec.secret_key,
+                ...(typeof rec.label === "string" && rec.label ? { label: rec.label } : {}),
+                ...(typeof rec.project_id === "string" && rec.project_id ? { projectId: rec.project_id } : {}),
+                ...(typeof rec.environment === "string" && rec.environment ? { environment: rec.environment } : {}),
+                ...(typeof rec.folder === "string" && rec.folder ? { folder: rec.folder } : {}),
+                ...(rec.requires_confirmation === true ? { requiresConfirmation: true as const } : {}),
+              });
+            }
+          }
+        } else {
+          rawLogins = Array.isArray(syncedRaw?.logins) ? syncedRaw.logins : [];
+          rawSecrets = Array.isArray(syncedRaw?.secrets) ? syncedRaw.secrets : [];
+        }
         const syncedParsed = config.safeParse({
           providers: {},
-          logins: Array.isArray(syncedRaw?.logins) ? syncedRaw.logins : [],
-          secrets: Array.isArray(syncedRaw?.secrets) ? syncedRaw.secrets : [],
+          logins: rawLogins,
+          secrets: rawSecrets,
         });
         if (syncedParsed.success) {
           syncedLogins = syncedParsed.data.logins;

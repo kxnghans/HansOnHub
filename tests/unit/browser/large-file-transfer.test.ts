@@ -22,8 +22,10 @@ import {
   MAX_STAGED_CHUNK_BYTES,
   pruneExpiredStagedFiles,
   readProfileStagedFileChunk,
+  readProfileStagedFileChunkAsync,
   resolveStagedUploadFile,
   saveCapturedDownload,
+  sweepAllExpiredStagingProfiles,
   type CapturedDownload,
 } from "../../../src/browser/staging";
 import { executeInteraction } from "../../../src/browser/page/interaction";
@@ -2786,5 +2788,201 @@ describe("Native large-file staging release gate (22 MiB, 53 MiB, 637 MiB, 1 GiB
     } finally {
       store.close();
     }
+  });
+
+  it("handles crash-safe pending provenance reconciliation, inactive-profile sweep, zero-copy adoption, async chunk reads, and persisted download receipts (HH-56, HH-62, Opt #2)", async () => {
+    const homeDir = makeTempDir("hh56-hh62-");
+    const profileDir = path.join(homeDir, "staging", "inactive-prof");
+    fs.mkdirSync(profileDir, { recursive: true });
+    const manifestPath = path.join(profileDir, ".hansonhub-provenance.json");
+
+    // 1. HH-56: Crash between pending manifest write and rename leaves finalized file with matching digest.
+    const payload = Buffer.from("crash-safe-payload-bytes-2026");
+    const sha256 = crypto.createHash("sha256").update(payload).digest("hex");
+    const finalizedName = "1700000000001-deadbeef-report.bin";
+    const missingName = "1700000000002-beefdead-missing.bin";
+    const tamperedName = "1700000000003-cafebabe-tampered.bin";
+    fs.writeFileSync(path.join(profileDir, finalizedName), payload);
+    fs.writeFileSync(path.join(profileDir, tamperedName), Buffer.from("wrong-content"));
+    const expiredAt = new Date(Date.now() - 60_000).toISOString();
+    const futureAt = new Date(Date.now() + 3_600_000).toISOString();
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        [finalizedName]: {
+          clientId: "cli-1",
+          origin: "https://files.example.com",
+          managed: true,
+          status: "pending",
+          sizeBytes: payload.length,
+          sha256,
+          expiresAt: futureAt,
+        },
+        [missingName]: {
+          clientId: "cli-1",
+          origin: "https://files.example.com",
+          managed: true,
+          status: "pending",
+          sizeBytes: 12,
+          sha256: "a".repeat(64),
+          expiresAt: futureAt,
+        },
+        [tamperedName]: {
+          clientId: "cli-1",
+          origin: "https://files.example.com",
+          managed: true,
+          status: "pending",
+          sizeBytes: payload.length,
+          sha256,
+          expiresAt: futureAt,
+        },
+        "1700000000004-11111111-expired.bin": {
+          clientId: "cli-1",
+          origin: "https://files.example.com",
+          managed: true,
+          status: "published",
+          expiresAt: expiredAt,
+        },
+      }),
+    );
+    fs.writeFileSync(path.join(profileDir, "1700000000004-11111111-expired.bin"), "old");
+    fs.writeFileSync(path.join(profileDir, "manual-keep.txt"), "keep-me");
+    const orphanTmp = path.join(profileDir, ".hansonhub-provenance.json.tmp.9999.abcdef123456");
+    fs.writeFileSync(orphanTmp, "{");
+    const oldTime = new Date(Date.now() - 60 * 60 * 1000);
+    fs.utimesSync(orphanTmp, oldTime, oldTime);
+
+    // Listing reconciles matching pending entry to published, drops missing pending, keeps tampered denied.
+    const listed = listProfileStagedFiles(homeDir, "inactive-prof", "cli-1", () => true);
+    expect(listed.map((f) => f.filename)).toEqual([finalizedName]);
+
+    const manifestAfter = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as Record<string, { status?: string }>;
+    expect(manifestAfter[finalizedName]?.status).toBe("published");
+    expect(missingName in manifestAfter).toBe(false);
+    expect(manifestAfter[tamperedName]?.status).toBe("pending");
+
+    // 2. Opt #2: Async chunk read works cleanly and returns exact bytes.
+    const asyncChunk = await readProfileStagedFileChunkAsync({
+      homeDir,
+      profileId: "inactive-prof",
+      stagingPath: finalizedName,
+      clientId: "cli-1",
+      canReadOrigin: () => true,
+    });
+    expect(Buffer.from(asyncChunk.base64, "base64").equals(payload)).toBe(true);
+
+    // 3. HH-62: Inactive-profile sweep removes expired managed capture and orphaned .tmp, keeps manual file.
+    const sweep = sweepAllExpiredStagingProfiles(homeDir);
+    expect(sweep.profilesScanned).toBe(1);
+    expect(sweep.removedFiles).toBe(2);
+    expect(fs.existsSync(path.join(profileDir, "manual-keep.txt"))).toBe(true);
+    expect(fs.existsSync(orphanTmp)).toBe(false);
+    expect(fs.existsSync(path.join(profileDir, "1700000000004-11111111-expired.bin"))).toBe(false);
+
+    // 4. Streaming capture path enforces exact SHA-256 and persists owner-bound "running" journal before start.
+    const streamBytes = Buffer.from("live-monitored-streaming-capture-bytes");
+    const streamExpectedSha = crypto.createHash("sha256").update(streamBytes).digest("hex");
+    const streamedReceipt = await saveCapturedDownload({
+      homeDir,
+      profileId: "work",
+      clientId: "cli-1",
+      origin: "https://files.example.com",
+      diskReserveBytes: 0,
+      download: {
+        isNativeBrowserDownload: true,
+        suggestedFilename: () => "streamed.bin",
+        createReadStream: async () => Readable.from([streamBytes]),
+        cancel: async () => {},
+        delete: async () => {},
+        subscribeProgress: () => () => {},
+      },
+    });
+    expect(streamedReceipt.bytes).toBe(streamBytes.length);
+    expect(streamedReceipt.sha256).toBe(streamExpectedSha);
+
+    // 5. Rotating sweep cursor visits every profile directory when count exceeds maxProfiles.
+    const cursorHome = makeTempDir("hh-sweep-cursor-");
+    for (let i = 0; i < 5; i += 1) {
+      const pDir = path.join(cursorHome, "staging", `prof-${String(i).padStart(2, "0")}`);
+      fs.mkdirSync(pDir, { recursive: true });
+      const expName = `170000000000${i}-aaaaaaaa-exp.bin`;
+      fs.writeFileSync(path.join(pDir, expName), "expired");
+      fs.writeFileSync(
+        path.join(pDir, ".hansonhub-provenance.json"),
+        JSON.stringify({
+          [expName]: {
+            clientId: "cli-1",
+            origin: "https://files.example.com",
+            managed: true,
+            status: "published",
+            expiresAt: expiredAt,
+          },
+        }),
+      );
+    }
+    const sweep1 = sweepAllExpiredStagingProfiles(cursorHome, { maxProfiles: 2 });
+    const sweep2 = sweepAllExpiredStagingProfiles(cursorHome, { maxProfiles: 2 });
+    const sweep3 = sweepAllExpiredStagingProfiles(cursorHome, { maxProfiles: 2 });
+    expect(sweep1.removedFiles).toBe(2);
+    expect(sweep2.removedFiles).toBe(2);
+    expect(sweep3.removedFiles).toBe(1);
+
+    // 6. HH-62: Persisted owner-bound receipt journal is written atomically and readable by downloadStatus,
+    // including pre-start "running" entries recognized as "interrupted" after restart.
+    const jobId = startDownloadJob(
+      { homeDir, clientId: "cli-1", profileId: "work", origin: "https://files.example.com" },
+      async () => streamedReceipt,
+    );
+    await Bun.sleep(30);
+    const status = downloadStatus(
+      jobId,
+      { homeDir, clientId: "cli-1", profileId: "work" },
+      (o) => o === "https://files.example.com",
+    );
+    expect(status).toEqual({ status: "completed", downloadReceipt: streamedReceipt });
+    const journalPath = path.join(homeDir, "staging", ".hansonhub-download-receipts.json");
+    expect(fs.existsSync(journalPath)).toBe(true);
+    const journalEntries = JSON.parse(fs.readFileSync(journalPath, "utf8")) as Array<{
+      id: string;
+      homeDir: string;
+      clientId: string;
+      profileId: string;
+      origin: string;
+      finishedAt: number;
+      result: unknown;
+    }>;
+    expect(journalEntries.some((e) => e.id === jobId)).toBe(true);
+
+    // Simulate a daemon restart mid-download by injecting a persisted "running" entry.
+    const crashedJobId = "99999999-9999-4999-8999-999999999999";
+    journalEntries.push({
+      id: crashedJobId,
+      homeDir,
+      clientId: "cli-1",
+      profileId: "work",
+      origin: "https://files.example.com",
+      finishedAt: Date.now(),
+      result: { status: "running", startedAt: Date.now() },
+    });
+    fs.writeFileSync(journalPath, JSON.stringify(journalEntries));
+    expect(
+      downloadStatus(
+        crashedJobId,
+        { homeDir, clientId: "cli-1", profileId: "work" },
+        (o) => o === "https://files.example.com",
+      ),
+    ).toEqual({
+      status: "interrupted",
+      reasonCode: "DOWNLOAD_INTERRUPTED",
+      retry: false,
+    });
+    expect(() =>
+      downloadStatus(crashedJobId, { homeDir, clientId: "cli-other", profileId: "work" }, () => true),
+    ).toThrow(/Download unavailable/);
+
+    // Unauthorized client still denied.
+    expect(() =>
+      downloadStatus(jobId, { homeDir, clientId: "cli-other", profileId: "work" }, () => true),
+    ).toThrow(/Download unavailable/);
   });
 });

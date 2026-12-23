@@ -90,11 +90,6 @@ summary:focus-visible {
   flex-shrink: 0;
 }
 
-.accent-icon {
-  color: var(--accent);
-  flex-shrink: 0;
-}
-
 /* Shell & Sticky Header */
 
 .portal-shell {
@@ -439,9 +434,7 @@ summary:focus-visible {
 
 .btn-primary,
 .btn-secondary,
-.btn-ghost,
-.btn-danger,
-.btn-danger-outline {
+.btn-ghost {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -468,18 +461,14 @@ summary:focus-visible {
 /* Shared press physics with hansonhub.dev .btn: settle 1px and drop the lift shadow. */
 .btn-primary:active:not(:disabled),
 .btn-secondary:active:not(:disabled),
-.btn-ghost:active:not(:disabled),
-.btn-danger:active:not(:disabled),
-.btn-danger-outline:active:not(:disabled) {
+.btn-ghost:active:not(:disabled) {
   transform: translateY(1px);
   box-shadow: none;
 }
 
 .btn-primary:disabled,
 .btn-secondary:disabled,
-.btn-ghost:disabled,
-.btn-danger:disabled,
-.btn-danger-outline:disabled {
+.btn-ghost:disabled {
   opacity: 0.5;
   cursor: not-allowed;
   transform: none;
@@ -521,34 +510,6 @@ summary:focus-visible {
   color: var(--ink);
   background: var(--surface-alt);
   border-color: var(--line);
-}
-
-.btn-danger {
-  background: var(--danger);
-  color: var(--accent-ink);
-  border: 1px solid var(--danger);
-}
-
-.btn-danger-outline {
-  background: var(--danger-wash);
-  color: var(--danger);
-  border: 1px solid var(--line);
-}
-
-.btn-danger-outline:hover:not(:disabled) {
-  border-color: var(--danger);
-}
-
-.btn-danger-outline.plan-cancel {
-  background: transparent;
-  color: color-mix(in srgb, var(--danger) 82%, var(--ink));
-  border-color: color-mix(in srgb, var(--danger) 30%, var(--line));
-}
-
-.btn-danger-outline.plan-cancel:hover:not(:disabled) {
-  background: var(--danger-wash);
-  color: var(--danger);
-  border-color: color-mix(in srgb, var(--danger) 56%, var(--line-strong));
 }
 
 .btn-sm {

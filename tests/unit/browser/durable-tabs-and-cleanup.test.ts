@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import type { BrowserContext, Page } from "playwright-core";
 import { PlaywrightBrowserRuntime } from "../../../src/browser/runtime";
+import { ClientTabManager } from "../../../src/browser/tab-manager";
 import { HansonError } from "../../../src/contracts";
 import { PolicyEvaluator } from "../../../src/core/policy";
 import { SqliteStateStore } from "../../../src/core/store";
@@ -393,4 +394,145 @@ describe("Durable agent tab ownership across daemon restarts & chat-guided unown
     },
     45_000,
   );
+
+  it("does not leak page listeners across repeated failed re-adoptions (HH-60) and quarantines surviving revoked-client tabs (HH-63)", async () => {
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "hanson-hh60-hh63-"));
+    const store = new SqliteStateStore(path.join(workDir, "state.db"));
+    const policy = new PolicyEvaluator(store);
+    const tabMgr = new ClientTabManager(policy, undefined, store);
+    try {
+      store.createProfile({ id: "work", name: "Work", userDataDir: path.join(workDir, "profiles", "work") });
+      const activeClient = store.createClient("Active Agent").client;
+      const revokedClient = store.createClient("Revoked Agent").client;
+      store.revokeClient(revokedClient.id);
+
+      const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+      let failAttach = true;
+      let pageClosed = false;
+      const makeMockPage = (targetId: string, url: string) => ({
+        isClosed: () => pageClosed,
+        url: () => url,
+        mainFrame: () => ({}),
+        addInitScript: async () => {},
+        routeWebSocket: async () => {},
+        evaluate: async () => undefined,
+        on: (event: string, fn: (...args: unknown[]) => void) => {
+          const arr = listeners.get(event) ?? [];
+          arr.push(fn);
+          listeners.set(event, arr);
+        },
+        once: (event: string, fn: (...args: unknown[]) => void) => {
+          const arr = listeners.get(event) ?? [];
+          arr.push(fn);
+          listeners.set(event, arr);
+        },
+        off: (event: string, fn: (...args: unknown[]) => void) => {
+          const arr = listeners.get(event) ?? [];
+          listeners.set(event, arr.filter((cb) => cb !== fn));
+        },
+        close: async () => {
+          pageClosed = true;
+        },
+        context: () => ({
+          newCDPSession: async () => ({
+            send: async (method: string) => {
+              if (method === "Target.getTargetInfo") return { targetInfo: { targetId } };
+              if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "frame-1" } } };
+              if (method === "Fetch.enable" && failAttach) {
+                throw new Error("transient CDP attach failure");
+              }
+              return {};
+            },
+            on: () => {},
+            detach: async () => {},
+          }),
+          browser: () => ({ isConnected: () => true }),
+        }),
+      });
+
+      const activePage = makeMockPage("target-active", "https://example.com/active");
+      const revokedPage = {
+        isClosed: () => false,
+        url: () => "https://example.com/revoked",
+        mainFrame: () => ({}),
+        on: () => {},
+        once: () => {},
+        off: () => {},
+        close: async () => {},
+        context: () => ({
+          newCDPSession: async () => ({
+            send: async (method: string) =>
+              method === "Target.getTargetInfo" ? { targetInfo: { targetId: "target-revoked" } } : {},
+            on: () => {},
+            detach: async () => {},
+          }),
+          browser: () => ({ isConnected: () => true }),
+        }),
+      };
+
+      store.upsertAgentTab({
+        tabId: "tab-active",
+        profileId: "work",
+        clientId: activeClient.id,
+        targetId: "target-active",
+        isActive: true,
+      });
+      store.upsertAgentTab({
+        tabId: "tab-revoked-live",
+        profileId: "work",
+        clientId: revokedClient.id,
+        targetId: "target-revoked",
+        isActive: false,
+      });
+      store.upsertAgentTab({
+        tabId: "tab-revoked-gone",
+        profileId: "work",
+        clientId: revokedClient.id,
+        targetId: "target-gone",
+        isActive: false,
+      });
+
+      const fakeCtx = {
+        pages: () => [activePage, revokedPage],
+        route: async () => {},
+        unroute: async () => {},
+        on: () => {},
+        off: () => {},
+        newCDPSession: activePage.context().newCDPSession,
+      } as unknown as BrowserContext;
+
+      // Two consecutive failed attach attempts must NOT attach any telemetry/dialog listeners or close page.
+      expect((await tabMgr.reconcilePersistedTabs("work", fakeCtx, { headless: true })).complete).toBe(false);
+      expect((await tabMgr.reconcilePersistedTabs("work", fakeCtx, { headless: true })).complete).toBe(false);
+      expect(pageClosed).toBe(false);
+      expect(listeners.get("console")?.length ?? 0).toBe(0);
+      expect(listeners.get("dialog")?.length ?? 0).toBe(0);
+
+      // HH-63: Surviving revoked-client tab is quarantined (DB row retained, owner non-null, not accessible to revoked client).
+      expect(tabMgr.isQuarantinedPage(revokedPage as unknown as Page)).toBe(true);
+      expect(tabMgr.getPageOwner(revokedPage as unknown as Page)).toEqual({
+        profileId: "work",
+        clientId: revokedClient.id,
+      });
+      expect(store.listAgentTabs({ profileId: "work" }).map((r) => r.tabId)).toContain("tab-revoked-live");
+      expect(tabMgr.getExistingTab("work", revokedClient.id)).toBeNull();
+
+      // Succeed on 3rd attempt: strictly ONE listener per event!
+      failAttach = false;
+      const okRecon = await tabMgr.reconcilePersistedTabs("work", fakeCtx, { headless: true });
+      expect(okRecon.complete).toBe(true);
+      expect(listeners.get("console")?.length).toBe(1);
+      expect(listeners.get("pageerror")?.length).toBe(1);
+      expect(listeners.get("requestfailed")?.length).toBe(1);
+      expect(listeners.get("dialog")?.length).toBe(1);
+
+      // Gone revoked-client tab WAS deleted after complete reconciliation, while surviving one remained.
+      const remainingIds = store.listAgentTabs({ profileId: "work" }).map((r) => r.tabId);
+      expect(remainingIds).toContain("tab-revoked-live");
+      expect(remainingIds).not.toContain("tab-revoked-gone");
+    } finally {
+      store.close();
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+  });
 });

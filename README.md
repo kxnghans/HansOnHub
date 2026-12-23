@@ -48,12 +48,12 @@ Traffic runs through your own browser profile and home IP, so sites see a normal
 - **Useful by default, strict on demand.** Policies inherit cleanly from `Global > Device > Profile > Site / Client`. By default, `Read` and `Write` are on while `Files` and `Submit & delete` stay off. Flip Strict Mode on any time for per-origin allowlisting.
 - **Any MCP client, one endpoint.** Connect locally over Streamable HTTP (`127.0.0.1:4321/mcp`) or stdio, expose your daemon over your own tunnel (`tailscale`, `cloudflared`, `ngrok`), or pair once with `hansonhub login` to connect remote OAuth 2.1 clients through `https://relay.hansonhub.dev/mcp`.
 - **Local password vaults with blind injection.** Connect 1Password, Bitwarden, Infisical, KeePassXC, or a custom local CLI/MCP bridge. Clients see non-secret account labels only; the local daemon fills passwords directly into the page so secrets never enter model context.
-- **Remote Takeover when a human is needed.** When a site requires 2FA, a passkey, or a CAPTCHA, HansOnHub pauses and opens a live interactive browser view in the Control Portal so you can finish sign-in from your phone or laptop.
+- **Remote Takeover when a human is needed.** When a site requires 2FA, a passkey, or a CAPTCHA, HansOnHub pauses and opens a live interactive browser view in the Control Portal so you can finish sign-in from your phone or laptop. Typed and pasted text is end-to-end encrypted to your local device before crossing the relay.
 - **Lean, tiered MCP surface.** Core browsing and session tools stay small to protect agent context, while file staging and advanced diagnostics stay opt-in per profile or client.
 
 ## Quick start
 
-Requires [Bun](https://bun.sh) (`>=1.2.0`) and a local installation of Chromium, Google Chrome, or Microsoft Edge.
+Requires a local installation of Chromium, Google Chrome, Brave, or Microsoft Edge. Prebuilt native binaries install automatically via `npx @hansonhub/cli@beta` (no Bun required for end users; [Bun](https://bun.sh) `>=1.2.0` is only needed when building from source).
 
 Run directly with `npx`:
 

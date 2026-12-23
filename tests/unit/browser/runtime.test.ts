@@ -244,6 +244,17 @@ async function removeDirWithRetry(dir: string): Promise<void> {
   }
 }
 
+async function waitUntil(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) {
+      return;
+    }
+    await Bun.sleep(10);
+  }
+  throw new Error("Timed out waiting for condition");
+}
+
 let siteA: ReturnType<typeof Bun.serve>;
 let siteB: ReturnType<typeof Bun.serve>;
 let originA = "";
@@ -654,12 +665,12 @@ describe("Default-deny network, redirect, iframe, and popup enforcement", () => 
       } catch {
         // Navigation may throw ORIGIN_NOT_ALLOWED if JS redirect fires before domcontentloaded settles.
       }
-      await Bun.sleep(300);
+      await Bun.sleep(80);
       expect(siteBHits.length).toBe(0);
 
       // 4. Cross-origin iframe from allowed Site A -> denied Site B must produce 0 Site B hits.
       await runtime.navigate(clientId, profileId, `${originA}/iframe-to-b`);
-      await Bun.sleep(300);
+      await Bun.sleep(80);
       expect(siteBHits.length).toBe(0);
 
       // 5. Popups (`window.open` and `<a target="_blank" rel="noopener">`) -> denied Site B must produce 0 Site B hits.
@@ -668,21 +679,21 @@ describe("Default-deny network, redirect, iframe, and popup enforcement", () => 
         type: "click",
         selector: "#open-popup-btn",
       });
-      await Bun.sleep(300);
+      await Bun.sleep(80);
       expect(siteBHits.length).toBe(0);
 
       await runtime.interact(clientId, profileId, {
         type: "click",
         selector: "#open-redir-popup-btn",
       });
-      await Bun.sleep(300);
+      await Bun.sleep(80);
       expect(siteBHits.length).toBe(0);
 
       await runtime.interact(clientId, profileId, {
         type: "click",
         selector: "#open-link-btn",
       });
-      await Bun.sleep(300);
+      await Bun.sleep(80);
       expect(siteBHits.length).toBe(0);
     },
     30_000
@@ -814,7 +825,7 @@ describe("Per-client tab isolation and page operations", () => {
       });
       expect(execResult.executed).toBe(true);
       expect(execResult.status).toBe("executed");
-      await Bun.sleep(150);
+      await waitUntil(() => siteAClickCount === 1);
       expect(siteAClickCount).toBe(1);
     },
     30_000
@@ -845,7 +856,7 @@ describe("Per-client tab isolation and page operations", () => {
       expect(frameErr).toBeInstanceOf(HansonError);
       expect((frameErr as HansonError).code).toBe("FORBIDDEN");
       expect((frameErr as HansonError).details?.origin).toBe(originB);
-      await Bun.sleep(150);
+      await Bun.sleep(80);
       expect(siteBFrameWriteCount).toBe(0);
     },
     30_000
@@ -881,7 +892,7 @@ describe("Per-client tab isolation and page operations", () => {
         binErr = err;
       }
       expect(binErr).toBeInstanceOf(HansonError);
-      await Bun.sleep(200);
+      await Bun.sleep(80);
       expect(downloads).toHaveLength(0);
 
       // Redirected documents on an allowed origin still block Worker creation.

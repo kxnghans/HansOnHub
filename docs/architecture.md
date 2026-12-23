@@ -141,7 +141,7 @@ flowchart LR
 
 The first successful launch pins the browser family in local SQLite. A missing pin permits a Playwright Chromium fallback without replacing the preference. Explicit browser paths are device-local. An attached profile uses a loopback endpoint or a directory selected from Local State. Profiles sharing a Chromium data root cannot run simultaneously. Disconnecting an external profile preserves its data.
 
-For the operator workflows, see [vault setup custody](vault-setup-custody.md), [custom local provider contracts](custom-vault-provider.md), and [remembered vault accounts](remembered-vault-accounts.md). Live health runs locally, reports only bounded status, and does not claim authenticated access on unverified CLI installs. The hosted Portal directs vault setup to the local device.
+For the operator workflows, see [extensible local vault bridge](vault-bridge.md) (setup custody, custom local provider contracts, and remembered vault account choice). Live health runs locally, reports only bounded status, and does not claim authenticated access on unverified CLI installs. The hosted Portal directs vault setup to the local device.
 
 The [credential provider](../src/browser/credential-provider.ts) reads `credential-providers.json` in the local HansOnHub home. Treat this file like executable configuration. Only the device owner should be able to write it. Use an absolute path to an authenticated CLI or stdio MCP server. Supply a reference in the login binding and use `$key` as a complete argument or tool input value. Result paths select fields and array positions. A `$json` step decodes a JSON string. Configure success and key checks for wrapped tools. Never put passwords, tokens or login URLs containing secrets in the file.
 
