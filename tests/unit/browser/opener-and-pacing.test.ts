@@ -491,6 +491,14 @@ describe("CDP opener tracking and runtime interaction pacing (real Chromium)", (
         // Reset Site B hit counter before testing agent-spawned popups.
         siteBHits.length = 0;
 
+        const waitForPopupClosed = async (maxCount: number, timeoutMs = 2_000): Promise<void> => {
+          await Bun.sleep(100);
+          const deadline = Date.now() + timeoutMs;
+          while (context.pages().length > maxCount && Date.now() < deadline) {
+            await Bun.sleep(25);
+          }
+        };
+
         // (b) Clicking a `target="_blank" rel="noopener"` link inside the agent tab must block
         //     with 0 Site B hits and close the spawned popup while preserving the manual tab.
         const pagesBeforeNoopener = context.pages().length;
@@ -498,7 +506,7 @@ describe("CDP opener tracking and runtime interaction pacing (real Chromium)", (
           type: "click",
           selector: "#noopener-link",
         });
-        await Bun.sleep(100);
+        await waitForPopupClosed(pagesBeforeNoopener);
         expect(siteBHits).toHaveLength(0);
         expect(manualTab.isClosed()).toBe(false);
         expect(context.pages().length).toBeLessThanOrEqual(pagesBeforeNoopener);
@@ -509,7 +517,7 @@ describe("CDP opener tracking and runtime interaction pacing (real Chromium)", (
           type: "click",
           selector: "#noreferrer-link",
         });
-        await Bun.sleep(100);
+        await waitForPopupClosed(pagesBeforeNoopener);
         expect(siteBHits).toHaveLength(0);
         expect(manualTab.isClosed()).toBe(false);
         expect(context.pages().length).toBeLessThanOrEqual(pagesBeforeNoopener);
@@ -519,9 +527,10 @@ describe("CDP opener tracking and runtime interaction pacing (real Chromium)", (
           type: "click",
           selector: "#win-open-btn",
         });
-        await Bun.sleep(100);
+        await waitForPopupClosed(pagesBeforeNoopener);
         expect(siteBHits).toHaveLength(0);
         expect(manualTab.isClosed()).toBe(false);
+        expect(context.pages().length).toBeLessThanOrEqual(pagesBeforeNoopener);
 
         // Confirm the manual operator tab remains completely unrestricted afterward.
         await manualTab.goto(`${originB}/manual-after-blocks`, { waitUntil: "domcontentloaded" });

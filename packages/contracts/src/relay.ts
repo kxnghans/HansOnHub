@@ -173,6 +173,7 @@ export const RelayTakeoverRequestFrameSchema = z.object({
   id: z.string().min(1).max(128),
   requestId: z.string().min(1).max(128).optional(),
   deadlineMs: z.number().int().positive().optional(),
+  ttlMs: z.number().int().nonnegative().optional(),
   connGen: z.number().int().nonnegative().optional(),
   connectionGeneration: z.number().int().nonnegative().optional(),
   profileId: z.string().min(1).max(128),

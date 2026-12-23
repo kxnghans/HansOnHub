@@ -662,30 +662,43 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
         },
         websocket: {
           open(sock) {
-            // Send an already-expired frame first, then a fresh frame.
+            // 1. Legacy expired deadline (no ttlMs) -> rejected before dispatch.
             sock.send(JSON.stringify({
               type: "takeover_request",
               id: "expired-1",
               deadlineMs: Date.now() - 500,
-              connGen: 1,
+              connectionGeneration: 1,
               profileId: "work",
               action: "input",
               payload: { type: "type", text: "stale" },
             }));
+            // 2. Clock-skew resilience: past remote deadlineMs but positive ttlMs -> anchored to local clock and dispatched!
             sock.send(JSON.stringify({
               type: "takeover_request",
-              id: "fresh-1",
-              deadlineMs: Date.now() + 10_000,
-              connGen: 1,
+              id: "fresh-skew-1",
+              deadlineMs: Date.now() - 60_000,
+              ttlMs: 10_000,
+              connectionGeneration: 1,
               profileId: "work",
               action: "frame",
+            }));
+            // 3. Zero ttlMs -> immediately expired before dispatch.
+            sock.send(JSON.stringify({
+              type: "takeover_request",
+              id: "expired-ttl-0",
+              deadlineMs: Date.now() + 30_000,
+              ttlMs: 0,
+              connectionGeneration: 1,
+              profileId: "work",
+              action: "input",
+              payload: { type: "click", x: 1, y: 1 },
             }));
           },
           message(_sock, raw) {
             const parsed = JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(new Uint8Array(raw)));
             if (parsed.type === "takeover_response") {
               replies.push(parsed);
-              if (replies.length >= 2) resolve();
+              if (replies.length >= 3) resolve();
             }
           },
         },
@@ -697,6 +710,8 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
         dispatchTakeover: async (_frame, meta) => {
           dispatched += 1;
           isFreshHolder.fn = meta?.isConnectionFresh ?? null;
+          expect(typeof meta?.deadlineMs).toBe("number");
+          expect(meta!.deadlineMs!).toBeGreaterThan(Date.now());
           return { status: 200, ok: true, data: { ok: true } };
         },
       });
@@ -712,7 +727,10 @@ describe("NodeRelayClient integration against local Bun.serve WebSocket relay", 
     expect(expiredReply?.ok).toBe(false);
     expect(expiredReply?.error?.code).toBe("TAKEOVER_EXPIRED");
     expect(expiredReply?.data).toEqual({ outcome: "rejected_before_dispatch" });
-    const freshReply = replies.find((r) => r.id === "fresh-1");
+    const expiredTtlReply = replies.find((r) => r.id === "expired-ttl-0");
+    expect(expiredTtlReply?.status).toBe(504);
+    expect(expiredTtlReply?.error?.code).toBe("TAKEOVER_EXPIRED");
+    const freshReply = replies.find((r) => r.id === "fresh-skew-1");
     expect(freshReply?.status).toBe(200);
     expect(freshReply?.ok).toBe(true);
     expect(isFreshHolder.fn?.()).toBe(true);

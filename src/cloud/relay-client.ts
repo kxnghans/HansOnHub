@@ -36,7 +36,8 @@ type BunWebSocketConstructor = new (
 ) => WebSocket;
 
 export interface RelayTakeoverDispatchMeta {
-  connGen: number;
+  /** Local monotonic wall-clock deadline computed on arrival from `frame.ttlMs` (clock-skew safe). */
+  deadlineMs?: number;
   isConnectionFresh: () => boolean;
 }
 
@@ -563,7 +564,16 @@ export class NodeRelayClient {
     const isConnectionFresh = (): boolean =>
       !this.stopped && this.socket === ws && this.currentConnGen === expectedConnGen;
 
-    if (typeof frame.deadlineMs === "number" && Number.isFinite(frame.deadlineMs) && Date.now() >= frame.deadlineMs) {
+    // Prefer relative `ttlMs` anchored to local arrival time so cross-machine clock skew
+    // between Cloudflare Workers and the daemon never causes false expirations.
+    const localDeadlineMs =
+      typeof frame.ttlMs === "number" && Number.isFinite(frame.ttlMs)
+        ? Date.now() + frame.ttlMs
+        : typeof frame.deadlineMs === "number" && Number.isFinite(frame.deadlineMs)
+          ? frame.deadlineMs
+          : undefined;
+
+    if (typeof localDeadlineMs === "number" && Date.now() >= localDeadlineMs) {
       this.safeSend(ws, {
         type: "takeover_response",
         id: frame.id,
@@ -589,7 +599,7 @@ export class NodeRelayClient {
 
     try {
       const result = await this.dispatchTakeover(frame, {
-        connGen: expectedConnGen,
+        deadlineMs: localDeadlineMs,
         isConnectionFresh,
       });
       this.safeSend(ws, {

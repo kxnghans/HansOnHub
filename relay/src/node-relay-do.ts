@@ -172,7 +172,7 @@ interface TaggedRelayMcpRequestFrame extends RelayMcpRequestFrame {
 interface TaggedRelayTakeoverRequestFrame extends RelayTakeoverRequestFrame {
   requestId: string;
   deadlineMs: number;
-  connGen: number;
+  ttlMs: number;
   connectionGeneration: number;
 }
 
@@ -1335,7 +1335,7 @@ export class NodeRelayDO {
       id: requestId,
       requestId,
       deadlineMs,
-      connGen: connectionGeneration,
+      ttlMs: this.requestTimeoutMs,
       connectionGeneration,
       profileId: rec.profileId.trim(),
       action: rec.action,

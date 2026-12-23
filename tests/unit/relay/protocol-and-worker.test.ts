@@ -708,9 +708,15 @@ describe("Cloudflare relay Worker and NodeRelayDO", () => {
     const stopPromise = makeTakeoverReq("stop");
     await Bun.sleep(10);
     expect(sock.sent).toHaveLength(3);
-    const stopFrame = JSON.parse(sock.sent[2]!) as { id: string; connGen?: number; deadlineMs?: number };
-    expect(typeof stopFrame.connGen).toBe("number");
+    const stopFrame = JSON.parse(sock.sent[2]!) as {
+      id: string;
+      connectionGeneration?: number;
+      deadlineMs?: number;
+      ttlMs?: number;
+    };
+    expect(typeof stopFrame.connectionGeneration).toBe("number");
     expect(typeof stopFrame.deadlineMs).toBe("number");
+    expect(stopFrame.ttlMs).toBeGreaterThan(0);
     doInstance.webSocketMessage(
       sock,
       JSON.stringify({ type: "takeover_response", id: stopFrame.id, status: 200, ok: true, data: { stopped: true } }),

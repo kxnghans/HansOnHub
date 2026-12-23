@@ -524,24 +524,18 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
   /**
    * Verify a Supabase user session JWT (`Authorization: Bearer <jwt>`) and confirm
    * the authenticated user owns `nodeId` in the Supabase `nodes` table.
-   * When `useCache` is true (used strictly for idle Takeover `frame` polling), uses a
-   * bounded 15s positive-only cache keyed by `(nodeId, tokenHash)` and invalidates on any non-200.
+   * Invalidates `cacheKey` (when provided) on any failed or non-200 verification.
    */
   async function authenticateTakeoverWithSupabaseJwt(
     supabaseOrigin: string,
     serviceRoleKey: string,
     nodeId: string,
     bearerToken: string,
-    useCache = false
+    cacheKey?: string
   ): Promise<RelayAdminAuthResult> {
-    const tokenHash = await sha256Hex(bearerToken);
-    const cacheKey = `${nodeId}:${tokenHash}`;
-    if (useCache) {
-      const cached = getCachedTakeoverJwt(cacheKey, now());
-      if (cached) {
-        return { ok: true, relayTier: cached.relayTier };
-      }
-    }
+    const clearCache = (): void => {
+      if (cacheKey) takeoverJwtCache.delete(cacheKey);
+    };
 
     const userResult = await fetchSupabaseJsonWithTimeout(`${supabaseOrigin}/auth/v1/user`, {
       Authorization: `Bearer ${bearerToken}`,
@@ -550,7 +544,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     });
 
     if (!userResult.ok) {
-      takeoverJwtCache.delete(cacheKey);
+      clearCache();
       return {
         ok: false,
         response: jsonSecurityResponse(
@@ -566,7 +560,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     }
 
     if (userResult.status === 401 || userResult.status === 403) {
-      takeoverJwtCache.delete(cacheKey);
+      clearCache();
       return {
         ok: false,
         response: jsonSecurityResponse(
@@ -577,7 +571,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     }
 
     if (userResult.status < 200 || userResult.status >= 300) {
-      takeoverJwtCache.delete(cacheKey);
+      clearCache();
       return {
         ok: false,
         response: jsonSecurityResponse(
@@ -593,7 +587,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
         : null;
     const userId = typeof userRecord?.id === "string" ? userRecord.id.trim() : "";
     if (userId.length === 0) {
-      takeoverJwtCache.delete(cacheKey);
+      clearCache();
       return {
         ok: false,
         response: jsonSecurityResponse(
@@ -615,7 +609,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     );
 
     if (!nodesResult.ok || nodesResult.status < 200 || nodesResult.status >= 300) {
-      takeoverJwtCache.delete(cacheKey);
+      clearCache();
       return {
         ok: false,
         response: jsonSecurityResponse(
@@ -632,7 +626,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     );
 
     if (!matched) {
-      takeoverJwtCache.delete(cacheKey);
+      clearCache();
       return {
         ok: false,
         response: jsonSecurityResponse(
@@ -643,9 +637,6 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     }
 
     const relayTier = normalizeRelayTier(matched.relay_tier);
-    if (useCache) {
-      setCachedTakeoverJwt(cacheKey, relayTier, now());
-    }
     return { ok: true, relayTier };
   }
 
@@ -657,8 +648,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
   async function authenticateTakeoverRequest(
     request: Request,
     env: RelayEnv,
-    nodeId: string,
-    options?: { allowJwtCache?: boolean }
+    nodeId: string
   ): Promise<RelayAdminAuthResult> {
     const providedSecret = request.headers.get(RELAY_SECRET_HEADER)?.trim() ?? "";
     const authHeader = request.headers.get("authorization")?.trim() ?? "";
@@ -675,8 +665,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
         supabase.origin,
         supabase.serviceRoleKey,
         nodeId,
-        bearerToken,
-        options?.allowJwtCache === true
+        bearerToken
       );
     }
     if (supabase.configured) {
@@ -1260,15 +1249,14 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
     // Reject unauthenticated requests immediately without touching or buffering the body.
     if (providedSecret.length === 0 && bearerToken.length === 0) {
       const authResult = await authenticateRelayAdminRequest(request, c.env, nodeId);
-      if (!authResult.ok) {
-        return withTakeoverCors(request, authResult.response);
-      }
       return withTakeoverCors(
         request,
-        jsonSecurityResponse(
-          { error: { code: "UNAUTHORIZED", message: "Valid relay authentication secret required" } },
-          401
-        )
+        authResult.ok
+          ? jsonSecurityResponse(
+              { error: { code: "UNAUTHORIZED", message: "Valid relay authentication secret required" } },
+              401
+            )
+          : authResult.response
       );
     }
 
@@ -1339,7 +1327,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
 
     if (providedSecret.length > 0 || !supabase.ok) {
       // Admin secret path or misconfigured Supabase: authenticate BEFORE reading the body.
-      authResult = await authenticateTakeoverRequest(request, c.env, nodeId, { allowJwtCache: false });
+      authResult = await authenticateTakeoverRequest(request, c.env, nodeId);
       if (!authResult.ok) {
         return withTakeoverCors(request, authResult.response);
       }
@@ -1370,7 +1358,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
             supabase.serviceRoleKey,
             nodeId,
             bearerToken,
-            false
+            jwtCacheKey
           );
           if (!authResult.ok) {
             return withTakeoverCors(request, authResult.response);
@@ -1383,7 +1371,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
           supabase.serviceRoleKey,
           nodeId,
           bearerToken,
-          false
+          jwtCacheKey
         );
         if (!authResult.ok) {
           return withTakeoverCors(request, authResult.response);

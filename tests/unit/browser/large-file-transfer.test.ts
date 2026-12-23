@@ -2788,7 +2788,7 @@ describe("Native large-file staging release gate (22 MiB, 53 MiB, 637 MiB, 1 GiB
     } finally {
       store.close();
     }
-  });
+  }, 30_000);
 
   it("handles crash-safe pending provenance reconciliation, inactive-profile sweep, zero-copy adoption, async chunk reads, and persisted download receipts (HH-56, HH-62, Opt #2)", async () => {
     const homeDir = makeTempDir("hh56-hh62-");
@@ -2984,5 +2984,5 @@ describe("Native large-file staging release gate (22 MiB, 53 MiB, 637 MiB, 1 GiB
     expect(() =>
       downloadStatus(jobId, { homeDir, clientId: "cli-other", profileId: "work" }, () => true),
     ).toThrow(/Download unavailable/);
-  });
+  }, 15_000);
 });

@@ -30,7 +30,8 @@ function packAssets(): PackedAsset[] {
     if (!fs.existsSync(filePath)) {
       throw new Error(`Missing dashboard asset: ${filePath}`);
     }
-    const raw = fs.readFileSync(filePath);
+    const rawDisk = fs.readFileSync(filePath, "utf8");
+    const raw = Buffer.from(rawDisk.replace(/\r\n/g, "\n"), "utf8");
     const gzipped = zlib.gzipSync(raw, { level: 9 });
     const sha256 = crypto.createHash("sha256").update(raw).digest("hex");
     packed.push({

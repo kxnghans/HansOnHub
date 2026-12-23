@@ -412,7 +412,7 @@ export class DaemonServer implements IDaemonServer {
         dispatchTakeover: async (frame, dispatchMeta) =>
           this.trackInFlight(async () => {
             const { action, payload } = frame;
-            const frameDeadlineMs = frame.deadlineMs;
+            const frameDeadlineMs = dispatchMeta?.deadlineMs ?? frame.deadlineMs;
             const checkFresh = () =>
               checkTakeoverDispatchFreshness({
                 deadlineMs: frameDeadlineMs,
@@ -581,10 +581,6 @@ export class DaemonServer implements IDaemonServer {
                 options?: TakeoverFrameQueryOptions,
               ) => Promise<TakeoverFrameSnapshot | TakeoverUnchangedFrame | null>;
               getTakeoverPublicKeyPem?: (id: string) => string | null;
-              dispatchEncryptedTakeoverInput?: (
-                id: string,
-                sealedPayload: string,
-              ) => Promise<TakeoverFrameSnapshot | null>;
             };
             const expiredResponse = (rejected: NonNullable<ReturnType<typeof checkFresh>>) => ({
               status: 504,

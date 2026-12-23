@@ -82,11 +82,18 @@ describe("CLI fast path", () => {
   });
 });
 
+function readNormalizedDashboardAsset(fileName: string): Buffer {
+  return Buffer.from(
+    fs.readFileSync(path.join(DASHBOARD_DIR, fileName), "utf8").replace(/\r\n/g, "\n"),
+    "utf8",
+  );
+}
+
 describe("embedded dashboard assets and static serving", () => {
   test("EMBEDDED_DASHBOARD_ASSETS matches on-disk files byte-for-byte", () => {
     for (const [name, entry] of Object.entries(EMBEDDED_DASHBOARD_ASSETS)) {
       const asset: EmbeddedDashboardAsset = entry;
-      const diskBytes = fs.readFileSync(path.join(DASHBOARD_DIR, name));
+      const diskBytes = readNormalizedDashboardAsset(name);
       const gzipped = Buffer.from(asset.gzipBase64, "base64");
       const inflated = zlib.gunzipSync(gzipped);
 
@@ -110,7 +117,7 @@ describe("embedded dashboard assets and static serving", () => {
     ];
 
     for (const [route, fileName, contentType] of cases) {
-      const expected = fs.readFileSync(path.join(DASHBOARD_DIR, fileName));
+      const expected = readNormalizedDashboardAsset(fileName);
       const res = serveDashboardStatic(route, MISSING_DIR, null);
       expect(res).not.toBeNull();
       expect(res!.status).toBe(200);
@@ -139,7 +146,7 @@ describe("embedded dashboard assets and static serving", () => {
     ];
 
     for (const [route, fileName, contentType] of routes) {
-      const expectedRaw = fs.readFileSync(path.join(DASHBOARD_DIR, fileName));
+      const expectedRaw = readNormalizedDashboardAsset(fileName);
       const res = serveDashboardStatic(route, MISSING_DIR, "br, gzip, deflate");
       expect(res).not.toBeNull();
       expect(res!.status).toBe(200);

@@ -488,21 +488,6 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return this.takeoverSessions.hasAnyActive();
   }
 
-  public async dispatchEncryptedTakeoverInput(
-    id: string,
-    sealedPayload: string,
-    options?: { settleMs?: number; requireBound?: boolean },
-  ): Promise<TakeoverFrameSnapshot | null> {
-    if (!this.store?.recovery?.state(id).paused) {
-      throw new HansonError("FORBIDDEN", "Profile must be in Take over mode to accept remote input.");
-    }
-    return this.takeoverSessions.dispatchSealedInput(id, sealedPayload, {
-      settleMs: options?.settleMs,
-      e2eeBox: this.challengeE2ee,
-      requireBound: options?.requireBound,
-    });
-  }
-
   /**
    * Explicit operator handback: verifies lock ownership when provided, releases the exclusive
    * takeover lock, tears down screencast & tab state, clears the pause flag, and resumes workflows.

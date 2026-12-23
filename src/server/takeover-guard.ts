@@ -55,8 +55,6 @@ export const TAKEOVER_EXPIRED_OUTCOME = "rejected_before_dispatch" as const;
 
 export interface TakeoverFreshnessCheck {
   deadlineMs?: number;
-  expectedConnGen?: number;
-  currentConnGen?: number;
   isSocketCurrent?: () => boolean;
   nowMs?: number;
 }
@@ -82,17 +80,6 @@ export function checkTakeoverDispatchFreshness(
       code: "TAKEOVER_EXPIRED",
       outcome: TAKEOVER_EXPIRED_OUTCOME,
       message: "Takeover request originated from a superseded relay connection",
-    };
-  }
-  if (
-    typeof check.expectedConnGen === "number" &&
-    typeof check.currentConnGen === "number" &&
-    check.expectedConnGen !== check.currentConnGen
-  ) {
-    return {
-      code: "TAKEOVER_EXPIRED",
-      outcome: TAKEOVER_EXPIRED_OUTCOME,
-      message: "Takeover request connection generation no longer matches the active socket",
     };
   }
   return null;
