@@ -1,7 +1,8 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import type { Download } from "playwright-core";
+import type { Download, Page } from "playwright-core";
 import {
   HansonError,
   getProfileStagingDir,
@@ -9,30 +10,215 @@ import {
   type DownloadReceipt,
 } from "../contracts";
 
-export const DEFAULT_MAX_STAGING_FILE_BYTES = 100 * 1024 * 1024;
+/** Default local node per-file staging allowance (1 GiB). Bulk bytes stay on node disk, never on Relay. */
+export const DEFAULT_MAX_STAGING_FILE_BYTES = 1024 * 1024 * 1024;
+/** Hard upper bound for operator-configured per-file allowance (4 GiB). */
+export const MAX_CONFIGURABLE_STAGING_FILE_BYTES = 4 * 1024 * 1024 * 1024;
+/** Default free disk reserve required before and during large-file staging (2 GiB). */
+export const DEFAULT_STAGING_DISK_RESERVE_BYTES = 2 * 1024 * 1024 * 1024;
+/** Default staged file retention TTL (24 hours) before automatic pruning. */
+export const DEFAULT_STAGING_RETENTION_MS = 24 * 60 * 60 * 1000;
+/** Minimum age before pruning an orphaned `.capture-*.part` temp file (30 minutes). */
+const ORPHAN_PART_MIN_AGE_MS = 30 * 60 * 1000;
+/** Periodic disk-space recheck cadence during streaming downloads (4 MiB). */
+const DISK_RESERVE_RECHECK_BYTES = 4 * 1024 * 1024;
 // Sized so base64 + JSON-RPC MCP envelope stays comfortably under the 256 KiB Free Relay response cap (HH-44).
 export const MAX_STAGED_CHUNK_BYTES = 160 * 1024;
 const MAX_LISTED_STAGED_FILES = 100;
 const MAX_DOWNLOAD_FILENAME_CHARS = 120;
 const PROVENANCE_MANIFEST_FILENAME = ".hansonhub-provenance.json";
+const GENERATED_PART_FILENAME_RE =
+  /^\.capture-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.part$/i;
+const GENERATED_CAPTURE_FILENAME_RE = /^\d{13}-[0-9a-f]{8}-/i;
 
-interface StagedFileProvenance {
+function isProvenanceExpired(
+  meta: StagedFileProvenance | undefined,
+  nowMs: number = Date.now(),
+): boolean {
+  if (!meta || meta.managed !== true || typeof meta.expiresAt !== "string") {
+    return false;
+  }
+  const expiresAtMs = Date.parse(meta.expiresAt);
+  return Number.isFinite(expiresAtMs) && expiresAtMs <= nowMs;
+}
+
+function isCanonicalHttpOrigin(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      !parsed.username &&
+      !parsed.password &&
+      parsed.origin === raw
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** In-flight temporary capture files protected from orphan cleanup even on POSIX unlink. */
+const activePartPaths = new Set<string>();
+/** Concurrent byte reservations for in-flight captures so parallel downloads respect disk reserve. */
+const activeDiskReservations = new Map<string, number>();
+
+function totalActiveDiskReservations(excludeToken?: string): number {
+  let total = 0;
+  for (const [token, reserved] of activeDiskReservations.entries()) {
+    if (token !== excludeToken) {
+      total += reserved;
+    }
+  }
+  return total;
+}
+
+export interface StagedFileProvenance {
   clientId?: string;
   origin?: string;
   capturedAt?: string;
+  expiresAt?: string;
+  managed?: boolean;
 }
 
-function readProvenanceManifest(realProfileDir: string): Record<string, StagedFileProvenance> {
+function clampStagingLimit(raw: number | undefined, fallback: number): number {
+  if (raw === undefined || !Number.isFinite(raw)) {
+    return fallback;
+  }
+  return Math.max(1, Math.min(MAX_CONFIGURABLE_STAGING_FILE_BYTES, Math.floor(raw)));
+}
+
+export function resolveDiskReserveBytes(
+  override?: number,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  if (override !== undefined && Number.isFinite(override)) {
+    return Math.max(0, Math.floor(override));
+  }
+  const raw = env.HANSONHUB_STAGING_DISK_RESERVE_BYTES?.trim();
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return Math.floor(parsed);
+    }
+  }
+  return DEFAULT_STAGING_DISK_RESERVE_BYTES;
+}
+
+/**
+ * Inspect available free disk space on the filesystem containing `targetDir` and fail closed
+ * if writing `additionalBytes` (plus any concurrent reserved bytes) would breach `reserveBytes`.
+ */
+export function assertSufficientDiskSpace(
+  targetDir: string,
+  additionalBytes: number,
+  reserveBytes: number = resolveDiskReserveBytes(),
+  options?: { excludeReservationToken?: string },
+): void {
+  if (reserveBytes <= 0 && additionalBytes <= 0) {
+    return;
+  }
+  if (typeof fs.statfsSync !== "function") {
+    if (reserveBytes > 0) {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "Unable to verify free disk space on node for staging reserve",
+        { reasonCode: "INSUFFICIENT_DISK_SPACE", reserveBytes: Math.floor(reserveBytes) },
+      );
+    }
+    return;
+  }
+  let freeBytes: number;
+  try {
+    const stats = fs.statfsSync(targetDir);
+    const availBlocks = Number(stats.bavail ?? stats.bfree ?? 0);
+    const blockSize = Number(stats.bsize ?? 0);
+    if (!Number.isFinite(availBlocks) || !Number.isFinite(blockSize) || blockSize <= 0) {
+      throw new Error("Invalid statfs result");
+    }
+    freeBytes = availBlocks * blockSize;
+  } catch {
+    if (reserveBytes > 0) {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "Unable to verify free disk space on node for staging reserve",
+        { reasonCode: "INSUFFICIENT_DISK_SPACE", reserveBytes: Math.floor(reserveBytes) },
+      );
+    }
+    return;
+  }
+
+  const concurrent = totalActiveDiskReservations(options?.excludeReservationToken);
+  const required = Math.max(0, additionalBytes) + concurrent + Math.max(0, reserveBytes);
+  if (freeBytes < required) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "Insufficient free disk space on node to stage this file while preserving disk reserve",
+      {
+        reasonCode: "INSUFFICIENT_DISK_SPACE",
+        freeBytes: Math.floor(freeBytes),
+        reserveBytes: Math.floor(reserveBytes),
+        requiredBytes: Math.floor(required),
+      },
+    );
+  }
+}
+
+interface ProvenanceReadResult {
+  ok: boolean;
+  exists: boolean;
+  entries: Record<string, StagedFileProvenance>;
+}
+
+function readProvenanceManifestStrict(realProfileDir: string): ProvenanceReadResult {
   const manifestPath = path.join(realProfileDir, PROVENANCE_MANIFEST_FILENAME);
-  if (!fs.existsSync(manifestPath)) return {};
+  if (!fs.existsSync(manifestPath)) {
+    return { ok: true, exists: false, entries: Object.create(null) as Record<string, StagedFileProvenance> };
+  }
   try {
     const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as unknown;
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, StagedFileProvenance>)
-      : {};
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, exists: true, entries: Object.create(null) as Record<string, StagedFileProvenance> };
+    }
+    const safe = Object.create(null) as Record<string, StagedFileProvenance>;
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!v || typeof v !== "object" || Array.isArray(v)) {
+        return { ok: false, exists: true, entries: Object.create(null) as Record<string, StagedFileProvenance> };
+      }
+      const entry = v as Record<string, unknown>;
+      if (entry.clientId !== undefined && (typeof entry.clientId !== "string" || entry.clientId.trim().length === 0)) {
+        return { ok: false, exists: true, entries: Object.create(null) as Record<string, StagedFileProvenance> };
+      }
+      if (entry.origin !== undefined && (typeof entry.origin !== "string" || !isCanonicalHttpOrigin(entry.origin))) {
+        return { ok: false, exists: true, entries: Object.create(null) as Record<string, StagedFileProvenance> };
+      }
+      if (entry.capturedAt !== undefined && typeof entry.capturedAt !== "string") {
+        return { ok: false, exists: true, entries: Object.create(null) as Record<string, StagedFileProvenance> };
+      }
+      if (entry.expiresAt !== undefined && typeof entry.expiresAt !== "string") {
+        return { ok: false, exists: true, entries: Object.create(null) as Record<string, StagedFileProvenance> };
+      }
+      if (entry.managed !== undefined && typeof entry.managed !== "boolean") {
+        return { ok: false, exists: true, entries: Object.create(null) as Record<string, StagedFileProvenance> };
+      }
+      safe[k] = {
+        ...(typeof entry.clientId === "string" ? { clientId: entry.clientId } : {}),
+        ...(typeof entry.origin === "string" ? { origin: entry.origin } : {}),
+        ...(typeof entry.capturedAt === "string" ? { capturedAt: entry.capturedAt } : {}),
+        ...(typeof entry.expiresAt === "string" ? { expiresAt: entry.expiresAt } : {}),
+        ...(typeof entry.managed === "boolean" ? { managed: entry.managed } : {}),
+      };
+    }
+    return { ok: true, exists: true, entries: safe };
   } catch {
-    return {};
+    return { ok: false, exists: true, entries: Object.create(null) as Record<string, StagedFileProvenance> };
   }
+}
+
+function writeProvenanceManifest(
+  realProfileDir: string,
+  manifest: Record<string, StagedFileProvenance>,
+): void {
+  const manifestPath = path.join(realProfileDir, PROVENANCE_MANIFEST_FILENAME);
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), { mode: 0o600 });
 }
 
 function recordFileProvenance(
@@ -40,10 +226,17 @@ function recordFileProvenance(
   filename: string,
   meta: StagedFileProvenance
 ): void {
-  if (!meta.clientId && !meta.origin) return;
-  const manifest = readProvenanceManifest(realProfileDir);
+  if (!meta.clientId && !meta.origin && !meta.managed) return;
+  const current = readProvenanceManifestStrict(realProfileDir);
+  if (!current.ok) {
+    throw new HansonError("FORBIDDEN", "Staged file provenance metadata is unreadable", {
+      reasonCode: "STAGING_PROVENANCE_INVALID",
+    });
+  }
+  const manifest = current.entries;
   manifest[filename] = {
     ...meta,
+    managed: true,
     capturedAt: meta.capturedAt ?? new Date().toISOString(),
   };
   // Prune only stale manifest entries whose files were removed from disk; never drop metadata for existing files (HH-44).
@@ -52,8 +245,119 @@ function recordFileProvenance(
       delete manifest[existingKey];
     }
   }
-  const manifestPath = path.join(realProfileDir, PROVENANCE_MANIFEST_FILENAME);
-  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), { mode: 0o600 });
+  writeProvenanceManifest(realProfileDir, manifest);
+}
+
+/**
+ * Remove ONLY expired managed captures (strictly requiring own-property provenance with
+ * `managed === true` and an explicit persisted `expiresAt <= nowMs`) and stale orphaned
+ * `.capture-*.part` temp files NOT belonging to an active transfer.
+ *
+ * Guarantees:
+ * - Never deletes manually staged operator files (even if named `constructor` or `toString`).
+ * - Never deletes explicitly unmanaged (`managed !== true`) or legacy entries lacking `expiresAt`.
+ * - Never lets one client's short retention TTL delete another client's longer-retained captures.
+ * - Never unlinks active `.capture-*.part` files or symlinks.
+ */
+export function pruneExpiredStagedFiles(
+  homeDir: string,
+  profileId: string,
+  options?: { nowMs?: number },
+): { removedFiles: number; reclaimedBytes: number } {
+  const stagingRoot = path.resolve(getStagingRootDir(homeDir));
+  const profileDir = path.resolve(getProfileStagingDir(profileId, homeDir));
+  if (!fs.existsSync(stagingRoot) || !fs.existsSync(profileDir)) {
+    return { removedFiles: 0, reclaimedBytes: 0 };
+  }
+
+  let realRoot: string;
+  let realProfileDir: string;
+  try {
+    realRoot = fs.realpathSync(stagingRoot);
+    realProfileDir = fs.realpathSync(profileDir);
+  } catch {
+    return { removedFiles: 0, reclaimedBytes: 0 };
+  }
+  if (realProfileDir !== path.join(realRoot, profileId)) {
+    return { removedFiles: 0, reclaimedBytes: 0 };
+  }
+
+  const nowMs = options?.nowMs ?? Date.now();
+  let removedFiles = 0;
+  let reclaimedBytes = 0;
+  let manifestDirty = false;
+  const manifestRes = readProvenanceManifestStrict(realProfileDir);
+  const manifest = manifestRes.entries;
+
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(realProfileDir, { withFileTypes: true });
+  } catch {
+    return { removedFiles: 0, reclaimedBytes: 0 };
+  }
+
+  for (const dirent of entries) {
+    if (dirent.name === PROVENANCE_MANIFEST_FILENAME) continue;
+    const candidate = path.join(realProfileDir, dirent.name);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(candidate);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile() || stat.isSymbolicLink()) continue;
+
+    const isOrphanPart = GENERATED_PART_FILENAME_RE.test(dirent.name);
+    if (isOrphanPart) {
+      if (activePartPaths.has(candidate)) continue;
+      // Fail closed when an existing manifest is corrupt: never unlink a file that may be marked unmanaged.
+      if (manifestRes.exists && !manifestRes.ok) continue;
+      // Preserve explicitly unmanaged entries even if their filename matches our generated temp pattern.
+      if (
+        manifestRes.ok &&
+        Object.prototype.hasOwnProperty.call(manifest, dirent.name) &&
+        manifest[dirent.name]?.managed === false
+      ) {
+        continue;
+      }
+      if (nowMs - stat.mtimeMs < ORPHAN_PART_MIN_AGE_MS) continue;
+    } else {
+      // Fail closed on corrupt manifest; only expire own-property managed captures with explicit persisted expiresAt.
+      if (!manifestRes.ok || !Object.prototype.hasOwnProperty.call(manifest, dirent.name)) {
+        continue;
+      }
+      const meta = manifest[dirent.name];
+      if (!meta || meta.managed !== true || typeof meta.expiresAt !== "string") {
+        continue;
+      }
+      const persistedExpiryMs = Date.parse(meta.expiresAt);
+      if (!Number.isFinite(persistedExpiryMs) || nowMs < persistedExpiryMs) {
+        continue;
+      }
+    }
+
+    try {
+      fs.rmSync(candidate, { force: true });
+      removedFiles += 1;
+      reclaimedBytes += stat.size;
+      if (manifestRes.ok && Object.prototype.hasOwnProperty.call(manifest, dirent.name)) {
+        delete manifest[dirent.name];
+        manifestDirty = true;
+      }
+    } catch {
+      // Skip files locked by the OS.
+    }
+  }
+
+  if (manifestDirty && manifestRes.ok) {
+    try {
+      writeProvenanceManifest(realProfileDir, manifest);
+    } catch {
+      // Best-effort manifest cleanup.
+    }
+  }
+
+  return { removedFiles, reclaimedBytes };
 }
 
 export interface StagedFileEntry {
@@ -115,14 +419,23 @@ export interface ResolvedStagedUpload {
   bytes: number;
 }
 
+export interface StagedUploadAuthScope {
+  profileId?: string;
+  clientId?: string;
+  canUseSourceOrigin?: (origin: string) => boolean;
+}
+
 /**
  * Resolve a user-supplied relative staging path strictly inside `HANSONHUB_HOME/staging/`.
- * Defeats `..` path traversal, absolute paths, NUL bytes, and symlink escapes via `realpathSync`.
+ * Defeats `..` path traversal, absolute paths, NUL bytes, symlink escapes, internal metadata/partial
+ * files, and (when `authScope` is provided) enforces profile/client ownership and live source-origin
+ * authorization for managed browser captures while still allowing operator-placed shared files.
  */
 export function resolveStagedUploadFile(
   homeDir: string,
   rawRelativePath: string,
-  maxBytes: number = DEFAULT_MAX_STAGING_FILE_BYTES
+  maxBytes: number = DEFAULT_MAX_STAGING_FILE_BYTES,
+  authScope?: StagedUploadAuthScope,
 ): ResolvedStagedUpload {
   const trimmed = rawRelativePath.trim();
   if (!trimmed || trimmed.includes("\0")) {
@@ -179,6 +492,18 @@ export function resolveStagedUploadFile(
     );
   }
 
+  const baseName = path.basename(realTarget);
+  if (
+    baseName === PROVENANCE_MANIFEST_FILENAME ||
+    (baseName.startsWith(".capture-") && baseName.endsWith(".part"))
+  ) {
+    throw new HansonError(
+      "FORBIDDEN",
+      "Internal staging metadata and incomplete partial files cannot be uploaded or read",
+      { reasonCode: "STAGING_PATH_ESCAPE" },
+    );
+  }
+
   const stat = fs.statSync(realTarget);
   if (!stat.isFile()) {
     throw new HansonError(
@@ -188,7 +513,66 @@ export function resolveStagedUploadFile(
     );
   }
 
-  const boundedLimit = Math.max(1, Math.min(DEFAULT_MAX_STAGING_FILE_BYTES, Math.floor(maxBytes)));
+  const normalizedRel = realRelative.replace(/\\/g, "/");
+  if (authScope?.profileId || authScope?.clientId || authScope?.canUseSourceOrigin) {
+    const parentDir = path.dirname(realTarget);
+    const manifestRes = readProvenanceManifestStrict(parentDir);
+    if (!manifestRes.ok) {
+      throw new HansonError(
+        "FORBIDDEN",
+        "Staged file provenance metadata is unreadable",
+        { reasonCode: "STAGING_PROVENANCE_INVALID" },
+      );
+    }
+    const hasMeta = Object.prototype.hasOwnProperty.call(manifestRes.entries, baseName);
+    const meta = hasMeta ? manifestRes.entries[baseName] : undefined;
+    const relSegments = normalizedRel.split("/");
+    const topDirSegment = relSegments.length >= 2 ? relSegments[0] : null;
+
+    if (authScope.profileId && topDirSegment && topDirSegment !== authScope.profileId) {
+      // Never permit cross-profile uploads, even if the foreign profile's provenance manifest is missing.
+      throw new HansonError(
+        "FORBIDDEN",
+        "Staged file belongs to another browser profile",
+        { reasonCode: "STAGING_PROFILE_MISMATCH" },
+      );
+    }
+
+    if (meta) {
+      if (isProvenanceExpired(meta)) {
+        throw new HansonError(
+          "FORBIDDEN",
+          "Captured staged file has expired and is no longer available",
+          { reasonCode: "STAGING_FILE_EXPIRED" },
+        );
+      }
+      // Managed browser capture: strictly enforce client ownership and live source authorization.
+      if (authScope.clientId && meta.clientId !== authScope.clientId) {
+        throw new HansonError(
+          "FORBIDDEN",
+          "Captured staged file is not owned by this MCP client",
+          { reasonCode: "STAGING_CLIENT_MISMATCH" },
+        );
+      }
+      if (authScope.canUseSourceOrigin && (!meta.origin || !authScope.canUseSourceOrigin(meta.origin))) {
+        throw new HansonError(
+          "ORIGIN_NOT_ALLOWED",
+          "Current policy no longer authorizes using files captured from this source origin",
+          { reasonCode: "STAGING_ORIGIN_DENIED" },
+        );
+      }
+    } else if (GENERATED_CAPTURE_FILENAME_RE.test(baseName) || (manifestRes.exists && topDirSegment)) {
+      // Generated browser captures ALWAYS require verified provenance even if the manifest is missing.
+      // Managed profile directories with a manifest also fail closed for unlisted entries.
+      throw new HansonError(
+        "FORBIDDEN",
+        "Staged file lacks verified ownership provenance in this profile directory",
+        { reasonCode: "STAGING_PROVENANCE_MISSING" },
+      );
+    }
+  }
+
+  const boundedLimit = clampStagingLimit(maxBytes, DEFAULT_MAX_STAGING_FILE_BYTES);
   if (stat.size > boundedLimit) {
     throw new HansonError(
       "VALIDATION_ERROR",
@@ -199,7 +583,7 @@ export function resolveStagedUploadFile(
 
   return {
     absolutePath: realTarget,
-    stagingRelativePath: realRelative.replace(/\\/g, "/"),
+    stagingRelativePath: normalizedRel,
     bytes: stat.size,
   };
 }
@@ -218,9 +602,37 @@ export function sanitizeDownloadFilename(suggestedFilename: string): string {
 
 /**
  * Save a captured Playwright download strictly inside `HANSONHUB_HOME/staging/<profileId>/`,
- * enforce byte bounds, compute its SHA-256 digest, and return a compact secret-free receipt.
+ * enforce byte bounds and disk reserve, stream its SHA-256 digest, and return a compact receipt.
  */
-export type CapturedDownload = Pick<Download, "suggestedFilename" | "createReadStream" | "cancel" | "delete">;
+export type CapturedDownload = Pick<
+  Download,
+  "suggestedFilename" | "createReadStream" | "cancel" | "delete"
+> & {
+  expectedBytes?: number;
+  /** True when backed by CDP streaming (`Fetch.takeResponseBodyAsStream`), false for native Playwright fallback. */
+  isStreamingCdp?: boolean;
+  /** True when backed by a real native browser download whose temp file is written by Chromium before `createReadStream()`. */
+  isNativeBrowserDownload?: boolean;
+  /** Actual final HTTP(S) response URL for CDP-captured downloads. */
+  sourceUrl?: string;
+  /** Initiating page reference (used to verify cross-page/popup downloads). */
+  sourcePage?: Page;
+  /** URL of the initiating page when the download began. */
+  sourcePageUrl?: string;
+  /** Exact initiating frame URL resolved from CDP `Page.downloadWillBegin.frameId` (never falls back to page URL). */
+  sourceFrameUrl?: string;
+  /** Optional GUID-correlated progress subscription for native browser downloads before `createReadStream()` resolves. */
+  subscribeProgress?: (
+    listener: (progress: { receivedBytes: number; totalBytes: number | null }) => void,
+  ) => () => void;
+  /** Playwright Download.url() method on native browser downloads. */
+  url?: () => string;
+};
+
+export interface DownloadProgressSnapshot {
+  bytesTransferred: number;
+  totalBytes: number | null;
+}
 
 interface CaptureOptions {
   homeDir: string;
@@ -229,6 +641,9 @@ interface CaptureOptions {
   signal?: AbortSignal;
   stillAuthorized?: () => boolean;
   maxBytes?: number;
+  diskReserveBytes?: number;
+  retentionMs?: number;
+  onProgress?: (progress: DownloadProgressSnapshot) => void;
   clientId?: string;
   origin?: string;
 }
@@ -250,13 +665,9 @@ export async function saveCapturedDownload(params: CaptureOptions): Promise<Down
 
 async function stageDownload(params: CaptureOptions): Promise<DownloadReceipt> {
   const { homeDir, profileId, download } = params;
-  const maxBytes = Math.max(
-    1,
-    Math.min(
-      DEFAULT_MAX_STAGING_FILE_BYTES,
-      Math.floor(params.maxBytes ?? DEFAULT_MAX_STAGING_FILE_BYTES)
-    )
-  );
+  const maxBytes = clampStagingLimit(params.maxBytes, DEFAULT_MAX_STAGING_FILE_BYTES);
+  const reserveBytes = resolveDiskReserveBytes(params.diskReserveBytes);
+  const retentionMs = Math.max(60_000, Math.floor(params.retentionMs ?? DEFAULT_STAGING_RETENTION_MS));
 
   const profileStagingDir = path.resolve(getProfileStagingDir(profileId, homeDir));
   fs.mkdirSync(profileStagingDir, { recursive: true, mode: 0o700 });
@@ -269,6 +680,29 @@ async function stageDownload(params: CaptureOptions): Promise<DownloadReceipt> {
     });
   }
 
+  // Opportunistically reclaim expired managed captures before checking disk space.
+  pruneExpiredStagedFiles(homeDir, profileId);
+
+  const declaredTotal =
+    typeof download.expectedBytes === "number" &&
+    Number.isSafeInteger(download.expectedBytes) &&
+    download.expectedBytes > 0
+      ? download.expectedBytes
+      : null;
+
+  if (declaredTotal !== null && declaredTotal > maxBytes) {
+    throw new HansonError("VALIDATION_ERROR", "Captured download exceeds maximum allowed size", {
+      reasonCode: "DOWNLOAD_TOO_LARGE",
+      bytes: declaredTotal,
+      maxBytes,
+    });
+  }
+
+  const reservationToken = crypto.randomUUID();
+  const initialReservation = declaredTotal ?? DISK_RESERVE_RECHECK_BYTES;
+  assertSufficientDiskSpace(realProfileDir, initialReservation, reserveBytes);
+  activeDiskReservations.set(reservationToken, initialReservation);
+
   const safeFilename = sanitizeDownloadFilename(download.suggestedFilename() || "download.bin");
   const stamp = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
   const storedName = `${stamp}-${safeFilename}`;
@@ -276,31 +710,170 @@ async function stageDownload(params: CaptureOptions): Promise<DownloadReceipt> {
 
   const relativeToProfile = path.relative(realProfileDir, targetPath);
   if (!relativeToProfile || relativeToProfile.startsWith("..") || path.isAbsolute(relativeToProfile)) {
+    activeDiskReservations.delete(reservationToken);
     throw new HansonError("FORBIDDEN", "Download target escapes profile staging directory", {
       reasonCode: "STAGING_PATH_ESCAPE",
     });
   }
 
-  // Publish only a complete file. The temporary name has no client provenance.
+  // Publish only a complete file. Track tempPath in activePartPaths so cleanup never unlinks it.
   const tempPath = path.join(realProfileDir, `.capture-${crypto.randomUUID()}.part`);
+  activePartPaths.add(tempPath);
   const hash = crypto.createHash("sha256");
   let bytes = 0;
   let published = false;
   try {
     params.signal?.throwIfAborted();
-    const stream = await download.createReadStream();
+    if (params.stillAuthorized && !params.stillAuthorized()) {
+      throw new HansonError("FEATURE_DISABLED", "Download authorization revoked");
+    }
+    const openReadStream = async () => {
+      if (download.isStreamingCdp) {
+        return await download.createReadStream();
+      }
+      // Fail closed for real native Chromium downloads when per-GUID progress telemetry is unavailable:
+      // without it, Chromium can write past maxBytes or diskReserveBytes before createReadStream() resolves.
+      if (download.isNativeBrowserDownload && !download.subscribeProgress) {
+        throw new HansonError(
+          "BROWSER_UNAVAILABLE",
+          "Cannot enforce native download size and disk reserve limits without browser download telemetry",
+          { reasonCode: "DOWNLOAD_TELEMETRY_UNAVAILABLE" },
+        );
+      }
+      // Native Playwright downloads write to Chromium's temp directory before createReadStream() resolves.
+      // Actively enforce maxBytes, disk reserve (on both staging & tmpdir), and live authorization
+      // while Chromium downloads so neither limit can be breached before staging starts.
+      const dirsToGuard = [realProfileDir];
+      try {
+        const tmpReal = fs.realpathSync(os.tmpdir());
+        if (tmpReal !== realProfileDir) {
+          dirsToGuard.push(tmpReal);
+        }
+      } catch {
+        // Ignore if os.tmpdir() cannot be resolved; realProfileDir is always checked.
+      }
+      const checkReserveOnAll = (additionalBytes: number) => {
+        if (reserveBytes <= 0) return;
+        for (const dir of dirsToGuard) {
+          assertSufficientDiskSpace(dir, additionalBytes, reserveBytes, {
+            excludeReservationToken: reservationToken,
+          });
+        }
+      };
+      checkReserveOnAll(declaredTotal ?? DISK_RESERVE_RECHECK_BYTES);
+
+      let rejectMonitor!: (err: unknown) => void;
+      let settled = false;
+      const failMonitor = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        void Promise.resolve(download.cancel()).catch(() => {});
+        rejectMonitor(err);
+      };
+      const monitorPromise = new Promise<never>((_resolve, reject) => {
+        rejectMonitor = reject;
+      });
+      void monitorPromise.catch(() => {});
+
+      const unsubscribeProgress = download.subscribeProgress?.((prog) => {
+        if (settled) return;
+        const reportedTotal =
+          prog.totalBytes !== null && Number.isSafeInteger(prog.totalBytes) && prog.totalBytes > 0
+            ? prog.totalBytes
+            : declaredTotal;
+        const observedBytes = Math.max(0, Math.floor(prog.receivedBytes));
+        if (observedBytes > maxBytes || (reportedTotal !== null && reportedTotal > maxBytes)) {
+          failMonitor(
+            new HansonError("VALIDATION_ERROR", "Captured download exceeds maximum allowed size", {
+              reasonCode: "DOWNLOAD_TOO_LARGE",
+              bytes: Math.max(observedBytes, reportedTotal ?? 0),
+              maxBytes,
+            }),
+          );
+          return;
+        }
+        try {
+          const remaining =
+            reportedTotal !== null && reportedTotal > observedBytes
+              ? reportedTotal - observedBytes
+              : DISK_RESERVE_RECHECK_BYTES;
+          // Reserve space for both remaining native download bytes and subsequent staging copy.
+          const needed = Math.max(remaining, observedBytes);
+          checkReserveOnAll(needed);
+          activeDiskReservations.set(reservationToken, needed);
+        } catch (err) {
+          failMonitor(err);
+          return;
+        }
+        params.onProgress?.({ bytesTransferred: observedBytes, totalBytes: reportedTotal });
+      });
+
+      const pollTimer = setInterval(() => {
+        if (settled) return;
+        if (params.signal?.aborted || (params.stillAuthorized && !params.stillAuthorized())) {
+          failMonitor(new HansonError("FEATURE_DISABLED", "Download authorization revoked"));
+          return;
+        }
+        try {
+          checkReserveOnAll(DISK_RESERVE_RECHECK_BYTES);
+        } catch (err) {
+          failMonitor(err);
+        }
+      }, 150);
+      pollTimer.unref?.();
+
+      const streamPromise = Promise.resolve().then(() => download.createReadStream());
+      void streamPromise.catch(() => {});
+      try {
+        return await Promise.race([streamPromise, monitorPromise]);
+      } finally {
+        settled = true;
+        clearInterval(pollTimer);
+        unsubscribeProgress?.();
+      }
+    };
+
+    const stream = await openReadStream();
     const file = await fs.promises.open(tempPath, "wx", 0o600);
     try {
       for await (const data of stream) {
         params.signal?.throwIfAborted();
-        const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
-        bytes += chunk.byteLength;
-        if (bytes > maxBytes) {
-          throw new HansonError("VALIDATION_ERROR", "Captured download exceeds maximum allowed size",
-            { reasonCode: "DOWNLOAD_TOO_LARGE", bytes, maxBytes });
+        if (params.stillAuthorized && !params.stillAuthorized()) {
+          throw new HansonError("FEATURE_DISABLED", "Download authorization revoked");
         }
+        const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
+        const nextBytes = bytes + chunk.byteLength;
+        if (nextBytes > maxBytes) {
+          throw new HansonError("VALIDATION_ERROR", "Captured download exceeds maximum allowed size", {
+            reasonCode: "DOWNLOAD_TOO_LARGE",
+            bytes: nextBytes,
+            maxBytes,
+          });
+        }
+        // Check disk reserve BEFORE writing every chunk so unknown-length downloads can never
+        // breach the configured disk reserve by even a single chunk.
+        if (reserveBytes > 0) {
+          const prospectiveNeed =
+            declaredTotal !== null
+              ? Math.max(chunk.byteLength, declaredTotal - bytes)
+              : chunk.byteLength;
+          assertSufficientDiskSpace(realProfileDir, prospectiveNeed, reserveBytes, {
+            excludeReservationToken: reservationToken,
+          });
+          activeDiskReservations.set(reservationToken, prospectiveNeed);
+        }
+        bytes = nextBytes;
         hash.update(chunk);
-        await file.writeFile(chunk);
+        // Sequential streaming write on the open descriptor (constant RAM even for 1 GiB+ files).
+        let offset = 0;
+        while (offset < chunk.byteLength) {
+          const { bytesWritten } = await file.write(chunk, offset, chunk.byteLength - offset);
+          if (bytesWritten <= 0) {
+            throw new HansonError("INTERNAL_ERROR", "Short write while staging download");
+          }
+          offset += bytesWritten;
+        }
+        params.onProgress?.({ bytesTransferred: bytes, totalBytes: declaredTotal });
       }
     } finally {
       await file.close();
@@ -311,26 +884,38 @@ async function stageDownload(params: CaptureOptions): Promise<DownloadReceipt> {
     }
     fs.renameSync(tempPath, targetPath);
     published = true;
-    recordFileProvenance(realProfileDir, storedName, { clientId: params.clientId, origin: params.origin });
+    const capturedAtMs = Date.now();
+    recordFileProvenance(realProfileDir, storedName, {
+      clientId: params.clientId,
+      origin: params.origin,
+      managed: true,
+      capturedAt: new Date(capturedAtMs).toISOString(),
+      expiresAt: new Date(capturedAtMs + retentionMs).toISOString(),
+    });
     return {
-      filename: safeFilename, bytes, sha256: hash.digest("hex"),
+      filename: safeFilename,
+      bytes,
+      sha256: hash.digest("hex"),
       stagingRelativePath: path.relative(realStagingRoot, targetPath).replace(/\\/g, "/"),
     };
   } catch (err) {
     fs.rmSync(published ? targetPath : tempPath, { force: true });
     throw err;
+  } finally {
+    activePartPaths.delete(tempPath);
+    activeDiskReservations.delete(reservationToken);
   }
 }
 
 /**
- * List regular files inside `HANSONHUB_HOME/staging/<profileId>/` newest-first without
- * following symlinks outside the profile staging directory.
+ * Read-only listing of regular files inside `HANSONHUB_HOME/staging/<profileId>/` newest-first
+ * without following symlinks or deleting files on disk.
  */
 export function listProfileStagedFiles(
   homeDir: string,
   profileId: string,
   clientId?: string,
-  canReadOrigin?: (origin: string) => boolean
+  canReadOrigin?: (origin: string) => boolean,
 ): StagedFileEntry[] {
   const stagingRoot = path.resolve(getStagingRootDir(homeDir));
   const profileDir = path.resolve(getProfileStagingDir(profileId, homeDir));
@@ -346,15 +931,24 @@ export function listProfileStagedFiles(
     });
   }
 
-  const provenance = readProvenanceManifest(realProfileDir);
+  const manifestRes = readProvenanceManifestStrict(realProfileDir);
+  if (!manifestRes.ok) {
+    return [];
+  }
+  const provenance = manifestRes.entries;
   const entries: StagedFileEntry[] = [];
   for (const dirent of fs.readdirSync(realProfileDir, { withFileTypes: true })) {
     if (dirent.name === PROVENANCE_MANIFEST_FILENAME || dirent.name.startsWith(".capture-")) {
       continue;
     }
-    const meta = provenance[dirent.name];
-    // Fail closed for MCP clients: require explicit matching client ownership and active origin read authorization (HH-44).
+    const meta = Object.prototype.hasOwnProperty.call(provenance, dirent.name)
+      ? provenance[dirent.name]
+      : undefined;
+    // Fail closed for MCP clients: require explicit matching client ownership and active origin authorization (HH-44).
     if (clientId && meta?.clientId !== clientId) {
+      continue;
+    }
+    if (isProvenanceExpired(meta)) {
       continue;
     }
     if (canReadOrigin && (!meta?.origin || !canReadOrigin(meta.origin))) {
@@ -394,7 +988,7 @@ export function listProfileStagedFiles(
 
 /**
  * Read a bounded byte slice from a staged file strictly inside `HANSONHUB_HOME/staging/<profileId>/`
- * so MCP clients can stream captured downloads to external APIs without loading whole videos into memory.
+ * so MCP clients can inspect small staged files without loading whole videos into memory.
  */
 export function readProfileStagedFileChunk(params: {
   homeDir: string;
@@ -402,8 +996,10 @@ export function readProfileStagedFileChunk(params: {
   stagingPath: string;
   clientId?: string;
   canReadOrigin?: (origin: string) => boolean;
+  resolveMaxFileBytesForOrigin?: (origin: string) => number;
   offsetBytes?: number;
   maxBytes?: number;
+  maxFileBytes?: number;
 }): StagedFileChunk {
   const { homeDir, profileId, stagingPath, clientId, canReadOrigin } = params;
   const normalizedInput = stagingPath.trim().replace(/\\/g, "/");
@@ -412,7 +1008,11 @@ export function readProfileStagedFileChunk(params: {
     ? normalizedInput
     : `${profileId}/${normalizedInput}`;
 
-  const resolved = resolveStagedUploadFile(homeDir, candidateRelative, DEFAULT_MAX_STAGING_FILE_BYTES);
+  const resolved = resolveStagedUploadFile(
+    homeDir,
+    candidateRelative,
+    MAX_CONFIGURABLE_STAGING_FILE_BYTES,
+  );
   const expectedPrefix = `${profileId}/`;
   if (!resolved.stagingRelativePath.startsWith(expectedPrefix)) {
     throw new HansonError(
@@ -422,14 +1022,26 @@ export function readProfileStagedFileChunk(params: {
     );
   }
   const baseName = path.basename(resolved.stagingRelativePath);
-  if (baseName === PROVENANCE_MANIFEST_FILENAME) {
-    throw new HansonError("FORBIDDEN", "Internal staging metadata cannot be read directly", {
-      reasonCode: "STAGING_PATH_ESCAPE",
-    });
+  let effectiveMaxFileBytes = params.maxFileBytes ?? MAX_CONFIGURABLE_STAGING_FILE_BYTES;
+  const manifestRes = readProvenanceManifestStrict(path.dirname(resolved.absolutePath));
+  if (!manifestRes.ok) {
+    throw new HansonError(
+      "FORBIDDEN",
+      "Staged file provenance metadata is unreadable",
+      { reasonCode: "STAGING_PROVENANCE_INVALID" },
+    );
   }
-  if (clientId || canReadOrigin) {
-    const provenance = readProvenanceManifest(path.dirname(resolved.absolutePath));
-    const meta = provenance[baseName];
+  const meta = Object.prototype.hasOwnProperty.call(manifestRes.entries, baseName)
+    ? manifestRes.entries[baseName]
+    : undefined;
+  if (isProvenanceExpired(meta)) {
+    throw new HansonError(
+      "FORBIDDEN",
+      "Captured staged file has expired and is no longer available",
+      { reasonCode: "STAGING_FILE_EXPIRED" },
+    );
+  }
+  if (clientId || canReadOrigin || params.resolveMaxFileBytesForOrigin) {
     if (clientId && meta?.clientId !== clientId) {
       throw new HansonError(
         "FORBIDDEN",
@@ -444,6 +1056,19 @@ export function readProfileStagedFileChunk(params: {
         { reasonCode: "STAGING_ORIGIN_DENIED" }
       );
     }
+    // Use the capture origin's resolved allowance directly so site-specific larger allowances
+    // can legitimately override smaller profile defaults (per Global -> Device -> Profile -> Site inheritance).
+    if (meta?.origin && params.resolveMaxFileBytesForOrigin) {
+      effectiveMaxFileBytes = params.resolveMaxFileBytesForOrigin(meta.origin);
+    }
+  }
+
+  if (resolved.bytes > effectiveMaxFileBytes) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      "Staged file exceeds maximum allowed file size for this scope",
+      { reasonCode: "STAGING_FILE_TOO_LARGE", bytes: resolved.bytes, maxBytes: effectiveMaxFileBytes },
+    );
   }
 
   const totalBytes = resolved.bytes;

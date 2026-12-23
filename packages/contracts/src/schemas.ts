@@ -692,7 +692,7 @@ export const InteractToolInputShape = {
   dialogAction: z.enum(["accept", "dismiss"]).optional(),
   stagingPath: z.string().trim().min(1).max(512).optional(),
   stagingPaths: z.array(z.string().trim().min(1).max(512)).min(1).max(20).optional(),
-  maxBytes: z.number().int().min(1).max(100 * 1024 * 1024).optional(),
+  maxBytes: z.number().int().min(1).max(4 * 1024 * 1024 * 1024).optional(),
   popupIndex: z.number().int().min(0).max(16).optional(),
   direction: z.enum(["down", "up", "top", "bottom"]).optional(),
   deltaY: z.number().int().min(-20_000).max(20_000).optional(),

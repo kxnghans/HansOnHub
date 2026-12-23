@@ -107,7 +107,74 @@ export function activeChallengeSteps(
   ];
 }
 
-export function frictionSteps(code: string): string[] | undefined {
+export function fileTransferSteps(params: {
+  stage: "page_cue" | "capture_started" | "capture_completed" | "upload_completed";
+  destinationsConfigured: boolean;
+  supportsTakeover: boolean;
+  delivery?: { provider: string; verified: "local" | "remote" };
+}): string[] {
+  const fallback = params.destinationsConfigured
+    ? "If browser upload is unsupported or fails, retry capture_download with an operator-approved destination or hand off via Take Over last."
+    : params.supportsTakeover
+      ? "If browser upload is unsupported or fails, hand off to the operator via Take Over last."
+      : "If browser upload is unsupported or fails, ask the operator to complete the transfer locally.";
+
+  switch (params.stage) {
+    case "page_cue":
+      return [
+        "Keep large files on the node: use interact(type: 'capture_download', async: true), poll read_staged_file(downloadId) until completed, and upload via interact(type: 'upload_file', stagingPath) — never pull large binaries in base64 chunks.",
+        "After uploading, verify the destination page shows the uploaded file and expected size before reporting success.",
+        fallback,
+      ];
+    case "capture_started":
+      return [
+        "Poll read_staged_file(profileId, downloadId) until status is 'completed' (progress bytesTransferred updates while streaming on node disk).",
+        "When completed without a configured destination, pass downloadReceipt.stagingRelativePath to interact(type: 'upload_file') on the approved destination site — do not read large binaries in base64 chunks.",
+      ];
+    case "capture_completed":
+      if (params.delivery?.verified === "remote") {
+        return [
+          `Verified remote delivery to ${params.delivery.provider} completed with checksum match. No additional browser upload is needed.`,
+        ];
+      }
+      if (params.delivery?.verified === "local") {
+        return [
+          `Verified local handoff to synced ${params.delivery.provider} folder completed with checksum match. Report this as a local handoff (remote cloud sync completes asynchronously via the host's sync app); no additional browser upload is needed.`,
+        ];
+      }
+      return [
+        "Pass downloadReceipt.stagingRelativePath directly to interact(type: 'upload_file') on the approved destination site rather than streaming bytes over MCP.",
+        "Verify the destination confirms the full uploaded size before reporting success.",
+        fallback,
+      ];
+    case "upload_completed":
+      return [
+        "Call read_page (or interact(type: 'wait')) to verify the destination site shows upload completion and the expected file size before reporting success.",
+      ];
+  }
+}
+
+export function frictionSteps(code: string, reasonCode?: string | null): string[] | undefined {
+  if (reasonCode === "DELIVERY_UNCONFIRMED") {
+    return [
+      "Destination delivery outcome is unconfirmed. Do not retry automatically; inspect the destination first to avoid duplicate files.",
+    ];
+  }
+  if (reasonCode === "DOWNLOAD_TOO_LARGE" || reasonCode === "STAGING_FILE_TOO_LARGE") {
+    return [
+      "The file exceeds this profile's configured local staging limit. Ask the operator to raise the node's local staging allowance or complete the transfer via Take Over.",
+    ];
+  }
+  if (reasonCode === "INSUFFICIENT_DISK_SPACE") {
+    return [
+      "Free disk space on the node is below the configured staging reserve. Free disk space on the host before retrying.",
+    ];
+  }
+  if (reasonCode === "DOWNLOAD_STALLED" || reasonCode === "DOWNLOAD_TIMEOUT") {
+    return [
+      "The download stalled or timed out on the node. Inspect the source page with read_page to confirm the session is still authenticated before retrying once with async: true.",
+    ];
+  }
   switch (code) {
     case "HUMAN_ACTIVE":
       return [

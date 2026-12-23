@@ -4,7 +4,9 @@ import type { RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import { hasConfiguredDestination } from "../browser/delivery";
 import { downloadStatus } from "../browser/download-jobs";
+import { hasAnyEffectiveFileAccess, resolveEffectiveFilePolicy } from "../browser/file-policy";
 import { summarizeNodeHealth } from "./node-health";
 import { elicitPolicyDecision } from "./policy-elicitation";
 import { resolveControls } from "../contracts/controls";
@@ -20,6 +22,7 @@ import {
   agentAuthResponse,
   activeChallengeSteps,
   authReadSteps,
+  fileTransferSteps,
   frictionSteps,
   verifiedVaultProviders,
 } from "./mcp-recovery-guidance";
@@ -194,7 +197,7 @@ function handleToolError(params: {
     });
 
     const isError = err.code !== "APPROVAL_REQUIRED";
-    const nextSteps = frictionSteps(err.code);
+    const nextSteps = frictionSteps(err.code, detailReasonCode);
     const approvalExtras =
       err.code === "APPROVAL_REQUIRED"
         ? {
@@ -462,8 +465,32 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
   const advanced = () => store.getClient(clientId)?.revokedAt===null && store.controls?.read().controls.advanced.includes(clientId) === true;
   const disabled = (feature:string) => new HansonError("FEATURE_DISABLED",feature+" is disabled.",
     {portalUrl:portalUrl("controls",clientId)});
+  const resolveEffectiveFileTransfer = (profile: { id: string; isProtected?: boolean; stagingEnabled?: boolean }, origin?: string) => {
+    const resolved = resolveEffectiveFilePolicy({
+      store,
+      profileId: profile.id,
+      clientId,
+      ...(origin ? { origin } : {}),
+    });
+    const enabled = origin
+      ? resolved.enabled
+      : resolved.enabled || hasAnyEffectiveFileAccess({ store, policy, profileId: profile.id, clientId });
+    const destinationsConfigured = Boolean(
+      homeDir && hasConfiguredDestination(homeDir, profile.id, clientId, origin),
+    );
+    return {
+      enabled,
+      maxFileBytes: resolved.maxFileBytes,
+      retentionMs: resolved.retentionMs,
+      asyncCaptureRecommended: true as const,
+      chunkReadMaxBytes: MAX_STAGED_CHUNK_BYTES,
+      destinationsConfigured,
+      localOnly: true as const,
+    };
+  };
+
   const hasFiles = () => store.listProfiles().some(p=>{
-    if (!p.stagingEnabled) return false;
+    if (!hasAnyEffectiveFileAccess({ store, policy, profileId: p.id, clientId })) return false;
     try { assertProfileVisible(p.id,true); return true; } catch { return false; }
   });
 
@@ -514,6 +541,14 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           isProtected: boolean;
           browseMode: string;
           stagingEnabled: boolean;
+          fileTransfer: {
+            enabled: boolean;
+            maxFileBytes: number;
+            asyncCaptureRecommended: true;
+            chunkReadMaxBytes: number;
+            destinationsConfigured: boolean;
+            localOnly: true;
+          };
           allowedOrigins: Array<{ origin: string; readAllowed: boolean; interactMode: string }>;
         }> = [];
 
@@ -546,6 +581,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
               ]
             : explicitOrigins;
 
+          const fileTransferInfo = resolveEffectiveFileTransfer(profile);
           profiles.push({
             profileId: profile.id,
             name: profile.name,
@@ -554,7 +590,15 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
             autoLaunch: profile.autoLaunch === true,
             isProtected: profile.isProtected === true,
             browseMode: profile.browseMode ?? "locked",
-            stagingEnabled: profile.stagingEnabled === true,
+            stagingEnabled: fileTransferInfo.enabled,
+            fileTransfer: {
+              enabled: fileTransferInfo.enabled,
+              maxFileBytes: fileTransferInfo.maxFileBytes,
+              asyncCaptureRecommended: fileTransferInfo.asyncCaptureRecommended,
+              chunkReadMaxBytes: fileTransferInfo.chunkReadMaxBytes,
+              destinationsConfigured: fileTransferInfo.destinationsConfigured,
+              localOnly: fileTransferInfo.localOnly,
+            },
             allowedOrigins,
           });
         }
@@ -799,11 +843,55 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
             ? "PAGE_" + result.classification.toUpperCase() : "OK",
         });
 
+        const readProfile = store.getProfile(args.profileId);
+        const authGuidance = authReadGuidance(
+          args.profileId,
+          result.origin,
+          result.authStatus,
+          result.activeChallenge,
+          result.challengeDetected === true,
+        );
+        const hasFileActionCue = Boolean(
+          result.refs?.some((r) =>
+            /\b(?:file upload|upload file|upload|attach|download|export|import|choose file|select file|add file)\b/i.test(
+              r.name,
+            ),
+          ) ||
+            /\b(?:drop files|upload files?|file upload|google drive|google photos|dropbox|onedrive|icloud drive)\b/i.test(
+              `${result.title ?? ""} ${(result.text ?? "").slice(0, 1024)}`,
+            ),
+        );
+        const fileTransfer = readProfile
+          ? resolveEffectiveFileTransfer(readProfile, result.origin)
+          : null;
+        const fileReadGuidance =
+          fileTransfer?.enabled && hasFileActionCue
+            ? {
+                fileHint: {
+                  enabled: true as const,
+                  maxFileBytes: fileTransfer.maxFileBytes,
+                  asyncCaptureRecommended: true as const,
+                  destinationsConfigured: fileTransfer.destinationsConfigured,
+                  localOnly: true as const,
+                },
+                ...(!("recommended_next_steps" in authGuidance)
+                  ? {
+                      recommended_next_steps: fileTransferSteps({
+                        stage: "page_cue",
+                        destinationsConfigured: fileTransfer.destinationsConfigured,
+                        supportsTakeover: nodeCapabilities(true).supportsTakeover,
+                      }),
+                    }
+                  : {}),
+              }
+            : {};
+
         return jsonTextResult({
           ...result,
           ...await diagnostics(args.profileId,result.authStatus,result.blockedResourceTypes,result.challengeDetected === true),
-          ...authReadGuidance(args.profileId, result.origin, result.authStatus, result.activeChallenge, result.challengeDetected === true),
-          takeoverUrl: observedTakeoverUrl(store.getProfile(args.profileId)?.id ?? args.profileId, result.takeoverHandoffId),
+          ...authGuidance,
+          ...fileReadGuidance,
+          takeoverUrl: observedTakeoverUrl(readProfile?.id ?? args.profileId, result.takeoverHandoffId),
           ...(result.classification === "blocked_companion" ? {
             retry: false,
             hint: "Page content did not load. Ask the operator to review blocked background resources in Policies before signing in or retrying.",
@@ -912,8 +1000,8 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         assertProfileVisible(args.profileId, false);
 
         if (normalizedType === "upload_file" || normalizedType === "capture_download") {
-          const {profile}=assertProfileVisible(args.profileId,true);
-          if (!profile.stagingEnabled) throw disabled("File staging");
+          const { profile } = assertProfileVisible(args.profileId, true);
+          if (!resolveEffectiveFileTransfer(profile).enabled) throw disabled("File staging");
         }
         if (args.ref && (args.selector || ["wait","scroll","dialog"].includes(normalizedType))) {
           throw new HansonError("VALIDATION_ERROR","Use a ref instead of a selector for a targeted action.");
@@ -986,7 +1074,156 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
                 takeoverUrl: observedTakeoverUrl(args.profileId, result.takeoverHandoffId),
               }
             : {};
-          return jsonTextResult({ ...result, ...challengeGuidance }, false);
+          const interactProfile = store.getProfile(args.profileId);
+          const fileInteractGuidance =
+            !result.activeChallenge &&
+            interactProfile &&
+            (action.type === "capture_download" || action.type === "upload_file")
+              ? (() => {
+                  const ft = resolveEffectiveFileTransfer(interactProfile, result.origin);
+                  const stage =
+                    action.type === "upload_file"
+                      ? ("upload_completed" as const)
+                      : result.downloadId
+                        ? ("capture_started" as const)
+                        : ("capture_completed" as const);
+                  return {
+                    fileHint: {
+                      enabled: ft.enabled,
+                      maxFileBytes: ft.maxFileBytes,
+                      asyncCaptureRecommended: true as const,
+                      destinationsConfigured: ft.destinationsConfigured,
+                      localOnly: true as const,
+                    },
+                    recommended_next_steps: fileTransferSteps({
+                      stage,
+                      destinationsConfigured: ft.destinationsConfigured,
+                      supportsTakeover: nodeCapabilities(true).supportsTakeover,
+                      delivery: result.downloadReceipt?.delivery,
+                    }),
+                  };
+                })()
+              : {};
+          const finalPayload: Record<string, unknown> = {
+            ...result,
+            ...challengeGuidance,
+            ...fileInteractGuidance,
+          };
+          if (action.type === "capture_download" || action.type === "upload_file") {
+            // Guarantee the FULL serialized MCP CallToolResult envelope (including JSON-escaped inner text
+            // and heavily escaped fields like dialogReceipt/approvalId/filename) ALWAYS stays <= 4096 bytes.
+            const MAX_COMPACT_MCP_FILE_PAYLOAD_BYTES = 4096;
+            const serializedEnvelopeLen = (obj: Record<string, unknown>) =>
+              Buffer.byteLength(JSON.stringify(jsonTextResult(obj, false)), "utf8");
+            if (serializedEnvelopeLen(finalPayload) > MAX_COMPACT_MCP_FILE_PAYLOAD_BYTES) {
+              if (typeof finalPayload.url === "string" && finalPayload.url.length > 256) {
+                finalPayload.url = `${finalPayload.url.slice(0, 253)}...`;
+              }
+              if ("openPopups" in finalPayload && serializedEnvelopeLen(finalPayload) > MAX_COMPACT_MCP_FILE_PAYLOAD_BYTES) {
+                delete finalPayload.openPopups;
+              }
+              const origUr = finalPayload.uploadReceipt as
+                | {
+                    files?: Array<{ stagingRelativePath: string; bytes: number }>;
+                    totalFiles?: number;
+                    totalBytes?: number;
+                    truncated?: boolean;
+                    method?: "input_files" | "file_chooser";
+                  }
+                | undefined;
+              if (origUr && Array.isArray(origUr.files)) {
+                const ur = {
+                  ...origUr,
+                  files: [...origUr.files],
+                  totalFiles: origUr.totalFiles ?? origUr.files.length,
+                  totalBytes:
+                    origUr.totalBytes ?? origUr.files.reduce((sum, item) => sum + item.bytes, 0),
+                };
+                finalPayload.uploadReceipt = ur;
+                while (ur.files.length > 0 && serializedEnvelopeLen(finalPayload) > MAX_COMPACT_MCP_FILE_PAYLOAD_BYTES) {
+                  ur.files.pop();
+                  ur.truncated = true;
+                }
+              }
+              if (
+                Array.isArray(finalPayload.recommended_next_steps) &&
+                serializedEnvelopeLen(finalPayload) > MAX_COMPACT_MCP_FILE_PAYLOAD_BYTES
+              ) {
+                finalPayload.recommended_next_steps = (
+                  finalPayload.recommended_next_steps as unknown[]
+                ).slice(0, 2);
+              }
+              if (
+                "recommended_next_steps" in finalPayload &&
+                serializedEnvelopeLen(finalPayload) > MAX_COMPACT_MCP_FILE_PAYLOAD_BYTES
+              ) {
+                delete finalPayload.recommended_next_steps;
+              }
+              if (
+                "fileHint" in finalPayload &&
+                serializedEnvelopeLen(finalPayload) > MAX_COMPACT_MCP_FILE_PAYLOAD_BYTES
+              ) {
+                delete finalPayload.fileHint;
+              }
+              if (
+                "dialogReceipt" in finalPayload &&
+                serializedEnvelopeLen(finalPayload) > MAX_COMPACT_MCP_FILE_PAYLOAD_BYTES
+              ) {
+                delete finalPayload.dialogReceipt;
+              }
+              if (
+                typeof finalPayload.message === "string" &&
+                finalPayload.message.length > 160 &&
+                serializedEnvelopeLen(finalPayload) > MAX_COMPACT_MCP_FILE_PAYLOAD_BYTES
+              ) {
+                finalPayload.message = `${finalPayload.message.slice(0, 157)}...`;
+              }
+              // Hard final fallback: mathematically guarantees <= 4096 bytes even under adversarial escaping.
+              if (serializedEnvelopeLen(finalPayload) > MAX_COMPACT_MCP_FILE_PAYLOAD_BYTES) {
+                const minimal: Record<string, unknown> = {
+                  executed: Boolean(finalPayload.executed),
+                  status: finalPayload.status ?? "executed",
+                  origin: typeof finalPayload.origin === "string" ? finalPayload.origin.slice(0, 256) : "",
+                  reasonCode: typeof finalPayload.reasonCode === "string" ? finalPayload.reasonCode.slice(0, 64) : "ALLOWED",
+                  message: "File transfer completed (compact receipt).",
+                  truncated: true,
+                  ...(typeof finalPayload.downloadId === "string" ? { downloadId: finalPayload.downloadId } : {}),
+                  ...(result.uploadReceipt
+                    ? {
+                        uploadReceipt: {
+                          files: [],
+                          totalFiles: result.uploadReceipt.totalFiles ?? result.uploadReceipt.files.length,
+                          totalBytes: result.uploadReceipt.totalBytes,
+                          truncated: true,
+                          method: result.uploadReceipt.method,
+                        },
+                      }
+                    : {}),
+                  ...(result.downloadReceipt
+                    ? {
+                        downloadReceipt: {
+                          filename: result.downloadReceipt.filename.slice(0, 64),
+                          bytes: result.downloadReceipt.bytes,
+                          sha256: result.downloadReceipt.sha256,
+                          stagingRelativePath: result.downloadReceipt.stagingRelativePath.slice(0, 128),
+                          ...(result.downloadReceipt.delivery
+                            ? {
+                                delivery: {
+                                  provider: result.downloadReceipt.delivery.provider,
+                                  name: result.downloadReceipt.delivery.name.slice(0, 64),
+                                  verified: result.downloadReceipt.delivery.verified,
+                                },
+                              }
+                            : {}),
+                        },
+                      }
+                    : {}),
+                };
+                return jsonTextResult(minimal, false);
+              }
+            }
+          }
+          return jsonTextResult(finalPayload, false);
         }
 
         if (result.status === "approval_required") {
@@ -1347,11 +1584,13 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     {
       title: "Read Staged File",
       description:
-        "Poll downloadId, list files in a profile's sandboxed staging directory or read a bounded base64 byte chunk (up to 160 KiB raw per call, relay-safe) when stagingEnabled is true.",
+        "Poll downloadId, list newest-first files in a profile's sandboxed staging directory (optional limit/offset), or read a bounded base64 chunk (up to 160 KiB raw per call). Large files up to the profile's maxFileBytes (default 1 GiB) stay on node disk — pass stagingPath directly to interact(type='upload_file') instead of reading byte chunks.",
       inputSchema: {
         profileId: SafeIdentifierSchema,
         downloadId: z.uuid().optional(),
         stagingPath: z.string().trim().min(1).max(512).optional(),
+        limit: z.number().int().min(1).max(100).optional(),
+        offset: z.number().int().min(0).optional(),
         offsetBytes: z.number().int().min(0).optional(),
         maxBytes: z.number().int().min(1).max(MAX_STAGED_CHUNK_BYTES).optional(),
       },
@@ -1366,22 +1605,46 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
             `Profile "${profile.id}" is paused for operator sign-in. Resume from the Control Portal or run \`hansonhub profile resume ${profile.id}\`.`,
           );
         }
-        if (!profile.stagingEnabled) throw disabled("File staging");
+        const ft = resolveEffectiveFileTransfer(profile);
+        if (!ft.enabled) throw disabled("File staging");
         if (!homeDir) {
           throw new HansonError("INTERNAL_ERROR", "Staging home directory is not configured");
         }
 
-        const canReadOrigin = (origin: string): boolean =>
-          policy.evaluateNavigation(clientId, profile.id, origin).allowed;
+        // Enforce BOTH live navigation read policy AND live origin-scoped Files permission on every
+        // download poll, list, and chunk read (revoking site-level Files immediately revokes access).
+        const canAccessStagedOrigin = (origin: string): boolean =>
+          policy.evaluateNavigation(clientId, profile.id, origin).allowed &&
+          resolveEffectiveFilePolicy({ store, profileId: profile.id, clientId, origin }).enabled;
 
         if (args.downloadId) {
+          const dl = downloadStatus(
+            args.downloadId,
+            { homeDir, profileId: profile.id, clientId },
+            canAccessStagedOrigin,
+          );
+          const nextSteps =
+            dl.status === "completed"
+              ? fileTransferSteps({
+                  stage: "capture_completed",
+                  destinationsConfigured: ft.destinationsConfigured,
+                  supportsTakeover: nodeCapabilities(true).supportsTakeover,
+                  delivery: dl.downloadReceipt.delivery,
+                })
+              : dl.status === "failed"
+                ? frictionSteps("VALIDATION_ERROR", dl.reasonCode)
+                : undefined;
           return jsonTextResult({
             downloadId: args.downloadId,
-            ...downloadStatus(args.downloadId, { homeDir, profileId: profile.id, clientId }, canReadOrigin),
+            ...dl,
+            ...(nextSteps ? { recommended_next_steps: nextSteps } : {}),
           });
         }
         if (!args.stagingPath) {
-          const files = listProfileStagedFiles(homeDir, profile.id, clientId, canReadOrigin);
+          const allFiles = listProfileStagedFiles(homeDir, profile.id, clientId, canAccessStagedOrigin);
+          const listOffset = Math.max(0, Math.floor(args.offset ?? 0));
+          const listLimit = Math.max(1, Math.min(100, Math.floor(args.limit ?? 20)));
+          const files = allFiles.slice(listOffset, listOffset + listLimit);
           store.appendAudit({
             clientId,
             profileId: profile.id,
@@ -1390,7 +1653,22 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
             decision: "allow",
             reasonCode: "OK",
           });
-          return jsonTextResult({ profileId: profile.id, files });
+          return jsonTextResult({
+            profileId: profile.id,
+            files,
+            totalFiles: allFiles.length,
+            offset: listOffset,
+            limit: listLimit,
+            hasMore: listOffset + files.length < allFiles.length,
+            fileTransfer: {
+              enabled: true as const,
+              maxFileBytes: ft.maxFileBytes,
+              asyncCaptureRecommended: true as const,
+              chunkReadMaxBytes: ft.chunkReadMaxBytes,
+              destinationsConfigured: ft.destinationsConfigured,
+              localOnly: true as const,
+            },
+          });
         }
 
         const chunk = readProfileStagedFileChunk({
@@ -1398,9 +1676,12 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           profileId: profile.id,
           stagingPath: args.stagingPath,
           clientId,
-          canReadOrigin,
+          canReadOrigin: canAccessStagedOrigin,
+          resolveMaxFileBytesForOrigin: (origin) =>
+            resolveEffectiveFilePolicy({ store, profileId: profile.id, clientId, origin }).maxFileBytes,
           offsetBytes: args.offsetBytes,
           maxBytes: args.maxBytes,
+          maxFileBytes: ft.maxFileBytes,
         });
 
         store.appendAudit({

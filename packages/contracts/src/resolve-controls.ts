@@ -105,6 +105,11 @@ export interface ResolvedControls extends PermissionControlSet {
   awake: KeepAwakeMode;
   stagingEnabled: boolean;
   groupSubdomains: boolean;
+
+  // Advanced local file staging allowances (never alter permissionsPreset)
+  maxStagingFileBytes: number;
+  stagingDiskReserveBytes: number;
+  stagingRetentionMs: number;
 }
 
 export interface ControlScopeTarget {
@@ -143,6 +148,11 @@ export const defaults: ResolvedControls = {
   awake: "running",
   stagingEnabled: false,
   groupSubdomains: false,
+
+  // Advanced local file staging allowances (1 GiB default per-file cap, 2 GiB free-disk reserve, 24h TTL)
+  maxStagingFileBytes: 1024 * 1024 * 1024,
+  stagingDiskReserveBytes: 2 * 1024 * 1024 * 1024,
+  stagingRetentionMs: 24 * 60 * 60 * 1000,
 };
 
 function normalizeKeepAwake(value: unknown): KeepAwakeMode | undefined {
@@ -367,6 +377,16 @@ function applyScopeLayer(
   if (nextFiles !== undefined) {
     acc.files = nextFiles;
     acc.stagingEnabled = nextFiles;
+  }
+
+  if (layer.maxStagingFileBytes !== undefined) {
+    acc.maxStagingFileBytes = layer.maxStagingFileBytes;
+  }
+  if (layer.stagingDiskReserveBytes !== undefined) {
+    acc.stagingDiskReserveBytes = layer.stagingDiskReserveBytes;
+  }
+  if (layer.stagingRetentionMs !== undefined) {
+    acc.stagingRetentionMs = layer.stagingRetentionMs;
   }
 
   const nextSubmitAndDelete =

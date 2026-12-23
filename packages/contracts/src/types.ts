@@ -354,6 +354,12 @@ export interface UploadReceipt {
     stagingRelativePath: string;
     bytes: number;
   }>;
+  /** Total number of files bound to the upload target (may exceed `files.length` when bounded). */
+  totalFiles?: number;
+  /** Combined byte count across all uploaded files. */
+  totalBytes?: number;
+  /** True when receipt file entries or paths were truncated to stay within the compact MCP payload ceiling. */
+  truncated?: boolean;
   method: "input_files" | "file_chooser";
 }
 

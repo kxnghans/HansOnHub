@@ -17,6 +17,7 @@ import {
 import { signInGoogle } from "./google-login";
 import { ChallengeE2eeBox } from "../crypto/challenge-e2ee";
 import { cancelDownloads } from "./download-jobs";
+import { resolveEffectiveFilePolicy } from "./file-policy";
 import { detectPageAuthStatus } from "./page-ops";
 import path from "node:path";
 import {
@@ -143,7 +144,12 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     this.policy = options.policy;
     this.store = options.store;
     this.store?.controls?.subscribe(()=>cancelDownloads(owner=>owner.homeDir===this.homeDir &&
-      (!this.store?.getProfile(owner.profileId)?.stagingEnabled ||
+      (!resolveEffectiveFilePolicy({
+        store: this.store,
+        profileId: owner.profileId,
+        clientId: owner.clientId,
+        origin: owner.origin,
+      }).enabled ||
         this.store?.getClient(owner.clientId)?.revokedAt!==null ||
         this.store?.getPaused()===true ||
         this.store?.recovery?.state(owner.profileId).paused===true ||

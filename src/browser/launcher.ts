@@ -1231,10 +1231,13 @@ export class ProfileBrowserLauncher {
       options?.isExternal === true ||
       state.pid === 0 ||
       state.executablePath.startsWith("external-cdp");
-    // Pass `noDefaults: true` when attaching to an external everyday browser so Playwright
-    // never overrides the user's personal Downloads folder, focus emulation, or media settings.
-    const browser = await chromium.connectOverCDP(state.wsEndpoint, {
+    // Verify loopback strictly before connecting and pass `isLocal: true` so Playwright
+    // hands local staging paths directly to CDP DOM.setFileInputFiles (no ~50 MB protocol buffer cap).
+    // Pass `noDefaults: true` on external everyday browsers so Playwright never alters user Downloads/focus/media.
+    const verifiedWsEndpoint = parseLoopbackCdpUrl(state.wsEndpoint);
+    const browser = await chromium.connectOverCDP(verifiedWsEndpoint, {
       timeout: 5_000,
+      isLocal: true,
       ...(isExternal ? { noDefaults: true } : {}),
     });
     if (
