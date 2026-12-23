@@ -58,6 +58,14 @@ export const takeoverOptionsSchema = z.object({
   origin: z.string().optional(),
   remote: z.boolean().optional(),
   force: z.boolean().optional(),
+  viewport: z
+    .object({
+      width: z.number().int().min(320).max(1920),
+      height: z.number().int().min(400).max(1600),
+      deviceScaleFactor: z.number().finite().min(1).max(3).optional(),
+      isMobile: z.boolean().optional(),
+    })
+    .optional(),
 });
 
 /**

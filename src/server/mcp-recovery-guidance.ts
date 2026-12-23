@@ -113,13 +113,22 @@ export function authOutcomeGuidance(
       : [takeover] };
   }
   if (options.length && (outcome.status === "blocked" || outcome.status === "passkey_required")) {
+    const hasPasswordPath = options.some(
+      (opt) => opt === "try_another_way" || opt === "try_signing_in_another_way" || opt === "use_password",
+    );
     return {
       available_auth_options: options,
-      recommended_next_steps: [
-        "Use read_page to confirm the available choices. Ask the operator to choose an alternative; never request verification codes in chat.",
-        "For a user-approved password option, follow the normal interact and sign_in policies.",
-        takeover,
-      ],
+      recommended_next_steps: hasPasswordPath
+        ? [
+            "Agents cannot complete OS/device passkeys directly. Use read_page and interact to choose 'Try another way' -> 'Use password', then call sign_in so the bound vault password and any 2FA flow run automatically.",
+            "If no password option is available or the operator prefers another method, ask them to choose or finish via takeover_url; never request codes in chat.",
+            takeover,
+          ]
+        : [
+            "Use read_page to confirm the available choices. Ask the operator to choose an alternative; never request verification codes in chat.",
+            "For a user-approved password option, follow the normal interact and sign_in policies.",
+            takeover,
+          ],
     };
   }
   if (outcome.status === "blocked" && outcome.headless_rejected) {

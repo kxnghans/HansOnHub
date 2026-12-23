@@ -1644,6 +1644,7 @@ export async function runCliCommand(
         }
         case "bind": {
           const assertEligible = () => {
+            if (parsed.profileId === "*") return;
             const dbPath = getDbPath(homeDir);
             if (!fs.existsSync(dbPath)) {
               throw new HansonError("PROFILE_NOT_FOUND", `Profile "${parsed.profileId}" not found. Run hansonhub init --auto first.`);

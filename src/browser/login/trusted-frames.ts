@@ -9,7 +9,10 @@ export const GENERIC_2FA_TEXT_SOURCE =
   "two[\\s-]?factor\\s+authentication|enter\\s+(?:the\\s+)?verification\\s+code|trust\\s+this\\s+browser";
 
 export const PASSWORD_FALLBACK_BUTTON_TEXT_SOURCE =
-  "continue\\s+with\\s+password|sign\\s+in\\s+with\\s+password";
+  "continue\\s+with\\s+password|sign\\s+in\\s+with\\s+password|use\\s+(?:your\\s+)?password(?:\\s+instead)?|enter\\s+(?:your\\s+)?password|password\\s+instead";
+
+export const TRY_ANOTHER_WAY_BUTTON_TEXT_SOURCE =
+  "try\\s+signing\\s+in\\s+another\\s+way|try\\s+another\\s+way|other\\s+ways\\s+to\\s+sign\\s+in";
 
 export const OTP_INPUT_SELECTOR =
   'input[autocomplete~="one-time-code" i],input[name*="otp" i],input[name*="totp" i],input[inputmode="numeric"][maxlength="6"],input[inputmode="numeric"][maxlength="8"],input[name*="code" i][maxlength="6"],input[aria-label*="verification code" i],input[aria-label*="security code" i],input.form-security-code-input,input[aria-label*="Digit" i]';

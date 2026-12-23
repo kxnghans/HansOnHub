@@ -547,7 +547,11 @@ export class DaemonServer implements IDaemonServer {
                 return await this.lifecycleGate.runForProfile(profileId, async () => {
                   const confirm = input.data.confirm === true;
                   const origin = validateTakeoverOrigin(this.store, profileId, input.data.origin, "takeover");
-                  await this.browser.takeOver!(profileId, confirm, origin, { remote: true, handoffId: input.data.handoffId });
+                  await this.browser.takeOver!(profileId, confirm, origin, {
+                    remote: true,
+                    handoffId: input.data.handoffId,
+                    ...(input.data.viewport ? { viewport: input.data.viewport } : {}),
+                  });
                   const snapshot = await this.browser.getTakeoverFrame?.(profileId);
                   this.store.appendAudit({ profileId, origin, action: "relay.profile.takeover", decision: "allow", reasonCode: "OK" });
                   return { status: 200, ok: true, data: { profileId, paused: true, origin: this.store.recovery?.state(profileId).origin ?? origin, pending: this.store.recovery?.state(profileId).pending ?? null, frame: snapshot ?? null } };
@@ -629,6 +633,7 @@ export class DaemonServer implements IDaemonServer {
         accessToken: this.cloudSyncCredentials.accessToken,
         store: this.store,
         browser: this.browser,
+        homeDir: this.homeDir,
         daemonVersion: this.version,
         intervalMs: this.cloudSyncIntervalMs,
         fetchImpl: this.cloudFetchImpl,

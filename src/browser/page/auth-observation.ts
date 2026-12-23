@@ -96,7 +96,10 @@ export async function observePageAuth(
         })
       : [];
   const hasExplicitCaptchaFrame = frameUrls.some((u) =>
-    /(?:^https?:\/\/[^/]*(?:hcaptcha\.com|recaptcha\.net|arkoselabs\.com)|google\.com\/recaptcha\/)/i.test(u),
+    /^https?:\/\/[^/]*(?:hcaptcha\.com|arkoselabs\.com)\b/i.test(u),
+  );
+  const hasPassiveRecaptchaFrame = frameUrls.some((u) =>
+    /(?:^https?:\/\/[^/]*recaptcha\.net\b|google\.com\/recaptcha\/)/i.test(u),
   );
   const hasTurnstileFrame = frameUrls.some((u) =>
     /^https?:\/\/[^/]*challenges\.cloudflare\.com\b/i.test(u),
@@ -255,9 +258,12 @@ export async function observePageAuth(
           trimmedText.length < 2500 &&
           (hasFederatedLogin || (hasVisibleIdentifierInput && hasSignInSubmitCta));
 
+        const hasUsableLoginInput = hasVisiblePassword || hasVisibleIdentifierInput || hasFederatedLogin;
+
         return {
           hasErrorPanel,
           hasVisiblePassword,
+          hasVisibleIdentifierInput,
           hasVisibleLoginForm: loginForms.some(isVisibleEl),
           hasLoginPassword: loginForms.some((form) =>
             passwordInputs.some((input) => form.contains(input) && isVisibleEl(input))
@@ -265,10 +271,10 @@ export async function observePageAuth(
           hasDedicatedSignInForm,
           hasVisibleChallenge:
             hasVisibleOtp ||
-            hasVisibleQr ||
+            (hasVisibleQr && !hasUsableLoginInput) ||
             hasVisiblePush ||
             hasAntiBotInterstitialText ||
-            (hasVisibleAntiBotWidget && !(hasVisiblePassword || hasFederatedLogin)),
+            (hasVisibleAntiBotWidget && !hasUsableLoginInput),
           hasFederatedLogin,
           hasHeaderLoginCta,
           trimmedText: trimmedText.slice(0, 120),
@@ -290,8 +296,10 @@ export async function observePageAuth(
       // Detect anti-bot / OTP / QR / push challenges even when the response returned HTTP 403
       // (e.g. Cloudflare Turnstile interstitial / "Just a moment..." / "Browser not supported" / hCaptcha).
       // Ignore passive background Turnstile frames when a real login form is already rendered and usable.
+      const hasUsableLoginForm =
+        signals.hasVisiblePassword || signals.hasVisibleIdentifierInput || signals.hasFederatedLogin;
       const hasBlockingTurnstile =
-        hasTurnstileFrame && !signals.hasVisiblePassword && !signals.hasFederatedLogin;
+        (hasTurnstileFrame || hasPassiveRecaptchaFrame) && !hasUsableLoginForm;
       if (signals.hasVisibleChallenge || hasExplicitCaptchaFrame || hasBlockingTurnstile) {
         return authAdvisory("auth_challenge_detected", "needs_reauth");
       }

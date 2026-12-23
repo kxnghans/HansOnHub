@@ -417,7 +417,8 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         remote: input.remote ?? true,
         confirm: input.confirm ?? true,
         ...(input.origin ? { origin: input.origin } : {}),
-          ...(input.handoffId ? { handoffId: input.handoffId } : {}),
+        ...(input.handoffId ? { handoffId: input.handoffId } : {}),
+        ...(input.viewport ? { viewport: input.viewport } : {}),
       };
     } else if (action === "input") {
       payload = input.event ? (input.event as unknown as Record<string, unknown>) : undefined;
@@ -1200,7 +1201,11 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         ).catch(() => [])
       ),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled,updated_at&order=updated_at.desc"
+        "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled,health_changed_at,updated_at&order=updated_at.desc"
+      ).catch(() =>
+        this.supa<Array<Record<string, unknown>>>(
+          "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled,updated_at&order=updated_at.desc"
+        )
       ).catch(() =>
         this.supa<Array<Record<string, unknown>>>(
           "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled&order=updated_at.desc"
@@ -1552,7 +1557,12 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         nodeId: String(p.node_id),
         name: String(p.display_name || p.profile_id),
         healthStatus: String(p.health_status || "unknown"),
-        updatedAt: typeof p.updated_at === "string" ? p.updated_at : null,
+        updatedAt:
+          typeof p.health_changed_at === "string"
+            ? p.health_changed_at
+            : typeof p.updated_at === "string"
+              ? p.updated_at
+              : null,
         autoLaunch: p.auto_launch === true,
         stagingEnabled: p.staging_enabled === true,
         isProtected: typeof p.is_protected === "boolean" ? p.is_protected : undefined,

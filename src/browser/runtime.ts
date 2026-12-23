@@ -300,7 +300,13 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   }
 
   /** Operator session only: turn the exact, still-owned tab into a human takeover without navigating it. */
-  private async takeOverObservedTab(id: string, handoffId: string, confirm: boolean, requestedOrigin?: string) {
+  private async takeOverObservedTab(
+    id: string,
+    handoffId: string,
+    confirm: boolean,
+    requestedOrigin?: string,
+    viewport?: { width: number; height: number; deviceScaleFactor?: number; isMobile?: boolean },
+  ) {
     const recovery = this.store?.recovery;
     const profile = this.store?.getProfile(id);
     const target = this.takeoverTargets.get(handoffId);
@@ -339,6 +345,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       check();
       await this.takeoverSessions.start(id, page, {
         hasVaultEntry: Boolean(currentOrigin && this.hasTakeoverVaultEntry(id, currentOrigin)),
+        ...(viewport ? { viewport } : {}),
       });
     } catch {
       if (this.takeoverPages.get(id) === page) this.takeoverPages.delete(id);
@@ -348,14 +355,23 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     }
   }
 
-  public async takeOver(id: string, confirm: boolean, origin?: string, options?: { remote?: boolean; handoffId?: string }) {
+  public async takeOver(
+    id: string,
+    confirm: boolean,
+    origin?: string,
+    options?: {
+      remote?: boolean;
+      handoffId?: string;
+      viewport?: { width: number; height: number; deviceScaleFactor?: number; isMobile?: boolean };
+    },
+  ) {
     const profile = this.store?.getProfile(id);
     if (!profile || !this.store?.recovery || profile.unmanaged) {
       throw new HansonError("FORBIDDEN", "Take over requires a managed profile.");
     }
     if (options?.handoffId) {
       if (!options.remote) throw new HansonError("FORBIDDEN", "Use the remote operator handoff for this sign-in tab.");
-      return this.takeOverObservedTab(id, options.handoffId, confirm, origin);
+      return this.takeOverObservedTab(id, options.handoffId, confirm, origin, options.viewport);
     }
     const work = [...this.opQueues].filter(([key]) => key.startsWith(id + ":"));
     if (work.length && !confirm) throw new HansonError("PROFILE_PAUSED", "Another client is active. Confirm to wait for it.");
@@ -394,7 +410,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     await page.bringToFront();
     if (remote) {
       const hasVaultEntry = Boolean(origin && this.hasTakeoverVaultEntry(id, origin));
-      await this.takeoverSessions.start(id, page, { hasVaultEntry });
+      await this.takeoverSessions.start(id, page, {
+        hasVaultEntry,
+        ...(options?.viewport ? { viewport: options.viewport } : {}),
+      });
     }
   }
 

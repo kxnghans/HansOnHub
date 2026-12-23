@@ -538,7 +538,9 @@ function ChallengeCard({
               <SiteFavicon originOrHost={challenge.host} mode={adapter.mode} size={13} className="site-favicon-inline" />
               <span className="mono">{formatHost(challenge.host)}</span>
             </div>
-            <small className="needs-you-subnote">Camera scan required · No web link</small>
+            <small className="needs-you-subnote">
+              {challenge.qrDataUrl ? "Camera scan required · No web link" : "QR image unavailable — use Take over"}
+            </small>
           </div>
           <div className="needs-you-qr-opaque-actions">
             <button
@@ -549,29 +551,26 @@ function ChallengeCard({
             >
               Cancel
             </button>
-            <button
-              type="button"
-              className="btn-primary btn-sm"
-              onClick={() => setQrModalOpen(true)}
-            >
-              View QR
-            </button>
+            {challenge.qrDataUrl && (
+              <button
+                type="button"
+                className="btn-primary btn-sm"
+                onClick={() => setQrModalOpen(true)}
+              >
+                View QR
+              </button>
+            )}
           </div>
         </div>
 
-        <PortalModal open={qrModalOpen} icon="qr" title={challenge.title || "QR sign-in"} onClose={() => setQrModalOpen(false)}>
-          <div className="modal-body needs-you-qr-modal">
-            {challenge.qrDataUrl ? (
+        {challenge.qrDataUrl && (
+          <PortalModal open={qrModalOpen} icon="qr" title={challenge.title || "QR sign-in"} onClose={() => setQrModalOpen(false)}>
+            <div className="modal-body needs-you-qr-modal">
               <img src={challenge.qrDataUrl} alt={`QR code for ${challenge.host}`} className="needs-you-qr-img" />
-            ) : (
-              <div className="needs-you-qr-placeholder">
-                <PortalIcon name="qr" size={44} />
-                <span className="mono">{formatHost(challenge.host)}</span>
-              </div>
-            )}
-            <small className="needs-you-subnote">Camera scan required · No web link</small>
-          </div>
-        </PortalModal>
+              <small className="needs-you-subnote">Camera scan required · No web link</small>
+            </div>
+          </PortalModal>
+        )}
         {error && <p className="needs-you-error" role="alert">{error}</p>}
       </section>
     );

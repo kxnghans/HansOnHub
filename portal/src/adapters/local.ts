@@ -83,6 +83,7 @@ export class LocalDaemonAdapter implements PortalAdapter {
           confirm: input.confirm ?? true,
           ...(input.origin ? { origin: input.origin } : {}),
           ...(input.handoffId ? { handoffId: input.handoffId } : {}),
+          ...(input.viewport ? { viewport: input.viewport } : {}),
         }),
       });
     }

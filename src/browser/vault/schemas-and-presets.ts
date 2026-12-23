@@ -8,6 +8,7 @@ export const VAULT_LOCKED_PATTERN =
   /\b(?:locked|sign\s+in|log\s+in|not\s+logged\s+in|unauthenticated|unauthorized|expired|session\s+key|master\s+password|bw_session)\b/i;
 
 export const name = z.string().regex(/^[a-zA-Z0-9_-]+$/);
+export const profileScope = z.union([z.literal("*"), name]);
 export const lookup = z.array(z.union([z.string().min(1), z.number().int().nonnegative()])).max(24);
 export const executable = z.string().refine(value => path.isAbsolute(value) && !/\.(cmd|bat)$/i.test(value));
 export const httpsApiUrl = z.string().url().refine((value) => {
@@ -249,7 +250,7 @@ export function detectInstalledVaultProviders(
 export const handleSchema = z.string().min(1).max(128).regex(/^[a-zA-Z0-9][a-zA-Z0-9._:-]*$/);
 
 export const bindingBase = z.object({
-  profile: name,
+  profile: profileScope,
   handle: handleSchema.optional(),
   label: z.string().min(1).max(120).optional(),
   provider: name.optional(),
@@ -292,7 +293,7 @@ export const heuristicLoginSchema = bindingBase
 
 export const secretBindingSchema = z
   .object({
-    profile: name,
+    profile: profileScope,
     origin: z.string().url().startsWith("https://"),
     handle: handleSchema.optional(),
     label: z.string().min(1).max(120).optional(),

@@ -56,12 +56,14 @@ export function diagnoseMappedAccount(
     return { ok: false, reason: "invalid-config", matchedCount: 0, matchedAccounts: [] };
   }
 
-  const matches = data.logins.filter((entry) => {
-    if (entry.profile !== profile) return false;
+  const profileMatches = data.logins.filter((entry) => {
+    if (entry.profile !== profile && entry.profile !== "*") return false;
     if (entry.flow === "google") return !origin;
     if (entry.flow === "form") return new URL(entry.loginUrl).origin === origin;
     return false;
   });
+  const exactMatches = profileMatches.filter((entry) => entry.profile === profile);
+  const matches = exactMatches.length > 0 ? exactMatches : profileMatches;
 
   if (matches.length === 0) {
     return { ok: false, reason: "missing-binding", matchedCount: 0, matchedAccounts: [] };
@@ -405,9 +407,58 @@ export function loadOriginBoundEntries(
     const raw = readFileSync(path.join(home, "credential-providers.json"), "utf8");
     const data = config.parse(JSON.parse(raw));
 
-    // Track explicit heuristic/form Google bindings so legacy flow:"google" entries do not collide as duplicates.
+    // Merge optional non-secret account-level vault bindings synced from HansOnHub Cloud.
+    // Local credential-providers.json entries always take precedence on matching (origin, username) or (origin, secretKey).
+    let syncedLogins: z.infer<typeof config>["logins"] = [];
+    let syncedSecrets: NonNullable<z.infer<typeof config>["secrets"]> = [];
+    const syncedPath = path.join(home, "synced-account-vault-bindings.json");
+    if (existsSync(syncedPath)) {
+      try {
+        const syncedRaw = JSON.parse(readFileSync(syncedPath, "utf8")) as {
+          logins?: unknown;
+          secrets?: unknown;
+        };
+        const syncedParsed = config.safeParse({
+          providers: {},
+          logins: Array.isArray(syncedRaw?.logins) ? syncedRaw.logins : [],
+          secrets: Array.isArray(syncedRaw?.secrets) ? syncedRaw.secrets : [],
+        });
+        if (syncedParsed.success) {
+          syncedLogins = syncedParsed.data.logins;
+          syncedSecrets = syncedParsed.data.secrets ?? [];
+        }
+      } catch {
+        // Ignore corrupt or missing synced cache cleanly.
+      }
+    }
+
+    const allLogins = [...data.logins, ...syncedLogins];
+    const allSecrets = [...(data.secrets ?? []), ...syncedSecrets];
+
+    // Prefer profile-specific bindings over wildcard "*" (and local over synced) when the same
+    // (origin, username) or (origin, secretKey) exists, so wildcard bindings never create duplicate collisions.
+    const exactProfileLoginKeys = new Set<string>();
+    const localLoginKeys = new Set<string>();
     for (const entry of data.logins) {
-      if (entry.profile !== profile || entry.flow === "google") continue;
+      if (entry.profile !== profile && entry.profile !== "*") continue;
+      const entryUrl =
+        entry.flow === "google"
+          ? GOOGLE_IDP_ORIGIN
+          : entry.flow === "form"
+            ? entry.loginUrl
+            : entry.origin;
+      try {
+        const key = `${parseCanonicalOrigin(entryUrl)}\0${entry.username.toLowerCase()}`;
+        localLoginKeys.add(key);
+        if (entry.profile === profile) exactProfileLoginKeys.add(key);
+      } catch {
+        // Ignore invalid origin.
+      }
+    }
+
+    // Track explicit heuristic/form Google bindings so legacy flow:"google" entries do not collide as duplicates.
+    for (const entry of allLogins) {
+      if ((entry.profile !== profile && entry.profile !== "*") || entry.flow === "google") continue;
       try {
         const entryOrigin = parseCanonicalOrigin(entry.flow === "form" ? entry.loginUrl : entry.origin);
         if (entryOrigin === GOOGLE_IDP_ORIGIN) {
@@ -418,8 +469,11 @@ export function loadOriginBoundEntries(
       }
     }
 
-    for (const entry of data.logins) {
-      if (entry.profile !== profile) continue;
+    const seenSyncedLoginKeys = new Set<string>();
+    for (let idx = 0; idx < allLogins.length; idx += 1) {
+      const entry = allLogins[idx]!;
+      const isSyncedEntry = idx >= data.logins.length;
+      if (entry.profile !== profile && entry.profile !== "*") continue;
       if (
         entry.flow === "google" &&
         explicitGoogleUserKeys.has(`${entry.username.toLowerCase()}\0${entry.passwordKey}`)
@@ -438,12 +492,24 @@ export function loadOriginBoundEntries(
       } catch {
         continue;
       }
+      const dedupeKey = `${entryOrigin}\0${entry.username.toLowerCase()}`;
+      if (entry.profile === "*" && exactProfileLoginKeys.has(dedupeKey)) continue;
+      if (isSyncedEntry) {
+        if (localLoginKeys.has(dedupeKey) || seenSyncedLoginKeys.has(dedupeKey)) continue;
+        seenSyncedLoginKeys.add(dedupeKey);
+      }
       const isDirectMatch = entryOrigin === canonicalOrigin;
       const isIdpMatch = !isDirectMatch && idpOrigins.includes(entryOrigin);
       if (!isDirectMatch && !isIdpMatch) continue;
 
-      const requested =
-        entry.providers && entry.providers.length > 0
+      const requested = isSyncedEntry
+        ? [
+            ...(entry.providers ?? []),
+            ...(entry.provider ? [entry.provider] : []),
+            ...(data.providerOrder ?? []),
+            ...Object.keys(data.providers),
+          ]
+        : entry.providers && entry.providers.length > 0
           ? entry.providers
           : entry.provider
             ? [entry.provider]
@@ -522,9 +588,24 @@ export function loadOriginBoundEntries(
       });
     }
 
-    let secretDisplayIdx = 0;
+    const exactProfileSecretKeys = new Set<string>();
+    const localSecretKeys = new Set<string>();
     for (const entry of data.secrets ?? []) {
-      if (entry.profile !== profile) continue;
+      if (entry.profile !== profile && entry.profile !== "*") continue;
+      try {
+        const key = `${parseCanonicalOrigin(entry.origin)}\0${entry.secretKey}`;
+        localSecretKeys.add(key);
+        if (entry.profile === profile) exactProfileSecretKeys.add(key);
+      } catch {
+        // Ignore invalid origin.
+      }
+    }
+    const seenSyncedSecretKeys = new Set<string>();
+    let secretDisplayIdx = 0;
+    for (let idx = 0; idx < allSecrets.length; idx += 1) {
+      const entry = allSecrets[idx]!;
+      const isSyncedEntry = idx >= (data.secrets?.length ?? 0);
+      if (entry.profile !== profile && entry.profile !== "*") continue;
       let entryOrigin: string;
       try {
         entryOrigin = parseCanonicalOrigin(entry.origin);
@@ -532,9 +613,21 @@ export function loadOriginBoundEntries(
         continue;
       }
       if (entryOrigin !== canonicalOrigin) continue;
+      const secretDedupeKey = `${entryOrigin}\0${entry.secretKey}`;
+      if (entry.profile === "*" && exactProfileSecretKeys.has(secretDedupeKey)) continue;
+      if (isSyncedEntry) {
+        if (localSecretKeys.has(secretDedupeKey) || seenSyncedSecretKeys.has(secretDedupeKey)) continue;
+        seenSyncedSecretKeys.add(secretDedupeKey);
+      }
 
-      const requested =
-        entry.providers && entry.providers.length > 0
+      const requested = isSyncedEntry
+        ? [
+            ...(entry.providers ?? []),
+            ...(entry.provider ? [entry.provider] : []),
+            ...(data.providerOrder ?? []),
+            ...Object.keys(data.providers),
+          ]
+        : entry.providers && entry.providers.length > 0
           ? entry.providers
           : entry.provider
             ? [entry.provider]

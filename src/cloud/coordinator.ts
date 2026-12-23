@@ -10,6 +10,10 @@ import type { IBrowserRuntime, IStateStore } from "../contracts/interfaces";
 import { HansonError, SafeIdentifierSchema } from "../contracts/schemas";
 import type { BlockedOriginSummary } from "../contracts/types";
 import { redactSensitiveValue } from "../core/redaction";
+import {
+  readLocalVaultBindingsForCloudSync,
+  writeSyncedAccountVaultBindings,
+} from "../browser/credential-provider";
 import { CLOUD_SYNC_GAP_HINT, inspectCloudEnv, pairedSyncToken } from "./config";
 import { isWithinCloudHistoryRetention, type RawControlPlaneSnapshotInput } from "./sanitizer";
 import { SupabaseControlPlaneClient } from "./sync";
@@ -23,6 +27,7 @@ export interface CloudSyncCoordinatorOptions {
   isRelayConnected?: () => boolean;
   store: IStateStore;
   browser: IBrowserRuntime;
+  homeDir?: string;
   daemonVersion: string;
   nodeName?: string;
   platform?: string;
@@ -111,6 +116,7 @@ export class CloudSyncCoordinator {
   private accessToken: string | null;
   private readonly store: IStateStore;
   private readonly browser: IBrowserRuntime;
+  private readonly homeDir?: string;
   private readonly daemonVersion: string;
   private readonly nodeName: string;
   private readonly platform: string;
@@ -154,6 +160,7 @@ export class CloudSyncCoordinator {
     this.relaySecretConfigured = options.relaySecretConfigured === true;
     this.store = options.store;
     this.browser = options.browser;
+    this.homeDir = options.homeDir;
     this.daemonVersion = options.daemonVersion;
     this.nodeName = (options.nodeName ?? os.hostname() ?? "hansonhub-node").trim() || "hansonhub-node";
     this.platform = options.platform ?? process.platform;
@@ -559,6 +566,22 @@ export class CloudSyncCoordinator {
       const localClients = this.store.listClients();
       if (localClients.length > 0) {
         await this.client.pushClients(this.accessToken, localClients, this.config.nodeId);
+      }
+
+      // Sync non-secret account-level vault binding metadata across all paired nodes (`0026`).
+      if (this.homeDir) {
+        try {
+          const localBindings = readLocalVaultBindingsForCloudSync(this.homeDir);
+          if (localBindings.length > 0) {
+            await this.client.pushAccountVaultBindings(this.accessToken, localBindings);
+          }
+          const remoteBindings = await this.client.pullAccountVaultBindings(this.accessToken);
+          if (remoteBindings.length > 0) {
+            writeSyncedAccountVaultBindings(this.homeDir, remoteBindings);
+          }
+        } catch {
+          // Best-effort zero-trust vault metadata sync; never interrupts primary control-plane sync.
+        }
       }
 
       this.appliedDecisionsCount += applied;

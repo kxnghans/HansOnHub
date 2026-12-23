@@ -266,11 +266,16 @@ export function partitionNotificationRecoveries(
   const clearable: PortalProfile[] = [];
   for (const profile of sorted) {
     const state = getRecoveryNotificationState(profile, nodes, nowMs);
-    if (state === "live") {
+    const isLockedLive = state === "live" && Boolean(profile.recovery?.paused || profile.recovery?.pending);
+    if (isLockedLive) {
       live.push(profile);
       visible.push(profile);
     } else if (!dismissed.has(signatureOf(profile))) {
-      clearable.push(profile);
+      if (state === "live") {
+        live.push(profile);
+      } else {
+        clearable.push(profile);
+      }
       visible.push(profile);
     }
   }

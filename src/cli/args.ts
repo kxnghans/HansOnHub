@@ -1142,13 +1142,13 @@ function parseVaultCommand(rest: readonly string[]): ParsedCliCommand {
     }
     case "bind": {
       const { flags } = parseAgainstSpec(tail, "vault.bind");
-      const rawProfile = getStringFlag(flags, "--profile");
+      const rawProfile = getStringFlag(flags, "--profile")?.trim() || "*";
       const rawOrigin = getStringFlag(flags, "--origin");
       const rawKey = getStringFlag(flags, "--key")?.trim();
-      if (!rawProfile || !rawOrigin || !rawKey) {
+      if (!rawOrigin || !rawKey) {
         throw new HansonError(
           "VALIDATION_ERROR",
-          "--profile, --origin, and --key are required for hansonhub vault bind",
+          "--origin and --key are required for hansonhub vault bind (omit --profile or pass '*' for all profiles)",
         );
       }
       const rawKind = getStringFlag(flags, "--kind")?.trim().toLowerCase();

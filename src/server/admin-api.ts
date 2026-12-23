@@ -678,7 +678,9 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
             let targetId: string | undefined;
             if (actionName === "takeover") {
               await browser.takeOver(profileId, !!input.confirm, origin, {
-                remote: !!input.remote, handoffId: input.handoffId,
+                remote: !!input.remote,
+                handoffId: input.handoffId,
+                ...(input.viewport ? { viewport: input.viewport } : {}),
               });
               if (!input.remote && !origin) targetId = await browser.getTakeoverTargetId?.(profileId);
               if (input.remote && browser.getTakeoverFrame) {

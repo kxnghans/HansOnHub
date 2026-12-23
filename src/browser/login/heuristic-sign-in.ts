@@ -23,6 +23,7 @@ import {
   OTP_INPUT_SELECTOR,
   PASSWORD_FALLBACK_BUTTON_TEXT_SOURCE,
   SPLIT_OTP_INPUT_SELECTOR,
+  TRY_ANOTHER_WAY_BUTTON_TEXT_SOURCE,
   getPageId,
   hasTrustedAuthFrameRule,
   resolveTrustedAuthFrameWithOrigin,
@@ -811,8 +812,9 @@ export async function executeHeuristicSignIn(params: {
     }
 
     const waitForPasswordOrPasskeyFallback = async (): Promise<boolean> => {
-      const deadline = Date.now() + 5500;
+      let deadline = Date.now() + 5500;
       let clickedPasswordFallback = false;
+      let clickedTryAnotherWay = false;
       while (Date.now() < deadline) {
         if (parseCanonicalOrigin(page.url()) !== expectedOrigin) return false;
         const current = refreshTarget();
@@ -825,12 +827,18 @@ export async function executeHeuristicSignIn(params: {
               expected,
               pSel,
               fallbackSource,
+              tryAnotherWaySource,
+              allowTryAnotherWay,
+              allowExactPasswordChoice,
               otpSel,
               apple2faSel,
             }: {
               expected: string;
               pSel: string;
               fallbackSource: string;
+              tryAnotherWaySource: string;
+              allowTryAnotherWay: boolean;
+              allowExactPasswordChoice: boolean;
               otpSel: string;
               apple2faSel: string;
             }) => {
@@ -866,19 +874,35 @@ export async function executeHeuristicSignIn(params: {
 
               const re = new RegExp(fallbackSource, "i");
               const directBtn = document.querySelector("#continue-password");
-              const candidates = [
-                ...(directBtn ? [directBtn] : []),
-                ...Array.from(document.querySelectorAll('button,a,[role="button"]')),
-              ];
+              const clickable = Array.from(
+                document.querySelectorAll('button,a,[role="button"],[role="link"],li[data-challengetype]'),
+              );
+              const candidates = [...(directBtn ? [directBtn] : []), ...clickable];
               const fallbackBtn = candidates.find((el): el is HTMLElement => {
                 if (!isVis(el) || el.matches(':disabled,[aria-disabled="true"]')) return false;
                 if (el.id === "continue-password") return true;
                 const txt = (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim();
-                return re.test(txt);
+                if (!txt || /\bforgot\b/i.test(txt)) return false;
+                if (re.test(txt)) return true;
+                if (allowExactPasswordChoice && /^password$/i.test(txt)) return true;
+                return false;
               });
               if (fallbackBtn) {
                 fallbackBtn.click();
                 return "clicked_password_fallback";
+              }
+
+              if (allowTryAnotherWay) {
+                const tryRe = new RegExp(`^(?:${tryAnotherWaySource})$`, "i");
+                const tryBtn = clickable.find((el): el is HTMLElement => {
+                  if (!isVis(el) || el.matches(':disabled,[aria-disabled="true"]')) return false;
+                  const txt = (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim();
+                  return tryRe.test(txt);
+                });
+                if (tryBtn) {
+                  tryBtn.click();
+                  return "clicked_try_another_way";
+                }
               }
               return "waiting";
             },
@@ -886,6 +910,9 @@ export async function executeHeuristicSignIn(params: {
               expected: targetOrigin,
               pSel: passSelector,
               fallbackSource: PASSWORD_FALLBACK_BUTTON_TEXT_SOURCE,
+              tryAnotherWaySource: TRY_ANOTHER_WAY_BUTTON_TEXT_SOURCE,
+              allowTryAnotherWay: !clickedTryAnotherWay,
+              allowExactPasswordChoice: clickedTryAnotherWay,
               otpSel: OTP_INPUT_SELECTOR,
               apple2faSel: SPLIT_OTP_INPUT_SELECTOR,
             },
@@ -894,6 +921,12 @@ export async function executeHeuristicSignIn(params: {
 
         if (state === "password_visible") return true;
         if (state === "otp_visible" || state === "origin_mismatch") return false;
+        if (state === "clicked_try_another_way") {
+          clickedTryAnotherWay = true;
+          deadline = Math.max(deadline, Date.now() + 4500);
+          await new Promise((resolve) => setTimeout(resolve, 350));
+          continue;
+        }
         if (state === "clicked_password_fallback") {
           clickedPasswordFallback = true;
           // Give the page/frame a moment to reveal the password input after clicking Continue with Password.
@@ -1198,6 +1231,17 @@ export async function executeHeuristicSignIn(params: {
         origin: expectedOrigin,
         summary: "Sign-in did not clear the login wall; 1-try circuit breaker tripped.",
         next_action: "Complete sign-in manually via Take Over.",
+        takeover_url: takeoverUrl,
+      };
+    }
+    if (postWall.hasChallengeRoute) {
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary: "Credentials submitted; additional verification method selection is required to finish sign-in.",
+        next_action: "Use read_page to inspect the verification options or complete verification via Take Over.",
+        ...(postWall.availableAuthOptions?.length ? { available_auth_options: postWall.availableAuthOptions } : {}),
         takeover_url: takeoverUrl,
       };
     }

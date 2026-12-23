@@ -44,6 +44,15 @@ export const TakeoverInputEventSchema = z.discriminatedUnion("type", [
       modifiers: z.number().int().min(0).max(15).optional().default(0),
     })
     .strict(),
+  z
+    .object({
+      type: z.literal("resize"),
+      width: z.number().int().min(320).max(1920),
+      height: z.number().int().min(400).max(1600),
+      deviceScaleFactor: z.number().finite().min(1).max(3).optional().default(2),
+      isMobile: z.boolean().optional().default(false),
+    })
+    .strict(),
 ]);
 
 export type TakeoverInputEvent = z.infer<typeof TakeoverInputEventSchema>;
@@ -119,6 +128,18 @@ export interface TakeoverResumeResult {
   operatorId: string | null;
 }
 
+export interface TakeoverViewportOverride {
+  width: number;
+  height: number;
+  deviceScaleFactor?: number;
+  isMobile?: boolean;
+}
+
+export interface TakeoverActiveInputInfo {
+  editable: boolean;
+  inputType?: string;
+}
+
 export interface TakeoverStreamOptions {
   quality?: number;
   maxWidth?: number;
@@ -131,6 +152,8 @@ export interface TakeoverStreamOptions {
   operatorId?: string;
   /** Override an existing lock held by another operator (admin recovery only). */
   forceTakeover?: boolean;
+  /** Optional initial viewport metrics so mobile/tablet takeovers render responsive layouts immediately. */
+  viewport?: TakeoverViewportOverride;
 }
 
 export interface TakeoverFrameSnapshot {
@@ -149,6 +172,7 @@ export interface TakeoverFrameSnapshot {
   resumeToken?: string;
   bandwidthProfile?: TakeoverBandwidthProfile;
   barrier?: TakeoverBarrierClassification | null;
+  activeInput?: TakeoverActiveInputInfo | null;
 }
 
 interface ScreencastFramePayload {
@@ -181,6 +205,9 @@ interface ActiveTakeoverSession {
   reconnectCount: number;
   latestFrame: TakeoverFrameSnapshot | null;
   lastBarrier: TakeoverBarrierClassification | null;
+  viewportOverridden: boolean;
+  overrideWidth: number | null;
+  overrideHeight: number | null;
   onClose: () => void;
   listeners: Set<(frame: TakeoverFrameSnapshot) => void>;
 }
@@ -557,6 +584,9 @@ export class TakeoverSessionManager {
       reconnectCount: 0,
       latestFrame: null,
       lastBarrier: null,
+      viewportOverridden: false,
+      overrideWidth: null,
+      overrideHeight: null,
       listeners: new Set(),
       onClose: () => {
         if (this.sessions.get(profileId) === session) void this.stop(profileId);
@@ -568,6 +598,29 @@ export class TakeoverSessionManager {
     this.attachScreencastListener(session);
 
     try {
+      if (options?.viewport) {
+        const vw = Math.min(1920, Math.max(320, Math.round(options.viewport.width)));
+        const vh = Math.min(1600, Math.max(400, Math.round(options.viewport.height)));
+        const dpr = Math.min(3, Math.max(1, options.viewport.deviceScaleFactor ?? 2));
+        const mobile = Boolean(options.viewport.isMobile);
+        await cdp
+          .send("Emulation.setDeviceMetricsOverride", {
+            width: vw,
+            height: vh,
+            deviceScaleFactor: dpr,
+            mobile,
+            screenWidth: vw,
+            screenHeight: vh,
+          })
+          .then(() => {
+            session.viewportOverridden = true;
+            session.overrideWidth = vw;
+            session.overrideHeight = vh;
+            session.maxWidth = vw;
+            session.maxHeight = vh;
+          })
+          .catch(() => {});
+      }
       await cdp.send("Page.startScreencast", {
         format: "jpeg",
         quality: session.quality,
@@ -863,6 +916,37 @@ export class TakeoverSessionManager {
           modifiers: event.modifiers,
         });
         break;
+
+      case "resize": {
+        const vw = Math.min(1920, Math.max(320, Math.round(event.width)));
+        const vh = Math.min(1600, Math.max(400, Math.round(event.height)));
+        const dpr = Math.min(3, Math.max(1, event.deviceScaleFactor ?? 2));
+        const mobile = Boolean(event.isMobile);
+        await cdp.send("Emulation.setDeviceMetricsOverride", {
+          width: vw,
+          height: vh,
+          deviceScaleFactor: dpr,
+          mobile,
+          screenWidth: vw,
+          screenHeight: vh,
+        });
+        session.viewportOverridden = true;
+        session.overrideWidth = vw;
+        session.overrideHeight = vh;
+        session.maxWidth = vw;
+        session.maxHeight = vh;
+        await cdp.send("Page.stopScreencast").catch(() => {});
+        await cdp
+          .send("Page.startScreencast", {
+            format: "jpeg",
+            quality: session.quality,
+            maxWidth: vw,
+            maxHeight: vh,
+            everyNthFrame: session.everyNthFrame,
+          })
+          .catch(() => {});
+        break;
+      }
     }
 
     // Invalidate any pre-input cached frame so subsequent polls never show stale state.
@@ -954,6 +1038,13 @@ export class TakeoverSessionManager {
     } catch {
       // Ignore already-stopped screencast sessions.
     }
+    if (session.viewportOverridden) {
+      try {
+        await session.cdp.send("Emulation.clearDeviceMetricsOverride");
+      } catch {
+        // Ignore already-closed page/CDP session.
+      }
+    }
     try {
       await session.cdp.detach();
     } catch {
@@ -1008,12 +1099,36 @@ export class TakeoverSessionManager {
     const viewport = session.page.viewportSize();
     const url = session.page.url();
     const title = await session.page.title().catch(() => "");
+    // Inspect non-secret activeElement editability so touch clients can auto-open the native keyboard.
+    const activeInput: TakeoverActiveInputInfo | null =
+      typeof session.page.evaluate === "function"
+        ? await session.page
+            .evaluate(() => {
+              const el = document.activeElement;
+              if (!el || !(el instanceof HTMLElement)) return { editable: false };
+              if (el.isContentEditable) return { editable: true, inputType: "text" };
+              if (el instanceof HTMLTextAreaElement && !el.disabled && !el.readOnly) {
+                return { editable: true, inputType: "text" };
+              }
+              if (el instanceof HTMLInputElement && !el.disabled && !el.readOnly) {
+                const t = (el.type || "text").toLowerCase();
+                const nonText = new Set([
+                  "button", "submit", "reset", "checkbox", "radio", "file", "image", "range", "color", "hidden",
+                ]);
+                if (!nonText.has(t)) {
+                  return { editable: true, inputType: t };
+                }
+              }
+              return { editable: false };
+            })
+            .catch(() => null)
+        : null;
     const snapshot: TakeoverFrameSnapshot = {
       profileId: session.profileId,
       mimeType: "image/jpeg",
       base64: result.data,
-      width: viewport?.width ?? fallbackWidth,
-      height: viewport?.height ?? fallbackHeight,
+      width: session.overrideWidth ?? viewport?.width ?? fallbackWidth,
+      height: session.overrideHeight ?? viewport?.height ?? fallbackHeight,
       url,
       origin: safeOrigin(url),
       title,
@@ -1023,6 +1138,7 @@ export class TakeoverSessionManager {
       lockExpiresAt: new Date(session.lastActivityAt + session.idleTimeoutMs).toISOString(),
       bandwidthProfile: session.bandwidthProfile,
       barrier: session.lastBarrier,
+      activeInput,
     };
     session.latestFrame = snapshot;
     return snapshot;

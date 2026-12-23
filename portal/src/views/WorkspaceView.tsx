@@ -468,8 +468,13 @@ export function WorkspaceView({
   } = partitionNotificationRecoveries(unifiedRecoveryPool, dismissedSignatures, recoverySignature, nodes, nowTick);
 
   const dismissRecovery = (profile: PortalProfile) => {
-    // Only genuinely live (online + unexpired or pending write) takeovers are protected from dismissal.
-    if (getRecoveryNotificationState(profile, nodes, nowTick) === "live") return;
+    // Only actively paused agents or pending interrupted writes are protected from dismissal.
+    if (
+      getRecoveryNotificationState(profile, nodes, nowTick) === "live" &&
+      (profile.recovery?.paused || profile.recovery?.pending)
+    ) {
+      return;
+    }
     const sig = recoverySignature(profile);
     setDismissedSignatures((prev) => {
       const next = new Set(prev);
@@ -703,6 +708,7 @@ export function WorkspaceView({
           {/* Urgency 1: Live paused/pending takeovers (online + unexpired or pending write) */}
           {liveRecoveries.map((profile) => {
             const isTarget = Boolean(target.takeover && manualTakeover === profile);
+            const isLockedLive = Boolean(profile.recovery?.paused || profile.recovery?.pending);
             return (
               <Recovery
                 key={makeProfileKey(profile.nodeId, profile.id)}
@@ -713,6 +719,7 @@ export function WorkspaceView({
                 autoStart={isTarget && Boolean(target.takeover)}
                 handoffId={isTarget ? target.takeoverHandoffId : undefined}
                 refresh={onRefresh}
+                onDismiss={isLockedLive ? undefined : () => dismissRecovery(profile)}
               />
             );
           })}

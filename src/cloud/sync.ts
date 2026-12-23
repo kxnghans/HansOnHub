@@ -234,6 +234,8 @@ export class SupabaseControlPlaneClient {
   private readonly fetchImpl: typeof fetch;
   // Negotiate with the paired endpoint before sending metadata that older schemas reject.
   private supportsPortalMetadata = false;
+  private supportsProfileSyncPrune = false;
+  private supportsAccountVaultBindings = false;
 
   constructor(config: CloudConfig | null, options: SupabaseControlPlaneClientOptions = {}) {
     if (config !== null) {
@@ -713,6 +715,23 @@ export class SupabaseControlPlaneClient {
       totals.blockedOrigins += page.blockedOrigins?.length ?? 0;
     }
 
+    // Prune orphaned remote node_profiles rows for profiles deleted locally on this node.
+    if (this.supportsProfileSyncPrune && isPairingToken(accessToken.trim())) {
+      const activeProfileIds = (rawSnapshot.profiles ?? [])
+        .map((p) => p.profileId)
+        .filter((id): id is string => typeof id === "string" && id.length > 0);
+      try {
+        await this.request("/rest/v1/node_profiles_prune", {
+          method: "POST",
+          accessToken: accessToken.trim(),
+          body: { active_profile_ids: activeProfileIds },
+          expectJson: false,
+        });
+      } catch {
+        // Best-effort orphan profile pruning; never fail the primary metadata sync.
+      }
+    }
+
     return {
       ...lastResult,
       counts: {
@@ -815,6 +834,101 @@ export class SupabaseControlPlaneClient {
     }
 
     return decisions;
+  }
+
+  /**
+   * Pull non-secret account-level vault binding metadata (`0026`) so every paired node under
+   * the same HansOnHub account shares origin -> vault-key mappings while keeping raw secrets
+   * strictly local to each node's authenticated vault provider.
+   */
+  async pullAccountVaultBindings(
+    accessToken: string
+  ): Promise<
+    Array<{
+      id: string;
+      profile_scope: string;
+      origin: string;
+      kind: "login" | "secret";
+      flow: "heuristic" | "google";
+      provider_hint?: string | null;
+      username?: string | null;
+      label?: string | null;
+      secret_key: string;
+      totp_key?: string | null;
+      project_id?: string | null;
+      environment?: string | null;
+      folder?: string | null;
+      requires_confirmation?: boolean;
+    }>
+  > {
+    if (this.config === null || !this.supportsAccountVaultBindings) {
+      return [];
+    }
+    const trimmedToken = accessToken.trim();
+    if (!trimmedToken || !isPairingToken(trimmedToken)) {
+      return [];
+    }
+    const { response, json } = await this.request("/rest/v1/account_vault_bindings", {
+      method: "GET",
+      accessToken: trimmedToken,
+      expectJson: true,
+    });
+    if (!response.ok || !Array.isArray(json)) {
+      return [];
+    }
+    const rowSchema = z.object({
+      id: z.string().min(4).max(128),
+      profile_scope: z.string().min(1).max(64).default("*"),
+      origin: z.string().url().startsWith("https://"),
+      kind: z.enum(["login", "secret"]),
+      flow: z.enum(["heuristic", "google"]).default("heuristic"),
+      provider_hint: z.string().nullable().optional(),
+      username: z.string().nullable().optional(),
+      label: z.string().nullable().optional(),
+      secret_key: z.string().min(1).max(256),
+      totp_key: z.string().nullable().optional(),
+      project_id: z.string().uuid().nullable().optional(),
+      environment: z.string().nullable().optional(),
+      folder: z.string().nullable().optional(),
+      requires_confirmation: z.boolean().optional(),
+    });
+    const parsed = z.array(rowSchema).safeParse(json);
+    return parsed.success ? parsed.data : [];
+  }
+
+  /** Publish non-secret local vault binding metadata to the operator's HansOnHub account (`0026`). */
+  async pushAccountVaultBindings(
+    accessToken: string,
+    bindings: ReadonlyArray<{
+      id: string;
+      profile_scope: string;
+      origin: string;
+      kind: "login" | "secret";
+      flow: "heuristic" | "google";
+      provider_hint?: string | null;
+      username?: string | null;
+      label?: string | null;
+      secret_key: string;
+      totp_key?: string | null;
+      project_id?: string | null;
+      environment?: string | null;
+      folder?: string | null;
+      requires_confirmation?: boolean;
+    }>
+  ): Promise<void> {
+    if (this.config === null || !this.supportsAccountVaultBindings || bindings.length === 0) {
+      return;
+    }
+    const trimmedToken = accessToken.trim();
+    if (!trimmedToken || !isPairingToken(trimmedToken)) {
+      return;
+    }
+    await this.request("/rest/v1/account_vault_bindings", {
+      method: "POST",
+      accessToken: trimmedToken,
+      body: bindings.slice(0, 200),
+      expectJson: false,
+    });
   }
 
   /**
@@ -1076,6 +1190,9 @@ export class SupabaseControlPlaneClient {
     const expiry = z.iso.datetime({ offset: true }).nullable().safeParse(firstRaw?.hub_agent_auto_approve_expires_at);
     const keepAwake = typeof firstRaw?.keep_awake === "boolean" ? firstRaw.keep_awake : null;
     this.supportsPortalMetadata = isPairingToken(trimmedToken) && firstRaw?.portal_metadata === true;
+    this.supportsProfileSyncPrune = isPairingToken(trimmedToken) && firstRaw?.profile_sync_prune === true;
+    this.supportsAccountVaultBindings =
+      isPairingToken(trimmedToken) && firstRaw?.account_vault_bindings === true;
     const headlessMode = typeof firstRaw?.hub_headless_mode === "boolean" ? firstRaw.hub_headless_mode : undefined;
 
     const state=z.object({controls:controlsSchema,revision:z.number().int(),applied:z.number().int()}).safeParse(firstRaw?.control_state);

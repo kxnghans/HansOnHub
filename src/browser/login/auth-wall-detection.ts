@@ -97,10 +97,12 @@ export interface DetectedAuthWall {
   qrSuppressed?: boolean;
   /** True when the IdP explicitly rejected automated/headless sign-in (e.g. Google /v3/signin/rejected). */
   hasHeadlessRejection?: boolean;
+  /** True when the settled URL/copy is still on a 2FA/verification challenge selector route (e.g. /account/challenge/challenge-selector). */
+  hasChallengeRoute?: boolean;
 }
 
 const SENSITIVE_QR_PAYLOAD_PATTERN =
-  /^(?:otpauth(?:-migration)?:|webauthn:|fido:)|[?&](?:secret|seed|private[_-]?key|recovery[_-]?key)=/i;
+  /^(?:otpauth(?:-migration)?:)|[?&](?:secret|seed|private[_-]?key|recovery[_-]?key)=/i;
 const SENSITIVE_QR_CONTEXT_PATTERN =
   /\b(?:authenticator(?:\s+app)?|two[\s-]?factor|2fa|totp|mfa|recovery\s+key|backup\s+code|enroll(?:ment)?|setup\s+key|secret\s+key)\b/i;
 
@@ -245,8 +247,11 @@ async function detectAuthWallOnTarget(
             passwordFallbackRe.test(text)
           ) {
             choices.add("use_password");
-          } else if (/^email (?:me )?a code$/i.test(text)) choices.add("email_code");
-          else if (/^send (?:an? )?sms(?: code)?$/i.test(text)) choices.add("send_sms");
+          } else if (/^(?:email (?:me )?a code|get a code at .+@.+)$/i.test(text) || /^email\b.*get a code/i.test(text)) {
+            choices.add("email_code");
+          } else if (/^(?:send (?:an? )?sms(?: code)?|text message\b.*)$/i.test(text)) {
+            choices.add("send_sms");
+          }
         }
         availableAuthOptions.push(...choices);
       }
@@ -383,13 +388,28 @@ async function detectAuthWallOnTarget(
         /this browser or app may not be secure/i.test(bodyText) ||
         /your browser does not support the security verification/i.test(bodyText);
 
+      const hasChallengeRoute =
+        /\/(?:account\/)?challenge(?:\/|$)|\/(?:mfa|2fa)(?:\/|$)/i.test(document.location.pathname) ||
+        /\b(?:select a verification method|choose how (?:you want )?to verify|choose a way to sign in|verify your identity)\b/i.test(
+          bodyText,
+        );
+
       const isOtpWall = (hasOtp && !hasPassword) || (!hasPassword && !hasUsername && hasTwoFactorText);
+
+      const isExplicitQrChallenge = Boolean(
+        qrEl &&
+          (qrEl.hasAttribute("data-qr-url") ||
+            qrEl.hasAttribute("data-qr-payload") ||
+            qrEl.hasAttribute("data-qr") ||
+            qrEl.hasAttribute("data-qr-code") ||
+            (!hasUsername && !hasPassword)),
+      );
 
       const blocker = hasCaptcha
         ? "captcha_required"
         : hasPasskey && !hasPassword
           ? "passkey_required"
-          : qrEl
+          : isExplicitQrChallenge
             ? "qr_required"
             : hasPush
               ? "push_approval_required"
@@ -423,6 +443,7 @@ async function detectAuthWallOnTarget(
         hasPasskeyFallback,
         availableAuthOptions,
         hasHeadlessRejection,
+        hasChallengeRoute,
       };
     },
     {
@@ -439,8 +460,78 @@ async function detectAuthWallOnTarget(
 
   // Pixel-level local QR decode fallback when DOM attributes lacked a URL/payload.
   let decodedQrPayload = raw.qrRawPayload;
+  let capturedQrDataUrl = raw.qrDataUrl ?? null;
   if (!decodedQrPayload && raw.qrPixels) {
     decodedQrPayload = decodeQrFromRgba(raw.qrPixels.data, raw.qrPixels.width, raw.qrPixels.height);
+  }
+
+  // Fallback for cross-origin <img>, <svg>, or container QR elements where in-page canvas
+  // readback threw a CORS SecurityError or yielded no image: screenshot via Playwright (bypasses
+  // CORS taint) and rasterize the same-origin data URL to decode locally and produce a crisp PNG.
+  if (
+    raw.blocker === "qr_required" &&
+    (!capturedQrDataUrl || !decodedQrPayload) &&
+    typeof target.locator === "function"
+  ) {
+    try {
+      const qrLocator = target.locator(QR_CHALLENGE_SELECTOR);
+      const matchCount = Math.min(await qrLocator.count().catch(() => 0), 8);
+      for (let idx = 0; idx < matchCount; idx += 1) {
+        const candidate = qrLocator.nth(idx);
+        const visible = await candidate.isVisible().catch(() => false);
+        if (!visible) continue;
+        const shotBuf = await candidate.screenshot({ type: "png", timeout: 2500 }).catch(() => null);
+        if (!shotBuf || shotBuf.length === 0) break;
+        const rawShotDataUrl = `data:image/png;base64,${shotBuf.toString("base64")}`;
+        const rasterized = await target
+          .evaluate(async (srcUrl: string) => {
+            try {
+              const img = new Image();
+              await new Promise<void>((resolve, reject) => {
+                img.onload = () => resolve();
+                img.onerror = () => reject(new Error("qr_image_load_failed"));
+                img.src = srcUrl;
+              });
+              const maxDim = 320;
+              const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+              const w = Math.max(1, Math.round((img.naturalWidth || maxDim) * scale));
+              const h = Math.max(1, Math.round((img.naturalHeight || maxDim) * scale));
+              const canvas = document.createElement("canvas");
+              canvas.width = w;
+              canvas.height = h;
+              const ctx = canvas.getContext("2d");
+              if (!ctx) return null;
+              ctx.fillStyle = "#ffffff";
+              ctx.fillRect(0, 0, w, h);
+              ctx.drawImage(img, 0, 0, w, h);
+              const imgData = ctx.getImageData(0, 0, w, h);
+              const compactUrl = canvas.toDataURL("image/png");
+              return {
+                width: w,
+                height: h,
+                data: Array.from(imgData.data),
+                dataUrl: compactUrl.length <= 65536 ? compactUrl : null,
+              };
+            } catch {
+              return null;
+            }
+          }, rawShotDataUrl)
+          .catch(() => null);
+        if (rasterized) {
+          if (!capturedQrDataUrl && rasterized.dataUrl) {
+            capturedQrDataUrl = rasterized.dataUrl;
+          }
+          if (!decodedQrPayload) {
+            decodedQrPayload = decodeQrFromRgba(rasterized.data, rasterized.width, rasterized.height);
+          }
+        } else if (!capturedQrDataUrl && rawShotDataUrl.length <= 65536) {
+          capturedQrDataUrl = rawShotDataUrl;
+        }
+        break;
+      }
+    } catch {
+      // Best-effort QR screenshot fallback; never fail auth wall detection.
+    }
   }
 
   // Suppress TOTP/2FA provisioning QR images and sensitive payloads so seeds never transit Relay.
@@ -451,7 +542,7 @@ async function detectAuthWallOnTarget(
     originMatches: raw.originMatches,
     blocker: raw.blocker,
     qrRawPayload: qrSuppressed ? null : decodedQrPayload,
-    qrDataUrl: qrSuppressed ? null : raw.qrDataUrl,
+    qrDataUrl: qrSuppressed ? null : capturedQrDataUrl,
     qrSuppressed,
     pushNumber: raw.pushNumber,
     hasUsername: raw.hasUsername,
@@ -463,6 +554,7 @@ async function detectAuthWallOnTarget(
     hasPasskeyFallback: raw.hasPasskeyFallback,
     availableAuthOptions: raw.availableAuthOptions,
     hasHeadlessRejection: raw.hasHeadlessRejection,
+    hasChallengeRoute: raw.hasChallengeRoute,
   };
 }
 

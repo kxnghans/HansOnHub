@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { z } from "zod";
@@ -11,6 +11,7 @@ import {
   infisicalScopeSchema,
   isInfisicalProvider,
   name,
+  profileScope,
   SAFE_VAULT_KEY_NAME,
   type DetectedVaultProvider,
 } from "./schemas-and-presets";
@@ -214,7 +215,7 @@ export async function bindScopedInfisicalKey(
   if (!origin.startsWith("https://") || origin.includes("*") || (input.origin !== origin && input.origin !== origin + "/")) {
     throw new HansonError("VALIDATION_ERROR", "Use the exact HTTPS origin (no path, credentials, or wildcard).");
   }
-  if (!name.safeParse(input.profileId).success || !name.safeParse(input.vault).success ||
+  if (!profileScope.safeParse(input.profileId).success || !name.safeParse(input.vault).success ||
       !SAFE_VAULT_KEY_NAME.test(input.key) || input.key.startsWith("-")) {
     throw new HansonError("VALIDATION_ERROR", "Select an existing vault key name and profile.");
   }
@@ -400,8 +401,8 @@ export async function bindVaultEntryForCli(
     return { ...res, vault: vaultName, kind, origin };
   }
 
-  if (!name.safeParse(input.profileId).success || !input.key.trim() || input.key.startsWith("-")) {
-    throw new HansonError("VALIDATION_ERROR", "Provide a valid profile ID and non-empty vault key.");
+  if (!profileScope.safeParse(input.profileId).success || !input.key.trim() || input.key.startsWith("-")) {
+    throw new HansonError("VALIDATION_ERROR", "Provide a valid profile ID (or *) and non-empty vault key.");
   }
   const username = input.username?.trim();
   const label = input.label?.trim();
@@ -473,5 +474,169 @@ export async function bindVaultEntryForCli(
     try { rmSync(temp, { force: true }); } catch { /* Best-effort cleanup. */ }
   }
   return { bound: true, created: true, vault: vaultName, kind, origin };
+}
+
+export interface SyncedAccountVaultBindingRecord {
+  id: string;
+  profile_scope: string;
+  origin: string;
+  kind: "login" | "secret";
+  flow: "heuristic" | "google";
+  provider_hint?: string | null;
+  username?: string | null;
+  label?: string | null;
+  secret_key: string;
+  totp_key?: string | null;
+  project_id?: string | null;
+  environment?: string | null;
+  folder?: string | null;
+  requires_confirmation?: boolean;
+}
+
+/**
+ * Extract ONLY non-secret vault binding metadata from local `credential-providers.json`
+ * so paired nodes under the same HansOnHub account can share vault key mappings without
+ * ever transmitting passwords, tokens, or TOTP seeds to the cloud.
+ */
+export function readLocalVaultBindingsForCloudSync(home: string): SyncedAccountVaultBindingRecord[] {
+  const configPath = path.join(home, "credential-providers.json");
+  if (!existsSync(configPath)) return [];
+  let data: z.infer<typeof config>;
+  try {
+    data = config.parse(JSON.parse(readFileSync(configPath, "utf8")));
+  } catch {
+    return [];
+  }
+  const rows: SyncedAccountVaultBindingRecord[] = [];
+  const seen = new Set<string>();
+  const scope = data.infisicalScope;
+  const makeId = (parts: readonly (string | null | undefined)[]) =>
+    `avb_${createHash("sha256").update(parts.map((p) => p ?? "").join("\0")).digest("hex").slice(0, 20)}`;
+
+  for (const entry of data.logins) {
+    if (entry.flow === "form") continue;
+    let canonicalOrigin: string;
+    try {
+      canonicalOrigin = parseCanonicalOrigin(
+        entry.flow === "google" ? "https://accounts.google.com" : entry.origin,
+      );
+    } catch {
+      continue;
+    }
+    if (!canonicalOrigin.startsWith("https://")) continue;
+    const providerHint = entry.provider ?? entry.providers?.[0] ?? data.providerOrder?.[0] ?? null;
+    const id = makeId(["login", canonicalOrigin, entry.username.toLowerCase(), entry.passwordKey]);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    rows.push({
+      id,
+      profile_scope: "*",
+      origin: canonicalOrigin,
+      kind: "login",
+      flow: entry.flow,
+      provider_hint: providerHint,
+      username: entry.username,
+      label: entry.label ?? null,
+      secret_key: entry.passwordKey,
+      totp_key: entry.flow === "heuristic" ? (entry.totpKey ?? null) : null,
+      project_id: entry.projectId ?? scope?.projectId ?? null,
+      environment: entry.environment ?? scope?.environment ?? null,
+      folder: entry.folder ?? scope?.folder ?? null,
+      requires_confirmation: false,
+    });
+  }
+
+  for (const entry of data.secrets ?? []) {
+    let canonicalOrigin: string;
+    try {
+      canonicalOrigin = parseCanonicalOrigin(entry.origin);
+    } catch {
+      continue;
+    }
+    if (!canonicalOrigin.startsWith("https://")) continue;
+    const providerHint = entry.provider ?? entry.providers?.[0] ?? data.providerOrder?.[0] ?? null;
+    const id = makeId(["secret", canonicalOrigin, entry.secretKey]);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    rows.push({
+      id,
+      profile_scope: "*",
+      origin: canonicalOrigin,
+      kind: "secret",
+      flow: "heuristic",
+      provider_hint: providerHint,
+      username: null,
+      label: entry.label ?? null,
+      secret_key: entry.secretKey,
+      totp_key: null,
+      project_id: entry.projectId ?? scope?.projectId ?? null,
+      environment: entry.environment ?? scope?.environment ?? null,
+      folder: entry.folder ?? scope?.folder ?? null,
+      requires_confirmation: entry.requiresConfirmation === true,
+    });
+  }
+
+  return rows.slice(0, 200);
+}
+
+/**
+ * Atomically persist non-secret account-level vault bindings pulled from HansOnHub Cloud
+ * into `synced-account-vault-bindings.json` (0600), leaving local `credential-providers.json` untouched.
+ */
+export function writeSyncedAccountVaultBindings(
+  home: string,
+  records: readonly SyncedAccountVaultBindingRecord[],
+): void {
+  const logins: Array<Record<string, unknown>> = [];
+  const secrets: Array<Record<string, unknown>> = [];
+  for (const rec of records) {
+    if (!rec.origin.startsWith("https://") || !rec.secret_key) continue;
+    const scopeProfile = profileScope.safeParse(rec.profile_scope).success ? rec.profile_scope : "*";
+    if (rec.kind === "login" && rec.username) {
+      logins.push({
+        flow: rec.flow === "google" ? "google" : "heuristic",
+        profile: scopeProfile,
+        ...(rec.flow !== "google" ? { origin: rec.origin } : {}),
+        ...(rec.provider_hint && name.safeParse(rec.provider_hint).success ? { provider: rec.provider_hint } : {}),
+        username: rec.username,
+        passwordKey: rec.secret_key,
+        ...(rec.label ? { label: rec.label } : {}),
+        ...(rec.flow !== "google" && rec.totp_key ? { totpKey: rec.totp_key } : {}),
+        ...(rec.project_id ? { projectId: rec.project_id } : {}),
+        ...(rec.environment ? { environment: rec.environment } : {}),
+        ...(rec.folder ? { folder: rec.folder } : {}),
+      });
+    } else if (rec.kind === "secret") {
+      secrets.push({
+        profile: scopeProfile,
+        origin: rec.origin,
+        ...(rec.provider_hint && name.safeParse(rec.provider_hint).success ? { provider: rec.provider_hint } : {}),
+        secretKey: rec.secret_key,
+        ...(rec.label ? { label: rec.label } : {}),
+        ...(rec.project_id ? { projectId: rec.project_id } : {}),
+        ...(rec.environment ? { environment: rec.environment } : {}),
+        ...(rec.folder ? { folder: rec.folder } : {}),
+        ...(rec.requires_confirmation ? { requiresConfirmation: true as const } : {}),
+      });
+    }
+  }
+
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  const targetPath = path.join(home, "synced-account-vault-bindings.json");
+  const payload = `${JSON.stringify({ logins, secrets }, null, 2)}\n`;
+  if (existsSync(targetPath)) {
+    try {
+      if (readFileSync(targetPath, "utf8") === payload) return;
+    } catch {
+      // Rewrite if unreadable.
+    }
+  }
+  const temp = path.join(home, `.synced-vault-bindings-${randomUUID()}.tmp`);
+  try {
+    writeFileSync(temp, payload, { flag: "wx", mode: 0o600 });
+    renameSync(temp, targetPath);
+  } finally {
+    try { rmSync(temp, { force: true }); } catch { /* Best-effort cleanup. */ }
+  }
 }
 

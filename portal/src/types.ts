@@ -413,6 +413,14 @@ export interface TakeoverFrameSnapshot {
   title: string;
   timestamp: string;
   hasVaultEntry: boolean;
+  activeInput?: { editable: boolean; inputType?: string } | null;
+}
+
+export interface TakeoverViewportSpec {
+  width: number;
+  height: number;
+  deviceScaleFactor?: number;
+  isMobile?: boolean;
 }
 
 export type TakeoverInputEvent =
@@ -420,7 +428,8 @@ export type TakeoverInputEvent =
   | { type: "move"; x: number; y: number }
   | { type: "scroll"; x: number; y: number; deltaX: number; deltaY: number }
   | { type: "type"; text: string }
-  | { type: "key"; key: string; code?: string; modifiers?: number };
+  | { type: "key"; key: string; code?: string; modifiers?: number }
+  | { type: "resize"; width: number; height: number; deviceScaleFactor?: number; isMobile?: boolean };
 
 export interface TakeoverCallInput {
   handoffId?: string;
@@ -430,6 +439,7 @@ export interface TakeoverCallInput {
   confirm?: boolean;
   remote?: boolean;
   force?: boolean;
+  viewport?: TakeoverViewportSpec;
   event?: TakeoverInputEvent;
 }
 
