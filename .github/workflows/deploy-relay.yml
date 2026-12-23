@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   deploy-relay:
-    name: Verify and deploy hansonhub-relay (${{ github.ref_name }})
+    name: Verify and deploy hansonhub-relay (${{ github.ref_name == 'qa' && 'beta' || github.ref_name }})
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -49,7 +49,7 @@ jobs:
         working-directory: relay
         run: |
           if [ "${{ github.ref }}" = "refs/heads/qa" ]; then
-            bunx wrangler deploy --env qa --dry-run --outdir .wrangler/dry-run
+            bunx wrangler deploy --env beta --dry-run --outdir .wrangler/dry-run
           elif [ "${{ github.ref }}" = "refs/heads/main" ]; then
             bunx wrangler deploy --dry-run --outdir .wrangler/dry-run
           else
@@ -63,7 +63,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           if [ "${{ github.ref }}" = "refs/heads/qa" ]; then
-            bunx wrangler deploy --env qa
+            bunx wrangler deploy --env beta
           elif [ "${{ github.ref }}" = "refs/heads/main" ]; then
             bunx wrangler deploy
           else

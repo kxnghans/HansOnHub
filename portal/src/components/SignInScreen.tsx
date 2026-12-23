@@ -156,8 +156,8 @@ export function SignInCardContent({
             value={auth.env}
             onChange={onSwitchEnv}
             options={[
-              { value: "prod", label: "Prod", tone: "accent" },
-              { value: "qa", label: "QA", tone: "approve" },
+              { value: "prod", label: "Stable", tone: "accent" },
+              { value: "qa", label: "Beta", tone: "approve" },
             ]}
           />
         </div>

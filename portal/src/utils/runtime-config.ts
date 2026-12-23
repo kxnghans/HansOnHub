@@ -24,13 +24,13 @@ const FALLBACK_CONFIGS: Record<
     supabaseUrl: "https://apunsfabsndizoedcbuv.supabase.co",
     supabasePublishableKey: "sb_publishable_rbvVPVOsVbUpLjIfhznhhQ_uQ0EalDq",
     relayUrl: "https://relay.hansonhub.dev",
-    portalOrigin: "https://app.hansonhub.dev",
+    portalOrigin: "https://hansonhub.dev",
   },
   qa: {
     supabaseUrl: "https://mlsvewqfkhqfktwiaebn.supabase.co",
     supabasePublishableKey: "sb_publishable_fKBS3o9pxugot8RflQRfZw_LeLlo4kq",
-    relayUrl: "https://qa-relay.hansonhub.dev",
-    portalOrigin: "https://qa.hansonhub.dev",
+    relayUrl: "https://beta-relay.hansonhub.dev",
+    portalOrigin: "https://beta.hansonhub.dev",
   },
 };
 
@@ -69,6 +69,7 @@ export function isProductionHostname(hostname: string): boolean {
 export function resolveEnvForHost(hostname: string): CloudEnvKey {
   const host = hostname.trim().toLowerCase();
   if (
+    host.startsWith("beta.") ||
     host.startsWith("qa.") ||
     host.includes("pages.dev") ||
     isLocalDevHostname(host)
@@ -89,8 +90,8 @@ export function getFallbackRuntimeConfig(env: CloudEnvKey): RuntimeCloudConfig {
 function normalizeEnvName(raw: unknown): CloudEnvKey | null {
   if (typeof raw !== "string") return null;
   const val = raw.trim().toLowerCase();
-  if (val === "prod" || val === "production") return "prod";
-  if (val === "qa" || val === "staging") return "qa";
+  if (val === "prod" || val === "production" || val === "stable") return "prod";
+  if (val === "beta" || val === "qa" || val === "staging") return "qa";
   return null;
 }
 
