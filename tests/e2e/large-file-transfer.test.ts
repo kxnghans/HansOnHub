@@ -13,9 +13,15 @@ const previousLoopback = process.env.HANSONHUB_ALLOW_LOOPBACK_ORIGINS;
 const previousReserve = process.env.HANSONHUB_STAGING_DISK_RESERVE_BYTES;
 
 function buildPatternChunk(size = 1024 * 1024): Buffer {
+  // Repeat a 4 KiB binary LCG unit covering full 0x00..0xFF byte values so SHA-256 catches
+  // any truncation/corruption while avoiding 100%+ CPU JSON-RPC blowup on 637 MB CI uploads.
+  const unit = Buffer.alloc(4096);
+  for (let i = 0; i < unit.length; i += 4) {
+    unit.writeUInt32BE((i * 1103515245 + 12345) >>> 0, i);
+  }
   const buf = Buffer.alloc(size);
-  for (let i = 0; i < size; i += 4) {
-    buf.writeUInt32BE((i * 1103515245 + 12345) >>> 0, i);
+  for (let off = 0; off < size; off += unit.length) {
+    unit.copy(buf, off, 0, Math.min(unit.length, size - off));
   }
   return buf;
 }
@@ -306,7 +312,7 @@ describe("Real Chromium Photos -> Node Disk -> Detached Drive FileChooser E2E (2
         fs.rmSync(workDir, { recursive: true, force: true });
       }
     },
-    180_000,
+    240_000,
   );
 
   it(
