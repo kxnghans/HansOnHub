@@ -206,8 +206,37 @@ export function ScopedControls({
     submitAndDelete: effective.submitAndDelete,
   };
 
-  const activePreset = derivePreset(currentPermissions, customActiveScope === scopeExtKey);
-  const activeAgentPreset = agentCustomScope === scopeExtKey ? "custom" : agentActionsPreset(effective);
+  const hubStates = scope === "hub" ? Object.values(draft ?? states) : [];
+  const hubPermDrift =
+    scope === "hub" &&
+    hubStates.length > 1 &&
+    new Set(
+      hubStates.map((s) => {
+        const eff = resolveControls({ ...s.controls, node: {}, profiles: {} });
+        return derivePreset(
+          {
+            strictMode: eff.strictMode,
+            read: eff.read,
+            write: eff.write,
+            files: eff.files,
+            submitAndDelete: eff.submitAndDelete,
+          },
+          false,
+        );
+      }),
+    ).size > 1;
+  const hubAgentDrift =
+    scope === "hub" &&
+    hubStates.length > 1 &&
+    new Set(
+      hubStates.map((s) => agentActionsPreset(resolveControls({ ...s.controls, node: {}, profiles: {} }))),
+    ).size > 1;
+
+  const activePreset = hubPermDrift
+    ? "custom"
+    : derivePreset(currentPermissions, customActiveScope === scopeExtKey);
+  const activeAgentPreset =
+    hubAgentDrift || agentCustomScope === scopeExtKey ? "custom" : agentActionsPreset(effective);
 
   const clearDraftModal = () => {
     if (impactTimerRef.current !== null) {

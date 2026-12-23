@@ -1772,7 +1772,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
       let shouldLaunch = autoLaunchMode === "allow";
       if (autoLaunchMode === "ask" && options.clientId) {
-        const launchOrigin = options.origin ?? "https://localhost";
+        const launchOrigin = "https://localhost";
         const launchHandle = "system:launch";
         const approvedLaunch = this.authChallenges.findApproved({
           clientId: options.clientId,
@@ -2104,7 +2104,17 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             "Unowned tabs cannot be closed on protected or external browser profiles.",
           );
         }
-        if (options?.confirmUnowned !== true) {
+        const controlsSnapshot = this.store?.controls?.read().controls;
+        const systemManagementMode = controlsSnapshot
+          ? resolveControls(controlsSnapshot, { profileId: safeId, clientId }).systemManagement
+          : "ask";
+        if (systemManagementMode === "block") {
+          throw new HansonError(
+            "FEATURE_DISABLED",
+            "System management actions are blocked for this scope.",
+          );
+        }
+        if (systemManagementMode !== "allow" && options?.confirmUnowned !== true) {
           throw new HansonError(
             "VALIDATION_ERROR",
             "This tab was not opened by your client. Ask the user in chat to confirm closing it, then retry manage_tabs(action: 'close', tabId, confirmUnowned: true).",

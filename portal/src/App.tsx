@@ -829,6 +829,7 @@ function PortalAppContent({
                 onOpenAccount={() => selectPage("account")}
                 onCopyCommand={actions.handleCopy}
                 onRefresh={() => void refresh(true)}
+                onNotify={(message, tone = "good") => showToast({ message, tone })}
               />
             )}
 

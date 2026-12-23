@@ -124,6 +124,7 @@ interface WorkspaceViewProps {
   onOpenAccount: () => void;
   onCopyCommand: (cmd: string, label: string) => void;
   onRefresh: () => void;
+  onNotify?: (message: string, tone?: "good" | "info" | "danger") => void;
   initialVaultPluginProposals?: PortalVaultPluginProposal[];
 }
 
@@ -271,6 +272,7 @@ export function WorkspaceView({
   onOpenAccount,
   onCopyCommand,
   onRefresh,
+  onNotify,
   initialVaultPluginProposals,
 }: WorkspaceViewProps) {
   const [newProfileName, setNewProfileName] = useState("");
@@ -441,9 +443,26 @@ export function WorkspaceView({
     nowTick,
   ]);
 
+  const [resolvedChallengeIds, setResolvedChallengeIds] = useState<Record<string, true>>({});
+  useEffect(() => {
+    setResolvedChallengeIds((prev) => {
+      const present = new Set(challenges.map((item) => item.id));
+      let changed = false;
+      const next: Record<string, true> = {};
+      for (const id of Object.keys(prev)) {
+        if (present.has(id)) next[id] = true;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [challenges]);
+
   const pendingChallenges = sortByRecencyDesc(
     challenges.filter(
-      (item) => (!item.status || item.status === "pending") && (!item.expiresAt || isNotExpired(item.expiresAt))
+      (item) =>
+        !resolvedChallengeIds[item.id] &&
+        (!item.status || item.status === "pending") &&
+        (!item.expiresAt || isNotExpired(item.expiresAt))
     ),
   );
   // Bind recovery cards to a single exact device and profile; bare profile IDs can collide.
@@ -553,7 +572,7 @@ export function WorkspaceView({
     ...visibleRecoveries.map((profile) => `recovery:${makeProfileKey(profile.nodeId, profile.id)}`),
     ...pendingChallenges.map((c) => `challenge:${c.id}`),
     ...pendingVaultPlugins.map((item) => `vault-plugin:${item.id}`),
-    ...approvals.filter((a) => !isProtectedRequest(a) && a.status === "pending" && isNotExpired(a.expiresAt)).map((a) => `approval:${a.id}`),
+    ...approvals.filter((a) => a.status === "pending" && isNotExpired(a.expiresAt)).map((a) => `approval:${a.id}`),
     ...proposals.filter((p) => !isProtectedRequest(p) && p.status === "pending" && isNotExpired(p.expiresAt) && !resolvedProposals[p.id]).map((p) => `proposal:${p.id}`),
     ...settingProposals.filter((p) => p.status === "pending" && isNotExpired(p.expiresAt) && !resolvedSettings[p.id]).map((p) => `setting:${p.id}`),
   ];
@@ -731,6 +750,10 @@ export function WorkspaceView({
             adapter={adapter}
             formatClientName={formatClientName}
             onRefresh={onRefresh}
+            onChallengeResolved={(id) =>
+              setResolvedChallengeIds((prev) => (prev[id] ? prev : { ...prev, [id]: true }))
+            }
+            onNotify={onNotify}
           />
           {/* Urgency 2: Vault plugin proposals, profile approvals, and policy/setting requests */}
           {pendingVaultPlugins.map((item) => (
@@ -755,10 +778,10 @@ export function WorkspaceView({
               </div>
             </div>
           ))}
-          {profiles.filter((profile) => !profile.isProtected).map((profile) => {
+          {profiles.map((profile) => {
             const pKey = makeProfileKey(profile.nodeId, profile.id);
             const pendingApprovals = ownershipBuckets.approvalsByProfile.get(pKey) ?? [];
-            const visibleProposals = ownershipBuckets.proposalsByProfile.get(pKey) ?? [];
+            const visibleProposals = profile.isProtected ? [] : (ownershipBuckets.proposalsByProfile.get(pKey) ?? []);
             return pendingApprovals.length || visibleProposals.length ? (
               <section key={pKey} aria-label={profile.name}>
                 <h3 className="hub-section-kicker">{profile.name}</h3>
