@@ -168,20 +168,31 @@ export async function runtimeRestartProfileForClient(
             restart: "Approve restarting this browser profile",
           };
           const promptText = promptByMode[requestedMode] ?? "Approve restarting this browser profile";
-          const approvedRestart = host.authChallenges.findApproved({
-            clientId,
-            profileId: safeId,
-            kind: "auto_launch",
-            origin: restartOrigin,
-            expectedHandle: operationHandle,
-          });
+          const approvedRestart =
+            host.authChallenges.findApproved({
+              clientId,
+              profileId: safeId,
+              kind: "auto_launch",
+              origin: restartOrigin,
+              expectedHandle: operationHandle,
+            }) ??
+            (requestedMode !== "stop" && operationHandle !== "system:restart"
+              ? host.authChallenges.findApproved({
+                  clientId,
+                  profileId: safeId,
+                  kind: "auto_launch",
+                  origin: restartOrigin,
+                  expectedHandle: "system:restart",
+                })
+              : null);
           if (approvedRestart) {
+            const approvedHandle = approvedRestart.selectedHandle ?? approvedRestart.accountHandle ?? operationHandle;
             const consumed = host.authChallenges.consume(approvedRestart.challengeId, {
               clientId,
               profileId: safeId,
               origin: restartOrigin,
               kind: "auto_launch",
-              expectedHandle: operationHandle,
+              expectedHandle: approvedHandle,
             });
             if (!consumed.ok) {
               throw new HansonError(
@@ -259,11 +270,58 @@ export async function runtimeRestartProfileForClient(
           ? "allow"
           : "block";
 
-      if (!handle && autoLaunchMode !== "allow") {
+      if (!handle && autoLaunchMode === "block") {
         throw new HansonError(
           "FORBIDDEN",
-          `Auto-launch is set to "${autoLaunchMode}" for profile "${safeId}".`,
+          `Auto-launch is set to "block" for profile "${safeId}".`,
         );
+      }
+      if (!handle && autoLaunchMode === "ask") {
+        const launchOrigin = "https://localhost";
+        const launchHandle = "system:launch";
+        const approvedLaunch = host.authChallenges.findApproved({
+          clientId,
+          profileId: safeId,
+          kind: "auto_launch",
+          origin: launchOrigin,
+          expectedHandle: launchHandle,
+        });
+        if (approvedLaunch) {
+          const consumed = host.authChallenges.consume(approvedLaunch.challengeId, {
+            clientId,
+            profileId: safeId,
+            origin: launchOrigin,
+            kind: "auto_launch",
+            expectedHandle: launchHandle,
+          });
+          if (!consumed.ok) {
+            throw new HansonError(
+              "APPROVAL_REQUIRED",
+              "Approve launching this browser profile in the Control Portal.",
+              { profileId: safeId, origin: launchOrigin, reasonCode: "AUTO_LAUNCH_ASK_REQUIRED" },
+            );
+          }
+        } else {
+          const launchChallenge = host.authChallenges.create({
+            clientId,
+            profileId: safeId,
+            origin: launchOrigin,
+            kind: "auto_launch",
+            portalKind: "auto_launch",
+            accountHandle: launchHandle,
+            promptText: "Approve launching this browser profile",
+          });
+          throw new HansonError(
+            "APPROVAL_REQUIRED",
+            "Approve launching this browser profile in the Control Portal.",
+            {
+              profileId: safeId,
+              origin: launchOrigin,
+              challengeId: launchChallenge.challengeId,
+              reasonCode: "AUTO_LAUNCH_ASK_REQUIRED",
+            },
+          );
+        }
       }
 
       const targetHeadless =

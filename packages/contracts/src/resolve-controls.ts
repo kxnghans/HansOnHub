@@ -406,6 +406,11 @@ function applyScopeLayer(
   const nextSecretsSignIn = normalizeAgentSecretsSignIn(layer.agentSecretsSignIn);
   if (nextSecretsSignIn !== undefined) {
     acc.agentSecretsSignIn = nextSecretsSignIn;
+    // Align legacy/partial configs saved before `systemManagement` existed with Portal's fallback
+    // (`systemManagement ?? agentSecretsSignIn`) so daemon and Portal never disagree.
+    if (layer.systemManagement === undefined && layer.agentActionsPreset === undefined) {
+      acc.systemManagement = nextSecretsSignIn;
+    }
   }
 
   const nextSystemManagement = normalizeAgentSecretsSignIn(layer.systemManagement);
