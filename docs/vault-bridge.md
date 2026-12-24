@@ -115,7 +115,12 @@ HansOnHub does not store credit card numbers or CVVs. Payment providers are mana
 
 - **Policy (`agentPayments`):** Inherited across `Global -> Device -> Profile -> Site / Client` with deny-wins conflict resolution (`block` beats `ask`). Restricted to `"block" | "ask"` (default `"ask"`, never `"allow"`).
 - **MCP tools:** `list_payment_methods` returns strictly masked descriptors (`handle`, `provider`, `label`, `brand`, `last4`, `expMonth`, `expYear`, optional `cardholderName`; never PANs, CVVs, or Bitwarden item UUIDs). `fill_payment_method` always issues a single-use `payment_fill` Portal approval card showing merchant origin, masked card, expiry, and optional amount/merchant hints before reading the card locally, filling checkout inputs (including Stripe Elements / Braintree / Adyen iframes), tagging inputs and payment iframe hosts with `data-hansonhub-secret-field="1"`, wiping the ephemeral card payload in `finally`, and leaving final Pay / Place order confirmation to the operator.
-- **Built-in bridges:** Bitwarden Type 3 cards (`bw list items` / `bw get item` on Bitwarden Free), 1Password Credit Card detection (`op item list`), and Stripe Link browser wallet handoff (`pm_stripe_link`).
+- **Built-in bridges:** Bitwarden Type 3 cards (`bw list items` / `bw get item` on Bitwarden Free), 1Password Credit Card blind fill (`op item list` + post-approval `op item get <id> --format json` with `YYYYMM` and `MM/YY` expiry parsing, flag-injection guard, and immediate field wiping in `src/browser/vault/payments.ts`), and Stripe Link browser wallet handoff (`pm_stripe_link`).
+
+## Non-Secret Readiness Sync & Apple Passwords Import Onboarding
+
+- **Non-secret `vault_health` sync:** When connected to a control-plane endpoint advertising `notifications_v2` (migration `0028`), the daemon syncs strictly allowlisted readiness metadata (`detected_vaults` and `detected_payments`: `id`, `state`, `configured`, and capped `mappedCount`/`cardCount`) onto `nodes.vault_health`. Passwords, tokens, item UUIDs, executable paths, PANs, and CVVs never leave the host daemon.
+- **Provider-agnostic Apple Passwords import sheet:** The Portal's `#vaults` view includes a guided 6-step import sheet (`ImportPasswordsModal.tsx` / `vault-import.ts`) covering Bitwarden (direct CXP transfer on iOS 18.2+ / macOS), 1Password, KeePassXC, and custom local CLI/MCP vaults (CSV import + delete reminder). HansOnHub has zero password custody at every step and links directly to `hansonhub vault bind --vault <id> --origin <url> --key <KEY> --kind login`.
 
 
 ## Chrome Password Manager boundary

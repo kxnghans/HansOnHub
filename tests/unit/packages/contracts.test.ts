@@ -1,7 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import {
+  CloudActionTypeSchema,
   CloudConfigSchema,
+  DetectedPaymentHealthSummarySchema,
+  DetectedVaultHealthSummarySchema,
+  InteractActionTypeSchema,
+  InteractInputSchema,
   LaunchProfileInputSchema,
+  ListVaultAccountsInputSchema,
   MIN_COMPATIBLE_PROTOCOL_VERSION,
   PROTOCOL_CAPABILITIES,
   PROTOCOL_VERSION,
@@ -12,8 +18,12 @@ import {
   RELAY_RESPONSE_HEADER_ALLOWLIST,
   RELAY_SECRET_HEADER,
   RelayFrameSchema,
+  ScreenshotInputSchema,
+  SetViewportInputSchema,
   constantTimeEqual,
+  controlsSchema,
   decodeBase64ToBytes,
+  defaults,
   encodeBytesToBase64,
   filterRequestHeaders,
   filterResponseHeaders,
@@ -21,8 +31,10 @@ import {
   isCatalogListen,
   negotiateProtocolVersion,
   normalizeRelayTier,
+  normalizeSecurityConfig,
   parseCanonicalOrigin,
   parseRelayFrame,
+  resolveControls,
 } from "@hansonhub/contracts";
 import * as relayProtocolFromWorker from "../../../relay/src/protocol";
 import * as relayContractsFromSrc from "../../../src/contracts/relay";
@@ -225,5 +237,209 @@ describe("@hansonhub/contracts", () => {
         environment: "development",
       }).success,
     ).toBe(false);
+  });
+
+  it("aligns internalPages default, securityConfig normalization, and deny-wins Site/Client resolution", () => {
+    expect(defaults.internalPages).toBe("block");
+    expect(normalizeSecurityConfig("allow")).toBe("ask");
+    expect(normalizeSecurityConfig("ask")).toBe("ask");
+    expect(normalizeSecurityConfig("block")).toBe("block");
+
+    // Legacy stored securityConfig: "allow" parses cleanly as "ask" without crashing.
+    const parsed = controlsSchema.parse({
+      hub: { securityConfig: "allow" },
+      node: {},
+      profiles: {},
+      sites: {
+        "https://bank.example": {
+          write: false,
+          files: true,
+          strictMode: true,
+          agentSecretsSignIn: "block",
+          autoLaunchBrowser: "ask",
+          runInBackground: "off",
+        },
+      },
+      clients: {
+        "agent-1": {
+          write: true,
+          files: false,
+          strictMode: false,
+          agentSecretsSignIn: "allow",
+          autoLaunchBrowser: "allow",
+          runInBackground: "on",
+        },
+      },
+      advanced: [],
+      grants: [],
+    });
+    expect(parsed.hub.securityConfig).toBe("ask");
+
+    const resolved = resolveControls(parsed, {
+      profileId: "work",
+      origin: "https://bank.example",
+      clientId: "agent-1",
+    });
+    // Security & capability controls merge deny-wins across siblings.
+    expect(resolved.write).toBe(false);
+    expect(resolved.files).toBe(false);
+    expect(resolved.strictMode).toBe(true);
+    expect(resolved.agentSecretsSignIn).toBe("block");
+    expect(resolved.autoLaunchBrowser).toBe("ask");
+    expect(resolved.autoLaunch).toBe(false);
+    // Non-security runtime preference tie-breaks deterministically to client.
+    expect(resolved.runInBackground).toBe("on");
+    expect(resolved.headlessMode).toBe(true);
+
+    // Symmetry: swapping site and client yields identical security outcomes.
+    const swapped = resolveControls(
+      {
+        ...parsed,
+        sites: { "https://bank.example": parsed.clients!["agent-1"]! },
+        clients: { "agent-1": parsed.sites!["https://bank.example"]! },
+      },
+      { profileId: "work", origin: "https://bank.example", clientId: "agent-1" },
+    );
+    expect(swapped.write).toBe(resolved.write);
+    expect(swapped.files).toBe(resolved.files);
+    expect(swapped.strictMode).toBe(resolved.strictMode);
+    expect(swapped.agentSecretsSignIn).toBe(resolved.agentSecretsSignIn);
+    expect(swapped.autoLaunchBrowser).toBe(resolved.autoLaunchBrowser);
+
+    // Wildcard site override matches subdomain cleanly.
+    const wildcardControls = controlsSchema.parse({
+      hub: {},
+      node: {},
+      profiles: {},
+      sites: { "https://*.corp.example": { write: false } },
+      clients: { "agent-1": { write: true } },
+      advanced: [],
+      grants: [],
+    });
+    expect(
+      resolveControls(wildcardControls, {
+        origin: "https://app.corp.example",
+        clientId: "agent-1",
+      }).write,
+    ).toBe(false);
+  });
+
+  it("validates generalized human-grade browser actions, popup/color_scheme options, vault pagination, and health summaries", () => {
+    for (const actionType of [
+      "double_click",
+      "hover",
+      "right_click",
+      "drag",
+      "wheel",
+      "copy",
+      "paste",
+      "print_to_pdf",
+    ] as const) {
+      expect(InteractActionTypeSchema.safeParse(actionType).success).toBe(true);
+      expect(InteractInputSchema.safeParse({ profileId: "work", type: actionType }).success).toBe(true);
+    }
+
+    expect(
+      InteractInputSchema.safeParse({
+        profileId: "work",
+        type: "drag",
+        x: 12.5,
+        y: 24,
+        toX: 300,
+        toY: 450,
+        button: "left",
+        steps: 10,
+        text: "Move card",
+      }).success,
+    ).toBe(true);
+    expect(
+      InteractInputSchema.safeParse({ profileId: "work", type: "click", x: -1, y: 10 }).success,
+    ).toBe(false);
+    expect(
+      InteractInputSchema.safeParse({ profileId: "work", type: "click", x: 10_001, y: 10 }).success,
+    ).toBe(false);
+    expect(
+      InteractInputSchema.safeParse({ profileId: "work", type: "drag", steps: 51 }).success,
+    ).toBe(false);
+    expect(
+      InteractInputSchema.safeParse({
+        profileId: "work",
+        type: "hover",
+        text: "a".repeat(241),
+      }).success,
+    ).toBe(false);
+
+    expect(ScreenshotInputSchema.safeParse({ profileId: "work", popupIndex: 2 }).success).toBe(true);
+    expect(ScreenshotInputSchema.safeParse({ profileId: "work", popupIndex: 17 }).success).toBe(false);
+
+    expect(
+      SetViewportInputSchema.safeParse({
+        profileId: "work",
+        popupIndex: 1,
+        color_scheme: "dark",
+      }).success,
+    ).toBe(true);
+    expect(
+      SetViewportInputSchema.safeParse({
+        profileId: "work",
+        color_scheme: "sepia",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ListVaultAccountsInputSchema.safeParse({
+        profileId: "work",
+        origin: "https://example.com",
+        includeFolderKeys: true,
+        limit: 50,
+        offset: 0,
+      }).success,
+    ).toBe(true);
+    expect(
+      ListVaultAccountsInputSchema.safeParse({
+        profileId: "work",
+        origin: "https://example.com",
+        limit: 101,
+      }).success,
+    ).toBe(false);
+
+    for (const action of [
+      "submit",
+      "upload_file",
+      "capture_download",
+      "cleanup_staged_file",
+      "dialog",
+      "double_click",
+      "right_click",
+      "drag",
+      "print_to_pdf",
+    ] as const) {
+      expect(CloudActionTypeSchema.safeParse(action).success).toBe(true);
+    }
+
+    expect(
+      DetectedVaultHealthSummarySchema.safeParse({
+        id: "1password",
+        state: "ready",
+        configured: true,
+        mappedCount: 3,
+      }).success,
+    ).toBe(true);
+    expect(
+      DetectedVaultHealthSummarySchema.safeParse({
+        id: "1password",
+        state: "ready",
+        configured: true,
+        secret: "never-allowed",
+      }).success,
+    ).toBe(false);
+    expect(
+      DetectedPaymentHealthSummarySchema.safeParse({
+        id: "bitwarden",
+        state: "locked",
+        configured: true,
+        cardCount: 2,
+      }).success,
+    ).toBe(true);
   });
 });

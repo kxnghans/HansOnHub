@@ -223,6 +223,10 @@ export class LocalDaemonAdapter implements PortalAdapter {
   private lastKnownProfileIds: string[] = [];
 
   public async loadSnapshot(): Promise<PortalSnapshot> {
+    const failedSources: string[] = [];
+    const recordFailure = (label: string) => {
+      if (!failedSources.includes(label)) failedSources.push(label);
+    };
     const [
       statusRes,
       agentControls,
@@ -275,9 +279,18 @@ export class LocalDaemonAdapter implements PortalAdapter {
       }>("/api/clients"),
       localFetch<{ policies: PortalOriginPolicy[] }>("/api/policies?activeOnly=false"),
       localFetch<{ approvals: PortalApproval[] }>("/api/approvals"),
-      localFetch<{ challenges: PortalLiveChallenge[] }>("/api/challenges").catch(() => ({ challenges: [] })),
-      localFetch<{ proposals: PortalPolicyProposal[] }>("/api/policy-proposals").catch(() => ({ proposals: [] })),
-      localFetch<{ proposals: PortalSettingProposal[] }>("/api/setting-proposals").catch(() => ({ proposals: [] })),
+      localFetch<{ challenges: PortalLiveChallenge[] }>("/api/challenges").catch(() => {
+        recordFailure("live challenges");
+        return { challenges: [] };
+      }),
+      localFetch<{ proposals: PortalPolicyProposal[] }>("/api/policy-proposals").catch(() => {
+        recordFailure("policy requests");
+        return { proposals: [] };
+      }),
+      localFetch<{ proposals: PortalSettingProposal[] }>("/api/setting-proposals").catch(() => {
+        recordFailure("setting requests");
+        return { proposals: [] };
+      }),
       localFetch<{ blockedOrigins: PortalBlockedOrigin[] }>(
         "/api/blocked-origins?includeTrackers=1"
       ).catch(() => ({ blockedOrigins: [] })),
@@ -344,6 +357,10 @@ export class LocalDaemonAdapter implements PortalAdapter {
         planTier: "local",
         detectedVaults: statusRes.detectedVaults,
         detectedPayments: statusRes.detectedPayments,
+        notificationSyncWarning:
+          failedSources.length > 0
+            ? `Some notifications could not be refreshed (${failedSources.join(", ")}). Retrying automatically.`
+            : null,
         update: statusRes.update ?? null,
       },
       hubControls,

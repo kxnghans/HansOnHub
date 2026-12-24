@@ -84,6 +84,10 @@ describe("ControlImpact tile modal & override handling", () => {
     expect(html).toContain("Syncs online");
     expect(html).toContain("Files");
     expect(html).toContain("Submit &amp; delete");
+    expect(html).toContain("0 of 1 profile");
+    expect(html).toContain("1 of 1 profile");
+    expect(html).toContain("1 unchanged · Already set");
+    expect(html).toContain("Apply to 1 profile");
 
     // Accurate per-profile tile tags:
     // - mac:guest already inherits Allow -> Already set (not falsely labeled override)
@@ -95,6 +99,45 @@ describe("ControlImpact tile modal & override handling", () => {
     expect(html).toContain("Protected");
     expect(html).toContain("Queued");
     expect(html).toContain('role="checkbox"');
+  });
+
+  test("renders before→after preset and capability diffs, unchanged summary, and conflict reload banner", () => {
+    const states: Record<string, ControlState> = {
+      mac: makeControlState({
+        hub: { strictMode: false, read: true, write: true, files: false, submitAndDelete: false },
+      }),
+    };
+    const draft: Record<string, ControlState> = {
+      mac: makeControlState({
+        hub: { strictMode: false, read: true, write: true, files: true, submitAndDelete: true },
+      }),
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(ControlImpactBody, {
+        nodes: [nodes[0]!],
+        profiles: [profiles[0]!],
+        clients: [],
+        draft,
+        states,
+        scope: "hub",
+        scopeLabel: "Global",
+        busy: false,
+        grantText: "Updated grants",
+        conflictError: "Revision conflict detected on another session.",
+        onReloadLatest: () => {},
+        close: () => {},
+        save: () => {},
+      }),
+    );
+
+    expect(html).toContain("Preset");
+    expect(html).toContain("Ask → Allow");
+    expect(html).toContain("Off → On");
+    expect(html).toContain("Unchanged: Read On, Write On, Strict mode Off");
+    expect(html).toContain("Revision conflict detected on another session.");
+    expect(html).toContain("Reload latest controls");
+    expect(html).toContain("Apply to 1 profile");
   });
 
   test("activating an overridden tile clears conflicting profile overrides so it inherits the new Global default", () => {

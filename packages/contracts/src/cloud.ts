@@ -32,10 +32,19 @@ export const CLOUD_DEFAULT_ENV = "development" as const;
 /** Fixed, non-PII approval summaries derived solely from action type. */
 export const CLOUD_APPROVAL_ACTION_SUMMARIES = {
   click: "Click action on approved origin",
+  double_click: "Double-click action on approved origin",
+  right_click: "Right-click action on approved origin",
+  drag: "Drag action on approved origin",
   fill: "Fill input action on approved origin",
   type: "Type text action on approved origin",
   press: "Key press action on approved origin",
   select: "Select option action on approved origin",
+  submit: "Submit action on approved origin",
+  dialog: "Handle dialog action on approved origin",
+  upload_file: "Upload file action on approved origin",
+  capture_download: "Download file action on approved origin",
+  cleanup_staged_file: "Clean up staged file action on approved origin",
+  print_to_pdf: "Print page to PDF action on approved origin",
 } as const;
 
 /**
@@ -197,8 +206,44 @@ export const CloudProfileHealthStatusSchema = z.enum([
 ]);
 export type CloudProfileHealthStatus = z.infer<typeof CloudProfileHealthStatusSchema>;
 
-export const CloudActionTypeSchema = z.enum(["click", "fill", "type", "press", "select"]);
+export const CloudActionTypeSchema = z.enum([
+  "click",
+  "double_click",
+  "right_click",
+  "drag",
+  "fill",
+  "type",
+  "press",
+  "select",
+  "submit",
+  "dialog",
+  "upload_file",
+  "capture_download",
+  "cleanup_staged_file",
+  "print_to_pdf",
+]);
 export type CloudActionType = z.infer<typeof CloudActionTypeSchema>;
+export type ApprovalActionType = CloudActionType;
+
+export const VaultHealthStateSchema = z.enum(["not_installed", "needs_setup", "locked", "ready"]);
+
+export const DetectedVaultHealthSummarySchema = z
+  .object({
+    id: z.string().trim().min(1).max(64).regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/),
+    state: VaultHealthStateSchema,
+    configured: z.boolean(),
+    mappedCount: z.number().int().min(0).max(10_000).optional(),
+  })
+  .strict();
+
+export const DetectedPaymentHealthSummarySchema = z
+  .object({
+    id: z.string().trim().min(1).max(64).regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/),
+    state: VaultHealthStateSchema,
+    configured: z.boolean(),
+    cardCount: z.number().int().min(0).max(10_000).optional(),
+  })
+  .strict();
 
 export const CloudApprovalStatusSchema = z.enum([
   "pending",
@@ -324,6 +369,8 @@ export const CloudMetadataSnapshotSchema = z.object({
   approvals: z.array(CloudApprovalSnapshotSchema).max(SNAPSHOT_LIMITS.approvals),
   auditEvents: z.array(CloudAuditEventSnapshotSchema).max(500),
   blockedOrigins: z.array(CloudBlockedOriginSnapshotSchema).max(200).optional(),
+  detectedVaults: z.array(DetectedVaultHealthSummarySchema).max(32).optional(),
+  detectedPayments: z.array(DetectedPaymentHealthSummarySchema).max(32).optional(),
 });
 export type CloudMetadataSnapshot = z.infer<typeof CloudMetadataSnapshotSchema>;
 

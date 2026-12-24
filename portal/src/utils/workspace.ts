@@ -237,14 +237,20 @@ export function sortNotificationRecoveries(
   });
 }
 
-/** Sort timestamped notification items newest-first using createdAt (falling back to expiresAt). */
+/** Sort timestamped notification items newest-first, preferring createdAt over expiresAt. */
 export function sortByRecencyDesc<T extends { createdAt?: string | null; expiresAt?: string | null }>(
   items: readonly T[],
 ): T[] {
   return [...items].sort((a, b) => {
-    const tsA = parseTimestampMs(a.createdAt ?? a.expiresAt);
-    const tsB = parseTimestampMs(b.createdAt ?? b.expiresAt);
-    return tsB - tsA;
+    const hasCreatedA = parseTimestampMs(a.createdAt) > 0;
+    const hasCreatedB = parseTimestampMs(b.createdAt) > 0;
+    if (hasCreatedA && hasCreatedB) {
+      return parseTimestampMs(b.createdAt) - parseTimestampMs(a.createdAt);
+    }
+    if (hasCreatedA !== hasCreatedB) {
+      return hasCreatedA ? -1 : 1;
+    }
+    return parseTimestampMs(b.expiresAt) - parseTimestampMs(a.expiresAt);
   });
 }
 
@@ -716,6 +722,26 @@ export function resolvePortalFocus(snapshot: PortalSnapshot, focusId: string): W
       if (row) return { tab: "reviewed", profileKey, focusId: row.focusId };
     }
     return null;
+  }
+  if (focusId.startsWith("setting:")) {
+    const settingId = focusId.slice("setting:".length);
+    const item = snapshot.settingProposals.find((entry) => entry.id === settingId);
+    if (!item || item.status !== "pending" || !isNotExpired(item.expiresAt)) return null;
+    const profileKey = item.profileId
+      ? (resolveOwningProfileKey(snapshot.profiles, item.nodeId, item.profileId) ?? undefined)
+      : undefined;
+    return { tab: "pending", profileKey, focusId };
+  }
+  if (focusId.startsWith("challenge:")) {
+    const challengeId = focusId.slice("challenge:".length);
+    const item = (snapshot.challenges ?? []).find((entry) => entry.id === challengeId);
+    if (!item || (item.status && item.status !== "pending") || (item.expiresAt && !isNotExpired(item.expiresAt))) {
+      return null;
+    }
+    const profileKey = item.profileId
+      ? (resolveOwningProfileKey(snapshot.profiles, item.nodeId, item.profileId) ?? undefined)
+      : undefined;
+    return { tab: "pending", profileKey, focusId };
   }
   const pending = focusId.startsWith("proposal:") ? snapshot.proposals
     : focusId.startsWith("approval:") ? snapshot.approvals : [];

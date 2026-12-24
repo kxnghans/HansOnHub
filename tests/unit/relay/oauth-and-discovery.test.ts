@@ -442,6 +442,7 @@ describe("Universal /mcp OAuth routing and header spoofing prevention", () => {
       },
     });
     const { env } = createOAuthHarness();
+    env.RELAY_CATALOG_NOTIFICATIONS = "0";
     for (const authorization of [undefined, "Bearer hsn_oauth_stream_fixture"]) {
       const response = await worker.fetch(new Request("https://relay.hansonhub.dev/mcp", {
         headers: {

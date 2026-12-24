@@ -40,3 +40,6 @@ Background execution (`--headless=new`) should be the quiet default, not a rigid
 
 ## 7. Treat browser sessions as durable state
 Signed-in sessions are the core asset. HansOnHub protects them by pinning each profile to a consistent browser engine, shutting Chromium down gracefully so storage flushes cleanly to disk, persisting agent tab ownership across daemon restarts so active work is never orphaned, and quietly refreshing active signed-in origins while idle so rolling sessions stay warm.
+
+## 8. Solve root causes across the whole ecosystem
+Never ship a one-off band-aid for a single site, vault app, device, or environment. Design every architectural, UX, and bug-fix decision for multiple operators, operating systems, browser engines, web apps, and vaults from first principles—and propagate each decision cleanly across shared contracts, policy evaluation, daemon runtime, relay, cloud schema, Portal UI, and documentation in lockstep.

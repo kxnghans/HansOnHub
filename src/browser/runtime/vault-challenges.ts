@@ -11,6 +11,7 @@ import {
   executeBlindPaymentFill,
   listResolvedVaultBindings,
   readBitwardenCardForApprovedFill,
+  readOnePasswordCardForApprovedFill,
   resolvePaymentMethodByHandle,
   resolveVaultBindingByHandleAsync,
 } from "../credential-provider";
@@ -41,6 +42,7 @@ export interface RuntimeVaultChallengesHost {
   resolveBoundChallengePage(tab: OwnedClientTab, pageId?: string): Page | null;
   watchPageChallenges(page: Page): void;
   yieldForHumanActivity?(tab: OwnedClientTab, targetPage?: Page): Promise<void>;
+  onPendingRequestCreated?(): void;
 }
 
 export async function runtimeInsertVaultSecret(
@@ -142,6 +144,7 @@ export async function runtimeInsertVaultSecret(
               allSecrets.map((b) => [b.descriptor.account_handle, b.fingerprint ?? ""]),
             ),
           });
+          host.onPendingRequestCreated?.();
           return {
             status: "secret_selection_required",
             challenge_id: selectChallenge.challengeId,
@@ -167,7 +170,8 @@ export async function runtimeInsertVaultSecret(
       let tab: OwnedClientTab | null = null;
       if (suppliedChallengeId) {
         tab = await host.requireExistingClientTab(clientId, safeId);
-        await host.yieldForHumanActivity?.(tab);
+        const suppliedTarget = resolveExactOriginPage(tab, origin);
+        await host.yieldForHumanActivity?.(tab, suppliedTarget);
         const consumed = host.authChallenges.consume(suppliedChallengeId, {
           clientId,
           profileId: safeId,
@@ -198,6 +202,7 @@ export async function runtimeInsertVaultSecret(
           secretLabel: binding.descriptor.label,
           vaultName: binding.descriptor.vault,
         });
+        host.onPendingRequestCreated?.();
         return {
           status: "consent_required",
           challenge_id: consent.challengeId,
@@ -351,6 +356,7 @@ export async function runtimeFillPaymentMethod(
         ...(cleanAmountHint ? { amountHint: cleanAmountHint } : {}),
         ...(cleanMerchantHint ? { merchantHint: cleanMerchantHint } : {}),
       });
+      host.onPendingRequestCreated?.();
       const cardDisplay = method.descriptor.last4
         ? `${method.descriptor.brand} •••• ${method.descriptor.last4}`
         : method.descriptor.label;
@@ -399,7 +405,7 @@ export async function runtimeFillPaymentMethod(
       };
     }
 
-    if (method.provider !== "bitwarden" || !method.itemId) {
+    if ((method.provider !== "bitwarden" && method.provider !== "1password") || !method.itemId) {
       return {
         status: "handoff_required",
         challenge_id: null,
@@ -410,18 +416,18 @@ export async function runtimeFillPaymentMethod(
       };
     }
 
-    const cardRead = await readBitwardenCardForApprovedFill(
-      host.homeDir,
-      method.itemId,
-      paymentControls,
-    );
+    const providerLabel = method.provider === "1password" ? "1Password" : "Bitwarden";
+    const cardRead =
+      method.provider === "1password"
+        ? await readOnePasswordCardForApprovedFill(host.homeDir, method.itemId, paymentControls)
+        : await readBitwardenCardForApprovedFill(host.homeDir, method.itemId, paymentControls);
     if (cardRead.locked) {
       return {
         status: "vault_locked",
         challenge_id: null,
         origin,
-        summary: "Bitwarden is locked on the host device.",
-        next_action: "Ask the operator to unlock Bitwarden locally or complete checkout in Take Over.",
+        summary: `${providerLabel} is locked on the host device.`,
+        next_action: `Ask the operator to unlock ${providerLabel} locally or complete checkout in Take Over.`,
         takeover_url: takeoverUrl,
       };
     }
@@ -430,7 +436,7 @@ export async function runtimeFillPaymentMethod(
         status: "blocked",
         challenge_id: null,
         origin,
-        summary: `Could not read approved card from local Bitwarden (${cardRead.errorCode ?? "UNAVAILABLE"}).`,
+        summary: `Could not read approved card from local ${providerLabel} (${cardRead.errorCode ?? "UNAVAILABLE"}).`,
         next_action: "Complete checkout manually in Take Over.",
         takeover_url: takeoverUrl,
       };
@@ -636,6 +642,7 @@ export function runtimeListAuthChallenges(
         origin: rec.origin,
         domain,
         status: "pending" as const,
+        createdAt: new Date(rec.createdAt).toISOString(),
         expiresAt: new Date(rec.expiresAt).toISOString(),
       };
       const mappedChoices = (rec.accounts ?? []).map((acct) => ({

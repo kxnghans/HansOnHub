@@ -3,7 +3,17 @@ export type TakeoverFocus = { profileId: string; nodeId?: string; handoffId?: st
 export function parseTakeoverFocus(focus: string): TakeoverFocus | null {
   if (!focus.startsWith("takeover:")) return null;
   const id = focus.slice("takeover:".length);
-  if (!id.startsWith("[")) return id ? { profileId: id } : null;
+  if (!id) return null;
+  if (!id.startsWith("[")) {
+    const sep = id.indexOf("::");
+    if (sep !== -1) {
+      const nodeId = id.slice(0, sep);
+      const profileId = id.slice(sep + 2);
+      if (!nodeId || !profileId || profileId.includes("::")) return null;
+      return { nodeId, profileId };
+    }
+    return { profileId: id };
+  }
   try {
     const value: unknown = JSON.parse(id);
     if (Array.isArray(value) && value.length === 3 &&

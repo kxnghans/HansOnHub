@@ -10,7 +10,7 @@ import type {
 } from "../types";
 import { useEffect, useRef, useState } from "react";
 import type { KeepAwakeMode, RunInBackgroundMode } from "../../../src/contracts/controls";
-import { resolveControls } from "../../../src/contracts/resolve-controls";
+import { PERMISSION_PRESET_CONFIGS, resolveControls, type ResolvedControls } from "../../../src/contracts/resolve-controls";
 import { ControlImpact } from "./ControlImpact";
 import { agentActionsPreset, writeAgentActions, type AgentActionsPreset } from "../utils/agent-actions";
 import { sanitizeControlsForDaemon, supportsExtendedControls, supportsStagingAllowanceControls } from "../utils/controls-compat";
@@ -43,28 +43,21 @@ interface PermissionBundle {
   submitAndDelete: boolean;
 }
 
+function toPermissionBundle(preset: Exclude<PermissionsPreset, "custom">): PermissionBundle {
+  const cfg = PERMISSION_PRESET_CONFIGS[preset];
+  return {
+    strictMode: cfg.strictMode,
+    read: cfg.read,
+    write: cfg.write,
+    files: cfg.files,
+    submitAndDelete: cfg.submitAndDelete,
+  };
+}
+
 const PRESET_BUNDLES: Record<Exclude<PermissionsPreset, "custom">, PermissionBundle> = {
-  block: {
-    strictMode: true,
-    read: true,
-    write: false,
-    files: false,
-    submitAndDelete: false,
-  },
-  ask: {
-    strictMode: false,
-    read: true,
-    write: true,
-    files: false,
-    submitAndDelete: false,
-  },
-  allow: {
-    strictMode: false,
-    read: true,
-    write: true,
-    files: true,
-    submitAndDelete: true,
-  },
+  block: toPermissionBundle("block"),
+  ask: toPermissionBundle("ask"),
+  allow: toPermissionBundle("allow"),
 };
 
 function matchesBundle(current: PermissionBundle, target: PermissionBundle): boolean {
@@ -100,6 +93,7 @@ export function ScopedControls({
   const [states, setStates] = useState<Record<string, ControlState>>({});
   const [draft, setDraft] = useState<typeof states>();
   const [impactOpen, setImpactOpen] = useState(false);
+  const [impactConflict, setImpactConflict] = useState<string | null>(null);
   const impactTimerRef = useRef<number | null>(null);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
@@ -278,6 +272,7 @@ export function ScopedControls({
       impactTimerRef.current = null;
     }
     setImpactOpen(false);
+    setImpactConflict(null);
     setDraft(undefined);
   };
 
@@ -455,7 +450,7 @@ export function ScopedControls({
     K extends "allowAgentsToAddSites" | "agentSecretsSignIn" | "systemManagement" | "securityConfig" | "agentPayments",
   >(
     field: K,
-    value: K extends "allowAgentsToAddSites" ? boolean : K extends "agentPayments" ? "block" | "ask" : TriStatePermission,
+    value: ResolvedControls[K],
   ) => {
     change((c) => {
       const before = atScope(c);
@@ -479,8 +474,8 @@ export function ScopedControls({
         target.agentSecretsSignIn = value as TriStatePermission;
       } else if (field === "systemManagement" && typeof value === "string") {
         target.systemManagement = value as TriStatePermission;
-      } else if (field === "securityConfig" && typeof value === "string") {
-        target.securityConfig = value as TriStatePermission;
+      } else if (field === "securityConfig" && (value === "block" || value === "ask")) {
+        target.securityConfig = value;
       } else if (field === "agentPayments" && (value === "block" || value === "ask")) {
         target.agentPayments = value;
       }
@@ -489,12 +484,13 @@ export function ScopedControls({
   };
 
   const setInternalPages = (mode: TriStatePermission) => {
+    if (mode !== "block") return;
     change((c) => {
       const target = getLayer(c);
-      if (scope !== "hub" && mode === parentEffective.internalPages) {
+      if (scope !== "hub" && parentEffective.internalPages === "block") {
         delete target.internalPages;
       } else {
-        target.internalPages = mode;
+        target.internalPages = "block";
       }
     }, scope === "hub");
   };
@@ -809,8 +805,12 @@ export function ScopedControls({
                 size="sm"
                 equalWidth
                 disabled={isProfileLocked}
-                value={hubSecConfigDrift ? null : displayedAgentEffective.securityConfig === "allow" ? "ask" : displayedAgentEffective.securityConfig}
-                onChange={(value) => setAgentAction("securityConfig", value)}
+                value={hubSecConfigDrift ? null : displayedAgentEffective.securityConfig}
+                onChange={(value) => {
+                  if (value === "block" || value === "ask") {
+                    setAgentAction("securityConfig", value);
+                  }
+                }}
                 options={[
                   { value: "block", label: "Block", tone: "deny" },
                   { value: "ask", label: "Ask", tone: "approve" },
@@ -961,11 +961,27 @@ export function ScopedControls({
       {draft && impactOpen && (
         <ControlImpact
           {...{ nodes, profiles, clients, policies, status, draft, states, scope, busy }}
+          scopeLabel={
+            scope === "hub"
+              ? "Global"
+              : scope === "node"
+                ? `Device · ${node?.name ?? id}`
+                : `Profile · ${profile?.name ?? profileId}`
+          }
+          conflictError={impactConflict}
+          onReloadLatest={() => {
+            clearDraftModal();
+            setMessage("");
+            refresh();
+            reload((n) => n + 1);
+          }}
           grantText="Updated agent access settings."
           close={clearDraftModal}
           save={(next) =>
             void run(async () => {
               if (!adapter.saveControls) return;
+              let keepModalOpen = false;
+              setImpactConflict(null);
               try {
                 const entries = Object.entries(next);
                 const results = await Promise.allSettled(
@@ -1003,14 +1019,25 @@ export function ScopedControls({
                 setCustomActiveScope(null);
                 setAgentCustomScope(null);
                 if (failedCount > 0) {
-                  throw firstError instanceof Error
-                    ? firstError
-                    : new Error("Some devices could not save controls. Please refresh and try again.");
+                  const errMsg =
+                    firstError instanceof Error
+                      ? firstError.message
+                      : "Some devices could not save controls. Please refresh and try again.";
+                  const isRevisionConflict = /revision|conflict|stale|VALIDATION_ERROR|409/i.test(errMsg);
+                  if (isRevisionConflict) {
+                    keepModalOpen = true;
+                    setImpactConflict(
+                      "These controls changed on another session before your save finished. Reload the latest controls to review and retry.",
+                    );
+                  }
+                  throw firstError instanceof Error ? firstError : new Error(errMsg);
                 }
                 setMessage(local ? "Applied" : "");
               } finally {
-                clearDraftModal();
-                reload((n) => n + 1);
+                if (!keepModalOpen) {
+                  clearDraftModal();
+                  reload((n) => n + 1);
+                }
               }
             })
           }

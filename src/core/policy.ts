@@ -33,10 +33,22 @@ export const DEFAULT_GLOBAL_ACTION_RULES: Readonly<ActionRuleMap> = {
 /** Map an `InteractActionType` onto its policy `ActionCategory`. */
 export function mapInteractActionToCategory(actionType: InteractActionType): ActionCategory {
   switch (actionType) {
+    case "hover":
+      return "read";
+    case "wheel":
+      return "scroll";
+    case "double_click":
+    case "right_click":
+    case "drag":
+    case "copy":
+      return "click";
+    case "paste":
+      return "fill";
     case "upload_file":
       return "upload";
     case "capture_download":
     case "cleanup_staged_file":
+    case "print_to_pdf":
       return "download";
     default:
       return actionType;
@@ -106,8 +118,8 @@ function resolveActionPermissionTier(params: {
     return globalDefaults[category] ?? "block";
   }
 
-  // 3. Passive `wait` and `scroll` are read-only observations unless explicitly restricted.
-  if (category === "wait" || category === "scroll") {
+  // 3. Passive `read` (hover), `wait`, and `scroll` (wheel) are read-only observations unless explicitly restricted.
+  if (category === "read" || category === "wait" || category === "scroll") {
     return globalDefaults[category] ?? "auto";
   }
 
@@ -159,22 +171,42 @@ export class PolicyEvaluator implements IPolicyEvaluator {
 
   /**
    * Compute a deterministic SHA-256 digest binding a write approval to the exact action,
-   * trimmed selector, and optional fill value or key press.
+   * trimmed selector, optional fill value / key press, and (when provided) exact pointer
+   * coordinates, text fallback, or mouse button.
+   *
+   * When `target` is omitted or has no defined fields, the canonical payload matches the
+   * legacy v1 shape byte-for-byte so existing hashes remain stable.
    */
   public hashActionTarget(
     actionType: InteractActionType,
     selector: string,
     value?: string,
-    key?: string
+    key?: string,
+    target?: {
+      x?: number;
+      y?: number;
+      toX?: number;
+      toY?: number;
+      text?: string;
+      button?: "left" | "right" | "middle";
+    }
   ): string {
-    const canonicalPayload = JSON.stringify({
+    const payload: Record<string, string | number | null> = {
       domain: ACTION_HASH_DOMAIN,
       actionType,
       selector: selector.trim(),
       value: value ?? null,
       key: key ?? null,
-    });
-    return createHash("sha256").update(canonicalPayload, "utf8").digest("hex");
+    };
+    if (target) {
+      if (target.x !== undefined) payload.x = target.x;
+      if (target.y !== undefined) payload.y = target.y;
+      if (target.toX !== undefined) payload.toX = target.toX;
+      if (target.toY !== undefined) payload.toY = target.toY;
+      if (target.text !== undefined) payload.text = target.text;
+      if (target.button !== undefined) payload.button = target.button;
+    }
+    return createHash("sha256").update(JSON.stringify(payload), "utf8").digest("hex");
   }
 
   /**
@@ -524,7 +556,7 @@ export class PolicyEvaluator implements IPolicyEvaluator {
           origin,
         };
       }
-      if ((category === "wait" || category === "scroll") && (globalDefaults[category] ?? "auto") === "auto") {
+      if ((category === "read" || category === "wait" || category === "scroll") && (globalDefaults[category] ?? "auto") === "auto") {
         return {
           allowed: true,
           requiresApproval: false,
@@ -540,7 +572,13 @@ export class PolicyEvaluator implements IPolicyEvaluator {
           clientId: params.clientId,
         });
         // Write=Off (e.g. a read-only client) always blocks mutating actions (including staged cleanup) before category checks.
-        if (!resolved.write && (category !== "download" || params.actionType === "cleanup_staged_file")) {
+        if (
+          !resolved.write &&
+          category !== "read" &&
+          category !== "wait" &&
+          category !== "scroll" &&
+          (category !== "download" || params.actionType === "cleanup_staged_file")
+        ) {
           return { allowed: false, requiresApproval: false, reasonCode: "WRITE_DISABLED", policyId: null, origin };
         }
         if (category === "upload" || category === "download") {
@@ -582,7 +620,7 @@ export class PolicyEvaluator implements IPolicyEvaluator {
     }
 
     // A scoped Write=Off (for example a read-only client) outranks an explicit site policy.
-    if (this.store.controls && category !== "wait" && category !== "scroll") {
+    if (this.store.controls && category !== "read" && category !== "wait" && category !== "scroll") {
       const scoped = resolveControls(this.store.controls.read().controls, {
         profileId: params.profileId,
         origin,
@@ -606,7 +644,7 @@ export class PolicyEvaluator implements IPolicyEvaluator {
     }
 
     // Cascade defaults may restrict an agent grant but cannot turn a write into unattended access.
-    if (policy.grantedBy === "agent" && tier === "auto" && category !== "wait" && category !== "scroll") {
+    if (policy.grantedBy === "agent" && tier === "auto" && category !== "read" && category !== "wait" && category !== "scroll") {
       tier = "ask";
     }
 

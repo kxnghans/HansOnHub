@@ -273,7 +273,20 @@ export interface IStateStore {
  */
 export interface IPolicyEvaluator {
   normalizeOrigin(urlOrOrigin: string): string | null;
-  hashActionTarget(actionType: InteractActionType, selector: string, value?: string, key?: string): string;
+  hashActionTarget(
+    actionType: InteractActionType,
+    selector: string,
+    value?: string,
+    key?: string,
+    target?: {
+      x?: number;
+      y?: number;
+      toX?: number;
+      toY?: number;
+      text?: string;
+      button?: "left" | "right" | "middle";
+    }
+  ): string;
   evaluateNavigation(clientId: string, profileId: string, targetUrl: string): PolicyDecision;
   evaluateScreenshot?(clientId: string, profileId: string, currentUrl: string): PolicyDecision;
   evaluateAgentSecretsSignIn?(
@@ -310,6 +323,7 @@ export interface IPolicyEvaluator {
  */
 export interface IBrowserRuntime {
   onActivity?: (active:boolean)=>void;
+  setPendingRequestHandler?(handler: (() => void) | undefined): void;
   autofill?(id:string,origin:string):Promise<void>;
   takeOver?(
     profileId: string,

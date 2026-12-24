@@ -291,7 +291,7 @@ export function frictionSteps(code: string, reasonCode?: string | null): string[
     case "ELEMENT_NOT_INTERACTABLE":
     case "SELECTOR_AMBIGUOUS":
       return [
-        "Call read_page for fresh @e... refs or narrow the selector before retrying once.",
+        "Call read_page for fresh @e... refs, narrow the selector/text, or fall back to (x, y) viewport coordinates (and selector-optional press for keyboard navigation) before retrying once.",
       ];
     case "BLOCKED_BY_OVERLAY":
       return ["Use read_page for a fresh dismiss ref, then interact only with a clearly harmless overlay. Hand off any auth or consent prompt."];

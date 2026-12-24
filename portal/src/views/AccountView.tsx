@@ -17,6 +17,8 @@ import type {
 } from "../types";
 import { PortalIcon } from "../components/Icons";
 
+import { ImportPasswordsModal } from "../components/ImportPasswordsModal";
+import { VAULT_PROVIDER_RECOMMENDATIONS } from "../data/vault-import";
 import { ByoTunnelPanel } from "../components/Modals";
 import type { Navigate, PortalProfile, PortalAdapter } from "../types";
 import { Connections } from "../components/Connections";
@@ -80,11 +82,11 @@ interface LocalPaymentEntry {
 }
 
 const DEFAULT_VAULTS: ReadonlyArray<LocalVaultEntry> = [
-  { id: "infisical", kind: "infisical", name: "Infisical", subtitle: "Scoped secret access", capabilities: ["passwords", "secrets"], enabled: true },
-  { id: "1password", kind: "1password", name: "1Password", subtitle: "Biometric unlock", capabilities: ["passwords", "secrets", "payments"], enabled: true },
-  { id: "bitwarden", kind: "bitwarden", name: "Bitwarden", subtitle: "Local session", capabilities: ["passwords", "secrets", "payments"], enabled: true },
-  { id: "keepassxc", kind: "keepassxc", name: "KeePassXC", subtitle: "Local database", capabilities: ["passwords", "secrets"], enabled: true },
-  { id: "stripe_link", kind: "stripe_link", name: "Stripe Link", subtitle: "Built-in wallet handoff", capabilities: ["payments"], enabled: true, paymentOnly: true },
+  { id: "bitwarden", kind: "bitwarden", name: "Bitwarden", subtitle: VAULT_PROVIDER_RECOMMENDATIONS.bitwarden!.bestFor, capabilities: ["passwords", "secrets", "payments"], enabled: true },
+  { id: "infisical", kind: "infisical", name: "Infisical", subtitle: VAULT_PROVIDER_RECOMMENDATIONS.infisical!.bestFor, capabilities: ["passwords", "secrets"], enabled: true },
+  { id: "1password", kind: "1password", name: "1Password", subtitle: VAULT_PROVIDER_RECOMMENDATIONS["1password"]!.bestFor, capabilities: ["passwords", "secrets", "payments"], enabled: true },
+  { id: "keepassxc", kind: "keepassxc", name: "KeePassXC", subtitle: VAULT_PROVIDER_RECOMMENDATIONS.keepassxc!.bestFor, capabilities: ["passwords", "secrets"], enabled: true },
+  { id: "stripe_link", kind: "stripe_link", name: "Stripe Link", subtitle: VAULT_PROVIDER_RECOMMENDATIONS.stripe_link!.bestFor, capabilities: ["payments"], enabled: true, paymentOnly: true },
 ];
 
 const DEFAULT_PAYMENTS: ReadonlyArray<LocalPaymentEntry> = [
@@ -259,7 +261,14 @@ export function AccountView({
     return () => window.cancelAnimationFrame(id);
   }, [mode]);
   const [verifyingVault, setVerifyingVault] = useState(false);
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [importTargetVaultId, setImportTargetVaultId] = useState<string>("bitwarden");
   const actions = useRestoreAction(adapter, nodes);
+
+  const openImportPasswords = (vaultId = "bitwarden") => {
+    setImportTargetVaultId(vaultId);
+    setImportModalOpen(true);
+  };
 
   const customDetectedVaults = (status.detectedVaults ?? []).filter((entry) => entry.custom);
 
@@ -618,12 +627,19 @@ export function AccountView({
         </Card>
       )}
       <section className="panel-card" id="vaults" tabIndex={-1}>
-        <div className="card-head-inline">
+        <div className="card-head-inline vault-section-head">
           <div>
             <h2 className="card-title">Vaults</h2>
             <p className="card-sub">Logins, secrets, and payment bridges stay on the device.</p>
           </div>
-          <span className="icon-bay" aria-hidden="true"><PortalIcon name="vault" size={16} /></span>
+          <button
+            type="button"
+            className="btn-secondary btn-sm vault-import-trigger"
+            onClick={() => openImportPasswords("bitwarden")}
+          >
+            <PortalIcon name="download" size={14} />
+            <span>Import from Apple Passwords</span>
+          </button>
         </div>
         <div className="vault-legend" aria-label="Supported vault item types">
           {(["passwords", "secrets", "payments"] as const).map((cap) => {
@@ -703,6 +719,18 @@ export function AccountView({
               detectedEntry,
               vault.explicitlyEnabled === true,
             );
+            const recMeta = VAULT_PROVIDER_RECOMMENDATIONS[vault.id];
+            const cloudBadge =
+              !deviceVerified && detectedEntry
+                ? detectedEntry.state === "ready"
+                  ? { label: typeof detectedEntry.mappedCount === "number" && detectedEntry.mappedCount > 0 ? `Ready (${detectedEntry.mappedCount})` : "Ready", good: true }
+                  : detectedEntry.state === "locked"
+                    ? { label: "Locked", good: false }
+                    : detectedEntry.configured
+                      ? { label: "Needs setup", good: false }
+                      : null
+                : null;
+            const displayBadge = badge ? { label: badge, good: connected } : cloudBadge;
             const cardCountSuffix =
               paymentEntry?.enabled &&
               detectedPayment?.state === "ready" &&
@@ -710,6 +738,7 @@ export function AccountView({
               detectedPayment.cardCount > 0
                 ? ` · ${detectedPayment.cardCount} ${detectedPayment.cardCount === 1 ? "card" : "cards"}`
                 : "";
+            const canImportApple = Boolean(recMeta?.supportsAppleImport || vault.custom);
 
             return (
               <div key={vault.id} role="listitem">
@@ -721,6 +750,7 @@ export function AccountView({
                     <div className="vault-copy">
                       <div className="vault-title-line">
                         <strong>{vault.name}</strong>
+                        {recMeta?.badge && <span className="badge is-accent">{recMeta.badge}</span>}
                         <VaultCapabilityIcons
                           capabilities={vault.capabilities}
                           paymentsDisabled={paymentEntry ? !paymentEntry.enabled : false}
@@ -730,7 +760,11 @@ export function AccountView({
                     </div>
                   </div>
                   <div className="vault-actions">
-                    {badge && <span className={connected ? "badge is-good" : "badge is-warn"}>{badge}</span>}
+                    {displayBadge && (
+                      <span className={displayBadge.good ? "badge is-good" : "badge is-warn"}>
+                        {displayBadge.label}
+                      </span>
+                    )}
                     <button
                       type="button"
                       className="btn-secondary btn-sm"
@@ -758,18 +792,49 @@ export function AccountView({
                           : !ready
                             ? "Set up the provider and its site bindings on this device, then verify again."
                             : "Site bindings are managed on this device."}</small>
-                    {mode === "local" && (
-                      <div className="row-actions">
-                        {!ready && (
-                          <button type="button" className="btn-secondary btn-sm" disabled={busy || verifyingVault} onClick={() => void verifyVault()}>
-                            {verifyingVault ? "Checking…" : "Verify now"}
+                    <div className="row-actions vault-detail-actions">
+                      {canImportApple && (
+                        <button
+                          type="button"
+                          className="btn-secondary btn-sm"
+                          onClick={() => openImportPasswords(vault.id)}
+                        >
+                          <PortalIcon name="download" size={14} />
+                          <span>Import from Apple Passwords</span>
+                        </button>
+                      )}
+                      {mode === "local" && !ready && (
+                        <button type="button" className="btn-secondary btn-sm" disabled={busy || verifyingVault} onClick={() => void verifyVault()}>
+                          {verifyingVault ? "Checking…" : "Verify now"}
+                        </button>
+                      )}
+                      {mode === "local" && deviceVerified && (ready || vault.explicitlyEnabled || (vault.enabled && detectedEntry?.configured)) && (
+                        <button type="button" className="btn-secondary btn-sm" disabled={busy || savingVaults} onClick={() => void changeVaultAccess(vault.id, !vault.enabled)}>
+                          {vault.enabled ? "Disconnect access" : "Enable local access"}
+                        </button>
+                      )}
+                    </div>
+                    {vault.id !== "infisical" && (recMeta?.bindCommand || vault.custom) && (
+                      <div className="vault-bind-hint">
+                        <span className="field-label">Bind &amp; sign in (first login)</span>
+                        <div className="readonly-well">
+                          <code className="mono-truncate">
+                            {recMeta?.bindCommand || `hansonhub vault bind --vault ${vault.id} --origin https://example.com --key "Item Name" --kind login`}
+                          </code>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-sm"
+                            onClick={() =>
+                              onCopy(
+                                recMeta?.bindCommand || `hansonhub vault bind --vault ${vault.id} --origin https://example.com --key "Item Name" --kind login`,
+                                `${vault.name} bind command`,
+                              )
+                            }
+                          >
+                            <PortalIcon name="copy" size={13} />
+                            <span>Copy</span>
                           </button>
-                        )}
-                        {deviceVerified && (ready || vault.explicitlyEnabled || (vault.enabled && detectedEntry?.configured)) && (
-                          <button type="button" className="btn-secondary btn-sm" disabled={busy || savingVaults} onClick={() => void changeVaultAccess(vault.id, !vault.enabled)}>
-                            {vault.enabled ? "Disconnect access" : "Enable local access"}
-                          </button>
-                        )}
+                        </div>
                       </div>
                     )}
                     {paymentEntry && paymentBadge && (
@@ -947,6 +1012,16 @@ export function AccountView({
         />
       </section>
       <ByoTunnelPanel onCopy={onCopy} />
+      <ImportPasswordsModal
+        open={importModalOpen}
+        mode={mode}
+        initialVaultId={importTargetVaultId}
+        customVaults={customDetectedVaults.map((cv) => ({ id: cv.id, name: cv.label }))}
+        verifying={verifyingVault}
+        onVerifyVault={() => verifyVault()}
+        onCopy={onCopy}
+        onClose={() => setImportModalOpen(false)}
+      />
     </div>
   );
 }

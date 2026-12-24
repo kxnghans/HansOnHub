@@ -45,6 +45,14 @@ export type SessionHealthStatus =
 
 export type InteractActionType =
   | "click"
+  | "double_click"
+  | "hover"
+  | "right_click"
+  | "drag"
+  | "wheel"
+  | "copy"
+  | "paste"
+  | "print_to_pdf"
   | "fill"
   | "select"
   | "press"
@@ -290,6 +298,7 @@ export interface ActiveChallengeHint {
   id: string;
   kind: "otp" | "phone_push" | "qr_link" | "qr_opaque";
   status: "otp_required" | "push_approval_required" | "qr_required";
+  createdAt?: string;
 }
 
 export interface ReadPageResult extends Partial<ReadPageAuthAdvisory> {
@@ -316,6 +325,7 @@ export interface ScreenshotOptions {
   format?: "png" | "jpeg";
   quality?: number;
   maxBytes?: number;
+  popupIndex?: number;
 }
 
 export interface ScreenshotResult {
@@ -336,6 +346,7 @@ export interface SessionStatusResult {
   activeOrigin: string | null;
   status: SessionHealthStatus;
   operatorMessage: string;
+  takeoverHandoffId?: string;
   challengeDetected?: boolean;
   humanActive?: boolean;
   humanIdleInMs?: number;
@@ -370,6 +381,13 @@ export interface InteractAction {
   async?: boolean;
   type: InteractActionType;
   selector: string;
+  x?: number;
+  y?: number;
+  toX?: number;
+  toY?: number;
+  text?: string;
+  button?: "left" | "right" | "middle";
+  steps?: number;
   value?: string;
   key?: string;
   approvalId?: string;
@@ -496,6 +514,22 @@ export interface PaymentMethodDescriptor {
 }
 
 /** Strictly non-secret local payment bridge readiness summary exposed on `/api/status`. */
+/** Strictly non-secret local vault readiness summary for cross-stack health sync (zero secrets/UUIDs). */
+export interface DetectedVaultHealthSummary {
+  id: string;
+  state: VaultHealthState;
+  configured: boolean;
+  mappedCount?: number;
+}
+
+/** Strictly non-secret local payment bridge readiness summary for cross-stack health sync (zero secrets/UUIDs). */
+export interface DetectedPaymentHealthSummary {
+  id: string;
+  state: VaultHealthState;
+  configured: boolean;
+  cardCount?: number;
+}
+
 export interface DetectedPaymentSummary {
   id: string;
   label: string;

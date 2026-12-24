@@ -21,7 +21,7 @@ import {
   makeProfileKey,
   type WorkspaceJumpTarget,
 } from "../utils/workspace";
-import { PortalIcon, type IconName } from "./Icons";
+import { PortalIcon, resolveOsIdentity, type IconName } from "./Icons";
 
 interface PortalSearchModalProps {
   mode: PortalMode;
@@ -248,15 +248,17 @@ export function PortalSearchModal({
     // Devices (Nodes)
     for (const node of nodes) {
       const profileCount = profiles.filter((p) => (p.nodeId ?? "local-node") === node.id).length;
+      const os = resolveOsIdentity(node.platform);
+      const osLabel = os.id === "unknown" ? node.platform : os.label;
       items.push({
         id: `node-${node.id}`,
         group: "Devices",
-        icon: "laptop",
+        icon: os.icon,
         title: node.name,
-        breadcrumb: `${node.platform} · ${profileCount} ${profileCount === 1 ? "profile" : "profiles"}`,
+        breadcrumb: `${osLabel} · ${profileCount} ${profileCount === 1 ? "profile" : "profiles"}`,
         badgeLabel: node.status === "online" ? "Online" : node.status === "paused" ? "Paused" : "Offline",
         badgeTone: node.status === "online" ? "good" : node.status === "paused" ? "warn" : "muted",
-        searchText: `${node.name} ${node.id} ${node.platform} ${node.status} machine node`.toLowerCase(),
+        searchText: `${node.name} ${node.id} ${node.platform} ${osLabel} ${node.status} machine node`.toLowerCase(),
         target: {
           tab: "reviewed",
           focusId: `node:${node.id}`,

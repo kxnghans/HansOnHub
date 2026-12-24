@@ -1,9 +1,13 @@
 import { z } from "zod";
 import type { TriStateControlMode } from "./controls";
+import { SafeIdentifierSchema } from "./schemas";
 
 /** Built-in viewport presets for `set_viewport` MCP tool (always allowed, no permission toggle). */
 export const VIEWPORT_PRESETS = ["mobile", "tablet", "desktop", "reset"] as const;
 export type ViewportPreset = (typeof VIEWPORT_PRESETS)[number];
+
+export const COLOR_SCHEMES = ["light", "dark", "no-preference"] as const;
+export type ColorScheme = (typeof COLOR_SCHEMES)[number];
 
 export const VIEWPORT_MIN_WIDTH = 240;
 export const VIEWPORT_MAX_WIDTH = 3840;
@@ -36,6 +40,8 @@ export interface SetViewportOptions {
   preset?: ViewportPreset;
   is_mobile?: boolean;
   device_scale_factor?: number;
+  popupIndex?: number;
+  color_scheme?: ColorScheme;
 }
 
 export interface ResolvedViewportSpec {
@@ -45,6 +51,8 @@ export interface ResolvedViewportSpec {
   is_mobile: boolean;
   device_scale_factor: number;
   reset: boolean;
+  popupIndex?: number;
+  color_scheme?: ColorScheme;
 }
 
 export interface SetViewportResult extends ResolvedViewportSpec {
@@ -71,7 +79,19 @@ export const SetViewportInputSchema = z.object({
   preset: z.enum(VIEWPORT_PRESETS).optional(),
   is_mobile: z.boolean().optional(),
   device_scale_factor: z.number().min(0.5).max(4).optional(),
+  popupIndex: z.number().int().min(0).max(16).optional(),
+  color_scheme: z.enum(COLOR_SCHEMES).optional(),
 });
+
+export const ListVaultAccountsInputSchema = z.object({
+  profile: SafeIdentifierSchema.optional(),
+  profileId: SafeIdentifierSchema.optional(),
+  origin: z.string().trim().min(1).max(320),
+  includeFolderKeys: z.boolean().optional(),
+  limit: z.number().int().min(1).max(100).optional(),
+  offset: z.number().int().min(0).max(1000).optional(),
+});
+export type ListVaultAccountsInput = z.infer<typeof ListVaultAccountsInputSchema>;
 
 /** Non-secret vault item descriptor returned by `list_vault_accounts`. Never contains passwords, TOTP seeds, or secret values. */
 export interface VaultAccountDescriptor {

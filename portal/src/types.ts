@@ -86,6 +86,7 @@ export interface PortalStatusSummary {
   stripeStatus?: string | null;
   detectedVaults?: PortalDetectedVault[];
   detectedPayments?: PortalDetectedPayment[];
+  notificationSyncWarning?: string | null;
   update?: PortalUpdateSummary | null;
 }
 
@@ -198,6 +199,7 @@ export interface PortalApproval {
   profileId: string;
   origin: string;
   actionType: string;
+  challengeKind?: string | null;
   targetSummary: string;
   status: string;
   createdAt?: string | null;

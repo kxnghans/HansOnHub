@@ -14,8 +14,8 @@
   --surface-alt: #121417;
   --surface-elevated: #14161a;
   --surface-hover: #1c1f24;
-  --line: #1f2226;
-  --line-strong: #2a2d33;
+  --line: rgba(255, 255, 255, 0.075);
+  --line-strong: rgba(255, 255, 255, 0.135);
   --ink: #fafafa;
   --ink-muted: #a1a1aa;
   --status-idle: #71717a;
@@ -73,6 +73,16 @@
   --radius-lg: 12px;
   --radius-xl: 16px;
   --radius-pill: 999px;
+  /* Canonical spacing scale & minimum mobile touch target (shared 1:1 with hansonhub.dev). */
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-5: 24px;
+  --s-6: 32px;
+  --s-7: 48px;
+  --s-8: 64px;
+  --touch-min: 44px;
   --header-h: 64px;
   --frame-max: 1200px;
   /* Focus: one accessible ring for every interactive surface on site + portal. */

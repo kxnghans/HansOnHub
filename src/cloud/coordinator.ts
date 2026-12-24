@@ -9,9 +9,15 @@ import type {
 } from "../contracts/cloud";
 import type { IBrowserRuntime, IStateStore } from "../contracts/interfaces";
 import { HansonError, SafeIdentifierSchema } from "../contracts/schemas";
-import type { BlockedOriginSummary } from "../contracts/types";
+import type {
+  BlockedOriginSummary,
+  DetectedPaymentSummary,
+  DetectedVaultSummary,
+} from "../contracts/types";
 import { redactSensitiveValue } from "../core/redaction";
 import {
+  inspectPaymentHealth,
+  inspectVaultHealth,
   readLocalVaultBindingsForCloudSync,
   writeSyncedAccountVaultBindings,
 } from "../browser/credential-provider";
@@ -46,6 +52,8 @@ export interface CloudSyncCoordinatorOptions {
   fetchImpl?: typeof fetch;
   runImmediately?: boolean;
   getBlockedOrigins?: () => BlockedOriginSummary[];
+  getVaultHealth?: () => readonly DetectedVaultSummary[];
+  getPaymentHealth?: () => readonly DetectedPaymentSummary[];
   onRemotePauseChange?: (paused: boolean) => void | Promise<void>;
   onRemoteKeepAwakeChange?: (keepAwake: boolean) => void | Promise<void>;
   onSecretRotated?: (newSecret: string, expiresAt: string | null) => void | Promise<void>;
@@ -142,6 +150,8 @@ export class CloudSyncCoordinator {
   private readonly intervalMs: number;
   private readonly runImmediately: boolean;
   private readonly getBlockedOrigins?: () => BlockedOriginSummary[];
+  private readonly getVaultHealth?: () => readonly DetectedVaultSummary[];
+  private readonly getPaymentHealth?: () => readonly DetectedPaymentSummary[];
   private readonly onRemotePauseChange?: (paused: boolean) => void | Promise<void>;
   private readonly onRemoteKeepAwakeChange?: (keepAwake: boolean) => void | Promise<void>;
   private readonly onSecretRotated?: (
@@ -196,6 +206,8 @@ export class CloudSyncCoordinator {
     this.intervalMs = Math.max(10, Math.floor(options.intervalMs ?? DEFAULT_CLOUD_SYNC_INTERVAL_MS));
     this.runImmediately = options.runImmediately !== false;
     this.getBlockedOrigins = options.getBlockedOrigins;
+    this.getVaultHealth = options.getVaultHealth;
+    this.getPaymentHealth = options.getPaymentHealth;
     this.onRemotePauseChange = options.onRemotePauseChange;
     this.onRemoteKeepAwakeChange = options.onRemoteKeepAwakeChange;
     this.onSecretRotated = options.onSecretRotated;
@@ -402,6 +414,11 @@ export class CloudSyncCoordinator {
         }
       }
 
+      // Accumulate isolated non-fatal pull or push failures so one transient RPC hiccup
+      // never starves outbound approval/proposal uploads or the node heartbeat.
+      const partialErrors: string[] = this.rotationPersistError ? [this.rotationPersistError] : [];
+      let anyPullFailed = false;
+
       // Run independent control-plane read pulls concurrently while applying results in
       // the exact deterministic order below.
       const pullToken = this.accessToken;
@@ -420,17 +437,21 @@ export class CloudSyncCoordinator {
           res.status === "rejected" && res.reason instanceof HansonError && res.reason.code === "UNAUTHORIZED"
       );
       if (firstUnauthorized) throw firstUnauthorized.reason;
-      const unwrapPull = <T>(res: PromiseSettledResult<T>): T => {
-        if (res.status === "rejected") throw res.reason;
+      const pullOrFallback = <T>(label: string, res: PromiseSettledResult<T>, fallback: T): T => {
+        if (res.status === "rejected") {
+          anyPullFailed = true;
+          partialErrors.push(`${label}: ${scrubSyncError(res.reason, secrets)}`);
+          return fallback;
+        }
         return res.value;
       };
-      const decisions = unwrapPull(pullResults[0]);
-      const remotePolicies = unwrapPull(pullResults[1]);
-      const proposalDecisions = unwrapPull(pullResults[2]);
-      const settingProposalDecisions = unwrapPull(pullResults[3]);
-      const remoteProfileControls = unwrapPull(pullResults[4]);
-      const remoteClients = unwrapPull(pullResults[5]);
-      const cascadeRules = unwrapPull(pullResults[6]);
+      const decisions = pullOrFallback("pullApprovalDecisions", pullResults[0], []);
+      const remotePolicies = pullOrFallback("pullRemotePolicies", pullResults[1], []);
+      const proposalDecisions = pullOrFallback("pullPolicyProposalDecisions", pullResults[2], []);
+      const settingProposalDecisions = pullOrFallback("pullSettingProposalDecisions", pullResults[3], []);
+      const remoteProfileControls = pullOrFallback("pullRemoteProfileControls", pullResults[4], []);
+      const remoteClients = pullOrFallback("pullCloudClients", pullResults[5], []);
+      const cascadeRules = pullOrFallback("pullPolicyCascadeRules", pullResults[6], []);
 
       let applied = 0;
       for (const decision of decisions) {
@@ -581,7 +602,6 @@ export class CloudSyncCoordinator {
       controlsApplied = true;
 
       // A failed proposal upload must not starve the other queue, presence or metadata.
-      const partialErrors: string[] = this.rotationPersistError ? [this.rotationPersistError] : [];
       let proposalAuthError = false;
       let proposalPushFailed = false;
       const recordFailure = (error: unknown) => {
@@ -611,6 +631,8 @@ export class CloudSyncCoordinator {
             approvals: snapshot.approvals,
             auditEvents: snapshot.auditEvents,
             blockedOrigins: snapshot.blockedOrigins ?? [],
+            detectedVaults: snapshot.detectedVaults ?? [],
+            detectedPayments: snapshot.detectedPayments ?? [],
             clients: localClients,
             policyProposals,
             settingProposals,
@@ -621,6 +643,7 @@ export class CloudSyncCoordinator {
       const canSkipMetadataPush =
         options?.background === true &&
         !this.pendingProfilePrune &&
+        !anyPullFailed &&
         applied === 0 &&
         appliedPolicies === 0 &&
         this.lastPushedMetadataHash === metadataHash &&
@@ -646,6 +669,8 @@ export class CloudSyncCoordinator {
             daemonVersion: snapshot.daemonVersion,
             status: snapshot.status === "offline" ? "offline" : "online",
             syncedAt: snapshot.syncedAt,
+            ...(snapshot.detectedVaults !== undefined ? { detectedVaults: snapshot.detectedVaults } : {}),
+            ...(snapshot.detectedPayments !== undefined ? { detectedPayments: snapshot.detectedPayments } : {}),
           });
           if (heartbeatRes.synced) {
             this.lastHeartbeatAt = cycleNowMs;
@@ -711,7 +736,7 @@ export class CloudSyncCoordinator {
           await this.client.pushClients(this.accessToken, localClients, this.config.nodeId);
         }
 
-        if (pushResult.synced && !this.pendingProfilePrune && !proposalPushFailed) {
+        if (pushResult.synced && !this.pendingProfilePrune && !proposalPushFailed && !anyPullFailed) {
           this.lastPushedMetadataHash = metadataHash;
           this.lastMetadataPushAt = cycleNowMs;
         }
@@ -1303,6 +1328,19 @@ export class CloudSyncCoordinator {
       .listApprovals()
       .filter((approval) => isWithinCloudHistoryRetention(approval, { nowMs }));
 
+    let detectedVaults: readonly DetectedVaultSummary[] | undefined;
+    let detectedPayments: readonly DetectedPaymentSummary[] | undefined;
+    try {
+      detectedVaults = this.getVaultHealth?.() ?? (this.homeDir ? inspectVaultHealth(this.homeDir) : undefined);
+    } catch {
+      detectedVaults = undefined;
+    }
+    try {
+      detectedPayments = this.getPaymentHealth?.() ?? (this.homeDir ? inspectPaymentHealth(this.homeDir) : undefined);
+    } catch {
+      detectedPayments = undefined;
+    }
+
     return {
       nodeId,
       nodeName: this.nodeName,
@@ -1315,6 +1353,8 @@ export class CloudSyncCoordinator {
       approvals,
       auditEvents: this.store.listAudit(100),
       ...(blockedOrigins.length > 0 ? { blockedOrigins } : {}),
+      ...(detectedVaults !== undefined ? { detectedVaults } : {}),
+      ...(detectedPayments !== undefined ? { detectedPayments } : {}),
     };
   }
 }

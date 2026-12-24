@@ -43,10 +43,12 @@ export interface RuntimeVaultSignInHost {
     id: string;
     kind: "otp" | "phone_push" | "qr_link" | "qr_opaque";
     status: "otp_required" | "push_approval_required" | "qr_required";
+    createdAt?: string;
   } | null>;
   tryAutoHeadedFallback(clientId: string, profileId: string, context: { origin: string; blocked: boolean }): Promise<OwnedClientTab | null>;
   watchPageChallenges(page: Page): void;
   yieldForHumanActivity?(tab: OwnedClientTab, targetPage?: Page): Promise<void>;
+  onPendingRequestCreated?(): void;
 }
 
 /**
@@ -125,8 +127,15 @@ export async function runtimeSignInWithVault(
       const activeAtRequest = earlyTab && earlyPage && currentUrl && host.policy.normalizeOrigin(currentUrl) === origin
         ? { tab: earlyTab, page: earlyPage } : undefined;
       const attachCurrent = (destination = origin) => {
-        if (!activeAtRequest || destination !== origin || activeAtRequest.page.url() !== currentUrl) return {};
-        const handoff = host.rememberTakeoverTarget(activeAtRequest.tab, activeAtRequest.page);
+        if (!earlyTab) return {};
+        const candidatePage = destination !== origin
+          ? resolveExactOriginPage(earlyTab, destination)
+          : activeAtRequest?.page;
+        if (!candidatePage || candidatePage.isClosed()) return {};
+        if (destination === origin && (!activeAtRequest || candidatePage.url() !== currentUrl)) return {};
+        const candidateOrigin = host.policy.normalizeOrigin(candidatePage.url());
+        if (destination !== origin && candidateOrigin !== destination && candidateOrigin !== origin) return {};
+        const handoff = host.rememberTakeoverTarget(earlyTab, candidatePage);
         return handoff ? { takeoverHandoffId: handoff } : {};
       };
       const observeChoices = async () => {
@@ -293,7 +302,8 @@ export async function runtimeSignInWithVault(
         }
         // Wait for any active operator input BEFORE consuming the one-shot multi-account challenge.
         const tab = await host.requireExistingClientTab(clientId, safeId);
-        await host.yieldForHumanActivity?.(tab);
+        const fanOutInitialPage = resolveExactOriginPage(tab, resolvedFanOut[0]!.origin);
+        await host.yieldForHumanActivity?.(tab, fanOutInitialPage);
         const consumedFanOut = host.authChallenges.consume(suppliedChallengeId, {
           clientId,
           profileId: safeId,
@@ -336,7 +346,7 @@ export async function runtimeSignInWithVault(
           const context = tab.page.context();
           const settled = await Promise.allSettled(
             resolvedFanOut.map(async (binding, index) => {
-              const targetPage = index === 0 ? tab.page : await context.newPage();
+              const targetPage = index === 0 ? resolveExactOriginPage(tab, binding.origin) : await context.newPage();
               try {
                 const runSingle = () =>
                   executeHeuristicSignIn({
@@ -386,8 +396,9 @@ export async function runtimeSignInWithVault(
           }
         } else {
           for (const binding of resolvedFanOut) {
+            const bindingPage = resolveExactOriginPage(tab, binding.origin);
             const single = await executeHeuristicSignIn({
-              page: tab.page,
+              page: bindingPage,
               binding,
               expectedOrigin: binding.origin,
               takeoverUrl,
@@ -399,9 +410,9 @@ export async function runtimeSignInWithVault(
             });
             if (single.status === "signed_in") {
               host.keepAlive.markSignedIn(safeId, binding.origin);
-              host.clearPassiveAndResetBreakers(safeId, binding.origin, tab.page);
+              host.clearPassiveAndResetBreakers(safeId, binding.origin, bindingPage);
             } else if (single.challenge_id) {
-              host.watchPageChallenges(tab.page);
+              host.watchPageChallenges(bindingPage);
             }
             results.push({
               account_handle: binding.descriptor.account_handle,
@@ -454,6 +465,7 @@ export async function runtimeSignInWithVault(
               bindings.map((b) => [b.descriptor.account_handle, b.fingerprint ?? ""]),
             ),
           });
+          host.onPendingRequestCreated?.();
           return {
             status: "multi_account",
             challenge_id: multiChallenge.challengeId,
@@ -510,7 +522,8 @@ export async function runtimeSignInWithVault(
           };
         }
         tab = await host.requireExistingClientTab(clientId, safeId);
-        await host.yieldForHumanActivity?.(tab);
+        const suppliedInitialTarget = resolveExactOriginPage(tab, matchedBinding.origin);
+        await host.yieldForHumanActivity?.(tab, suppliedInitialTarget);
         const consumed = host.authChallenges.consume(suppliedChallengeId, {
           clientId,
           profileId: safeId,
@@ -543,6 +556,7 @@ export async function runtimeSignInWithVault(
           accounts: [matchedBinding.descriptor],
           vaultName: matchedBinding.descriptor.vault,
         });
+        host.onPendingRequestCreated?.();
         return {
           status: "consent_required",
           challenge_id: consent.challengeId,

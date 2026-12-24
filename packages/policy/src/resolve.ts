@@ -8,6 +8,7 @@ import {
   normalizeAgentPayments,
   normalizeAgentSecretsSignIn,
   normalizeAutoLaunchBrowser,
+  normalizeSecurityConfig,
   type Controls,
   type ResolvedControls,
   type ScopeFlags,
@@ -128,7 +129,7 @@ function extractNormalizedOverrides(layer?: ScopeFlags): PartialControlOverrides
     out.systemManagement = nextSys;
   }
 
-  const nextSecurity = normalizeAgentSecretsSignIn(layer.securityConfig);
+  const nextSecurity = normalizeSecurityConfig(layer.securityConfig);
   if (nextSecurity !== undefined) {
     out.securityConfig = nextSecurity;
   }
@@ -191,17 +192,24 @@ function findMatchingSiteEntry(
   return best ? { key: best[0], layer: best[1] } : null;
 }
 
-function applyRuntimeControls(acc: ResolvedControls, layer?: ScopeFlags, allowDaemonFlags = false): void {
+function applyRuntimeControls(
+  acc: ResolvedControls,
+  layer?: ScopeFlags,
+  allowDaemonFlags = false,
+  skipAutoLaunch = false,
+): void {
   if (!layer) {
     return;
   }
 
-  const nextAutoLaunch =
-    normalizeAutoLaunchBrowser(layer.autoLaunchBrowser) ??
-    normalizeAutoLaunchBrowser(layer.autoLaunch);
-  if (nextAutoLaunch !== undefined) {
-    acc.autoLaunchBrowser = nextAutoLaunch;
-    acc.autoLaunch = nextAutoLaunch === "allow";
+  if (!skipAutoLaunch) {
+    const nextAutoLaunch =
+      normalizeAutoLaunchBrowser(layer.autoLaunchBrowser) ??
+      normalizeAutoLaunchBrowser(layer.autoLaunch);
+    if (nextAutoLaunch !== undefined) {
+      acc.autoLaunchBrowser = nextAutoLaunch;
+      acc.autoLaunch = nextAutoLaunch === "allow";
+    }
   }
 
   if (layer.runInBackground !== undefined) {
@@ -273,8 +281,27 @@ export function resolvePolicyControls(
   const siteMatch = findMatchingSiteEntry(controls.sites, target.origin);
   const clientLayer = target.clientId ? controls.clients?.[target.clientId] : undefined;
 
-  applyRuntimeControls(resolved, siteMatch?.layer, false);
-  applyRuntimeControls(resolved, clientLayer, false);
+  const siteAutoLaunch =
+    normalizeAutoLaunchBrowser(siteMatch?.layer?.autoLaunchBrowser) ??
+    normalizeAutoLaunchBrowser(siteMatch?.layer?.autoLaunch);
+  const clientAutoLaunch =
+    normalizeAutoLaunchBrowser(clientLayer?.autoLaunchBrowser) ??
+    normalizeAutoLaunchBrowser(clientLayer?.autoLaunch);
+  if (siteAutoLaunch !== undefined && clientAutoLaunch !== undefined) {
+    const winner =
+      TRI_STATE_STRICTNESS[siteAutoLaunch] > TRI_STATE_STRICTNESS[clientAutoLaunch]
+        ? siteAutoLaunch
+        : clientAutoLaunch;
+    resolved.autoLaunchBrowser = winner;
+    resolved.autoLaunch = winner === "allow";
+  } else if (siteAutoLaunch !== undefined || clientAutoLaunch !== undefined) {
+    const next = siteAutoLaunch ?? clientAutoLaunch!;
+    resolved.autoLaunchBrowser = next;
+    resolved.autoLaunch = next === "allow";
+  }
+
+  applyRuntimeControls(resolved, siteMatch?.layer, false, true);
+  applyRuntimeControls(resolved, clientLayer, false, true);
 
   const siteOverrides = extractNormalizedOverrides(siteMatch?.layer);
   const clientOverrides = extractNormalizedOverrides(clientLayer);

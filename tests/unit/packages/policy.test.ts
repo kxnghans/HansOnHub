@@ -444,4 +444,29 @@ describe("@hansonhub/policy", () => {
       expect(resolvedA.controls.agentSecretsSignIn).toBe(resolvedB.controls.agentSecretsSignIn);
     }
   });
+
+  it("matches resolveControls defaults and deny-wins autoLaunchBrowser / securityConfig normalization", () => {
+    expect(POLICY_DEFAULT_CONTROLS.internalPages).toBe("block");
+
+    const controls = emptyControls({
+      hub: { securityConfig: "allow" as "ask" },
+      sites: { "https://bank.example.com": { autoLaunchBrowser: "block", securityConfig: "ask" } },
+      clients: { "agent-1": { autoLaunchBrowser: "allow", securityConfig: "block" } },
+    });
+    const resolved = resolvePolicyControls(controls, {
+      profileId: "work",
+      origin: "https://bank.example.com",
+      clientId: "agent-1",
+    });
+    expect(resolved.controls.autoLaunchBrowser).toBe("block");
+    expect(resolved.controls.autoLaunch).toBe(false);
+    expect(resolved.controls.securityConfig).toBe("block");
+
+    const hubOnly = resolvePolicyControls(
+      emptyControls({ hub: { securityConfig: "allow" as "ask" } }),
+      { profileId: "work" },
+    );
+    expect(hubOnly.controls.securityConfig).toBe("ask");
+    expect(hubOnly.controls.internalPages).toBe("block");
+  });
 });

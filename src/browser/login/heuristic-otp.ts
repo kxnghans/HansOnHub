@@ -517,6 +517,7 @@ export async function detectAndSurfaceActiveChallenge(params: {
   id: string;
   kind: "otp" | "phone_push" | "qr_link" | "qr_opaque";
   status: "otp_required" | "push_approval_required" | "qr_required";
+  createdAt: string;
 } | null> {
   const { page, expectedOrigin, clientId, profileId, challenges, requestedOrigin } = params;
   if (!expectedOrigin.startsWith("https://")) return null;
@@ -544,7 +545,7 @@ export async function detectAndSurfaceActiveChallenge(params: {
       qrVetted: qrMeta.qr_trust === "vetted",
       qrDataUrl: wall.qrDataUrl ?? null,
     });
-    return { id: rec.challengeId, kind, status: "qr_required" };
+    return { id: rec.challengeId, kind, status: "qr_required", createdAt: new Date(rec.createdAt).toISOString() };
   }
 
   if (wall.blocker === "push_approval_required") {
@@ -560,7 +561,7 @@ export async function detectAndSurfaceActiveChallenge(params: {
       promptText: "Approve sign-in on your trusted device",
       challengeNumber: wall.pushNumber ?? null,
     });
-    return { id: rec.challengeId, kind: "phone_push", status: "push_approval_required" };
+    return { id: rec.challengeId, kind: "phone_push", status: "push_approval_required", createdAt: new Date(rec.createdAt).toISOString() };
   }
 
   if (wall.blocker === "otp_required" || wall.hasOtp) {
@@ -575,7 +576,7 @@ export async function detectAndSurfaceActiveChallenge(params: {
       portalKind: "otp",
       hint: new URL(expectedOrigin).host,
     });
-    return { id: rec.challengeId, kind: "otp", status: "otp_required" };
+    return { id: rec.challengeId, kind: "otp", status: "otp_required", createdAt: new Date(rec.createdAt).toISOString() };
   }
 
   return null;

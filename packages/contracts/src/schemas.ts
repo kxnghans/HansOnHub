@@ -433,6 +433,14 @@ export const ActionRuleMapSchema = z.partialRecord(ActionCategorySchema, Permiss
 
 export const InteractActionTypeSchema = z.enum([
   "click",
+  "double_click",
+  "hover",
+  "right_click",
+  "drag",
+  "wheel",
+  "copy",
+  "paste",
+  "print_to_pdf",
   "fill",
   "select",
   "press",
@@ -664,11 +672,13 @@ export const ScreenshotInputSchema = z.object({
   format: z.enum(["png", "jpeg"]).optional(),
   quality: z.number().int().min(10).max(100).optional(),
   maxBytes: z.number().int().min(4096).max(4 * 1024 * 1024).optional(),
+  popupIndex: z.number().int().min(0).max(16).optional(),
 });
 
 /**
  * Shared Zod field shape for the MCP `interact` tool (accepts ergonomic `"type"` alias for `"fill"`
- * alongside real-world `wait`, `dialog`, `upload_file`, and `capture_download` primitives).
+ * alongside pointer/fallback controls and `wait`, `dialog`, `upload_file`, `capture_download`,
+ * `print_to_pdf` primitives).
  */
 export const InteractToolInputShape = {
   destination: SafeIdentifierSchema.optional(),
@@ -676,6 +686,14 @@ export const InteractToolInputShape = {
   profileId: SafeIdentifierSchema,
   type: z.enum([
     "click",
+    "double_click",
+    "hover",
+    "right_click",
+    "drag",
+    "wheel",
+    "copy",
+    "paste",
+    "print_to_pdf",
     "fill",
     "type",
     "select",
@@ -690,7 +708,14 @@ export const InteractToolInputShape = {
   ]),
   ref: z.string().regex(/^@e[0-9]+$/).optional(),
   selector: z.string().trim().max(512).optional(),
-  value: z.string().max(4096).optional(),
+  x: z.number().finite().min(0).max(10_000).optional(),
+  y: z.number().finite().min(0).max(10_000).optional(),
+  toX: z.number().finite().min(0).max(10_000).optional(),
+  toY: z.number().finite().min(0).max(10_000).optional(),
+  text: z.string().trim().max(240).optional(),
+  button: z.enum(["left", "right", "middle"]).optional(),
+  steps: z.number().int().min(1).max(50).optional(),
+  value: z.string().max(16_384).optional(),
   key: z.string().max(64).optional(),
   approvalId: z.string().trim().min(1).max(128).optional(),
   timeoutMs: z.number().int().min(100).max(30_000).optional(),

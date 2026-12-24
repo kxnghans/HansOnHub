@@ -783,6 +783,9 @@ export class DaemonServer implements IDaemonServer {
       this.relayClient.start();
     }
 
+    this.vaultHealth = new VaultHealthMonitor(this.homeDir);
+    this.vaultHealth.start();
+
     if (this.cloudSyncCredentials) {
       // Opt-in control-plane metadata sync, blocked companion sync, & remote policy/approval reconciliation.
       this.cloudSyncCoordinator = new CloudSyncCoordinator({
@@ -796,6 +799,8 @@ export class DaemonServer implements IDaemonServer {
         intervalMs: this.cloudSyncIntervalMs,
         fetchImpl: this.cloudFetchImpl,
         getBlockedOrigins: () => this.browser.listBlockedOrigins?.({ includeTrackers: true }) ?? [],
+        getVaultHealth: () => this.vaultHealth?.snapshot() ?? [],
+        getPaymentHealth: () => this.vaultHealth?.paymentSnapshot() ?? [],
         onRemotePauseChange: () => {
           this.syncKeepAwake();
         },
@@ -811,10 +816,11 @@ export class DaemonServer implements IDaemonServer {
         },
       });
       this.cloudSyncCoordinator.start();
+      this.browser.setPendingRequestHandler?.(() => {
+        this.cloudSyncCoordinator?.nudgeSync();
+      });
     }
 
-    this.vaultHealth = new VaultHealthMonitor(this.homeDir);
-    this.vaultHealth.start();
     this.adminHandler = createAdminApiHandler({
       homeDir: this.homeDir,
       version: this.version,
@@ -833,6 +839,9 @@ export class DaemonServer implements IDaemonServer {
       getKeepAwakeStatus: () => this.keepAwake.getStatus(),
       getUpdateStatus: () => this.idleUpdater?.getStatus() ?? null,
       lifecycleGate: this.lifecycleGate,
+      onPendingRequestCreated: () => {
+        this.cloudSyncCoordinator?.nudgeSync();
+      },
       onKeepAwakeChange: () => {
         this.syncKeepAwake();
       },
@@ -934,6 +943,7 @@ export class DaemonServer implements IDaemonServer {
         }
 
         if (this.cloudSyncCoordinator) {
+          this.browser.setPendingRequestHandler?.(undefined);
           this.cloudSyncCoordinator.stop();
           this.cloudSyncCoordinator = null;
         }

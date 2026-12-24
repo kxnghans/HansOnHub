@@ -4,7 +4,7 @@ import { clientOverrideIsSet, type ClientOverrideKey, clientOverridesFor, device
 import type { useRestoreAction } from "./useRestoreAction";
 import { labels } from "./ControlImpact";
 import { OverrideBadge } from "./OverrideBadge";
-import { PortalIcon } from "./Icons";
+import { BrowserIdentityIcon, OsIdentityIcon, PortalIcon, resolveOsIdentity } from "./Icons";
 import { ClientBadge } from "./ClientBadge";
 import { PortalModal } from "./Modals";
 import { SegmentedControl } from "./SegmentedControl";
@@ -48,13 +48,9 @@ const CLIENT_SETTING_OPTIONS = {
 } satisfies Record<ClientOverrideKey, { label: string; restricted: string; permissive: string; restrictiveSet: boolean }>;
 
 function platformLabel(platform: string): string {
-  switch (platform.toLowerCase()) {
-    case "win32": return "Windows";
-    case "darwin": return "macOS";
-    case "linux": return "Linux";
-    case "local": return "Local";
-    default: return platform;
-  }
+  if (platform.toLowerCase() === "local") return "Local";
+  const resolved = resolveOsIdentity(platform);
+  return resolved.id === "unknown" ? platform : resolved.label;
 }
 
 export function Connections(props: Props) {
@@ -144,7 +140,7 @@ function Connection({
             <ClientBadge client={client.name} iconOnly size="md" />
           ) : (
             <span className="icon-bay" aria-hidden="true">
-              <PortalIcon name={node.platform.toLowerCase() === "win32" || node.platform.toLowerCase() === "windows" ? "monitor" : "laptop"} size={16} />
+              <OsIdentityIcon platform={node.platform} size={16} decorative />
             </span>
           )}
           <div className="person">
@@ -276,9 +272,14 @@ function Connection({
               (p) =>
                 p.local && (
                   <div key={p.id} className="line-row">
-                    <span>
-                      {p.name} · {p.local.unmanaged ? "Attached" : "Managed"} ·{" "}
-                      {p.local.browserKind || "Not launched"}
+                    <span className="inline-flex items-center gap-1.5">
+                      {p.local.browserKind && (
+                        <BrowserIdentityIcon browserKind={p.local.browserKind} size={13} decorative />
+                      )}
+                      <span>
+                        {p.name} · {p.local.unmanaged ? "Attached" : "Managed"} ·{" "}
+                        {p.local.browserKind || "Not launched"}
+                      </span>
                     </span>
                     <small>
                       {p.local.consoleErrors} console errors · {p.local.networkErrors} failed requests

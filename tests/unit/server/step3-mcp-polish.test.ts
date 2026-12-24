@@ -1,0 +1,241 @@
+import { describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import type { IBrowserRuntime } from "../../../src/contracts";
+import { PolicyEvaluator } from "../../../src/core/policy";
+import { createMcpServerForClient } from "../../../src/server/mcp-tools";
+import { FakeBrowserRuntime, FakeStateStore } from "./fakes";
+
+async function connectTestMcp(options: {
+  homeDir: string;
+  stagingEnabled?: boolean;
+  onPendingRequestCreated?: () => void;
+  browserOverrides?: Partial<IBrowserRuntime>;
+}) {
+  const store = new FakeStateStore();
+  const profile = store.createProfile({
+    id: "work",
+    name: "Work",
+    userDataDir: options.homeDir,
+    stagingEnabled: options.stagingEnabled ?? false,
+  });
+  const created = store.createClient("Test Agent");
+  store.upsertPolicy({
+    clientId: created.client.id,
+    profileId: profile.id,
+    origin: "https://example.com",
+    readAllowed: true,
+    interactMode: "allow",
+  });
+  const policy = new PolicyEvaluator(store);
+  const browser = new FakeBrowserRuntime(store, policy);
+  Object.assign(browser, options.browserOverrides ?? {});
+  const server = createMcpServerForClient({
+    store,
+    policy,
+    browser,
+    clientId: created.client.id,
+    homeDir: options.homeDir,
+    onPendingRequestCreated: options.onPendingRequestCreated,
+  });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "test-client", version: "1.0.0" });
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  return {
+    client,
+    store,
+    browser,
+    profile,
+    clientId: created.client.id,
+    close: async () => {
+      await Promise.all([client.close(), server.close()]);
+    },
+  };
+}
+
+function firstText(result: unknown): string {
+  const items = (result as { content?: Array<{ text?: string }> }).content ?? [];
+  return items[0]?.text ?? "{}";
+}
+
+describe("Step 3: MCP P1 polish", () => {
+  test("list_profiles advertises strict empty-object JSON schema and hides print_to_pdf when Files is off", async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "hh-mcp-s3-"));
+    const ctx = await connectTestMcp({ homeDir: tmpHome, stagingEnabled: false });
+    try {
+      const { tools } = await ctx.client.listTools();
+      const listProfiles = tools.find((t) => t.name === "list_profiles");
+      expect(listProfiles?.inputSchema).toMatchObject({
+        type: "object",
+        properties: {},
+        additionalProperties: false,
+      });
+      const interact = tools.find((t) => t.name === "interact");
+      const typeEnum = (interact?.inputSchema.properties as Record<string, { enum?: string[] }> | undefined)?.type?.enum ?? [];
+      expect(typeEnum).not.toContain("print_to_pdf");
+      expect(typeEnum).toContain("hover");
+      expect(typeEnum).toContain("wheel");
+      expect(typeEnum).toContain("copy");
+      expect(typeEnum).toContain("paste");
+    } finally {
+      await ctx.close();
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  test("list_vault_accounts supports includeFolderKeys, limit, and offset pagination", async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "hh-mcp-vault-page-"));
+    const ctx = await connectTestMcp({ homeDir: tmpHome });
+    try {
+      const res = await ctx.client.callTool({
+        name: "list_vault_accounts",
+        arguments: {
+          profile: "work",
+          origin: "https://example.com",
+          includeFolderKeys: false,
+          limit: 10,
+          offset: 0,
+        },
+      });
+      const payload = JSON.parse(firstText(res));
+      expect(payload.pagination).toEqual({
+        total: 0,
+        offset: 0,
+        limit: 10,
+        hasMore: false,
+        includeFolderKeys: false,
+      });
+      expect(payload.summary).toEqual({
+        boundLoginCount: 0,
+        boundSecretCount: 0,
+        folderKeyCount: 0,
+      });
+    } finally {
+      await ctx.close();
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  test("sign_in, insert_secret, and fill_payment_method trigger onPendingRequestCreated when challenge_id returned", async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "hh-mcp-nudge-"));
+    let nudges = 0;
+    const ctx = await connectTestMcp({
+      homeDir: tmpHome,
+      onPendingRequestCreated: () => { nudges += 1; },
+      browserOverrides: {
+        signInWithVault: async () => ({
+          status: "consent_required",
+          challenge_id: "chg_signin_1",
+          origin: "https://example.com",
+          summary: "Consent required",
+          next_action: "Approve",
+          takeover_url: "https://hansonhub.dev/portal",
+        }),
+        insertVaultSecret: async () => ({
+          status: "consent_required",
+          challenge_id: "chg_secret_1",
+          origin: "https://example.com",
+          summary: "Consent required",
+          next_action: "Approve",
+          takeover_url: "https://hansonhub.dev/portal",
+        }),
+        fillPaymentMethod: async () => ({
+          status: "consent_required",
+          challenge_id: "chg_pay_1",
+          origin: "https://example.com",
+          summary: "Consent required",
+          next_action: "Approve",
+          takeover_url: "https://hansonhub.dev/portal",
+        }),
+      },
+    });
+    try {
+      await ctx.client.callTool({
+        name: "sign_in",
+        arguments: { profile: "work", origin: "https://example.com" },
+      });
+      expect(nudges).toBe(1);
+
+      await ctx.client.callTool({
+        name: "insert_secret",
+        arguments: { profile: "work", origin: "https://example.com", secret_handle: "sec_1" },
+      });
+      expect(nudges).toBe(2);
+
+      await ctx.client.callTool({
+        name: "fill_payment_method",
+        arguments: { profile: "work", origin: "https://example.com", payment_handle: "pm_bw_1" },
+      });
+      expect(nudges).toBe(3);
+    } finally {
+      await ctx.close();
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  test("session_status passes takeoverHandoffId into observed takeoverUrl", async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "hh-mcp-status-"));
+    const ctx = await connectTestMcp({
+      homeDir: tmpHome,
+      browserOverrides: {
+        sessionStatus: async () => ({
+          profileId: "work",
+          browserRunning: true,
+          attached: true,
+          activeUrl: "https://example.com/login",
+          activeOrigin: "https://example.com",
+          status: "needs_reauth",
+          operatorMessage: "Sign in required",
+          takeoverHandoffId: "ho_status_123",
+        }),
+      },
+    });
+    try {
+      const res = await ctx.client.callTool({
+        name: "session_status",
+        arguments: { profileId: "work", origin: "https://example.com" },
+      });
+      const payload = JSON.parse(firstText(res));
+      expect(payload.takeoverHandoffId).toBe("ho_status_123");
+      expect(payload.takeoverUrl).toContain("ho_status_123");
+    } finally {
+      await ctx.close();
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  test("interact allows selector-optional press without ref/selector", async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "hh-mcp-press-"));
+    const seenActions: Array<{ type: string; selector: string; key?: string }> = [];
+    const ctx = await connectTestMcp({
+      homeDir: tmpHome,
+      browserOverrides: {
+        interact: async (_c, _p, action) => {
+          seenActions.push({ type: action.type, selector: action.selector, key: action.key });
+          return {
+            executed: true,
+            status: "executed",
+            url: "https://example.com",
+            origin: "https://example.com",
+            reasonCode: "OK",
+            message: "Pressed key 'Escape'",
+          };
+        },
+      },
+    });
+    try {
+      const res = await ctx.client.callTool({
+        name: "interact",
+        arguments: { profileId: "work", type: "press", key: "Escape" },
+      });
+      expect(res.isError).not.toBe(true);
+      expect(seenActions).toEqual([{ type: "press", selector: "", key: "Escape" }]);
+    } finally {
+      await ctx.close();
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+});

@@ -130,6 +130,7 @@ export interface AdminApiOptions {
   lifecycleGate?: ProfileLifecycleGate;
   onKeepAwakeChange?: () => void;
   onPauseChange?: () => void;
+  onPendingRequestCreated?: () => void;
   onRequestStop: (options?: { stopBrowsers?: boolean }) => Promise<void>;
 }
 
@@ -265,6 +266,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
     lifecycleGate: providedLifecycleGate,
     onKeepAwakeChange,
     onPauseChange,
+    onPendingRequestCreated,
     onRequestStop,
   } = options;
 
@@ -1705,6 +1707,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         if (!proposal) {
           throw new HansonError("INTERNAL_ERROR", "Policy proposal store unavailable");
         }
+        onPendingRequestCreated?.();
         return jsonResponse({ proposal }, 201);
       }
 
@@ -1785,6 +1788,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
         if (!proposal) {
           throw new HansonError("INTERNAL_ERROR", "Setting proposal store unavailable");
         }
+        onPendingRequestCreated?.();
         return jsonResponse({ proposal }, 201);
       }
 

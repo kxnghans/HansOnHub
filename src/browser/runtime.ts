@@ -57,6 +57,7 @@ import {
   ProfileBrowserLauncher,
   type AttachedBrowserHandle,
 } from "./launcher";
+import { hashInteractionTarget } from "./page/interaction-helpers";
 import { resolveTargetPage } from "./page/common";
 import {
   captureLazyReviewScreenshot,
@@ -110,6 +111,8 @@ export interface PlaywrightBrowserRuntimeOptions {
   paceMinIntervalMs?: number;
   /** Hard per-operation deadline for serialized profile/client queues so hung popups/CDP calls never wedge the queue. */
   opQueueTimeoutMs?: number;
+  /** Optional immediate sync/webhook nudge invoked when pauses or challenges are created. */
+  onPendingRequestCreated?: () => void;
 }
 
 const DEFAULT_OP_QUEUE_TIMEOUT_MS = 45_000;
@@ -171,11 +174,15 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   private readonly keepAlive: SessionKeepAlive;
   private readonly takeoverSessions: TakeoverSessionManager;
   private readonly opQueueTimeoutMs: number;
+  private onPendingRequestCreated?: () => void;
   private readonly takeoverPages = new Map<string, Page>();
   private readonly borrowedTakeoverPages = new WeakSet<Page>();
   private readonly takeoverTargets = new TakeoverTargets<{ tab: OwnedClientTab; page: Page; url: string }>();
   private readonly profileRestarts = new Map<string, Promise<void>>();
   onActivity?: (active:boolean)=>void;
+  public setPendingRequestHandler(handler: (() => void) | undefined): void {
+    this.onPendingRequestCreated = handler;
+  }
   private readonly opQueues = new Map<string, Promise<unknown>>();
   private readonly profileWriteQueues = new Map<string, Promise<unknown>>();
 
@@ -184,6 +191,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     this.policy = options.policy;
     this.store = options.store;
     this.opQueueTimeoutMs = options.opQueueTimeoutMs ?? DEFAULT_OP_QUEUE_TIMEOUT_MS;
+    this.onPendingRequestCreated = options.onPendingRequestCreated;
     this.takeoverSessions = new TakeoverSessionManager({
       onSessionExpired: ({ profileId, idleTimeoutMs }) => {
         this.store?.appendAudit({
@@ -387,6 +395,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     };
     check();
     recovery.pause(id, currentOrigin ?? undefined);
+    this.onPendingRequestCreated?.();
     try {
       cancelDownloads(owner=>owner.homeDir===this.homeDir && owner.profileId===id);
       await Promise.allSettled(work.map(([, task]) => task));
@@ -428,6 +437,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     const work = [...this.opQueues].filter(([key]) => key.startsWith(id + ":"));
     if (work.length && !confirm) throw new HansonError("PROFILE_PAUSED", "Another client is active. Confirm to wait for it.");
     this.store.recovery.pause(id, origin);
+    this.onPendingRequestCreated?.();
     cancelDownloads(owner=>owner.homeDir===this.homeDir && owner.profileId===id);
     await Promise.allSettled(work.map(([, task]) => task));
     const runtime = await this.attachProfile(id);
@@ -585,6 +595,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       tryAutoHeadedFallback: (clientId, profileId, context) => this.tryAutoHeadedFallback(clientId, profileId, context),
       watchPageChallenges: (page) => this.watchPageChallenges(page),
       yieldForHumanActivity: (tab, targetPage) => this.yieldForHumanActivity(tab, targetPage ? { targetPage } : undefined),
+      onPendingRequestCreated: () => this.onPendingRequestCreated?.(),
     };
   }
 
@@ -607,6 +618,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       resolveBoundChallengePage: (tab, pageId) => this.resolveBoundChallengePage(tab, pageId),
       watchPageChallenges: (page) => this.watchPageChallenges(page),
       yieldForHumanActivity: (tab, targetPage) => this.yieldForHumanActivity(tab, targetPage ? { targetPage } : undefined),
+      onPendingRequestCreated: () => this.onPendingRequestCreated?.(),
     };
   }
 
@@ -1520,7 +1532,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
             storedProfile!.browserKind,
           ).message
         : undefined;
-    return checkSessionStatus({
+    const statusResult = await checkSessionStatus({
       profileId: safeId,
       running: refreshed.running,
       attached: refreshed.attached,
@@ -1530,6 +1542,13 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       targetOrigin,
       ...(stoppedOperatorMessage ? { stoppedOperatorMessage } : {}),
     });
+    if (existingTab && statusResult.status === "needs_reauth") {
+      const handoffId = this.rememberTakeoverTarget(existingTab);
+      if (handoffId) {
+        return { ...statusResult, takeoverHandoffId: handoffId };
+      }
+    }
+    return statusResult;
   }
 
   public async interact(
@@ -1623,6 +1642,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     id: string;
     kind: "otp" | "phone_push" | "qr_link" | "qr_opaque";
     status: "otp_required" | "push_approval_required" | "qr_required";
+    createdAt: string;
   } | null> {
     if (!origin || !origin.startsWith("https://")) return null;
     if (this.store?.getProfile(profileId)?.isProtected) return null;
@@ -1639,6 +1659,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     });
     if (surfaced) {
       this.watchPageChallenges(page);
+      this.onPendingRequestCreated?.();
     }
     return surfaced;
   }
@@ -1683,7 +1704,15 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       return null;
     }
 
-    if (action.type === "wait" || action.type === "scroll" || action.type === "dialog") {
+    if (
+      action.type === "wait" ||
+      action.type === "scroll" ||
+      action.type === "wheel" ||
+      action.type === "hover" ||
+      action.type === "dialog" ||
+      action.type === "copy" ||
+      action.type === "print_to_pdf"
+    ) {
       return null;
     }
 
@@ -1706,12 +1735,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
     }
 
-    const targetHash = this.policy.hashActionTarget(
-      action.type,
-      action.selector,
-      action.value,
-      action.key
-    );
+    const targetHash = hashInteractionTarget(this.policy, action, action.value);
     const preflight = this.policy.evaluateInteraction({
       clientId: tab.clientId,
       profileId: tab.profileId,
@@ -2513,6 +2537,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       return false;
     }
     this.store.recovery.pause(safeId, origin);
+    this.onPendingRequestCreated?.();
     let login: Page | undefined;
     let resumed = false;
     try {

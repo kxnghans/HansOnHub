@@ -1351,6 +1351,13 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     const nowIsoEncoded = encodeURIComponent(new Date().toISOString());
     const activeToken = this.session.access_token;
 
+    const failedNotificationSources: string[] = [];
+    const recordNotificationFailure = (label: string) => {
+      if (!failedNotificationSources.includes(label)) {
+        failedNotificationSources.push(label);
+      }
+    };
+
     const [
       authUser,
       accounts,
@@ -1388,7 +1395,11 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         )
       ),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/nodes?select=transport,id,name,platform,daemon_version,status,last_seen_at,keep_awake&order=created_at.desc"
+        "/rest/v1/nodes?select=transport,id,name,platform,daemon_version,status,last_seen_at,keep_awake,vault_health&order=created_at.desc"
+      ).catch(() =>
+        this.supa<Array<Record<string, unknown>>>(
+          "/rest/v1/nodes?select=transport,id,name,platform,daemon_version,status,last_seen_at,keep_awake&order=created_at.desc"
+        )
       ).catch(() =>
         this.supa<Array<Record<string, unknown>>>(
           "/rest/v1/nodes?select=id,name,platform,daemon_version,status,last_seen_at,keep_awake&order=created_at.desc"
@@ -1436,17 +1447,31 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       ),
       // Query unexpired pending rows separately so newer reviewed history never crowds them out.
       this.supa<Array<Record<string, unknown>>>(
-        `/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
-      ).catch(() => []),
+        `/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,challenge_kind,target_summary,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
+      ).catch(() =>
+        this.supa<Array<Record<string, unknown>>>(
+          `/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
+        ).catch(() => {
+          recordNotificationFailure("approvals");
+          return [];
+        })
+      ),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
-      ).catch(() => []),
+        "/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,challenge_kind,target_summary,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
+      ).catch(() =>
+        this.supa<Array<Record<string, unknown>>>(
+          "/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
+        ).catch(() => [])
+      ),
       this.supa<Array<Record<string, unknown>>>(
         `/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,decided_tier,reason,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
       ).catch(() =>
         this.supa<Array<Record<string, unknown>>>(
           `/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,reason,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
-        ).catch(() => [])
+        ).catch(() => {
+          recordNotificationFailure("policy requests");
+          return [];
+        })
       ),
       this.supa<Array<Record<string, unknown>>>(
         "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,decided_tier,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
@@ -1457,7 +1482,10 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       ),
       this.supa<Array<Record<string, unknown>>>(
         `/rest/v1/setting_change_requests?select=id,node_id,client_id,setting,profile_id,requested_value,reason,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
-      ).catch(() => []),
+      ).catch(() => {
+        recordNotificationFailure("setting requests");
+        return [];
+      }),
       this.supa<Array<Record<string, unknown>>>(
         "/rest/v1/setting_change_requests?select=id,node_id,client_id,setting,profile_id,requested_value,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
       ).catch(() => []),
@@ -1659,17 +1687,87 @@ export class CloudSupabaseAdapter implements PortalAdapter {
                 headers: { Authorization: `Bearer ${activeToken}` },
               },
             );
-            if (!res.ok) return [] as PortalLiveChallenge[];
+            if (!res.ok) {
+              recordNotificationFailure("live challenges");
+              return [] as PortalLiveChallenge[];
+            }
             const data = safeJsonParse(await res.text()) as { challenges?: PortalLiveChallenge[] } | null;
             return Array.isArray(data?.challenges)
               ? data.challenges.map((ch) => ({ ...ch, nodeId: ch.nodeId ?? node.id }))
               : [];
           } catch {
+            recordNotificationFailure("live challenges");
             return [] as PortalLiveChallenge[];
           }
         }),
     );
     const liveChallenges = liveChallengesByNode.flat();
+    const notificationSyncWarning =
+      failedNotificationSources.length > 0
+        ? `Some notifications could not be refreshed (${failedNotificationSources.join(", ")}). Retrying automatically.`
+        : null;
+
+    // Hydrate non-secret vault & payment readiness badges from nodes.vault_health (`0028`).
+    const healthLabelMap: Record<string, string> = {
+      infisical: "Infisical",
+      "1password": "1Password",
+      bitwarden: "Bitwarden",
+      keepassxc: "KeePassXC",
+      stripe_link: "Stripe Link",
+    };
+    const healthNode =
+      nodes.find((n, idx) => portalNodes[idx]?.status === "online" && n.vault_health && typeof n.vault_health === "object") ??
+      nodes.find((n) => n.vault_health && typeof n.vault_health === "object");
+    const rawVaultHealth =
+      healthNode?.vault_health && typeof healthNode.vault_health === "object"
+        ? (healthNode.vault_health as Record<string, unknown>)
+        : null;
+    const detectedVaults = Array.isArray(rawVaultHealth?.detected_vaults)
+      ? rawVaultHealth.detected_vaults
+          .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === "object" && typeof entry.id === "string"))
+          .map((entry) => {
+            const id = String(entry.id);
+            const state = (
+              entry.state === "not_installed" ||
+              entry.state === "needs_setup" ||
+              entry.state === "locked" ||
+              entry.state === "ready"
+                ? entry.state
+                : "needs_setup"
+            ) as "not_installed" | "needs_setup" | "locked" | "ready";
+            return {
+              id,
+              label: healthLabelMap[id] ?? id,
+              installed: state !== "not_installed",
+              state,
+              configured: entry.configured === true,
+              ...(typeof entry.mappedCount === "number" ? { mappedCount: entry.mappedCount } : {}),
+            };
+          })
+      : undefined;
+    const detectedPayments = Array.isArray(rawVaultHealth?.detected_payments)
+      ? rawVaultHealth.detected_payments
+          .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === "object" && typeof entry.id === "string"))
+          .map((entry) => {
+            const id = String(entry.id);
+            const state = (
+              entry.state === "not_installed" ||
+              entry.state === "needs_setup" ||
+              entry.state === "locked" ||
+              entry.state === "ready"
+                ? entry.state
+                : "needs_setup"
+            ) as "not_installed" | "needs_setup" | "locked" | "ready";
+            return {
+              id,
+              label: healthLabelMap[id] ?? id,
+              installed: state !== "not_installed",
+              state,
+              configured: entry.configured === true,
+              ...(typeof entry.cardCount === "number" ? { cardCount: entry.cardCount } : {}),
+            };
+          })
+      : undefined;
 
     return {
       status: {
@@ -1701,6 +1799,9 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           typeof account.stripe_subscription_status === "string"
             ? account.stripe_subscription_status
             : null,
+        ...(detectedVaults ? { detectedVaults } : {}),
+        ...(detectedPayments ? { detectedPayments } : {}),
+        notificationSyncWarning,
       },
       hubControls,
       auth: {
@@ -1795,6 +1896,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         profileId: String(a.profile_id),
         origin: String(a.origin),
         actionType: String(a.action_type),
+        challengeKind: typeof a.challenge_kind === "string" ? a.challenge_kind : null,
         targetSummary: String(a.target_summary),
         status: String(a.status),
         createdAt: typeof a.created_at === "string" ? a.created_at : null,

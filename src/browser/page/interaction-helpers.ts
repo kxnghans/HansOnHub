@@ -12,6 +12,8 @@ import {
 } from "../../contracts";
 import {
   type TargetHandle,
+  PAYMENT_IFRAME_HINT_SOURCE,
+  PAYMENT_SUBMIT_PATTERN,
   normalizeUploadStagingPaths,
   summarizeActionTarget,
 } from "./common";
@@ -245,6 +247,48 @@ export async function resolveInteractionTarget(
  * always bind the exact same ordered file list, rejecting conflicting input forms (HH-45).
  */
 
+export type ActionTargetHashBinding = {
+  x?: number;
+  y?: number;
+  toX?: number;
+  toY?: number;
+  text?: string;
+  button?: "left" | "right" | "middle";
+};
+
+type HashActionTargetWithBinding = (
+  actionType: InteractActionType,
+  selector: string,
+  value?: string,
+  key?: string,
+  target?: ActionTargetHashBinding,
+) => string;
+
+export function hashInteractionTarget(
+  policy: IPolicyEvaluator,
+  action: Pick<InteractAction, "type" | "selector" | "key" | "dialogAction" | "x" | "y" | "toX" | "toY" | "text" | "button">,
+  value?: string,
+): string {
+  const fn = policy.hashActionTarget as HashActionTargetWithBinding;
+  const hasBinding =
+    action.x !== undefined ||
+    action.y !== undefined ||
+    action.toX !== undefined ||
+    action.toY !== undefined ||
+    action.text !== undefined ||
+    action.button !== undefined;
+  return hasBinding
+    ? fn.call(policy, action.type, action.selector, value, action.key ?? action.dialogAction, {
+        x: action.x,
+        y: action.y,
+        toX: action.toX,
+        toY: action.toY,
+        text: action.text,
+        button: action.button,
+      })
+    : fn.call(policy, action.type, action.selector, value, action.key ?? action.dialogAction);
+}
+
 export function enforceInteractionPolicy(params: {
   policy: IPolicyEvaluator;
   store?: IStateStore;
@@ -277,11 +321,10 @@ export function enforceInteractionPolicy(params: {
       : action.type === "cleanup_staged_file"
         ? (action.stagingPath?.trim() || action.stagingPaths?.[0]?.trim() || "")
         : action.value;
-  const targetHash = policy.hashActionTarget(
-    action.type,
-    action.selector,
-    action.type==="capture_download" ? action.destinationBinding : targetValue,
-    action.key ?? action.dialogAction
+  const targetHash = hashInteractionTarget(
+    policy,
+    action,
+    action.type === "capture_download" ? action.destinationBinding : targetValue,
   );
 
   const decision = policy.evaluateInteraction({
@@ -383,33 +426,73 @@ export async function inspectClickOverlay(handle: TargetHandle, origin: string):
       rect.bottom > window.innerHeight) return null;
     const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
     if (!hit || target.contains(hit) || hit.contains(target)) return null;
+
+    const isHiddenOrInert = (el: Element): boolean => {
+      if (el.getAttribute("aria-hidden") === "true" || el.closest("[inert]")) return true;
+      const st = getComputedStyle(el);
+      const op = Number.parseFloat(st.opacity || "1");
+      return (
+        st.pointerEvents === "none" ||
+        st.visibility === "hidden" ||
+        st.display === "none" ||
+        (Number.isFinite(op) && op < 0.05)
+      );
+    };
+    if (isHiddenOrInert(hit)) return null;
+
+    // Never report BLOCKED_BY_OVERLAY when a checkbox/radio is covered by its own label or
+    // custom styled visual wrapper inside the same interactive container.
+    const isCheckboxOrRadio =
+      target instanceof HTMLInputElement &&
+      (target.type.toLowerCase() === "checkbox" || target.type.toLowerCase() === "radio");
+    if (isCheckboxOrRadio) {
+      const hitLabel = hit.closest("label");
+      if (hitLabel && (hitLabel.contains(target) || (target.id && hitLabel.htmlFor === target.id))) {
+        return null;
+      }
+      const interactiveWrap = target.closest('[role="checkbox"], [role="radio"], [role="switch"], label, button, [role="button"]');
+      if (interactiveWrap && interactiveWrap.contains(hit)) {
+        return null;
+      }
+    }
+
+    const sharedInteractive = hit.closest('[role="checkbox"], [role="radio"], [role="switch"], label, button, [role="button"]');
+    if (sharedInteractive && sharedInteractive.contains(target)) return null;
+
+    // Check semantic modals first, ignoring hidden/transparent/inert modals.
     let overlay: Element | null = hit.closest('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]');
     let kind: string = "modal";
-    if (overlay && !overlay.contains(target)) {
+    if (overlay && !overlay.contains(target) && !isHiddenOrInert(overlay)) {
       kind = overlay instanceof HTMLDialogElement ? "native_dialog" :
         overlay.getAttribute("role") === "alertdialog" ? "alert_dialog" : "modal";
     } else {
-      // Detect non-dialog high-z-index backdrops, popovers, or feature-tour cards (e.g. Dynadot tours)
-      // that intercept clicks without semantic dialog attributes.
+      // Detect ONLY genuine full-surface click-blocking backdrops (fixed/absolute, visible,
+      // pointer-capturing, covering >= 35% of both viewport width and height). Never flag
+      // sticky headers, small banners, popovers, or high z-index elements by class/z-index alone.
       overlay = null;
+      const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+      const vh = window.innerHeight || document.documentElement.clientHeight || 0;
       let cursor: Element | null = hit;
-      for (let depth = 0; cursor && cursor !== document.body && cursor !== document.documentElement && depth < 12; depth += 1) {
+      for (let depth = 0; cursor && cursor !== document.body && cursor !== document.documentElement && depth < 16; depth += 1) {
         if (cursor.contains(target)) break;
+        if (isHiddenOrInert(cursor)) {
+          cursor = cursor.parentElement;
+          continue;
+        }
         const st = getComputedStyle(cursor);
-        const z = Number.parseInt(st.zIndex, 10);
-        const positioned = st.position === "fixed" || st.position === "absolute" || st.position === "sticky";
-        const hintAttr = `${cursor.id ?? ""} ${typeof cursor.className === "string" ? cursor.className : ""}`.toLowerCase();
-        const looksTourOrOverlay = /\b(modal|dialog|overlay|backdrop|tour|popover|tooltip|drawer|banner)\b/.test(hintAttr) ||
-          cursor.matches("[popover]");
-        if ((positioned && Number.isFinite(z) && z >= 10) || looksTourOrOverlay) {
-          overlay = cursor;
-          kind = /\b(tour|tooltip|popover)\b/.test(hintAttr) ? "tour_overlay" : "overlay_backdrop";
-          break;
+        const isBackdropPos = st.position === "fixed" || st.position === "absolute";
+        if (isBackdropPos && vw > 0 && vh > 0) {
+          const r = cursor.getBoundingClientRect();
+          if (r.width >= vw * 0.35 && r.height >= vh * 0.35) {
+            overlay = cursor;
+            kind = "overlay_backdrop";
+            break;
+          }
         }
         cursor = cursor.parentElement;
       }
     }
-    if (!overlay || overlay.contains(target)) return null;
+    if (!overlay || overlay.contains(target) || isHiddenOrInert(overlay)) return null;
 
     // Convert exact, visibly rendered labels to fixed vocabulary only. Do not
     // return arbitrary page text/ARIA (which may contain secrets or instructions).
@@ -441,5 +524,263 @@ export async function inspectClickOverlay(handle: TargetHandle, origin: string):
       dismissLabels: orderedDismiss.filter((label) => seen.has(label)).join(", "),
     };
   }, origin).catch(() => null);
+}
+
+export interface PointHitInspection {
+  outOfBounds: boolean;
+  viewportWidth: number;
+  viewportHeight: number;
+  blockedSecret: boolean;
+  isPaymentFrame: boolean;
+  label: string;
+  tagName: string;
+  role: string;
+  implicitSubmit: boolean;
+  paymentSubmit: boolean;
+}
+
+/**
+ * Server-side `elementFromPoint(x, y)` security boundary for coordinate pointer actions.
+ * Validates viewport bounds, refuses secret/password/payment-iframe targets, and extracts
+ * interactive metadata for `Submit & delete` / `password_change` / `account_delete` gating.
+ */
+export async function inspectPointHit(
+  page: Page,
+  x: number,
+  y: number,
+): Promise<PointHitInspection> {
+  const raw = await page.evaluate(
+    ({ px, py, paymentHintSrc }) => {
+      const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+      const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+      if (px < 0 || py < 0 || (vw > 0 && px > vw) || (vh > 0 && py > vh)) {
+        return {
+          outOfBounds: true,
+          viewportWidth: vw,
+          viewportHeight: vh,
+          blockedSecret: false,
+          isPaymentFrame: false,
+          label: "",
+          tagName: "",
+          role: "",
+          implicitSubmit: false,
+        };
+      }
+      const SENSITIVE_AC = new Set([
+        "current-password",
+        "new-password",
+        "one-time-code",
+        "cc-number",
+        "cc-csc",
+        "cc-exp",
+        "cc-exp-month",
+        "cc-exp-year",
+      ]);
+      const paymentRe = new RegExp(paymentHintSrc, "i");
+      const hit = document.elementFromPoint(px, py);
+      if (!hit) {
+        return {
+          outOfBounds: false,
+          viewportWidth: vw,
+          viewportHeight: vh,
+          blockedSecret: false,
+          isPaymentFrame: false,
+          label: "",
+          tagName: "",
+          role: "",
+          implicitSubmit: false,
+        };
+      }
+
+      let blockedSecret = false;
+      let isPaymentFrame = false;
+      let cursor: Element | null = hit;
+      for (let depth = 0; cursor && depth < 16; depth += 1) {
+        if (cursor.getAttribute("data-hansonhub-secret-field") === "1") {
+          blockedSecret = true;
+          if (cursor.tagName === "IFRAME") isPaymentFrame = true;
+          break;
+        }
+        if (cursor.tagName === "IFRAME") {
+          const hint = [
+            cursor.getAttribute("name") || "",
+            cursor.getAttribute("id") || "",
+            cursor.getAttribute("title") || "",
+            cursor.getAttribute("src") || "",
+          ].join(" ");
+          if (paymentRe.test(hint)) {
+            blockedSecret = true;
+            isPaymentFrame = true;
+            break;
+          }
+        }
+        if (cursor instanceof HTMLInputElement && cursor.type.toLowerCase() === "password") {
+          blockedSecret = true;
+          break;
+        }
+        const ac = (cursor.getAttribute("autocomplete") || "").toLowerCase();
+        if (ac && ac.split(/\s+/).some((tok) => SENSITIVE_AC.has(tok))) {
+          blockedSecret = true;
+          break;
+        }
+        cursor = cursor.parentElement;
+      }
+
+      const interactive =
+        hit.closest(
+          'a, button, input, textarea, select, [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="menuitem"], [role="tab"], [role="option"]',
+        ) ?? hit;
+      const tagName = interactive.tagName.toLowerCase();
+      const role = (interactive.getAttribute("role") || tagName).toLowerCase();
+      const label = [
+        interactive.id || "",
+        interactive.getAttribute("name") || "",
+        interactive.getAttribute("aria-label") || "",
+        (interactive.textContent || "").replace(/\s+/g, " ").trim().slice(0, 120),
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .trim();
+      const implicitSubmit =
+        (interactive instanceof HTMLButtonElement &&
+          Boolean(interactive.form) &&
+          (interactive.type === "submit" || !interactive.getAttribute("type"))) ||
+        (interactive instanceof HTMLInputElement &&
+          Boolean(interactive.form) &&
+          (interactive.type === "submit" || interactive.type === "image"));
+
+      return {
+        outOfBounds: false,
+        viewportWidth: vw,
+        viewportHeight: vh,
+        blockedSecret,
+        isPaymentFrame,
+        label,
+        tagName,
+        role,
+        implicitSubmit,
+      };
+    },
+    { px: x, py: y, paymentHintSrc: PAYMENT_IFRAME_HINT_SOURCE },
+  );
+
+  return {
+    ...raw,
+    paymentSubmit: PAYMENT_SUBMIT_PATTERN.test(raw.label),
+  };
+}
+
+/**
+ * Resolve a unique visible interactive element matching `text` (preferring exact matches
+ * inside `main`/`[role="main"]` and viewport first). Returns `SELECTOR_AMBIGUOUS` with
+ * up to 5 compact candidate hints when multiple matches share the winning tier.
+ */
+export async function resolveTextTarget(
+  page: Page,
+  text: string,
+  actionType: InteractActionType,
+): Promise<{ handle: TargetHandle; targetUrl: string }> {
+  const needle = text.trim();
+  if (!needle) {
+    throw new HansonError("VALIDATION_ERROR", `Action "${actionType}" requires non-empty text`);
+  }
+  const INTERACTIVE_SEL =
+    'a, button, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="option"], [role="checkbox"], [role="radio"], [role="switch"], [role="row"], [role="listitem"], [role="gridcell"], label, input[type="submit"], input[type="button"], [tabindex="0"]';
+  const handles = await page.$$(INTERACTIVE_SEL).catch(() => []);
+  const MAX_SCAN = 300;
+  const scanned = handles.slice(0, MAX_SCAN);
+  for (const h of handles.slice(MAX_SCAN)) void h.dispose().catch(() => {});
+
+  const needleLower = needle.toLowerCase();
+  const ranked = await Promise.all(
+    scanned.map(async (handle) => {
+      const info = await handle
+        .evaluate((el, q) => {
+          const rect = el.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) return null;
+          const st = getComputedStyle(el);
+          if (st.visibility === "hidden" || st.display === "none" || st.opacity === "0") return null;
+          const aria = (el.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
+          const vis = (el.textContent || "").replace(/\s+/g, " ").trim();
+          const val =
+            el instanceof HTMLInputElement && (el.type === "submit" || el.type === "button")
+              ? (el.value || "").trim()
+              : "";
+          const candidates = [aria, vis, val].filter(Boolean);
+          const exact = candidates.some((c) => c.toLowerCase() === q);
+          const partial = !exact && candidates.some((c) => c.toLowerCase().includes(q));
+          if (!exact && !partial) return null;
+          const inMain = Boolean(el.closest('main, [role="main"]'));
+          const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+          const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+          const inViewport =
+            vw > 0 && vh > 0
+              ? rect.bottom > 0 && rect.right > 0 && rect.top < vh && rect.left < vw
+              : true;
+          const tier = exact
+            ? inMain && inViewport
+              ? 1
+              : inViewport
+                ? 2
+                : 3
+            : inMain && inViewport
+              ? 4
+              : 5;
+          const role = (el.getAttribute("role") || el.tagName.toLowerCase()).toLowerCase();
+          const name = (aria || vis || val).slice(0, 60);
+          return { tier, role, name };
+        }, needleLower)
+        .catch(() => null);
+      return info ? { handle, ...info } : null;
+    }),
+  );
+
+  const matches = ranked.filter((item): item is NonNullable<typeof item> => item !== null);
+  if (matches.length === 0) {
+    for (const h of scanned) void h.dispose().catch(() => {});
+    throw new HansonError(
+      "ELEMENT_NOT_INTERACTABLE",
+      `No visible interactive element matched text "${needle.slice(0, 60)}"`,
+      { actionType, reasonCode: "TEXT_NOT_FOUND" },
+    );
+  }
+
+  let bestTier = matches[0]!.tier;
+  for (const m of matches) {
+    if (m.tier < bestTier) bestTier = m.tier;
+  }
+  const winners = matches.filter((m) => m.tier === bestTier);
+  const winnerSet = new Set(winners.map((w) => w.handle));
+  for (const h of scanned) {
+    if (!winnerSet.has(h)) void h.dispose().catch(() => {});
+  }
+
+  if (winners.length > 1) {
+    const hints = winners.slice(0, 5).map((w) => ({ role: w.role, name: w.name }));
+    for (const w of winners) void w.handle.dispose().catch(() => {});
+    throw new HansonError(
+      "SELECTOR_AMBIGUOUS",
+      `Text "${needle.slice(0, 60)}" matched ${winners.length} visible elements; narrow the text or use a @e... ref`,
+      {
+        actionType,
+        reasonCode: "SELECTOR_AMBIGUOUS",
+        matchCount: winners.length,
+        candidates: JSON.stringify(hints),
+      },
+    );
+  }
+
+  const chosen = winners[0]!.handle;
+  const ownerFrame = await chosen.ownerFrame().catch(() => null);
+  if (!ownerFrame) {
+    await chosen.dispose().catch(() => {});
+    throw new HansonError(
+      "ELEMENT_NOT_INTERACTABLE",
+      "Target element is detached from the page",
+      { actionType, reasonCode: "ELEMENT_DETACHED" },
+    );
+  }
+  const targetUrl = ownerFrame === page.mainFrame() ? page.url() : ownerFrame.url();
+  return { handle: chosen, targetUrl };
 }
 

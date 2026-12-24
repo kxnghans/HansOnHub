@@ -25,6 +25,7 @@ import {
 import {
   DEFAULT_SCREENSHOT_MAX_BYTES,
   clampInt,
+  resolveTargetPage,
   safeCanonicalOrigin,
 } from "./common";
 import { observePageAuth } from "./auth-observation";
@@ -36,7 +37,8 @@ export async function takeScreenshot(params: {
   options?: ScreenshotOptions;
 }): Promise<ScreenshotResult> {
   const { tab, policy, options } = params;
-  const { page, clientId, profileId } = tab;
+  const { clientId, profileId } = tab;
+  const page = resolveTargetPage(tab, options?.popupIndex);
 
   const currentUrl = page.url();
   const origin = safeCanonicalOrigin(currentUrl);
@@ -312,6 +314,10 @@ export function resolveViewportSpec(options: SetViewportOptions): ResolvedViewpo
   }
 
   const base = preset ? VIEWPORT_PRESET_SPECS[preset] : null;
+  const extras = {
+    ...(options.popupIndex !== undefined ? { popupIndex: options.popupIndex } : {}),
+    ...(options.color_scheme !== undefined ? { color_scheme: options.color_scheme } : {}),
+  };
   if (preset === "reset") {
     return {
       width: base!.width,
@@ -320,6 +326,7 @@ export function resolveViewportSpec(options: SetViewportOptions): ResolvedViewpo
       is_mobile: base!.isMobile,
       device_scale_factor: base!.deviceScaleFactor,
       reset: true,
+      ...extras,
     };
   }
 
@@ -357,12 +364,14 @@ export function resolveViewportSpec(options: SetViewportOptions): ResolvedViewpo
     is_mobile: Boolean(isMobile),
     device_scale_factor: dpr,
     reset: false,
+    ...extras,
   };
 }
 
 /**
  * Resize the client's active tab viewport (built-in, always allowed, no permission toggle).
- * Applies Playwright viewport size plus best-effort CDP device metrics override for mobile/DPR/reset.
+ * Applies Playwright viewport size, optional `color_scheme` via `emulateMedia`, and best-effort
+ * CDP device metrics override for mobile/DPR/reset.
  */
 export async function setPageViewport(params: {
   tab: OwnedClientTab;
@@ -370,9 +379,17 @@ export async function setPageViewport(params: {
 }): Promise<SetViewportResult> {
   const { tab, options } = params;
   const spec = resolveViewportSpec(options);
-  const page = tab.page;
+  const page = resolveTargetPage(tab, options.popupIndex);
 
   await page.setViewportSize({ width: spec.width, height: spec.height });
+
+  if (typeof page.emulateMedia === "function") {
+    if (options.color_scheme !== undefined) {
+      await page.emulateMedia({ colorScheme: options.color_scheme }).catch(() => {});
+    } else if (spec.reset) {
+      await page.emulateMedia({ colorScheme: null }).catch(() => {});
+    }
+  }
 
   const ctx = typeof page.context === "function" ? page.context() : null;
   if (ctx && typeof ctx.newCDPSession === "function") {

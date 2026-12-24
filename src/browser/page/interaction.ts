@@ -1,5 +1,10 @@
+import { Readable } from "node:stream";
 import type { Page } from "playwright-core";
 import { resolveDestination } from "../delivery";
+import {
+  PUSH_CHALLENGE_SELECTOR,
+  QR_CHALLENGE_SELECTOR,
+} from "../local-login";
 import {
   HansonError,
   isHansonError,
@@ -13,17 +18,21 @@ import {
   MAX_CONFIGURABLE_STAGING_FILE_BYTES,
   removeOwnedStagedFile,
   resolveStagedUploadFile,
+  saveCapturedDownload,
 } from "../staging";
 import type { OwnedClientTab } from "../tab-manager";
 import { resetPageToBlank } from "./auth-observation";
 import {
   INTERACT_TIMEOUT_MS,
+  PAYMENT_IFRAME_HINT_SOURCE,
+  PAYMENT_SUBMIT_PATTERN,
   clampInt,
   detectSensitiveActionCategory,
   normalizeUploadStagingPaths,
   resolveTargetPage,
   retryOnContextDestroyed,
   safeCanonicalOrigin,
+  summarizeActionTarget,
   summarizeOpenPopups,
   type TargetHandle,
 } from "./common";
@@ -32,7 +41,9 @@ import {
   enforceInteractionPolicy,
   formatReadableBytes,
   inspectClickOverlay,
+  inspectPointHit,
   resolveInteractionTarget,
+  resolveTextTarget,
 } from "./interaction-helpers";
 import {
   dispatchUploadAction,
@@ -45,6 +56,218 @@ import {
   evaluatePreClickDownloadApproval,
   type DownloadApprovalState,
 } from "./download-dispatch";
+
+const MAX_COPY_CHARS = 8_192;
+const MAX_PASTE_CHARS = 16_384;
+
+function buildSecretTargetError(isPaymentFrame: boolean, origin: string, actionType: InteractAction["type"]): HansonError {
+  return new HansonError(
+    "FORBIDDEN",
+    isPaymentFrame
+      ? "Direct interaction with a payment iframe or card field is blocked. Use fill_payment_method or Take Over instead."
+      : "Direct interaction with a secret or password field is blocked. Use sign_in, insert_secret, or Take Over instead.",
+    {
+      origin,
+      actionType,
+      reasonCode: isPaymentFrame ? "PAYMENT_FRAME_TARGET_BLOCKED" : "SECRET_FIELD_TARGET_BLOCKED",
+    },
+  );
+}
+
+async function insertTextViaCdp(page: Page, text: string): Promise<void> {
+  const ctx = typeof page.context === "function" ? page.context() : null;
+  if (!ctx || typeof ctx.newCDPSession !== "function") {
+    await page.keyboard.insertText(text);
+    return;
+  }
+  const cdp = await ctx.newCDPSession(page);
+  try {
+    await cdp.send("Input.insertText", { text });
+  } finally {
+    await cdp.detach().catch(() => {});
+  }
+}
+
+async function inspectInPageCopyOrActive(
+  page: Page,
+  mode: "copy" | "check_active",
+  maxChars: number,
+  targetHandle?: TargetHandle,
+): Promise<{ text: string; blockedSecret: boolean; isPaymentFrame: boolean; label: string; implicitSubmit: boolean }> {
+  return page.evaluate(
+    ({ elArg, mode: m, maxChars: limit, paymentHintSrc }) => {
+      const SENSITIVE_AC = new Set([
+        "current-password",
+        "new-password",
+        "one-time-code",
+        "cc-number",
+        "cc-csc",
+        "cc-exp",
+        "cc-exp-month",
+        "cc-exp-year",
+      ]);
+      const paymentRe = new RegExp(paymentHintSrc, "i");
+
+      const isSecretEl = (el: Element | null): { secret: boolean; payment: boolean } => {
+        let cur: Element | null = el;
+        for (let d = 0; cur && d < 16; d += 1) {
+          if (cur.getAttribute?.("data-hansonhub-secret-field") === "1") {
+            return { secret: true, payment: cur.tagName === "IFRAME" };
+          }
+          if (cur.tagName === "IFRAME") {
+            const hint = [
+              cur.getAttribute("name") || "",
+              cur.getAttribute("id") || "",
+              cur.getAttribute("title") || "",
+              cur.getAttribute("src") || "",
+            ].join(" ");
+            if (paymentRe.test(hint)) return { secret: true, payment: true };
+          }
+          if (cur instanceof HTMLInputElement && (cur.type || "").toLowerCase() === "password") {
+            return { secret: true, payment: false };
+          }
+          const ac = (cur.getAttribute?.("autocomplete") || "").toLowerCase();
+          if (ac && ac.split(/\s+/).some((tok) => SENSITIVE_AC.has(tok))) {
+            return { secret: true, payment: false };
+          }
+          cur = cur.parentElement;
+        }
+        return { secret: false, payment: false };
+      };
+
+      const elementContainsSecret = (el: Element | null): boolean => {
+        if (!el) return false;
+        if (isSecretEl(el).secret) return true;
+        if (typeof el.querySelector === "function") {
+          return Boolean(el.querySelector('input[type="password" i], [data-hansonhub-secret-field="1"]'));
+        }
+        return false;
+      };
+
+      const nodeIsSecret = (node: Node | null): boolean => {
+        if (!node) return false;
+        return isSecretEl(node.nodeType === 1 ? (node as Element) : node.parentElement).secret;
+      };
+
+      let win: Window = window;
+      let active: Element | null = elArg ?? document.activeElement;
+      if (!elArg) {
+        let doc: Document = document;
+        for (let depth = 0; depth < 4 && active && active.tagName === "IFRAME"; depth += 1) {
+          const iframe = active as HTMLIFrameElement;
+          const sec = isSecretEl(iframe);
+          if (sec.secret) {
+            return { text: "", blockedSecret: true, isPaymentFrame: sec.payment, label: "", implicitSubmit: false };
+          }
+          let innerDoc: Document | null = null;
+          let innerWin: Window | null = null;
+          try {
+            innerDoc = iframe.contentDocument;
+            innerWin = iframe.contentWindow;
+          } catch {
+            innerDoc = null;
+          }
+          if (!innerDoc || !innerWin) {
+            const hint = [
+              iframe.getAttribute("name") || "",
+              iframe.getAttribute("id") || "",
+              iframe.getAttribute("title") || "",
+              iframe.getAttribute("src") || "",
+            ].join(" ");
+            const isPay = paymentRe.test(hint);
+            if (isPay || /(?:password|passcode|cvv|cvc|pan)/i.test(hint)) {
+              return { text: "", blockedSecret: true, isPaymentFrame: isPay, label: "", implicitSubmit: false };
+            }
+            break;
+          }
+          doc = innerDoc;
+          win = innerWin;
+          active = doc.activeElement;
+        }
+      }
+
+      const activeSec = isSecretEl(active);
+      if (activeSec.secret) {
+        return { text: "", blockedSecret: true, isPaymentFrame: activeSec.payment, label: "", implicitSubmit: false };
+      }
+
+      const label = active
+        ? [
+            active.id || "",
+            active.getAttribute("name") || "",
+            active.getAttribute("aria-label") || "",
+            (active.tagName === "BUTTON" || active.tagName === "A"
+              ? (active.textContent || "").replace(/\s+/g, " ").trim().slice(0, 120)
+              : ""),
+          ]
+            .filter(Boolean)
+            .join(" ")
+        : "";
+      const implicitSubmit = Boolean(
+        active &&
+          ((active instanceof HTMLButtonElement &&
+            Boolean(active.form) &&
+            (active.type === "submit" || !active.getAttribute("type"))) ||
+            (active instanceof HTMLInputElement &&
+              Boolean(active.form) &&
+              (active.type === "submit" || active.type === "image" || active.type === "text" || active.type === "email" || active.type === "search"))),
+      );
+
+      if (m === "check_active") {
+        return { text: "", blockedSecret: false, isPaymentFrame: false, label, implicitSubmit };
+      }
+
+      // Strictly in-page DOM selection or non-secret input value — NEVER reads host OS clipboard.
+      if (!elArg) {
+        const sel = typeof win.getSelection === "function" ? win.getSelection() : null;
+        if (sel && sel.rangeCount > 0) {
+          const range = sel.getRangeAt(0);
+          if (nodeIsSecret(sel.anchorNode) || nodeIsSecret(sel.focusNode)) {
+            return { text: "", blockedSecret: true, isPaymentFrame: false, label, implicitSubmit };
+          }
+          const ancestor = range?.commonAncestorContainer ?? null;
+          if (
+            ancestor &&
+            ancestor.nodeType === 1 &&
+            elementContainsSecret(ancestor as Element) &&
+            sel.toString().length > 0
+          ) {
+            return { text: "", blockedSecret: true, isPaymentFrame: false, label, implicitSubmit };
+          }
+          if (ancestor && isSecretEl(ancestor.nodeType === 1 ? (ancestor as Element) : ancestor.parentElement).secret) {
+            return { text: "", blockedSecret: true, isPaymentFrame: false, label, implicitSubmit };
+          }
+          const selected = sel.toString();
+          if (selected.length > 0) {
+            return { text: selected.slice(0, limit), blockedSecret: false, isPaymentFrame: false, label, implicitSubmit };
+          }
+        }
+      }
+
+      if (active) {
+        if (elementContainsSecret(active)) {
+          return { text: "", blockedSecret: true, isPaymentFrame: false, label, implicitSubmit };
+        }
+        const tag = (active.tagName || "").toUpperCase();
+        if (tag === "INPUT" || tag === "TEXTAREA") {
+          const input = active as HTMLInputElement | HTMLTextAreaElement;
+          const val = typeof input.value === "string" ? input.value : "";
+          const start = typeof input.selectionStart === "number" ? input.selectionStart : null;
+          const end = typeof input.selectionEnd === "number" ? input.selectionEnd : null;
+          const slice = start !== null && end !== null && end > start ? val.slice(start, end) : val;
+          return { text: slice.slice(0, limit), blockedSecret: false, isPaymentFrame: false, label, implicitSubmit };
+        }
+        if ((active as HTMLElement).isContentEditable || elArg) {
+          const text = ((active as HTMLElement).innerText || active.textContent || "").trim();
+          return { text: text.slice(0, limit), blockedSecret: false, isPaymentFrame: false, label, implicitSubmit };
+        }
+      }
+
+      return { text: "", blockedSecret: false, isPaymentFrame: false, label, implicitSubmit };
+    },
+    { elArg: targetHandle ?? null, mode, maxChars, paymentHintSrc: PAYMENT_IFRAME_HINT_SOURCE },
+  );
+}
 
 export async function executeInteraction(params: {
   tab: OwnedClientTab;
@@ -415,12 +638,467 @@ export async function executeInteraction(params: {
     }
   }
 
-  const { handle, targetUrl } = await resolveInteractionTarget(
-    targetPage,
-    action.selector,
-    action.type,
-    timeoutMs
-  );
+  // `Files`-gated PDF printing via CDP `Page.printToPDF`, masking secret/challenge elements.
+  if (action.type === "print_to_pdf") {
+    const filePolicy = resolveEffectiveFilePolicy({ store, profileId, clientId, origin: pageOrigin });
+    if (!filePolicy.enabled) {
+      throw new HansonError(
+        "FORBIDDEN",
+        "Local staging is disabled for this profile. Enable Files to print pages to PDF.",
+        { origin: pageOrigin, reasonCode: "STAGING_DISABLED" },
+      );
+    }
+    if (!homeDir) {
+      throw new HansonError("INTERNAL_ERROR", "Staging home directory is not configured");
+    }
+    await beforeDispatch?.(targetPage);
+    const { reasonCode } = enforceInteractionPolicy({
+      policy,
+      store,
+      clientId,
+      profileId,
+      currentUrl: pageUrl,
+      currentOrigin: pageOrigin,
+      action,
+      dashboardBaseUrl,
+    });
+
+    const maskSelector = `[data-hansonhub-secret-field="1"],[data-hansonhub-challenge-redact="1"],${QR_CHALLENGE_SELECTOR},${PUSH_CHALLENGE_SELECTOR},input[type="password"]`;
+    const ctx = typeof targetPage.context === "function" ? targetPage.context() : null;
+    if (!ctx || typeof ctx.newCDPSession !== "function") {
+      throw new HansonError("BROWSER_UNAVAILABLE", "CDP session unavailable for print_to_pdf");
+    }
+    const cdp = await ctx.newCDPSession(targetPage);
+    let pdfBuffer: Buffer;
+    try {
+      await targetPage
+        .evaluate((sel: string) => {
+          for (const el of Array.from(document.querySelectorAll(sel))) {
+            if (!(el instanceof HTMLElement)) continue;
+            el.setAttribute("data-hh-pdf-orig-style", el.getAttribute("style") ?? "");
+            el.style.setProperty("visibility", "hidden", "important");
+            if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+              el.setAttribute("data-hh-pdf-orig-val", el.value);
+              el.value = "";
+            }
+          }
+        }, maskSelector)
+        .catch(() => {});
+      const pdfResult = await cdp.send("Page.printToPDF", { printBackground: true });
+      pdfBuffer = Buffer.from(pdfResult.data, "base64");
+    } finally {
+      await targetPage
+        .evaluate(() => {
+          for (const el of Array.from(document.querySelectorAll("[data-hh-pdf-orig-style]"))) {
+            if (!(el instanceof HTMLElement)) continue;
+            const origStyle = el.getAttribute("data-hh-pdf-orig-style") ?? "";
+            if (origStyle) el.setAttribute("style", origStyle);
+            else el.removeAttribute("style");
+            el.removeAttribute("data-hh-pdf-orig-style");
+            if (el.hasAttribute("data-hh-pdf-orig-val")) {
+              if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+                el.value = el.getAttribute("data-hh-pdf-orig-val") ?? "";
+              }
+              el.removeAttribute("data-hh-pdf-orig-val");
+            }
+          }
+        })
+        .catch(() => {});
+      await cdp.detach().catch(() => {});
+    }
+
+    const effectiveMaxBytes =
+      action.maxBytes !== undefined
+        ? Math.min(filePolicy.maxFileBytes ?? MAX_CONFIGURABLE_STAGING_FILE_BYTES, action.maxBytes)
+        : (filePolicy.maxFileBytes ?? MAX_CONFIGURABLE_STAGING_FILE_BYTES);
+    const titleBase = (await targetPage.title().catch(() => "page"))
+      .replace(/[^A-Za-z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 60) || "page";
+    const filename = `${titleBase}.pdf`;
+    const downloadReceipt = await saveCapturedDownload({
+      homeDir,
+      profileId,
+      clientId,
+      origin: pageOrigin,
+      maxBytes: effectiveMaxBytes,
+      diskReserveBytes: filePolicy.diskReserveBytes,
+      retentionMs: filePolicy.retentionMs,
+      download: {
+        suggestedFilename: () => filename,
+        isStreamingCdp: true,
+        expectedBytes: pdfBuffer.byteLength,
+        createReadStream: async () => Readable.from([pdfBuffer]),
+        cancel: async () => {},
+        delete: async () => {},
+      },
+    });
+    return {
+      executed: true,
+      status: "executed",
+      url: pageUrl,
+      origin: pageOrigin,
+      reasonCode,
+      message: `Printed page to PDF '${downloadReceipt.filename}' (${downloadReceipt.bytes} bytes)`,
+      downloadReceipt,
+    };
+  }
+
+  // Page-level `wheel` primitive with optional `(x, y)` viewport coordinates.
+  if (action.type === "wheel") {
+    const hasCoords = action.x !== undefined && action.y !== undefined;
+    if (hasCoords) {
+      const hit = await inspectPointHit(targetPage, action.x!, action.y!);
+      if (hit.outOfBounds) {
+        throw new HansonError(
+          "VALIDATION_ERROR",
+          `Pointer coordinates (${action.x}, ${action.y}) are outside active viewport bounds (${hit.viewportWidth}x${hit.viewportHeight})`,
+          { reasonCode: "COORDINATES_OUT_OF_BOUNDS", x: action.x!, y: action.y! },
+        );
+      }
+    }
+    await beforeDispatch?.(targetPage);
+    const { reasonCode } = enforceInteractionPolicy({
+      policy,
+      store,
+      clientId,
+      profileId,
+      currentUrl: pageUrl,
+      currentOrigin: pageOrigin,
+      action,
+      dashboardBaseUrl,
+    });
+    const runWheel = async () => {
+      if (hasCoords) {
+        await targetPage.mouse.move(action.x!, action.y!);
+      }
+      await targetPage.mouse.wheel(action.deltaX ?? 0, action.deltaY ?? 0);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    };
+    try {
+      await (tab.humanActivity ? tab.humanActivity.runAsAgent(runWheel) : runWheel());
+    } catch (err) {
+      throw classifyPlaywrightInteractionError(err, pageOrigin, action.type);
+    }
+    const finalUrl = targetPage.url();
+    const finalOrigin = safeCanonicalOrigin(finalUrl);
+    if (!finalOrigin || !policy.evaluateNavigation(clientId, profileId, finalUrl).allowed) {
+      await resetPageToBlank(targetPage);
+      throw new HansonError("ORIGIN_NOT_ALLOWED", "Page navigated to a disallowed origin during wheel", {
+        origin: finalOrigin,
+      });
+    }
+    return {
+      executed: true,
+      status: "executed",
+      url: finalUrl,
+      origin: finalOrigin,
+      reasonCode,
+      message: `Dispatched wheel (${action.deltaX ?? 0}, ${action.deltaY ?? 0})`,
+    };
+  }
+
+  const hasSelector = action.selector.trim().length > 0;
+  const hasCoords = action.x !== undefined && action.y !== undefined;
+  const hasTextFallback = Boolean(action.text && action.text.trim().length > 0);
+  const runAgentInput = <T>(fn: () => Promise<T>): Promise<T> =>
+    tab.humanActivity ? tab.humanActivity.runAsAgent(fn) : fn();
+
+  // Selector-optional page-level `press` (inspects `document.activeElement` for submit/secret gating).
+  if (action.type === "press" && !hasSelector && !hasCoords && !hasTextFallback) {
+    const key = action.key ?? action.value ?? "Enter";
+    const activeInfo = await inspectInPageCopyOrActive(targetPage, "check_active", MAX_COPY_CHARS);
+    const implicitSubmit =
+      key === "Enter" && (activeInfo.implicitSubmit || PAYMENT_SUBMIT_PATTERN.test(activeInfo.label));
+    const sensitiveCategory = detectSensitiveActionCategory("press", activeInfo.label);
+    await beforeDispatch?.(targetPage);
+    const { reasonCode } = enforceInteractionPolicy({
+      policy,
+      store,
+      clientId,
+      profileId,
+      currentUrl: pageUrl,
+      currentOrigin: pageOrigin,
+      action,
+      dashboardBaseUrl,
+      actionCategory: sensitiveCategory ?? (implicitSubmit ? "submit" : undefined),
+    });
+    const dispatch = store?.recovery?.begin(profileId, clientId, pageOrigin, {
+      action: "press",
+      targetSummary: summarizeActionTarget(action),
+    });
+    const complete = () => {
+      if (dispatch) store?.recovery?.finish(profileId, dispatch);
+    };
+    try {
+      await runAgentInput(() => targetPage.keyboard.press(key));
+      complete();
+    } catch (err) {
+      complete();
+      throw classifyPlaywrightInteractionError(err, pageOrigin, action.type);
+    }
+    const finalUrl = targetPage.url();
+    const finalOrigin = safeCanonicalOrigin(finalUrl);
+    if (!finalOrigin || !policy.evaluateNavigation(clientId, profileId, finalUrl).allowed) {
+      await resetPageToBlank(targetPage);
+      throw new HansonError("ORIGIN_NOT_ALLOWED", "Page navigated to a disallowed origin during press", {
+        origin: finalOrigin,
+      });
+    }
+    const openPopups = await summarizeOpenPopups(tab);
+    return {
+      executed: true,
+      status: "executed",
+      ...(action.approvalId ? { approvalId: action.approvalId } : {}),
+      url: finalUrl,
+      origin: finalOrigin,
+      reasonCode,
+      message: `Pressed key '${key}'`,
+      ...(openPopups.length > 0 ? { openPopups } : {}),
+    };
+  }
+
+  // Page-level / focused `copy` (strictly in-page DOM selection or non-secret input value; NEVER host OS clipboard).
+  if (action.type === "copy" && !hasSelector && !hasCoords && !hasTextFallback) {
+    const { reasonCode } = enforceInteractionPolicy({
+      policy,
+      store,
+      clientId,
+      profileId,
+      currentUrl: pageUrl,
+      currentOrigin: pageOrigin,
+      action,
+      dashboardBaseUrl,
+    });
+    const outcome = await inspectInPageCopyOrActive(targetPage, "copy", MAX_COPY_CHARS);
+    if (outcome.blockedSecret) {
+      throw buildSecretTargetError(outcome.isPaymentFrame, pageOrigin, "copy");
+    }
+    return {
+      executed: true,
+      status: "executed",
+      url: pageUrl,
+      origin: pageOrigin,
+      reasonCode,
+      message: outcome.text.slice(0, MAX_COPY_CHARS),
+    };
+  }
+
+  // Page-level / focused `paste` via CDP `Input.insertText` (refuses secret/password/payment targets).
+  if (action.type === "paste" && !hasSelector && !hasCoords && !hasTextFallback) {
+    const pasteText = action.value ?? "";
+    if (pasteText.length > MAX_PASTE_CHARS) {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        `Paste text exceeds maximum length (${MAX_PASTE_CHARS} chars)`,
+        { reasonCode: "PASTE_TOO_LARGE", maxChars: MAX_PASTE_CHARS },
+      );
+    }
+    const activeInfo = await inspectInPageCopyOrActive(targetPage, "check_active", MAX_COPY_CHARS);
+    if (activeInfo.blockedSecret) {
+      throw buildSecretTargetError(activeInfo.isPaymentFrame, pageOrigin, "paste");
+    }
+    const sensitiveCategory = detectSensitiveActionCategory("paste", activeInfo.label);
+    await beforeDispatch?.(targetPage);
+    const { reasonCode } = enforceInteractionPolicy({
+      policy,
+      store,
+      clientId,
+      profileId,
+      currentUrl: pageUrl,
+      currentOrigin: pageOrigin,
+      action: { ...action, redact: true },
+      dashboardBaseUrl,
+      actionCategory: sensitiveCategory,
+    });
+    const dispatch = store?.recovery?.begin(profileId, clientId, pageOrigin, {
+      action: "paste",
+      targetSummary: summarizeActionTarget(action),
+    });
+    const complete = () => {
+      if (dispatch) store?.recovery?.finish(profileId, dispatch);
+    };
+    try {
+      await runAgentInput(() => insertTextViaCdp(targetPage, pasteText));
+      complete();
+    } catch (err) {
+      complete();
+      throw classifyPlaywrightInteractionError(err, pageOrigin, action.type);
+    }
+    return {
+      executed: true,
+      status: "executed",
+      ...(action.approvalId ? { approvalId: action.approvalId } : {}),
+      url: targetPage.url(),
+      origin: safeCanonicalOrigin(targetPage.url()) ?? pageOrigin,
+      reasonCode,
+      message: "Pasted text into active element",
+    };
+  }
+
+  // Coordinate-scoped pointer actions with mandatory server-side `elementFromPoint(x, y)` hit-testing.
+  if (
+    !hasSelector &&
+    hasCoords &&
+    ["click", "double_click", "hover", "right_click", "drag", "copy", "paste"].includes(action.type)
+  ) {
+    const px = action.x!;
+    const py = action.y!;
+    const hit = await inspectPointHit(targetPage, px, py);
+    if (hit.outOfBounds) {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        `Pointer coordinates (${px}, ${py}) are outside active viewport bounds (${hit.viewportWidth}x${hit.viewportHeight})`,
+        { reasonCode: "COORDINATES_OUT_OF_BOUNDS", x: px, y: py },
+      );
+    }
+    if (hit.blockedSecret && action.type !== "hover") {
+      throw buildSecretTargetError(hit.isPaymentFrame, pageOrigin, action.type);
+    }
+    if (action.type === "drag") {
+      if (action.toX === undefined || action.toY === undefined) {
+        throw new HansonError("VALIDATION_ERROR", 'Action "drag" requires toX and toY destination coordinates');
+      }
+      const dropHit = await inspectPointHit(targetPage, action.toX, action.toY);
+      if (dropHit.outOfBounds) {
+        throw new HansonError(
+          "VALIDATION_ERROR",
+          `Drag destination (${action.toX}, ${action.toY}) is outside active viewport bounds (${dropHit.viewportWidth}x${dropHit.viewportHeight})`,
+          { reasonCode: "COORDINATES_OUT_OF_BOUNDS", x: action.toX, y: action.toY },
+        );
+      }
+      if (dropHit.blockedSecret) {
+        throw buildSecretTargetError(dropHit.isPaymentFrame, pageOrigin, "drag");
+      }
+    }
+
+    const sensitiveCategory = detectSensitiveActionCategory(action.type, hit.label);
+    const shouldEscalateSubmit =
+      (action.type === "click" || action.type === "double_click" || action.type === "right_click") &&
+      (hit.implicitSubmit || hit.paymentSubmit);
+    await beforeDispatch?.(targetPage);
+    const { reasonCode } = enforceInteractionPolicy({
+      policy,
+      store,
+      clientId,
+      profileId,
+      currentUrl: pageUrl,
+      currentOrigin: pageOrigin,
+      action: action.type === "paste" ? { ...action, redact: true } : action,
+      dashboardBaseUrl,
+      actionCategory: sensitiveCategory ?? (shouldEscalateSubmit ? "submit" : undefined),
+    });
+
+    if (action.type === "copy") {
+      const copied = await inspectInPageCopyOrActive(targetPage, "copy", MAX_COPY_CHARS);
+      if (copied.blockedSecret) {
+        throw buildSecretTargetError(copied.isPaymentFrame, pageOrigin, "copy");
+      }
+      return {
+        executed: true,
+        status: "executed",
+        url: pageUrl,
+        origin: pageOrigin,
+        reasonCode,
+        message: copied.text.slice(0, MAX_COPY_CHARS),
+      };
+    }
+
+    if (action.type === "paste") {
+      const pasteText = action.value ?? "";
+      if (pasteText.length > MAX_PASTE_CHARS) {
+        throw new HansonError(
+          "VALIDATION_ERROR",
+          `Paste text exceeds maximum length (${MAX_PASTE_CHARS} chars)`,
+          { reasonCode: "PASTE_TOO_LARGE", maxChars: MAX_PASTE_CHARS },
+        );
+      }
+      await runAgentInput(async () => {
+        await targetPage.mouse.click(px, py);
+        await insertTextViaCdp(targetPage, pasteText);
+      });
+      return {
+        executed: true,
+        status: "executed",
+        ...(action.approvalId ? { approvalId: action.approvalId } : {}),
+        url: targetPage.url(),
+        origin: safeCanonicalOrigin(targetPage.url()) ?? pageOrigin,
+        reasonCode,
+        message: "Pasted text at coordinates",
+      };
+    }
+
+    const isReadOnlyPointer = action.type === "hover";
+    const dispatch = isReadOnlyPointer
+      ? undefined
+      : store?.recovery?.begin(profileId, clientId, pageOrigin, {
+          action: action.type,
+          targetSummary: summarizeActionTarget(action),
+        });
+    const complete = () => {
+      if (dispatch) store?.recovery?.finish(profileId, dispatch);
+    };
+    try {
+      await runAgentInput(async () => {
+        switch (action.type) {
+          case "hover":
+            await targetPage.mouse.move(px, py);
+            break;
+          case "click":
+            await targetPage.mouse.click(px, py, { button: action.button ?? "left", clickCount: 1 });
+            break;
+          case "double_click":
+            await targetPage.mouse.click(px, py, { button: action.button ?? "left", clickCount: 2 });
+            break;
+          case "right_click":
+            await targetPage.mouse.click(px, py, { button: "right", clickCount: 1 });
+            break;
+          case "drag": {
+            const btn = action.button ?? "left";
+            await targetPage.mouse.move(px, py);
+            await targetPage.mouse.down({ button: btn });
+            await targetPage.mouse.move(action.toX!, action.toY!, { steps: action.steps ?? 10 });
+            await targetPage.mouse.up({ button: btn });
+            break;
+          }
+        }
+      });
+      complete();
+    } catch (err) {
+      complete();
+      throw classifyPlaywrightInteractionError(err, pageOrigin, action.type);
+    }
+
+    const finalUrl = targetPage.url();
+    const finalOrigin = safeCanonicalOrigin(finalUrl);
+    if (!finalOrigin || !policy.evaluateNavigation(clientId, profileId, finalUrl).allowed) {
+      await resetPageToBlank(targetPage);
+      throw new HansonError("ORIGIN_NOT_ALLOWED", "Interaction navigated to a disallowed origin", {
+        origin: finalOrigin,
+      });
+    }
+    const openPopups = await summarizeOpenPopups(tab);
+    return {
+      executed: true,
+      status: "executed",
+      ...(action.approvalId ? { approvalId: action.approvalId } : {}),
+      url: finalUrl,
+      origin: finalOrigin,
+      reasonCode,
+      message: `${action.type} executed at (${px}, ${py})`,
+      ...(openPopups.length > 0 ? { openPopups } : {}),
+    };
+  }
+
+  const { handle, targetUrl } =
+    !hasSelector && hasTextFallback
+      ? await resolveTextTarget(targetPage, action.text!, action.type)
+      : await resolveInteractionTarget(
+          targetPage,
+          action.selector,
+          action.type,
+          timeoutMs,
+        );
   try {
     return await authorizeAndDispatch({
       tab,
@@ -565,9 +1243,11 @@ async function authorizeAndDispatch(params: {
   const destination=action.type==="capture_download" && action.destination && homeDir
     ? resolveDestination(homeDir,action.destination,profileId,clientId,currentOrigin) : undefined;
   if (destination) effectiveAction={...effectiveAction,destinationBinding:JSON.stringify(destination)};
-  const implicitSubmit=(action.type==="click" || (action.type==="press" && (action.key??action.value??"Enter")==="Enter")) &&
-    await handle.evaluate(el=>el instanceof HTMLButtonElement || el instanceof HTMLInputElement
-      ? !!el.form && (el.type==="submit" || el.type==="image" || el.type==="text") : false).catch(()=>false);
+  const implicitSubmit=(action.type==="click" || action.type==="double_click" || action.type==="right_click" ||
+    (action.type==="press" && (action.key??action.value??"Enter")==="Enter")) &&
+    (PAYMENT_SUBMIT_PATTERN.test(target) ||
+      await handle.evaluate(el=>el instanceof HTMLButtonElement || el instanceof HTMLInputElement
+        ? !!el.form && (el.type==="submit" || el.type==="image" || el.type==="text") : false).catch(()=>false));
   const sensitiveCategory = detectSensitiveActionCategory(
     effectiveAction.type,
     effectiveAction.selector + " " + target
@@ -666,10 +1346,92 @@ async function authorizeAndDispatch(params: {
   const complete = () => { if (dispatch) store?.recovery?.finish(profileId,dispatch); };
   const runAgentInput = <T>(fn: () => Promise<T>): Promise<T> =>
     tab.humanActivity ? tab.humanActivity.runAsAgent(fn) : fn();
+  let copiedTextResult: string | undefined;
+  if (effectiveAction.type === "copy" || effectiveAction.type === "paste") {
+    const secCheck = await inspectInPageCopyOrActive(
+      targetPage,
+      effectiveAction.type === "copy" ? "copy" : "check_active",
+      MAX_COPY_CHARS,
+      handle,
+    );
+    if (secCheck.blockedSecret) {
+      throw buildSecretTargetError(secCheck.isPaymentFrame, currentOrigin, effectiveAction.type);
+    }
+    if (effectiveAction.type === "copy") {
+      copiedTextResult = secCheck.text.slice(0, MAX_COPY_CHARS);
+    }
+  }
+  if (effectiveAction.type === "paste" && (effectiveAction.value ?? "").length > MAX_PASTE_CHARS) {
+    throw new HansonError(
+      "VALIDATION_ERROR",
+      `Paste text exceeds maximum length (${MAX_PASTE_CHARS} chars)`,
+      { reasonCode: "PASTE_TOO_LARGE", maxChars: MAX_PASTE_CHARS },
+    );
+  }
+  if (effectiveAction.type === "drag") {
+    if (effectiveAction.toX === undefined || effectiveAction.toY === undefined) {
+      throw new HansonError("VALIDATION_ERROR", 'Action "drag" requires toX and toY destination coordinates');
+    }
+    const dropHit = await inspectPointHit(targetPage, effectiveAction.toX, effectiveAction.toY);
+    if (dropHit.outOfBounds) {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        `Drag destination (${effectiveAction.toX}, ${effectiveAction.toY}) is outside active viewport bounds (${dropHit.viewportWidth}x${dropHit.viewportHeight})`,
+        { reasonCode: "COORDINATES_OUT_OF_BOUNDS", x: effectiveAction.toX, y: effectiveAction.toY },
+      );
+    }
+    if (dropHit.blockedSecret) {
+      throw buildSecretTargetError(dropHit.isPaymentFrame, currentOrigin, "drag");
+    }
+  }
+
   try {
     switch (effectiveAction.type) {
       case "click":
-        await runAgentInput(() => handle.click({ timeout: timeoutMs }));
+        await runAgentInput(() =>
+          handle.click({ timeout: timeoutMs, ...(effectiveAction.button ? { button: effectiveAction.button } : {}) }),
+        );
+        break;
+      case "double_click":
+        await runAgentInput(() =>
+          handle.dblclick({ timeout: timeoutMs, ...(effectiveAction.button ? { button: effectiveAction.button } : {}) }),
+        );
+        break;
+      case "hover":
+        await runAgentInput(() => handle.hover({ timeout: timeoutMs }));
+        break;
+      case "right_click":
+        await runAgentInput(() => handle.click({ timeout: timeoutMs, button: "right" }));
+        break;
+      case "drag": {
+        const box = await handle.boundingBox().catch(() => null);
+        if (!box) {
+          throw new HansonError(
+            "ELEMENT_NOT_INTERACTABLE",
+            "Drag source element is not visible in the current viewport",
+            { origin: currentOrigin, actionType: "drag", reasonCode: "ELEMENT_HIDDEN" },
+          );
+        }
+        const startX = box.x + box.width / 2;
+        const startY = box.y + box.height / 2;
+        const btn = effectiveAction.button ?? "left";
+        await runAgentInput(async () => {
+          await targetPage.mouse.move(startX, startY);
+          await targetPage.mouse.down({ button: btn });
+          await targetPage.mouse.move(effectiveAction.toX!, effectiveAction.toY!, {
+            steps: effectiveAction.steps ?? 10,
+          });
+          await targetPage.mouse.up({ button: btn });
+        });
+        break;
+      }
+      case "copy":
+        break;
+      case "paste":
+        await runAgentInput(async () => {
+          await handle.click({ timeout: timeoutMs });
+          await insertTextViaCdp(targetPage, effectiveAction.value ?? "");
+        });
         break;
       case "fill":
         await runAgentInput(() => handle.fill(effectiveAction.value ?? "", { timeout: timeoutMs }));
@@ -753,7 +1515,9 @@ async function authorizeAndDispatch(params: {
       }
       case "wait":
       case "scroll":
+      case "wheel":
       case "dialog":
+      case "print_to_pdf":
         break;
     }
   } catch (err) {
@@ -823,16 +1587,18 @@ async function authorizeAndDispatch(params: {
     url: finalUrl,
     origin: finalOrigin,
     reasonCode,
-    message: downloadReceipt
-      ? `Captured download '${downloadReceipt.filename}' (${downloadReceipt.bytes} bytes)`
-      : uploadReceipt
-        ? (() => {
-            const count = uploadReceipt.totalFiles ?? uploadReceipt.files.length;
-            return `Uploaded ${count} staged ${count === 1 ? "file" : "files"} via ${uploadReceipt.method}`;
-          })()
-        : effectiveAction.redact
-          ? "Redacted interaction executed successfully"
-          : "Interaction executed successfully",
+    message: copiedTextResult !== undefined
+      ? copiedTextResult
+      : downloadReceipt
+        ? `Captured download '${downloadReceipt.filename}' (${downloadReceipt.bytes} bytes)`
+        : uploadReceipt
+          ? (() => {
+              const count = uploadReceipt.totalFiles ?? uploadReceipt.files.length;
+              return `Uploaded ${count} staged ${count === 1 ? "file" : "files"} via ${uploadReceipt.method}`;
+            })()
+          : effectiveAction.redact
+            ? "Redacted interaction executed successfully"
+            : "Interaction executed successfully",
     ...(downloadReceipt ? { downloadReceipt } : {}),
     ...(uploadReceipt ? { uploadReceipt } : {}),
     ...(dialogReceipt ? { dialogReceipt } : {}),

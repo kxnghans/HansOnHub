@@ -12,6 +12,9 @@ export type TriStateControlMode = (typeof TRI_STATE_CONTROL_MODES)[number];
 export const AGENT_PAYMENTS_MODES = ["block", "ask"] as const;
 export type AgentPaymentsMode = (typeof AGENT_PAYMENTS_MODES)[number];
 
+export const SECURITY_CONFIG_MODES = ["block", "ask"] as const;
+export type SecurityConfigMode = (typeof SECURITY_CONFIG_MODES)[number];
+
 export const PERMISSIONS_PRESETS = ["block", "custom", "ask", "allow"] as const;
 export type PermissionsPreset = (typeof PERMISSIONS_PRESETS)[number];
 
@@ -38,6 +41,12 @@ export const agentSecretsSignInSchema = z.enum(TRI_STATE_CONTROL_MODES);
 
 /** Accept canonical `block | ask` for Agent Payments (never `allow` without explicit approval). */
 export const agentPaymentsSchema = z.enum(AGENT_PAYMENTS_MODES);
+
+/** Accept canonical `block | ask` for Security Config; normalize legacy `"allow"` to `"ask"` cleanly. */
+export const securityConfigSchema = z.preprocess((value) => {
+  if (value === "allow") return "ask";
+  return value;
+}, z.enum(SECURITY_CONFIG_MODES));
 
 /** Accept canonical `block | custom | ask | allow` for Permissions Preset. */
 export const permissionsPresetSchema = z.enum(PERMISSIONS_PRESETS);
@@ -69,7 +78,7 @@ export const flags = z.object({
   // Unified Agent Actions & internal page governance
   agentActionsPreset: permissionsPresetSchema,
   systemManagement: agentSecretsSignInSchema,
-  securityConfig: agentSecretsSignInSchema,
+  securityConfig: securityConfigSchema,
   agentPayments: agentPaymentsSchema,
   internalPages: agentSecretsSignInSchema,
 
@@ -182,6 +191,7 @@ export {
   normalizeAgentPayments,
   normalizeAgentSecretsSignIn,
   normalizeAutoLaunchBrowser,
+  normalizeSecurityConfig,
   resolveControls,
   syncPermissionsPreset,
   type AgentActionControlSet,

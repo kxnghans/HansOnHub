@@ -5,6 +5,8 @@ import {
   CLOUD_TARGET_SUMMARY_MAX_CHARS,
   CloudMetadataSnapshotSchema,
   CloudNodeClientSnapshotSchema,
+  DetectedPaymentHealthSummarySchema,
+  DetectedVaultHealthSummarySchema,
   SNAPSHOT_LIMITS,
   type CloudActionType,
   type CloudApprovalSnapshot,
@@ -30,6 +32,8 @@ import type {
   ApprovalStatus,
   AuditDecision,
   ClientScopeMode,
+  DetectedPaymentSummary,
+  DetectedVaultSummary,
   InteractActionType,
   InteractMode,
   PermissionTier,
@@ -160,6 +164,8 @@ export interface RawControlPlaneSnapshotInput {
   approvals?: readonly RawCloudApprovalInput[];
   auditEvents?: readonly RawCloudAuditEventInput[];
   blockedOrigins?: readonly RawCloudBlockedOriginInput[];
+  detectedVaults?: readonly Partial<DetectedVaultSummary>[];
+  detectedPayments?: readonly Partial<DetectedPaymentSummary>[];
 }
 
 /**
@@ -211,18 +217,99 @@ export function sanitizeBoundedText(raw: string, maxChars: number, fallback: str
   return `${compact.slice(0, sliceLength).trimEnd()}...`;
 }
 
-/** Normalize local `InteractActionType` extensions onto the compact cloud schema enum. */
+const KNOWN_CLOUD_ACTION_TYPES = new Set<string>([
+  "click",
+  "double_click",
+  "right_click",
+  "drag",
+  "fill",
+  "type",
+  "press",
+  "select",
+  "submit",
+  "dialog",
+  "upload_file",
+  "capture_download",
+  "cleanup_staged_file",
+  "print_to_pdf",
+]);
+
+/** Preserve real `CloudActionType` values; fall back to `"click"` only for unknown legacy strings. */
 function normalizeCloudActionType(actionType: CloudActionType | InteractActionType): CloudActionType {
-  if (
-    actionType === "click" ||
-    actionType === "fill" ||
-    actionType === "type" ||
-    actionType === "press" ||
-    actionType === "select"
-  ) {
-    return actionType;
+  if (KNOWN_CLOUD_ACTION_TYPES.has(actionType)) {
+    return actionType as CloudActionType;
   }
   return "click";
+}
+
+/** Strict non-secret allowlist for vault health summaries (`{ id, state, configured, mappedCount? }`). */
+export function sanitizeVaultHealthSummaries(
+  entries: readonly Partial<DetectedVaultSummary>[] | undefined
+): Array<{ id: string; state: "not_installed" | "needs_setup" | "locked" | "ready"; configured: boolean; mappedCount?: number }> | undefined {
+  if (entries === undefined) {
+    return undefined;
+  }
+  const sanitized: Array<{ id: string; state: "not_installed" | "needs_setup" | "locked" | "ready"; configured: boolean; mappedCount?: number }> = [];
+  for (const entry of entries.slice(0, 32)) {
+    if (!entry || typeof entry.id !== "string") continue;
+    const state =
+      entry.state === "not_installed" ||
+      entry.state === "needs_setup" ||
+      entry.state === "locked" ||
+      entry.state === "ready"
+        ? entry.state
+        : entry.installed
+          ? "needs_setup"
+          : "not_installed";
+    const candidate: Record<string, unknown> = {
+      id: entry.id.trim(),
+      state,
+      configured: Boolean(entry.configured),
+    };
+    if (typeof entry.mappedCount === "number" && Number.isFinite(entry.mappedCount)) {
+      candidate.mappedCount = Math.max(0, Math.min(10_000, Math.floor(entry.mappedCount)));
+    }
+    const parsed = DetectedVaultHealthSummarySchema.safeParse(candidate);
+    if (parsed.success) {
+      sanitized.push(parsed.data);
+    }
+  }
+  return sanitized;
+}
+
+/** Strict non-secret allowlist for payment health summaries (`{ id, state, configured, cardCount? }`). */
+export function sanitizePaymentHealthSummaries(
+  entries: readonly Partial<DetectedPaymentSummary>[] | undefined
+): Array<{ id: string; state: "not_installed" | "needs_setup" | "locked" | "ready"; configured: boolean; cardCount?: number }> | undefined {
+  if (entries === undefined) {
+    return undefined;
+  }
+  const sanitized: Array<{ id: string; state: "not_installed" | "needs_setup" | "locked" | "ready"; configured: boolean; cardCount?: number }> = [];
+  for (const entry of entries.slice(0, 32)) {
+    if (!entry || typeof entry.id !== "string") continue;
+    const state =
+      entry.state === "not_installed" ||
+      entry.state === "needs_setup" ||
+      entry.state === "locked" ||
+      entry.state === "ready"
+        ? entry.state
+        : entry.installed
+          ? "needs_setup"
+          : "not_installed";
+    const candidate: Record<string, unknown> = {
+      id: entry.id.trim(),
+      state,
+      configured: Boolean(entry.configured),
+    };
+    if (typeof entry.cardCount === "number" && Number.isFinite(entry.cardCount)) {
+      candidate.cardCount = Math.max(0, Math.min(10_000, Math.floor(entry.cardCount)));
+    }
+    const parsed = DetectedPaymentHealthSummarySchema.safeParse(candidate);
+    if (parsed.success) {
+      sanitized.push(parsed.data);
+    }
+  }
+  return sanitized;
 }
 
 const LARGE_FILE_APPROVAL_SUMMARY_RE =
@@ -547,6 +634,9 @@ export function sanitizeControlPlaneSnapshot(
         })
       : undefined;
 
+  const detectedVaults = sanitizeVaultHealthSummaries(input.detectedVaults);
+  const detectedPayments = sanitizePaymentHealthSummaries(input.detectedPayments);
+
   const candidate = {
     nodeId: input.nodeId.trim(),
     nodeName: sanitizeBoundedText(input.nodeName, CLOUD_NODE_NAME_MAX_CHARS, input.nodeId.trim() || "node"),
@@ -559,6 +649,8 @@ export function sanitizeControlPlaneSnapshot(
     approvals,
     auditEvents,
     ...(blockedOrigins !== undefined ? { blockedOrigins } : {}),
+    ...(detectedVaults !== undefined ? { detectedVaults } : {}),
+    ...(detectedPayments !== undefined ? { detectedPayments } : {}),
   };
 
   const parsed = CloudMetadataSnapshotSchema.safeParse(candidate);
@@ -634,6 +726,12 @@ export function buildPaginatedCloudSnapshots(
         auditEvents: auditPages[page] ?? [],
         ...(input.blockedOrigins !== undefined
           ? { blockedOrigins: blockedPages[page] ?? [] }
+          : {}),
+        ...(page === 0 && input.detectedVaults !== undefined
+          ? { detectedVaults: input.detectedVaults }
+          : {}),
+        ...(page === 0 && input.detectedPayments !== undefined
+          ? { detectedPayments: input.detectedPayments }
           : {}),
       })
     );

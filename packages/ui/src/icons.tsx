@@ -44,31 +44,52 @@ export type IconName =
   | "externalLink"
   | "expand"
   | "minimize"
-  | "keyboard";
+  | "keyboard"
+  | "osMacos"
+  | "osWindows"
+  | "osLinux"
+  | "browserChrome"
+  | "browserChromium"
+  | "browserEdge"
+  | "browserBrave"
+  | "browserArc";
 
 export function PortalIcon({
   name,
   size = 15,
   className,
+  ariaLabel,
 }: {
   name: IconName;
   size?: number;
   className?: string;
+  ariaLabel?: string;
 }) {
+  const a11y = ariaLabel
+    ? { role: "img" as const, "aria-label": ariaLabel }
+    : { "aria-hidden": true as const };
+
   if (name === "github") {
     return (
-      <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="currentColor" {...a11y}>
         <path d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.19-3.37-1.19-.45-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.61.07-.61 1 .07 1.53 1.03 1.53 1.03.89 1.53 2.34 1.09 2.91.83.09-.65.35-1.09.63-1.34-2.22-.25-4.56-1.11-4.56-4.95 0-1.09.39-1.99 1.03-2.69-.1-.25-.45-1.27.1-2.65 0 0 .84-.27 2.75 1.02A9.6 9.6 0 0 1 12 6.84a9.6 9.6 0 0 1 2.5.34c1.91-1.29 2.75-1.02 2.75-1.02.55 1.38.2 2.4.1 2.65.64.7 1.03 1.6 1.03 2.69 0 3.85-2.34 4.7-4.57 4.95.36.31.68.92.68 1.85v2.75c0 .27.18.58.69.48A10 10 0 0 0 12 2Z" />
       </svg>
     );
   }
   if (name === "google") {
     return (
-      <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="currentColor" {...a11y}>
         <path d="M21.8 12.23c0-.72-.06-1.41-.18-2.08H12v3.94h5.5a4.7 4.7 0 0 1-2.04 3.08v2.56h3.3c1.93-1.78 3.04-4.4 3.04-7.5Z" />
         <path d="M12 22c2.76 0 5.07-.91 6.76-2.47l-3.3-2.56c-.91.61-2.08.97-3.46.97-2.66 0-4.91-1.8-5.71-4.21H2.88v2.64A10 10 0 0 0 12 22Z" opacity="0.88" />
         <path d="M6.29 13.73a6.03 6.03 0 0 1 0-3.46V7.63H2.88a10 10 0 0 0 0 8.74l3.41-2.64Z" opacity="0.72" />
         <path d="M12 6.06c1.5 0 2.85.52 3.91 1.53l2.93-2.93C17.06 3.01 14.76 2 12 2A10 10 0 0 0 2.88 7.63l3.41 2.64C7.09 7.86 9.34 6.06 12 6.06Z" opacity="0.95" />
+      </svg>
+    );
+  }
+  if (name === "osWindows") {
+    return (
+      <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="currentColor" {...a11y}>
+        <path d="M3 5.4 10.6 4.3v7.1H3V5.4Zm8.6-1.25L21 2.8v8.6h-9.4V4.15ZM3 12.6h7.6v7.1L3 18.6v-6Zm8.6 0H21v8.6l-9.4-1.35V12.6Z" />
       </svg>
     );
   }
@@ -83,7 +104,7 @@ export function PortalIcon({
     strokeWidth: 1.75,
     strokeLinecap: "round" as const,
     strokeLinejoin: "round" as const,
-    "aria-hidden": true,
+    ...a11y,
   };
 
   switch (name) {
@@ -175,5 +196,61 @@ export function PortalIcon({
       return <svg {...common}><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7" /></svg>;
     case "keyboard":
       return <svg {...common}><rect x="2" y="5" width="20" height="14" rx="2" /><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M10 13h.01M14 13h.01M18 13h.01M8 16h8" /></svg>;
+    case "osMacos":
+      return (
+        <svg {...common}>
+          <rect x="3" y="3.5" width="18" height="17" rx="4" />
+          <path d="M12.5 3.5c-1.4 4.2-1.4 7.8-.2 9.5h2.2c-.8 2.2-.6 4.7.2 7.5" />
+          <path d="M8.5 9v1.8M15.8 9v1.8" />
+          <path d="M7.6 15.6c2.6 2 6.2 2 8.8 0" />
+        </svg>
+      );
+    case "osLinux":
+      return (
+        <svg {...common}>
+          <path d="M12 3.5c-2.6 0-4.2 2-4.2 5 0 2-.9 3.6-1.8 5.2-.9 1.6-1.3 3.3-.4 4.8.6 1 1.7 1.7 2.9 1.8.8.1 1.4-.4 1.8-1h3.4c.4.6 1 1.1 1.8 1 1.2-.1 2.3-.8 2.9-1.8.9-1.5.5-3.2-.4-4.8-.9-1.6-1.8-3.2-1.8-5.2 0-3-1.6-5-4.2-5Z" />
+          <path d="M9.6 11.3c1.5-.8 3.3-.8 4.8 0-.7 1.2-1.5 1.8-2.4 1.8s-1.7-.6-2.4-1.8Z" />
+          <path d="M10.2 8.5h.01M13.8 8.5h.01" />
+        </svg>
+      );
+    case "browserChrome":
+      return (
+        <svg {...common}>
+          <circle cx="12" cy="12" r="9" />
+          <circle cx="12" cy="12" r="3.5" />
+          <path d="M12 8.5h8.2M8.97 13.75 4.87 6.65M15.03 13.75l-4.1 7.1" />
+        </svg>
+      );
+    case "browserChromium":
+      return (
+        <svg {...common}>
+          <circle cx="12" cy="12" r="9" />
+          <circle cx="12" cy="12" r="3.2" />
+          <path d="M12 8.8h8.1M9.2 13.6 5.4 6.9M14.8 13.6l-3.9 6.8" strokeDasharray="3 1.5" />
+        </svg>
+      );
+    case "browserEdge":
+      return (
+        <svg {...common}>
+          <path d="M20.5 12.2a8.5 8.5 0 0 0-16.4-3.1" />
+          <path d="M3.6 11.2a8.4 8.4 0 0 0 11.9 9.1c-2.6.2-5.4-1.1-5.8-4-.3-2.1 1-3.8 3-4.1 2.5-.3 5.2.9 7.8.4" />
+          <path d="M9.7 16.3a4 4 0 0 1 6.1-5.1" />
+        </svg>
+      );
+    case "browserBrave":
+      return (
+        <svg {...common}>
+          <path d="M12 3 5.5 5.4 4.3 9l1.2 6.8L12 21l6.5-5.2L19.7 9l-1.2-3.6L12 3Z" />
+          <path d="M8.5 9.5 12 11l3.5-1.5M9.5 14.2l2.5 1.6 2.5-1.6M12 11v4.8" />
+        </svg>
+      );
+    case "browserArc":
+      return (
+        <svg {...common}>
+          <path d="M5 19.5c1.1-9.4 4.2-15 7-15s5.9 5.6 7 15" />
+          <path d="M7.8 19.5c.8-4.2 2.4-6.4 4.2-6.4s3.4 2.2 4.2 6.4" />
+          <path d="M4.5 14.8c4.4-1.6 10.6-1.6 15 0" />
+        </svg>
+      );
   }
 }

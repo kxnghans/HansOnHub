@@ -364,6 +364,159 @@ export async function readBitwardenCardForApprovedFill(
   }
 }
 
+const ONEPASSWORD_ITEM_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+
+function parseOnePasswordExpiry(raw: unknown): { expMonth: string; expYear: string } {
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    const str = String(Math.trunc(raw));
+    if (/^\d{6}$/.test(str)) {
+      return {
+        expYear: normalizeExpYear(str.slice(0, 4)),
+        expMonth: normalizeExpMonth(str.slice(4, 6)),
+      };
+    }
+  }
+  const s = typeof raw === "string" ? raw.trim() : "";
+  if (!s) return { expMonth: "", expYear: "" };
+  const slashMatch = /^(\d{1,2})\s*[/-]\s*(\d{2,4})$/.exec(s);
+  if (slashMatch) {
+    return {
+      expMonth: normalizeExpMonth(slashMatch[1]),
+      expYear: normalizeExpYear(slashMatch[2]),
+    };
+  }
+  const isoMatch = /^(\d{4})\s*[/-]\s*(\d{1,2})$/.exec(s);
+  if (isoMatch) {
+    return {
+      expYear: normalizeExpYear(isoMatch[1]),
+      expMonth: normalizeExpMonth(isoMatch[2]),
+    };
+  }
+  const d = digitsOnly(s, 6);
+  if (d.length === 6) {
+    const first4 = Number(d.slice(0, 4));
+    if (first4 >= 2000 && first4 <= 2199) {
+      return {
+        expYear: normalizeExpYear(d.slice(0, 4)),
+        expMonth: normalizeExpMonth(d.slice(4, 6)),
+      };
+    }
+    return {
+      expMonth: normalizeExpMonth(d.slice(0, 2)),
+      expYear: normalizeExpYear(d.slice(2, 6)),
+    };
+  }
+  return { expMonth: "", expYear: "" };
+}
+
+/**
+ * Resolve one 1Password Credit Card item by id strictly AFTER single-use `payment_fill` approval.
+ * Runs `op item get <id> --format json` with `shell: false`. Caller MUST wipe `card` in `finally`
+ * (handled automatically by `executeBlindPaymentFill`).
+ */
+export async function readOnePasswordCardForApprovedFill(
+  home: string,
+  itemId: string,
+  paymentControls?: ReadonlyArray<Pick<PaymentProviderEntry, "id" | "enabled">>,
+  runOp: PaymentCliRunner = defaultPaymentCliRunner,
+): Promise<ApprovedCardReadResult> {
+  if (!isProviderEnabled("1password", paymentControls)) {
+    return { locked: false, errorCode: "VAULT_PROVIDER_ERROR" };
+  }
+  const trimmedId = itemId.trim();
+  if (!ONEPASSWORD_ITEM_ID_PATTERN.test(trimmedId) || trimmedId.startsWith("-")) {
+    return { locked: false, errorCode: "VAULT_SECRET_NOT_FOUND" };
+  }
+  const opSource = resolveConfiguredCliSource(home, "1password");
+  if (!opSource) {
+    return { locked: false, errorCode: "VAULT_EXECUTABLE_MISSING" };
+  }
+
+  try {
+    const stdout = await runOp(opSource, ["item", "get", trimmedId, "--format", "json"]);
+    const item = JSON.parse(stdout) as Record<string, unknown>;
+    if (!item || typeof item !== "object" || !Array.isArray(item.fields)) {
+      return { locked: false, errorCode: "VAULT_SECRET_NOT_FOUND" };
+    }
+    const category = typeof item.category === "string" ? item.category.toUpperCase() : "";
+    if (category && category !== "CREDIT_CARD" && category !== "CREDIT CARD") {
+      return { locked: false, errorCode: "VAULT_SECRET_NOT_FOUND" };
+    }
+
+    let number = "";
+    let code = "";
+    let expMonth = "";
+    let expYear = "";
+    let cardholderName = "";
+    let postalCode = "";
+
+    for (const rawField of item.fields) {
+      if (!rawField || typeof rawField !== "object") continue;
+      const field = rawField as Record<string, unknown>;
+      const fid = typeof field.id === "string" ? field.id.trim().toLowerCase() : "";
+      const flabel = typeof field.label === "string" ? field.label.trim().toLowerCase() : "";
+      const rawVal = field.value;
+      const strVal = typeof rawVal === "string" ? rawVal : typeof rawVal === "number" ? String(rawVal) : "";
+
+      if (fid === "ccnum" || flabel === "card number" || flabel === "number") {
+        if (!number) number = digitsOnly(strVal, 19);
+      } else if (
+        fid === "cvv" ||
+        fid === "cvc" ||
+        flabel === "verification number" ||
+        flabel === "security code" ||
+        flabel === "cvv" ||
+        flabel === "cvc"
+      ) {
+        if (!code) code = digitsOnly(strVal, 4);
+      } else if (fid === "expiry" || flabel === "expiry date" || flabel === "expiration" || flabel === "valid thru") {
+        if (!expMonth && !expYear) {
+          const parsedExp = parseOnePasswordExpiry(rawVal);
+          expMonth = parsedExp.expMonth;
+          expYear = parsedExp.expYear;
+        }
+      } else if (fid === "cardholder" || flabel === "cardholder name" || flabel === "name on card") {
+        if (!cardholderName) cardholderName = sanitizeText(strVal, 120);
+      } else if (
+        fid === "zip" ||
+        fid === "postal" ||
+        flabel === "postal code" ||
+        flabel === "zip code" ||
+        flabel === "zip"
+      ) {
+        if (!postalCode) postalCode = sanitizeText(strVal, 16);
+      }
+      // Wipe raw secret field value immediately on the parsed object.
+      field.value = "";
+    }
+
+    if (!number) {
+      return { locked: false, errorCode: "VAULT_SECRET_NOT_FOUND" };
+    }
+    return {
+      locked: false,
+      card: {
+        cardholderName,
+        number,
+        expMonth,
+        expYear,
+        code,
+        ...(postalCode ? { postalCode } : {}),
+      },
+    };
+  } catch (err) {
+    const errObj = err as { stderr?: unknown; message?: unknown; code?: unknown; killed?: boolean } | null;
+    const diag = `${typeof errObj?.stderr === "string" ? errObj.stderr : ""} ${typeof errObj?.message === "string" ? errObj.message : ""}`;
+    if (VAULT_LOCKED_PATTERN.test(diag) || errObj?.killed === true) {
+      return { locked: true };
+    }
+    if (errObj?.code === "ENOENT") {
+      return { locked: false, errorCode: "VAULT_EXECUTABLE_MISSING" };
+    }
+    return { locked: false, errorCode: "VAULT_PROVIDER_ERROR" };
+  }
+}
+
 /**
  * Lightweight 1Password Credit Card CLI detection & non-secret descriptor metadata.
  * Returns `[]` gracefully when `op` is absent, locked, or unconfigured.

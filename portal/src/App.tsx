@@ -21,7 +21,14 @@ import {
   type PortalRouter,
 } from "./router";
 import { applyThemeMode, readStoredThemeMode, resolveTheme } from "./theme";
-import type { CloudEnvKey, Navigate, PortalAdapter, PortalPage, ThemeMode } from "./types";
+import type {
+  CloudEnvKey,
+  Navigate,
+  PortalAdapter,
+  PortalPage,
+  PortalVaultPluginProposal,
+  ThemeMode,
+} from "./types";
 import {
   consumePendingAuthReturn,
   isValidDeviceUserCode,
@@ -36,6 +43,16 @@ import {
 import { formatAuthError } from "./utils/errors";
 import { initPortalHaptics } from "./utils/haptics";
 import { initPortalMotion } from "./utils/motion";
+import {
+  derivePortalNotifications,
+  fireBrowserNotification,
+  getBrowserNotificationPermission,
+  loadDismissedNotificationSignatures,
+  playNotificationChime,
+  readBrowserAlertsEnabled,
+  writeBrowserAlertsEnabled,
+} from "./utils/notifications";
+import { jsonEqual } from "./utils/snapshot-diff";
 import { resolveSiteReview } from "./utils/site-policy";
 import { parseTakeoverFocus } from "./utils/takeover-target";
 import {
@@ -102,10 +119,96 @@ function PortalAppContent({
     [showToast]
   );
 
+  const [browserAlertsEnabled, setBrowserAlertsEnabled] = useState<boolean>(() =>
+    readBrowserAlertsEnabled()
+  );
+  const [browserAlertsPermission, setBrowserAlertsPermission] = useState<
+    NotificationPermission | "unsupported"
+  >(() => getBrowserNotificationPermission());
+
   const { snapshot, loading, refreshing, nowTick, refresh } = usePortalSnapshot(
     adapter,
-    handleSnapshotError
+    handleSnapshotError,
+    { browserAlertsEnabled: browserAlertsEnabled && browserAlertsPermission === "granted" }
   );
+
+  const [vaultPluginProposals, setVaultPluginProposals] = useState<PortalVaultPluginProposal[]>([]);
+  const [dismissedRecoverySignatures, setDismissedRecoverySignatures] = useState<Set<string>>(() =>
+    loadDismissedNotificationSignatures()
+  );
+  const [resolvedChallengeIds, setResolvedChallengeIds] = useState<Record<string, true>>({});
+
+  useEffect(() => {
+    const present = new Set((snapshot.challenges ?? []).map((item) => item.id));
+    setResolvedChallengeIds((prev) => {
+      let changed = false;
+      const next: Record<string, true> = {};
+      for (const id of Object.keys(prev)) {
+        if (present.has(id)) next[id] = true;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [snapshot.challenges]);
+
+  // Poll local vault plugin proposals on the regular snapshot cadence (not only the 30s clock tick).
+  useEffect(() => {
+    if (loading || snapshot.auth.requiresSignIn) return;
+    if (!adapter.listVaultPluginProposals) {
+      setVaultPluginProposals((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+    let cancelled = false;
+    void adapter
+      .listVaultPluginProposals()
+      .then((items) => {
+        if (!cancelled) {
+          setVaultPluginProposals((prev) => (jsonEqual(prev, items) ? prev : items));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setVaultPluginProposals((prev) => (prev.length === 0 ? prev : []));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [adapter, loading, snapshot.auth.requiresSignIn, snapshot]);
+
+  const handleToggleBrowserAlerts = useCallback(async () => {
+    const currentPermission = getBrowserNotificationPermission();
+    setBrowserAlertsPermission(currentPermission);
+    if (currentPermission === "unsupported") {
+      showToast({ message: "Browser notifications are not supported on this device.", tone: "info" });
+      return;
+    }
+    if (browserAlertsEnabled) {
+      setBrowserAlertsEnabled(false);
+      writeBrowserAlertsEnabled(false);
+      showToast({ message: "Browser alerts turned off", tone: "info" });
+      return;
+    }
+    let nextPermission = currentPermission;
+    if (nextPermission === "default" && typeof Notification !== "undefined") {
+      try {
+        nextPermission = await Notification.requestPermission();
+      } catch {
+        nextPermission = "denied";
+      }
+      setBrowserAlertsPermission(nextPermission);
+    }
+    if (nextPermission === "granted") {
+      setBrowserAlertsEnabled(true);
+      writeBrowserAlertsEnabled(true);
+      playNotificationChime(false);
+      showToast({ message: "Browser alerts enabled", tone: "good" });
+    } else {
+      setBrowserAlertsEnabled(false);
+      writeBrowserAlertsEnabled(false);
+      showToast({ message: "Allow notifications in your browser settings to enable alerts.", tone: "info" });
+    }
+  }, [browserAlertsEnabled, showToast]);
 
   const [activePage, setActivePage] = useState<PortalPage>(() =>
     readInitialPage(router, adapter.mode)
@@ -415,26 +518,38 @@ function PortalAppContent({
     }
   }, [snapshot.auth.requiresSignIn, snapshot.auth.prefillEmail]);
 
-  const unresolvedPendingCount = useMemo(() => {
-    void nowTick;
-    const approvalCount = snapshot.approvals.filter(
-      (a) => a.status === "pending" && isNotExpired(a.expiresAt)
-    ).length;
-    const proposalCount = snapshot.proposals.filter(
-      (p) => p.status === "pending" && isNotExpired(p.expiresAt) && !actions.resolvedProposalIds.has(p.id)
-    ).length;
-    const settingCount = snapshot.settingProposals.filter(
-      (sp) => sp.status === "pending" && isNotExpired(sp.expiresAt) && !actions.resolvedSettingIds.has(sp.id)
-    ).length;
-    return approvalCount + proposalCount + settingCount;
-  }, [
-    snapshot.approvals,
-    snapshot.proposals,
-    snapshot.settingProposals,
-    actions.resolvedProposalIds,
-    actions.resolvedSettingIds,
-    nowTick,
-  ]);
+  const derivedNotifications = useMemo(
+    () =>
+      derivePortalNotifications({
+        approvals: snapshot.approvals,
+        proposals: snapshot.proposals,
+        settingProposals: snapshot.settingProposals,
+        challenges: snapshot.challenges ?? [],
+        profiles: snapshot.profiles,
+        nodes: snapshot.nodes,
+        vaultPluginProposals,
+        resolvedProposalIds: actions.resolvedProposalIds,
+        resolvedSettingIds: actions.resolvedSettingIds,
+        resolvedChallengeIds,
+        dismissedRecoverySignatures,
+        nowMs: nowTick,
+      }),
+    [
+      snapshot.approvals,
+      snapshot.proposals,
+      snapshot.settingProposals,
+      snapshot.challenges,
+      snapshot.profiles,
+      snapshot.nodes,
+      vaultPluginProposals,
+      actions.resolvedProposalIds,
+      actions.resolvedSettingIds,
+      resolvedChallengeIds,
+      dismissedRecoverySignatures,
+      nowTick,
+    ]
+  );
+  const unresolvedPendingCount = derivedNotifications.counts.total;
 
   useEffect(() => {
     if (snapshot.profiles.length === 0) {
@@ -475,23 +590,61 @@ function PortalAppContent({
     return countProfilePolicyPending(selectedProfileKey);
   }, [countProfilePolicyPending, selectedProfileKey, nowTick]);
 
-  const prevPendingCountRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    document.title =
+      !snapshot.auth.requiresSignIn && unresolvedPendingCount > 0
+        ? `(${unresolvedPendingCount}) HansOnHub Control Portal`
+        : "HansOnHub Control Portal";
+  }, [snapshot.auth.requiresSignIn, unresolvedPendingCount]);
+
+  const prevNotificationIdsRef = useRef<Set<string> | null>(null);
   useEffect(() => {
     if (loading || snapshot.auth.requiresSignIn) return;
-    const prev = prevPendingCountRef.current;
-    prevPendingCountRef.current = unresolvedPendingCount;
-    if (
-      prev !== null &&
-      unresolvedPendingCount > prev &&
-      (activePage !== "workspace" || workspaceTab !== "pending")
-    ) {
-      const added = unresolvedPendingCount - prev;
+    const prev = prevNotificationIdsRef.current;
+    const nextSet = new Set(derivedNotifications.actionableIds);
+    prevNotificationIdsRef.current = nextSet;
+    if (prev === null) return;
+    const alert = derivedNotifications.describeNewItems(prev);
+    if (!alert) return;
+    if (activePage !== "workspace" || workspaceTab !== "pending") {
       showToast({
-        message: added === 1 ? "New request waiting in Pending" : `${added} new requests waiting in Pending`,
-        tone: "info",
+        message: alert.message,
+        tone: alert.urgent ? "danger" : "info",
       });
     }
-  }, [loading, snapshot.auth.requiresSignIn, unresolvedPendingCount, activePage, workspaceTab, showToast]);
+    if (browserAlertsEnabled && browserAlertsPermission === "granted") {
+      fireBrowserNotification(alert.title, alert.message, {
+        tag: alert.focusId ?? "hansonhub-alert",
+        onClick: () => {
+          selectPage("workspace");
+          if (alert.focusId?.startsWith("takeover:")) {
+            const takeover = parseTakeoverFocus(alert.focusId);
+            if (takeover) {
+              setTarget({ takeover: takeover.profileId, device: takeover.nodeId, takeoverHandoffId: takeover.handoffId });
+              return;
+            }
+          }
+          if (alert.focusId) {
+            setHighlightId(alert.focusId);
+            if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
+            highlightTimerRef.current = window.setTimeout(() => setHighlightId(null), 2200);
+          }
+        },
+      });
+      playNotificationChime(alert.urgent);
+    }
+  }, [
+    loading,
+    snapshot.auth.requiresSignIn,
+    derivedNotifications,
+    activePage,
+    workspaceTab,
+    showToast,
+    browserAlertsEnabled,
+    browserAlertsPermission,
+    selectPage,
+  ]);
 
   useEffect(() => {
     if (loading || userTouchedTabRef.current) return;
@@ -830,6 +983,17 @@ function PortalAppContent({
                 onCopyCommand={actions.handleCopy}
                 onRefresh={() => void refresh(true)}
                 onNotify={(message, tone = "good") => showToast({ message, tone })}
+                vaultPluginProposals={vaultPluginProposals}
+                onVaultPluginProposalsChange={setVaultPluginProposals}
+                dismissedRecoverySignatures={dismissedRecoverySignatures}
+                onDismissedRecoverySignaturesChange={setDismissedRecoverySignatures}
+                resolvedChallengeIds={resolvedChallengeIds}
+                onChallengeResolved={(id) =>
+                  setResolvedChallengeIds((prev) => (prev[id] ? prev : { ...prev, [id]: true }))
+                }
+                browserAlertsEnabled={browserAlertsEnabled && browserAlertsPermission === "granted"}
+                browserAlertsPermission={browserAlertsPermission}
+                onToggleBrowserAlerts={() => void handleToggleBrowserAlerts()}
               />
             )}
 

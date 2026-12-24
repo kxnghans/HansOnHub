@@ -79,8 +79,10 @@ export function createInitialSnapshot(mode: PortalAdapter["mode"]): PortalSnapsh
 
 export function usePortalSnapshot(
   adapter: PortalAdapter,
-  onError: (message: string) => void
+  onError: (message: string) => void,
+  options?: { browserAlertsEnabled?: boolean }
 ) {
+  const browserAlertsEnabled = options?.browserAlertsEnabled === true;
   const queryClient = useQueryClient();
   const [refreshing, setRefreshing] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
@@ -103,8 +105,14 @@ export function usePortalSnapshot(
       setNowTick(Date.now());
       return next;
     },
-    refetchInterval: (q) => (q.state.data?.auth.requiresSignIn ? false : 4_000),
-    refetchIntervalInBackground: false,
+    refetchInterval: (q) => {
+      if (q.state.data?.auth.requiresSignIn) return false;
+      if (typeof document !== "undefined" && document.hidden && browserAlertsEnabled) {
+        return 15_000;
+      }
+      return 4_000;
+    },
+    refetchIntervalInBackground: browserAlertsEnabled,
     refetchOnWindowFocus: true,
     refetchOnReconnect: true,
   });
