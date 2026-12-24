@@ -1706,9 +1706,11 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     );
     const liveChallenges = liveChallengesByNode.flat();
     const notificationSyncWarning =
-      failedNotificationSources.length > 0
-        ? `Some notifications could not be refreshed (${failedNotificationSources.join(", ")}). Retrying automatically.`
-        : null;
+      failedNotificationSources.length === 0
+        ? null
+        : failedNotificationSources.length === 1 && failedNotificationSources[0] === "live challenges"
+          ? "Live alerts unavailable — retrying."
+          : "Sync delayed — retrying.";
 
     // Hydrate non-secret vault & payment readiness badges from nodes.vault_health (`0028`).
     const healthLabelMap: Record<string, string> = {

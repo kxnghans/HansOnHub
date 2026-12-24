@@ -887,6 +887,6 @@ describe("CloudSupabaseAdapter", () => {
     const prodSnap = await adapter.loadSnapshot();
     expect(challengeUrls.at(-1)).toBe(`${devOrigin}/_dev-relay/prod/nodes/node-offline-ws/challenges`);
     expect(prodSnap.challenges).toEqual([]);
-    expect(prodSnap.status.notificationSyncWarning).toContain("live challenges");
+    expect(prodSnap.status.notificationSyncWarning).toBe("Live alerts unavailable — retrying.");
   });
 });

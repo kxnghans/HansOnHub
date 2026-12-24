@@ -358,9 +358,11 @@ export class LocalDaemonAdapter implements PortalAdapter {
         detectedVaults: statusRes.detectedVaults,
         detectedPayments: statusRes.detectedPayments,
         notificationSyncWarning:
-          failedSources.length > 0
-            ? `Some notifications could not be refreshed (${failedSources.join(", ")}). Retrying automatically.`
-            : null,
+          failedSources.length === 0
+            ? null
+            : failedSources.length === 1 && failedSources[0] === "live challenges"
+              ? "Live alerts unavailable — retrying."
+              : "Sync delayed — retrying.",
         update: statusRes.update ?? null,
       },
       hubControls,
