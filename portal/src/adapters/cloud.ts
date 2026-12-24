@@ -833,18 +833,18 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   }
 
   private cfg(env: CloudEnvKey = this.env) {
-    if (env === this.runtimeConfig.env) {
-      return {
-        url: this.runtimeConfig.supabaseUrl,
-        publishableKey: this.runtimeConfig.supabasePublishableKey,
-        relayUrl: this.runtimeConfig.relayUrl,
-      };
-    }
-    const fallback = getFallbackRuntimeConfig(env);
+    const devSameOriginProxy =
+      this.runtimeConfig.source === "runtime" &&
+      typeof window !== "undefined" &&
+      this.runtimeConfig.relayUrl === window.location.origin;
+    const base =
+      env === this.runtimeConfig.env ? this.runtimeConfig : getFallbackRuntimeConfig(env);
     return {
-      url: fallback.supabaseUrl,
-      publishableKey: fallback.supabasePublishableKey,
-      relayUrl: fallback.relayUrl,
+      url: base.supabaseUrl,
+      publishableKey: base.supabasePublishableKey,
+      relayUrl: devSameOriginProxy
+        ? `${window.location.origin}/_dev-relay/${env === "prod" ? "prod" : "beta"}`
+        : base.relayUrl,
     };
   }
 
@@ -1687,6 +1687,9 @@ export class CloudSupabaseAdapter implements PortalAdapter {
                 headers: { Authorization: `Bearer ${activeToken}` },
               },
             );
+            if (res.status === 503) {
+              return [] as PortalLiveChallenge[];
+            }
             if (!res.ok) {
               recordNotificationFailure("live challenges");
               return [] as PortalLiveChallenge[];

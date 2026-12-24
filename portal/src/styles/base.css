@@ -553,6 +553,31 @@ summary:focus-visible {
   color: var(--danger);
 }
 
+.inline-notice {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  margin: 0 0 var(--s-2);
+  padding: var(--s-2) var(--s-3);
+  border-radius: var(--radius-md);
+  font-size: 12.5px;
+  line-height: 1.45;
+  font-weight: 500;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.inline-notice.is-warn {
+  background: var(--warm-wash);
+  color: var(--warm);
+}
+
+.inline-notice.is-danger {
+  background: var(--danger-wash);
+  color: var(--danger);
+}
+
 .muted-tag {
   font-size: 12px;
   color: var(--ink-muted);

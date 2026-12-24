@@ -789,7 +789,7 @@ export function WorkspaceView({
         </summary>
         <div className="disclosure-body">
           {status.notificationSyncWarning && (
-            <p className="badge is-warn" role="status" aria-live="polite">
+            <p className="inline-notice is-warn" role="status" aria-live="polite">
               {status.notificationSyncWarning}
             </p>
           )}
