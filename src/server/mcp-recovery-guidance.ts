@@ -248,6 +248,11 @@ export function frictionSteps(code: string, reasonCode?: string | null): string[
       "Free disk space on the node is below the staging reserve. Clean up verified staged files with cleanup_staged_file or free disk space on the host before retrying.",
     ];
   }
+  if (reasonCode === "CDP_CONNECT_TIMEOUT") {
+    return [
+      "The profile's browser CDP attach timed out due to an unresponsive tab or modal. Retry once (managed profiles auto-evict frozen popups), or call restart_profile if sole holder.",
+    ];
+  }
   if (reasonCode === "DOWNLOAD_STALLED" || reasonCode === "DOWNLOAD_TIMEOUT") {
     return [
       "Download stalled or timed out on the node. Check the source page with read_page to confirm the session is still signed in before retrying once with async: true.",

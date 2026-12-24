@@ -8,6 +8,7 @@ import {
   type RelayMcpResponseFrame,
 } from "../../src/contracts/relay";
 import { isSignInRoute, observePageAuth } from "../../src/browser/page/auth-observation";
+import { evictUnresponsiveCdpPageTargets } from "../../src/browser/launcher";
 import { ClientTabManager } from "../../src/browser/tab-manager";
 import { TakeoverSessionManager } from "../../src/browser/takeover-session";
 
@@ -370,5 +371,73 @@ describe("Dogfood post-mortem daemon resilience fixes", () => {
     const obs = await observePageAuth(fakeTwoStepPage, 200);
     expect(obs.status).toBe("needs_reauth");
     expect(obs.advisory?.signal_reason).toBe("visible_login_form");
+  });
+
+  test("P0: evictUnresponsiveCdpPageTargets closes only wedged popups and preserves healthy tabs", async () => {
+    const closedTargets: string[] = [];
+    const cdpServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req, srv) {
+        return srv.upgrade(req) ? undefined : new Response("not ws", { status: 400 });
+      },
+      websocket: {
+        message(ws, raw) {
+          const msg = JSON.parse(String(raw)) as {
+            id: number;
+            method: string;
+            sessionId?: string;
+            params?: Record<string, unknown>;
+          };
+          if (msg.method === "Target.getTargets") {
+            ws.send(
+              JSON.stringify({
+                id: msg.id,
+                result: {
+                  targetInfos: [
+                    { targetId: "healthy-stripe", type: "page", url: "https://dashboard.stripe.com/" },
+                    { targetId: "wedged-oauth-popup", type: "page", openerId: "healthy-stripe", url: "https://accounts.google.com/o/oauth2/v2/auth" },
+                  ],
+                },
+              }),
+            );
+            return;
+          }
+          if (msg.method === "Target.attachToTarget") {
+            const tid = String(msg.params?.targetId ?? "");
+            ws.send(JSON.stringify({ id: msg.id, result: { sessionId: `sess:${tid}` } }));
+            return;
+          }
+          if (msg.method === "Page.getFrameTree") {
+            if (msg.sessionId === "sess:healthy-stripe") {
+              ws.send(JSON.stringify({ id: msg.id, result: { frameTree: { frame: { id: "f1" } } } }));
+            }
+            // Deliberately never answer for sess:wedged-oauth-popup!
+            return;
+          }
+          if (msg.method === "Target.closeTarget") {
+            closedTargets.push(String(msg.params?.targetId ?? ""));
+            ws.send(JSON.stringify({ id: msg.id, result: { success: true } }));
+            return;
+          }
+          if (msg.method === "Target.detachFromTarget") {
+            ws.send(JSON.stringify({ id: msg.id, result: {} }));
+            return;
+          }
+        },
+      },
+    });
+    try {
+      const res = await evictUnresponsiveCdpPageTargets(
+        `ws://127.0.0.1:${cdpServer.port}/devtools/browser/test-guid`,
+        { probeTimeoutMs: 200 },
+      );
+      expect(res.inspectedCount).toBe(2);
+      expect(res.healthyTargetIds).toEqual(["healthy-stripe"]);
+      expect(res.evictedTargetIds).toEqual(["wedged-oauth-popup"]);
+      expect(closedTargets).toEqual(["wedged-oauth-popup"]);
+    } finally {
+      void cdpServer.stop(true);
+    }
   });
 });
