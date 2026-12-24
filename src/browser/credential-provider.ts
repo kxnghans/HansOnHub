@@ -37,9 +37,12 @@ export {
   type VaultFolderBindingSuggestion,
 } from "./vault/bindings";
 export {
+  listBitwardenLoginBindings,
+  listResolvedVaultBindingsAsync,
   listVaultAccountsAsync,
   listVaultKeyNamesForPortal,
   resolveVaultBindingByHandleAsync,
+  type BitwardenListRunner,
   type PortalVaultKeyDescriptor,
 } from "./vault/folder-discovery";
 export {
@@ -57,3 +60,21 @@ export {
   verifyVaultHealth,
   type EnsureVaultConfigResult,
 } from "./vault/health";
+export {
+  executeBlindPaymentFill,
+  inferCardBrand,
+  inspectPaymentHealth,
+  listBitwardenPaymentMethods,
+  listOnePasswordPaymentMethods,
+  listPaymentMethods,
+  readBitwardenCardForApprovedFill,
+  resolvePaymentMethodByHandle,
+  resolvePaymentMethods,
+  verifyPaymentHealth,
+  wipeEphemeralCard,
+  type ApprovedCardReadResult,
+  type BlindPaymentFillOutcome,
+  type EphemeralCardPayload,
+  type PaymentCliRunner,
+  type ResolvedPaymentMethod,
+} from "./vault/payments";

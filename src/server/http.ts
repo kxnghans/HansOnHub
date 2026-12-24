@@ -300,7 +300,7 @@ export function errorResponse(err: unknown): Response {
       error: {
         code: string;
         message: string;
-        details?: Record<string, string | number | boolean | null>;
+        details?: typeof err.details;
       };
     } = {
       error: {

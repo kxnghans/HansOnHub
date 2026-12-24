@@ -7,8 +7,9 @@ import {
   type IStateStore,
 } from "../../contracts";
 import {
-  listResolvedVaultBindings,
+  listResolvedVaultBindingsAsync,
   resolveVaultBindingByHandle,
+  resolveVaultBindingByHandleAsync,
 } from "../credential-provider";
 import {
   detectAuthWallHeuristics,
@@ -106,7 +107,7 @@ export async function runtimeSignInWithVault(
         return wall.availableAuthOptions?.length ? { available_auth_options: wall.availableAuthOptions } : {};
       };
       const vaultControls = host.store?.controls?.read().controls.vaults;
-      const bindings = listResolvedVaultBindings(host.homeDir, safeId, origin, "login", vaultControls);
+      const bindings = await listResolvedVaultBindingsAsync(host.homeDir, safeId, origin, "login", vaultControls);
       if (bindings.length === 0) {
         if (activeAtRequest && activeAtRequest.page.url() === currentUrl) {
           const surfaced = await host.surfacePageAuthChallenge(clientId, safeId, activeAtRequest.page, origin);
@@ -219,9 +220,13 @@ export async function runtimeSignInWithVault(
             takeover_url: takeoverUrl,
           };
         }
-        const resolvedFanOut = approvedHandles
-          .map((handle) => resolveVaultBindingByHandle(host.homeDir, safeId, origin, handle, "login", vaultControls))
-          .filter((b): b is NonNullable<typeof b> => b !== null);
+        const resolvedFanOut = (
+          await Promise.all(
+            approvedHandles.map((handle) =>
+              resolveVaultBindingByHandleAsync(host.homeDir, safeId, origin, handle, "login", vaultControls),
+            ),
+          )
+        ).filter((b): b is NonNullable<typeof b> => b !== null);
         if (resolvedFanOut.length !== approvedHandles.length) {
           return {
             status: "blocked",
@@ -401,7 +406,7 @@ export async function runtimeSignInWithVault(
           findRememberedVaultAccount(host.homeDir, bindingScope),
         );
       const matchedBinding = requestedHandle
-        ? resolveVaultBindingByHandle(host.homeDir, safeId, origin, requestedHandle, "login", vaultControls)
+        ? await resolveVaultBindingByHandleAsync(host.homeDir, safeId, origin, requestedHandle, "login", vaultControls)
         : remembered ?? (bindings.length === 1 ? bindings[0]! : null);
 
       if (!matchedBinding) {

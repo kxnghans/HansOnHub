@@ -35,6 +35,7 @@ export type PolicyControlKey =
   | "agentSecretsSignIn"
   | "systemManagement"
   | "securityConfig"
+  | "agentPayments"
   | "internalPages";
 
 export type PolicyControlValue = boolean | TriStateControlMode;

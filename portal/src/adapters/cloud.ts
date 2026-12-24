@@ -423,16 +423,22 @@ async function sealTakeoverText(
   plaintext: string,
   profileId: string,
   meta: TakeoverE2eeMeta | undefined,
+  eventType: "type" | "paste" = "type",
 ): Promise<string | null> {
   if (!meta) return null;
+  if (plaintext.length === 0) return null;
+  const maxChars = eventType === "paste" ? 16_384 : 1_024;
+  if (plaintext.length > maxChars) return null;
   const encoded = new TextEncoder().encode(plaintext);
-  if (encoded.length === 0 || encoded.length > 1_024) return null;
+  if (eventType === "type" && encoded.length > 1_024) return null;
+  const envelopePayload =
+    eventType === "paste" ? JSON.stringify({ type: "paste", text: plaintext }) : plaintext;
   if (meta.jwk) {
     try {
       const { CompactEncrypt, importJWK } = await import("jose");
       const key = await importJWK(meta.jwk, "RSA-OAEP-256");
       const envelope = JSON.stringify({
-        payload: plaintext,
+        payload: envelopePayload,
         profileId,
         ...(meta.lockId ? { sessionId: meta.lockId } : {}),
         exp: Date.now() + 60_000,
@@ -450,7 +456,11 @@ async function sealTakeoverText(
     }
   }
   if (meta.pem) {
-    if (typeof globalThis.crypto?.subtle?.importKey === "function" && encoded.length <= 190) {
+    if (
+      eventType === "type" &&
+      typeof globalThis.crypto?.subtle?.importKey === "function" &&
+      encoded.length <= 190
+    ) {
       try {
         const key = await globalThis.crypto.subtle.importKey(
           "spki",
@@ -469,7 +479,7 @@ async function sealTakeoverText(
       const { CompactEncrypt, importSPKI } = await import("jose");
       const key = await importSPKI(meta.pem, "RSA-OAEP-256");
       const envelope = JSON.stringify({
-        payload: plaintext,
+        payload: envelopePayload,
         profileId,
         ...(meta.lockId ? { sessionId: meta.lockId } : {}),
         exp: Date.now() + 60_000,
@@ -498,7 +508,15 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     if (row && typeof row.daemon_version === "string") {
       this.nodeVersions.set(node, row.daemon_version);
     }
-    return row?.desired_controls ? {controls:row.desired_controls,revision:row.controls_revision,applied:row.controls_applied} : null;
+    if (!row) return null;
+    const controls = row.desired_controls ?? {
+      hub: {},
+      node: {},
+      profiles: {},
+      advanced: [],
+      grants: [],
+    };
+    return {controls,revision:row.controls_revision,applied:row.controls_applied};
   }
   async saveControls(node:string,state:import("../types").ControlState) {
     let daemonVersion = this.nodeVersions.get(node);
@@ -572,7 +590,12 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           pem: inlineMeta.pem ?? cached?.pem,
           lockId: inlineMeta.lockId ?? cached?.lockId,
         };
-        const sealedCiphertext = await sealTakeoverText(plaintext, id, effectiveMeta);
+        const sealedCiphertext = await sealTakeoverText(
+          plaintext,
+          id,
+          effectiveMeta,
+          rawEvent.type === "paste" ? "paste" : "type",
+        );
         if (!sealedCiphertext) {
           const err = new Error(
             "End-to-end encryption key unavailable for this takeover session. Use Autofill or reopen Take Over after updating the device.",

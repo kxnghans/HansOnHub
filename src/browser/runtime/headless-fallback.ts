@@ -100,7 +100,7 @@ export async function runtimeRestartProfileForClient(
         throw new HansonError(
           "TAB_OWNERSHIP_VIOLATION",
           "Another MCP client currently holds an active tab on this profile.",
-          { blockingTabCount: blockingTabs.length, blockingTabs: JSON.stringify(blockingTabs) },
+          { blockingTabCount: blockingTabs.length, blockingTabs },
         );
       }
       const ownQueueKey = `${safeId}:${clientId}`;
@@ -110,7 +110,7 @@ export async function runtimeRestartProfileForClient(
           throw new HansonError(
             "TAB_OWNERSHIP_VIOLATION",
             "Another client operation is currently queued on this profile.",
-            { blockingTabCount: blockingTabs.length, blockingTabs: JSON.stringify(blockingTabs) },
+            { blockingTabCount: blockingTabs.length, blockingTabs },
           );
         }
       }
@@ -127,7 +127,7 @@ export async function runtimeRestartProfileForClient(
           throw new HansonError(
             "TAB_OWNERSHIP_VIOLATION",
             "Another MCP client has an active tab open on this profile. Wait until it finishes before restarting.",
-            { blockingTabCount: blockingTabs.length, blockingTabs: JSON.stringify(blockingTabs) },
+            { blockingTabCount: blockingTabs.length, blockingTabs },
           );
         }
         const ownTab = host.tabs.getExistingTab(safeId, clientId);
@@ -145,7 +145,7 @@ export async function runtimeRestartProfileForClient(
           throw new HansonError(
             "TAB_OWNERSHIP_VIOLATION",
             `${blockerLabel} is open in this profile. Ask the operator to review it before restarting.`,
-            { blockerType, blockingTabCount: blockingTabs.length, blockingTabs: JSON.stringify(blockingTabs) },
+            { blockerType, blockingTabCount: blockingTabs.length, blockingTabs },
           );
         }
       }

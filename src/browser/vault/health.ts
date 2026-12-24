@@ -12,6 +12,7 @@ import {
   hasScopedInfisicalBinding,
   VAULT_PRESETS,
   type CredentialProvider,
+  type RuntimeCredentialProvider,
   type VaultPresetId,
 } from "./schemas-and-presets";
 import { resolveInfisicalApiToken } from "./readers";
@@ -128,7 +129,7 @@ export function inspectVaultHealth(home: string): DetectedVaultSummary[] {
 
 type VaultProbeResult = NonNullable<DetectedVaultSummary["verification"]>;
 type VaultCliProbe = (
-  source: Extract<CredentialProvider, { kind: "cli" }>, args: readonly string[],
+  source: Extract<RuntimeCredentialProvider, { kind: "cli" }>, args: readonly string[],
 ) => Promise<string>;
 
 const customVaultHealthSchema = z.object({
@@ -243,7 +244,10 @@ export async function verifyVaultHealth(
         // Parse only active/expired session status; never surface emails, orgs, or domains.
         verification = parseInfisicalProfileListStatus(await run(source, args));
       } else {
-        const json: unknown = JSON.parse(await run(source, args));
+        const probeSource: Extract<RuntimeCredentialProvider, { kind: "cli" }> = isBitwarden
+          ? { ...source, _homeDir: home }
+          : source;
+        const json: unknown = JSON.parse(await run(probeSource, args));
         if (isBitwarden) {
           // Return only the state, never server URL, email, user ID or raw output.
           const state = z.object({ status: z.enum(["unlocked", "locked", "unauthenticated"]) }).safeParse(json);
@@ -255,6 +259,10 @@ export async function verifyVaultHealth(
         }
       }
     } catch { verification = "disconnected"; }
+    if (isBitwarden && verification === "verified") {
+      const { setupHint: _ignoredHint, ...rest } = summary;
+      return { ...rest, state: "ready" as const, verification };
+    }
     return {
       ...summary,
       verification,

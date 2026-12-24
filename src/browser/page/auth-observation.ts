@@ -35,8 +35,13 @@ export function authAdvisory(reason: ReadPageAuthAdvisory["signal_reason"], stat
 
 export function isSignInRoute(url: string): boolean {
   const parsed = new URL(url);
-  return LOGIN_PATH_PATTERN.test(parsed.pathname) || parsed.hostname === "login.yahoo.com" ||
-    (parsed.hostname === "www.google.com" && /^\/photos\/about(?:\/|$)/.test(parsed.pathname));
+  const hashPath = parsed.hash.replace(/^#!?/, "").split("?")[0] ?? "";
+  return (
+    LOGIN_PATH_PATTERN.test(parsed.pathname) ||
+    (hashPath.length > 0 && LOGIN_PATH_PATTERN.test(hashPath)) ||
+    parsed.hostname === "login.yahoo.com" ||
+    (parsed.hostname === "www.google.com" && /^\/photos\/about(?:\/|$)/.test(parsed.pathname))
+  );
 }
 
 /** Advisory only: a real same-origin redirect from an account-only path to a logged-out landing page. */
@@ -205,6 +210,11 @@ export async function observePageAuth(
             ) && isVisibleEl(el)
           );
 
+        const isChallengeSelectionPage =
+          /\/challenge\/(?:selection|challenge-selector)\b/i.test(location.pathname) ||
+          /\b(?:choose how (?:you want )?to sign in|choose a way to sign in|select a verification method|choose how to verify)\b/i.test(
+            trimmedText,
+          );
         const hasVisibleOtp = Array.from(document.querySelectorAll(otpSel)).some(
           (el) => el instanceof HTMLInputElement && !el.disabled && !el.readOnly && isVisibleEl(el)
         );
@@ -212,7 +222,7 @@ export async function observePageAuth(
         const hasVisiblePush =
           Array.from(document.querySelectorAll(pushSel)).some(isVisibleEl) ||
           /\/challenge\/dp\b/i.test(location.pathname) ||
-          new RegExp(pushTextSource, "i").test(trimmedText);
+          (!isChallengeSelectionPage && new RegExp(pushTextSource, "i").test(trimmedText));
 
         // Detect Cloudflare Turnstile / hCaptcha / reCAPTCHA anti-bot walls so they are NEVER
         // misclassified as authenticated + ready (including 403/200 JS challenge interstitials).
@@ -252,11 +262,37 @@ export async function observePageAuth(
               .trim();
             return /^(?:sign in|log in|sign in with email|log in with email)$/i.test(label);
           });
+        const hasContinueSubmitCta =
+          !hasExplicitAuthSignal &&
+          Array.from(document.querySelectorAll('button, input[type="submit"], [role="button"]')).some((el) => {
+            if (!isVisibleEl(el)) return false;
+            const label = (
+              el instanceof HTMLInputElement
+                ? el.value
+                : el.getAttribute("aria-label") || el.textContent || ""
+            )
+              .replace(/\s+/g, " ")
+              .trim();
+            return /^(?:continue|next)$/i.test(label);
+          });
+        const hasSignInHeading =
+          !hasExplicitAuthSignal &&
+          Array.from(document.querySelectorAll('h1, h2, h3, [role="heading"]')).some((el) => {
+            if (!isVisibleEl(el)) return false;
+            const text = (el.textContent || "").replace(/\s+/g, " ").trim();
+            return /^(?:log\s*in|sign\s*in)(?:\s+(?:to|with)\b.*)?$/i.test(text);
+          });
         const hasDedicatedSignInForm =
           !hasExplicitAuthSignal &&
           hasVisiblePassword &&
           trimmedText.length < 2500 &&
           (hasFederatedLogin || (hasVisibleIdentifierInput && hasSignInSubmitCta));
+        const hasTwoStepSignInForm =
+          !hasExplicitAuthSignal &&
+          !hasVisiblePassword &&
+          hasVisibleIdentifierInput &&
+          trimmedText.length < 2500 &&
+          (hasSignInSubmitCta || (hasSignInHeading && (hasContinueSubmitCta || hasFederatedLogin)));
 
         const hasUsableLoginInput = hasVisiblePassword || hasVisibleIdentifierInput || hasFederatedLogin;
 
@@ -269,6 +305,7 @@ export async function observePageAuth(
             passwordInputs.some((input) => form.contains(input) && isVisibleEl(input))
           ),
           hasDedicatedSignInForm,
+          hasTwoStepSignInForm,
           hasVisibleChallenge:
             hasVisibleOtp ||
             (hasVisibleQr && !hasUsableLoginInput) ||
@@ -305,8 +342,9 @@ export async function observePageAuth(
       }
       if (lastHttpStatus === 403) return authAdvisory("http_forbidden");
       if (
-        signals.hasVisiblePassword &&
-        (signals.hasLoginPassword || signals.hasDedicatedSignInForm || signInRoute || lastHttpStatus === 401)
+        (signals.hasVisiblePassword &&
+          (signals.hasLoginPassword || signals.hasDedicatedSignInForm || signInRoute || lastHttpStatus === 401)) ||
+        signals.hasTwoStepSignInForm
       ) {
         return authAdvisory("visible_login_form", "needs_reauth");
       }

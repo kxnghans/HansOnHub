@@ -281,6 +281,11 @@ export interface IPolicyEvaluator {
     profileId: string,
     origin: string
   ): AgentSecretsPolicyDecision;
+  evaluateAgentPayments?(
+    clientId: string,
+    profileId: string,
+    origin: string
+  ): AgentSecretsPolicyDecision;
   evaluateNetworkRequest(
     clientId: string,
     profileId: string,
@@ -377,11 +382,17 @@ export interface IBrowserRuntime {
     profileId: string,
     options: SetViewportOptions
   ): Promise<SetViewportResult>;
-  /** Safe, category-only diagnostics; no foreign tab identifiers, origins or titles. */
+  /** Safe structured diagnostics; foreign tabs never expose identifiers, origins or titles. */
   listBlockingTabs?(
     clientId: string,
     profileId: string
-  ): Promise<Array<{ category: "another_client" | "extra_owned_tab" | "operator_tab_or_popup" }>>;
+  ): Promise<
+    Array<{
+      category: "another_client" | "extra_owned_tab" | "operator_tab_or_popup";
+      isPopup?: boolean;
+      tabId?: string;
+    }>
+  >;
   listTabs?(clientId: string, profileId: string): Promise<{
     tabs: Array<{ tabId: string; origin: string; active: boolean }>;
     unownedTabs?: Array<{ tabId: string; origin: string | null; idle: boolean }>;
@@ -434,6 +445,22 @@ export interface IBrowserRuntime {
     secretHandle: string,
     options?: { challengeId?: string; dashboardBaseUrl?: string }
   ): Promise<AgentAuthBlockerPayload>;
+  /** Approved blind payment card/wallet fill — ALWAYS requires explicit `payment_fill` operator challenge. */
+  fillPaymentMethod?(
+    clientId: string,
+    profileId: string,
+    origin: string,
+    paymentHandle: string,
+    options?: { challengeId?: string; amountHint?: string; merchantHint?: string; dashboardBaseUrl?: string }
+  ): Promise<{
+    status: "payment_filled" | "consent_required" | "handoff_required" | "vault_locked" | "blocked";
+    challenge_id: string | null;
+    origin: string;
+    summary: string;
+    next_action: string;
+    takeover_url: string;
+    filled_fields?: string[];
+  }>;
   /** Submit a one-time code for an active, origin-bound sign-in challenge. */
   submitAuthOtp?(
     clientId: string,

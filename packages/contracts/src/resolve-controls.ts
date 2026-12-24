@@ -1,4 +1,5 @@
 import type {
+  AgentPaymentsMode,
   Controls,
   KeepAwakeMode,
   PermissionsPreset,
@@ -95,6 +96,7 @@ export interface ResolvedControls extends PermissionControlSet {
   agentActionsPreset: PermissionsPreset;
   systemManagement: TriStateControlMode;
   securityConfig: TriStateControlMode;
+  agentPayments: AgentPaymentsMode;
   internalPages: TriStateControlMode;
 
   // Shorthand mirror for submitAndDelete
@@ -141,6 +143,7 @@ export const defaults: ResolvedControls = {
   agentActionsPreset: "ask",
   systemManagement: "ask",
   securityConfig: "ask",
+  agentPayments: "ask",
   internalPages: "ask",
 
   // Legacy mirrors
@@ -177,6 +180,12 @@ export function normalizeAutoLaunchBrowser(value: unknown): TriStateControlMode 
 /** Normalize 3-state `agentSecretsSignIn` (`block | ask | allow`). */
 export function normalizeAgentSecretsSignIn(value: unknown): TriStateControlMode | undefined {
   if (value === "block" || value === "ask" || value === "allow") return value;
+  return undefined;
+}
+
+/** Normalize 2-state `agentPayments` (`block | ask`; never `allow`). */
+export function normalizeAgentPayments(value: unknown): AgentPaymentsMode | undefined {
+  if (value === "block" || value === "ask") return value;
   return undefined;
 }
 
@@ -416,6 +425,11 @@ function applyScopeLayer(
   const nextSecurityConfig = normalizeAgentSecretsSignIn(layer.securityConfig);
   if (nextSecurityConfig !== undefined) {
     acc.securityConfig = nextSecurityConfig;
+  }
+
+  const nextAgentPayments = normalizeAgentPayments(layer.agentPayments);
+  if (nextAgentPayments !== undefined) {
+    acc.agentPayments = nextAgentPayments;
   }
 
   const nextInternalPages = normalizeAgentSecretsSignIn(layer.internalPages);

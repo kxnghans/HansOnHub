@@ -719,7 +719,6 @@
 
 .scoped-controls,.hub-controls-body {display:grid;gap:16px;min-width:0}
 .scoped-controls summary {cursor:pointer;padding-block:8px}
-.control-impact {padding:8px 0;overflow-wrap:anywhere}
 
 .inline-toggle {display:flex;align-items:center;gap:10px;min-height:44px;cursor:pointer}
 .inline-toggle input[type=checkbox] {width:20px;height:20px;margin:0}
@@ -727,6 +726,272 @@
   .scoped-controls button,.scoped-controls summary {min-height:44px}
 }
 
-.impact-option {display:inline-flex;align-items:center;gap:8px;min-height:44px;cursor:pointer}
-.impact-option input {width:20px;height:20px}
+/* Visual tile-based Control Impact review modal */
+.impact-modal-body {
+  gap: 14px;
+}
+
+.impact-chip-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.impact-change-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-alt);
+  color: var(--ink-muted);
+  font-size: 12px;
+  line-height: 1.2;
+}
+
+.impact-change-chip strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.impact-change-chip.is-allow {
+  border-color: color-mix(in srgb, var(--good) 36%, var(--line));
+  background: color-mix(in srgb, var(--good) 10%, var(--surface-alt));
+  color: var(--good);
+}
+
+.impact-change-chip.is-allow strong {
+  color: var(--good);
+}
+
+.impact-change-chip.is-warn {
+  border-color: color-mix(in srgb, var(--warm) 36%, var(--line));
+  background: color-mix(in srgb, var(--warm) 10%, var(--surface-alt));
+  color: var(--warm);
+}
+
+.impact-change-chip.is-warn strong {
+  color: var(--warm);
+}
+
+.impact-change-chip.is-deny {
+  border-color: color-mix(in srgb, var(--danger) 36%, var(--line));
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface-alt));
+  color: var(--danger);
+}
+
+.impact-change-chip.is-deny strong {
+  color: var(--danger);
+}
+
+.impact-device-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.impact-device-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--well-bg);
+}
+
+.impact-device-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.impact-device-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13.5px;
+}
+
+.impact-device-title strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.impact-device-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.impact-device-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.impact-device-status.is-online {
+  color: var(--good);
+  background: color-mix(in srgb, var(--good) 12%, transparent);
+}
+
+.impact-device-status.is-offline {
+  color: var(--warm);
+  background: color-mix(in srgb, var(--warm) 12%, transparent);
+}
+
+.impact-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+}
+
+.impact-tile-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 440px) {
+  .impact-tile-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.impact-tile {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 54px;
+  padding: 10px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  text-align: left;
+  transition: border-color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
+}
+
+.impact-tile.is-interactive {
+  cursor: pointer;
+}
+
+.impact-tile.is-interactive:hover {
+  border-color: var(--line-strong);
+}
+
+.impact-tile.is-interactive:active {
+  transform: scale(0.985);
+}
+
+.impact-tile.is-selected {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line-strong));
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+}
+
+.impact-tile.is-unselected {
+  opacity: 0.78;
+}
+
+.impact-tile.is-static {
+  opacity: 0.72;
+  background: var(--surface-alt);
+}
+
+.impact-tile-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-alt);
+  color: var(--ink-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.impact-tile.is-selected .impact-tile-icon {
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--line));
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface));
+  color: var(--accent);
+}
+
+.impact-tile-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.impact-tile-name {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.impact-tile-tag {
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.2;
+}
+
+.impact-tile-tag.is-allow {
+  color: var(--good);
+}
+
+.impact-tile-tag.is-warn {
+  color: var(--warm);
+}
+
+.impact-tile-tag.is-muted,
+.impact-tile-tag.is-locked {
+  color: var(--ink-muted);
+}
+
+.impact-tile-check {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  border: 1.5px solid var(--line-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--bg);
+  transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+}
+
+.impact-tile.is-selected .impact-tile-check {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.impact-modal-actions {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 10px;
+  padding-top: 2px;
+}
 

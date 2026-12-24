@@ -50,15 +50,19 @@ const ERROR_HTTP_STATUS: Record<HansonErrorCode, number> = {
  * Structured domain error safe to serialize across HTTP/MCP boundaries.
  * Callers must never place secrets, tokens, or raw page content into message or details.
  */
+export type ErrorDetailValue =
+  | ScalarDetailValue
+  | ReadonlyArray<{ readonly [key: string]: ScalarDetailValue | undefined }>;
+
 export class HansonError extends Error {
   public readonly code: HansonErrorCode;
   public readonly httpStatus: number;
-  public readonly details?: Record<string, ScalarDetailValue>;
+  public readonly details?: Record<string, ErrorDetailValue>;
 
   constructor(
     code: HansonErrorCode,
     message: string,
-    details?: Record<string, ScalarDetailValue>,
+    details?: Record<string, ErrorDetailValue>,
   ) {
     super(message);
     this.name = "HansonError";

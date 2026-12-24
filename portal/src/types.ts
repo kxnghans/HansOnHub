@@ -57,6 +57,18 @@ export interface PortalUpdateSummary {
   releaseUrl: string | null;
 }
 
+export interface PortalDetectedPayment {
+  id: string;
+  label: string;
+  installed: boolean;
+  state?: PortalVaultHealthState;
+  configured?: boolean;
+  cardCount?: number;
+  verification?: "verified" | "locked" | "disconnected" | "unverified";
+  custom?: boolean;
+  setupHint?: string;
+}
+
 export interface PortalStatusSummary {
   connected: boolean;
   mode: PortalMode;
@@ -73,6 +85,7 @@ export interface PortalStatusSummary {
   relayPeriodStart?: string | null;
   stripeStatus?: string | null;
   detectedVaults?: PortalDetectedVault[];
+  detectedPayments?: PortalDetectedPayment[];
   update?: PortalUpdateSummary | null;
 }
 
@@ -281,6 +294,19 @@ export type PortalLiveChallenge =
       profileName: string;
       promptText?: string;
       operation?: string;
+    })
+  | (PortalLiveChallengeBase & {
+      kind: "payment_fill";
+      domain: string;
+      paymentHandle: string;
+      provider: string;
+      brand: string;
+      last4: string;
+      expMonth: string;
+      expYear: string;
+      label: string;
+      amountHint?: string;
+      merchantHint?: string;
     });
 
 export interface ChallengeResponsePayload {
@@ -388,6 +414,14 @@ export interface LocalProfileChoice {
 
 export type TakeoverAction = "start" | "frame" | "input" | "autofill" | "resume" | "stop";
 
+export interface TakeoverOpenPageSummary {
+  index: number;
+  origin: string | null;
+  title: string;
+  active: boolean;
+  isPopup: boolean;
+}
+
 export interface TakeoverFrameSnapshot {
   profileId: string;
   mimeType: "image/jpeg";
@@ -400,6 +434,9 @@ export interface TakeoverFrameSnapshot {
   timestamp: string;
   hasVaultEntry: boolean;
   activeInput?: { editable: boolean; inputType?: string } | null;
+  openPages?: TakeoverOpenPageSummary[];
+  copiedText?: string;
+  redacted?: boolean;
 }
 
 export interface TakeoverViewportSpec {
@@ -414,8 +451,11 @@ export type TakeoverInputEvent =
   | { type: "move"; x: number; y: number }
   | { type: "scroll"; x: number; y: number; deltaX: number; deltaY: number }
   | { type: "type"; text: string }
+  | { type: "paste"; text: string }
+  | { type: "clipboard_read" }
   | { type: "key"; key: string; code?: string; modifiers?: number }
-  | { type: "resize"; width: number; height: number; deviceScaleFactor?: number; isMobile?: boolean };
+  | { type: "resize"; width: number; height: number; deviceScaleFactor?: number; isMobile?: boolean }
+  | { type: "switch_page"; pageIndex: number };
 
 export interface TakeoverCallInput {
   handoffId?: string;
@@ -437,7 +477,9 @@ export type TakeoverCallResult =
       pending?: string | null;
       origin?: string;
       frame?: TakeoverFrameSnapshot | null;
-      data?: TakeoverFrameSnapshot | { frame?: TakeoverFrameSnapshot | null } | null;
+      data?: TakeoverFrameSnapshot | { frame?: TakeoverFrameSnapshot | null; copiedText?: string; redacted?: boolean } | null;
+      copiedText?: string;
+      redacted?: boolean;
       ok?: boolean;
     }
   | void;

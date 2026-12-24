@@ -51,6 +51,7 @@
   --ease-out: var(--ease-out);
   --ease-silk: var(--ease-silk);
   --ease-glide: var(--ease-glide);
+  --ease-spring: var(--ease-spring);
   --ease-in-out: var(--ease-in-out);
 
   --shadow-sm: var(--shadow-sm);

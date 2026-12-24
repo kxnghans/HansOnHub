@@ -90,6 +90,7 @@ import {
   type RuntimeHeadlessFallbackHost,
 } from "./runtime/headless-fallback";
 import {
+  runtimeFillPaymentMethod,
   runtimeInsertVaultSecret,
   runtimeListAuthChallenges,
   runtimeRespondAuthChallenge,
@@ -107,6 +108,45 @@ export interface PlaywrightBrowserRuntimeOptions {
   store?: IStateStore;
   pacer?: InteractionPacer;
   paceMinIntervalMs?: number;
+  /** Hard per-operation deadline for serialized profile/client queues so hung popups/CDP calls never wedge the queue. */
+  opQueueTimeoutMs?: number;
+}
+
+const DEFAULT_OP_QUEUE_TIMEOUT_MS = 45_000;
+
+function withBoundedQueueTimeout<T>(operation: () => Promise<T>, timeoutMs: number): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return operation();
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(
+        new HansonError(
+          "UNKNOWN_OUTCOME",
+          "Browser operation timed out waiting for the tab. Reconcile with read_page and read_daemon_logs before retrying.",
+          { reasonCode: "CDP_OPERATION_TIMEOUT" },
+        ),
+      );
+    }, timeoutMs);
+    timer.unref?.();
+    Promise.resolve()
+      .then(operation)
+      .then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        },
+      );
+  });
 }
 
 /**
@@ -129,7 +169,8 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
   private readonly pacer: InteractionPacer;
   private readonly tabs: ClientTabManager;
   private readonly keepAlive: SessionKeepAlive;
-  private readonly takeoverSessions = new TakeoverSessionManager();
+  private readonly takeoverSessions: TakeoverSessionManager;
+  private readonly opQueueTimeoutMs: number;
   private readonly takeoverPages = new Map<string, Page>();
   private readonly borrowedTakeoverPages = new WeakSet<Page>();
   private readonly takeoverTargets = new TakeoverTargets<{ tab: OwnedClientTab; page: Page; url: string }>();
@@ -142,6 +183,19 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     this.homeDir = path.resolve(options.homeDir);
     this.policy = options.policy;
     this.store = options.store;
+    this.opQueueTimeoutMs = options.opQueueTimeoutMs ?? DEFAULT_OP_QUEUE_TIMEOUT_MS;
+    this.takeoverSessions = new TakeoverSessionManager({
+      onSessionExpired: ({ profileId, idleTimeoutMs }) => {
+        this.store?.appendAudit({
+          profileId,
+          action: "takeover.session.expired",
+          decision: "allow",
+          reasonCode: "IDLE_TIMEOUT",
+          origin: this.store?.recovery?.state(profileId).origin ?? null,
+        });
+        void idleTimeoutMs;
+      },
+    });
     this.store?.controls?.subscribe(()=>cancelDownloads(owner=>owner.homeDir===this.homeDir &&
       (!resolveEffectiveFilePolicy({
         store: this.store,
@@ -1396,6 +1450,16 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return runtimeInsertVaultSecret(this.vaultChallengesHost(), clientId, profileId, originInput, secretHandle, options);
   }
 
+  public async fillPaymentMethod(
+    clientId: string,
+    profileId: string,
+    originInput: string,
+    paymentHandle: string,
+    options?: { challengeId?: string; amountHint?: string; merchantHint?: string; dashboardBaseUrl?: string }
+  ) {
+    return runtimeFillPaymentMethod(this.vaultChallengesHost(), clientId, profileId, originInput, paymentHandle, options);
+  }
+
   public async submitAuthOtp(
     clientId: string,
     challengeId: string,
@@ -2319,7 +2383,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           `Profile "${profileId}" is paused for operator sign-in. Resume from the Control Portal or run \`hansonhub profile resume ${profileId}\`.`,
         );
       }
-      return operation();
+      return withBoundedQueueTimeout(operation, this.opQueueTimeoutMs);
     });
     const tail = next.then(() => undefined, () => undefined);
     this.profileWriteQueues.set(profileId, tail);
@@ -2339,7 +2403,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     profileId: string,
     clientId: string,
     operation: () => Promise<T>,
-    options?: { allowPausedHeadedRecovery?: boolean },
+    options?: { allowPausedHeadedRecovery?: boolean; timeoutMs?: number },
   ): Promise<T> {
     const key = `${profileId}:${clientId}`;
     const prior = this.opQueues.get(key) ?? Promise.resolve();
@@ -2357,7 +2421,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
           `Profile "${profileId}" is paused for operator sign-in. Resume from the Control Portal or run \`hansonhub profile resume ${profileId}\`.`,
         );
       }
-      return operation();
+      return withBoundedQueueTimeout(operation, options?.timeoutMs ?? this.opQueueTimeoutMs);
     });
     const tail = next.then(
       () => undefined,

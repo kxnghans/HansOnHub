@@ -13,6 +13,8 @@ import { resolveControls } from "../contracts/controls";
 import {
   extractUnboundVaultKeyName,
   inferVaultFolderLoginSuggestion,
+  inspectVaultHealth,
+  listPaymentMethods,
   listVaultAccounts,
   listVaultAccountsAsync,
   type VaultFolderBindingSuggestion,
@@ -216,6 +218,7 @@ function handleToolError(params: {
       {
         code: err.code,
         ...(err.code === "UNKNOWN_OUTCOME" ? {retry:false,resumeUrl:params.portalUrl} : {}),
+        ...(err.code === "TAB_OWNERSHIP_VIOLATION" && params.portalUrl ? { takeoverUrl: params.portalUrl } : {}),
         ...(detailReasonCode ? { reasonCode: detailReasonCode } : {}),
         message: err.message,
         ...(nextSteps ? { recommended_next_steps: nextSteps } : {}),
@@ -1914,6 +1917,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       } catch (err) {
         return handleToolError({
           err,
+          portalUrl: targetProfile ? observedTakeoverUrl(targetProfile) : undefined,
           store,
           clientId,
           profileId: targetProfile || null,
@@ -2063,6 +2067,28 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
             }
           }
         }
+        const rawVaultHealth = homeDir
+          ? (options.getVaultHealth?.() ?? inspectVaultHealth(homeDir))
+          : [];
+        const disabledVaultIds = new Set(
+          (vaultControls ?? []).filter((entry) => !entry.enabled).map((entry) => entry.id.toLowerCase()),
+        );
+        const providers = rawVaultHealth.map((entry) => ({
+          id: entry.id,
+          installed: entry.installed,
+          state: entry.state,
+          configured: entry.configured,
+          enabled: !disabledVaultIds.has(entry.id.toLowerCase()),
+          ...(typeof entry.mappedCount === "number" ? { mappedCount: entry.mappedCount } : {}),
+          ...(entry.verification ? { verification: entry.verification } : {}),
+        }));
+        const lockedProviderIds = providers
+          .filter((p) => p.enabled && p.installed && p.state === "locked")
+          .map((p) => p.id);
+        const setupProviderIds = providers
+          .filter((p) => p.enabled && p.installed && !p.configured && p.state === "needs_setup")
+          .map((p) => p.id);
+
         const guidance =
           boundLogins.length === 1
             ? `Found 1 origin-bound login (${boundLogins[0]!.account_handle}) for ${origin}. Pass this account_handle to sign_in.`
@@ -2074,7 +2100,11 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
                   ? `Found ${boundSecrets.length} origin-bound secret(s) for ${origin}. Pass a matching secret_handle to insert_secret.`
                   : folderKeys.length > 0
                     ? `No origin-bound login exists for ${origin}. The returned vault_folder keys are shared folder keys (not sign-in bindings). Clarify with the operator before passing a secret_handle to insert_secret (requires explicit confirmation), or bind a login first with hansonhub vault bind.`
-                    : `No vault accounts or folder keys found for ${origin}. Sign in via Take Over or bind a local vault account.`;
+                    : lockedProviderIds.length > 0
+                      ? `No vault accounts returned for ${origin}. Local vault(s) locked (${lockedProviderIds.join(", ")}) — ask the operator to unlock on the host device, or sign in via Take Over.`
+                      : setupProviderIds.length > 0
+                        ? `No vault accounts found for ${origin}. Installed local vault CLI(s) need setup (${setupProviderIds.join(", ")}) via hansonhub vault status / doctor --fix, or sign in via Take Over.`
+                        : `No vault accounts or folder keys found for ${origin}. Sign in via Take Over or bind a local vault account.`;
 
         return jsonTextResult({
           profile: profile.id,
@@ -2084,6 +2114,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
             boundSecretCount: boundSecrets.length,
             folderKeyCount: folderKeys.length,
           },
+          providers,
           accounts,
           ...(suggestedBindings.length > 0 ? { suggestedBindings } : {}),
           guidance,
@@ -2342,6 +2373,160 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           profileId: null,
           action: "mcp.submit_otp",
           origin: null,
+        });
+      }
+    }
+  ));
+
+  // Origin-bound Agent Payments tools (zero custom card vault; ALWAYS require 1-tap operator approval)
+  catalog.set("list_payment_methods", server.registerTool(
+    "list_payment_methods",
+    {
+      title: "List Payment Methods",
+      description:
+        "List non-secret masked payment descriptors (brand, last4, expiry, label) from enabled local payment bridges (Bitwarden Cards, 1Password Cards, Stripe Link). Never returns card numbers or CVVs. Respects agentPayments policy fail-closed.",
+      inputSchema: {
+        profile: SafeIdentifierSchema.optional(),
+        profileId: SafeIdentifierSchema.optional(),
+        origin: z.string().trim().min(1).max(320),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async (args) => {
+      const profileId = (args.profile ?? args.profileId ?? "").trim();
+      try {
+        if (!profileId) {
+          throw new HansonError("VALIDATION_ERROR", "profile is required");
+        }
+        const { profile } = assertProfileVisible(profileId, true);
+        const origin = parseCanonicalOrigin(args.origin);
+        const navDecision = policy.evaluateNavigation(clientId, profile.id, origin);
+        if (!navDecision.allowed) {
+          throw new HansonError("ORIGIN_NOT_ALLOWED", "Origin is not authorized for payment lookup", {
+            origin,
+            reasonCode: navDecision.reasonCode,
+          });
+        }
+        const paymentDecision = policy.evaluateAgentPayments?.(clientId, profile.id, origin);
+        if (paymentDecision?.mode === "block") {
+          store.appendAudit({
+            clientId,
+            profileId: profile.id,
+            action: "mcp.list_payment_methods",
+            origin,
+            decision: "deny",
+            reasonCode: paymentDecision.reasonCode,
+          });
+          return jsonTextResult({ profile: profile.id, origin, methods: [], blocked: true });
+        }
+        const paymentControls = store.controls?.read().controls.payments;
+        const methods = homeDir ? await listPaymentMethods(homeDir, paymentControls) : [];
+
+        // Revalidate policy after async local CLI discovery before returning metadata.
+        assertProfileVisible(profile.id, true);
+        if (
+          !policy.evaluateNavigation(clientId, profile.id, origin).allowed ||
+          policy.evaluateAgentPayments?.(clientId, profile.id, origin)?.mode === "block"
+        ) {
+          throw new HansonError("FORBIDDEN", "Payment descriptor access changed during discovery.");
+        }
+        store.appendAudit({
+          clientId,
+          profileId: profile.id,
+          action: "mcp.list_payment_methods",
+          origin,
+          decision: "allow",
+          reasonCode: "OK",
+        });
+        return jsonTextResult({
+          profile: profile.id,
+          origin,
+          methods,
+          guidance:
+            methods.length > 0
+              ? "Pass the chosen payment_handle to fill_payment_method. Every fill requires explicit 1-tap operator approval in the Control Portal and never clicks Pay."
+              : "No enabled payment cards found on this device. Unlock Bitwarden/1Password locally or complete checkout via Take Over.",
+        });
+      } catch (err) {
+        return handleToolError({
+          err,
+          store,
+          clientId,
+          profileId: profileId || null,
+          action: "mcp.list_payment_methods",
+          origin: safeOriginFromUrl(typeof args.origin === "string" ? args.origin : null),
+        });
+      }
+    }
+  ));
+
+  catalog.set("fill_payment_method", server.registerTool(
+    "fill_payment_method",
+    {
+      title: "Fill Payment Method",
+      description:
+        "Request explicit 1-tap operator approval to blindly fill a local payment card (or hand off to Stripe Link) on an approved HTTPS checkout origin. NEVER returns card numbers or CVVs and NEVER clicks Pay / Place order.",
+      inputSchema: {
+        profile: SafeIdentifierSchema.optional(),
+        profileId: SafeIdentifierSchema.optional(),
+        origin: z.string().trim().min(1).max(320),
+        payment_handle: z.string().trim().min(1).max(128),
+        challenge_id: z.string().trim().min(1).max(128).optional(),
+        amount_hint: z.string().trim().min(1).max(40).optional(),
+        merchant_hint: z.string().trim().min(1).max(80).optional(),
+      },
+    },
+    async (args) => {
+      const profileId = (args.profile ?? args.profileId ?? "").trim();
+      try {
+        if (!profileId) {
+          throw new HansonError("VALIDATION_ERROR", "profile is required");
+        }
+        const { profile } = assertProfileVisible(profileId, false);
+        const origin = parseCanonicalOrigin(args.origin);
+        if (!browser.fillPaymentMethod) {
+          throw new HansonError("INTERNAL_ERROR", "Blind payment fill is unavailable on this runtime");
+        }
+        const effectivePortalBase = cloudEnabled() ? "https://hansonhub.dev/portal" : dashboardBaseUrl;
+        const result = await browser.fillPaymentMethod(
+          clientId,
+          profile.id,
+          origin,
+          args.payment_handle,
+          {
+            challengeId: args.challenge_id,
+            amountHint: args.amount_hint,
+            merchantHint: args.merchant_hint,
+            dashboardBaseUrl: effectivePortalBase,
+          },
+        );
+        const decision: AuditDecision =
+          result.status === "payment_filled"
+            ? "allow"
+            : result.status === "blocked"
+              ? "deny"
+              : "pending_approval";
+        store.appendAudit({
+          clientId,
+          profileId: profile.id,
+          action: "mcp.fill_payment_method",
+          origin,
+          decision,
+          reasonCode: result.status.toUpperCase(),
+        });
+        return jsonTextResult({
+          ...result,
+          takeoverUrl: result.takeover_url,
+        });
+      } catch (err) {
+        return handleToolError({
+          err,
+          portalUrl: portalUrl("takeover", profileId || undefined),
+          store,
+          clientId,
+          profileId: profileId || null,
+          action: "mcp.fill_payment_method",
+          origin: safeOriginFromUrl(typeof args.origin === "string" ? args.origin : null),
         });
       }
     }

@@ -440,7 +440,7 @@ export function buildProfileSiteRows(
       interactMode: optimistic ?? pickGroupInteractMode(effectivePolicies),
       actionRules,
       hasCustomRules,
-      hasMixedModes: distinctModes.size > 1,
+      hasMixedModes: !optimistic && distinctModes.size > 1,
       isWildcard: isWildcardOrigin(origin),
       isExpired,
       expiresAt: soonestExpiry,

@@ -685,13 +685,13 @@ export class DaemonServer implements IDaemonServer {
                 if (!parsed.success) {
                   return { status: 400, ok: false, error: { code: "VALIDATION_ERROR", message: "Invalid remote input event" } };
                 }
-                if (parsed.data.type === "type") {
+                if (parsed.data.type === "type" || parsed.data.type === "paste") {
                   return {
                     status: 400,
                     ok: false,
                     error: {
                       code: "VALIDATION_ERROR",
-                      message: "Plaintext text input is not allowed over hosted Relay; use sealed_input",
+                      message: "Plaintext text/paste input is not allowed over hosted Relay; use sealed_input",
                     },
                   };
                 }
@@ -705,10 +705,22 @@ export class DaemonServer implements IDaemonServer {
                   return expiredResponse(gateResult.expired);
                 }
                 const frameSnap = "frameSnap" in gateResult ? gateResult.frameSnap : null;
+                const copiedText =
+                  frameSnap && typeof frameSnap === "object" && "copiedText" in frameSnap && typeof frameSnap.copiedText === "string"
+                    ? frameSnap.copiedText
+                    : undefined;
+                const redacted =
+                  frameSnap && typeof frameSnap === "object" && "redacted" in frameSnap && frameSnap.redacted === true;
                 return {
                   status: 200,
                   ok: true,
-                  data: { ok: true, profileId, ...(frameSnap ? { frame: frameSnap } : {}) },
+                  data: {
+                    ok: true,
+                    profileId,
+                    ...(frameSnap ? { frame: frameSnap } : {}),
+                    ...(copiedText !== undefined ? { copiedText } : {}),
+                    ...(redacted ? { redacted: true } : {}),
+                  },
                 };
               }
               if (action === "autofill") {
@@ -817,6 +829,7 @@ export class DaemonServer implements IDaemonServer {
       getRelayStatus: () => this.getRelayStatus(),
       vaultSetupEnrollment,
       getVaultHealth: () => this.vaultHealth?.snapshot() ?? [],
+      getPaymentHealth: () => this.vaultHealth?.paymentSnapshot() ?? [],
       getKeepAwakeStatus: () => this.keepAwake.getStatus(),
       getUpdateStatus: () => this.idleUpdater?.getStatus() ?? null,
       lifecycleGate: this.lifecycleGate,

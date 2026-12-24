@@ -47,6 +47,17 @@ export const TakeoverInputEventSchema = z.discriminatedUnion("type", [
     .strict(),
   z
     .object({
+      type: z.literal("paste"),
+      text: z.string().min(1).max(16_384),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("clipboard_read"),
+    })
+    .strict(),
+  z
+    .object({
       type: z.literal("key"),
       key: z.string().min(1).max(64),
       code: z.string().min(1).max(64).optional(),
@@ -65,7 +76,13 @@ export const TakeoverInputEventSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("sealed_input"),
-      ciphertext: z.string().min(1).max(8_192),
+      ciphertext: z.string().min(1).max(90_000),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("switch_page"),
+      pageIndex: z.number().int().min(0).max(31),
     })
     .strict(),
 ]);
@@ -173,6 +190,14 @@ export interface TakeoverStreamOptions {
   viewport?: TakeoverViewportOverride;
 }
 
+export interface TakeoverOpenPageSummary {
+  index: number;
+  origin: string | null;
+  title: string;
+  active: boolean;
+  isPopup: boolean;
+}
+
 export interface TakeoverFrameSnapshot {
   profileId: string;
   mimeType: "image/jpeg";
@@ -193,6 +218,12 @@ export interface TakeoverFrameSnapshot {
   bandwidthProfile?: TakeoverBandwidthProfile;
   barrier?: TakeoverBarrierClassification | null;
   activeInput?: TakeoverActiveInputInfo | null;
+  /** Open tabs/popups in this operator-authenticated profile context when >= 2 pages exist. */
+  openPages?: TakeoverOpenPageSummary[];
+  /** Transient clipboard result returned only on `clipboard_read`; never cached on latestFrame or logged. */
+  copiedText?: string;
+  /** True when `clipboard_read` refused to read a password or secret-tagged field. */
+  redacted?: boolean;
 }
 
 export interface TakeoverUnchangedFrame {
@@ -213,6 +244,10 @@ export interface TakeoverUnchangedFrame {
   bandwidthProfile?: TakeoverBandwidthProfile;
   barrier?: TakeoverBarrierClassification | null;
   activeInput?: TakeoverActiveInputInfo | null;
+  /** Transient clipboard result returned only on `clipboard_read`; never cached on latestFrame or logged. */
+  copiedText?: string;
+  /** True when `clipboard_read` refused to read a password or secret-tagged field. */
+  redacted?: boolean;
 }
 
 export interface TakeoverFrameQueryOptions {
@@ -277,6 +312,8 @@ interface ActiveTakeoverSession {
   overrideWidth: number | null;
   overrideHeight: number | null;
   onClose: () => void;
+  onPopup: (popup: Page) => void;
+  parentPages: Page[];
   listeners: Set<(frame: TakeoverFrameSnapshot) => void>;
 }
 
@@ -305,6 +342,190 @@ function tokensEqual(a: string, b: string): boolean {
   const bufB = Buffer.from(b, "utf8");
   if (bufA.length !== bufB.length) return false;
   return timingSafeEqual(bufA, bufB);
+}
+
+const MAX_CLIPBOARD_CHARS = 16_384;
+// Upper bound for JSON-wrapped `{ type: "paste", text }` inside compact JWE plaintext.
+const MAX_SEALED_JSON_PLAINTEXT_CHARS = 65_536;
+
+interface ClipboardReadOutcome {
+  text: string;
+  redacted: boolean;
+}
+
+/**
+ * Inspect the remote page for non-secret selected text or focused editable input value,
+ * refusing to read password inputs, `[data-hansonhub-secret-field="1"]` elements, or
+ * sensitive payment/credential fields. Never logs or persists text.
+ */
+async function readRemoteClipboardSafe(page: Page): Promise<ClipboardReadOutcome> {
+  if (page.isClosed() || typeof page.evaluate !== "function") {
+    return { text: "", redacted: false };
+  }
+  try {
+    const result = await page.evaluate(async (maxChars: number) => {
+      const SENSITIVE_AUTOCOMPLETE = new Set([
+        "current-password",
+        "new-password",
+        "one-time-code",
+        "cc-number",
+        "cc-csc",
+        "cc-exp",
+        "cc-exp-month",
+        "cc-exp-year",
+      ]);
+      const CROSS_ORIGIN_SECRET_HINT = /(?:stripe|braintree|adyen|elements|payment|password|passcode|card[-_ ]?(?:num|number|exp|expiry|cvc|cvv)|cc[-_ ]?(?:num|csc|cvv|cvc|exp)|\b(?:card|cvv|cvc|pan)\b)/i;
+
+      const isSecretEl = (el: Element | null): boolean => {
+        if (!el) return false;
+        if (el.getAttribute?.("data-hansonhub-secret-field") === "1") return true;
+        if (typeof el.closest === "function" && el.closest('[data-hansonhub-secret-field="1"]')) {
+          return true;
+        }
+        if (el instanceof HTMLInputElement) {
+          if ((el.type || "").toLowerCase() === "password") return true;
+        } else if (typeof (el as { type?: unknown }).type === "string") {
+          const tag = (el.tagName || "").toUpperCase();
+          if (tag === "INPUT" && ((el as unknown as { type: string }).type || "").toLowerCase() === "password") {
+            return true;
+          }
+        }
+        const ac = (el.getAttribute?.("autocomplete") || "").toLowerCase();
+        if (ac) {
+          const tokens = ac.split(/\s+/);
+          for (const token of tokens) {
+            if (SENSITIVE_AUTOCOMPLETE.has(token)) return true;
+          }
+        }
+        return false;
+      };
+
+      const elementContainsSecret = (el: Element | null): boolean => {
+        if (!el) return false;
+        if (isSecretEl(el)) return true;
+        if (typeof el.querySelector === "function") {
+          return Boolean(
+            el.querySelector('input[type="password" i], [data-hansonhub-secret-field="1"]'),
+          );
+        }
+        return false;
+      };
+
+      const nodeIsSecret = (node: Node | null): boolean => {
+        if (!node) return false;
+        if (node.nodeType === 1) {
+          return isSecretEl(node as Element);
+        }
+        return isSecretEl(node.parentElement);
+      };
+
+      const getActiveAcrossSameOriginFrames = (): { doc: Document; win: Window; el: Element | null; blockedIframe: boolean } => {
+        let doc: Document = document;
+        let win: Window = window;
+        let el: Element | null = doc.activeElement;
+        for (let depth = 0; depth < 4 && el && el.tagName === "IFRAME"; depth += 1) {
+          const iframe = el as HTMLIFrameElement;
+          if (isSecretEl(iframe)) {
+            return { doc, win, el: iframe, blockedIframe: true };
+          }
+          let innerDoc: Document | null = null;
+          let innerWin: Window | null = null;
+          try {
+            innerDoc = iframe.contentDocument;
+            innerWin = iframe.contentWindow;
+          } catch {
+            innerDoc = null;
+          }
+          if (!innerDoc || !innerWin) {
+            const hint = [
+              iframe.getAttribute("name") || "",
+              iframe.getAttribute("id") || "",
+              iframe.getAttribute("title") || "",
+              iframe.getAttribute("src") || "",
+            ].join(" ");
+            return { doc, win, el: iframe, blockedIframe: CROSS_ORIGIN_SECRET_HINT.test(hint) };
+          }
+          doc = innerDoc;
+          win = innerWin;
+          el = innerDoc.activeElement;
+        }
+        return { doc, win, el, blockedIframe: false };
+      };
+
+      const { doc, win, el, blockedIframe } = getActiveAcrossSameOriginFrames();
+      if (blockedIframe || isSecretEl(el)) {
+        return { text: "", redacted: true };
+      }
+
+      const sel = typeof win.getSelection === "function" ? win.getSelection() : null;
+      if (sel && sel.rangeCount > 0) {
+        const range = sel.getRangeAt(0);
+        if (nodeIsSecret(sel.anchorNode) || nodeIsSecret(sel.focusNode)) {
+          return { text: "", redacted: true };
+        }
+        const ancestor = range?.commonAncestorContainer ?? null;
+        if (ancestor && ancestor.nodeType === 1 && elementContainsSecret(ancestor as Element) && sel.toString().length > 0) {
+          return { text: "", redacted: true };
+        }
+        if (ancestor && isSecretEl(ancestor.nodeType === 1 ? (ancestor as Element) : ancestor.parentElement)) {
+          return { text: "", redacted: true };
+        }
+        const selected = sel.toString();
+        if (selected.length > 0) {
+          return { text: selected.slice(0, maxChars), redacted: false };
+        }
+      }
+
+      if (el) {
+        const tag = (el.tagName || "").toUpperCase();
+        if (tag === "INPUT" || tag === "TEXTAREA") {
+          const input = el as HTMLInputElement | HTMLTextAreaElement;
+          const val = typeof input.value === "string" ? input.value : "";
+          const start = typeof input.selectionStart === "number" ? input.selectionStart : null;
+          const end = typeof input.selectionEnd === "number" ? input.selectionEnd : null;
+          if (start !== null && end !== null && end > start) {
+            return { text: val.slice(start, end).slice(0, maxChars), redacted: false };
+          }
+          if (val.length > 0) {
+            return { text: val.slice(0, maxChars), redacted: false };
+          }
+        } else if ((el as HTMLElement).isContentEditable) {
+          const editableText = (el as HTMLElement).innerText || el.textContent || "";
+          if (editableText.length > 0) {
+            return { text: editableText.slice(0, maxChars), redacted: false };
+          }
+        }
+      }
+
+      // Only fall back to remote clipboard if no secret element or selection was encountered.
+      const nav = doc.defaultView?.navigator ?? navigator;
+      if (nav?.clipboard && typeof nav.clipboard.readText === "function") {
+        try {
+          const clipText = await nav.clipboard.readText();
+          if (typeof clipText === "string" && clipText.length > 0) {
+            return { text: clipText.slice(0, maxChars), redacted: false };
+          }
+        } catch {
+          // Clipboard read permission denied or unavailable on headless context.
+        }
+      }
+
+      return { text: "", redacted: false };
+    }, MAX_CLIPBOARD_CHARS);
+
+    if (result && typeof result === "object") {
+      const redacted = result.redacted === true;
+      const text = redacted
+        ? ""
+        : typeof result.text === "string"
+          ? result.text.slice(0, MAX_CLIPBOARD_CHARS)
+          : "";
+      return { text, redacted };
+    }
+    return { text: "", redacted: false };
+  } catch {
+    return { text: "", redacted: false };
+  }
 }
 
 function resolveStreamTuning(options?: TakeoverStreamOptions) {
@@ -440,16 +661,28 @@ export async function detectTakeoverBarrier(page: Page): Promise<TakeoverBarrier
  * resilient mobile network-switch reconnection, adaptive bandwidth throttling, E2EE input
  * verification, and remote input forwarding (`click`, `move`, `scroll`, `type`, `key`).
  */
+export interface TakeoverSessionExpiredEvent {
+  profileId: string;
+  lockId: string;
+  idleTimeoutMs: number;
+  reason: "idle_timeout";
+}
+
 export class TakeoverSessionManager {
   private readonly sessions = new Map<string, ActiveTakeoverSession>();
   private readonly expiredProfiles = new Set<string>();
   private readonly defaultScreencastIdlePauseMs: number;
+  private readonly onSessionExpired?: (event: TakeoverSessionExpiredEvent) => void;
 
-  constructor(options?: { screencastIdlePauseMs?: number }) {
+  constructor(options?: {
+    screencastIdlePauseMs?: number;
+    onSessionExpired?: (event: TakeoverSessionExpiredEvent) => void;
+  }) {
     this.defaultScreencastIdlePauseMs = Math.max(
       100,
       Math.round(options?.screencastIdlePauseMs ?? DEFAULT_SCREENCAST_IDLE_PAUSE_MS),
     );
+    this.onSessionExpired = options?.onSessionExpired;
   }
 
   private clearScreencastIdleTimer(session: ActiveTakeoverSession): void {
@@ -528,10 +761,122 @@ export class TakeoverSessionManager {
     }
     if (Date.now() - session.lastActivityAt > session.idleTimeoutMs) {
       this.expiredProfiles.add(profileId);
+      try {
+        this.onSessionExpired?.({
+          profileId,
+          lockId: session.lockId,
+          idleTimeoutMs: session.idleTimeoutMs,
+          reason: "idle_timeout",
+        });
+      } catch {
+        // Isolate observer callback failures from session cleanup.
+      }
       void this.stop(profileId, { preserveExpired: true });
       return true;
     }
     return false;
+  }
+
+  private listContextPages(page: Page): Page[] {
+    try {
+      const ctx = typeof page.context === "function" ? page.context() : null;
+      if (!ctx || typeof ctx.pages !== "function") return [page];
+      return ctx.pages().filter((candidate) => candidate && !candidate.isClosed());
+    } catch {
+      return [page];
+    }
+  }
+
+  private async collectOpenPages(session: ActiveTakeoverSession): Promise<TakeoverOpenPageSummary[] | undefined> {
+    const pages = this.listContextPages(session.page);
+    if (pages.length < 2) return undefined;
+    const summaries: TakeoverOpenPageSummary[] = [];
+    for (let index = 0; index < Math.min(pages.length, 12); index += 1) {
+      const p = pages[index]!;
+      const url = typeof p.url === "function" ? p.url() : "";
+      const title =
+        typeof p.title === "function" ? await p.title().catch(() => "") : "";
+      const isPopup =
+        typeof p.opener === "function" ? Boolean(await p.opener().catch(() => null)) : false;
+      summaries.push({
+        index,
+        origin: safeOrigin(url),
+        title: title.slice(0, 80),
+        active: p === session.page,
+        isPopup,
+      });
+    }
+    return summaries;
+  }
+
+  private async switchSessionPage(session: ActiveTakeoverSession, nextPage: Page): Promise<boolean> {
+    if (
+      this.sessions.get(session.profileId) !== session ||
+      !nextPage ||
+      nextPage.isClosed() ||
+      nextPage === session.page
+    ) {
+      return false;
+    }
+    const prevPage = session.page;
+    const prevCdp = session.cdp;
+    this.clearScreencastIdleTimer(session);
+    prevPage.off?.("close", session.onClose);
+    prevPage.off?.("popup", session.onPopup);
+    try {
+      await prevCdp.send("Page.stopScreencast");
+    } catch {
+      // Ignore already-stopped screencast.
+    }
+    if (session.viewportOverridden) {
+      await prevCdp.send("Emulation.clearDeviceMetricsOverride").catch(() => {});
+      session.viewportOverridden = false;
+    }
+    await prevCdp.detach().catch(() => {});
+
+    const nextCdp = await nextPage.context().newCDPSession(nextPage);
+    session.page = nextPage;
+    session.cdp = nextCdp;
+    session.latestFrame = null;
+    session.frameHash = null;
+    session.screencastPaused = false;
+    session.lastActivityAt = Date.now();
+    session.lastClientAccessAt = Date.now();
+
+    nextPage.once?.("close", session.onClose);
+    nextPage.on?.("popup", session.onPopup);
+    this.attachScreencastListener(session);
+
+    await nextPage.bringToFront?.().catch(() => {});
+    if (session.overrideWidth && session.overrideHeight) {
+      await nextCdp
+        .send("Emulation.setDeviceMetricsOverride", {
+          width: session.overrideWidth,
+          height: session.overrideHeight,
+          deviceScaleFactor: 2,
+          mobile: session.overrideWidth <= 500,
+          screenWidth: session.overrideWidth,
+          screenHeight: session.overrideHeight,
+        })
+        .then(() => {
+          session.viewportOverridden = true;
+        })
+        .catch(() => {});
+    }
+    await nextCdp
+      .send("Page.startScreencast", {
+        format: "jpeg",
+        quality: session.quality,
+        maxWidth: session.maxWidth,
+        maxHeight: session.maxHeight,
+        everyNthFrame: session.everyNthFrame,
+      })
+      .catch(() => {
+        session.screencastPaused = true;
+      });
+    this.scheduleScreencastIdlePause(session);
+    session.lastBarrier = await detectTakeoverBarrier(nextPage);
+    return true;
   }
 
   private lockInfoFor(session: ActiveTakeoverSession): TakeoverLockInfo {
@@ -769,14 +1114,41 @@ export class TakeoverSessionManager {
       viewportOverridden: false,
       overrideWidth: null,
       overrideHeight: null,
+      parentPages: [],
       listeners: new Set(),
       onClose: () => {
-        if (this.sessions.get(profileId) === session) void this.stop(profileId);
+        if (this.sessions.get(profileId) !== session || !session.page.isClosed()) return;
+        // If an active OAuth popup closes, return seamlessly to its parent (or another live page) when still open.
+        while (session.parentPages.length > 0) {
+          const parent = session.parentPages.pop()!;
+          if (parent !== session.page && !parent.isClosed()) {
+            void this.switchSessionPage(session, parent).catch(() => {
+              if (this.sessions.get(profileId) === session) void this.stop(profileId);
+            });
+            return;
+          }
+        }
+        const fallback = this.listContextPages(session.page).find((p) => p !== session.page && !p.isClosed());
+        if (fallback) {
+          void this.switchSessionPage(session, fallback).catch(() => {
+            if (this.sessions.get(profileId) === session) void this.stop(profileId);
+          });
+          return;
+        }
+        void this.stop(profileId);
+      },
+      onPopup: (popup: Page) => {
+        if (this.sessions.get(profileId) !== session || !popup || popup.isClosed()) return;
+        if (!session.page.isClosed()) {
+          session.parentPages.push(session.page);
+        }
+        void this.switchSessionPage(session, popup).catch(() => {});
       },
     };
     this.sessions.set(profileId, session);
 
     page.once("close", session.onClose);
+    page.on?.("popup", session.onPopup);
     this.attachScreencastListener(session);
 
     try {
@@ -835,7 +1207,8 @@ export class TakeoverSessionManager {
     if (this.expireIfIdle(profileId)) {
       throw new HansonError(
         "SESSION_EXPIRED",
-        "Remote takeover session expired. Start takeover again.",
+        "Remote takeover session expired due to inactivity. Start takeover again.",
+        { reasonCode: "TAKEOVER_IDLE_EXPIRED", profileId },
       );
     }
     const session = this.sessions.get(profileId);
@@ -916,7 +1289,8 @@ export class TakeoverSessionManager {
     if (this.expireIfIdle(profileId)) {
       throw new HansonError(
         "SESSION_EXPIRED",
-        "Remote takeover session expired. Start takeover again.",
+        "Remote takeover session expired due to inactivity. Start takeover again.",
+        { reasonCode: "TAKEOVER_IDLE_EXPIRED", profileId },
       );
     }
     const session = this.sessions.get(profileId);
@@ -962,7 +1336,8 @@ export class TakeoverSessionManager {
     if (this.expireIfIdle(profileId)) {
       throw new HansonError(
         "SESSION_EXPIRED",
-        "Remote takeover session expired. Start takeover again.",
+        "Remote takeover session expired due to inactivity. Start takeover again.",
+        { reasonCode: "TAKEOVER_IDLE_EXPIRED", profileId },
       );
     }
     const session = this.sessions.get(profileId);
@@ -1033,7 +1408,8 @@ export class TakeoverSessionManager {
     if (this.expireIfIdle(profileId)) {
       throw new HansonError(
         "SESSION_EXPIRED",
-        "Remote takeover session expired. Start takeover again.",
+        "Remote takeover session expired due to inactivity. Start takeover again.",
+        { reasonCode: "TAKEOVER_IDLE_EXPIRED", profileId },
       );
     }
     const session = this.sessions.get(profileId);
@@ -1124,7 +1500,7 @@ export class TakeoverSessionManager {
       }
     }
 
-    if (plaintext.length === 0 || plaintext.length > 1_024) {
+    if (plaintext.length === 0 || plaintext.length > MAX_SEALED_JSON_PLAINTEXT_CHARS) {
       throw new HansonError(
         "VALIDATION_ERROR",
         "Sealed takeover input payload size is out of bounds.",
@@ -1132,17 +1508,30 @@ export class TakeoverSessionManager {
       );
     }
 
-    // Allow either raw UTF-8 text or a structured JSON event ({ type: "type"|"key", ... }).
+    // Allow either raw UTF-8 text (<= 1024 chars) or a structured JSON event ({ type: "type"|"key"|"paste", ... }).
     if (plaintext.startsWith("{")) {
       try {
         const parsed = JSON.parse(plaintext) as unknown;
         const checked = TakeoverInputEventSchema.safeParse(parsed);
-        if (checked.success && (checked.data.type === "type" || checked.data.type === "key")) {
+        if (
+          checked.success &&
+          (checked.data.type === "type" ||
+            checked.data.type === "key" ||
+            checked.data.type === "paste")
+        ) {
           return this.dispatchInput(profileId, checked.data, options);
         }
       } catch {
         // Fall through to inserting literal text.
       }
+    }
+
+    if (plaintext.length > 1_024) {
+      throw new HansonError(
+        "VALIDATION_ERROR",
+        "Sealed takeover input payload size is out of bounds.",
+        { reasonCode: "E2EE_INPUT_INVALID", profileId },
+      );
     }
 
     return this.dispatchInput(profileId, { type: "type", text: plaintext }, options);
@@ -1162,7 +1551,8 @@ export class TakeoverSessionManager {
     if (this.expireIfIdle(profileId)) {
       throw new HansonError(
         "SESSION_EXPIRED",
-        "Remote takeover session expired. Start takeover again.",
+        "Remote takeover session expired due to inactivity. Start takeover again.",
+        { reasonCode: "TAKEOVER_IDLE_EXPIRED", profileId },
       );
     }
     const session = this.sessions.get(profileId);
@@ -1203,7 +1593,8 @@ export class TakeoverSessionManager {
     if (this.expireIfIdle(profileId)) {
       throw new HansonError(
         "SESSION_EXPIRED",
-        "Remote takeover session expired. Start takeover again.",
+        "Remote takeover session expired due to inactivity. Start takeover again.",
+        { reasonCode: "TAKEOVER_IDLE_EXPIRED", profileId },
       );
     }
     const session = this.sessions.get(profileId);
@@ -1264,6 +1655,41 @@ export class TakeoverSessionManager {
         await cdp.send("Input.insertText", { text: event.text });
         break;
 
+      case "paste":
+        // Uses CDP Input.insertText directly without synthesizing Enter (safe for single-line inputs); never logs or persists pasted text.
+        await cdp.send("Input.insertText", { text: event.text });
+        break;
+
+      case "clipboard_read": {
+        const clip = await readRemoteClipboardSafe(session.page);
+        session.lastActivityAt = Date.now();
+        // Never cache copiedText/redacted on session.latestFrame or persist/log them.
+        const baseSnap =
+          session.latestFrame ??
+          (await this.captureSnapshot(session, session.maxWidth, session.maxHeight).catch(() => null));
+        if (baseSnap) {
+          return {
+            ...baseSnap,
+            copiedText: clip.redacted ? "" : clip.text,
+            ...(clip.redacted ? { redacted: true } : {}),
+          };
+        }
+        return {
+          profileId: session.profileId,
+          mimeType: "image/jpeg",
+          base64: "",
+          width: session.overrideWidth ?? session.maxWidth,
+          height: session.overrideHeight ?? session.maxHeight,
+          url: session.page.url(),
+          origin: safeOrigin(session.page.url()),
+          title: "",
+          timestamp: new Date().toISOString(),
+          hasVaultEntry: session.hasVaultEntry,
+          copiedText: clip.redacted ? "" : clip.text,
+          ...(clip.redacted ? { redacted: true } : {}),
+        };
+      }
+
       case "key":
         await cdp.send("Input.dispatchKeyEvent", {
           type: "keyDown",
@@ -1320,6 +1746,18 @@ export class TakeoverSessionManager {
 
       case "sealed_input":
         return this.dispatchSealedInput(profileId, event.ciphertext, options);
+
+      case "switch_page": {
+        const openPages = this.listContextPages(session.page);
+        const target = openPages[event.pageIndex];
+        if (!target || target.isClosed()) {
+          throw new HansonError("VALIDATION_ERROR", "Selected browser tab or popup is no longer open.");
+        }
+        if (target !== session.page) {
+          await this.switchSessionPage(session, target);
+        }
+        break;
+      }
     }
 
     // Invalidate any pre-input cached frame so subsequent polls never show stale state.
@@ -1406,6 +1844,8 @@ export class TakeoverSessionManager {
     this.sessions.delete(profileId);
     this.clearScreencastIdleTimer(session);
     session.page.off?.("close", session.onClose);
+    session.page.off?.("popup", session.onPopup);
+    session.parentPages.length = 0;
     session.listeners.clear();
     try {
       await session.cdp.send("Page.stopScreencast");
@@ -1502,6 +1942,7 @@ export class TakeoverSessionManager {
       session.frameHash = frameHash;
       session.frameRevision += 1;
     }
+    const openPages = await this.collectOpenPages(session);
     const snapshot: TakeoverFrameSnapshot = {
       profileId: session.profileId,
       mimeType: "image/jpeg",
@@ -1521,6 +1962,7 @@ export class TakeoverSessionManager {
       bandwidthProfile: session.bandwidthProfile,
       barrier: session.lastBarrier,
       activeInput,
+      ...(openPages ? { openPages } : {}),
     };
     session.latestFrame = snapshot;
     return snapshot;

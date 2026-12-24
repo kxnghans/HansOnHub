@@ -51,6 +51,31 @@ function extractFrame(res: TakeoverCallResult): TakeoverFrameSnapshot | null {
   return null;
 }
 
+/** Extract ephemeral clipboard text and redaction flag from a `clipboard_read` takeover response. */
+export function extractClipboardReadResult(res: TakeoverCallResult): { copiedText: string; redacted: boolean } {
+  if (!res || typeof res !== "object") return { copiedText: "", redacted: false };
+  const top = res as Record<string, unknown>;
+  const data = top.data && typeof top.data === "object" ? (top.data as Record<string, unknown>) : null;
+  const frame =
+    top.frame && typeof top.frame === "object"
+      ? (top.frame as Record<string, unknown>)
+      : data?.frame && typeof data.frame === "object"
+        ? (data.frame as Record<string, unknown>)
+        : null;
+  const redacted =
+    top.redacted === true || data?.redacted === true || frame?.redacted === true;
+  if (redacted) return { copiedText: "", redacted: true };
+  const raw =
+    typeof top.copiedText === "string"
+      ? top.copiedText
+      : typeof data?.copiedText === "string"
+        ? data.copiedText
+        : typeof frame?.copiedText === "string"
+          ? frame.copiedText
+          : "";
+  return { copiedText: raw.slice(0, 16_384), redacted: false };
+}
+
 export interface UnchangedFrameMetadata {
   activeInput?: { editable: boolean; inputType?: string } | null;
   url?: string;
@@ -424,6 +449,8 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [statusNote, setStatusNote] = useState("");
+  const [pasteFallbackOpen, setPasteFallbackOpen] = useState(false);
+  const [pasteFallbackText, setPasteFallbackText] = useState("");
   const [destination, setDestination] = useState("");
   const [takeover, setTakeover] = useState(false);
   const [connState, setConnState] = useState<TakeoverConnectionState>("idle");
@@ -450,6 +477,7 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
   const triggerElementRef = useRef<HTMLElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const kbdProxyRef = useRef<HTMLTextAreaElement | null>(null);
+  const pasteFallbackRef = useRef<HTMLInputElement | null>(null);
   const composingRef = useRef(false);
   const cardSwipeRef = useRef<{ startX: number; startY: number; locked: "h" | "v" | null } | null>(null);
   const touchDragRef = useRef<{
@@ -573,6 +601,8 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     setDesktopMode(false);
     setTouchKeyboardOpen(false);
     setRemoteInputType(undefined);
+    setPasteFallbackOpen(false);
+    setPasteFallbackText("");
     setTakeover(false);
     setConnState("idle");
     setFrame(null);
@@ -910,6 +940,8 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     setRemoteRecovery(null);
     setFullscreen(false);
     setTouchKeyboardOpen(false);
+    setPasteFallbackOpen(false);
+    setPasteFallbackText("");
     setOpen(false);
   };
 
@@ -1030,7 +1062,7 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
   const dispatchSingleInput = async (
     event: TakeoverInputEvent,
     sessionSeq: number,
-  ): Promise<{ frame: TakeoverFrameSnapshot | null } | null> => {
+  ): Promise<{ frame: TakeoverFrameSnapshot | null; raw: TakeoverCallResult } | null> => {
     if (!adapter.takeover || takeoverSessionSeqRef.current !== sessionSeq) return null;
     const viewportRev = viewportRevRef.current;
     const reqSeq = frameGateRef.current.next();
@@ -1042,16 +1074,18 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
       if (snap) {
         applyFrameIfFresh(snap, reqSeq, sessionSeq, viewportRev);
       }
-      clearInputRefreshTimer();
-      inputRefreshTimerRef.current = window.setTimeout(() => {
-        if (
-          takeoverSessionSeqRef.current === sessionSeq &&
-          viewportRevRef.current === viewportRev
-        ) {
-          frameKickRef.current?.();
-        }
-      }, 350);
-      return { frame: snap };
+      if (event.type !== "clipboard_read") {
+        clearInputRefreshTimer();
+        inputRefreshTimerRef.current = window.setTimeout(() => {
+          if (
+            takeoverSessionSeqRef.current === sessionSeq &&
+            viewportRevRef.current === viewportRev
+          ) {
+            frameKickRef.current?.();
+          }
+        }, 350);
+      }
+      return { frame: snap, raw: res };
     } catch (err) {
       if (takeoverSessionSeqRef.current !== sessionSeq) return null;
       const code =
@@ -1074,6 +1108,17 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
     }
   };
 
+  const sendInputRaw = (event: TakeoverInputEvent): Promise<TakeoverCallResult> => {
+    if (!p || !adapter.takeover || !takeover) return Promise.resolve(undefined);
+    const sessionSeq = takeoverSessionSeqRef.current;
+    return inputQueueRef.current
+      .enqueue(
+        () => dispatchSingleInput(event, sessionSeq),
+        () => takeoverSessionSeqRef.current === sessionSeq,
+      )
+      .then((res) => (res ? res.raw : undefined));
+  };
+
   const sendInput = (event: TakeoverInputEvent): Promise<TakeoverFrameSnapshot | null> => {
     if (!p || !adapter.takeover || !takeover) return Promise.resolve(null);
     const sessionSeq = takeoverSessionSeqRef.current;
@@ -1083,6 +1128,74 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
         () => takeoverSessionSeqRef.current === sessionSeq,
       )
       .then((res) => (res ? res.frame : null));
+  };
+
+  const submitRemotePaste = async (rawText: string) => {
+    if (!takeover) return;
+    const bounded = rawText.slice(0, 16_384);
+    if (!bounded) {
+      setError("");
+      setStatusNote("Clipboard is empty");
+      return;
+    }
+    setError("");
+    setPasteFallbackOpen(false);
+    setPasteFallbackText("");
+    const result = await sendInputRaw({ type: "paste", text: bounded });
+    if (result !== undefined) {
+      setStatusNote("Pasted");
+    }
+  };
+
+  const handleQuickPaste = async () => {
+    if (!takeover || busy) return;
+    setError("");
+    if (typeof navigator === "undefined" || typeof navigator.clipboard?.readText !== "function") {
+      setPasteFallbackOpen(true);
+      setPasteFallbackText("");
+      window.setTimeout(() => pasteFallbackRef.current?.focus({ preventScroll: true }), 0);
+      return;
+    }
+    try {
+      const text = await navigator.clipboard.readText();
+      if (!text) {
+        setStatusNote("Clipboard is empty");
+        return;
+      }
+      await submitRemotePaste(text);
+    } catch {
+      // Browser permission denied (e.g., mobile Safari): open inline paste fallback in 1 tap.
+      setPasteFallbackOpen(true);
+      setPasteFallbackText("");
+      window.setTimeout(() => pasteFallbackRef.current?.focus({ preventScroll: true }), 0);
+    }
+  };
+
+  const handleQuickCopy = async () => {
+    if (!takeover || busy) return;
+    setError("");
+    const res = await sendInputRaw({ type: "clipboard_read" });
+    if (res === undefined) return;
+    const { copiedText, redacted } = extractClipboardReadResult(res);
+    if (redacted) {
+      setStatusNote("Protected field");
+      return;
+    }
+    if (!copiedText) {
+      setStatusNote("Nothing selected");
+      return;
+    }
+    if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(copiedText);
+        setStatusNote("Copied");
+        return;
+      } catch {
+        setError("Could not write to clipboard.");
+        return;
+      }
+    }
+    setError("Clipboard unavailable.");
   };
 
   const sendInputBatch = (events: readonly TakeoverInputEvent[]): Promise<boolean> => {
@@ -1244,6 +1357,19 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
       e.stopPropagation();
       closeBtnRef.current?.focus({ preventScroll: true });
       return;
+    }
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey) {
+      const lower = e.key.toLowerCase();
+      if (lower === "v") {
+        e.preventDefault();
+        void handleQuickPaste();
+        return;
+      }
+      if (lower === "c") {
+        e.preventDefault();
+        void handleQuickCopy();
+        return;
+      }
     }
     e.preventDefault();
     const modifiers =
@@ -1462,7 +1588,28 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
                   </div>
                 </div>
               ) : (
-                <div
+                <>
+                  {takeover && frame?.openPages && frame.openPages.length > 1 && (
+                    <div className="takeover-page-strip" role="tablist" aria-label="Open tabs and popups">
+                      {frame.openPages.map((pg) => {
+                        const hostLabel = pg.origin ? formatHost(pg.origin) : (pg.title || `Tab ${pg.index + 1}`);
+                        return (
+                          <button
+                            key={pg.index}
+                            type="button"
+                            role="tab"
+                            aria-selected={pg.active}
+                            className={pg.active ? "takeover-page-pill is-active" : "takeover-page-pill"}
+                            disabled={busy}
+                            onClick={() => void sendInput({ type: "switch_page", pageIndex: pg.index })}
+                          >
+                            {pg.isPopup ? `Popup · ${hostLabel}` : hostLabel}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <div
                   ref={stageRef}
                   className={takeover ? "takeover-canvas-stage is-interactive" : "takeover-canvas-stage"}
                   tabIndex={0}
@@ -1546,6 +1693,7 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
                     </div>
                   )}
                 </div>
+                </>
               )}
 
               {/* Minimal floating glass bottom dock */}
@@ -1558,7 +1706,74 @@ export function Recovery({ focus, manual, autoStart, handoffId, profiles, client
                     {error || statusNote}
                   </div>
                 )}
+                {pasteFallbackOpen && takeover && (
+                  <form
+                    className="takeover-paste-fallback"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void submitRemotePaste(pasteFallbackText);
+                    }}
+                  >
+                    <input
+                      ref={pasteFallbackRef}
+                      type="text"
+                      className="takeover-paste-input"
+                      aria-label="Paste text to send to remote browser"
+                      placeholder="Paste here…"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      value={pasteFallbackText}
+                      onChange={(e) => setPasteFallbackText(e.target.value)}
+                      onPaste={(e) => {
+                        const pasted = e.clipboardData?.getData("text");
+                        if (pasted) {
+                          e.preventDefault();
+                          void submitRemotePaste(pasted);
+                        }
+                      }}
+                    />
+                    <button
+                      type="submit"
+                      className="takeover-paste-submit"
+                      disabled={busy || !pasteFallbackText}
+                    >
+                      Send
+                    </button>
+                    <button
+                      type="button"
+                      className="takeover-paste-close"
+                      aria-label="Close paste input"
+                      onClick={() => {
+                        setPasteFallbackOpen(false);
+                        setPasteFallbackText("");
+                      }}
+                    >
+                      <PortalIcon name="close" size={14} />
+                    </button>
+                  </form>
+                )}
                 <div className="takeover-dock-pill">
+                  <button
+                    type="button"
+                    className="takeover-dock-icon-btn"
+                    aria-label="Copy from remote browser"
+                    title="Copy (Ctrl/Cmd+C)"
+                    disabled={busy || !takeover || !canTakeover}
+                    onClick={() => void handleQuickCopy()}
+                  >
+                    <PortalIcon name="copy" size={15} />
+                  </button>
+                  <button
+                    type="button"
+                    className={pasteFallbackOpen ? "takeover-dock-icon-btn is-active" : "takeover-dock-icon-btn"}
+                    aria-label="Paste to remote browser"
+                    title="Paste (Ctrl/Cmd+V)"
+                    disabled={busy || !takeover || !canTakeover}
+                    onClick={() => void handleQuickPaste()}
+                  >
+                    <PortalIcon name="clipboard" size={15} />
+                  </button>
                   <button
                     type="button"
                     className="takeover-dock-secondary"

@@ -31,6 +31,7 @@ const CONTROL_LABEL: Readonly<Record<PolicyControlKey, string>> = {
   agentSecretsSignIn: "Agent secrets & sign-in",
   systemManagement: "System management",
   securityConfig: "Security config",
+  agentPayments: "Payments",
   internalPages: "Internal browser pages",
 };
 

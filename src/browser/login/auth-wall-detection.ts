@@ -101,6 +101,8 @@ export interface DetectedAuthWall {
   hasHeadlessRejection?: boolean;
   /** True when the settled URL/copy is still on a 2FA/verification challenge selector route (e.g. /account/challenge/challenge-selector). */
   hasChallengeRoute?: boolean;
+  /** True when the page is a 2FA method-selection menu ("Choose how you want to sign in") rather than an active push/OTP prompt. */
+  isChallengeSelectionPage?: boolean;
 }
 
 const SENSITIVE_QR_PAYLOAD_PATTERN =
@@ -336,11 +338,17 @@ async function detectAuthWallOnTarget(
         }
       }
 
+      const isChallengeSelectionPage =
+        /\/challenge\/(?:selection|challenge-selector)\b/i.test(document.location.pathname) ||
+        /\b(?:choose how (?:you want )?to sign in|choose a way to sign in|select a verification method|choose how to verify)\b/i.test(
+          bodyText,
+        );
+
       const pushEl = Array.from(document.querySelectorAll(pushSel)).find(isVisible);
       const hasPush =
         Boolean(pushEl) ||
         /\/challenge\/dp\b/i.test(document.location.pathname) ||
-        new RegExp(pushTextSource, "i").test(bodyText);
+        (!isChallengeSelectionPage && new RegExp(pushTextSource, "i").test(bodyText));
       let pushNumber: string | null = null;
       if (hasPush) {
         const attrNum =
@@ -427,7 +435,9 @@ async function detectAuthWallOnTarget(
           bodyText,
         );
 
-      const isOtpWall = (hasOtp && !hasPassword) || (!hasPassword && !hasUsername && hasTwoFactorText);
+      const isOtpWall =
+        (hasOtp && !hasPassword) ||
+        (!isChallengeSelectionPage && !hasPassword && !hasUsername && hasTwoFactorText);
 
       const isExplicitQrChallenge = Boolean(
         qrEl &&
@@ -477,6 +487,7 @@ async function detectAuthWallOnTarget(
         availableAuthOptions,
         hasHeadlessRejection,
         hasChallengeRoute,
+        isChallengeSelectionPage,
       };
     },
     {

@@ -41,17 +41,17 @@ export function authReadSteps(
     ? needsHeadedIdp
       ? "This IdP often blocks headless sign-in: switch to visible mode with restart_profile(mode: 'headed') if sole holder, then check list_vault_accounts and call sign_in."
       : hint.hasBoundLogin
-        ? "Check this origin with list_vault_accounts, then use sign_in for the approved login."
+        ? "Check this origin with list_vault_accounts, then use sign_in for the approved login; advance non-secret steps (known email + Next, 'Try another way', or picking 'Tap Yes' / Authenticator on a 2FA chooser) without stalling."
         : isHeadlessHostileIdp
-          ? "Check list_vault_accounts on this IdP origin and call sign_in with an approved login (or bind one via hansonhub vault bind)."
-          : "Check list_vault_accounts on this origin (or click a federated SSO button like Continue with Google first to land on the IdP origin, then call list_vault_accounts and sign_in there)."
+          ? "Check list_vault_accounts on this IdP origin and call sign_in with an approved login (or enter the operator's known non-secret email + click Next, click 'Try another way' on passkeys, or pick 'Tap Yes' / Authenticator on a 2FA chooser to trigger a Portal card)."
+          : "Check list_vault_accounts on this origin (or click a federated SSO button like Continue with Google, enter a known non-secret email + Next, and call list_vault_accounts + sign_in on the IdP)."
     : null;
 
   return [
     ...(firstStep ? [firstStep] : []),
     canSubmitOtp
-      ? "For an active OTP challenge use the operator's Portal card or submit_otp with an authorized encrypted response; use the Portal for in-page QR or push."
-      : "If an in-page challenge appears, let the operator respond through the Portal.",
+      ? "Advance 2FA method pickers (e.g. 'Tap Yes on your phone or tablet' or Authenticator) first; once an active OTP/QR/push card appears, let the operator respond in Portal (or submit_otp with an authorized encrypted response)."
+      : "Advance 2FA method pickers (e.g. 'Tap Yes on your phone or tablet' or Authenticator) first; once an active in-page challenge appears, let the operator respond through the Portal.",
     ...(canTakeOver ? ["Use takeoverUrl last if the operator needs to complete sign-in."] : []),
   ];
 }
@@ -120,8 +120,8 @@ export function authOutcomeGuidance(
       available_auth_options: options,
       recommended_next_steps: hasPasswordPath
         ? [
-            "Agents cannot complete OS/device passkeys directly. Use read_page and interact to choose 'Try another way' -> 'Use password', then call sign_in so the bound vault password and any 2FA flow run automatically.",
-            "If no password option is available or the operator prefers another method, ask them to choose or finish via takeover_url; never request codes in chat.",
+            "Agents cannot complete OS/device passkeys directly. Use read_page and interact to click 'Try another way' -> 'Use password' (or choose a remote 2FA method like 'Tap Yes on your phone or tablet' / Authenticator), then call sign_in so the bound vault password and active 2FA flow run automatically.",
+            "If no password or remote 2FA option is available or the operator prefers another method, ask them to choose or finish via takeover_url; never request codes in chat.",
             takeover,
           ]
         : [

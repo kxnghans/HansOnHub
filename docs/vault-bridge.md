@@ -12,7 +12,7 @@ Built-in presets execute locally with `shell: false`, isolated environment varia
 
 - **Infisical (`infisical`):** Uses your active local `infisical login` (Google/SSO/OAuth) session. Add `infisicalScope` (`projectId`, `environment`, `folder`) to discover non-secret key names in one scoped folder and verify session health automatically (`infisical profile list --silent`).
 - **1Password (`op`):** Local CLI with password (`op read`) and TOTP (`op item get --otp`) support.
-- **Bitwarden (`bw`):** Local CLI with password (`bw get password`), TOTP (`bw get totp`), and categorical `bw status` health verification.
+- **Bitwarden (`bw`):** Local CLI with OS Keychain `BW_SESSION` custody, exact-origin login discovery (`bw list items --url <origin> --nointeraction`, UUID-backed), password (`bw get password`), TOTP (`bw get totp`, requires Bitwarden Premium), Type 3 card discovery for blind payment fills (works on Bitwarden Free), and categorical `bw status` health verification.
 - **KeePassXC (`keepassxc-cli`):** Local `.kdbx` database with optional key file and TOTP support.
 
 During interactive `npx @hansonhub/cli init`, discovery checks for the four supported provider executables without running them. Select a detected vault or choose Infisical Direct API even if no CLI is installed. The wizard opens the selected provider in the local Control Portal; it scaffolds only the selected CLI, never changes bindings or marks it authenticated. KeePassXC additionally needs an operator-configured local database (and key file, if used). Finish provider sign-in or setup locally, then explicitly verify and bind the site. Press Enter to skip. `--auto`, `--json`, CI, and non-interactive terminals do not prompt; init alone does not actively verify credentials. If the portal did not open, sign into it locally and use the vault setup link.
@@ -25,11 +25,11 @@ hansonhub vault connect infisical --project-id <uuid> --env dev --folder /browse
 hansonhub vault bind --profile default --origin https://example.com --key SITE_PASSWORD --kind login --username you@example.com
 ```
 
-You can also configure Infisical CLI scope, Direct API credentials, and site login/secret bindings directly in the local Control Portal under **Account & Devices -> Password Vaults -> Infisical**.
+You can also configure Infisical CLI scope, Direct API credentials, site login/secret bindings, and local payment card bridge access directly in the local Control Portal under **Account & Devices -> Vaults**.
 
 ### 2. Direct Local-Daemon HTTPS API (`kind: "infisical-api"`)
 
-Configure in the local Control Portal under **Account & Devices -> Password Vaults -> Infisical -> Configure Direct API** (`POST /api/vaults/infisical-api`). Credentials (`infisicalApiToken` or `infisicalClientId` + `infisicalClientSecret`) are stored exclusively in the native OS credential store (Windows DPAPI, macOS Keychain, Linux `secret-tool`) and never written to `credential-providers.json`, Relay metadata, or cloud sync.
+Configure in the local Control Portal under **Account & Devices -> Vaults -> Infisical -> Configure Direct API** (`POST /api/vaults/infisical-api`). Credentials (`infisicalApiToken` or `infisicalClientId` + `infisicalClientSecret`) are stored exclusively in the native OS credential store (Windows DPAPI, macOS Keychain, Linux `secret-tool`) and never written to `credential-providers.json`, Relay metadata, or cloud sync.
 
 ### 3. Custom Local CLI Bridge (`kind: "cli"` with `listArgs` and `healthArgs`)
 
@@ -65,7 +65,7 @@ Contract rules enforced by the daemon:
 Infisical Direct API credentials are saved only in the target daemon's native OS credential store and never fall back to a plaintext file (use the local CLI on systems without a native keychain).
 
 For remote enrollment from another device:
-1. Open the local Guest Console on the paired device under **Account & Devices -> Password Vaults -> Set up from another device**, choose **Connect Infisical** or **Bind a site**, and generate a five-minute single-use code.
+1. Open the local Guest Console on the paired device under **Account & Devices -> Vaults -> Set up from another device**, choose **Connect Infisical** or **Bind a site**, and generate a five-minute single-use code.
 2. Transfer that code directly to your signed-in HansOnHub Portal (never paste it into agent chat). The browser encrypts the payload with JWE (`RSA-OAEP-256` + `A256GCM`) to the device key from that code so Relay and Supabase never receive plaintext.
 3. Enrollment is purpose-bound, consumed before any write, limited to the default Infisical HTTPS origin (configure custom endpoints locally), and discarded on daemon restart. This does not protect against a compromised browser, extension, or leaked one-time code; use the local Guest Console when full device-local custody is required.
 
@@ -108,6 +108,14 @@ Use `providerOrder` or per-binding `providers: ["infisical", "local-mcp-vault"]`
 - **Exact-origin bindings (`logins` and `secrets`):** Bound to one `(profile, origin)` pair (plus trusted first-party Google IdP reuse where configured).
 - **Scoped folder keys (`vault_folder`):** Flat keys listed from `infisicalScope` are never treated as implicit sign-in accounts and always require 1-tap operator destination confirmation before `insert_secret` fills a field.
 - **Blind injection and redaction:** Filled fields are tagged with `data-hansonhub-secret-field="1"` so `read_page` and `screenshot` redact them until cleared, and raw secret values never enter audit rows, diagnostics, or MCP responses.
+
+## Blind Payment Bridges
+
+HansOnHub does not store credit card numbers or CVVs. Payment providers are managed inside the unified **Account & Devices -> Vaults** section alongside password and secret vaults (each provider displays capability icons for passwords, secrets, and payments):
+
+- **Policy (`agentPayments`):** Inherited across `Global -> Device -> Profile -> Site / Client` with deny-wins conflict resolution (`block` beats `ask`). Restricted to `"block" | "ask"` (default `"ask"`, never `"allow"`).
+- **MCP tools:** `list_payment_methods` returns strictly masked descriptors (`handle`, `provider`, `label`, `brand`, `last4`, `expMonth`, `expYear`, optional `cardholderName`; never PANs, CVVs, or Bitwarden item UUIDs). `fill_payment_method` always issues a single-use `payment_fill` Portal approval card showing merchant origin, masked card, expiry, and optional amount/merchant hints before reading the card locally, filling checkout inputs (including Stripe Elements / Braintree / Adyen iframes), tagging inputs and payment iframe hosts with `data-hansonhub-secret-field="1"`, wiping the ephemeral card payload in `finally`, and leaving final Pay / Place order confirmation to the operator.
+- **Built-in bridges:** Bitwarden Type 3 cards (`bw list items` / `bw get item` on Bitwarden Free), 1Password Credit Card detection (`op item list`), and Stripe Link browser wallet handoff (`pm_stripe_link`).
 
 
 ## Chrome Password Manager boundary

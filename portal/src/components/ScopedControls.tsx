@@ -13,7 +13,7 @@ import type { KeepAwakeMode, RunInBackgroundMode } from "../../../src/contracts/
 import { resolveControls } from "../../../src/contracts/resolve-controls";
 import { ControlImpact } from "./ControlImpact";
 import { agentActionsPreset, writeAgentActions, type AgentActionsPreset } from "../utils/agent-actions";
-import { sanitizeControlsForDaemon, supportsExtendedControls } from "../utils/controls-compat";
+import { sanitizeControlsForDaemon, supportsExtendedControls, supportsStagingAllowanceControls } from "../utils/controls-compat";
 import { jsonEqual } from "../utils/snapshot-diff";
 
 const SLIDE_BEFORE_MODAL_MS = 220;
@@ -140,17 +140,7 @@ export function ScopedControls({
             node: {},
             advanced: [],
             grants: [],
-            profiles: Object.fromEntries(
-              profiles
-                .filter((p) => p.nodeId === nodeKey)
-                .map((p) => [
-                  p.id,
-                  {
-                    autoLaunch: !!p.autoLaunch,
-                    files: !!p.stagingEnabled,
-                  },
-                ])
-            ),
+            profiles: {},
           },
         };
         return [nodeKey, state ?? initial] as const;
@@ -206,37 +196,81 @@ export function ScopedControls({
     submitAndDelete: effective.submitAndDelete,
   };
 
-  const hubStates = scope === "hub" ? Object.values(draft ?? states) : [];
-  const hubPermDrift =
-    scope === "hub" &&
-    hubStates.length > 1 &&
-    new Set(
-      hubStates.map((s) => {
-        const eff = resolveControls({ ...s.controls, node: {}, profiles: {} });
-        return derivePreset(
-          {
-            strictMode: eff.strictMode,
-            read: eff.read,
-            write: eff.write,
-            files: eff.files,
-            submitAndDelete: eff.submitAndDelete,
-          },
-          false,
-        );
-      }),
-    ).size > 1;
+  const hubEntries =
+    scope === "hub"
+      ? Object.entries(draft ?? states).map(([nodeKey, s]) => ({
+          nodeKey,
+          extended: local || supportsExtendedControls(nodes.find((n) => n.id === nodeKey)?.daemonVersion),
+          paymentsSupported: local || supportsStagingAllowanceControls(nodes.find((n) => n.id === nodeKey)?.daemonVersion),
+          resolved: resolveControls({ ...s.controls, node: {}, profiles: {} }),
+        }))
+      : [];
+  const hubDriftFor = <T,>(
+    pick: (r: ReturnType<typeof resolveControls>) => T,
+    options?: { extendedOnly?: boolean; paymentsOnly?: boolean },
+  ): boolean => {
+    if (scope !== "hub") return false;
+    const pool = options?.paymentsOnly
+      ? hubEntries.filter((e) => e.paymentsSupported)
+      : options?.extendedOnly
+        ? hubEntries.filter((e) => e.extended)
+        : hubEntries;
+    return pool.length > 1 && new Set(pool.map((e) => pick(e.resolved))).size > 1;
+  };
+
+  const hubPermDrift = hubDriftFor((eff) =>
+    derivePreset(
+      {
+        strictMode: eff.strictMode,
+        read: eff.read,
+        write: eff.write,
+        files: eff.files,
+        submitAndDelete: eff.submitAndDelete,
+      },
+      false,
+    ),
+  );
   const hubAgentDrift =
     scope === "hub" &&
-    hubStates.length > 1 &&
+    hubEntries.length > 1 &&
     new Set(
-      hubStates.map((s) => agentActionsPreset(resolveControls({ ...s.controls, node: {}, profiles: {} }))),
+      hubEntries.map(({ extended, resolved: eff }) =>
+        extended
+          ? agentActionsPreset(eff)
+          : !eff.allowAgentsToAddSites && eff.agentSecretsSignIn === "block"
+            ? "block"
+            : eff.allowAgentsToAddSites && eff.agentSecretsSignIn === "ask"
+              ? "ask"
+              : eff.allowAgentsToAddSites && eff.agentSecretsSignIn === "allow"
+                ? "allow"
+                : "custom",
+      ),
     ).size > 1;
+  const hubAddSitesDrift = hubDriftFor((eff) => eff.allowAgentsToAddSites);
+  const hubSecretsDrift = hubDriftFor((eff) => eff.agentSecretsSignIn);
+  const hubSysMgmtDrift = hubDriftFor((eff) => eff.systemManagement, { extendedOnly: true });
+  const hubSecConfigDrift = hubDriftFor((eff) => eff.securityConfig, { extendedOnly: true });
+  const hubPaymentsDrift = hubDriftFor((eff) => eff.agentPayments, { paymentsOnly: true });
+  const hubAutoLaunchDrift = hubDriftFor((eff) => eff.autoLaunchBrowser);
+  const hubRunInBgDrift = hubDriftFor((eff) => eff.runInBackground);
+  const hubKeepAwakeDrift = hubDriftFor((eff) => eff.keepAwake);
+  const hubAutoUpdateDrift = hubDriftFor((eff) => eff.autoUpdate, { extendedOnly: true });
+
+  // When node 0 is an older <= beta.15 daemon, prefer an extended-capable node as Global baseline
+  // so stripped post-beta.15 controls (systemManagement/securityConfig/autoUpdate) don't stick on Custom.
+  const primaryHubExtended =
+    scope === "hub"
+      ? hubEntries.find((e) => e.extended)?.resolved ?? effective
+      : effective;
+  const displayedAgentEffective = scope === "hub" ? primaryHubExtended : effective;
 
   const activePreset = hubPermDrift
     ? "custom"
     : derivePreset(currentPermissions, customActiveScope === scopeExtKey);
   const activeAgentPreset =
-    hubAgentDrift || agentCustomScope === scopeExtKey ? "custom" : agentActionsPreset(effective);
+    hubAgentDrift || agentCustomScope === scopeExtKey
+      ? "custom"
+      : agentActionsPreset(displayedAgentEffective);
 
   const clearDraftModal = () => {
     if (impactTimerRef.current !== null) {
@@ -291,6 +325,12 @@ export function ScopedControls({
         ? c.node
         : c.hub;
 
+  const cleanupEmptyProfileLayer = (c: ControlState["controls"]) => {
+    if (scope === "profile" && profile && c.profiles[profile.id] && Object.keys(c.profiles[profile.id]!).length === 0) {
+      delete c.profiles[profile.id];
+    }
+  };
+
   const applyPermissionPreset = (preset: PermissionsPreset) => {
     if (preset === "custom") {
       setDetailsOpen(true);
@@ -299,32 +339,55 @@ export function ScopedControls({
     }
 
     const bundle = PRESET_BUNDLES[preset];
-    setCustomActiveScope(null);
+    // If user only clicked Custom to peek at Details without changing anything (and no cross-node drift), exit Custom cleanly.
+    if (!hubPermDrift && matchesBundle(currentPermissions, bundle)) {
+      setCustomActiveScope(null);
+      return;
+    }
+
     change((c) => {
       const before = atScope(c);
       const target = getLayer(c);
+      const parent =
+        scope === "profile"
+          ? resolveControls({ ...c, profiles: {} })
+          : resolveControls({ ...c, node: {}, profiles: {} });
       delete target.stagingEnabled;
       delete target.filesAndStaging;
       delete target.destructive;
       delete target.submitAndDestructive;
-      target.strictMode = bundle.strictMode;
-      target.read = bundle.read;
-      target.write = bundle.write;
-      target.files = bundle.files;
-      target.submitAndDelete = bundle.submitAndDelete;
-      // Do not set the legacy combined preset: it would change agent-action
-      // defaults at this layer. Keep its effective agent values if materializing it.
+      // Do not keep the legacy combined preset: it would alter agent-action defaults at this layer.
       if (target.permissionsPreset && target.permissionsPreset !== "custom") {
         writeAgentActions(target, before);
       }
       delete target.permissionsPreset;
+
+      const permKeys: readonly PermissionBooleanKey[] = [
+        "strictMode",
+        "read",
+        "write",
+        "files",
+        "submitAndDelete",
+      ];
+      for (const k of permKeys) {
+        if (scope !== "hub" && bundle[k] === parent[k]) {
+          delete target[k];
+        } else {
+          target[k] = bundle[k];
+        }
+      }
+      cleanupEmptyProfileLayer(c);
     }, scope === "hub");
   };
 
   const setPermissionBoolFlag = (field: PermissionBooleanKey, nextValue: boolean) => {
-    setCustomActiveScope(null);
     change((c) => {
+      const before = atScope(c);
       const target = getLayer(c);
+      const parent =
+        scope === "profile"
+          ? resolveControls({ ...c, profiles: {} })
+          : resolveControls({ ...c, node: {}, profiles: {} });
       if (field === "files") {
         delete target.stagingEnabled;
         delete target.filesAndStaging;
@@ -333,12 +396,30 @@ export function ScopedControls({
         delete target.destructive;
         delete target.submitAndDestructive;
       }
-      if (scope !== "hub" && nextValue === parentEffective[field] &&
-          (!target.permissionsPreset || target.permissionsPreset === "custom")) {
+      // Materialize legacy combined preset before mutating an individual flag so sibling flags stay intact.
+      if (target.permissionsPreset && target.permissionsPreset !== "custom") {
+        writeAgentActions(target, before);
+        const permKeys: readonly PermissionBooleanKey[] = [
+          "strictMode",
+          "read",
+          "write",
+          "files",
+          "submitAndDelete",
+        ];
+        for (const k of permKeys) {
+          if (k !== field) {
+            if (scope !== "hub" && before[k] === parent[k]) delete target[k];
+            else target[k] = before[k];
+          }
+        }
+        delete target.permissionsPreset;
+      }
+      if (scope !== "hub" && nextValue === parent[field]) {
         delete target[field];
       } else {
         target[field] = nextValue;
       }
+      cleanupEmptyProfileLayer(c);
     }, scope === "hub");
   };
 
@@ -348,32 +429,62 @@ export function ScopedControls({
       setAgentCustomScope(scopeExtKey);
       return;
     }
-    setAgentCustomScope(null);
-    change((c) => writeAgentActions(getLayer(c), preset), scope === "hub");
+    if (!hubAgentDrift && agentActionsPreset(displayedAgentEffective) === preset) {
+      setAgentCustomScope(null);
+      return;
+    }
+    change((c) => {
+      const target = getLayer(c);
+      const parent =
+        scope === "profile"
+          ? resolveControls({ ...c, profiles: {} })
+          : resolveControls({ ...c, node: {}, profiles: {} });
+      writeAgentActions(target, preset);
+      if (scope !== "hub") {
+        delete target.agentActionsPreset;
+        if (target.allowAgentsToAddSites === parent.allowAgentsToAddSites) delete target.allowAgentsToAddSites;
+        if (target.agentSecretsSignIn === parent.agentSecretsSignIn) delete target.agentSecretsSignIn;
+        if (target.systemManagement === parent.systemManagement) delete target.systemManagement;
+        if (target.securityConfig === parent.securityConfig) delete target.securityConfig;
+      }
+      cleanupEmptyProfileLayer(c);
+    }, scope === "hub");
   };
 
   const setAgentAction = <
-    K extends "allowAgentsToAddSites" | "agentSecretsSignIn" | "systemManagement" | "securityConfig",
+    K extends "allowAgentsToAddSites" | "agentSecretsSignIn" | "systemManagement" | "securityConfig" | "agentPayments",
   >(
     field: K,
-    value: K extends "allowAgentsToAddSites" ? boolean : TriStatePermission,
+    value: K extends "allowAgentsToAddSites" ? boolean : K extends "agentPayments" ? "block" | "ask" : TriStatePermission,
   ) => {
-    setAgentCustomScope(scopeExtKey);
     change((c) => {
+      const before = atScope(c);
       const target = getLayer(c);
-      delete target.agentActionsPreset;
-      if (scope !== "hub" && value === parentEffective[field] &&
-          (!target.permissionsPreset || target.permissionsPreset === "custom")) {
+      const parent =
+        scope === "profile"
+          ? resolveControls({ ...c, profiles: {} })
+          : resolveControls({ ...c, node: {}, profiles: {} });
+      if (field !== "agentPayments") {
+        if (target.agentActionsPreset && target.agentActionsPreset !== "custom") {
+          writeAgentActions(target, before);
+        }
+        delete target.agentActionsPreset;
+      }
+      if (scope !== "hub" && value === parent[field] &&
+          (field === "agentPayments" || !target.permissionsPreset || target.permissionsPreset === "custom")) {
         delete target[field];
       } else if (field === "allowAgentsToAddSites" && typeof value === "boolean") {
         target.allowAgentsToAddSites = value;
       } else if (field === "agentSecretsSignIn" && typeof value === "string") {
-        target.agentSecretsSignIn = value;
+        target.agentSecretsSignIn = value as TriStatePermission;
       } else if (field === "systemManagement" && typeof value === "string") {
-        target.systemManagement = value;
+        target.systemManagement = value as TriStatePermission;
       } else if (field === "securityConfig" && typeof value === "string") {
-        target.securityConfig = value;
+        target.securityConfig = value as TriStatePermission;
+      } else if (field === "agentPayments" && (value === "block" || value === "ask")) {
+        target.agentPayments = value;
       }
+      cleanupEmptyProfileLayer(c);
     }, scope === "hub");
   };
 
@@ -642,7 +753,7 @@ export function ScopedControls({
                 size="sm"
                 equalWidth
                 disabled={isProfileLocked}
-                value={effective.allowAgentsToAddSites ? "on" : "off"}
+                value={hubAddSitesDrift ? null : effective.allowAgentsToAddSites ? "on" : "off"}
                 onChange={(value) => setAgentAction("allowAgentsToAddSites", value === "on")}
                 options={[
                   { value: "off", label: "Off", tone: "deny" },
@@ -660,7 +771,7 @@ export function ScopedControls({
                 size="sm"
                 equalWidth
                 disabled={isProfileLocked}
-                value={agentSecretsSignIn}
+                value={hubSecretsDrift ? null : agentSecretsSignIn}
                 onChange={(value) => setAgentAction("agentSecretsSignIn", value)}
                 options={[
                   { value: "block", label: "Block", tone: "deny" },
@@ -679,7 +790,7 @@ export function ScopedControls({
                 size="sm"
                 equalWidth
                 disabled={isProfileLocked}
-                value={effective.systemManagement}
+                value={hubSysMgmtDrift ? null : displayedAgentEffective.systemManagement}
                 onChange={(value) => setAgentAction("systemManagement", value)}
                 options={[
                   { value: "block", label: "Block", tone: "deny" },
@@ -698,12 +809,35 @@ export function ScopedControls({
                 size="sm"
                 equalWidth
                 disabled={isProfileLocked}
-                value={effective.securityConfig === "allow" ? "ask" : effective.securityConfig}
+                value={hubSecConfigDrift ? null : displayedAgentEffective.securityConfig === "allow" ? "ask" : displayedAgentEffective.securityConfig}
                 onChange={(value) => setAgentAction("securityConfig", value)}
                 options={[
                   { value: "block", label: "Block", tone: "deny" },
                   { value: "ask", label: "Ask", tone: "approve" },
                   { value: "allow", label: "Allow", tone: "allow", disabled: true, title: "Security changes always require operator review" },
+                ]}
+              />
+            </div>
+            <div className="hub-runtime-row">
+              <strong className="hub-toggle-label">Payments</strong>
+              <SegmentedControl
+                className="compact-seg"
+                ariaLabel="Payments"
+                role="radiogroup"
+                display="text-only"
+                size="sm"
+                equalWidth
+                disabled={isProfileLocked}
+                value={hubPaymentsDrift ? null : displayedAgentEffective.agentPayments}
+                onChange={(value) => {
+                  if (value === "block" || value === "ask") {
+                    setAgentAction("agentPayments", value);
+                  }
+                }}
+                options={[
+                  { value: "block", label: "Block", tone: "deny" },
+                  { value: "ask", label: "Ask", tone: "approve" },
+                  { value: "allow", label: "Allow", tone: "allow", disabled: true, title: "Payments always require operator approval" },
                 ]}
               />
             </div>
@@ -731,7 +865,7 @@ export function ScopedControls({
             size="sm"
             equalWidth
             disabled={isProfileLocked}
-            value={autoLaunchMode}
+            value={hubAutoLaunchDrift ? null : autoLaunchMode}
             onChange={setAutoLaunchMode}
             options={[
               { value: "block", label: "Block", tone: "deny" },
@@ -753,7 +887,7 @@ export function ScopedControls({
             size="sm"
             equalWidth
             disabled={isProfileLocked}
-            value={effective.runInBackground}
+            value={hubRunInBgDrift ? null : effective.runInBackground}
             onChange={setRunInBackground}
             options={[
               { value: "off", label: "Off", tone: "deny" },
@@ -777,7 +911,7 @@ export function ScopedControls({
                 size="sm"
                 equalWidth
                 disabled={busy}
-                value={effective.keepAwake}
+                value={hubKeepAwakeDrift ? null : effective.keepAwake}
                 onChange={setKeepAwake}
                 options={[
                   { value: "off", label: "Off", tone: "deny" },
@@ -798,7 +932,7 @@ export function ScopedControls({
                 size="sm"
                 equalWidth
                 disabled={busy}
-                value={effective.autoUpdate ? "on" : "off"}
+                value={hubAutoUpdateDrift ? null : displayedAgentEffective.autoUpdate ? "on" : "off"}
                 onChange={(value) => setAutoUpdate(value === "on")}
                 options={[
                   { value: "off", label: "Off", tone: "deny" },
@@ -833,17 +967,46 @@ export function ScopedControls({
             void run(async () => {
               if (!adapter.saveControls) return;
               try {
-                for (const [machine, state] of Object.entries(next)) {
-                  const targetNode = nodes.find((n) => n.id === machine);
-                  const compatibleState = local || supportsExtendedControls(targetNode?.daemonVersion)
-                    ? state
-                    : {
-                        ...state,
-                        controls: sanitizeControlsForDaemon(state.controls, targetNode?.daemonVersion),
-                      };
-                  await adapter.saveControls(machine, compatibleState);
+                const entries = Object.entries(next);
+                const results = await Promise.allSettled(
+                  entries.map(async ([machine, state]) => {
+                    const targetNode = nodes.find((n) => n.id === machine);
+                    const compatibleState = local || supportsExtendedControls(targetNode?.daemonVersion)
+                      ? state
+                      : {
+                          ...state,
+                          controls: sanitizeControlsForDaemon(state.controls, targetNode?.daemonVersion),
+                        };
+                    const res = await adapter.saveControls!(machine, compatibleState);
+                    const nextRevision =
+                      typeof res === "number" && Number.isFinite(res)
+                        ? res
+                        : res && typeof res === "object" && "revision" in res && typeof (res as { revision?: unknown }).revision === "number"
+                          ? (res as { revision: number }).revision
+                          : state.revision + 1;
+                    return [machine, { ...compatibleState, revision: nextRevision }] as const;
+                  })
+                );
+                const updated: Record<string, ControlState> = { ...states };
+                let failedCount = 0;
+                let firstError: unknown;
+                for (const result of results) {
+                  if (result.status === "fulfilled") {
+                    const [machine, savedState] = result.value;
+                    updated[machine] = savedState;
+                  } else {
+                    failedCount += 1;
+                    firstError ??= result.reason;
+                  }
                 }
-                setStates(next);
+                setStates(updated);
+                setCustomActiveScope(null);
+                setAgentCustomScope(null);
+                if (failedCount > 0) {
+                  throw firstError instanceof Error
+                    ? firstError
+                    : new Error("Some devices could not save controls. Please refresh and try again.");
+                }
                 setMessage(local ? "Applied" : "");
               } finally {
                 clearDraftModal();

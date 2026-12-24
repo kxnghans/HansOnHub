@@ -8,17 +8,21 @@ import {
   applyInfisicalScopeToSource,
   buildVaultSubprocessEnv,
   config,
+  detectPresetForSource,
   isInfisicalProvider,
   SAFE_VAULT_KEY_NAME,
   type CredentialProvider,
   type infisicalScopeSchema,
+  type RuntimeCredentialProvider,
 } from "./schemas-and-presets";
 import { listScopedInfisicalApiKeys } from "./readers";
 import {
   computeBindingFingerprint,
   computeStableHandle,
   GOOGLE_IDP_ORIGIN,
+  listResolvedVaultBindings,
   listVaultAccounts,
+  resolveIdpOriginsForOrigin,
   resolveVaultBindingByHandle,
   type ResolvedVaultBinding,
 } from "./bindings";
@@ -234,6 +238,219 @@ async function listCustomCliDescriptors(
   return out;
 }
 
+const BITWARDEN_ITEM_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_BITWARDEN_DISCOVERED_ITEMS = 64;
+
+function sanitizeDescriptorText(raw: unknown, maxLen: number): string {
+  if (typeof raw !== "string") return "";
+  let out = "";
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    out += code <= 0x1f || code === 0x7f ? " " : raw[i]!;
+  }
+  return out.replace(/\s+/g, " ").trim().slice(0, maxLen);
+}
+
+function bitwardenItemMatchesOrigin(item: Record<string, unknown>, targetOrigin: string): boolean {
+  const login = item.login;
+  if (!login || typeof login !== "object") return false;
+  const uris = (login as Record<string, unknown>).uris;
+  if (!Array.isArray(uris)) return false;
+  for (const entry of uris) {
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry as Record<string, unknown>;
+    // Respect Bitwarden URI match detection "Never" (5).
+    if (rec.match === 5) continue;
+    if (typeof rec.uri !== "string" || rec.uri.length === 0) continue;
+    try {
+      const parsed = new URL(rec.uri);
+      if (parsed.protocol !== "https:" || parsed.username || parsed.password) continue;
+      if (parseCanonicalOrigin(parsed.origin) === targetOrigin) return true;
+    } catch {
+      // Ignore malformed URIs or non-HTTPS schemes.
+    }
+  }
+  return false;
+}
+
+export type BitwardenListRunner = (
+  source: Extract<RuntimeCredentialProvider, { kind: "cli" }>,
+  args: readonly string[],
+) => Promise<string>;
+
+const defaultBitwardenListRunner: BitwardenListRunner = async (source, args) => {
+  const { stdout } = await promisify(execFile)(source.executable, [...args], {
+    env: buildVaultSubprocessEnv(source),
+    timeout: 6_000,
+    windowsHide: true,
+    maxBuffer: 1_048_576,
+    shell: false,
+  });
+  return stdout;
+};
+
+/**
+ * Discover non-secret Bitwarden login descriptors for exact canonical HTTPS origin equality
+ * (plus trusted first-party IdP origins when configured). Uses Bitwarden item UUIDs as
+ * `secretKey`/`totpKey` so spaces and duplicate item names work unambiguously.
+ * Password, TOTP seed, notes, and custom fields are discarded immediately in-process.
+ */
+export async function listBitwardenLoginBindings(
+  home: string,
+  originInput: string,
+  vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
+  runBw: BitwardenListRunner = defaultBitwardenListRunner,
+): Promise<ResolvedVaultBinding[]> {
+  let canonicalOrigin: string;
+  try {
+    canonicalOrigin = parseCanonicalOrigin(originInput);
+  } catch {
+    return [];
+  }
+  if (!canonicalOrigin.startsWith("https://")) return [];
+
+  let data: z.infer<typeof config>;
+  try {
+    data = config.parse(JSON.parse(readFileSync(path.join(home, "credential-providers.json"), "utf8")));
+  } catch {
+    return [];
+  }
+
+  const disabledVaultIds = new Set(
+    (vaultControls ?? []).filter((v) => v.enabled === false).map((v) => v.id.toLowerCase()),
+  );
+  if (disabledVaultIds.has("bitwarden")) return [];
+
+  const bwEntries = Object.entries(data.providers).filter(
+    ([providerName, src]) =>
+      !disabledVaultIds.has(providerName.toLowerCase()) &&
+      src.kind === "cli" &&
+      detectPresetForSource(src) === "bitwarden",
+  );
+  if (bwEntries.length === 0) return [];
+
+  const queryOrigins = [canonicalOrigin, ...resolveIdpOriginsForOrigin(canonicalOrigin)];
+  const results: ResolvedVaultBinding[] = [];
+  const seenItemKeys = new Set<string>();
+
+  for (const [providerName, rawSource] of bwEntries) {
+    if (rawSource.kind !== "cli") continue;
+    const effectiveSource: Extract<RuntimeCredentialProvider, { kind: "cli" }> = {
+      ...rawSource,
+      _homeDir: home,
+    };
+
+    const settled = await Promise.all(
+      queryOrigins.map(async (queryOrigin) => {
+        try {
+          const stdout = await runBw(effectiveSource, [
+            "list",
+            "items",
+            "--url",
+            queryOrigin,
+            "--nointeraction",
+          ]);
+          const parsed = JSON.parse(stdout) as unknown;
+          return { queryOrigin, rows: Array.isArray(parsed) ? parsed.slice(0, MAX_BITWARDEN_DISCOVERED_ITEMS) : [] };
+        } catch {
+          // Fail-closed: locked/missing/malformed Bitwarden output yields zero descriptors.
+          return { queryOrigin, rows: [] as unknown[] };
+        }
+      }),
+    );
+
+    for (const { queryOrigin, rows } of settled) {
+      const isIdpMatch = queryOrigin !== canonicalOrigin;
+      for (const row of rows) {
+        if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+        const item = row as Record<string, unknown>;
+        // Login items only (Bitwarden type 1), excluding trashed items.
+        if (item.type !== 1 || item.deletedDate) continue;
+        const itemId = typeof item.id === "string" ? item.id.trim() : "";
+        if (!BITWARDEN_ITEM_UUID_PATTERN.test(itemId)) continue;
+        if (!bitwardenItemMatchesOrigin(item, queryOrigin)) continue;
+
+        const loginObj = item.login as Record<string, unknown>;
+        const username = sanitizeDescriptorText(loginObj.username, 160);
+        if (!username) continue;
+        const hasPassword = typeof loginObj.password === "string" && loginObj.password.length > 0;
+        if (!hasPassword) continue;
+        // Retain only boolean presence of TOTP; never retain or emit the seed.
+        const hasTotp = typeof loginObj.totp === "string" && loginObj.totp.trim().length > 0;
+        const safeName = sanitizeDescriptorText(item.name, 72);
+
+        const itemKey = `${providerName}\0${itemId}`;
+        if (seenItemKeys.has(itemKey)) continue;
+        seenItemKeys.add(itemKey);
+
+        const handle = computeStableHandle("login", providerName, queryOrigin, [
+          "bitwarden",
+          itemId,
+          username,
+        ]);
+        const fingerprint = computeBindingFingerprint([
+          "bitwarden_discovery",
+          queryOrigin,
+          providerName,
+          handle,
+          username,
+          itemId,
+          hasTotp ? "totp" : "",
+          JSON.stringify([effectiveSource]),
+        ]);
+        const rawLabel = safeName ? `${safeName} (${username}, ${providerName})` : `${username} (${providerName})`;
+        const descriptor: VaultAccountDescriptor = {
+          account_handle: handle,
+          vault: providerName,
+          label: rawLabel.slice(0, 120),
+          username,
+          origin: queryOrigin,
+          kind: "login",
+          ...(isIdpMatch ? { scope: "idp_bound" as const } : {}),
+        };
+        results.push({
+          descriptor,
+          fingerprint,
+          kind: "login",
+          origin: queryOrigin,
+          username,
+          secretKey: itemId,
+          ...(hasTotp ? { totpKey: itemId } : {}),
+          sources: [effectiveSource],
+        });
+      }
+    }
+  }
+
+  return results;
+}
+
+export async function listResolvedVaultBindingsAsync(
+  home: string,
+  profile: string,
+  origin: string,
+  kind: "login" | "secret",
+  vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
+): Promise<ResolvedVaultBinding[]> {
+  const direct = listResolvedVaultBindings(home, profile, origin, kind, vaultControls);
+  if (kind === "secret") return direct;
+  const discovered = await listBitwardenLoginBindings(home, origin, vaultControls);
+  if (discovered.length === 0) return direct;
+  // Explicit local/synced bindings take precedence over auto-discovered entries for the same (origin, username).
+  const explicitKeys = new Set(
+    direct.map((item) => `${item.origin}\0${(item.username ?? "").toLowerCase()}`),
+  );
+  const seenHandles = new Set(direct.map((item) => item.descriptor.account_handle));
+  const extra: ResolvedVaultBinding[] = [];
+  for (const item of discovered) {
+    const key = `${item.origin}\0${(item.username ?? "").toLowerCase()}`;
+    if (explicitKeys.has(key) || seenHandles.has(item.descriptor.account_handle)) continue;
+    seenHandles.add(item.descriptor.account_handle);
+    extra.push(item);
+  }
+  return [...direct, ...extra];
+}
+
 export async function listVaultAccountsAsync(
   home: string,
   profile: string,
@@ -241,12 +458,24 @@ export async function listVaultAccountsAsync(
   vaultControls?: ReadonlyArray<{ id: string; enabled: boolean }>,
 ): Promise<VaultAccountDescriptor[]> {
   const bound = listVaultAccounts(home, profile, origin, vaultControls);
-  const [folderBindings, customListed] = await Promise.all([
+  const [bwLogins, folderBindings, customListed] = await Promise.all([
+    listBitwardenLoginBindings(home, origin, vaultControls),
     loadScopedVaultFolderBindings(home, origin, vaultControls),
     listCustomCliDescriptors(home, origin, vaultControls),
   ]);
+  const explicitLoginKeys = new Set(
+    bound
+      .filter((item) => item.kind === "login")
+      .map((item) => `${item.origin}\0${(item.username ?? "").toLowerCase()}`),
+  );
   const seenHandles = new Set(bound.map((item) => item.account_handle));
   const extra: VaultAccountDescriptor[] = [];
+  for (const item of bwLogins.map((b) => b.descriptor)) {
+    const loginKey = `${item.origin}\0${(item.username ?? "").toLowerCase()}`;
+    if (explicitLoginKeys.has(loginKey) || seenHandles.has(item.account_handle)) continue;
+    seenHandles.add(item.account_handle);
+    extra.push(item);
+  }
   for (const item of [...folderBindings.map((b) => b.descriptor), ...customListed]) {
     if (!seenHandles.has(item.account_handle)) {
       seenHandles.add(item.account_handle);
@@ -257,7 +486,7 @@ export async function listVaultAccountsAsync(
 }
 
 /**
- * Resolve a vault handle from origin-bound, IdP-bound, or scoped vault-folder descriptors.
+ * Resolve a vault handle from origin-bound, IdP-bound, discovered Bitwarden logins, or scoped vault-folder descriptors.
  */
 export async function resolveVaultBindingByHandleAsync(
   home: string,
@@ -269,6 +498,10 @@ export async function resolveVaultBindingByHandleAsync(
 ): Promise<ResolvedVaultBinding | null> {
   const direct = resolveVaultBindingByHandle(home, profile, origin, handle, kind, vaultControls);
   if (direct) return direct;
+  if (kind === "login") {
+    const bwBindings = await listBitwardenLoginBindings(home, origin, vaultControls);
+    return bwBindings.find((item) => item.descriptor.account_handle === handle) ?? null;
+  }
   if (kind === "secret") {
     const folderBindings = await loadScopedVaultFolderBindings(home, origin, vaultControls);
     return folderBindings.find((item) => item.descriptor.account_handle === handle) ?? null;

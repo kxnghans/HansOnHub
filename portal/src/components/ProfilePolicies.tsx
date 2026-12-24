@@ -495,7 +495,7 @@ export function ProfilePolicies({
                       display="text-only"
                       size="sm"
                       equalWidth
-                      value={row.interactMode}
+                      value={row.hasMixedModes ? null : row.interactMode}
                       onChange={(nextMode) =>
                         onSelectSiteMode({
                           profileId: row.profileId,

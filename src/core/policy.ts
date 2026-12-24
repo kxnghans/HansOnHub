@@ -793,4 +793,110 @@ export class PolicyEvaluator implements IPolicyEvaluator {
       origin,
     };
   }
+
+  /**
+   * Evaluate the inherited 2-state `agentPayments` policy (`block | ask`).
+   * NEVER returns `allow`: payments always require explicit 1-tap operator approval.
+   */
+  public evaluateAgentPayments(
+    clientId: string,
+    profileId: string,
+    originInput: string
+  ): AgentSecretsPolicyDecision {
+    const origin = this.normalizeOrigin(originInput);
+    if (!origin || !origin.startsWith("https://")) {
+      return {
+        mode: "block",
+        allowed: false,
+        requiresApproval: false,
+        reasonCode: origin ? "HTTPS_REQUIRED" : classifyOriginRejection(originInput, false),
+        origin: origin ?? null,
+      };
+    }
+
+    const client = this.store.getClient(clientId);
+    if (!client) {
+      return {
+        mode: "block",
+        allowed: false,
+        requiresApproval: false,
+        reasonCode: "CLIENT_NOT_FOUND",
+        origin,
+      };
+    }
+    if (client.revokedAt !== null) {
+      return {
+        mode: "block",
+        allowed: false,
+        requiresApproval: false,
+        reasonCode: "CLIENT_REVOKED",
+        origin,
+      };
+    }
+
+    const controls = this.store.controls?.read().controls;
+    if (controls?.clients?.[clientId]?.disabled === true) {
+      return {
+        mode: "block",
+        allowed: false,
+        requiresApproval: false,
+        reasonCode: "CLIENT_DISABLED",
+        origin,
+      };
+    }
+
+    const profile = this.store.getProfile(profileId);
+    if (!profile) {
+      return {
+        mode: "block",
+        allowed: false,
+        requiresApproval: false,
+        reasonCode: "PROFILE_NOT_FOUND",
+        origin,
+      };
+    }
+
+    if (profile.isProtected === true) {
+      return {
+        mode: "block",
+        allowed: false,
+        requiresApproval: false,
+        reasonCode: "PROFILE_PROTECTED",
+        origin,
+      };
+    }
+
+    if (this.store.getPaused?.() === true) {
+      return {
+        mode: "block",
+        allowed: false,
+        requiresApproval: false,
+        reasonCode: "NODES_PAUSED",
+        origin,
+      };
+    }
+
+    const resolved = controls
+      ? resolveControls(controls, { profileId: profile.id, origin, clientId })
+      : null;
+    const mode = resolved?.agentPayments === "block" ? "block" : "ask";
+
+    if (mode === "block") {
+      return {
+        mode: "block",
+        allowed: false,
+        requiresApproval: false,
+        reasonCode: "AGENT_PAYMENTS_BLOCKED",
+        origin,
+      };
+    }
+
+    return {
+      mode: "ask",
+      allowed: false,
+      requiresApproval: true,
+      reasonCode: "PAYMENT_APPROVAL_REQUIRED",
+      origin,
+    };
+  }
 }

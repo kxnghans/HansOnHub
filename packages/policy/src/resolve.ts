@@ -5,6 +5,7 @@ import {
   deriveAgentActionsPreset,
   derivePermissionsPreset,
   matchesPolicyOrigin,
+  normalizeAgentPayments,
   normalizeAgentSecretsSignIn,
   normalizeAutoLaunchBrowser,
   type Controls,
@@ -30,6 +31,7 @@ const POLICY_CONTROL_KEYS: readonly PolicyControlKey[] = [
   "agentSecretsSignIn",
   "systemManagement",
   "securityConfig",
+  "agentPayments",
   "internalPages",
 ];
 
@@ -129,6 +131,11 @@ function extractNormalizedOverrides(layer?: ScopeFlags): PartialControlOverrides
   const nextSecurity = normalizeAgentSecretsSignIn(layer.securityConfig);
   if (nextSecurity !== undefined) {
     out.securityConfig = nextSecurity;
+  }
+
+  const nextPayments = normalizeAgentPayments(layer.agentPayments);
+  if (nextPayments !== undefined) {
+    out.agentPayments = nextPayments;
   }
 
   const nextInternal = normalizeAgentSecretsSignIn(layer.internalPages);
@@ -330,6 +337,7 @@ export function resolvePolicyControls(
   resolved.agentSecretsSignIn = provenanceMutable.agentSecretsSignIn.value as ResolvedControls["agentSecretsSignIn"];
   resolved.systemManagement = provenanceMutable.systemManagement.value as ResolvedControls["systemManagement"];
   resolved.securityConfig = provenanceMutable.securityConfig.value as ResolvedControls["securityConfig"];
+  resolved.agentPayments = provenanceMutable.agentPayments.value as ResolvedControls["agentPayments"];
   resolved.internalPages = provenanceMutable.internalPages.value as ResolvedControls["internalPages"];
 
   resolved.permissionsPreset = derivePermissionsPreset(resolved);

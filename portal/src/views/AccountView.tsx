@@ -44,30 +44,144 @@ interface AccountViewProps {
   onSignOut?: () => Promise<void>;
 }
 
-import type { VaultProviderEntry } from "../../../src/contracts/controls";
-import type { ControlState } from "../types";
+import type { PaymentProviderEntry, VaultProviderEntry } from "../../../src/contracts/controls";
+import type { ControlState, PortalDetectedPayment } from "../types";
+
+type VaultCapability = "passwords" | "secrets" | "payments";
+
+const VAULT_CAPABILITY_META: Record<
+  VaultCapability,
+  { icon: "lock" | "key" | "dollarSign"; label: string; title: string }
+> = {
+  passwords: { icon: "lock", label: "Passwords", title: "Passwords & logins" },
+  secrets: { icon: "key", label: "Secrets", title: "Secret keys & tokens" },
+  payments: { icon: "dollarSign", label: "Payments", title: "Payment cards & wallets" },
+};
 
 interface LocalVaultEntry {
   id: string;
-  kind: VaultProviderEntry["kind"];
+  kind: VaultProviderEntry["kind"] | "stripe_link";
+  name: string;
+  subtitle: string;
+  capabilities: readonly VaultCapability[];
+  enabled: boolean;
+  explicitlyEnabled?: boolean;
+  paymentOnly?: boolean;
+  custom?: boolean;
+}
+
+interface LocalPaymentEntry {
+  id: string;
+  kind: PaymentProviderEntry["kind"];
   name: string;
   subtitle: string;
   enabled: boolean;
-  explicitlyEnabled?: boolean;
   custom?: boolean;
 }
 
 const DEFAULT_VAULTS: ReadonlyArray<LocalVaultEntry> = [
-  { id: "infisical", kind: "infisical", name: "Infisical", subtitle: "Scoped secret access", enabled: true },
-  { id: "1password", kind: "1password", name: "1Password", subtitle: "Biometric unlock", enabled: true },
-  { id: "bitwarden", kind: "bitwarden", name: "Bitwarden", subtitle: "Local session", enabled: true },
-  { id: "keepassxc", kind: "keepassxc", name: "KeePassXC", subtitle: "Local database", enabled: true },
+  { id: "infisical", kind: "infisical", name: "Infisical", subtitle: "Scoped secret access", capabilities: ["passwords", "secrets"], enabled: true },
+  { id: "1password", kind: "1password", name: "1Password", subtitle: "Biometric unlock", capabilities: ["passwords", "secrets", "payments"], enabled: true },
+  { id: "bitwarden", kind: "bitwarden", name: "Bitwarden", subtitle: "Local session", capabilities: ["passwords", "secrets", "payments"], enabled: true },
+  { id: "keepassxc", kind: "keepassxc", name: "KeePassXC", subtitle: "Local database", capabilities: ["passwords", "secrets"], enabled: true },
+  { id: "stripe_link", kind: "stripe_link", name: "Stripe Link", subtitle: "Built-in wallet handoff", capabilities: ["payments"], enabled: true, paymentOnly: true },
 ];
+
+const DEFAULT_PAYMENTS: ReadonlyArray<LocalPaymentEntry> = [
+  { id: "bitwarden", kind: "bitwarden", name: "Bitwarden", subtitle: "Local Type 3 cards (Bitwarden Free)", enabled: true },
+  { id: "1password", kind: "1password", name: "1Password", subtitle: "Credit Card items via op CLI", enabled: true },
+  { id: "stripe_link", kind: "stripe_link", name: "Stripe Link", subtitle: "Built-in wallet handoff", enabled: true },
+];
+
+function VaultCapabilityIcons({
+  capabilities,
+  paymentsDisabled = false,
+}: {
+  capabilities: readonly VaultCapability[];
+  paymentsDisabled?: boolean;
+}) {
+  return (
+    <span className="vault-cap-row" aria-label={`Supports ${capabilities.map((c) => VAULT_CAPABILITY_META[c].label.toLowerCase()).join(", ")}`}>
+      {capabilities.map((cap) => {
+        const meta = VAULT_CAPABILITY_META[cap];
+        const inactive = cap === "payments" && paymentsDisabled;
+        return (
+          <span
+            key={cap}
+            className={inactive ? "vault-cap-pill is-inactive" : "vault-cap-pill"}
+            title={inactive ? `${meta.title} (disabled)` : meta.title}
+            aria-label={inactive ? `${meta.title} disabled` : meta.title}
+          >
+            <PortalIcon name={meta.icon} size={11} />
+          </span>
+        );
+      })}
+    </span>
+  );
+}
+
+function mergePaymentsFromControls(saved?: PaymentProviderEntry[]): LocalPaymentEntry[] {
+  if (!saved || saved.length === 0) return [...DEFAULT_PAYMENTS];
+  const byId = new Map(saved.map((entry) => [entry.id, entry]));
+  const merged: LocalPaymentEntry[] = DEFAULT_PAYMENTS.map((def) => {
+    const match = byId.get(def.id);
+    return match ? { ...def, enabled: match.enabled } : def;
+  });
+  for (const entry of saved) {
+    if (!DEFAULT_PAYMENTS.some((def) => def.id === entry.id)) {
+      merged.push({
+        id: entry.id,
+        kind: entry.kind,
+        name: entry.label || entry.id,
+        subtitle: entry.kind === "mcp" ? "Local MCP payment bridge" : "Custom CLI payment bridge",
+        enabled: entry.enabled,
+        custom: true,
+      });
+    }
+  }
+  return merged;
+}
+
+function setPaymentAccess(
+  existing: readonly PaymentProviderEntry[] | undefined,
+  selected: Omit<PaymentProviderEntry, "enabled">,
+  enabled: boolean,
+): PaymentProviderEntry[] {
+  const rows = existing ?? [];
+  if (rows.some((row) => row.id === selected.id)) {
+    return rows.map((row) => (row.id === selected.id ? { ...row, enabled } : row));
+  }
+  return [...rows, { ...selected, enabled }];
+}
+
+function paymentStatusBadge(
+  entry: LocalPaymentEntry,
+  detected?: PortalDetectedPayment,
+): { label: string; tone: "is-good" | "is-warn" | "is-muted" } {
+  if (!entry.enabled) {
+    return { label: "Disabled", tone: "is-muted" };
+  }
+  if (entry.id === "stripe_link") {
+    return { label: "Always ask", tone: "is-good" };
+  }
+  if (detected?.state === "ready") {
+    const label =
+      typeof detected.cardCount === "number"
+        ? `Ready (${detected.cardCount} ${detected.cardCount === 1 ? "card" : "cards"})`
+        : "Ready";
+    return { label, tone: "is-good" };
+  }
+  if (detected?.state === "locked") {
+    return { label: "Locked", tone: "is-warn" };
+  }
+  return { label: "Needs setup", tone: "is-warn" };
+}
 
 function mergeVaultsFromControls(saved?: VaultProviderEntry[]): LocalVaultEntry[] {
   if (!saved || saved.length === 0) return [...DEFAULT_VAULTS];
   const byId = new Map(saved.map((entry) => [entry.id, entry]));
   const merged: LocalVaultEntry[] = DEFAULT_VAULTS.map((def) => {
+    if (def.paymentOnly) return def;
     const match = byId.get(def.id);
     return match ? { ...def, enabled: match.enabled, explicitlyEnabled: match.enabled } : def;
   });
@@ -78,6 +192,7 @@ function mergeVaultsFromControls(saved?: VaultProviderEntry[]): LocalVaultEntry[
         kind: entry.kind,
         name: entry.label || entry.id,
         subtitle: entry.kind === "mcp" ? "Local MCP vault" : "Custom CLI vault",
+        capabilities: ["passwords", "secrets"],
         enabled: entry.enabled,
         explicitlyEnabled: entry.enabled,
         custom: true,
@@ -116,9 +231,12 @@ export function AccountView({
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [savingPassword, setSavingPassword] = useState(false);
   const [vaults, setVaults] = useState<LocalVaultEntry[]>([...DEFAULT_VAULTS]);
+  const [payments, setPayments] = useState<LocalPaymentEntry[]>([...DEFAULT_PAYMENTS]);
   const [controlStates, setControlStates] = useState<Record<string, ControlState>>({});
   const [vaultError, setVaultError] = useState("");
+  const [paymentError, setPaymentError] = useState("");
   const [savingVaults, setSavingVaults] = useState(false);
+  const [savingPayments, setSavingPayments] = useState(false);
   const [vaultKeys, setVaultKeys] = useState<PortalVaultKeySummary[]>([]);
   const [vaultKeysLoaded, setVaultKeysLoaded] = useState(false);
   const [openVault, setOpenVault] = useState<string | null>(() => {
@@ -162,6 +280,7 @@ export function AccountView({
       if (!active || !current) return;
       setControlStates({ [localNodeId]: current });
       setVaults(mergeVaultsFromControls(current.controls.vaults));
+      setPayments(mergePaymentsFromControls(current.controls.payments));
     }).catch(() => {
       if (active) setVaultError("Could not verify device settings.");
     });
@@ -176,7 +295,7 @@ export function AccountView({
       const current = await adapter.readControls(localNodeId);
       if (!current) throw new Error("Device settings unavailable");
       const selected = mergeVaultsFromControls(current.controls.vaults).find((entry) => entry.id === id);
-      if (!selected) throw new Error("Provider not found");
+      if (!selected || selected.kind === "stripe_link") throw new Error("Provider not found");
       const next = setVaultAccess(
         current.controls.vaults,
         { id: selected.id, kind: selected.kind, label: selected.name.slice(0, 80) },
@@ -197,6 +316,43 @@ export function AccountView({
       setVaultError("Couldn't confirm the vault change. Check device settings before retrying.");
     } finally {
       setSavingVaults(false);
+    }
+  };
+
+  const changePaymentAccess = async (id: string, enabled: boolean) => {
+    if (!localNodeId || !adapter.readControls || !adapter.saveControls) return;
+    setPaymentError("");
+    setSavingPayments(true);
+    try {
+      const current = await adapter.readControls(localNodeId);
+      if (!current) throw new Error("Device settings unavailable");
+      const selected = mergePaymentsFromControls(current.controls.payments).find(
+        (entry) => entry.id === id,
+      );
+      if (!selected) throw new Error("Payment provider not found");
+      const next = setPaymentAccess(
+        current.controls.payments,
+        { id: selected.id, kind: selected.kind, label: selected.name.slice(0, 80) },
+        enabled,
+      );
+      await adapter.saveControls(localNodeId, {
+        ...current,
+        controls: { ...current.controls, payments: next },
+      });
+      const confirmed = await adapter.readControls(localNodeId);
+      if (
+        !confirmed ||
+        confirmed.controls.payments?.find((entry) => entry.id === id)?.enabled !== enabled
+      ) {
+        throw new Error("Change not confirmed");
+      }
+      actions.rememberControls(localNodeId, confirmed);
+      setControlStates({ [localNodeId]: confirmed });
+      setPayments(mergePaymentsFromControls(confirmed.controls.payments));
+    } catch {
+      setPaymentError("Couldn't confirm the payment bridge change. Check device settings before retrying.");
+    } finally {
+      setSavingPayments(false);
     }
   };
 
@@ -464,46 +620,136 @@ export function AccountView({
       <section className="panel-card" id="vaults" tabIndex={-1}>
         <div className="card-head-inline">
           <div>
-            <h2 className="card-title">Password Vaults</h2>
-            <p className="card-sub">Credentials stay on the device.</p>
+            <h2 className="card-title">Vaults</h2>
+            <p className="card-sub">Logins, secrets, and payment bridges stay on the device.</p>
           </div>
-          <span className="icon-bay" aria-hidden="true"><PortalIcon name="key" size={16} /></span>
+          <span className="icon-bay" aria-hidden="true"><PortalIcon name="vault" size={16} /></span>
         </div>
-        {vaultError && <p role="alert">{vaultError}</p>}
+        <div className="vault-legend" aria-label="Supported vault item types">
+          {(["passwords", "secrets", "payments"] as const).map((cap) => {
+            const meta = VAULT_CAPABILITY_META[cap];
+            return (
+              <span key={cap} className="vault-cap-chip">
+                <PortalIcon name={meta.icon} size={11} />
+                <span>{meta.label}</span>
+              </span>
+            );
+          })}
+        </div>
+        {(vaultError || paymentError) && <p role="alert">{vaultError || paymentError}</p>}
         <div className="vault-list" role="list">
           {vaults.map((vault) => {
+            const paymentEntry = payments.find((entry) => entry.id === vault.id);
+            const detectedPayment = status.detectedPayments?.find((entry) => entry.id === vault.id);
+            const paymentBadge = paymentEntry ? paymentStatusBadge(paymentEntry, detectedPayment) : null;
+            const detailId = "vault-detail-" + vault.id;
+
+            if (vault.paymentOnly && paymentEntry && paymentBadge) {
+              return (
+                <div key={vault.id} role="listitem">
+                  <div className="vault-row">
+                    <div className="vault-identity">
+                      <span className="icon-bay" aria-hidden="true"><PortalIcon name="dollarSign" size={16} /></span>
+                      <div className="vault-copy">
+                        <div className="vault-title-line">
+                          <strong>{vault.name}</strong>
+                          <VaultCapabilityIcons
+                            capabilities={vault.capabilities}
+                            paymentsDisabled={!paymentEntry.enabled}
+                          />
+                        </div>
+                        <small>{vault.subtitle}</small>
+                      </div>
+                    </div>
+                    <div className="vault-actions">
+                      <span className={`badge ${paymentBadge.tone}`}>{paymentBadge.label}</span>
+                      <button
+                        type="button"
+                        className="btn-secondary btn-sm"
+                        aria-expanded={openVault === vault.id}
+                        aria-controls={detailId}
+                        aria-label={`Manage ${vault.name}`}
+                        onClick={() => setOpenVault(openVault === vault.id ? null : vault.id)}
+                      >Manage</button>
+                    </div>
+                  </div>
+                  <div id={detailId} hidden={openVault !== vault.id} className={openVault === vault.id ? "vault-detail-panel" : undefined}>
+                    <div className="vault-custom-form vault-copy">
+                      <small>Built-in browser wallet handoff. Always asks before filling and never clicks Pay.</small>
+                      {mode === "local" && localNodeId && (
+                        <div className="row-actions">
+                          <button
+                            type="button"
+                            className="btn-secondary btn-sm"
+                            aria-label={`${paymentEntry.enabled ? "Disable" : "Enable"} ${vault.name}`}
+                            disabled={busy || savingPayments}
+                            onClick={() => void changePaymentAccess(paymentEntry.id, !paymentEntry.enabled)}
+                          >
+                            {paymentEntry.enabled ? "Disable" : "Enable"}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            }
+
             const detectedEntry = status.detectedVaults?.find((entry) => entry.id === vault.id);
             const deviceVerified = Boolean(localNodeId && controlStates[localNodeId]);
-            const { ready, connected, action, badge } = vaultPresentation(deviceVerified, vault.enabled, detectedEntry, vault.explicitlyEnabled === true);
-            const detailId = "vault-detail-" + vault.id;
+            const { ready, connected, action, badge } = vaultPresentation(
+              deviceVerified,
+              vault.enabled,
+              detectedEntry,
+              vault.explicitlyEnabled === true,
+            );
+            const cardCountSuffix =
+              paymentEntry?.enabled &&
+              detectedPayment?.state === "ready" &&
+              typeof detectedPayment.cardCount === "number" &&
+              detectedPayment.cardCount > 0
+                ? ` · ${detectedPayment.cardCount} ${detectedPayment.cardCount === 1 ? "card" : "cards"}`
+                : "";
+
             return (
               <div key={vault.id} role="listitem">
                 <div className="vault-row">
-                <div className="vault-identity">
-                  <span className="icon-bay" aria-hidden="true"><PortalIcon name={vault.custom ? "terminal" : "key"} size={16} /></span>
-                  <div className="vault-copy"><strong>{vault.name}</strong><small>{vault.subtitle}</small></div>
-                </div>
-                <div className="vault-actions">
-                  {badge && <span className={connected ? "badge is-good" : "badge is-warn"}>{badge}</span>}
-                  <button
-                    type="button"
-                    className="btn-secondary btn-sm"
-                    aria-expanded={openVault === vault.id}
-                    aria-controls={detailId}
-                    aria-label={action + " " + vault.name}
-                    onClick={() => {
-                      const nextOpen = openVault === vault.id ? null : vault.id;
-                      setOpenVault(nextOpen);
-                      if (nextOpen === "infisical") loadVaultKeys(true);
-                    }}
-                  >{action}</button>
-                </div>
+                  <div className="vault-identity">
+                    <span className="icon-bay" aria-hidden="true">
+                      <PortalIcon name={vault.custom ? "terminal" : "vault"} size={16} />
+                    </span>
+                    <div className="vault-copy">
+                      <div className="vault-title-line">
+                        <strong>{vault.name}</strong>
+                        <VaultCapabilityIcons
+                          capabilities={vault.capabilities}
+                          paymentsDisabled={paymentEntry ? !paymentEntry.enabled : false}
+                        />
+                      </div>
+                      <small>{vault.subtitle}{cardCountSuffix}</small>
+                    </div>
+                  </div>
+                  <div className="vault-actions">
+                    {badge && <span className={connected ? "badge is-good" : "badge is-warn"}>{badge}</span>}
+                    <button
+                      type="button"
+                      className="btn-secondary btn-sm"
+                      aria-expanded={openVault === vault.id}
+                      aria-controls={detailId}
+                      aria-label={action + " " + vault.name}
+                      onClick={() => {
+                        const nextOpen = openVault === vault.id ? null : vault.id;
+                        setOpenVault(nextOpen);
+                        if (nextOpen === "infisical") loadVaultKeys(true);
+                      }}
+                    >{action}</button>
+                  </div>
                 </div>
                 <div id={detailId} hidden={openVault !== vault.id} className={openVault === vault.id ? "vault-detail-panel" : undefined}>
                   <div className="vault-custom-form vault-copy">
                     <small>{mode === "cloud"
                       ? vault.id === "infisical"
-                        ? "On the device running HansOnHub, open Guest Console → Account & Devices → Password Vaults (or run hansonhub vault status) to configure Infisical and bind sites, or verify a one-time setup code from that device below."
+                        ? "On the device running HansOnHub, open Guest Console → Account & Devices → Vaults (or run hansonhub vault status) to configure Infisical and bind sites, or verify a one-time setup code from that device below."
                         : "Set up and verify this provider in the local Guest Console or via hansonhub vault status on its device."
                       : !deviceVerified
                         ? "Device settings are unavailable. Reconnect the local daemon first."
@@ -524,6 +770,28 @@ export function AccountView({
                             {vault.enabled ? "Disconnect access" : "Enable local access"}
                           </button>
                         )}
+                      </div>
+                    )}
+                    {paymentEntry && paymentBadge && (
+                      <div className="vault-sub-row">
+                        <div className="vault-copy">
+                          <strong>Card fills</strong>
+                          <small>Always asks before filling · never clicks Pay</small>
+                        </div>
+                        <div className="vault-actions">
+                          <span className={`badge ${paymentBadge.tone}`}>{paymentBadge.label}</span>
+                          {mode === "local" && localNodeId && (
+                            <button
+                              type="button"
+                              className="btn-secondary btn-sm"
+                              aria-label={`${paymentEntry.enabled ? "Disable" : "Enable"} ${vault.name} card fills`}
+                              disabled={busy || savingPayments}
+                              onClick={() => void changePaymentAccess(paymentEntry.id, !paymentEntry.enabled)}
+                            >
+                              {paymentEntry.enabled ? "Disable" : "Enable"}
+                            </button>
+                          )}
+                        </div>
                       </div>
                     )}
                     {mode === "local" && vault.id === "infisical" && adapter.configureInfisicalApi && (
@@ -561,7 +829,10 @@ export function AccountView({
             <span className="vault-identity">
               <span className="icon-bay" aria-hidden="true"><PortalIcon name="terminal" size={16} /></span>
               <span className="vault-copy">
-                <strong>Custom vault</strong>
+                <span className="vault-title-line">
+                  <strong>Custom vault</strong>
+                  <VaultCapabilityIcons capabilities={["passwords", "secrets", "payments"]} />
+                </span>
                 <small>
                   {customDetectedVaults.length > 0
                     ? `${customDetectedVaults.map((v) => v.label).join(", ")} configured`
@@ -619,8 +890,8 @@ export function AccountView({
             </div>
           )}
           <p className="card-sub">
-            Custom providers are configured in the local credential broker on the device. The Portal cannot
-            register executables or credentials. Never paste passwords or tokens here.
+            Custom CLI or local MCP bridges (logins, secrets, or virtual cards) are configured on the device.
+            The Portal cannot register executables or credentials. Never paste passwords, tokens, or card numbers here.
           </p>
         </details>
       </section>

@@ -16,6 +16,7 @@ import {
   bindScopedInfisicalKey,
   configureInfisicalApiProvider,
   configureInfisicalCliScope,
+  inspectPaymentHealth,
   inspectVaultHealth,
   listVaultKeyNamesForPortal,
 } from "../browser/credential-provider";
@@ -55,6 +56,7 @@ import {
   type ApprovalStatus,
   type DaemonStatusResponse,
   type DaemonUpdateStatus,
+  type DetectedPaymentSummary,
   type DetectedVaultSummary,
   type IBrowserRuntime,
   type IStateStore,
@@ -122,6 +124,7 @@ export interface AdminApiOptions {
   getRelayStatus?: () => RelayStatusSummary;
   vaultSetupEnrollment?: VaultSetupEnrollment;
   getVaultHealth?: () => DetectedVaultSummary[];
+  getPaymentHealth?: () => DetectedPaymentSummary[];
   getKeepAwakeStatus?: () => KeepAwakeStatusSummary;
   getUpdateStatus?: () => DaemonUpdateStatus | null;
   lifecycleGate?: ProfileLifecycleGate;
@@ -255,6 +258,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
     browser,
     getRelayStatus,
     getVaultHealth,
+    getPaymentHealth,
     getCloudSyncStatus,
     getKeepAwakeStatus,
     getUpdateStatus,
@@ -434,6 +438,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
 
         const settings = store.getSettings();
         const detectedVaults: DetectedVaultSummary[] = getVaultHealth?.() ?? inspectVaultHealth(homeDir);
+        const detectedPayments: DetectedPaymentSummary[] = getPaymentHealth?.() ?? inspectPaymentHealth(homeDir);
         const status: DaemonStatusResponse & { onboarding: OnboardingConfigResponse } = {
           ok: true,
           version,
@@ -457,6 +462,7 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           cloudSync: getCloudSyncStatus?.() ?? null,
           relay: getRelayStatus ? getRelayStatus() : createDisabledRelayStatus(),
           detectedVaults,
+          detectedPayments,
           update: getUpdateStatus?.() ?? null,
           onboarding: buildOnboardingConfig({ host, port }),
         };
@@ -652,7 +658,19 @@ export function createAdminApiHandler(options: AdminApiOptions): AdminApiHandler
           }
           const event = parseInput(TakeoverInputEventSchema, await readJsonBody(request));
           const frame = await lifecycleGate.runForProfile(profileId, () => browser.sendTakeoverInput!(profileId, event));
-          return jsonResponse({ ok: true, profileId, ...(frame ? { frame } : {}) });
+          const copiedText =
+            frame && typeof frame === "object" && "copiedText" in frame && typeof frame.copiedText === "string"
+              ? frame.copiedText
+              : undefined;
+          const redacted =
+            frame && typeof frame === "object" && "redacted" in frame && frame.redacted === true;
+          return jsonResponse({
+            ok: true,
+            profileId,
+            ...(frame ? { frame } : {}),
+            ...(copiedText !== undefined ? { copiedText } : {}),
+            ...(redacted ? { redacted: true } : {}),
+          });
         }
 
         if (takeoverOp === "stop" && method === "POST") {

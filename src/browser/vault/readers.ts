@@ -10,6 +10,7 @@ import {
   buildVaultSubprocessEnv,
   buildVaultTotpProvider,
   decodeCredential,
+  detectPresetForSource,
   SAFE_VAULT_KEY_NAME,
   VAULT_LOCKED_PATTERN,
   type CredentialProvider,
@@ -174,6 +175,15 @@ export async function listScopedInfisicalApiKeys(
   }
 }
 
+function buildCliReadArgs(source: RuntimeCredentialProvider, key: string): string[] {
+  if (source.kind !== "cli") return [];
+  const args = source.args.map((arg) => (arg === "$key" ? key : arg));
+  if (detectPresetForSource(source) === "bitwarden" && !args.includes("--nointeraction")) {
+    args.push("--nointeraction");
+  }
+  return args;
+}
+
 export async function readCredential(source: RuntimeCredentialProvider, key: string): Promise<string | undefined> {
   if (process.env.DEBUG || process.env.PWDEBUG) return;
   try {
@@ -181,7 +191,7 @@ export async function readCredential(source: RuntimeCredentialProvider, key: str
       return (await readInfisicalApiSecret(source, key)).value;
     }
     if (source.kind === "mcp") return await callProvider(source, key);
-    const args = source.args.map(arg => arg === "$key" ? key : arg);
+    const args = buildCliReadArgs(source, key);
     const { stdout } = await promisify(execFile)(source.executable, args, {
       env: buildVaultSubprocessEnv(source), timeout: 10000, windowsHide: true, maxBuffer: 65536, shell: false,
     });
@@ -211,7 +221,7 @@ export async function readCredentialFromProviders(
 
 const TOTP_CODE_PATTERN = /^\d{6,8}$/;
 
-function deriveTotpProvider(source: CredentialProvider): CredentialProvider | null {
+function deriveTotpProvider(source: RuntimeCredentialProvider): RuntimeCredentialProvider | null {
   if (source.kind !== "cli") return null;
   // Respect an explicitly configured TOTP command (`--otp` / `get totp` / `show -t`) as-is.
   if (
@@ -226,7 +236,8 @@ function deriveTotpProvider(source: CredentialProvider): CredentialProvider | nu
     return buildVaultTotpProvider("1password", source.executable);
   }
   if (base === "bw" || base === "bw.exe") {
-    return buildVaultTotpProvider("bitwarden", source.executable);
+    const bwTotp = buildVaultTotpProvider("bitwarden", source.executable);
+    return bwTotp && source._homeDir ? { ...bwTotp, _homeDir: source._homeDir } : bwTotp;
   }
   if (base === "keepassxc-cli" || base === "keepassxc-cli.exe") {
     const keyFileIdx = source.args.indexOf("-k");
@@ -301,7 +312,7 @@ export async function readCredentialWithStatus(
     if (source.kind === "mcp") {
       return await callProviderWithStatus(source, key);
     }
-    const args = source.args.map((arg) => (arg === "$key" ? key : arg));
+    const args = buildCliReadArgs(source, key);
     const { stdout } = await promisify(execFile)(source.executable, args, {
       env: buildVaultSubprocessEnv(source),
       timeout: 10000,

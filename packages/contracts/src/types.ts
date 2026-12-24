@@ -483,6 +483,31 @@ export interface DetectedVaultSummary {
   setupHint?: string;
 }
 
+/** Non-secret payment method descriptor returned by `list_payment_methods`. Never carries PAN or CVV. */
+export interface PaymentMethodDescriptor {
+  handle: string;
+  provider: string;
+  label: string;
+  brand: string;
+  last4: string;
+  expMonth: string;
+  expYear: string;
+  cardholderName?: string;
+}
+
+/** Strictly non-secret local payment bridge readiness summary exposed on `/api/status`. */
+export interface DetectedPaymentSummary {
+  id: string;
+  label: string;
+  installed: boolean;
+  state?: VaultHealthState;
+  configured?: boolean;
+  cardCount?: number;
+  verification?: "verified" | "locked" | "disconnected" | "unverified";
+  custom?: boolean;
+  setupHint?: string;
+}
+
 export interface DaemonUpdateStatus {
   currentVersion: string;
   latestVersion: string | null;
@@ -517,6 +542,7 @@ export interface DaemonStatusResponse {
   cloudSync?: { syncGap: boolean; syncGapHint: string | null } | null;
   relay?: RelayStatusSummary;
   detectedVaults?: DetectedVaultSummary[];
+  detectedPayments?: DetectedPaymentSummary[];
   update?: DaemonUpdateStatus | null;
 }
 

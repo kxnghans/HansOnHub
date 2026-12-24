@@ -269,8 +269,10 @@ describe("Live MCP Streamable HTTP roundtrip against DaemonServer", () => {
       const listedTools = await client.listTools();
       const toolNames = listedTools.tools.map((t) => t.name).sort();
       expect(toolNames).toEqual([
+        "fill_payment_method",
         "insert_secret",
         "interact",
+        "list_payment_methods",
         "list_profiles",
         "list_vault_accounts",
         "navigate",

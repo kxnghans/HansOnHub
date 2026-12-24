@@ -9,6 +9,9 @@ export type KeepAwakeMode = (typeof KEEP_AWAKE_MODES)[number];
 export const TRI_STATE_CONTROL_MODES = ["block", "ask", "allow"] as const;
 export type TriStateControlMode = (typeof TRI_STATE_CONTROL_MODES)[number];
 
+export const AGENT_PAYMENTS_MODES = ["block", "ask"] as const;
+export type AgentPaymentsMode = (typeof AGENT_PAYMENTS_MODES)[number];
+
 export const PERMISSIONS_PRESETS = ["block", "custom", "ask", "allow"] as const;
 export type PermissionsPreset = (typeof PERMISSIONS_PRESETS)[number];
 
@@ -32,6 +35,9 @@ export const autoLaunchBrowserSchema = z.preprocess((value) => {
 
 /** Accept canonical `block | ask | allow` for Agent Secrets & Sign-in. */
 export const agentSecretsSignInSchema = z.enum(TRI_STATE_CONTROL_MODES);
+
+/** Accept canonical `block | ask` for Agent Payments (never `allow` without explicit approval). */
+export const agentPaymentsSchema = z.enum(AGENT_PAYMENTS_MODES);
 
 /** Accept canonical `block | custom | ask | allow` for Permissions Preset. */
 export const permissionsPresetSchema = z.enum(PERMISSIONS_PRESETS);
@@ -64,6 +70,7 @@ export const flags = z.object({
   agentActionsPreset: permissionsPresetSchema,
   systemManagement: agentSecretsSignInSchema,
   securityConfig: agentSecretsSignInSchema,
+  agentPayments: agentPaymentsSchema,
   internalPages: agentSecretsSignInSchema,
 
   // Backward-compatible legacy & shorthand aliases (safely deserialized and normalized in resolveControls)
@@ -100,6 +107,17 @@ export const vaultProviderEntrySchema = z
   .strict();
 export type VaultProviderEntry = z.infer<typeof vaultProviderEntrySchema>;
 
+export const paymentProviderEntrySchema = z
+  .object({
+    id: z.string().min(1).max(64),
+    kind: z.enum(["bitwarden", "1password", "stripe_link", "cli", "mcp"]),
+    label: z.string().min(1).max(80).optional(),
+    enabled: z.boolean().default(true),
+    detected: z.boolean().optional(),
+  })
+  .strict();
+export type PaymentProviderEntry = z.infer<typeof paymentProviderEntrySchema>;
+
 const id = z
   .string()
   .min(1)
@@ -120,6 +138,7 @@ export const controlsSchema = z
     sites: z.record(siteKey, scope).optional(),
     clients: z.record(id, clientScope).optional(),
     vaults: z.array(vaultProviderEntrySchema).optional(),
+    payments: z.array(paymentProviderEntrySchema).optional(),
     /** @deprecated Retired plumbing noise; kept optional for legacy config deserialization. */
     companions: z
       .array(
@@ -160,6 +179,7 @@ export {
   defaults,
   deriveAgentActionsPreset,
   derivePermissionsPreset,
+  normalizeAgentPayments,
   normalizeAgentSecretsSignIn,
   normalizeAutoLaunchBrowser,
   resolveControls,

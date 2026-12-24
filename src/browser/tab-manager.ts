@@ -9,9 +9,13 @@ import {
 import { TabHumanActivityTracker } from "./human-activity";
 import { getPageTargetId } from "./launcher";
 
-export interface BlockingTabDescriptor {
+export type BlockingTabDescriptor = {
   category: "another_client" | "extra_owned_tab" | "operator_tab_or_popup";
-}
+  /** True when the blocking page is a popup window (e.g. an OAuth popup). Never exposes URLs or titles. */
+  isPopup?: boolean;
+  /** Present ONLY for the requesting client's own extra tabs/popups (`extra_owned_tab`). */
+  tabId?: string;
+};
 
 const MAX_TABS_PER_CLIENT_PROFILE = 8;
 
@@ -392,12 +396,36 @@ export class ClientTabManager {
     const activePage = this.getExistingTab(profileId, requestingClientId)?.page;
     const pages = contextPages ?? [...this.tabsById.values()]
       .filter(tab => tab.profileId === profileId).map(tab => tab.page);
-    return pages.flatMap<BlockingTabDescriptor>(page => {
-      if (page.isClosed() || page === activePage || page === startupPage) return [];
-      const owner = this.ownerByPage.get(page);
-      return [{ category: owner?.clientId === requestingClientId && owner.profileId === profileId
-        ? "extra_owned_tab" : owner ? "another_client" : "operator_tab_or_popup" }];
-    });
+    const descriptors: BlockingTabDescriptor[] = [];
+    for (const page of pages) {
+      if (page.isClosed() || page === activePage || page === startupPage) continue;
+      const owner = this.getPageOwner(page);
+      if (owner?.clientId === requestingClientId && owner.profileId === profileId) {
+        const ownedTab = [...this.tabsById.values()].find(
+          (tab) => tab.profileId === profileId && tab.clientId === requestingClientId && tab.page === page,
+        );
+        const ownedPopup = !ownedTab && [...this.tabsById.values()].some(
+          (tab) => tab.profileId === profileId && tab.clientId === requestingClientId && tab.interceptor.ownsPopupPage(page),
+        );
+        descriptors.push({
+          category: "extra_owned_tab",
+          ...(ownedTab?.tabId ? { tabId: ownedTab.tabId } : {}),
+          ...(ownedTab?.isPopup || ownedPopup ? { isPopup: true } : {}),
+        });
+      } else if (owner) {
+        descriptors.push({ category: "another_client" });
+      } else {
+        const hasOpener =
+          typeof page.opener === "function"
+            ? Boolean(await page.opener().catch(() => null))
+            : false;
+        descriptors.push({
+          category: "operator_tab_or_popup",
+          ...(hasOpener ? { isPopup: true } : {}),
+        });
+      }
+    }
+    return descriptors;
   }
 
   /**

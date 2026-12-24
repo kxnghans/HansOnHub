@@ -91,7 +91,9 @@ function ChallengeCard({
       onResolved(challenge.id);
       const toastMsg =
         payload.decision === "approve"
-          ? "Approved — agent can continue"
+          ? challenge.kind === "payment_fill"
+            ? "Card fill approved — review before paying"
+            : "Approved — agent can continue"
           : payload.decision === "submit"
             ? "Verification code submitted"
             : payload.decision === "deny"
@@ -642,7 +644,85 @@ function ChallengeCard({
     );
   }
 
-  /* 10: Auto-Launch / System Management Browser Approval (Ask) */
+  /* 10: Blind Payment Card Fill Approval (ALWAYS requires explicit operator approval) */
+  if (challenge.kind === "payment_fill") {
+    const maskedCard = challenge.last4
+      ? `${challenge.brand || "Card"} •••• ${challenge.last4}`
+      : challenge.label || "Payment method";
+    const expiry =
+      challenge.expMonth && challenge.expYear
+        ? `${challenge.expMonth}/${challenge.expYear.slice(-2)}`
+        : "";
+    return (
+      <section className="panel-card needs-you-strip" aria-label="Fill payment card approval">
+        <div className="needs-you-head">
+          <div className="needs-you-title-row">
+            <span className="needs-you-icon" aria-hidden="true">
+              <PortalIcon name="creditCard" size={14} />
+            </span>
+            <strong>Fill payment card</strong>
+            <span className="needs-you-sep" aria-hidden="true">·</span>
+            <ClientBadge client={clientLabel} size="xs" />
+          </div>
+          <span className="badge is-warn">Ask</span>
+        </div>
+
+        <div className="needs-you-meta-line">
+          <SiteFavicon
+            originOrHost={challenge.origin || challenge.domain}
+            mode={adapter.mode}
+            size={13}
+            className="site-favicon-inline"
+          />
+          <span className="mono">{formatHost(challenge.origin || challenge.domain)}</span>
+          {challenge.merchantHint && (
+            <>
+              <span className="needs-you-vdivider" aria-hidden="true" />
+              <span>{challenge.merchantHint}</span>
+            </>
+          )}
+        </div>
+
+        <div className="needs-you-inner-box needs-you-secret-row">
+          <div className="needs-you-choice-copy">
+            <strong>{maskedCard}</strong>
+            {expiry && <small className="mono">Exp {expiry}</small>}
+          </div>
+          {challenge.amountHint ? (
+            <code className="needs-you-secret-mask mono" aria-label="Amount hint">
+              {challenge.amountHint}
+            </code>
+          ) : (
+            <span className="badge is-muted">{challenge.provider}</span>
+          )}
+        </div>
+
+        <div className="needs-you-footer is-end">
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
+            disabled={busy}
+            onClick={() => void respond({ decision: "deny" })}
+          >
+            Deny
+          </button>
+          <button
+            type="button"
+            className="btn-primary btn-sm"
+            disabled={busy}
+            onClick={() =>
+              void respond({ decision: "approve", selectedId: challenge.paymentHandle })
+            }
+          >
+            Fill card
+          </button>
+        </div>
+        {error && <p className="needs-you-error" role="alert">{error}</p>}
+      </section>
+    );
+  }
+
+  /* 11: Auto-Launch / System Management Browser Approval (Ask) */
   const systemActionTitle =
     challenge.operation === "system:stop"
       ? "Stop browser"
