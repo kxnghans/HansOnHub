@@ -23,6 +23,7 @@ import {
 } from "../local-login";
 import type { SessionKeepAlive } from "../session-keepalive";
 import type { OwnedClientTab } from "../tab-manager";
+import { resolveExactOriginPage } from "./vault-sign-in";
 import { allowedVaultPluginScope, listVaultPluginBindings } from "../vault-plugin-proposals";
 
 export interface RuntimeVaultChallengesHost {
@@ -210,12 +211,14 @@ export async function runtimeInsertVaultSecret(
 
       if (!tab) {
         tab = await host.requireExistingClientTab(clientId, safeId);
-        await host.yieldForHumanActivity?.(tab);
+        const target = resolveExactOriginPage(tab, origin);
+        await host.yieldForHumanActivity?.(tab, target);
       }
       const activeTab = tab;
+      const targetPage = resolveExactOriginPage(activeTab, origin);
       const runInsert = () =>
         executeHeuristicInsertSecret({
-          page: activeTab.page,
+          page: targetPage,
           binding,
           expectedOrigin: origin,
           takeoverUrl,
@@ -363,7 +366,8 @@ export async function runtimeFillPaymentMethod(
     }
 
     const tab = await host.requireExistingClientTab(clientId, safeId);
-    await host.yieldForHumanActivity?.(tab);
+    const targetPage = resolveExactOriginPage(tab, origin);
+    await host.yieldForHumanActivity?.(tab, targetPage);
 
     const consumed = host.authChallenges.consume(suppliedChallengeId, {
       clientId,
@@ -435,7 +439,7 @@ export async function runtimeFillPaymentMethod(
     const cardPayload = cardRead.card;
     const runFill = () =>
       executeBlindPaymentFill({
-        page: tab.page,
+        page: targetPage,
         expectedOrigin: origin,
         card: cardPayload,
       });

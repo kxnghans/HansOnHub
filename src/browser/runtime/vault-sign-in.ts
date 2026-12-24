@@ -49,6 +49,34 @@ export interface RuntimeVaultSignInHost {
   yieldForHumanActivity?(tab: OwnedClientTab, targetPage?: Page): Promise<void>;
 }
 
+/**
+ * Resolve the exact live page for `expectedOrigin` within a caller-owned tab.
+ * Prefers `tab.page` when its canonical HTTPS origin already matches; otherwise checks
+ * caller-owned, policy-allowed popups (`tab.interceptor.getAllowedPopups()`) newest-first
+ * so federated OAuth popups (e.g. Google Sign-In opened from Stripe) work seamlessly
+ * without ever widening beyond exact-origin equality or caller tab ownership.
+ */
+export function resolveExactOriginPage(tab: OwnedClientTab, expectedOrigin: string): Page {
+  const safeOrigin = (rawUrl: string): string | null => {
+    try {
+      return parseCanonicalOrigin(rawUrl);
+    } catch {
+      return null;
+    }
+  };
+  if (!tab.page.isClosed() && safeOrigin(tab.page.url()) === expectedOrigin) {
+    return tab.page;
+  }
+  const popups = tab.interceptor?.getAllowedPopups?.() ?? [];
+  for (let i = popups.length - 1; i >= 0; i -= 1) {
+    const popup = popups[i];
+    if (popup && !popup.isClosed() && safeOrigin(popup.url()) === expectedOrigin) {
+      return popup;
+    }
+  }
+  return tab.page;
+}
+
 export async function runtimeSignInWithVault(
   host: RuntimeVaultSignInHost,
   
@@ -89,15 +117,16 @@ export async function runtimeSignInWithVault(
         };
       }
 
-      // Early exits still refer to the caller's existing sign-in tab. Never
-      // create a new tab or attach a handoff for an unrelated origin.
+      // Early exits still refer to the caller's existing sign-in tab (or its exact-origin OAuth popup).
+      // Never create a new tab or attach a handoff for an unrelated origin.
       const earlyTab = host.tabs.getExistingTab(safeId, clientId);
-      const currentUrl = earlyTab?.page.url();
-      const activeAtRequest = earlyTab && currentUrl && host.policy.normalizeOrigin(currentUrl) === origin
-        ? earlyTab : undefined;
+      const earlyPage = earlyTab ? resolveExactOriginPage(earlyTab, origin) : undefined;
+      const currentUrl = earlyPage?.url();
+      const activeAtRequest = earlyTab && earlyPage && currentUrl && host.policy.normalizeOrigin(currentUrl) === origin
+        ? { tab: earlyTab, page: earlyPage } : undefined;
       const attachCurrent = (destination = origin) => {
         if (!activeAtRequest || destination !== origin || activeAtRequest.page.url() !== currentUrl) return {};
-        const handoff = host.rememberTakeoverTarget(activeAtRequest);
+        const handoff = host.rememberTakeoverTarget(activeAtRequest.tab, activeAtRequest.page);
         return handoff ? { takeoverHandoffId: handoff } : {};
       };
       const observeChoices = async () => {
@@ -555,13 +584,15 @@ export async function runtimeSignInWithVault(
 
       if (!tab) {
         tab = await host.requireExistingClientTab(clientId, safeId);
-        await host.yieldForHumanActivity?.(tab);
+        const initialTarget = resolveExactOriginPage(tab, matchedBinding.origin);
+        await host.yieldForHumanActivity?.(tab, initialTarget);
       }
       const activeTab = tab;
-      const initialSignInUrl = activeTab.page.url();
+      let targetPage = resolveExactOriginPage(activeTab, matchedBinding.origin);
+      const initialSignInUrl = targetPage.url();
       const runHeuristic = () =>
         executeHeuristicSignIn({
-          page: activeTab.page,
+          page: targetPage,
           binding: matchedBinding,
           expectedOrigin: matchedBinding.origin,
           takeoverUrl,
@@ -625,9 +656,10 @@ export async function runtimeSignInWithVault(
           }
 
           const retryTab = headedTab;
+          targetPage = resolveExactOriginPage(retryTab, matchedBinding.origin);
           const runHeadedRetry = () =>
             executeHeuristicSignIn({
-              page: retryTab.page,
+              page: targetPage,
               binding: matchedBinding,
               expectedOrigin: matchedBinding.origin,
               takeoverUrl,
@@ -642,13 +674,14 @@ export async function runtimeSignInWithVault(
       }
 
       const finalTab = tab;
+      const finalPage = targetPage.isClosed() ? finalTab.page : targetPage;
       if (result.status === "signed_in") {
         host.keepAlive.markSignedIn(safeId, matchedBinding.origin);
-        host.clearPassiveAndResetBreakers(safeId, matchedBinding.origin, finalTab.page);
+        host.clearPassiveAndResetBreakers(safeId, matchedBinding.origin, finalPage);
       } else if (result.challenge_id) {
-        host.watchPageChallenges(finalTab.page);
+        host.watchPageChallenges(finalPage);
       }
-      const currentPostSignInOrigin = host.policy.normalizeOrigin(finalTab.page.url());
+      const currentPostSignInOrigin = host.policy.normalizeOrigin(finalPage.url());
       if (
         result.status !== "signed_in" &&
         currentPostSignInOrigin &&
@@ -656,7 +689,7 @@ export async function runtimeSignInWithVault(
           (currentPostSignInOrigin.startsWith("https://") &&
             host.policy.evaluateNavigation(clientId, safeId, currentPostSignInOrigin).allowed))
       ) {
-        const id = host.rememberTakeoverTarget(finalTab);
+        const id = host.rememberTakeoverTarget(finalTab, finalPage);
         if (id) return { ...result, takeoverHandoffId: id };
       }
       return result;

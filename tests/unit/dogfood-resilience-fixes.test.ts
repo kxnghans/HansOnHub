@@ -9,6 +9,7 @@ import {
 } from "../../src/contracts/relay";
 import { isSignInRoute, observePageAuth } from "../../src/browser/page/auth-observation";
 import { evictUnresponsiveCdpPageTargets } from "../../src/browser/launcher";
+import { resolveExactOriginPage } from "../../src/browser/runtime/vault-sign-in";
 import { ClientTabManager } from "../../src/browser/tab-manager";
 import { TakeoverSessionManager } from "../../src/browser/takeover-session";
 
@@ -439,5 +440,26 @@ describe("Dogfood post-mortem daemon resilience fixes", () => {
     } finally {
       void cdpServer.stop(true);
     }
+  });
+
+  test("P0: resolveExactOriginPage targets caller-owned exact-origin OAuth popup without widening origins", () => {
+    const parentPage = {
+      isClosed: () => false,
+      url: () => "https://dashboard.stripe.com/acct_123/settings/payouts",
+    } as unknown as Page;
+    const googlePopup = {
+      isClosed: () => false,
+      url: () => "https://accounts.google.com/o/oauth2/v2/auth?client_id=123",
+    } as unknown as Page;
+    const tab = {
+      page: parentPage,
+      interceptor: {
+        getAllowedPopups: () => [googlePopup],
+      },
+    } as never;
+
+    expect(resolveExactOriginPage(tab, "https://accounts.google.com")).toBe(googlePopup);
+    expect(resolveExactOriginPage(tab, "https://dashboard.stripe.com")).toBe(parentPage);
+    expect(resolveExactOriginPage(tab, "https://evil.example.com")).toBe(parentPage);
   });
 });
