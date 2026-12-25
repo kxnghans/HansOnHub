@@ -555,6 +555,25 @@ export interface InteractAction {
   deltaY?: number;
   deltaX?: number;
   redact?: boolean;
+  /** Optional post-action settle delay in milliseconds (0..10000) before finishing or snapshotting. */
+  settleMs?: number;
+  /** When true on an executed action, attach a compact post-action `snapshot` to avoid a follow-up `read_page` call. */
+  returnSnapshot?: boolean;
+}
+
+export interface InteractSnapshotSummary {
+  url: string;
+  origin: string;
+  title: string;
+  authStatus: SessionHealthStatus;
+  classification?: ReadPageResult["classification"];
+  refs?: Array<{ ref: string; role: string; name: string }>;
+  text: string;
+  truncated: boolean;
+  activeDialog?: { type: string; message: string };
+  recentConsoleErrors?: number;
+  challengeDetected?: boolean;
+  untrustedContentNotice?: string;
 }
 
 export interface InteractResult {
@@ -584,6 +603,8 @@ export interface InteractResult {
     freedBytes: number;
   };
   openPopups?: PopupTabSummary[];
+  /** Compact post-action page snapshot when `returnSnapshot: true` was requested. */
+  snapshot?: InteractSnapshotSummary;
 }
 
 export interface ProfileVisibilitySummary {

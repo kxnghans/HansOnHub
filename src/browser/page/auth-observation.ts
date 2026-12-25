@@ -576,7 +576,11 @@ export async function extractFallbackLandmarks(page: Page): Promise<string> {
 
       const secrets = Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))
         .map((el) =>
-          el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : ""
+          el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
+            ? el.value
+            : el instanceof HTMLElement && el.isContentEditable
+              ? (el.innerText || el.textContent || "").trim()
+              : ""
         )
         .filter((v) => v.length >= 3);
       const redact = (raw: string): string => {

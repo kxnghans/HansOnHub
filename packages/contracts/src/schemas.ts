@@ -795,6 +795,8 @@ export const InteractToolInputShape = {
   deltaY: z.number().int().min(-20_000).max(20_000).optional(),
   deltaX: z.number().int().min(-20_000).max(20_000).optional(),
   redact: z.boolean().optional(),
+  settleMs: z.number().int().min(0).max(10_000).optional(),
+  returnSnapshot: z.boolean().optional(),
 };
 
 export const InteractInputSchema = z.object(InteractToolInputShape);

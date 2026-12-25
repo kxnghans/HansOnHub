@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Page } from "playwright-core";
 import { resolveRef } from "../element-refs";
 import { AGENT_OVERLAY_ATTR } from "./agent-visual-overlay";
@@ -342,6 +343,10 @@ export function enforceInteractionPolicy(params: {
   actionCategory?: ActionCategory;
   /** True when a single-use large-file approval was already consumed for this exact transfer. */
   skipApprovalGate?: boolean;
+  /** Force a single-use Portal approval even when ordinary writes are allowed (e.g. blind paste into secret field under Ask). */
+  forceApproval?: boolean;
+  forceApprovalReasonCode?: string;
+  forceApprovalSummary?: string;
 }): { reasonCode: string } {
   const {
     policy,
@@ -354,6 +359,9 @@ export function enforceInteractionPolicy(params: {
     dashboardBaseUrl,
     actionCategory,
     skipApprovalGate,
+    forceApproval,
+    forceApprovalReasonCode,
+    forceApprovalSummary,
   } = params;
 
   const targetValue =
@@ -362,11 +370,18 @@ export function enforceInteractionPolicy(params: {
       : action.type === "cleanup_staged_file"
         ? (action.stagingPath?.trim() || action.stagingPaths?.[0]?.trim() || "")
         : action.value;
-  const targetHash = hashInteractionTarget(
+  const baseTargetHash = hashInteractionTarget(
     policy,
     action,
     action.type === "capture_download" ? action.destinationBinding : targetValue,
   );
+  // Domain-separate forced approvals (e.g. blind clipboard paste under Secrets & sign-in = Ask)
+  // so an ordinary write approval or remembered target can never be replayed across security boundaries.
+  const targetHash = forceApproval
+    ? createHash("sha256")
+        .update(`force:${forceApprovalReasonCode ?? "APPROVAL_REQUIRED"}:${baseTargetHash}`, "utf8")
+        .digest("hex")
+    : baseTargetHash;
 
   const decision = policy.evaluateInteraction({
     clientId,
@@ -382,6 +397,61 @@ export function enforceInteractionPolicy(params: {
     return { reasonCode: "LARGE_FILE_APPROVED" };
   }
 
+  if (decision.allowed && forceApproval && !skipApprovalGate) {
+    // When base policy was also `ask`, `policy.evaluateInteraction` already validated and atomically
+    // consumed the single-use approval bound to our domain-separated `targetHash`. Never double-consume.
+    if (decision.reasonCode === "APPROVAL_CONSUMED") {
+      return { reasonCode: forceApprovalReasonCode ? `${forceApprovalReasonCode}_APPROVED` : decision.reasonCode };
+    }
+    const providedApprovalId = action.approvalId?.trim();
+    if (!providedApprovalId) {
+      const approvalId = ensurePendingApprovalId({
+        store,
+        clientId,
+        profileId,
+        origin: decision.origin ?? currentOrigin,
+        action,
+        targetHash,
+        targetSummaryOverride: forceApprovalSummary,
+      });
+      const dashboardUrl = dashboardBaseUrl
+        ? `${dashboardBaseUrl.replace(/\/+$/, "")}/#approvals`
+        : undefined;
+      const details: Record<string, ScalarDetailValue> = {
+        origin: decision.origin ?? currentOrigin,
+        actionType: action.type,
+        reasonCode: forceApprovalReasonCode ?? "APPROVAL_REQUIRED",
+        ...(approvalId ? { approvalId } : {}),
+        ...(dashboardUrl ? { dashboardUrl } : {}),
+      };
+      throw new HansonError(
+        "APPROVAL_REQUIRED",
+        "Operator approval is required before executing this interaction",
+        details,
+      );
+    }
+    const consumed = store?.consumeApproval({
+      approvalId: providedApprovalId,
+      clientId,
+      profileId,
+      origin: decision.origin ?? currentOrigin,
+      actionType: action.type,
+      targetHash,
+    });
+    if (!consumed) {
+      throw new HansonError(
+        "APPROVAL_INVALID",
+        "Write approval is invalid, expired, mismatched, or already consumed",
+        {
+          origin: decision.origin ?? currentOrigin,
+          actionType: action.type,
+          reasonCode: "APPROVAL_INVALID",
+        },
+      );
+    }
+    return { reasonCode: forceApprovalReasonCode ? `${forceApprovalReasonCode}_APPROVED` : "APPROVED" };
+  }
+
   if (decision.requiresApproval) {
     const approvalId = ensurePendingApprovalId({
       store,
@@ -390,6 +460,7 @@ export function enforceInteractionPolicy(params: {
       origin: decision.origin ?? currentOrigin,
       action,
       targetHash,
+      ...(forceApproval && forceApprovalSummary ? { targetSummaryOverride: forceApprovalSummary } : {}),
     });
     const dashboardUrl = dashboardBaseUrl
       ? `${dashboardBaseUrl.replace(/\/+$/, "")}/#approvals`
@@ -398,7 +469,7 @@ export function enforceInteractionPolicy(params: {
     const details: Record<string, ScalarDetailValue> = {
       origin: decision.origin ?? currentOrigin,
       actionType: action.type,
-      reasonCode: decision.reasonCode,
+      reasonCode: (forceApproval ? forceApprovalReasonCode : undefined) ?? decision.reasonCode,
       ...(approvalId ? { approvalId } : {}),
       ...(dashboardUrl ? { dashboardUrl } : {}),
     };
@@ -607,18 +678,24 @@ export async function inspectPointHit(
           implicitSubmit: false,
         };
       }
-      const SENSITIVE_AC = new Set([
-        "current-password",
-        "new-password",
-        "one-time-code",
+      const PAYMENT_AC = new Set([
         "cc-number",
         "cc-csc",
         "cc-exp",
         "cc-exp-month",
         "cc-exp-year",
       ]);
+      const SENSITIVE_AC = new Set([
+        "current-password",
+        "new-password",
+        "one-time-code",
+        ...PAYMENT_AC,
+      ]);
       const paymentRe = new RegExp(paymentHintSrc, "i");
-      const hit = document.elementFromPoint(px, py);
+      let curDoc: Document = document;
+      let curX = px;
+      let curY = py;
+      let hit = curDoc.elementFromPoint(curX, curY);
       if (!hit) {
         return {
           outOfBounds: false,
@@ -635,36 +712,80 @@ export async function inspectPointHit(
 
       let blockedSecret = false;
       let isPaymentFrame = false;
-      let cursor: Element | null = hit;
-      for (let depth = 0; cursor && depth < 16; depth += 1) {
-        if (cursor.getAttribute("data-hansonhub-secret-field") === "1") {
-          blockedSecret = true;
-          if (cursor.tagName === "IFRAME") isPaymentFrame = true;
-          break;
-        }
-        if (cursor.tagName === "IFRAME") {
-          const hint = [
-            cursor.getAttribute("name") || "",
-            cursor.getAttribute("id") || "",
-            cursor.getAttribute("title") || "",
-            cursor.getAttribute("src") || "",
-          ].join(" ");
-          if (paymentRe.test(hint)) {
+      const inspectElementTree = (startEl: Element | null): boolean => {
+        let cursor: Element | null = startEl;
+        for (let depth = 0; cursor && depth < 16; depth += 1) {
+          if (cursor.getAttribute("data-hansonhub-secret-field") === "1") {
             blockedSecret = true;
-            isPaymentFrame = true;
-            break;
+            if (cursor.tagName === "IFRAME") isPaymentFrame = true;
+            return true;
           }
+          if (cursor.tagName === "IFRAME") {
+            const hint = [
+              cursor.getAttribute("name") || "",
+              cursor.getAttribute("id") || "",
+              cursor.getAttribute("title") || "",
+              cursor.getAttribute("src") || "",
+            ].join(" ");
+            if (paymentRe.test(hint)) {
+              blockedSecret = true;
+              isPaymentFrame = true;
+              return true;
+            }
+          }
+          if (cursor instanceof HTMLInputElement && cursor.type.toLowerCase() === "password") {
+            blockedSecret = true;
+            return true;
+          }
+          const ac = (cursor.getAttribute("autocomplete") || "").toLowerCase();
+          if (ac) {
+            const tokens = ac.split(/\s+/);
+            if (tokens.some((tok) => PAYMENT_AC.has(tok))) {
+              blockedSecret = true;
+              isPaymentFrame = true;
+              return true;
+            }
+            if (tokens.some((tok) => SENSITIVE_AC.has(tok))) {
+              blockedSecret = true;
+              return true;
+            }
+          }
+          cursor = cursor.parentElement;
         }
-        if (cursor instanceof HTMLInputElement && cursor.type.toLowerCase() === "password") {
-          blockedSecret = true;
+        return false;
+      };
+
+      for (let frameDepth = 0; frameDepth < 4; frameDepth += 1) {
+        if (inspectElementTree(hit)) break;
+        if (!hit || hit.tagName !== "IFRAME") break;
+        const iframe = hit as HTMLIFrameElement;
+        let innerDoc: Document | null = null;
+        try {
+          innerDoc = iframe.contentDocument;
+        } catch {
+          innerDoc = null;
+        }
+        if (!innerDoc) {
+          const hint = [
+            iframe.getAttribute("name") || "",
+            iframe.getAttribute("id") || "",
+            iframe.getAttribute("title") || "",
+            iframe.getAttribute("src") || "",
+          ].join(" ");
+          const isPay = paymentRe.test(hint) || /(?:cvv|cvc|pan)/i.test(hint);
+          if (isPay || /(?:password|passcode)/i.test(hint)) {
+            blockedSecret = true;
+            isPaymentFrame = isPay;
+          }
           break;
         }
-        const ac = (cursor.getAttribute("autocomplete") || "").toLowerCase();
-        if (ac && ac.split(/\s+/).some((tok) => SENSITIVE_AC.has(tok))) {
-          blockedSecret = true;
-          break;
-        }
-        cursor = cursor.parentElement;
+        const rect = iframe.getBoundingClientRect();
+        curDoc = innerDoc;
+        curX = curX - rect.left;
+        curY = curY - rect.top;
+        const innerHit = curDoc.elementFromPoint(curX, curY);
+        if (!innerHit) break;
+        hit = innerHit;
       }
 
       const interactive =

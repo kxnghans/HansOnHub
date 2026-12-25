@@ -31,15 +31,45 @@ const GENERATED_PART_FILENAME_RE =
   /^\.capture-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.part$/i;
 const GENERATED_CAPTURE_FILENAME_RE = /^\d{13}-[0-9a-f]{8}-/i;
 
+/**
+ * Resolve effective expiration timestamp for a provenance manifest entry.
+ * - Explicit managed captures (`managed === true` + valid `expiresAt`) use persisted `expiresAt`.
+ * - Legacy pre-`expiresAt` HansOnHub generated captures (matching `GENERATED_CAPTURE_FILENAME_RE`,
+ *   with `managed !== false`, `expiresAt === undefined`, non-empty `clientId` + `origin`, and valid
+ *   `capturedAt`) expire at `capturedAt + DEFAULT_STAGING_RETENTION_MS` so upgrades reclaim stranded
+ *   captures automatically without ever overriding an explicit `expiresAt`.
+ * - Explicitly unmanaged (`managed === false`) or arbitrary filenames lacking `expiresAt` return `null`.
+ */
+function resolveManagedExpiryMs(filename: string, meta: StagedFileProvenance | undefined): number | null {
+  if (!meta || meta.managed === false) {
+    return null;
+  }
+  if (meta.managed === true && typeof meta.expiresAt === "string") {
+    const persisted = Date.parse(meta.expiresAt);
+    return Number.isFinite(persisted) ? persisted : null;
+  }
+  if (
+    meta.expiresAt === undefined &&
+    GENERATED_CAPTURE_FILENAME_RE.test(filename) &&
+    typeof meta.clientId === "string" &&
+    meta.clientId.trim().length > 0 &&
+    typeof meta.origin === "string" &&
+    meta.origin.trim().length > 0 &&
+    typeof meta.capturedAt === "string"
+  ) {
+    const capturedMs = Date.parse(meta.capturedAt);
+    return Number.isFinite(capturedMs) ? capturedMs + DEFAULT_STAGING_RETENTION_MS : null;
+  }
+  return null;
+}
+
 function isProvenanceExpired(
+  filename: string,
   meta: StagedFileProvenance | undefined,
   nowMs: number = Date.now(),
 ): boolean {
-  if (!meta || meta.managed !== true || typeof meta.expiresAt !== "string") {
-    return false;
-  }
-  const expiresAtMs = Date.parse(meta.expiresAt);
-  return Number.isFinite(expiresAtMs) && expiresAtMs <= nowMs;
+  const effectiveExpiryMs = resolveManagedExpiryMs(filename, meta);
+  return effectiveExpiryMs !== null && effectiveExpiryMs <= nowMs;
 }
 
 function isCanonicalHttpOrigin(raw: string): boolean {
@@ -501,13 +531,14 @@ function removeFileProvenanceEntry(realProfileDir: string, filename: string): vo
 }
 
 /**
- * Remove ONLY expired managed captures (strictly requiring own-property provenance with
- * `managed === true` and an explicit persisted `expiresAt <= nowMs`) and stale orphaned
- * `.capture-*.part` temp files NOT belonging to an active transfer.
+ * Remove ONLY expired managed captures (own-property provenance with `managed === true` and
+ * explicit `expiresAt <= nowMs`, or legacy generated `<epochMs>-<8hex>-<name>` captures with
+ * `capturedAt` past the default 24h retention window) and stale orphaned `.capture-*.part` temp
+ * files NOT belonging to an active transfer.
  *
  * Guarantees:
  * - Never deletes manually staged operator files (even if named `constructor` or `toString`).
- * - Never deletes explicitly unmanaged (`managed !== true`) or legacy entries lacking `expiresAt`.
+ * - Never deletes explicitly unmanaged (`managed === false`) or non-generated entries lacking `expiresAt`.
  * - Never lets one client's short retention TTL delete another client's longer-retained captures.
  * - Never unlinks active `.capture-*.part` files or symlinks.
  */
@@ -576,16 +607,12 @@ export function pruneExpiredStagedFiles(
       }
       if (nowMs - stat.mtimeMs < ORPHAN_PART_MIN_AGE_MS) continue;
     } else {
-      // Fail closed on corrupt manifest; only expire own-property managed captures with explicit persisted expiresAt.
+      // Fail closed on corrupt manifest; only expire own-property managed (or legacy generated) captures.
       if (!manifestRes.ok || !Object.prototype.hasOwnProperty.call(manifest, dirent.name)) {
         continue;
       }
       const meta = manifest[dirent.name];
-      if (!meta || meta.managed !== true || typeof meta.expiresAt !== "string") {
-        continue;
-      }
-      const persistedExpiryMs = Date.parse(meta.expiresAt);
-      if (!Number.isFinite(persistedExpiryMs) || nowMs < persistedExpiryMs) {
+      if (!isProvenanceExpired(dirent.name, meta, nowMs)) {
         continue;
       }
     }
@@ -850,7 +877,7 @@ export function resolveStagedUploadFile(
           { reasonCode: "STAGING_PROVENANCE_MISSING" },
         );
       }
-      if (isProvenanceExpired(meta)) {
+      if (isProvenanceExpired(baseName, meta)) {
         throw new HansonError(
           "FORBIDDEN",
           "Captured staged file has expired and is no longer available",
@@ -1280,7 +1307,7 @@ export function listProfileStagedFiles(
     if (clientId && meta?.clientId !== clientId) {
       continue;
     }
-    if (isProvenanceExpired(meta)) {
+    if (isProvenanceExpired(dirent.name, meta)) {
       continue;
     }
     if (canReadOrigin && (!meta?.origin || !canReadOrigin(meta.origin))) {
@@ -1366,7 +1393,7 @@ export function readProfileStagedFileChunk(params: {
   const meta = Object.prototype.hasOwnProperty.call(manifestRes.entries, baseName)
     ? manifestRes.entries[baseName]
     : undefined;
-  if (isProvenanceExpired(meta)) {
+  if (isProvenanceExpired(baseName, meta)) {
     throw new HansonError(
       "FORBIDDEN",
       "Captured staged file has expired and is no longer available",
@@ -1519,7 +1546,7 @@ export async function readProfileStagedFileChunkAsync(params: {
       { reasonCode: "STAGING_PROVENANCE_MISSING" },
     );
   }
-  if (isProvenanceExpired(meta)) {
+  if (isProvenanceExpired(baseName, meta)) {
     throw new HansonError(
       "FORBIDDEN",
       "Captured staged file has expired and is no longer available",

@@ -33,6 +33,7 @@ import {
 import { resetPageToBlank } from "./auth-observation";
 import {
   INTERACT_TIMEOUT_MS,
+  PAYMENT_IFRAME_HINT_PATTERN,
   PAYMENT_IFRAME_HINT_SOURCE,
   PAYMENT_SUBMIT_PATTERN,
   clampInt,
@@ -232,13 +233,112 @@ function buildSecretTargetError(isPaymentFrame: boolean, origin: string, actionT
     "FORBIDDEN",
     isPaymentFrame
       ? "Direct interaction with a payment iframe or card field is blocked. Use fill_payment_method or Take Over instead."
-      : "Direct interaction with a secret or password field is blocked. Use sign_in, insert_secret, or Take Over instead.",
+      : actionType === "press"
+        ? 'Direct key input into a secret or password field is blocked. Use interact(type: "paste") without value for blind clipboard paste, or sign_in / insert_secret / Take Over.'
+        : 'Direct interaction with a secret or password field is blocked. Use sign_in, insert_secret, interact(type: "paste") without value for blind clipboard paste, or Take Over instead.',
     {
       origin,
       actionType,
       reasonCode: isPaymentFrame ? "PAYMENT_FRAME_TARGET_BLOCKED" : "SECRET_FIELD_TARGET_BLOCKED",
     },
   );
+}
+
+const SAFE_SECRET_FIELD_NAV_KEYS = new Set([
+  "enter",
+  "tab",
+  "escape",
+  "arrowup",
+  "arrowdown",
+  "arrowleft",
+  "arrowright",
+  "home",
+  "end",
+  "backspace",
+  "delete",
+  "pageup",
+  "pagedown",
+]);
+
+/**
+ * Only non-value navigation/submit keys are permitted via `press` on a focused secret/password field.
+ * Printable text, selection/cut shortcuts (`Shift+Delete`, `Shift+Arrow*`), and paste shortcuts
+ * (`Meta+v`, `Control+v`, `Shift+Insert`) are rejected so callers route through governed `sign_in`,
+ * `insert_secret`, or blind clipboard `interact(type: "paste")`.
+ * Among modified keys, only `Shift+Tab` (reverse focus traversal) is permitted.
+ */
+function isSafeSecretFieldNavKey(rawKey: string, modifiers?: readonly string[]): boolean {
+  const trimmed = rawKey.trim();
+  if (!trimmed) return false;
+  const rawParts = trimmed.split("+");
+  if (rawParts.some((part) => part.trim().length === 0)) return false;
+  const parts = rawParts.map((part) => part.trim().toLowerCase());
+  const baseKey = parts[parts.length - 1]!;
+  const inlineMods = parts.slice(0, -1);
+  const allMods = [
+    ...inlineMods,
+    ...(modifiers ?? []).map((m) => m.trim().toLowerCase()).filter(Boolean),
+  ];
+  if (allMods.length > 0) {
+    return allMods.every((mod) => mod === "shift") && baseKey === "tab";
+  }
+  return SAFE_SECRET_FIELD_NAV_KEYS.has(baseKey);
+}
+
+function isEnterSubmitKey(rawKey: string): boolean {
+  const parts = rawKey
+    .trim()
+    .split("+")
+    .map((part) => part.trim().toLowerCase())
+    .filter(Boolean);
+  const base = parts[parts.length - 1] ?? "";
+  return base === "enter" || base === "numpadenter";
+}
+
+function resolveBlindSecretPasteGate(
+  policy: IPolicyEvaluator,
+  clientId: string,
+  profileId: string,
+  origin: string,
+): "block" | "ask" | "allow" {
+  const decision = policy.evaluateAgentSecretsSignIn?.(clientId, profileId, origin);
+  return decision?.mode ?? "ask";
+}
+
+async function pasteBlindClipboardViaKeyboard(page: Page): Promise<void> {
+  const pasteShortcut = process.platform === "darwin" ? "Meta+v" : "Control+v";
+  await page.keyboard.press(pasteShortcut);
+}
+
+async function markSecretFieldRedacted(page: Page, handle?: TargetHandle): Promise<void> {
+  try {
+    if (handle) {
+      await handle.evaluate((el) => {
+        if (el !== document.body && el !== document.documentElement) {
+          el.setAttribute("data-hansonhub-secret-field", "1");
+        }
+      });
+    }
+    await page.evaluate(() => {
+      let doc: Document = document;
+      let active: Element | null = doc.activeElement;
+      for (let depth = 0; depth < 4 && active && active.tagName === "IFRAME"; depth += 1) {
+        try {
+          const innerDoc = (active as HTMLIFrameElement).contentDocument;
+          if (!innerDoc) break;
+          doc = innerDoc;
+          active = doc.activeElement;
+        } catch {
+          break;
+        }
+      }
+      if (active instanceof Element && active !== doc.body && active !== doc.documentElement) {
+        active.setAttribute("data-hansonhub-secret-field", "1");
+      }
+    });
+  } catch {
+    // Best-effort redaction marker; password inputs are already masked by type="password".
+  }
 }
 
 async function insertTextViaCdp(page: Page, text: string): Promise<void> {
@@ -263,15 +363,18 @@ async function inspectInPageCopyOrActive(
 ): Promise<{ text: string; blockedSecret: boolean; isPaymentFrame: boolean; label: string; implicitSubmit: boolean }> {
   return page.evaluate(
     ({ elArg, mode: m, maxChars: limit, paymentHintSrc }) => {
-      const SENSITIVE_AC = new Set([
-        "current-password",
-        "new-password",
-        "one-time-code",
+      const PAYMENT_AC = new Set([
         "cc-number",
         "cc-csc",
         "cc-exp",
         "cc-exp-month",
         "cc-exp-year",
+      ]);
+      const SENSITIVE_AC = new Set([
+        "current-password",
+        "new-password",
+        "one-time-code",
+        ...PAYMENT_AC,
       ]);
       const paymentRe = new RegExp(paymentHintSrc, "i");
 
@@ -294,8 +397,14 @@ async function inspectInPageCopyOrActive(
             return { secret: true, payment: false };
           }
           const ac = (cur.getAttribute?.("autocomplete") || "").toLowerCase();
-          if (ac && ac.split(/\s+/).some((tok) => SENSITIVE_AC.has(tok))) {
-            return { secret: true, payment: false };
+          if (ac) {
+            const tokens = ac.split(/\s+/);
+            if (tokens.some((tok) => PAYMENT_AC.has(tok))) {
+              return { secret: true, payment: true };
+            }
+            if (tokens.some((tok) => SENSITIVE_AC.has(tok))) {
+              return { secret: true, payment: false };
+            }
           }
           cur = cur.parentElement;
         }
@@ -377,7 +486,12 @@ async function inspectInPageCopyOrActive(
             (active.type === "submit" || !active.getAttribute("type"))) ||
             (active instanceof HTMLInputElement &&
               Boolean(active.form) &&
-              (active.type === "submit" || active.type === "image" || active.type === "text" || active.type === "email" || active.type === "search"))),
+              (active.type === "submit" ||
+                active.type === "image" ||
+                active.type === "text" ||
+                active.type === "email" ||
+                active.type === "search" ||
+                active.type === "password"))),
       );
 
       if (m === "check_active") {
@@ -1507,8 +1621,14 @@ export async function executeInteraction(params: {
     const rawKey = action.key ?? action.value ?? "Enter";
     const key = combineKeyWithModifiers(rawKey, action.modifiers);
     const activeInfo = await inspectInPageCopyOrActive(targetPage, "check_active", MAX_COPY_CHARS);
+    if (activeInfo.isPaymentFrame) {
+      throw buildSecretTargetError(true, pageOrigin, "press");
+    }
+    if (activeInfo.blockedSecret && !isSafeSecretFieldNavKey(rawKey, action.modifiers)) {
+      throw buildSecretTargetError(false, pageOrigin, "press");
+    }
     const implicitSubmit =
-      rawKey === "Enter" && (activeInfo.implicitSubmit || PAYMENT_SUBMIT_PATTERN.test(activeInfo.label));
+      isEnterSubmitKey(rawKey) && (activeInfo.implicitSubmit || PAYMENT_SUBMIT_PATTERN.test(activeInfo.label));
     const sensitiveCategory = detectSensitiveActionCategory("press", activeInfo.label);
     await beforeDispatch?.(targetPage);
     const { reasonCode } = enforceInteractionPolicy({
@@ -1588,10 +1708,14 @@ export async function executeInteraction(params: {
     };
   }
 
-  // Page-level / focused `paste` via CDP `Input.insertText` (refuses secret/password/payment targets).
+  // Page-level / focused `paste`:
+  // - When `value` is provided: inserts text via CDP `Input.insertText` (strictly refuses secret/payment targets).
+  // - When `value` is omitted: blind host OS-clipboard paste (`Meta+v` / `Control+v`, zero LLM exposure);
+  //   refuses payment frames and governs secret/password targets via `Secrets & sign-in` (`block`/`ask`/`allow`).
   if (action.type === "paste" && !hasSelector && !hasCoords && !hasTextFallback) {
+    const isBlindClipboard = action.value === undefined;
     const pasteText = action.value ?? "";
-    if (pasteText.length > MAX_PASTE_CHARS) {
+    if (!isBlindClipboard && pasteText.length > MAX_PASTE_CHARS) {
       throw new HansonError(
         "VALIDATION_ERROR",
         `Paste text exceeds maximum length (${MAX_PASTE_CHARS} chars)`,
@@ -1599,8 +1723,20 @@ export async function executeInteraction(params: {
       );
     }
     const activeInfo = await inspectInPageCopyOrActive(targetPage, "check_active", MAX_COPY_CHARS);
-    if (activeInfo.blockedSecret) {
-      throw buildSecretTargetError(activeInfo.isPaymentFrame, pageOrigin, "paste");
+    if (activeInfo.isPaymentFrame) {
+      throw buildSecretTargetError(true, pageOrigin, "paste");
+    }
+    let forceSecretPasteApproval = false;
+    if (isBlindClipboard) {
+      // Host OS clipboard may hold credentials/tokens: ALWAYS govern via `Secrets & sign-in`
+      // and always tag the pasted element redacted, even on non-password inputs.
+      const gate = resolveBlindSecretPasteGate(policy, clientId, profileId, pageOrigin);
+      if (gate === "block") {
+        throw buildSecretTargetError(false, pageOrigin, "paste");
+      }
+      forceSecretPasteApproval = gate === "ask";
+    } else if (activeInfo.blockedSecret) {
+      throw buildSecretTargetError(false, pageOrigin, "paste");
     }
     const sensitiveCategory = detectSensitiveActionCategory("paste", activeInfo.label);
     await beforeDispatch?.(targetPage);
@@ -1614,6 +1750,15 @@ export async function executeInteraction(params: {
       action: { ...action, redact: true },
       dashboardBaseUrl,
       actionCategory: sensitiveCategory,
+      ...(forceSecretPasteApproval
+        ? {
+            forceApproval: true,
+            forceApprovalReasonCode: "AGENT_SECRETS_CONSENT_REQUIRED",
+            forceApprovalSummary: activeInfo.blockedSecret
+              ? "Blind clipboard paste into secret field"
+              : "Blind clipboard paste from host clipboard",
+          }
+        : {}),
     });
     const dispatch = store?.recovery?.begin(profileId, clientId, pageOrigin, {
       action: "paste",
@@ -1624,20 +1769,38 @@ export async function executeInteraction(params: {
     };
     try {
       assertRequestNotAborted("paste");
-      await runAgentInput(() => insertTextViaCdp(targetPage, pasteText));
+      await runAgentInput(async () => {
+        if (isBlindClipboard) {
+          await markSecretFieldRedacted(targetPage);
+          await pasteBlindClipboardViaKeyboard(targetPage);
+          await markSecretFieldRedacted(targetPage);
+        } else {
+          await insertTextViaCdp(targetPage, pasteText);
+        }
+      });
       complete();
     } catch (err) {
       complete();
       throw classifyPlaywrightInteractionError(err, pageOrigin, action.type);
     }
+    const finalUrl = targetPage.url();
+    const finalOrigin = safeCanonicalOrigin(finalUrl);
+    if (!finalOrigin || !policy.evaluateNavigation(clientId, profileId, finalUrl).allowed) {
+      await resetPageToBlank(targetPage);
+      throw new HansonError("ORIGIN_NOT_ALLOWED", "Page navigated to a disallowed origin during paste", {
+        origin: finalOrigin,
+      });
+    }
     return {
       executed: true,
       status: "executed",
       ...(action.approvalId ? { approvalId: action.approvalId } : {}),
-      url: targetPage.url(),
-      origin: safeCanonicalOrigin(targetPage.url()) ?? pageOrigin,
+      url: finalUrl,
+      origin: finalOrigin,
       reasonCode,
-      message: "Pasted text into active element",
+      message: isBlindClipboard
+        ? "Pasted host clipboard blindly into active element"
+        : "Pasted text into active element",
     };
   }
 
@@ -1657,10 +1820,21 @@ export async function executeInteraction(params: {
         { reasonCode: "COORDINATES_OUT_OF_BOUNDS", x: px, y: py },
       );
     }
-    if (hit.blockedSecret && action.type !== "hover") {
+    const isCoordBlindPaste = action.type === "paste" && action.value === undefined;
+    let forceCoordSecretPasteApproval = false;
+    if (hit.isPaymentFrame && action.type !== "hover") {
+      throw buildSecretTargetError(true, pageOrigin, action.type);
+    }
+    if (isCoordBlindPaste) {
+      const gate = resolveBlindSecretPasteGate(policy, clientId, profileId, pageOrigin);
+      if (gate === "block") {
+        throw buildSecretTargetError(false, pageOrigin, action.type);
+      }
+      forceCoordSecretPasteApproval = gate === "ask";
+    } else if (hit.blockedSecret && action.type !== "hover") {
       throw buildSecretTargetError(hit.isPaymentFrame, pageOrigin, action.type);
     }
-    if (action.type === "paste" && (action.value ?? "").length > MAX_PASTE_CHARS) {
+    if (action.type === "paste" && !isCoordBlindPaste && (action.value ?? "").length > MAX_PASTE_CHARS) {
       throw new HansonError(
         "VALIDATION_ERROR",
         `Paste text exceeds maximum length (${MAX_PASTE_CHARS} chars)`,
@@ -1725,6 +1899,15 @@ export async function executeInteraction(params: {
         action: action.type === "paste" ? { ...action, redact: true } : action,
         dashboardBaseUrl,
         actionCategory: sensitiveCategory ?? (shouldEscalateSubmit ? "submit" : undefined),
+        ...(forceCoordSecretPasteApproval
+          ? {
+              forceApproval: true,
+              forceApprovalReasonCode: "AGENT_SECRETS_CONSENT_REQUIRED",
+              forceApprovalSummary: hit.blockedSecret
+                ? "Blind clipboard paste into secret field"
+                : "Blind clipboard paste from host clipboard",
+            }
+          : {}),
       });
 
       if (action.type === "copy") {
@@ -1744,19 +1927,48 @@ export async function executeInteraction(params: {
 
       if (action.type === "paste") {
         const pasteText = action.value ?? "";
-        assertRequestNotAborted("paste");
-        await runAgentInput(async () => {
-          await targetPage.mouse.click(px, py);
-          await insertTextViaCdp(targetPage, pasteText);
+        const dispatch = store?.recovery?.begin(profileId, clientId, pageOrigin, {
+          action: "paste",
+          targetSummary: summarizeActionTarget({ ...action, redact: true }),
         });
+        const complete = () => {
+          if (dispatch) store?.recovery?.finish(profileId, dispatch);
+        };
+        try {
+          assertRequestNotAborted("paste");
+          await runAgentInput(async () => {
+            await targetPage.mouse.click(px, py);
+            if (isCoordBlindPaste) {
+              await markSecretFieldRedacted(targetPage);
+              await pasteBlindClipboardViaKeyboard(targetPage);
+              await markSecretFieldRedacted(targetPage);
+            } else {
+              await insertTextViaCdp(targetPage, pasteText);
+            }
+          });
+          complete();
+        } catch (err) {
+          complete();
+          throw classifyPlaywrightInteractionError(err, pageOrigin, action.type);
+        }
+        const finalUrl = targetPage.url();
+        const finalOrigin = safeCanonicalOrigin(finalUrl);
+        if (!finalOrigin || !policy.evaluateNavigation(clientId, profileId, finalUrl).allowed) {
+          await resetPageToBlank(targetPage);
+          throw new HansonError("ORIGIN_NOT_ALLOWED", "Page navigated to a disallowed origin during paste", {
+            origin: finalOrigin,
+          });
+        }
         return {
           executed: true,
           status: "executed",
           ...(action.approvalId ? { approvalId: action.approvalId } : {}),
-          url: targetPage.url(),
-          origin: safeCanonicalOrigin(targetPage.url()) ?? pageOrigin,
+          url: finalUrl,
+          origin: finalOrigin,
           reasonCode,
-          message: "Pasted text at coordinates",
+          message: isCoordBlindPaste
+            ? "Pasted host clipboard blindly at coordinates"
+            : "Pasted text at coordinates",
         };
       }
 
@@ -1991,9 +2203,11 @@ async function authorizeAndDispatch(params: {
     }
   }
 
-  // Automatically treat password inputs as redacted so approval cards/summaries never expose secrets.
+  // Automatically treat paste and password inputs as redacted so approval cards/summaries and visual overlays never expose secrets.
   let effectiveAction = action;
-  if (action.type === "fill" && !action.redact) {
+  if (action.type === "paste" && !action.redact) {
+    effectiveAction = { ...action, redact: true };
+  } else if (action.type === "fill" && !action.redact) {
     const isPasswordTarget = await handle
       .evaluate((el) => {
         if (!(el instanceof HTMLInputElement)) return false;
@@ -2016,7 +2230,8 @@ async function authorizeAndDispatch(params: {
   // Fix Principle #2 false positive: clicking a text input inside a form or right-clicking never submits a form.
   // Only clicking an explicit submit/image button (or payment CTA), or pressing Enter inside a form input/button,
   // counts as an implicit submit.
-  const isEnterPress = action.type === "press" && (action.key ?? action.value ?? "Enter") === "Enter";
+  const isEnterPress =
+    action.type === "press" && isEnterSubmitKey(action.key ?? action.value ?? "Enter");
   const implicitSubmit =
     (action.type === "click" || action.type === "double_click" || isEnterPress) &&
     (PAYMENT_SUBMIT_PATTERN.test(target) ||
@@ -2034,7 +2249,8 @@ async function authorizeAndDispatch(params: {
                 el.type === "search" ||
                 el.type === "url" ||
                 el.type === "tel" ||
-                el.type === "number")
+                el.type === "number" ||
+                el.type === "password")
             ) {
               return true;
             }
@@ -2049,26 +2265,50 @@ async function authorizeAndDispatch(params: {
   // Preflight validation BEFORE approval consumption or recovery journal entry so invalid
   // secret targets, oversized pastes, or invalid drag destinations never burn one-use approvals.
   let copiedTextResult: string | undefined;
+  const isBlindClipboardPaste = effectiveAction.type === "paste" && effectiveAction.value === undefined;
+  let forceSecretPasteApproval = false;
+  let pasteTargetIsSecret = false;
   if (
     effectiveAction.type === "copy" ||
     effectiveAction.type === "paste" ||
+    effectiveAction.type === "press" ||
     effectiveAction.type === "check" ||
     effectiveAction.type === "uncheck"
   ) {
+    if (targetUrl !== targetPage.url() && PAYMENT_IFRAME_HINT_PATTERN.test(targetUrl)) {
+      throw buildSecretTargetError(true, currentOrigin, effectiveAction.type);
+    }
     const secCheck = await inspectInPageCopyOrActive(
       targetPage,
       effectiveAction.type === "copy" ? "copy" : "check_active",
       MAX_COPY_CHARS,
       handle,
     );
-    if (secCheck.blockedSecret) {
-      throw buildSecretTargetError(secCheck.isPaymentFrame, currentOrigin, effectiveAction.type);
+    if (secCheck.isPaymentFrame) {
+      throw buildSecretTargetError(true, currentOrigin, effectiveAction.type);
+    }
+    if (isBlindClipboardPaste) {
+      const gate = resolveBlindSecretPasteGate(policy, clientId, profileId, currentOrigin);
+      if (gate === "block") {
+        throw buildSecretTargetError(false, currentOrigin, "paste");
+      }
+      forceSecretPasteApproval = gate === "ask";
+      pasteTargetIsSecret = secCheck.blockedSecret;
+    } else if (secCheck.blockedSecret) {
+      if (effectiveAction.type === "press") {
+        const rawPressKey = effectiveAction.key ?? effectiveAction.value ?? "Enter";
+        if (!isSafeSecretFieldNavKey(rawPressKey, effectiveAction.modifiers)) {
+          throw buildSecretTargetError(false, currentOrigin, "press");
+        }
+      } else {
+        throw buildSecretTargetError(false, currentOrigin, effectiveAction.type);
+      }
     }
     if (effectiveAction.type === "copy") {
       copiedTextResult = secCheck.text.slice(0, MAX_COPY_CHARS);
     }
   }
-  if (effectiveAction.type === "paste" && (effectiveAction.value ?? "").length > MAX_PASTE_CHARS) {
+  if (effectiveAction.type === "paste" && !isBlindClipboardPaste && (effectiveAction.value ?? "").length > MAX_PASTE_CHARS) {
     throw new HansonError(
       "VALIDATION_ERROR",
       `Paste text exceeds maximum length (${MAX_PASTE_CHARS} chars)`,
@@ -2167,6 +2407,15 @@ async function authorizeAndDispatch(params: {
     dashboardBaseUrl,
     actionCategory: sensitiveCategory ?? (implicitSubmit ? "submit" : undefined),
     skipApprovalGate: largeFileApprovalConsumed,
+    ...(forceSecretPasteApproval
+      ? {
+          forceApproval: true,
+          forceApprovalReasonCode: "AGENT_SECRETS_CONSENT_REQUIRED",
+          forceApprovalSummary: pasteTargetIsSecret
+            ? "Blind clipboard paste into secret field"
+            : "Blind clipboard paste from host clipboard",
+        }
+      : {}),
   });
 
   interceptor.clearLastBlocked();
@@ -2286,7 +2535,13 @@ async function authorizeAndDispatch(params: {
       case "paste":
         await runAgentInput(async () => {
           await handle.click({ timeout: timeoutMs });
-          await insertTextViaCdp(targetPage, effectiveAction.value ?? "");
+          if (isBlindClipboardPaste) {
+            await markSecretFieldRedacted(targetPage, handle);
+            await pasteBlindClipboardViaKeyboard(targetPage);
+            await markSecretFieldRedacted(targetPage, handle);
+          } else {
+            await insertTextViaCdp(targetPage, effectiveAction.value ?? "");
+          }
         });
         break;
       case "fill":

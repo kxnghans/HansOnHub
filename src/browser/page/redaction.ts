@@ -53,7 +53,11 @@ export function scanDocumentInContext({
   };
   const secrets = Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))
     .map((el) =>
-      el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : ""
+      el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
+        ? el.value
+        : el instanceof HTMLElement && el.isContentEditable
+          ? (el.innerText || el.textContent || "").trim()
+          : ""
     )
     .filter((v) => v.length >= 3);
 
@@ -234,7 +238,12 @@ export async function installTransientRedactionObserver(
     const pushTextRe = new RegExp(pushTextSource, "i");
     const captureNow = () => {
       for (const el of Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))) {
-        const val = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : "";
+        const val =
+          el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
+            ? el.value
+            : el instanceof HTMLElement && el.isContentEditable
+              ? (el.innerText || el.textContent || "").trim()
+              : "";
         if (val.length >= 3) bag.secrets.add(val);
       }
       for (const el of Array.from(document.querySelectorAll(qrSel))) {

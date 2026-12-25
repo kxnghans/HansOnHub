@@ -578,12 +578,16 @@ describe("MCP HTTP session capacity", () => {
     const policy = new FakePolicyEvaluator(store);
     const browser = new FakeBrowserRuntime(store, policy);
     const handler = createMcpHttpHandler({ store, policy, browser });
-    const { token } = store.createClient("Capacity Agent");
+    const clients = Array.from({ length: 16 }, (_, idx) => store.createClient(`Capacity Agent ${idx + 1}`));
+    const token = clients[0]!.token;
 
     try {
-      for (let i = 0; i < 64; i += 1) {
-        const res = await handler.handleRequest(initializeRequest(token));
-        expect(res.status).toBe(200);
+      // Each client can hold up to 4 idle sessions; 16 clients fill the 64-session global cap.
+      for (const clientEntry of clients) {
+        for (let i = 0; i < 4; i += 1) {
+          const res = await handler.handleRequest(initializeRequest(clientEntry.token));
+          expect(res.status).toBe(200);
+        }
       }
       expect(handler.activeSessionCount()).toBe(64);
 
@@ -616,8 +620,9 @@ describe("MCP HTTP session capacity", () => {
       expect(badInit.status).toBe(400);
       expect(handler.activeSessionCount()).toBe(64);
 
-      // An authenticated initialization evicts the least recently used session to stay at the cap.
-      const extra = await handler.handleRequest(initializeRequest(token));
+      // An authenticated initialization from a 17th client evicts the least recently used session to stay at 64.
+      const extraClient = store.createClient("Capacity Agent 17");
+      const extra = await handler.handleRequest(initializeRequest(extraClient.token));
       expect(extra.status).toBe(200);
       expect(handler.activeSessionCount()).toBe(64);
     } finally {

@@ -1,4 +1,5 @@
 import { bindScopedInfisicalKey, configureInfisicalApiProvider } from "../browser/credential-provider";
+import { logDaemonEvent, rotateDaemonLogIfNeeded } from "./daemon-log";
 import { VaultSetupEnrollment } from "./vault-setup";
 import { resolveControls } from "../contracts/controls";
 import { sweepAllExpiredStagingProfiles } from "../browser/staging";
@@ -325,6 +326,12 @@ export class DaemonServer implements IDaemonServer {
     const resolved=state && resolveControls(state);
     const mode=resolved?.keepAwake;
     const hasExplicitAwake=Boolean(state?.hub.keepAwake || state?.hub.awake || state?.node.keepAwake || state?.node.awake);
+    if (hasExplicitAwake) {
+      const legacyKeepAwake = mode !== "off";
+      if (this.store.getKeepAwake() !== legacyKeepAwake) {
+        this.store.setKeepAwake(legacyKeepAwake);
+      }
+    }
     const enabled=mode==="always" || (mode==="running" && this.activeJob) ||
       (!hasExplicitAwake && this.store.getKeepAwake());
     this.keepAwake.sync(enabled,this.store.getPaused());
@@ -334,6 +341,7 @@ export class DaemonServer implements IDaemonServer {
     if (this.bunServer) {
       return;
     }
+    rotateDaemonLogIfNeeded(this.homeDir);
 
     this.browser.onActivity = (active) => {
       this.activeJob = active;
@@ -360,6 +368,8 @@ export class DaemonServer implements IDaemonServer {
         } catch {
           // Keep inactive-profile staging sweep non-fatal.
         }
+        void this.mcpHandler?.evictIdleSessions().catch(() => undefined);
+        rotateDaemonLogIfNeeded(this.homeDir);
       }, this.pruneIntervalMs);
       if (typeof this.pruneTimer === "object" && this.pruneTimer !== null && "unref" in this.pruneTimer) {
         (this.pruneTimer as NodeJS.Timeout).unref();
@@ -431,9 +441,39 @@ export class DaemonServer implements IDaemonServer {
     if (this.relayConfig) {
       // Forward tunneled MCP frames straight into the local MCP handler so bearer auth,
       // trusted relay OAuth identity, origin policies, tab ownership, and write approvals remain strictly local.
+      let lastRelayState: string | null = null;
+      let relayDisconnects = 0;
       this.relayClient = new NodeRelayClient({
         config: this.relayConfig,
-        onStatusChange: () => this.cloudSyncCoordinator?.nudgeSync(0),
+        onStatusChange: (relayStatus) => {
+          this.cloudSyncCoordinator?.nudgeSync(0);
+          if (relayStatus.state !== lastRelayState) {
+            const prev = lastRelayState;
+            lastRelayState = relayStatus.state;
+            if (relayStatus.state === "disconnected") {
+              relayDisconnects += 1;
+              logDaemonEvent(this.homeDir, {
+                level: "warn",
+                event: "relay.disconnected",
+                attempt: relayDisconnects,
+              });
+            } else if (relayStatus.state === "error") {
+              relayDisconnects += 1;
+              logDaemonEvent(this.homeDir, {
+                level: "error",
+                event: "relay.error",
+                attempt: relayDisconnects,
+              });
+            } else if (relayStatus.state === "connected" && (prev === "disconnected" || prev === "error")) {
+              logDaemonEvent(this.homeDir, {
+                level: "info",
+                event: "relay.connected",
+                attempt: relayDisconnects,
+              });
+              relayDisconnects = 0;
+            }
+          }
+        },
         dispatchLocalMcp: async (request, relayConnectionGeneration) => {
           const dispatch = async (): Promise<Response> => {
             if (!this.mcpHandler) {
@@ -1005,6 +1045,17 @@ export class DaemonServer implements IDaemonServer {
         this.cloudSyncCoordinator?.nudgeSync();
       },
       onKeepAwakeChange: () => {
+        if (this.store.controls) {
+          const target = this.store.getKeepAwake() ? "always" : "off";
+          const { revision, controls } = this.store.controls.read();
+          if (resolveControls(controls).keepAwake !== target) {
+            this.store.controls.save(revision, {
+              ...controls,
+              node: { ...controls.node, keepAwake: target },
+            });
+            return;
+          }
+        }
         this.syncKeepAwake();
       },
       onPauseChange: () => {
@@ -1031,8 +1082,10 @@ export class DaemonServer implements IDaemonServer {
         getLastActivityAt: () => this.lastActivityAt,
         isIdle: () => this.isDaemonIdle(),
         onIdleMaintenance: () => {
+          void this.mcpHandler?.evictIdleSessions().catch(() => undefined);
           this.store.pruneExpiredRequests?.();
           this.store.checkpointWal?.();
+          rotateDaemonLogIfNeeded(this.homeDir);
         },
         onTrigger: async (rssBytes, { thresholdBytes, memoryUsage }, meta) => {
           // Local service log only: numeric process-memory metrics, not page data or telemetry.

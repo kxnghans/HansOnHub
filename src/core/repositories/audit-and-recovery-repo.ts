@@ -214,7 +214,7 @@ export class AuditAndRecoveryRepository {
       const delAuditCap = this.db
         .query(
           `DELETE FROM audit_logs
-           WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY id DESC LIMIT 10000)`
+           WHERE rowid IN (SELECT rowid FROM audit_logs ORDER BY ts DESC, rowid DESC LIMIT -1 OFFSET 10000)`
         )
         .run().changes;
 

@@ -33,6 +33,12 @@ import {
   type LocalConfig,
 } from "../core/config-store.ts";
 import type { DaemonStopReason } from "../server/index.ts";
+import {
+  DAEMON_LOG_STDIO_ENV,
+  appendDaemonLogLines,
+  isStdoutDaemonLog,
+  rotateDaemonLogIfNeeded,
+} from "../server/daemon-log.ts";
 import { CLI_VERSION, formatHelp, type ParsedCliCommand } from "./args.ts";
 import { HansonAdminClient } from "./client.ts";
 import {
@@ -392,19 +398,6 @@ async function isDaemonHealthy(client: HansonAdminClient): Promise<boolean> {
   }
 }
 
-function appendDaemonLogLines(homeDir: string, lines: readonly string[]): void {
-  try {
-    const logDir = path.join(homeDir, "logs");
-    fs.mkdirSync(logDir, { recursive: true });
-    const logPath = path.join(logDir, "daemon.log");
-    const ts = new Date().toISOString();
-    const formatted = lines.map((line) => `[${ts}] ${line}`).join("\n") + "\n";
-    fs.appendFileSync(logPath, formatted, "utf8");
-  } catch {
-    // Non-fatal: daemon operation continues even if log directory is read-only.
-  }
-}
-
 /**
  * Spawn the daemon silently in the background (hidden console on Windows) and wait until `/api/health` responds.
  */
@@ -554,8 +547,9 @@ function spawnDetachedDaemon(params: { homeDir: string; port: number; env: NodeJ
   let logFd: number | null = null;
   try {
     const logDir = path.join(params.homeDir, "logs");
-    fs.mkdirSync(logDir, { recursive: true });
-    logFd = fs.openSync(path.join(logDir, "daemon.log"), "a");
+    fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
+    rotateDaemonLogIfNeeded(params.homeDir);
+    logFd = fs.openSync(path.join(logDir, "daemon.log"), "a", 0o600);
   } catch {
     logFd = null;
   }
@@ -568,6 +562,7 @@ function spawnDetachedDaemon(params: { homeDir: string; port: number; env: NodeJ
       ...params.env,
       HANSONHUB_HOME: params.homeDir,
       HANSONHUB_PORT: String(params.port),
+      ...(logFd !== null ? { [DAEMON_LOG_STDIO_ENV]: "1" } : {}),
     },
   });
   if (logFd !== null) {
@@ -737,8 +732,10 @@ export async function runCliCommand(
         `Home dir:     ${handle.runtime.homeDir}`,
       ];
       appendDaemonLogLines(homeDir, startupLines);
-      for (const line of startupLines) {
-        writeOut(line);
+      if (context.stdout !== undefined || !isStdoutDaemonLog(homeDir, env)) {
+        for (const line of startupLines) {
+          writeOut(line);
+        }
       }
 
       // Keep foreground daemon process alive until interrupted, stopped via API, or recycled by RSS watchdog.

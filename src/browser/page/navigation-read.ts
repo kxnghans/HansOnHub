@@ -25,6 +25,7 @@ import {
   type ReadPageResult,
 } from "../../contracts";
 import { redactSensitiveValue } from "../../core/redaction";
+import { mcpRequestSignal } from "../../core/recovery";
 import { AGENT_OVERLAY_ATTR, sanitizeTelemetryTabUrl } from "./agent-visual-overlay";
 import { getOrAttachPageTelemetry } from "./page-telemetry";
 import type { OwnedClientTab } from "../tab-manager";
@@ -761,7 +762,7 @@ export async function readPage(params: {
 
   // Wait for auth/SPA settlement FIRST so delayed-render push numbers or QR challenges are in DOM
   // before we scan redactions, extract text, capture aria snapshots, or read titles/refs.
-  const { status: authStatus, advisory } = await observePageAuth(
+  let { status: authStatus, advisory } = await observePageAuth(
     targetPage,
     options?.popupIndex === undefined ? tab.lastHttpStatus : null,
     interceptor.getRecentBlocked(),
@@ -815,7 +816,11 @@ export async function readPage(params: {
           };
           const secrets = Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))
             .map((el) =>
-              el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : ""
+              el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
+                ? el.value
+                : el instanceof HTMLElement && el.isContentEditable
+                  ? (el.innerText || el.textContent || "").trim()
+                  : ""
             )
             .filter((v) => v.length >= 3);
 
@@ -920,10 +925,41 @@ export async function readPage(params: {
   redactionScan = mergeRedactionScans(redactionScan, extracted.scan);
   let rawText = applyPageRedactions(extracted.text, redactionScan);
   if (!rawText || EMPTY_SPA_SHELL_LOADING_PATTERN.test(rawText)) {
-    await new Promise(resolve => setTimeout(resolve, 250));
-    extracted = await extractTextWithScan();
-    redactionScan = mergeRedactionScans(redactionScan, extracted.scan);
-    rawText = applyPageRedactions(extracted.text, redactionScan);
+    const settleWaits = [250, 600];
+    let hydratedDuringSettle = false;
+    for (const waitMs of settleWaits) {
+      if (mcpRequestSignal.getStore()?.aborted || targetPage.isClosed()) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+      if (mcpRequestSignal.getStore()?.aborted || targetPage.isClosed()) {
+        break;
+      }
+      const settledCheckUrl = targetPage.url();
+      if (
+        safeCanonicalOrigin(settledCheckUrl) !== origin ||
+        !policy.evaluateNavigation(clientId, profileId, settledCheckUrl).allowed
+      ) {
+        throw new HansonError("ORIGIN_NOT_ALLOWED", "Page origin changed during read");
+      }
+      extracted = await extractTextWithScan();
+      redactionScan = mergeRedactionScans(redactionScan, extracted.scan);
+      rawText = applyPageRedactions(extracted.text, redactionScan);
+      if (rawText && !EMPTY_SPA_SHELL_LOADING_PATTERN.test(rawText)) {
+        hydratedDuringSettle = true;
+        break;
+      }
+    }
+    if (hydratedDuringSettle && !mcpRequestSignal.getStore()?.aborted && !targetPage.isClosed()) {
+      const refreshedAuth = await observePageAuth(
+        targetPage,
+        options?.popupIndex === undefined ? tab.lastHttpStatus : null,
+        interceptor.getRecentBlocked(),
+        options?.popupIndex === undefined ? tab.softAuthRedirectUrl : undefined,
+      );
+      authStatus = refreshedAuth.status;
+      advisory = refreshedAuth.advisory;
+    }
   }
 
   // Surface bounded visible text from explicitly allowlisted first-party auth iframes (e.g.
@@ -953,7 +989,11 @@ export async function readPage(params: {
             };
             const secrets = Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))
               .map((el) =>
-                el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : ""
+                el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
+                  ? el.value
+                  : el instanceof HTMLElement && el.isContentEditable
+                    ? (el.innerText || el.textContent || "").trim()
+                    : ""
               )
               .filter((v) => v.length >= 3);
             const qrPayloads: string[] = [];
