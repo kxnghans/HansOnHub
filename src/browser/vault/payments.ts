@@ -886,9 +886,53 @@ export function isTrustedPaymentFrameOrigin(frameUrl: string, expectedOrigin: st
 }
 
 /**
+ * Verify that `frame` has a trusted payment origin AND every ancestor frame up to the
+ * top-level checkout document is the main frame or exact `expectedOrigin`. This blocks
+ * hostile third-party ad/widget iframes from embedding attacker-owned Stripe/Braintree/Adyen
+ * Elements iframes to harvest card fields.
+ */
+export function isTrustedPaymentFrame(
+  frame: Pick<Frame, "url"> & { parentFrame?: () => (Pick<Frame, "url"> & { parentFrame?: () => unknown }) | null },
+  mainFrame: Pick<Frame, "url"> | null,
+  expectedOrigin: string,
+): boolean {
+  const frameUrl = typeof frame.url === "function" ? frame.url() : "";
+  if (!isTrustedPaymentFrameOrigin(frameUrl, expectedOrigin)) return false;
+  if (mainFrame !== null && frame === mainFrame) return true;
+  if (typeof frame.parentFrame !== "function") {
+    try {
+      const parsed = new URL(frameUrl);
+      return parsed.protocol === "https:" && parsed.origin === expectedOrigin;
+    } catch {
+      return false;
+    }
+  }
+  const visited = new Set<unknown>([frame]);
+  let ancestor = frame.parentFrame();
+  while (ancestor !== null && ancestor !== undefined) {
+    if (visited.has(ancestor)) return false;
+    visited.add(ancestor);
+    if (mainFrame !== null && ancestor === mainFrame) return true;
+    const ancestorUrl = typeof ancestor.url === "function" ? ancestor.url() : "";
+    try {
+      const parsed = new URL(ancestorUrl);
+      if (parsed.protocol !== "https:" || parsed.origin !== expectedOrigin) return false;
+    } catch {
+      return false;
+    }
+    ancestor =
+      typeof ancestor.parentFrame === "function"
+        ? (ancestor.parentFrame() as typeof ancestor)
+        : null;
+  }
+  return true;
+}
+
+/**
  * Blindly inject an approved ephemeral card payload into active checkout inputs across
  * the main frame AND explicitly allowlisted HTTPS payment-processor iframes (e.g. Stripe Elements /
- * Braintree / Adyen). Rejects all unlisted cross-origin iframes (ads/widgets), tags every filled
+ * Braintree / Adyen) whose parent chain stays within the checkout origin. Rejects all unlisted
+ * cross-origin iframes (ads/widgets) and nested third-party payment iframes, tags every filled
  * input (and payment iframe host) with `data-hansonhub-secret-field="1"`, NEVER clicks Pay / Place
  * order, and ALWAYS wipes `card` fields before returning.
  */
@@ -910,7 +954,8 @@ export async function executeBlindPaymentFill(params: {
     }
 
     const filledFields = new Set<string>();
-    const frames: Frame[] = typeof page.frames === "function" ? page.frames() : [page.mainFrame()];
+    const mainFrame: Frame | null = typeof page.mainFrame === "function" ? page.mainFrame() : null;
+    const frames: Frame[] = typeof page.frames === "function" ? page.frames() : mainFrame ? [mainFrame] : [];
 
     // Tag cross-origin payment iframe host elements in the main document so screenshots/clipboard redact them.
     if (typeof page.evaluate === "function") {
@@ -934,8 +979,7 @@ export async function executeBlindPaymentFill(params: {
 
     for (const frame of frames) {
       if (frame.isDetached?.()) continue;
-      const frameUrl = typeof frame.url === "function" ? frame.url() : "";
-      if (!isTrustedPaymentFrameOrigin(frameUrl, expectedOrigin)) continue;
+      if (!isTrustedPaymentFrame(frame, mainFrame, expectedOrigin)) continue;
       for (const candidate of PAYMENT_FIELD_CANDIDATES) {
         if (filledFields.has(candidate.field)) continue;
         // Skip split expMonth/expYear when combined cc-exp already filled.

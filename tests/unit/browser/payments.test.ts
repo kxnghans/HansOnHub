@@ -189,12 +189,13 @@ describe("Blind local payment bridges (zero custom card vault)", () => {
     }
   });
 
-  test("executeBlindPaymentFill tags secret fields, handles trusted payment iframes, rejects hostile cross-origin iframes, never clicks Pay, and wipes card", async () => {
+  test("executeBlindPaymentFill tags secret fields, handles trusted payment iframes, rejects hostile cross-origin and ad-nested payment iframes, never clicks Pay, and wipes card", async () => {
     const filledSelectors: Array<{ sel: string; masked: boolean; url: string }> = [];
     const mainFrameEvalCalls: string[] = [];
 
-    const makeFrame = (matchSel: string, url: string) => ({
+    const makeFrame = (matchSel: string, url: string, parent: unknown = null) => ({
       url: () => url,
+      parentFrame: () => parent,
       isDetached: () => false,
       evaluate: async (_fn: unknown, arg?: { sel?: string; nextVal?: string; mask?: boolean }) => {
         if (arg?.sel?.includes(matchSel)) {
@@ -206,8 +207,15 @@ describe("Blind local payment bridges (zero custom card vault)", () => {
       locator: () => ({ first: () => ({ count: async () => 0 }) }),
     });
 
-    // Hostile third-party ad iframe listed BEFORE the real Stripe iframe attempting to steal card number & CVV.
-    const hostileAdFrame = makeFrame("cc-number", "https://evil-ad.example.com/banner");
+    const mainFrame = makeFrame("cc-name", "https://checkout.example.com/pay", null);
+    // Hostile third-party ad iframe AND an attacker-owned Stripe iframe nested inside that ad iframe,
+    // both listed BEFORE the legitimate checkout-embedded Stripe iframes.
+    const hostileAdFrame = makeFrame("cc-number", "https://evil-ad.example.com/banner", mainFrame);
+    const attackerNestedStripeFrame = makeFrame(
+      "cc-number",
+      "https://js.stripe.com/v3/attacker-nested-card.html",
+      hostileAdFrame,
+    );
     const page = {
       url: () => "https://checkout.example.com/pay",
       evaluate: async () => {
@@ -215,11 +223,12 @@ describe("Blind local payment bridges (zero custom card vault)", () => {
       },
       frames: () => [
         hostileAdFrame,
-        makeFrame("cc-number", "https://js.stripe.com/v3/elements-inner-card-1.html"),
-        makeFrame("cc-exp", "https://js.stripe.com/v3/elements-inner-card-2.html"),
-        makeFrame("cc-csc", "https://checkout.example.com/pay"),
+        attackerNestedStripeFrame,
+        makeFrame("cc-number", "https://js.stripe.com/v3/elements-inner-card-1.html", mainFrame),
+        makeFrame("cc-exp", "https://js.stripe.com/v3/elements-inner-card-2.html", mainFrame),
+        makeFrame("cc-csc", "https://checkout.example.com/pay", mainFrame),
       ],
-      mainFrame: () => makeFrame("cc-name", "https://checkout.example.com/pay"),
+      mainFrame: () => mainFrame,
     };
 
     const card = {
@@ -238,9 +247,10 @@ describe("Blind local payment bridges (zero custom card vault)", () => {
     expect(outcome.ok).toBe(true);
     expect(outcome.filledFields).toEqual(expect.arrayContaining(["number", "exp", "code"]));
     expect(mainFrameEvalCalls).toEqual(["tagged-iframes"]);
-    // Hostile third-party iframe MUST NEVER receive any card data.
+    // Neither the hostile third-party ad iframe NOR a Stripe iframe nested inside it may receive card data.
     expect(filledSelectors.some((f) => f.url.includes("evil-ad.example.com"))).toBe(false);
-    expect(filledSelectors.find((f) => f.sel === "cc-number")?.url).toContain("js.stripe.com");
+    expect(filledSelectors.some((f) => f.url.includes("attacker-nested-card"))).toBe(false);
+    expect(filledSelectors.find((f) => f.sel === "cc-number")?.url).toContain("elements-inner-card-1");
     expect(filledSelectors.find((f) => f.sel === "cc-number")?.masked).toBe(true);
     expect(filledSelectors.find((f) => f.sel === "cc-csc")?.masked).toBe(true);
     // Ephemeral card MUST be wiped unconditionally.

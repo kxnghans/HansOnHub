@@ -991,6 +991,13 @@ describe("log-driven operational refinements", () => {
         expression: "() => document.title.trim()",
       }),
     ).toBe("evaluate(() => document.title.trim())");
+    expect(
+      summarizeActionTarget({
+        type: "evaluate",
+        selector: "",
+        value: "() => location.hostname",
+      }),
+    ).toBe("evaluate(() => location.hostname)");
 
     const homeDir = makeTempDir("hh-eval-secret-");
     const store = new SqliteStateStore(path.join(homeDir, "hansonhub.db"));
