@@ -52,10 +52,29 @@ import {
   resetPageToBlank,
 } from "./auth-observation";
 
-const EMPTY_ARIA_HEADING_PATTERN =
-  /^\s*-\s+heading(?:\s+""|\s+"\s*")?(?:\s+\[[^\]]+\])*\s*:?\s*$/i;
+const EMPTY_ARIA_WRAPPER_PATTERN =
+  /^\s*-\s+(?:heading|alert|alertdialog|status|log|generic|group|region|paragraph)(?:\s+(?:"\s*"|\[[^\]]+\]))*(?:\s*:\s*(?:"\s*")?)?\s*$/i;
 const ARIA_DIALOG_LINE_PATTERN = /^\s*-\s+(?:dialog|alertdialog)(?:\s|"|:|$)/i;
+const ARIA_STATUS_OR_LOG_LINE_PATTERN = /^\s*-\s+(?:status|log)(?:\s|"|:|$)/i;
+const ARIA_ALERT_LINE_PATTERN = /^\s*-\s+alert(?:\s|"|:|$)/i;
+const ARIA_DISALLOWED_TOAST_CHILD_PATTERN =
+  /^\s*-\s+(?:link|textbox|combobox|checkbox|radio|heading|dialog|alertdialog)(?:\s|"|:|$)/i;
+const ARIA_CONTENT_LINE_PATTERN =
+  /^\s*-\s+(?:link|heading|textbox|combobox|checkbox|row|listitem|article|button|paragraph|text)(?:\s|"|:|$)/i;
 const ARIA_BANNER_DEDUP_PATTERN = /^\s*-\s+(?:alert|status|button)(?:\s|"|:|$)/i;
+const ARIA_BUTTON_LINE_PATTERN = /^\s*-\s+button(?:\s|"|:|$)/i;
+const ARIA_BUTTON_QUOTED_PATTERN =
+  /^\s*-\s+button\s+"([^"]*)"(?:\s+\[[^\]]+\])*\s*:?\s*$/i;
+const ARIA_BUTTON_INLINE_PATTERN =
+  /^\s*-\s+button(?:\s+\[[^\]]+\])*\s*:\s*(.+?)\s*$/i;
+const TRANSIENT_ACTION_BUTTON_PATTERN = /^(?:undo(?:\s+\w{1,24})?|dismiss|close)$/i;
+const PRESERVED_LIVE_REGION_TEXT_PATTERN =
+  /\b(error|failed|fail|declined|denied|invalid|expired|warning|caution|offline|lost|timeout|timed out|retry|upload|uploaded|uploading|download|downloaded|downloading|progress|required|blocked|unauthorized|forbidden|unavailable|cannot|can't|couldn't|unable|not saved|problem|issue|verify|verification)\b/i;
+
+const MAX_TRANSIENT_STATUS_LINES = 5;
+const MAX_TRANSIENT_STATUS_TEXT_CHARS = 80;
+const MAX_TRANSIENT_ALERT_LINES = 4;
+const MAX_TRANSIENT_ALERT_TEXT_CHARS = 100;
 
 function lineIndent(line: string): number {
   const match = /^\s*/.exec(line);
@@ -63,17 +82,9 @@ function lineIndent(line: string): number {
 }
 
 /**
- * Pure ARIA snapshot noise reducer shared across all web apps.
- * - Collapses empty generic wrapper `heading` lines that have no label and no surviving child content.
- * - Deduplicates consecutive identical leaf `alert`, `status`, and `button` lines outside
- *   `dialog`/`alertdialog` subtrees so repeated transient toasts and passive alert banners never
- *   crowd out primary content while preserving dialogs, real headings, and auth cues.
+ * Walk bottom-up so nested empty structural/live-region wrappers collapse in a single pass.
  */
-export function cleanAccessibilitySnapshotNoise(snapshot: string): string {
-  if (!snapshot) return "";
-  const lines = snapshot.split(/\r?\n/);
-
-  // Pass 1 (reverse): drop empty heading lines that carry neither a label nor kept child lines.
+function pruneEmptyAriaWrappers(lines: string[]): string[] {
   const keptReverse: string[] = [];
   let lastKeptNonBlankIndent = -1;
   for (let i = lines.length - 1; i >= 0; i -= 1) {
@@ -83,9 +94,8 @@ export function cleanAccessibilitySnapshotNoise(snapshot: string): string {
       continue;
     }
     const indent = lineIndent(line);
-    if (EMPTY_ARIA_HEADING_PATTERN.test(line)) {
-      const hasKeptChildren =
-        line.trimEnd().endsWith(":") && lastKeptNonBlankIndent > indent;
+    if (EMPTY_ARIA_WRAPPER_PATTERN.test(line)) {
+      const hasKeptChildren = lastKeptNonBlankIndent > indent;
       if (!hasKeptChildren) {
         continue;
       }
@@ -93,26 +103,198 @@ export function cleanAccessibilitySnapshotNoise(snapshot: string): string {
     keptReverse.push(line);
     lastKeptNonBlankIndent = indent;
   }
-  const withoutEmptyHeadings = keptReverse.reverse();
+  return keptReverse.reverse();
+}
+
+/**
+ * Detect whether a snapshot contains real primary content (at least two non-live-region content
+ * lines outside `status`/`log`/`alert` subtrees) so sparse error/auth pages never lose their
+ * only visible message.
+ */
+function hasPrimaryPageContent(lines: string[]): boolean {
+  const liveIndentStack: number[] = [];
+  let nonLiveContentCount = 0;
+
+  for (const line of lines) {
+    if (line.trim().length === 0) continue;
+    const indent = lineIndent(line);
+
+    while (liveIndentStack.length > 0 && liveIndentStack[liveIndentStack.length - 1]! >= indent) {
+      liveIndentStack.pop();
+    }
+
+    if (ARIA_STATUS_OR_LOG_LINE_PATTERN.test(line) || ARIA_ALERT_LINE_PATTERN.test(line)) {
+      liveIndentStack.push(indent);
+      continue;
+    }
+    if (liveIndentStack.length > 0) continue;
+
+    if (ARIA_CONTENT_LINE_PATTERN.test(line)) {
+      nonLiveContentCount += 1;
+      if (nonLiveContentCount >= 2) return true;
+    }
+  }
+
+  return false;
+}
+
+function extractButtonLabel(line: string): string | null {
+  const quoted = ARIA_BUTTON_QUOTED_PATTERN.exec(line);
+  if (quoted) return quoted[1]!.trim();
+  const inline = ARIA_BUTTON_INLINE_PATTERN.exec(line);
+  if (inline) return inline[1]!.trim();
+  return null;
+}
+
+function extractAriaLineText(line: string): string {
+  const match =
+    /^\s*-\s+[a-z][a-z0-9_-]*(?:\s+\[[^\]]+\])*(?:\s+"((?:\\.|[^"\\])*)")?(?:\s+\[[^\]]+\])*(?:\s*:\s*(.*))?$/i.exec(
+      line,
+    );
+  if (!match) return "";
+  const quoted = (match[1] ?? "").trim();
+  const inline = (match[2] ?? "").trim();
+  if (quoted && inline) return `${quoted} ${inline}`;
+  return quoted || inline;
+}
+
+function isTransientToastSubtree(
+  lines: string[],
+  start: number,
+  end: number,
+  isAlert: boolean,
+): boolean {
+  const maxLines = isAlert ? MAX_TRANSIENT_ALERT_LINES : MAX_TRANSIENT_STATUS_LINES;
+  let nonBlankCount = 0;
+  let buttonCount = 0;
+  let nonButtonTextChars = 0;
+
+  for (let i = start; i <= end; i += 1) {
+    const line = lines[i]!;
+    if (line.trim().length === 0) continue;
+    nonBlankCount += 1;
+    if (nonBlankCount > maxLines) return false;
+    if (ARIA_DISALLOWED_TOAST_CHILD_PATTERN.test(line)) return false;
+
+    const lineText = extractAriaLineText(line);
+    if (PRESERVED_LIVE_REGION_TEXT_PATTERN.test(lineText)) return false;
+
+    if (ARIA_BUTTON_LINE_PATTERN.test(line)) {
+      const btnLabel = extractButtonLabel(line);
+      if (btnLabel === null || !TRANSIENT_ACTION_BUTTON_PATTERN.test(btnLabel)) {
+        return false;
+      }
+      buttonCount += 1;
+      continue;
+    }
+
+    nonButtonTextChars += lineText.length;
+    if (isAlert && nonButtonTextChars > MAX_TRANSIENT_ALERT_TEXT_CHARS) {
+      return false;
+    }
+  }
+
+  if (nonBlankCount === 0) return false;
+  if (isAlert) {
+    return buttonCount > 0 && nonButtonTextChars <= MAX_TRANSIENT_ALERT_TEXT_CHARS;
+  }
+  return buttonCount > 0 || nonButtonTextChars <= MAX_TRANSIENT_STATUS_TEXT_CHARS;
+}
+
+function pruneTransientToastSubtrees(lines: string[]): string[] {
+  if (!hasPrimaryPageContent(lines)) return lines;
+
+  const result: string[] = [];
+  const dialogIndentStack: number[] = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (line.trim().length === 0) {
+      result.push(line);
+      continue;
+    }
+
+    const indent = lineIndent(line);
+    while (
+      dialogIndentStack.length > 0 &&
+      dialogIndentStack[dialogIndentStack.length - 1]! >= indent
+    ) {
+      dialogIndentStack.pop();
+    }
+
+    if (ARIA_DIALOG_LINE_PATTERN.test(line)) {
+      dialogIndentStack.push(indent);
+      result.push(line);
+      continue;
+    }
+
+    const isStatusOrLog = ARIA_STATUS_OR_LOG_LINE_PATTERN.test(line);
+    const isAlert = !isStatusOrLog && ARIA_ALERT_LINE_PATTERN.test(line);
+    if (dialogIndentStack.length === 0 && (isStatusOrLog || isAlert)) {
+      let end = i;
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const nextLine = lines[j]!;
+        if (nextLine.trim().length === 0) continue;
+        if (lineIndent(nextLine) > indent) {
+          end = j;
+        } else {
+          break;
+        }
+      }
+      if (isTransientToastSubtree(lines, i, end, isAlert)) {
+        i = end;
+        continue;
+      }
+    }
+
+    result.push(line);
+  }
+
+  return result;
+}
+
+/**
+ * Pure ARIA snapshot noise reducer shared across all web apps.
+ * - Collapses empty structural and live-region wrapper lines bottom-up when they carry no label
+ *   and no surviving child content.
+ * - When real primary page content exists, prunes compact transient `status`/`log` toasts and
+ *   undo/dismiss `alert` toasts strictly outside `dialog`/`alertdialog` subtrees, then re-collapses
+ *   any wrapper left empty.
+ * - Deduplicates consecutive identical leaf `alert`, `status`, and `button` lines outside
+ *   `dialog`/`alertdialog` subtrees so repeated passive banners never crowd out primary content
+ *   while preserving dialogs, real headings, auth walls, and interactive alerts.
+ */
+export function cleanAccessibilitySnapshotNoise(snapshot: string): string {
+  if (!snapshot) return "";
+  const lines = snapshot.split(/\r?\n/);
+
+  // Pass 1 (bottom-up): drop empty structural/live-region wrappers before content detection.
+  const withoutInitialEmpty = pruneEmptyAriaWrappers(lines);
+
+  // Pass 2 (forward): prune compact transient confirmation/undo toast subtrees when primary content exists.
+  const withoutToasts = pruneTransientToastSubtrees(withoutInitialEmpty);
+
+  // Pass 3 (bottom-up): collapse any wrapper left empty after toast pruning.
+  const compacted = pruneEmptyAriaWrappers(withoutToasts);
 
   // Precompute next non-blank line indent for each line in O(n).
-  const nextNonBlankIndent = new Array<number>(withoutEmptyHeadings.length).fill(-1);
+  const nextNonBlankIndent = new Array<number>(compacted.length).fill(-1);
   let runningNextIndent = -1;
-  for (let i = withoutEmptyHeadings.length - 1; i >= 0; i -= 1) {
+  for (let i = compacted.length - 1; i >= 0; i -= 1) {
     nextNonBlankIndent[i] = runningNextIndent;
-    const line = withoutEmptyHeadings[i]!;
+    const line = compacted[i]!;
     if (line.trim().length > 0) {
       runningNextIndent = lineIndent(line);
     }
   }
 
-  // Pass 2 (forward): deduplicate consecutive identical leaf alert/status/button lines outside dialogs.
+  // Pass 4 (forward): deduplicate consecutive identical leaf alert/status/button lines outside dialogs.
   const result: string[] = [];
   const dialogIndentStack: number[] = [];
   let lastKeptBannerKey: string | null = null;
 
-  for (let i = 0; i < withoutEmptyHeadings.length; i += 1) {
-    const line = withoutEmptyHeadings[i]!;
+  for (let i = 0; i < compacted.length; i += 1) {
+    const line = compacted[i]!;
     if (line.trim().length === 0) {
       lastKeptBannerKey = null;
       result.push(line);

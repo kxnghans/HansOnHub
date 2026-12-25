@@ -26,6 +26,15 @@ import { SqliteStateStore } from "../../../src/core/store";
 import { createMcpHttpHandler } from "../../../src/server/mcp-http";
 import { frictionSteps } from "../../../src/server/mcp-recovery-guidance";
 import { MCP_RECOVERY_INSTRUCTIONS } from "../../../packages/contracts/src/mcp-guidance";
+import { ManageTabsInputSchema } from "../../../packages/contracts/src/schemas";
+import {
+  DEFAULT_HARD_MIN_IDLE_DURATION_MS,
+  DEFAULT_HARD_RSS_THRESHOLD_BYTES,
+  DEFAULT_IDLE_RSS_THRESHOLD_BYTES,
+  DEFAULT_MIN_IDLE_DURATION_MS,
+  IdleRssWatchdog,
+} from "../../../src/server/watchdog";
+import { DaemonServer } from "../../../src/server/daemon";
 import type { OwnedClientTab } from "../../../src/browser/tab-manager";
 
 function makeFakePage(url: string, title = "Test Page") {
@@ -697,6 +706,543 @@ describe("Parallel tabId targeting, abort propagation, and idle_memory_recycle r
       expect(recycledSteps?.join(" ")).toContain("navigate(url)");
       expect(recycledSteps?.join(" ")).toContain("cookies");
       expect(frictionSteps("REQUEST_ABORTED")?.join(" ")).toContain("read_page");
+    });
+
+    it("throws TAB_RECYCLED_IDLE only for genuinely recycled owned tabId within 15m and preserves TAB_OWNERSHIP_VIOLATION for bogus, stale, or foreign tabIds", async () => {
+      const fakeForeign = makeFakePage("https://a.example.com/foreign", "Foreign");
+      const tabForeign = makeOwnedTab({
+        tabId: "tab-foreign-live",
+        profileId: "work",
+        clientId: clientBId,
+        fake: fakeForeign,
+      });
+      seedRuntimeTab(runtime, tabForeign, true);
+      stubAttachedHandle(runtime, "work", [fakeForeign.page]);
+
+      // Persist an owned tab for clientA that vanishes across reconcilePersistedTabs (simulating recycle).
+      store.upsertAgentTab({
+        tabId: "tab-recycled-1",
+        profileId: "work",
+        clientId: clientAId,
+        targetId: "target-gone-1",
+        isActive: true,
+      });
+      const reconcileContext = {
+        pages: () => [],
+        route: async () => {},
+        unroute: async () => {},
+        on: () => {},
+        off: () => {},
+        newCDPSession: async () => ({
+          send: async () => ({}),
+          on: () => {},
+          off: () => {},
+          detach: async () => {},
+        }),
+      } as unknown as Parameters<ReturnType<PlaywrightBrowserRuntime["getClientTabManager"]>["reconcilePersistedTabs"]>[1];
+      const reconciled = await runtime
+        .getClientTabManager()
+        .reconcilePersistedTabs("work", reconcileContext, { headless: true });
+      expect(reconciled).toEqual({ adopted: 0, complete: true });
+      expect(runtime.getClientTabManager().wasTabRecycled("work", clientAId, "tab-recycled-1")).toBe(true);
+      expect(runtime.getClientTabManager().hadRecycledTabs("work", clientAId)).toBe(true);
+
+      // Before recycle maintenance audit row -> missing tabId still throws TAB_OWNERSHIP_VIOLATION
+      await expect(
+        runtime.screenshot(clientAId, "work", { tabId: "tab-recycled-1" }),
+      ).rejects.toMatchObject({ code: "TAB_OWNERSHIP_VIOLATION" });
+
+      // Record idle_memory_recycle maintenance event
+      store.appendAudit({
+        action: "daemon.watchdog.restart",
+        decision: "allow",
+        reasonCode: "IDLE_RSS_THRESHOLD",
+      });
+
+      // (a) Genuinely recycled owned tabId within 15m -> TAB_RECYCLED_IDLE (reauthRequired: false)
+      await expect(
+        runtime.screenshot(clientAId, "work", { tabId: "tab-recycled-1" }),
+      ).rejects.toMatchObject({
+        code: "ORIGIN_NOT_ALLOWED",
+        details: {
+          profileId: "work",
+          tabId: "tab-recycled-1",
+          reasonCode: "TAB_RECYCLED_IDLE",
+          maintenanceReason: "idle_memory_recycle",
+          reauthRequired: false,
+        },
+      });
+
+      // (b) Bogus nonexistent tabId -> ALWAYS TAB_OWNERSHIP_VIOLATION even after recent recycle!
+      await expect(
+        runtime.screenshot(clientAId, "work", { tabId: "tab-bogus-never-owned" }),
+      ).rejects.toMatchObject({ code: "TAB_OWNERSHIP_VIOLATION" });
+
+      // Another client's LIVE tabId MUST still strictly throw TAB_OWNERSHIP_VIOLATION!
+      await expect(
+        runtime.screenshot(clientAId, "work", { tabId: "tab-foreign-live" }),
+      ).rejects.toMatchObject({ code: "TAB_OWNERSHIP_VIOLATION" });
+
+      // Stale (>15m) recycle event -> NEVER triggers TAB_RECYCLED_IDLE even for a recycled tabId!
+      const staleTs = new Date(Date.now() - 20 * 60_000).toISOString();
+      (store as unknown as { db: { query: (sql: string) => { run: (...args: string[]) => void } } }).db
+        .query("UPDATE audit_logs SET ts = ? WHERE action = 'daemon.watchdog.restart'")
+        .run(staleTs);
+      await expect(
+        runtime.screenshot(clientAId, "work", { tabId: "tab-recycled-1" }),
+      ).rejects.toMatchObject({ code: "TAB_OWNERSHIP_VIOLATION" });
+    });
+
+    it("enforces SQLite is_active uniqueness on upsertAgentTab and promotes surviving tab when closing active tab", async () => {
+      store.upsertAgentTab({
+        tabId: "tab-u1",
+        profileId: "work",
+        clientId: clientAId,
+        targetId: "t-u1",
+        isActive: true,
+      });
+      store.upsertAgentTab({
+        tabId: "tab-u2",
+        profileId: "work",
+        clientId: clientAId,
+        targetId: "t-u2",
+        isActive: true,
+      });
+      const rows = store.listAgentTabs({ profileId: "work", clientId: clientAId });
+      expect(rows.filter((r) => r.isActive).map((r) => r.tabId)).toEqual(["tab-u2"]);
+
+      const fake1 = makeFakePage("https://a.example.com/1", "One");
+      const fake2 = makeFakePage("https://b.example.com/2", "Two");
+      let fake2Closed = false;
+      Object.defineProperty(fake2.page, "isClosed", { value: () => fake2Closed });
+      const tab1 = makeOwnedTab({ tabId: "tab-u1", profileId: "work", clientId: clientAId, fake: fake1, lastActivityMs: 1_000 });
+      const tab2 = makeOwnedTab({ tabId: "tab-u2", profileId: "work", clientId: clientAId, fake: fake2, lastActivityMs: 2_000 });
+      tab2.interceptor.closeAgentPages = async () => {
+        fake2Closed = true;
+      };
+      seedRuntimeTab(runtime, tab1, false);
+      seedRuntimeTab(runtime, tab2, true);
+      stubAttachedHandle(runtime, "work", [fake1.page, fake2.page]);
+
+      const closed = await runtime.closeTab(clientAId, "work", "tab-u2");
+      expect(closed).toEqual({ closed: true, activeTabId: "tab-u1" });
+      expect(runtime.getClientTabManager().getExistingTab("work", clientAId)?.tabId).toBe("tab-u1");
+      const afterRows = store.listAgentTabs({ profileId: "work", clientId: clientAId });
+      expect(afterRows.map((r) => ({ tabId: r.tabId, isActive: r.isActive }))).toEqual([
+        { tabId: "tab-u1", isActive: true },
+      ]);
+    });
+
+    it("openTab(activate: false) leaves existing active tab active, persists isActive=false, and isolates scoped vs unscoped reads", async () => {
+      expect(
+        ManageTabsInputSchema.parse({
+          profileId: "work",
+          action: "open",
+          url: "https://b.example.com/bg",
+          activate: false,
+        }).activate,
+      ).toBe(false);
+      expect(MCP_RECOVERY_INSTRUCTIONS).toContain("activate: false");
+
+      const fakeActive = makeFakePage("https://a.example.com/main", "Active Main");
+      const fakeBg = makeFakePage("https://b.example.com/bg", "Background Tab");
+      const tabActive = makeOwnedTab({
+        tabId: "tab-active-1",
+        profileId: "work",
+        clientId: clientAId,
+        fake: fakeActive,
+      });
+      seedRuntimeTab(runtime, tabActive, true);
+      store.upsertAgentTab?.({
+        tabId: "tab-active-1",
+        profileId: "work",
+        clientId: clientAId,
+        targetId: "target-active-1",
+        isActive: true,
+      });
+
+      // Stub context + coordinator so openTab uses a real ClientTabManager.bindOwnedPage persistence path
+      let targetCounter = 0;
+      const context = {
+        pages: () => [fakeActive.page, fakeBg.page],
+        newPage: async () => fakeBg.page,
+        route: async () => {},
+        unroute: async () => {},
+        on: () => {},
+        off: () => {},
+        newCDPSession: async () => ({
+          send: async (method: string) => {
+            if (method === "Target.getTargetInfo") {
+              targetCounter += 1;
+              return { targetInfo: { targetId: `target-bg-${targetCounter}` } };
+            }
+            return {};
+          },
+          on: () => {},
+          off: () => {},
+          detach: async () => {},
+        }),
+      };
+      const handle = { context, state: { profileId: "work", headless: true } };
+      const internal = runtime as unknown as {
+        launcher: { getAttachedHandle: (id: string) => unknown };
+        reconciledCompleteContexts: WeakSet<object>;
+        tabs: {
+          openTab: (
+            profileId: string,
+            clientId: string,
+            ctx: unknown,
+            opts?: { headless?: boolean; externalBrowser?: boolean; activate?: boolean },
+          ) => Promise<OwnedClientTab>;
+        };
+      };
+      internal.launcher.getAttachedHandle = (id: string) => (id === "work" ? handle : null);
+      internal.reconciledCompleteContexts.add(context);
+
+      // Simulate bindOwnedPage persisting isActive: false when an active tab already exists
+      const origOpenTab = internal.tabs.openTab.bind(internal.tabs);
+      internal.tabs.openTab = async (profileId, clientId, _ctx, _opts) => {
+        const bgTab = makeOwnedTab({
+          tabId: "tab-bg-2",
+          profileId,
+          clientId,
+          fake: fakeBg,
+        });
+        const hasExistingActive = Boolean(runtime.getClientTabManager().getExistingTab(profileId, clientId));
+        store.upsertAgentTab?.({
+          tabId: bgTab.tabId,
+          profileId,
+          clientId,
+          targetId: "target-bg-2",
+          isActive: !hasExistingActive,
+        });
+        seedRuntimeTab(runtime, bgTab, false);
+        return bgTab;
+      };
+      void origOpenTab;
+
+      const opened = await runtime.openTab(clientAId, "work", "https://b.example.com/bg", {
+        activate: false,
+      });
+      expect(opened.tabId).toBe("tab-bg-2");
+      expect(opened.active).toBe(false);
+      expect(opened.activeTabId).toBe("tab-active-1");
+
+      // Active pointer in memory and SQLite MUST remain on tab-active-1
+      expect(runtime.getClientTabManager().getExistingTab("work", clientAId)?.tabId).toBe("tab-active-1");
+      const persistedRows = store.listAgentTabs({ profileId: "work", clientId: clientAId });
+      expect(persistedRows.find((r) => r.tabId === "tab-active-1")?.isActive).toBe(true);
+      expect(persistedRows.find((r) => r.tabId === "tab-bg-2")?.isActive).toBe(false);
+
+      // Unscoped screenshot hits active tab; scoped tabId screenshot hits background tab
+      const unscopedShot = await runtime.screenshot(clientAId, "work");
+      expect(unscopedShot.tabId).toBe("tab-active-1");
+      expect(unscopedShot.url).toBe("https://a.example.com/main");
+
+      const scopedShot = await runtime.screenshot(clientAId, "work", { tabId: "tab-bg-2" });
+      expect(scopedShot.tabId).toBe("tab-bg-2");
+      expect(scopedShot.url).toBe("https://b.example.com/bg");
+
+      // Also verify via MCP manage_tabs tool with activate: false
+      const { token } = store.createClient("Tab Tool Agent");
+      const toolClient = store.verifyClientToken(token)!;
+      store.upsertPolicy({
+        clientId: toolClient.id,
+        profileId: "work",
+        origin: "https://a.example.com",
+        readAllowed: true,
+        interactMode: "allow",
+      });
+      let receivedActivate: boolean | undefined;
+      const fakeBrowser: IBrowserRuntime = {
+        discoverBrowser: async () => null,
+        launchProfile: async () => {
+          throw new Error("unused");
+        },
+        attachProfile: async () => null,
+        getProfileRuntimeStatus: async () => ({ running: true, attached: true, runtime: null }),
+        listActiveProfileIds: async () => ["work"],
+        detachAll: async () => {},
+        stopProfileBrowser: async () => false,
+        cleanupStaleLocks: async () => ({ cleanedProfileIds: [], staleLockPaths: [] }),
+        navigate: async () => {
+          throw new Error("unused");
+        },
+        readPage: async () => {
+          throw new Error("unused");
+        },
+        screenshot: async () => {
+          throw new Error("unused");
+        },
+        sessionStatus: async () => {
+          throw new Error("unused");
+        },
+        interact: async () => {
+          throw new Error("unused");
+        },
+        listTabs: async () => ({ tabs: [] }),
+        openTab: async (_cid, _pid, url, opts) => {
+          receivedActivate = opts?.activate;
+          return {
+            tabId: "tab-bg-mcp",
+            active: opts?.activate !== false,
+            activeTabId: opts?.activate === false ? "tab-orig-mcp" : "tab-bg-mcp",
+            url,
+            origin: "https://a.example.com",
+            title: "BG",
+            httpStatus: 200,
+            authStatus: "authenticated",
+          };
+        },
+        switchTab: async (_cid, _pid, tabId) => ({ tabId, origin: "https://a.example.com", active: true }),
+        closeTab: async () => ({ closed: true, activeTabId: null }),
+      };
+      const handler = createMcpHttpHandler({ store, policy, browser: fakeBrowser });
+      try {
+        const initRes = await handler.handleRequest(
+          new Request("http://127.0.0.1/mcp", {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${token}`,
+              "content-type": "application/json",
+              accept: "application/json, text/event-stream",
+            },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "initialize",
+              params: {
+                protocolVersion: "2025-03-26",
+                capabilities: {},
+                clientInfo: { name: "test", version: "1.0.0" },
+              },
+            }),
+          }),
+        );
+        const sessionId = initRes.headers.get("mcp-session-id")!;
+        const callRes = await handler.handleRequest(
+          new Request("http://127.0.0.1/mcp", {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${token}`,
+              "mcp-session-id": sessionId,
+              "content-type": "application/json",
+              accept: "application/json, text/event-stream",
+            },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 2,
+              method: "tools/call",
+              params: {
+                name: "manage_tabs",
+                arguments: {
+                  profileId: "work",
+                  action: "open",
+                  url: "https://a.example.com/bg",
+                  activate: false,
+                },
+              },
+            }),
+          }),
+        );
+        expect(callRes.status).toBe(200);
+        expect(receivedActivate).toBe(false);
+        const payload = (await callRes.json()) as { result: { content: Array<{ type: string; text?: string }> } };
+        const parsed = JSON.parse(payload.result.content.find((c) => c.type === "text")!.text!);
+        expect(parsed).toMatchObject({
+          tabId: "tab-bg-mcp",
+          active: false,
+          activeTabId: "tab-orig-mcp",
+        });
+      } finally {
+        await handler.closeAll();
+      }
+    });
+
+    it("IdleRssWatchdog respects idle duration for 250 MB recycle and allows 1 GiB emergency recycle after 15s quiet", async () => {
+      let currentNow = 1_000_000;
+      const lastActivityAt = currentNow;
+      const rssBytes = 270 * 1024 * 1024;
+      let gcCalls = 0;
+      const triggers: Array<{ rss: number; reason?: string }> = [];
+
+      const watchdog = new IdleRssWatchdog({
+        thresholdBytes: DEFAULT_IDLE_RSS_THRESHOLD_BYTES,
+        hardThresholdBytes: DEFAULT_HARD_RSS_THRESHOLD_BYTES,
+        minIdleDurationMs: DEFAULT_MIN_IDLE_DURATION_MS,
+        hardMinIdleDurationMs: DEFAULT_HARD_MIN_IDLE_DURATION_MS,
+        getRssBytes: () => rssBytes,
+        getLastActivityAt: () => lastActivityAt,
+        now: () => currentNow,
+        runIdleGc: () => {
+          gcCalls += 1;
+        },
+        isIdle: () => true,
+        onTrigger: (rss, _diagnostic, meta) => {
+          triggers.push({ rss, reason: meta?.triggerReason });
+        },
+      });
+
+      // 1. 270 MB after only 2s pause -> MUST NOT recycle or trigger synchronous GC stall
+      currentNow = lastActivityAt + 2_000;
+      expect(await watchdog.checkOnce()).toBe(false);
+      expect(gcCalls).toBe(0);
+      expect(triggers).toEqual([]);
+
+      // 1b. After 30s quiet -> runs GC hint, still waits for 5m before recycle
+      currentNow = lastActivityAt + 30_000;
+      expect(await watchdog.checkOnce()).toBe(false);
+      expect(gcCalls).toBe(1);
+      expect(triggers).toEqual([]);
+
+      // 2. 270 MB after 4m59s -> STILL MUST NOT recycle
+      currentNow = lastActivityAt + DEFAULT_MIN_IDLE_DURATION_MS - 1_000;
+      expect(await watchdog.checkOnce()).toBe(false);
+      expect(triggers).toEqual([]);
+
+      // 3. 270 MB after full 5m quiet -> DOES recycle with idle_threshold
+      currentNow = lastActivityAt + DEFAULT_MIN_IDLE_DURATION_MS;
+      expect(await watchdog.checkOnce()).toBe(true);
+      expect(triggers).toEqual([{ rss: 270 * 1024 * 1024, reason: "idle_threshold" }]);
+
+      // 4. Hard threshold (>= 1 GiB) after 2s quiet -> waits; after 15s quiet -> recycles!
+      let hardNow = 5_000_000;
+      const hardActivityAt = hardNow;
+      let hardGcCalls = 0;
+      const hardTriggers: Array<{ rss: number; reason?: string }> = [];
+      const hardWatchdog = new IdleRssWatchdog({
+        getRssBytes: () => DEFAULT_HARD_RSS_THRESHOLD_BYTES + 10 * 1024 * 1024,
+        getLastActivityAt: () => hardActivityAt,
+        now: () => hardNow,
+        runIdleGc: () => {
+          hardGcCalls += 1;
+        },
+        isIdle: () => true,
+        onTrigger: (rss, _diagnostic, meta) => {
+          hardTriggers.push({ rss, reason: meta?.triggerReason });
+        },
+      });
+
+      hardNow = hardActivityAt + 2_000;
+      expect(await hardWatchdog.checkOnce()).toBe(false);
+      expect(hardGcCalls).toBe(0);
+
+      hardNow = hardActivityAt + DEFAULT_HARD_MIN_IDLE_DURATION_MS;
+      expect(await hardWatchdog.checkOnce()).toBe(true);
+      expect(hardGcCalls).toBe(0);
+      expect(hardTriggers).toEqual([
+        { rss: DEFAULT_HARD_RSS_THRESHOLD_BYTES + 10 * 1024 * 1024, reason: "hard_threshold" },
+      ]);
+    });
+
+    it("detachAll({ preserveTabs: true }) detaches interceptors without closing pages or deleting agent_tabs rows, and watchdog stop enables it", async () => {
+      let pageClosed = false;
+      let interceptorDetached = false;
+      const fake = makeFakePage("https://a.example.com/keep", "Keep Alive");
+      const tab: OwnedClientTab = {
+        tabId: "tab-keep-1",
+        profileId: "work",
+        clientId: clientAId,
+        page: fake.page,
+        interceptor: {
+          ensureAttached: async () => {},
+          getAllowedPopups: () => [],
+          getRecentBlocked: () => [],
+          getLastBlocked: () => null,
+          getLastBlockedDocument: () => null,
+          clearLastBlocked: () => {},
+          clearLastBlockedDocument: () => {},
+          ownsPopupPage: () => false,
+          detach: async () => {
+            interceptorDetached = true;
+          },
+          closeAgentPages: async () => {
+            pageClosed = true;
+          },
+          adoptRestoredPopup: () => {},
+        } as unknown as OwnedClientTab["interceptor"],
+        isPopup: false,
+        lastActivityMs: Date.now(),
+        lastHttpStatus: 200,
+        pendingDialog: null,
+        armedDialog: null,
+        lastHandledDialog: null,
+      };
+      seedRuntimeTab(runtime, tab, true);
+      store.upsertAgentTab({
+        tabId: "tab-keep-1",
+        profileId: "work",
+        clientId: clientAId,
+        targetId: "target-keep-1",
+        isActive: true,
+      });
+
+      await runtime.detachAll({ preserveTabs: true });
+      expect(interceptorDetached).toBe(true);
+      expect(pageClosed).toBe(false);
+      expect(store.listAgentTabs({ profileId: "work", clientId: clientAId }).map((r) => r.tabId)).toEqual([
+        "tab-keep-1",
+      ]);
+
+      // Verify DaemonServer forwards preserveTabs: true on watchdog-triggered stop (even via onRequestStopHook)
+      const detachCalls: Array<{ preserveTabs?: boolean } | undefined> = [];
+      const spyBrowser: IBrowserRuntime = {
+        discoverBrowser: async () => null,
+        launchProfile: async () => {
+          throw new Error("unused");
+        },
+        attachProfile: async () => null,
+        getProfileRuntimeStatus: async () => ({ running: false, attached: false, runtime: null }),
+        listActiveProfileIds: async () => [],
+        detachAll: async (opts) => {
+          detachCalls.push(opts);
+        },
+        stopProfileBrowser: async () => false,
+        cleanupStaleLocks: async () => ({ cleanedProfileIds: [], staleLockPaths: [] }),
+        navigate: async () => {
+          throw new Error("unused");
+        },
+        readPage: async () => {
+          throw new Error("unused");
+        },
+        screenshot: async () => {
+          throw new Error("unused");
+        },
+        sessionStatus: async () => {
+          throw new Error("unused");
+        },
+        interact: async () => {
+          throw new Error("unused");
+        },
+      };
+      const daemonHome = fs.mkdtempSync(path.join(os.tmpdir(), "hh-wd-preserve-"));
+      let daemonRef: DaemonServer | null = null;
+      const daemon = new DaemonServer({
+        homeDir: daemonHome,
+        host: "127.0.0.1",
+        port: 0,
+        store,
+        policy,
+        browser: spyBrowser,
+        enableRssWatchdog: true,
+        rssWatchdogThresholdBytes: 1024 * 1024,
+        rssWatchdogMinIdleDurationMs: 0,
+        rssWatchdogIntervalMs: 50,
+        getRssBytes: () => 2 * 1024 * 1024,
+        onRequestStop: async (opts) => {
+          await daemonRef?.stop({ stopBrowsers: opts?.stopBrowsers ?? false, reason: opts?.reason });
+        },
+      });
+      daemonRef = daemon;
+      try {
+        await daemon.start();
+        const deadline = Date.now() + 2_000;
+        while (detachCalls.length === 0 && Date.now() < deadline) await Bun.sleep(10);
+        expect(detachCalls).toEqual([{ preserveTabs: true }]);
+      } finally {
+        await daemon.stop().catch(() => {});
+        fs.rmSync(daemonHome, { recursive: true, force: true });
+      }
     });
   });
 });

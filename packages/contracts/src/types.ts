@@ -248,6 +248,21 @@ export interface NavigateOptions {
   tabId?: string;
 }
 
+export interface OpenTabOptions {
+  activate?: boolean;
+}
+
+export type ManageTabsAction = "list" | "open" | "switch" | "close";
+
+export interface TabManagementInput {
+  profileId: string;
+  action: ManageTabsAction;
+  url?: string;
+  tabId?: string;
+  confirmUnowned?: boolean;
+  activate?: boolean;
+}
+
 export interface NavigateResult extends Partial<ReadPageAuthAdvisory> {
   tabId?: string;
   takeoverHandoffId?: string;
@@ -259,6 +274,12 @@ export interface NavigateResult extends Partial<ReadPageAuthAdvisory> {
   title: string;
   httpStatus: number | null;
   authStatus: SessionHealthStatus;
+}
+
+export interface OpenTabResult extends NavigateResult {
+  tabId: string;
+  active?: boolean;
+  activeTabId?: string;
 }
 
 export interface PopupTabSummary {

@@ -85,6 +85,7 @@ export interface CliExecutionContext {
     StartLocalDaemonOptions,
     | "enableRssWatchdog"
     | "rssWatchdogThresholdBytes"
+    | "rssWatchdogMinIdleDurationMs"
     | "rssWatchdogIntervalMs"
     | "getRssBytes"
     | "pruneIntervalMs"

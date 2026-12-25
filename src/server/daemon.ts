@@ -92,6 +92,9 @@ export interface DaemonServerOptions {
   onRequestStop?: (options?: { stopBrowsers?: boolean; reason?: DaemonStopReason }) => Promise<void>;
   enableRssWatchdog?: boolean;
   rssWatchdogThresholdBytes?: number;
+  rssWatchdogHardThresholdBytes?: number;
+  rssWatchdogMinIdleDurationMs?: number;
+  rssWatchdogHardMinIdleDurationMs?: number;
   rssWatchdogIntervalMs?: number;
   getRssBytes?: () => number;
   enableAutoUpdater?: boolean;
@@ -196,9 +199,24 @@ export class DaemonServer implements IDaemonServer {
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
   private readonly keepAwake = new KeepAwakeController();
   private readonly lifecycleGate = new ProfileLifecycleGate();
+  private static readonly PASSIVE_POLLING_GET_PATHS = new Set([
+    "/api/health",
+    "/api/status",
+    "/api/challenges",
+    "/api/vaults/plugin-proposals",
+    "/api/policy-proposals",
+    "/api/setting-proposals",
+    "/api/profiles",
+    "/api/audit",
+    "/api/controls",
+  ]);
   private inFlightRequests = 0;
+  private lastActivityAt = Date.now();
   private readonly enableRssWatchdog: boolean;
   private readonly rssWatchdogThresholdBytes?: number;
+  private readonly rssWatchdogHardThresholdBytes?: number;
+  private readonly rssWatchdogMinIdleDurationMs?: number;
+  private readonly rssWatchdogHardMinIdleDurationMs?: number;
   private readonly rssWatchdogIntervalMs?: number;
   private readonly getRssBytes?: () => number;
   private readonly enableAutoUpdater: boolean;
@@ -253,6 +271,9 @@ export class DaemonServer implements IDaemonServer {
     this.onRequestStopHook = options.onRequestStop;
     this.enableRssWatchdog = options.enableRssWatchdog ?? true;
     this.rssWatchdogThresholdBytes = options.rssWatchdogThresholdBytes;
+    this.rssWatchdogHardThresholdBytes = options.rssWatchdogHardThresholdBytes;
+    this.rssWatchdogMinIdleDurationMs = options.rssWatchdogMinIdleDurationMs;
+    this.rssWatchdogHardMinIdleDurationMs = options.rssWatchdogHardMinIdleDurationMs;
     this.rssWatchdogIntervalMs = options.rssWatchdogIntervalMs;
     this.getRssBytes = options.getRssBytes;
     // Skip outbound update checks on ephemeral port 0 (test daemons) unless explicitly enabled.
@@ -302,7 +323,11 @@ export class DaemonServer implements IDaemonServer {
       return;
     }
 
-    this.browser.onActivity=active=>{this.activeJob=active;this.syncKeepAwake();};
+    this.browser.onActivity = (active) => {
+      this.activeJob = active;
+      this.lastActivityAt = Date.now();
+      this.syncKeepAwake();
+    };
     this.unwatchControls=this.store.controls?.subscribe(()=>this.syncKeepAwake());
     this.startedAt = new Date().toISOString();
     this.store.pruneExpiredRequests?.(14);
@@ -861,20 +886,27 @@ export class DaemonServer implements IDaemonServer {
     if (this.enableRssWatchdog) {
       this.rssWatchdog = new IdleRssWatchdog({
         thresholdBytes: this.rssWatchdogThresholdBytes,
+        hardThresholdBytes: this.rssWatchdogHardThresholdBytes,
+        minIdleDurationMs: this.rssWatchdogMinIdleDurationMs,
+        hardMinIdleDurationMs: this.rssWatchdogHardMinIdleDurationMs,
         checkIntervalMs: this.rssWatchdogIntervalMs,
         getRssBytes: this.getRssBytes,
-        isIdle: () => this.inFlightRequests === 0 && !(this.browser.hasActiveTakeover?.() ?? false),
+        getLastActivityAt: () => this.lastActivityAt,
+        isIdle: () => this.isDaemonIdle(),
         onIdleMaintenance: () => {
           this.store.pruneExpiredRequests?.();
           this.store.checkpointWal?.();
         },
-        onTrigger: async (rssBytes, { thresholdBytes, memoryUsage }) => {
+        onTrigger: async (rssBytes, { thresholdBytes, memoryUsage }, meta) => {
           // Local service log only: numeric process-memory metrics, not page data or telemetry.
           console.warn(JSON.stringify({
             event: "daemon.watchdog.restart",
             timestamp: new Date().toISOString(),
             rssBytes,
             thresholdBytes,
+            hardThresholdBytes: meta?.hardThresholdBytes,
+            idleForMs: meta?.idleForMs,
+            triggerReason: meta?.triggerReason,
             memoryUsage,
           }));
           this.store.appendAudit({
@@ -882,11 +914,11 @@ export class DaemonServer implements IDaemonServer {
             decision: "allow",
             reasonCode: "IDLE_RSS_THRESHOLD",
           });
-          // Preserve detached Chromium processes so service supervision or standalone recycle restarts quickly.
+          // Preserve detached Chromium processes AND durable agent tabs across idle memory recycle.
           if (this.onRequestStopHook) {
             await this.onRequestStopHook({ stopBrowsers: false, reason: "watchdog" });
           } else {
-            await this.stop({ stopBrowsers: false });
+            await this.stop({ stopBrowsers: false, reason: "watchdog" });
           }
         },
       });
@@ -902,7 +934,7 @@ export class DaemonServer implements IDaemonServer {
         checkIntervalMs: this.autoUpdateIntervalMs,
         initialDelayMs: this.autoUpdateInitialDelayMs,
         checkImpl: this.checkForUpdatesImpl,
-        isIdle: () => this.inFlightRequests === 0 && !(this.browser.hasActiveTakeover?.() ?? false),
+        isIdle: () => this.isDaemonIdle(),
       });
       this.idleUpdater.start();
     }
@@ -918,10 +950,12 @@ export class DaemonServer implements IDaemonServer {
     });
   }
 
-  public async stop(options?: { stopBrowsers?: boolean }): Promise<void> {
+  public async stop(options?: { stopBrowsers?: boolean; reason?: DaemonStopReason }): Promise<void> {
     if (this.stoppingPromise) {
       return this.stoppingPromise;
     }
+
+    const preserveTabs = options?.reason === "watchdog";
 
     this.stoppingPromise = (async () => {
       try {
@@ -971,7 +1005,8 @@ export class DaemonServer implements IDaemonServer {
           );
         } else {
           // Default shutdown detaches CDP clients cleanly while keeping Chromium browsers alive.
-          await this.browser.detachAll();
+          // On idle memory recycle (watchdog), also preserve open agent tabs & SQLite ownership rows.
+          await this.browser.detachAll(preserveTabs ? { preserveTabs: true } : undefined);
         }
       } finally {
         removeDaemonState(this.homeDir);
@@ -985,17 +1020,51 @@ export class DaemonServer implements IDaemonServer {
     return this.stoppingPromise;
   }
 
-  private async trackInFlight<T>(fn: () => Promise<T>): Promise<T> {
+  private isDaemonIdle(): boolean {
+    return (
+      this.inFlightRequests === 0 &&
+      !this.activeJob &&
+      !(this.browser.hasActiveTakeover?.() ?? false) &&
+      !(this.browser.hasActiveBackgroundWork?.() ?? false)
+    );
+  }
+
+  private async trackInFlight<T>(
+    fn: () => Promise<T>,
+    options?: { countsAsActivity?: boolean },
+  ): Promise<T> {
+    const countsAsActivity = options?.countsAsActivity !== false;
+    if (countsAsActivity) {
+      this.lastActivityAt = Date.now();
+    }
     this.inFlightRequests += 1;
     try {
       return await fn();
     } finally {
       this.inFlightRequests = Math.max(0, this.inFlightRequests - 1);
+      if (countsAsActivity) {
+        this.lastActivityAt = Date.now();
+      }
+    }
+  }
+
+  private isPassivePollingRequest(request: Request): boolean {
+    if (request.method.toUpperCase() !== "GET") {
+      return false;
+    }
+    try {
+      const { pathname } = new URL(request.url);
+      return DaemonServer.PASSIVE_POLLING_GET_PATHS.has(pathname);
+    } catch {
+      return false;
     }
   }
 
   private async handleFetch(request: Request): Promise<Response> {
-    return this.trackInFlight(() => this.handleFetchInner(request));
+    return this.trackInFlight(
+      () => this.handleFetchInner(request),
+      { countsAsActivity: !this.isPassivePollingRequest(request) },
+    );
   }
 
   private async handleFetchInner(request: Request): Promise<Response> {

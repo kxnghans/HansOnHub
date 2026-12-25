@@ -377,18 +377,16 @@ describe("Step 3: element-refs prioritization & repetition cap", () => {
         '  - heading "Inbox" [level=1]',
         "  - heading [level=2]:",
         '    - link "Quarterly report"',
-        "  - status: Item archived",
         '  - button "Undo"',
         '  - dialog "Confirm action":',
         "    - alert: Permanent change",
         "    - alert: Permanent change",
         '    - button "Confirm"',
         '    - button "Confirm"',
-        "  - status: Sync complete",
       ].join("\n"),
     );
 
-    // Auth wall cues and error messages with no main content remain intact.
+    // Auth wall cues and error messages remain intact.
     const authWall = [
       '- heading "Sign in" [level=1]',
       "- alert: Incorrect password. Try again.",
@@ -397,6 +395,269 @@ describe("Step 3: element-refs prioritization & repetition cap", () => {
     ].join("\n");
     expect(cleanAccessibilitySnapshotNoise(authWall)).toBe(authWall);
     expect(cleanAccessibilitySnapshotNoise("")).toBe("");
+  });
+
+  test("cleanAccessibilitySnapshotNoise collapses empty structural and live-region wrappers bottom-up", () => {
+    const snapshot = [
+      "- alert",
+      "- alertdialog",
+      "- status",
+      "- status:",
+      '  - paragraph: ""',
+      "- log:",
+      "- generic:",
+      "- group [ref=e4]:",
+      '- region ""',
+      "- alert:",
+      "  - generic:",
+      "    - status:",
+      "- main:",
+      '  - heading "Dashboard" [level=1]',
+      "  - region:",
+      "    - alertdialog:",
+      '      - generic ""',
+      '  - group "Filters":',
+      '    - button "All"',
+      '  - region "Summary":',
+      "    - generic: Active items",
+    ].join("\n");
+
+    expect(cleanAccessibilitySnapshotNoise(snapshot)).toBe(
+      [
+        "- main:",
+        '  - heading "Dashboard" [level=1]',
+        '  - group "Filters":',
+        '    - button "All"',
+        '  - region "Summary":',
+        "    - generic: Active items",
+      ].join("\n"),
+    );
+  });
+
+  test("cleanAccessibilitySnapshotNoise prunes compact transient status/log/alert toasts when primary content exists", () => {
+    const withMain = [
+      "- main:",
+      '  - heading "Inbox" [level=1]',
+      '  - row "Weekly update"',
+      "  - status:",
+      "    - text: Message deleted.",
+      '    - button "Undo"',
+      '  - status "Saved"',
+      "  - log:",
+      "    - text: Background sync complete",
+      "  - alert:",
+      "    - generic: Conversation moved to Trash.",
+      '    - button "Undo"',
+      "  - region:",
+      "    - alert:",
+      "      - text: Changes saved.",
+      '      - button "Dismiss"',
+    ].join("\n");
+
+    expect(cleanAccessibilitySnapshotNoise(withMain)).toBe(
+      [
+        "- main:",
+        '  - heading "Inbox" [level=1]',
+        '  - row "Weekly update"',
+      ].join("\n"),
+    );
+
+    // Non-main pages with >= 2 content lines also prune transient confirmation toasts.
+    const withoutMain = [
+      '- heading "Items" [level=1]',
+      '- listitem "Draft note"',
+      "  - alert:",
+      "    - generic: Item archived.",
+      '    - button "Dismiss"',
+    ].join("\n");
+
+    expect(cleanAccessibilitySnapshotNoise(withoutMain)).toBe(
+      ['- heading "Items" [level=1]', '- listitem "Draft note"'].join("\n"),
+    );
+  });
+
+  test("cleanAccessibilitySnapshotNoise preserves payment failures, upload progress, offline/error alerts, sparse pages, and quoted+inline alerts (P1-1, P2-2, P2-3)", () => {
+    // 1. Payment declined status with non-transient Retry payment button.
+    const paymentDeclined = [
+      "- main:",
+      '  - heading "Checkout" [level=1]',
+      '  - textbox "Card"',
+      "  - status:",
+      "    - paragraph: Payment declined. Please update your card.",
+      '    - button "Retry payment"',
+    ].join("\n");
+    expect(cleanAccessibilitySnapshotNoise(paymentDeclined)).toBe(paymentDeclined);
+
+    // 2. Upload progress status with zero buttons.
+    const uploadProgress = [
+      "- main:",
+      '  - heading "Drive" [level=1]',
+      '  - textbox "Search"',
+      "  - status: 3 files uploaded (1.2 GB of 1.2 GB)",
+    ].join("\n");
+    expect(cleanAccessibilitySnapshotNoise(uploadProgress)).toBe(uploadProgress);
+
+    // 3. Offline alert with OK button (standalone and with primary main content).
+    const offlineAlert = [
+      "- alert:",
+      "  - paragraph: Connection lost. Offline mode.",
+      '  - button "OK"',
+    ].join("\n");
+    expect(cleanAccessibilitySnapshotNoise(offlineAlert)).toBe(offlineAlert);
+
+    const offlineWithMain = [
+      "- main:",
+      '  - heading "Docs" [level=1]',
+      '  - textbox "Search"',
+      "  - alert:",
+      "    - paragraph: Connection lost. Offline mode.",
+      '    - button "OK"',
+    ].join("\n");
+    expect(cleanAccessibilitySnapshotNoise(offlineWithMain)).toBe(offlineWithMain);
+
+    // 4. Error / payment-failed alerts with Dismiss button.
+    const paymentFailedAlert = [
+      "- main:",
+      '  - heading "Billing" [level=1]',
+      '  - textbox "Search"',
+      '  - alert "Alert: Payment Failed":',
+      '    - button "Dismiss"',
+    ].join("\n");
+    expect(cleanAccessibilitySnapshotNoise(paymentFailedAlert)).toBe(paymentFailedAlert);
+
+    const error500Alert = [
+      "- main:",
+      '  - heading "Editor" [level=1]',
+      '  - textbox "Title"',
+      "  - alert:",
+      "    - paragraph: Error 500 saving your document...",
+      '    - button "Dismiss"',
+    ].join("\n");
+    expect(cleanAccessibilitySnapshotNoise(error500Alert)).toBe(error500Alert);
+
+    // 5. Sparse main page containing only a single heading plus status message.
+    const sparseMainUnavailable = [
+      "- main:",
+      '  - heading "Error" [level=1]',
+      "  - status: Service temporarily unavailable. Try again later.",
+    ].join("\n");
+    expect(cleanAccessibilitySnapshotNoise(sparseMainUnavailable)).toBe(sparseMainUnavailable);
+
+    // 6. Alert with BOTH quoted accessible name AND inline text (P2-2).
+    const quotedAndInlineAlert = [
+      "- main:",
+      '  - heading "Settings" [level=1]',
+      '  - textbox "Name"',
+      '  - alert "Error": Could not complete request...',
+    ].join("\n");
+    expect(cleanAccessibilitySnapshotNoise(quotedAndInlineAlert)).toBe(quotedAndInlineAlert);
+
+    const quotedAndInlineWithDismiss = [
+      "- main:",
+      '  - heading "Settings" [level=1]',
+      '  - textbox "Name"',
+      '  - alert "Error": Could not complete request...',
+      '    - button "Dismiss"',
+    ].join("\n");
+    expect(cleanAccessibilitySnapshotNoise(quotedAndInlineWithDismiss)).toBe(quotedAndInlineWithDismiss);
+
+    // Long quoted+inline alert exceeding 100 combined chars is preserved even without semantic keywords.
+    const longCombinedAlert = [
+      "- main:",
+      '  - heading "Workspace" [level=1]',
+      '  - textbox "Filter"',
+      `  - alert "Account notice": ${"a".repeat(90)}`,
+      '    - button "Dismiss"',
+    ].join("\n");
+    expect(cleanAccessibilitySnapshotNoise(longCombinedAlert)).toBe(longCombinedAlert);
+
+    // Non-matching button labels ("OK", "Got it", mixed buttons) and long buttonless status stay intact.
+    const strictToastGuards = [
+      "- main:",
+      '  - heading "Inbox" [level=1]',
+      '  - row "Weekly update"',
+      "  - alert:",
+      "    - text: Notice acknowledged.",
+      '    - button "OK"',
+      "  - alert:",
+      "    - text: Notice acknowledged.",
+      '    - button "Got it"',
+      "  - status:",
+      "    - text: Action applied.",
+      '    - button "Dismiss"',
+      '    - button "Retry payment"',
+      `  - status: ${"b".repeat(85)}`,
+    ].join("\n");
+    expect(cleanAccessibilitySnapshotNoise(strictToastGuards)).toBe(strictToastGuards);
+
+    // Empty paragraph inside empty status collapses cleanly while transient Undo toast prunes.
+    const emptyAndTransient = [
+      "- alert",
+      "- alertdialog",
+      "- status:",
+      '  - paragraph: ""',
+      "- main:",
+      '  - heading "Inbox" [level=1]',
+      '  - row "Project update"',
+      "  - status:",
+      "    - text: Message deleted.",
+      '    - button "Undo"',
+    ].join("\n");
+    expect(cleanAccessibilitySnapshotNoise(emptyAndTransient)).toBe(
+      ["- main:", '  - heading "Inbox" [level=1]', '  - row "Project update"'].join("\n"),
+    );
+  });
+
+  test("cleanAccessibilitySnapshotNoise preserves dialogs, sparse error/auth pages, interactive alerts, and non-dismissal alerts", () => {
+    // Non-empty dialog and alertdialog preserve nested status/alert/button lines verbatim.
+    const withDialogs = [
+      "- main:",
+      '  - heading "Settings" [level=1]',
+      '  - alertdialog "Delete workspace?":',
+      "    - alert: This action cannot be undone.",
+      "    - status: 12 items will be removed.",
+      '    - button "Cancel"',
+      '    - button "OK"',
+      '  - dialog "Sync status":',
+      "    - status: Waiting for server",
+      '    - button "Close"',
+    ].join("\n");
+    expect(cleanAccessibilitySnapshotNoise(withDialogs)).toBe(withDialogs);
+
+    // Sparse error pages without real main content keep their status/alert message.
+    const sparseError = ["- status: Service temporarily unavailable."].join("\n");
+    expect(cleanAccessibilitySnapshotNoise(sparseError)).toBe(sparseError);
+
+    const sparseMainError = [
+      "- main:",
+      "  - status: Session expired. Please reload.",
+    ].join("\n");
+    expect(cleanAccessibilitySnapshotNoise(sparseMainError)).toBe(sparseMainError);
+
+    const sparseHeadingAlert = [
+      '- heading "Error" [level=1]',
+      "- alert:",
+      "  - text: Access denied.",
+      '  - button "Dismiss"',
+    ].join("\n");
+    expect(cleanAccessibilitySnapshotNoise(sparseHeadingAlert)).toBe(sparseHeadingAlert);
+
+    // Interactive alerts/statuses with links or inputs stay intact even with primary content.
+    const interactiveAlerts = [
+      "- main:",
+      '  - heading "Account" [level=1]',
+      "  - alert:",
+      "    - text: Payment method expired.",
+      '    - link "Update billing"',
+      '    - button "Dismiss"',
+      "  - status:",
+      "    - text: Enter verification code",
+      '    - textbox "Code"',
+      "  - alert:",
+      "    - text: Account closure pending.",
+      '    - button "Close account"',
+    ].join("\n");
+    expect(cleanAccessibilitySnapshotNoise(interactiveAlerts)).toBe(interactiveAlerts);
   });
 
   test("resolves accessible names via aria-label, multi-ID aria-labelledby, associated label, and title", async () => {

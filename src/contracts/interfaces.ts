@@ -37,6 +37,8 @@ import type {
   NavigateResult,
   NetworkResourceType,
   NodeSettings,
+  OpenTabOptions,
+  OpenTabResult,
   OriginPolicyRecord,
   PermissionTier,
   PolicyDecision,
@@ -345,6 +347,7 @@ export interface IBrowserRuntime {
   ): Promise<TakeoverFrameSnapshot | null | void>;
   stopTakeoverStream?(profileId: string): Promise<void>;
   hasActiveTakeover?(): boolean;
+  hasActiveBackgroundWork?(): boolean;
   resumeProfile?(profileId: string, pending: string|null, origin?: string, options?: { force?: boolean }): Promise<void>;
   discoverBrowser(): Promise<DiscoveredBrowser | null>;
   launchProfile(profileId: string, options?: LaunchProfileOptions): Promise<BrowserRuntimeState>;
@@ -356,7 +359,7 @@ export interface IBrowserRuntime {
   }>;
   listActiveProfileIds(): Promise<string[]>;
   /** Disconnect CDP clients cleanly without terminating detached Chromium browsers. */
-  detachAll(): Promise<void>;
+  detachAll(options?: { preserveTabs?: boolean }): Promise<void>;
   /** Explicitly terminate the Chromium process owned by a profile. */
   stopProfileBrowser(profileId: string): Promise<boolean>;
   /** Inspect and clean orphaned runtime files or stale browser lock indicators. */
@@ -412,7 +415,12 @@ export interface IBrowserRuntime {
     tabs: Array<{ tabId: string; origin: string; active: boolean }>;
     unownedTabs?: Array<{ tabId: string; origin: string | null; idle: boolean }>;
   }>;
-  openTab?(clientId: string, profileId: string, url: string): Promise<NavigateResult & { tabId: string }>;
+  openTab?(
+    clientId: string,
+    profileId: string,
+    url: string,
+    options?: OpenTabOptions,
+  ): Promise<OpenTabResult>;
   switchTab?(clientId: string, profileId: string, tabId: string): Promise<{
     tabId: string; origin: string; active: true;
   }>;
@@ -503,5 +511,5 @@ export interface IDaemonServer {
   readonly homeDir: string;
   readonly adminToken: string;
   start(): Promise<void>;
-  stop(options?: { stopBrowsers?: boolean }): Promise<void>;
+  stop(options?: { stopBrowsers?: boolean; reason?: "operator" | "watchdog" }): Promise<void>;
 }

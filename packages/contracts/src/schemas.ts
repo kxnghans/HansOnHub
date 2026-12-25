@@ -660,6 +660,15 @@ export const NavigateInputSchema = z.object({
   tabId: SafeIdentifierSchema.optional(),
 });
 
+export const ManageTabsInputSchema = z.object({
+  profileId: SafeIdentifierSchema,
+  action: z.enum(["list", "open", "switch", "close"]),
+  url: z.string().trim().url().max(2048).optional(),
+  tabId: z.string().trim().min(1).max(128).optional(),
+  confirmUnowned: z.boolean().optional(),
+  activate: z.boolean().optional(),
+});
+
 export const ReadPageInputSchema = z.object({
   profileId: SafeIdentifierSchema,
   tabId: SafeIdentifierSchema.optional(),

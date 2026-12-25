@@ -36,6 +36,7 @@ import {
   MAX_STAGED_CHUNK_BYTES,
   readProfileStagedFileChunkAsync,
 } from "../browser/staging.ts";
+import { ManageTabsInputSchema } from "@hansonhub/contracts/schemas";
 import {
   HANSON_DEFAULT_PORT,
   HansonError,
@@ -1835,14 +1836,8 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
       {
         title: "Manage Browser Tabs",
         description:
-          "List, open, switch, or close this client's tabs within one approved profile (owned tabs persist across daemon restarts). On unprotected managed profiles, list may also surface idle unownedTabs (e.g. leftover tabs); ask the user in chat to confirm before closing an unowned tab with confirmUnowned=true. Other active MCP clients' tabs and Protected/external browser operator tabs are never returned or touched.",
-        inputSchema: {
-          profileId: SafeIdentifierSchema,
-          action: z.enum(["list", "open", "switch", "close"]),
-          url: z.string().trim().url().max(2048).optional(),
-          tabId: z.string().trim().min(1).max(128).optional(),
-          confirmUnowned: z.boolean().optional(),
-        },
+          "List, open, switch, or close this client's tabs within one approved profile (owned tabs persist across daemon restarts). Pass activate: false on action='open' to open a background parallel tab without switching your active tab. On unprotected managed profiles, list may also surface idle unownedTabs (e.g. leftover tabs); ask the user in chat to confirm before closing an unowned tab with confirmUnowned=true. Other active MCP clients' tabs and Protected/external browser operator tabs are never returned or touched.",
+        inputSchema: ManageTabsInputSchema.shape,
       },
       async (args) => {
         try {
@@ -1879,7 +1874,12 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
               if (!decision.allowed) {
                 throw new HansonError("ORIGIN_NOT_ALLOWED", "Destination is not authorized for tab navigation.");
               }
-              result = await browser.openTab!(clientId, profile.id, args.url!);
+              result = await browser.openTab!(
+                clientId,
+                profile.id,
+                args.url!,
+                args.activate !== undefined ? { activate: args.activate } : undefined,
+              );
               break;
             }
             case "switch":

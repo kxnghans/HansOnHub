@@ -16,7 +16,7 @@ import {
 } from "./credential-provider";
 import { signInGoogle } from "./google-login";
 import { ChallengeE2eeBox } from "../crypto/challenge-e2ee";
-import { cancelDownloads } from "./download-jobs";
+import { cancelDownloads, hasActiveDownloadJobs } from "./download-jobs";
 import { resolveEffectiveFilePolicy } from "./file-policy";
 import { detectPageAuthStatus } from "./page-ops";
 import path from "node:path";
@@ -553,6 +553,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
 
   public hasActiveTakeover(): boolean {
     return this.takeoverSessions.hasAnyActive();
+  }
+
+  public hasActiveBackgroundWork(): boolean {
+    return hasActiveDownloadJobs();
   }
 
   /**
@@ -1201,11 +1205,15 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return Array.from(active).sort();
   }
 
-  public async detachAll(): Promise<void> {
+  public async detachAll(options?: { preserveTabs?: boolean }): Promise<void> {
     this.keepAlive.stop();
     this.takeoverPages.clear();
     await this.takeoverSessions.stopAll();
-    await this.tabs.releaseAll();
+    if (options?.preserveTabs) {
+      await this.tabs.detachAllPreservingPages();
+    } else {
+      await this.tabs.releaseAll();
+    }
     await this.launcher.detachAll();
   }
 
@@ -2164,7 +2172,12 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     });
   }
 
-  public async openTab(clientId: string, profileId: string, url: string) {
+  public async openTab(
+    clientId: string,
+    profileId: string,
+    url: string,
+    options?: { activate?: boolean },
+  ) {
     const safeId = this.canonicalTabProfileId(profileId);
     return this.enqueueClientOp(safeId, clientId, () => this.enqueueProfileWrite(safeId, async () => {
       this.assertTabLifecycleAllowed(clientId, safeId, true);
@@ -2175,9 +2188,12 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       const handle = await this.requireAttachedHandle(safeId, { allowAutoLaunch: true, clientId, origin });
       this.assertTabLifecycleAllowed(clientId, safeId, true);
       const storedProfile = this.store?.getProfile(safeId);
+      const previousActive = this.tabs.getExistingTab(safeId, clientId);
+      const shouldActivate = options?.activate !== false || !previousActive;
       const tab = await this.tabs.openTab(safeId, clientId, handle.context, {
         headless: handle.state.headless,
         externalBrowser: this.isExternalAttachOnlyProfile(storedProfile),
+        activate: options?.activate,
       });
       try {
         this.assertTabLifecycleAllowed(clientId, safeId, true);
@@ -2187,8 +2203,17 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
         if (tab.page.url() !== result.url || !this.describeOwnedTab(tab)) {
           throw new HansonError("ORIGIN_NOT_ALLOWED", "Tab changed before it could be selected.");
         }
-        this.tabs.selectTab(tab);
-        return { ...result, tabId: tab.tabId };
+        const livePreviousActive = this.tabs.getExistingTab(safeId, clientId);
+        if (shouldActivate || !livePreviousActive) {
+          this.tabs.selectTab(tab);
+          return { ...result, tabId: tab.tabId, active: true, activeTabId: tab.tabId };
+        }
+        return {
+          ...result,
+          tabId: tab.tabId,
+          active: false,
+          activeTabId: livePreviousActive.tabId,
+        };
       } catch (error) {
         await this.tabs.closeOwnedTab(tab).catch(() => {});
         throw error;
@@ -2604,11 +2629,73 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     }
   }
 
-  private getLatestMaintenanceEvent(): "idle_memory_recycle" | "idle_update_restart" | null {
+  private getRecentMaintenanceEntry(
+    maxAgeMs: number
+  ): { event: "idle_memory_recycle" | "idle_update_restart"; tsMs: number } | null {
     if (!this.store || typeof this.store.listAudit !== "function") {
       return null;
     }
-    return summarizeNodeHealth(undefined, this.store.listAudit(25)).latestMaintenance;
+    const rows = this.store.listAudit(25);
+    const event = summarizeNodeHealth(undefined, rows).latestMaintenance;
+    if (!event) {
+      return null;
+    }
+    const targetAction =
+      event === "idle_memory_recycle" ? "daemon.watchdog.restart" : "daemon.autoupdate.restart";
+    const match = rows.find(
+      (row) =>
+        row.clientId === null &&
+        row.profileId === null &&
+        row.origin === null &&
+        row.action === targetAction
+    );
+    if (!match) {
+      return null;
+    }
+    const tsMs = Date.parse(match.ts);
+    if (!Number.isFinite(tsMs) || Date.now() - tsMs > maxAgeMs) {
+      return null;
+    }
+    return { event, tsMs };
+  }
+
+  private getRecentMaintenanceEvent(
+    maxAgeMs = 15 * 60_000
+  ): "idle_memory_recycle" | "idle_update_restart" | null {
+    return this.getRecentMaintenanceEntry(maxAgeMs)?.event ?? null;
+  }
+
+  private hasClientActivitySince(profileId: string, clientId: string, sinceMs: number): boolean {
+    if (!this.store) {
+      return false;
+    }
+    if (typeof this.store.listAgentTabs === "function") {
+      const rows = this.store.listAgentTabs({ profileId, clientId });
+      if (rows.some((row) => Date.parse(row.updatedAt) > sinceMs)) {
+        return true;
+      }
+    }
+    if (typeof this.store.listAudit === "function") {
+      const rows = this.store.listAudit(25);
+      for (const row of rows) {
+        const rowTs = Date.parse(row.ts);
+        if (Number.isFinite(rowTs) && rowTs < sinceMs) {
+          break;
+        }
+        if (
+          row.clientId === null &&
+          row.profileId === null &&
+          row.origin === null &&
+          (row.action === "daemon.watchdog.restart" || row.action === "daemon.autoupdate.restart")
+        ) {
+          break;
+        }
+        if (row.clientId === clientId && row.profileId === profileId) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   private async requireExistingClientTab(
@@ -2619,7 +2706,31 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     await this.requireAttachedHandle(profileId);
     if (tabId) {
       // Strict ownership check WITHOUT mutating the shared active tab pointer (tabsByKey).
-      const owned = this.tabs.requireOwnedTab(profileId, clientId, tabId);
+      let owned: OwnedClientTab;
+      try {
+        owned = this.tabs.requireOwnedTab(profileId, clientId, tabId);
+      } catch (err) {
+        if (
+          err instanceof HansonError &&
+          err.code === "TAB_OWNERSHIP_VIOLATION" &&
+          !this.tabs.hasLiveTab(tabId) &&
+          this.tabs.wasTabRecycled(profileId, clientId, tabId) &&
+          this.getRecentMaintenanceEvent(15 * 60_000) === "idle_memory_recycle"
+        ) {
+          throw new HansonError(
+            "ORIGIN_NOT_ALLOWED",
+            "Tab was cleared during idle memory maintenance; cookies are preserved — call navigate(url) or manage_tabs(open) to reopen without signing in again.",
+            {
+              profileId,
+              tabId,
+              reasonCode: "TAB_RECYCLED_IDLE",
+              maintenanceReason: "idle_memory_recycle",
+              reauthRequired: false,
+            }
+          );
+        }
+        throw err;
+      }
       await owned.interceptor.ensureAttached();
       owned.lastActivityMs = Date.now();
       return owned;
@@ -2636,7 +2747,12 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       }
     }
     if (!existing) {
-      if (this.getLatestMaintenanceEvent() === "idle_memory_recycle") {
+      const recentMaintenance = this.getRecentMaintenanceEntry(15 * 60_000);
+      if (
+        recentMaintenance?.event === "idle_memory_recycle" &&
+        (this.tabs.hadRecycledTabs(profileId, clientId) ||
+          !this.hasClientActivitySince(profileId, clientId, recentMaintenance.tsMs))
+      ) {
         throw new HansonError(
           "ORIGIN_NOT_ALLOWED",
           "Previous tab was cleared during idle memory maintenance; cookies are preserved — call navigate(url) to reopen without signing in again.",

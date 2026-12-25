@@ -18,6 +18,7 @@ export type BlockingTabDescriptor = {
 };
 
 const MAX_TABS_PER_CLIENT_PROFILE = 8;
+const MAX_RECYCLED_TAB_IDS_PER_KEY = 32;
 
 export interface ArmedDialogRule {
   action: "accept" | "dismiss";
@@ -60,6 +61,7 @@ export class ClientTabManager {
   private readonly store?: IStateStore;
   private readonly tabsByKey = new Map<string, OwnedClientTab>();
   private readonly tabsById = new Map<string, OwnedClientTab>();
+  private readonly recycledTabIdsByKey = new Map<string, Set<string>>();
   private readonly ownerByPage = new Map<Page, { profileId: string; clientId: string }>();
   private readonly quarantinedPages = new WeakSet<Page>();
   private readonly quarantinedByTargetId = new Map<
@@ -173,6 +175,80 @@ export class ClientTabManager {
       tab.profileId === profileId && tab.clientId === clientId && !tab.isPopup && !tab.page.isClosed());
   }
 
+  /** Return true if a live (non-closed) tab with `tabId` exists in memory or quarantine. */
+  public hasLiveTab(tabId: string): boolean {
+    const tab = this.tabsById.get(tabId);
+    if (tab && !tab.page.isClosed()) return true;
+    for (const q of this.quarantinedByTargetId.values()) {
+      if (q.tabId === tabId && !q.page.isClosed()) return true;
+    }
+    return false;
+  }
+
+  private recordRecycledTab(profileId: string, clientId: string, tabId: string): void {
+    const key = ClientTabManager.makeKey(profileId, clientId);
+    let ids = this.recycledTabIdsByKey.get(key);
+    if (!ids) {
+      ids = new Set<string>();
+      this.recycledTabIdsByKey.set(key, ids);
+    }
+    // Refresh insertion order so eviction always drops the oldest recycled tab ID.
+    ids.delete(tabId);
+    ids.add(tabId);
+    while (ids.size > MAX_RECYCLED_TAB_IDS_PER_KEY) {
+      const oldest = ids.values().next().value;
+      if (oldest === undefined) break;
+      ids.delete(oldest);
+    }
+  }
+
+  /** Return true if `tabId` was genuinely owned by `(profileId, clientId)` and vanished across reconcile/recycle. */
+  public wasTabRecycled(profileId: string, clientId: string, tabId: string): boolean {
+    return this.consumeOrCheckRecycledTab(profileId, clientId, tabId, false);
+  }
+
+  /** Check (and optionally consume) whether `tabId` was recorded as recycled for `(profileId, clientId)`. */
+  public consumeOrCheckRecycledTab(
+    profileId: string,
+    clientId: string,
+    tabId: string,
+    consume = false,
+  ): boolean {
+    const key = ClientTabManager.makeKey(profileId, clientId);
+    const ids = this.recycledTabIdsByKey.get(key);
+    if (!ids || !ids.has(tabId)) return false;
+    if (consume) {
+      ids.delete(tabId);
+      if (ids.size === 0) {
+        this.recycledTabIdsByKey.delete(key);
+      }
+    }
+    return true;
+  }
+
+  /** Return true if `(profileId, clientId)` had any persisted owned tabs disappear across reconcile/recycle. */
+  public hadRecycledTabs(profileId: string, clientId: string): boolean {
+    const ids = this.recycledTabIdsByKey.get(ClientTabManager.makeKey(profileId, clientId));
+    return Boolean(ids && ids.size > 0);
+  }
+
+  private promoteNextActiveTab(profileId: string, clientId: string): OwnedClientTab | null {
+    const key = ClientTabManager.makeKey(profileId, clientId);
+    const current = this.tabsByKey.get(key);
+    if (current && !current.page.isClosed()) {
+      return current;
+    }
+    const surviving = this.ownedTabs(profileId, clientId);
+    if (surviving.length === 0) {
+      return null;
+    }
+    const nextBest = surviving.reduce((latest, candidate) =>
+      candidate.lastActivityMs >= latest.lastActivityMs ? candidate : latest
+    );
+    this.selectTab(nextBest);
+    return nextBest;
+  }
+
   public requireOwnedTab(profileId: string, clientId: string, tabId: string): OwnedClientTab {
     const tab = this.tabsById.get(tabId);
     if (!tab || tab.profileId !== profileId || tab.clientId !== clientId || tab.page.isClosed()) {
@@ -192,7 +268,7 @@ export class ClientTabManager {
     profileId: string,
     clientId: string,
     context: BrowserContext,
-    options?: { headless?: boolean; externalBrowser?: boolean },
+    options?: { headless?: boolean; externalBrowser?: boolean; activate?: boolean },
   ): Promise<OwnedClientTab> {
     if (this.ownedTabs(profileId, clientId).length >= MAX_TABS_PER_CLIENT_PROFILE) {
       throw new HansonError("VALIDATION_ERROR", "Close one of your tabs before opening another.");
@@ -202,13 +278,24 @@ export class ClientTabManager {
 
   public async closeOwnedTab(tab: OwnedClientTab): Promise<void> {
     this.assertTabOwnership(tab.page, tab.profileId, tab.clientId);
+    const key = ClientTabManager.makeKey(tab.profileId, tab.clientId);
+    const wasActive = this.tabsByKey.get(key) === tab;
     await tab.humanActivity?.detachAll().catch(() => {});
     await tab.interceptor.closeAgentPages();
     if (!tab.page.isClosed()) {
       throw new HansonError("BROWSER_UNAVAILABLE", "Tab could not be closed. Inspect live state before retrying.");
     }
     await tab.interceptor.detach().catch(() => {});
+    this.listenerDisposers.get(tab)?.();
+    if (this.tabsByKey.get(key) === tab) {
+      this.tabsByKey.delete(key);
+    }
+    this.tabsById.delete(tab.tabId);
+    this.ownerByPage.delete(tab.page);
     this.store?.deleteAgentTab?.(tab.tabId);
+    if (wasActive && !this.tabsByKey.has(key)) {
+      this.promoteNextActiveTab(tab.profileId, tab.clientId);
+    }
   }
 
   /**
@@ -249,6 +336,7 @@ export class ClientTabManager {
     let adopted = 0;
     let complete = !hadLookupFailure;
     const staleTabIds: string[] = [];
+    const staleOwnedRows: Array<{ profileId: string; clientId: string; tabId: string }> = [];
     // Process primary tabs before popup rows so restored popups can be re-linked onto their opener's interceptor.
     const orderedPersisted = [...persisted].sort((a, b) => {
       const aPop = a.tabId.startsWith("popup:") ? 1 : 0;
@@ -300,6 +388,7 @@ export class ClientTabManager {
       if (!page || page.isClosed()) {
         // Defer pruning unmatched persisted rows until reconciliation succeeds with zero failures.
         staleTabIds.push(row.tabId);
+        staleOwnedRows.push({ profileId: row.profileId, clientId: row.clientId, tabId: row.tabId });
         continue;
       }
       if (this.ownerByPage.has(page) || this.tabsById.has(row.tabId)) {
@@ -338,6 +427,9 @@ export class ClientTabManager {
       }
     }
     if (complete) {
+      for (const stale of staleOwnedRows) {
+        this.recordRecycledTab(stale.profileId, stale.clientId, stale.tabId);
+      }
       for (const staleTabId of staleTabIds) {
         this.store?.deleteAgentTab?.(staleTabId);
       }
@@ -471,7 +563,7 @@ export class ClientTabManager {
     clientId: string,
     key: string,
     context: BrowserContext,
-    options?: { headless?: boolean; externalBrowser?: boolean },
+    options?: { headless?: boolean; externalBrowser?: boolean; activate?: boolean },
   ): Promise<OwnedClientTab> {
     const coordinator = this.getOrCreateCoordinator(profileId, context, options?.externalBrowser === true);
     await coordinator.ensureInstalled();
@@ -502,6 +594,7 @@ export class ClientTabManager {
       interceptor,
       headless: options?.headless,
       persist: true,
+      activate: options?.activate,
     });
   }
 
@@ -515,8 +608,9 @@ export class ClientTabManager {
     headless?: boolean;
     persist: boolean;
     isPopup?: boolean;
+    activate?: boolean;
   }): Promise<OwnedClientTab> {
-    const { tabId, targetId, profileId, clientId, page, interceptor, headless, persist, isPopup } = params;
+    const { tabId, targetId, profileId, clientId, page, interceptor, headless, persist, isPopup, activate } = params;
     const key = ClientTabManager.makeKey(profileId, clientId);
 
     // Keep counts for the lifetime of this tab only. Never retain console text or request URLs.
@@ -630,12 +724,13 @@ export class ClientTabManager {
         if (!targetId) {
           throw new HansonError("BROWSER_UNAVAILABLE", "Missing CDP target ID for new agent tab.");
         }
+        const shouldPersistActive = !isPopup && (activate !== false || !this.getExistingTab(profileId, clientId));
         this.store.upsertAgentTab({
           tabId: ownedTab.tabId,
           profileId,
           clientId,
           targetId,
-          isActive: !this.tabsByKey.has(key),
+          isActive: shouldPersistActive,
         });
       } catch (error) {
         disposeListeners();
@@ -665,19 +760,23 @@ export class ClientTabManager {
 
     onClose = () => {
       disposeListeners();
-      if (this.tabsByKey.get(key) === ownedTab) {
+      const wasActive = this.tabsByKey.get(key) === ownedTab;
+      if (wasActive) {
         this.tabsByKey.delete(key);
       }
       this.tabsById.delete(ownedTab.tabId);
       this.ownerByPage.delete(page);
       // Playwright fires synthetic `page.close` events BEFORE flipping `browser.isConnected()` to false
       // during CDP disconnect (`browser.close()` / daemon crash). Check on the next turn so genuine
-      // live tab closures prune SQLite while CDP disconnects preserve persisted `agent_tabs` rows!
+      // live tab closures prune SQLite and promote a surviving tab while CDP disconnects preserve `agent_tabs`!
       const browser = page.context().browser();
       const timer = setTimeout(() => {
         if (browser?.isConnected() !== true) return;
         try {
           this.store?.deleteAgentTab?.(ownedTab.tabId);
+          if (wasActive && !this.tabsByKey.has(key)) {
+            this.promoteNextActiveTab(profileId, clientId);
+          }
         } catch {
           // Ignore if the SQLite store was already closed during daemon shutdown.
         }
@@ -771,6 +870,30 @@ export class ClientTabManager {
         this.store?.deleteAgentTab?.(tab.tabId);
       }
     }
+
+    const coordinators = Array.from(this.coordinatorsByProfile.values());
+    this.coordinatorsByProfile.clear();
+    await Promise.all(coordinators.map((coord) => coord.uninstall().catch(() => {})));
+  }
+
+  /**
+   * Release in-memory bindings, listeners, human-activity trackers, interceptors, and
+   * coordinators WITHOUT closing agent pages or deleting persisted `agent_tabs` rows so
+   * the next daemon after an `idle_memory_recycle` restart re-adopts the exact same tabs.
+   */
+  public async detachAllPreservingPages(): Promise<void> {
+    const tabs = Array.from(this.tabsById.values());
+    this.tabsById.clear();
+    this.tabsByKey.clear();
+    this.ownerByPage.clear();
+
+    this.disposeTabListeners(tabs);
+    await Promise.all(
+      tabs.map(async (tab) => {
+        await tab.humanActivity?.detachAll().catch(() => {});
+        await tab.interceptor.detach().catch(() => {});
+      }),
+    );
 
     const coordinators = Array.from(this.coordinatorsByProfile.values());
     this.coordinatorsByProfile.clear();

@@ -1,13 +1,19 @@
 /**
  * Active idle RSS watchdog for DaemonServer.
  * Checks resident set size on an interval and triggers a graceful, browser-preserving
- * restart only when the daemon is idle (zero in-flight MCP/admin requests and no
- * active takeover) and RSS meets or exceeds the configured threshold (default 250 MB). Detached Chromium stays untouched.
+ * restart only when the daemon is idle (zero in-flight MCP/admin requests, no active
+ * takeover, and quiet past the configured idle duration) and RSS meets or exceeds the
+ * configured threshold (default 250 MB after 5m quiet, or 1 GiB after 15s quiet).
+ * Detached Chromium stays untouched.
  */
 
 export const DEFAULT_IDLE_RSS_THRESHOLD_BYTES = 250 * 1024 * 1024;
+export const DEFAULT_HARD_RSS_THRESHOLD_BYTES = 1024 * 1024 * 1024;
+export const DEFAULT_MIN_IDLE_DURATION_MS = 5 * 60_000;
+export const DEFAULT_HARD_MIN_IDLE_DURATION_MS = 15_000;
 export const DEFAULT_WATCHDOG_CHECK_INTERVAL_MS = 30_000;
 const IDLE_GC_PRESSURE_RATIO = 0.7;
+const IDLE_GC_MIN_QUIET_MS = 30_000;
 const IDLE_MAINTENANCE_INTERVAL_MS = 30 * 60_000;
 
 export interface IdleRssDiagnostic {
@@ -15,35 +21,71 @@ export interface IdleRssDiagnostic {
   memoryUsage: NodeJS.MemoryUsage | null;
 }
 
+export interface IdleRssTriggerMeta {
+  hardThresholdBytes: number;
+  idleForMs: number;
+  triggerReason: "idle_threshold" | "hard_threshold";
+}
+
 export interface IdleRssWatchdogOptions {
   thresholdBytes?: number;
+  hardThresholdBytes?: number;
+  minIdleDurationMs?: number;
+  hardMinIdleDurationMs?: number;
   checkIntervalMs?: number;
   getRssBytes?: () => number;
   getMemoryUsage?: () => NodeJS.MemoryUsage;
+  getLastActivityAt?: () => number;
+  now?: () => number;
   runIdleGc?: () => void;
   onIdleMaintenance?: () => void;
   isIdle: () => boolean;
-  onTrigger: (rssBytes: number, diagnostic: IdleRssDiagnostic) => Promise<void> | void;
+  onTrigger: (
+    rssBytes: number,
+    diagnostic: IdleRssDiagnostic,
+    meta?: IdleRssTriggerMeta
+  ) => Promise<void> | void;
 }
 
 export class IdleRssWatchdog {
   private readonly thresholdBytes: number;
+  private readonly hardThresholdBytes: number;
+  private readonly minIdleDurationMs: number;
+  private readonly hardMinIdleDurationMs: number;
   private readonly checkIntervalMs: number;
   private readonly getRssBytes: () => number;
   private readonly getMemoryUsage: () => NodeJS.MemoryUsage;
+  private readonly getLastActivityAt?: () => number;
+  private readonly now: () => number;
   private readonly runIdleGc: () => void;
   private readonly onIdleMaintenance?: () => void;
   private readonly isIdle: () => boolean;
-  private readonly onTrigger: (rssBytes: number, diagnostic: IdleRssDiagnostic) => Promise<void> | void;
+  private readonly onTrigger: (
+    rssBytes: number,
+    diagnostic: IdleRssDiagnostic,
+    meta?: IdleRssTriggerMeta
+  ) => Promise<void> | void;
 
   private timer: ReturnType<typeof setInterval> | null = null;
   private triggered = false;
-  private lastMaintenanceAt = 0;
+  private lastMaintenanceAt: number;
 
   constructor(options: IdleRssWatchdogOptions) {
     this.thresholdBytes = Math.max(
       1024 * 1024,
       options.thresholdBytes ?? DEFAULT_IDLE_RSS_THRESHOLD_BYTES
+    );
+    this.hardThresholdBytes = Math.max(
+      this.thresholdBytes,
+      options.hardThresholdBytes ?? DEFAULT_HARD_RSS_THRESHOLD_BYTES
+    );
+    this.minIdleDurationMs = Math.max(
+      0,
+      options.minIdleDurationMs ?? DEFAULT_MIN_IDLE_DURATION_MS
+    );
+    this.hardMinIdleDurationMs = Math.max(
+      0,
+      options.hardMinIdleDurationMs ?? DEFAULT_HARD_MIN_IDLE_DURATION_MS
     );
     this.checkIntervalMs = Math.max(
       50,
@@ -53,9 +95,12 @@ export class IdleRssWatchdog {
       typeof process.memoryUsage.rss === "function" ? process.memoryUsage.rss() : process.memoryUsage().rss
     );
     this.getMemoryUsage = options.getMemoryUsage ?? (() => process.memoryUsage());
+    this.getLastActivityAt = options.getLastActivityAt;
+    this.now = options.now ?? (() => Date.now());
+    this.lastMaintenanceAt = this.now();
     this.runIdleGc = options.runIdleGc ?? (() => {
       if (typeof Bun !== "undefined" && typeof Bun.gc === "function") {
-        Bun.gc(false);
+        Bun.gc(true);
       }
     });
     this.onIdleMaintenance = options.onIdleMaintenance;
@@ -81,15 +126,17 @@ export class IdleRssWatchdog {
   }
 
   public async checkOnce(): Promise<boolean> {
-    if (this.triggered) {
+    if (this.triggered || !this.isIdle()) {
       return false;
     }
-    if (!this.isIdle()) {
-      return false;
-    }
-    // Periodically run low-cost SQLite maintenance + non-blocking GC while idle
+    const now = this.now();
+    // Default to Infinity when getLastActivityAt is omitted to preserve backward compatibility.
+    const idleForMs = this.getLastActivityAt
+      ? Math.max(0, now - this.getLastActivityAt())
+      : Number.POSITIVE_INFINITY;
+
+    // Periodically run low-cost SQLite maintenance + full GC while idle
     // to curb Bun/JSC arena growth and WAL buildup before hitting the 250 MiB ceiling.
-    const now = Date.now();
     if (this.onIdleMaintenance && now - this.lastMaintenanceAt >= IDLE_MAINTENANCE_INTERVAL_MS) {
       this.lastMaintenanceAt = now;
       try {
@@ -100,7 +147,10 @@ export class IdleRssWatchdog {
     }
 
     let rssBytes = this.getRssBytes();
-    if (rssBytes >= this.thresholdBytes * IDLE_GC_PRESSURE_RATIO) {
+    if (
+      idleForMs >= IDLE_GC_MIN_QUIET_MS &&
+      rssBytes >= this.thresholdBytes * IDLE_GC_PRESSURE_RATIO
+    ) {
       try {
         this.runIdleGc();
       } catch {
@@ -108,9 +158,16 @@ export class IdleRssWatchdog {
       }
       rssBytes = this.getRssBytes();
     }
-    if (rssBytes < this.thresholdBytes) {
+
+    const hitNormalThreshold =
+      rssBytes >= this.thresholdBytes && idleForMs >= this.minIdleDurationMs;
+    const hitHardThreshold =
+      rssBytes >= this.hardThresholdBytes && idleForMs >= this.hardMinIdleDurationMs;
+    if (!hitNormalThreshold && !hitHardThreshold) {
       return false;
     }
+    const triggerReason =
+      hitHardThreshold && !hitNormalThreshold ? "hard_threshold" : "idle_threshold";
     this.triggered = true;
     this.stop();
     let memoryUsage: NodeJS.MemoryUsage | null = null;
@@ -122,7 +179,18 @@ export class IdleRssWatchdog {
     } catch {
       // Deliberately do not put an arbitrary error message in a service log.
     }
-    await this.onTrigger(rssBytes, { thresholdBytes: this.thresholdBytes, memoryUsage });
+    await this.onTrigger(
+      rssBytes,
+      {
+        thresholdBytes: this.thresholdBytes,
+        memoryUsage,
+      },
+      {
+        hardThresholdBytes: this.hardThresholdBytes,
+        idleForMs,
+        triggerReason,
+      }
+    );
     return true;
   }
 }
