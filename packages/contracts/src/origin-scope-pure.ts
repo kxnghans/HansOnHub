@@ -220,3 +220,56 @@ export function matchesPolicyOrigin(policyOrigin: string, targetOrigin: string):
   const targetHost = parsedTarget.hostname.toLowerCase();
   return targetHost === baseDomain || targetHost.endsWith(`.${baseDomain}`);
 }
+
+const VAULT_AUTH_SUBDOMAIN_LABEL_RE = /^(?:login|signin|sign-in|auth|sso|accounts|idmsa)$/i;
+
+/**
+ * Return true when two canonical HTTPS default-port origins share the same private
+ * registrable base domain (e.g. `https://cloudflare.com` and `https://dash.cloudflare.com`).
+ * Strictly returns false for HTTP, non-default ports, localhost, IP literals, public suffixes,
+ * and every shared multi-tenant suffix (`pages.dev`, `github.io`, `vercel.app`, `supabase.co`, `ts.net`, etc.).
+ */
+export function isSafeSameSiteHttpsOrigin(originA: string, originB: string): boolean {
+  if (!originA.startsWith("https://") || !originB.startsWith("https://")) return false;
+  if (originA === originB) return true;
+  const baseA = deriveWildcardBaseOrigin(originA);
+  const baseB = deriveWildcardBaseOrigin(originB);
+  return Boolean(baseA && baseB && baseA === baseB);
+}
+
+/**
+ * Evaluate whether a vault item's saved HTTPS origin may safely match `targetOrigin` under
+ * base-domain matching (such as Bitwarden's default URI match mode):
+ * - `"exact"`: identical canonical HTTPS origins.
+ * - `"same_site"`: same private registrable base domain (rejecting multi-tenant hosts, localhost,
+ *   IPs, HTTP, and custom ports) where at least one side is the registrable apex, `www.<base>`,
+ *   or a single-label dedicated auth subdomain (`login.`, `signin.`, `auth.`, `sso.`, `accounts.`, `idmsa.`).
+ *   Arbitrary sibling/nested subdomains (e.g. `sub.app.example.com` vs `app.example.com`) return `null`.
+ */
+export function matchSafeSameSiteVaultOrigin(
+  savedOrigin: string,
+  targetOrigin: string,
+): "exact" | "same_site" | null {
+  if (!savedOrigin.startsWith("https://") || !targetOrigin.startsWith("https://")) return null;
+  if (savedOrigin === targetOrigin) return "exact";
+  if (!isSafeSameSiteHttpsOrigin(savedOrigin, targetOrigin)) return null;
+  const wildcardBase = deriveWildcardBaseOrigin(savedOrigin);
+  if (!wildcardBase || !wildcardBase.startsWith("https://*.")) return null;
+  const baseDomain = wildcardBase.slice("https://*.".length);
+  let savedHost: string;
+  let targetHost: string;
+  try {
+    savedHost = new URL(savedOrigin).hostname.toLowerCase();
+    targetHost = new URL(targetOrigin).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+  const isBaseOrAuthHost = (host: string): boolean => {
+    if (host === baseDomain || host === `www.${baseDomain}`) return true;
+    const suffix = `.${baseDomain}`;
+    if (!host.endsWith(suffix)) return false;
+    const sub = host.slice(0, host.length - suffix.length);
+    return !sub.includes(".") && VAULT_AUTH_SUBDOMAIN_LABEL_RE.test(sub);
+  };
+  return isBaseOrAuthHost(savedHost) || isBaseOrAuthHost(targetHost) ? "same_site" : null;
+}

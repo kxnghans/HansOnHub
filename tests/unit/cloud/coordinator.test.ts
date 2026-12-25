@@ -1970,3 +1970,107 @@ test("vault v2 upgrade fences prior legacy revocations and revokes superseded wi
   const cacheAfterV1 = readSyncedAccountVaultCache(homeDir);
   expect(cacheAfterV1.revokedIds).not.toContain(upgraded.id);
 });
+
+test("P1-4: CloudSyncCoordinator preserves local Device/Profile/Site/Client controls when applying hub_controls_state or un-acked empty desired_controls", async () => {
+  const homeDir = createTempHome();
+  const store = new SqliteStateStore(path.join(homeDir, "hansonhub.db"));
+  const policy = new FakePolicyEvaluator(store);
+  const browser = new FakeBrowserRuntime(store, policy);
+  try {
+    const { revision, controls } = store.controls.read();
+    store.controls.save(revision, {
+      ...controls,
+      node: { write: false },
+      profiles: { work: { read: false } },
+      sites: { "https://blocked.example.com": { read: false, write: false } },
+      clients: { "readonly-agent": { write: false } },
+      advanced: ["work"],
+    });
+
+    let mode: "hub_only" | "unacked_empty" = "hub_only";
+    const ackedRevisions: number[] = [];
+
+    const mockFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const payload = JSON.parse(String(init?.body ?? "{}")) as {
+        p_operation?: string;
+        p_data?: Record<string, unknown>;
+      };
+      const op = payload.p_operation;
+      if (op === "GET/operator_accounts") {
+        if (mode === "hub_only") {
+          return Response.json([
+            {
+              nodes_paused: false,
+              hub_controls_state: {
+                hub: { ...controls.hub, write: true, agentPayments: "ask" },
+                revision: 4,
+              },
+            },
+          ]);
+        }
+        return Response.json([
+          {
+            nodes_paused: false,
+            control_state: {
+              controls: {
+                hub: { ...controls.hub, read: true, write: false, agentPayments: "allow" },
+                node: {},
+                profiles: {},
+                advanced: [],
+                grants: [],
+              },
+              revision: 7,
+              applied: 0,
+            },
+          },
+        ]);
+      }
+      if (op === "POST/controls_ack") {
+        ackedRevisions.push(Number(payload.p_data?.revision ?? 0));
+        return Response.json({ applied: true });
+      }
+      if (op === "PATCH/nodes") return Response.json([{ id: "node-p1-4", status: "online" }]);
+      return Response.json([]);
+    }) as unknown as typeof fetch;
+
+    const coord = new CloudSyncCoordinator({
+      config: {
+        supabaseUrl: "https://mlsvewqfkhqfktwiaebn.supabase.co",
+        supabaseAnonKey: "sb_publishable_demo_key_12345",
+        nodeId: "node-p1-4",
+        environment: "qa",
+      },
+      accessToken: `hsn_node_${"6".repeat(64)}`,
+      store,
+      browser,
+      homeDir,
+      daemonVersion: "0.1.0-beta.18",
+      fetchImpl: mockFetch,
+    });
+
+    // Case 1: hub_controls_state updates Global Hub without touching local Device/Profile/Site restrictions.
+    const c1 = await coord.syncOnce();
+    expect(c1.synced).toBe(true);
+    const afterHubOnly = store.controls.read().controls;
+    expect(afterHubOnly.hub.write).toBe(true);
+    expect(afterHubOnly.hub.agentPayments).toBe("ask");
+    expect(afterHubOnly.node.write).toBe(false);
+    expect(afterHubOnly.profiles.work?.read).toBe(false);
+    expect(afterHubOnly.advanced).toHaveLength(1);
+    expect(ackedRevisions).toEqual([]);
+
+    // Case 2: un-acked (applied === 0) desired_controls with empty non-hub layers also preserves local restrictions.
+    mode = "unacked_empty";
+    const c2 = await coord.syncOnce();
+    expect(c2.synced).toBe(true);
+    const afterUnacked = store.controls.read().controls;
+    expect(afterUnacked.hub.write).toBe(false);
+    expect(afterUnacked.hub.agentPayments).toBe("allow");
+    expect(afterUnacked.node.write).toBe(false);
+    expect(afterUnacked.profiles.work?.read).toBe(false);
+    expect(afterUnacked.advanced).toHaveLength(1);
+    expect(ackedRevisions).toEqual([7]);
+  } finally {
+    store.close();
+  }
+});

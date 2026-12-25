@@ -129,30 +129,30 @@ export function WorkflowApproval({
               className="approval-lightbox-img"
             />
             {screenshot?.url && <code className="approval-lightbox-url mono">{screenshot.url}</code>}
-            <div className="approval-inline-actions is-lightbox">
-              <button
-                type="button"
-                className="btn-secondary btn-sm approval-btn-deny"
-                disabled={disabled}
-                onClick={() => {
-                  setLightboxOpen(false);
-                  void onDecideApproval(item.id, "denied", false);
-                }}
-              >
-                Deny
-              </button>
-              <button
-                type="button"
-                className="btn-primary btn-sm approval-btn-approve"
-                disabled={disabled}
-                onClick={() => {
-                  setLightboxOpen(false);
-                  void onDecideApproval(item.id, "approved", false);
-                }}
-              >
-                Approve
-              </button>
-            </div>
+          </div>
+          <div className="modal-footer-actions">
+            <button
+              type="button"
+              className="btn-secondary approval-btn-deny"
+              disabled={disabled}
+              onClick={() => {
+                setLightboxOpen(false);
+                void onDecideApproval(item.id, "denied", false);
+              }}
+            >
+              Deny
+            </button>
+            <button
+              type="button"
+              className="btn-primary approval-btn-approve"
+              disabled={disabled}
+              onClick={() => {
+                setLightboxOpen(false);
+                void onDecideApproval(item.id, "approved", false);
+              }}
+            >
+              Approve
+            </button>
           </div>
         </PortalModal>
       )}

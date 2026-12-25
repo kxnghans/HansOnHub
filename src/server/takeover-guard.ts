@@ -92,6 +92,10 @@ export const takeoverOptionsSchema = z.object({
   origin: z.string().optional(),
   remote: z.boolean().optional(),
   force: z.boolean().optional(),
+  lockId: z.string().min(1).max(128).optional(),
+  sessionId: z.string().min(1).max(128).optional(),
+  mode: z.enum(["watch", "control"]).optional(),
+  bandwidthProfile: z.enum(["high", "balanced", "low", "cellular"]).optional(),
   viewport: z
     .object({
       width: z.number().int().min(320).max(1920),

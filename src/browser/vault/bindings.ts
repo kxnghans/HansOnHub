@@ -9,6 +9,7 @@ import { computeVaultPairingIdentityHash } from "./setup";
 import {
   applyInfisicalScopeToSource,
   config,
+  detectPresetForSource,
   isInfisicalProvider,
   name,
   resolveEnabledSourcesForEntry,
@@ -18,6 +19,7 @@ import {
   type formLoginSchema,
   type googleLoginSchema,
   type heuristicLoginSchema,
+  type RuntimeCredentialProvider,
 } from "./schemas-and-presets";
 
 export type MappedAccountDiagnostic =
@@ -120,7 +122,7 @@ export function diagnoseMappedAccount(
           continue;
         }
       }
-      const effectiveSrc = isInfisicalProvider(providerName, src)
+      const effectiveSrc: RuntimeCredentialProvider = isInfisicalProvider(providerName, src)
         ? applyInfisicalScopeToSource(
             src,
             data.infisicalScope,
@@ -131,7 +133,9 @@ export function diagnoseMappedAccount(
             },
             home,
           )
-        : src;
+        : detectPresetForSource(src) === "bitwarden"
+          ? { ...src, _homeDir: home }
+          : src;
       primaryName ??= providerName;
       sources.push(effectiveSrc);
     }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { PolicyEvaluator, SqliteStateStore } from "../../../src/core";
+import { PolicyEvaluator, SqliteStateStore, mapInteractActionToCategory } from "../../../src/core";
 
 describe("PolicyEvaluator", () => {
   it("normalizes canonical origins, hard-blocks SSRF loopback/private IPs by default, and allows loopback only with explicit opt-in", () => {
@@ -330,6 +330,202 @@ describe("PolicyEvaluator", () => {
       });
       expect(replayExec.allowed).toBe(false);
       expect(replayExec.reasonCode).toBe("APPROVAL_INVALID");
+    } finally {
+      store.close();
+    }
+  });
+
+  it("maps generalized human-grade actions to Read/Write/Files categories and binds pointer targets in hashActionTarget", () => {
+    expect(mapInteractActionToCategory("hover")).toBe("read");
+    expect(mapInteractActionToCategory("copy")).toBe("read");
+    expect(mapInteractActionToCategory("wheel")).toBe("scroll");
+    expect(mapInteractActionToCategory("double_click")).toBe("click");
+    expect(mapInteractActionToCategory("right_click")).toBe("click");
+    expect(mapInteractActionToCategory("drag")).toBe("click");
+    expect(mapInteractActionToCategory("evaluate")).toBe("evaluate");
+    expect(mapInteractActionToCategory("paste")).toBe("fill");
+    expect(mapInteractActionToCategory("fill_form")).toBe("fill");
+    expect(mapInteractActionToCategory("check")).toBe("select");
+    expect(mapInteractActionToCategory("uncheck")).toBe("select");
+    expect(mapInteractActionToCategory("print_to_pdf")).toBe("download");
+
+    const store = new SqliteStateStore(":memory:");
+    const evaluator = new PolicyEvaluator(store);
+    try {
+      const profile = store.createProfile({
+        id: "work",
+        name: "Work",
+        userDataDir: "/tmp/profiles/work",
+      });
+      const { client } = store.createClient("Reader Bot");
+
+      // Read=On, Write=Off, Files=Off
+      const cur = store.controls.read();
+      store.controls.save(cur.revision, {
+        ...cur.controls,
+        hub: { strictMode: false, read: true, write: false, files: false, submitAndDelete: false },
+      });
+
+      // hover, copy & wheel remain allowed under Read-only posture (Principle #2: copy is pure in-page read)
+      expect(
+        evaluator.evaluateInteraction({
+          clientId: client.id,
+          profileId: profile.id,
+          currentUrl: "https://app.test/docs",
+          actionType: "hover",
+          targetHash: evaluator.hashActionTarget("hover", "", undefined, undefined, { x: 10, y: 20 }),
+        }).allowed,
+      ).toBe(true);
+      expect(
+        evaluator.evaluateInteraction({
+          clientId: client.id,
+          profileId: profile.id,
+          currentUrl: "https://app.test/docs",
+          actionType: "copy",
+          targetHash: evaluator.hashActionTarget("copy", "#item"),
+        }).allowed,
+      ).toBe(true);
+      expect(
+        evaluator.evaluateInteraction({
+          clientId: client.id,
+          profileId: profile.id,
+          currentUrl: "https://app.test/docs",
+          actionType: "wheel",
+          targetHash: evaluator.hashActionTarget("wheel", ""),
+        }).allowed,
+      ).toBe(true);
+
+      // Write actions are blocked when Write=Off
+      for (const writeAction of ["double_click", "right_click", "drag", "paste", "fill_form", "check", "uncheck"] as const) {
+        const res = evaluator.evaluateInteraction({
+          clientId: client.id,
+          profileId: profile.id,
+          currentUrl: "https://app.test/docs",
+          actionType: writeAction,
+          targetHash: evaluator.hashActionTarget(writeAction, "#item"),
+        });
+        expect(res.allowed).toBe(false);
+        expect(res.reasonCode).toBe("WRITE_DISABLED");
+      }
+
+      // evaluate is strictly Advanced-only (P0 #1)
+      const evalDenied = evaluator.evaluateInteraction({
+        clientId: client.id,
+        profileId: profile.id,
+        currentUrl: "https://app.test/docs",
+        actionType: "evaluate",
+        targetHash: evaluator.hashActionTarget("evaluate", "", undefined, undefined, { expression: "1+1" }),
+      });
+      expect(evalDenied.allowed).toBe(false);
+      expect(evalDenied.reasonCode).toBe("ADVANCED_CLIENT_REQUIRED");
+
+      // print_to_pdf is governed by Files (not Write)
+      const pdfFilesOff = evaluator.evaluateInteraction({
+        clientId: client.id,
+        profileId: profile.id,
+        currentUrl: "https://app.test/docs",
+        actionType: "print_to_pdf",
+        targetHash: evaluator.hashActionTarget("print_to_pdf", ""),
+      });
+      expect(pdfFilesOff.allowed).toBe(false);
+      expect(pdfFilesOff.reasonCode).toBe("FILES_DISABLED");
+
+      const next = store.controls.read();
+      store.controls.save(next.revision, {
+        ...next.controls,
+        hub: { ...next.controls.hub, files: true },
+      });
+      expect(
+        evaluator.evaluateInteraction({
+          clientId: client.id,
+          profileId: profile.id,
+          currentUrl: "https://app.test/docs",
+          actionType: "print_to_pdf",
+          targetHash: evaluator.hashActionTarget("print_to_pdf", ""),
+        }).allowed,
+      ).toBe(true);
+
+      // Write=On allows double_click, right_click, drag, copy, paste without extra popups
+      const withWrite = store.controls.read();
+      store.controls.save(withWrite.revision, {
+        ...withWrite.controls,
+        hub: { ...withWrite.controls.hub, write: true },
+      });
+      for (const writeAction of ["double_click", "right_click", "drag", "copy", "paste"] as const) {
+        expect(
+          evaluator.evaluateInteraction({
+            clientId: client.id,
+            profileId: profile.id,
+            currentUrl: "https://app.test/docs",
+            actionType: writeAction,
+            targetHash: evaluator.hashActionTarget(writeAction, "#item"),
+          }).allowed,
+        ).toBe(true);
+      }
+
+      // Explicit site policy with Write=Off still permits hover (read)
+      store.upsertPolicy({
+        clientId: client.id,
+        profileId: profile.id,
+        origin: "https://readonly.test",
+        readAllowed: true,
+        interactMode: "allow",
+      });
+      const ro = store.controls.read();
+      store.controls.save(ro.revision, {
+        ...ro.controls,
+        sites: { "https://readonly.test": { write: false } },
+      });
+      expect(
+        evaluator.evaluateInteraction({
+          clientId: client.id,
+          profileId: profile.id,
+          currentUrl: "https://readonly.test/view",
+          actionType: "hover",
+          targetHash: evaluator.hashActionTarget("hover", "#menu"),
+        }).allowed,
+      ).toBe(true);
+
+      // hashActionTarget binds x, y, toX, toY, text, button and preserves legacy hash when omitted
+      const baseHash = evaluator.hashActionTarget("click", "#btn");
+      const emptyMetaHash = evaluator.hashActionTarget("click", "#btn", undefined, undefined, {});
+      expect(emptyMetaHash).toBe(baseHash);
+
+      const h1 = evaluator.hashActionTarget("drag", "", undefined, undefined, {
+        x: 10,
+        y: 20,
+        toX: 100,
+        toY: 200,
+        button: "left",
+      });
+      const hDiffX = evaluator.hashActionTarget("drag", "", undefined, undefined, {
+        x: 11,
+        y: 20,
+        toX: 100,
+        toY: 200,
+        button: "left",
+      });
+      const hDiffToY = evaluator.hashActionTarget("drag", "", undefined, undefined, {
+        x: 10,
+        y: 20,
+        toX: 100,
+        toY: 201,
+        button: "left",
+      });
+      const hDiffButton = evaluator.hashActionTarget("drag", "", undefined, undefined, {
+        x: 10,
+        y: 20,
+        toX: 100,
+        toY: 200,
+        button: "right",
+      });
+      const hTextA = evaluator.hashActionTarget("click", "", undefined, undefined, { text: "Save" });
+      const hTextB = evaluator.hashActionTarget("click", "", undefined, undefined, { text: "Delete" });
+
+      expect(h1).not.toBe(hDiffX);
+      expect(h1).not.toBe(hDiffToY);
+      expect(h1).not.toBe(hDiffButton);
+      expect(hTextA).not.toBe(hTextB);
     } finally {
       store.close();
     }

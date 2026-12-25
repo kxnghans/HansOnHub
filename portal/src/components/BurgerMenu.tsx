@@ -93,7 +93,7 @@ export function BurgerMenu({
 
   const isFreeCloud = mode === "cloud" && !requiresSignIn && (status.planTier ?? "free") === "free";
   const callsUsed = status.monthlyCallsUsed ?? 0;
-  const callCap = status.monthlyCallCap ?? 1000;
+  const callCap = status.monthlyCallCap ?? 3000;
   const callsLeft = Math.max(0, callCap - callsUsed);
 
   const navigate = (page: PortalPage) => {

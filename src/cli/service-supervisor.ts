@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { windowsServiceStopPath } from "./service";
+import { rotateDaemonLogIfNeeded } from "../server/daemon-log";
 
 const WINDOW_MS = 60_000;
 const MAX_RESTARTS = 5;
@@ -64,7 +65,8 @@ export async function runWindowsService(port: number, homeDir: string): Promise<
     runChild: () => new Promise<number>((resolve) => {
       let stderr: number | "ignore" = "ignore";
       try {
-        fs.mkdirSync(path.dirname(logPath), { recursive: true });
+        fs.mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
+        rotateDaemonLogIfNeeded(homeDir);
         stderr = fs.openSync(logPath, "a", 0o600);
       } catch {
         // The daemon can still start if log storage is unavailable.

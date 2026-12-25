@@ -7,6 +7,9 @@ routes = [
   { pattern = "relay.hansonhub.dev", custom_domain = true }
 ]
 
+[observability]
+enabled = true
+
 # Provision production Worker secrets with `wrangler secret put` (never commit values):
 # - SUPABASE_URL: Supabase project origin for per-node `verify_node_relay_token` RPC auth
 # - SUPABASE_SECRET_KEY: Preferred Supabase secret key (`sb_secret_*`) scoped exclusively to server-side relay verification

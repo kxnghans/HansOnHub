@@ -278,7 +278,7 @@ describe("beta.13 permissionsPreset, runtime isolation, and 3-state controls", (
     expect(synced.permissionsPreset).toBe("ask");
   });
 
-  test("inherits agentSecretsSignIn across Global -> Device -> Profile -> Site -> Client", () => {
+  test("inherits agentSecretsSignIn across Global -> Device -> Profile -> Site / Client (deny-wins)", () => {
     const c: Controls = {
       hub: { agentSecretsSignIn: "block" },
       node: { agentSecretsSignIn: "ask" },
@@ -294,10 +294,19 @@ describe("beta.13 permissionsPreset, runtime isolation, and 3-state controls", (
     expect(
       resolveControls(c, { profileId: "work", origin: "https://bank.example" }).agentSecretsSignIn,
     ).toBe("block");
+    // Deny-wins sibling precedence: site "block" beats client "ask"
     expect(
       resolveControls(c, {
         profileId: "work",
         origin: "https://bank.example",
+        clientId: "agent-trusted",
+      }).agentSecretsSignIn,
+    ).toBe("block");
+    // When site does not override, client "ask" narrows profile "allow"
+    expect(
+      resolveControls(c, {
+        profileId: "work",
+        origin: "https://other.example",
         clientId: "agent-trusted",
       }).agentSecretsSignIn,
     ).toBe("ask");

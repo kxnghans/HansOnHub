@@ -1,7 +1,9 @@
 import type { Page } from "playwright-core";
 import {
+  PUSH_CHALLENGE_PATH_SOURCE,
   PUSH_CHALLENGE_SELECTOR,
   PUSH_CHALLENGE_TEXT_SOURCE,
+  PUSH_NUMBER_ELEMENT_SELECTOR,
   QR_CHALLENGE_SELECTOR,
   isTrustedAuthFrameOrigin,
 } from "../local-login";
@@ -34,10 +36,14 @@ export function scanDocumentInContext({
   qrSel,
   pushSel,
   pushTextSource,
+  pushNumberSel,
+  pushPathSource,
 }: {
   qrSel: string;
   pushSel: string;
   pushTextSource: string;
+  pushNumberSel: string;
+  pushPathSource: string;
 }): PageRedactionScan {
   const isVisibleEl = (el: Element | null): el is HTMLElement => {
     if (!(el instanceof HTMLElement)) return false;
@@ -47,7 +53,11 @@ export function scanDocumentInContext({
   };
   const secrets = Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))
     .map((el) =>
-      el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : ""
+      el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
+        ? el.value
+        : el instanceof HTMLElement && el.isContentEditable
+          ? (el.innerText || el.textContent || "").trim()
+          : ""
     )
     .filter((v) => v.length >= 3);
 
@@ -67,7 +77,7 @@ export function scanDocumentInContext({
   const pushEls = Array.from(document.querySelectorAll(pushSel)).filter(isVisibleEl);
   const hasPush =
     pushEls.length > 0 ||
-    /\/challenge\/dp\b/i.test(document.location.pathname) ||
+    new RegExp(pushPathSource, "i").test(document.location.pathname) ||
     new RegExp(pushTextSource, "i").test(bodyText);
   const pushNumbers: string[] = [];
   if (hasPush) {
@@ -80,7 +90,7 @@ export function scanDocumentInContext({
       const pushElBracketed = /^[[\](){}<>"']?(\d{1,3})[[\](){}<>"']?$/.exec(pushElText);
       if (pushElBracketed?.[1]) pushNumbers.push(pushElBracketed[1]);
     }
-    for (const el of Array.from(document.querySelectorAll("samp,[data-challengetype] span,strong"))) {
+    for (const el of Array.from(document.querySelectorAll(pushNumberSel))) {
       if (!isVisibleEl(el)) continue;
       const t = (el.textContent ?? "").trim();
       const bracketed = /^[[\](){}<>"']?(\d{1,3})[[\](){}<>"']?$/.exec(t);
@@ -147,6 +157,8 @@ export async function scanPageRedactions(
     qrSel: QR_CHALLENGE_SELECTOR,
     pushSel: PUSH_CHALLENGE_SELECTOR,
     pushTextSource: PUSH_CHALLENGE_TEXT_SOURCE,
+    pushNumberSel: PUSH_NUMBER_ELEMENT_SELECTOR,
+    pushPathSource: PUSH_CHALLENGE_PATH_SOURCE,
   };
   let combined = await retryOnContextDestroyed(page, () =>
     page.evaluate(scanDocumentInContext, scanArg),
@@ -178,15 +190,21 @@ export async function installTransientRedactionObserver(
     qrSel: QR_CHALLENGE_SELECTOR,
     pushSel: PUSH_CHALLENGE_SELECTOR,
     pushTextSource: PUSH_CHALLENGE_TEXT_SOURCE,
+    pushNumberSel: PUSH_NUMBER_ELEMENT_SELECTOR,
+    pushPathSource: PUSH_CHALLENGE_PATH_SOURCE,
   };
   const installFn = ({
     qrSel,
     pushSel,
     pushTextSource,
+    pushNumberSel,
+    pushPathSource,
   }: {
     qrSel: string;
     pushSel: string;
     pushTextSource: string;
+    pushNumberSel: string;
+    pushPathSource: string;
   }) => {
     const sym = Symbol.for("__hansonhubTransientRedaction");
     const g = globalThis as Record<symbol, {
@@ -220,7 +238,12 @@ export async function installTransientRedactionObserver(
     const pushTextRe = new RegExp(pushTextSource, "i");
     const captureNow = () => {
       for (const el of Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))) {
-        const val = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : "";
+        const val =
+          el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
+            ? el.value
+            : el instanceof HTMLElement && el.isContentEditable
+              ? (el.innerText || el.textContent || "").trim()
+              : "";
         if (val.length >= 3) bag.secrets.add(val);
       }
       for (const el of Array.from(document.querySelectorAll(qrSel))) {
@@ -235,7 +258,7 @@ export async function installTransientRedactionObserver(
       const pushEls = Array.from(document.querySelectorAll(pushSel));
       const hasPush =
         pushEls.length > 0 ||
-        /\/challenge\/dp\b/i.test(document.location.pathname) ||
+        new RegExp(pushPathSource, "i").test(document.location.pathname) ||
         pushTextRe.test(bodyText);
       if (hasPush) {
         bag.hasPush = true;
@@ -247,7 +270,7 @@ export async function installTransientRedactionObserver(
           const pushElBracketed = /^[[\](){}<>"']?(\d{1,3})[[\](){}<>"']?$/.exec(pushElText);
           if (pushElBracketed?.[1]) bag.pushNumbers.add(pushElBracketed[1]);
         }
-        for (const el of Array.from(document.querySelectorAll("samp,[data-challengetype] span,strong"))) {
+        for (const el of Array.from(document.querySelectorAll(pushNumberSel))) {
           const t = (el.textContent ?? "").trim();
           const bracketed = /^[[\](){}<>"']?(\d{1,3})[[\](){}<>"']?$/.exec(t);
           if (bracketed?.[1]) bag.pushNumbers.add(bracketed[1]);

@@ -2,6 +2,7 @@ import { controlsSchema, type Controls } from "../contracts/controls";
 import { z } from "zod";
 import {
   CLOUD_TARGET_SUMMARY_MAX_CHARS,
+  CloudActionTypeSchema,
   CloudApprovalDecisionSchema,
   CloudCascadeRuleSchema,
   CloudPolicyProposalDecisionSchema,
@@ -153,12 +154,20 @@ const PostgrestApprovalRowSchema = z.object({
   client_id: z.string(),
   profile_id: z.string(),
   origin: z.string(),
-  action_type: z.enum(["click", "fill", "type", "press", "select"]),
+  action_type: CloudActionTypeSchema,
   target_summary: z.string(),
   status: z.enum(["approved", "denied"]),
   decided_at: z.string(),
   expires_at: z.string(),
 });
+
+const LEGACY_CLOUD_ACTION_TYPES = new Set(["click", "fill", "type", "press", "select"]);
+
+function toLegacyCloudActionType(actionType: string): "click" | "fill" | "type" | "press" | "select" {
+  return LEGACY_CLOUD_ACTION_TYPES.has(actionType)
+    ? (actionType as "click" | "fill" | "type" | "press" | "select")
+    : "click";
+}
 
 const PostgrestApprovalRowListSchema = z.array(PostgrestApprovalRowSchema);
 
@@ -301,6 +310,8 @@ export class SupabaseControlPlaneClient {
   private supportsProfileSyncPrune = false;
   private supportsAccountVaultBindings = false;
   private supportsAccountVaultBindingsV2 = false;
+  private supportsNotificationsV2 = false;
+  private supportsRuntimeStreamMetadata = false;
 
   constructor(config: CloudConfig | null, options: SupabaseControlPlaneClientOptions = {}) {
     if (config !== null) {
@@ -510,6 +521,29 @@ export class SupabaseControlPlaneClient {
   }
 
   /**
+   * Build the strictly allowlisted non-secret `vault_health` payload for `PATCH/nodes`
+   * when migration `0028` (`notifications_v2`) is advertised by the endpoint.
+   */
+  private buildVaultHealthPayload(
+    snapshot: Pick<CloudMetadataSnapshot, "detectedVaults" | "detectedPayments">
+  ): { detected_vaults?: CloudMetadataSnapshot["detectedVaults"]; detected_payments?: CloudMetadataSnapshot["detectedPayments"] } | null {
+    if (!this.supportsNotificationsV2) {
+      return null;
+    }
+    const payload: {
+      detected_vaults?: CloudMetadataSnapshot["detectedVaults"];
+      detected_payments?: CloudMetadataSnapshot["detectedPayments"];
+    } = {};
+    if (snapshot.detectedVaults !== undefined) {
+      payload.detected_vaults = snapshot.detectedVaults;
+    }
+    if (snapshot.detectedPayments !== undefined) {
+      payload.detected_payments = snapshot.detectedPayments;
+    }
+    return Object.keys(payload).length > 0 ? payload : null;
+  }
+
+  /**
    * Send only the lightweight node presence row (`PATCH/nodes`) so healthy nodes
    * stay well inside the Portal's 45s presence window without re-uploading metadata tables.
    */
@@ -517,10 +551,11 @@ export class SupabaseControlPlaneClient {
     trimmedToken: string,
     snapshot: Pick<
       CloudMetadataSnapshot,
-      "nodeId" | "nodeName" | "platform" | "daemonVersion" | "status" | "syncedAt"
+      "nodeId" | "nodeName" | "platform" | "daemonVersion" | "status" | "syncedAt" | "detectedVaults" | "detectedPayments"
     >
   ): Promise<void> {
     const heartbeatStatus = snapshot.status === "offline" ? "offline" : "online";
+    const vaultHealth = this.buildVaultHealthPayload(snapshot);
     const { response: nodeRes, json: nodeJson } = await this.request(
       `/rest/v1/nodes?id=eq.${encodeURIComponent(snapshot.nodeId)}&status=neq.revoked&select=id,status`,
       {
@@ -534,6 +569,7 @@ export class SupabaseControlPlaneClient {
           daemon_version: snapshot.daemonVersion,
           status: heartbeatStatus,
           last_seen_at: snapshot.syncedAt,
+          ...(vaultHealth ? { vault_health: vaultHealth } : {}),
         },
       }
     );
@@ -562,7 +598,7 @@ export class SupabaseControlPlaneClient {
     accessToken: string,
     rawInput: Pick<
       RawControlPlaneSnapshotInput,
-      "nodeId" | "nodeName" | "platform" | "daemonVersion" | "status" | "syncedAt"
+      "nodeId" | "nodeName" | "platform" | "daemonVersion" | "status" | "syncedAt" | "detectedVaults" | "detectedPayments"
     >
   ): Promise<{ synced: boolean; skipped: boolean; syncedAt: string | null }> {
     if (this.config === null) {
@@ -662,6 +698,14 @@ export class SupabaseControlPlaneClient {
         auto_launch: profile.autoLaunch === true,
         staging_enabled: profile.stagingEnabled === true,
         ...(this.supportsPortalMetadata ? { is_protected: profile.isProtected ?? null } : {}),
+        ...(this.supportsRuntimeStreamMetadata
+          ? {
+              ...(typeof profile.browserRunning === "boolean"
+                ? { browser_running: profile.browserRunning }
+                : {}),
+              ...(profile.streamMode !== undefined ? { stream_mode: profile.streamMode } : {}),
+            }
+          : {}),
         updated_at: snapshot.syncedAt,
       }));
       const { response: profilesRes } = await this.request(
@@ -713,7 +757,10 @@ export class SupabaseControlPlaneClient {
         client_id: approval.clientId,
         profile_id: approval.profileId,
         origin: approval.origin,
-        action_type: approval.actionType,
+        action_type: this.supportsNotificationsV2
+          ? approval.actionType
+          : toLegacyCloudActionType(approval.actionType),
+        ...(this.supportsNotificationsV2 ? { challenge_kind: "action" } : {}),
         target_summary: approval.targetSummary,
         status: approval.status,
         expires_at: approval.expiresAt,
@@ -1529,6 +1576,7 @@ export class SupabaseControlPlaneClient {
     accessToken: string
   ): Promise<{
     controlState?: {controls:Controls; revision:number; applied:number};
+    hubControlsState?: { hub: Controls["hub"]; revision: number };
     nodesPaused: boolean | null;
     pairingTokenExpiresAt: string | null;
     keepAwake: boolean | null;
@@ -1614,6 +1662,10 @@ export class SupabaseControlPlaneClient {
       isPairingToken(trimmedToken) && firstRaw?.account_vault_bindings === true;
     this.supportsAccountVaultBindingsV2 =
       isPairingToken(trimmedToken) && firstRaw?.account_vault_bindings_v2 === true;
+    this.supportsNotificationsV2 =
+      isPairingToken(trimmedToken) && firstRaw?.notifications_v2 === true;
+    this.supportsRuntimeStreamMetadata =
+      isPairingToken(trimmedToken) && firstRaw?.runtime_stream_metadata === true;
     const profileSyncSeq =
       typeof firstRaw?.profile_sync_seq === "number" &&
       Number.isSafeInteger(firstRaw.profile_sync_seq) &&
@@ -1623,8 +1675,14 @@ export class SupabaseControlPlaneClient {
     const headlessMode = typeof firstRaw?.hub_headless_mode === "boolean" ? firstRaw.hub_headless_mode : undefined;
 
     const state=z.object({controls:controlsSchema,revision:z.number().int(),applied:z.number().int()}).safeParse(firstRaw?.control_state);
+    const hubOnlyRaw = firstRaw?.hub_controls_state;
+    const hubOnlyParsed =
+      hubOnlyRaw && typeof hubOnlyRaw === "object"
+        ? z.object({ hub: controlsSchema.shape.hub, revision: z.number().int() }).safeParse(hubOnlyRaw)
+        : null;
     return {
       ...(state.success ? {controlState:state.data} : {}),
+      ...(hubOnlyParsed?.success ? { hubControlsState: hubOnlyParsed.data } : {}),
       nodesPaused: parsedRows.data[0]?.nodes_paused ?? null,
       agentAutoApprove: firstRaw?.hub_agent_auto_approve === true && expiry.success,
       agentAutoApproveExpiresAt: expiry.success ? expiry.data : null,

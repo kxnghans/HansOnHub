@@ -827,4 +827,66 @@ describe("CloudSupabaseAdapter", () => {
     const plainBuf = await crypto.subtle.decrypt({ name: "RSA-OAEP" }, pair.privateKey, cipherBytes);
     expect(new TextDecoder().decode(plainBuf)).toBe(secret);
   });
+
+  test("treats 503 NODE_OFFLINE on /challenges as empty while flagging 500 and proxies same-origin dev relay URLs", async () => {
+    const devHost = "mac.tail1234.ts.net";
+    const devOrigin = `https://${devHost}`;
+    installMockWindow({
+      hostname: devHost,
+      sessionStorage: {
+        "hansonhub.portal.session.qa": JSON.stringify(makeSession({ access_token: "qa_tok" })),
+        "hansonhub.portal.session.prod": JSON.stringify(makeSession({ access_token: "prod_tok" })),
+      },
+    });
+    const now = new Date().toISOString();
+    const challengeUrls: string[] = [];
+    let configEnv: "beta" | "prod" = "beta";
+    let challengeStatus = 503;
+
+    setMockFetch(async (url) => {
+      if (url === "/config.json") {
+        return jsonRes({
+          env: configEnv,
+          supabaseUrl:
+            configEnv === "prod"
+              ? "https://apunsfabsndizoedcbuv.supabase.co"
+              : "https://mlsvewqfkhqfktwiaebn.supabase.co",
+          supabasePublishableKey: "sb_publishable_test",
+          relayUrl: devOrigin,
+          portalOrigin: devOrigin,
+        });
+      }
+      if (url.includes("/nodes?")) {
+        return jsonRes([{ id: "node-offline-ws", status: "online", last_seen_at: now }]);
+      }
+      if (url.includes("/challenges")) {
+        challengeUrls.push(url);
+        if (challengeStatus === 503) {
+          return jsonRes({ error: "NODE_OFFLINE" }, 503);
+        }
+        return jsonRes({ error: "INTERNAL_ERROR" }, 500);
+      }
+      return jsonRes([]);
+    });
+
+    const adapter = new CloudSupabaseAdapter();
+    const betaSnap = await adapter.loadSnapshot();
+    expect(challengeUrls).toEqual([`${devOrigin}/_dev-relay/beta/nodes/node-offline-ws/challenges`]);
+    expect(betaSnap.challenges).toEqual([]);
+    expect(betaSnap.status.notificationSyncWarning).toBeNull();
+
+    // Even when runtimeConfig is beta, cfg("prod") routes to the same-origin prod dev proxy path.
+    const cfgFn = (adapter as unknown as { cfg: (env?: "prod" | "qa") => { relayUrl: string } }).cfg.bind(adapter);
+    expect(cfgFn("prod").relayUrl).toBe(`${devOrigin}/_dev-relay/prod`);
+    expect(cfgFn("qa").relayUrl).toBe(`${devOrigin}/_dev-relay/beta`);
+
+    // On a prod dev preview returning 500 on /challenges, flag the notification sync warning.
+    configEnv = "prod";
+    adapter.switchEnv("prod");
+    challengeStatus = 500;
+    const prodSnap = await adapter.loadSnapshot();
+    expect(challengeUrls.at(-1)).toBe(`${devOrigin}/_dev-relay/prod/nodes/node-offline-ws/challenges`);
+    expect(prodSnap.challenges).toEqual([]);
+    expect(prodSnap.status.notificationSyncWarning).toBe("Live alerts temporarily unavailable — retrying.");
+  });
 });

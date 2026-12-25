@@ -27,6 +27,7 @@ test("idle watchdog preserves a takeover and recovers once it is released", asyn
     browser,
     enableRssWatchdog: true,
     rssWatchdogThresholdBytes: 1024 * 1024,
+    rssWatchdogMinIdleDurationMs: 0,
     rssWatchdogIntervalMs: 50,
     getRssBytes: () => 2 * 1024 * 1024,
     onRequestStop: async (opts) => { stops.push(opts); },

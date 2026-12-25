@@ -19,8 +19,9 @@ export function InfisicalApiForm({
   sealedRemote?: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const [setupMode, setSetupMode] = useState<"cli" | "api">(configureCli ? "cli" : "api");
-  const [authMode, setAuthMode] = useState<"token" | "universal_auth">("token");
+  const [setupMode, setSetupMode] = useState<"cli" | "api">(configureCli && !sealedRemote ? "cli" : "api");
+  const [authMode, setAuthMode] = useState<"token" | "universal_auth">("universal_auth");
+  const [regionPreset, setRegionPreset] = useState<"us" | "eu" | "custom">("us");
   const [apiUrl, setApiUrl] = useState("https://app.infisical.com");
   const [projectId, setProjectId] = useState("");
   const [environment, setEnvironment] = useState("dev");
@@ -41,7 +42,7 @@ export function InfisicalApiForm({
   if (!open) {
     return (
       <button type="button" className="btn-secondary btn-sm" onClick={() => setOpen(true)}>
-        {configureCli ? "Configure Infisical" : "Configure Direct API (no CLI)"}
+        {configureCli && !sealedRemote ? "Configure Infisical (CLI or Direct API)" : "Configure Direct API (no CLI)"}
       </button>
     );
   }
@@ -134,10 +135,28 @@ export function InfisicalApiForm({
               <option value="universal_auth">Machine Identity (Universal Auth)</option>
             </Select>
           </label>
-          {!sealedRemote && (
+          <label className="vault-copy">
+            Region / API host
+            <Select
+              className="select-input"
+              value={regionPreset}
+              onChange={(e) => {
+                const next = e.target.value as "us" | "eu" | "custom";
+                setRegionPreset(next);
+                if (next === "us") setApiUrl("https://app.infisical.com");
+                else if (next === "eu") setApiUrl("https://eu.infisical.com");
+              }}
+              disabled={saving}
+            >
+              <option value="us">Infisical Cloud US (app.infisical.com)</option>
+              <option value="eu">Infisical Cloud EU (eu.infisical.com)</option>
+              {!sealedRemote && <option value="custom">Self-hosted HTTPS URL</option>}
+            </Select>
+          </label>
+          {!sealedRemote && regionPreset === "custom" && (
             <label className="vault-copy">
-              API URL
-              <input className="text-input" type="url" value={apiUrl} onChange={(e) => setApiUrl(e.target.value)} required disabled={saving} />
+              Custom API URL
+              <input className="text-input" type="url" value={apiUrl} onChange={(e) => setApiUrl(e.target.value)} placeholder="https://infisical.example.com" required disabled={saving} />
             </label>
           )}
         </>
@@ -154,7 +173,7 @@ export function InfisicalApiForm({
         Folder
         <input className="text-input" value={folder} onChange={(e) => setFolder(e.target.value)} placeholder="/browser" required disabled={saving} />
       </label>
-      {setupMode === "api" && (authMode === "token" ? (
+      {(setupMode === "api" || sealedRemote) && (authMode === "token" ? (
         <label className="vault-copy">
           Read-only token
           <input className="text-input" type="password" value={token} onChange={(e) => setToken(e.target.value)} required disabled={saving} autoComplete="off" />

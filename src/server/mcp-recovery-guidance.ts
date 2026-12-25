@@ -23,6 +23,7 @@ const HEADLESS_HOSTILE_IDP_ORIGINS = new Set([
   "https://accounts.google.com",
   "https://appleid.apple.com",
   "https://idmsa.apple.com",
+  "https://appstoreconnect.apple.com",
 ]);
 
 export function authReadSteps(
@@ -39,19 +40,21 @@ export function authReadSteps(
 
   const firstStep = canLookUp
     ? needsHeadedIdp
-      ? "This IdP often blocks headless sign-in: switch to visible mode with restart_profile(mode: 'headed') if sole holder, then check list_vault_accounts and call sign_in."
+      ? "This IdP often blocks headless sign-in: switch to visible mode via restart_profile(mode: 'headed') if sole holder, then call list_vault_accounts + sign_in."
       : hint.hasBoundLogin
-        ? "Check this origin with list_vault_accounts, then use sign_in for the approved login."
+        ? "Call list_vault_accounts(origin, query?) -> sign_in(account_handle, tabId). Advance non-secret steps (known email + Next, SSO buttons like Continue with Google/GitHub/Apple, 'Use another account' on account choosers when your account isn't listed, or 'Try another way' / 'Use password' on passkeys & 2FA) without stalling."
         : isHeadlessHostileIdp
-          ? "Check list_vault_accounts on this IdP origin and call sign_in with an approved login (or bind one via hansonhub vault bind)."
-          : "Check list_vault_accounts on this origin (or click a federated SSO button like Continue with Google first to land on the IdP origin, then call list_vault_accounts and sign_in there)."
+          ? "Call list_vault_accounts(origin, query?) -> sign_in(account_handle, tabId), or advance non-secret steps ('Use another account' if missing on chooser, known email + Next, 'Try another way' / 'Use password' on passkeys, or pick 'Tap Yes' / Authenticator / Email code on 2FA)."
+          : hint.providers.includes("bitwarden")
+            ? "Call list_vault_accounts(origin, query?) first (Bitwarden/1Password/Infisical discover bound & non-domain-bound items) -> sign_in(account_handle, tabId), or click a federated SSO button (e.g. Continue with Google, GitHub, Apple, or SSO)."
+            : "Call list_vault_accounts(origin, query?) or click a federated SSO button (e.g. Continue with Google, GitHub, Apple, or SSO), then run list_vault_accounts + sign_in on the IdP origin."
     : null;
 
   return [
     ...(firstStep ? [firstStep] : []),
     canSubmitOtp
-      ? "For an active OTP challenge use the operator's Portal card or submit_otp with an authorized encrypted response; use the Portal for in-page QR or push."
-      : "If an in-page challenge appears, let the operator respond through the Portal.",
+      ? "On 2FA screens, click 'Try another way' / 'More ways to verify' if the current method is unusable, and advance method pickers ('Tap Yes on your phone or tablet', Authenticator, Email/SMS) first; once an active OTP/QR/push card appears, let the operator respond in Portal (or submit_otp with an authorized encrypted response)."
+      : "On 2FA screens, click 'Try another way' / 'More ways to verify' if the current method is unusable, and advance method pickers ('Tap Yes on your phone or tablet', Authenticator, Email/SMS) first; once an active in-page challenge appears, let the operator respond through the Portal.",
     ...(canTakeOver ? ["Use takeoverUrl last if the operator needs to complete sign-in."] : []),
   ];
 }
@@ -63,6 +66,7 @@ const VISIBLE_AUTH_OPTIONS: readonly VisibleAuthOption[] = [
 export function authOutcomeGuidance(
   outcome: AgentAuthBlockerPayload,
   canSubmitOtp: boolean,
+  context?: { headless?: boolean | null },
 ): { available_auth_options?: VisibleAuthOption[]; recommended_next_steps?: string[] } {
   // Filter even runtime internals. The new MCP fields may never include DOM text, account labels, or values.
   const options = VISIBLE_AUTH_OPTIONS.filter(value => outcome.available_auth_options?.includes(value));
@@ -120,8 +124,8 @@ export function authOutcomeGuidance(
       available_auth_options: options,
       recommended_next_steps: hasPasswordPath
         ? [
-            "Agents cannot complete OS/device passkeys directly. Use read_page and interact to choose 'Try another way' -> 'Use password', then call sign_in so the bound vault password and any 2FA flow run automatically.",
-            "If no password option is available or the operator prefers another method, ask them to choose or finish via takeover_url; never request codes in chat.",
+            "Agents cannot complete OS/device passkeys directly. Use read_page and interact to click 'Try another way' -> 'Use password' (or choose a remote 2FA method like 'Tap Yes on your phone or tablet' / Authenticator), then call sign_in so the bound vault password and active 2FA flow run automatically.",
+            "If no password or remote 2FA option is available or the operator prefers another method, ask them to choose or finish via takeover_url; never request codes in chat.",
             takeover,
           ]
         : [
@@ -132,10 +136,26 @@ export function authOutcomeGuidance(
     };
   }
   if (outcome.status === "blocked" && outcome.headless_rejected) {
+    if (context?.headless === false) {
+      return {
+        ...(options.length ? { available_auth_options: options } : {}),
+        recommended_next_steps: [
+          "This site rejected automated verification even in visible/headed mode (anti-bot check). Do not call restart_profile or retry in a loop — hand off via takeover_url so the operator can finish sign-in directly.",
+        ],
+      };
+    }
     return {
       ...(options.length ? { available_auth_options: options } : {}),
       recommended_next_steps: [
         "This site rejected headless mode. If you are the sole holder and Hub Controls allow it, switch the profile to visible mode with restart_profile(mode: 'headed') and retry sign_in.",
+        takeover,
+      ],
+    };
+  }
+  if (outcome.status === "blocked" && outcome.sso_options?.length) {
+    return {
+      recommended_next_steps: [
+        "Password sign-in did not clear this wall, and federated SSO options are visible (e.g. Continue with Google, GitHub, Apple, or SSO). If this account uses SSO, click the matching SSO button with interact and run list_vault_accounts + sign_in on the IdP.",
         takeover,
       ],
     };
@@ -222,6 +242,12 @@ export function fileTransferSteps(params: {
 }
 
 export function frictionSteps(code: string, reasonCode?: string | null): string[] | undefined {
+  if (reasonCode === "TAB_RECYCLED_IDLE") {
+    return [
+      "Your browser cookies and signed-in session are intact; only the previous tab was cleared during idle memory maintenance.",
+      "Call navigate(url) to reopen the site directly — no re-authentication or sign-in is required.",
+    ];
+  }
   if (reasonCode === "DELIVERY_UNCONFIRMED") {
     return [
       "Destination delivery outcome is unconfirmed. Do not retry automatically; inspect the destination first to avoid duplicate files.",
@@ -246,6 +272,11 @@ export function frictionSteps(code: string, reasonCode?: string | null): string[
   if (reasonCode === "INSUFFICIENT_DISK_SPACE") {
     return [
       "Free disk space on the node is below the staging reserve. Clean up verified staged files with cleanup_staged_file or free disk space on the host before retrying.",
+    ];
+  }
+  if (reasonCode === "CDP_CONNECT_TIMEOUT") {
+    return [
+      "The profile's browser CDP attach timed out due to an unresponsive tab or modal. Retry once (managed profiles auto-evict frozen popups), or call restart_profile if sole holder.",
     ];
   }
   if (reasonCode === "DOWNLOAD_STALLED" || reasonCode === "DOWNLOAD_TIMEOUT") {
@@ -286,12 +317,16 @@ export function frictionSteps(code: string, reasonCode?: string | null): string[
     case "ELEMENT_NOT_INTERACTABLE":
     case "SELECTOR_AMBIGUOUS":
       return [
-        "Call read_page for fresh @e... refs or narrow the selector before retrying once.",
+        "Call read_page for fresh @e... refs, narrow the selector/text, or fall back to (x, y) viewport coordinates (and selector-optional press for keyboard navigation) before retrying once.",
       ];
     case "BLOCKED_BY_OVERLAY":
       return ["Use read_page for a fresh dismiss ref, then interact only with a clearly harmless overlay. Hand off any auth or consent prompt."];
     case "TAB_OWNERSHIP_VIOLATION":
       return ["Use manage_tabs to inspect and switch only your own tabs.", "Use restart_profile only when permitted and you are the sole holder."];
+    case "REQUEST_ABORTED":
+      return [
+        "The request was cancelled or timed out before execution. Call read_page to verify current state before retrying any mutating action.",
+      ];
     case "UNKNOWN_OUTCOME":
       return ["Reconcile prior writes with read_page and read_daemon_logs; do not repeat an uncertain write."];
     default:
@@ -300,7 +335,11 @@ export function frictionSteps(code: string, reasonCode?: string | null): string[
 }
 
 /** Keep raw QR links and number-matching challenges on the operator's Portal surface. */
-export function agentAuthResponse(outcome: AgentAuthBlockerPayload, canSubmitOtp: boolean) {
+export function agentAuthResponse(
+  outcome: AgentAuthBlockerPayload,
+  canSubmitOtp: boolean,
+  context?: { headless?: boolean | null },
+) {
   const response = { ...outcome };
   delete response.available_auth_options;
   if (outcome.status === "qr_required") response.qr_payload_url = null;
@@ -326,5 +365,5 @@ export function agentAuthResponse(outcome: AgentAuthBlockerPayload, canSubmitOtp
       return { ...entry };
     });
   }
-  return { ...response, ...authOutcomeGuidance(outcome, canSubmitOtp) };
+  return { ...response, ...authOutcomeGuidance(outcome, canSubmitOtp, context) };
 }

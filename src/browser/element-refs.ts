@@ -1,61 +1,556 @@
 import type { ElementHandle, Page, Frame } from "playwright-core";
 import { HansonError } from "../contracts";
+import { AGENT_OVERLAY_ATTR } from "./page/agent-visual-overlay";
+
+export const MAX_SNAPSHOT_REFS = 100;
+export const MAX_REFS_PER_LABEL = 5;
+export const MAX_LIVE_REGION_REFS_PER_LABEL = 2;
+
+export const INTERACTIVE_REF_SELECTOR =
+  'a[href]:visible,button:visible,input:visible,textarea:visible,select:visible,[role="button"]:visible,[role="link"]:visible,[role="textbox"]:visible,[role="checkbox"]:visible,[role="radio"]:visible,[role="switch"]:visible,[role="tab"]:visible,[role="menuitem"]:visible,[role="option"]:visible,[role="row"]:visible,[role="listitem"]:visible,[role="gridcell"]:visible,[contenteditable="true"]:visible,[contenteditable=""]:visible';
+
+const DOM_INTERACTIVE_SELECTOR =
+  'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="switch"],[role="tab"],[role="menuitem"],[role="option"],[role="row"],[role="listitem"],[role="gridcell"],[contenteditable="true"],[contenteditable=""]';
+
+const DOM_MAIN_ROW_SELECTOR =
+  'main [tabindex="0"],[role="main"] [tabindex="0"],main [aria-label],[role="main"] [aria-label],main [data-test-id],[role="main"] [data-test-id]';
+
+const MAIN_CLICKABLE_ROW_SELECTOR =
+  'main [tabindex="0"]:visible,[role="main"] [tabindex="0"]:visible,main [aria-label]:visible,[role="main"] [aria-label]:visible,main [data-test-id]:visible,[role="main"] [data-test-id]:visible';
+
+export interface PrioritizableRefCandidate {
+  frameIndex: number;
+  role: string;
+  name: string;
+  inMain: boolean;
+  inViewport: boolean;
+  isButtonLike: boolean;
+  inLiveRegion?: boolean;
+  matchesQuery?: boolean;
+}
+
+/**
+ * Pure two-pass (with off-viewport / live-region tail) ref selector shared across all virtualized web apps.
+ * - Pass 1: In-viewport non-live-region elements inside `main`/`[role="main"]`, content rows/links/inputs before buttons.
+ * - Pass 2: Remaining in-viewport non-live-region chrome/header/sidebar elements and other allowed frames.
+ * - Pass 3: Off-viewport elements, followed by transient ARIA live-region / toast / passive alert controls
+ *   only if budget remains below `maxRefs`.
+ * Enforces a per-frame repetition cap (`maxPerLabel`, tightened to `MAX_LIVE_REGION_REFS_PER_LABEL`
+ * for live-region items) so repeated row action buttons, ephemeral toast buttons, and repeated alert
+ * banners never starve primary rows or links.
+ */
+export function selectPrioritizedRefCandidates<T extends PrioritizableRefCandidate>(
+  candidates: readonly T[],
+  maxRefs: number = MAX_SNAPSHOT_REFS,
+  maxPerLabel: number = MAX_REFS_PER_LABEL,
+): T[] {
+  const pass0Query: T[] = [];
+  const pass1Content: T[] = [];
+  const pass1Buttons: T[] = [];
+  const pass2Chrome: T[] = [];
+  const pass3Offscreen: T[] = [];
+  const pass3LiveRegion: T[] = [];
+
+  for (const item of candidates) {
+    if (item.matchesQuery) {
+      pass0Query.push(item);
+    } else if (item.inLiveRegion) {
+      pass3LiveRegion.push(item);
+    } else if (item.inMain && item.inViewport) {
+      if (item.isButtonLike) pass1Buttons.push(item);
+      else pass1Content.push(item);
+    } else if (item.inViewport) {
+      pass2Chrome.push(item);
+    } else {
+      pass3Offscreen.push(item);
+    }
+  }
+
+  const ordered = [
+    ...pass0Query,
+    ...pass1Content,
+    ...pass1Buttons,
+    ...pass2Chrome,
+    ...pass3Offscreen,
+    ...pass3LiveRegion,
+  ];
+  const perFrameLabelCount = new Map<string, number>();
+  const selected: T[] = [];
+
+  for (const item of ordered) {
+    if (selected.length >= maxRefs) break;
+    const normalizedName = item.name.trim().toLowerCase().replace(/\s+/g, " ");
+    if (normalizedName.length > 0) {
+      const capKey = `${item.frameIndex}\0${item.role.toLowerCase()}\0${normalizedName}`;
+      const seen = perFrameLabelCount.get(capKey) ?? 0;
+      const effectiveCap = item.inLiveRegion
+        ? Math.min(maxPerLabel, MAX_LIVE_REGION_REFS_PER_LABEL)
+        : maxPerLabel;
+      if (seen >= effectiveCap) continue;
+      perFrameLabelCount.set(capKey, seen + 1);
+    }
+    selected.push(item);
+  }
+  return selected;
+}
 
 type Entry = { handle: ElementHandle<HTMLElement | SVGElement>; frame: Frame; url: string };
 const snapshots = new WeakMap<Page, Map<string, Entry>>();
 let sequence = crypto.getRandomValues(new Uint32Array(1))[0] ?? 0;
+
+type FrameCandidate = PrioritizableRefCandidate & {
+  handle: ElementHandle<HTMLElement | SVGElement>;
+  frame: Frame;
+  url: string;
+};
 
 // Keep actual element identity outside page JS. Re-querying a selector after a render can hit a different button.
 export async function snapshotRefs(
   page: Page,
   allowed: (url: string) => boolean,
   sanitize?: (text: string) => string,
-  options?: { maxNameChars?: number },
+  options?: { maxNameChars?: number; scopeSelector?: string; query?: string },
 ) {
   const maxNameChars = options?.maxNameChars ?? 100;
+  const scopeSelector = options?.scopeSelector?.trim() || undefined;
+  const queryLower = options?.query?.trim().toLowerCase() || undefined;
   const previous = snapshots.get(page);
   if (previous) for (const { handle } of previous.values()) void handle.dispose().catch(() => {});
   const entries = new Map<string, Entry>();
   snapshots.set(page, entries);
-  const refs: Array<{ ref: string; role: string; name: string }> = [];
-  for (const frame of page.frames().slice(0, 12)) {
+
+  const allCandidates: FrameCandidate[] = [];
+  const frames = page.frames().slice(0, 12);
+  const MAX_FRAME_SCAN = 320;
+  const overlayClosestSel = `[${AGENT_OVERLAY_ATTR}="1"]`;
+
+  for (let frameIndex = 0; frameIndex < frames.length; frameIndex += 1) {
+    const frame = frames[frameIndex]!;
     const url = frame.url();
     if (!allowed(url)) continue;
-    const handles = await frame
-      .$$(
-        'a[href]:visible,button:visible,input:visible,textarea:visible,select:visible,[role=button]:visible,[role=textbox]:visible,[contenteditable="true"]:visible,[contenteditable=""]:visible',
-      )
-      .catch(() => []);
-    const selected = handles.splice(0, 60 - refs.length);
-    for (const handle of handles) void handle.dispose().catch(() => {});
-    const names = await Promise.all(
-      selected.map((handle) =>
-        handle
-          .evaluate((el) => ({
-            role: el.getAttribute("role") || el.tagName.toLowerCase(),
-            name: (
-              el.getAttribute("aria-label") ||
-              el.getAttribute("placeholder") ||
-              (el instanceof HTMLInputElement ? el.labels?.[0]?.textContent : el.textContent) ||
-              ""
-            ).trim(),
-          }))
-          .catch(() => null),
-      ),
-    );
-    selected.forEach((handle, i) => {
-      const label = names[i];
-      if (!label || frame.url() !== url) {
-        void handle.dispose().catch(() => {});
-        return;
+
+    // Fast single-round-trip CDP pass: scan, filter, and extract metadata inside the frame
+    // in ONE evaluateHandle + getProperties call (eliminates up to 320 N+1 IPC round trips/frame).
+    if (typeof frame.evaluateHandle === "function") {
+      const scanHandle = await frame
+        .evaluateHandle(
+          ({
+            semanticSel,
+            rowSel,
+            maxScan,
+            overlaySel,
+            scopeSel,
+            qLower,
+          }: {
+            semanticSel: string;
+            rowSel: string;
+            maxScan: number;
+            overlaySel: string;
+            scopeSel?: string;
+            qLower?: string;
+          }) => {
+            const root: ParentNode | null = scopeSel ? document.querySelector(scopeSel) : document;
+            if (!root) {
+              return { elements: [] as Element[], metas: [] as Array<{
+                role: string;
+                name: string;
+                inMain: boolean;
+                inViewport: boolean;
+                isButtonLike: boolean;
+                inLiveRegion: boolean;
+                matchesQuery: boolean;
+              }> };
+            }
+            const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+            const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+            const normalizeName = (value: string | null | undefined): string =>
+              (value || "").replace(/\s+/g, " ").trim();
+            const resolveLabelledBy = (target: Element): string => {
+              const rawIds = target.getAttribute("aria-labelledby");
+              if (!rawIds) return "";
+              const doc = target.ownerDocument || document;
+              const parts: string[] = [];
+              for (const id of rawIds.split(/\s+/)) {
+                if (!id) continue;
+                const refEl = doc.getElementById(id);
+                const text = normalizeName(refEl?.textContent);
+                if (text) parts.push(text);
+              }
+              return parts.join(" ");
+            };
+
+            const seen = new Set<Element>();
+            const elements: Element[] = [];
+            const metas: Array<{
+              role: string;
+              name: string;
+              inMain: boolean;
+              inViewport: boolean;
+              isButtonLike: boolean;
+              inLiveRegion: boolean;
+              matchesQuery: boolean;
+            }> = [];
+
+            const closestAcrossShadow = (el: Element, sel: string): Element | null => {
+              let cur: Element | null = el;
+              for (let d = 0; cur && d < 32; d += 1) {
+                const hit = cur.closest(sel);
+                if (hit) return hit;
+                const rootNode = cur.getRootNode();
+                if (rootNode instanceof ShadowRoot && rootNode.host) {
+                  cur = rootNode.host;
+                } else {
+                  break;
+                }
+              }
+              return null;
+            };
+
+            const collectDeep = (startRoot: ParentNode, selector: string, cap: number): Element[] => {
+              const collected: Element[] = [];
+              const stack: Array<{ node: ParentNode; depth: number }> = [{ node: startRoot, depth: 0 }];
+              const visitedRoots = new Set<ParentNode>();
+              while (stack.length > 0 && collected.length < cap) {
+                const { node, depth } = stack.pop()!;
+                if (visitedRoots.has(node)) continue;
+                visitedRoots.add(node);
+                const matched = node.querySelectorAll(selector);
+                for (let i = 0; i < matched.length && collected.length < cap; i += 1) {
+                  collected.push(matched[i]!);
+                }
+                if (depth < 4) {
+                  const descendants = node.querySelectorAll("*");
+                  const shadowScanLimit = Math.min(descendants.length, 2_000);
+                  for (let i = shadowScanLimit - 1; i >= 0; i -= 1) {
+                    const candidate = descendants[i]!;
+                    if (candidate.getAttribute("data-hansonhub-overlay") === "1") {
+                      continue;
+                    }
+                    if (candidate.shadowRoot) {
+                      stack.push({ node: candidate.shadowRoot, depth: depth + 1 });
+                    }
+                  }
+                }
+              }
+              return collected;
+            };
+
+            const inspectEl = (el: Element, isExtraRow: boolean): void => {
+              if (elements.length >= maxScan || seen.has(el)) return;
+              if (closestAcrossShadow(el, overlaySel)) return;
+              const rect = el.getBoundingClientRect();
+              if (rect.width <= 0 || rect.height <= 0) return;
+              const style = getComputedStyle(el);
+              if (style.visibility === "hidden" || style.display === "none" || style.opacity === "0") {
+                return;
+              }
+              const tag = el.tagName.toLowerCase();
+              const explicitRole = (el.getAttribute("role") || "").trim().toLowerCase();
+              const inMain = Boolean(closestAcrossShadow(el, 'main, [role="main"]'));
+              const inLiveRegion =
+                Boolean(
+                  closestAcrossShadow(
+                    el,
+                    '[role="status"], [role="alert"], [role="log"], [aria-live="polite"], [aria-live="assertive"]',
+                  ),
+                ) &&
+                !closestAcrossShadow(
+                  el,
+                  'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]',
+                );
+              const inViewport =
+                vw > 0 && vh > 0
+                  ? rect.bottom > 0 && rect.right > 0 && rect.top < vh && rect.left < vw
+                  : true;
+
+              if (isExtraRow) {
+                if (el.matches(semanticSel)) return;
+                if (!inMain) return;
+                if (style.cursor !== "pointer") return;
+                if (rect.height > Math.max(240, vh * 0.55) || el.children.length > 24) return;
+                const rawRowText =
+                  normalizeName(el.getAttribute("aria-label")) ||
+                  resolveLabelledBy(el) ||
+                  normalizeName(el.getAttribute("title")) ||
+                  normalizeName(el.textContent);
+                if (!rawRowText || rawRowText.length > 500) return;
+                const role = explicitRole || "row";
+                seen.add(el);
+                elements.push(el);
+                metas.push({
+                  role,
+                  name: rawRowText,
+                  inMain,
+                  inViewport,
+                  isButtonLike: false,
+                  inLiveRegion,
+                  matchesQuery: qLower ? rawRowText.toLowerCase().includes(qLower) || role.includes(qLower) : false,
+                });
+                return;
+              }
+
+              const role = explicitRole || tag;
+              const isFormOrCheckControl =
+                tag === "input" ||
+                tag === "select" ||
+                tag === "textarea" ||
+                role === "checkbox" ||
+                role === "radio";
+              const associatedLabelText = isFormOrCheckControl
+                ? normalizeName((el as HTMLInputElement).labels?.[0]?.textContent) ||
+                  normalizeName(el.closest("label")?.textContent) ||
+                  normalizeName(el.getAttribute("title"))
+                : "";
+              const rawName =
+                normalizeName(el.getAttribute("aria-label")) ||
+                resolveLabelledBy(el) ||
+                normalizeName(el.getAttribute("placeholder")) ||
+                associatedLabelText ||
+                normalizeName(el.textContent) ||
+                normalizeName(el.getAttribute("title"));
+              const isButtonLike = role === "button" || tag === "button";
+              seen.add(el);
+              elements.push(el);
+              metas.push({
+                role,
+                name: rawName,
+                inMain,
+                inViewport,
+                isButtonLike,
+                inLiveRegion,
+                matchesQuery: qLower ? rawName.toLowerCase().includes(qLower) || role.includes(qLower) : false,
+              });
+            };
+
+            const semanticNodes = collectDeep(root, semanticSel, maxScan * 2);
+            for (let i = 0; i < semanticNodes.length && elements.length < maxScan; i += 1) {
+              inspectEl(semanticNodes[i]!, false);
+            }
+            if (elements.length < maxScan) {
+              const rowNodes = collectDeep(root, rowSel, maxScan);
+              for (let i = 0; i < rowNodes.length && elements.length < maxScan; i += 1) {
+                inspectEl(rowNodes[i]!, true);
+              }
+            }
+            return { elements, metas };
+          },
+          {
+            semanticSel: DOM_INTERACTIVE_SELECTOR,
+            rowSel: DOM_MAIN_ROW_SELECTOR,
+            maxScan: MAX_FRAME_SCAN,
+            overlaySel: overlayClosestSel,
+            scopeSel: scopeSelector,
+            qLower: queryLower,
+          },
+        )
+        .catch(() => null);
+
+      if (scanHandle) {
+        try {
+          const metas = await scanHandle.evaluate((r) => r.metas).catch(() => []);
+          if (metas.length > 0 && frame.url() === url) {
+            const elementsHandle = await scanHandle.getProperty("elements").catch(() => null);
+            if (elementsHandle) {
+              try {
+                const props = await elementsHandle.getProperties();
+                for (let i = 0; i < metas.length; i += 1) {
+                  const propHandle = props.get(String(i));
+                  const elHandle = propHandle?.asElement() as ElementHandle<HTMLElement | SVGElement> | null;
+                  if (!elHandle) {
+                    if (propHandle) void propHandle.dispose().catch(() => {});
+                    continue;
+                  }
+                  if (frame.url() !== url) {
+                    void elHandle.dispose().catch(() => {});
+                    continue;
+                  }
+                  allCandidates.push({
+                    handle: elHandle,
+                    frame,
+                    url,
+                    frameIndex,
+                    ...metas[i]!,
+                  });
+                }
+                for (const [k, prop] of props.entries()) {
+                  if (!/^\d+$/.test(k)) {
+                    void prop.dispose().catch(() => {});
+                  }
+                }
+              } finally {
+                void elementsHandle.dispose().catch(() => {});
+              }
+            }
+          }
+        } finally {
+          void scanHandle.dispose().catch(() => {});
+        }
+        continue;
       }
-      const ref = "@e" + ++sequence;
-      entries.set(ref, { handle, frame, url });
-      const cleanName = (sanitize ? sanitize(label.name) : label.name).slice(0, maxNameChars);
-      refs.push({ ref, role: label.role, name: cleanName });
-    });
-    if (refs.length === 60) break;
+    }
+
+    // Fallback for lightweight mock frames in unit tests that only implement `frame.$$`.
+    const semanticHandles = await frame.$$(INTERACTIVE_REF_SELECTOR).catch(() => []);
+    const rowHandles = await frame.$$(MAIN_CLICKABLE_ROW_SELECTOR).catch(() => []);
+
+    const rawSemantic = semanticHandles.slice(0, MAX_FRAME_SCAN);
+    for (const h of semanticHandles.slice(MAX_FRAME_SCAN)) void h.dispose().catch(() => {});
+    const remainingRowBudget = Math.max(0, MAX_FRAME_SCAN - rawSemantic.length);
+    const rawRows = rowHandles.slice(0, remainingRowBudget);
+    for (const h of rowHandles.slice(remainingRowBudget)) void h.dispose().catch(() => {});
+
+    const evalOne = (handle: ElementHandle<HTMLElement | SVGElement>, isExtraRow: boolean) =>
+      handle
+        .evaluate(
+          (el, { extraRow, overlaySel, qLower }) => {
+            if (el.closest?.(overlaySel)) return null;
+            const rect = el.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) return null;
+            const style = getComputedStyle(el);
+            if (style.visibility === "hidden" || style.display === "none" || style.opacity === "0") {
+              return null;
+            }
+            const tag = el.tagName.toLowerCase();
+            const explicitRole = (el.getAttribute("role") || "").trim().toLowerCase();
+            const inMain = Boolean(el.closest('main, [role="main"]'));
+            const inLiveRegion =
+              Boolean(
+                el.closest(
+                  '[role="status"], [role="alert"], [role="log"], [aria-live="polite"], [aria-live="assertive"]',
+                ),
+              ) &&
+              !el.closest(
+                'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]',
+              );
+            const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+            const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+            const inViewport =
+              vw > 0 && vh > 0
+                ? rect.bottom > 0 && rect.right > 0 && rect.top < vh && rect.left < vw
+                : true;
+
+            const normalizeName = (value: string | null | undefined): string =>
+              (value || "").replace(/\s+/g, " ").trim();
+            const resolveLabelledBy = (target: Element): string => {
+              const rawIds = target.getAttribute("aria-labelledby");
+              if (!rawIds) return "";
+              const doc = target.ownerDocument || document;
+              const parts: string[] = [];
+              for (const id of rawIds.split(/\s+/)) {
+                if (!id) continue;
+                const refEl = doc.getElementById(id);
+                const text = normalizeName(refEl?.textContent);
+                if (text) parts.push(text);
+              }
+              return parts.join(" ");
+            };
+
+            if (extraRow) {
+              if (
+                el.matches(
+                  'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="switch"],[role="tab"],[role="menuitem"],[role="option"],[role="row"],[role="listitem"],[role="gridcell"],[contenteditable="true"],[contenteditable=""]',
+                )
+              ) {
+                return null;
+              }
+              if (!inMain) return null;
+              if (style.cursor !== "pointer") return null;
+              if (rect.height > Math.max(240, vh * 0.55) || el.children.length > 24) return null;
+              const rawRowText =
+                normalizeName(el.getAttribute("aria-label")) ||
+                resolveLabelledBy(el) ||
+                normalizeName(el.getAttribute("title")) ||
+                normalizeName(el.textContent);
+              if (!rawRowText || rawRowText.length > 500) return null;
+              const role = explicitRole || "row";
+              return {
+                role,
+                name: rawRowText,
+                inMain,
+                inViewport,
+                isButtonLike: false,
+                inLiveRegion,
+                matchesQuery: qLower ? rawRowText.toLowerCase().includes(qLower) || role.includes(qLower) : false,
+              };
+            }
+
+            const role = explicitRole || tag;
+            const isFormOrCheckControl =
+              tag === "input" ||
+              tag === "select" ||
+              tag === "textarea" ||
+              role === "checkbox" ||
+              role === "radio";
+            const associatedLabelText = isFormOrCheckControl
+              ? normalizeName((el as HTMLInputElement).labels?.[0]?.textContent) ||
+                normalizeName(el.closest("label")?.textContent) ||
+                normalizeName(el.getAttribute("title"))
+              : "";
+            const rawName =
+              normalizeName(el.getAttribute("aria-label")) ||
+              resolveLabelledBy(el) ||
+              normalizeName(el.getAttribute("placeholder")) ||
+              associatedLabelText ||
+              normalizeName(el.textContent) ||
+              normalizeName(el.getAttribute("title"));
+            const isButtonLike = role === "button" || tag === "button";
+            return {
+              role,
+              name: rawName,
+              inMain,
+              inViewport,
+              isButtonLike,
+              inLiveRegion,
+              matchesQuery: qLower ? rawName.toLowerCase().includes(qLower) || role.includes(qLower) : false,
+            };
+          },
+          { extraRow: isExtraRow, overlaySel: overlayClosestSel, qLower: queryLower },
+        )
+        .catch(() => null);
+
+    const frameHandles = [...rawSemantic, ...rawRows];
+    const metadata = await Promise.all([
+      ...rawSemantic.map((h) => evalOne(h, false)),
+      ...rawRows.map((h) => evalOne(h, true)),
+    ]);
+
+    for (let i = 0; i < frameHandles.length; i += 1) {
+      const handle = frameHandles[i]!;
+      const meta = metadata[i];
+      if (!meta || frame.url() !== url) {
+        void handle.dispose().catch(() => {});
+        continue;
+      }
+      allCandidates.push({
+        handle,
+        frame,
+        url,
+        frameIndex,
+        ...meta,
+      });
+    }
   }
+
+  const chosen = selectPrioritizedRefCandidates(allCandidates, MAX_SNAPSHOT_REFS, MAX_REFS_PER_LABEL);
+  const chosenSet = new Set(chosen);
+  for (const item of allCandidates) {
+    if (!chosenSet.has(item)) {
+      void item.handle.dispose().catch(() => {});
+    }
+  }
+
+  const refs: Array<{ ref: string; role: string; name: string }> = [];
+  for (const item of chosen) {
+    if (item.frame.url() !== item.url) {
+      void item.handle.dispose().catch(() => {});
+      continue;
+    }
+    const ref = "@e" + ++sequence;
+    entries.set(ref, { handle: item.handle, frame: item.frame, url: item.url });
+    const cleanName = (sanitize ? sanitize(item.name) : item.name).slice(0, maxNameChars);
+    refs.push({ ref, role: item.role, name: cleanName });
+  }
+
   const timer = setTimeout(() => {
     if (snapshots.get(page) !== entries) return;
     snapshots.delete(page);

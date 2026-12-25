@@ -16,6 +16,12 @@ test("Portal parses an exact handset handoff without downgrading malformed links
   expect(parseTakeoverFocus(`takeover:${JSON.stringify(["device-a", "work", id])}`))
     .toEqual({ nodeId: "device-a", profileId: "work", handoffId: id });
   expect(parseTakeoverFocus("takeover:work")).toEqual({ profileId: "work" });
+  expect(parseTakeoverFocus("takeover:mac-studio::default"))
+    .toEqual({ nodeId: "mac-studio", profileId: "default" });
+  expect(parseTakeoverFocus("takeover:::default")).toBeNull();
+  expect(parseTakeoverFocus("takeover:mac-studio::")).toBeNull();
+  expect(parseTakeoverFocus("takeover:a::b::c")).toBeNull();
+  expect(parseTakeoverFocus("takeover:")).toBeNull();
   expect(parseTakeoverFocus('takeover:["device-a","work","invalid"]')).toBeNull();
   expect(parseTakeoverFocus("takeover:[oops")).toBeNull();
 });

@@ -22,7 +22,7 @@ export function createInitialSnapshot(mode: PortalAdapter["mode"]): PortalSnapsh
       maxActiveNodes: 1,
       maxProfilesPerNode: 2,
       monthlyCallsUsed: 0,
-      monthlyCallCap: 1000,
+      monthlyCallCap: 3000,
     },
     hubControls: {
       autoLaunch: false,
@@ -79,8 +79,10 @@ export function createInitialSnapshot(mode: PortalAdapter["mode"]): PortalSnapsh
 
 export function usePortalSnapshot(
   adapter: PortalAdapter,
-  onError: (message: string) => void
+  onError: (message: string) => void,
+  options?: { browserAlertsEnabled?: boolean }
 ) {
+  const browserAlertsEnabled = options?.browserAlertsEnabled === true;
   const queryClient = useQueryClient();
   const [refreshing, setRefreshing] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
@@ -103,8 +105,14 @@ export function usePortalSnapshot(
       setNowTick(Date.now());
       return next;
     },
-    refetchInterval: (q) => (q.state.data?.auth.requiresSignIn ? false : 4_000),
-    refetchIntervalInBackground: false,
+    refetchInterval: (q) => {
+      if (q.state.data?.auth.requiresSignIn) return false;
+      if (typeof document !== "undefined" && document.hidden && browserAlertsEnabled) {
+        return 15_000;
+      }
+      return 4_000;
+    },
+    refetchIntervalInBackground: browserAlertsEnabled,
     refetchOnWindowFocus: true,
     refetchOnReconnect: true,
   });
@@ -147,6 +155,71 @@ export function usePortalSnapshot(
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [query.data.auth.requiresSignIn]);
+
+  // Subscribe to instant local daemon SSE push (`GET /api/events`) so approvals, challenges, and
+  // recoveries surface immediately without waiting for the 4s background poll tick.
+  useEffect(() => {
+    if (
+      adapter.mode !== "local" ||
+      query.data.auth.requiresSignIn ||
+      typeof window === "undefined" ||
+      typeof EventSource === "undefined"
+    ) {
+      return;
+    }
+    let es: EventSource | null = null;
+    let debounceTimer: number | null = null;
+    let closed = false;
+
+    const triggerPushRefresh = () => {
+      if (closed || debounceTimer !== null) return;
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = null;
+        if (!closed) {
+          void queryClient.refetchQueries({ queryKey, exact: true });
+        }
+      }, 120);
+    };
+
+    const connect = () => {
+      if (closed || es !== null || (document.visibilityState !== "visible" && !browserAlertsEnabled)) {
+        return;
+      }
+      try {
+        es = new EventSource("/api/events");
+        es.addEventListener("notification_update", triggerPushRefresh);
+        es.onerror = () => {
+          // EventSource auto-reconnects; keep polling as automatic fallback.
+        };
+      } catch {
+        es = null;
+      }
+    };
+
+    const disconnect = () => {
+      if (es) {
+        es.close();
+        es = null;
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible" || browserAlertsEnabled) {
+        connect();
+      } else {
+        disconnect();
+      }
+    };
+
+    connect();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      closed = true;
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      disconnect();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [adapter.mode, query.data.auth.requiresSignIn, browserAlertsEnabled, queryClient, queryKey]);
 
   const refresh = useCallback(
     async (force = false) => {

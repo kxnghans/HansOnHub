@@ -38,6 +38,7 @@ import {
 
 const CDP_HOST = "127.0.0.1";
 const CDP_PROBE_TIMEOUT_MS = 1_500;
+const CDP_TARGET_HEALTH_TIMEOUT_MS = 1_500;
 const CDP_LAUNCH_TIMEOUT_MS = 25_000;
 const WIN_HEADED_FALLBACK_TIMEOUT_MS = 10_000;
 const WIN_HEADLESS_RETRY_TIMEOUT_MS = 14_000;
@@ -201,6 +202,243 @@ export async function probeExternalCdpUrl(
   } catch {
     return null;
   }
+}
+
+export interface EvictUnresponsiveTargetsResult {
+  evictedTargetIds: string[];
+  healthyTargetIds: string[];
+  inspectedCount: number;
+}
+
+/**
+ * Connect directly to a loopback browser-level CDP WebSocket and evict any wedged `page`
+ * targets that fail to answer `Page.getFrameTree` within `probeTimeoutMs`.
+ *
+ * Playwright's `chromium.connectOverCDP` waits for `Page.enable`/`Page.getFrameTree` on EVERY
+ * open page target before resolving; a single frozen OAuth popup or hung renderer otherwise
+ * permanently bricks `connectOverCDP` for the whole profile.
+ *
+ * Safety invariants:
+ * - Never touches healthy responsive targets (preserves active tabs, cookies, and sessions).
+ * - Never evicts a sole tab unless it is a popup (`openerId` set) so healthy user tabs stay intact.
+ * - First attempts to dismiss a blocking JS dialog before falling back to `Target.closeTarget`.
+ */
+export async function evictUnresponsiveCdpPageTargets(
+  wsEndpoint: string,
+  options?: { probeTimeoutMs?: number },
+): Promise<EvictUnresponsiveTargetsResult> {
+  const verifiedWs = parseLoopbackCdpUrl(wsEndpoint);
+  const probeTimeoutMs = Math.max(150, Math.round(options?.probeTimeoutMs ?? CDP_TARGET_HEALTH_TIMEOUT_MS));
+
+  return new Promise<EvictUnresponsiveTargetsResult>((resolve) => {
+    let settled = false;
+    let nextId = 1;
+    const pending = new Map<
+      number,
+      {
+        resolve: (value: Record<string, unknown>) => void;
+        reject: (err: Error) => void;
+        timer: ReturnType<typeof setTimeout>;
+      }
+    >();
+
+    const finish = (result: EvictUnresponsiveTargetsResult, ws?: WebSocket) => {
+      if (settled) return;
+      settled = true;
+      for (const entry of pending.values()) {
+        clearTimeout(entry.timer);
+        entry.reject(new Error("CDP probe closed"));
+      }
+      pending.clear();
+      try {
+        ws?.close();
+      } catch {
+        // Ignore close errors.
+      }
+      resolve(result);
+    };
+
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(verifiedWs);
+    } catch {
+      resolve({ evictedTargetIds: [], healthyTargetIds: [], inspectedCount: 0 });
+      return;
+    }
+
+    const overallTimer = setTimeout(() => {
+      finish({ evictedTargetIds: [], healthyTargetIds: [], inspectedCount: 0 }, ws);
+    }, Math.max(4_000, probeTimeoutMs * 4));
+    overallTimer.unref?.();
+
+    const sendCdp = (
+      method: string,
+      params?: Record<string, unknown>,
+      sessionId?: string,
+      timeoutMs = probeTimeoutMs,
+    ): Promise<Record<string, unknown>> =>
+      new Promise((res, rej) => {
+        if (settled || ws.readyState !== WebSocket.OPEN) {
+          rej(new Error("CDP WebSocket not open"));
+          return;
+        }
+        const id = nextId++;
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          rej(new Error(`CDP ${method} timed out`));
+        }, timeoutMs);
+        timer.unref?.();
+        pending.set(id, { resolve: res, reject: rej, timer });
+        try {
+          ws.send(
+            JSON.stringify({
+              id,
+              method,
+              ...(params ? { params } : {}),
+              ...(sessionId ? { sessionId } : {}),
+            }),
+          );
+        } catch (err) {
+          clearTimeout(timer);
+          pending.delete(id);
+          rej(err instanceof Error ? err : new Error(String(err)));
+        }
+      });
+
+    ws.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(String(event.data)) as {
+          id?: number;
+          result?: Record<string, unknown>;
+          error?: { message?: string };
+        };
+        if (typeof msg.id !== "number") return;
+        const entry = pending.get(msg.id);
+        if (!entry) return;
+        pending.delete(msg.id);
+        clearTimeout(entry.timer);
+        if (msg.error) {
+          entry.reject(new Error(msg.error.message || "CDP error"));
+        } else {
+          entry.resolve(msg.result ?? {});
+        }
+      } catch {
+        // Ignore malformed frames.
+      }
+    };
+
+    ws.onerror = () => {
+      clearTimeout(overallTimer);
+      finish({ evictedTargetIds: [], healthyTargetIds: [], inspectedCount: 0 }, ws);
+    };
+
+    ws.onopen = () => {
+      void (async () => {
+        try {
+          const targetsRes = await sendCdp("Target.getTargets", undefined, undefined, probeTimeoutMs);
+          const rawInfos = Array.isArray(targetsRes.targetInfos)
+            ? (targetsRes.targetInfos as Array<{
+                targetId?: string;
+                type?: string;
+                openerId?: string;
+              }>)
+            : [];
+          const pageTargets = rawInfos.filter(
+            (t): t is { targetId: string; type: "page"; openerId?: string } =>
+              t.type === "page" && typeof t.targetId === "string" && t.targetId.length > 0,
+          );
+          if (pageTargets.length === 0) {
+            clearTimeout(overallTimer);
+            finish({ evictedTargetIds: [], healthyTargetIds: [], inspectedCount: 0 }, ws);
+            return;
+          }
+
+          const probeResults = await Promise.all(
+            pageTargets.map(async (target) => {
+              let sessionId: string | null = null;
+              try {
+                const attached = await sendCdp(
+                  "Target.attachToTarget",
+                  { targetId: target.targetId, flatten: true },
+                  undefined,
+                  probeTimeoutMs,
+                );
+                sessionId = typeof attached.sessionId === "string" ? attached.sessionId : null;
+                if (!sessionId) return { target, healthy: false, sessionId: null };
+                await sendCdp("Page.getFrameTree", undefined, sessionId, probeTimeoutMs);
+                await sendCdp("Target.detachFromTarget", { sessionId }, undefined, 500).catch(() => {});
+                return { target, healthy: true, sessionId: null };
+              } catch {
+                return { target, healthy: false, sessionId };
+              }
+            }),
+          );
+
+          const healthyTargetIds = probeResults.filter((r) => r.healthy).map((r) => r.target.targetId);
+          const wedged = probeResults.filter((r) => !r.healthy);
+          const evictedTargetIds: string[] = [];
+
+          for (const item of wedged) {
+            const isPopup = Boolean(item.target.openerId);
+            // Keep at least one healthy target alive unless the wedged page is a popup.
+            if (healthyTargetIds.length === 0 && !isPopup && pageTargets.length === 1) {
+              if (item.sessionId) {
+                await sendCdp("Target.detachFromTarget", { sessionId: item.sessionId }, undefined, 400).catch(() => {});
+              }
+              continue;
+            }
+            // First try dismissing a blocking JS dialog in case alert/beforeunload wedged the target.
+            if (item.sessionId) {
+              await sendCdp(
+                "Page.handleJavaScriptDialog",
+                { accept: false },
+                item.sessionId,
+                300,
+              ).catch(() => {});
+              const recovered = await sendCdp("Page.getFrameTree", undefined, item.sessionId, 350)
+                .then(() => true)
+                .catch(() => false);
+              await sendCdp("Target.detachFromTarget", { sessionId: item.sessionId }, undefined, 400).catch(() => {});
+              if (recovered) {
+                healthyTargetIds.push(item.target.targetId);
+                continue;
+              }
+            }
+            const closed = await sendCdp(
+              "Target.closeTarget",
+              { targetId: item.target.targetId },
+              undefined,
+              1_000,
+            )
+              .then(() => true)
+              .catch(() => false);
+            if (closed) {
+              evictedTargetIds.push(item.target.targetId);
+            }
+          }
+
+          clearTimeout(overallTimer);
+          finish(
+            {
+              evictedTargetIds,
+              healthyTargetIds,
+              inspectedCount: pageTargets.length,
+            },
+            ws,
+          );
+        } catch {
+          clearTimeout(overallTimer);
+          finish({ evictedTargetIds: [], healthyTargetIds: [], inspectedCount: 0 }, ws);
+        }
+      })();
+    };
+  });
+}
+
+function isCdpConnectTimeoutError(err: unknown): boolean {
+  const name = err instanceof Error ? err.name : "";
+  const msg = err instanceof Error ? err.message : String(err);
+  return name === "TimeoutError" || /connectOverCDP:\s*Timeout|Timeout \d+ms exceeded/i.test(msg);
 }
 
 export async function probeCdpEndpoint(
@@ -1224,11 +1462,46 @@ export class ProfileBrowserLauncher {
     // hands local staging paths directly to CDP DOM.setFileInputFiles (no ~50 MB protocol buffer cap).
     // Pass `noDefaults: true` on external everyday browsers so Playwright never alters user Downloads/focus/media.
     const verifiedWsEndpoint = parseLoopbackCdpUrl(state.wsEndpoint);
-    const browser = await chromium.connectOverCDP(verifiedWsEndpoint, {
-      timeout: 5_000,
-      isLocal: true,
-      ...(isExternal ? { noDefaults: true } : {}),
-    });
+    let browser: Browser;
+    try {
+      browser = await chromium.connectOverCDP(verifiedWsEndpoint, {
+        timeout: 5_000,
+        isLocal: true,
+        ...(isExternal ? { noDefaults: true } : {}),
+      });
+    } catch (connectErr) {
+      if (!isExternal && isCdpConnectTimeoutError(connectErr)) {
+        const healed = await evictUnresponsiveCdpPageTargets(verifiedWsEndpoint).catch(() => null);
+        if (healed && healed.evictedTargetIds.length > 0) {
+          try {
+            browser = await chromium.connectOverCDP(verifiedWsEndpoint, {
+              timeout: 5_000,
+              isLocal: true,
+            });
+          } catch {
+            throw new HansonError(
+              "BROWSER_UNAVAILABLE",
+              `Profile "${profileId}" browser CDP connection timed out even after evicting ${healed.evictedTargetIds.length} unresponsive tab(s). Restart the profile or browser.`,
+              { reasonCode: "CDP_CONNECT_TIMEOUT", profileId },
+            );
+          }
+        } else {
+          throw new HansonError(
+            "BROWSER_UNAVAILABLE",
+            `Profile "${profileId}" browser CDP connection timed out. A tab or browser process is unresponsive; try restart_profile.`,
+            { reasonCode: "CDP_CONNECT_TIMEOUT", profileId },
+          );
+        }
+      } else if (isCdpConnectTimeoutError(connectErr)) {
+        throw new HansonError(
+          "BROWSER_UNAVAILABLE",
+          `Profile "${profileId}" external browser CDP connection timed out. Close any frozen popup or modal in that browser and retry.`,
+          { reasonCode: "CDP_CONNECT_TIMEOUT", profileId },
+        );
+      } else {
+        throw connectErr;
+      }
+    }
     if (
       options?.expectedGeneration !== undefined &&
       this.currentGeneration(profileId) !== options.expectedGeneration

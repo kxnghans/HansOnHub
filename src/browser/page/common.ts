@@ -27,7 +27,7 @@ export const UNTRUSTED_CONTENT_NOTICE =
 export type TargetHandle = ElementHandle<HTMLElement | SVGElement>;
 
 export const LOGIN_PATH_PATTERN =
-  /(?:^|\/)(?:login|log-in|signin|sign-in|auth|sso|oauth|session-expired|reauth|servicelogin)(?:\.(?:html?|php|aspx?))?(?:\/|$)/i;
+  /(?:^|\/)(?:login|log-in|signin|sign-in|auth|sso|oauth|two-factor|2fa|mfa|otp|verify-email|session-expired|reauth|servicelogin)(?:\.(?:html?|php|aspx?))?(?:\/|$)/i;
 
 export const KNOWN_SSO_HOSTNAMES = new Set([
   "accounts.google.com",
@@ -156,11 +156,25 @@ export function safeCanonicalOrigin(url: string): string | null {
 export function summarizeActionTarget(action: InteractAction): string {
   const selectorSnippet = action.selector.trim().slice(0, 120);
   if (action.type === "capture_download") return "Download to "+(action.destination??"local staging")+" via "+selectorSnippet;
-  if (action.type === "press" && action.key) {
-    return `${action.type}(${selectorSnippet}, key=${action.key.slice(0, 32)})`;
+  if (action.type === "print_to_pdf") return "Print page to PDF";
+  if (action.type === "fill_form") {
+    const count = action.fields?.length ?? 0;
+    return `fill_form(${count} ${count === 1 ? "field" : "fields"})`;
   }
-  if (action.type === "fill" && action.redact) {
-    return `fill(${selectorSnippet}, [redacted])`;
+  if (action.type === "evaluate") {
+    const expr = (action.expression ?? action.value ?? "").replace(/\s+/g, " ").trim();
+    if (!expr) return "evaluate([script])";
+    const snippet = expr.length > 180 ? `${expr.slice(0, 177)}...` : expr;
+    return `evaluate(${snippet})`;
+  }
+  if (action.type === "press" && action.key) {
+    const mods = action.modifiers?.length ? `${action.modifiers.join("+")}+` : "";
+    return selectorSnippet
+      ? `${action.type}(${selectorSnippet}, key=${(mods + action.key).slice(0, 48)})`
+      : `${action.type}(key=${(mods + action.key).slice(0, 48)})`;
+  }
+  if ((action.type === "fill" && action.redact) || action.type === "paste") {
+    return `${action.type}(${selectorSnippet || (action.x !== undefined && action.y !== undefined ? `${action.x},${action.y}` : "focused")}, [redacted])`;
   }
   if (action.type === "upload_file") {
     const count = action.stagingPaths?.length ?? (action.stagingPath ? 1 : 0);
@@ -168,13 +182,36 @@ export function summarizeActionTarget(action: InteractAction): string {
       ? `upload_file(${selectorSnippet}, ${count} files)`
       : `upload_file(${selectorSnippet})`;
   }
+  if (action.type === "drag") {
+    const from =
+      selectorSnippet ||
+      (action.text ? `text=${action.text.trim().slice(0, 40)}` : "") ||
+      (action.x !== undefined && action.y !== undefined ? `${action.x},${action.y}` : "");
+    const to =
+      action.toRef?.trim() ||
+      action.toSelector?.trim().slice(0, 60) ||
+      (action.toText ? `text=${action.toText.trim().slice(0, 40)}` : "") ||
+      (action.toX !== undefined && action.toY !== undefined ? `${action.toX},${action.toY}` : "");
+    if (to) return `drag(${from} -> ${to})`;
+  }
+  if (!selectorSnippet && action.x !== undefined && action.y !== undefined) {
+    return `${action.type}(${action.x},${action.y}${action.button ? `, ${action.button}` : ""})`;
+  }
+  if (!selectorSnippet && action.text) {
+    return `${action.type}(text=${action.text.trim().slice(0, 60)})`;
+  }
   return `${action.type}(${selectorSnippet})`;
 }
 
 export const PASSWORD_CHANGE_SELECTOR_PATTERN =
-  /(?:change[-_]?password|new[-_]?password|current[-_]?password|reset[-_]?password|disable[-_]?2fa|two[-_]?factor)/i;
+  /(?:change[-_]?password|new[-_]?password|current[-_]?password|reset[-_]?password|(?:disable|remove|turn[-_]?off|reset)[-_]?(?:2fa|two[-_]?factor))/i;
 export const ACCOUNT_DELETE_SELECTOR_PATTERN =
   /(?:delete[-_]?account|account[-_]?delete|close[-_]?account|deactivate[-_]?account)/i;
+export const PAYMENT_SUBMIT_PATTERN =
+  /\b(?:pay\s+now|pay\s*\$|place\s+(?:your\s+)?order|complete\s+(?:your\s+)?(?:purchase|order|payment)|confirm\s+(?:and\s+)?pay|submit\s+payment|authorize\s+payment|buy\s+now)\b/i;
+export const PAYMENT_IFRAME_HINT_SOURCE =
+  "(?:stripe|elements|payment|braintree|adyen|checkout|\\bcard\\b)";
+export const PAYMENT_IFRAME_HINT_PATTERN = new RegExp(PAYMENT_IFRAME_HINT_SOURCE, "i");
 /** Max wait for a loading SPA shell to render after a non-SSO companion request was blocked. */
 export const SPA_SHELL_SETTLE_MS = 2_000;
 
@@ -196,9 +233,13 @@ export function detectSensitiveActionCategory(
   if (
     actionType === "wait" ||
     actionType === "scroll" ||
+    actionType === "hover" ||
+    actionType === "wheel" ||
+    actionType === "copy" ||
     actionType === "dialog" ||
     actionType === "upload_file" ||
-    actionType === "capture_download"
+    actionType === "capture_download" ||
+    actionType === "print_to_pdf"
   ) {
     return undefined;
   }

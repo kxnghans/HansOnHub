@@ -1,11 +1,13 @@
 import { useState } from "react";
 import type { PortalSnapshot, ReviewedSite } from "../types";
-import { normalizeSiteOriginInput } from "../utils/workspace";
+import { formatHost, normalizeSiteOriginInput } from "../utils/workspace";
 import { deriveWildcardBaseOrigin } from "../utils/origin-scope";
 import { reviewSite, siteRules } from "../utils/site-policy";
+import { PortalIcon } from "./Icons";
 import { PortalModal } from "./Modals";
 import { SegmentedControl } from "./SegmentedControl";
 import { ScopePicker, Binary, globalScope, type Scope } from "./ScopePicker";
+
 export function AddSitePolicy({
   snapshot,
   initial,
@@ -37,9 +39,11 @@ export function AddSitePolicy({
   const targets = review ? candidates.filter((t) => t.clientId === review.client) : candidates;
   const profileCount = new Set(targets.map((t) => t.nodeId + "::" + t.profileId)).size;
   const canSave = !!origin && targets.length > 0 && !busy;
+
   const submit = async () => {
     if (!canSave || !origin) return;
     setBusy(true);
+    setError("");
     try {
       await save({
         targets: targets.map(({ nodeId, profileId, clientId }) => ({ nodeId, profileId, clientId })),
@@ -53,99 +57,164 @@ export function AddSitePolicy({
       setBusy(false);
     }
   };
+
+  const capabilityPills: ReadonlyArray<{ label: string; value: string; tone: "good" | "warn" | "danger" }> = !read
+    ? [{ label: "Access", value: "Blocked", tone: "danger" }]
+    : [
+        { label: "Read", value: "On", tone: "good" },
+        { label: "Write", value: write ? "Ask" : "Off", tone: write ? "warn" : "danger" },
+        { label: "Files", value: files ? "≤5 GiB auto" : "Off", tone: files ? "good" : "danger" },
+      ];
+
   return (
     <PortalModal
-      icon="plus"
+      icon="globe"
       open
+      wide
+      className="add-site-modal"
       title="Add site policy"
       onClose={() => {
         if (!busy) onClose();
       }}
     >
       <div className="modal-body site-form">
-        {review ? (
-          <p className="card-sub">Review blocked site for {targets[0]?.label ?? "this connection"}. Only this connection changes.</p>
-        ) : (
-          <p className="card-sub">Start with the exact site and review effective access.</p>
+        <p className="card-sub">
+          {review
+            ? `Review blocked site for ${targets[0]?.label ?? "this connection"}. Only this connection changes.`
+            : "Set site-specific access rules without overwriting existing policies."}
+        </p>
+
+        <div className="modal-section-card">
+          <label className="field-group">
+            <span className="field-label">Website</span>
+            <input
+              className="text-input mono"
+              placeholder="example.com"
+              readOnly={!!review}
+              value={site}
+              onChange={(e) => {
+                setSite(e.target.value);
+                setWild(false);
+              }}
+            />
+          </label>
+          {!review && (
+            <SegmentedControl
+              ariaLabel="Site domain scope"
+              role="radiogroup"
+              display="text-only"
+              size="sm"
+              equalWidth
+              value={wild ? "wildcard" : "exact"}
+              onChange={(v) => setWild(v === "wildcard")}
+              options={[
+                { value: "exact", label: "This site only", tone: "accent" },
+                {
+                  value: "wildcard",
+                  label: "Include subdomains",
+                  tone: "accent",
+                  disabled: !deriveWildcardBaseOrigin(exact),
+                },
+              ]}
+            />
+          )}
+        </div>
+
+        {!review && (
+          <div className="modal-section-card">
+            <span className="field-label">Apply to scope</span>
+            <ScopePicker {...snapshot} value={scope} change={setScope} />
+          </div>
         )}
-        <label className="field-group">
-          Site
-          <input
-            className="text-input"
-            placeholder="example.com"
-            readOnly={!!review}
-            value={site}
-            onChange={(e) => {
-              setSite(e.target.value);
-              setWild(false);
-            }}
-          />
-        </label>
-        {!review && <>
-        <SegmentedControl ariaLabel="Site domain scope" role="radiogroup" display="text-only" size="sm" equalWidth value={wild ? "wildcard" : "exact"} onChange={(v) => setWild(v === "wildcard")} options={[{ value: "exact", label: "This site only", tone: "accent" }, { value: "wildcard", label: "Include subdomains", tone: "accent", disabled: !deriveWildcardBaseOrigin(exact) }]} />
-        <strong>Scope</strong>
-        <ScopePicker {...snapshot} value={scope} change={setScope} />
-        </>}
-        <Binary
-          label="Read"
-          on={read}
-          change={(v) => {
-            setRead(v);
-            setWrite(false);
-            setFiles(false);
-          }}
-        />
-        <Binary label="Write & submit" disabled={!read} on={write} change={setWrite} />
-        <Binary label="Files" disabled={!read} on={files} change={setFiles} />
+
+        <div className="modal-section-card">
+          <span className="field-label">Site capabilities</span>
+          <div className="modal-binary-stack">
+            <Binary
+              label="Read"
+              on={read}
+              change={(v) => {
+                setRead(v);
+                if (!v) {
+                  setWrite(false);
+                  setFiles(false);
+                }
+              }}
+            />
+            <Binary label="Write & submit" disabled={!read} on={write} change={setWrite} />
+            <Binary label="Files (≤ 5 GiB auto)" disabled={!read} on={files} change={setFiles} />
+          </div>
+        </div>
+
         <section
           key={`${wild ? "wild" : "exact"}:${scope.level}:${scope.node}:${scope.profile}`}
           className="site-review portal-swap-in"
+          aria-label="Effective access summary"
         >
-          <h3>Review effective access</h3>
-          <strong>{origin || "Enter an exact site"}</strong>
-          <div className="line-row">
-            Inherited access <span>{targets.length} {targets.length === 1 ? "connection" : "connections"}</span>
-          </div>
-          {targets.length ? (
-            <details>
-              <summary>
-                {profileCount} {profileCount === 1 ? "profile" : "profiles"} · View connections
-              </summary>
-              {targets.map((t) => (
-                <div key={t.nodeId + ":" + t.profileId + ":" + t.clientId}>
-                  <small>{t.label}</small>
-                </div>
-              ))}
-            </details>
-          ) : (
-            <small>No eligible new connections</small>
-          )}
-          <p className="card-sub">
-            {!read
-              ? "Access denied."
-              : "Read allowed. " +
-                (write ? "Writes ask. " : "Writes blocked. ") +
-                (files ? "Files require approval." : "Files blocked.")}{" "}
-            Existing policies stay in place.
-          </p>
-          <div className="line-row">
-            Protected profiles{" "}
-            <span>
-              {unknownProtection ? "Unsynced profiles skipped · update the device" : protectedCount + " unchanged"}
+          <div className="site-review-head">
+            <strong className="mono">{origin ? formatHost(origin) : "Enter a site domain"}</strong>
+            <span className="badge is-muted tabular-nums">
+              {targets.length} {targets.length === 1 ? "connection" : "connections"}
             </span>
           </div>
-          <div className="line-row">
-            Offline device <span>{offline ? offline + " · Applies after sync" : "None"}</span>
+
+          <div className="site-review-pills">
+            {capabilityPills.map((pill) => (
+              <span key={pill.label} className={`badge is-${pill.tone}`}>
+                {pill.label}: {pill.value}
+              </span>
+            ))}
           </div>
+
+          <dl className="kv-list is-compact">
+            <div className="kv-row">
+              <dt className="kv-label">Profiles</dt>
+              <dd className="kv-value">
+                {targets.length > 0 ? (
+                  <details className="site-review-connections">
+                    <summary>
+                      {profileCount} {profileCount === 1 ? "profile" : "profiles"} · View targets
+                    </summary>
+                    <div className="site-review-target-list">
+                      {targets.map((t) => (
+                        <small key={t.nodeId + ":" + t.profileId + ":" + t.clientId}>{t.label}</small>
+                      ))}
+                    </div>
+                  </details>
+                ) : (
+                  <span className="muted-tag">No eligible new connections</span>
+                )}
+              </dd>
+            </div>
+            <div className="kv-row">
+              <dt className="kv-label">Protected</dt>
+              <dd className="kv-value">
+                {unknownProtection
+                  ? "Unsynced profiles skipped"
+                  : `${protectedCount} unchanged`}
+              </dd>
+            </div>
+            <div className="kv-row">
+              <dt className="kv-label">Offline devices</dt>
+              <dd className="kv-value">{offline ? `${offline} · Syncs when online` : "None"}</dd>
+            </div>
+          </dl>
         </section>
-        {error && <p role="alert">{error}</p>}
+
+        {error && (
+          <div className="inline-alert is-danger" role="alert">
+            <span>{error}</span>
+          </div>
+        )}
       </div>
-      <div className="line-row site-actions">
-        <button disabled={busy} className="btn-secondary" onClick={onClose}>
+
+      <div className="modal-footer-actions site-actions">
+        <button type="button" disabled={busy} className="btn-secondary" onClick={onClose}>
           Cancel
         </button>
-        <button className="btn-primary" disabled={!canSave} onClick={() => void submit()}>
-          {busy ? "Saving…" : "Save site policy"}
+        <button type="button" className="btn-primary" disabled={!canSave} onClick={() => void submit()}>
+          <PortalIcon name="check" size={14} />
+          <span>{busy ? "Saving…" : "Save site policy"}</span>
         </button>
       </div>
     </PortalModal>

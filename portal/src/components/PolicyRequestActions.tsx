@@ -48,11 +48,14 @@ export function PolicyRequestActions({
       )}
       <div className="approval-inline-actions">
         <button type="button" className="btn-secondary btn-sm approval-btn-deny" disabled={!active()} onClick={deny}>Deny</button>
-        {!reviewOpen && (
-          <button type="button" className="btn-secondary btn-sm approval-btn-review" onClick={() => setReviewOpen(true)}>
-            <PortalIcon name="eye" size={13} /> Review
-          </button>
-        )}
+        <button
+          type="button"
+          className="btn-secondary btn-sm approval-btn-review"
+          aria-expanded={reviewOpen}
+          onClick={() => setReviewOpen((prev) => !prev)}
+        >
+          <PortalIcon name={reviewOpen ? "chevronUp" : "eye"} size={13} /> {reviewOpen ? "Hide" : "Review"}
+        </button>
         <button type="button" className="btn-primary btn-sm approval-btn-approve"
           disabled={!active() || !requestedMode} onClick={approve}>Approve</button>
       </div>

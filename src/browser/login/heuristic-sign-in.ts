@@ -20,12 +20,15 @@ import type {
   SignInCircuitBreaker,
 } from "./challenge-registry";
 import {
+  AUTH_PASSWORD_INPUT_SELECTOR,
+  AUTH_USERNAME_INPUT_SELECTOR,
   OTP_INPUT_SELECTOR,
   PASSWORD_FALLBACK_BUTTON_TEXT_SOURCE,
   SPLIT_OTP_INPUT_SELECTOR,
   TRY_ANOTHER_WAY_BUTTON_TEXT_SOURCE,
   getPageId,
   hasTrustedAuthFrameRule,
+  isTrustedAuthFrameOrigin,
   resolveTrustedAuthFrameWithOrigin,
   waitForTrustedAuthFrame,
   type AuthEvalTarget,
@@ -87,7 +90,10 @@ export async function executeHeuristicSignIn(params: {
       return null;
     }
   })();
-  if (!pageOrigin || pageOrigin !== expectedOrigin || binding.origin !== expectedOrigin) {
+  const isDirectPageMatch = Boolean(pageOrigin && pageOrigin === expectedOrigin);
+  const isEmbeddedTrustedAuthFrame =
+    !isDirectPageMatch && Boolean(pageOrigin && isTrustedAuthFrameOrigin(pageOrigin, expectedOrigin));
+  if (!pageOrigin || binding.origin !== expectedOrigin || (!isDirectPageMatch && !isEmbeddedTrustedAuthFrame)) {
     return {
       status: "blocked",
       challenge_id: null,
@@ -97,6 +103,17 @@ export async function executeHeuristicSignIn(params: {
       takeover_url: takeoverUrl,
     };
   }
+  // `hostOrigin` is the verified top-level tab origin (`expectedOrigin` normally, or the verified
+  // embedding parent origin when `binding.origin` targets an allowlisted first-party auth iframe).
+  const hostOrigin = pageOrigin;
+  const requiredChildOrigin = isEmbeddedTrustedAuthFrame ? expectedOrigin : undefined;
+  const wallDetectOptions = requiredChildOrigin ? { requiredChildOrigin } : undefined;
+  const resetSignInBreakers = () => {
+    circuitBreaker.reset(profileId, expectedOrigin);
+    if (hostOrigin !== expectedOrigin) {
+      circuitBreaker.reset(profileId, hostOrigin);
+    }
+  };
 
   if (circuitBreaker.isTripped(profileId, expectedOrigin)) {
     return {
@@ -109,7 +126,7 @@ export async function executeHeuristicSignIn(params: {
     };
   }
 
-  let wall = await detectAuthWallHeuristics(page, expectedOrigin);
+  let wall = await detectAuthWallHeuristics(page, hostOrigin, wallDetectOptions);
   if (!wall.originMatches) {
     return {
       status: "blocked",
@@ -128,12 +145,12 @@ export async function executeHeuristicSignIn(params: {
     !wall.hasUsername &&
     !wall.hasPassword &&
     !wall.hasAccountChooser &&
-    hasTrustedAuthFrameRule(expectedOrigin) &&
-    !resolveTrustedAuthFrameWithOrigin(page, expectedOrigin)
+    hasTrustedAuthFrameRule(hostOrigin) &&
+    !resolveTrustedAuthFrameWithOrigin(page, hostOrigin, requiredChildOrigin)
   ) {
-    const waitedFrame = await waitForTrustedAuthFrame(page, expectedOrigin, 4000);
+    const waitedFrame = await waitForTrustedAuthFrame(page, hostOrigin, 4000, requiredChildOrigin);
     if (waitedFrame) {
-      wall = await detectAuthWallHeuristics(page, expectedOrigin);
+      wall = await detectAuthWallHeuristics(page, hostOrigin, wallDetectOptions);
       if (!wall.originMatches) {
         return {
           status: "blocked",
@@ -148,15 +165,35 @@ export async function executeHeuristicSignIn(params: {
   }
 
   // Resolve the active evaluation target (either the allowlisted first-party auth iframe or top-level page).
-  const initialAuthFrame = resolveTrustedAuthFrameWithOrigin(page, expectedOrigin);
+  // Fail closed when `isEmbeddedTrustedAuthFrame`: a credential bound to an embedded child origin
+  // (e.g. idmsa.apple.com) may ONLY execute inside that verified child frame, never on the parent document.
+  const initialAuthFrame = resolveTrustedAuthFrameWithOrigin(page, hostOrigin, requiredChildOrigin);
+  if (isEmbeddedTrustedAuthFrame && (!initialAuthFrame || initialAuthFrame.origin !== expectedOrigin)) {
+    return {
+      status: "blocked",
+      challenge_id: null,
+      origin: expectedOrigin,
+      summary: `Expected trusted sign-in iframe (${expectedOrigin}) is not present on ${hostOrigin}.`,
+      next_action: "Reload or open the sign-in form on this page, or complete sign-in via Take Over.",
+      takeover_url: takeoverUrl,
+    };
+  }
   let activeTarget: AuthEvalTarget = initialAuthFrame?.frame ?? page;
   let targetOrigin = initialAuthFrame?.origin ?? expectedOrigin;
 
   // Handle IdP account-chooser screens (e.g. Google /v3/signin/accountchooser) before touching the 1-try breaker.
-  if (!wall.hasUsername && !wall.hasPassword && !wall.blocker && wall.hasAccountChooser) {
+  if (!isEmbeddedTrustedAuthFrame && !wall.hasUsername && !wall.hasPassword && !wall.blocker && wall.hasAccountChooser) {
     const chooserClick = await page
       .evaluate(
-        ({ origin, targetEmail }: { origin: string; targetEmail: string }) => {
+        ({
+          origin,
+          targetEmail,
+          useTrustedChooser,
+        }: {
+          origin: string;
+          targetEmail: string;
+          useTrustedChooser: boolean;
+        }) => {
           if (document.location.origin !== origin) return "origin_mismatch";
           const isVisible = (el: Element | null): el is HTMLElement => {
             if (!(el instanceof HTMLElement)) return false;
@@ -166,7 +203,7 @@ export async function executeHeuristicSignIn(params: {
           };
           const normalized = targetEmail.trim().toLowerCase();
           if (normalized) {
-            const directCards = Array.from(
+            const rawDirectCards = Array.from(
               document.querySelectorAll("[data-identifier],[data-email]"),
             ).filter((el): el is HTMLElement => {
               if (!isVisible(el)) return false;
@@ -179,26 +216,59 @@ export async function executeHeuristicSignIn(params: {
                 .toLowerCase();
               return attr === normalized;
             });
+            // Deduplicate nested [data-identifier] / [data-email] wrappers inside the same account tile.
+            const directCards = rawDirectCards.filter(
+              (el) => !rawDirectCards.some((other) => other !== el && other.contains(el)),
+            );
             if (directCards.length === 1) {
-              directCards[0]!.click();
+              directCards[0]!.setAttribute("data-hansonhub-chooser-target", "1");
+              if (!useTrustedChooser) directCards[0]!.click();
               return "clicked_account";
             }
             if (directCards.length > 1) {
               return "ambiguous";
             }
-            // Fallback: require an exact whitespace-delimited email token match (never partial substrings like o'alice@example.com).
-            const textCards = Array.from(
-              document.querySelectorAll('li [role="link"],li button,[role="listitem"],[data-authuser]'),
-            ).filter((el): el is HTMLElement => {
-              if (!isVisible(el)) return false;
-              const emailTokens = (el.textContent ?? "")
-                .split(/\s+/)
-                .map((tok) => tok.replace(/^[(<[]+|[\])>.,;:]+$/g, "").toLowerCase())
-                .filter((tok) => tok.includes("@"));
+            // Fallback: inspect leaf interactive account tiles (never both parent listitem AND child link)
+            // using `innerText` (preserves block newlines between display name and email) + leaf text nodes
+            // so concatenated `textContent` like "Hans On Creationshansoncreation@gmail.com" matches cleanly.
+            const rawTiles = Array.from(
+              document.querySelectorAll('li [role="link"],li button,[data-authuser]'),
+            ).filter(isVisible);
+            const tileCandidates =
+              rawTiles.length > 0
+                ? rawTiles
+                : Array.from(document.querySelectorAll('[role="listitem"]')).filter(isVisible);
+            const extractEmails = (el: HTMLElement): string[] => {
+              const found = new Set<string>();
+              const addFrom = (raw: string) => {
+                for (const tok of raw.split(/[\s,;()<>[\]]+/)) {
+                  const clean = tok.trim().toLowerCase();
+                  if (clean.includes("@") && !clean.startsWith("@") && !clean.endsWith("@")) {
+                    found.add(clean);
+                  }
+                }
+              };
+              if (typeof el.innerText === "string" && el.innerText.trim()) {
+                addFrom(el.innerText);
+              }
+              const leafNodes = el.querySelectorAll("div,span,p,small");
+              for (const child of Array.from(leafNodes)) {
+                if (child.children.length === 0) {
+                  addFrom(child.textContent ?? "");
+                }
+              }
+              if (found.size === 0) {
+                addFrom(el.textContent ?? "");
+              }
+              return [...found];
+            };
+            const textCards = tileCandidates.filter((el) => {
+              const emailTokens = extractEmails(el);
               return emailTokens.length === 1 && emailTokens[0] === normalized;
             });
             if (textCards.length === 1) {
-              textCards[0]!.click();
+              textCards[0]!.setAttribute("data-hansonhub-chooser-target", "1");
+              if (!useTrustedChooser) textCards[0]!.click();
               return "clicked_account";
             }
             if (textCards.length > 1) {
@@ -206,21 +276,39 @@ export async function executeHeuristicSignIn(params: {
             }
           }
           const useAnother = Array.from(
-            document.querySelectorAll('li,[role="link"],button,a,[role="button"]'),
+            document.querySelectorAll('li [role="link"],li button,[role="link"],button,a,[role="button"],li'),
           ).find((el) => {
             if (!isVisible(el)) return false;
-            const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
-            return /^use another account$/i.test(text);
+            const text = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+            return /^(?:use another account|sign in with a different account|add another account|switch account)$/i.test(
+              text,
+            );
           });
           if (useAnother && useAnother instanceof HTMLElement) {
-            useAnother.click();
+            useAnother.setAttribute("data-hansonhub-chooser-target", "1");
+            if (!useTrustedChooser) useAnother.click();
             return "clicked_use_another";
           }
           return "none";
         },
-        { origin: expectedOrigin, targetEmail: binding.username ?? "" },
+        {
+          origin: expectedOrigin,
+          targetEmail: binding.username ?? "",
+          useTrustedChooser: typeof page.locator === "function",
+        },
       )
       .catch(() => "none");
+
+    if (
+      (chooserClick === "clicked_account" || chooserClick === "clicked_use_another") &&
+      typeof page.locator === "function"
+    ) {
+      await page
+        .locator('[data-hansonhub-chooser-target="1"]')
+        .first()
+        .click({ timeout: 2500 })
+        .catch(() => undefined);
+    }
 
     if (chooserClick === "clicked_account" || chooserClick === "clicked_use_another") {
       await Promise.race([
@@ -350,25 +438,26 @@ export async function executeHeuristicSignIn(params: {
           destination_host: null,
         };
       }
-      const qrMeta = classifyQrPayload(activeWall.qrRawPayload, expectedOrigin);
+      const qrMeta = classifyQrPayload(activeWall.qrRawPayload, targetOrigin);
       const isUrlQr = qrMeta.qr_kind === "url" && Boolean(qrMeta.qr_payload_url);
       const qrChallenge = challenges.create({
         clientId,
         profileId,
-        origin: expectedOrigin,
+        origin: hostOrigin,
+        ...(hostOrigin !== expectedOrigin ? { requestedOrigin: expectedOrigin } : {}),
         pageId,
         pageUrl: page.url(),
         kind: isUrlQr ? "qr_link" : "qr_opaque",
         portalKind: isUrlQr ? "qr_link" : "qr_opaque",
         qrUrl: qrMeta.qr_payload_url,
-        qrHost: qrMeta.destination_host ?? new URL(expectedOrigin).host,
+        qrHost: qrMeta.destination_host ?? new URL(targetOrigin).host,
         qrVetted: qrMeta.qr_trust === "vetted",
         qrDataUrl: activeWall.qrDataUrl ?? null,
       });
       return {
         status: "qr_required",
         challenge_id: qrChallenge.challengeId,
-        origin: expectedOrigin,
+        origin: hostOrigin,
         summary:
           qrMeta.qr_kind === "url" && qrMeta.destination_host
             ? `QR sign-in detected (${qrMeta.qr_trust} host: ${qrMeta.destination_host}).`
@@ -382,7 +471,8 @@ export async function executeHeuristicSignIn(params: {
       const pushChallenge = challenges.create({
         clientId,
         profileId,
-        origin: expectedOrigin,
+        origin: hostOrigin,
+        ...(hostOrigin !== expectedOrigin ? { requestedOrigin: expectedOrigin } : {}),
         pageId,
         pageUrl: page.url(),
         kind: "phone_push",
@@ -393,7 +483,7 @@ export async function executeHeuristicSignIn(params: {
       return {
         status: "push_approval_required",
         challenge_id: pushChallenge.challengeId,
-        origin: expectedOrigin,
+        origin: hostOrigin,
         summary: "Push approval required on your trusted device.",
         next_action: "Ask the operator to review the Portal challenge card and approve sign-in on their trusted device, then resume.",
         takeover_url: takeoverUrl,
@@ -423,7 +513,7 @@ export async function executeHeuristicSignIn(params: {
       if (vaultCode && /^\d{6,8}$/.test(vaultCode.trim())) {
         const otpOutcome = await executeHeuristicSubmitOtp({
           page,
-          expectedOrigin,
+          expectedOrigin: hostOrigin,
           code: vaultCode.trim(),
           takeoverUrl,
           challenges,
@@ -431,7 +521,7 @@ export async function executeHeuristicSignIn(params: {
           profileId,
         });
         if (otpOutcome.status === "signed_in") {
-          circuitBreaker.reset(profileId, expectedOrigin);
+          resetSignInBreakers();
           return otpOutcome;
         }
         return otpOutcome;
@@ -440,7 +530,8 @@ export async function executeHeuristicSignIn(params: {
     const otpChallenge = challenges.create({
       clientId,
       profileId,
-      origin: expectedOrigin,
+      origin: hostOrigin,
+      ...(hostOrigin !== expectedOrigin ? { requestedOrigin: expectedOrigin } : {}),
       pageId,
       pageUrl: page.url(),
       kind: "otp",
@@ -451,7 +542,7 @@ export async function executeHeuristicSignIn(params: {
     return {
       status: "otp_required",
       challenge_id: otpChallenge.challengeId,
-      origin: expectedOrigin,
+      origin: hostOrigin,
       summary: "One-time verification code required to complete sign-in.",
       next_action: "Have the operator respond in the Portal challenge card; never request codes in chat.",
       ...(wall.availableAuthOptions?.length ? { available_auth_options: wall.availableAuthOptions } : {}),
@@ -514,35 +605,43 @@ export async function executeHeuristicSignIn(params: {
   const parsedLoginSecret = parseLoginSecretValue(secretOutcome.value, binding.username);
   const username = parsedLoginSecret.username ?? "";
   const password = parsedLoginSecret.password;
-  const userSelector =
-    binding.usernameSelector ??
-    '#account_name_text_field,input[name="accountName" i],input[autocomplete~="username" i],input[type="email"],input[name*="email" i],input[name*="user" i]';
-  const passSelector =
-    binding.passwordSelector ??
-    '#password_text_field,input[type="password"],input[autocomplete="current-password" i]';
+  const userSelector = binding.usernameSelector ?? AUTH_USERNAME_INPUT_SELECTOR;
+  const passSelector = binding.passwordSelector ?? AUTH_PASSWORD_INPUT_SELECTOR;
 
   // Ensure we target the trusted auth frame if the login fields live inside it (and not top-level).
-  const topHasLoginInput = await page
-    .evaluate(
-      ({ uSel, pSel }: { uSel: string; pSel: string }) => {
-        const isVis = (el: Element) =>
-          el instanceof HTMLInputElement && !el.disabled && !el.readOnly && el.getClientRects().length > 0;
-        return (
-          Array.from(document.querySelectorAll(uSel)).some(isVis) ||
-          Array.from(document.querySelectorAll(pSel)).some(isVis)
-        );
-      },
-      { uSel: userSelector, pSel: passSelector },
-    )
-    .catch(() => false);
+  // In embedded-auth-frame mode, NEVER fall back to top-level inputs on the embedding parent page.
+  const topHasLoginInput = isEmbeddedTrustedAuthFrame
+    ? false
+    : await page
+        .evaluate(
+          ({ uSel, pSel }: { uSel: string; pSel: string }) => {
+            const isVis = (el: Element) =>
+              el instanceof HTMLInputElement && !el.disabled && !el.readOnly && el.getClientRects().length > 0;
+            return (
+              Array.from(document.querySelectorAll(uSel)).some(isVis) ||
+              Array.from(document.querySelectorAll(pSel)).some(isVis)
+            );
+          },
+          { uSel: userSelector, pSel: passSelector },
+        )
+        .catch(() => false);
   if (topHasLoginInput) {
     activeTarget = page;
-    targetOrigin = expectedOrigin;
+    targetOrigin = hostOrigin;
   } else {
-    const liveFrame = resolveTrustedAuthFrameWithOrigin(page, expectedOrigin);
+    const liveFrame = resolveTrustedAuthFrameWithOrigin(page, hostOrigin, requiredChildOrigin);
     if (liveFrame) {
       activeTarget = liveFrame.frame;
       targetOrigin = liveFrame.origin;
+    } else if (isEmbeddedTrustedAuthFrame) {
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary: `Trusted sign-in iframe (${expectedOrigin}) detached before credential entry.`,
+        next_action: "Reload the page or complete sign-in via Take Over.",
+        takeover_url: takeoverUrl,
+      };
     }
   }
 
@@ -551,17 +650,14 @@ export async function executeHeuristicSignIn(params: {
       origin,
       uSel,
       pSel,
-      uVal,
-      pVal,
       submitSel,
     }: {
       origin: string;
       uSel: string;
       pSel: string;
-      uVal: string;
-      pVal: string;
       submitSel?: string;
     }) => {
+      // Step 1 classification before trusted fill/click (flows into clicked_next or submitted_combined).
       if (document.location.origin !== origin) return "origin_mismatch";
       const isVisible = (el: Element): el is HTMLInputElement => {
         if (!(el instanceof HTMLInputElement) || el.disabled || el.readOnly) return false;
@@ -601,13 +697,6 @@ export async function executeHeuristicSignIn(params: {
         }
         return true;
       };
-      const setNative = (el: HTMLInputElement, val: string) => {
-        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-        if (setter) setter.call(el, val);
-        else el.value = val;
-        el.dispatchEvent(new Event("input", { bubbles: true }));
-        el.dispatchEvent(new Event("change", { bubbles: true }));
-      };
       const uEl = Array.from(document.querySelectorAll(uSel)).find(isVisible) ?? null;
       const pEl = Array.from(document.querySelectorAll(pSel)).find(isVisible) ?? null;
 
@@ -641,37 +730,51 @@ export async function executeHeuristicSignIn(params: {
         );
       };
 
+      const isContinueLabel = (el: HTMLElement | null): boolean => {
+        if (!el) return false;
+        const lbl = (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim();
+        return /^(?:next|continue)$/i.test(lbl);
+      };
+
+      for (const stale of Array.from(
+        document.querySelectorAll('[data-hansonhub-auth-user],[data-hansonhub-auth-pass],[data-hansonhub-auth-btn]'),
+      )) {
+        stale.removeAttribute("data-hansonhub-auth-user");
+        stale.removeAttribute("data-hansonhub-auth-pass");
+        stale.removeAttribute("data-hansonhub-auth-btn");
+      }
+
       if (uEl && pEl) {
-        if (!sameOriginForm(pEl, findSubmitButton(pEl))) return "origin_mismatch";
-        if (uVal) setNative(uEl, uVal);
-        pEl.setAttribute("data-hansonhub-secret-field", "1");
-        setNative(pEl, pVal);
         const btn = findSubmitButton(pEl);
-        if (btn && !sameOriginForm(pEl, btn)) return "origin_mismatch";
-        const btnLabel = (btn?.getAttribute("aria-label") || btn?.textContent || "").replace(/\s+/g, " ").trim();
-        if (btn) btn.click();
-        if (!btn) return "submitted_combined_no_btn";
-        return /^(?:next|continue)$/i.test(btnLabel) ? "submitted_combined_continue" : "submitted_combined";
+        if (!sameOriginForm(pEl, btn)) return "origin_mismatch";
+        uEl.setAttribute("data-hansonhub-auth-user", "1");
+        if (btn) btn.setAttribute("data-hansonhub-auth-btn", "1");
+        // Two-step SPAs (e.g. Apple idmsa.apple.com) mount the password field during step 1 while
+        // the primary submit button still says "Continue"/"Next". Never inject the password in step 1 —
+        // doing so causes Apple Shield (`shld/v2/verify.js`) to fire /auth/signin immediately upon
+        // /federate with untrusted events and reject with HTTP 503.
+        if (isContinueLabel(btn)) {
+          if (!sameOriginForm(uEl, btn)) return "origin_mismatch";
+          return "two_step_continue_ready";
+        }
+        pEl.setAttribute("data-hansonhub-secret-field", "1");
+        pEl.setAttribute("data-hansonhub-auth-pass", "1");
+        return btn ? "combined_ready" : "combined_ready_no_btn";
       }
       if (uEl && !pEl) {
-        if (!sameOriginForm(uEl, findSubmitButton(uEl))) return "origin_mismatch";
-        if (uVal) setNative(uEl, uVal);
         const nextBtn = findSubmitButton(uEl);
-        if (nextBtn && !sameOriginForm(uEl, nextBtn)) return "origin_mismatch";
-        if (nextBtn) {
-          nextBtn.click();
-          return "clicked_next";
-        }
-        return "missing_next";
+        if (!sameOriginForm(uEl, nextBtn)) return "origin_mismatch";
+        uEl.setAttribute("data-hansonhub-auth-user", "1");
+        if (nextBtn) nextBtn.setAttribute("data-hansonhub-auth-btn", "1");
+        return nextBtn ? "step1_user_ready" : "missing_next";
       }
       if (!uEl && pEl) {
-        if (!sameOriginForm(pEl, findSubmitButton(pEl))) return "origin_mismatch";
-        pEl.setAttribute("data-hansonhub-secret-field", "1");
-        setNative(pEl, pVal);
         const btn = findSubmitButton(pEl);
-        if (btn && !sameOriginForm(pEl, btn)) return "origin_mismatch";
-        if (btn) btn.click();
-        return btn ? "submitted_password_only" : "submitted_password_only_no_btn";
+        if (!sameOriginForm(pEl, btn)) return "origin_mismatch";
+        pEl.setAttribute("data-hansonhub-secret-field", "1");
+        pEl.setAttribute("data-hansonhub-auth-pass", "1");
+        if (btn) btn.setAttribute("data-hansonhub-auth-btn", "1");
+        return btn ? "password_only_ready" : "password_only_ready_no_btn";
       }
       return "no_fields";
     },
@@ -679,100 +782,358 @@ export async function executeHeuristicSignIn(params: {
       origin: targetOrigin,
       uSel: userSelector,
       pSel: passSelector,
-      uVal: username,
-      pVal: password,
       submitSel: binding.nextSelector ?? binding.submitSelector,
     },
   );
 
-  // Fall back to pressing Enter on the active input when a login wall uses a key handler instead of a submit button.
-  let step1Status = fillAndSubmitCombined;
-  if (step1Status === "submitted_combined_continue") {
-    // Some 2-step SPAs (e.g. Apple idmsa.apple.com) keep the password input mounted during step 1
-    // while the primary button says "Continue"; clicking Continue reveals/resets step 2 instead of signing in.
-    await new Promise((resolve) => setTimeout(resolve, 900));
-    const stillNeedsStep2 = await activeTarget
+  // Helper: fill + submit using Playwright's trusted input pipeline (isTrusted: true) when available,
+  // falling back cleanly to synthetic DOM setters only for minimal unit-test mocks without `.locator`.
+  const hasTrustedLocator = typeof activeTarget.locator === "function";
+  // Re-verify document origin + same-origin form.action / formaction immediately before any async
+  // trusted password fill or submit click so intermediate JS cannot redirect credentials cross-origin.
+  const verifyTrustedSecretAndFormOrigin = async (mode: "password" | "submit"): Promise<boolean> =>
+    activeTarget
       .evaluate(
-        ({ pSel }: { pSel: string }) => {
-          const pEl = Array.from(document.querySelectorAll(pSel)).find(
-            (el): el is HTMLInputElement =>
-              el instanceof HTMLInputElement && !el.disabled && !el.readOnly && el.getClientRects().length > 0,
+        ({
+          origin,
+          pSel,
+          checkMode,
+        }: {
+          origin: string;
+          pSel: string;
+          checkMode: "password" | "submit";
+        }) => {
+          if (document.location.origin !== origin) return false;
+          const isSameOriginUrl = (raw: string | null | undefined): boolean => {
+            if (!raw) return true;
+            try {
+              return new URL(raw, document.baseURI).origin === origin;
+            } catch {
+              return false;
+            }
+          };
+          const isVisInput = (el: Element): el is HTMLInputElement =>
+            el instanceof HTMLInputElement &&
+            !el.disabled &&
+            !el.readOnly &&
+            el.getClientRects().length > 0 &&
+            el.getBoundingClientRect().width > 1 &&
+            el.getBoundingClientRect().height > 1;
+          const taggedPass = document.querySelector('[data-hansonhub-auth-pass="1"]');
+          const pEl =
+            (taggedPass && isVisInput(taggedPass) ? taggedPass : null) ??
+            Array.from(document.querySelectorAll(pSel)).find(isVisInput) ??
+            null;
+          if (checkMode === "password") {
+            if (!pEl) return false;
+            if (!isSameOriginUrl(pEl.form?.action)) return false;
+            pEl.setAttribute("data-hansonhub-secret-field", "1");
+            pEl.setAttribute("data-hansonhub-auth-pass", "1");
+            return true;
+          }
+          if (pEl && !isSameOriginUrl(pEl.form?.action)) return false;
+          const submitButtons = Array.from(
+            document.querySelectorAll('[data-hansonhub-auth-btn="1"], #sign-in, button[type="submit"], input[type="submit"]'),
           );
-          if (!pEl) return false;
-          const signInBtn = Array.from(document.querySelectorAll('button, input[type="submit"]')).some((b) => {
-            if (!(b instanceof HTMLElement) || !b.getClientRects().length) return false;
-            const txt = (b.getAttribute("aria-label") || b.textContent || "").replace(/\s+/g, " ").trim();
-            return /^(?:sign in|log in)$/i.test(txt);
-          });
-          return pEl.value.length === 0 || signInBtn;
+          for (const btn of submitButtons) {
+            if (
+              (btn instanceof HTMLButtonElement || btn instanceof HTMLInputElement) &&
+              btn.hasAttribute("formaction") &&
+              !isSameOriginUrl(btn.formAction)
+            ) {
+              return false;
+            }
+          }
+          return true;
         },
-        { pSel: passSelector },
+        { origin: targetOrigin, pSel: passSelector, checkMode: mode },
       )
       .catch(() => false);
-    step1Status = stillNeedsStep2 ? "clicked_next" : "submitted_combined";
-  } else if (step1Status === "missing_next") {
-    // Modern SPA 2-step walls (e.g. Apple idmsa Ember, Microsoft, Okta) keep the Next/Continue button
-    // `:disabled` until real keyboard/input events run asynchronously. Use Playwright `.fill()` on the
-    // identifier input, wait briefly for an enabled Continue/Next button, and click it (or press Enter).
-    const userLoc = activeTarget.locator(userSelector).first();
-    if (username) {
-      await userLoc.fill(username, { timeout: 2500 }).catch(() => undefined);
+
+  // Fill password via trusted Playwright input after re-verifying origin + same-origin form,
+  // confirming the field actually received the value before allowing submit.
+  const fillPasswordTrusted = async (): Promise<boolean> => {
+    if (!password) return true;
+    const safe = await verifyTrustedSecretAndFormOrigin("password");
+    if (!safe) return false;
+    const taggedLoc = activeTarget.locator('[data-hansonhub-auth-pass="1"]').first();
+    const filledTagged = await taggedLoc
+      .fill(password, { timeout: 2500 })
+      .then(async () => (await taggedLoc.inputValue({ timeout: 500 }).catch(() => "")).length > 0)
+      .catch(() => false);
+    if (filledTagged) return true;
+    const fallbackLoc = activeTarget.locator(`${passSelector}:visible`).first();
+    return fallbackLoc
+      .fill(password, { timeout: 2000 })
+      .then(async () => (await fallbackLoc.inputValue({ timeout: 500 }).catch(() => "")).length > 0)
+      .catch(() => false);
+  };
+
+  // Helper: click the exact verified visible button tagged in `evaluate` first (avoiding DOM-order
+  // mismatch with earlier hidden buttons), then fall back to a single combined locator without burning
+  // sequential per-selector timeouts. Always re-verifies origin + formaction before clicking.
+  const clickTaggedOrFallbackButton = async (fallbackSelectors: readonly string[]): Promise<boolean> => {
+    if (!(await verifyTrustedSecretAndFormOrigin("submit"))) return false;
+    const taggedBtn = activeTarget.locator('[data-hansonhub-auth-btn="1"]:visible:not(:disabled)').first();
+    const hasTagged = (await taggedBtn.count().catch(() => 0)) > 0;
+    if (hasTagged) {
+      const clickedTagged = await taggedBtn
+        .click({ timeout: 2000 })
+        .then(() => true)
+        .catch(() => false);
+      if (clickedTagged) return true;
     }
-    const nextBtnSelector =
-      binding.nextSelector ??
-      binding.submitSelector ??
-      '#sign-in:not(:disabled), button[type="submit"]:not(#swp):not(:disabled):not(:has-text("Passkey")), input[type="submit"]:not(:disabled), button:has-text("Continue"):not(#swp):not(:disabled):not(:has-text("Passkey")), button:has-text("Next"):not(:disabled)';
-    const clickedNext = await activeTarget
-      .locator(nextBtnSelector)
+    const combined = fallbackSelectors.join(", ");
+    if (!combined) return false;
+    return activeTarget
+      .locator(combined)
       .first()
       .click({ timeout: 2500 })
       .then(() => true)
       .catch(() => false);
-    if (clickedNext) {
-      step1Status = "clicked_next";
+  };
+
+  // Never use substring `:has-text("Continue")` — on sites like Cloudflare `/login`, that matches
+  // `"Continue with SSO"` / `"Continue with Google"` instead of the form's `"Sign in"` button.
+  const NON_FEDERATED_GUARD =
+    ':not(#swp):not(:disabled):not(:has-text("Passkey")):not(:has-text("SSO")):not(:has-text("Google")):not(:has-text("Apple")):not(:has-text("GitHub")):not(:has-text("Microsoft"))';
+  const TRUSTED_NEXT_BTN_SELECTORS: readonly string[] = binding.nextSelector ?? binding.submitSelector
+    ? [binding.nextSelector ?? binding.submitSelector!]
+    : [
+        `#sign-in:visible${NON_FEDERATED_GUARD}`,
+        `button[type="submit"]:visible${NON_FEDERATED_GUARD}`,
+        `input[type="submit"]:visible:not(:disabled)`,
+        `button:visible:text-is("Continue")${NON_FEDERATED_GUARD}`,
+        `button:visible:text-is("Next")${NON_FEDERATED_GUARD}`,
+      ];
+  const TRUSTED_SUBMIT_BTN_SELECTORS: readonly string[] = binding.submitSelector
+    ? [binding.submitSelector]
+    : [
+        `#sign-in:visible${NON_FEDERATED_GUARD}`,
+        `button[type="submit"]:visible${NON_FEDERATED_GUARD}`,
+        `input[type="submit"]:visible:not(:disabled)`,
+        `button:visible:text-is("Sign in")${NON_FEDERATED_GUARD}`,
+        `button:visible:text-is("Sign In")${NON_FEDERATED_GUARD}`,
+        `button:visible:text-is("Log in")${NON_FEDERATED_GUARD}`,
+        `button:visible:text-is("Log In")${NON_FEDERATED_GUARD}`,
+        `button:visible:text-is("Continue")${NON_FEDERATED_GUARD}`,
+      ];
+
+  const syntheticFillAndClick = async (mode: "combined" | "user_only" | "password_only"): Promise<string> =>
+    activeTarget.evaluate(
+      ({
+        origin,
+        uSel,
+        pSel,
+        uVal,
+        pVal,
+        submitSel,
+        fillMode,
+      }: {
+        origin: string;
+        uSel: string;
+        pSel: string;
+        uVal: string;
+        pVal: string;
+        submitSel?: string;
+        fillMode: "combined" | "user_only" | "password_only";
+      }) => {
+        if (document.location.origin !== origin) return "origin_mismatch";
+        const isVisible = (el: Element): el is HTMLInputElement => {
+          if (!(el instanceof HTMLInputElement) || el.disabled || el.readOnly) return false;
+          if (!el.getClientRects().length) return false;
+          const rect = el.getBoundingClientRect();
+          return rect.width > 1 && rect.height > 1;
+        };
+        const setNative = (el: HTMLInputElement, val: string) => {
+          el.focus();
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+          if (setter) setter.call(el, val);
+          else el.value = val;
+          const tracker = (el as HTMLInputElement & { _valueTracker?: { setValue?: (v: string) => void } })._valueTracker;
+          if (tracker && typeof tracker.setValue === "function") tracker.setValue("");
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+        };
+        const isAlt = (el: HTMLElement): boolean =>
+          /\b(passkey|security key|webauthn)\b/i.test((el.textContent ?? "").replace(/\s+/g, " ").trim()) || el.id === "swp";
+        const isClickable = (el: Element | null): el is HTMLElement => {
+          if (!(el instanceof HTMLElement) || isAlt(el)) return false;
+          if ((el as HTMLButtonElement).disabled || el.matches(':disabled,[aria-disabled="true"]')) return false;
+          if (!el.getClientRects().length) return false;
+          const st = getComputedStyle(el);
+          return st.visibility !== "hidden" && st.display !== "none";
+        };
+        const findBtn = (inputEl: HTMLInputElement): HTMLElement | null => {
+          if (submitSel) return Array.from(document.querySelectorAll(submitSel)).find(isClickable) ?? null;
+          const appleSignIn = document.querySelector("#sign-in");
+          if (isClickable(appleSignIn)) return appleSignIn;
+          const formSubmit = Array.from(
+            inputEl.form?.querySelectorAll('button[type="submit"],input[type="submit"]') ?? [],
+          ).find(isClickable);
+          if (formSubmit) return formSubmit;
+          return (
+            Array.from(document.querySelectorAll("button")).find(
+              (b) => isClickable(b) && /^(next|continue|sign in|log in|submit)$/i.test((b.textContent ?? "").trim()),
+            ) ?? null
+          );
+        };
+        const sameOriginForm = (el: HTMLInputElement, btn?: HTMLElement | null): boolean => {
+          try {
+            if (el.form?.action && new URL(el.form.action, document.baseURI).origin !== origin) return false;
+            if (
+              btn &&
+              (btn instanceof HTMLButtonElement || btn instanceof HTMLInputElement) &&
+              btn.hasAttribute("formaction") &&
+              new URL(btn.formAction, document.baseURI).origin !== origin
+            ) {
+              return false;
+            }
+          } catch {
+            return false;
+          }
+          return true;
+        };
+        const uEl = Array.from(document.querySelectorAll(uSel)).find(isVisible) ?? null;
+        const pEl = Array.from(document.querySelectorAll(pSel)).find(isVisible) ?? null;
+        if (fillMode === "user_only" && uEl) {
+          const btn = findBtn(uEl);
+          if (!sameOriginForm(uEl, btn)) return "origin_mismatch";
+          if (uVal) setNative(uEl, uVal);
+          if (btn) {
+            btn.click();
+            return "clicked_next";
+          }
+          return "missing_next";
+        }
+        if (fillMode === "password_only" && pEl) {
+          const btn = findBtn(pEl);
+          if (!sameOriginForm(pEl, btn)) return "origin_mismatch";
+          pEl.setAttribute("data-hansonhub-secret-field", "1");
+          setNative(pEl, pVal);
+          if (btn) btn.click();
+          return btn ? "submitted_password_only" : "submitted_password_only_no_btn";
+        }
+        if (fillMode === "combined" && uEl && pEl) {
+          const btn = findBtn(pEl);
+          if (!sameOriginForm(pEl, btn)) return "origin_mismatch";
+          if (uVal) setNative(uEl, uVal);
+          pEl.setAttribute("data-hansonhub-secret-field", "1");
+          setNative(pEl, pVal);
+          if (btn) btn.click();
+          return btn ? "submitted_combined" : "submitted_combined_no_btn";
+        }
+        return "no_fields";
+      },
+      {
+        origin: targetOrigin,
+        uSel: userSelector,
+        pSel: passSelector,
+        uVal: username,
+        pVal: password,
+        submitSel: binding.nextSelector ?? binding.submitSelector,
+        fillMode: mode,
+      },
+    );
+
+  // Execute Step 1 using trusted Playwright events on real browsers so behavioral fraud shields
+  // (Apple idmsa `shld/v2/verify.js`) and controlled React/Ember forms (Cloudflare, Stripe, Okta)
+  // observe genuine `isTrusted: true` events.
+  let step1Status = fillAndSubmitCombined;
+  if (step1Status === "two_step_continue_ready" || step1Status === "step1_user_ready" || step1Status === "missing_next") {
+    const wasMountedPassContinue = step1Status === "two_step_continue_ready";
+    if (hasTrustedLocator) {
+      const userLoc = activeTarget.locator('[data-hansonhub-auth-user="1"]').first();
+      if (username) {
+        await userLoc.fill(username, { timeout: 2500 }).catch(() => undefined);
+      }
+      const clickedNext = await clickTaggedOrFallbackButton(TRUSTED_NEXT_BTN_SELECTORS);
+      if (clickedNext) {
+        step1Status = "clicked_next";
+      } else {
+        const pressed = await userLoc
+          .press("Enter", { timeout: 2000 })
+          .then(() => true)
+          .catch(() => false);
+        step1Status = pressed ? "clicked_next" : await syntheticFillAndClick("user_only");
+      }
     } else {
-      const pressed = await userLoc
-        .press("Enter", { timeout: 2000 })
-        .then(() => true)
-        .catch(() => false);
-      if (pressed) step1Status = "clicked_next";
+      step1Status = await syntheticFillAndClick("user_only");
     }
-  } else if (step1Status === "submitted_combined_no_btn" || step1Status === "submitted_password_only_no_btn") {
-    // Modern SPA login widgets (e.g. Apple idmsa) may reset or enable submit asynchronously after
-    // native input events; ensure the password field actually holds the secret via Playwright fill,
-    // wait briefly for an enabled submit button, and click it (falling back to Enter).
-    const passLoc = activeTarget.locator(passSelector).first();
-    const currentPassLen = await passLoc.inputValue({ timeout: 1000 }).then((v) => v.length).catch(() => 0);
-    if (currentPassLen === 0 && password) {
-      await passLoc.fill(password, { timeout: 2000 }).catch(() => undefined);
+    if (wasMountedPassContinue && step1Status === "clicked_next") {
+      // Allow Step 1 `/federate` to transition the Continue button -> Sign In (or passkey fallback)
+      // before Step 2 fills the password field.
+      const step2Deadline = Date.now() + 4500;
+      while (Date.now() < step2Deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        const transitioned = await activeTarget
+          .evaluate(() => {
+            const signInBtn = Array.from(document.querySelectorAll('#sign-in, button, input[type="submit"]')).some(
+              (b) => {
+                if (!(b instanceof HTMLElement) || !b.getClientRects().length) return false;
+                const txt = (b.getAttribute("aria-label") || b.textContent || "").replace(/\s+/g, " ").trim();
+                return /^(?:sign in|log in)$/i.test(txt);
+              },
+            );
+            const passEl = document.querySelector('input[type="password"]');
+            const passFocused = Boolean(passEl && document.activeElement === passEl);
+            return signInBtn || passFocused;
+          })
+          .catch(() => true);
+        if (transitioned) break;
+      }
     }
-    const submitBtnSelector =
-      binding.submitSelector ??
-      '#sign-in:not(:disabled), button[type="submit"]:not(#swp):not(:disabled):not(:has-text("Passkey")), input[type="submit"]:not(:disabled), button:has-text("Sign In"):not(#swp):not(:disabled):not(:has-text("Passkey")), button:has-text("Log In"):not(:disabled), button:has-text("Continue"):not(:disabled)';
-    const clickedAfterFill = await activeTarget
-      .locator(submitBtnSelector)
-      .first()
-      .click({ timeout: 1500 })
-      .then(() => true)
-      .catch(() => false);
-    if (!clickedAfterFill) {
-      await passLoc.press("Enter", { timeout: 2000 }).catch(() => undefined);
+  } else if (step1Status === "combined_ready" || step1Status === "combined_ready_no_btn") {
+    if (hasTrustedLocator) {
+      const userLoc = activeTarget.locator('[data-hansonhub-auth-user="1"]').first();
+      if (username) {
+        await userLoc.fill(username, { timeout: 2500 }).catch(() => undefined);
+      }
+      const passFilled = await fillPasswordTrusted();
+      if (!passFilled) {
+        step1Status = "origin_mismatch";
+      } else {
+        const clickedSubmit = await clickTaggedOrFallbackButton(TRUSTED_SUBMIT_BTN_SELECTORS);
+        if (!clickedSubmit && (await verifyTrustedSecretAndFormOrigin("submit"))) {
+          await activeTarget.locator('[data-hansonhub-auth-pass="1"]').first().press("Enter", { timeout: 2000 }).catch(() => undefined);
+        }
+        step1Status = "submitted_combined";
+      }
+    } else {
+      const syn = await syntheticFillAndClick("combined");
+      step1Status = syn === "submitted_combined_no_btn" ? "submitted_combined" : syn;
     }
-    step1Status =
-      step1Status === "submitted_combined_no_btn" ? "submitted_combined" : "submitted_password_only";
+  } else if (step1Status === "password_only_ready" || step1Status === "password_only_ready_no_btn") {
+    if (hasTrustedLocator) {
+      const passFilled = await fillPasswordTrusted();
+      if (!passFilled) {
+        step1Status = "origin_mismatch";
+      } else {
+        const clickedSubmit = await clickTaggedOrFallbackButton(TRUSTED_SUBMIT_BTN_SELECTORS);
+        if (!clickedSubmit && (await verifyTrustedSecretAndFormOrigin("submit"))) {
+          await activeTarget.locator('[data-hansonhub-auth-pass="1"]').first().press("Enter", { timeout: 2000 }).catch(() => undefined);
+        }
+        step1Status = "submitted_password_only";
+      }
+    } else {
+      const syn = await syntheticFillAndClick("password_only");
+      step1Status = syn === "submitted_password_only_no_btn" ? "submitted_password_only" : syn;
+    }
   }
 
   if (step1Status === "clicked_next") {
     // Re-check live trusted auth frame handle in case step 1 reloaded the iframe.
-    const refreshTarget = (): { target: AuthEvalTarget; origin: string } => {
-      if (topHasLoginInput) return { target: page, origin: expectedOrigin };
-      const fresh = resolveTrustedAuthFrameWithOrigin(page, expectedOrigin);
-      return fresh ? { target: fresh.frame, origin: fresh.origin } : { target: activeTarget, origin: targetOrigin };
+    const refreshTarget = (): { target: AuthEvalTarget; origin: string } | null => {
+      if (topHasLoginInput) return { target: page, origin: hostOrigin };
+      const fresh = resolveTrustedAuthFrameWithOrigin(page, hostOrigin, requiredChildOrigin);
+      if (fresh) return { target: fresh.frame, origin: fresh.origin };
+      if (isEmbeddedTrustedAuthFrame) return null;
+      return { target: activeTarget, origin: targetOrigin };
     };
 
     // Ensure Step 1 actually triggered a transition if the SPA ignored synthetic `setNative` input events
-    // (e.g. Apple idmsa.apple.com where #sign-in was clicked before Ember committed the username value).
-    if (fillAndSubmitCombined === "clicked_next" && username) {
+    // (when trusted locator fill wasn't used on step 1).
+    if (!hasTrustedLocator && username) {
       await new Promise((resolve) => setTimeout(resolve, 350));
       const stillOnUnchangedStep1 = await activeTarget
         .evaluate(
@@ -918,8 +1279,9 @@ export async function executeHeuristicSignIn(params: {
 
       const clickedTryAnotherWayDocs = new Set<string>();
       while (remainingBudget() > 0) {
-        if (parseCanonicalOrigin(page.url()) !== expectedOrigin) return false;
+        if (parseCanonicalOrigin(page.url()) !== hostOrigin) return false;
         const current = refreshTarget();
+        if (!current) return false;
         activeTarget = current.target;
         targetOrigin = current.origin;
         const docKey = getDocKey(activeTarget, targetOrigin);
@@ -1058,8 +1420,9 @@ export async function executeHeuristicSignIn(params: {
           // Poll using the exact same visible+editable helper across ALL matching password inputs,
           // strictly bounded by the remaining outer deadline budget.
           while (remainingBudget() > 0) {
-            if (parseCanonicalOrigin(page.url()) !== expectedOrigin) return false;
+            if (parseCanonicalOrigin(page.url()) !== hostOrigin) return false;
             const followUpTarget = refreshTarget();
+            if (!followUpTarget) return false;
             activeTarget = followUpTarget.target;
             targetOrigin = followUpTarget.origin;
             const followUpState = await checkPasswordOrOtpVisible(activeTarget, targetOrigin);
@@ -1079,20 +1442,20 @@ export async function executeHeuristicSignIn(params: {
     // and re-verify both parent and target origin before typing password.
     const passVisible = await waitForPasswordOrPasskeyFallback();
     if (!passVisible) {
-      const step1Post = await detectAuthWallHeuristics(page, expectedOrigin).catch(() => null);
+      const step1Post = await detectAuthWallHeuristics(page, hostOrigin, wallDetectOptions).catch(() => null);
       if (step1Post?.originMatches) {
         const hasAlternatives = Boolean(step1Post.availableAuthOptions?.length);
         const step1Blocker = buildBlockerOutcome(step1Post);
         if (step1Blocker) {
           if (step1Blocker.status === "passkey_required" && hasAlternatives) {
             // No password was submitted yet; allow one follow-up sign_in after switching to a password fallback.
-            circuitBreaker.reset(profileId, expectedOrigin);
+            resetSignInBreakers();
           }
           return step1Blocker;
         }
         if (step1Post.hasHeadlessRejection) {
           // No password was submitted; clear the 1-try reservation so an automatic headed step-up can run once.
-          circuitBreaker.reset(profileId, expectedOrigin);
+          resetSignInBreakers();
           return {
             status: "blocked",
             challenge_id: null,
@@ -1105,7 +1468,7 @@ export async function executeHeuristicSignIn(params: {
         }
         if (hasAlternatives) {
           // No password was submitted yet; allow one follow-up sign_in after switching to a password fallback.
-          circuitBreaker.reset(profileId, expectedOrigin);
+          resetSignInBreakers();
         }
       }
       return {
@@ -1121,7 +1484,7 @@ export async function executeHeuristicSignIn(params: {
     }
 
     // Re-verify parent page origin before typing secret into step 2 target.
-    if (parseCanonicalOrigin(page.url()) !== expectedOrigin) {
+    if (parseCanonicalOrigin(page.url()) !== hostOrigin) {
       return {
         status: "blocked",
         challenge_id: null,
@@ -1132,6 +1495,16 @@ export async function executeHeuristicSignIn(params: {
       };
     }
     const refreshed = refreshTarget();
+    if (!refreshed) {
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary: "Failed to fill password on step 2 (trusted sign-in iframe detached).",
+        next_action: "Complete sign-in via Take Over.",
+        takeover_url: takeoverUrl,
+      };
+    }
     activeTarget = refreshed.target;
     targetOrigin = refreshed.origin;
 
@@ -1141,11 +1514,13 @@ export async function executeHeuristicSignIn(params: {
         pSel,
         pVal,
         submitSel,
+        useTrustedFill,
       }: {
         origin: string;
         pSel: string;
         pVal: string;
         submitSel?: string;
+        useTrustedFill: boolean;
       }) => {
         if (document.location.origin !== origin) return "failed";
         const pEl = Array.from(document.querySelectorAll(pSel)).find(
@@ -1198,7 +1573,18 @@ export async function executeHeuristicSignIn(params: {
         } catch {
           return "failed";
         }
+        for (const stale of Array.from(
+          document.querySelectorAll('[data-hansonhub-auth-pass],[data-hansonhub-auth-btn]'),
+        )) {
+          stale.removeAttribute("data-hansonhub-auth-pass");
+          stale.removeAttribute("data-hansonhub-auth-btn");
+        }
         pEl.setAttribute("data-hansonhub-secret-field", "1");
+        pEl.setAttribute("data-hansonhub-auth-pass", "1");
+        if (btn) btn.setAttribute("data-hansonhub-auth-btn", "1");
+        if (useTrustedFill) {
+          return btn ? "ready_trusted" : "ready_trusted_no_btn";
+        }
         const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
         if (setter) setter.call(pEl, pVal);
         else pEl.value = pVal;
@@ -1210,11 +1596,29 @@ export async function executeHeuristicSignIn(params: {
       {
         origin: targetOrigin,
         pSel: passSelector,
-        pVal: password,
+        pVal: typeof activeTarget.locator === "function" ? "" : password,
         submitSel: binding.submitSelector,
+        useTrustedFill: typeof activeTarget.locator === "function",
       },
     );
-    if (step2Result === "submitted_no_btn") {
+    if (step2Result === "ready_trusted" || step2Result === "ready_trusted_no_btn") {
+      // Deliver genuine `isTrusted: true` input & click events on Step 2 after re-verifying origin/form.
+      const passFilled = await fillPasswordTrusted();
+      if (!passFilled) {
+        return {
+          status: "blocked",
+          challenge_id: null,
+          origin: expectedOrigin,
+          summary: "Failed to fill password on step 2 (origin changed or field unavailable).",
+          next_action: "Complete sign-in via Take Over.",
+          takeover_url: takeoverUrl,
+        };
+      }
+      const clickedSubmit = await clickTaggedOrFallbackButton(TRUSTED_SUBMIT_BTN_SELECTORS);
+      if (!clickedSubmit && (await verifyTrustedSecretAndFormOrigin("submit"))) {
+        await activeTarget.locator('[data-hansonhub-auth-pass="1"]').first().press("Enter", { timeout: 2000 }).catch(() => undefined);
+      }
+    } else if (step2Result === "submitted_no_btn") {
       // Ensure modern SPA frameworks (Ember/Apple, React, Vue) register the password value and enable submit.
       const passLoc = activeTarget.locator(passSelector).first();
       const currentPassLen = await passLoc.inputValue({ timeout: 1000 }).then((v) => v.length).catch(() => 0);
@@ -1300,7 +1704,7 @@ export async function executeHeuristicSignIn(params: {
   ]);
 
   // Post-submit verification: route QR/push/CAPTCHA/passkey/OTP blockers and only reset breaker on verified auth.
-  const postWall = await detectAuthWallHeuristics(page, expectedOrigin).catch(() => null);
+  const postWall = await detectAuthWallHeuristics(page, hostOrigin, wallDetectOptions).catch(() => null);
   if (!postWall) {
     return {
       status: "blocked",
@@ -1321,7 +1725,7 @@ export async function executeHeuristicSignIn(params: {
         if (vaultCode && /^\d{6,8}$/.test(vaultCode.trim())) {
           const otpOutcome = await executeHeuristicSubmitOtp({
             page,
-            expectedOrigin,
+            expectedOrigin: hostOrigin,
             code: vaultCode.trim(),
             takeoverUrl,
             challenges,
@@ -1329,7 +1733,7 @@ export async function executeHeuristicSignIn(params: {
             profileId,
           });
           if (otpOutcome.status === "signed_in") {
-            circuitBreaker.reset(profileId, expectedOrigin);
+            resetSignInBreakers();
             return otpOutcome;
           }
           return otpOutcome;
@@ -1338,7 +1742,8 @@ export async function executeHeuristicSignIn(params: {
       const otpChallenge = challenges.create({
         clientId,
         profileId,
-        origin: expectedOrigin,
+        origin: hostOrigin,
+        ...(hostOrigin !== expectedOrigin ? { requestedOrigin: expectedOrigin } : {}),
         pageId,
         pageUrl: page.url(),
         kind: "otp",
@@ -1349,21 +1754,46 @@ export async function executeHeuristicSignIn(params: {
       return {
         status: "otp_required",
         challenge_id: otpChallenge.challengeId,
-        origin: expectedOrigin,
+        origin: hostOrigin,
         summary: "Credentials submitted; one-time code required to finish sign-in.",
         next_action: "Have the operator respond in the Portal challenge card; never request codes in chat.",
         ...(postWall.availableAuthOptions?.length ? { available_auth_options: postWall.availableAuthOptions } : {}),
         takeover_url: takeoverUrl,
       };
     }
-    if (postWall.hasPassword || postWall.hasUsername) {
+    if (postWall.hasHeadlessRejection) {
       return {
         status: "blocked",
         challenge_id: null,
         origin: expectedOrigin,
-        summary: "Sign-in did not clear the login wall; 1-try circuit breaker tripped.",
-        next_action: "Complete sign-in manually via Take Over.",
+        summary:
+          postWall.authErrorCode === "identity_verification_failed"
+            ? "Identity provider rejected automated sign-in (identity verification check failed); 1-try circuit breaker tripped."
+            : "Identity provider rejected automated sign-in (headless/browser security check); 1-try circuit breaker tripped.",
+        next_action: "Relaunch this profile in headed mode or complete sign-in via Take Over.",
         takeover_url: takeoverUrl,
+        headless_rejected: true,
+      };
+    }
+    if (postWall.hasPassword || postWall.hasUsername) {
+      const errorSummary =
+        postWall.authErrorCode === "invalid_credentials"
+          ? "Identity provider reported invalid email or password; 1-try circuit breaker tripped."
+          : postWall.authErrorCode === "rate_limited"
+            ? "Identity provider rate-limited or temporarily locked sign-in attempts; 1-try circuit breaker tripped."
+            : postWall.ssoOptions?.length
+              ? `Sign-in did not clear the login wall; federated SSO options are available (${postWall.ssoOptions.join(", ")}).`
+              : "Sign-in did not clear the login wall; 1-try circuit breaker tripped.";
+      return {
+        status: "blocked",
+        challenge_id: null,
+        origin: expectedOrigin,
+        summary: errorSummary,
+        next_action: postWall.ssoOptions?.length
+          ? "If this account uses federated SSO (e.g. Continue with Google/GitHub/Apple), click that SSO button and complete sign-in on the IdP; otherwise use Take Over."
+          : "Complete sign-in manually via Take Over.",
+        takeover_url: takeoverUrl,
+        ...(postWall.ssoOptions?.length ? { sso_options: postWall.ssoOptions } : {}),
       };
     }
     if (postWall.hasChallengeRoute) {
@@ -1538,12 +1968,12 @@ export async function executeHeuristicSignIn(params: {
     if (verified) params.onVerifiedCredentialSubmit();
   }
 
-  circuitBreaker.reset(profileId, expectedOrigin);
+  resetSignInBreakers();
   return {
     status: "signed_in",
     challenge_id: null,
-    origin: expectedOrigin,
-    summary: `Signed in on ${expectedOrigin} using ${binding.descriptor.label}.`,
+    origin: hostOrigin,
+    summary: `Signed in on ${hostOrigin} using ${binding.descriptor.label}.`,
     next_action: "Continue browsing on this profile.",
     takeover_url: takeoverUrl,
   };

@@ -272,6 +272,35 @@ function emitPortalEvent(
   }).catch(() => undefined);
 }
 
+/* Shared audit outcome classifier so fallback analytics and interactive slicers always agree. */
+export function classifyAuditEventOutcome(
+  row: Pick<PortalAuditEvent, "decision" | "action">,
+): "reads" | "actions" | "blocked" | null {
+  const decision = (row.decision || "").toLowerCase();
+  if (decision === "pending_approval" || decision === "pending") return null;
+  if (decision === "deny" || decision === "denied" || decision === "blocked" || decision === "block") {
+    return "blocked";
+  }
+  const action = (row.action || "").replace(/^mcp\./, "").toLowerCase();
+  const isReadAction =
+    decision === "allow_auto" ||
+    action === "navigate" ||
+    action === "read_page" ||
+    action === "screenshot" ||
+    action === "list_profiles" ||
+    action === "session_status" ||
+    action.includes("read") ||
+    action.includes("list") ||
+    action.includes("get_") ||
+    action.includes("status") ||
+    action.includes("snapshot") ||
+    action.includes("screenshot");
+  if (decision === "allow" || decision === "allow_auto" || decision === "approved") {
+    return isReadAction ? "reads" : "actions";
+  }
+  return "blocked";
+}
+
 /* Build fallback metadata-only analytics directly from audit rows if migration 0014 RPC is not yet live. */
 export function buildAnalyticsFromAudit(audit: PortalAuditEvent[], days = 14): PortalUsageAnalytics {
   const now = new Date();
@@ -287,7 +316,6 @@ export function buildAnalyticsFromAudit(audit: PortalAuditEvent[], days = 14): P
   let blocked = 0;
   const clientMap = new Map<string, number>();
   const originMap = new Map<string, number>();
-  const readActions = new Set(["navigate", "read_page", "screenshot", "list_profiles", "session_status"]);
 
   for (const row of audit) {
     const tsMs = Date.parse(row.ts);
@@ -295,14 +323,10 @@ export function buildAnalyticsFromAudit(audit: PortalAuditEvent[], days = 14): P
     if (tsMs >= currStart) {
       const idx = Math.min(days - 1, Math.max(0, Math.floor((tsMs - currStart) / dayMs)));
       currCounts[idx] = (currCounts[idx] ?? 0) + 1;
-      // Local audit names include the MCP namespace. Pending requests have no gate outcome yet.
-      if (row.decision === "allow" && readActions.has(row.action.replace(/^mcp\./, ""))) {
-        autoReads += 1;
-      } else if (row.decision === "allow") {
-        approvedWrites += 1;
-      } else if (row.decision !== "pending_approval" && row.decision !== "pending") {
-        blocked += 1;
-      }
+      const outcome = classifyAuditEventOutcome(row);
+      if (outcome === "reads") autoReads += 1;
+      else if (outcome === "actions") approvedWrites += 1;
+      else if (outcome === "blocked") blocked += 1;
       if (row.clientId) {
         clientMap.set(row.clientId, (clientMap.get(row.clientId) ?? 0) + 1);
       }
@@ -315,11 +339,11 @@ export function buildAnalyticsFromAudit(audit: PortalAuditEvent[], days = 14): P
     }
   }
 
-  const fmt = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+  const toIsoDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
   const daily = Array.from({ length: days }, (_, idx) => ({
     dayIndex: idx + 1,
-    date: fmt.format(new Date(currStart + idx * dayMs)),
-    prevDate: fmt.format(new Date(prevStart + idx * dayMs)),
+    date: toIsoDay(currStart + idx * dayMs),
+    prevDate: toIsoDay(prevStart + idx * dayMs),
     currentCalls: currCounts[idx] ?? 0,
     prevCalls: prevCounts[idx] ?? 0,
   }));
@@ -423,16 +447,22 @@ async function sealTakeoverText(
   plaintext: string,
   profileId: string,
   meta: TakeoverE2eeMeta | undefined,
+  eventType: "type" | "paste" = "type",
 ): Promise<string | null> {
   if (!meta) return null;
+  if (plaintext.length === 0) return null;
+  const maxChars = eventType === "paste" ? 16_384 : 1_024;
+  if (plaintext.length > maxChars) return null;
   const encoded = new TextEncoder().encode(plaintext);
-  if (encoded.length === 0 || encoded.length > 1_024) return null;
+  if (eventType === "type" && encoded.length > 1_024) return null;
+  const envelopePayload =
+    eventType === "paste" ? JSON.stringify({ type: "paste", text: plaintext }) : plaintext;
   if (meta.jwk) {
     try {
       const { CompactEncrypt, importJWK } = await import("jose");
       const key = await importJWK(meta.jwk, "RSA-OAEP-256");
       const envelope = JSON.stringify({
-        payload: plaintext,
+        payload: envelopePayload,
         profileId,
         ...(meta.lockId ? { sessionId: meta.lockId } : {}),
         exp: Date.now() + 60_000,
@@ -450,7 +480,11 @@ async function sealTakeoverText(
     }
   }
   if (meta.pem) {
-    if (typeof globalThis.crypto?.subtle?.importKey === "function" && encoded.length <= 190) {
+    if (
+      eventType === "type" &&
+      typeof globalThis.crypto?.subtle?.importKey === "function" &&
+      encoded.length <= 190
+    ) {
       try {
         const key = await globalThis.crypto.subtle.importKey(
           "spki",
@@ -469,7 +503,7 @@ async function sealTakeoverText(
       const { CompactEncrypt, importSPKI } = await import("jose");
       const key = await importSPKI(meta.pem, "RSA-OAEP-256");
       const envelope = JSON.stringify({
-        payload: plaintext,
+        payload: envelopePayload,
         profileId,
         ...(meta.lockId ? { sessionId: meta.lockId } : {}),
         exp: Date.now() + 60_000,
@@ -491,6 +525,8 @@ async function sealTakeoverText(
 export class CloudSupabaseAdapter implements PortalAdapter {
   private readonly nodeVersions = new Map<string, string>();
   private readonly takeoverE2eeKeys = new Map<string, TakeoverE2eeMeta>();
+  private accountHubColumnsUnsupported = false;
+  private profileStreamColumnsUnsupported = false;
 
   async readControls(node:string) {
     const [row]=await this.supa<Array<{desired_controls:import("../types").ControlState["controls"]|null;
@@ -498,7 +534,15 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     if (row && typeof row.daemon_version === "string") {
       this.nodeVersions.set(node, row.daemon_version);
     }
-    return row?.desired_controls ? {controls:row.desired_controls,revision:row.controls_revision,applied:row.controls_applied} : null;
+    if (!row) return null;
+    const controls = row.desired_controls ?? {
+      hub: {},
+      node: {},
+      profiles: {},
+      advanced: [],
+      grants: [],
+    };
+    return {controls,revision:row.controls_revision,applied:row.controls_applied};
   }
   async saveControls(node:string,state:import("../types").ControlState) {
     let daemonVersion = this.nodeVersions.get(node);
@@ -515,9 +559,42 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       }
     }
     const safeControls = sanitizeControlsForDaemon(state.controls, daemonVersion);
-    return this.supa("/rest/v1/rpc/save_node_controls",{method:"POST",body:JSON.stringify({
+    const result = await this.supa("/rest/v1/rpc/save_node_controls",{method:"POST",body:JSON.stringify({
       p_node:node,p_revision:state.revision,p_controls:safeControls
     })});
+    this.historyCache = null;
+    return result;
+  }
+  async saveHubControls(
+    hub: import("../types").ControlState["controls"]["hub"],
+    expectedRevision?: number | null,
+  ) {
+    try {
+      const res = await this.supa<{ hub_revision?: number; updated_nodes?: number }>(
+        "/rest/v1/rpc/save_hub_controls",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            p_hub: hub,
+            ...(typeof expectedRevision === "number" && Number.isFinite(expectedRevision)
+              ? { p_expected_revision: expectedRevision }
+              : {}),
+          }),
+        },
+      );
+      this.historyCache = null;
+      return {
+        ...(typeof res?.hub_revision === "number" ? { hubRevision: res.hub_revision } : {}),
+        ...(typeof res?.updated_nodes === "number" ? { updatedNodes: res.updated_nodes } : {}),
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      // Graceful fallback when remote Postgres predates migration 0030.
+      if (/404|PGRST202|save_hub_controls|not found/i.test(msg)) {
+        return null;
+      }
+      throw err;
+    }
   }
   async sendVaultSetupEnvelope(nodeId: string, sealed: string): Promise<Record<string, unknown>> {
     const token = this.session?.access_token;
@@ -547,19 +624,49 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     if (!token) throw new Error("Sign in to use remote interactive takeover.");
     if (!input.nodeId) throw new Error("Select a paired device to use remote interactive takeover.");
     const sessionKey = `${input.nodeId}::${id}`;
+    const effectiveLockId = input.lockId ?? this.takeoverE2eeKeys.get(sessionKey)?.lockId;
     let payload: Record<string, unknown> | undefined;
     if (action === "start") {
       payload = {
         remote: input.remote ?? true,
         confirm: input.confirm ?? true,
+        ...(input.mode ? { mode: input.mode } : {}),
+        ...(input.bandwidthProfile ? { bandwidthProfile: input.bandwidthProfile } : {}),
         ...(input.origin ? { origin: input.origin } : {}),
         ...(input.handoffId ? { handoffId: input.handoffId } : {}),
         ...(input.viewport ? { viewport: input.viewport } : {}),
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+        ...(input.force ? { force: true } : {}),
       };
     } else if (action === "frame") {
       if (typeof input.ifNoneMatch === "string" && input.ifNoneMatch.length > 0) {
         payload = { ifNoneMatch: input.ifNoneMatch };
       }
+    } else if (action === "set_mode" || action === "take_control" || action === "release_control") {
+      const nextMode =
+        action === "take_control"
+          ? "control"
+          : action === "release_control"
+            ? "watch"
+            : (input.mode ?? "control");
+      payload = {
+        mode: nextMode,
+        ...(input.force ? { force: true } : {}),
+        ...(effectiveLockId ? { lockId: effectiveLockId } : {}),
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      };
+    } else if (action === "set_bandwidth") {
+      payload = {
+        bandwidthProfile: input.bandwidthProfile ?? "balanced",
+        ...(effectiveLockId ? { lockId: effectiveLockId } : {}),
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      };
+    } else if (action === "stop") {
+      payload = {
+        ...(effectiveLockId ? { lockId: effectiveLockId } : {}),
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+        ...(input.force ? { force: true } : {}),
+      };
     } else if (action === "input") {
       const rawEvent = input.event as (Record<string, unknown> | undefined);
       if (rawEvent && (rawEvent.type === "type" || rawEvent.type === "paste")) {
@@ -572,7 +679,12 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           pem: inlineMeta.pem ?? cached?.pem,
           lockId: inlineMeta.lockId ?? cached?.lockId,
         };
-        const sealedCiphertext = await sealTakeoverText(plaintext, id, effectiveMeta);
+        const sealedCiphertext = await sealTakeoverText(
+          plaintext,
+          id,
+          effectiveMeta,
+          rawEvent.type === "paste" ? "paste" : "type",
+        );
         if (!sealedCiphertext) {
           const err = new Error(
             "End-to-end encryption key unavailable for this takeover session. Use Autofill or reopen Take Over after updating the device.",
@@ -584,9 +696,17 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         payload = {
           type: "sealed_input",
           sealedCiphertext,
+          ...(effectiveLockId ? { lockId: effectiveLockId } : {}),
+          ...(input.sessionId ? { sessionId: input.sessionId } : {}),
         };
       } else {
-        payload = rawEvent ? { ...rawEvent } : undefined;
+        payload = rawEvent
+          ? {
+              ...rawEvent,
+              ...(effectiveLockId ? { lockId: effectiveLockId } : {}),
+              ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+            }
+          : undefined;
       }
     } else if (action === "autofill") {
       payload = input.origin ? { origin: input.origin } : {};
@@ -727,6 +847,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   private prefillEmail: string | null = null;
   private lastKnownNodeIds: string[] = [];
   private lastKnownProfiles: Array<{ nodeId: string; profileId: string }> = [];
+  private consecutiveChallengeFailures = 0;
   // Cache slow-changing endpoints across background polls (invalidated on force refresh or session change) (HH-49).
   private slowCache: {
     gen: number;
@@ -747,6 +868,16 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       top_origins?: Array<{ origin?: string; calls?: number }>;
     } | null;
     subRaw: PortalSubscriptionInfo | null;
+  } | null = null;
+  // Cache non-pending history reads across fast background polls (30s TTL; bypassed on force refresh).
+  private historyCache: {
+    gen: number;
+    fetchedAt: number;
+    reviewedApprovalsRaw: Array<Record<string, unknown>>;
+    reviewedProposalsRaw: Array<Record<string, unknown>>;
+    reviewedSettingProposalsRaw: Array<Record<string, unknown>>;
+    blockedOriginsRaw: Array<Record<string, unknown>>;
+    auditRaw: Array<Record<string, unknown>>;
   } | null = null;
 
   public constructor() {
@@ -810,18 +941,18 @@ export class CloudSupabaseAdapter implements PortalAdapter {
   }
 
   private cfg(env: CloudEnvKey = this.env) {
-    if (env === this.runtimeConfig.env) {
-      return {
-        url: this.runtimeConfig.supabaseUrl,
-        publishableKey: this.runtimeConfig.supabasePublishableKey,
-        relayUrl: this.runtimeConfig.relayUrl,
-      };
-    }
-    const fallback = getFallbackRuntimeConfig(env);
+    const devSameOriginProxy =
+      this.runtimeConfig.source === "runtime" &&
+      typeof window !== "undefined" &&
+      this.runtimeConfig.relayUrl === window.location.origin;
+    const base =
+      env === this.runtimeConfig.env ? this.runtimeConfig : getFallbackRuntimeConfig(env);
     return {
-      url: fallback.supabaseUrl,
-      publishableKey: fallback.supabasePublishableKey,
-      relayUrl: fallback.relayUrl,
+      url: base.supabaseUrl,
+      publishableKey: base.supabasePublishableKey,
+      relayUrl: devSameOriginProxy
+        ? `${window.location.origin}/_dev-relay/${env === "prod" ? "prod" : "beta"}`
+        : base.relayUrl,
     };
   }
 
@@ -1298,6 +1429,11 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       this.slowCache !== null &&
       this.slowCache.gen === gen &&
       nowMs - this.slowCache.fetchedAt < 60_000;
+    const reuseHistory =
+      options?.force !== true &&
+      this.historyCache !== null &&
+      this.historyCache.gen === gen &&
+      nowMs - this.historyCache.fetchedAt < 30_000;
 
     const providers = reuseSlow
       ? this.slowCache!.providers
@@ -1326,7 +1462,13 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     }
 
     const nowIsoEncoded = encodeURIComponent(new Date().toISOString());
-    const activeToken = this.session.access_token;
+
+    const failedNotificationSources: string[] = [];
+    const recordNotificationFailure = (label: string) => {
+      if (!failedNotificationSources.includes(label)) {
+        failedNotificationSources.push(label);
+      }
+    };
 
     const [
       authUser,
@@ -1346,11 +1488,20 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       audit,
       waitlistRaw,
       analyticsRaw,
-      subRaw,
     ] = await Promise.all([
       this.supa<StoredSession["user"]>("/auth/v1/user").catch(() => this.session?.user),
-      this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,hub_auto_launch,hub_file_staging,hub_keep_awake,hub_headless_mode,hub_agent_auto_approve,hub_agent_auto_approve_expires_at,stripe_subscription_status,created_at&limit=1"
+      (this.accountHubColumnsUnsupported
+        ? Promise.reject(new Error("hub_controls_cached_unsupported"))
+        : this.supa<Array<Record<string, unknown>>>(
+            "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,hub_auto_launch,hub_file_staging,hub_keep_awake,hub_headless_mode,hub_agent_auto_approve,hub_agent_auto_approve_expires_at,hub_controls,hub_controls_revision,stripe_subscription_status,created_at&limit=1"
+          ).catch((err) => {
+            if (/400|42703|hub_controls/i.test(String(err))) this.accountHubColumnsUnsupported = true;
+            throw err;
+          })
+      ).catch(() =>
+        this.supa<Array<Record<string, unknown>>>(
+          "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,hub_auto_launch,hub_file_staging,hub_keep_awake,hub_headless_mode,hub_agent_auto_approve,hub_agent_auto_approve_expires_at,stripe_subscription_status,created_at&limit=1"
+        )
       ).catch(() =>
         this.supa<Array<Record<string, unknown>>>(
           "/rest/v1/operator_accounts?select=id,display_name,username,plan_tier,max_active_nodes,max_profiles_per_node,monthly_relay_call_cap,monthly_relay_calls_used,relay_usage_period_start,nodes_paused,telemetry_enabled,hub_auto_launch,hub_file_staging,hub_keep_awake,hub_agent_auto_approve,hub_agent_auto_approve_expires_at,stripe_subscription_status,created_at&limit=1"
@@ -1365,7 +1516,11 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         )
       ),
       this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/nodes?select=transport,id,name,platform,daemon_version,status,last_seen_at,keep_awake&order=created_at.desc"
+        "/rest/v1/nodes?select=transport,id,name,platform,daemon_version,status,last_seen_at,keep_awake,vault_health&order=created_at.desc"
+      ).catch(() =>
+        this.supa<Array<Record<string, unknown>>>(
+          "/rest/v1/nodes?select=transport,id,name,platform,daemon_version,status,last_seen_at,keep_awake&order=created_at.desc"
+        )
       ).catch(() =>
         this.supa<Array<Record<string, unknown>>>(
           "/rest/v1/nodes?select=id,name,platform,daemon_version,status,last_seen_at,keep_awake&order=created_at.desc"
@@ -1375,8 +1530,20 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           "/rest/v1/nodes?select=id,name,platform,daemon_version,status,last_seen_at&order=created_at.desc"
         ).catch(() => [])
       ),
-      this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled,health_changed_at,updated_at&order=updated_at.desc"
+      (this.profileStreamColumnsUnsupported
+        ? Promise.reject(new Error("profile_stream_cached_unsupported"))
+        : this.supa<Array<Record<string, unknown>>>(
+            "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,browser_running,stream_mode,auto_launch,staging_enabled,health_changed_at,updated_at&order=updated_at.desc"
+          ).catch((err) => {
+            if (/400|42703|browser_running|stream_mode/i.test(String(err))) {
+              this.profileStreamColumnsUnsupported = true;
+            }
+            throw err;
+          })
+      ).catch(() =>
+        this.supa<Array<Record<string, unknown>>>(
+          "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled,health_changed_at,updated_at&order=updated_at.desc"
+        )
       ).catch(() =>
         this.supa<Array<Record<string, unknown>>>(
           "/rest/v1/node_profiles?select=is_protected,node_id,profile_id,display_name,health_status,auto_launch,staging_enabled,updated_at&order=updated_at.desc"
@@ -1413,45 +1580,72 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       ),
       // Query unexpired pending rows separately so newer reviewed history never crowds them out.
       this.supa<Array<Record<string, unknown>>>(
-        `/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
-      ).catch(() => []),
-      this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
-      ).catch(() => []),
+        `/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,challenge_kind,target_summary,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
+      ).catch(() =>
+        this.supa<Array<Record<string, unknown>>>(
+          `/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
+        ).catch(() => {
+          recordNotificationFailure("approvals");
+          return [];
+        })
+      ),
+      reuseHistory
+        ? Promise.resolve(this.historyCache!.reviewedApprovalsRaw)
+        : this.supa<Array<Record<string, unknown>>>(
+            "/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,challenge_kind,target_summary,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
+          ).catch(() =>
+            this.supa<Array<Record<string, unknown>>>(
+              "/rest/v1/approval_requests?select=id,node_id,client_id,profile_id,origin,action_type,target_summary,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
+            ).catch(() => [])
+          ),
       this.supa<Array<Record<string, unknown>>>(
         `/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,decided_tier,reason,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
       ).catch(() =>
         this.supa<Array<Record<string, unknown>>>(
           `/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,reason,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
-        ).catch(() => [])
+        ).catch(() => {
+          recordNotificationFailure("policy requests");
+          return [];
+        })
       ),
-      this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,decided_tier,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
-        ).catch(() => [])
-      ),
+      reuseHistory
+        ? Promise.resolve(this.historyCache!.reviewedProposalsRaw)
+        : this.supa<Array<Record<string, unknown>>>(
+            "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,decided_tier,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
+          ).catch(() =>
+            this.supa<Array<Record<string, unknown>>>(
+              "/rest/v1/policy_change_requests?select=id,node_id,client_id,profile_id,origin,action_category,requested_tier,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
+            ).catch(() => [])
+          ),
       this.supa<Array<Record<string, unknown>>>(
         `/rest/v1/setting_change_requests?select=id,node_id,client_id,setting,profile_id,requested_value,reason,status,created_at,expires_at&status=eq.pending&expires_at=gt.${nowIsoEncoded}&order=created_at.desc&limit=50`
-      ).catch(() => []),
-      this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/setting_change_requests?select=id,node_id,client_id,setting,profile_id,requested_value,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
-      ).catch(() => []),
-      this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,resource_types,is_tracker,hit_count,last_seen_at&order=last_seen_at.desc&limit=100"
-      ).catch(() =>
-        this.supa<Array<Record<string, unknown>>>(
-          "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,resource_types,hit_count,last_seen_at&order=last_seen_at.desc&limit=50"
-        ).catch(() =>
-          this.supa<Array<Record<string, unknown>>>(
-            "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,hit_count,last_seen_at&order=last_seen_at.desc&limit=50"
-          ).catch(() => [])
-        )
-      ),
-      this.supa<Array<Record<string, unknown>>>(
-        "/rest/v1/audit_events?select=id,node_id,profile_id,ts,action,origin,decision,reason_code,client_id&order=ts.desc&limit=100"
-      ).catch(() => []),
+      ).catch(() => {
+        recordNotificationFailure("setting requests");
+        return [];
+      }),
+      reuseHistory
+        ? Promise.resolve(this.historyCache!.reviewedSettingProposalsRaw)
+        : this.supa<Array<Record<string, unknown>>>(
+            "/rest/v1/setting_change_requests?select=id,node_id,client_id,setting,profile_id,requested_value,reason,status,created_at,expires_at&status=neq.pending&order=created_at.desc&limit=50"
+          ).catch(() => []),
+      reuseHistory
+        ? Promise.resolve(this.historyCache!.blockedOriginsRaw)
+        : this.supa<Array<Record<string, unknown>>>(
+            "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,resource_types,is_tracker,hit_count,last_seen_at&order=last_seen_at.desc&limit=100"
+          ).catch(() =>
+            this.supa<Array<Record<string, unknown>>>(
+              "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,resource_types,hit_count,last_seen_at&order=last_seen_at.desc&limit=50"
+            ).catch(() =>
+              this.supa<Array<Record<string, unknown>>>(
+                "/rest/v1/node_blocked_origins?select=node_id,client_id,profile_id,origin,hit_count,last_seen_at&order=last_seen_at.desc&limit=50"
+              ).catch(() => [])
+            )
+          ),
+      reuseHistory
+        ? Promise.resolve(this.historyCache!.auditRaw)
+        : this.supa<Array<Record<string, unknown>>>(
+            "/rest/v1/audit_events?select=id,node_id,profile_id,ts,action,origin,decision,reason_code,client_id&order=ts.desc&limit=100"
+          ).catch(() => []),
       reuseSlow
         ? Promise.resolve(this.slowCache!.waitlistRaw)
         : this.supa<Array<{ plan_tier?: string; created_at?: string }>>(
@@ -1476,14 +1670,24 @@ export class CloudSupabaseAdapter implements PortalAdapter {
             method: "POST",
             body: JSON.stringify({ p_days: 14 }),
           }).catch(() => null),
-      reuseSlow
-        ? Promise.resolve(this.slowCache!.subRaw)
-        : fetch("/api/billing/subscription", {
-            headers: { Authorization: `Bearer ${activeToken}` },
-          })
-            .then((r) => (r.ok ? (r.json() as Promise<PortalSubscriptionInfo>) : null))
-            .catch(() => null),
     ]);
+
+    if (this.sessionGeneration !== gen) {
+      throw new StaleSessionError();
+    }
+    if (!this.session?.access_token) {
+      return this.signedOutSnapshot(env, providers);
+    }
+
+    // Read the freshest JWT AFTER parallel this.supa() calls so a rotated token is always used.
+    const freshToken = this.session.access_token;
+    const subRaw = reuseSlow
+      ? this.slowCache!.subRaw
+      : await fetch("/api/billing/subscription", {
+          headers: { Authorization: `Bearer ${freshToken}` },
+        })
+          .then((r) => (r.ok ? (r.json() as Promise<PortalSubscriptionInfo>) : null))
+          .catch(() => null);
 
     if (!reuseSlow && this.sessionGeneration === gen) {
       this.slowCache = {
@@ -1493,6 +1697,18 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         waitlistRaw,
         analyticsRaw,
         subRaw,
+      };
+    }
+
+    if (!reuseHistory && this.sessionGeneration === gen) {
+      this.historyCache = {
+        gen,
+        fetchedAt: Date.now(),
+        reviewedApprovalsRaw,
+        reviewedProposalsRaw,
+        reviewedSettingProposalsRaw,
+        blockedOriginsRaw: blocked,
+        auditRaw: audit,
       };
     }
 
@@ -1624,29 +1840,221 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           : nodes.some((n) => n.keep_awake === true),
     };
 
+    let challengeFetchHadError = false;
+    let challengeFetchHadTransient = false;
+    const onlineNodes = portalNodes.filter((node) => node.status === "online");
     const liveChallengesByNode = await Promise.all(
-      portalNodes
-        .filter((node) => node.status === "online")
-        .map(async (node) => {
-          try {
-            const res = await fetch(
-              `${this.cfg().relayUrl}/nodes/${encodeURIComponent(node.id)}/challenges`,
-              {
-                method: "GET",
-                headers: { Authorization: `Bearer ${activeToken}` },
-              },
-            );
-            if (!res.ok) return [] as PortalLiveChallenge[];
-            const data = safeJsonParse(await res.text()) as { challenges?: PortalLiveChallenge[] } | null;
-            return Array.isArray(data?.challenges)
-              ? data.challenges.map((ch) => ({ ...ch, nodeId: ch.nodeId ?? node.id }))
-              : [];
-          } catch {
+      onlineNodes.map(async (node) => {
+        const fetchNodeChallenges = async (token: string) =>
+          fetch(`${this.cfg().relayUrl}/nodes/${encodeURIComponent(node.id)}/challenges`, {
+            method: "GET",
+            headers: { Authorization: `Bearer ${token}` },
+          });
+        try {
+          let tokenToUse = this.session?.access_token ?? freshToken;
+          let res = await fetchNodeChallenges(tokenToUse);
+          if (res.status === 401 && this.session?.refresh_token && this.sessionGeneration === gen) {
+            const refreshed = await this.refreshSessionOnce(env, gen, this.session.refresh_token);
+            if (refreshed?.access_token && this.sessionGeneration === gen) {
+              tokenToUse = refreshed.access_token;
+              res = await fetchNodeChallenges(tokenToUse);
+            }
+          }
+          if (res.status === 503) {
             return [] as PortalLiveChallenge[];
           }
-        }),
+          if (res.status === 502 || res.status === 504) {
+            challengeFetchHadTransient = true;
+            return [] as PortalLiveChallenge[];
+          }
+          if (!res.ok) {
+            challengeFetchHadError = true;
+            return [] as PortalLiveChallenge[];
+          }
+          const data = safeJsonParse(await res.text()) as { challenges?: PortalLiveChallenge[] } | null;
+          return Array.isArray(data?.challenges)
+            ? data.challenges.map((ch) => ({ ...ch, nodeId: ch.nodeId ?? node.id }))
+            : [];
+        } catch {
+          challengeFetchHadTransient = true;
+          return [] as PortalLiveChallenge[];
+        }
+      }),
     );
+    if (challengeFetchHadError || challengeFetchHadTransient) {
+      this.consecutiveChallengeFailures += 1;
+      // Avoid flashing a scary warning banner on a single transient 502/504 hiccup.
+      if (challengeFetchHadError || this.consecutiveChallengeFailures >= 2) {
+        recordNotificationFailure("live challenges");
+      }
+    } else {
+      this.consecutiveChallengeFailures = 0;
+    }
     const liveChallenges = liveChallengesByNode.flat();
+    const notificationSyncWarning =
+      failedNotificationSources.length === 0
+        ? null
+        : failedNotificationSources.length === 1 && failedNotificationSources[0] === "live challenges"
+          ? "Live alerts temporarily unavailable — retrying."
+          : "Sync delayed — retrying.";
+
+    // Hydrate non-secret vault & payment readiness badges across ALL paired nodes (`0028`),
+    // preferring online nodes and taking the highest readiness state per provider so a secondary
+    // device with no vaults configured never masks a ready Bitwarden/Infisical node.
+    const healthLabelMap: Record<string, string> = {
+      infisical: "Infisical",
+      "1password": "1Password",
+      bitwarden: "Bitwarden",
+      keepassxc: "KeePassXC",
+      stripe_link: "Stripe Link",
+    };
+    const vaultStateRank: Record<"not_installed" | "needs_setup" | "locked" | "ready", number> = {
+      not_installed: 0,
+      needs_setup: 1,
+      locked: 2,
+      ready: 3,
+    };
+    const normalizeHealthState = (raw: unknown): "not_installed" | "needs_setup" | "locked" | "ready" =>
+      raw === "not_installed" || raw === "needs_setup" || raw === "locked" || raw === "ready"
+        ? raw
+        : "needs_setup";
+
+    const nodesWithHealth = nodes
+      .map((n, idx) => ({ node: n, online: portalNodes[idx]?.status === "online" }))
+      .filter(({ node }) => node.vault_health && typeof node.vault_health === "object")
+      .sort((a, b) => Number(b.online) - Number(a.online));
+
+    const mergedVaults = new Map<
+      string,
+      {
+        id: string;
+        label: string;
+        installed: boolean;
+        state: "not_installed" | "needs_setup" | "locked" | "ready";
+        configured: boolean;
+        mappedCount?: number;
+        online: boolean;
+      }
+    >();
+    const mergedPayments = new Map<
+      string,
+      {
+        id: string;
+        label: string;
+        installed: boolean;
+        state: "not_installed" | "needs_setup" | "locked" | "ready";
+        configured: boolean;
+        cardCount?: number;
+        online: boolean;
+      }
+    >();
+
+    for (const { node, online } of nodesWithHealth) {
+      const rawVaultHealth = node.vault_health as Record<string, unknown>;
+      if (Array.isArray(rawVaultHealth.detected_vaults)) {
+        for (const entry of rawVaultHealth.detected_vaults) {
+          if (!entry || typeof entry !== "object" || typeof (entry as Record<string, unknown>).id !== "string") continue;
+          const rec = entry as Record<string, unknown>;
+          const id = String(rec.id);
+          const state = normalizeHealthState(rec.state);
+          const configured = rec.configured === true;
+          const mappedCount = typeof rec.mappedCount === "number" ? rec.mappedCount : undefined;
+          const prev = mergedVaults.get(id);
+          if (!prev) {
+            mergedVaults.set(id, {
+              id,
+              label: healthLabelMap[id] ?? id,
+              installed: state !== "not_installed",
+              state,
+              configured,
+              ...(mappedCount !== undefined ? { mappedCount } : {}),
+              online,
+            });
+          } else {
+            const betterState =
+              vaultStateRank[state] > vaultStateRank[prev.state] ||
+              (vaultStateRank[state] === vaultStateRank[prev.state] && online && !prev.online);
+            const nextState = betterState ? state : prev.state;
+            const nextMapped =
+              mappedCount !== undefined && prev.mappedCount !== undefined
+                ? Math.max(prev.mappedCount, mappedCount)
+                : (mappedCount ?? prev.mappedCount);
+            mergedVaults.set(id, {
+              id,
+              label: prev.label,
+              installed: nextState !== "not_installed",
+              state: nextState,
+              configured: prev.configured || configured,
+              ...(nextMapped !== undefined ? { mappedCount: nextMapped } : {}),
+              online: prev.online || online,
+            });
+          }
+        }
+      }
+      if (Array.isArray(rawVaultHealth.detected_payments)) {
+        for (const entry of rawVaultHealth.detected_payments) {
+          if (!entry || typeof entry !== "object" || typeof (entry as Record<string, unknown>).id !== "string") continue;
+          const rec = entry as Record<string, unknown>;
+          const id = String(rec.id);
+          const state = normalizeHealthState(rec.state);
+          const configured = rec.configured === true;
+          const cardCount = typeof rec.cardCount === "number" ? rec.cardCount : undefined;
+          const prev = mergedPayments.get(id);
+          if (!prev) {
+            mergedPayments.set(id, {
+              id,
+              label: healthLabelMap[id] ?? id,
+              installed: state !== "not_installed",
+              state,
+              configured,
+              ...(cardCount !== undefined ? { cardCount } : {}),
+              online,
+            });
+          } else {
+            const betterState =
+              vaultStateRank[state] > vaultStateRank[prev.state] ||
+              (vaultStateRank[state] === vaultStateRank[prev.state] && online && !prev.online);
+            const nextState = betterState ? state : prev.state;
+            const nextCards =
+              cardCount !== undefined && prev.cardCount !== undefined
+                ? Math.max(prev.cardCount, cardCount)
+                : (cardCount ?? prev.cardCount);
+            mergedPayments.set(id, {
+              id,
+              label: prev.label,
+              installed: nextState !== "not_installed",
+              state: nextState,
+              configured: prev.configured || configured,
+              ...(nextCards !== undefined ? { cardCount: nextCards } : {}),
+              online: prev.online || online,
+            });
+          }
+        }
+      }
+    }
+
+    const detectedVaults =
+      mergedVaults.size > 0
+        ? Array.from(mergedVaults.values()).map((entry) => ({
+            id: entry.id,
+            label: entry.label,
+            installed: entry.installed,
+            state: entry.state,
+            configured: entry.configured,
+            ...(entry.mappedCount !== undefined ? { mappedCount: entry.mappedCount } : {}),
+          }))
+        : undefined;
+    const detectedPayments =
+      mergedPayments.size > 0
+        ? Array.from(mergedPayments.values()).map((entry) => ({
+            id: entry.id,
+            label: entry.label,
+            installed: entry.installed,
+            state: entry.state,
+            configured: entry.configured,
+            ...(entry.cardCount !== undefined ? { cardCount: entry.cardCount } : {}),
+          }))
+        : undefined;
 
     return {
       status: {
@@ -1669,7 +2077,10 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           account.max_profiles_per_node ?? (planTier === "free" ? 2 : 20),
         ),
         monthlyCallsUsed: Number(account.monthly_relay_calls_used ?? 0),
-        monthlyCallCap: Number(account.monthly_relay_call_cap ?? 1000),
+        monthlyCallCap:
+          planTier === "free"
+            ? Number(account.monthly_relay_call_cap ?? 3000)
+            : undefined,
         relayPeriodStart:
           typeof account.relay_usage_period_start === "string"
             ? account.relay_usage_period_start
@@ -1678,6 +2089,15 @@ export class CloudSupabaseAdapter implements PortalAdapter {
           typeof account.stripe_subscription_status === "string"
             ? account.stripe_subscription_status
             : null,
+        ...(detectedVaults ? { detectedVaults } : {}),
+        ...(detectedPayments ? { detectedPayments } : {}),
+        ...(account.hub_controls && typeof account.hub_controls === "object"
+          ? { accountHubControls: account.hub_controls as import("../types").ControlState["controls"]["hub"] }
+          : {}),
+        ...(typeof account.hub_controls_revision === "number"
+          ? { accountHubControlsRevision: account.hub_controls_revision }
+          : {}),
+        notificationSyncWarning,
       },
       hubControls,
       auth: {
@@ -1724,21 +2144,34 @@ export class CloudSupabaseAdapter implements PortalAdapter {
       })(),
       usageAnalytics,
       nodes: portalNodes,
-      profiles: profiles.map((p) => ({
-        id: String(p.profile_id),
-        nodeId: String(p.node_id),
-        name: String(p.display_name || p.profile_id),
-        healthStatus: String(p.health_status || "unknown"),
-        updatedAt:
-          typeof p.health_changed_at === "string"
-            ? p.health_changed_at
-            : typeof p.updated_at === "string"
-              ? p.updated_at
-              : null,
-        autoLaunch: p.auto_launch === true,
-        stagingEnabled: p.staging_enabled === true,
-        isProtected: typeof p.is_protected === "boolean" ? p.is_protected : undefined,
-      })),
+      profiles: profiles.map((p) => {
+        const nodeId = String(p.node_id);
+        const nodeOnline = portalNodes.some((n) => n.id === nodeId && n.status === "online");
+        const healthStatus = String(p.health_status || "unknown");
+        const browserRunning =
+          typeof p.browser_running === "boolean"
+            ? p.browser_running
+            : nodeOnline && healthStatus !== "browser_stopped";
+        const streamMode =
+          p.stream_mode === "watch" || p.stream_mode === "control" ? p.stream_mode : null;
+        return {
+          id: String(p.profile_id),
+          nodeId,
+          name: String(p.display_name || p.profile_id),
+          healthStatus,
+          browserRunning,
+          streamMode,
+          updatedAt:
+            typeof p.health_changed_at === "string"
+              ? p.health_changed_at
+              : typeof p.updated_at === "string"
+                ? p.updated_at
+                : null,
+          autoLaunch: p.auto_launch === true,
+          stagingEnabled: p.staging_enabled === true,
+          isProtected: typeof p.is_protected === "boolean" ? p.is_protected : undefined,
+        };
+      }),
       profileDomains: profileDomains.map((d) => ({
         nodeId: String(d.node_id),
         profileId: String(d.profile_id),
@@ -1772,6 +2205,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         profileId: String(a.profile_id),
         origin: String(a.origin),
         actionType: String(a.action_type),
+        challengeKind: typeof a.challenge_kind === "string" ? a.challenge_kind : null,
         targetSummary: String(a.target_summary),
         status: String(a.status),
         createdAt: typeof a.created_at === "string" ? a.created_at : null,
@@ -2065,6 +2499,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
     ) {
       throw new Error("This approval is no longer pending.");
     }
+    this.historyCache = null;
     this.emitEvent("portal_approval_decided", { decision });
   }
 
@@ -2081,6 +2516,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         p_granted_tier: grantedTier ?? null,
       }),
     });
+    this.historyCache = null;
     this.emitEvent("portal_proposal_decided", { decision });
   }
 
@@ -2095,6 +2531,7 @@ export class CloudSupabaseAdapter implements PortalAdapter {
         p_decision: decision,
       }),
     });
+    this.historyCache = null;
     this.emitEvent("portal_proposal_decided", { decision });
   }
 

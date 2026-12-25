@@ -15,7 +15,7 @@ import {
   SAFE_VAULT_KEY_NAME,
   type DetectedVaultProvider,
 } from "./schemas-and-presets";
-import { listScopedInfisicalApiKeys } from "./readers";
+import { clearInfisicalApiTokenCache, listScopedInfisicalApiKeys } from "./readers";
 import {
   listScopedInfisicalFolderKeys,
 } from "./folder-discovery";
@@ -101,6 +101,7 @@ export function configureInfisicalApiProvider(
       keychain.setSecret(key, value);
     }
     renameSync(temp, configPath);
+    clearInfisicalApiTokenCache();
   } catch {
     let rolledBack = true;
     for (const [key, prior] of rollback.reverse()) {
@@ -188,6 +189,7 @@ export function configureInfisicalCliScope(
   try {
     writeFileSync(temp, content, { flag: "wx", mode: 0o600 });
     renameSync(temp, configPath);
+    clearInfisicalApiTokenCache();
   } catch {
     throw new HansonError("INTERNAL_ERROR", "Could not save local Infisical CLI scope.");
   } finally {
@@ -339,6 +341,7 @@ export async function bindScopedInfisicalKey(
   try {
     writeFileSync(temp, content, { flag: "wx", mode: 0o600 });
     renameSync(temp, configPath);
+    clearInfisicalApiTokenCache();
   } catch {
     throw new HansonError("INTERNAL_ERROR", "Could not save the local vault binding.");
   } finally {
@@ -468,6 +471,7 @@ export async function bindVaultEntryForCli(
   try {
     writeFileSync(temp, content, { flag: "wx", mode: 0o600 });
     renameSync(temp, configPath);
+    clearInfisicalApiTokenCache();
   } catch {
     throw new HansonError("INTERNAL_ERROR", "Could not save the local vault binding.");
   } finally {

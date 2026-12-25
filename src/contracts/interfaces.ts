@@ -7,7 +7,15 @@ import type {
   SetViewportResult,
 } from "./agent-secrets";
 import type { Recovery } from "../core/recovery";
-import type { TakeoverFrameSnapshot, TakeoverInputEvent, TakeoverStreamOptions } from "../browser/takeover-session";
+import type {
+  TakeoverBandwidthProfile,
+  TakeoverFrameQueryOptions,
+  TakeoverFrameSnapshot,
+  TakeoverInputEvent,
+  TakeoverMode,
+  TakeoverStreamOptions,
+  TakeoverUnchangedFrame,
+} from "../browser/takeover-session";
 import type {
   PolicyCascadeLevel,
   PolicyCascadeRule,
@@ -32,10 +40,15 @@ import type {
   InteractActionType,
   InteractMode,
   InteractResult,
+  InspectPageOptions,
+  InspectPageResult,
   LaunchProfileOptions,
+  NavigateOptions,
   NavigateResult,
   NetworkResourceType,
   NodeSettings,
+  OpenTabOptions,
+  OpenTabResult,
   OriginPolicyRecord,
   PermissionTier,
   PolicyDecision,
@@ -157,6 +170,7 @@ export interface IStateStore {
   createClient(name: string, scopeMode?: ClientScopeMode): CreatedClientResult;
   rotateClientToken(clientId: string): CreatedClientResult;
   setClientScope(clientId: string, scopeMode: ClientScopeMode): ClientRecord;
+  renameClient?(clientId: string, name: string): ClientRecord | null;
   ensureExternalClient(clientId: string, name: string): ClientRecord;
   verifyClientToken(bearerToken: string): ClientRecord | null;
   revokeClient(clientId: string): boolean;
@@ -273,10 +287,35 @@ export interface IStateStore {
  */
 export interface IPolicyEvaluator {
   normalizeOrigin(urlOrOrigin: string): string | null;
-  hashActionTarget(actionType: InteractActionType, selector: string, value?: string, key?: string): string;
+  hashActionTarget(
+    actionType: InteractActionType,
+    selector: string,
+    value?: string,
+    key?: string,
+    target?: {
+      x?: number;
+      y?: number;
+      toX?: number;
+      toY?: number;
+      toRef?: string;
+      toSelector?: string;
+      toText?: string;
+      text?: string;
+      button?: "left" | "right" | "middle";
+      modifiers?: readonly string[];
+      fields?: readonly unknown[];
+      expression?: string;
+      promptText?: string;
+    }
+  ): string;
   evaluateNavigation(clientId: string, profileId: string, targetUrl: string): PolicyDecision;
   evaluateScreenshot?(clientId: string, profileId: string, currentUrl: string): PolicyDecision;
   evaluateAgentSecretsSignIn?(
+    clientId: string,
+    profileId: string,
+    origin: string
+  ): AgentSecretsPolicyDecision;
+  evaluateAgentPayments?(
     clientId: string,
     profileId: string,
     origin: string
@@ -305,6 +344,7 @@ export interface IPolicyEvaluator {
  */
 export interface IBrowserRuntime {
   onActivity?: (active:boolean)=>void;
+  setPendingRequestHandler?(handler: (() => void) | undefined): void;
   autofill?(id:string,origin:string):Promise<void>;
   takeOver?(
     profileId: string,
@@ -312,19 +352,64 @@ export interface IBrowserRuntime {
     origin?: string,
     options?: {
       remote?: boolean;
+      mode?: TakeoverMode;
+      bandwidthProfile?: TakeoverBandwidthProfile;
       handoffId?: string;
+      lockId?: string;
+      sessionId?: string;
+      force?: boolean;
       viewport?: { width: number; height: number; deviceScaleFactor?: number; isMobile?: boolean };
     },
-  ): Promise<void>;
+  ): Promise<TakeoverFrameSnapshot | undefined | void>;
   getTakeoverTargetId?(profileId: string): Promise<string | undefined>;
+  getTakeoverStreamMode?(profileId: string): TakeoverMode | null;
   startTakeoverStream?(profileId: string, options?: TakeoverStreamOptions): Promise<TakeoverFrameSnapshot>;
-  getTakeoverFrame?(profileId: string): Promise<TakeoverFrameSnapshot | null>;
+  getTakeoverFrame?(
+    profileId: string,
+    options?: TakeoverFrameQueryOptions
+  ): Promise<TakeoverFrameSnapshot | TakeoverUnchangedFrame | null>;
+  setTakeoverMode?(
+    profileId: string,
+    mode: TakeoverMode,
+    options?: {
+      operatorId?: string;
+      lockId?: string;
+      sessionId?: string;
+      force?: boolean;
+      bandwidthProfile?: TakeoverBandwidthProfile;
+    }
+  ): Promise<{
+    profileId: string;
+    mode: TakeoverMode;
+    paused?: boolean;
+    suspendedAgents: boolean;
+    lockId?: string;
+    lockExpiresAt?: string;
+    frame?: TakeoverFrameSnapshot | null;
+  }>;
+  setTakeoverBandwidth?(
+    profileId: string,
+    profile: TakeoverBandwidthProfile,
+    options?: { lockId?: string; sessionId?: string; operatorId?: string; force?: boolean }
+  ): Promise<{
+    bandwidthProfile?: TakeoverBandwidthProfile;
+    quality: number;
+    maxWidth: number;
+    maxHeight: number;
+    everyNthFrame?: number;
+    minFrameIntervalMs?: number;
+  }>;
   sendTakeoverInput?(
     profileId: string,
-    event: TakeoverInputEvent
+    event: TakeoverInputEvent,
+    options?: { lockId?: string; sessionId?: string; operatorId?: string; force?: boolean }
   ): Promise<TakeoverFrameSnapshot | null | void>;
-  stopTakeoverStream?(profileId: string): Promise<void>;
+  stopTakeoverStream?(
+    profileId: string,
+    options?: { lockId?: string; sessionId?: string; operatorId?: string; force?: boolean }
+  ): Promise<void>;
   hasActiveTakeover?(): boolean;
+  hasActiveBackgroundWork?(): boolean;
   resumeProfile?(profileId: string, pending: string|null, origin?: string, options?: { force?: boolean }): Promise<void>;
   discoverBrowser(): Promise<DiscoveredBrowser | null>;
   launchProfile(profileId: string, options?: LaunchProfileOptions): Promise<BrowserRuntimeState>;
@@ -336,15 +421,16 @@ export interface IBrowserRuntime {
   }>;
   listActiveProfileIds(): Promise<string[]>;
   /** Disconnect CDP clients cleanly without terminating detached Chromium browsers. */
-  detachAll(): Promise<void>;
+  detachAll(options?: { preserveTabs?: boolean }): Promise<void>;
   /** Explicitly terminate the Chromium process owned by a profile. */
   stopProfileBrowser(profileId: string): Promise<boolean>;
   /** Inspect and clean orphaned runtime files or stale browser lock indicators. */
   cleanupStaleLocks(): Promise<{ cleanedProfileIds: string[]; staleLockPaths: string[] }>;
 
   // Client-scoped, policy-enforced operations on per-client isolated tabs
-  navigate(clientId: string, profileId: string, url: string): Promise<NavigateResult>;
+  navigate(clientId: string, profileId: string, url: string, options?: NavigateOptions): Promise<NavigateResult>;
   readPage(clientId: string, profileId: string, options?: ReadPageOptions): Promise<ReadPageResult>;
+  inspectPage?(clientId: string, profileId: string, options?: InspectPageOptions): Promise<InspectPageResult>;
   screenshot(
     clientId: string,
     profileId: string,
@@ -377,16 +463,27 @@ export interface IBrowserRuntime {
     profileId: string,
     options: SetViewportOptions
   ): Promise<SetViewportResult>;
-  /** Safe, category-only diagnostics; no foreign tab identifiers, origins or titles. */
+  /** Safe structured diagnostics; foreign tabs never expose identifiers, origins or titles. */
   listBlockingTabs?(
     clientId: string,
     profileId: string
-  ): Promise<Array<{ category: "another_client" | "extra_owned_tab" | "operator_tab_or_popup" }>>;
+  ): Promise<
+    Array<{
+      category: "another_client" | "extra_owned_tab" | "operator_tab_or_popup";
+      isPopup?: boolean;
+      tabId?: string;
+    }>
+  >;
   listTabs?(clientId: string, profileId: string): Promise<{
     tabs: Array<{ tabId: string; origin: string; active: boolean }>;
     unownedTabs?: Array<{ tabId: string; origin: string | null; idle: boolean }>;
   }>;
-  openTab?(clientId: string, profileId: string, url: string): Promise<NavigateResult & { tabId: string }>;
+  openTab?(
+    clientId: string,
+    profileId: string,
+    url: string,
+    options?: OpenTabOptions,
+  ): Promise<OpenTabResult>;
   switchTab?(clientId: string, profileId: string, tabId: string): Promise<{
     tabId: string; origin: string; active: true;
   }>;
@@ -424,7 +521,7 @@ export interface IBrowserRuntime {
     clientId: string,
     profileId: string,
     origin: string,
-    options?: { accountHandle?: string; challengeId?: string; dashboardBaseUrl?: string }
+    options?: { tabId?: string; accountHandle?: string; username?: string; challengeId?: string; dashboardBaseUrl?: string }
   ): Promise<AgentAuthBlockerPayload>;
   /** Origin-bound secret insertion into a matched input without returning raw secret values. */
   insertVaultSecret?(
@@ -432,8 +529,25 @@ export interface IBrowserRuntime {
     profileId: string,
     origin: string,
     secretHandle: string,
-    options?: { challengeId?: string; dashboardBaseUrl?: string }
+    options?: { tabId?: string; ref?: string; selector?: string; challengeId?: string; dashboardBaseUrl?: string }
   ): Promise<AgentAuthBlockerPayload>;
+  /** Blind payment card/wallet fill — governed by Payments control (`Ask` confirms in Portal; `Allow` fills directly; never clicks Pay). */
+  fillPaymentMethod?(
+    clientId: string,
+    profileId: string,
+    origin: string,
+    paymentHandle: string,
+    options?: { tabId?: string; challengeId?: string; amountHint?: string; merchantHint?: string; dashboardBaseUrl?: string }
+  ): Promise<{
+    status: "payment_filled" | "consent_required" | "handoff_required" | "vault_locked" | "blocked";
+    challenge_id: string | null;
+    origin: string;
+    summary: string;
+    next_action: string;
+    takeover_url: string;
+    tabId?: string;
+    filled_fields?: string[];
+  }>;
   /** Submit a one-time code for an active, origin-bound sign-in challenge. */
   submitAuthOtp?(
     clientId: string,
@@ -461,5 +575,5 @@ export interface IDaemonServer {
   readonly homeDir: string;
   readonly adminToken: string;
   start(): Promise<void>;
-  stop(options?: { stopBrowsers?: boolean }): Promise<void>;
+  stop(options?: { stopBrowsers?: boolean; reason?: "operator" | "watchdog" }): Promise<void>;
 }

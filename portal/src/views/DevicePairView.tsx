@@ -3,7 +3,7 @@ import { Badge } from "@hansonhub/ui/components/Badge";
 import { Button } from "@hansonhub/ui/components/Button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@hansonhub/ui/components/Card";
 import { Input } from "@hansonhub/ui/components/Input";
-import { PortalIcon } from "@hansonhub/ui/icons";
+import { OsIdentityIcon, PortalIcon, resolveOsIdentity } from "../components/Icons";
 import { SignInCardContent, type SignInFormProps } from "../components/SignInScreen";
 import type { DevicePairingDetails, PortalAdapter } from "../types";
 import {
@@ -174,7 +174,7 @@ export function DevicePairView({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <CardTitle className="text-[18px]">Workstation pairing request</CardTitle>
                 <Badge tone="neutral">
-                  <PortalIcon name="laptop" size={12} />
+                  <OsIdentityIcon platform={details?.platform} size={12} decorative />
                   <span>Device Pairing</span>
                 </Badge>
               </div>
@@ -260,7 +260,7 @@ export function DevicePairView({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2.5">
                 <span className="modal-icon-bay" aria-hidden="true">
-                  <PortalIcon name="laptop" size={15} />
+                  <OsIdentityIcon platform={details?.platform} size={15} decorative />
                 </span>
                 <CardTitle className="text-[18px]">Verify workstation</CardTitle>
               </div>
@@ -380,7 +380,15 @@ export function DevicePairView({
                       </div>
                       <div className="kv-row">
                         <dt className="kv-label">OS / Platform</dt>
-                        <dd className="kv-value">{details.platform}</dd>
+                        <dd className="kv-value inline-flex items-center gap-1.5">
+                          <OsIdentityIcon platform={details.platform} size={14} decorative />
+                          <span>
+                            {(() => {
+                              const os = resolveOsIdentity(details.platform);
+                              return os.id === "unknown" ? details.platform : `${os.label} (${details.platform})`;
+                            })()}
+                          </span>
+                        </dd>
                       </div>
                       <div className="kv-row">
                         <dt className="kv-label">CLI Version</dt>

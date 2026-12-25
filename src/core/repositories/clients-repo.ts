@@ -158,6 +158,28 @@ export class ClientsRepository {
     };
   }
 
+  /** Update an active client's display name (e.g., auto-detected from MCP initialize clientInfo). */
+  renameClient(clientId: string, name: string): ClientRecord | null {
+    const parsedName = DisplayNameSchema.safeParse(name);
+    if (!parsedName.success) {
+      return null;
+    }
+    const existing = this.getClient(clientId);
+    if (!existing || existing.revokedAt !== null) {
+      return null;
+    }
+    if (existing.name === parsedName.data) {
+      return existing;
+    }
+    this.db
+      .query(`UPDATE clients SET name = ? WHERE id = ? AND revoked_at IS NULL`)
+      .run(parsedName.data, existing.id);
+    return {
+      ...existing,
+      name: parsedName.data,
+    };
+  }
+
   /**
    * Idempotently ensure an external (OAuth-managed) client row exists with ZERO origin policies.
    * Preserves any existing row (including `revokedAt`) and uses a non-matchable placeholder hash

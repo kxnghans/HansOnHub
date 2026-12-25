@@ -824,7 +824,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
   ): Promise<Response> {
     const isListen =
       method === "GET" &&
-      env.RELAY_CATALOG_NOTIFICATIONS === "1" &&
+      env.RELAY_CATALOG_NOTIFICATIONS !== "0" &&
       isCatalogListen(request.headers);
     if (!isAllowedMcpMethod(method) || (method === "GET" && !isListen)) {
       return jsonSecurityResponse(
@@ -952,7 +952,40 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       );
     }
 
-    const authResult = await authenticateTakeoverRequest(request, env, nodeId);
+    const providedSecret = request.headers.get(RELAY_SECRET_HEADER)?.trim() ?? "";
+    const authHeader = request.headers.get("authorization")?.trim() ?? "";
+    const bearerToken = BEARER_HEADER_PATTERN.exec(authHeader)?.[1]?.trim() ?? "";
+    const supabase = resolveSupabaseConfig(env);
+
+    let authResult: RelayAdminAuthResult;
+    let usedJwtCache = false;
+    let jwtCacheKey: string | null = null;
+
+    // Allow read-only `challenges_list` polling to reuse the short-TTL operator JWT cache
+    // so multi-node 4s Portal polls avoid redundant Supabase round-trips; mutating verbs
+    // (`challenge_respond`, `challenge_cancel`) and `review_screenshot` stay strictly live-verified.
+    if (kind === "challenges_list" && providedSecret.length === 0 && bearerToken.length > 0 && supabase.ok) {
+      jwtCacheKey = `${nodeId}:${await sha256Hex(bearerToken)}`;
+      const cached = getCachedTakeoverJwt(jwtCacheKey, now());
+      if (cached) {
+        authResult = { ok: true, relayTier: cached.relayTier };
+        usedJwtCache = true;
+      } else {
+        authResult = await authenticateTakeoverWithSupabaseJwt(
+          supabase.origin,
+          supabase.serviceRoleKey,
+          nodeId,
+          bearerToken,
+          jwtCacheKey
+        );
+        if (authResult.ok) {
+          setCachedTakeoverJwt(jwtCacheKey, authResult.relayTier, now());
+          usedJwtCache = true;
+        }
+      }
+    } else {
+      authResult = await authenticateTakeoverRequest(request, env, nodeId);
+    }
     if (!authResult.ok) {
       return withTakeoverCors(request, authResult.response);
     }
@@ -1016,6 +1049,9 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
         body: JSON.stringify(forwardedBody),
       })
     );
+    if (usedJwtCache && jwtCacheKey && (doResponse.status === 401 || doResponse.status === 403)) {
+      takeoverJwtCache.delete(jwtCacheKey);
+    }
     return withTakeoverCors(request, doResponse);
   }
 
@@ -1338,7 +1374,12 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
       }
       bodyBytes = bodyResult.bytes;
     } else {
-      // Supabase JWT path: check positive 15s cache before buffering; only idle `frame` polls may use cache.
+      // Supabase JWT path: check positive 15s cache before buffering; high-frequency streaming
+      // actions (`frame`, `input`, `set_bandwidth`) may reuse the short-TTL cache, while
+      // session/privilege lifecycle actions (`start`, `stop`, `resume`, `autofill`, `set_mode`,
+      // `take_control`, `release_control`) always perform live Supabase verification.
+      const isCacheableStreamAction = (action: unknown): boolean =>
+        action === "frame" || action === "input" || action === "set_bandwidth";
       const tokenHash = await sha256Hex(bearerToken);
       jwtCacheKey = `${nodeId}:${tokenHash}`;
       const cached = getCachedTakeoverJwt(jwtCacheKey, now());
@@ -1349,11 +1390,11 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
           return withTakeoverCors(request, bodyResult.response);
         }
         bodyBytes = bodyResult.bytes;
-        if (bodyResult.action === "frame") {
+        if (isCacheableStreamAction(bodyResult.action)) {
           authResult = { ok: true, relayTier: cached.relayTier };
           usedJwtCache = true;
         } else {
-          // Mutating/non-frame action: perform live verification before forwarding to the Durable Object.
+          // Lifecycle/privilege action: perform live verification before forwarding to the Durable Object.
           authResult = await authenticateTakeoverWithSupabaseJwt(
             supabase.origin,
             supabase.serviceRoleKey,
@@ -1382,7 +1423,7 @@ export function createRelayWorker(deps?: RelayWorkerDeps): {
           return withTakeoverCors(request, bodyResult.response);
         }
         bodyBytes = bodyResult.bytes;
-        if (bodyResult.action === "frame") {
+        if (isCacheableStreamAction(bodyResult.action)) {
           setCachedTakeoverJwt(jwtCacheKey, authResult.relayTier, now());
           usedJwtCache = true;
         }

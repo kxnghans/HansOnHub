@@ -13,14 +13,15 @@ import {
   type IStateStore,
   type WriteApprovalRecord,
 } from "../contracts/index.ts";
-import { relayCompletion } from "../core/recovery.ts";
+import { mcpRequestSignal, relayCompletion } from "../core/recovery.ts";
 import { extractBearerToken, jsonResponse } from "./http.ts";
 import { createMcpServerForClient, type McpDiagnosticsContext, type McpToolsOptions } from "./mcp-tools.ts";
 
 const MCP_SESSION_HEADER = "mcp-session-id";
 const ALLOWED_MCP_METHODS = new Set(["POST", "GET", "DELETE"]);
 const MAX_ACTIVE_SESSIONS = 64;
-const SESSION_IDLE_TTL_MS = 30 * 60 * 1000;
+const MAX_IDLE_SESSIONS_PER_CLIENT = 4;
+const SESSION_IDLE_TTL_MS = 10 * 60 * 1000;
 const RELAY_CATALOG_WINDOW_MS = 20_000;
 const RELAY_CATALOG_PROTOCOLS = new Set(["2025-03-26", "2025-06-18", "2025-11-25"]);
 
@@ -71,6 +72,7 @@ export interface McpHandleRequestOptions {
 export interface McpHttpHandler {
   handleRequest(request: Request, options?: McpHandleRequestOptions): Promise<Response>;
   closeAll(): Promise<void>;
+  evictIdleSessions(now?: number): Promise<void>;
   activeSessionCount(): number;
 }
 
@@ -153,7 +155,7 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
    * Evict sessions idle longer than SESSION_IDLE_TTL_MS so disconnected clients that skip
    * `DELETE /mcp` cannot leak McpServer instances. Unauthenticated callers never reach this.
    */
-  const evictIdleSessions = async (now: number): Promise<void> => {
+  const evictIdleSessions = async (now: number = Date.now()): Promise<void> => {
     const toClose: BoundMcpSession[] = [];
     for (const [id, session] of sessions.entries()) {
       // Never evict a session that currently has an in-flight tool/request response pending.
@@ -165,6 +167,22 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
 
     if (toClose.length > 0) {
       await Promise.all(toClose.map((session) => closeSessionResources(session)));
+    }
+  };
+
+  /**
+   * Cap idle sessions per client so stateless HTTP callers (which initialize without sending
+   * `DELETE /mcp`) cannot accumulate dozens of idle McpServer closures in daemon RSS.
+   */
+  const evictExcessIdleForClient = (targetClientId: string): void => {
+    const clientIdle = Array.from(sessions.entries())
+      .filter(([, session]) => session.clientId === targetClientId && session.inFlightCount === 0)
+      .sort((a, b) => a[1].lastActivityAt - b[1].lastActivityAt);
+    while (clientIdle.length >= MAX_IDLE_SESSIONS_PER_CLIENT) {
+      const oldest = clientIdle.shift();
+      if (!oldest) break;
+      sessions.delete(oldest[0]);
+      void closeSessionResources(oldest[1]);
     }
   };
 
@@ -323,7 +341,9 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
             headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store" },
           });
         }
-        const response = await existing.transport.handleRequest(request);
+        const response = await mcpRequestSignal.run(request.signal, () =>
+          existing.transport.handleRequest(request)
+        );
         if (method === "DELETE") {
           cleanupSession(sessionId);
         }
@@ -389,6 +409,7 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
       sessionIdGenerator: () => crypto.randomUUID(),
       enableJsonResponse: true,
       onsessioninitialized: (newSessionId) => {
+        evictExcessIdleForClient(client.id);
         if (!evictOldestForCapacity()) {
           capacityRejected = true;
           return;
@@ -414,7 +435,9 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
     };
 
     await server.connect(transport);
-    const response = await transport.handleRequest(request);
+    const response = await mcpRequestSignal.run(request.signal, () =>
+      transport.handleRequest(request)
+    );
 
     if (capacityRejected) {
       await transport.close().catch(() => undefined);
@@ -467,6 +490,7 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
   return {
     handleRequest,
     closeAll,
+    evictIdleSessions,
     activeSessionCount: () => sessions.size,
   };
 }

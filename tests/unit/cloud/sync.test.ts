@@ -319,7 +319,7 @@ describe("SupabaseControlPlaneClient", () => {
     expect(approvalPost?.prefer).toBe("resolution=ignore-duplicates,return=minimal");
     expect(JSON.stringify(approvalPost?.body)).toContain('"action_type":"click"');
     expect(JSON.stringify(approvalPost?.body)).toContain(
-      `"target_summary":"${CLOUD_APPROVAL_ACTION_SUMMARIES.click}"`
+      `"target_summary":"${CLOUD_APPROVAL_ACTION_SUMMARIES.submit}"`
     );
     expect(JSON.stringify(approvalPost?.body)).not.toContain("target_hash");
     expect(JSON.stringify(approvalPost?.body)).not.toContain("private_local_hash");

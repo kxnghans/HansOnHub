@@ -4,8 +4,12 @@ import type {
   SessionHealthStatus,
 } from "../../contracts";
 import {
+  AUTH_PASSWORD_INPUT_SELECTOR,
+  AUTH_SUBDOMAIN_PATTERN,
+  AUTH_USERNAME_INPUT_SELECTOR,
   GENERIC_2FA_TEXT_SOURCE,
   OTP_INPUT_SELECTOR,
+  PUSH_CHALLENGE_PATH_SOURCE,
   PUSH_CHALLENGE_SELECTOR,
   PUSH_CHALLENGE_TEXT_SOURCE,
   QR_CHALLENGE_SELECTOR,
@@ -35,8 +39,15 @@ export function authAdvisory(reason: ReadPageAuthAdvisory["signal_reason"], stat
 
 export function isSignInRoute(url: string): boolean {
   const parsed = new URL(url);
-  return LOGIN_PATH_PATTERN.test(parsed.pathname) || parsed.hostname === "login.yahoo.com" ||
-    (parsed.hostname === "www.google.com" && /^\/photos\/about(?:\/|$)/.test(parsed.pathname));
+  if (/(?:^|\/)(?:login|log-in|signin|sign-in)[_-]?success(?:\/|$)/i.test(parsed.pathname)) {
+    return false;
+  }
+  const hashPath = parsed.hash.replace(/^#!?/, "").split("?")[0] ?? "";
+  return (
+    LOGIN_PATH_PATTERN.test(parsed.pathname) ||
+    (hashPath.length > 0 && LOGIN_PATH_PATTERN.test(hashPath)) ||
+    AUTH_SUBDOMAIN_PATTERN.test(parsed.hostname)
+  );
 }
 
 /** Advisory only: a real same-origin redirect from an account-only path to a logged-out landing page. */
@@ -108,7 +119,7 @@ export async function observePageAuth(
   try {
     const readSignals = () =>
       retryOnContextDestroyed(page, () =>
-      page.evaluate(({ otpSel, qrSel, pushSel, pushTextSource }: { otpSel: string; qrSel: string; pushSel: string; pushTextSource: string }) => {
+      page.evaluate(({ otpSel, qrSel, pushSel, pushTextSource, pushPathSource }: { otpSel: string; qrSel: string; pushSel: string; pushTextSource: string; pushPathSource: string }) => {
         const passwordInputs = Array.from(document.querySelectorAll('input[type="password"]'));
         const hasVisiblePassword = passwordInputs.some((el) => {
           const htmlEl = el as HTMLElement;
@@ -159,8 +170,7 @@ export async function observePageAuth(
         const hasFederatedLogin = !hasExplicitAuthSignal &&
           Array.from(document.querySelectorAll('button, [role="button"], a[href]')).some((el) => {
             const label = (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim();
-            return (/^(?:sign in|log in|continue) with (?:google|apple|microsoft|github|sso)$/i.test(label)
-              || (location.hostname === "gemini.google.com" && /^sign in$/i.test(label)))
+            return /^(?:sign in|log in|continue) with (?:google|apple|microsoft|github|sso)$/i.test(label)
               && isVisibleEl(el);
           });
 
@@ -205,14 +215,30 @@ export async function observePageAuth(
             ) && isVisibleEl(el)
           );
 
-        const hasVisibleOtp = Array.from(document.querySelectorAll(otpSel)).some(
+        const isChallengeSelectionPage =
+          /\/challenge\/(?:selection|challenge-selector)\b/i.test(location.pathname) ||
+          /\b(?:choose how (?:you want )?to sign in|choose a way to sign in|select a verification method|choose how to verify)\b/i.test(
+            trimmedText,
+          );
+        const hasExplicitOtpInput = Array.from(document.querySelectorAll(otpSel)).some(
           (el) => el instanceof HTMLInputElement && !el.disabled && !el.readOnly && isVisibleEl(el)
         );
+        const hasContextualOtpWall =
+          !hasVisiblePassword &&
+          !hasExplicitAuthSignal &&
+          (/\b(?:enter|type)\s+(?:the\s+)?(?:\d+-digit\s+)?(?:verification|security|one-time|2fa|two-factor|login)\s+code\b/i.test(
+            trimmedText,
+          ) ||
+            /\/(?:two-factor|2fa|mfa|otp)\b/i.test(location.pathname)) &&
+          Array.from(
+            document.querySelectorAll('input[type="text"],input[type="tel"],input[type="number"],input:not([type])'),
+          ).some((el) => el instanceof HTMLInputElement && !el.disabled && !el.readOnly && isVisibleEl(el));
+        const hasVisibleOtp = hasExplicitOtpInput || hasContextualOtpWall;
         const hasVisibleQr = Array.from(document.querySelectorAll(qrSel)).some(isVisibleEl);
         const hasVisiblePush =
           Array.from(document.querySelectorAll(pushSel)).some(isVisibleEl) ||
-          /\/challenge\/dp\b/i.test(location.pathname) ||
-          new RegExp(pushTextSource, "i").test(trimmedText);
+          new RegExp(pushPathSource, "i").test(location.pathname) ||
+          (!isChallengeSelectionPage && new RegExp(pushTextSource, "i").test(trimmedText));
 
         // Detect Cloudflare Turnstile / hCaptcha / reCAPTCHA anti-bot walls so they are NEVER
         // misclassified as authenticated + ready (including 403/200 JS challenge interstitials).
@@ -220,7 +246,12 @@ export async function observePageAuth(
           document.querySelectorAll(
             'iframe[src*="captcha" i],iframe[src*="turnstile" i],iframe[src*="challenges.cloudflare.com" i],iframe[src*="hcaptcha" i],iframe[src*="recaptcha" i],iframe[title*="hcaptcha" i],iframe[title*="recaptcha" i],[data-sitekey],#captchaimg,#challenge-running,#cf-challenge-running,.cf-turnstile,.h-captcha,.g-recaptcha',
           ),
-        ).some(isVisibleEl);
+        ).some((el) => {
+          if (!isVisibleEl(el)) return false;
+          const rect =
+            typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+          return !rect || (rect.width >= 24 && rect.height >= 24);
+        });
         const hasAntiBotInterstitialText =
           !hasExplicitAuthSignal &&
           (/\b(?:performing security verification|your browser does not support the security verification|checking if the site connection is secure|verify you are human|about hcaptcha|this browser or app may not be secure)\b/i.test(
@@ -252,16 +283,45 @@ export async function observePageAuth(
               .trim();
             return /^(?:sign in|log in|sign in with email|log in with email)$/i.test(label);
           });
+        const hasContinueSubmitCta =
+          !hasExplicitAuthSignal &&
+          Array.from(document.querySelectorAll('button, input[type="submit"], [role="button"]')).some((el) => {
+            if (!isVisibleEl(el)) return false;
+            const label = (
+              el instanceof HTMLInputElement
+                ? el.value
+                : el.getAttribute("aria-label") || el.textContent || ""
+            )
+              .replace(/\s+/g, " ")
+              .trim();
+            return /^(?:continue|next)$/i.test(label);
+          });
+        const hasSignInHeading =
+          !hasExplicitAuthSignal &&
+          Array.from(document.querySelectorAll('h1, h2, h3, [role="heading"]')).some((el) => {
+            if (!isVisibleEl(el)) return false;
+            const text = (el.textContent || "").replace(/\s+/g, " ").trim();
+            return /^(?:log\s*in|sign\s*in)(?:\s+(?:to|with)\b.*)?$/i.test(text);
+          });
         const hasDedicatedSignInForm =
           !hasExplicitAuthSignal &&
           hasVisiblePassword &&
           trimmedText.length < 2500 &&
           (hasFederatedLogin || (hasVisibleIdentifierInput && hasSignInSubmitCta));
+        const hasTwoStepSignInForm =
+          !hasExplicitAuthSignal &&
+          !hasVisiblePassword &&
+          hasVisibleIdentifierInput &&
+          trimmedText.length < 2500 &&
+          (hasSignInSubmitCta || (hasSignInHeading && (hasContinueSubmitCta || hasFederatedLogin)));
 
         const hasUsableLoginInput = hasVisiblePassword || hasVisibleIdentifierInput || hasFederatedLogin;
 
         return {
           hasErrorPanel,
+          hasExplicitAuthSignal,
+          hasVisibleAntiBotWidget,
+          hasAntiBotInterstitialText,
           hasVisiblePassword,
           hasVisibleIdentifierInput,
           hasVisibleLoginForm: loginForms.some(isVisibleEl),
@@ -269,12 +329,13 @@ export async function observePageAuth(
             passwordInputs.some((input) => form.contains(input) && isVisibleEl(input))
           ),
           hasDedicatedSignInForm,
+          hasTwoStepSignInForm,
           hasVisibleChallenge:
             hasVisibleOtp ||
             (hasVisibleQr && !hasUsableLoginInput) ||
             hasVisiblePush ||
             hasAntiBotInterstitialText ||
-            (hasVisibleAntiBotWidget && !hasUsableLoginInput),
+            (hasVisibleAntiBotWidget && !hasUsableLoginInput && !hasExplicitAuthSignal),
           hasFederatedLogin,
           hasHeaderLoginCta,
           trimmedText: trimmedText.slice(0, 120),
@@ -286,6 +347,7 @@ export async function observePageAuth(
         qrSel: QR_CHALLENGE_SELECTOR,
         pushSel: PUSH_CHALLENGE_SELECTOR,
         pushTextSource: PUSH_CHALLENGE_TEXT_SOURCE,
+        pushPathSource: PUSH_CHALLENGE_PATH_SOURCE,
       })
     );
     let signals = await readSignals();
@@ -295,21 +357,42 @@ export async function observePageAuth(
       const signInRoute = isSignInRoute(page.url());
       // Detect anti-bot / OTP / QR / push challenges even when the response returned HTTP 403
       // (e.g. Cloudflare Turnstile interstitial / "Just a moment..." / "Browser not supported" / hCaptcha).
-      // Ignore passive background Turnstile frames when a real login form is already rendered and usable.
+      // Ignore passive background Turnstile/reCAPTCHA frames when a real login form is already rendered
+      // OR when the page is an already-authenticated app dashboard with rich content (e.g. Stripe Dashboard).
       const hasUsableLoginForm =
         signals.hasVisiblePassword || signals.hasVisibleIdentifierInput || signals.hasFederatedLogin;
+      const looksLikeChallengeInterstitial =
+        !signals.hasExplicitAuthSignal &&
+        (signals.hasVisibleAntiBotWidget ||
+          signals.hasAntiBotInterstitialText ||
+          signInRoute ||
+          (lastHttpStatus !== null && lastHttpStatus >= 400) ||
+          signals.bodyTextLength < 500);
       const hasBlockingTurnstile =
-        (hasTurnstileFrame || hasPassiveRecaptchaFrame) && !hasUsableLoginForm;
-      if (signals.hasVisibleChallenge || hasExplicitCaptchaFrame || hasBlockingTurnstile) {
+        (hasTurnstileFrame || hasPassiveRecaptchaFrame) &&
+        !hasUsableLoginForm &&
+        looksLikeChallengeInterstitial;
+      // Only treat cross-origin hCaptcha/Arkose frames as blocking when the page looks like
+      // a challenge/interstitial or sign-in route — not when an authenticated SPA dashboard
+      // (e.g. Stripe Dashboard) mounts a hidden background fraud-telemetry iframe.
+      const hasBlockingExplicitCaptcha = hasExplicitCaptchaFrame && looksLikeChallengeInterstitial;
+      if (signals.hasVisibleChallenge || hasBlockingExplicitCaptcha || hasBlockingTurnstile) {
         return authAdvisory("auth_challenge_detected", "needs_reauth");
       }
-      if (lastHttpStatus === 403) return authAdvisory("http_forbidden");
+      // Check visible login forms BEFORE HTTP 403 so SPA login pages whose background authz XHRs
+      // return 403 (e.g. dash.cloudflare.com/login) still surface sign-in cues and vaultHint.
       if (
-        signals.hasVisiblePassword &&
-        (signals.hasLoginPassword || signals.hasDedicatedSignInForm || signInRoute || lastHttpStatus === 401)
+        (signals.hasVisiblePassword &&
+          (signals.hasLoginPassword ||
+            signals.hasDedicatedSignInForm ||
+            signInRoute ||
+            lastHttpStatus === 401 ||
+            lastHttpStatus === 403)) ||
+        signals.hasTwoStepSignInForm
       ) {
         return authAdvisory("visible_login_form", "needs_reauth");
       }
+      if (lastHttpStatus === 403) return authAdvisory("http_forbidden");
       if (lastHttpStatus === 401) return authAdvisory("http_auth_status", "needs_reauth");
       if (signals.hasErrorPanel) return { status: "unknown" };
       if (signInRoute) return authAdvisory("sign_in_route", "needs_reauth");
@@ -343,6 +426,8 @@ export async function observePageAuth(
             qrSel,
             pushSel,
             pushTextSource,
+            userSel,
+            passSel,
           }: {
             otpSel: string;
             splitOtpSel: string;
@@ -350,6 +435,8 @@ export async function observePageAuth(
             qrSel: string;
             pushSel: string;
             pushTextSource: string;
+            userSel: string;
+            passSel: string;
           }) => {
             const isVisibleEl = (el: Element): boolean => {
               const htmlEl = el as HTMLElement;
@@ -361,12 +448,10 @@ export async function observePageAuth(
               );
             };
             const hasVisiblePassword = Array.from(
-              document.querySelectorAll('#password_text_field,input[type="password"]'),
+              document.querySelectorAll(passSel),
             ).some(isVisibleEl);
             const hasVisibleUsername = Array.from(
-              document.querySelectorAll(
-                '#account_name_text_field,input[name="accountName" i],input[autocomplete~="username" i],input[type="email"]',
-              ),
+              document.querySelectorAll(userSel),
             ).some(isVisibleEl);
             const trimmedText = (document.body?.innerText ?? "").slice(0, 4000);
             const hasVisibleOtp = Array.from(document.querySelectorAll(`${otpSel},${splitOtpSel}`)).some(
@@ -391,6 +476,8 @@ export async function observePageAuth(
             qrSel: QR_CHALLENGE_SELECTOR,
             pushSel: PUSH_CHALLENGE_SELECTOR,
             pushTextSource: PUSH_CHALLENGE_TEXT_SOURCE,
+            userSel: AUTH_USERNAME_INPUT_SELECTOR,
+            passSel: AUTH_PASSWORD_INPUT_SELECTOR,
           },
         )
         .catch(() => null);
@@ -489,7 +576,11 @@ export async function extractFallbackLandmarks(page: Page): Promise<string> {
 
       const secrets = Array.from(document.querySelectorAll('[data-hansonhub-secret-field="1"]'))
         .map((el) =>
-          el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value : ""
+          el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
+            ? el.value
+            : el instanceof HTMLElement && el.isContentEditable
+              ? (el.innerText || el.textContent || "").trim()
+              : ""
         )
         .filter((v) => v.length >= 3);
       const redact = (raw: string): string => {

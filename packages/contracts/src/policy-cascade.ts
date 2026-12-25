@@ -8,7 +8,7 @@ import type { ActionCategory, PermissionTier } from "./types";
  *
  * Hierarchy (broadest -> most specific):
  * 1. global_org  (baseline default + locked hard Block rules)
- * 2. node        (machine-level rules, e.g. kobby-pc vs cloud-vps)
+ * 2. node        (machine-level rules, e.g. workstation-pc vs cloud-vps)
  * 3. profile     (browser profile rules, e.g. Personal vs MediaGen)
  * 4. origin      (canonical scheme://host[:port] rules)
  * 5. action      (fine-grained read / click / fill / submit / upload / download rules)

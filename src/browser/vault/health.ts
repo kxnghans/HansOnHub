@@ -12,6 +12,7 @@ import {
   hasScopedInfisicalBinding,
   VAULT_PRESETS,
   type CredentialProvider,
+  type RuntimeCredentialProvider,
   type VaultPresetId,
 } from "./schemas-and-presets";
 import { resolveInfisicalApiToken } from "./readers";
@@ -128,7 +129,7 @@ export function inspectVaultHealth(home: string): DetectedVaultSummary[] {
 
 type VaultProbeResult = NonNullable<DetectedVaultSummary["verification"]>;
 type VaultCliProbe = (
-  source: Extract<CredentialProvider, { kind: "cli" }>, args: readonly string[],
+  source: Extract<RuntimeCredentialProvider, { kind: "cli" }>, args: readonly string[],
 ) => Promise<string>;
 
 const customVaultHealthSchema = z.object({
@@ -234,7 +235,14 @@ export async function verifyVaultHealth(
     if (source.kind !== "cli") return { ...summary, verification };
     const isBitwarden = detectPresetForSource(source) === "bitwarden" && summary.id === "bitwarden";
     const isInfisicalCli = detectPresetForSource(source) === "infisical" && summary.id === "infisical";
-    const args = isBitwarden ? ["status"] : isInfisicalCli ? ["profile", "list", "--silent"] : source.healthArgs;
+    const isOnePassword = detectPresetForSource(source) === "1password" && summary.id === "1password";
+    const args = isBitwarden
+      ? ["status"]
+      : isInfisicalCli
+        ? ["profile", "list", "--silent"]
+        : isOnePassword
+          ? ["whoami", "--format=json"]
+          : source.healthArgs;
     if (!args?.length || remaining === 0) return { ...summary, verification };
     remaining -= 1;
     try {
@@ -242,8 +250,19 @@ export async function verifyVaultHealth(
       else if (isInfisicalCli) {
         // Parse only active/expired session status; never surface emails, orgs, or domains.
         verification = parseInfisicalProfileListStatus(await run(source, args));
+      } else if (isOnePassword) {
+        // `op whoami --format=json` succeeds only when authenticated/unlocked; discard all account details.
+        const parsedOp: unknown = JSON.parse(await run(source, args));
+        if (parsedOp && typeof parsedOp === "object" && !Array.isArray(parsedOp)) {
+          verification = "verified";
+        } else {
+          verification = "disconnected";
+        }
       } else {
-        const json: unknown = JSON.parse(await run(source, args));
+        const probeSource: Extract<RuntimeCredentialProvider, { kind: "cli" }> = isBitwarden
+          ? { ...source, _homeDir: home }
+          : source;
+        const json: unknown = JSON.parse(await run(probeSource, args));
         if (isBitwarden) {
           // Return only the state, never server URL, email, user ID or raw output.
           const state = z.object({ status: z.enum(["unlocked", "locked", "unauthenticated"]) }).safeParse(json);
@@ -254,7 +273,11 @@ export async function verifyVaultHealth(
           if (state.success) verification = state.data.status;
         }
       }
-    } catch { verification = "disconnected"; }
+    } catch { verification = isOnePassword ? "locked" : "disconnected"; }
+    if ((isBitwarden || isOnePassword) && verification === "verified") {
+      const { setupHint: _ignoredHint, ...rest } = summary;
+      return { ...rest, state: "ready" as const, verification };
+    }
     return {
       ...summary,
       verification,
@@ -262,11 +285,13 @@ export async function verifyVaultHealth(
         state: verification === "locked" ? "locked" : "needs_setup",
         setupHint: isBitwarden
           ? "Reconnect or unlock Bitwarden on this device."
-          : isInfisicalCli
-            ? verification === "locked"
-              ? "Run infisical login on this device to refresh your session."
-              : "Run infisical login on this device."
-            : "Check the registered vault provider on this device.",
+          : isOnePassword
+            ? "Sign in to 1Password CLI (op signin) or enable desktop app integration on this device."
+            : isInfisicalCli
+              ? verification === "locked"
+                ? "Run infisical login on this device to refresh your session."
+                : "Run infisical login on this device."
+              : "Check the registered vault provider on this device.",
       } : {}),
     };
   }));

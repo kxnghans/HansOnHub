@@ -28,10 +28,10 @@ export const VaultSetupBindingSchema = z.object({
   key: z.string().min(1).max(128),
 }).strict();
 
-// Remote setup targets the default HTTPS Infisical service. Custom endpoints
-// remain a local-console operation, including configurations of private hosts.
+// Remote setup targets official HTTPS Infisical Cloud regions (US / EU). Custom self-hosted
+// endpoints remain a local-console/CLI operation so private hosts cannot be probed remotely.
 const cloudInfisical = z.object({
-  apiUrl: z.literal("https://app.infisical.com").optional(),
+  apiUrl: z.enum(["https://app.infisical.com", "https://eu.infisical.com"]).optional(),
   projectId: z.uuid(),
   environment: z.string().regex(/^[a-z0-9-]+$/).max(64),
   folder: z.string().startsWith("/").max(128).optional(),

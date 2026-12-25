@@ -29,6 +29,18 @@ function portalHtmlPlugin(isCloud: boolean): Plugin {
   };
 }
 
+function normalizeHtmlEolPlugin(): Plugin {
+  return {
+    name: "hansonhub-normalize-html-eol",
+    transformIndexHtml: {
+      order: "post",
+      handler(html) {
+        return html.replace(/\r\n/g, "\n");
+      },
+    },
+  };
+}
+
 export default defineConfig(({ mode }) => {
   const isCloud = mode === "cloud";
   const outDir = isCloud
@@ -40,7 +52,7 @@ export default defineConfig(({ mode }) => {
     define: {
       __HANSONHUB_VERSION__: JSON.stringify(ROOT_VERSION),
     },
-    plugins: [tailwindcss(), portalHtmlPlugin(isCloud)],
+    plugins: [tailwindcss(), portalHtmlPlugin(isCloud), normalizeHtmlEolPlugin()],
     esbuild: {
       jsx: "automatic",
     },

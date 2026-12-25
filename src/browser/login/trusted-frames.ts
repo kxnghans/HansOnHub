@@ -17,6 +17,23 @@ export const TRY_ANOTHER_WAY_BUTTON_TEXT_SOURCE =
 export const OTP_INPUT_SELECTOR =
   'input[autocomplete~="one-time-code" i],input[name*="otp" i],input[name*="totp" i],input[inputmode="numeric"][maxlength="6"],input[inputmode="numeric"][maxlength="8"],input[name*="code" i][maxlength="6"],input[aria-label*="verification code" i],input[aria-label*="security code" i],input.form-security-code-input,input[aria-label*="Digit" i]';
 
+/** Centralized declarative username/identifier input selector shared across auth inspection and blind sign-in. */
+export const AUTH_USERNAME_INPUT_SELECTOR =
+  '#account_name_text_field,input[name="accountName" i],input[autocomplete~="username" i],input[type="email"],input[name*="email" i],input[name*="user" i]';
+
+/** Centralized declarative password input selector shared across auth inspection and blind sign-in. */
+export const AUTH_PASSWORD_INPUT_SELECTOR =
+  '#password_text_field,input[type="password"],input[autocomplete="current-password" i]';
+
+/** Centralized selector for numeric push-challenge prompt elements (used for redaction and detection). */
+export const PUSH_NUMBER_ELEMENT_SELECTOR = "samp,[data-challengetype] span,strong";
+
+/** Centralized pathname pattern matching IdP device-prompt push challenge pages. */
+export const PUSH_CHALLENGE_PATH_SOURCE = "\\/challenge\\/dp\\b";
+
+/** General subdomain pattern for dedicated sign-in/auth portals across providers (Principle #8). */
+export const AUTH_SUBDOMAIN_PATTERN = /^(?:login|signin|sign-in|auth|sso|accounts|idmsa)\./i;
+
 export interface TrustedAuthFrameRule {
   /** Stable identifier for the first-party authentication suite (e.g. "apple"). */
   id: string;
@@ -112,13 +129,19 @@ export interface ResolvedTrustedAuthFrame {
 
 /**
  * Resolve a live, attached child frame matching an explicitly allowlisted first-party auth
- * relationship for `parentOrigin`. Never returns untrusted/ad/arbitrary cross-origin frames.
+ * relationship for `parentOrigin`. When `requiredChildOrigin` is provided, only a child frame
+ * matching that exact canonical HTTPS origin is returned. Never returns untrusted/ad/arbitrary frames.
  */
 export function resolveTrustedAuthFrameWithOrigin(
   page: Page,
   parentOrigin: string,
+  requiredChildOrigin?: string,
 ): ResolvedTrustedAuthFrame | null {
   if (!hasTrustedAuthFrameRule(parentOrigin)) return null;
+  const canonicalRequired = requiredChildOrigin
+    ? canonicalHttpsDefaultPortOrigin(requiredChildOrigin)
+    : null;
+  if (requiredChildOrigin && !canonicalRequired) return null;
   if (typeof page.frames !== "function") return null;
   const frames = page.frames();
   const mainFrame = typeof page.mainFrame === "function" ? page.mainFrame() : frames[0];
@@ -128,6 +151,7 @@ export function resolveTrustedAuthFrameWithOrigin(
     const frameUrl = typeof frame.url === "function" ? frame.url() : "";
     const frameOrigin = canonicalHttpsDefaultPortOrigin(frameUrl);
     if (!frameOrigin) continue;
+    if (canonicalRequired && frameOrigin !== canonicalRequired) continue;
     if (isTrustedAuthFrameOrigin(parentOrigin, frameOrigin)) {
       return { frame, origin: frameOrigin };
     }
@@ -144,17 +168,18 @@ export async function waitForTrustedAuthFrame(
   page: Page,
   parentOrigin: string,
   timeoutMs = 4000,
+  requiredChildOrigin?: string,
 ): Promise<ResolvedTrustedAuthFrame | null> {
-  const immediate = resolveTrustedAuthFrameWithOrigin(page, parentOrigin);
+  const immediate = resolveTrustedAuthFrameWithOrigin(page, parentOrigin, requiredChildOrigin);
   if (immediate || !hasTrustedAuthFrameRule(parentOrigin)) return immediate;
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 150));
     if (typeof page.isClosed === "function" && page.isClosed()) return null;
-    const found = resolveTrustedAuthFrameWithOrigin(page, parentOrigin);
+    const found = resolveTrustedAuthFrameWithOrigin(page, parentOrigin, requiredChildOrigin);
     if (found) return found;
   }
-  return resolveTrustedAuthFrameWithOrigin(page, parentOrigin);
+  return resolveTrustedAuthFrameWithOrigin(page, parentOrigin, requiredChildOrigin);
 }
 
 export type AuthEvalTarget = Page | Frame;
