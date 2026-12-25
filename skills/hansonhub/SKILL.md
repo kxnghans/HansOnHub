@@ -49,7 +49,7 @@ Operate authenticated websites through the operator's running browser profiles u
 
 ### 4. Sign-In, Google & Local Vaults
 
-1. **Exact origin first:** On `needs_reauth`, call `list_vault_accounts(profileId, origin)`. Check `summary` (`boundLoginCount` vs `folderKeyCount`) — only `kind: "login"` handles are sign-in bindings; `vault_folder` keys are shared secrets (requiring 1-tap destination confirmation via `insert_secret`).
+1. **Origin & same-site discovery first:** On `needs_reauth`, call `list_vault_accounts(profileId, origin)` (Bitwarden discovers matching exact-origin, safe same-site base-domain, and trusted first-party auth-frame logins on demand). Pass optional `tabId` on `sign_in`, `insert_secret`, and `fill_payment_method` when operating across multiple parallel tabs. Check `summary` (`boundLoginCount` vs `folderKeyCount`) — only `kind: "login"` handles are sign-in bindings; `vault_folder` keys are shared secrets (requiring 1-tap destination confirmation via `insert_secret`).
 2. **Federated & Google login:** Click `"Continue with Google"` (or other SSO button) via `interact` first so the tab lands on the IdP origin (`https://accounts.google.com`). Because Google and Apple frequently reject headless browsers (`headless_rejected`), switch to visible mode with `restart_profile(profileId, mode: "headed")` when you are the sole holder and Hub Controls allow it, then call `list_vault_accounts` and `sign_in` on the IdP origin.
 3. **1-try breaker & structured blockers:** Never loop failed vault fills. Handle returned statuses directly:
    - `consent_required`: ask operator to approve `challenge_id` in Portal Notifications, then retry once with `challenge_id`.

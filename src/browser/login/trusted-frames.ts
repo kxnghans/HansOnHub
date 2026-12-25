@@ -129,13 +129,19 @@ export interface ResolvedTrustedAuthFrame {
 
 /**
  * Resolve a live, attached child frame matching an explicitly allowlisted first-party auth
- * relationship for `parentOrigin`. Never returns untrusted/ad/arbitrary cross-origin frames.
+ * relationship for `parentOrigin`. When `requiredChildOrigin` is provided, only a child frame
+ * matching that exact canonical HTTPS origin is returned. Never returns untrusted/ad/arbitrary frames.
  */
 export function resolveTrustedAuthFrameWithOrigin(
   page: Page,
   parentOrigin: string,
+  requiredChildOrigin?: string,
 ): ResolvedTrustedAuthFrame | null {
   if (!hasTrustedAuthFrameRule(parentOrigin)) return null;
+  const canonicalRequired = requiredChildOrigin
+    ? canonicalHttpsDefaultPortOrigin(requiredChildOrigin)
+    : null;
+  if (requiredChildOrigin && !canonicalRequired) return null;
   if (typeof page.frames !== "function") return null;
   const frames = page.frames();
   const mainFrame = typeof page.mainFrame === "function" ? page.mainFrame() : frames[0];
@@ -145,6 +151,7 @@ export function resolveTrustedAuthFrameWithOrigin(
     const frameUrl = typeof frame.url === "function" ? frame.url() : "";
     const frameOrigin = canonicalHttpsDefaultPortOrigin(frameUrl);
     if (!frameOrigin) continue;
+    if (canonicalRequired && frameOrigin !== canonicalRequired) continue;
     if (isTrustedAuthFrameOrigin(parentOrigin, frameOrigin)) {
       return { frame, origin: frameOrigin };
     }
@@ -161,17 +168,18 @@ export async function waitForTrustedAuthFrame(
   page: Page,
   parentOrigin: string,
   timeoutMs = 4000,
+  requiredChildOrigin?: string,
 ): Promise<ResolvedTrustedAuthFrame | null> {
-  const immediate = resolveTrustedAuthFrameWithOrigin(page, parentOrigin);
+  const immediate = resolveTrustedAuthFrameWithOrigin(page, parentOrigin, requiredChildOrigin);
   if (immediate || !hasTrustedAuthFrameRule(parentOrigin)) return immediate;
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 150));
     if (typeof page.isClosed === "function" && page.isClosed()) return null;
-    const found = resolveTrustedAuthFrameWithOrigin(page, parentOrigin);
+    const found = resolveTrustedAuthFrameWithOrigin(page, parentOrigin, requiredChildOrigin);
     if (found) return found;
   }
-  return resolveTrustedAuthFrameWithOrigin(page, parentOrigin);
+  return resolveTrustedAuthFrameWithOrigin(page, parentOrigin, requiredChildOrigin);
 }
 
 export type AuthEvalTarget = Page | Frame;

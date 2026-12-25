@@ -240,7 +240,7 @@ async function detectAuthWallOnTarget(
 
       const bodyText = (document.body?.innerText ?? "").slice(0, 4000);
       const cfChallengeText =
-        /\b(?:performing security verification|your browser does not support the security verification|checking if the site connection is secure|verify you are human)\b/i.test(
+        /\b(?:performing security verification|your browser does not support the security verification|checking if the site connection is secure|verify you are human|(?:complete|pass|solve)\s+(?:the\s+)?(?:turnstile|captcha|human)\s+(?:verification|challenge))\b/i.test(
           bodyText,
         ) ||
         (/just a moment/i.test(document.title) &&
@@ -632,10 +632,38 @@ async function detectAuthWallOnTarget(
 export async function detectAuthWallHeuristics(
   page: Page,
   expectedOrigin: string,
+  options?: { requiredChildOrigin?: string },
 ): Promise<DetectedAuthWall> {
   const top = await detectAuthWallOnTarget(page, expectedOrigin);
+  if (!top.originMatches) return top;
+  if (options?.requiredChildOrigin) {
+    const authFrame = resolveTrustedAuthFrameWithOrigin(page, expectedOrigin, options.requiredChildOrigin);
+    if (!authFrame) {
+      return {
+        originMatches: true,
+        blocker: null,
+        qrRawPayload: null,
+        hasUsername: false,
+        hasPassword: false,
+        hasOtp: false,
+        hasNextOrSubmit: false,
+      };
+    }
+    const frameWall = await detectAuthWallOnTarget(authFrame.frame, authFrame.origin).catch(() => null);
+    if (!frameWall || !frameWall.originMatches) {
+      return {
+        originMatches: true,
+        blocker: null,
+        qrRawPayload: null,
+        hasUsername: false,
+        hasPassword: false,
+        hasOtp: false,
+        hasNextOrSubmit: false,
+      };
+    }
+    return frameWall;
+  }
   if (
-    !top.originMatches ||
     top.blocker ||
     top.hasUsername ||
     top.hasPassword ||

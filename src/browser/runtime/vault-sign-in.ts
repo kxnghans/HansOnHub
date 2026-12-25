@@ -14,6 +14,7 @@ import {
 import {
   detectAuthWallHeuristics,
   executeHeuristicSignIn,
+  isTrustedAuthFrameOrigin,
   type SignInChallengeRegistry,
   type SignInCircuitBreaker,
 } from "../local-login";
@@ -36,9 +37,9 @@ export interface RuntimeVaultSignInHost {
   tabs: ClientTabManager;
   buildTakeoverUrl(profileId: string, dashboardBaseUrl?: string): string;
   clearPassiveAndResetBreakers(profileId: string, origin: string, page: Page): void;
-  enqueueClientOp<T>(profileId: string, clientId: string, operation: () => Promise<T>, options?: { allowPausedHeadedRecovery?: boolean }): Promise<T>;
+  enqueueClientOp<T>(profileId: string, clientId: string, operation: () => Promise<T>, options?: { allowPausedHeadedRecovery?: boolean; tabId?: string }): Promise<T>;
   rememberTakeoverTarget(tab: OwnedClientTab, page?: Page): string | undefined;
-  requireExistingClientTab(clientId: string, profileId: string): Promise<OwnedClientTab>;
+  requireExistingClientTab(clientId: string, profileId: string, tabId?: string): Promise<OwnedClientTab>;
   surfacePageAuthChallenge(clientId: string, profileId: string, page: Page, origin: string): Promise<{
     id: string;
     kind: "otp" | "phone_push" | "qr_link" | "qr_opaque";
@@ -76,7 +77,52 @@ export function resolveExactOriginPage(tab: OwnedClientTab, expectedOrigin: stri
       return popup;
     }
   }
+  // Allowlisted first-party embedded auth iframe (e.g. idmsa.apple.com inside appstoreconnect.apple.com).
+  if (!tab.page.isClosed()) {
+    const parentOrigin = safeOrigin(tab.page.url());
+    if (parentOrigin && isTrustedAuthFrameOrigin(parentOrigin, expectedOrigin)) {
+      return tab.page;
+    }
+  }
   return tab.page;
+}
+
+/**
+ * Determine whether `tab` already hosts `targetOrigin` (exact top-level page, owned allowed popup,
+ * or verified first-party parent embedding `targetOrigin`).
+ */
+export function tabMatchesOrigin(tab: OwnedClientTab, targetOrigin: string): boolean {
+  const page = resolveExactOriginPage(tab, targetOrigin);
+  if (page.isClosed()) return false;
+  try {
+    const pageOrigin = parseCanonicalOrigin(page.url());
+    return pageOrigin === targetOrigin || isTrustedAuthFrameOrigin(pageOrigin, targetOrigin);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolve the target owned tab when `explicitTabId` is omitted: prefer the client's active tab
+ * when it matches `candidateOrigins`; otherwise, if exactly one other caller-owned tab matches,
+ * target that tab cleanly so parallel multi-tab workflows never hit the wrong focused tab.
+ */
+export function selectOwnedTabForOrigin(
+  tabs: ClientTabManager,
+  profileId: string,
+  clientId: string,
+  candidateOrigins: readonly string[],
+): OwnedClientTab | null {
+  const active = tabs.getExistingTab(profileId, clientId);
+  if (active && candidateOrigins.some((orig) => tabMatchesOrigin(active, orig))) {
+    return active;
+  }
+  const owned = typeof tabs.ownedTabs === "function" ? tabs.ownedTabs(profileId, clientId) : [];
+  const matches = owned.filter((tab) => candidateOrigins.some((orig) => tabMatchesOrigin(tab, orig)));
+  if (matches.length === 1) {
+    return matches[0]!;
+  }
+  return active;
 }
 
 export async function runtimeSignInWithVault(
@@ -85,10 +131,11 @@ export async function runtimeSignInWithVault(
     clientId: string,
     profileId: string,
     originInput: string,
-    options?: { accountHandle?: string; challengeId?: string; dashboardBaseUrl?: string }
+    options?: { tabId?: string; accountHandle?: string; challengeId?: string; dashboardBaseUrl?: string }
   ): Promise<AgentAuthBlockerPayload> {
     const safeId = assertSafeProfileId(profileId);
     const origin = parseCanonicalOrigin(originInput);
+    const explicitTabId = options?.tabId?.trim() || undefined;
     const takeoverUrl = host.buildTakeoverUrl(safeId, options?.dashboardBaseUrl);
 
     return host.enqueueClientOp(safeId, clientId, async () => {
@@ -119,9 +166,16 @@ export async function runtimeSignInWithVault(
         };
       }
 
-      // Early exits still refer to the caller's existing sign-in tab (or its exact-origin OAuth popup).
-      // Never create a new tab or attach a handoff for an unrelated origin.
-      const earlyTab = host.tabs.getExistingTab(safeId, clientId);
+      // If caller passed an explicit tabId, validate ownership fail-closed up front.
+      const explicitlySelectedTab = explicitTabId
+        ? await host.requireExistingClientTab(clientId, safeId, explicitTabId)
+        : undefined;
+
+      // Early exits still refer to the caller's target tab (explicit tabId, active tab, or unique
+      // caller-owned tab matching `origin`). Never create a new tab or attach a handoff for an unrelated origin.
+      const earlyTab =
+        explicitlySelectedTab ??
+        selectOwnedTabForOrigin(host.tabs, safeId, clientId, [origin]);
       const earlyPage = earlyTab ? resolveExactOriginPage(earlyTab, origin) : undefined;
       const currentUrl = earlyPage?.url();
       const activeAtRequest = earlyTab && earlyPage && currentUrl && host.policy.normalizeOrigin(currentUrl) === origin
@@ -134,9 +188,24 @@ export async function runtimeSignInWithVault(
         if (!candidatePage || candidatePage.isClosed()) return {};
         if (destination === origin && (!activeAtRequest || candidatePage.url() !== currentUrl)) return {};
         const candidateOrigin = host.policy.normalizeOrigin(candidatePage.url());
-        if (destination !== origin && candidateOrigin !== destination && candidateOrigin !== origin) return {};
+        if (
+          destination !== origin &&
+          candidateOrigin !== destination &&
+          candidateOrigin !== origin &&
+          !(candidateOrigin && isTrustedAuthFrameOrigin(candidateOrigin, destination))
+        ) {
+          return {};
+        }
         const handoff = host.rememberTakeoverTarget(earlyTab, candidatePage);
         return handoff ? { takeoverHandoffId: handoff } : {};
+      };
+      const requireSignInTab = async (destOrigins: readonly string[]): Promise<OwnedClientTab> => {
+        if (explicitlySelectedTab) return explicitlySelectedTab;
+        const autoSelected = selectOwnedTabForOrigin(host.tabs, safeId, clientId, destOrigins);
+        if (autoSelected) {
+          return host.requireExistingClientTab(clientId, safeId, autoSelected.tabId);
+        }
+        return host.requireExistingClientTab(clientId, safeId);
       };
       const observeChoices = async () => {
         if (!activeAtRequest || activeAtRequest.page.url() !== currentUrl) return {};
@@ -301,7 +370,7 @@ export async function runtimeSignInWithVault(
           }
         }
         // Wait for any active operator input BEFORE consuming the one-shot multi-account challenge.
-        const tab = await host.requireExistingClientTab(clientId, safeId);
+        const tab = await requireSignInTab([resolvedFanOut[0]!.origin, origin]);
         const fanOutInitialPage = resolveExactOriginPage(tab, resolvedFanOut[0]!.origin);
         await host.yieldForHumanActivity?.(tab, fanOutInitialPage);
         const consumedFanOut = host.authChallenges.consume(suppliedChallengeId, {
@@ -521,7 +590,7 @@ export async function runtimeSignInWithVault(
             takeover_url: takeoverUrl,
           };
         }
-        tab = await host.requireExistingClientTab(clientId, safeId);
+        tab = await requireSignInTab([matchedBinding.origin, origin]);
         const suppliedInitialTarget = resolveExactOriginPage(tab, matchedBinding.origin);
         await host.yieldForHumanActivity?.(tab, suppliedInitialTarget);
         const consumed = host.authChallenges.consume(suppliedChallengeId, {
@@ -597,7 +666,7 @@ export async function runtimeSignInWithVault(
         (host.policy.evaluateAgentSecretsSignIn?.(clientId, safeId, candidateOrigin).mode ?? "ask") !== "block";
 
       if (!tab) {
-        tab = await host.requireExistingClientTab(clientId, safeId);
+        tab = await requireSignInTab([matchedBinding.origin, origin]);
         const initialTarget = resolveExactOriginPage(tab, matchedBinding.origin);
         await host.yieldForHumanActivity?.(tab, initialTarget);
       }
@@ -621,7 +690,9 @@ export async function runtimeSignInWithVault(
 
       // Under `Auto` visibility, automatically step up from headless to a visible window once
       // when an IdP rejects headless sign-in (e.g. Google /v3/signin/rejected) and no other client/operator shares the profile.
-      if (result.headless_rejected) {
+      // Skip automatic restart when targeting a parallel tabId or holding multiple open tabs.
+      const ownedCount = typeof host.tabs.ownedTabs === "function" ? host.tabs.ownedTabs(safeId, clientId).length : 1;
+      if (result.headless_rejected && !explicitTabId && ownedCount <= 1) {
         const headedTab = await host.tryAutoHeadedFallback(clientId, safeId, {
           origin: matchedBinding.origin,
           blocked: true,
@@ -692,6 +763,10 @@ export async function runtimeSignInWithVault(
       if (result.status === "signed_in") {
         host.keepAlive.markSignedIn(safeId, matchedBinding.origin);
         host.clearPassiveAndResetBreakers(safeId, matchedBinding.origin, finalPage);
+        if (origin !== matchedBinding.origin) {
+          host.keepAlive.markSignedIn(safeId, origin);
+          host.clearPassiveAndResetBreakers(safeId, origin, finalPage);
+        }
       } else if (result.challenge_id) {
         host.watchPageChallenges(finalPage);
       }
@@ -704,9 +779,9 @@ export async function runtimeSignInWithVault(
             host.policy.evaluateNavigation(clientId, safeId, currentPostSignInOrigin).allowed))
       ) {
         const id = host.rememberTakeoverTarget(finalTab, finalPage);
-        if (id) return { ...result, takeoverHandoffId: id };
+        if (id) return { ...result, tabId: finalTab.tabId, takeoverHandoffId: id };
       }
-      return result;
-    });
+      return { ...result, tabId: finalTab.tabId };
+    }, { tabId: explicitTabId });
   }
 

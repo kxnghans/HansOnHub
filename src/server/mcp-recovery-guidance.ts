@@ -41,10 +41,12 @@ export function authReadSteps(
     ? needsHeadedIdp
       ? "This IdP often blocks headless sign-in: switch to visible mode with restart_profile(mode: 'headed') if sole holder, then check list_vault_accounts and call sign_in."
       : hint.hasBoundLogin
-        ? "Check this origin with list_vault_accounts, then use sign_in for the approved login; advance non-secret steps (known email + Next, 'Try another way', or picking 'Tap Yes' / Authenticator on a 2FA chooser) without stalling."
+        ? "Check this origin with list_vault_accounts, then use sign_in (passing tabId when working across multiple tabs) for the approved login; advance non-secret steps (known email + Next, 'Try another way', or picking 'Tap Yes' / Authenticator on a 2FA chooser) without stalling."
         : isHeadlessHostileIdp
           ? "Check list_vault_accounts on this IdP origin and call sign_in with an approved login (or enter the operator's known non-secret email + click Next, click 'Try another way' on passkeys, or pick 'Tap Yes' / Authenticator on a 2FA chooser to trigger a Portal card)."
-          : "Check list_vault_accounts on this origin (or click a federated SSO button like Continue with Google, enter a known non-secret email + Next, and call list_vault_accounts + sign_in on the IdP)."
+          : hint.providers.includes("bitwarden")
+            ? "Check list_vault_accounts on this origin first (Bitwarden discovers matching site/same-site logins on demand), then call sign_in (with tabId if using multiple tabs) — or click a federated SSO button like Continue with Google."
+            : "Check list_vault_accounts on this origin (or click a federated SSO button like Continue with Google, enter a known non-secret email + Next, and call list_vault_accounts + sign_in on the IdP)."
     : null;
 
   return [

@@ -23,8 +23,8 @@ import {
   type SignInCircuitBreaker,
 } from "../local-login";
 import type { SessionKeepAlive } from "../session-keepalive";
-import type { OwnedClientTab } from "../tab-manager";
-import { resolveExactOriginPage } from "./vault-sign-in";
+import type { ClientTabManager, OwnedClientTab } from "../tab-manager";
+import { resolveExactOriginPage, selectOwnedTabForOrigin } from "./vault-sign-in";
 import { allowedVaultPluginScope, listVaultPluginBindings } from "../vault-plugin-proposals";
 
 export interface RuntimeVaultChallengesHost {
@@ -36,10 +36,12 @@ export interface RuntimeVaultChallengesHost {
   challengeE2ee: ChallengeE2eeBox;
   challengeE2eePublicJwk: JsonWebKey | null;
   keepAlive: SessionKeepAlive;
+  tabs?: ClientTabManager;
   buildTakeoverUrl(profileId: string, dashboardBaseUrl?: string): string;
-  enqueueClientOp<T>(profileId: string, clientId: string, operation: () => Promise<T>, options?: { allowPausedHeadedRecovery?: boolean }): Promise<T>;
-  requireExistingClientTab(clientId: string, profileId: string): Promise<OwnedClientTab>;
+  enqueueClientOp<T>(profileId: string, clientId: string, operation: () => Promise<T>, options?: { allowPausedHeadedRecovery?: boolean; tabId?: string }): Promise<T>;
+  requireExistingClientTab(clientId: string, profileId: string, tabId?: string): Promise<OwnedClientTab>;
   resolveBoundChallengePage(tab: OwnedClientTab, pageId?: string): Page | null;
+  resolveBoundChallengeTabAndPage?(clientId: string, profileId: string, pageId?: string): { tab: OwnedClientTab; page: Page } | null;
   watchPageChallenges(page: Page): void;
   yieldForHumanActivity?(tab: OwnedClientTab, targetPage?: Page): Promise<void>;
   onPendingRequestCreated?(): void;
@@ -52,13 +54,26 @@ export async function runtimeInsertVaultSecret(
     profileId: string,
     originInput: string,
     secretHandle: string,
-    options?: { challengeId?: string; dashboardBaseUrl?: string }
+    options?: { tabId?: string; challengeId?: string; dashboardBaseUrl?: string }
   ): Promise<AgentAuthBlockerPayload> {
     const safeId = assertSafeProfileId(profileId);
     const origin = parseCanonicalOrigin(originInput);
+    const explicitTabId = options?.tabId?.trim() || undefined;
     const takeoverUrl = host.buildTakeoverUrl(safeId, options?.dashboardBaseUrl);
 
     return host.enqueueClientOp(safeId, clientId, async () => {
+      const requireTargetTab = async (): Promise<OwnedClientTab> => {
+        if (explicitTabId) {
+          return host.requireExistingClientTab(clientId, safeId, explicitTabId);
+        }
+        if (host.tabs) {
+          const matched = selectOwnedTabForOrigin(host.tabs, safeId, clientId, [origin]);
+          if (matched) {
+            return host.requireExistingClientTab(clientId, safeId, matched.tabId);
+          }
+        }
+        return host.requireExistingClientTab(clientId, safeId);
+      };
       const navDecision = host.policy.evaluateNavigation(clientId, safeId, origin);
       if (!navDecision.allowed) {
         return {
@@ -169,7 +184,7 @@ export async function runtimeInsertVaultSecret(
       // Any supplied challenge_id is always validated and consumed once, even under Allow.
       let tab: OwnedClientTab | null = null;
       if (suppliedChallengeId) {
-        tab = await host.requireExistingClientTab(clientId, safeId);
+        tab = await requireTargetTab();
         const suppliedTarget = resolveExactOriginPage(tab, origin);
         await host.yieldForHumanActivity?.(tab, suppliedTarget);
         const consumed = host.authChallenges.consume(suppliedChallengeId, {
@@ -215,7 +230,7 @@ export async function runtimeInsertVaultSecret(
       }
 
       if (!tab) {
-        tab = await host.requireExistingClientTab(clientId, safeId);
+        tab = await requireTargetTab();
         const target = resolveExactOriginPage(tab, origin);
         await host.yieldForHumanActivity?.(tab, target);
       }
@@ -229,8 +244,9 @@ export async function runtimeInsertVaultSecret(
           takeoverUrl,
           ...(isPlugin ? { authorize: () => resolvePlugin()?.fingerprint === binding.fingerprint } : {}),
         });
-      return activeTab.humanActivity ? activeTab.humanActivity.runAsAgent(runInsert) : runInsert();
-    });
+      const result = await (activeTab.humanActivity ? activeTab.humanActivity.runAsAgent(runInsert) : runInsert());
+      return { ...result, tabId: activeTab.tabId };
+    }, { tabId: explicitTabId });
   }
 
 export async function runtimeFillPaymentMethod(
@@ -240,6 +256,7 @@ export async function runtimeFillPaymentMethod(
   originInput: string,
   paymentHandle: string,
   options?: {
+    tabId?: string;
     challengeId?: string;
     amountHint?: string;
     merchantHint?: string;
@@ -252,10 +269,12 @@ export async function runtimeFillPaymentMethod(
   summary: string;
   next_action: string;
   takeover_url: string;
+  tabId?: string;
   filled_fields?: string[];
 }> {
   const safeId = assertSafeProfileId(profileId);
   const origin = parseCanonicalOrigin(originInput);
+  const explicitTabId = options?.tabId?.trim() || undefined;
   const takeoverUrl = host.buildTakeoverUrl(safeId, options?.dashboardBaseUrl);
 
   return host.enqueueClientOp(safeId, clientId, async () => {
@@ -371,7 +390,15 @@ export async function runtimeFillPaymentMethod(
       };
     }
 
-    const tab = await host.requireExistingClientTab(clientId, safeId);
+    const tab = explicitTabId
+      ? await host.requireExistingClientTab(clientId, safeId, explicitTabId)
+      : await (async () => {
+          if (host.tabs) {
+            const matched = selectOwnedTabForOrigin(host.tabs, safeId, clientId, [origin]);
+            if (matched) return host.requireExistingClientTab(clientId, safeId, matched.tabId);
+          }
+          return host.requireExistingClientTab(clientId, safeId);
+        })();
     const targetPage = resolveExactOriginPage(tab, origin);
     await host.yieldForHumanActivity?.(tab, targetPage);
 
@@ -471,9 +498,10 @@ export async function runtimeFillPaymentMethod(
       summary: `Filled ${cardDisplay} into checkout fields on ${origin}. Payment was NOT submitted.`,
       next_action: "Ask the operator to review and click Pay / Place order, or follow Submit & delete policy.",
       takeover_url: takeoverUrl,
+      tabId: tab.tabId,
       filled_fields: outcome.filledFields,
     };
-  });
+  }, { tabId: explicitTabId });
 }
 
 export async function runtimeSubmitAuthOtp(
@@ -546,8 +574,13 @@ export async function runtimeSubmitAuthOtp(
         };
       }
 
-      const tab = await host.requireExistingClientTab(clientId, profileId);
-      const boundPage = host.resolveBoundChallengePage(tab, pending.pageId);
+      const resolvedBound = host.resolveBoundChallengeTabAndPage
+        ? host.resolveBoundChallengeTabAndPage(clientId, profileId, pending.pageId)
+        : null;
+      const tab = resolvedBound
+        ? await host.requireExistingClientTab(clientId, profileId, resolvedBound.tab.tabId)
+        : await host.requireExistingClientTab(clientId, profileId);
+      const boundPage = resolvedBound?.page ?? host.resolveBoundChallengePage(tab, pending.pageId);
       const boundOrigin = boundPage ? host.policy.normalizeOrigin(boundPage.url()) : null;
       if (!boundPage || !boundOrigin || !boundOrigin.startsWith("https://") || boundOrigin !== origin) {
         host.authChallenges.cancel(challengeId);

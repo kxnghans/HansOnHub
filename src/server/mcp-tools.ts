@@ -29,6 +29,7 @@ import {
   verifiedVaultProviders,
 } from "./mcp-recovery-guidance";
 import { allowedVaultPluginScope, listReviewedVaultAdapters, listVaultPluginBindings, proposeVaultPlugin, VaultPluginIdSchema } from "../browser/vault-plugin-proposals";
+import { isTrustedAuthFrameOrigin } from "../browser/local-login";
 import { resolveViewportSpec } from "../browser/page-ops";
 import packageJson from "../../package.json";
 import {
@@ -68,6 +69,16 @@ const DEFAULT_MAX_TEXT_CHARS = 16_384;
 const DEFAULT_MAX_SNAPSHOT_CHARS = 16_384;
 const MCP_SERVER_VERSION: string = packageJson.version;
 const TOOL_LIST_REVISION_META_KEY = "hansonhub.dev/tool-list-revision";
+
+/**
+ * Shared short-lived metadata cache for explicit `list_vault_accounts` lookups so passive
+ * `read_page` hints remain accurate across stateless HTTP/Relay MCP requests without spawning
+ * vault CLIs on passive page reads. Stores non-secret counts only (scoped by homeDir/client/profile/origin).
+ */
+const sharedVaultLookupCache = new Map<
+  string,
+  { boundLoginCount: number; folderKeyCount: number; expires: number }
+>();
 
 export interface McpDiagnosticsContext {
   nodeId: string | null;
@@ -383,8 +394,8 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     return { profile, activePolicies };
   };
 
-  const folderCounts = new Map<string, { count: number; expires: number }>();
-  const folderKey = (profileId: string, origin: string) => JSON.stringify([profileId, origin]);
+  const folderKey = (profileId: string, origin: string) =>
+    JSON.stringify([homeDir ?? "", clientId, profileId, origin]);
   const getVerifiedProviders = () => {
     const summaries = options.getVaultHealth?.() ?? [];
     const controls = store.controls?.read().controls.vaults ?? [];
@@ -438,12 +449,16 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     const bindings = canLookUp && homeDir
       ? listVaultAccounts(homeDir, profileId, origin, store.controls?.read().controls.vaults)
       : [];
-    const folder = canLookUp ? folderCounts.get(folderKey(profileId, origin)) : undefined;
+    const cachedLookup = canLookUp ? sharedVaultLookupCache.get(folderKey(profileId, origin)) : undefined;
+    const freshLookup = cachedLookup && cachedLookup.expires > Date.now() ? cachedLookup : undefined;
+    const hasStaticLogin = bindings.some(
+      (a) => a.kind === "login" && (a.scope !== "idp_bound" || isTrustedAuthFrameOrigin(origin, a.origin)),
+    );
     const vaultHint = {
       connected: providers.length > 0,
       providers,
-      hasBoundLogin: bindings.some(a => a.kind === "login" && a.scope !== "idp_bound"),
-      folderKeyCount: folder && folder.expires > Date.now() ? folder.count : 0,
+      hasBoundLogin: hasStaticLogin || Boolean(freshLookup && freshLookup.boundLoginCount > 0),
+      folderKeyCount: freshLookup ? freshLookup.folderKeyCount : 0,
     };
     const capabilities = nodeCapabilities(true);
     return {
@@ -2190,17 +2205,18 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           reasonCode: "OK",
         });
 
-        if (folderCounts.size >= 64) {
-          const oldest = folderCounts.keys().next().value;
-          if (oldest) folderCounts.delete(oldest);
+        if (sharedVaultLookupCache.size >= 128) {
+          const oldest = sharedVaultLookupCache.keys().next().value;
+          if (oldest) sharedVaultLookupCache.delete(oldest);
         }
         const boundLogins = accounts.filter((a) => a.kind === "login");
         const boundSecrets = accounts.filter((a) => a.kind === "secret" && a.scope !== "vault_folder");
         const folderKeys = accounts.filter((a) => a.kind === "secret" && a.scope === "vault_folder");
         const cacheKey = folderKey(profile.id, origin);
-        folderCounts.delete(cacheKey);
-        folderCounts.set(cacheKey, {
-          count: folderKeys.length,
+        sharedVaultLookupCache.delete(cacheKey);
+        sharedVaultLookupCache.set(cacheKey, {
+          boundLoginCount: boundLogins.length,
+          folderKeyCount: folderKeys.length,
           expires: Date.now() + 60_000,
         });
         const hasLoginAccounts = boundLogins.length > 0;
@@ -2302,10 +2318,11 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     {
       title: "Sign In",
       description:
-        "Sign in only when an approved page is actually blocked by authentication. Use an exact origin-bound login handle, not a folder key or a guess. Ask if accounts are ambiguous. Use list_vault_accounts to find approved handles; follow challenge guidance and never ask for verification codes in chat.",
+        "Sign in only when an approved page is actually blocked by authentication. Supports optional tabId to target a specific caller-owned tab. Use an origin-bound or trusted first-party auth-frame login handle from list_vault_accounts, not a folder key or a guess. Ask if accounts are ambiguous; follow challenge guidance and never ask for verification codes in chat.",
       inputSchema: {
         profile: SafeIdentifierSchema.optional(),
         profileId: SafeIdentifierSchema.optional(),
+        tabId: SafeIdentifierSchema.optional(),
         origin: z.string().trim().min(1).max(320),
         account_handle: z.string().trim().min(1).max(128).optional(),
         challenge_id: z.string().trim().min(1).max(128).optional(),
@@ -2324,6 +2341,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         }
         const effectivePortalBase = cloudEnabled() ? "https://hansonhub.dev/portal" : dashboardBaseUrl;
         const result = await browser.signInWithVault(clientId, profile.id, origin, {
+          ...(args.tabId ? { tabId: args.tabId } : {}),
           accountHandle: args.account_handle,
           challengeId: args.challenge_id,
           dashboardBaseUrl: effectivePortalBase,
@@ -2375,10 +2393,11 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     {
       title: "Insert Secret",
       description:
-        "Origin-bound secret insertion using a local vault secret_handle. Enforces agentSecretsSignIn policy and never returns raw secret values.",
+        "Origin-bound secret insertion using a local vault secret_handle (supports optional tabId). Enforces agentSecretsSignIn policy and never returns raw secret values.",
       inputSchema: {
         profile: SafeIdentifierSchema.optional(),
         profileId: SafeIdentifierSchema.optional(),
+        tabId: SafeIdentifierSchema.optional(),
         origin: z.string().trim().min(1).max(320),
         secret_handle: z.string().trim().min(1).max(128),
         challenge_id: z.string().trim().min(1).max(128).optional(),
@@ -2397,6 +2416,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
         }
         const effectivePortalBase = cloudEnabled() ? "https://hansonhub.dev/portal" : dashboardBaseUrl;
         const result = await browser.insertVaultSecret(clientId, profile.id, origin, args.secret_handle, {
+          ...(args.tabId ? { tabId: args.tabId } : {}),
           challengeId: args.challenge_id,
           dashboardBaseUrl: effectivePortalBase,
         });
@@ -2639,10 +2659,11 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
     {
       title: "Fill Payment Method",
       description:
-        "Request explicit 1-tap operator approval to blindly fill a local payment card (or hand off to Stripe Link) on an approved HTTPS checkout origin. NEVER returns card numbers or CVVs and NEVER clicks Pay / Place order.",
+        "Request explicit 1-tap operator approval to blindly fill a local payment card (or hand off to Stripe Link) on an approved HTTPS checkout origin (supports optional tabId). NEVER returns card numbers or CVVs and NEVER clicks Pay / Place order.",
       inputSchema: {
         profile: SafeIdentifierSchema.optional(),
         profileId: SafeIdentifierSchema.optional(),
+        tabId: SafeIdentifierSchema.optional(),
         origin: z.string().trim().min(1).max(320),
         payment_handle: z.string().trim().min(1).max(128),
         challenge_id: z.string().trim().min(1).max(128).optional(),
@@ -2668,6 +2689,7 @@ export function createMcpServerForClient(options: McpToolsOptions): McpServer {
           origin,
           args.payment_handle,
           {
+            ...(args.tabId ? { tabId: args.tabId } : {}),
             challengeId: args.challenge_id,
             amountHint: args.amount_hint,
             merchantHint: args.merchant_hint,

@@ -520,7 +520,7 @@ export interface IBrowserRuntime {
     clientId: string,
     profileId: string,
     origin: string,
-    options?: { accountHandle?: string; challengeId?: string; dashboardBaseUrl?: string }
+    options?: { tabId?: string; accountHandle?: string; challengeId?: string; dashboardBaseUrl?: string }
   ): Promise<AgentAuthBlockerPayload>;
   /** Origin-bound secret insertion into a matched input without returning raw secret values. */
   insertVaultSecret?(
@@ -528,7 +528,7 @@ export interface IBrowserRuntime {
     profileId: string,
     origin: string,
     secretHandle: string,
-    options?: { challengeId?: string; dashboardBaseUrl?: string }
+    options?: { tabId?: string; challengeId?: string; dashboardBaseUrl?: string }
   ): Promise<AgentAuthBlockerPayload>;
   /** Approved blind payment card/wallet fill — ALWAYS requires explicit `payment_fill` operator challenge. */
   fillPaymentMethod?(
@@ -536,7 +536,7 @@ export interface IBrowserRuntime {
     profileId: string,
     origin: string,
     paymentHandle: string,
-    options?: { challengeId?: string; amountHint?: string; merchantHint?: string; dashboardBaseUrl?: string }
+    options?: { tabId?: string; challengeId?: string; amountHint?: string; merchantHint?: string; dashboardBaseUrl?: string }
   ): Promise<{
     status: "payment_filled" | "consent_required" | "handoff_required" | "vault_locked" | "blocked";
     challenge_id: string | null;
@@ -544,6 +544,7 @@ export interface IBrowserRuntime {
     summary: string;
     next_action: string;
     takeover_url: string;
+    tabId?: string;
     filled_fields?: string[];
   }>;
   /** Submit a one-time code for an active, origin-bound sign-in challenge. */

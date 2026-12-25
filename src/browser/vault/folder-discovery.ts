@@ -3,7 +3,11 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
-import { parseCanonicalOrigin, type VaultAccountDescriptor } from "../../contracts";
+import {
+  matchSafeSameSiteVaultOrigin,
+  parseCanonicalOrigin,
+  type VaultAccountDescriptor,
+} from "../../contracts";
 import {
   applyInfisicalScopeToSource,
   buildVaultSubprocessEnv,
@@ -251,26 +255,56 @@ function sanitizeDescriptorText(raw: unknown, maxLen: number): string {
   return out.replace(/\s+/g, " ").trim().slice(0, maxLen);
 }
 
-function bitwardenItemMatchesOrigin(item: Record<string, unknown>, targetOrigin: string): boolean {
+const SCHEMELESS_BITWARDEN_HOST_RE = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?:\/[^\s]*)?$/i;
+
+function parseBitwardenHttpsOrigin(rawUri: string): string | null {
+  const trimmed = rawUri.trim();
+  if (!trimmed || /[\s@]/.test(trimmed)) return null;
+  let candidate = trimmed;
+  if (!trimmed.includes("://")) {
+    // Bitwarden items commonly store bare hostnames or host/path entries (e.g. "cloudflare.com").
+    if (trimmed.includes(":") || !trimmed.includes(".") || !SCHEMELESS_BITWARDEN_HOST_RE.test(trimmed)) {
+      return null;
+    }
+    candidate = `https://${trimmed}`;
+  }
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "https:" || parsed.port !== "" || parsed.username || parsed.password) {
+      return null;
+    }
+    return parseCanonicalOrigin(parsed.origin);
+  } catch {
+    return null;
+  }
+}
+
+function matchBitwardenItemOrigin(
+  item: Record<string, unknown>,
+  targetOrigin: string,
+): "exact" | "same_site" | null {
   const login = item.login;
-  if (!login || typeof login !== "object") return false;
+  if (!login || typeof login !== "object") return null;
   const uris = (login as Record<string, unknown>).uris;
-  if (!Array.isArray(uris)) return false;
+  if (!Array.isArray(uris)) return null;
+  let bestMatch: "exact" | "same_site" | null = null;
   for (const entry of uris) {
     if (!entry || typeof entry !== "object") continue;
     const rec = entry as Record<string, unknown>;
     // Respect Bitwarden URI match detection "Never" (5).
     if (rec.match === 5) continue;
     if (typeof rec.uri !== "string" || rec.uri.length === 0) continue;
-    try {
-      const parsed = new URL(rec.uri);
-      if (parsed.protocol !== "https:" || parsed.username || parsed.password) continue;
-      if (parseCanonicalOrigin(parsed.origin) === targetOrigin) return true;
-    } catch {
-      // Ignore malformed URIs or non-HTTPS schemes.
+    const entryOrigin = parseBitwardenHttpsOrigin(rec.uri);
+    if (!entryOrigin) continue;
+    if (entryOrigin === targetOrigin) return "exact";
+    // Bitwarden default URI match mode is Base Domain (0 / null / undefined).
+    // Explicit Host (1), Starts With (2), Exact (3), and Regex (4) remain strict exact-origin only.
+    const isBaseDomainMode = rec.match === undefined || rec.match === null || rec.match === 0;
+    if (isBaseDomainMode && matchSafeSameSiteVaultOrigin(entryOrigin, targetOrigin) === "same_site") {
+      bestMatch = "same_site";
     }
   }
-  return false;
+  return bestMatch;
 }
 
 export type BitwardenListRunner = (
@@ -361,6 +395,8 @@ export async function listBitwardenLoginBindings(
 
     for (const { queryOrigin, rows } of settled) {
       const isIdpMatch = queryOrigin !== canonicalOrigin;
+      const exactBindings: ResolvedVaultBinding[] = [];
+      const sameSiteBindings: ResolvedVaultBinding[] = [];
       for (const row of rows) {
         if (!row || typeof row !== "object" || Array.isArray(row)) continue;
         const item = row as Record<string, unknown>;
@@ -368,7 +404,8 @@ export async function listBitwardenLoginBindings(
         if (item.type !== 1 || item.deletedDate) continue;
         const itemId = typeof item.id === "string" ? item.id.trim() : "";
         if (!BITWARDEN_ITEM_UUID_PATTERN.test(itemId)) continue;
-        if (!bitwardenItemMatchesOrigin(item, queryOrigin)) continue;
+        const matchTier = matchBitwardenItemOrigin(item, queryOrigin);
+        if (!matchTier) continue;
 
         const loginObj = item.login as Record<string, unknown>;
         const username = sanitizeDescriptorText(loginObj.username, 160);
@@ -408,7 +445,7 @@ export async function listBitwardenLoginBindings(
           kind: "login",
           ...(isIdpMatch ? { scope: "idp_bound" as const } : {}),
         };
-        results.push({
+        const resolvedBinding: ResolvedVaultBinding = {
           descriptor,
           fingerprint,
           kind: "login",
@@ -417,8 +454,15 @@ export async function listBitwardenLoginBindings(
           secretKey: itemId,
           ...(hasTotp ? { totpKey: itemId } : {}),
           sources: [effectiveSource],
-        });
+        };
+        if (matchTier === "exact") {
+          exactBindings.push(resolvedBinding);
+        } else {
+          sameSiteBindings.push(resolvedBinding);
+        }
       }
+      // Rank exact-origin matches before safe same-site base-domain matches.
+      results.push(...exactBindings, ...sameSiteBindings);
     }
   }
 

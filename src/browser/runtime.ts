@@ -329,6 +329,25 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return null;
   }
 
+  private resolveBoundChallengeTabAndPage(
+    clientId: string,
+    profileId: string,
+    pageId?: string,
+  ): { tab: OwnedClientTab; page: Page } | null {
+    if (!pageId) return null;
+    const active = this.tabs.getExistingTab(profileId, clientId);
+    if (active) {
+      const activeMatch = this.resolveBoundChallengePage(active, pageId);
+      if (activeMatch) return { tab: active, page: activeMatch };
+    }
+    for (const tab of this.tabs.ownedTabs(profileId, clientId)) {
+      if (tab === active) continue;
+      const match = this.resolveBoundChallengePage(tab, pageId);
+      if (match) return { tab, page: match };
+    }
+    return null;
+  }
+
   private clearPassiveAndResetBreakers(profileId: string, origin: string, page: Page): void {
     const requestedOrigins = this.authChallenges.clearPassiveByOrigin(profileId, origin, getPageId(page));
     const settledOrigin = !page.isClosed() ? this.policy.normalizeOrigin(page.url()) : null;
@@ -790,7 +809,7 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       clearPassiveAndResetBreakers: (profileId, origin, page) => this.clearPassiveAndResetBreakers(profileId, origin, page),
       enqueueClientOp: (profileId, clientId, operation, options) => this.enqueueClientOp(profileId, clientId, operation, options),
       rememberTakeoverTarget: (tab, page) => this.rememberTakeoverTarget(tab, page),
-      requireExistingClientTab: (clientId, profileId) => this.requireExistingClientTab(clientId, profileId),
+      requireExistingClientTab: (clientId, profileId, tabId) => this.requireExistingClientTab(clientId, profileId, tabId),
       surfacePageAuthChallenge: (clientId, profileId, page, origin) => this.surfacePageAuthChallenge(clientId, profileId, page, origin),
       tryAutoHeadedFallback: (clientId, profileId, context) => this.tryAutoHeadedFallback(clientId, profileId, context),
       watchPageChallenges: (page) => this.watchPageChallenges(page),
@@ -812,10 +831,12 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
       get challengeE2eePublicJwk() { return getPublicJwk(); },
       set challengeE2eePublicJwk(value: JsonWebKey | null) { setPublicJwk(value); },
       keepAlive: this.keepAlive,
+      tabs: this.tabs,
       buildTakeoverUrl: (profileId, dashboardBaseUrl) => this.buildTakeoverUrl(profileId, dashboardBaseUrl),
       enqueueClientOp: (profileId, clientId, operation, options) => this.enqueueClientOp(profileId, clientId, operation, options),
-      requireExistingClientTab: (clientId, profileId) => this.requireExistingClientTab(clientId, profileId),
+      requireExistingClientTab: (clientId, profileId, tabId) => this.requireExistingClientTab(clientId, profileId, tabId),
       resolveBoundChallengePage: (tab, pageId) => this.resolveBoundChallengePage(tab, pageId),
+      resolveBoundChallengeTabAndPage: (clientId, profileId, pageId) => this.resolveBoundChallengeTabAndPage(clientId, profileId, pageId),
       watchPageChallenges: (page) => this.watchPageChallenges(page),
       yieldForHumanActivity: (tab, targetPage) => this.yieldForHumanActivity(tab, targetPage ? { targetPage } : undefined),
       onPendingRequestCreated: () => this.onPendingRequestCreated?.(),
@@ -1734,14 +1755,21 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     return `${base}/?focus=takeover:${encodeURIComponent(profileId)}`;
   }
 
+  private getVisualOverlayTab(profileId: string, clientId: string, tabId?: string): OwnedClientTab | null {
+    if (tabId) {
+      return this.tabs.ownedTabs(profileId, clientId).find((tab) => tab.tabId === tabId) ?? null;
+    }
+    return this.tabs.getExistingTab(profileId, clientId);
+  }
+
   public async signInWithVault(
     clientId: string,
     profileId: string,
     originInput: string,
-    options?: { accountHandle?: string; challengeId?: string; dashboardBaseUrl?: string }
+    options?: { tabId?: string; accountHandle?: string; challengeId?: string; dashboardBaseUrl?: string }
   ): Promise<AgentAuthBlockerPayload> {
     const safeId = assertSafeProfileId(profileId);
-    const existingTab = this.tabs.getExistingTab(safeId, clientId);
+    const existingTab = this.getVisualOverlayTab(safeId, clientId, options?.tabId);
     if (existingTab && !existingTab.page.isClosed()) {
       await this.emitAgentVisualAction(safeId, existingTab.page, {
         type: "blind_fill",
@@ -1757,10 +1785,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     profileId: string,
     originInput: string,
     secretHandle: string,
-    options?: { challengeId?: string; dashboardBaseUrl?: string }
+    options?: { tabId?: string; challengeId?: string; dashboardBaseUrl?: string }
   ): Promise<AgentAuthBlockerPayload> {
     const safeId = assertSafeProfileId(profileId);
-    const existingTab = this.tabs.getExistingTab(safeId, clientId);
+    const existingTab = this.getVisualOverlayTab(safeId, clientId, options?.tabId);
     if (existingTab && !existingTab.page.isClosed()) {
       await this.emitAgentVisualAction(safeId, existingTab.page, {
         type: "blind_fill",
@@ -1776,10 +1804,10 @@ export class PlaywrightBrowserRuntime implements IBrowserRuntime {
     profileId: string,
     originInput: string,
     paymentHandle: string,
-    options?: { challengeId?: string; amountHint?: string; merchantHint?: string; dashboardBaseUrl?: string }
+    options?: { tabId?: string; challengeId?: string; amountHint?: string; merchantHint?: string; dashboardBaseUrl?: string }
   ) {
     const safeId = assertSafeProfileId(profileId);
-    const existingTab = this.tabs.getExistingTab(safeId, clientId);
+    const existingTab = this.getVisualOverlayTab(safeId, clientId, options?.tabId);
     if (existingTab && !existingTab.page.isClosed()) {
       await this.emitAgentVisualAction(safeId, existingTab.page, {
         type: "blind_fill",

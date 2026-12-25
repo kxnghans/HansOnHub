@@ -176,6 +176,7 @@ export interface AgentAuthBlockerPayload {
   takeover_url: string;
   takeoverUrl?: string;
   takeoverHandoffId?: string;
+  tabId?: string;
   /** Fixed, non-secret diagnostic code when local vault retrieval fails. */
   error_code?: VaultReadErrorCode;
   qr_kind?: QrKind;
