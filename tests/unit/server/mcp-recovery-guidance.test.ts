@@ -179,7 +179,8 @@ describe("privacy-safe MCP recovery guidance", () => {
     expect(pushSummary).not.toBeNull();
     expect(pushSummary?.kind).toBe("phone_push");
     expect(pushSummary?.status).toBe("push_approval_required");
-    const { id: pushId, ...pushRest } = pushSummary!;
+    const { id: pushId, createdAt: _createdAt, ...pushRest } = pushSummary!;
+    expect(Object.keys(pushSummary!).sort()).toEqual(["createdAt", "id", "kind", "status"]);
     expect(JSON.stringify(pushRest)).not.toContain("87");
     expect(registry.get(pushId)?.challengeNumber).toBe("87");
 
